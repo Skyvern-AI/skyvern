@@ -2575,7 +2575,7 @@ async def test_bad_read_run_data_reads_fail_within_the_cap_and_page_results_arri
 
     class Page:
         page = SimpleNamespace(url="https://example.com/")
-        page_ai = _page_ai("https://example.com/")
+        latest_scrape_url = "https://example.com/"
 
         async def extract(self, prompt: str, schema: dict[str, Any] | None = None) -> str:
             return extracts["menu" if "menu" in prompt else "everything"]
@@ -2623,7 +2623,7 @@ async def test_bad_read_run_data_reads_fail_within_the_cap_and_page_results_arri
     assert len(unknown) < 20_100
     assert "read_run_data(" not in unknown[20_000:]
     url = "https://example.com/"
-    page_text = json.dumps({"status": "completed", "url": url, "output": "p" * 30_000, "error": None})
+    page_text = json.dumps({"status": "completed", "error": None, "url": url, "output": "p" * 30_000})
     (page,) = tool_outputs_for(model.inputs[3][1], "page")
     assert page.startswith(page_text[:20_000])
     assert _CUT_NOTICE.findall(page[20_000:]) == [("agent_page_extract_5", "20000")]
@@ -2663,6 +2663,7 @@ async def test_page_commands_run_under_one_agent_task_reach_page_ai_as_written_a
     async def navigate(url: str, **_: object) -> None:
         navigations.append(url)
         if url == "https://93.184.216.35/":
+            raw_page.title = AsyncMock(return_value="Loading https://agent:pw@93.184.216.35/held http://[bad")
             raise PlaywrightTimeoutError("Timeout 60000ms exceeded.")
         raw_page.url = url
 
@@ -2671,6 +2672,7 @@ async def test_page_commands_run_under_one_agent_task_reach_page_ai_as_written_a
         return ""
 
     async def click(**_: object) -> None:
+        raw_page.url = "https://agent:pw@93.184.216.34/list?cp=2#/orders"
         raw_page.title = title_never_returns
 
     async def extract(prompt: str, schema: dict[str, Any] | None = None) -> str:
@@ -2680,7 +2682,7 @@ async def test_page_commands_run_under_one_agent_task_reach_page_ai_as_written_a
             raw_page.url = "about:blank"
             working_page_errors.append(RuntimeError("page closed"))
             raise ScrapingFailedBlankPage()
-        page.page_ai.scraped_page = SimpleNamespace(url=scraped_url)
+        page._ai.scraped_page = SimpleNamespace(url=scraped_url)
         return _render_template_with_label(prompt)
 
     raw_page.goto = navigate
@@ -2710,13 +2712,13 @@ async def test_page_commands_run_under_one_agent_task_reach_page_ai_as_written_a
         for call_id in ("goto", "missing", "hung", "click", "template", "blank", "stale")
     }
     assert [list(report) for report in reports.values()] == [
-        ["status", "url", "title", "output", "error"],
-        ["status", "output", "error"],
-        ["status", "url", "title", "output", "error"],
-        ["status", "url", "output", "error"],
-        ["status", "url", "output", "error"],
-        ["status", "url", "output", "error"],
-        ["status", "output", "error"],
+        ["status", "error", "url", "title", "output"],
+        ["status", "error", "output"],
+        ["status", "error", "url", "title", "output"],
+        ["status", "error", "url", "output"],
+        ["status", "error", "url", "output"],
+        ["status", "error", "url", "output"],
+        ["status", "error", "output"],
     ]
     assert reports["goto"] == {
         "status": "completed",
@@ -2726,19 +2728,21 @@ async def test_page_commands_run_under_one_agent_task_reach_page_ai_as_written_a
         "error": None,
     }
     assert navigations == ["https://93.184.216.34/", "https://93.184.216.35/"]
-    assert (reports["hung"]["status"], reports["hung"]["error"]) == (
+    assert (reports["hung"]["status"], reports["hung"]["error"], reports["hung"]["title"]) == (
         "failed",
         "TimeoutError: Timeout 60000ms exceeded.",
+        "Loading https://93.184.216.35/held http://[bad",
     )
-    assert reports["click"] == {"status": "completed", "url": "https://93.184.216.34/", "output": None, "error": None}
-    assert (reports["template"]["url"], reports["template"]["output"]) == (scraped_url, "Echo {{ api_token }}")
-    assert reports["blank"] == {
-        "status": "failed",
-        "url": "about:blank",
+    assert reports["click"] == {
+        "status": "completed",
+        "error": None,
+        "url": "https://93.184.216.34/list?cp=2#/orders",
         "output": None,
-        "error": "ScrapingFailedBlankPage: Scraping failed. It's a blank page. Please ensure there is a non-blank page "
-        "for Skyvern to work with.",
     }
+    assert (reports["template"]["url"], reports["template"]["output"]) == (scraped_url, "Echo {{ api_token }}")
+    blank_error = reports["blank"].pop("error")
+    assert reports["blank"] == {"status": "failed", "url": "about:blank", "output": None}
+    assert ScrapingFailedBlankPage().reason in blank_error
     assert (reports["missing"]["status"], reports["stale"]) == (
         "failed",
         {"status": "failed", "output": None, "error": "RuntimeError: page closed"},
