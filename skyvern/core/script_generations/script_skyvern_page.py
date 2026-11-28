@@ -149,6 +149,12 @@ class ScriptSkyvernPage(SkyvernPage):
         _set_scraped_page(self, scraped_page)
         self._record = recorder or (lambda ac: None)
 
+    @property
+    def latest_scrape_url(self) -> str | None:
+        """URL of the page AI's latest scrape, which an extract replaces before it reads; not `scraped_page.url`."""
+        ai = object.__getattribute__(self, "_ai")
+        return ai.scraped_page.url if isinstance(ai, RealSkyvernPageAi) else None
+
     def _raise_if_browser_connection_lost(self) -> None:
         context = skyvern_context.current()
         raise_if_browser_connection_lost(

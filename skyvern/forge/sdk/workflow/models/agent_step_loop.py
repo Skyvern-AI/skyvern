@@ -11,6 +11,7 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal
+from urllib.parse import urlsplit, urlunsplit
 
 import pydantic_core
 import structlog
@@ -920,33 +921,39 @@ async def _page_report(
     try:
         inspect.signature(run).bind(state, **written)
     except TypeError as e:
-        return {"status": "failed", "output": None, "error": _error_text(e)}
+        return {"status": "failed", "error": _error_text(e), "output": None}
     status = "completed"
     output: JsonValue = None
     error: str | None = None
-    scrape_url: str | None = None
     try:
-        if name == "page_extract":
-            output, scrape_url = await run(state, **written)
-        else:
-            await run(state, **written)
+        output = await run(state, **written)
     except InvalidWorkflowDefinition:
         raise
     except Exception as e:
         status, error = "failed", _error_text(e)
-    report: dict[str, JsonValue] = {"status": status}
-    if name == "page_extract" and status == "completed":
-        if scrape_url is not None:
-            report["url"] = scrape_url
-    elif state.page is not None:
-        report["url"] = state.page.page.url
-        if name != "page_extract" and (title := await _page_title(state, state.page)) is not None:
-            report["title"] = title
-    return {**report, "output": output, "error": error}
+    # The error goes before the page-controlled url and title, so a cut never drops why a command failed.
+    report: dict[str, JsonValue] = {"status": status, "error": error}
+    if (page := state.page) is not None:
+        url = page.latest_scrape_url if name == "page_extract" and status == "completed" else page.page.url
+        if url is not None:
+            report["url"] = _without_userinfo(url)
+        if name != "page_extract" and (title := await _page_title(state, page)) is not None:
+            # Before a navigation commits, Chromium's title is "Loading <url being loaded>", a redirect's target included.
+            report["title"] = " ".join(_without_userinfo(word) for word in title.split(" "))
+    return {**report, "output": output}
+
+
+def _without_userinfo(url: str) -> str:
+    # Userinfo is never needed to navigate and can hold a credential; the query and fragment name the page.
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return url
+    return urlunsplit(parts._replace(netloc=parts.netloc.rpartition("@")[2])) if "@" in parts.netloc else url
 
 
 async def _page_title(state: _RunState, page: ScriptSkyvernPage) -> str | None:
-    # The browser defers page evaluation while a main-frame navigation is pending, so a hung goto would hang this too.
+    # The raw CDP engine reads the title with an evaluate, which waits while a main-frame navigation is pending.
     try:
         async with asyncio.timeout(_PAGE_TITLE_SECONDS):
             return await page.page.title()
@@ -1067,9 +1074,7 @@ async def _page_fill(state: _RunState, prompt: str, value: str) -> None:
         await page.fill(prompt=prompt, value=value, ai="proactive")
 
 
-async def _page_extract(
-    state: _RunState, prompt: str, schema: dict[str, Any] | None = None
-) -> tuple[JsonValue, str | None]:
+async def _page_extract(state: _RunState, prompt: str, schema: dict[str, Any] | None = None) -> JsonValue:
     # The page's AI has no block label, so an omitted system prompt resolves to the run-wide one.
     opt_out: dict[str, str | None] = (
         {"system_prompt": None}
@@ -1079,20 +1084,7 @@ async def _page_extract(
         else {}
     )
     async with _run_page(state) as page:
-        value = await page.extract(prompt=_template_literal(prompt), schema=schema, **opt_out)
-        return value, _scrape_url(state, page)
-
-
-def _scrape_url(state: _RunState, page: ScriptSkyvernPage) -> str | None:
-    # Imported here for the same import cycle as ScriptSkyvernPage in _run_page.
-    from skyvern.core.script_generations.real_skyvern_page_ai import RealSkyvernPageAi
-
-    # The extract re-scrapes into its page AI's scraped_page and gives that scrape's URL to its model.
-    ai = page.page_ai
-    if isinstance(ai, RealSkyvernPageAi):
-        return ai.scraped_page.url
-    LOG.warning("Page extract ran without a scraping page AI", label=state.label, ai=type(ai).__name__)
-    return None
+        return await page.extract(prompt=_template_literal(prompt), schema=schema, **opt_out)
 
 
 _TEXT = {"type": "string"}
