@@ -17021,7 +17021,9 @@ def build_browser_tools(
 
             spec.handler = wrapped
 
-    def _take_unreported(page: Any, read: _PageText, seq: int, *, shown_whole: bool = False) -> str:
+    def _take_unreported(
+        page: Any, read: _PageText, seq: int, *, shown_whole: bool = False, before_this_call: bool = True
+    ) -> str:
         """The section for `read`'s lines no report carried, which then count as reported. A document no observe or
         whole-page text read showed the model counts every line, since seeding its baseline showed none of them."""
         prior = text_baselines.get(page)
@@ -17035,7 +17037,7 @@ def build_browser_tools(
         perceived.add(hash(read.nonce))
         if not risen or since is None:
             return ""
-        shown, cut = _text_delta_cut(risen, seq - since, _render_delta_line, before_this_call=True)
+        shown, cut = _text_delta_cut(risen, seq - since, _render_delta_line, before_this_call=before_this_call)
         # Cut lines are held for the next report only when they rose on a document the model has seen. A whole
         # unseen document is quoted once, its count telling the model to read the rest, rather than 300 characters
         # per hold; a whole-page read already showed every line.
@@ -17043,7 +17045,7 @@ def build_browser_tools(
             _defer(page, [risen[i][0] for i in cut], same, since)
         return "\n" + shown
 
-    async def _unreported_text() -> str:
+    async def _unreported_text(before_this_call: bool = True) -> str:
         """The section for the current tab's lines no report carried; "" when there are none or the read fails."""
         loop_seq = current_tool_call_seq()
         seq = loop_seq if loop_seq is not None else browser_calls[0] + 1
@@ -17080,8 +17082,9 @@ def build_browser_tools(
             # A page no read showed the model (one an action just landed on) is judged from that action's result,
             # as before this check: holding there would cost a turn on nearly every submit-then-finish. A finish
             # before any browser call judged no page at all, so it is held on the whole page.
+            navigated.add(page)  # else the next acting call skips its before-action read and reports nothing
             return ""
-        section = _take_unreported(page, read, seq)
+        section = _take_unreported(page, read, seq, before_this_call=before_this_call)
         return _take_flushed(seq)[0] + section
 
     async def get_html(args: dict[str, Any]) -> ToolResult:
@@ -26308,6 +26311,7 @@ def build_browser_tools(
                 _tool_spec.handler = _with_observe_screenshot(_tool_spec.handler)
     if unseen_text is not None:
         unseen_text.unreported = _unreported_text
+        unseen_text.since_last_call = lambda: _unreported_text(before_this_call=False)
     return tools
 
 

@@ -10668,17 +10668,37 @@ async def test_a_click_reports_how_the_site_answered_the_request_it_sent() -> No
 
 @_skip_no_browser
 @pytest.mark.asyncio
-async def test_a_click_whose_request_is_answered_at_once_reports_the_answer_only_on_its_own_result() -> None:
+@pytest.mark.parametrize(
+    "answered", ["with_the_click", "after_the_click", "rejected_after_the_click", "navigated_after_the_click"]
+)
+async def test_a_clicks_answer_is_reported_once_beside_the_page_text_it_drew(answered: str) -> None:
+    release = asyncio.Event()
+    # The site answers the sign-in with 401 and draws the outcome into the same document (a code step, or a rejection),
+    # or loads a code page.
+    drawn = {
+        "rejected_after_the_click": "document.body.innerHTML = '<h1>Sign in</h1><p>Incorrect username or password.</p>'",
+        "navigated_after_the_click": "location.href = '/code'",
+    }.get(
+        answered,
+        "document.body.innerHTML = '<h1>Two-factor authentication</h1><label>Authenticator token <input></label>'",
+    )
+    sign_in = (
+        "<h1>Sign in</h1><button id='go' onclick=\"fetch('/apply', {method: 'POST', body: '{}'}).then(() => "
+        f'{{{drawn}}})">Log in</button>'
+    )
+    resend = "document.body.insertAdjacentHTML('beforeend', '<p>Code sent again</p>')"
+    code_page = f"<h1>Enter code</h1><button id='resend' onclick=\"{resend}\">Resend</button>"
     async with _page_context() as context:
         page = await context.new_page()
 
         async def _serve(route: Route) -> None:
             if route.request.method == "POST":
-                await route.fulfill(status=422, content_type="application/json", body="{}")
+                if answered != "with_the_click":
+                    await release.wait()
+                await route.fulfill(status=401, content_type="application/json", body="{}")
             else:
                 await route.fulfill(
-                    content_type="text/html",
-                    body="<button id='go' onclick=\"fetch('/apply', {method: 'POST', body: '{}'})\">Submit</button>",
+                    content_type="text/html", body=code_page if "/code" in route.request.url else sign_in
                 )
 
         await page.route("**/*", _serve)
@@ -10686,7 +10706,8 @@ async def test_a_click_whose_request_is_answered_at_once_reports_the_answer_only
         finished = asyncio.Event()
         page.on("requestfinished", lambda request: finished.set() if request.method == "POST" else None)
         record = RequestRecord(_fixed_page_provider(page))
-        tools = build_browser_tools(_fixed_page_provider(page))
+        unseen = UnseenPageText()
+        tools = build_browser_tools(_fixed_page_provider(page), unseen_text=unseen)
         click_spec = _tool(tools, "click")
         click_handler = click_spec.handler
 
@@ -10696,14 +10717,65 @@ async def test_a_click_whose_request_is_answered_at_once_reports_the_answer_only
             await asyncio.wait_for(finished.wait(), 5)
             return result
 
-        click_spec.handler = click_until_answered
+        if answered == "with_the_click":
+            click_spec.handler = click_until_answered
         apply_request_record(tools, record)
-        click = _request_record_lines(await _tool(tools, "click").handler({"selector": "#go"}))
-        after = _request_record_lines(await _tool(tools, "observe").handler({}))
-        record.close()
+        if answered == "with_the_click":
+            click = _request_record_lines(await _tool(tools, "click").handler({"selector": "#go"}))
+            after = _request_record_lines(await _tool(tools, "observe").handler({}))
+            record.close()
+        else:
+            recorded_click = click_spec.handler
 
-    assert "POST site.test/apply answered 422" in click, click
-    assert not after, after
+            # The answer and the page it draws land after the click's result, request lines included, was built.
+            async def answered_after_its_result(args: dict[str, Any]) -> ToolResult:
+                result = await recorded_click(args)
+                if args.get("selector") != "#go":
+                    return result
+                release.set()
+                if answered == "navigated_after_the_click":
+                    await page.wait_for_selector("#resend")
+                else:
+                    await asyncio.wait_for(finished.wait(), 5)
+                    await page.wait_for_function("document.querySelector('#go') === null")
+                return result
+
+            click_spec.handler = answered_after_its_result
+            script = [[("observe", {})], [("click", {"selector": "#go"})]]
+            if answered == "navigated_after_the_click":
+                script.append([("click", {"selector": "#resend"})])
+            script.append([("finish", {"status": "terminated"})])
+            outcome = await taskv3_loop.run_agent_tool_loop(
+                llm_caller=_ScriptedCaller(script),
+                system_prompt="sys",
+                user_prompt="goal",
+                tools=[*tools, taskv3_loop.make_finish_tool()],
+                max_turns=5,
+                max_tool_calls=10,
+                late_request_lines=record.late_lines,
+                unseen_text=unseen,
+            )
+            record.close()
+
+    if answered == "with_the_click":
+        assert "POST site.test/apply answered 401" in click, click
+        assert not after, after
+        return
+    clicks = [m["content"] for m in outcome.messages if m.get("role") == "tool" and m.get("name") == "click"]
+    late = [m["content"] for m in outcome.messages if m.get("role") == "user" and "answered 401" in m["content"]]
+    assert "not answered" in clicks[0] and "Authenticator token" not in clicks[0], clicks
+    assert len(late) == 1, outcome.messages
+    if answered == "navigated_after_the_click":
+        # A new document adds nothing to the late message, and the next action still reports what it drew.
+        assert "Quoted from the page" not in late[0], late
+        assert "Code sent again" in clicks[1], clicks
+        return
+    if answered == "rejected_after_the_click":
+        assert 'page newly shows (since your previous tool call): "Incorrect username or password."' in late[0], late
+        assert "Authenticator" not in late[0], late
+        return
+    assert 'page newly shows (since your previous tool call): "Two-factor authentication"' in late[0], late
+    assert '"Authenticator token"' in late[0] and "Sign in" not in late[0], late
 
 
 @_skip_no_browser
