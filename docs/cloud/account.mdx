@@ -354,7 +354,20 @@ Go to **Settings → Audit log**. Every Admin and Member can open it. Once your 
 - **Changes** lists organization configuration and membership activity, including who acted, the action, the resource and the time.
 - **Runs** lists top-level workflow runs, including when they were created, who started them and their trigger.
 
-Many change events are best effort: a successful change can lack a row if the audit store fails or times out. RBAC role, grant and RBAC settings changes write their audit events in the same transaction as the change. Ordinary workflow and credential reads are not audited, so a missing entry is not proof that no activity occurred.
+**Changes** also records access to a run's data and to stored credentials:
+
+| Action | What it records |
+|---|---|
+| **Run artifact access** | A request read a run's artifacts, such as screenshots, logs or downloaded files, or was handed download links for them |
+| **Run recording access** | The same, for a run's recording, session replay or audio |
+| **Run network-capture access** | The same, for a run's network capture, trace or archive |
+| **Accessed stored credential** | A run read a stored credential. The actor is the person who started the run, or **Workflow run** when no person did, and **Related resource IDs** in **Details** names the run. |
+| **Viewed by Skyvern staff** | Skyvern staff read data while acting as a user in your organization |
+| **Request sent by Skyvern staff** | Skyvern staff sent another request, one that can read or change data, while acting as a user in your organization |
+
+The **Action** and **Resource** filters cover these rows, with **Artifact** and **Browser session** among the resources.
+
+Many change events are best effort: a successful change can lack a row if the audit store fails or times out. RBAC role, grant and RBAC settings changes write their audit events in the same transaction as the change. The access rows above are best effort in the same way, and ordinary workflow reads are not audited, so a missing entry is not proof that no activity occurred.
 
 Rows show who, what and when, where available. They are designed not to include request payloads, workflow parameter values or credential secrets; resource identifiers can include tag keys and values. Open **Details** on a row for more information.
 
