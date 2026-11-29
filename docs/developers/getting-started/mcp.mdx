@@ -23,7 +23,7 @@ keywords:
   - coding agent
 ---
 
-Skyvern's MCP server gives your AI client 128 browser and automation tools. Your assistant can open a cloud browser, click and type, extract data, log in with stored credentials, and build and run agents, all from a chat or a coding session.
+Skyvern's hosted MCP server gives your AI client 126 browser and automation tools. Your assistant can open a cloud browser, click and type, extract data, log in with stored credentials, and build and run agents, all from a chat or a coding session.
 
 The hosted server is at:
 
@@ -306,11 +306,11 @@ Other tools cover tabs, iframes, file upload, network and console inspection, br
 
 ### Limit the tool list with scopes
 
-128 tools is a lot of context for some clients. A scope serves a smaller set:
+126 tools is a lot of context for some clients. A scope serves a smaller set:
 
 | Scope | Tools | Use it to |
 |---|---:|---|
-| `all` (default) | 128 | Everything |
+| `all` (default) | 126 | Everything |
 | `operate` | 37 | Run, monitor and inspect agents that already exist, and ask Ember to build. No browser tools. |
 | `build` | 69 | Create and edit agents, with a browser for inspecting pages |
 | `browser` | 55 | Drive a browser directly |
@@ -345,6 +345,8 @@ skyvern setup claude-code --local
 ```
 
 Use the full path from `which python3` in the environment where Skyvern is installed. Append `"--scope", "operate"` (or another scope) to `args` to narrow the tools. Because the browser runs on your machine, `localhost` sites work directly.
+
+A local server also serves `skyvern_bitwarden_config_set` and `skyvern_onepassword_config_set`, which save a vault secret read from the MCP server's own environment. The hosted server leaves them out, because it has no such environment.
 
 To drive the Chrome you already use, with its logins, see [Browsers](/browsers).
 
