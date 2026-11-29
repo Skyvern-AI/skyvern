@@ -553,6 +553,9 @@ class Settings(BaseSettings):
     SMTP_USERNAME: str = "username"
     SMTP_PASSWORD: str = "password"
 
+    PLATFORM_WORKFLOW_SECRETS_DIR: Path | None = None
+    REQUIRE_INJECTED_PLATFORM_SECRETS: bool = False
+
     # browser settings
     BROWSER_LOCALE: str | None = None  # "en-US"
     BROWSER_TIMEZONE: str = "America/New_York"
@@ -1330,6 +1333,11 @@ class Settings(BaseSettings):
         if value is None or str(value).strip().lower() in ("", "0", "none", "null", "off", "disabled"):
             return None
         return value
+
+    @field_validator("PLATFORM_WORKFLOW_SECRETS_DIR", mode="before")
+    @classmethod
+    def _empty_workflow_secrets_directory_to_none(cls, value: object) -> object:
+        return None if isinstance(value, str) and not value else value
 
     @field_validator("WORKER_STALL_DUMP_SECONDS", mode="before")
     @classmethod

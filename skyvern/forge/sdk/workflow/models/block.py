@@ -14397,7 +14397,7 @@ class SendEmailBlock(Block):
                 self.custom_smtp_password, workflow_run_context
             )
 
-    def _decrypt_smtp_parameters(self, workflow_run_context: WorkflowRunContext) -> tuple[str, int, str, str]:
+    def _decrypt_smtp_parameters(self, workflow_run_context: WorkflowRunContext) -> tuple[str, str, str, str]:
         smtp_host_value = workflow_run_context.resolve_smtp_secret(self, self.smtp_host)
         smtp_port_value = workflow_run_context.resolve_smtp_secret(self, self.smtp_port)
         smtp_username_value = workflow_run_context.resolve_smtp_secret(self, self.smtp_username)
@@ -14406,10 +14406,17 @@ class SendEmailBlock(Block):
         email_config_problems = []
         if smtp_host_value is None:
             email_config_problems.append("Missing SMTP server")
+        smtp_port = 0
         if smtp_port_value is None:
             email_config_problems.append("Missing SMTP port")
-        elif not smtp_port_value.isdigit():
-            email_config_problems.append("SMTP port should be a number")
+        else:
+            try:
+                if isinstance(smtp_port_value, str) and smtp_port_value.isdecimal():
+                    smtp_port = int(smtp_port_value)
+            except ValueError:
+                smtp_port = 0
+            if not 1 <= smtp_port <= 65535:
+                email_config_problems.append("SMTP port must be an integer from 1 to 65535")
         if smtp_username_value is None:
             email_config_problems.append("Missing SMTP username")
         if smtp_password_value is None:
@@ -15115,7 +15122,7 @@ class SendEmailBlock(Block):
                     message=message,
                 )
             else:
-                smtp_client = smtplib.SMTP(smtp_host_value, smtp_port_value)
+                smtp_client = smtplib.SMTP(smtp_host_value, int(smtp_port_value))
                 LOG.info("SendEmailBlock Connected to SMTP server")
                 smtp_client.starttls()
                 smtp_client.login(smtp_username_value, smtp_password_value)

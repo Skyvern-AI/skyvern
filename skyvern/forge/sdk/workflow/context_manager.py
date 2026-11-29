@@ -2143,17 +2143,30 @@ class WorkflowRunContext:
             await self._enforce_context_credential_use(
                 self.organization_id, deny_platform_smtp=aws_key in PLATFORM_SMTP_AWS_KEYS.values()
             )
-        # If the parameter is an AWS secret, fetch the secret value and store it in the secrets dict
-        # The value of the parameter will be the random secret id with format `secret_<uuid>`.
-        # We'll replace the random secret id with the actual secret value when we need to use it.
-        secret_name = settings.platform_secret_name(aws_key) if aws_key in PLATFORM_SMTP_AWS_KEYS.values() else aws_key
-        secret_value = await self._aws_client.get_secret(secret_name)
+        secret_value = await self._resolve_aws_workflow_secret(aws_key, PLATFORM_SMTP_AWS_KEYS.values())
         if secret_value is not None:
             random_secret_id = self.register_secret_value(secret_value)
             if is_platform_smtp:
                 self._platform_smtp_secret_ids[random_secret_id] = aws_key
             self.values[parameter.key] = random_secret_id
             self.parameters[parameter.key] = parameter
+
+    async def _resolve_aws_workflow_secret(self, aws_key: str, platform_names: Iterable[str]) -> str | None:
+        platform_name = next((name for name in platform_names if name == aws_key), None)
+        directory = settings.PLATFORM_WORKFLOW_SECRETS_DIR
+        if directory is not None and platform_name is not None:
+            try:
+                value = (await asyncio.to_thread((directory / platform_name).read_bytes)).decode("utf-8")
+            except FileNotFoundError:
+                value = ""
+            except (OSError, UnicodeError):
+                raise InvalidWorkflowDefinition("Unable to read an injected platform workflow credential.") from None
+            if value:
+                return value
+        if settings.REQUIRE_INJECTED_PLATFORM_SECRETS:
+            raise InvalidWorkflowDefinition("The worker requires an injected value for this workflow secret.")
+        secret_name = settings.platform_secret_name(platform_name) if platform_name is not None else aws_key
+        return await self._aws_client.get_secret(secret_name)
 
     async def register_azure_secret_parameter_value(
         self,
@@ -2340,16 +2353,13 @@ class WorkflowRunContext:
                     )
             if any(not value and _is_platform_smtp_aws_key(aws_keys[index]) for index, value in enumerate(configured)):
                 raise InvalidWorkflowDefinition("Platform-managed secrets are restricted to platform email delivery.")
-            secret_names = [
-                settings.platform_secret_name(key) if key in BITWARDEN_AWS_KEY_DEFAULTS.values() else key
-                for key in aws_keys
+            client_id, client_secret, master_password = [
+                value or await self._resolve_aws_workflow_secret(key, BITWARDEN_AWS_KEY_DEFAULTS.values())
+                for key, value in zip(aws_keys, configured, strict=True)
             ]
-            client_id = configured[0] or await self._aws_client.get_secret(secret_names[0])
-            client_secret = configured[1] or await self._aws_client.get_secret(secret_names[1])
-            master_password = configured[2] or await self._aws_client.get_secret(secret_names[2])
-        except Exception as e:
-            LOG.error(f"Failed to get Bitwarden login credentials from AWS secrets. Error: {e}")
-            raise e
+        except Exception as exc:
+            LOG.error("Failed to get global Bitwarden credentials", error_type=type(exc).__name__)
+            raise
 
         return client_id, client_secret, master_password, None
 

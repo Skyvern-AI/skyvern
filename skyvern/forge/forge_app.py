@@ -127,6 +127,8 @@ class ForgeApp:
 def create_forge_app() -> ForgeApp:
     """Create and initialize a ForgeApp instance with all services"""
     settings: Settings = SettingsManager.get_settings()
+    if settings.REQUIRE_INJECTED_PLATFORM_SECRETS and settings.AWS_CREDENTIAL_VAULT_REGION:
+        raise ValueError("The AWS credential vault requires runtime Secrets Manager access.")
 
     app = ForgeApp()
 

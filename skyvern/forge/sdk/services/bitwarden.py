@@ -2267,7 +2267,7 @@ class BitwardenService:
     @staticmethod
     async def _get_skyvern_auth_master_password() -> str:
         master_password = settings.SKYVERN_AUTH_BITWARDEN_MASTER_PASSWORD
-        if not master_password:
+        if not master_password and not settings.REQUIRE_INJECTED_PLATFORM_SECRETS:
             secret_key = BitwardenConstants.SKYVERN_AUTH_BITWARDEN_MASTER_PASSWORD
             master_password = await get_aws_client().get_secret(settings.platform_secret_name(secret_key))
         if not master_password:
@@ -2277,7 +2277,7 @@ class BitwardenService:
     @staticmethod
     async def _get_skyvern_auth_organization_id() -> str:
         bw_organization_id = settings.SKYVERN_AUTH_BITWARDEN_ORGANIZATION_ID
-        if not bw_organization_id:
+        if not bw_organization_id and not settings.REQUIRE_INJECTED_PLATFORM_SECRETS:
             secret_key = BitwardenConstants.SKYVERN_AUTH_BITWARDEN_ORGANIZATION_ID
             bw_organization_id = await get_aws_client().get_secret(settings.platform_secret_name(secret_key))
         if not bw_organization_id:
@@ -2287,7 +2287,7 @@ class BitwardenService:
     @staticmethod
     async def _get_skyvern_auth_client_id() -> str:
         client_id = settings.SKYVERN_AUTH_BITWARDEN_CLIENT_ID
-        if not client_id:
+        if not client_id and not settings.REQUIRE_INJECTED_PLATFORM_SECRETS:
             secret_key = BitwardenConstants.SKYVERN_AUTH_BITWARDEN_CLIENT_ID
             client_id = await get_aws_client().get_secret(settings.platform_secret_name(secret_key))
         if not client_id:
@@ -2297,7 +2297,7 @@ class BitwardenService:
     @staticmethod
     async def _get_skyvern_auth_client_secret() -> str:
         client_secret = settings.SKYVERN_AUTH_BITWARDEN_CLIENT_SECRET
-        if not client_secret:
+        if not client_secret and not settings.REQUIRE_INJECTED_PLATFORM_SECRETS:
             secret_key = BitwardenConstants.SKYVERN_AUTH_BITWARDEN_CLIENT_SECRET
             client_secret = await get_aws_client().get_secret(settings.platform_secret_name(secret_key))
         if not client_secret:
