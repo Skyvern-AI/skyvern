@@ -412,7 +412,7 @@ A browser profile does not keep the proxy it was created with. To reach a site f
 
 - **Cap steps.** `max_steps` on a task, or `max_steps_override` on an agent run (`x-max-steps-override` in TypeScript), limits steps for each task in the run. A run that hits the cap ends `failed` with "Reached the maximum steps" in `failure_reason`. Compare `step_count` with your cap and lower it if you have room.
 - **Cap time.** `max_elapsed_time_minutes` on an agent run times it out (`timed_out`) after that many minutes. The default is 240 and the maximum is 480.
-- **Run cached code.** After a successful agent run, Skyvern can replay the recorded actions as code instead of calling the AI at every step. Pass `run_with="code"` to use it, or `"agent"` to force the AI. If the code fails and `ai_fallback` is on, the AI takes over.
+- **Run cached code (self-hosted).** After a successful agent run, a self-hosted server can replay the recorded actions as code instead of calling the AI at every step. Pass `run_with="code"` to use it, or `"agent"` to force the AI. If the code fails and `ai_fallback` is on, the AI takes over. Skyvern Cloud doesn't replay the code it generates from your runs, so there `run_with="code"` runs on the agent.
 - **Skip the login.** A [browser profile](/browsers) that is already signed in saves the steps a login takes on every run.
 - **Start on the right page.** Pass the deepest `url` you can and a `data_extraction_schema` so the agent doesn't wander.
 - **Check the target first.** When an API can tell you a target is not worth trying, call it before the browser opens. See [pre-flight check](#pre-flight-check).
@@ -423,7 +423,6 @@ run = await client.run_workflow(
     workflow_id="wpid_123456789",
     max_steps_override=30,
     max_elapsed_time_minutes=30,
-    run_with="code",
 )
 ```
 
@@ -432,7 +431,6 @@ const run = await client.runWorkflow({
   agent_id: "wpid_123456789",
   "x-max-steps-override": 30,
   max_elapsed_time_minutes: 30,
-  run_with: "code",
 });
 ```
 </CodeGroup>
