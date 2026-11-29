@@ -154,7 +154,7 @@ Use a session when you need a browser right now. Use a profile when you want to 
 
     If you pin a session id in a recurring job, treat all three codes as terminal for that session id: create a new session or omit `browser_session_id`, rather than retrying the same id on the next tick.
 
-    **Extend a running session.** Each call adds minutes, up to 6 hours in total since the session started. Read the new `timeout` from the response; a retried call adds again. The call returns `409` if the session has ended, has under two minutes left, or is already at 6 hours.
+    **Extend a running session.** Each call adds minutes, up to 6 hours in total since the session started. Read the new `timeout` from the response; a retried call adds again. The call returns `409` if the session has ended, has under two minutes left, or is already at its maximum lifetime. A session that starts from a saved browser profile can have a lower maximum than 6 hours: the infrastructure it starts on caps its timeout and its extensions together, and the `409` message gives that cap in minutes.
 
     <CodeGroup>
     ```python Python
