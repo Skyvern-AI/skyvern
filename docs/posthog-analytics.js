@@ -40,6 +40,8 @@
       "/integrations",
       "/llms",
       "/contact",
+      "/book-a-demo",
+      "/webinar",
       "/privacy",
       "/terms",
       "/blog",
