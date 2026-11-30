@@ -1,3 +1,4 @@
+import json
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -16,7 +17,10 @@ from skyvern.forge.sdk.routes.ember import (
     _prior_ember_workflow_yaml,
 )
 from skyvern.forge.sdk.schemas.ember import (
+    EmberChatHistoryResponse,
     EmberChatRequest,
+    EmberProposalMetadata,
+    EmberStreamResponseUpdate,
     client_visible_proposed_workflow,
 )
 from skyvern.forge.sdk.workflow.authoring_yaml import workflow_to_authoring_yaml
@@ -177,9 +181,28 @@ def test_ember_workflow_outputs_mask_inline_secrets_without_mutating_proposal() 
             "workflow_definition:\n  blocks:\n  - block_type: file_download\n"
             f"    label: download\n    sftp_private_key: {secret}\n"
         ),
+        "_copilot_proposal": {"owner_turn_id": "turn-1", "revision": 1, "canonical_fingerprint": "legacy-raw-digest"},
     }
 
     visible = client_visible_proposed_workflow(proposal)
+
+    assert "legacy-raw-digest" not in json.dumps(visible)
+    assert proposal["_copilot_proposal"]["canonical_fingerprint"] == "legacy-raw-digest"
+    metadata = EmberProposalMetadata(
+        owner_turn_id="turn-1", revision=1, canonical_fingerprint="legacy-raw-digest", disposition="review_untested"
+    )
+    for response in (
+        EmberChatHistoryResponse(proposed_workflow_metadata=metadata),
+        EmberStreamResponseUpdate(
+            workflow_copilot_chat_id="chat-1",
+            message="",
+            response_time=datetime.now(UTC),
+            proposed_workflow_metadata=metadata,
+        ),
+    ):
+        assert "legacy-raw-digest" not in response.model_dump_json()
+        assert response.model_dump()["proposed_workflow_metadata"]["owner_turn_id"] == "turn-1"
+    assert metadata.canonical_fingerprint == "legacy-raw-digest"
 
     assert visible["workflow_definition"]["blocks"][0]["sftp_private_key"] == "[REDACTED]"
     assert (
