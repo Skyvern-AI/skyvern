@@ -74,8 +74,8 @@ async def skyvern_agent_skill_get(
     path: Annotated[str, Field(description="File in the skill to return", min_length=1)] = "SKILL.md",
 ) -> dict[str, Any]:
     """Read one file of a stored agent skill, plus its file list, author and version history. Covers stored skills
-    only. Text of a version made from run data (one with source_run_ids) is withheld unless your role may read workflow
-    runs. Needs Skyvern Cloud.
+    only. Text of a version made from run data (one with source_run_ids) is withheld when that run data is not
+    available to you. Needs Skyvern Cloud.
     """
     action = "skyvern_agent_skill_get"
     params: dict[str, str | int] = _scope(workflow_permanent_id) | ({"version": version} if version is not None else {})

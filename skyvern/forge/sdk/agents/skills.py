@@ -209,7 +209,7 @@ class AvailableSkill:
     package: SkillPackage
     owner: SkillOwner
     version: str
-    # Versions distilled from run data are not readable by callers whose role cannot read runs.
+    # True for a version distilled from run data that is not available to the caller.
     files_withheld: bool = False
     stored: bool = False
 
@@ -336,7 +336,7 @@ class SkillSession:
 
 
 def _withheld(name: str) -> SkillRefusal:
-    return SkillRefusal(error="withheld", message=f"{name} was made from run data, which your role cannot read.")
+    return SkillRefusal(error="withheld", message=f"{name} was made from run data that is not available to you.")
 
 
 def render_skills_catalog(session: SkillSession) -> str:

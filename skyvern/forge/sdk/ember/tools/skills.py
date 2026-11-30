@@ -19,13 +19,13 @@ LOAD_SKILL_DESCRIPTION = (
     "Returns the named skill's instructions as `body`, its `version`, `owner`, and `files`, the paths of its other "
     "files. Loading the same version again in this request returns `status: already_loaded` without the body. "
     "Errors carry `data.reason`: `unknown_skill` with `names`, the organization and workflow skills, or `withheld` "
-    "when the skill was made from run data the user's role cannot read."
+    "when the skill was made from run data that is not available to the user."
 )
 READ_SKILL_RESOURCE_DESCRIPTION = (
     "Returns the `text` of one file of the named skill, by its `path` as listed in `files`. Files under `scripts/` "
     "are returned as text and never run. Errors carry `data.reason`: `unknown_skill` with `names`, the organization "
     "and workflow skills, `unknown_file` with the skill's `files`, or `withheld` when the skill was made from run "
-    "data the user's role cannot read."
+    "data that is not available to the user."
 )
 
 
