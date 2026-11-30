@@ -3879,6 +3879,7 @@ def render_template(template: str, data: dict[str, Any] | None = None) -> str:
     context = skyvern_context.current()
     run_secrets: dict[str, Any] | None = None
     excluded_secret_ids: set[str] | None = None
+    login_identifier_secret_ids: set[str] = set()
     if context:
         template_data.update(context.script_run_parameters)
         if context.workflow_run_id:
@@ -3889,6 +3890,7 @@ def render_template(template: str, data: dict[str, Any] | None = None) -> str:
                 return template_data[template]
             run_secrets = workflow_run_context.secrets
             excluded_secret_ids = workflow_run_context.agent_unmasked_platform_secret_ids()
+            login_identifier_secret_ids = workflow_run_context.login_identifier_secret_ids
         # Inject for_loop / while_loop metadata (current_value, current_index, current_item) so
         # that cached function bodies inside script loops can resolve {{ current_value }}
         # in page.goto() and other template-rendered calls. while_loop only sets current_index.
@@ -3899,7 +3901,13 @@ def render_template(template: str, data: dict[str, Any] | None = None) -> str:
     rendered = jinja_template.render(template_data)
     if run_secrets is not None:
         register_secret_derived_output(
-            run_secrets, jinja_template, template, template_data, rendered, excluded_secret_ids=excluded_secret_ids
+            run_secrets,
+            jinja_template,
+            template,
+            template_data,
+            rendered,
+            excluded_secret_ids=excluded_secret_ids,
+            login_identifier_secret_ids=login_identifier_secret_ids,
         )
     return rendered
 

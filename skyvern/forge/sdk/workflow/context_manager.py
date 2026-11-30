@@ -8,7 +8,7 @@ import re
 import string
 import threading
 from collections import Counter
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -393,6 +393,16 @@ def _swap_secret(value: Any, secret: str, canary: str, ancestors: frozenset[int]
     return value
 
 
+def _held_only_by_login_identifiers(
+    secrets: dict[str, Any], value: str, login_identifier_secret_ids: Collection[str]
+) -> bool:
+    if not login_identifier_secret_ids:
+        return False
+    login = {key: secret for key, secret in secrets.items() if key in login_identifier_secret_ids}
+    other = {key: secret for key, secret in secrets.items() if key not in login_identifier_secret_ids}
+    return value in collect_redactable_secret_values(login) and value not in collect_redactable_secret_values(other)
+
+
 def register_secret_derived_output(
     secrets: dict[str, Any],
     template: Template,
@@ -401,6 +411,7 @@ def register_secret_derived_output(
     rendered: str,
     *,
     excluded_secret_ids: set[str] | None = None,
+    login_identifier_secret_ids: Collection[str] = (),
 ) -> None:
     """Register the span of `rendered` that changes when each secret is swapped for a canary, so redactors
     fed from the `secrets` registry also match a secret a Jinja filter transformed (`{{ token|reverse }}`)."""
@@ -476,18 +487,27 @@ def register_secret_derived_output(
         if not coverings:
             continue
         start, end = min(span[0] for span in coverings), max(span[1] for span in coverings)
-        if canary_render_failed or end - start > _BROAD_DERIVED_SPAN_CHARS:
-            # Every redactor re-encodes registered values per call, so a broad span costs the rest of the run.
-            LOG.warning(
-                "Registering a broad secret-derived template span",
-                span_length=end - start,
-                canary_render_failed=canary_render_failed,
-                canary_error=canary_error,
-            )
         # Each changed segment protects the pieces a consumer may split out (a decoded `| json` list). The covering
         # span is registered too when failing closed or a segment is too short to register (`token|list|join('-')`).
         protected = [_register_derived_span(secrets, rendered, *segment) for segment in set(segments)]
-        if canary_render_failed or not segments or not all(protected):
+        # A slice of a login username can be too short to register, and its covering span would hide the unrelated
+        # text between slices. For a value only login usernames hold, the changed segments are registered without it.
+        if (
+            canary_render_failed
+            or not segments
+            or (
+                not all(protected)
+                and not _held_only_by_login_identifiers(source_secrets, secret, login_identifier_secret_ids)
+            )
+        ):
+            if canary_render_failed or end - start > _BROAD_DERIVED_SPAN_CHARS:
+                # Every redactor re-encodes registered values per call, so a broad span costs the rest of the run.
+                LOG.warning(
+                    "Registering a broad secret-derived template span",
+                    span_length=end - start,
+                    canary_render_failed=canary_render_failed,
+                    canary_error=canary_error,
+                )
             _register_derived_span(secrets, rendered, start, end)
 
 
@@ -1240,6 +1260,7 @@ class WorkflowRunContext:
                 template_data,
                 rendered,
                 excluded_secret_ids=self.agent_unmasked_platform_secret_ids(),
+                login_identifier_secret_ids=self.login_identifier_secret_ids,
             )
             return rendered.strip() or raw
         except Exception:
@@ -1361,6 +1382,7 @@ class WorkflowRunContext:
             template_data,
             rendered,
             excluded_secret_ids=self.agent_unmasked_platform_secret_ids(),
+            login_identifier_secret_ids=self.login_identifier_secret_ids,
         )
         return rendered
 

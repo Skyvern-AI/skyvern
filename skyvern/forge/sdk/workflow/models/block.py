@@ -2014,6 +2014,7 @@ class Block(BaseModel, abc.ABC):
             template_data,
             rendered,
             excluded_secret_ids=workflow_run_context.agent_unmasked_platform_secret_ids(),
+            login_identifier_secret_ids=workflow_run_context.login_identifier_secret_ids,
         )
         if page_derived_capture is not None:
             page_derived_capture(env or jinja_sandbox_env, template_data, rendered)
