@@ -3637,6 +3637,17 @@ class BaseTaskBlock(Block):
                     workflow_run_id=workflow_run_id,
                     organization_id=workflow_run.organization_id,
                 )
+                retry_refusal = (
+                    await app.AGENT_FUNCTION.get_workflow_run_retry_refusal(workflow_run) if will_retry else None
+                )
+                if retry_refusal is not None:
+                    will_retry = False
+                    LOG.warning(
+                        "Task retry refused",
+                        workflow_run_id=workflow_run_id,
+                        task_id=updated_task.task_id,
+                        reason=_redact_run_secrets(retry_refusal),
+                    )
                 if will_retry:
                     next_task_order = await self.get_task_order(workflow_run_id, current_retry)
                 # The retry is admitted only after every await above, so a loss during one ends the block here.
@@ -3675,7 +3686,8 @@ class BaseTaskBlock(Block):
                         error_codes.append(BROWSER_CONNECTION_LOST_ERROR_CODE)
                     return await self.build_block_result(
                         success=False,
-                        failure_reason=(
+                        failure_reason=(f"Task retry refused: {retry_refusal}. " if retry_refusal is not None else "")
+                        + (
                             updated_task.failure_reason
                             or f"Task {updated_task.task_id} failed with status {updated_task.status}"
                         ),
