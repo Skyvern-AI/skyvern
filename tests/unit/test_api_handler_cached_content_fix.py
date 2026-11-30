@@ -5,8 +5,8 @@ import pytest
 import skyvern.forge as forge_module
 import skyvern.forge.sdk.core.skyvern_context as skyvern_context_module
 from skyvern.forge.sdk.api.llm.api_handler_factory import LLMAPIHandlerFactory
-from skyvern.forge.sdk.api.llm.models import LLMConfig
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
+from skyvern.schemas.llm import LLMConfig
 
 # Replace the forge app holder with a MagicMock so test imports don't require a fully
 # initialised ForgeApp instance.
