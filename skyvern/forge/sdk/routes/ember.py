@@ -173,8 +173,10 @@ from skyvern.forge.sdk.ember.tools.workflow_update import (
     ember_canvas_fingerprint,
     ember_workflow_yaml_matches,
     private_workflow_settings_from_proposal,
+    proposal_canvas_rename,
     proposal_is_displayable,
     proposal_workflow_fingerprint,
+    resolve_revision_title,
     strip_ember_yaml_headers,
 )
 from skyvern.forge.sdk.ember.turn_outcome import (
@@ -1309,6 +1311,22 @@ def _record_offered_test_proposal(
     )
 
 
+def _retitle_new_revision(
+    proposed_workflow_data: dict[str, Any], updated_workflow: Workflow, agent_result: AgentResult, title: str
+) -> None:
+    if title == updated_workflow.title:
+        return
+    proposed_workflow_data["title"] = title
+    stored_yaml = proposed_workflow_data.get(EMBER_PROPOSAL_YAML_KEY)
+    if isinstance(stored_yaml, str):
+        proposed_workflow_data[EMBER_PROPOSAL_YAML_KEY] = strip_ember_yaml_headers(
+            with_workflow_yaml_title(stored_yaml, title)
+        )
+    updated_workflow.title = title
+    if isinstance(agent_result.workflow_yaml, str):
+        agent_result.workflow_yaml = with_workflow_yaml_title(agent_result.workflow_yaml, title)
+
+
 async def _persist_proposed_workflow_state(
     chat: Any,
     agent_result: AgentResult,
@@ -1372,6 +1390,17 @@ async def _persist_proposed_workflow_state(
                     # later edit failed. That is a new candidate, not a marker update, so it takes a
                     # revision of its own; enriching would be refused for changing the bytes and
                     # would leave the failed draft durable behind the card.
+                    _retitle_new_revision(
+                        proposed_workflow_data,
+                        updated_workflow,
+                        agent_result,
+                        resolve_revision_title(
+                            updated_workflow.title,
+                            canonical_title=None,
+                            opening_title=opening_workflow_title,
+                            canvas_rename=agent_result.proposal_canvas_rename,
+                        ),
+                    )
                     updated_chat = await app.DATABASE.workflow_params.publish_ember_candidate(
                         organization_id=chat.organization_id,
                         workflow_copilot_chat_id=chat.workflow_copilot_chat_id,
@@ -1429,18 +1458,17 @@ async def _persist_proposed_workflow_state(
                             "narrativeSummary": agent_result.user_response,
                         }
                     return
-                if opening_workflow_title is not None and canonical.title and canonical.title != opening_workflow_title:
-                    proposed_workflow_data["title"] = canonical.title
-                    stored_yaml = proposed_workflow_data.get(EMBER_PROPOSAL_YAML_KEY)
-                    if isinstance(stored_yaml, str):
-                        proposed_workflow_data[EMBER_PROPOSAL_YAML_KEY] = strip_ember_yaml_headers(
-                            with_workflow_yaml_title(stored_yaml, canonical.title)
-                        )
-                    updated_workflow.title = canonical.title
-                    if isinstance(agent_result.workflow_yaml, str):
-                        agent_result.workflow_yaml = with_workflow_yaml_title(
-                            agent_result.workflow_yaml, canonical.title
-                        )
+                _retitle_new_revision(
+                    proposed_workflow_data,
+                    updated_workflow,
+                    agent_result,
+                    resolve_revision_title(
+                        updated_workflow.title,
+                        canonical_title=canonical.title,
+                        opening_title=opening_workflow_title,
+                        canvas_rename=agent_result.proposal_canvas_rename,
+                    ),
+                )
                 updated_chat = await app.DATABASE.workflow_params.publish_ember_candidate(
                     organization_id=chat.organization_id,
                     workflow_copilot_chat_id=chat.workflow_copilot_chat_id,
@@ -2633,7 +2661,7 @@ def _account_pick_test_promotion(
     if chat_request.workflow_yaml and not (
         ember_workflow_yaml_matches(
             chat_request.workflow_yaml,
-            proposal_yaml,
+            title_exempt_source=proposal_yaml,
             inherited_proxy_location=canonical.proxy_location,
             inherited_code_version=canonical.code_version,
         )
@@ -3171,8 +3199,10 @@ async def _new_ember_chat_post(
             if account_pick_test is not None:
                 chat_request.product_action = "test_end_to_end"
                 chat_request.selected_connected_account_id = account_pick_test.connection_id
+            canvas_rename: tuple[str, str] | None = None
             if chat_request.product_action == "test_end_to_end":
                 # Read before the Test action and the blockless fallback replace the submitted canvas.
+                test_canvas_yaml = chat_request.workflow_yaml
                 picker_canvas_fingerprint = ember_canvas_fingerprint(
                     chat_request.workflow_yaml,
                     inherited_proxy_location=original_workflow.proxy_location,
@@ -3218,6 +3248,9 @@ async def _new_ember_chat_post(
                         detail="No pending proposal to test end to end.",
                     )
                 _stamp_test_click_approval(chat_request, validated_proposal, account_pick_test)
+                canvas_rename = proposal_canvas_rename(
+                    test_canvas_yaml, validated_proposal[EMBER_PROPOSAL_YAML_KEY], original_workflow.title
+                )
                 _apply_test_end_to_end_action(
                     chat_request, validated_proposal[EMBER_PROPOSAL_YAML_KEY], write_receipt=account_pick_test is None
                 )
@@ -3469,6 +3502,7 @@ async def _new_ember_chat_post(
                     persisted_workflow_yaml=persisted_workflow_yaml,
                     saved_workflow=original_workflow,
                     opening_workflow_title=original_workflow.title,
+                    proposal_canvas_rename=canvas_rename,
                     prior_executed_block_fingerprints=prior_executed_block_fingerprints,
                     eval_capture_case_id=(
                         (request.headers.get("x-ember-eval-case") or request.headers.get("x-copilot-eval-case"))
