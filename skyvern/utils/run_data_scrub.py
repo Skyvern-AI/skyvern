@@ -338,7 +338,7 @@ async def scrub_run_bytes(kind: ArtifactType, data: bytes, workflow_run_id: str 
 
 
 # Run text the repositories scrub on write, as `table.column`. Columns read back as a later block's input
-# stay raw and are listed with a reason in scripts/run_data_write_exceptions.json.
+# stay raw and are listed with a reason in a separate write-exceptions list.
 RUN_TEXT_COLUMNS: frozenset[str] = frozenset(
     {
         "actions.reasoning",
@@ -378,8 +378,8 @@ ACTION_JSON_SCRUBBED_KEYS: tuple[str, ...] = ("reasoning", "response")
 # Machine codes in a `tasks.errors` row: retry policy, the diagnostic dedupe and the rerun reset read them back.
 _ERROR_ROW_MACHINE_KEYS: tuple[str, ...] = ("error_type", "error_code")
 
-# Machine codes in a `failure_category` entry: dbt reads `[0].category`, and the engine reads the reason code and
-# confidence. Its `reasoning` can quote the run's failure text.
+# Machine codes in a `failure_category` entry: reporting reads `[0].category`, and the engine reads the reason
+# code and confidence. Its `reasoning` can quote the run's failure text.
 _FAILURE_CATEGORY_MACHINE_KEYS: tuple[str, ...] = ("category", "confidence_float", "reason_code")
 
 # Block output keys read back by the engine: the terminal outcome copies failure_category onto the run, and the

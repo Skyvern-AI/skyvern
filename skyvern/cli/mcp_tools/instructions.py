@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-# Sections shared by the stdio text below and the hosted endpoint's text in cloud/mcp_hosted_surface.py.
+# Sections shared by the stdio text below and the hosted MCP endpoint's text.
 EMBER_GUIDANCE = """\
 ## Ember
 
