@@ -26,6 +26,7 @@ from skyvern.forge.sdk.ember.mcp_adapter import _ember_to_call_tool_result
 from skyvern.forge.sdk.ember.request_policy import RequestPolicy
 from skyvern.forge.sdk.ember.tools import NATIVE_TOOLS, _build_skyvern_mcp_overlays
 from skyvern.forge.sdk.ember.tools.banned_blocks import (
+    AGENT_FAMILY_BLOCK_SUMMARIES,
     AUTHORING_FAMILY_GUIDANCE,
     _code_only_browser_schema_guidance,
 )
@@ -169,19 +170,34 @@ async def test_code_schema_is_the_discoverable_home_for_runtime_helpers(monkeypa
 
 
 @pytest.mark.asyncio
-async def test_choosing_a_block_carries_the_family_rule_only_when_both_families_are_authorable() -> None:
+async def test_knowledge_topics_carry_family_text_only_when_both_families_are_authorable() -> None:
+    topics = _parse_knowledge_topics()
+    family = {
+        f"{block_type}_block": summary
+        for block_type, summary in AGENT_FAMILY_BLOCK_SUMMARIES.items()
+        if f"{block_type}_block" in topics
+    }
+    assert "login_block" in family
+
+    def sections() -> dict[str, Any]:
+        return {"choosing_a_block": {"content": "all block types"}} | {topic: topics[topic] for topic in family}
+
     both = SimpleNamespace(authoring_capability=ALL_BLOCK_FAMILIES)
-    rendered = await _get_workflow_knowledge_post_hook(
-        {"ok": True, "data": {"sections": {"choosing_a_block": {"content": "all block types"}}}}, {}, both
+    rendered = (await _get_workflow_knowledge_post_hook({"ok": True, "data": {"sections": sections()}}, {}, both))[
+        "data"
+    ]["sections"]
+    assert rendered["choosing_a_block"]["content"].startswith(AUTHORING_FAMILY_GUIDANCE)
+    assert {topic: rendered[topic]["content"].count(summary) for topic, summary in family.items()} == dict.fromkeys(
+        family, 1
     )
-    assert rendered["data"]["sections"]["choosing_a_block"]["content"].startswith(AUTHORING_FAMILY_GUIDANCE)
 
     code_only = await _get_workflow_knowledge_post_hook(
-        {"ok": True, "data": {"sections": {"choosing_a_block": {"content": "all block types"}}}},
-        {},
-        _code_only_ctx(),
+        {"ok": True, "data": {"sections": sections()}}, {}, _code_only_ctx()
     )
     assert code_only["data"]["sections"]["choosing_a_block"]["content"] == "all block types"
+    assert {
+        topic: summary in code_only["data"]["sections"][topic]["content"] for topic, summary in family.items()
+    } == dict.fromkeys(family, False)
     assert "active_policy_note" not in code_only["data"]
 
 
