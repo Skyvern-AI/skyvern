@@ -1254,6 +1254,7 @@ async def test_create_artifact_redacts_using_artifact_workflow_run_id_without_co
         ),
         (ArtifactType.HTML_SCRAPE, _CREDENTIALS_PAGE.encode(), "ENABLE_ARTIFACT_CREDENTIAL_SHAPE_SCRUB"),
     ],
+    ids=["binary_screenshot", "script_file", "secret_redaction_switched_off", "credential_shape_scrub_switched_off"],
 )
 async def test_create_artifact_leaves_data_unchanged_for_binary_types_and_disabled_switches(
     artifact_redaction_setup: _FakeStorage,
