@@ -6731,6 +6731,7 @@ def _bind_code_block_magic_link(
             settle=default_navigation_settle,
             log_url=redact_url_secrets(link),
             stop_retrying=lambda: workflow_run_id is not None and _run_lost_its_browser(workflow_run_id),
+            browser_context=getattr(_raw_code_block_page(page), "context", None),
         )
 
     return magic_link
