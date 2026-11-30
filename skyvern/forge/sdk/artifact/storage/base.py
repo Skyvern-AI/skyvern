@@ -464,6 +464,7 @@ FILE_EXTENTSION_MAP: dict[ArtifactType, str] = {
     ArtifactType.PDF: "pdf",
     ArtifactType.STEP_ARCHIVE: "zip",
     ArtifactType.TASK_ARCHIVE: "zip",
+    ArtifactType.SEARCH_RESPONSE: "json",
 }
 
 
