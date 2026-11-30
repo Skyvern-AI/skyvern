@@ -233,7 +233,7 @@ Google supports site restrictions. With a single `site:domain` or `site:domain/p
 
 Automatic starts with Google. It tries Exa only if Google fails before returning results and the server has an Exa key. Empty results do not trigger fallback. Selecting Google or Exa uses only that provider.
 
-A Prompt receives the normalized results, including an empty list. Without a Data Schema, its answer is text. A Data Schema alone asks the model to return the results in that shape. The answer is stored in `prompt_output`. Invalid schemas are rejected when you save. Schemas with parameter references are checked after those references are filled in. A response that fails validation retries once before the block fails.
+A Prompt receives the query, the normalized results (including an empty list), and `local_results`, `knowledge_graph` and `shopping_results`. Without a Data Schema, its answer is text. A Data Schema alone asks the model to return the results in that shape. The answer is stored in `prompt_output`. Invalid schemas are rejected when you save. Schemas with parameter references are checked after those references are filled in. A response that fails validation retries once before the block fails.
 
 Leave Prompt and Data Schema blank to skip result processing. Error Messages still make an LLM call when configured on the block or workflow. Block entries override workflow entries with the same code. The model checks results, processed answers, and block failures against those descriptions, including failures before the search starts.
 
@@ -247,8 +247,12 @@ The output always includes:
 - `provider`: `google` or `exa`.
 - `results`: objects with `title`, `link`, `snippet`, `display_link`, and one-based `position`.
 - `total_count`: the number of returned results.
+- `local_results`: Google's local listings, objects with `title`, `website`, `phone`, `address`, and `rating`.
+- `knowledge_graph`: Google's knowledge panel, an object with `title`, `type`, `website`, `phone`, `address`, and `description`, or null.
+- `shopping_results`: Google's product listings, objects with `title`, `source`, `price`, and `link`. `link` is null when the listing has no direct web link.
 - `prompt_output`: null, text, or the JSON value defined by Data Schema.
-- `raw_response.pages`: provider responses, with credentials removed.
+
+`local_results`, `knowledge_graph` and `shopping_results` come from Google's first results page. A value the page lacks is null. They are empty lists and null for Exa and for a query the block filters to a single site, as described above. The provider's full responses, with credentials removed, are stored as the block run's `search_response` artifact, not in the output. Storing the artifact is best-effort: if it fails, the block's status and output do not change.
 
 With Exa, a result's `snippet` is empty when Exa has no cached copy of the page or when the request for page highlights fails.
 

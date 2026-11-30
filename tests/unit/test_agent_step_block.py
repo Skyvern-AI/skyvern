@@ -78,6 +78,7 @@ from skyvern.forge.sdk.schemas.tasks import TaskStatus
 from skyvern.forge.sdk.schemas.workflow_runs import AgentStepToolCall
 from skyvern.forge.sdk.services.google_oauth_service import GOOGLE_GMAIL_READONLY_SCOPE, GOOGLE_SHEETS_DATA_SCOPE
 from skyvern.forge.sdk.settings_manager import SettingsManager
+from skyvern.forge.sdk.workflow import web_search_client
 from skyvern.forge.sdk.workflow.context_manager import WorkflowContextManager, WorkflowRunContext
 from skyvern.forge.sdk.workflow.exceptions import InvalidWorkflowDefinition
 from skyvern.forge.sdk.workflow.models import agent_step_loop, agent_step_tools
@@ -2562,6 +2563,84 @@ async def test_a_cut_child_result_names_the_read_run_data_call_that_continues_it
     assert "*****" in second[:20_000]
     assert f'read_run_data(name="{label}", offset=40000)' in second[20_000:]
     assert SECRET not in json.dumps(model.inputs, default=str)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("num_results", [10, 30])
+async def test_a_web_search_result_keeps_listings_panel_and_products_and_drops_raw_pages(
+    monkeypatch: pytest.MonkeyPatch, database: AgentDB, tmp_path: Path, num_results: int
+) -> None:
+    monkeypatch.setitem(LLMConfigRegistry._configs, LUNA_MEDIUM, _pinned("medium"))
+    monkeypatch.setattr(app, "ARTIFACT_MANAGER", ArtifactManager())
+    monkeypatch.setattr(app, "STORAGE", LocalStorage(str(tmp_path)))
+    monkeypatch.setattr(web_search_client.settings, "SERPAPI_API_KEY", "test-google-key")
+    places = [
+        {"title": "North Pharmacy", "phone": "(555) 010-0001", "links": {"website": "https://north.example.com/"}},
+        {"title": "South Pharmacy", "phone": "(555) 010-0002", "links": {"website": "https://south.example.org/"}},
+        {"title": "East Pharmacy", "phone": "(555) 010-0003", "links": {"website": "https://east.example.net/"}},
+    ]
+    page = {
+        "search_metadata": {"status": "Success", "json_endpoint": "https://serpapi.com/searches/abc.json"},
+        "organic_results": [
+            {
+                "link": f"https://result{index}.example.com/",
+                "title": f"Result {index}",
+                "snippet": "s" * 750,
+                "displayed_link": f"result{index}.example.com",
+                "serpapi_link": "https://serpapi.com/x" * 20,
+            }
+            for index in range(num_results)
+        ],
+        "local_results": {"places": places, "more_locations_link": "https://serpapi.com/more"},
+        "knowledge_graph": {"title": "North Pharmacy", "website": "https://north.example.com/about"},
+        "shopping_results": [{"title": "Kit A", "price": "$19.99", "link": "https://shop.example.com/kit-a"}],
+        "immersive_products": [{"title": "Kit B", "price": "USD 24.50", "serpapi_link": "https://serpapi.com/y"}],
+        "inline_images": [{"thumbnail": "https://serpapi.com/thumb/" + "t" * 300} for _ in range(100)],
+    }
+    monkeypatch.setattr(web_search_client, "request", AsyncMock(return_value=page))
+    model = _ScriptedModel(
+        [
+            [
+                scripted_call(
+                    "web_search", {"query": "pharmacy near example town", "num_results": num_results}, call_id="search"
+                )
+            ],
+            VALID_FINISH,
+        ]
+    )
+
+    result, _ = await _run_agent_block(monkeypatch, LUNA_MEDIUM, model)
+
+    assert result.status == BlockStatus.completed
+    assert len(json.dumps(page)) > 43_000
+    (text,) = tool_outputs_for(model.inputs[1][1], "search")
+    assert '"raw_response"' not in text
+    if num_results == 30:
+        assert "read_run_data(" in text
+        for fact in (
+            '"local_results"',
+            '"knowledge_graph"',
+            '"shopping_results"',
+            "(555) 010-0003",
+            "https://north.example.com/about",
+            "https://shop.example.com/kit-a",
+            "USD 24.50",
+        ):
+            assert fact in text
+        return
+    assert "read_run_data(" not in text
+    output = json.loads(text)["output"]
+    assert 8_500 < len(json.dumps(output["results"])) < 9_500
+    assert [(place["website"], place["phone"]) for place in output["local_results"]] == [
+        ("https://north.example.com/", "(555) 010-0001"),
+        ("https://south.example.org/", "(555) 010-0002"),
+        ("https://east.example.net/", "(555) 010-0003"),
+    ]
+    assert output["knowledge_graph"]["website"] == "https://north.example.com/about"
+    assert [(item["price"], item["link"]) for item in output["shopping_results"]] == [
+        ("$19.99", "https://shop.example.com/kit-a"),
+        ("USD 24.50", None),
+    ]
 
 
 @pytest.mark.asyncio
