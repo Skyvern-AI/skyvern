@@ -27,6 +27,7 @@ from skyvern.forge.sdk.integrations.catalog import (
     IntegrationAccount,
     IntegrationEntry,
     action_credential_backends,
+    connect_via,
     ember_payload,
     entry_credential_backends,
     integrations_for_org,
@@ -212,12 +213,12 @@ def _offered_accounts(entry: IntegrationEntry, backends: frozenset[str]) -> list
 
 
 def _own_connected_gmail(entry: IntegrationEntry, connected_gmail_only: bool) -> IntegrationAccount | None:
-    # A visible native Gmail credential keeps native sign-in as the card's flow, and that can add another account.
+    # The shared precedence table decides the card's flow: a native one (an org with native Gmail) can add accounts.
     if entry.id != "gmail" or "nango" not in (entry.additional_credential_backends or []):
         return None
-    accounts = entry.accounts or []
-    if not connected_gmail_only and any(account.provider == "google" for account in accounts):
+    if not connected_gmail_only and connect_via(entry) != "broker":
         return None
+    accounts = entry.accounts or []
     return next(
         (account for account in accounts if account.provider == "nango" and account.state == STATE_ACTIVE),
         None,

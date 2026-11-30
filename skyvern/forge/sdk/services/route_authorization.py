@@ -217,6 +217,7 @@ ROUTE_ACTIONS: Mapping[str, str] = {
     "skyvern.forge.sdk.routes.google_sheets.get_spreadsheet_headers": "google_sheet.list",
     "skyvern.forge.sdk.routes.google_sheets.get_spreadsheet_tabs": "google_sheet.list",
     "skyvern.forge.sdk.routes.google_sheets.list_spreadsheets": "google_sheet.list",
+    "skyvern.forge.sdk.routes.integrations.list_integration_accounts": "integration.list",
     "skyvern.forge.sdk.routes.integrations.list_integrations": "integration.list",
     "skyvern.forge.sdk.routes.internal_auth.auth_status": "auth_session.read",
     "skyvern.forge.sdk.routes.internal_llms.llm_status": "model.read",

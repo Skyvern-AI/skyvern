@@ -1366,7 +1366,8 @@ async def list_integrations_tool(ctx: RunContextWrapper) -> str:
     product, so a Sheets connection cannot read Gmail and binding it to a mail block
     fails at run time. A connection whose `state` is `active` can mint an access token.
     A connection whose `state` is `error` remains listed but cannot mint one until it
-    is authorized again.
+    is authorized again; so does a broker row in any state other than `active`, such as
+    one whose sign-in failed or was never finished.
 
     When the current request identifies one active, scope-compatible row, bind its
     exact `connection_id` as the native block's `credential_id` and continue.

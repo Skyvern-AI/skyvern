@@ -65,6 +65,8 @@ class IntegrationAccount(BaseModel):
     state: str
     scopes_granted: list[str] | None = None
     source: Literal["organization", "instance_default"] | None = None
+    # Read by the page's status only; Gmail send also needs the account's recorded Google identity.
+    gmail_send_ready: bool | None = Field(default=None, exclude=True)
 
 
 _CATALOG_MODEL_CONFIG = ConfigDict(alias_generator=to_camel, populate_by_name=True, frozen=True)
@@ -152,6 +154,7 @@ def oauth_account(
         email_address=credential.email_address or None,
         state=credential.state,
         scopes_granted=list(credential.scopes_granted),
+        gmail_send_ready=credential.gmail_send_ready if isinstance(credential, GoogleOAuthCredentialBase) else None,
     )
 
 
@@ -830,6 +833,81 @@ def google_entry_ids_for_credential(
 
 def _entries_for_provider(provider: OAuthProvider) -> list[IntegrationEntry]:
     return [entry for entry in SKYVERN_INTEGRATIONS if entry.status == "live" and entry.oauth_provider == provider]
+
+
+# Native-vs-broker precedence for each entry the connected-account broker can back, read by the native authorize
+# check and the page's status read. "broker_first": a new account connects through the broker unless the org already
+# has a native one; "broker_only": only the broker connects it.
+BROKER_PRECEDENCE: dict[str, Literal["broker_first", "broker_only"]] = {
+    _GOOGLE_GMAIL_ENTRY_ID: "broker_first",
+    _GOOGLE_DRIVE_ENTRY_ID: "broker_first",
+    "powerbi": "broker_only",
+}
+
+IntegrationState = Literal["connected", "needs_attention", "setup_incomplete", "available", "unavailable", "unknown"]
+
+
+def connect_via(entry: IntegrationEntry) -> Literal["broker", "native"] | None:
+    precedence = BROKER_PRECEDENCE.get(entry.id) if "nango" in entry_credential_backends(entry) else None
+    if precedence == "broker_only":
+        return "broker"
+    if entry.oauth_provider is None:
+        return None
+    # An unreadable native list keeps the native path, as the authorize check does.
+    if (
+        precedence == "broker_first"
+        and entry.accounts_unavailable != "read_failed"
+        and not any(account.provider != "nango" for account in entry.accounts or [])
+    ):
+        return "broker"
+    return "native"
+
+
+def _account_state(entry: IntegrationEntry, account: IntegrationAccount) -> str:
+    # A native Google grant missing this app's scopes is active but cannot serve it, as the page's partial-grant check.
+    if account.provider != "google" or account.state != google_oauth_service.STATE_ACTIVE:
+        return account.state
+    granted = account.scopes_granted or []
+    if entry.id == _GOOGLE_GMAIL_ENTRY_ID:
+        serves = google_oauth_service.GOOGLE_GMAIL_READONLY_SCOPE in granted or account.gmail_send_ready is True
+    else:
+        serves = _has_scopes(granted, entry.capability_scopes or entry.required_scopes or [])
+    return account.state if serves else "needs_reconnect"
+
+
+def integration_state(entry: IntegrationEntry) -> IntegrationState | None:
+    """One answer for the page: None when the entry has nothing to connect in this org."""
+    if entry.unavailable_reason is not None:
+        return "unavailable"
+    states = {_account_state(entry, account) for account in entry.accounts or []}
+    if google_oauth_service.STATE_ACTIVE in states:
+        return "connected"
+    if entry.accounts_unavailable == "read_failed":
+        return "unknown"
+    if entry.accounts is None:
+        return None
+    if states & {"needs_reconnect", "error"}:
+        return "needs_attention"
+    if states & {"pending_consent", "pending_verification"}:
+        return "setup_incomplete"
+    return "available"
+
+
+def status_payload(entry: IntegrationEntry) -> dict[str, Any] | None:
+    state = integration_state(entry)
+    if state is None:
+        return None
+    return {
+        "id": entry.id,
+        "state": state,
+        "connectVia": connect_via(entry),
+        # States only: the route shares the catalog's read permission, which does not cover account names or emails.
+        "accounts": [
+            {"state": _account_state(entry, account)}
+            for account in entry.accounts or []
+            if account.state != google_oauth_service.STATE_REVOKED
+        ],
+    }
 
 
 def has_native_gmail_credential(credentials: Sequence[GoogleOAuthCredentialBase]) -> bool:
