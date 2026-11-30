@@ -1,6 +1,7 @@
 import { useTaskQuery } from "../../detail/hooks/useTaskQuery";
 import { CreateNewTaskForm } from "../CreateNewTaskForm";
 import { useFirstParam } from "@/hooks/useFirstParam";
+import { SECRET_HEADER_MASK } from "@/util/secretHeaders";
 
 function RetryTask() {
   const taskId = useFirstParam("taskId", "runId");
@@ -14,10 +15,29 @@ function RetryTask() {
     return null;
   }
 
+  const extraHttpHeaders = task.request.extra_http_headers;
+  const hiddenHeaderNames = Object.entries(extraHttpHeaders ?? {})
+    .filter(([, value]) => value === SECRET_HEADER_MASK)
+    .map(([name]) => name);
+  const visibleHeaders = extraHttpHeaders
+    ? Object.fromEntries(
+        Object.entries(extraHttpHeaders).filter(
+          ([, value]) => value !== SECRET_HEADER_MASK,
+        ),
+      )
+    : null;
+
   return (
     <div className="space-y-4">
       <header>
         <h1 className="text-3xl">Rerun Task</h1>
+        {hiddenHeaderNames.length > 0 && (
+          <p className="mt-2 text-sm text-slate-400">
+            Hidden extra HTTP header values were removed:{" "}
+            {hiddenHeaderNames.join(", ")}. Re-enter them under Advanced
+            Settings before running.
+          </p>
+        )}
       </header>
       <CreateNewTaskForm
         initialValues={{
@@ -45,9 +65,10 @@ function RetryTask() {
           includeActionHistoryInVerification:
             task.request.include_action_history_in_verification ?? false,
           maxScreenshotScrolls: task.request.max_screenshot_scrolls ?? null,
-          extraHttpHeaders: task.request.extra_http_headers
-            ? JSON.stringify(task.request.extra_http_headers)
-            : null,
+          extraHttpHeaders:
+            visibleHeaders && Object.keys(visibleHeaders).length > 0
+              ? JSON.stringify(visibleHeaders)
+              : null,
           cdpAddress: task.request.browser_address ?? null,
         }}
       />
