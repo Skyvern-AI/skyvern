@@ -1105,6 +1105,8 @@ _WORKFLOW_FIELDS_NOT_COMPARED = frozenset(
         "created_by",
         "edited_by",
         "edited_for",
+        # How the version was saved; the connected-account checks read it from the stored version at each run.
+        "requested_by",
         "copilot_authored",
         "build_source",
         # Filled only by the workflow detail endpoint; never read at run time.

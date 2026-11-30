@@ -6109,7 +6109,9 @@ def test_proposal_response_serialization_preserves_private_recovery_state(yaml_c
         + dump_workflow_yaml(document)
         + ("\nbroken: [" if yaml_case == "malformed" else ""),
     }
-    pending = _make_pending_turn("turn-private", 0, pre_turn_proposed_workflow=proposal)
+    pending = _make_pending_turn(
+        "turn-private", 0, pre_turn_proposed_workflow=proposal, pre_turn_requested_by="member_api_key:tok_private"
+    )
     chat = _make_persisted_chat([pending], proposed_workflow=proposal)
     response = EmberStreamResponseUpdate(
         workflow_copilot_chat_id="chat-1", message="done", response_time=_NOW, updated_workflow=proposal
@@ -6131,6 +6133,7 @@ def test_proposal_response_serialization_preserves_private_recovery_state(yaml_c
     draft = EmberWorkflowDraftUpdate(block_count=0, timestamp=_NOW, workflow=proposal)
     history = EmberChatHistoryResponse(proposed_workflow=proposal)
 
+    assert b"tok_private" not in chat.model_dump_json().encode()
     for model in (chat, response, response.model_copy(update={"cancelled": True}), ablation, draft, history):
         assert b"synthetic-secret" not in model.model_dump_json().encode()
         assert b"***" in model.model_dump_json().encode()
@@ -6149,6 +6152,7 @@ def test_proposal_response_serialization_preserves_private_recovery_state(yaml_c
             assert "code: |\n" in visible["_copilot_yaml"]
             assert "Vérifiez le résultat 日本語" in visible["_copilot_yaml"]
     assert pending.model_dump(mode="json")["pre_turn_proposed_workflow"] == proposal
+    assert pending.model_dump(mode="json")["pre_turn_requested_by"] == "member_api_key:tok_private"
     assert chat.proposed_workflow == proposal
     assert chat.pending_turns["turn-private"].pre_turn_proposed_workflow == proposal
 
@@ -9474,6 +9478,7 @@ async def test_rolling_back_an_interrupted_turn_keeps_a_rename_that_landed_durin
         turn_id="turn-a",
         started_at=_NOW,
         pre_turn_workflow=pre_turn.model_dump(mode="json"),
+        pre_turn_requested_by="member_api_key:tok_1",
         canonical_write_fingerprint=_fingerprint_of(current),
     )
 
@@ -9481,6 +9486,8 @@ async def test_rolling_back_an_interrupted_turn_keeps_a_rename_that_landed_durin
 
     assert restored["title"] == "Download Vendor Invoices"
     assert restored["extra_http_headers"] == headers
+    # The Workflow dump omits requested_by, so the restore takes it from the turn's own field.
+    assert restored["requested_by"] == "member_api_key:tok_1"
 
 
 @pytest.mark.asyncio
@@ -9948,6 +9955,7 @@ async def test_restore_records_only_a_rollback_that_landed(
         created_by=None,
         edited_by=None,
         edited_for=None,
+        requested_by=None,
         build_source=None,
     )
     update = AsyncMock(side_effect=RuntimeError("canonical write failed") if update_fails else None)
