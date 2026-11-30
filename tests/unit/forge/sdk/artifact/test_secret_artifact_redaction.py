@@ -970,8 +970,8 @@ _MEMORY_SHAPES = (
     "&quot;" + "&amp;" * 64,
     '\\"' + "\\u0041" * 64,
 )
-_MEMORY_GROUPS = 4
-_MEMORY_CHECKS = [f"memory_{mode}_{group}" for mode in ("text", "json") for group in range(_MEMORY_GROUPS)]
+_MEMORY_GROUPS = {"text": 4, "json": 8}
+_MEMORY_CHECKS = [f"memory_{mode}_{group}" for mode, groups in _MEMORY_GROUPS.items() for group in range(groups)]
 # The slowest shapes to scan in JSON mode, each with its slowest line end.
 _SLOWEST_JSON_SHAPES = (('Cookie: a="', "\r"), ('api_key="', "\n"), (':Cookie: a=b; \\\\\\"', "\n"))
 # Escapes that decode layer after layer: backslashes with one escaped quote, and escape kinds in turn.
@@ -1050,7 +1050,7 @@ def test_credential_shape_scan_is_linear_reads_every_canary_and_keeps_json_strin
         with monkeypatch.context() as patch:
             # Tracing allocations slows the scan several times over.
             patch.setattr(raw_secret_redaction, "SCAN_BUDGET_SECONDS_PER_MB", 120.0)
-            for unit in shapes[int(group) :: _MEMORY_GROUPS]:
+            for unit in shapes[int(group) :: _MEMORY_GROUPS[mode]]:
                 body = unit * ((1 << 20) // len(unit))
                 data = (json.dumps({"v": body}) if mode == "json" else body).encode()
                 tracemalloc.start()
