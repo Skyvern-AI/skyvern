@@ -165,22 +165,22 @@ Expose your local Chrome to Skyvern Cloud so tasks can access localhost, interna
 
 ```bash
 # Launch with ngrok tunnel and your Chrome profile's cookies/logins
-skyvern browser serve --tunnel --use-local-profile
+skyvern browser serve --tunnel --use-local-profile --api-key "$SKYVERN_API_KEY"
 
 # Use a specific Chrome profile
-skyvern browser serve --tunnel --use-local-profile --chrome-profile-name "Profile 2"
+skyvern browser serve --tunnel --use-local-profile --chrome-profile-name "Profile 2" --api-key "$SKYVERN_API_KEY"
 
 # Headless mode (--json cannot be combined with --tunnel)
-skyvern browser serve --tunnel --headless
+skyvern browser serve --tunnel --headless --api-key "$SKYVERN_API_KEY"
 ```
 
 The `--use-local-profile` flag clones cookies and saved passwords from your Chrome profile into the served browser. Your original profile is never modified, and it works while Chrome is open.
 
 <Warning>
-Always pass `--api-key` when using `--tunnel`. Without it, anyone with the ngrok URL has full browser control.
+Always pass `--api-key` when using `--tunnel`. Without it, anyone with the ngrok URL has full browser control. When you start a run with this browser, pass the same value as `x-api-key` in `cdp_connect_headers`, or the run can't connect.
 </Warning>
 
-See the [full guide](/browsers#let-cloud-runs-use-your-chrome) for all options, manual tunnel setup, and security details.
+See the [full guide](/browsers#let-cloud-runs-use-your-chrome) for a run example, all options, manual tunnel setup, and security details.
 
 ### Agents
 
