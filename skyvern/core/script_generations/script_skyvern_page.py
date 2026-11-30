@@ -1264,6 +1264,7 @@ class ScriptSkyvernPage(SkyvernPage):
             settle=default_navigation_settle,
             log_url=redact_url_secrets(polled.value),
             stop_retrying=lambda: get_browser_connection_loss(_get_scraped_page(self)._browser_state) is not None,
+            browser_context=getattr(self.page, "context", None),
         )
 
     @action_wrap(ActionType.SOLVE_CAPTCHA)

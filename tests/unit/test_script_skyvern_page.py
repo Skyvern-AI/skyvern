@@ -3620,6 +3620,7 @@ class TestScriptSkyvernPageMagicLink:
         monkeypatch.setattr(module.app, "DATABASE", SimpleNamespace(tasks=SimpleNamespace(get_task=get_task)))
 
         page = SimpleNamespace(url="https://customer.auth0.com/callback", goto=fake_goto, fill=fake_fill)
+        page.context = MagicMock()
         script_page = ScriptSkyvernPage.__new__(ScriptSkyvernPage)
         script_page.page = page
         module._set_scraped_page(script_page, SimpleNamespace(_browser_state=None))
@@ -3641,11 +3642,20 @@ class TestScriptSkyvernPageMagicLink:
 
     @pytest.mark.asyncio
     async def test_navigates_to_the_polled_link_without_filling_it(self, monkeypatch) -> None:
+        from skyvern.core.script_generations import script_skyvern_page as module
         from skyvern.forge.sdk.schemas.totp_codes import OTPType
         from skyvern.services.otp_service import OTPValue
 
         link = "https://portal.example.com/verify?token=" + "s" * 400
         script_page, state = self._install(monkeypatch, OTPValue(value=link, type=OTPType.MAGIC_LINK))
+        browser_contexts: list[object] = []
+        original_navigate = module.navigate_with_retry
+
+        async def capture_navigation(**kwargs: Any) -> Any:
+            browser_contexts.append(kwargs["browser_context"])
+            return await original_navigate(**kwargs)
+
+        monkeypatch.setattr(module, "navigate_with_retry", capture_navigation)
 
         ctx = self._with_context()
         try:
@@ -3659,6 +3669,7 @@ class TestScriptSkyvernPageMagicLink:
         assert script_page.page.url == "https://customer.auth0.com/callback"
         assert state["navigations"] == [link]
         assert state["fills"] == []
+        assert browser_contexts == [script_page.page.context]
         # The anchor sits one grace interval behind now (naive UTC), so an email that landed
         # while the triggering click was still settling stays visible to the poll.
         from datetime import datetime, timezone
