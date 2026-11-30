@@ -985,6 +985,14 @@ async def _get_workflow_knowledge_post_hook(
             choosing["content"] = f"{_AGENT_STEP_CHOOSING_ENTRY}\n\n{choosing['content']}"
         if capability.code_blocks and capability.agent_blocks:
             choosing["content"] = f"{AUTHORING_FAMILY_GUIDANCE}\n\n{choosing['content']}"
+    if capability.code_blocks and capability.agent_blocks:
+        for block_type, summary in AGENT_FAMILY_BLOCK_SUMMARIES.items():
+            topic = sections.get(f"{block_type}_block")
+            if isinstance(topic, dict) and isinstance(topic.get("content"), str):
+                sections[f"{block_type}_block"] = {
+                    **topic,
+                    "content": f"`{block_type}` is a Browser Task block: {summary}.\n\n{topic['content']}",
+                }
     if not ember_sees_notes(ctx):
         sections.pop(NOTES_KNOWLEDGE_TOPIC, None)
     return result
