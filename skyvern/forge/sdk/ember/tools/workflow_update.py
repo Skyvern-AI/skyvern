@@ -121,6 +121,7 @@ from skyvern.forge.sdk.ember.workflow_yaml import (
     submitted_private_workflow_settings,
     with_workflow_yaml_title,
     workflow_setting_inherits,
+    workflow_yaml_title,
 )
 from skyvern.forge.sdk.schemas.ember import (
     EMBER_PRIVATE_SETTINGS_KEY,
@@ -3653,6 +3654,7 @@ def ember_workflow_yaml_matches(
     inherited_proxy_location: ProxyLocationInput = None,
     inherited_code_version: int | None = None,
     inherited_settings: Mapping[str, object] | None = None,
+    title_exempt_source: str | None = None,
 ) -> bool:
     submitted_yaml = strip_ember_yaml_headers(submitted_yaml)
     if not submitted_yaml:
@@ -3661,7 +3663,8 @@ def ember_workflow_yaml_matches(
         key: value for key, value in (inherited_settings or {}).items() if key not in CANVAS_SETTINGS_FROM_SOURCE
     }
     try:
-        for source in known_sources:
+        sources = ((title_exempt_source, True), *((known, False) for known in known_sources))
+        for source, title_exempt in sources:
             sanitized_source = strip_ember_yaml_headers(source)
             if not sanitized_source:
                 continue
@@ -3672,16 +3675,16 @@ def ember_workflow_yaml_matches(
                 inherited_settings=inherited_settings,
             )
             submitted_with_notes, _, _ = carry_block_notes_from_versions(submitted_yaml, sanitized_source, None)
-            if (
-                _normalized_canvas_for_proposal_restore(
-                    submitted_with_notes,
-                    inherited_code_version=source_canvas.code_version,
-                    inherited_enable_self_healing=source_canvas.enable_self_healing,
-                    inherited_proxy_location=inherited_proxy_location,
-                    inherited_settings=submitted_inherited_settings,
-                )
-                == source_canvas
-            ):
+            submitted_canvas = _normalized_canvas_for_proposal_restore(
+                submitted_with_notes,
+                inherited_code_version=source_canvas.code_version,
+                inherited_enable_self_healing=source_canvas.enable_self_healing,
+                inherited_proxy_location=inherited_proxy_location,
+                inherited_settings=submitted_inherited_settings,
+            )
+            if title_exempt:
+                submitted_canvas.title = source_canvas.title
+            if submitted_canvas == source_canvas:
                 return True
     except Exception:  # noqa: BLE001 - Normalization reparses YAML with the same constructor failures.
         return False
@@ -3867,6 +3870,37 @@ async def _stored_candidate_proposal(ctx: EmberContext) -> dict[str, Any] | None
     return proposal if isinstance(proposal, dict) else None
 
 
+def proposal_canvas_rename(
+    canvas_yaml: str | None, proposal_yaml: str | None, saved_title: str | None
+) -> tuple[str, str] | None:
+    canvas_title = workflow_yaml_title(canvas_yaml)
+    proposal_title = workflow_yaml_title(proposal_yaml)
+    if (
+        canvas_title
+        and proposal_title
+        and canvas_title not in DEFAULT_WORKFLOW_TITLES
+        and canvas_title not in (proposal_title, saved_title)
+    ):
+        return proposal_title, canvas_title
+    return None
+
+
+def resolve_revision_title(
+    title: str,
+    *,
+    canonical_title: str | None,
+    opening_title: str | None,
+    canvas_rename: tuple[str, str] | None,
+) -> str:
+    # A rename saved since the turn opened outranks the title the proposal froze. Otherwise an unsaved canvas
+    # rename replaces a title the model kept from the proposal or the saved row, since the model never saw it.
+    if opening_title is not None and canonical_title and canonical_title != opening_title:
+        return canonical_title
+    if canvas_rename is not None and title in (canvas_rename[0], opening_title):
+        return canvas_rename[1]
+    return title
+
+
 async def _validated_pending_workflow_proposal(
     ctx: EmberContext,
     *,
@@ -3921,10 +3955,12 @@ async def _validated_pending_workflow_proposal(
     # An explicit canvas edit remains the model's input to the normal update tool, so restore only over the
     # saved canvas or the same pending proposal.
     saved = canonical or ctx.saved_workflow
+    # Only the proposal comparison ignores the root title, so a canvas renamed after the proposal still restores it.
+    # The saved canvas keeps the title check, or a renamed canvas with its blocks deleted would restore.
     if ctx.workflow_yaml and not ember_workflow_yaml_matches(
         ctx.workflow_yaml,
-        sanitized_yaml,
         saved_workflow_canvas(ctx, saved),
+        title_exempt_source=sanitized_yaml,
         inherited_proxy_location=canonical.proxy_location if canonical is not None else None,
         inherited_code_version=canonical.code_version if canonical is not None else None,
         inherited_settings=proposal_restore_inherited_settings(saved) if saved is not None else None,
@@ -3936,6 +3972,10 @@ async def _validated_pending_workflow_proposal(
         )
         ctx.canvas_rejected_proposal_yaml = sanitized_yaml
         return None
+    ctx.proposal_canvas_rename = (
+        proposal_canvas_rename(ctx.workflow_yaml, sanitized_yaml, saved.title if saved is not None else None)
+        or ctx.proposal_canvas_rename
+    )
     LOG.info(
         "ember_pending_proposal_restored",
         workflow_permanent_id=ctx.workflow_permanent_id,
@@ -4462,9 +4502,12 @@ async def publish_workflow_candidate(
         # from the header -- outranks the title this proposal froze when the turn parsed its YAML. The
         # baseline is the saved row at turn open: the submitted canvas can carry an unsaved rename that
         # differs from the row without anything having landed, and a blockless agent has no saved YAML.
-        opening_title = ctx.opening_workflow_title
-        if opening_title is not None and canonical.title and canonical.title != opening_title:
-            workflow.title = canonical.title
+        workflow.title = resolve_revision_title(
+            workflow.title,
+            canonical_title=canonical.title,
+            opening_title=ctx.opening_workflow_title,
+            canvas_rename=ctx.proposal_canvas_rename,
+        )
         workflow_yaml = with_workflow_yaml_title(workflow_yaml, workflow.title)
         proposal = _candidate_proposal_data(workflow, workflow_yaml, ctx)
         workflow_yaml = strip_ember_yaml_headers(workflow_yaml) or ""
