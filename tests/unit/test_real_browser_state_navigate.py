@@ -7,11 +7,13 @@ succeed if the DOM has parsed, via progressive wait_until degradation.
 import asyncio
 import socket
 import threading
+import time
 from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from skyvern.config import settings
@@ -23,6 +25,7 @@ from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.webeye import real_browser_state
 from skyvern.webeye.cdp_download_interceptor import CDPDownloadInterceptor
 from skyvern.webeye.navigation import navigate_with_retry
+from skyvern.webeye.proxy_refusal_receipts import BROWSER_PROXY_REFUSALS
 from skyvern.webeye.real_browser_state import RealBrowserState, _same_page_ignoring_fragment
 
 
@@ -342,23 +345,35 @@ async def test_navigate_to_url_progresses_from_load_to_domcontentloaded(
 
 
 @pytest.mark.asyncio
-async def test_navigate_to_url_raises_when_all_strategies_fail(
+@pytest.mark.parametrize("failure", ["timeout", "policy_refusal"])
+async def test_navigate_to_url_reports_timeout_or_browser_bound_refusal(
     browser_state: RealBrowserState,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
 ) -> None:
-    """If every wait_until strategy times out, raise FailedToNavigateToUrl."""
+    """Keep timeouts failing and report browser-bound CONNECT refusals plainly."""
     page = MagicMock()
+    monkeypatch.setattr(
+        agent_module.app.AGENT_FUNCTION, "proxy_unreachable_target_status", AsyncMock(return_value=None)
+    )
 
-    async def always_timeout(url: str, timeout: int, wait_until: str = "load") -> None:
+    async def always_fail(url: str, timeout: int, wait_until: str = "load") -> None:
+        if failure == "policy_refusal":
+            BROWSER_PROXY_REFUSALS[page.context] = {"bank.example": (time.time(), 452, "blocked")}
+            raise PlaywrightError(f"Page.goto: net::ERR_TUNNEL_CONNECTION_FAILED at {url}")
         raise PlaywrightTimeoutError(f"Page.goto: Timeout 60000ms exceeded ({wait_until})")
 
-    page.goto = AsyncMock(side_effect=always_timeout)
+    page.goto = AsyncMock(side_effect=always_fail)
 
-    with pytest.raises(FailedToNavigateToUrl):
+    with pytest.raises(FailedToNavigateToUrl) as raised:
         await browser_state.navigate_to_url(
             page=page,
-            url="https://example.test/fully-dead",
+            url="https://bank.example/" if failure == "policy_refusal" else "https://example.test/fully-dead",
             wait_until="load",
         )
+    if failure == "policy_refusal":
+        assert "The run could not reach it through the selected proxy." in raised.value.error_message
+        assert "bank.example" not in str(raised.value)
 
 
 @pytest.mark.asyncio

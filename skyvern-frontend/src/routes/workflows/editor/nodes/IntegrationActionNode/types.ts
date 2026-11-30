@@ -14,6 +14,7 @@ export type JsonSchema = {
   $ref?: string;
   $defs?: Record<string, JsonSchema>;
   properties?: Record<string, JsonSchema>;
+  items?: JsonSchema;
   required?: string[];
 };
 
@@ -24,10 +25,54 @@ export type IntegrationActionSpec = {
   inputs: JsonSchema;
   needs?: string[];
   acts?: boolean;
+  credentialBackends?: CredentialBackend[];
+  runsVia?: string;
 };
+
+export function isGenericActionAvailable(
+  action: IntegrationActionSpec,
+): boolean {
+  return action.inputs.properties?.credential_source?.const !== "nango";
+}
+
+const BUILT_IN_BLOCKS = {
+  send_email: "sendEmail",
+  email_inbox: "emailInbox",
+  file_download: "fileDownload",
+  file_upload: "fileUpload",
+  google_sheets_read: "googleSheetsRead",
+  google_sheets_write: "googleSheetsWrite",
+  powerbi_query: "powerBIQuery",
+} as const;
+
+// An action that one of our blocks runs is added as that block, preset with the
+// action's pinned inputs, so the library's app rows and block rows open one editor.
+export function builtInBlockFor(action: IntegrationActionSpec) {
+  const blockType = action.runsVia?.startsWith("block:")
+    ? action.runsVia.slice("block:".length)
+    : "";
+  if (!Object.prototype.hasOwnProperty.call(BUILT_IN_BLOCKS, blockType)) {
+    return null;
+  }
+  const key = blockType as keyof typeof BUILT_IN_BLOCKS;
+  const pinned = Object.entries(action.inputs.properties ?? {}).filter(
+    ([, schema]) => schema.const !== undefined,
+  );
+  return {
+    blockType: key,
+    nodeType: BUILT_IN_BLOCKS[key],
+    data: Object.fromEntries(
+      pinned.map(([field, schema]) => [
+        field.replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase()),
+        schema.const,
+      ]),
+    ),
+  };
+}
 
 export type IntegrationCatalogEntryWithActions = IntegrationCatalogEntry & {
   name: string;
+  logo?: string;
   description?: string;
   oauthProvider?: "google" | "microsoft";
   requiredScopes?: string[];
@@ -112,6 +157,7 @@ export function fieldSchema(
     title: base.title,
     description: base.description ?? inner.description,
     default: base.default ?? inner.default,
+    format: base.format ?? inner.format,
   };
 }
 
@@ -132,6 +178,18 @@ export function editableInputs(
 // Text that is a template is resolved at run time, so it is never checked as JSON or a number here.
 export function isTemplate(value: unknown): boolean {
   return typeof value === "string" && /\{\{|\{%/.test(value);
+}
+
+export type CredentialBackend = "native" | "nango";
+
+// An account's backend comes from looking it up among loaded accounts, never from its id (ADR 0033 rule 3).
+// An unknown account, or an action that declares no credentialBackends, is left to the server.
+export function actionAcceptsAccount(
+  action: IntegrationActionSpec | undefined,
+  backend: CredentialBackend | undefined,
+): boolean {
+  const backends = action?.credentialBackends;
+  return !backends || backend === undefined || backends.includes(backend);
 }
 
 export type AccountFit = "yes" | "no" | "unknown";

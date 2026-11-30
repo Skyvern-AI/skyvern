@@ -38,7 +38,7 @@ type BrokerCredentialSelectorBase = Readonly<{
 
 export type BrokerCredentialSelectorProps = BrokerCredentialSelectorBase &
   (
-    | Readonly<{ provider: "powerbi" }>
+    | Readonly<{ provider: "powerbi"; nodeId?: string }>
     | Readonly<{
         provider: "gmail";
         nodeId: string;
@@ -58,8 +58,16 @@ export type ConnectedGmailFlow = Readonly<{
   busy: boolean;
   // A message to show for a failed attempt; a cancelled sign-in has none.
   failure: string | null;
-  // Active connections, named as the Integrations page names them.
-  connections: ReadonlyArray<Readonly<{ connection_id: string; name: string }>>;
+  // Active connections: the user's name for one, or the Connected Gmail name, beside its masked account.
+  connections: ReadonlyArray<
+    Readonly<{
+      connection_id: string;
+      name: string;
+      email_address?: string | null;
+    }>
+  >;
+  // The connection this flow's own sign-in finished with; one added anywhere else never appears here.
+  completedConnectionId?: string | null;
   start: () => void;
 }>;
 
@@ -95,6 +103,7 @@ export type PermissionsState =
 export type PageSlots = {
   powerBIDatasetPicker?: React.ComponentType<
     Readonly<{
+      credentialSource?: "native" | "nango";
       connectionId: string;
       value: string;
       disabled: boolean;
@@ -102,7 +111,22 @@ export type PageSlots = {
     }>
   >;
   brokerCredentialSelector?: React.ComponentType<BrokerCredentialSelectorProps>;
+  powerBIDaxAssist?: React.ComponentType<
+    Readonly<{
+      credentialSource: "native" | "nango" | undefined;
+      connectionId: string;
+      datasetId: string;
+      currentQuery: string;
+      maxRows: number;
+      disabled: boolean;
+      // False when the editor refused the change, so the assist keeps its suggestion.
+      onUse: (query: string) => boolean;
+    }>
+  >;
   connectedGmailFlow?: React.ComponentType<
+    Readonly<{ children: (flow: ConnectedGmailFlow) => React.ReactNode }>
+  >;
+  connectedGoogleDriveFlow?: React.ComponentType<
     Readonly<{ children: (flow: ConnectedGmailFlow) => React.ReactNode }>
   >;
   workflowFindingsScope?: React.ComponentType<

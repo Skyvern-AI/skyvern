@@ -3,7 +3,7 @@ name = "skyvern"
 version = "1.0.58"
 description = ""
 authors = [{ name = "Skyvern AI", email = "info@skyvern.com" }]
-requires-python = ">=3.11,<3.15"
+requires-python = ">=3.11.5,<3.15"
 readme = "README.md"
 
 dependencies = [
@@ -201,6 +201,7 @@ cloud = [
     "guarddog>=3.0.2,<3.1",
     "xlsxwriter>=3.2.9,<4",
     "fpdf2>=2.8.8,<3",
+    "brotli>=1.2.0,<2",
 ]
 dev = [
     "grpcio-tools==1.80.0",

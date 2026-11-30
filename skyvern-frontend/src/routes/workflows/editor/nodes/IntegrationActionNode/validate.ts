@@ -1,9 +1,11 @@
 import {
+  actionAcceptsAccount,
   editableInputs,
   fieldLabel,
   findIntegrationAction,
   isTemplate,
   schemaType,
+  type CredentialBackend,
   type IntegrationActionNode,
   type JsonSchema,
   type IntegrationCatalogEntryWithActions,
@@ -22,27 +24,45 @@ export function entryNeedsAccount(entry: IntegrationCatalogEntryWithActions) {
   return Boolean(entry.oauthProvider || entry.credentialBackend);
 }
 
-// Without a loaded catalog only the ids are checked; the server checks inputs on save.
+// Without a loaded catalog only the ids are checked; the server checks inputs on save. accounts holds the
+// backend of each account the editor has loaded; an account missing from it is left to the server.
 export function validateIntegrationActionNode(
   node: IntegrationActionNode,
   catalog: readonly IntegrationCatalogEntryWithActions[] | undefined,
+  accounts: ReadonlyMap<string, CredentialBackend> = new Map(),
 ): Array<string> {
   const { label, integrationId, actionId, connectionId, inputs } = node.data;
-  if (!integrationId.trim() || !actionId.trim()) {
+  if (!integrationId.trim()) {
     return [`${label}: Pick an app action.`];
   }
+  if (!actionId.trim()) return [`${label}: Action is required.`];
   const found = findIntegrationAction(catalog, integrationId, actionId);
   // An action missing from this org's catalog only warns on the node; the server rejects it at run time.
   if (!found) return [];
   const errors: Array<string> = [];
   if (entryNeedsAccount(found.entry) && !connectionId.trim()) {
     errors.push(`${label}: ${found.entry.name} account is required.`);
+  } else {
+    const backend = accounts.get(connectionId);
+    if (!actionAcceptsAccount(found.action, backend)) {
+      const [saved, other] =
+        backend === "nango" ? ["Connected", "native"] : ["Native", "connected"];
+      errors.push(
+        `${label}: ${saved} ${found.entry.name} accounts do not support ${found.action.name}. Choose a ${other} ${found.entry.name} account for this action.`,
+      );
+    }
   }
   const fields = editableInputs(found.action.inputs);
   const required = new Set(found.action.inputs.required ?? []);
   for (const [key, schema] of fields) {
     // The server checks inputs as saved and fills in no defaults, so a required field needs a value.
-    if (required.has(key) && isBlank(inputs[key])) {
+    const replySubject =
+      integrationId === "gmail" &&
+      actionId === "send_email" &&
+      key === "subject" &&
+      typeof inputs.reply_to_message_id === "string" &&
+      Boolean(inputs.reply_to_message_id.trim());
+    if (required.has(key) && isBlank(inputs[key]) && !replySubject) {
       errors.push(`${label}: ${fieldLabel(key, schema)} is required.`);
     }
   }

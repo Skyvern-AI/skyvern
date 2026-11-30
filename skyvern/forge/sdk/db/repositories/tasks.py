@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 import structlog
 from sqlalchemy import ColumnElement, and_, delete, func, inspect, or_, select, tuple_, update
+from sqlalchemy.exc import IntegrityError
 
 from skyvern.errors.errors import is_anti_bot_system_error
 from skyvern.forge.failure_classifier import (
@@ -27,9 +28,11 @@ from skyvern.forge.sdk.db.base_alchemy_db import read_retry
 from skyvern.forge.sdk.db.base_repository import BaseRepository
 from skyvern.forge.sdk.db.datetime_utils import naive_utc_now, to_naive_utc
 from skyvern.forge.sdk.db.enums import TaskType
-from skyvern.forge.sdk.db.exceptions import NotFoundError
+from skyvern.forge.sdk.db.exceptions import NotFoundError, OTPRequestAlreadyBoundError
+from skyvern.forge.sdk.db.id import WORKFLOW_RUN_PREFIX
 from skyvern.forge.sdk.db.models import (
     ActionModel,
+    OTPRequestBindingModel,
     RunExecutionLeaseModel,
     StepModel,
     TaskModel,
@@ -58,6 +61,7 @@ from skyvern.forge.sdk.trace import traced
 from skyvern.forge.sdk.utils.sanitization import sanitize_postgres_text
 from skyvern.schemas.runs import ProxyLocationInput, RunStatus, RunType
 from skyvern.schemas.steps import AgentStepOutput
+from skyvern.utils.run_data_scrub import scrub_failure_category, scrub_run_errors, scrub_run_text
 from skyvern.webeye.actions.action_types import ActionType
 from skyvern.webeye.actions.actions import Action
 
@@ -65,6 +69,26 @@ if TYPE_CHECKING:
     from skyvern.forge.sdk.executor.run_liveness import RunWriteAuthority
 
 LOG = structlog.get_logger()
+_OTP_REQUEST_BINDING_PK = "otp_request_bindings_pkey"
+
+
+def _is_duplicate_otp_request_binding(error: IntegrityError) -> bool:
+    constraint_name = getattr(getattr(error.orig, "diag", None), "constraint_name", None)
+    if constraint_name == _OTP_REQUEST_BINDING_PK:
+        return True
+    error_text = str(error.orig).lower()
+    return (
+        _OTP_REQUEST_BINDING_PK in error_text
+        or "unique constraint failed: otp_request_bindings.organization_id, otp_request_bindings.otp_request_id"
+        in error_text
+    )
+
+
+def _bound_otp_request_error(binding: OTPRequestBindingModel) -> OTPRequestAlreadyBoundError:
+    owner_id = binding.owner_task_id if binding.owner_type == "task" else binding.owner_workflow_run_id
+    if owner_id is None:
+        raise RuntimeError("OTP request binding has no owner")
+    return OTPRequestAlreadyBoundError(owner_type=binding.owner_type, owner_id=owner_id)
 
 
 def _task_attempt_filter(attempt_number: int | None) -> tuple[ColumnElement[bool], ...]:
@@ -102,10 +126,15 @@ def _without_inserted_user_errors(errors: list[dict[str, Any]], inserted: list[s
     return list(reversed(kept))
 
 
+def _task_run_workflow_run_id(run_id: str) -> str | None:
+    # Other run types have no workflow-run context of their own, so their scrub follows the current context.
+    return run_id if run_id.startswith(f"{WORKFLOW_RUN_PREFIX}_") else None
+
+
 class TasksRepository(BaseRepository):
     _background_tasks: set[asyncio.Task] = set()  # noqa: RUF012
 
-    @db_operation("create_task")
+    @db_operation("create_task", expected_errors=(OTPRequestAlreadyBoundError,))
     async def create_task(
         self,
         url: str,
@@ -119,6 +148,7 @@ class TasksRepository(BaseRepository):
         webhook_callback_url: str | None = None,
         totp_verification_url: str | None = None,
         totp_identifier: str | None = None,
+        otp_request_id: str | None = None,
         organization_id: str | None = None,
         proxy_location: ProxyLocationInput = None,
         extracted_information_schema: dict[str, Any] | list | str | None = None,
@@ -168,6 +198,28 @@ class TasksRepository(BaseRepository):
         started_at = naive_utc_now() if str(status) == TaskStatus.running.value else None
 
         async with self.Session() as session:
+            if workflow_run_id is not None:
+                owner = (
+                    await session.execute(
+                        select(WorkflowRunModel.organization_id, WorkflowRunModel.otp_request_id).where(
+                            WorkflowRunModel.workflow_run_id == workflow_run_id
+                        )
+                    )
+                ).one_or_none()
+                owner_organization_id = owner.organization_id if owner is not None else None
+                owner_marker = owner.otp_request_id if owner is not None else None
+                if owner_organization_id != organization_id and (
+                    owner_marker is not None or otp_request_id is not None
+                ):
+                    raise ValueError("Strict task organization does not match its workflow-run owner")
+                if owner_organization_id == organization_id and otp_request_id is None:
+                    otp_request_id = owner_marker
+                elif otp_request_id is not None and otp_request_id != owner_marker:
+                    raise ValueError("Task OTP request marker does not match its workflow-run owner")
+            if otp_request_id is not None and workflow_run_id is None:
+                existing_binding = await session.get(OTPRequestBindingModel, (organization_id, otp_request_id))
+                if existing_binding is not None:
+                    raise _bound_otp_request_error(existing_binding)
             new_task = TaskModel(
                 status=status,
                 started_at=started_at,
@@ -178,6 +230,7 @@ class TasksRepository(BaseRepository):
                 webhook_callback_url=webhook_callback_url,
                 totp_verification_url=totp_verification_url,
                 totp_identifier=totp_identifier,
+                otp_request_id=otp_request_id,
                 navigation_goal=navigation_goal,
                 complete_criterion=complete_criterion,
                 terminate_criterion=terminate_criterion,
@@ -208,6 +261,26 @@ class TasksRepository(BaseRepository):
             session.add(new_task)
             # The flush fills every column default, so the row needs no re-read; convert it before commit expires it.
             await session.flush()
+            if otp_request_id is not None and workflow_run_id is None:
+                try:
+                    session.add(
+                        OTPRequestBindingModel(
+                            organization_id=organization_id,
+                            otp_request_id=otp_request_id,
+                            owner_type="task",
+                            owner_task_id=new_task.task_id,
+                            owner_store="tasks",
+                        )
+                    )
+                    await session.flush()
+                except IntegrityError as exc:
+                    if not _is_duplicate_otp_request_binding(exc):
+                        raise
+                    await session.rollback()
+                    existing_binding = await session.get(OTPRequestBindingModel, (organization_id, otp_request_id))
+                    if existing_binding is None:
+                        raise
+                    raise _bound_otp_request_error(existing_binding) from exc
             task = convert_to_task(new_task, self.debug_enabled)
             await session.commit()
             return task
@@ -314,6 +387,8 @@ class TasksRepository(BaseRepository):
         self, task_ids: list[str], organization_id: str | None = None
     ) -> tuple[int, int]:
         """Return (total_steps, completed_steps) counts without fetching full step objects."""
+        if not task_ids:
+            return 0, 0
         async with self.Session() as session:
             query = (
                 select(
@@ -815,6 +890,77 @@ class TasksRepository(BaseRepository):
             keep_final_status=keep_final_status,
         )
 
+    @db_operation("claim_task_for_temporal_dispatch")
+    async def claim_task_for_temporal_dispatch(
+        self,
+        task_id: str,
+        organization_id: str,
+        on_committed: Callable[[], None] | None = None,
+        on_confirmed_precommit_failure: Callable[[], None] | None = None,
+    ) -> Task | None:
+        """Atomically reserve a newly created strict task for its one Temporal dispatcher.
+
+        ``on_confirmed_precommit_failure`` runs only when reservation work fails before commit is attempted. A commit
+        failure is deliberately not signaled because the caller cannot prove whether the database accepted it.
+        """
+        now = naive_utc_now()
+        async with self.Session() as session:
+            try:
+                result = await session.execute(
+                    update(TaskModel)
+                    .where(
+                        TaskModel.task_id == task_id,
+                        TaskModel.organization_id == organization_id,
+                        TaskModel.status == TaskStatus.created,
+                        TaskModel.otp_request_id.is_not(None),
+                    )
+                    .values(
+                        status=TaskStatus.queued,
+                        queued_at=func.coalesce(TaskModel.queued_at, now),
+                    )
+                    .returning(TaskModel)
+                )
+                claimed = result.scalar_one_or_none()
+                task = convert_to_task(claimed, debug_enabled=self.debug_enabled) if claimed is not None else None
+            except BaseException:
+                if on_confirmed_precommit_failure is not None:
+                    on_confirmed_precommit_failure()
+                raise
+            await session.commit()
+            if task is not None and on_committed is not None:
+                on_committed()
+            return task
+
+    @db_operation("fail_task_for_temporal_dispatch_precommit")
+    async def fail_task_for_temporal_dispatch_precommit(
+        self,
+        task_id: str,
+        organization_id: str,
+        failure_reason: str,
+    ) -> Task | None:
+        """Fail a strict task only while no Temporal dispatcher has claimed it."""
+        async with self.Session() as session:
+            result = await session.execute(
+                update(TaskModel)
+                .where(
+                    TaskModel.task_id == task_id,
+                    TaskModel.organization_id == organization_id,
+                    TaskModel.status == TaskStatus.created,
+                    TaskModel.otp_request_id.is_not(None),
+                    TaskModel.finished_at.is_(None),
+                )
+                .values(
+                    status=TaskStatus.failed,
+                    failure_reason=scrub_run_text(failure_reason),
+                    finished_at=naive_utc_now(),
+                )
+                .returning(TaskModel)
+            )
+            failed = result.scalar_one_or_none()
+            task = convert_to_task(failed, debug_enabled=self.debug_enabled) if failed is not None else None
+            await session.commit()
+            return task
+
     @db_operation("update_task_and_claim_finish_for_cancel")
     async def update_task_and_claim_finish_for_cancel(
         self,
@@ -844,9 +990,9 @@ class TasksRepository(BaseRepository):
                 "finished_at": func.coalesce(TaskModel.finished_at, naive_utc_now()),
             }
             if failure_reason is not None:
-                values["failure_reason"] = failure_reason
+                values["failure_reason"] = scrub_run_text(failure_reason, task.workflow_run_id)
             if errors is not None:
-                values["errors"] = (task.errors or []) + errors
+                values["errors"] = (task.errors or []) + scrub_run_errors(errors, task.workflow_run_id)
             if extracted_information is not None:
                 values["extracted_information"] = extracted_information
             if webhook_failure_reason is not None:
@@ -937,15 +1083,15 @@ class TasksRepository(BaseRepository):
                 if extracted_information is not None:
                     task.extracted_information = extracted_information
                 if failure_reason is not None:
-                    task.failure_reason = failure_reason
+                    task.failure_reason = scrub_run_text(failure_reason, task.workflow_run_id)
                 if errors is not None:
-                    task.errors = (task.errors or []) + errors
+                    task.errors = (task.errors or []) + scrub_run_errors(errors, task.workflow_run_id)
                 if max_steps_per_run is not None:
                     task.max_steps_per_run = max_steps_per_run
                 if webhook_failure_reason is not None:
                     task.webhook_failure_reason = webhook_failure_reason
                 if failure_category is not None:
-                    task.failure_category = failure_category
+                    task.failure_category = scrub_failure_category(failure_category, task.workflow_run_id)
                 await session.commit()
                 updated_task = await self.get_task(task_id, organization_id=organization_id)
                 if not updated_task:
@@ -1000,9 +1146,11 @@ class TasksRepository(BaseRepository):
             if not with_entry and not missing:
                 return None
             if with_entry:
-                task.failure_category = with_diagnostic_entry(task.failure_category, entry)
+                task.failure_category = scrub_failure_category(
+                    with_diagnostic_entry(task.failure_category, entry), task.workflow_run_id
+                )
             if missing:
-                task.errors = [*(task.errors or []), *missing]
+                task.errors = [*(task.errors or []), *scrub_run_errors(missing, task.workflow_run_id)]
             await session.commit()
             await session.refresh(task)
             return convert_to_task(task, debug_enabled=self.debug_enabled)
@@ -1034,7 +1182,9 @@ class TasksRepository(BaseRepository):
                 return False
             if final_har_user_mapping_digest(task.error_code_mapping) != source.get("mapping"):
                 return False
-            task.failure_category = with_final_har_user_match_claim(task.failure_category, identity, source)
+            task.failure_category = scrub_failure_category(
+                with_final_har_user_match_claim(task.failure_category, identity, source), task.workflow_run_id
+            )
             await session.commit()
             return True
 
@@ -1067,11 +1217,14 @@ class TasksRepository(BaseRepository):
                 return None
             present = {(e.get("error_type"), e.get("error_code")) for e in task.errors or [] if isinstance(e, dict)}
             inserted = [e for e in user_errors if (e["error_type"], e["error_code"]) not in present]
-            task.failure_category = with_final_har_user_match_result(
-                task.failure_category, identity, source, [e["error_code"] for e in inserted]
+            task.failure_category = scrub_failure_category(
+                with_final_har_user_match_result(
+                    task.failure_category, identity, source, [e["error_code"] for e in inserted]
+                ),
+                task.workflow_run_id,
             )
             if inserted:
-                task.errors = [*(task.errors or []), *inserted]
+                task.errors = [*(task.errors or []), *scrub_run_errors(inserted, task.workflow_run_id)]
             await session.commit()
             await session.refresh(task)
             return convert_to_task(task, debug_enabled=self.debug_enabled)
@@ -1198,7 +1351,8 @@ class TasksRepository(BaseRepository):
                 if status.is_final():
                     update_values["finished_at"] = func.coalesce(TaskModel.finished_at, naive_utc_now())
             if failure_reason:
-                update_values["failure_reason"] = failure_reason
+                # Task ids carry no run id, so only the current context's run, if any, is scrubbed.
+                update_values["failure_reason"] = scrub_run_text(failure_reason)
 
             if not update_values:
                 return []
@@ -1236,7 +1390,9 @@ class TasksRepository(BaseRepository):
             if new_status.is_final():
                 update_values["finished_at"] = func.coalesce(TaskModel.finished_at, naive_utc_now())
             if failure_reason is not None:
-                update_values["failure_reason"] = failure_reason
+                update_values["failure_reason"] = scrub_run_text(
+                    failure_reason, workflow_run_ids[0] if len(workflow_run_ids) == 1 else None
+                )
 
             update_stmt = (
                 update(TaskModel)
@@ -1505,10 +1661,7 @@ class TasksRepository(BaseRepository):
         async with self.Session() as session:
             query = select(*columns).where(TaskModel.workflow_run_id == workflow_run_id).order_by(TaskModel.created_at)
             rows = (await session.execute(query)).all()
-        return [
-            convert_to_task(TaskModel(**row._mapping, extracted_information=None), debug_enabled=self.debug_enabled)
-            for row in rows
-        ]
+        return [convert_to_task(row, debug_enabled=self.debug_enabled) for row in rows]
 
     @db_operation("delete_task_steps")
     async def delete_task_steps(self, organization_id: str, task_id: str) -> None:
@@ -1613,7 +1766,7 @@ class TasksRepository(BaseRepository):
         # script_run, started_at, finished_at are intentionally omitted here —
         # they are set via update_task_run() after the run starts/finishes (PRs 2-5).
     ) -> Run:
-        searchable_text = " ".join(filter(None, [title, url]))
+        searchable_text = scrub_run_text(" ".join(filter(None, [title, url])), _task_run_workflow_run_id(run_id))
         async with self.Session() as session:
             task_run = TaskRunModel(
                 task_run_type=task_run_type,
@@ -1672,7 +1825,12 @@ class TasksRepository(BaseRepository):
 
             # Recompute searchable_text when title or url changes
             if title is not None or url is not None:
-                task_run.searchable_text = " ".join(filter(None, [task_run.title, task_run.url])) or None
+                task_run.searchable_text = (
+                    scrub_run_text(
+                        " ".join(filter(None, [task_run.title, task_run.url])), _task_run_workflow_run_id(run_id)
+                    )
+                    or None
+                )
 
             await session.commit()
 

@@ -35,10 +35,13 @@ from skyvern.forge.sdk.models import Step
 from skyvern.forge.sdk.schemas.ai_suggestions import AISuggestion
 from skyvern.forge.sdk.schemas.task_v2 import TaskV2, Thought
 from skyvern.forge.sdk.schemas.workflow_runs import WorkflowRunBlock
-from skyvern.utils.secret_redaction import (
-    redact_har_bytes,
-    redact_multi_field_totp_artifact_bytes,
-    redact_secrets_from_bytes,
+from skyvern.forge.sdk.services.artifact_reference_access import check_run_artifact_reference
+from skyvern.forge.sdk.services.request_reads import note_shared_artifact_links
+from skyvern.utils.run_data_scrub import (
+    credential_shape_scrub_inputs,
+    scrub_credential_shapes_of_entries,
+    scrub_run_bytes,
+    scrub_run_bytes_sync,
 )
 
 if TYPE_CHECKING:
@@ -87,81 +90,10 @@ _SCREENSHOT_PREFIX_MAP: dict[ArtifactType, str] = {
     ArtifactType.SCREENSHOT_PRE_SUBMIT: "screenshot_pre_submit",
 }
 
-_REDACTABLE_TEXT_ARTIFACT_TYPES: frozenset[ArtifactType] = frozenset(
-    {
-        ArtifactType.HTML,
-        ArtifactType.HTML_SCRAPE,
-        ArtifactType.HTML_ACTION,
-        ArtifactType.HTML_PRE_SUBMIT,
-        ArtifactType.VISIBLE_ELEMENTS_TREE,
-        ArtifactType.VISIBLE_ELEMENTS_TREE_TRIMMED,
-        ArtifactType.VISIBLE_ELEMENTS_TREE_IN_PROMPT,
-        ArtifactType.LLM_PROMPT,
-        ArtifactType.LLM_REQUEST,
-        ArtifactType.LLM_RESPONSE,
-        ArtifactType.LLM_RESPONSE_PARSED,
-        ArtifactType.LLM_RESPONSE_RENDERED,
-        ArtifactType.BROWSER_CONSOLE_LOG,
-        ArtifactType.SKYVERN_LOG,
-        ArtifactType.SKYVERN_LOG_RAW,
-        ArtifactType.HASHED_HREF_MAP,
-    }
-)
 
-
-_MULTI_FIELD_TOTP_TEXT_ARTIFACT_TYPES = _REDACTABLE_TEXT_ARTIFACT_TYPES | frozenset(
-    {
-        ArtifactType.HAR,
-        ArtifactType.BROWSER_SESSION_ACTION_LOG,
-        ArtifactType.VISIBLE_ELEMENTS_ID_CSS_MAP,
-        ArtifactType.VISIBLE_ELEMENTS_ID_FRAME_MAP,
-        ArtifactType.VISIBLE_ELEMENTS_ID_XPATH_MAP,
-        ArtifactType.EVAL_SCORE,
-        ArtifactType.EVAL_TRAJECTORY,
-        ArtifactType.EVAL_RUBRICS,
-        ArtifactType.SCRIPT_FILE,
-    }
-)
-
-
-def _maybe_redact_artifact_data(artifact_type: ArtifactType, data: bytes, workflow_run_id: str | None = None) -> bytes:
-    if artifact_type == ArtifactType.HAR:
-        if skyvern_context.multi_field_totp_masking_task_ids():
-            data = redact_har_bytes(data, set())
-    elif artifact_type in _MULTI_FIELD_TOTP_TEXT_ARTIFACT_TYPES:
-        data = redact_multi_field_totp_artifact_bytes(data)
-    if artifact_type not in _REDACTABLE_TEXT_ARTIFACT_TYPES and artifact_type != ArtifactType.HAR:
-        return data
-    try:
-        context = skyvern_context.current()
-        resolved_workflow_run_id = workflow_run_id or (context.workflow_run_id if context else None)
-        if not app.WORKFLOW_CONTEXT_MANAGER.artifact_redaction_enabled(resolved_workflow_run_id):
-            # Runtime-resolved secrets (e.g. verification codes) still redact from browser
-            # diagnostics under the global switch alone, matching the workflow-finalization floor.
-            if artifact_type not in (ArtifactType.HAR, ArtifactType.BROWSER_CONSOLE_LOG):
-                return data
-            secret_values = app.WORKFLOW_CONTEXT_MANAGER.runtime_secret_values_for_artifacts()
-            if not secret_values and not skyvern_context.multi_field_totp_masking_task_ids():
-                return data
-        else:
-            secret_values = app.WORKFLOW_CONTEXT_MANAGER.get_secret_values_for_run(resolved_workflow_run_id)
-    except Exception:
-        return data
-    # The prompt/response artifacts are the record of what crossed the model boundary, which exempts
-    # the run's placeholder ids; scrubbing one here would make the record disagree. Read separately
-    # from the secret lookup above: losing an exemption only widens the scrub, so it must not take
-    # the same bail-out that stops redacting altogether.
-    try:
-        placeholder_ids: frozenset[str] = app.WORKFLOW_CONTEXT_MANAGER.registered_placeholder_ids_for_run(
-            resolved_workflow_run_id
-        )
-    except Exception:
-        placeholder_ids = frozenset()
-    if artifact_type == ArtifactType.HAR:
-        return redact_har_bytes(data, secret_values, multi_field_totp=False, placeholder_ids=placeholder_ids)
-    if not secret_values and not skyvern_context.multi_field_totp_masking_task_ids():
-        return data
-    return redact_secrets_from_bytes(data, secret_values, multi_field_totp=False, placeholder_ids=placeholder_ids)
+def _read_file_bytes(path: str) -> bytes:
+    with open(path, "rb") as f:
+        return f.read()
 
 
 def _safe_file_size_from_path(path: str | None) -> int | None:
@@ -247,6 +179,8 @@ class StepArchiveAccumulator:
     # *after* bulk_create_artifacts() so the artifact row always exists first.
     pending_action_screenshot_updates: list[tuple[str, str, str]] = field(default_factory=list)
     # (organization_id, action_id, artifact_id)
+    # filename -> (artifact_type, placeholder ids) of entries whose credential shape scrub runs at flush, off the loop.
+    pending_credential_shape_scrubs: dict[str, tuple[ArtifactType, frozenset[str]]] = field(default_factory=dict)
 
 
 def _configured_name(organization_id: str, run_id: str, checksum: str | None, source_path: str | None) -> str | None:
@@ -397,8 +331,13 @@ class ArtifactManager:
         if not workflow_run_block_id and context:
             workflow_run_block_id = context.parent_workflow_run_block_id
 
+        if artifact_type == ArtifactType.HAR and path is not None:
+            # Storage would copy or move the file as is, so a file-backed HAR goes through the byte scrub.
+            data = await asyncio.to_thread(_read_file_bytes, path)
+            path = None
+
         if data is not None:
-            data = _maybe_redact_artifact_data(artifact_type, data, workflow_run_id=workflow_run_id)
+            data = await scrub_run_bytes(artifact_type, data, workflow_run_id=workflow_run_id)
             file_size = len(data)
 
         if file_size is None:
@@ -1046,9 +985,12 @@ class ArtifactManager:
             return []
 
         for artifact_data in request.artifacts:
+            artifact_type = ArtifactType(artifact_data.artifact_model.artifact_type)
+            if artifact_type == ArtifactType.HAR and artifact_data.path is not None:
+                artifact_data.data = await asyncio.to_thread(_read_file_bytes, artifact_data.path)
+                artifact_data.path = None
             if artifact_data.data is not None:
-                artifact_type = ArtifactType(artifact_data.artifact_model.artifact_type)
-                artifact_data.data = _maybe_redact_artifact_data(
+                artifact_data.data = await scrub_run_bytes(
                     artifact_type,
                     artifact_data.data,
                     workflow_run_id=artifact_data.artifact_model.workflow_run_id,
@@ -1352,6 +1294,15 @@ class ArtifactManager:
         else:
             return None
 
+    async def overwrite_artifact_data(self, artifact: Artifact, data: bytes) -> None:
+        """Replace an artifact's stored bytes and wait for the write, unlike `update_artifact_data`."""
+        if artifact.artifact_type == ArtifactType.UNKNOWN:
+            # As in update_artifact_data: the row's redaction tier cannot be known, so nothing is written.
+            LOG.warning("Refusing to overwrite data of an artifact of unknown type", artifact_id=artifact.artifact_id)
+            return
+        data = await scrub_run_bytes(artifact.artifact_type, data, workflow_run_id=artifact.workflow_run_id)
+        await app.STORAGE.store_artifact(artifact, data)
+
     async def update_artifact_data(
         self,
         artifact_id: str | None,
@@ -1370,7 +1321,7 @@ class ArtifactManager:
             # This image cannot tell whether the row's type is redactable; fail closed, write nothing.
             LOG.warning("Refusing to update data of an artifact of unknown type", artifact_id=artifact_id)
             return None
-        data = _maybe_redact_artifact_data(
+        data = await scrub_run_bytes(
             ArtifactType(artifact.artifact_type),
             data,
             workflow_run_id=artifact.workflow_run_id,
@@ -1578,13 +1529,17 @@ class ArtifactManager:
             # basename. Without this fallback the path basename is just
             # "content" and the UI falls back to a literal "download" label.
             artifact_name = artifact.bundle_key or artifact_filename_from_uri(artifact.uri) or None
-            return self._bundle_content_url(
+            link: str | None = self._bundle_content_url(
                 artifact.artifact_id,
                 artifact_name=artifact_name,
                 artifact_type=artifact.artifact_type,
                 expiry_seconds=expiry_seconds,
             )
-        return await app.STORAGE.get_share_link(artifact)
+        else:
+            link = await app.STORAGE.get_share_link(artifact)
+        if link:
+            note_shared_artifact_links(((artifact, link),))
+        return link
 
     async def remint_content_url_if_unverified(
         self, parsed: ParsedArtifactContentUrl, organization_id: str | None
@@ -1598,7 +1553,9 @@ class ArtifactManager:
         the artifact, hand back a freshly signed URL.
 
         Returns None when the signature still verifies or the URL names an artifact this
-        organization cannot read; the caller then keeps the URL it already had.
+        organization cannot read; the caller then keeps the URL it already had. Inside a workflow
+        run, or a task that runs outside one, raises PermissionError when that run's artifact read
+        check withholds the artifact.
         """
         if not organization_id:
             return None
@@ -1620,6 +1577,7 @@ class ArtifactManager:
         )
         if artifact is None:
             return None
+        await check_run_artifact_reference(organization_id, artifact, source="content_url_input")
         expiry_seconds = await self.resolve_artifact_url_expiry_seconds(organization_id)
         reminted = await self.resolve_share_url(artifact, expiry_seconds=expiry_seconds)
         if reminted is None:
@@ -1662,7 +1620,7 @@ class ArtifactManager:
         expiry_seconds = await self.resolve_artifact_url_expiry_seconds(organization_id)
 
         if _bundling_enabled():
-            return [
+            links: list[str | None] = [
                 self._bundle_content_url(
                     artifact.artifact_id,
                     artifact_name=artifact.bundle_key,
@@ -1671,6 +1629,8 @@ class ArtifactManager:
                 )
                 for artifact in artifacts
             ]
+            note_shared_artifact_links(zip(artifacts, links, strict=True))
+            return links
 
         bundled_indices = [i for i, a in enumerate(artifacts) if a.bundle_key]
         non_bundled_indices = [i for i, a in enumerate(artifacts) if not a.bundle_key]
@@ -1694,6 +1654,7 @@ class ArtifactManager:
                 expiry_seconds=artifact_url_expiry_seconds_for_type(a.artifact_type, expiry_seconds),
             )
 
+        note_shared_artifact_links(zip(artifacts, result, strict=True))
         LOG.debug(
             "get_share_links_with_bundle_support",
             total=len(artifacts),
@@ -1777,7 +1738,14 @@ class ArtifactManager:
         Returns the artifact_id (pre-generated or provided) so callers can link it
         in DB foreign keys (e.g. action.screenshot_artifact_id) before flush.
         """
-        acc.entries[filename] = _maybe_redact_artifact_data(artifact_type, data, workflow_run_id=acc.workflow_run_id)
+        acc.entries[filename] = scrub_run_bytes_sync(
+            artifact_type, data, workflow_run_id=acc.workflow_run_id, scrub_credential_shapes=False
+        )
+        placeholder_ids = credential_shape_scrub_inputs(artifact_type, acc.workflow_run_id)
+        if placeholder_ids is None:
+            acc.pending_credential_shape_scrubs.pop(filename, None)
+        else:
+            acc.pending_credential_shape_scrubs[filename] = (artifact_type, placeholder_ids)
         # Deduplicate by filename — update in place if it already exists
         for i, (_, fn, existing_id) in enumerate(acc.member_types):
             if fn == filename:
@@ -1918,6 +1886,19 @@ class ArtifactManager:
         acc.pending_action_screenshot_updates.append((organization_id, action_id, artifact_id))
 
     @staticmethod
+    async def _scrub_pending_credential_shapes(accumulator: StepArchiveAccumulator) -> None:
+        # Every storage write of an archive entry goes through this, so no entry is stored before its shape scan.
+        # An entry re-added while the thread runs keeps its newer bytes and is scanned on the next pass.
+        pending = accumulator.pending_credential_shape_scrubs
+        while pending:
+            originals = {filename: accumulator.entries[filename] for filename in pending}
+            scrubbed = await asyncio.to_thread(scrub_credential_shapes_of_entries, originals, dict(pending))
+            for filename, data in scrubbed.items():
+                if accumulator.entries.get(filename) is originals[filename]:
+                    accumulator.entries[filename] = data
+                    pending.pop(filename, None)
+
+    @staticmethod
     def _build_zip(entries: dict[str, bytes]) -> bytes:
         """Build an in-memory ZIP from a filename → bytes mapping.
 
@@ -2048,6 +2029,7 @@ class ArtifactManager:
         entries: dict[str, bytes] = {}
         members: list[tuple[StepArchiveAccumulator, ArtifactType, str, str]] = []
         for accumulator in accumulators:
+            await self._scrub_pending_credential_shapes(accumulator)
             # Every step numbers its files from 0, so another step's files get its step id as a prefix in the ZIP.
             prefix = "" if accumulator.step.step_id == owner.step_id else f"{accumulator.step.step_id}_"
             for artifact_type, filename, artifact_id in accumulator.member_types:
@@ -2095,6 +2077,7 @@ class ArtifactManager:
         No STEP_ARCHIVE parent — the ZIP doesn't exist in this mode. Storage
         PUTs are sequenced; the member count per step is small (typically < 20).
         """
+        await self._scrub_pending_credential_shapes(accumulator)
         step = accumulator.step
         now = datetime.now(UTC)
         member_models: list[ArtifactModel] = []
@@ -2161,7 +2144,7 @@ class ArtifactManager:
             for _, (artifact_type, data) in entries.items():
                 # Callers redact before archiving, but route through the gate anyway (idempotent) so
                 # no archive path can persist an unredacted browser diagnostic.
-                data = _maybe_redact_artifact_data(artifact_type, data, resolved_workflow_run_id)
+                data = await scrub_run_bytes(artifact_type, data, resolved_workflow_run_id)
                 artifact_id = generate_artifact_id()
                 uri = app.STORAGE.build_uri(
                     organization_id=step.organization_id,
@@ -2209,7 +2192,7 @@ class ArtifactManager:
         )
 
         zip_entries = {
-            filename: _maybe_redact_artifact_data(artifact_type, data, workflow_run_id=archive_artifact.workflow_run_id)
+            filename: await scrub_run_bytes(artifact_type, data, workflow_run_id=archive_artifact.workflow_run_id)
             for filename, (artifact_type, data) in entries.items()
         }
         zip_bytes = await asyncio.to_thread(self._build_zip, zip_entries)

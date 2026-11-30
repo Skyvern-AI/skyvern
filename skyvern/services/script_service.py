@@ -118,6 +118,7 @@ from skyvern.forge.sdk.workflow.models.block import (
     get_all_blocks,
     render_failure_reason,
     render_failure_record,
+    task_block_failure_category,
 )
 from skyvern.forge.sdk.workflow.models.parameter import (
     PARAMETER_TYPE,
@@ -286,8 +287,24 @@ def _validate_script_files(
     return file_bytes_by_path
 
 
-def validate_uploaded_script_files(files: list[ScriptFileCreate]) -> dict[str, bytes]:
-    return _validate_script_files(files)
+# Written by ensure_static_script as the first line of a platform static pin's main.py.
+STATIC_MODULE_MARKER = "# __static_module__: "
+
+
+def validate_uploaded_script_files(
+    files: list[ScriptFileCreate],
+    *,
+    allow_static_module_marker: bool = False,
+) -> dict[str, bytes]:
+    file_bytes_by_path = _validate_script_files(files)
+    if not allow_static_module_marker:
+        for file_path, content_bytes in file_bytes_by_path.items():
+            if content_bytes.startswith(STATIC_MODULE_MARKER.encode("utf-8")):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"File {file_path!r} starts with a reserved platform header line",
+                )
+    return file_bytes_by_path
 
 
 async def build_file_tree(
@@ -333,7 +350,7 @@ async def build_file_tree(
                     artifact = await app.DATABASE.artifacts.get_artifact_by_id(script_file.artifact_id, organization_id)
                     if artifact:
                         # override the actual file in the storage
-                        await app.STORAGE.store_artifact(artifact, content_bytes)
+                        await app.ARTIFACT_MANAGER.overwrite_artifact_data(artifact, content_bytes)
                     else:
                         artifact_id = await app.ARTIFACT_MANAGER.create_script_file_artifact(
                             organization_id=organization_id,
@@ -575,7 +592,11 @@ async def execute_script(
     if workflow_run_id and not parameters:
         parameter_tuples = await app.DATABASE.workflow_runs.get_workflow_run_parameters(workflow_run_id=workflow_run_id)
         parameters = {wf_param.key: run_param.value for wf_param, run_param in parameter_tuples}
-        LOG.info("Script run Parameters is using workflow run parameters", parameters=parameters)
+        LOG.info(
+            "Script run Parameters is using workflow run parameters",
+            parameter_keys=sorted(parameters),
+            parameter_count=len(parameters),
+        )
 
     script_path = os.path.join(settings.TEMP_PATH, script.script_id, script.script_revision_id, "main.py")
     if script_path not in written_paths:
@@ -1134,6 +1155,9 @@ async def _update_workflow_block(
                 task_screenshot_artifact_ids=[a.artifact_id for a in task_screenshot_artifacts],
                 workflow_screenshot_artifact_ids=[a.artifact_id for a in workflow_screenshot_artifacts],
             )
+            task_output.failure_category = task_block_failure_category(
+                task_output.failure_category, updated_task.status, updated_task.failure_reason
+            )
             final_output = task_output.model_dump()
             step_for_billing: Step | None = None
             if step_id:
@@ -1416,12 +1440,22 @@ async def _prepare_cached_block_inputs(cache_key: str, prompt: str | None, step_
     if not run_context:
         return
 
+    # A caller's input or an upstream output is never model-filled; a value this merge wrote earlier is asked again.
+    provided = {
+        key
+        for key, value in run_context.parameters.items()
+        if value and run_context.model_filled_parameters.get(key) != value
+    }
+    # Clear an earlier iteration's answer first, so a blank or failed answer leaves the field empty instead of stale.
+    for field_name in {name for _, name in action_entries if name and name not in provided}:
+        if run_context.model_filled_parameters.pop(field_name, None) is not None:
+            run_context.parameters[field_name] = ""
+    parameters = {key: str(value) for key, value in run_context.parameters.items() if value}
     try:
-        parameters = {key: str(value) for key, value in run_context.parameters.items() if value}
         serialized_params = json.dumps(parameters)
         field_prompts = []
         for action, field_name in action_entries:
-            if not field_name:
+            if not field_name or field_name in provided:
                 continue
             # A v3 row's reasoning is the whole turn's text, shared across the round — not a
             # per-field prompt; using it would give N fields one prompt naming all N. Its intention is
@@ -1469,9 +1503,10 @@ async def _prepare_cached_block_inputs(cache_key: str, prompt: str | None, step_
         ai_mode = _determine_action_ai_mode(action, merged_value)
         overrides[idx] = ai_mode
 
-        if ai_mode == "fallback" and field_name and isinstance(merged_value, str):
+        if ai_mode == "fallback" and field_name and field_name not in provided and isinstance(merged_value, str):
             # Seed the run context parameters with merged values for cached execution.
             run_context.parameters[field_name] = merged_value
+            run_context.model_filled_parameters[field_name] = merged_value
 
     # if overrides:
     #     context.action_ai_overrides[cache_key] = overrides
@@ -4037,6 +4072,11 @@ async def upload_file(
         prompt = _render_template_with_label(prompt, label)
     if path:
         path = _render_template_with_label(path, label)
+    # Read from the current definition, not the generated call: a cached script outlives edits to this switch.
+    definition = _find_block_definition(
+        block_validation_output.workflow.workflow_definition.blocks, block_validation_output.label
+    )
+    google_drive_save_as_sheet = isinstance(definition, FileUploadBlock) and definition.google_drive_save_as_sheet
     file_upload_block = FileUploadBlock(
         label=block_validation_output.label,
         output_parameter=block_validation_output.output_parameter,
@@ -4052,6 +4092,7 @@ async def upload_file(
         azure_blob_container_name=azure_blob_container_name,
         google_credential_id=google_credential_id,
         google_drive_folder_id=google_drive_folder_id,
+        google_drive_save_as_sheet=google_drive_save_as_sheet,
         sftp_host=sftp_host,
         sftp_port=sftp_port,
         sftp_username=sftp_username,

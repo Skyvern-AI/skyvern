@@ -1,5 +1,6 @@
 import { getClient } from "@/api/AxiosClient";
 import { useState } from "react";
+import { DisabledReasonMenuItem } from "@/components/DisabledReasonMenuItem";
 import { FolderIcon } from "@/components/icons/FolderIcon";
 import { GarbageIcon } from "@/components/icons/GarbageIcon";
 import { SelectionBar } from "@/components/SelectionBar";
@@ -32,7 +33,13 @@ import {
 import { useQueryClient } from "@tanstack/react-query";
 import { strToU8, zipSync } from "fflate";
 import { stringify as convertToYAML } from "yaml";
-import { convert } from "../editor/workflowEditorUtils";
+import {
+  blankedHeadersNote,
+  convertForDuplicate,
+  convertForExport,
+  toastBlankedHeaders,
+} from "../hooks/useWorkflowRowActions";
+import { useWorkflowDeleteAccess } from "../hooks/useWorkflowDeleteAccess";
 import { Tag, TagKey } from "../types/tagTypes";
 import { WorkflowApiResponse } from "../types/workflowTypes";
 import { FolderPickerCommand } from "./FolderPickerCommand";
@@ -113,6 +120,10 @@ function BulkActionBar({
   const credentialGetter = useCredentialGetter();
   const queryClient = useQueryClient();
   const count = selectedWorkflows.length;
+  const deleteAccess = useWorkflowDeleteAccess();
+  const canDeleteAll = selectedWorkflows.every((workflow) =>
+    deleteAccess.canDelete(workflow.original_created_by),
+  );
   const nonTemplates = selectedWorkflows.filter(
     (workflow) => !workflow.is_template,
   );
@@ -125,17 +136,17 @@ function BulkActionBar({
     onOperatingChange(true);
     try {
       const client = await getClient(credentialGetter);
+      const blankedHeaderNames: Array<string> = [];
       const results = await runWithConcurrency(
-        selectedWorkflows.map((workflow) => () => {
-          const yaml = convertToYAML(
-            convert(
-              { ...workflow, title: `Copy of ${workflow.title}` },
-              { asNewWorkflow: true },
-            ),
+        selectedWorkflows.map((workflow) => async () => {
+          const duplicate = convertForDuplicate(workflow);
+          const response = await client.post(
+            "/workflows",
+            convertToYAML(duplicate.request),
+            { headers: { "Content-Type": "text/plain" } },
           );
-          return client.post("/workflows", yaml, {
-            headers: { "Content-Type": "text/plain" },
-          });
+          blankedHeaderNames.push(...duplicate.blankedHeaderNames);
+          return response;
         }),
         BULK_CONCURRENCY_LIMIT,
       );
@@ -144,6 +155,7 @@ function BulkActionBar({
         succeeded,
         total: count,
         results,
+        note: blankedHeadersNote(blankedHeaderNames, "duplicate"),
         successTitle: (n) => `Duplicated ${n} agent${n !== 1 ? "s" : ""}.`,
         failureTitle: (n) =>
           `Failed to duplicate ${n} agent${n !== 1 ? "s" : ""}.`,
@@ -258,11 +270,13 @@ function BulkActionBar({
     if (selectedWorkflows.length === 1) {
       const workflow = selectedWorkflows[0]!;
       const safeTitle = sanitizeFileName(workflow.title);
+      const { request, blankedHeaderNames } = convertForExport(workflow);
       const contents =
         type === "json"
-          ? JSON.stringify(convert(workflow), null, 2)
-          : convertToYAML(convert(workflow));
+          ? JSON.stringify(request, null, 2)
+          : convertToYAML(request);
       downloadFile(`${safeTitle}.${type}`, contents);
+      toastBlankedHeaders(blankedHeaderNames, "export");
       return;
     }
     // A ZIP with one file per agent triggers a single download. N sequential
@@ -270,11 +284,14 @@ function BulkActionBar({
     // permission prompt instead.
     const usedNames = new Set<string>();
     const entries: Record<string, Uint8Array> = {};
+    const blankedHeaderNames: Array<string> = [];
     for (const workflow of selectedWorkflows) {
+      const exported = convertForExport(workflow);
+      blankedHeaderNames.push(...exported.blankedHeaderNames);
       const contents =
         type === "json"
-          ? JSON.stringify(convert(workflow), null, 2)
-          : convertToYAML(convert(workflow));
+          ? JSON.stringify(exported.request, null, 2)
+          : convertToYAML(exported.request);
       entries[uniqueFileName(usedNames, workflow.title, type)] =
         strToU8(contents);
     }
@@ -283,6 +300,7 @@ function BulkActionBar({
       toArrayBuffer(zipSync(entries)),
       "application/zip",
     );
+    toastBlankedHeaders(blankedHeaderNames, "export");
   }
 
   const agentNoun = count === 1 ? "agent" : "agents";
@@ -402,13 +420,22 @@ function BulkActionBar({
             </DropdownMenuPortal>
           </DropdownMenuSub>
           <DropdownMenuSeparator />
-          <DropdownMenuItem
-            className="text-destructive focus:text-destructive"
-            onSelect={() => onDeleteRequest()}
-          >
-            <GarbageIcon className="mr-2 h-4 w-4 text-destructive" />
-            Delete {count}
-          </DropdownMenuItem>
+          {canDeleteAll ? (
+            <DropdownMenuItem
+              className="text-destructive focus:text-destructive"
+              onSelect={() => onDeleteRequest()}
+            >
+              <GarbageIcon className="mr-2 h-4 w-4 text-destructive" />
+              Delete {count}
+            </DropdownMenuItem>
+          ) : (
+            <DisabledReasonMenuItem
+              item={DropdownMenuItem}
+              icon={<GarbageIcon className="mr-2 h-4 w-4 text-destructive" />}
+              label={`Delete ${count}`}
+              reason={deleteAccess.bulkDeniedReason}
+            />
+          )}
         </DropdownMenuContent>
       </DropdownMenu>
     </SelectionBar>

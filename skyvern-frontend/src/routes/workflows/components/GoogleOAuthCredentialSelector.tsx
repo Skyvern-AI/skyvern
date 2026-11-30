@@ -15,10 +15,12 @@ import {
   getDefaultGoogleOAuthCredentialId,
   hasGoogleOAuthCredentialScopes,
   isGoogleOAuthCredentialActive,
+  oauthAccountLabel,
   useGoogleOAuthCredentials,
 } from "@/hooks/useGoogleOAuthCredentials";
 import { useOAuthCredentialAutoFill } from "@/routes/workflows/editor/hooks/useOAuthCredentialAutoFill";
 import { PlusIcon } from "@radix-ui/react-icons";
+import { stripBidiIsolates } from "@/util/bidiText";
 import {
   GOOGLE_GMAIL_REQUIRED_SCOPES,
   GOOGLE_GMAIL_SEND_REQUIRED_SCOPES,
@@ -34,7 +36,12 @@ type Props = {
   ariaLabel?: string;
   showEmail?: boolean;
   additionalAccounts?: {
-    options: Array<{ id: string; label: string; disabled?: boolean }>;
+    options: Array<{
+      id: string;
+      label: string;
+      description?: string;
+      disabled?: boolean;
+    }>;
     selectedId?: string;
     onSelect: (id: string) => void;
   };
@@ -66,6 +73,7 @@ function GoogleOAuthCredentialSelector({
     credentials: allCredentials,
     isLoading,
     isFetching,
+    isSuccess,
   } = useGoogleOAuthCredentials({ includeEmail: showEmail });
   const canAuthorize = useHasCapability("google_oauth.authorize");
   const [showAdvanced, setShowAdvanced] = useState(false);
@@ -89,6 +97,12 @@ function GoogleOAuthCredentialSelector({
     (showAdvanced || isTemplateValue);
 
   const hasCredentials = credentials.length > 0;
+  // A failed lookup also leaves an empty list, so only a loaded list can show there is no account.
+  const noUsableAccount =
+    !value &&
+    isSuccess &&
+    !hasCredentials &&
+    !additionalAccounts?.options.length;
   const isKnownCredential = credentials.some((c) => c.id === value);
   // The saved id may point at a connection that still exists but is expired
   // ("needs reconnect"). Re-auth-in-place keeps the same id, so the block keeps
@@ -300,7 +314,13 @@ function GoogleOAuthCredentialSelector({
             onValueChange={handlePickerValueChange}
             disabled={disabled}
           >
-            <SelectTrigger className="nopan text-xs" aria-label={ariaLabel}>
+            <SelectTrigger
+              className={
+                showEmail ? "nopan ph-no-capture text-xs" : "nopan text-xs"
+              }
+              data-private={showEmail ? "" : undefined}
+              aria-label={ariaLabel}
+            >
               <SelectValue placeholder="Select a Google account" />
             </SelectTrigger>
             <SelectContent
@@ -322,8 +342,8 @@ function GoogleOAuthCredentialSelector({
                     <p className="text-sm font-medium">
                       <SelectItemText>
                         {showEmail
-                          ? cred.email_address || cred.credential_name
-                          : cred.credential_name}
+                          ? oauthAccountLabel(cred)
+                          : cred.credential_name || "Unnamed account"}
                       </SelectItemText>
                     </p>
                     <p className="text-xs text-muted-foreground">{cred.id}</p>
@@ -332,13 +352,23 @@ function GoogleOAuthCredentialSelector({
               ))}
 
               {additionalAccounts?.options.map((account) => (
-                <SelectItem
+                <CustomSelectItem
                   key={account.id}
                   value={`${ADDITIONAL_PREFIX}${account.id}`}
                   disabled={account.disabled}
+                  textValue={stripBidiIsolates(account.label)}
                 >
-                  {account.label}
-                </SelectItem>
+                  <div className="space-y-0.5">
+                    <p className="text-sm font-medium">
+                      <SelectItemText>{account.label}</SelectItemText>
+                    </p>
+                    {account.description ? (
+                      <p className="text-xs text-muted-foreground">
+                        {account.description}
+                      </p>
+                    ) : null}
+                  </div>
+                </CustomSelectItem>
               ))}
 
               <SelectItem value={SETTINGS_OPTION} disabled={!canAuthorize}>
@@ -362,6 +392,25 @@ function GoogleOAuthCredentialSelector({
               ) : null}
             </SelectContent>
           </Select>
+          {noUsableAccount ? (
+            <p className="text-xs text-muted-foreground">
+              {allCredentials.some(isGoogleOAuthCredentialActive)
+                ? "None of your Google accounts has the access this block needs."
+                : "No Google account connected yet."}{" "}
+              {canAuthorize ? (
+                <a
+                  href="/integrations"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="underline"
+                >
+                  Connect an account
+                </a>
+              ) : (
+                "An admin can connect one."
+              )}
+            </p>
+          ) : null}
         </>
       )}
     </div>

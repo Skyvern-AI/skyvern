@@ -4,7 +4,7 @@ import asyncio
 import re
 import time
 from collections.abc import Awaitable, Callable
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 from urllib.parse import urlsplit
 
 import structlog
@@ -22,10 +22,12 @@ from skyvern.exceptions import (
     BlockedNavigationDestination,
     FailedToNavigateToUrl,
     InvalidUrl,
+    NavigationStartedDownload,
     UnreachableNavigationHost,
     UnresolvableNavigationHost,
 )
 from skyvern.forge import app
+from skyvern.forge.sdk.browser_egress_policy import normalize_host, to_ascii_host
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.utils.url_validators import (
     HostVerdict,
@@ -33,12 +35,19 @@ from skyvern.utils.url_validators import (
     classify_host,
     host_has_no_address_record,
 )
+from skyvern.webeye.proxy_refusal_receipts import BROWSER_PROXY_REFUSALS
+
+if TYPE_CHECKING:
+    from playwright.async_api import BrowserContext
 
 LOG = structlog.get_logger()
 
 # Both carry no part of the URL, so a redacting caller can re-raise the refusal verbatim.
 _NO_ADDRESS_RECORD_REFUSAL = "refused before dispatch: the resolver reports no address record"
 _UNVERIFIABLE_HOST_REASON = "unverifiable host: the destination could not be resolved for review"
+PROXY_POLICY_REFUSAL_MESSAGE = (
+    "The proxy provider refused this domain. The run could not reach it through the selected proxy."
+)
 
 NavigateFunc = Callable[[str], Awaitable[object]]
 SettleFunc = Callable[[], Awaitable[None]]
@@ -240,6 +249,38 @@ async def _proxy_unreachable_navigation_host(
     return (host, status) if status is not None else None
 
 
+async def _proxy_policy_refused_navigation(
+    url: str, error_message: str, since_wall: float, browser_context: BrowserContext | None = None
+) -> bool:
+    if driver_nav_error_code(error_message) != "net::ERR_TUNNEL_CONNECTION_FAILED":
+        return False
+    try:
+        host = canonical_navigation_host(url)
+    except InvalidUrl:
+        return False
+    if not host:
+        return False
+    host_key = to_ascii_host(normalize_host(host.removeprefix("[").removesuffix("]"))).lower()
+    local_refusal = (
+        BROWSER_PROXY_REFUSALS.get(browser_context, {}).get(host_key) if browser_context is not None else None
+    )
+    if local_refusal is not None and local_refusal[0] >= since_wall:
+        return local_refusal[1:] == (452, "blocked")
+    context = skyvern_context.current()
+    if context is None:
+        return False
+    if not context.browser_session_id:
+        return False
+    try:
+        refusal = await app.AGENT_FUNCTION.proxy_provider_refusal(
+            browser_session_id=context.browser_session_id, host=host, since_wall=since_wall
+        )
+    except Exception:
+        LOG.warning("Failed to read a proxy refusal for navigation", exc_info=True)
+        return False
+    return refusal is not None and refusal.status == 452 and refusal.reason == "blocked"
+
+
 async def reported_nav_error_code(error: BaseException, url: str | None) -> str | None:
     """The driver's code for a navigation raised outside ``navigate_with_retry``.
 
@@ -317,6 +358,8 @@ async def navigate_with_retry(
     sleep: SleepFunc | None = None,
     log_url: str | None = None,
     stop_retrying: Callable[[], bool] | None = None,
+    download_started: Callable[[], bool] | None = None,
+    browser_context: BrowserContext | None = None,
 ) -> int | None:
     # Returns the final navigation response's HTTP status when one is available (None when the
     # navigation produced no response object). Additive: every caller today ignores the return; the
@@ -358,6 +401,7 @@ async def navigate_with_retry(
         strategy = degradation[min(attempt, len(degradation) - 1)]
         LOG.info("Trying to navigate to url", url=display_url, retry_time=attempt, wait_until=strategy)
         try:
+            start_wall = time.time()
             start_time = time.monotonic()
             response = await navigate(strategy)
             # Revalidate the followed redirect chain: page.goto follows redirects at the network
@@ -392,6 +436,12 @@ async def navigate_with_retry(
             # secret even though the url field is redacted. Match on the raw text, report the safe one.
             safe_error_str = error_str.replace(url, display_url) if log_url is not None else error_str
 
+            # A slow attachment the interceptor is still streaming times out the goto rather than reporting the download.
+            if "Download is starting" in error_str or (download_started is not None and download_started()):
+                raise NavigationStartedDownload(url=display_url, error_message=safe_error_str) from (
+                    None if redacting else error
+                )
+
             if is_skip_inner_retry_error(error_str):
                 # The host is the one part of a secret URL that redaction keeps, so naming it is
                 # safe for a redacting caller too.
@@ -424,6 +474,13 @@ async def navigate_with_retry(
                         error_message=safe_error_str,
                         nav_error_code=driver_nav_error_code(error_str),
                     ) from (None if redacting else error)
+
+                if await _proxy_policy_refused_navigation(url, error_str, start_wall, browser_context):
+                    raise FailedToNavigateToUrl(
+                        url="<redacted>",
+                        error_message=f"{PROXY_POLICY_REFUSAL_MESSAGE} net::ERR_TUNNEL_CONNECTION_FAILED",
+                        nav_error_code="net::ERR_TUNNEL_CONNECTION_FAILED",
+                    ) from None
 
                 LOG.warning(
                     "Non-retriable navigation error, failing immediately",

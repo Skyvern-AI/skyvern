@@ -22,6 +22,7 @@ from skyvern.forge.sdk.settings_manager import SettingsManager
 from skyvern.forge.sdk.workflow.models.run_limits import MaxScreenshotScrolls
 from skyvern.schemas.docs.doc_strings import PROXY_LOCATION_DOC_STRING
 from skyvern.schemas.runs import ProxyLocationInput, _validate_browser_address
+from skyvern.utils.header_masking import mask_literal_header_values
 from skyvern.utils.prompt_truncation import EXTRACTION_GOAL_MAX_TOKENS
 from skyvern.utils.secret_headers import mask_header_values
 from skyvern.utils.token_counter import count_tokens
@@ -50,6 +51,16 @@ class TaskBase(BaseModel):
     )
     totp_verification_url: str | None = None
     totp_identifier: str | None = None
+    otp_request_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=255,
+        pattern=r"^otpr_[A-Za-z0-9_-]+$",
+        description=(
+            "Explicit request marker for strict run-bound OTP delivery. This field is accepted only "
+            "on the otp-bound run endpoint; omit it to retain legacy behavior."
+        ),
+    )
     navigation_goal: str | None = Field(
         default=None,
         description="The user's goal for the task.",
@@ -146,9 +157,13 @@ class TaskBase(BaseModel):
     def _mask_cdp_connect_headers(self, headers: dict[str, str] | None) -> dict[str, str] | None:
         return mask_header_values(headers)
 
+    @field_serializer("extra_http_headers")
+    def _mask_extra_http_headers(self, headers: dict[str, str] | None) -> dict[str, str] | None:
+        return mask_literal_header_values(headers)
+
 
 class TaskRequest(TaskBase):
-    task_type: Literal[TaskType.general, TaskType.validation, TaskType.action] | None = Field(
+    task_type: Literal[TaskType.general, TaskType.validation, TaskType.action] | None = Field(  # type: ignore[valid-type]
         default=TaskType.general,
         description="The type of the task",
         examples=[TaskType.general, TaskType.validation, TaskType.action],

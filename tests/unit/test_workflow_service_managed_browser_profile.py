@@ -1,21 +1,44 @@
 from __future__ import annotations
 
 import asyncio
+import io
+import zipfile
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta, tzinfo
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, TypedDict
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 import pytest_asyncio
+from azure.core.exceptions import ClientAuthenticationError
+from botocore.exceptions import ClientError
+from google.api_core.exceptions import Forbidden
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from skyvern.exceptions import BrowserSessionExpired, BrowserSessionStartupTimeout, MissingBrowserAddressError
+from skyvern.config import settings
+from skyvern.exceptions import (
+    BrowserSessionExpired,
+    BrowserSessionStartupTimeout,
+    MissingBrowserAddressError,
+    SkyvernException,
+)
 from skyvern.forge import app
 from skyvern.forge.agent import ForgeAgent
+from skyvern.forge.sdk.artifact.manager import ArtifactManager
+from skyvern.forge.sdk.artifact.storage.azure import AzureStorage
+from skyvern.forge.sdk.artifact.storage.base import BrowserProfileSnapshot
+from skyvern.forge.sdk.artifact.storage.browser_profile_archive import (
+    SEALED_PROFILE_SUFFIX,
+    ProfilePublicationConflict,
+    ProfilePublicationUnconfirmed,
+)
+from skyvern.forge.sdk.artifact.storage.gcs import GcsStorage
+from skyvern.forge.sdk.artifact.storage.local import LocalStorage
+from skyvern.forge.sdk.artifact.storage.s3 import S3Storage
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.db.agent_db import AgentDB
@@ -33,6 +56,7 @@ from skyvern.forge.sdk.db.models import (
 )
 from skyvern.forge.sdk.db.repositories import workflow_runs as workflow_runs_repository
 from skyvern.forge.sdk.db.repositories.workflow_runs import PrepareNextAttemptResult, WorkflowRunDispatchFinalization
+from skyvern.forge.sdk.encrypt.files import ArtifactDecryptionError
 from skyvern.forge.sdk.schemas.files import FileInfo
 from skyvern.forge.sdk.schemas.persistent_browser_sessions import EXTERNAL_CDP_BROWSER_VENDOR, BrowserSessionCloseReason
 from skyvern.forge.sdk.schemas.tasks import TaskRequest
@@ -56,9 +80,16 @@ from skyvern.forge.sdk.workflow.service import (
 from skyvern.schemas.browser_session_kind import BrowserSessionKind
 from skyvern.schemas.runs import ProxyLocation, ProxyLocationInput
 from skyvern.schemas.workflows import BlockStatus, WorkflowRetryPolicy
+from skyvern.webeye.browser_artifacts import BrowserArtifacts
 from skyvern.webeye.persistent_session_errors import BrowserSessionCreditAdmissionRefusal
 from skyvern.webeye.real_browser_manager import RealBrowserManager
 from tests.unit.force_stub_app import make_workflow_run_attempts_fake
+from tests.unit.forge.sdk.artifact.storage.test_helpers import (
+    ProfileTransport,
+    artifact_root,
+    install_cloud_profile_transport,
+    install_s3_profile_transport,
+)
 from tests.unit.scoped_asyncio import ScopedAsyncio
 
 
@@ -146,7 +177,7 @@ def _execute_workflow_run(status: WorkflowRunStatus) -> SimpleNamespace:
 
 def _browser_cleanup_result() -> WorkflowBrowserCleanupResult:
     browser_state = SimpleNamespace(
-        browser_artifacts=SimpleNamespace(browser_session_dir="/tmp/fake_profile"),
+        browser_artifacts=BrowserArtifacts(browser_session_dir="/tmp/fake_profile"),
         browser_context=SimpleNamespace(),
     )
     return WorkflowBrowserCleanupResult(
@@ -251,7 +282,11 @@ async def _run_execute_workflow(svc: WorkflowService, **kwargs: Any) -> SimpleNa
 
 
 def _mock_storage(monkeypatch: pytest.MonkeyPatch, *, legacy_dir: str | None) -> AsyncMock:
-    monkeypatch.setattr(app.STORAGE, "retrieve_browser_session", AsyncMock(return_value=legacy_dir))
+    monkeypatch.setattr(
+        app.STORAGE,
+        "retrieve_browser_session_snapshot",
+        AsyncMock(return_value=BrowserProfileSnapshot(legacy_dir) if legacy_dir else None),
+    )
     store = AsyncMock()
     monkeypatch.setattr(app.STORAGE, "store_browser_profile", store)
     return store
@@ -324,50 +359,235 @@ async def test_ensure_managed_browser_profile_skips_non_persist_workflow(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("backend", "has_plaintext"),
+    [
+        pytest.param("s3", False, id="sealed-denied-missing"),
+        pytest.param("s3", True, id="sealed-denied-plaintext"),
+        pytest.param("azure", True, id="azure-401-copy"),
+        pytest.param("azure", False, id="azure-401-missing"),
+        pytest.param("gcs", True, id="gcs-403-copy"),
+        pytest.param("gcs", False, id="gcs-403-missing"),
+        pytest.param("local", True, id="local-probe-copy"),
+        pytest.param("local", False, id="local-probe-missing"),
+    ],
+)
 async def test_ensure_managed_browser_profile_seeds_new_profile_from_legacy_archive(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, backend: str, has_plaintext: bool
 ) -> None:
-    profile = SimpleNamespace(browser_profile_id="bp_managed")
+    profile = SimpleNamespace(browser_profile_id="bp_managed", proxy_session_id=None, is_managed=True)
     get_or_create = AsyncMock(return_value=(profile, True))
     monkeypatch.setattr(app.DATABASE.browser_sessions, "get_or_create_managed_browser_profile", get_or_create)
-    store = _mock_storage(monkeypatch, legacy_dir="/tmp/legacy_session")
+    monkeypatch.setattr(settings, "TEMP_PATH", str(tmp_path))
+    monkeypatch.setattr(settings, "SKYVERN_ENCRYPT_BROWSER_PROFILES", False)
+    monkeypatch.setattr(app.DATABASE.browser_sessions, "hard_delete_browser_profile", AsyncMock())
+    cookie = b"legacy login"
+    if backend == "local":
+        local = LocalStorage()
+        root = tmp_path / "archives"
+        monkeypatch.setattr(settings, "BROWSER_SESSION_BASE_PATH", str(root))
+        source_dir = root / "o_test" / "wpid_test"
+        source_seal = source_dir.with_name(source_dir.name + SEALED_PROFILE_SUFFIX)
+        source_seal.parent.mkdir(parents=True)
+        source_seal.write_bytes(b"unreadable seal")
+        if has_plaintext:
+            (source_dir / "Default").mkdir(parents=True)
+            (source_dir / "Default" / "Cookies").write_bytes(cookie)
+        local_stat = local._profile_stat
 
-    await WorkflowService()._ensure_managed_browser_profile(
-        workflow=_workflow(),
-        workflow_run=_workflow_run(),
-        parameter_values={},
-    )
+        def local_probe(path: Path) -> object:
+            if path == source_seal:
+                raise PermissionError("sealed test archive is inaccessible")
+            return local_stat(path)
 
-    store.assert_awaited_once_with(
-        "o_test",
-        profile_id="bp_managed",
-        directory="/tmp/legacy_session",
-    )
+        monkeypatch.setattr(local, "_profile_stat", local_probe)
+        storage = local
+    else:
+        remote = {
+            "s3": S3Storage,
+            "azure": lambda: AzureStorage(account_name="teststorage", account_key="test-only"),
+            "gcs": GcsStorage,
+        }[backend]()
+        transport = ProfileTransport()
+        legacy, sealed = remote._workflow_session_uris("o_test", "wpid_test")
+        destination, _ = remote._profile_uris("o_test", profile.browser_profile_id)
+        if has_plaintext:
+            transport.objects[legacy] = ArtifactManager._build_zip({"Default/Cookies": cookie})
+            transport.objects[sealed] = b"unreadable seal"
+        original = transport.objects.copy()
 
+        def read_object(uri: str) -> bytes | None:
+            if uri != sealed:
+                return transport.objects.get(uri)
+            if backend == "azure":
+                denial = ClientAuthenticationError("test authentication failure")
+                denial.status_code = 401
+                raise denial
+            if backend == "gcs":
+                raise Forbidden("test authorization failure")
+            raise ClientError(
+                {"Error": {"Code": "AccessDenied"}, "ResponseMetadata": {"HTTPStatusCode": 403}}, "GetObject"
+            )
 
-@pytest.mark.asyncio
-async def test_ensure_managed_browser_profile_rolls_back_on_seed_failure(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    profile = SimpleNamespace(browser_profile_id="bp_managed")
-    monkeypatch.setattr(
-        app.DATABASE.browser_sessions,
-        "get_or_create_managed_browser_profile",
-        AsyncMock(return_value=(profile, True)),
-    )
-    hard_delete = AsyncMock()
-    monkeypatch.setattr(app.DATABASE.browser_sessions, "hard_delete_browser_profile", hard_delete)
-    monkeypatch.setattr(app.STORAGE, "retrieve_browser_session", AsyncMock(return_value="/tmp/legacy_session"))
-    monkeypatch.setattr(app.STORAGE, "store_browser_profile", AsyncMock(side_effect=RuntimeError("upload failed")))
+        if isinstance(remote, S3Storage):
 
+            async def read_s3(uri: str) -> bytes | None:
+                return read_object(uri)
+
+            monkeypatch.setattr(transport, "download_file", read_s3)
+            install_s3_profile_transport(remote, transport, monkeypatch)
+        else:
+            install_cloud_profile_transport(remote, transport, monkeypatch, read=read_object)
+        storage = remote
+
+    monkeypatch.setattr(app, "STORAGE", storage)
     result = await WorkflowService()._ensure_managed_browser_profile(
         workflow=_workflow(),
         workflow_run=_workflow_run(),
         parameter_values={},
     )
 
-    assert result is None
-    hard_delete.assert_awaited_once_with(profile_id="bp_managed", organization_id="o_test")
+    assert result == profile.browser_profile_id
+    if backend == "local":
+        saved = {path.relative_to(root).as_posix(): path.read_bytes() for path in root.rglob("*") if path.is_file()}
+        expected = {"o_test/wpid_test.zip.enc": b"unreadable seal"}
+        if has_plaintext:
+            expected["o_test/wpid_test/Default/Cookies"] = cookie
+            expected["o_test/profiles/bp_managed/Default/Cookies"] = cookie
+        assert saved == expected
+    else:
+        if has_plaintext:
+            with zipfile.ZipFile(io.BytesIO(transport.objects.pop(destination))) as bundle:
+                assert bundle.read("Default/Cookies") == cookie
+        assert transport.objects == original
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "upload",
+        "bad-tag",
+        "missing-root",
+        "protected-read",
+        "plaintext-read",
+        "conflict",
+        "causal-conflict",
+        "legacy-unconfirmed",
+        "protected-unconfirmed",
+    ],
+)
+async def test_ensure_managed_browser_profile_rolls_back_on_seed_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, failure: str
+) -> None:
+    organization_id, profile_id, workflow_id = "o_test", "bp_managed", "wpid_test"
+    profile = SimpleNamespace(browser_profile_id=profile_id)
+    rows: set[str] = set()
+
+    async def create(**_: object) -> tuple[SimpleNamespace, bool]:
+        created = profile_id not in rows
+        rows.add(profile_id)
+        return profile, created
+
+    async def delete(*, profile_id: str, organization_id: str) -> None:
+        rows.remove(profile_id)
+
+    monkeypatch.setattr(app.DATABASE.browser_sessions, "get_or_create_managed_browser_profile", create)
+    monkeypatch.setattr(app.DATABASE.browser_sessions, "hard_delete_browser_profile", delete)
+    monkeypatch.setattr(settings, "TEMP_PATH", str(tmp_path / "temp"))
+    monkeypatch.setattr(settings, "BROWSER_SESSION_BASE_PATH", str(tmp_path / "archives"))
+    monkeypatch.setattr(settings, "SKYVERN_ARTIFACT_ENCRYPTION_KEYS", (artifact_root(),))
+    protected_source = failure != "legacy-unconfirmed"
+    monkeypatch.setattr(settings, "SKYVERN_ENCRYPT_BROWSER_PROFILES", protected_source)
+    storage = LocalStorage()
+    source = tmp_path / "workflow-state"
+    source.mkdir()
+    (source / "Cookies").write_bytes(b"recoverable workflow login")
+    await storage.store_browser_session(organization_id, workflow_id, str(source))
+    archive = (
+        tmp_path
+        / "archives"
+        / organization_id
+        / (f"{workflow_id}.zip.enc" if protected_source else f"{workflow_id}/Cookies")
+    )
+    monkeypatch.setattr(settings, "SKYVERN_ENCRYPT_BROWSER_PROFILES", False)
+    monkeypatch.setattr(app, "STORAGE", storage)
+    store = storage.store_browser_profile
+    original_error = PermissionError("protected workflow archive read denied")
+    plaintext_error = PermissionError("plaintext workflow archive read denied")
+    conflict = ProfilePublicationConflict("competing sealed profile")
+    error: Exception = conflict if failure == "conflict" else OSError("legacy upload had a competing seal")
+    if failure.endswith("-unconfirmed"):
+        error = ProfilePublicationUnconfirmed("seal check timed out")
+    elif failure == "causal-conflict":
+        error.__cause__ = conflict
+
+    if failure == "bad-tag":
+        encrypted = archive.read_bytes()
+        archive.write_bytes(encrypted[:-1] + bytes([encrypted[-1] ^ 1]))
+    elif failure == "missing-root":
+        monkeypatch.setattr(settings, "SKYVERN_ARTIFACT_ENCRYPTION_KEYS", ())
+    elif failure in {"protected-read", "plaintext-read"}:
+        stat = storage._profile_stat
+
+        def refuse_protected_read(path: Path) -> object:
+            if path == archive:
+                raise original_error
+            if failure == "plaintext-read" and path == archive.with_name(workflow_id):
+                raise plaintext_error
+            return stat(path)
+
+        monkeypatch.setattr(storage, "_profile_stat", refuse_protected_read)
+    else:
+
+        async def publish(*args: object, **kwargs: object) -> None:
+            if failure == "upload":
+                raise OSError("upload failed")
+            await store(*args, **kwargs)
+            raise error
+
+        monkeypatch.setattr(storage, "store_browser_profile", publish)
+
+    svc = WorkflowService()
+
+    async def resolve() -> str | None:
+        return await svc._ensure_managed_browser_profile(
+            workflow=_workflow(), workflow_run=_workflow_run(), parameter_values={}
+        )
+
+    original = archive.read_bytes()
+    if failure == "upload":
+        assert await resolve() is None
+        assert not rows and not await storage.browser_profile_exists(organization_id, profile_id)
+    elif failure == "legacy-unconfirmed":
+        assert await resolve() is None and rows == {profile_id}
+        saved = await storage.retrieve_browser_profile_snapshot(organization_id, profile_id)
+        assert saved and not saved.encrypted and (Path(saved.directory) / "Cookies").read_bytes() == original
+        assert await resolve() == profile_id
+    elif failure in {"bad-tag", "missing-root", "protected-read"}:
+        exception = PermissionError if failure == "protected-read" else ArtifactDecryptionError
+        with pytest.raises(exception) as caught:
+            await storage.retrieve_browser_session_snapshot(organization_id, workflow_id)
+        if failure == "protected-read":
+            assert caught.value is original_error
+        assert await resolve() == profile_id and rows == {profile_id}
+        assert not await storage.browser_profile_exists(organization_id, profile_id)
+        assert await resolve() == profile_id
+    elif failure == "plaintext-read":
+        for _ in range(2):
+            with pytest.raises(PermissionError) as caught:
+                await resolve()
+            assert caught.value is plaintext_error
+            assert not rows and not await storage.browser_profile_exists(organization_id, profile_id)
+    else:
+        with pytest.raises(type(error)) as caught:
+            await resolve()
+        assert caught.value is error and rows == {profile_id}
+        winner = await storage.retrieve_browser_profile_snapshot(organization_id, profile_id)
+        assert winner is not None and winner.encrypted
+        assert (Path(winner.directory) / "Cookies").read_bytes() == b"recoverable workflow login"
+        assert await resolve() == profile_id
+    assert archive.read_bytes() == original
 
 
 @pytest.mark.asyncio
@@ -377,8 +597,8 @@ async def test_ensure_managed_browser_profile_does_not_seed_existing_profile(
     profile = SimpleNamespace(browser_profile_id="bp_managed")
     get_or_create = AsyncMock(return_value=(profile, False))
     monkeypatch.setattr(app.DATABASE.browser_sessions, "get_or_create_managed_browser_profile", get_or_create)
-    retrieve = AsyncMock(return_value="/tmp/legacy_session")
-    monkeypatch.setattr(app.STORAGE, "retrieve_browser_session", retrieve)
+    retrieve = AsyncMock(return_value=BrowserProfileSnapshot("/tmp/legacy_session"))
+    monkeypatch.setattr(app.STORAGE, "retrieve_browser_session_snapshot", retrieve)
     store = AsyncMock()
     monkeypatch.setattr(app.STORAGE, "store_browser_profile", store)
 
@@ -405,10 +625,17 @@ def test_legacy_storage_key_matches_managed_digest_for_keyed_workflow() -> None:
 async def test_auto_create_browser_session_for_human_interaction_loads_managed_profile(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    create_session = AsyncMock(return_value=SimpleNamespace(persistent_browser_session_id="pbs_test"))
+    create_session_calls: list[dict[str, Any]] = []
+
+    async def create_session(**kwargs: Any) -> SimpleNamespace:
+        create_session_calls.append(kwargs)
+        return SimpleNamespace(persistent_browser_session_id="pbs_test")
+
     monkeypatch.setattr(app.PERSISTENT_SESSIONS_MANAGER, "create_session", create_session)
     human_interaction = SimpleNamespace(block_type=BlockType.HUMAN_INTERACTION, timeout_seconds=60)
-    workflow = SimpleNamespace(workflow_definition=SimpleNamespace(blocks=[human_interaction]))
+    workflow = SimpleNamespace(
+        workflow_permanent_id="wpid_test", workflow_definition=SimpleNamespace(blocks=[human_interaction])
+    )
 
     browser_session = await WorkflowService().auto_create_browser_session_if_needed(
         "o_test",
@@ -417,17 +644,30 @@ async def test_auto_create_browser_session_for_human_interaction_loads_managed_p
     )
 
     assert browser_session.persistent_browser_session_id == "pbs_test"
-    create_session.assert_awaited_once_with(
-        organization_id="o_test",
-        timeout_minutes=61,
-        browser_profile_id="bp_managed",
-        profile_read_only=False,
-        proxy_location=None,
-        inherit_profile_proxy=True,
-        session_kind=BrowserSessionKind.workflow_run,
-        browser_settings=None,
-        created_for_workflow_run_id=None,
-    )
+    assert create_session_calls == [
+        {
+            "organization_id": "o_test",
+            "timeout_minutes": 61,
+            "browser_profile_id": "bp_managed",
+            "profile_read_only": False,
+            "proxy_location": None,
+            "inherit_profile_proxy": True,
+            "session_kind": BrowserSessionKind.workflow_run,
+            "browser_settings": None,
+            "created_for_workflow_run_id": None,
+            "workflow_permanent_id": "wpid_test",
+        }
+    ]
+    with (
+        skyvern_context.scoped(SkyvernContext(organization_id="o_test", otp_request_id="otpr_strict")),
+        pytest.raises(SkyvernException, match="human interaction"),
+    ):
+        await WorkflowService().auto_create_browser_session_if_needed(
+            "o_test",
+            workflow,
+            browser_profile_id="bp_managed",
+        )
+    assert len(create_session_calls) == 1
 
 
 @pytest.mark.asyncio
@@ -1566,35 +1806,60 @@ async def test_execute_workflow_rechecks_terminal_winner_before_healthy_writebac
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("capture_kind", ["ordinary", "known", "unknown"])
 async def test_execute_workflow_retries_write_back_when_pre_final_persist_fails(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capture_kind: str
 ) -> None:
     workflow = _execute_workflow()
     completed_run = _execute_workflow_run(WorkflowRunStatus.completed)
     order: list[str] = []
-    persist_calls = {"n": 0}
+    artifact = BrowserArtifacts(browser_session_dir=str(tmp_path))
+    if capture_kind == "known":
+        object.__setattr__(artifact, "_credential_profile_writer", "msedge")
 
     async def persist_side_effect(**_kwargs: object) -> None:
-        persist_calls["n"] += 1
-        if persist_calls["n"] == 1:
+        if capture_kind == "known":
+            order.append("store")
+        elif "store_fail" not in order:
             order.append("store_fail")
             raise RuntimeError("storage down")
-        order.append("store_retry")
+        else:
+            order.append("store_retry")
 
+    async def clean_browser(**_kwargs: object) -> WorkflowBrowserCleanupResult:
+        order.append("teardown")
+        result = _browser_cleanup_result()
+        assert result.browser_state is not None
+        result.browser_state.browser_artifacts = artifact
+        return result
+
+    async def save_capture(saved: BrowserArtifacts) -> None:
+        assert saved is artifact
+        order.append("capture")
+
+    async def finalize(**kwargs: Any) -> SimpleNamespace:
+        order.append("finalize")
+        kwargs["_on_terminal_write"](completed_run)
+        return completed_run
+
+    monkeypatch.setattr(service_module.settings, "TEMP_PATH", str(tmp_path))
     svc = WorkflowService()
     _patch_execute_workflow_deps(monkeypatch, svc, workflow, _execute_workflow_run(WorkflowRunStatus.running))
-    _patch_browser_cleanup(monkeypatch, svc, order)
-    monkeypatch.setattr(svc, "_persist_workflow_browser_session_if_needed", AsyncMock(side_effect=persist_side_effect))
-    _patch_finalize(monkeypatch, svc, order, completed_run)
+    monkeypatch.setattr(svc, "_clean_up_workflow_browser", clean_browser)
+    monkeypatch.setattr(svc, "_persist_workflow_browser_session_if_needed", persist_side_effect)
+    monkeypatch.setattr(svc, "_finalize_workflow_run_status", finalize)
     monkeypatch.setattr(svc, "persist_video_data", AsyncMock(side_effect=lambda *a, **k: order.append("video")))
     monkeypatch.setattr(svc, "execute_workflow_webhook", AsyncMock(side_effect=lambda *a, **k: order.append("webhook")))
 
-    result = await _run_execute_workflow(svc)
+    result = await _run_execute_workflow(
+        svc, **({"credential_profile_finalizer": save_capture} if capture_kind != "ordinary" else {})
+    )
 
     assert result is completed_run
-    # Sequential dependents remain blocked until the write-back retry has also completed.
-    assert order == ["teardown", "store_fail", "store_retry", "finalize", "video", "webhook"]
-    assert svc._persist_workflow_browser_session_if_needed.await_count == 2
+    if capture_kind == "known":
+        assert order == ["teardown", "finalize", "capture", "video", "store", "webhook"]
+    else:
+        assert order == ["teardown", "store_fail", "store_retry", "finalize", "video", "webhook"]
 
 
 @pytest.mark.asyncio

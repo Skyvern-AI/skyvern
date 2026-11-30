@@ -127,6 +127,8 @@ class ForgeApp:
 def create_forge_app() -> ForgeApp:
     """Create and initialize a ForgeApp instance with all services"""
     settings: Settings = SettingsManager.get_settings()
+    if settings.REQUIRE_INJECTED_PLATFORM_SECRETS and settings.AWS_CREDENTIAL_VAULT_REGION:
+        raise ValueError("The AWS credential vault requires runtime Secrets Manager access.")
 
     app = ForgeApp()
 
@@ -153,6 +155,11 @@ def create_forge_app() -> ForgeApp:
             secret_key=settings.ENCRYPTOR_AES_SECRET_KEY,
             salt=settings.ENCRYPTOR_AES_SALT,
             iv=settings.ENCRYPTOR_AES_IV,
+            v2_secret_key=settings.ENCRYPTOR_AES_SECRET_KEY_V2,
+            v2_salt=settings.ENCRYPTOR_AES_SALT_V2,
+            scoped_secret_key=settings.ENCRYPTOR_AES_SCOPED_SECRET_KEY,
+            write_scoped=settings.ENCRYPTOR_AES_WRITE_SCOPED,
+            write_version=settings.ENCRYPTOR_AES_WRITE_VERSION,
         )
 
     app.ARTIFACT_MANAGER = ArtifactManager()

@@ -82,6 +82,7 @@ class GoogleOAuthCredentialBase(BaseModel):
     state: str
     scopes_requested: list[str] = Field(default_factory=list)
     scopes_granted: list[str] = Field(default_factory=list)
+    initiating_user_id: str | None = Field(default=None, exclude=True, repr=False)
     created_at: datetime
     modified_at: datetime
 
@@ -139,11 +140,19 @@ class CreateGoogleOAuthAuthorizeRequest(BaseModel):
         "its identity so workflows referencing it continue to work without edits.",
     )
     set_account: bool = False
+    native_only: bool = Field(
+        default=False,
+        description="The connection is for an action that runs only on a native Google account, so it is not "
+        "redirected to the Connected account that new connections otherwise use.",
+    )
 
 
 class GoogleOAuthAuthorizeResponse(BaseModel):
     authorize_url: str
     state: str
+    credential_id: str = Field(
+        ..., description="The connection this sign-in creates or reconnects; only it can be this attempt's result."
+    )
 
 
 class CreateGoogleOAuthCallbackRequest(BaseModel):

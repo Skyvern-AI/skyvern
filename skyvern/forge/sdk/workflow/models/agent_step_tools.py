@@ -1,5 +1,5 @@
-"""The agent step's tool table, kept out of agent_step_loop: the loop imports Copilot's model resolver, which imports
-mcp_hooks, and mcp_hooks reads this table at load."""
+"""The agent step's tool table, kept out of agent_step_loop so Ember's tools and the agent-protocol route can read
+it without loading the loop."""
 
 from __future__ import annotations
 
@@ -89,9 +89,19 @@ AGENT_BLOCK_TOOLS: dict[BlockType, BlockTool | str] = {
         WebSearchBlockYAML,
         ("query", "num_results", "prompt", "json_schema"),
         tool_name="web_search",
-        description="Search the web. With prompt, and optionally json_schema, the results are read into an answer.",
+        description="Search the web for query. With prompt, and optionally json_schema, the results are read into an answer.",
     ),
-    BlockType.CODE: BlockTool(CodeBlockYAML, ("code",)),
+    BlockType.CODE: BlockTool(
+        CodeBlockYAML,
+        ("code",),
+        description="Run Python in a sandbox. `page` is this run's browser page (Playwright Page API), and "
+        "`await open_page(page, url)` opens another tab in it. `await page.context.request.get(url)` fetches a URL "
+        "with the page's cookies; it can't reach loopback or private hosts. `await response.body()` is its bytes. "
+        "`await read_run_file(name)` returns the bytes of one of this run's files (names from read_run_data). "
+        "`await publish_file(filename, data=<bytes> | text=<str> | folder={path: bytes or text})` saves a new run "
+        "file (folder= makes a ZIP) and returns its name and size. Imports: asyncio, datetime, html, json, re. "
+        "open() reads and writes only under /tmp. The code's local variables are the output.",
+    ),
     BlockType.TEXT_PROMPT: BlockTool(
         TextPromptBlockYAML,
         ("prompt", "json_schema"),
@@ -211,6 +221,7 @@ AGENT_BLOCK_TOOLS: dict[BlockType, BlockTool | str] = {
     BlockType.POWERBI_QUERY: "Power BI queries require a user-authorized connection and are not available in agent-step authoring.",
     BlockType.AGENT_STEP: "No recursion.",
     BlockType.INTEGRATION_ACTION: "Runs an existing integration block, which is offered as its own tool.",
+    BlockType.COMPUTER_USE: "Acts on the run's leased desktop machine, which an agent step does not hold.",
 }
 DEDICATED_BLOCK_TOOLS: dict[str, tuple[BlockType, BlockTool]] = {
     tool.tool_name: (block_type, tool)
@@ -264,8 +275,9 @@ ACTING_ACCOUNT_TOOL_NAMES: frozenset[str] = frozenset(
 ) | frozenset(name for name, (_, action) in CATALOG_ACTION_TOOLS.items() if action.acts)
 RUN_TOOL_DESCRIPTIONS: dict[str, str] = {
     "read_run_data": "Read what this run already has. Without name: the names of its workflow parameters, its "
-    "earlier blocks with their status, and its downloaded files. With name: that parameter's value, that block's "
-    "output and outcome, or that file's URL. Secret values are masked. With offset, a cut result from that "
+    "block outputs with their status, and its files; a null status marks a block output handed in from an earlier "
+    "run. With name: that parameter's value, that block's output and outcome (name a block by its label or its "
+    "<label>_output key), or that file's URL. Secret values are masked. With offset, a cut result from that "
     "character on.",
     "page_goto": "Open url in this run's browser.",
     "page_click": "Click the element prompt describes." + _NO_SECOND_AGENT,
@@ -281,9 +293,10 @@ FILES_DESCRIPTION = (
     "can upload them."
 )
 FINISH_DESCRIPTION = "Return this step's answer. The arguments are the answer."
+FAIL_DESCRIPTION = "End this step as failed. The block fails with reason as its failure reason."
 
 # Catalog action names are listed in CATALOG_TOOL_NAMES instead, a names-only copy checked here against the catalog.
-if {*DEDICATED_BLOCK_TOOLS, *RUN_BLOCK_TYPES, *RUN_TOOL_DESCRIPTIONS, "finish"} != AGENT_STEP_TOOL_NAMES:
+if {*DEDICATED_BLOCK_TOOLS, *RUN_BLOCK_TYPES, *RUN_TOOL_DESCRIPTIONS, "finish", "fail"} != AGENT_STEP_TOOL_NAMES:
     raise RuntimeError("AGENT_STEP_TOOL_NAMES must list exactly the agent step's tool table.")
 if (catalog_names := {*CATALOG_ACTION_TOOLS, *SAVED_BLOCK_ONLY_TOOLS}) != CATALOG_TOOL_NAMES or (
     CATALOG_TOOL_NAMES & AGENT_STEP_TOOL_NAMES
@@ -324,6 +337,7 @@ def tool_descriptions() -> dict[str, str]:
         **{name: action_description(entry, action) for name, (entry, action) in CATALOG_ACTION_TOOLS.items()},
         **RUN_TOOL_DESCRIPTIONS,
         "finish": FINISH_DESCRIPTION,
+        "fail": FAIL_DESCRIPTION,
     }
 
 

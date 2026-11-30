@@ -24,6 +24,7 @@ vi.mock("@/store/PageSlots", async (importOriginal) => ({
 vi.mock("@/hooks/useGoogleOAuthCredentials", async (importOriginal) => ({
   ...(await importOriginal<object>()),
   useGoogleOAuthCredentials: () => ({
+    isSuccess: true,
     credentials: [
       { id: "goc_1", state: "active", scopes_granted: ["gmail.readonly"] },
     ],
@@ -31,7 +32,7 @@ vi.mock("@/hooks/useGoogleOAuthCredentials", async (importOriginal) => ({
 }));
 vi.mock("@/hooks/useMicrosoftOAuthCredentials", async (importOriginal) => ({
   ...(await importOriginal<object>()),
-  useMicrosoftOAuthCredentials: () => ({ credentials: [] }),
+  useMicrosoftOAuthCredentials: () => ({ isSuccess: true, credentials: [] }),
 }));
 
 import {
@@ -93,6 +94,13 @@ describe("WorkflowNodeLibraryPanel apps", () => {
     id: "send_email",
     name: "Send email",
     description: "",
+    runsVia: "block:send_email",
+    inputs: { properties: { transport: { const: "gmail" } } },
+  };
+  const listLabels = {
+    id: "list_labels",
+    name: "List labels",
+    description: "",
     inputs: {},
   };
   beforeEach(() => {
@@ -110,13 +118,13 @@ describe("WorkflowNodeLibraryPanel apps", () => {
         status: "live",
         oauthProvider: "google",
         requiredScopes: ["gmail.readonly"],
-        actions: [sendEmail],
+        actions: [sendEmail, listLabels],
         triggers: [{ id: "new_email", name: "New email" }],
       },
     ];
   });
 
-  test("lists connected apps first and adds an action node from an expanded app", () => {
+  test("lists connected apps first and adds the block an app action runs", () => {
     const added: Array<Record<string, unknown>> = [];
     render(
       <WorkflowNodeLibraryPanel onNodeClick={(props) => added.push(props)} />,
@@ -126,23 +134,30 @@ describe("WorkflowNodeLibraryPanel apps", () => {
       "block-library-app-gmail",
       "block-library-app-outlook",
     ]);
-    expect(apps[0]?.textContent).toContain("Connected");
+    expect(apps[0]?.textContent).toContain("Account connected");
+    expect(apps[1]?.textContent).toContain("No account connected");
 
     fireEvent.click(screen.getByTestId("block-library-app-gmail"));
-    fireEvent.click(
-      screen.getByTestId("block-library-app-action-gmail-send_email"),
-    );
-    expect(added).toMatchObject([
-      {
-        nodeType: "integrationAction",
-        integrationAction: { integrationId: "gmail", actionId: "send_email" },
-      },
-    ]);
-
+    expect(added).toEqual([]);
     fireEvent.click(
       screen.getByTestId("block-library-app-trigger-gmail-new_email"),
     );
     expect(openPanes).toContain("triggers");
+
+    fireEvent.click(
+      screen.getByTestId("block-library-app-action-gmail-send_email"),
+    );
+    fireEvent.click(
+      screen.getByTestId("block-library-app-action-gmail-list_labels"),
+    );
+    expect(added).toMatchObject([
+      { nodeType: "sendEmail", data: { transport: "gmail" } },
+      {
+        nodeType: "integrationAction",
+        label: "gmail",
+        integrationAction: { integrationId: "gmail", actionId: "list_labels" },
+      },
+    ]);
   });
 
   test("search finds the action in every app next to the built-in block", () => {

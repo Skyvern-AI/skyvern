@@ -15,6 +15,7 @@ from skyvern.forge import app
 from skyvern.forge.sdk.cache import extraction_cache
 from skyvern.forge.sdk.db.datetime_utils import naive_utc_now, to_naive_utc
 from skyvern.forge.sdk.db.models import WorkflowRunAttemptModel
+from skyvern.forge.sdk.db.repositories.workflow_run_attempts import WorkflowRunAttemptSummary
 from skyvern.forge.sdk.db.repositories.workflow_runs import PrepareNextAttemptResult
 from skyvern.forge.sdk.workflow.models.workflow import Workflow, WorkflowRun, WorkflowRunStatus
 from skyvern.schemas.emails import GMAIL_ORGANIZE_UNCERTAIN_ERROR_CODE
@@ -26,6 +27,7 @@ from skyvern.services.webhook_delivery import (
     WEBHOOK_DELIVERY_MAX_RETRY_AFTER_SECONDS,
     WEBHOOK_DELIVERY_RETRY_BASE_DELAY_SECONDS,
 )
+from skyvern.utils.run_data_scrub import stored_text_matches
 
 LOG = structlog.get_logger()
 
@@ -204,7 +206,7 @@ def _attempt_from_record(record: AttemptRecord) -> WorkflowRunAttempt:
 def is_retry_pending(
     status: WorkflowRunStatus | RunStatus,
     finished_at: datetime | None,
-    latest_attempt: AttemptRecord,
+    latest_attempt: AttemptRecord | WorkflowRunAttemptSummary,
 ) -> bool:
     """Return the retry-pending state shared by detail and list responses."""
     if not status.is_final():
@@ -385,7 +387,8 @@ async def fail_run_without_attempt_row(
             exc_info=True,
         )
         if workflow_run is not None and (
-            workflow_run.status != WorkflowRunStatus.failed or workflow_run.failure_reason != failure_reason
+            workflow_run.status != WorkflowRunStatus.failed
+            or not stored_text_matches(workflow_run.failure_reason, failure_reason, workflow_run_id)
         ):
             workflow_run = None
     if workflow_run is not None and need_call_webhook:
@@ -603,6 +606,9 @@ async def on_terminal_transition(
         retry, decision_reason = evaluate_retry_policy(
             policy, status, error_codes, retries_used, worker_container_restarted=worker_container_restarted
         )
+        # A run a person may not retry is not retried automatically either: a new attempt would replay its effects.
+        if retry and await app.AGENT_FUNCTION.get_workflow_run_retry_refusal(workflow_run) is not None:
+            retry, decision_reason = False, "retry_refused"
         if retry:
             next_attempt_at = naive_utc_now() + timedelta(seconds=policy.delay_seconds)
             retry_decision = RETRY_DECISION_RETRY

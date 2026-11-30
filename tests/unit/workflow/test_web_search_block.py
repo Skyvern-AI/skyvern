@@ -8,6 +8,8 @@ import pytest
 from pydantic import ValidationError
 
 from skyvern.forge.sdk.api.llm.exceptions import InvalidLLMResponseFormat
+from skyvern.forge.sdk.artifact.models import ArtifactType
+from skyvern.forge.sdk.schemas.workflow_runs import WorkflowRunBlock
 from skyvern.forge.sdk.workflow import web_search_client
 from skyvern.forge.sdk.workflow.context_manager import WorkflowRunContext
 from skyvern.forge.sdk.workflow.models import block as block_module
@@ -16,6 +18,7 @@ from skyvern.forge.sdk.workflow.models.parameter import OutputParameter, Paramet
 from skyvern.forge.sdk.workflow.models.web_search_block import WebSearchBlock, WebSearchError
 from skyvern.forge.sdk.workflow.web_search_client import SearchResponse
 from skyvern.schemas.workflows import BlockStatus, WebSearchBlockYAML
+from skyvern.utils.secret_redaction import REDACTED_SECRET_PLACEHOLDER
 
 SCHEMA_ECHO = {
     "type": "object",
@@ -59,13 +62,9 @@ def test_search_outcome_error_codes_strip_whitespace(field_name: str) -> None:
     with pytest.raises(ValidationError, match="at most 100 characters"):
         WebSearchBlockYAML(label="search", query="q", prompt="Filter", **{field_name: " " + "C" * 101 + " "})
 
-
-def test_search_no_match_error_code_requires_prompt() -> None:
-    with pytest.raises(ValidationError, match="No Match Error Code requires a Prompt."):
-        WebSearchBlockYAML(label="search", query="q", no_match_error_code="NO_MATCH")
-
-    block = WebSearchBlockYAML(label="search", query="q", no_match_error_code="NO_MATCH", prompt="Filter")
-    assert block.no_match_error_code == "NO_MATCH"
+    if field_name == "no_match_error_code":
+        with pytest.raises(ValidationError, match="No Match Error Code requires a Prompt."):
+            WebSearchBlockYAML(label="search", query="q", no_match_error_code="NO_MATCH")
 
 
 @pytest.fixture
@@ -102,6 +101,18 @@ def search_setup(monkeypatch: pytest.MonkeyPatch) -> tuple[WebSearchBlock, Workf
     )
     monkeypatch.setattr(block_module.app.DATABASE.observer, "get_workflow_run_block", AsyncMock(return_value=None))
     return block, context, handler
+
+
+@pytest.fixture
+def stored_artifacts(monkeypatch: pytest.MonkeyPatch) -> list[tuple[ArtifactType, bytes]]:
+    stored: list[tuple[ArtifactType, bytes]] = []
+
+    async def store(workflow_run_block: WorkflowRunBlock, artifact_type: ArtifactType, data: bytes) -> str:
+        stored.append((artifact_type, data))
+        return "artifact-test"
+
+    monkeypatch.setattr(block_module.app.ARTIFACT_MANAGER, "create_workflow_run_block_artifact", store)
+    return stored
 
 
 @pytest.mark.asyncio
@@ -154,9 +165,15 @@ async def test_exa_search_keeps_pages_without_cached_content(
 @pytest.mark.asyncio
 async def test_search_retries_schema_echo_with_feedback(
     search_setup: tuple[WebSearchBlock, WorkflowRunContext, AsyncMock],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     block, context, handler = search_setup
     handler.side_effect = [SCHEMA_ECHO, {"llm_response": "No results matched."}]
+    monkeypatch.setattr(
+        block_module.app.ARTIFACT_MANAGER,
+        "create_workflow_run_block_artifact",
+        AsyncMock(side_effect=RuntimeError("storage unavailable")),
+    )
 
     result = await block.execute("workflow-run-test", "block-run-test", "org-test")
 
@@ -169,8 +186,10 @@ async def test_search_retries_schema_echo_with_feedback(
         "provider": "exa",
         "results": NORMALIZED_RESULTS,
         "total_count": 1,
+        "local_results": [],
+        "knowledge_graph": None,
+        "shopping_results": [],
         "prompt_output": "No results matched.",
-        "raw_response": {"pages": [PROVIDER_PAGE]},
     }
     assert context.values["search_output"] == output
     first, second = (call.kwargs["prompt"] for call in handler.await_args_list)
@@ -178,7 +197,16 @@ async def test_search_retries_schema_echo_with_feedback(
     assert prompt_block is not None
     failure = prompt_block._validate_response_against_json_schema(SCHEMA_ECHO)
     assert failure is not None
-    payload = json.dumps({"query": block.query, "results": NORMALIZED_RESULTS}, ensure_ascii=False)
+    payload = json.dumps(
+        {
+            "query": block.query,
+            "results": NORMALIZED_RESULTS,
+            "local_results": [],
+            "knowledge_graph": None,
+            "shopping_results": [],
+        },
+        ensure_ascii=False,
+    )
     schema_fence = "```json\n" + json.dumps(prompt_block.json_schema, indent=2) + "\n```"
     assert block.prompt is not None
     for prompt in (first, second):
@@ -295,6 +323,7 @@ async def test_search_rejects_invalid_schema_before_llm_call(
 )
 async def test_search_completes_with_validated_partial_results(
     search_setup: tuple[WebSearchBlock, WorkflowRunContext, AsyncMock],
+    stored_artifacts: list[tuple[ArtifactType, bytes]],
     monkeypatch: pytest.MonkeyPatch,
     second_page: Exception | dict[str, Any],
     num_results: int,
@@ -302,16 +331,46 @@ async def test_search_completes_with_validated_partial_results(
 ) -> None:
     original, context, handler = search_setup
     block = original.model_copy(update={"provider": "google", "num_results": num_results})
+    secret = 'Pässwörd"Säkret-4471'
+    context.secrets["secret_id_password"] = secret
     page = {
-        "search_metadata": {"status": "Success"},
+        "search_metadata": {
+            "status": "Success",
+            "json_endpoint": "https://serpapi.com/search.json?q=x&api_key=test-google-key",
+        },
         "organic_results": [
             {"link": f"https://unrelated.test/{index}", "title": "Result", "snippet": "Details"} for index in range(9)
         ],
         "serpapi_pagination": {"next": "https://serpapi.com/search.json?start=10"},
+        "local_results": {
+            "places": [
+                {
+                    "title": "Maple Street Bakery",
+                    "phone": "(555) 010-2233",
+                    "address": "12 Maple St",
+                    "rating": 4.6,
+                    "links": {"website": "https://maple-bakery.example.com/"},
+                },
+                {"title": "Rye House", "links": {"website": "javascript:alert(1)"}},
+            ]
+        },
+        "knowledge_graph": {
+            "title": "Maple Street Bakery",
+            "website": "ftp://maple-bakery.example.com/",
+            "description": f"A bakery. {secret}",
+        },
+        "shopping_results": [{"title": "Sourdough loaf", "price": "$7.50", "link": "https://shop.example.com/loaf"}],
+        "immersive_products": [{"title": "Rye loaf", "price": "$6.25", "serpapi_link": "https://serpapi.com/x"}],
     }
     monkeypatch.setattr(web_search_client.settings, "SERPAPI_API_KEY", "test-google-key")
     monkeypatch.setattr(web_search_client, "request", AsyncMock(side_effect=[page, second_page]))
-    handler.return_value = {"llm_response": "Partial results processed."}
+    prompts: list[str] = []
+
+    async def answer(prompt: str, **_: object) -> dict[str, str]:
+        prompts.append(prompt)
+        return {"llm_response": "Partial results processed."}
+
+    handler.side_effect = answer
 
     result = await block.execute("workflow-run-test", "block-run-test", "org-test")
 
@@ -324,8 +383,35 @@ async def test_search_completes_with_validated_partial_results(
         [11] if expected_count == 10 else []
     )
     assert output["prompt_output"] == "Partial results processed."
-    assert output["raw_response"]["pages"] == ([page, second_page] if isinstance(second_page, dict) else [page])
+    assert output["local_results"] == [
+        {
+            "title": "Maple Street Bakery",
+            "website": "https://maple-bakery.example.com/",
+            "phone": "(555) 010-2233",
+            "address": "12 Maple St",
+            "rating": 4.6,
+        },
+        {"title": "Rye House", "website": None, "phone": None, "address": None, "rating": None},
+    ]
+    assert output["knowledge_graph"]["website"] is None
+    assert output["knowledge_graph"]["description"] == "A bakery. *****"
+    assert [(item["price"], item["link"]) for item in output["shopping_results"]] == [
+        ("$7.50", "https://shop.example.com/loaf"),
+        ("$6.25", None),
+    ]
     assert context.values["search_output"] == output
+    (prompt,) = prompts
+    assert all(fact in prompt for fact in ("https://maple-bakery.example.com/", "(555) 010-2233", "$7.50"))
+    sent, _ = json.JSONDecoder().raw_decode(prompt, prompt.index('{"query"'))
+    assert sent["knowledge_graph"]["description"] == "A bakery. *****"
+    assert secret not in json.dumps(sent, ensure_ascii=False)
+    pages = [page, second_page] if isinstance(second_page, dict) else [page]
+    expected_body = json.loads(json.dumps({"pages": pages}).replace("test-google-key", REDACTED_SECRET_PLACEHOLDER))
+    expected_body["pages"][0]["knowledge_graph"]["description"] = "A bakery. *****"
+    ((artifact_type, body),) = stored_artifacts
+    assert artifact_type == ArtifactType.SEARCH_RESPONSE
+    assert json.loads(body) == expected_body
+    assert b"test-google-key" not in body
 
 
 @pytest.mark.asyncio
@@ -339,6 +425,9 @@ async def test_google_site_filter_refetches_off_site_page_at_most_twice(
         "search_metadata": {"status": "Success"},
         "organic_results": [{"link": "https://unrelated.test/a"}, {"link": "https://unrelated.test/b"}],
         "serpapi_pagination": {"next": "https://serpapi.com/search.json?start=10"},
+        "local_results": {"places": [{"title": "Off-site place", "links": {"website": "https://unrelated.test/"}}]},
+        "knowledge_graph": {"title": "Off-site panel"},
+        "shopping_results": [{"title": "Off-site product", "link": "https://unrelated.test/p"}],
     }
     request = AsyncMock(side_effect=[off_site_page] * 3)
     monkeypatch.setattr(web_search_client.settings, "SERPAPI_API_KEY", "test-google-key")
@@ -350,6 +439,7 @@ async def test_google_site_filter_refetches_off_site_page_at_most_twice(
     assert result.status == BlockStatus.completed
     output = result.output_parameter_value
     assert output["results"] == []
+    assert (output["local_results"], output["knowledge_graph"], output["shopping_results"]) == ([], None, [])
     assert request.await_count == 3
     assert all(call.args[1] == "google" for call in request.await_args_list)
     parameters = [parse_qs(urlsplit(call.args[2]).query) for call in request.await_args_list]
@@ -381,7 +471,9 @@ async def test_search_first_page_timeout_preserves_fallback(
         assert result.success is False
     else:
         assert result.status == BlockStatus.completed
-        assert result.output_parameter_value["provider"] == "exa"
+        output = result.output_parameter_value
+        assert output["provider"] == "exa"
+        assert (output["local_results"], output["knowledge_graph"], output["shopping_results"]) == ([], None, [])
         assert request.await_args_list[1].args[1] == "exa"
 
 
@@ -518,7 +610,16 @@ async def test_search_prompt_match_outcome(
     if not answer[1]:
         assert result.status == BlockStatus.completed
         assert result.success is True
-        assert set(output) == {"query", "provider", "results", "total_count", "prompt_output", "raw_response"}
+        assert list(output) == [
+            "query",
+            "provider",
+            "local_results",
+            "knowledge_graph",
+            "shopping_results",
+            "results",
+            "total_count",
+            "prompt_output",
+        ]
     else:
         assert result.status == BlockStatus.terminated
         assert result.success is False

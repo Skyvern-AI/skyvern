@@ -14,6 +14,7 @@ import { useHasCapability } from "@/store/PageSlots";
 import {
   GOOGLE_GMAIL_REQUIRED_SCOPES,
   GOOGLE_GMAIL_SEND_REQUIRED_SCOPES,
+  GOOGLE_REQUIRED_SCOPE_RULES,
 } from "@/util/googleScopes";
 
 const BROADCAST_CHANNEL_NAME = "skyvern:google-oauth-credentials";
@@ -87,6 +88,17 @@ export function credentialsWithActionFit(
   }));
 }
 
+// The Integrations page's account format: "Name (address)", one of them when they match or one is missing,
+// else "Unnamed account".
+export function oauthAccountLabel(credential: {
+  credential_name: string;
+  email_address?: string | null;
+}): string {
+  const { credential_name: name, email_address: email } = credential;
+  if (name && email && email !== name) return `${name} (${email})`;
+  return name || email || "Unnamed account";
+}
+
 export function isGoogleOAuthCredentialActive(
   credential: GoogleOAuthCredential,
 ): boolean {
@@ -100,8 +112,12 @@ export function hasGoogleOAuthCredentialScopes(
   credential: GoogleOAuthCredential,
   requiredScopes: readonly string[],
 ): boolean {
-  const granted = new Set(getGoogleOAuthCredentialScopesGranted(credential));
-  return requiredScopes.every((scope) => granted.has(scope));
+  const grantedScopes = getGoogleOAuthCredentialScopesGranted(credential);
+  const granted = new Set(grantedScopes);
+  return requiredScopes.every((scope) => {
+    const rule = GOOGLE_REQUIRED_SCOPE_RULES.get(scope);
+    return rule ? rule(grantedScopes) : granted.has(scope);
+  });
 }
 
 export function attemptedGoogleOAuthIntegrationScopes(
@@ -195,6 +211,7 @@ export function useGoogleOAuthCredentials({
     data: credentials,
     isLoading,
     isFetching,
+    isSuccess,
     error,
     refetch: refetchCredentials,
   } = useQuery<GoogleOAuthCredential[]>({
@@ -355,6 +372,7 @@ export function useGoogleOAuthCredentials({
     credentials: credentials ?? [],
     isLoading,
     isFetching,
+    isSuccess,
     error,
     refetchCredentials,
     startAuthorize: authorizeMutation.mutateAsync,

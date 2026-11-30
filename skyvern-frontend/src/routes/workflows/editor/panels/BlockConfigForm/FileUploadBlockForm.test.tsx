@@ -70,6 +70,19 @@ vi.mock("@/components/WorkflowBlockInputTextarea", () => ({
   ),
 }));
 
+vi.mock("@/routes/workflows/components/DriveFileCombobox", async () => {
+  const { WorkflowBlockInputTextarea } =
+    await import("@/components/WorkflowBlockInputTextarea");
+  return {
+    DriveFileInput: (props: {
+      name: string;
+      nodeId: string;
+      value: string;
+      onChange: (value: string) => void;
+    }) => <WorkflowBlockInputTextarea {...props} />,
+  };
+});
+
 vi.mock("@/routes/workflows/components/GoogleOAuthCredentialSelector", () => ({
   GoogleOAuthCredentialSelector: (props: {
     value: string;
@@ -326,7 +339,7 @@ describe("FileUploadBlockForm (SKY-9361)", () => {
     });
     render(<FileUploadBlockForm blockId="f1" />);
 
-    expect(screen.getByText("Storage Type")).toBeDefined();
+    expect(screen.getByText("Save files to")).toBeDefined();
     expect(screen.getByText("AWS Access Key ID")).toBeDefined();
     expect(screen.getByText("AWS Secret Access Key")).toBeDefined();
     expect(screen.getByText("S3 Bucket")).toBeDefined();
@@ -358,7 +371,7 @@ describe("FileUploadBlockForm (SKY-9361)", () => {
     });
     render(<FileUploadBlockForm blockId="f1" />);
 
-    expect(screen.getByText("Storage Type")).toBeDefined();
+    expect(screen.getByText("Save files to")).toBeDefined();
     expect(screen.getByText("Storage Account Name")).toBeDefined();
     expect(screen.getByText("Storage Account Key")).toBeDefined();
     expect(screen.getByText("Blob Container Name")).toBeDefined();
