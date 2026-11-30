@@ -69,6 +69,7 @@ def _conditional_block(
 class DummyContext:
     reject_platform_smtp_template_references = WorkflowRunContext.reject_platform_smtp_template_references
     agent_unmasked_platform_secret_ids = staticmethod(set)
+    login_identifier_secret_ids: frozenset[str] = frozenset()
 
     def __init__(self, workflow_run_id: str) -> None:
         self.blocks_metadata: dict[str, dict] = {}

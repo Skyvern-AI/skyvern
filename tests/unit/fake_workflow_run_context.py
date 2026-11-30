@@ -24,6 +24,7 @@ class FakeWorkflowRunContext:
     ) -> None:
         self.values = dict(values)
         self.secrets = secrets or {}
+        self.login_identifier_secret_ids: set[str] = set()
         self._platform_smtp_secret_ids: dict[str, str] = {}
         self.include_secrets_in_templates = include_secrets_in_templates
         self._blocks_metadata: dict[str, dict[str, Any]] = {

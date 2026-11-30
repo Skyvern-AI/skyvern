@@ -723,17 +723,35 @@ def test_a_split_credential_in_a_json_payload_registers_only_its_own_value() -> 
     }
 
 
-def test_a_split_credential_rendered_in_a_loop_registers_one_value() -> None:
-    ctx = _context_with_a_combined_credential()
+@pytest.mark.parametrize("also_a_secret_parameter", [False, True])
+def test_text_derived_from_a_login_username_reaches_the_model_unless_another_secret_holds_it(
+    also_a_secret_parameter: bool,
+) -> None:
+    username = "jdoe.user@example.com"
+    ctx = _make_workflow_run_context({"mfa_email": username, "login": {"username": username, "password": _SECRET}})
+    ctx.secrets.update({"placeholder_user": username, "placeholder_pass": _SECRET})
+    ctx.login_identifier_secret_ids.add("placeholder_user")
+    if also_a_secret_parameter:
+        ctx.secrets["placeholder_param"] = username
+    manager = WorkflowContextManager()
+    manager.workflow_run_contexts[ctx.workflow_run_id] = ctx
     block = TaskBlock(label="sign_in", output_parameter=_make_output_parameter(), title="sign in")
+    goal = (
+        "First: {{ mfa_email.split('@')[0][0] }}\n"
+        "Pick the matching option.\n"
+        "Last: {{ mfa_email.split('@')[0][-1] }}\n"
+        "Code {{ login.password|upper }} for {{ login.username }}"
+    )
 
-    for step in range(20):
-        ctx.values["current_value"] = f"item {step}"
-        block.render_templatable_field(
-            "navigation_goal", "Login with {{ cred.split(':')[1].strip() }} then process {{ current_value }}", ctx
-        )
+    rendered = block.render_templatable_field("navigation_goal", goal, ctx)
 
-    assert [value for value in ctx.secrets.values() if value != _CREDENTIAL] == ["hunter2x9"]
+    run_secrets = manager.get_secret_values_for_run(ctx.workflow_run_id, respect_artifact_redaction_flag=False)
+    redacted = redact_secrets_from_text(rendered, run_secrets)
+    hidden = REDACTED_SECRET_PLACEHOLDER
+    if also_a_secret_parameter:
+        assert redacted == f"First: {hidden}"
+    else:
+        assert redacted == f"First: j\nPick the matching option.\nLast: r\nCode {hidden} for {hidden}"
 
 
 def test_rendering_a_secret_in_a_loop_registers_a_bounded_set_of_values() -> None:
