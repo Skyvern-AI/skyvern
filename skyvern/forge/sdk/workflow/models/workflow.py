@@ -58,6 +58,7 @@ from skyvern.schemas.runs import (
     normalize_browser_type,
 )
 from skyvern.schemas.workflows import WorkflowRetryPolicy, WorkflowStatus
+from skyvern.utils.header_masking import mask_literal_header_values
 from skyvern.utils.secret_headers import mask_header_values
 from skyvern.utils.url_validators import validate_url
 
@@ -334,6 +335,10 @@ class Workflow(BaseModel):
     def _mask_cdp_connect_headers(self, headers: dict[str, str] | None) -> dict[str, str] | None:
         return mask_header_values(headers)
 
+    @field_serializer("extra_http_headers")
+    def _mask_extra_http_headers(self, headers: dict[str, str] | None) -> dict[str, str] | None:
+        return mask_literal_header_values(headers)
+
     # No return annotation: pydantic would publish it as the response schema in place of the model's fields.
     @model_serializer(mode="wrap")
     def _omit_uncomputed_fields(self, handler: SerializerFunctionWrapHandler):  # type: ignore[no-untyped-def]
@@ -456,6 +461,10 @@ class WorkflowRun(BaseModel):
     @field_serializer("cdp_connect_headers")
     def _mask_cdp_connect_headers(self, headers: dict[str, str] | None) -> dict[str, str] | None:
         return mask_header_values(headers)
+
+    @field_serializer("extra_http_headers")
+    def _mask_extra_http_headers(self, headers: dict[str, str] | None) -> dict[str, str] | None:
+        return mask_literal_header_values(headers)
 
     @field_serializer("status", when_used="json")
     def _serialize_status_for_reads(self, status: WorkflowRunStatus) -> WorkflowRunStatus:
@@ -694,6 +703,10 @@ class WorkflowRunResponseBase(BaseModel):
     @field_serializer("cdp_connect_headers")
     def _mask_cdp_connect_headers(self, headers: dict[str, str] | None) -> dict[str, str] | None:
         return mask_header_values(headers)
+
+    @field_serializer("extra_http_headers")
+    def _mask_extra_http_headers(self, headers: dict[str, str] | None) -> dict[str, str] | None:
+        return mask_literal_header_values(headers)
 
 
 class WorkflowRunWithWorkflowResponse(WorkflowRunResponseBase):

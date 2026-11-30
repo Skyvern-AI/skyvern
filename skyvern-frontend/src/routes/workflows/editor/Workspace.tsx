@@ -147,7 +147,11 @@ import {
   useWorkflowTitleStore,
 } from "@/store/WorkflowTitleStore";
 import { isMacPlatform } from "@/util/platform";
-import { parseHeaderJson } from "@/util/secretHeaders";
+import {
+  blankMaskedHeaderValues,
+  isMaskedHeaders,
+  parseHeaderJson,
+} from "@/util/secretHeaders";
 import { getJsonParseErrorDetail } from "@/util/jsonParseError";
 import { cn } from "@/util/utils";
 import { FlowRenderer, type FlowRendererProps } from "./FlowRenderer";
@@ -2366,6 +2370,32 @@ function Workspace({
 
     // Load the selected version into the main editor
     const settings = apiWorkflowToSettings(selectedVersion);
+    // Save resolves *** against the latest version, not the restored one, and rejects a *** the latest version
+    // does not have, so those values are blanked here.
+    const restoredHeaders = selectedVersion.extra_http_headers;
+    if (
+      selectedVersion.version !== workflow.version &&
+      restoredHeaders &&
+      isMaskedHeaders(restoredHeaders)
+    ) {
+      const latestNames = new Set(
+        Object.keys(workflow.extra_http_headers ?? {}),
+      );
+      const { headers, blankedNames } = blankMaskedHeaderValues(
+        restoredHeaders,
+        (name) => latestNames.has(name),
+      );
+      settings.extraHttpHeaders = JSON.stringify(headers);
+      toast({
+        title: "Hidden header values were not restored",
+        description:
+          "Extra HTTP headers shown as *** keep the latest version's values." +
+          (blankedNames.length > 0
+            ? ` Blank because the latest version does not have them: ${blankedNames.join(", ")}.`
+            : "") +
+          " Re-enter any that changed.",
+      });
+    }
 
     const elements = getElements(
       selectedVersion.workflow_definition?.blocks || [],

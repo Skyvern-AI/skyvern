@@ -3804,20 +3804,40 @@ def _normalized_canvas_for_proposal_restore(
     return normalized
 
 
-def proposal_workflow_fingerprint(workflow: Workflow) -> str:
+EMBER_PROPOSAL_HEADER_DIGEST_DOMAIN = b"skyvern.copilot_proposal_extra_http_headers.v1\0"
+
+
+def _proposal_fingerprint_data(workflow: Workflow, *, keyed_headers: bool) -> dict[str, Any]:
     data = workflow.model_dump(mode="json")
     if "extra_http_headers" in data:
-        data["extra_http_headers"] = data["extra_http_headers"] or None
+        # Serialization masks literal values, so a header-only rotation is hashed from the attribute. The fingerprint
+        # reaches clients, so the header map enters it as a keyed digest that cannot be checked against guesses.
+        headers = workflow.extra_http_headers or None
+        if keyed_headers and headers:
+            message = EMBER_PROPOSAL_HEADER_DIGEST_DOMAIN + json.dumps(headers, sort_keys=True).encode()
+            data["extra_http_headers"] = hmac.new(
+                skyvern_settings.SECRET_KEY.encode(), message, hashlib.sha256
+            ).hexdigest()
+        else:
+            data["extra_http_headers"] = headers
     if "cdp_connect_headers" in data:
         data["cdp_connect_headers"] = None
-    return workflow_content_fingerprint(data)
+    return data
+
+
+def proposal_workflow_fingerprint(workflow: Workflow) -> str:
+    return workflow_content_fingerprint(_proposal_fingerprint_data(workflow, keyed_headers=True))
 
 
 def proposal_workflow_fingerprint_matches(workflow: Workflow, fingerprint: str) -> bool:
-    # Current fingerprints exclude CDP maps because serialization masks them, but include literal extra HTTP headers.
-    # Legacy fingerprints hashed both serialized header maps and remain valid.
-    return fingerprint == proposal_workflow_fingerprint(workflow) or fingerprint == workflow_content_fingerprint(
-        workflow.model_dump(mode="json")
+    # Fingerprints stored before the keyed digest hashed raw extra HTTP headers, without or with the masked CDP map.
+    legacy = workflow.model_dump(mode="json")
+    if "extra_http_headers" in legacy:
+        legacy["extra_http_headers"] = workflow.extra_http_headers
+    return fingerprint in (
+        proposal_workflow_fingerprint(workflow),
+        workflow_content_fingerprint(_proposal_fingerprint_data(workflow, keyed_headers=False)),
+        workflow_content_fingerprint(legacy),
     )
 
 

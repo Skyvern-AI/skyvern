@@ -1,7 +1,6 @@
 import base64
 import json
 import os
-import re
 from copy import deepcopy
 from typing import Any, NoReturn
 
@@ -14,6 +13,7 @@ from skyvern.config import settings
 from skyvern.exceptions import SkyvernHTTPException
 from skyvern.forge.sdk.encrypt.bootstrap import validate_aes_v2_material
 from skyvern.schemas.workflows import BlockType, _has_jinja_syntax
+from skyvern.utils.templating import is_full_template_reference
 
 SENSITIVE_DESTINATION_FIELDS: frozenset[str] = frozenset(
     {
@@ -307,22 +307,6 @@ def is_encrypted_secret(value: str | None) -> bool:
     # Match the whole encrypted-secret namespace, not just the current method, so no sentinel
     # (including an older method) is ever re-encrypted; decrypt still accepts only the current method.
     return isinstance(value, str) and value.startswith(ENCRYPTED_SECRET_PREFIX)
-
-
-# Only a bare parameter reference may skip encryption. Arbitrary Jinja expressions
-# (e.g. "{{ 7*7 }}") are treated as literals: encrypted at rest and never rendered,
-# because rendering would corrupt a password that merely looks like a template.
-_FULL_TEMPLATE_REFERENCE_RE = re.compile(r"\s*\{\{\s*[A-Za-z_][A-Za-z0-9_]*\s*\}\}\s*")
-
-
-def is_full_template_reference(value: str | None) -> bool:
-    """True when the whole value is a single parameter reference (e.g. "{{ my_secret_param }}").
-
-    Used for secret fields where only a real parameter reference may skip encryption:
-    a literal password that merely CONTAINS Jinja-looking characters must still be
-    encrypted, and must never be rendered as a template.
-    """
-    return isinstance(value, str) and bool(_FULL_TEMPLATE_REFERENCE_RE.fullmatch(value))
 
 
 def encryption_available() -> bool:

@@ -1736,6 +1736,9 @@ def inputs_only_read_by_deleted_block(label: str, stored_yaml: str, saved: Workf
         if not candidates:
             return []
         scan = saved.model_dump(mode="json", include={"workflow_definition", *_CANONICAL_WORKFLOW_SETTING_FIELDS})
+        # The serializer masks header values, which can reference inputs.
+        scan["extra_http_headers"] = saved.extra_http_headers
+        scan["cdp_connect_headers"] = saved.cdp_connect_headers
         candidates &= declared_workflow_parameter_keys(scan)
         for parameter in scan["workflow_definition"]["parameters"]:
             if parameter.get("key") in candidates:

@@ -5924,7 +5924,7 @@ async def run_workflow_legacy(
         "| Parameter **key** | The `key` of any workflow parameter definition associated with the run |\n"
         "| Parameter **description** | The `description` of any workflow parameter definition |\n"
         "| Run parameter **value** | The actual value supplied for any parameter when the run was created |\n"
-        "| `extra_http_headers` | Extra HTTP headers attached to the run (searched as raw JSON text) |\n"
+        "| `extra_http_headers` | Extra HTTP headers attached to the run (header names, and values that are a bare `{{ parameter }}` reference) |\n"
         "| `webhook_callback_url` | The webhook URL the run posts its result to |\n\n"
         "Soft-deleted parameter definitions are excluded from key/description matching. "
         "A run is returned if **any** of the fields above contain the search term.\n\n"
@@ -6029,7 +6029,7 @@ async def get_workflow_runs(
     - `workflow_permanent_id` and the workflow **title**
     - Parameter **key** and **description** from workflow parameter definitions (soft-deleted parameters excluded)
     - Run parameter **value** — the actual value supplied when the run was created
-    - `extra_http_headers` — searched as raw JSON text
+    - `extra_http_headers` — header names, and values that are a bare `{{ parameter }}` reference
     - `webhook_callback_url` — the webhook URL the run posts its result to
 
     A **complete** `browser_profile_id`, `browser_session_id` or credential ID matches the run that used

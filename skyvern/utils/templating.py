@@ -7,6 +7,20 @@ from typing import Any, Callable
 from jinja2 import StrictUndefined, UndefinedError, meta, nodes
 from jinja2.sandbox import SandboxedEnvironment
 
+# A whole value that is one bare parameter reference. Arbitrary Jinja expressions (e.g. "{{ 7*7 }}") do not match,
+# so a secret that merely looks like a template is treated as a literal and never rendered.
+_FULL_TEMPLATE_REFERENCE_RE = re.compile(r"\s*\{\{\s*[A-Za-z_][A-Za-z0-9_]*\s*\}\}\s*")
+
+
+def is_full_template_reference(value: str | None) -> bool:
+    """True when the whole value is a single parameter reference (e.g. "{{ my_secret_param }}").
+
+    Used for secret fields where only a real parameter reference may skip encryption:
+    a literal password that merely CONTAINS Jinja-looking characters must still be
+    encrypted, and must never be rendered as a template.
+    """
+    return isinstance(value, str) and bool(_FULL_TEMPLATE_REFERENCE_RE.fullmatch(value))
+
 
 class Constants:
     MissingVariablePattern = var_pattern = r"\{\{\s*([a-zA-Z_][a-zA-Z0-9_.\[\]'\"]*)\s*\}\}"

@@ -2738,7 +2738,9 @@ async def test_run_input_search_arms_match_only_what_the_list_route_grants(sqlit
     inputs_only = RunInputSearchAccess(run_inputs=True)
     definition_only = RunInputSearchAccess(agent_definition=True)
     assert await matches_with(inputs_only, "pv-44") == found
-    assert await matches_with(inputs_only, "hdr-value") == found
+    # Responses show a literal header value as ***, so search matches the header name and never the value.
+    assert await matches_with(inputs_only, "hdr-value") == (set(), set())
+    assert await matches_with(inputs_only, "api-tok") == found
     assert await matches_with(inputs_only, "member_num") == (set(), set())
     assert await matches_with(definition_only, "member_num") == found
     assert await matches_with(definition_only, "pv-44") == (set(), set())

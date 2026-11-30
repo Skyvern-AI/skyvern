@@ -12,7 +12,8 @@ def mask_header_values(headers: dict[str, str] | None) -> dict[str, str] | None:
     """
     if not headers:
         return headers
-    return {k: SECRET_HEADER_MASK for k in headers}
+    # An empty value hides nothing, and masking it would make a header left blank on purpose look saved.
+    return {k: "" if v == "" else SECRET_HEADER_MASK for k, v in headers.items()}
 
 
 def merge_masked_headers(

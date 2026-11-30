@@ -203,12 +203,33 @@ async def test_prepare_workflow_webhook_builds_request_without_delivery(
     webhook_service: tuple[WorkflowService, AsyncMock, AsyncMock],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    svc, _build_response, _update_run = webhook_service
+    svc, build_response, _update_run = webhook_service
     deliver = AsyncMock()
     monkeypatch.setattr(service_module, "deliver_webhook_with_retries", deliver)
+    now = datetime.now(UTC)
+    build_response.return_value = WorkflowRunResponseBase(
+        workflow_id="wpid_abc",
+        workflow_run_id="wr_abc",
+        status=WorkflowRunStatus.completed,
+        created_at=now,
+        modified_at=now,
+        parameters={},
+        extra_http_headers={"X-Api-Key": "synthetic-header-value", "X-Route": "{{ route }}"},
+    )
+    signed: list[dict] = []
+    monkeypatch.setattr(
+        service_module,
+        "generate_skyvern_webhook_signature",
+        lambda payload, api_key: (
+            signed.append(payload)
+            or SimpleNamespace(headers={"x-skyvern-signature": "sig"}, signed_payload='{"signed":true}')
+        ),
+    )
 
     webhook = await svc.prepare_workflow_webhook(_workflow_run())
 
+    (payload,) = signed
+    assert payload["extra_http_headers"] == {"X-Api-Key": "***", "X-Route": "{{ route }}"}
     assert webhook is not None
     assert webhook.workflow_id == "w_abc"
     assert webhook.workflow_run_id == "wr_abc"

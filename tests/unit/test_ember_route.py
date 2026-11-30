@@ -6059,6 +6059,7 @@ async def test_proposal_header_secrets_stay_server_side_across_endpoints(
             response = await client.post("/chat", json=request, headers={"x-api-key": "synthetic-test-key"})
             assert response.status_code == 200, response.text
             assert b"synthetic-secret" not in response.content
+            assert b"synthetic-visible-http" not in response.content
             frames = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
             proposals = [frame.get("updated_workflow") or frame.get("workflow") for frame in frames]
             proposals = [proposal for proposal in proposals if proposal is not None]
@@ -6069,6 +6070,7 @@ async def test_proposal_header_secrets_stay_server_side_across_endpoints(
             history = await client.get("/history", params={"workflow_copilot_chat_id": "chat-1"})
             assert history.status_code == 200, history.text
             assert b"synthetic-secret" not in history.content
+            assert b"synthetic-visible-http" not in history.content
             visible = history.json()["proposed_workflow"]
             visible_yaml = yaml.safe_load(visible["_copilot_yaml"])
             assert visible_yaml["cdp_connect_headers"] == {"x-api-key": "***"}
@@ -6083,7 +6085,9 @@ async def test_proposal_header_secrets_stay_server_side_across_endpoints(
         accepted = await client.post("/accept", json={"workflow_copilot_chat_id": "chat-1"})
         assert accepted.status_code == 200, accepted.text
         assert b"synthetic-secret" not in accepted.content
-        assert save.await_args.kwargs["request"].cdp_connect_headers == {"x-api-key": "synthetic-secret"}
+        saved_request = save.await_args.kwargs["request"]
+        assert saved_request.cdp_connect_headers == {"x-api-key": "synthetic-secret"}
+        assert saved_request.extra_http_headers == {"X-Test": "synthetic-visible-http"}
 
 
 @pytest.mark.parametrize("yaml_case", ["headers", "malformed", "no_headers"])
@@ -9436,8 +9440,11 @@ def test_an_out_of_band_rename_does_not_forfeit_canonical_ownership() -> None:
 async def test_rolling_back_an_interrupted_turn_keeps_a_rename_that_landed_during_it(
     monkeypatch: pytest.MonkeyPatch, snapshot_title: str
 ) -> None:
-    pre_turn = _make_ember_workflow(snapshot_title, _NOW)
-    current = _make_ember_workflow("Download Vendor Invoices", _NOW + timedelta(seconds=5))
+    headers = {"X-Api-Key": "synthetic-live-key", "X-Org": "{{ org_id }}"}
+    pre_turn = _make_ember_workflow(snapshot_title, _NOW).model_copy(update={"extra_http_headers": headers})
+    current = _make_ember_workflow("Download Vendor Invoices", _NOW + timedelta(seconds=5)).model_copy(
+        update={"extra_http_headers": headers}
+    )
     chat = SimpleNamespace(workflow_copilot_chat_id="chat-1", workflow_permanent_id="wpid-1", proposed_workflow=None)
     monkeypatch.setattr(
         app.DATABASE, "workflows", SimpleNamespace(get_workflow_by_permanent_id=AsyncMock(return_value=current))
@@ -9450,7 +9457,11 @@ async def test_rolling_back_an_interrupted_turn_keeps_a_rename_that_landed_durin
             update_ember_chat=AsyncMock(),
         ),
     )
-    update = AsyncMock()
+    restored: dict[str, Any] = {}
+
+    async def update(**kwargs: Any) -> None:
+        restored.update(kwargs)
+
     monkeypatch.setattr(
         app,
         "WORKFLOW_SERVICE",
@@ -9468,7 +9479,8 @@ async def test_rolling_back_an_interrupted_turn_keeps_a_rename_that_landed_durin
 
     assert await ember_route._restore_canonical_after_interrupted_turn(chat, "org-1", entry) is True
 
-    assert update.await_args.kwargs["title"] == "Download Vendor Invoices"
+    assert restored["title"] == "Download Vendor Invoices"
+    assert restored["extra_http_headers"] == headers
 
 
 @pytest.mark.asyncio

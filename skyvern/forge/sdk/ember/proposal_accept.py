@@ -96,6 +96,8 @@ async def _resolve_proposal_for_accept(
         resolved.update(yaml_request.model_dump(exclude_unset=True))
         if "cdp_connect_headers" in yaml_request.model_fields_set:
             resolved["cdp_connect_headers"] = yaml_request.cdp_connect_headers
+        if "extra_http_headers" in yaml_request.model_fields_set:
+            resolved["extra_http_headers"] = yaml_request.extra_http_headers
         yaml_request = WorkflowCreateYAMLRequest.model_validate(resolved)
 
     return yaml_request

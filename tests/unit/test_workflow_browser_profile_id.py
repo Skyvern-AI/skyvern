@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import pickle
 from collections.abc import Generator
 from datetime import datetime, timezone
@@ -110,18 +111,53 @@ async def test_create_workflow_from_request_allows_unchanged_legacy_webhook_url(
     assert result is updated_workflow
 
 
-def test_workflow_create_yaml_request_masks_cdp_connect_headers_on_dump() -> None:
+_RAW_HEADERS = {
+    "x-api-key": "secret",
+    "authorization": "Bearer {{ token }}",
+    "x-route": "{{ mfa_email }}",
+    "x-mixed": "abc{{ x }}",
+    "x-pair": "{{ a }}{{ b }}",
+    "x-quoted": "{{ 'secret' }}",
+    "x-statement": "{% set t = 'secret' %}{{ t }}",
+    "x-number": "{{ 123456789 }}",
+    "x-expression": "{{ 7*7 }}",
+    "x-filter": "{{ x | default(1234) }}",
+    "x-blank": "",
+}
+
+
+@pytest.mark.parametrize(
+    ("field_name", "expected"),
+    [
+        ("cdp_connect_headers", {**dict.fromkeys(_RAW_HEADERS, "***"), "x-blank": ""}),
+        (
+            "extra_http_headers",
+            {
+                "x-api-key": "***",
+                "authorization": "***",
+                "x-route": "{{ mfa_email }}",
+                "x-mixed": "***",
+                "x-pair": "***",
+                "x-quoted": "***",
+                "x-statement": "***",
+                "x-number": "***",
+                "x-expression": "***",
+                "x-filter": "***",
+                "x-blank": "",
+            },
+        ),
+    ],
+)
+def test_workflow_create_yaml_request_masks_secret_headers_on_dump(field_name: str, expected: dict[str, str]) -> None:
     request = WorkflowCreateYAMLRequest(
         title="test",
         workflow_definition=WorkflowDefinitionYAML(parameters=[], blocks=[]),
-        cdp_connect_headers={"x-api-key": "secret", "authorization": "Bearer secret"},
+        **{field_name: dict(_RAW_HEADERS)},
     )
 
-    assert request.cdp_connect_headers == {"x-api-key": "secret", "authorization": "Bearer secret"}
-    assert request.model_dump()["cdp_connect_headers"] == {
-        "x-api-key": "***",
-        "authorization": "***",
-    }
+    assert getattr(request, field_name) == _RAW_HEADERS
+    assert request.model_dump()[field_name] == expected
+    assert json.loads(request.model_dump_json())[field_name] == expected
 
 
 @pytest.mark.asyncio
