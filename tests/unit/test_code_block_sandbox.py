@@ -3159,6 +3159,7 @@ class TestCodeBlockMagicLink:
     @pytest.mark.usefixtures("public_dns")
     async def test_polls_for_a_link_and_navigates_once_without_filling(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from skyvern.forge.sdk.schemas.totp_codes import OTPType
+        from skyvern.forge.sdk.workflow.models import block as block_module
         from skyvern.forge.sdk.workflow.models.block import _bind_code_block_magic_link
         from skyvern.services.otp_service import OTPValue
 
@@ -3169,7 +3170,18 @@ class TestCodeBlockMagicLink:
         navigations: list[str] = []
         fills: list[object] = []
 
-        page = _fake_code_block_page(navigations=navigations, fills=fills)
+        raw_page = _fake_code_block_page(navigations=navigations, fills=fills)
+        raw_context = MagicMock()
+        raw_page.context = raw_context
+        page = RecordingPage(raw_page, strategy_aware_typing=True)
+        browser_contexts: list[object] = []
+        original_navigate = block_module.navigate_with_retry
+
+        async def capture_navigation(**kwargs: Any) -> Any:
+            browser_contexts.append(kwargs["browser_context"])
+            return await original_navigate(**kwargs)
+
+        monkeypatch.setattr(block_module, "navigate_with_retry", capture_navigation)
 
         magic_link = _bind_code_block_magic_link(_CREDENTIAL_KEY, _ORG_ID, _WORKFLOW_RUN_ID)
         await magic_link(page)
@@ -3178,6 +3190,7 @@ class TestCodeBlockMagicLink:
         assert captured["task_url"] == page.url
         assert navigations == [link]
         assert fills == []
+        assert browser_contexts == [raw_context]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
