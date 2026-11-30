@@ -71,6 +71,8 @@ class ArtifactType(StrEnum):
     # Task archive: one ZIP per task containing task-level cleanup artifacts (HAR, console log, trace, final screenshot)
     TASK_ARCHIVE = "task_archive"
 
+    SEARCH_RESPONSE = "search_response"
+
     # Files downloaded by the browser during a run (stored in the uploads bucket, not the artifacts bucket).
     DOWNLOAD = "download"
 

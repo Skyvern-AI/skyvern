@@ -59,6 +59,7 @@ REDACTABLE_TEXT_ARTIFACT_TYPES: frozenset[ArtifactType] = frozenset(
         ArtifactType.SKYVERN_LOG,
         ArtifactType.SKYVERN_LOG_RAW,
         ArtifactType.HASHED_HREF_MAP,
+        ArtifactType.SEARCH_RESPONSE,
     }
 )
 

@@ -89,7 +89,7 @@ AGENT_BLOCK_TOOLS: dict[BlockType, BlockTool | str] = {
         WebSearchBlockYAML,
         ("query", "num_results", "prompt", "json_schema"),
         tool_name="web_search",
-        description="Search the web. With prompt, and optionally json_schema, the results are read into an answer.",
+        description="Search the web for query. With prompt, and optionally json_schema, the results are read into an answer.",
     ),
     BlockType.CODE: BlockTool(
         CodeBlockYAML,
