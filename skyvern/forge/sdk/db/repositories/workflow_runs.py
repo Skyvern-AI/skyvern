@@ -43,7 +43,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import aliased, load_only, undefer
 from sqlalchemy.sql.compiler import SQLCompiler
+from sqlalchemy.sql.functions import FunctionElement
 from sqlalchemy.sql.selectable import CompoundSelect, Join
+from sqlalchemy.types import Boolean
 
 from skyvern.exceptions import (
     InvalidWorkflowParameter,
@@ -412,6 +414,41 @@ class _AncestryJoin(Join):
 def _compile_ancestry_join(element: _AncestryJoin, compiler: SQLCompiler, **kwargs: Any) -> str:
     # SQLite only preserves loop order for CROSS JOIN, including when parent-id statistics are sparse.
     return compiler.visit_join(element, **kwargs).replace(" JOIN ", " CROSS JOIN ", 1)
+
+
+class _HeaderSearchMatch(FunctionElement[bool]):
+    """A header name, or a value that is one bare parameter reference, matches the LIKE pattern."""
+
+    type = Boolean()
+    inherit_cache = True
+
+
+@compiles(_HeaderSearchMatch)
+def _compile_header_search_match(element: _HeaderSearchMatch, compiler: SQLCompiler, **kwargs: Any) -> str:
+    headers, pattern = (compiler.process(clause, **kwargs) for clause in element.clauses)
+    # Rows may hold a JSON null rather than SQL NULL, which json_each_text rejects. The regex mirrors
+    # _FULL_TEMPLATE_REFERENCE_RE in skyvern/utils/templating.py.
+    return (
+        f"EXISTS (SELECT 1 FROM json_each_text(CASE WHEN json_typeof({headers}) = 'object' THEN {headers} "
+        f"ELSE '{{}}'::json END) AS header WHERE header.key ILIKE {pattern} ESCAPE '/' OR "
+        f"(header.value ~ '^\\s*\\{{\\{{\\s*[A-Za-z_][A-Za-z0-9_]*\\s*\\}}\\}}\\s*$' "
+        f"AND header.value ILIKE {pattern} ESCAPE '/'))"
+    )
+
+
+@compiles(_HeaderSearchMatch, "sqlite")
+def _compile_header_search_match_sqlite(element: _HeaderSearchMatch, compiler: SQLCompiler, **kwargs: Any) -> str:
+    # SQLite has no regex operator, so only header names match.
+    headers, pattern = (compiler.process(clause, **kwargs) for clause in element.clauses)
+    return (
+        f"EXISTS (SELECT 1 FROM json_each(CASE WHEN json_type({headers}) = 'object' THEN {headers} ELSE '{{}}' END) "
+        f"AS header WHERE header.key LIKE {pattern} ESCAPE '/')"
+    )
+
+
+def _contains_pattern(search_key: str) -> str:
+    escaped = search_key.replace("/", "//").replace("%", "/%").replace("_", "/_")
+    return f"%{escaped}%"
 
 
 def _bounded_interim_outputs(outputs: Sequence[WorkflowRunOutputParameterModel]) -> dict[str, Any]:
@@ -3546,10 +3583,9 @@ class WorkflowRunsRepository(BaseRepository):
             .where(WorkflowRunParameterModel.workflow_run_id == workflow_run_id_col)
             .where(WorkflowRunParameterModel.value.icontains(search_key, autoescape=True))
         )
-        # Match extra HTTP headers (cast JSON to text for search, skip NULLs).
         extra_headers_match = and_(
             extra_http_headers_col.isnot(None),
-            func.cast(extra_http_headers_col, Text()).icontains(search_key, autoescape=True),
+            _HeaderSearchMatch(extra_http_headers_col, bindparam(None, _contains_pattern(search_key), Text())),
         )
         access = RUN_INPUT_SEARCH_ACCESS.get()
         return [

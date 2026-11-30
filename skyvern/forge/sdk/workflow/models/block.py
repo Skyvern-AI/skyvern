@@ -406,7 +406,6 @@ from skyvern.forge.sdk.workflow.secret_encryption import (
     SENSITIVE_SEND_EMAIL_FIELDS,
     decrypt_secret_field_value,
     is_encrypted_secret,
-    is_full_template_reference,
 )
 from skyvern.forge.taskv3.goal_composition import (
     CodeExecutedCall,
@@ -474,6 +473,7 @@ from skyvern.utils.templating import (
     TransformedPlaceholderError,
     get_available_keys,
     get_missing_variables,
+    is_full_template_reference,
     reject_jinja_transformations_on_variable,
 )
 from skyvern.utils.token_counter import count_tokens, decode_tokens, encode_tokens

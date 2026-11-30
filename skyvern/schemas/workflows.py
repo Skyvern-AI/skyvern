@@ -62,6 +62,7 @@ from skyvern.schemas.emails import (
     EmailTransport,
 )
 from skyvern.schemas.runs import CUA_ENGINES, GeoTarget, ProxyLocation, RunEngine, normalize_browser_type
+from skyvern.utils.header_masking import mask_literal_header_values
 from skyvern.utils.secret_headers import mask_header_values
 from skyvern.utils.strings import sanitize_identifier
 from skyvern.utils.templating import (
@@ -2297,7 +2298,8 @@ class WorkflowCreateYAMLRequest(BaseModel):
         default=None,
         description=(
             "On PUT updates, omission keeps the stored value, null clears it, and a supplied value replaces it. "
-            "An empty object ({}) clears the header map. On updates and runs, a *** value keeps the stored value for "
+            "An empty object ({}) clears the header map. Responses show each value as *** unless it is one bare "
+            "parameter reference such as {{ token }}. On updates and runs, a *** value keeps the stored value for "
             "that key, and a *** value for a key with no stored value is rejected with 422. A new workflow has no "
             "stored values, so creating one drops *** entries."
         ),
@@ -2352,6 +2354,10 @@ class WorkflowCreateYAMLRequest(BaseModel):
     @field_serializer("cdp_connect_headers")
     def _mask_cdp_connect_headers(self, headers: dict[str, str] | None) -> dict[str, str] | None:
         return mask_header_values(headers)
+
+    @field_serializer("extra_http_headers")
+    def _mask_extra_http_headers(self, headers: dict[str, str] | None) -> dict[str, str] | None:
+        return mask_literal_header_values(headers)
 
 
 class WorkflowRequest(BaseModel):

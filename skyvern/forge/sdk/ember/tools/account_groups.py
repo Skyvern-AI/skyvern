@@ -376,8 +376,9 @@ def account_group_submit_enabled() -> bool:
 
 def workflow_definition_hash(workflow: Workflow) -> str:
     fields = strip_inert_block_fields(workflow.model_dump(mode="json", include=set(_VERIFIED_WORKFLOW_FIELDS)))
-    # The model serializer masks every cdp_connect_headers value, so a changed header would hash the same.
+    # The model serializer masks header values, so a changed header would hash the same.
     fields["cdp_connect_headers"] = workflow.cdp_connect_headers
+    fields["extra_http_headers"] = workflow.extra_http_headers
     # Keyed because the digest leaves the server on the review card and covers raw header values.
     message = EMBER_ACCOUNT_GROUP_DEFINITION_HASH_DOMAIN + json.dumps(fields, sort_keys=True).encode()
     return hmac.new(settings.SECRET_KEY.encode(), message, sha256).hexdigest()

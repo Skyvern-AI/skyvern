@@ -2062,11 +2062,15 @@ class WorkflowRunContext:
         definition = workflow.workflow_definition if workflow is not None else None
         blocks = []
         if definition is not None and workflow is not None:
-            workflow_metadata = (
-                workflow.model_dump(mode="json", exclude={"workflow_definition"})
-                if hasattr(workflow, "model_dump")
-                else {key: value for key, value in vars(workflow).items() if key != "workflow_definition"}
-            )
+            if hasattr(workflow, "model_dump"):
+                workflow_metadata = workflow.model_dump(mode="json", exclude={"workflow_definition"})
+                # The serializer masks header values, which can reference the secret.
+                workflow_metadata["extra_http_headers"] = workflow.extra_http_headers
+                workflow_metadata["cdp_connect_headers"] = workflow.cdp_connect_headers
+            else:
+                workflow_metadata = {
+                    key: value for key, value in vars(workflow).items() if key != "workflow_definition"
+                }
             if references(workflow_metadata):
                 return False
             if references(definition.model_dump(mode="json", exclude={"blocks", "parameters"})):

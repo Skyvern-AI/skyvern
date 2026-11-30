@@ -45,17 +45,29 @@ from skyvern.forge.sdk.schemas.ember_turn_outcome import (
     TurnOutcome,
 )
 from skyvern.forge.sdk.workflow.secret_encryption import mask_workflow_definition_secrets
+from skyvern.utils.header_masking import mask_literal_header_values
 from skyvern.utils.secret_headers import mask_header_values
 from skyvern.utils.yaml_loader import dump_workflow_yaml, safe_load_no_dates
+
+_HEADER_MASKS = (
+    ("cdp_connect_headers", mask_header_values),
+    ("extra_http_headers", mask_literal_header_values),
+)
 
 
 def client_visible_proposed_workflow(proposal: dict[str, Any]) -> dict[str, Any]:
     visible = deepcopy(proposal)
     visible.pop(EMBER_PRIVATE_SETTINGS_KEY, None)
+    metadata = visible.get(EMBER_PROPOSAL_METADATA_KEY)
+    if isinstance(metadata, dict) and "canonical_fingerprint" in metadata:
+        # Fingerprints stored before the keyed header digest hash raw header values, so a client could test guesses
+        # for a masked value against them. Accept checks the stored copy; clients never need it.
+        metadata["canonical_fingerprint"] = ""
     mask_workflow_definition_secrets(visible.get("workflow_definition"))
-    if "cdp_connect_headers" in visible:
-        headers = visible["cdp_connect_headers"]
-        visible["cdp_connect_headers"] = mask_header_values(headers) if isinstance(headers, dict) else None
+    for key, mask in _HEADER_MASKS:
+        if key in visible:
+            headers = visible[key]
+            visible[key] = mask(headers) if isinstance(headers, dict) else None
     if EMBER_PROPOSAL_YAML_KEY in visible:
         try:
             document = safe_load_no_dates(visible[EMBER_PROPOSAL_YAML_KEY])
@@ -65,11 +77,12 @@ def client_visible_proposed_workflow(proposal: dict[str, Any]) -> dict[str, Any]
                 changed = False
                 if isinstance(document.get("workflow_definition"), dict):
                     changed = mask_workflow_definition_secrets(document["workflow_definition"])
-                if "cdp_connect_headers" in document:
-                    headers = document["cdp_connect_headers"]
-                    masked_headers = mask_header_values(headers) if isinstance(headers, dict) else None
-                    changed = changed or masked_headers != headers
-                    document["cdp_connect_headers"] = masked_headers
+                for key, mask in _HEADER_MASKS:
+                    if key in document:
+                        headers = document[key]
+                        masked_headers = mask(headers) if isinstance(headers, dict) else None
+                        changed = changed or masked_headers != headers
+                        document[key] = masked_headers
                 if changed:
                     visible[EMBER_PROPOSAL_YAML_KEY] = dump_workflow_yaml(document)
         except Exception:  # noqa: BLE001 - Malformed legacy YAML must never bypass redaction.
@@ -156,6 +169,11 @@ class EmberProposalRunFacts(BaseModel):
     available: bool
     failure_reason: str | None = None
     outputs: list[EmberProposalRunOutput] = Field(default_factory=list)
+
+
+def client_visible_proposal_metadata(metadata: EmberProposalMetadata | None) -> EmberProposalMetadata | None:
+    # Same reason as client_visible_proposed_workflow: an older fingerprint hashes raw header values.
+    return metadata.model_copy(update={"canonical_fingerprint": ""}) if metadata is not None else None
 
 
 def ember_proposal_metadata(value: object) -> EmberProposalMetadata | None:
@@ -1040,6 +1058,12 @@ class EmberStreamResponseUpdate(BaseModel):
         ),
     )
 
+    @field_serializer("proposed_workflow_metadata")
+    def _client_visible_proposed_workflow_metadata(
+        self, metadata: EmberProposalMetadata | None
+    ) -> EmberProposalMetadata | None:
+        return client_visible_proposal_metadata(metadata)
+
 
 class EmberBrowserAblationResponseUpdate(EmberStreamResponseUpdate):
     eval_mode: Literal["browser_ablation"]
@@ -1452,6 +1476,12 @@ class EmberChatHistoryResponse(BaseModel):
     auto_accept: bool | None = Field(None, description="Whether Ember auto-accepts workflow updates")
 
     work_plan: list[str] = Field(default_factory=list, description="Latest work plan the Ember model wrote")
+
+    @field_serializer("proposed_workflow_metadata")
+    def _client_visible_proposed_workflow_metadata(
+        self, metadata: EmberProposalMetadata | None
+    ) -> EmberProposalMetadata | None:
+        return client_visible_proposal_metadata(metadata)
 
 
 class EmberCodegenProgressUpdate(BaseModel):

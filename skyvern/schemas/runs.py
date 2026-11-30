@@ -72,6 +72,7 @@ from skyvern.schemas.run_enums import (  # noqa: F401
     RunStatus,
     RunType,
 )
+from skyvern.utils.header_masking import mask_literal_header_values
 from skyvern.utils.secret_headers import mask_header_values
 from skyvern.utils.url_validators import WebhookUrl, validate_browser_host, validate_url
 
@@ -386,6 +387,10 @@ class TaskRunRequest(BaseModel):
     def _mask_cdp_connect_headers(self, headers: dict[str, str] | None) -> dict[str, str] | None:
         return mask_header_values(headers)
 
+    @field_serializer("extra_http_headers")
+    def _mask_extra_http_headers(self, headers: dict[str, str] | None) -> dict[str, str] | None:
+        return mask_literal_header_values(headers)
+
     @model_validator(mode="after")
     def _route_publish_workflow_to_v2(self) -> TaskRunRequest:
         if self.publish_workflow and self.engine != RunEngine.skyvern_v2:
@@ -584,6 +589,10 @@ class WorkflowRunRequest(BaseModel):
     @field_serializer("cdp_connect_headers")
     def _mask_cdp_connect_headers(self, headers: dict[str, str] | None) -> dict[str, str] | None:
         return mask_header_values(headers)
+
+    @field_serializer("extra_http_headers")
+    def _mask_extra_http_headers(self, headers: dict[str, str] | None) -> dict[str, str] | None:
+        return mask_literal_header_values(headers)
 
     @model_validator(mode="after")
     def _reject_browser_type_with_attached_browser(self, info: ValidationInfo) -> WorkflowRunRequest:

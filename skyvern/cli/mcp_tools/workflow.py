@@ -804,6 +804,10 @@ def _normalize_json_definition(raw: Any) -> dict[str, Any]:
         return raw
 
     merged = _deep_merge(raw, normalized.model_dump(mode="json"))
+    # The schema serializer masks header values; the backend must receive the caller's own values.
+    for key in ("extra_http_headers", "cdp_connect_headers"):
+        if key in raw:
+            merged[key] = raw[key]
     return merged
 
 
