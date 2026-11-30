@@ -753,6 +753,7 @@ def convert_to_workflow(
         created_by=workflow_model.created_by,
         edited_by=workflow_model.edited_by,
         edited_for=workflow_model.edited_for,
+        requested_by=workflow_model.requested_by,
         build_source=workflow_model.build_source,
     )
 

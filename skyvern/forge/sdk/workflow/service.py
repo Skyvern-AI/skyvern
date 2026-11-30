@@ -13012,6 +13012,7 @@ class WorkflowService:
         build_source: WorkflowBuildSource | None = None,
         workflow_id: str | None = None,
         encrypt_secrets: bool = True,
+        requested_by: str | None | object = _UNSET,
     ) -> Workflow:
         await self._validate_aws_secret_parameters(workflow_definition.parameters, organization_id)
         pinned_v1_blocks = self._pinned_v1_blocks_to_check(workflow_definition)
@@ -13062,6 +13063,7 @@ class WorkflowService:
                 edited_for=edited_for,
                 build_source=build_source,
                 workflow_id=workflow_id,
+                requested_by=requested_by,
             )
         except IntegrityError as e:
             if "uc_org_permanent_id_version" in str(e) and workflow_permanent_id:
@@ -13700,6 +13702,7 @@ class WorkflowService:
         notify_workflow_saved: bool = True,
         preserve_completion_contract: bool = True,
         created_via: str | None = None,
+        requested_by: str | None | object = _UNSET,
         validate_code_block_templates: bool = True,
         validate_block_image_files: bool = True,
         preserve_redacted_credential_references_from: Workflow | None = None,
@@ -13801,6 +13804,7 @@ class WorkflowService:
                 build_source=build_source,
                 preserve_completion_contract=preserve_completion_contract,
                 refuse_if_pinned_by_run_group=True,
+                requested_by=requested_by,
             )
         else:
             updated_workflow = await app.DATABASE.workflows.update_workflow(
@@ -13836,6 +13840,7 @@ class WorkflowService:
                 edited_by=edited_by,
                 build_source=build_source,
                 refuse_if_pinned_by_run_group=True,
+                requested_by=requested_by,
             )
 
         if pinned_v1_blocks:
@@ -19693,11 +19698,12 @@ class WorkflowService:
         dispatch_definition = runtime_workflow.workflow_definition.model_copy(deep=True)
         cdp_connect_headers = runtime_workflow.cdp_connect_headers
         extra_http_headers = runtime_workflow.extra_http_headers
+        # The stored source row, not the in-memory staged workflow, holds the key marker the copy must carry.
+        source = await app.DATABASE.workflows.get_workflow(
+            workflow_id=runtime_workflow.workflow_id,
+            organization_id=organization_id,
+        )
         if cdp_connect_headers or extra_http_headers:
-            source = await app.DATABASE.workflows.get_workflow(
-                workflow_id=runtime_workflow.workflow_id,
-                organization_id=organization_id,
-            )
             if source is None:
                 # Do not persist unverified raw header values when their source version is unavailable.
                 cdp_connect_headers = None
@@ -19710,6 +19716,9 @@ class WorkflowService:
             else:
                 cdp_connect_headers = merge_masked_headers(cdp_connect_headers, source.cdp_connect_headers)
                 extra_http_headers = merge_masked_headers(extra_http_headers, source.extra_http_headers)
+
+        # A person's marker on the source is dropped on write: the staged definition may differ from what they saved.
+        copy_requested_by = source.requested_by if source else None
 
         async def insert_placeholder(version: int) -> Workflow:
             return await self.create_workflow(
@@ -19751,6 +19760,7 @@ class WorkflowService:
                 generate_script_on_terminal=runtime_workflow.generate_script_on_terminal,
                 folder_id=runtime_workflow.folder_id,
                 is_saved_task=runtime_workflow.is_saved_task,
+                requested_by=copy_requested_by,
             )
 
         # Let concurrent dispatches reach the lock after reading the same candidate; allocation is refreshed under it.
@@ -19771,6 +19781,7 @@ class WorkflowService:
                     workflow_definition=dispatch_definition,
                     validate_code_block_templates=False,
                     prior_definition=runtime_workflow.workflow_definition,
+                    requested_by=copy_requested_by,
                 )
 
         return await self._insert_next_workflow_version(

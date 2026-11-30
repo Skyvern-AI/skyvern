@@ -148,6 +148,8 @@ def setup_new_ember_mocks(
         original_workflow.title = "Original"
     if not hasattr(original_workflow, "model_dump"):
         original_workflow.model_dump = MagicMock(return_value={"workflow_id": original_workflow.workflow_id})
+    if not hasattr(original_workflow, "requested_by"):
+        original_workflow.requested_by = None
 
     async def fake_llm_handler(*args: object, **kwargs: object) -> None:
         del args, kwargs

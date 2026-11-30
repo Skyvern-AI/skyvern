@@ -246,6 +246,7 @@ class WorkflowDefinition(BaseModel):
 
 
 EMBER_TEST_WORKFLOW_CREATOR = "copilot_test"
+WORKFLOW_HUMAN_SAVE = "interactive_human:"
 
 
 class Workflow(BaseModel):
@@ -298,6 +299,8 @@ class Workflow(BaseModel):
     edited_by: str | None = None
     # Kept out of the API: a Copilot rollback writes it back, so a restored version answers to its original person.
     edited_for: str | None = Field(default=None, exclude=True)
+    # Kept out of the API: None means the save provenance is unknown.
+    requested_by: str | None = Field(default=None, exclude=True)
     build_source: WorkflowBuildSource | None = Field(
         default=None,
         description=(

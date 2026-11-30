@@ -2,17 +2,22 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+
 import pytest
 import pytest_asyncio
 
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.db.agent_db import AgentDB
+from skyvern.forge.sdk.services.request_principal import AuthKind, RequestPrincipal
 from skyvern.forge.sdk.workflow.models.workflow import (
     EMBER_TEST_WORKFLOW_CREATOR,
     MIXED_RUN_DEFINITION_DIGEST,
+    WORKFLOW_HUMAN_SAVE,
     WorkflowRunStatus,
     workflow_definition_sha256,
 )
+from tests.unit.conftest import as_requester
 
 
 @pytest_asyncio.fixture
@@ -46,6 +51,83 @@ async def test_create_workflow_stamps_attribution_when_passed(agent_db: AgentDB,
     )
     assert workflow.created_by == "copilot"
     assert workflow.edited_by == "copilot"
+
+    member_key = RequestPrincipal(
+        org_id, AuthKind.member_api_key, user_id="user_member", org_role="org:member", api_key_token_id="tok_1"
+    )
+    with as_requester(member_key):
+        key_version = await agent_db.workflows.create_workflow(
+            title="key-save",
+            workflow_definition={"parameters": [], "blocks": []},
+            organization_id=org_id,
+            workflow_permanent_id=workflow.workflow_permanent_id,
+            version=2,
+            edited_by="user_member",
+        )
+    key_row = await agent_db.workflows.get_workflow(key_version.workflow_id, organization_id=org_id)
+    assert key_row is not None and key_row.requested_by == "member_api_key:tok_1"
+    # A background version has unknown provenance, even when its predecessor was key-saved.
+    background_version = await agent_db.workflows.create_workflow(
+        title="background-save",
+        workflow_definition={"parameters": [], "blocks": []},
+        organization_id=org_id,
+        workflow_permanent_id=workflow.workflow_permanent_id,
+        version=3,
+    )
+    await agent_db.workflows.update_workflow(
+        workflow_id=background_version.workflow_id,
+        organization_id=org_id,
+        workflow_definition={"parameters": [], "blocks": []},
+    )
+    background_row = await agent_db.workflows.get_workflow(background_version.workflow_id, organization_id=org_id)
+    assert background_row is not None and background_row.requested_by is None
+    with as_requester(RequestPrincipal(org_id, AuthKind.ui_session, user_id="user_member", org_role="org:member")):
+        await agent_db.workflows.update_workflow(
+            workflow_id=background_version.workflow_id,
+            organization_id=org_id,
+            workflow_definition={"parameters": [], "blocks": []},
+            edited_by="user_member",
+        )
+    person_row = await agent_db.workflows.get_workflow(background_version.workflow_id, organization_id=org_id)
+    assert person_row is not None and person_row.requested_by == f"{WORKFLOW_HUMAN_SAVE}user_member"
+    # A person's rename does not vouch for a definition saved by someone else.
+    unknown = await agent_db.workflows.create_workflow(
+        title="unknown", workflow_definition={"parameters": [], "blocks": []}, organization_id=org_id
+    )
+    with as_requester(RequestPrincipal(org_id, AuthKind.ui_session, user_id="user_member", org_role="org:member")):
+        await agent_db.workflows.update_workflow_and_reconcile_definition_params(
+            workflow_id=unknown.workflow_id, organization_id=org_id, title="renamed"
+        )
+    renamed = await agent_db.workflows.get_workflow(unknown.workflow_id, organization_id=org_id)
+    assert renamed is not None and renamed.requested_by is None
+    # A copy cannot carry a person's marker, a key's save always records the key, and only a member of this
+    # organization signed in interactively gets a person's marker.
+    scoped_key = RequestPrincipal(
+        org_id,
+        AuthKind.scoped_api_key_and_bearer,
+        user_id="user_member",
+        api_key_token_id="tok_2",
+        api_key_access_mode="scoped",
+    )
+    cases: list[tuple[RequestPrincipal | None, str | None, str | None]] = [
+        (None, f"{WORKFLOW_HUMAN_SAVE}user_member", None),
+        (member_key, f"{WORKFLOW_HUMAN_SAVE}user_member", "member_api_key:tok_1"),
+        (scoped_key, None, "scoped_api_key:tok_2:user_member"),
+        (RequestPrincipal("o_other", AuthKind.ui_session, user_id="user_member"), None, None),
+        (RequestPrincipal(org_id, AuthKind.ui_session, user_id=f"{org_id}_user"), None, None),
+        (RequestPrincipal(org_id, AuthKind.ui_session), None, None),
+    ]
+    for principal, supplied, expected in cases:
+        kwargs: dict[str, str] = {} if supplied is None else {"requested_by": supplied}
+        with as_requester(principal) if principal else nullcontext():
+            saved = await agent_db.workflows.create_workflow(
+                title="provenance",
+                workflow_definition={"parameters": [], "blocks": []},
+                organization_id=org_id,
+                **kwargs,
+            )
+        row = await agent_db.workflows.get_workflow(saved.workflow_id, organization_id=org_id)
+        assert row is not None and row.requested_by == expected, principal
 
 
 @pytest.mark.asyncio

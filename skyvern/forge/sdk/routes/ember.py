@@ -2513,6 +2513,7 @@ async def _restore_workflow_definition(original_workflow: Workflow | None, organ
         edited_by=original_workflow.edited_by,
         # The rollback restores who the saved version answers to, not whoever's request is rolling it back.
         edited_for=original_workflow.edited_for,
+        requested_by=original_workflow.requested_by,
         build_source=original_workflow.build_source,
         preserve_completion_contract=False,
         validate_code_block_templates=False,
@@ -3352,6 +3353,7 @@ async def _new_ember_chat_post(
                         if eval_llm_overrides is not None
                         else None,
                         pre_turn_workflow=original_workflow.model_dump(mode="json"),
+                        pre_turn_requested_by=original_workflow.requested_by,
                         pre_turn_proposed_workflow=proposed_workflow_at_turn_start,
                         keep_pending_proposal=chat_request.keep_pending_proposal,
                         copilot_effective_mode=effective_mode,
@@ -4314,6 +4316,7 @@ async def _restore_canonical_after_interrupted_turn(
         chat.proposed_workflow = stashed_draft
 
     pre_turn_workflow = Workflow.model_validate(entry.pre_turn_workflow)
+    pre_turn_workflow.requested_by = entry.pre_turn_requested_by
     # The snapshot was taken with model_dump, which masks both header maps, so restoring it
     # verbatim would overwrite the live credentials with the mask string.
     pre_turn_workflow.cdp_connect_headers = merge_masked_headers(

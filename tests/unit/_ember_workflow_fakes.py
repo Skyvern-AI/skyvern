@@ -10,6 +10,7 @@ def fake_workflow(**fields: object) -> SimpleNamespace:
             "totp_verification_url": None,
             "webhook_callback_url": None,
             "proxy_location": None,
+            "requested_by": None,
             **fields,
         }
     )

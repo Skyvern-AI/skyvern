@@ -1626,6 +1626,7 @@ async def _start_saved_draft_run(
             saved_workflow_id=saved.workflow_id,
             saved_version=saved.version,
             rollback_workflow=saved.model_dump(mode="json"),
+            rollback_requested_by=saved.requested_by,
         )
         current = await app.DATABASE.workflows.get_workflow_by_permanent_id(
             workflow_permanent_id=saved.workflow_permanent_id, organization_id=organization.organization_id
