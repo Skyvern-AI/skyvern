@@ -195,6 +195,7 @@ function DriveFileCombobox({
                 onChange(next);
               }}
               onFocus={() => canPick && setIsOpen(true)}
+              disabled={disabled}
               placeholder={
                 effectiveTemplateMode
                   ? kind === "folder"
@@ -227,21 +228,24 @@ function DriveFileCombobox({
               setIsOpen(false);
             }}
           />
-          <div className="border-t border-border">
-            <button
-              type="button"
-              disabled={drivePickerUnavailableReason !== null}
-              onClick={() => openPicker()}
-              className="flex w-full flex-col gap-0.5 px-3 py-2 text-left text-xs text-foreground hover:bg-muted disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:bg-transparent dark:text-slate-200 dark:hover:bg-slate-700"
-            >
-              <span>Choose more from Drive…</span>
-              {drivePickerUnavailableReason ? (
-                <span className="text-muted-foreground dark:text-slate-400">
-                  {drivePickerUnavailableReason}
-                </span>
-              ) : null}
-            </button>
-          </div>
+          {/* Only a native chosen-files account can use the picker; any other account's list already covers its Drive. */}
+          {wholeDrive === false ? (
+            <div className="border-t border-border">
+              <button
+                type="button"
+                disabled={drivePickerUnavailableReason !== null}
+                onClick={() => openPicker()}
+                className="flex w-full flex-col gap-0.5 px-3 py-2 text-left text-xs text-foreground hover:bg-muted disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:bg-transparent dark:text-slate-200 dark:hover:bg-slate-700"
+              >
+                <span>Choose more from Drive…</span>
+                {drivePickerUnavailableReason ? (
+                  <span className="text-muted-foreground dark:text-slate-400">
+                    {drivePickerUnavailableReason}
+                  </span>
+                ) : null}
+              </button>
+            </div>
+          ) : null}
           <TemplateExpressionRow
             onClick={() => {
               setIsOpen(false);
@@ -507,8 +511,9 @@ function DriveFileInput(props: Props) {
     pickerError?.credentialId === props.credentialId
       ? pickerError.message
       : null;
+  // The server lists Drive with the account's own token, so a full-Drive account can browse without the picker.
   const textInput =
-    narrowAccount && props.kind !== "any" ? (
+    props.kind !== "any" ? (
       <DriveFileCombobox {...props} />
     ) : (
       <WorkflowBlockInputTextarea
