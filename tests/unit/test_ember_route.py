@@ -3000,10 +3000,13 @@ async def test_flag_on_mid_stream_disconnect_restores_when_persisted_and_not_aut
         workflow_definition=None,
     )
     proposal = (
-        MagicMock(spec=["model_dump", "workflow_permanent_id", "organization_id"]) if has_valid_proposal else None
+        MagicMock(spec=["model_dump", "workflow_permanent_id", "organization_id", "title"])
+        if has_valid_proposal
+        else None
     )
     if proposal is not None:
         proposal.model_dump.return_value = {"workflow_id": "wf-canonical"}
+        proposal.title = "Original"
     agent_result = AgentResult(
         user_response="done",
         updated_workflow=proposal,
@@ -4720,10 +4723,13 @@ async def test_proposed_workflow_cleared_on_restore(
         workflow_definition=None,
     )
     proposal = (
-        MagicMock(spec=["model_dump", "workflow_permanent_id", "organization_id"]) if has_valid_proposal else None
+        MagicMock(spec=["model_dump", "workflow_permanent_id", "organization_id", "title"])
+        if has_valid_proposal
+        else None
     )
     if proposal is not None:
         proposal.model_dump.return_value = {"workflow_id": "wf-canonical"}
+        proposal.title = "Original"
     agent_result = AgentResult(
         user_response="done",
         updated_workflow=proposal,
@@ -5047,6 +5053,7 @@ async def test_persist_state_keeps_verified_review_tested_proposal(monkeypatch: 
         proposal_revision=None,
         proposal_adopted=False,
         proposal_workflow_run_id=None,
+        proposal_canvas_rename=None,
         run_card_saved_workflow=None,
     )
     _, workflow_params = setup_new_ember_mocks(
@@ -5078,6 +5085,7 @@ def _make_bypassed_proposal_agent_result(**overrides: object) -> SimpleNamespace
         "proposal_revision": None,
         "proposal_adopted": False,
         "proposal_workflow_run_id": None,
+        "proposal_canvas_rename": None,
         "run_card_saved_workflow": None,
     }
     fields.update(overrides)
@@ -5515,6 +5523,9 @@ async def test_a_saved_workflow_with_inputs_but_no_blocks_is_the_review_baseline
         ("studio_shows_the_proposal", {"ai_fallback": False}, {}),
         ("studio_shows_the_proposal", {}, {"enable_self_healing": True}),
         ("studio_mask_secrets_off", {}, {}),
+        ("studio_renamed", {}, {}),
+        ("studio_renamed_blocks_deleted", {}, {}),
+        ("studio_renamed_mask_secrets_off", {}, {}),
     ],
 )
 async def test_a_pending_proposal_restores_over_the_canvas_of_a_blank_saved_workflow(
@@ -5569,7 +5580,13 @@ async def test_a_pending_proposal_restores_over_the_canvas_of_a_blank_saved_work
                 **STUDIO_CANVAS_SETTINGS,
                 **saved_settings,
                 "description": original_workflow.description,
-                "mask_secrets": canvas == "studio_shows_the_proposal",
+                "mask_secrets": not canvas.endswith("mask_secrets_off"),
+                **({"title": "Renamed in Studio"} if canvas.startswith("studio_renamed") else {}),
+                **(
+                    {"workflow_definition": {"parameters": [], "blocks": []}}
+                    if canvas == "studio_renamed_blocks_deleted"
+                    else {}
+                ),
             }
         )
     )
@@ -5586,7 +5603,9 @@ async def test_a_pending_proposal_restores_over_the_canvas_of_a_blank_saved_work
     ]
     restored = "Seed_Rows" in (agent_mock.await_args.kwargs["prior_ember_workflow_yaml"] or "")
     assert (restored, decisions) == (
-        (False, ["canvas_custody_mismatch"]) if canvas == "studio_mask_secrets_off" else (True, [1])
+        (False, ["canvas_custody_mismatch"])
+        if canvas in ("studio_mask_secrets_off", "studio_renamed_blocks_deleted", "studio_renamed_mask_secrets_off")
+        else (True, [1])
     )
 
 
@@ -9238,6 +9257,7 @@ async def test_test_end_to_end_route_hands_the_proposal_bound_account_to_the_age
     # Drives the real stream handler rather than the action helper: the reported defect was the
     # route never supplying the account, which a helper-only test cannot catch.
     proposal_yaml = (
+        "title: Proposed\n"
         "totp_identifier: synthetic-identifier\n"
         "totp_verification_url: https://example.test/totp\n"
         "extra_http_headers:\n"
@@ -9276,17 +9296,20 @@ async def test_test_end_to_end_route_hands_the_proposal_bound_account_to_the_age
     monkeypatch.setattr(ember_route, "run_ember_agent", agent_mock)
 
     request = _make_chat_request(mode="build", product_action=product_action)
-    request.workflow_yaml = proposal_yaml.replace("synthetic-identifier", "synthetic-unsaved-identifier")
+    request.workflow_yaml = proposal_yaml.replace("synthetic-identifier", "synthetic-unsaved-identifier").replace(
+        "title: Proposed", "title: Renamed In Studio"
+    )
     response = await ember_chat_post(api_key_request, request, organization)
     assert response is captured["sentinel"]
     await captured["handler"](ember_stream)
 
-    dispatched = agent_mock.await_args.kwargs["chat_request"]
+    agent_kwargs = agent_mock.await_args.kwargs
+    dispatched = agent_kwargs["chat_request"]
     if product_action:
         assert dispatched.selected_connected_account_id == "goac_route_bound"
         assert dispatched.selected_connected_account_from_pending_proposal is True
 
-    private_settings = agent_mock.await_args.kwargs["private_workflow_settings"]
+    private_settings = agent_kwargs["private_workflow_settings"]
     expected_yaml = yaml.safe_load(proposal_yaml)
     expected_settings = {
         key: expected_yaml[key]
@@ -9299,11 +9322,14 @@ async def test_test_end_to_end_route_hands_the_proposal_bound_account_to_the_age
     expected_yaml.pop("totp_verification_url")
     expected_yaml["extra_http_headers"] = {"Authorization": "***"}
     expected_yaml["cdp_connect_headers"] = {"Cookie": "***"}
+    expected_yaml["title"] = "Proposed" if product_action else "Renamed In Studio"
     assert yaml.safe_load(dispatched.workflow_yaml) == expected_yaml
     if product_action:
-        assert yaml.safe_load(agent_mock.await_args.kwargs["prior_ember_workflow_yaml"]) == expected_yaml
+        assert yaml.safe_load(agent_kwargs["prior_ember_workflow_yaml"]) == expected_yaml
     else:
-        assert agent_mock.await_args.kwargs["prior_ember_workflow_yaml"] is None
+        assert agent_kwargs["prior_ember_workflow_yaml"] is None
+    # The Test action replaces the canvas with the proposal, so the turn gets the rename the canvas carried.
+    assert agent_kwargs["proposal_canvas_rename"] == (("Proposed", "Renamed In Studio") if product_action else None)
     assert chat.proposed_workflow["_copilot_yaml"] == proposal_yaml
 
 
@@ -9932,8 +9958,13 @@ async def test_restore_records_only_a_rollback_that_landed(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("canvas_rename", "expected_title"),
+    [(None, "Last verified"), (("Last verified", "Renamed In Studio"), "Renamed In Studio")],
+    ids=["no-canvas-rename", "canvas-renamed-before-the-failed-edit"],
+)
 async def test_a_salvaged_last_good_workflow_replaces_the_candidate_it_is_shown_instead_of(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, canvas_rename: tuple[str, str] | None, expected_title: str
 ) -> None:
     """When a later edit fails testing, the turn answers with the last verified shape. The stored
     candidate has to become that shape too: the card renders what the turn returned, and Accept
@@ -9967,6 +9998,7 @@ async def test_a_salvaged_last_good_workflow_replaces_the_candidate_it_is_shown_
     )
     agent_result.proposal_owner_turn_id = "turn-a"
     agent_result.proposal_revision = 1
+    agent_result.proposal_canvas_rename = canvas_rename
     republished = {
         "workflow_id": "wf-salvaged",
         "title": "Last verified",
@@ -9997,7 +10029,11 @@ async def test_a_salvaged_last_good_workflow_replaces_the_candidate_it_is_shown_
     # has to go through publication and take a revision of its own.
     enrich.assert_not_awaited()
     persisted = publish.await_args.kwargs["proposal"]
-    assert persisted["_copilot_yaml"] == "title: Last verified\n"
+    # A canvas rename made before the failed edit survives the new revision, which would otherwise reset it.
+    assert (yaml.safe_load(persisted["_copilot_yaml"]), persisted["title"]) == (
+        {"title": expected_title},
+        expected_title,
+    )
     assert persisted["workflow_id"] == "wf-salvaged"
     # The terminal frame carries this token, so it must name the revision the user will act on.
     assert agent_result.proposal_revision == 2

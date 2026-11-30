@@ -1440,7 +1440,7 @@ def test_submitted_yaml_reads_a_structured_definition_before_any_legacy_string()
     assert yaml.safe_load(submitted) == workflow
 
 
-def test_a_canvas_matches_a_proposal_that_differs_only_in_how_the_editor_writes_it() -> None:
+def test_a_canvas_matches_a_proposal_that_differs_only_in_editor_formatting_or_an_exempt_title() -> None:
     def canvas(**notes: str | None) -> str:
         block = {"block_type": "navigation", "label": "a", "url": "https://example.com", "navigation_goal": "Go"}
         return yaml.safe_dump({"title": "t", "workflow_definition": {"parameters": [], "blocks": [{**block, **notes}]}})
@@ -1453,6 +1453,31 @@ def test_a_canvas_matches_a_proposal_that_differs_only_in_how_the_editor_writes_
     assert not ember_workflow_yaml_matches(
         canvas(description="Edited on the canvas"), canvas(description="Proposal text")
     )
+
+    def renamed(title: str = "Renamed", **root: object) -> str:
+        return yaml.safe_dump({**yaml.safe_load(canvas()), "title": title, **root})
+
+    assert ember_workflow_yaml_matches(renamed(), title_exempt_source=canvas())
+    assert not ember_workflow_yaml_matches(renamed(), canvas())
+    malformed = yaml.safe_dump({"title": "t", "workflow_definition": {"blocks": [{"block_type": "unknown"}]}})
+    assert not ember_workflow_yaml_matches(canvas(), canvas(), title_exempt_source=malformed)
+    for edit in (
+        {"description": "Edited on the canvas"},
+        {"workflow_definition": {"parameters": [], "blocks": []}},
+        {
+            "workflow_definition": {
+                "parameters": [{"parameter_type": "workflow", "key": "k", "workflow_parameter_type": "string"}],
+                "blocks": yaml.safe_load(canvas())["workflow_definition"]["blocks"],
+            }
+        },
+    ):
+        assert not ember_workflow_yaml_matches(renamed(**edit), title_exempt_source=canvas())
+    code = {"block_type": "code", "label": "a", "code": "return 1"}
+    code_canvas = yaml.safe_dump({"title": "t", "workflow_definition": {"parameters": [], "blocks": [code]}})
+    edited_code = yaml.safe_dump(
+        {"title": "Renamed", "workflow_definition": {"parameters": [], "blocks": [{**code, "code": "return 2"}]}}
+    )
+    assert not ember_workflow_yaml_matches(edited_code, title_exempt_source=code_canvas)
 
     def chained(labels: list[str], version: int | None, finally_label: str | None = None) -> str:
         chain = [label for label in labels if label != finally_label]
