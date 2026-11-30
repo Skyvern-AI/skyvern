@@ -8,11 +8,18 @@ class GoogleDriveHopRefusal(StrEnum):
 
     ember_test_run = "copilot_test_run"
     unsafe_selection_input_source = "unsafe_selection_input_source"
+    resave_required = "resave_required"
 
 
 GOOGLE_DRIVE_EMBER_TEST_RUN_REASON = (
-    "Ember test runs can't use a connected Drive account, except the run Test end-to-end starts in the editor "
-    "(not workflows it triggers). Otherwise, save the workflow and run it to use this account."
+    "Ember test runs can't use a connected Drive account, including runs started with Test end-to-end; save the "
+    "workflow and run it to use this account."
+)
+
+GOOGLE_DRIVE_RESAVE_REASON = (
+    "This Google Drive account can be used only by whoever last saved this workflow and every workflow that "
+    "triggered it. Have the person this run belongs to open and save each of them — for a schedule, whoever last "
+    "created or changed the schedule; for an event trigger, whoever last changed its mapping or secret."
 )
 
 GOOGLE_DRIVE_LITERAL_SELECTION_REASON = (

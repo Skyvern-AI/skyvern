@@ -788,6 +788,8 @@ class WorkflowModel(SoftDeleteMixin, Base):
     # The person a Copilot save was made for; run start holds them accountable for the version's Trigger targets.
     edited_for = Column(String, nullable=True)
     build_source = Column(String, nullable=True)  # WorkflowBuildSource
+    # Key actor or verified interactive save marker; null means save provenance is unknown.
+    requested_by = Column(String, nullable=True)
 
     created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
     modified_at = Column(

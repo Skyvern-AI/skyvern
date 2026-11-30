@@ -1583,6 +1583,7 @@ class WorkflowParametersRepository(BaseRepository):
         saved_version: int,
         run_started: bool | None = None,
         rollback_workflow: dict[str, Any] | None = None,
+        rollback_requested_by: str | None = None,
     ) -> None:
         async with self.Session() as session:
             chat = await self._locked_question_chat(session, organization_id, chat_id)
@@ -1611,6 +1612,7 @@ class WorkflowParametersRepository(BaseRepository):
             if rollback_workflow is not None:
                 # An interrupted turn rolls back to the saved version, and a write before the save has nothing to undo.
                 entry.pre_turn_workflow = rollback_workflow
+                entry.pre_turn_requested_by = rollback_requested_by
                 entry.canonical_write_fingerprint = None
             self._store_question_turn(chat, entry)
             await session.commit()

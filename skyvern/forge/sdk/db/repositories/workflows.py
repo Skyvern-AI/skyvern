@@ -44,7 +44,13 @@ from skyvern.forge.sdk.db.models import (
 from skyvern.forge.sdk.db.repositories.workflow_parameters import WorkflowParametersRepository
 from skyvern.forge.sdk.db.tag_filters import workflow_tag_wpid_subqueries
 from skyvern.forge.sdk.db.utils import convert_to_workflow, nullable_column_equals, serialize_proxy_location
-from skyvern.forge.sdk.services.request_principal import get_request_principal, requesting_user_id
+from skyvern.forge.sdk.services.request_principal import (
+    INTERACTIVE_HUMAN_AUTH_KINDS,
+    get_request_principal,
+    human_user_id,
+    key_requester_id,
+    requesting_user_id,
+)
 from skyvern.forge.sdk.workflow.browser_action_policy_enrollment import (
     carried_policy,
     read_policy,
@@ -54,7 +60,12 @@ from skyvern.forge.sdk.workflow.browser_action_policy_enrollment import (
 )
 from skyvern.forge.sdk.workflow.models.block import Block, ForLoopBlock, WhileLoopBlock
 from skyvern.forge.sdk.workflow.models.parameter import OutputParameter
-from skyvern.forge.sdk.workflow.models.workflow import EMBER_TEST_WORKFLOW_CREATOR, Workflow, WorkflowDefinition
+from skyvern.forge.sdk.workflow.models.workflow import (
+    EMBER_TEST_WORKFLOW_CREATOR,
+    WORKFLOW_HUMAN_SAVE,
+    Workflow,
+    WorkflowDefinition,
+)
 from skyvern.forge.sdk.workflow.runtime_completion import carried_contract, with_contract
 from skyvern.schemas.runs import ProxyLocationInput
 from skyvern.schemas.workflow_run_groups import WorkflowRunGroupStatus
@@ -70,6 +81,25 @@ WORKFLOW_CREATION_LOCK_TIMEOUT_SECONDS = 10
 def _ember_edited_for(organization_id: str | None, edited_by: str | None) -> str | None:
     # Copilot saves inside the live request of the person it works for; a background save records nobody.
     return requesting_user_id(organization_id) if organization_id and edited_by == EMBER_RUN_CREATOR else None
+
+
+def _save_provenance(organization_id: str | None, requested_by: str | None | object) -> str | None:
+    """A key's save records the key; otherwise a supplied value, else the signed-in person's marker; None is unknown."""
+    principal = get_request_principal()
+    if not organization_id:
+        return None
+    key_actor = key_requester_id(principal, organization_id)
+    if key_actor:
+        return key_actor
+    if requested_by is not _UNSET:
+        # A copy or restore cannot vouch that a person approved the definition it writes.
+        if isinstance(requested_by, str) and requested_by.startswith(WORKFLOW_HUMAN_SAVE):
+            return None
+        return cast(str | None, requested_by)
+    user_id = human_user_id(principal, organization_id)
+    if principal is not None and principal.auth_kind in INTERACTIVE_HUMAN_AUTH_KINDS and user_id:
+        return f"{WORKFLOW_HUMAN_SAVE}{user_id}"
+    return None
 
 
 def _first_version_subquery(organization_id: str, workflow_permanent_ids: set[str] | None = None) -> Subquery:
@@ -337,6 +367,7 @@ class WorkflowsRepository(BaseRepository):
         edited_for: str | None | object = _UNSET,
         build_source: WorkflowBuildSource | None = None,
         workflow_id: str | None = None,
+        requested_by: str | None | object = _UNSET,
     ) -> Workflow:
         async with self.Session() as session:
             # Policy is never taken from the caller's definition: a new version inherits exactly what
@@ -390,6 +421,7 @@ class WorkflowsRepository(BaseRepository):
                     else cast(str | None, edited_for)
                 ),
                 build_source=build_source,
+                requested_by=_save_provenance(organization_id, requested_by),
             )
             if workflow_permanent_id:
                 workflow.workflow_permanent_id = workflow_permanent_id
@@ -1152,6 +1184,7 @@ class WorkflowsRepository(BaseRepository):
         edited_for: str | None | object = _UNSET,
         build_source: WorkflowBuildSource | None | object = _UNSET,
         refuse_if_pinned_by_run_group: bool = False,
+        requested_by: str | None | object = _UNSET,
     ) -> Workflow:
         async with self.Session() as session:
             get_workflow_query = exclude_deleted(
@@ -1237,6 +1270,8 @@ class WorkflowsRepository(BaseRepository):
                     )
                 if build_source is not _UNSET:
                     workflow.build_source = cast(WorkflowBuildSource | None, build_source)
+                if requested_by is not _UNSET or workflow_definition is not None:
+                    workflow.requested_by = _save_provenance(workflow.organization_id, requested_by)
                 await session.commit()
                 await session.refresh(workflow)
                 is_template = (
@@ -1498,6 +1533,7 @@ class WorkflowsRepository(BaseRepository):
         build_source: WorkflowBuildSource | None | object = _UNSET,
         preserve_completion_contract: bool = True,
         refuse_if_pinned_by_run_group: bool = False,
+        requested_by: str | None | object = _UNSET,
     ) -> Workflow:
         """One-session, one-commit update of the workflow row + definition-parameter rows.
 
@@ -1630,6 +1666,8 @@ class WorkflowsRepository(BaseRepository):
                 )
             if build_source is not _UNSET:
                 workflow.build_source = cast(WorkflowBuildSource | None, build_source)
+            if requested_by is not _UNSET or workflow_definition is not None:
+                workflow.requested_by = _save_provenance(workflow.organization_id, requested_by)
 
             await session.commit()
             await session.refresh(workflow)

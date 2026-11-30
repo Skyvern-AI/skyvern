@@ -17,6 +17,7 @@ from skyvern.forge.sdk.integrations.google.drive_download import run_drive_downl
 from skyvern.forge.sdk.schemas.google_drive import (
     GOOGLE_DRIVE_EMBER_TEST_RUN_REASON,
     GOOGLE_DRIVE_LITERAL_SELECTION_REASON,
+    GOOGLE_DRIVE_RESAVE_REASON,
     GoogleDriveHopRefusal,
 )
 from skyvern.forge.sdk.services import google_drive_service, google_oauth_service
@@ -66,6 +67,8 @@ def google_drive_hop_refusal(context: ActionRunContext) -> ActionRunFailed | Non
             )
         if context.hop_refusal == GoogleDriveHopRefusal.unsafe_selection_input_source:
             return ActionRunFailed(GOOGLE_DRIVE_LITERAL_SELECTION_REASON)
+        if context.hop_refusal == GoogleDriveHopRefusal.resave_required:
+            return ActionRunFailed(GOOGLE_DRIVE_RESAVE_REASON, error_code="workflow_owner_resave_required")
     return None
 
 

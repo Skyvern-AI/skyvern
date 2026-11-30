@@ -216,6 +216,8 @@ class EmberPendingTurn(BaseModel):
     turn_id: str
     started_at: datetime
     pre_turn_workflow: dict[str, Any] | None = None
+    # Workflow.requested_by of the snapshot above, which its JSON dump omits; never sent to clients.
+    pre_turn_requested_by: str | None = None
     pre_turn_proposed_workflow: dict[str, Any] | None = None
     keep_pending_proposal: bool = False
     idempotency_digest: str | None = None
@@ -313,6 +315,7 @@ class EmberChat(BaseModel):
     def _client_visible_pending_turns(self, turns: dict[str, EmberPendingTurn]) -> dict[str, Any]:
         serialized = {turn_id: turn.model_dump(mode="json") for turn_id, turn in turns.items()}
         for turn in serialized.values():
+            turn.pop("pre_turn_requested_by", None)
             proposal = turn.get("pre_turn_proposed_workflow")
             if proposal is not None:
                 turn["pre_turn_proposed_workflow"] = client_visible_proposed_workflow(proposal)
