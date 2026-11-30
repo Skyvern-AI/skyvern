@@ -46,10 +46,22 @@ from skyvern.forge.sdk.workflow.models.run_limits import (
     reject_bool_max_elapsed_time_minutes,
 )
 from skyvern.forge.sdk.workflow.models.validators import normalize_run_with
-from skyvern.schemas.agent_step_tool_names import AGENT_STEP_TOOL_NAMES, current_tool_names
+from skyvern.schemas.agent_step_tool_names import (
+    AGENT_STEP_TOOL_NAMES,
+    CATALOG_TOOL_NAMES,
+    current_tool_names,
+    is_known_tool_name,
+)
 from skyvern.schemas.browser_settings import BrowserSettings, require_known_timezone
-from skyvern.schemas.emails import EmailBodyFormat, EmailTransport
-from skyvern.schemas.runs import GeoTarget, ProxyLocation, RunEngine, normalize_browser_type
+from skyvern.schemas.emails import (
+    GMAIL_IMMUTABLE_LABELS,
+    GMAIL_ORGANIZE_FORBIDDEN_TARGETS,
+    ORGANIZE_ACTIONS_WITH_LABEL,
+    EmailBodyFormat,
+    EmailOrganizeAction,
+    EmailTransport,
+)
+from skyvern.schemas.runs import CUA_ENGINES, GeoTarget, ProxyLocation, RunEngine, normalize_browser_type
 from skyvern.utils.secret_headers import mask_header_values
 from skyvern.utils.strings import sanitize_identifier
 from skyvern.utils.templating import (
@@ -187,7 +199,7 @@ def _normalize_llm_selection(
         return block
 
     # Local on purpose: config_registry imports litellm, and the stdio MCP server must not load it at boot.
-    from skyvern.forge.sdk.api.llm.config_registry import LLMConfigRegistry  # noqa: PLC0415
+    from skyvern.forge.sdk.api.llm.config_registry import LLMConfigRegistry
 
     if raw_llm_key in LLMConfigRegistry.get_model_names():
         block.llm_key = raw_llm_key
@@ -574,6 +586,8 @@ class BlockType(StrEnum):
     DATA_EXPORT = "data_export"
     TERMINATE = "terminate"
     AGENT_STEP = "agent_step"
+    INTEGRATION_ACTION = "integration_action"
+    COMPUTER_USE = "computer_use"
 
 
 class AIFallbackMode(StrEnum):
@@ -704,6 +718,7 @@ class FileUploadDestination(BaseModel):
 
     google_access_token: str | None = None
     google_drive_folder_id: str | None = None
+    google_drive_save_as_sheet: bool = False
     sftp_host: str | None = None
     sftp_port: int | None = None
     sftp_username: str | None = None
@@ -1345,6 +1360,7 @@ class FileUploadBlockYAML(BlockYAML):
         json_schema_extra=_connected_account_field(acts=True, storage_type=FileStorageType.GOOGLE_DRIVE.value),
     )
     google_drive_folder_id: str | None = None
+    google_drive_save_as_sheet: bool = False
     sftp_host: str | None = None
     sftp_port: int | None = None
     sftp_username: str | None = None
@@ -1511,6 +1527,25 @@ class NavigationBlockYAML(BlockYAML):
     include_action_history_in_verification: bool = False
 
 
+class ComputerUseBlockYAML(BlockYAML):
+    block_type: Literal[BlockType.COMPUTER_USE] = BlockType.COMPUTER_USE  # type: ignore
+
+    navigation_goal: str
+    engine: RunEngine = RunEngine.anthropic_cua
+    max_retries: int = 0
+    max_steps_per_run: int | None = Field(default=None, description=MAX_STEPS_PER_RUN_DESCRIPTION)
+    parameter_keys: list[str] | None = None
+    complete_criterion: str | None = None
+    terminate_criterion: str | None = None
+
+    @field_validator("engine")
+    @classmethod
+    def _computer_use_engine(cls, engine: RunEngine) -> RunEngine:
+        if engine not in CUA_ENGINES:
+            raise ValueError(f"A computer_use block needs a computer-use engine, not {engine}")
+        return engine
+
+
 class ExtractionBlockYAML(BlockYAML):
     block_type: Literal[BlockType.EXTRACTION] = BlockType.EXTRACTION  # type: ignore
 
@@ -1651,7 +1686,7 @@ class AgentStepBlockYAML(BlockYAML):
         ge=1,
         le=200,
         description="Model turns the step may take. When they run out, the step gets one more turn in which only "
-        "finish runs.",
+        "finish and fail run.",
     )
     parameter_keys: list[str] | None = Field(
         default=None, description="Keys of the workflow parameters and earlier block outputs the step uses."
@@ -1659,9 +1694,10 @@ class AgentStepBlockYAML(BlockYAML):
     tools: list[str] | None = Field(
         default=None,
         description="The tools the step may call. A block it runs through run_block is named by its block type, such "
-        "as http_request. finish and read_run_data are always offered, and login only when parameter_keys lists a "
-        "credential parameter. load_skill also offers read_skill_resource, and both are offered only when the run "
-        "has skills. Without a list the step has no other tools.",
+        "as http_request, and an integration action by <integration id>__<action id>, such as gmail__read_inbox. "
+        "finish, fail and read_run_data are always offered, and login only when parameter_keys lists a credential "
+        "parameter. load_skill also offers read_skill_resource, and both are offered only when the run has skills. "
+        "Without a list the step has no other tools.",
     )
 
     @field_validator("tools")
@@ -1670,8 +1706,9 @@ class AgentStepBlockYAML(BlockYAML):
         if value is None:
             return None
         value = current_tool_names(value)
-        if unknown := sorted(set(value) - AGENT_STEP_TOOL_NAMES):
-            raise ValueError(f"Unknown tools {unknown}. Valid tools: {', '.join(sorted(AGENT_STEP_TOOL_NAMES))}.")
+        if unknown := sorted(name for name in set(value) if not is_known_tool_name(name)):
+            valid = sorted(AGENT_STEP_TOOL_NAMES | CATALOG_TOOL_NAMES)
+            raise ValueError(f"Unknown tools {unknown}. Valid tools: {', '.join(valid)}.")
         return value
 
     @field_validator("data_schema")
@@ -1836,7 +1873,7 @@ class HttpRequestBlockYAML(BlockYAML):
     headers: dict[str, str] | None = None
     body: dict[str, Any] | None = None  # Changed to consistently be dict only
     files: dict[str, str] | None = None  # Dictionary mapping field names to file paths/URLs for multipart file uploads
-    timeout: int = 30
+    timeout: int = Field(default=30, ge=1)
     follow_redirects: bool = True
     download_filename: str | None = None
     save_response_as_file: bool = False
@@ -1941,7 +1978,49 @@ class EmailInboxBlockYAML(BlockYAML):
     download_attachments: bool = Field(
         default=False, description="Download non-inline attachments from matched emails for downstream blocks."
     )
+    organize_action: EmailOrganizeAction | None = Field(
+        default=None,
+        description="Change every matched email: add a label, archive, move to a label, or mark read. Needs a "
+        "Connected Gmail account (credential_source nango).",
+    )
+    organize_label: str | None = Field(
+        default=None,
+        max_length=256,
+        description="Existing Gmail label name for organize_action label or move. Must be literal text.",
+    )
     parameter_keys: list[str] | None = None
+
+    @model_validator(mode="after")
+    def _validate_organize(self) -> "EmailInboxBlockYAML":
+        if self.organize_action is None:
+            if self.organize_label is not None:
+                raise ValueError("organize_label is only used with organize_action")
+            return self
+        if self.email_client != "gmail":
+            raise ValueError("organize_action is only supported with gmail")
+        if self.credential_source != "nango":
+            raise ValueError("organize_action requires a Connected Gmail account")
+        if self.message_id:
+            raise ValueError("organize_action does not support message_id")
+        if (self.organize_action in ORGANIZE_ACTIONS_WITH_LABEL) != bool(
+            self.organize_label and self.organize_label.strip()
+        ):
+            raise ValueError("organize_label is required for label and move, and not allowed otherwise")
+        if any(
+            marker in value for value in (self.organize_label or "", self.folder or "") for marker in ("{{", "{%", "{#")
+        ):
+            raise ValueError("organize_label and folder must be literal for organize actions")
+        if (self.organize_label or "").strip().upper() in GMAIL_ORGANIZE_FORBIDDEN_TARGETS or (
+            self.organize_action == EmailOrganizeAction.MOVE
+            and (self.folder or "").strip().upper() in GMAIL_IMMUTABLE_LABELS
+        ):
+            raise ValueError("SENT, DRAFT, SPAM and TRASH cannot be organize targets; SENT and DRAFT cannot be sources")
+        if (
+            self.organize_action == EmailOrganizeAction.MOVE
+            and (self.organize_label or "").strip().casefold() == ((self.folder or "").strip() or "INBOX").casefold()
+        ):
+            raise ValueError("move source and target must differ")
+        return self
 
 
 class GoogleSheetsWriteBlockYAML(BlockYAML):
@@ -1953,7 +2032,11 @@ class GoogleSheetsWriteBlockYAML(BlockYAML):
     write_mode: Literal["append", "update"] = "append"
     values: str = ""
     column_mapping: dict[str, str] | None = None
-    create_sheet_if_missing: bool = False
+    create_sheet_if_missing: bool = Field(
+        default=False,
+        description="Add the tab named by sheet_name to the spreadsheet when it has no tab with that name. "
+        "The spreadsheet itself must already exist.",
+    )
     parameter_keys: list[str] | None = None
 
 
@@ -1964,9 +2047,9 @@ class PowerBIQueryBlockYAML(BlockYAML):
     connection_id: str = Field(
         min_length=1,
         description="Power BI connection ID for this user.",
-        json_schema_extra=_connected_account_field(credential_source="nango"),
+        json_schema_extra=_connected_account_field(credential_source="native"),
     )
-    credential_source: Literal["nango"] = "nango"
+    credential_source: Literal["nango", "native"] = "nango"
     dataset_id: str = Field(min_length=1)
     query: str = Field(min_length=1, description="A single read-only DAX query.")
     max_rows: int = Field(default=1_000, ge=1, le=100_000, strict=True)
@@ -1978,6 +2061,21 @@ class PowerBIQueryBlockYAML(BlockYAML):
         if not value.strip() or _has_jinja_syntax(value):
             raise ValueError("Power BI connection_id must be a literal credential ID.")
         return value
+
+
+class IntegrationActionBlockYAML(BlockYAML):
+    block_type: Literal[BlockType.INTEGRATION_ACTION] = BlockType.INTEGRATION_ACTION  # type: ignore
+    integration_id: str = Field(min_length=1, description="Integration catalog entry id, e.g. 'google_sheets'.")
+    action_id: str = Field(min_length=1, description="Action id within that entry, e.g. 'read_rows'.")
+    connection_id: str | None = Field(
+        default=None,
+        description="ID of the connected account the action runs as.",
+        json_schema_extra=_connected_account_field(),
+    )
+    inputs: dict[str, Any] = Field(
+        default_factory=dict, description="Values for the action's inputs, keyed by the catalog action's input names."
+    )
+    parameter_keys: list[str] | None = None
 
 
 PARAMETER_YAML_SUBCLASSES = (
@@ -2030,6 +2128,8 @@ BLOCK_YAML_SUBCLASSES = (
     | EmailInboxBlockYAML
     | GoogleSheetsWriteBlockYAML
     | PowerBIQueryBlockYAML
+    | IntegrationActionBlockYAML
+    | ComputerUseBlockYAML
 )
 BLOCK_YAML_TYPES = Annotated[BLOCK_YAML_SUBCLASSES, Field(discriminator="block_type")]
 BLOCK_TYPE_MAP: dict[str, type[BlockYAML]] = {
@@ -2183,7 +2283,7 @@ class WorkflowCreateYAMLRequest(BaseModel):
     mask_secrets: bool | None = Field(
         default=None,
         title="Mask Secrets",
-        description="Mask secret values across this workflow's runs: hide them while they are typed (screenshots, recordings, live view) and redact them from stored artifacts, network logs, and LLM-bound text.",
+        description="Mask secret values across this workflow's runs. A new workflow defaults to true; on PUT updates, omission keeps the stored value. With this off, stored text artifacts (page HTML, element trees, LLM prompts and responses, logs and network logs) are still scrubbed of known secret values of 8 or more characters. With it on, shorter secret values are scrubbed too, secrets are hidden while they are typed (screenshots, recordings, live view), and they are redacted from LLM-bound text and failure reasons.",
     )
     pin_saved_session_ip: bool = False
     browser_profile_id: str | None = None
@@ -2197,7 +2297,9 @@ class WorkflowCreateYAMLRequest(BaseModel):
         default=None,
         description=(
             "On PUT updates, omission keeps the stored value, null clears it, and a supplied value replaces it. "
-            "An empty object ({}) clears the header map. Values, including ***, are literal."
+            "An empty object ({}) clears the header map. On updates and runs, a *** value keeps the stored value for "
+            "that key, and a *** value for a key with no stored value is rejected with 422. A new workflow has no "
+            "stored values, so creating one drops *** entries."
         ),
     )
     cdp_connect_headers: dict[str, str] | None = Field(

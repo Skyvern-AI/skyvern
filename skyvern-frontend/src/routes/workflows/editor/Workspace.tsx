@@ -1,3 +1,4 @@
+import { useActiveOrgId } from "@/store/ActiveOrgContext";
 import {
   TEMPLATE_VIA,
   buildTemplateGuidanceMessage,
@@ -181,9 +182,11 @@ import {
   createNode,
   defaultEdge,
   generateNodeLabel,
+  getUniqueLabelForExistingNode,
   layout,
   startNode,
   getWorkflowBlocks,
+  keepUneditedBlockFields,
   getWorkflowErrors,
   upgradeWorkflowDefinitionToVersionTwo,
   withGoalUndoRecordsFrom,
@@ -351,6 +354,9 @@ export type AddNodeProps = {
   select?: boolean;
   // A step that leaves the graph in the same pass that adds this one.
   replacing?: string;
+  integrationAction?: { integrationId: string; actionId: string };
+  // Fields merged into the new block's data, such as an app action's preset provider.
+  data?: Record<string, unknown>;
 };
 
 // eslint-disable-next-line react-refresh/only-export-components -- Exercise the production apply callback without mounting the entire workspace.
@@ -388,7 +394,7 @@ export function useWorkspaceEmberUpdate({
         applyWorkflowUpdate(workflowData, { ...options, userDriven: true }) ===
         false
       )
-        throw new Error("The editor refused the Copilot update");
+        throw new Error("The editor refused the Ember update");
       const { fire, nextState } = shouldAutoOpenEditor(
         editorAutoOpenStateRef.current,
         {
@@ -604,6 +610,7 @@ function Workspace({
     [postHog],
   );
   const { getNodes, getEdges } = useReactFlow();
+  const activeOrgId = useActiveOrgId();
   const {
     nodes,
     edges,
@@ -1579,7 +1586,7 @@ function Workspace({
           variant: "destructive",
           title: "SOP not received",
           description:
-            "The SOP file did not reach the editor. Use Upload an SOP in the Copilot panel to try again.",
+            "The SOP file did not reach the editor. Use Upload an SOP in the Ember panel to try again.",
         });
       // After staging: opening the Ember pane navigates with the current URL, which would
       // put the marker back if it ran after this rewrite.
@@ -1606,6 +1613,11 @@ function Workspace({
       setTimeout(() => {
         // Get the latest nodes and edges (including visibility changes)
         const currentNodes = getNodes() as Array<AppNode>;
+        // Read-only comparison canvases also fire this event while the main canvas is
+        // unmounted; writing back the empty store would remount it with no nodes.
+        if (currentNodes.length === 0) {
+          return;
+        }
         const currentEdges = getEdges();
 
         const layoutedElements = layout(currentNodes, currentEdges, blockLabel);
@@ -1633,6 +1645,8 @@ function Workspace({
     label,
     select = true,
     replacing,
+    integrationAction,
+    data,
   }: AddNodeProps): string | undefined {
     if (refuseMutationDuringYamlCommit()) return;
     const newNodes: Array<AppNode> = [];
@@ -1652,15 +1666,12 @@ function Workspace({
     const id = nanoid();
     // Use global label tracking instead of just current nodes
     const existingLabels = Array.from(usedLabelsRef.current);
-    const newLabel =
-      label && !existingLabels.includes(label)
-        ? label
-        : generateNodeLabel(
-            existingLabels,
-            useWorkflowParametersStore
-              .getState()
-              .parameters.map((parameter) => parameter.key),
-          );
+    const parameterKeys = useWorkflowParametersStore
+      .getState()
+      .parameters.map((parameter) => parameter.key);
+    const newLabel = label
+      ? getUniqueLabelForExistingNode(label, existingLabels, parameterKeys)
+      : generateNodeLabel(existingLabels, parameterKeys);
     const computedParentId = parent ?? branch?.conditionalNodeId;
     const node = createNode(
       { id, parentId: computedParentId },
@@ -1669,6 +1680,12 @@ function Workspace({
     );
     // Track the new label
     usedLabelsRef.current.add(newLabel);
+    if (integrationAction && node.type === "integrationAction") {
+      node.data = { ...node.data, ...integrationAction };
+    }
+    if (data && "data" in node) {
+      node.data = { ...node.data, ...data };
+    }
 
     if (branch && "data" in node) {
       node.data = {
@@ -1814,6 +1831,12 @@ function Workspace({
       workflow_permanent_id: workflow.workflow_permanent_id,
       block_type: blockTypeFromNode(node) ?? nodeType,
       position: previousNodeIndex + 1,
+      ...(integrationAction && node.type === "integrationAction"
+        ? {
+            integration_id: integrationAction.integrationId,
+            integration_action: integrationAction.actionId,
+          }
+        : {}),
     });
     doLayout(newNodesAfter, [...editedEdges, ...newEdges]);
     if (select) useWorkflowPanelStore.getState().setSelectedBlockId(id);
@@ -2080,7 +2103,7 @@ function Workspace({
       if (!isWorkflowYamlDirty(yamlStore)) {
         let savedWorkflow: WorkflowVersion | undefined;
         if (persist) {
-          const errors = getWorkflowErrors(nodes);
+          const errors = getWorkflowErrors(nodes, activeOrgId);
           if (errors.length > 0) {
             toast({
               title: "Can not save workflow because of errors:",
@@ -2182,7 +2205,13 @@ function Workspace({
         true,
         workflowEffectiveDefaultEngine(saveData.workflow, queryClient),
       );
-      const repairedBlocks = getWorkflowBlocks(repairedNodes, repairedEdges);
+      const repairedBlocks = keepUneditedBlockFields(
+        getWorkflowBlocks(repairedNodes, repairedEdges),
+        {
+          ...saveData.workflow,
+          workflow_definition: response.data.workflow_definition,
+        },
+      );
       settings.finallyBlockLabel = resolveFinallyBlockLabel(
         settings.finallyBlockLabel,
         settingsPatch,
@@ -2203,7 +2232,7 @@ function Workspace({
       // carries live metadata explicitly so a hydrate cannot replay stale values.
       version.description = mergedSaveData.description;
       if (persist) {
-        const repairedErrors = getWorkflowErrors(repairedNodes);
+        const repairedErrors = getWorkflowErrors(repairedNodes, activeOrgId);
         if (repairedErrors.length > 0) {
           toast({
             title: "Can not save workflow because of errors:",
@@ -2319,7 +2348,7 @@ function Workspace({
     // A restore would replace the canvas a pending Ember proposal is staged on.
     if (useEmberProposalStore.getState().proposal) {
       toast({
-        title: "Resolve the Copilot proposal before restoring a version.",
+        title: "Resolve the Ember proposal before restoring a version.",
         variant: "destructive",
       });
       return;
@@ -2345,12 +2374,34 @@ function Workspace({
       workflowEffectiveDefaultEngine(selectedVersion, queryClient),
     );
 
+    // Studio Save ignores a clean editor, so mark the restore as an edit; the
+    // Save dialog diffs it against the existing baseline (or the pre-restore
+    // draft if none). contentDirty too, or the Doc clears it as "back to saved"
+    // before the remount recomputes it. Reselecting the loaded version on a
+    // clean editor changes nothing, so it stays clean.
+    if (
+      selectedVersion.version !== workflow.version ||
+      useWorkflowHasChangesStore.getState().hasChanges
+    ) {
+      useWorkflowSnapshotStore.getState().markUserEdit();
+      useWorkflowSnapshotStore.setState({ contentDirty: true });
+      workflowChangesStore.setHasChanges(true);
+    }
+
     const collapsedSet = useNodeCollapseStore.getState().collapsed;
     const wpid = workflowPermanentId ?? "__global__";
     setNodes(
       replayPersistedCollapseVisibility(elements.nodes, wpid, collapsedSet),
     );
     setEdges(elements.edges);
+    setParameterBaselines((current) => ({
+      ...current,
+      [selectedVersion.workflow_permanent_id]:
+        selectedVersion.workflow_definition.parameters,
+    }));
+    useWorkflowParametersStore
+      .getState()
+      .setParameters(getInitialParameters(selectedVersion));
     const titleStore = useWorkflowTitleStore.getState();
     titleStore.clearEmberMetadata(selectedVersion.workflow_permanent_id);
     titleStore.trackEmberMetadata(
@@ -2949,6 +3000,7 @@ function Workspace({
                           // to type into and a session resting on about:blank has
                           // no way out (SKY-13705).
                           enableUrlInput={true}
+                          showConsole={true}
                           onReadyChange={handleLiveBrowserReadyChange}
                         />
                       ) : (

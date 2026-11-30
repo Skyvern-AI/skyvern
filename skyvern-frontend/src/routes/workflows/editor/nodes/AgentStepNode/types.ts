@@ -17,6 +17,7 @@ export const agentStepToolTitles: Record<string, string> = {
   load_skill: "Load skill",
   read_skill_resource: "Read skill file",
   finish: "Finish",
+  fail: "Fail",
 };
 
 export type AgentStepNodeData = NodeBaseData & {
@@ -47,6 +48,7 @@ export const agentStepNodeDefaultData: AgentStepNodeData = {
     "code",
     "download_to_s3",
     "file_download",
+    "login",
     "page_click",
     "page_fill",
     "page_goto",

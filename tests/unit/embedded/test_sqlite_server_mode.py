@@ -8,6 +8,7 @@ Covers:
 - ForgeApp restoration on bootstrap failure
 """
 
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -193,17 +194,19 @@ async def test_sqlite_bootstrap_adds_attempt_columns_to_existing_tables(
     sqlite_bootstrap_db,
     patched_env_writes,
 ) -> None:
-    """Bootstrap adds the retry attempt and task queue columns to a database created before them, so ORM reads work."""
+    """Bootstrap adds columns newer than an existing database, so ORM reads work."""
     from sqlalchemy import select
 
     from skyvern.forge.api_app import _bootstrap_sqlite
-    from skyvern.forge.sdk.db.models import Base, TaskModel, WorkflowRunBlockModel
+    from skyvern.forge.sdk.db.models import Base, BrowserProfileModel, TaskModel, WorkflowRunBlockModel
 
     async with sqlite_bootstrap_db.engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
         await conn.exec_driver_sql("ALTER TABLE tasks DROP COLUMN attempt_number")
         await conn.exec_driver_sql("ALTER TABLE tasks DROP COLUMN task_queue")
         await conn.exec_driver_sql("ALTER TABLE workflow_run_blocks DROP COLUMN attempt_number")
+        await conn.exec_driver_sql("ALTER TABLE browser_profiles DROP COLUMN source_browser_session_id")
+        await conn.exec_driver_sql("ALTER TABLE browser_profiles DROP COLUMN source_workflow_run_id")
 
     await _bootstrap_sqlite()
     await _bootstrap_sqlite()
@@ -211,6 +214,7 @@ async def test_sqlite_bootstrap_adds_attempt_columns_to_existing_tables(
     async with sqlite_bootstrap_db.Session() as session:
         assert (await session.execute(select(TaskModel))).scalars().all() == []
         assert (await session.execute(select(WorkflowRunBlockModel))).scalars().all() == []
+        assert (await session.execute(select(BrowserProfileModel))).scalars().all() == []
 
 
 @pytest.mark.asyncio
@@ -380,11 +384,13 @@ async def test_local_persistent_mode_accepts_settings_without_dotenv(
 @pytest.mark.asyncio
 async def test_persistent_embedded_mode_upgrades_an_existing_sqlite_schema(tmp_path: Path) -> None:
     """Persistent embedded mode never runs the server lifespan, so it must bootstrap the SQLite schema itself."""
-    from sqlalchemy import select
+    from sqlalchemy import inspect, select
 
     from skyvern.forge import app as forge_app
+    from skyvern.forge.sdk.artifact.models import ArtifactType
     from skyvern.forge.sdk.db.agent_db import AgentDB
     from skyvern.forge.sdk.db.models import Base, TaskModel, WorkflowRunBlockModel
+    from skyvern.forge.sdk.db.sqlite_schema import ensure_sqlite_schema
     from skyvern.library.embedded_server_factory import create_embedded_server
 
     db = AgentDB(f"sqlite+aiosqlite:///{tmp_path / 'existing.db'}")
@@ -392,6 +398,28 @@ async def test_persistent_embedded_mode_upgrades_an_existing_sqlite_schema(tmp_p
         await conn.run_sync(Base.metadata.create_all)
         await conn.exec_driver_sql("ALTER TABLE tasks DROP COLUMN attempt_number")
         await conn.exec_driver_sql("ALTER TABLE workflow_run_blocks DROP COLUMN attempt_number")
+        await conn.exec_driver_sql("ALTER TABLE artifacts DROP COLUMN download_filename")
+        await conn.exec_driver_sql("DROP INDEX uq_totp_codes_strict_code_digest")
+        await conn.exec_driver_sql("DROP INDEX uq_totp_codes_strict_webhook_code_digest")
+        await conn.exec_driver_sql("ALTER TABLE totp_codes DROP COLUMN code_digest")
+        await conn.exec_driver_sql("ALTER TABLE totp_codes DROP COLUMN fields_encrypted")
+
+    organization = await db.organizations.create_organization(organization_name="Existing SQLite organization")
+    artifact_id = "a_existing_screenshot"
+    artifact_uri = "file:///existing-screenshot.png"
+    async with db.engine.begin() as conn:
+        await conn.exec_driver_sql(
+            "INSERT INTO artifacts (artifact_id, organization_id, artifact_type, uri, created_at, modified_at) "
+            "VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+            (artifact_id, organization.organization_id, ArtifactType.SCREENSHOT_ACTION.value, artifact_uri),
+        )
+        now = datetime.now(UTC).replace(tzinfo=None).isoformat(sep=" ")
+        await conn.exec_driver_sql(
+            "INSERT INTO totp_codes (totp_code_id, totp_identifier, organization_id, content, code, source, "
+            "created_at, modified_at) VALUES ('totp_existing', 'existing@example.com', ?, 'Your code is 482910', "
+            "'482910', 'email', ?, ?)",
+            (organization.organization_id, now, now),
+        )
 
     async def fake_app(scope, receive, send):  # type: ignore[no-untyped-def]
         await send({"type": "http.response.start", "status": 200, "headers": []})
@@ -404,10 +432,28 @@ async def test_persistent_embedded_mode_upgrades_an_existing_sqlite_schema(tmp_p
         with patch("skyvern.library.embedded_server_factory.create_api_app", return_value=fake_app):
             response = await client.get("/")
         assert response.status_code == 200
+        artifact = await db.artifacts.get_artifact_by_id(artifact_id, organization.organization_id)
+        assert artifact is not None
+        assert artifact.artifact_id == artifact_id
+        assert artifact.organization_id == organization.organization_id
+        assert artifact.artifact_type == ArtifactType.SCREENSHOT_ACTION
+        assert artifact.uri == artifact_uri
+        assert artifact.download_filename is None
         # The mapped models select every column; a missing one fails here with "no such column".
         async with db.Session() as session:
             assert (await session.execute(select(TaskModel))).scalars().all() == []
             assert (await session.execute(select(WorkflowRunBlockModel))).scalars().all() == []
+
+        otp_codes = await db.otp.get_otp_codes(organization.organization_id, "existing@example.com")
+        assert [(otp.code, otp.content) for otp in otp_codes] == [("482910", "Your code is 482910")]
+        async with db.engine.connect() as conn:
+            index_names = await conn.run_sync(
+                lambda sync_conn: {index["name"] for index in inspect(sync_conn).get_indexes("totp_codes")}
+            )
+        assert {"uq_totp_codes_strict_code_digest", "uq_totp_codes_strict_webhook_code_digest"} <= index_names
+
+        await ensure_sqlite_schema(db.engine)
+        assert await db.artifacts.get_artifact_by_id(artifact_id, organization.organization_id) == artifact
     finally:
         await client.aclose()
         forge_app.DATABASE = original_db  # type: ignore[assignment]

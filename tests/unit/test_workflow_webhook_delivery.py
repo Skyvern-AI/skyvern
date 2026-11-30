@@ -295,7 +295,8 @@ async def test_non2xx_webhook_log_exposes_canonical_status_code_and_error_reason
     retries = [event for event in logs if event["event"] == "Retrying webhook delivery after transient failure"]
     assert len(failures) == 1
     assert failures[0]["resp_code"] == 503
-    assert failures[0]["resp_text"] == body
+    assert failures[0]["resp_text_length"] == len(body)
+    assert body not in str(failures[0])
     assert failures[0]["status_code"] == 503
     assert update_run.await_args.kwargs["webhook_failure_reason"] == (
         f"Webhook failed with status code 503, error message: {body}"
@@ -1597,6 +1598,15 @@ async def test_final_release_retries_keep_own_claim_and_completed_hook(
         ("failed", "failed", ["A"], set(), 0, (False, "no_match")),
         ("completed", "failed", None, set(), 0, (False, "no_match")),
         ("failed", "failed", None, {"browser_connection_lost"}, 0, (False, "browser_connection_lost")),
+        ("failed", "failed", None, {"gmail_organize_uncertain"}, 0, (False, "gmail_organize_uncertain")),
+        (
+            "failed",
+            "failed",
+            ["gmail_organize_uncertain"],
+            {"gmail_organize_uncertain"},
+            0,
+            (False, "gmail_organize_uncertain"),
+        ),
         ("failed", "failed", [], {"ANY", "browser_connection_lost"}, 0, (False, "browser_connection_lost")),
     ],
 )
@@ -1679,9 +1689,13 @@ async def test_worker_restart_failure_matches_timed_out_retry_rules(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("version_exists", [True, False], ids=["soft_deleted", "missing"])
+@pytest.mark.parametrize(
+    ("version_exists", "refusal"),
+    [(True, None), (False, None), (True, "This run cannot be retried.")],
+    ids=["soft_deleted", "missing", "retry_refused"],
+)
 async def test_terminal_retry_resolves_deleted_pinned_workflow(
-    sqlite_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch, version_exists: bool
+    sqlite_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch, version_exists: bool, refusal: str | None
 ) -> None:
     now = datetime.now(UTC).replace(tzinfo=None)
     run = WorkflowRun(
@@ -1737,13 +1751,18 @@ async def test_terminal_retry_resolves_deleted_pinned_workflow(
     monkeypatch.setattr(service_module.app, "WORKFLOW_SERVICE", WorkflowService())
     monkeypatch.setattr(service_module.app.DATABASE.tasks, "get_tasks_by_workflow_run_id", AsyncMock(return_value=[]))
     monkeypatch.setattr(service_module.app.DATABASE.observer, "get_workflow_run_blocks", AsyncMock(return_value=[]))
+    # A run a person may not retry (e.g. one that drove a desktop machine) is not retried by its policy either.
+    monkeypatch.setattr(
+        service_module.app.AGENT_FUNCTION, "get_workflow_run_retry_refusal", AsyncMock(return_value=refusal)
+    )
+    retried = version_exists and refusal is None
 
     assert await _get_retry_policy(run) == (policy if version_exists else None)
     decision = await on_terminal_transition(run, WorkflowRunStatus.failed, None, None)
-    assert decision.retry is version_exists
-    assert decision.delay_seconds == (7 if version_exists else 0)
+    assert decision.retry is retried
+    assert decision.delay_seconds == (7 if retried else 0)
     recorded_attempts = await attempts.get_attempts(run.workflow_run_id)
-    assert recorded_attempts[0].retry_decision == ("retry" if version_exists else "final")
+    assert recorded_attempts[0].retry_decision == ("retry" if retried else "final")
 
 
 @pytest.mark.asyncio
@@ -3496,6 +3515,43 @@ async def test_concurrent_finalizers_send_a_no_policy_run_final_webhook_once(
     # A later finalizer, such as a cancel on the already-final run, finds the recorded outcome and skips too.
     await svc.execute_workflow_webhook(run, finalizer="api_cancel")
     deliver.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["delivered_after_listing", "claim_query_fails", "finished_at_missing"])
+async def test_replay_sends_only_under_the_run_claim(
+    case: str,
+    webhook_service: tuple[WorkflowService, AsyncMock, AsyncMock],
+    sqlite_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A replay is late by definition: it must never duplicate an original that landed after the run was listed, and
+    # unlike the original senders it must not deliver unclaimed when it cannot take the run claim.
+    svc, _build_response, _update_run = webhook_service
+    sessions, runs = _use_real_run_repositories(monkeypatch, sqlite_engine)
+    await _seed_run(sessions, "wr_replay", **({"finished_at": None} if case == "finished_at_missing" else {}))
+    sent: list[str] = []
+
+    async def endpoint(**kwargs: Any) -> httpx.Response:
+        sent.append(kwargs["url"])
+        return _response(200, "ok")
+
+    monkeypatch.setattr(service_module.app.AGENT_FUNCTION, "deliver_webhook", endpoint)
+    listed = await runs.get_workflow_run("wr_replay")
+    assert listed is not None
+    if case == "delivered_after_listing":
+        await svc.execute_workflow_webhook(listed, finalizer="webhook_activity")
+        assert len(sent) == 1
+    elif case == "claim_query_fails":
+        monkeypatch.setattr(runs, "claim_final_webhook_delivery", AsyncMock(side_effect=RuntimeError("db down")))
+
+    sent_before_replay = len(sent)
+    await svc.execute_workflow_webhook(listed, claim_kind=None, finalizer="replay")
+
+    assert len(sent) == sent_before_replay
+    if case != "delivered_after_listing":
+        await svc.execute_workflow_webhook(listed, claim_kind=None, finalizer="orphan_reaper")
+        assert len(sent) == 1
 
 
 @pytest.mark.asyncio

@@ -35,6 +35,7 @@ from skyvern.forge.sdk.workflow.models.block import (
     BranchCondition,
     CodeBlock,
     CodeBlockStep,
+    ComputerUseBlock,
     ConditionalBlock,
     DownloadToS3Block,
     ExtractionBlock,
@@ -67,6 +68,7 @@ from skyvern.forge.sdk.workflow.models.google_sheets_blocks import (
     GoogleSheetsReadBlock,
     GoogleSheetsWriteBlock,
 )
+from skyvern.forge.sdk.workflow.models.integration_action_block import IntegrationActionBlock
 from skyvern.forge.sdk.workflow.models.parameter import (
     PARAMETER_TYPE,
     PLATFORM_SMTP_AWS_KEYS,
@@ -613,6 +615,7 @@ def block_yaml_to_block(
             azure_blob_container_name=block_yaml.azure_blob_container_name,
             google_credential_id=block_yaml.google_credential_id,
             google_drive_folder_id=block_yaml.google_drive_folder_id,
+            google_drive_save_as_sheet=block_yaml.google_drive_save_as_sheet,
             sftp_host=block_yaml.sftp_host,
             sftp_port=block_yaml.sftp_port,
             sftp_username=block_yaml.sftp_username,
@@ -802,6 +805,18 @@ def block_yaml_to_block(
             terminate_criterion=block_yaml.terminate_criterion,
             complete_verification=block_yaml.complete_verification,
             include_action_history_in_verification=block_yaml.include_action_history_in_verification,
+        )
+
+    elif block_yaml.block_type == BlockType.COMPUTER_USE:
+        return ComputerUseBlock(
+            **base_kwargs,
+            engine=block_yaml.engine,
+            parameters=_resolve_block_parameters(block_yaml, parameters),
+            navigation_goal=block_yaml.navigation_goal,
+            max_steps_per_run=block_yaml.max_steps_per_run,
+            max_retries=block_yaml.max_retries,
+            complete_criterion=block_yaml.complete_criterion,
+            terminate_criterion=block_yaml.terminate_criterion,
         )
 
     elif block_yaml.block_type == BlockType.HUMAN_INTERACTION:
@@ -1071,6 +1086,8 @@ def block_yaml_to_block(
             max_results=block_yaml.max_results,
             include_body=block_yaml.include_body,
             download_attachments=block_yaml.download_attachments,
+            organize_action=block_yaml.organize_action,
+            organize_label=block_yaml.organize_label,
             parameters=email_inbox_parameters,
         )
     elif block_yaml.block_type == BlockType.GOOGLE_SHEETS_WRITE:
@@ -1097,6 +1114,15 @@ def block_yaml_to_block(
             query=block_yaml.query,
             max_rows=block_yaml.max_rows,
             parameters=powerbi_query_parameters,
+        )
+    elif block_yaml.block_type == BlockType.INTEGRATION_ACTION:
+        return IntegrationActionBlock(
+            **base_kwargs,
+            integration_id=block_yaml.integration_id,
+            action_id=block_yaml.action_id,
+            connection_id=block_yaml.connection_id,
+            inputs=block_yaml.inputs,
+            parameters=_resolve_block_parameters(block_yaml, parameters),
         )
 
     raise ValueError(f"Invalid block type {block_yaml.block_type}")

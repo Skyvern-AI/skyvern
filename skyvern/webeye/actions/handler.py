@@ -135,7 +135,11 @@ from skyvern.forge.sdk.api.llm.api_handler_factory import (
 from skyvern.forge.sdk.api.llm.exceptions import BaseLLMError, LLMProviderError
 from skyvern.forge.sdk.api.llm.schema_validator import extraction_shape_matches, validate_and_fill_extraction_result
 from skyvern.forge.sdk.api.llm.utils import llm_response_log_metadata
-from skyvern.forge.sdk.artifact.storage.base import get_download_retry_started_at, is_file_from_retry_attempt
+from skyvern.forge.sdk.artifact.storage.base import (
+    get_download_retry_started_at,
+    is_file_from_retry_attempt,
+    scope_session_downloads,
+)
 from skyvern.forge.sdk.artifact.storage.unique_pdfs import starts_like_pdf
 from skyvern.forge.sdk.browser_action_preflight import preflight_action, preflight_derived_action
 from skyvern.forge.sdk.cache import extraction_cache, extraction_shadow
@@ -252,6 +256,7 @@ from skyvern.webeye.cdp_download_interceptor import (
     redacted_exception_origin,
     settle_browser_downloads_for_context,
 )
+from skyvern.webeye.computer_surface import BrowserComputerSurface, ComputerSurface
 from skyvern.webeye.dom_inspection import (
     is_static_listbox_option_snapshot,
     read_static_listbox_option_snapshot,
@@ -381,7 +386,6 @@ _MULTI_FIELD_TOTP_OPERATION_TIMEOUT_SECONDS = _MULTI_FIELD_TOTP_OPERATION_TIMEOU
 
 FIX_TEL_INPUT_DIGIT_DROP_FLAG = "FIX_TEL_INPUT_DIGIT_DROP"
 COLLAPSE_SELECT_FANOUT_FLAG = "COLLAPSE_SELECT_FANOUT"
-COLLAPSE_CUSTOM_SELECT_FANOUT_FLAG = "COLLAPSE_CUSTOM_SELECT_FANOUT"
 COLLAPSE_AUTOCOMPLETE_FANOUT_FLAG = "COLLAPSE_AUTOCOMPLETE_FANOUT"
 COLLAPSE_XP_ASSIGNMENT_FLAG = "COLLAPSE_XP_ASSIGNMENT"
 # Nested dispatch replaces contexts, so run-stickiness is process-local and keyed by run ID.
@@ -687,6 +691,48 @@ async def _apply_active_element_secret_visual_mask_if_needed(
         await apply_secret_visual_mask_to_active_element(page)
 
 
+# The input a non-browser computer surface performs itself.
+_NON_BROWSER_SURFACE_INPUT_TYPES = frozenset(
+    {
+        ActionType.CLICK,
+        ActionType.INPUT_TEXT,
+        ActionType.WAIT,
+        ActionType.SCROLL,
+        ActionType.KEYPRESS,
+        ActionType.MOVE,
+        ActionType.DRAG,
+        ActionType.LEFT_MOUSE,
+    }
+)
+# What a non-browser computer surface can do: its own input, plus actions that only end or report the step.
+_NON_BROWSER_SURFACE_ACTION_TYPES = _NON_BROWSER_SURFACE_INPUT_TYPES | {
+    ActionType.NULL_ACTION,
+    ActionType.COMPLETE,
+    ActionType.TERMINATE,
+    ActionType.EXTRACT,
+}
+
+
+def _secret_derived_input(workflow_run_id: str | None, parameter: str, value: str) -> bool:
+    """Whether typed text came from a run secret: a resolved placeholder, alone or embedded, or a secret or fetched
+    code the model typed literally. Uses the unfloored registries, not the redaction set. Fails closed."""
+    if value != parameter:
+        return True
+    try:
+        manager = app.WORKFLOW_CONTEXT_MANAGER
+        if manager.is_secret_text(workflow_run_id, parameter):
+            return True
+        literals = set(manager.secret_values_for_drop_check(workflow_run_id))
+        if (context := skyvern_context.current()) is not None:
+            literals |= context.runtime_secret_values
+        if workflow_run_id is not None and (run_context := manager.workflow_run_contexts.get(workflow_run_id)):
+            literals |= run_context.runtime_otp_values
+    except Exception:
+        LOG.warning("Failed to resolve secret provenance for unmaskable input", exc_info=True)
+        return True
+    return any(literal and literal in value for literal in literals)
+
+
 def _normalize_select_shadow_text(text: Any | None) -> str:
     if text is None:
         return ""
@@ -851,10 +897,14 @@ def _truncate_select_shadow_field(text: str | None) -> str | None:
     return text[:SELECT_SHADOW_MATCH_FIELD_MAX_CHARS] + "…"
 
 
-def _normalized_select_shadow_field(text: str | None) -> str | None:
-    if text is None:
+def _select_shadow_length(text: str | None) -> int | None:
+    return None if text is None else len(text)
+
+
+def _select_shadow_equal(left: str | None, right: str | None) -> bool | None:
+    if left is None or right is None:
         return None
-    return _truncate_select_shadow_field(_normalize_select_shadow_text(text))
+    return _normalize_select_shadow_text(left) == _normalize_select_shadow_text(right)
 
 
 def _collapse_select_shadow_field(text: str | None) -> str | None:
@@ -951,18 +1001,18 @@ async def _verify_autocomplete_option_identity(
             LOG.info(
                 "Autocomplete option index differed from deterministic candidate; accepting label match",
                 expected_index=matched_index,
-                expected_label=matched_label,
+                expected_label_length=len(str(matched_label or "")),
                 actual_index=actual_index,
-                actual_label=actual_label,
+                actual_label_length=len(str(actual_label or "")),
             )
         return True
 
     LOG.info(
         "Autocomplete option identity did not match deterministic candidate",
         expected_index=matched_index,
-        expected_label=matched_label,
+        expected_label_length=len(str(matched_label or "")),
         actual_index=actual_index,
-        actual_label=actual_label,
+        actual_label_length=len(str(actual_label or "")),
     )
     return False
 
@@ -983,8 +1033,8 @@ async def _verify_autocomplete_input_readback(
     LOG.info(
         "Autocomplete read-back did not match deterministic option",
         expected_index=matched_index,
-        expected_label=matched_label,
-        actual_value=actual_value,
+        expected_label_length=len(str(matched_label or "")),
+        actual_value_length=len(str(actual_value or "")),
     )
     return False
 
@@ -1270,18 +1320,20 @@ def _log_select_shadow_match(
         if matched_index is not None and result.agrees is not True:
             matched_candidate = candidates[matched_index] if matched_index < len(candidates) else {}
             disagreement_fields = {
-                "target_value": _truncate_select_shadow_field(target_value),
+                "target_value_length": len(str(target_value or "")),
                 "matched_index": matched_index,
-                "matched_label": _truncate_select_shadow_field(matched_candidate.get("label")),
-                "matched_value": _truncate_select_shadow_field(matched_candidate.get("value")),
+                "matched_label_length": _select_shadow_length(matched_candidate.get("label")),
+                "matched_value_length": _select_shadow_length(matched_candidate.get("value")),
                 "matched_element_id": matched_candidate.get("element_id"),
                 "llm_index": result.llm_index,
-                "llm_value": _truncate_select_shadow_field(result.llm_value),
+                "llm_value_length": _select_shadow_length(result.llm_value),
                 "llm_element_id": result.llm_element_id,
-                "normalized_target_value": _normalized_select_shadow_field(target_value),
-                "normalized_matched_label": _normalized_select_shadow_field(matched_candidate.get("label")),
-                "normalized_matched_value": _normalized_select_shadow_field(matched_candidate.get("value")),
-                "normalized_llm_value": _normalized_select_shadow_field(result.llm_value),
+                "llm_value_equals_matched_label_normalized": _select_shadow_equal(
+                    result.llm_value, matched_candidate.get("label")
+                ),
+                "llm_value_equals_matched_value_normalized": _select_shadow_equal(
+                    result.llm_value, matched_candidate.get("value")
+                ),
             }
             disagreement_fields = {key: value for key, value in disagreement_fields.items() if value is not None}
         LOG.info(
@@ -2909,7 +2961,7 @@ def _phone_digits(value: str | None) -> str:
 def _input_target_log_fields(*, is_tel: bool, text: str) -> dict[str, str | int]:
     if is_tel:
         return {"target_digit_count": len(_phone_digits(text))}
-    return {"target_value": text}
+    return {"target_value_length": len(text)}
 
 
 def _browser_error_log_fields(exc: Exception, *, is_tel: bool) -> dict[str, str]:
@@ -3172,7 +3224,7 @@ async def _resolve_collapse_xp_assignment(
 
 async def _resolve_collapse_gate(
     task: Task,
-    family_flag: str,
+    family_flag: str | None,
     log_label: str,
     *,
     consult_assignment: bool = True,
@@ -3194,7 +3246,7 @@ async def _resolve_collapse_gate(
             "workflow_permanent_id": workflow_permanent_id or "",
             "script_mode": "true" if script_mode_run else "false",
         }
-        family_enabled = bool(
+        family_enabled = family_flag is None or bool(
             await experimentation_provider.is_feature_enabled_cached(
                 family_flag,
                 organization_id,
@@ -3236,14 +3288,6 @@ async def _is_collapse_select_fanout_enabled(task: Task) -> bool:
         consult_assignment=False,
     )
     return gate.family_enabled
-
-
-async def _is_collapse_custom_select_fanout_enabled(task: Task) -> bool:
-    return await _is_collapse_fanout_enabled(
-        task,
-        COLLAPSE_CUSTOM_SELECT_FANOUT_FLAG,
-        "collapse-custom-select-fanout",
-    )
 
 
 async def _is_collapse_autocomplete_fanout_enabled(task: Task) -> bool:
@@ -4589,8 +4633,8 @@ async def _normal_select_readback_contradicts(
         LOG.info(
             "Failed to read normal select option after deterministic selection; keeping select_option success",
             expected_index=matched_index,
-            expected_label=matched_label,
-            expected_value=matched_value,
+            expected_label_length=len(str(matched_label or "")),
+            expected_value_length=len(str(matched_value or "")),
             exc_info=True,
         )
         return False
@@ -4599,8 +4643,8 @@ async def _normal_select_readback_contradicts(
         LOG.info(
             "Normal select read-back returned unexpected payload; keeping select_option success",
             expected_index=matched_index,
-            expected_label=matched_label,
-            expected_value=matched_value,
+            expected_label_length=len(str(matched_label or "")),
+            expected_value_length=len(str(matched_value or "")),
             actual_selection=selection,
         )
         return False
@@ -4624,11 +4668,13 @@ async def _normal_select_readback_contradicts(
     LOG.info(
         "Normal select read-back did not match deterministic option",
         expected_index=matched_index,
-        expected_label=expected_label,
-        expected_value=expected_value,
+        expected_label_length=len(str(expected_label or "")),
+        expected_value_length=len(str(expected_value or "")),
         actual_index=actual_index,
-        actual_label=actual_label,
-        actual_value=actual_value,
+        actual_label_length=len(str(actual_label or "")),
+        actual_value_length=len(str(actual_value or "")),
+        labels_equal_normalized=" ".join(str(actual_label or "").split()).casefold()
+        == str(expected_label or "").casefold(),
     )
     return True
 
@@ -5046,8 +5092,10 @@ class ScopedXhrDownloadCapture:
         page.remove_listener("requestfinished", self._on_request_finished)
         page.remove_listener("requestfailed", self._on_request_finished)
 
-    def enable(self) -> None:
-        self._capture_responses = not getattr(self._page.context, "_skyvern_cdp_download_active", False)
+    def enable(self, *, capture_responses: bool = True) -> None:
+        self._capture_responses = capture_responses and not getattr(
+            self._page.context, "_skyvern_cdp_download_active", False
+        )
         self._active = True
         self._accept_new_requests = True
         self._attach_page(self._page)
@@ -5152,7 +5200,17 @@ class ActionHandler:
         *,
         file_download_false_click_eligible: bool = False,
         allow_stale_refresh: bool = False,
+        computer_surface: ComputerSurface | None = None,
     ) -> list[ActionResult]:
+        if (
+            computer_surface is not None
+            and not isinstance(computer_surface, BrowserComputerSurface)
+            and action.action_type not in _NON_BROWSER_SURFACE_ACTION_TYPES
+        ):
+            # Any other action would act on the hosted page instead of the surface's screen.
+            refused = ActionFailure(SkyvernException(f"This surface cannot perform a {action.action_type} action."))
+            refused.skip_remaining_actions = True
+            return [refused]
         context = skyvern_context.current()
         prior_reservations: tuple[tuple[Page, ...], tuple[Page, ...]] = ((), ())
         if context is not None:
@@ -5174,6 +5232,7 @@ class ActionHandler:
                 action,
                 file_download_false_click_eligible=file_download_false_click_eligible,
                 allow_stale_refresh=allow_stale_refresh,
+                computer_surface=computer_surface,
             )
             if _browser_dispatch_committed.get():
                 app.AGENT_FUNCTION.note_page_action(page, action)
@@ -5211,6 +5270,7 @@ class ActionHandler:
         *,
         file_download_false_click_eligible: bool = False,
         allow_stale_refresh: bool = False,
+        computer_surface: ComputerSurface | None = None,
     ) -> list[ActionResult]:
         # task_id, step_id auto-attached by @traced from SkyvernContext
         _action_span = otel_trace.get_current_span()
@@ -5231,6 +5291,10 @@ class ActionHandler:
         # exceptional-exit fallback below stamps this execution, not the previous one.
         action.finished_at = None
         browser_state = app.BROWSER_MANAGER.get_for_task(task.task_id, workflow_run_id=task.workflow_run_id)
+        cell_downloads = (
+            browser_state is not None
+            and browser_state.browser_artifacts.download_binding is DownloadBinding.CELL_SESSION
+        )
         # Ownership transfer: this action's incoming page is now accepted navigation state, so retire any
         # stale task-scoped popup claim for that exact Page left by an earlier action that never got a durable
         # download credit. Identity-based, before any action-specific branch so it covers the false-click,
@@ -5297,6 +5361,7 @@ class ActionHandler:
                             page=page,
                             action=action,
                             allow_stale_refresh=allow_stale_refresh,
+                            computer_surface=computer_surface,
                         )
                 finally:
                     if false_click_eligible_token is not None:
@@ -5420,7 +5485,7 @@ class ActionHandler:
                             # Persistence and every side effect it needs (run id, download dir, storage
                             # listing, creation, persist, finalize) stay grace-gated; at grace=0 we skip all
                             # of it and only the popup cleanup/restore below runs.
-                            if not persist_false_click_download:
+                            if not persist_false_click_download or cell_downloads:
                                 return
                             context = skyvern_context.current()
                             run_id = resolve_run_download_id(context, task.workflow_run_id or task.task_id)
@@ -5430,10 +5495,14 @@ class ActionHandler:
                             async def list_false_click_files(extra: Path | None = None) -> list[str]:
                                 files = list_files_in_directory(download_dir, attempt_started_at=attempt_started_at)
                                 if task.browser_session_id:
-                                    files += await app.STORAGE.list_downloaded_files_in_browser_session(
+                                    session_files, _ = await scope_session_downloads(
                                         organization_id=task.organization_id,
                                         browser_session_id=task.browser_session_id,
+                                        run_id=run_id,
+                                        attempt_started_at=attempt_started_at,
+                                        storage=app.STORAGE,
                                     )
+                                    files += session_files
                                 if (
                                     extra
                                     and extra.is_file()
@@ -5503,6 +5572,7 @@ class ActionHandler:
                                     page=page,
                                     action=action,
                                     allow_stale_refresh=allow_stale_refresh,
+                                    computer_surface=computer_surface,
                                 )
                             except asyncio.CancelledError:
                                 raise
@@ -5606,7 +5676,7 @@ class ActionHandler:
         attempt_started_at = await get_download_retry_started_at(task.organization_id, run_id)
         download_event: asyncio.Future[Download] = asyncio.get_running_loop().create_future()
         eager_blob_capture = _EagerAdoptedBlobCapture(
-            enabled=bool(task.browser_session_id),
+            enabled=bool(task.browser_session_id) and not cell_downloads,
             clicked_page=page,
             workflow_run_id=task.workflow_run_id,
         )
@@ -5635,8 +5705,8 @@ class ActionHandler:
                     task.task_id,
                     popup_page,
                     baseline_files=list_files_in_directory(download_dir, attempt_started_at=attempt_started_at)
-                    + session_download_baseline,
-                    session_observed=bool(task.browser_session_id),
+                    + (session_download_baseline or []),
+                    session_observed=session_observed,
                     # Augment the per-page session baseline so the action-finally resnapshot (which re-records
                     # this same popup) can union a later, more conservative session view over this one.
                     session_baseline_files=session_download_baseline,
@@ -5645,19 +5715,30 @@ class ActionHandler:
         def _download_signal_identity(file: str) -> str:
             return _normalize_download_identity(file)
 
-        async def _list_download_signal_files(*, capture_session_into: list[str] | None = None) -> list[str]:
+        async def _list_session_downloads(*, include_partial: bool = False) -> list[str] | None:
+            if not task.browser_session_id:
+                return []
+            try:
+                scoped, _ = await scope_session_downloads(
+                    organization_id=task.organization_id,
+                    browser_session_id=task.browser_session_id,
+                    run_id=run_id,
+                    attempt_started_at=attempt_started_at,
+                    cell_session=cell_downloads,
+                    include_partials=include_partial,
+                    raise_on_lookup_error=cell_downloads,
+                    storage=app.STORAGE,
+                )
+            except Exception:
+                if not cell_downloads:
+                    raise
+                return None
+            return scoped
+
+        async def _list_download_signal_files() -> list[str]:
             files = list_files_in_directory(download_dir, attempt_started_at=attempt_started_at)
-            if task.browser_session_id:
-                downloading_files_in_browser_session = await app.STORAGE.list_downloading_files_in_browser_session(
-                    organization_id=task.organization_id, browser_session_id=task.browser_session_id
-                )
-                downloaded_files_in_browser_session = await app.STORAGE.list_downloaded_files_in_browser_session(
-                    organization_id=task.organization_id, browser_session_id=task.browser_session_id
-                )
-                session_files = downloaded_files_in_browser_session + downloading_files_in_browser_session
-                if capture_session_into is not None:
-                    capture_session_into.extend(session_files)
-                files = files + session_files
+            if session_download_baseline is not None:
+                files += (await _list_session_downloads(include_partial=True)) or []
             return files
 
         async def _list_final_download_files() -> list[str]:
@@ -5666,10 +5747,8 @@ class ActionHandler:
                 for file in list_files_in_directory(download_dir, attempt_started_at=attempt_started_at)
                 if not file.endswith(BROWSER_DOWNLOADING_SUFFIX)
             ]
-            if task.browser_session_id:
-                files += await app.STORAGE.list_downloaded_files_in_browser_session(
-                    organization_id=task.organization_id, browser_session_id=task.browser_session_id
-                )
+            if session_download_baseline is not None:
+                files += (await _list_session_downloads()) or []
             return files
 
         # Provider-owned downloads (vendor remote sessions) are observed per action. The source is
@@ -5739,14 +5818,13 @@ class ActionHandler:
         if browser_state:
             initial_page_count = len(await browser_state.list_valid_pages())
 
-        # The per-claim session baseline is the SESSION portion of the single authoritative pre-click read
-        # below -- captured in one listing, never a second one. Pre-click, so it can never include this
-        # action's own download (round-14 invariant); if the read fails, the whole action fails on the
-        # authoritative baseline (as before this PR) rather than minting false durable credit.
-        session_download_baseline: list[str] = []
+        # Read the session once before clicking. An unavailable Cell baseline cannot support a delta,
+        # including later popup recovery. Local files still have their own baseline.
+        local_download_baseline = list_files_in_directory(download_dir, attempt_started_at=attempt_started_at)
+        session_download_baseline = await _list_session_downloads(include_partial=True)
+        session_observed = bool(task.browser_session_id) and session_download_baseline is not None
         signal_file_identities_before = {
-            _download_signal_identity(file)
-            for file in await _list_download_signal_files(capture_session_into=session_download_baseline)
+            _download_signal_identity(file) for file in local_download_baseline + (session_download_baseline or [])
         }
         list_files_before = list(signal_file_identities_before)
         sampler = _DownloadProgressSampler(download_dir, attempt_started_at, signal_file_identities_before)
@@ -5800,7 +5878,9 @@ class ActionHandler:
         # sessions and any context bound to a CDPDownloadInterceptor (which includes pooled sessions).
         # A page that mints a PDF blob and synchronously revokes it drops the object URL before the
         # interceptor's post-event in-page read; retention defers the revoke so the read can recover it.
-        retention_armed = bool(task.browser_session_id) or has_download_interceptor_for_context(page.context)
+        retention_armed = not cell_downloads and (
+            bool(task.browser_session_id) or has_download_interceptor_for_context(page.context)
+        )
         try:
             if retention_armed:
                 # Install before the interaction so the createObjectURL/revokeObjectURL patch is in place
@@ -5814,7 +5894,10 @@ class ActionHandler:
                         "Failed to install blob URL retention before download action",
                         workflow_run_id=task.workflow_run_id,
                     )
-            xhr_capture.enable()
+            if cell_downloads:
+                xhr_capture.enable(capture_responses=False)
+            else:
+                xhr_capture.enable()
             with traced_span(_tracer, "skyvern.agent.action.handle_inner") as _hi_span:
                 apply_context_attrs(_hi_span)
                 results = await ActionHandler._handle_action(
@@ -5824,6 +5907,7 @@ class ActionHandler:
                     page=page,
                     action=action,
                     allow_stale_refresh=allow_stale_refresh,
+                    computer_surface=computer_surface,
                 )
             # The execution window ends when the inner action completes: the download wait
             # below (up to BROWSER_DOWNLOAD_TIMEOUT) is settle observation, excluded to match
@@ -5928,6 +6012,7 @@ class ActionHandler:
 
                             if (
                                 task.browser_session_id
+                                and not cell_downloads
                                 and captured_download is not None
                                 and not download_event_fallback_attempted
                             ):
@@ -6353,7 +6438,7 @@ class ActionHandler:
                 download_dir=download_dir,
                 attempt_started_at=attempt_started_at,
                 session_baseline_files=session_download_baseline,
-                session_observed=bool(task.browser_session_id),
+                session_observed=session_observed,
             )
             if explicit_delta.context_replaced:
                 with contained_effect("record download popup context replacement"):
@@ -6463,6 +6548,7 @@ class ActionHandler:
         page: Page,
         action: Action,
         allow_stale_refresh: bool = False,
+        computer_surface: ComputerSurface | None = None,
     ) -> list[ActionResult]:
         action.tel_input_outcome = None
         await app.AGENT_FUNCTION.wait_for_challenge_solver(page=page)
@@ -6534,8 +6620,15 @@ class ActionHandler:
                     # Only a normal, explicitly effect-free setup exit clears this commitment.
                     _browser_dispatch_committed.set(True)
                     app.AGENT_FUNCTION.note_page_action(page, action)
+                    # Hooks on input actions drive the hosted page, so a non-browser surface skips them; hooks on
+                    # actions that end the step are checks and still run, failing closed if they need a browser.
+                    browser_hooks = (
+                        computer_surface is None
+                        or isinstance(computer_surface, BrowserComputerSurface)
+                        or action.action_type not in _NON_BROWSER_SURFACE_INPUT_TYPES
+                    )
                     # do setup before action handler
-                    if setup := ActionHandler._setup_action_types.get(action.action_type):
+                    if browser_hooks and (setup := ActionHandler._setup_action_types.get(action.action_type)):
                         action_phase.mark_action_phase(ActionPhase.SETUP)
                         results = await setup(action, page, scraped_page, task, step)
                         actions_result.extend(results)
@@ -6549,12 +6642,26 @@ class ActionHandler:
                     # do the handler
                     handler = ActionHandler._handled_action_types[action.action_type]
                     action_phase.mark_action_phase(ActionPhase.HANDLER)
-                    results = await handler(action, page, scraped_page, task, step)
+                    if computer_surface is not None and action.action_type in (
+                        ActionType.CLICK,
+                        ActionType.INPUT_TEXT,
+                        ActionType.WAIT,
+                        ActionType.SCROLL,
+                        ActionType.KEYPRESS,
+                        ActionType.MOVE,
+                        ActionType.DRAG,
+                        ActionType.LEFT_MOUSE,
+                    ):
+                        results = await cast(Callable[..., Awaitable[list[ActionResult]]], handler)(
+                            action, page, scraped_page, task, step, computer_surface=computer_surface
+                        )
+                    else:
+                        results = await handler(action, page, scraped_page, task, step)
                     actions_result.extend(results)
                     await app.AGENT_FUNCTION.wait_for_challenge_solver(page=page)
                     # do the teardown
                     teardown = ActionHandler._teardown_action_types.get(action.action_type)
-                    if teardown:
+                    if browser_hooks and teardown:
                         action_phase.mark_action_phase(ActionPhase.TEARDOWN)
                         results = await teardown(action, page, scraped_page, task, step)
                         actions_result.extend(results)
@@ -7837,10 +7944,16 @@ async def handle_click_action(
     scraped_page: ScrapedPage,
     task: Task,
     step: Step,
+    *,
+    computer_surface: ComputerSurface | None = None,
 ) -> list[ActionResult]:
     # Get wait config once for this handler
     wait_config = await get_or_create_wait_config(task.task_id, task.workflow_run_id, task.organization_id)
 
+    # Before any page or DOM access: a desktop surface's frame has neither.
+    if computer_surface is not None and action.x is not None and action.y is not None:
+        await computer_surface.click(action.x, action.y, action.button, action.repeat)
+        return [ActionSuccess()]
     dom = DomUtil(scraped_page=scraped_page, page=page)
     original_url = page.url
     if action.x is not None and action.y is not None:
@@ -8155,7 +8268,7 @@ async def _build_after_click_verify_prompt(
     # SKY-9718 Layer 1: sequential-click after-dropdown verifier path. Keep
     # Skyvern IDs (default html_need_skyvern_attrs=True) because
     # `new_elements_ids` is threaded and the LLM compares those IDs to what's
-    # rendered. Gate lean on the PostHog flag.
+    # rendered.
     _ctx = skyvern_context.current()
     lean_enabled = bool(_ctx and _ctx.enable_lean_element_tree)
     slim_output = await get_slim_output_template_value("check-user-goal")
@@ -9544,6 +9657,8 @@ async def handle_input_text_action(
     scraped_page: ScrapedPage,
     task: Task,
     step: Step,
+    *,
+    computer_surface: ComputerSurface | None = None,
 ) -> list[ActionResult]:
     action.tel_input_outcome = None
     return await _handle_input_text_action(
@@ -9552,6 +9667,7 @@ async def handle_input_text_action(
         scraped_page=scraped_page,
         task=task,
         step=step,
+        computer_surface=computer_surface,
     )
 
 
@@ -9577,6 +9693,8 @@ async def _handle_input_text_action(
     scraped_page: ScrapedPage,
     task: Task,
     step: Step,
+    *,
+    computer_surface: ComputerSurface | None = None,
 ) -> list[ActionResult]:
     initial_action_target_id = action.element_id
     context = skyvern_context.current()
@@ -9660,13 +9778,29 @@ async def _handle_input_text_action(
             _register_runtime_otp_value_best_effort(task.workflow_run_id, cua_text)
         elif is_unresolved_totp_value(cua_text):
             return [ActionFailure(NoTOTPSecretFound())]
+        # Only a browser page can mask its focused field; elsewhere the next frame would show the value.
+        if (
+            computer_surface is not None
+            and not isinstance(computer_surface, BrowserComputerSurface)
+            and _secret_derived_input(task.workflow_run_id, action.text, cua_text)
+        ):
+            refused = ActionFailure(
+                SkyvernException("This surface cannot mask a secret value, so it was not typed."),
+                stop_execution_on_failure=True,
+            )
+            # Later actions in the batch, such as a submit click, must not act on the field left empty.
+            refused.skip_remaining_actions = True
+            return [refused]
         await _apply_active_element_secret_visual_mask_if_needed(
             page,
             cua_text,
             task.workflow_run_id,
             is_card_secret=_is_card_secret_parameter(task, action.text, resolved_to_a_secret=cua_text != action.text),
         )
-        await EventStrategyFactory.type_text(page, None, cua_text)
+        if computer_surface is not None:
+            await computer_surface.type_text(cua_text)
+        else:
+            await EventStrategyFactory.type_text(page, None, cua_text)
         return [ActionSuccess()]
 
     totp_secret: str | None = None
@@ -10472,7 +10606,7 @@ async def _handle_input_text_action(
             except Exception:
                 LOG.warning(
                     "Failed to check the date format, using the original text to fill in the date input",
-                    text=text,
+                    text_length=len(str(text)),
                     action=action,
                     exc_info=True,
                 )
@@ -11549,7 +11683,7 @@ async def handle_select_option_action(
         ):
             LOG.info(
                 "Optional custom-select found no matching option; recording an optional miss and skipping the step",
-                target_value=action.option.label or action.option.value,
+                target_value_length=len(str(action.option.label or action.option.value or "")),
             )
             results.append(ActionAbort())
             return results
@@ -11586,7 +11720,7 @@ async def handle_select_option_action(
     LOG.info(
         "Try to select by value in custom select",
         element_id=skyvern_element.get_id(),
-        value=suggested_value,
+        value_length=len(str(suggested_value)) if suggested_value is not None else None,
     )
     try:
         await incremental_scraped.start_listen_dom_increment(await skyvern_element.get_element_handler())
@@ -11676,8 +11810,13 @@ async def handle_wait_action(
     scraped_page: ScrapedPage,
     task: Task,
     step: Step,
+    *,
+    computer_surface: ComputerSurface | None = None,
 ) -> list[ActionResult]:
-    await asyncio.sleep(action.seconds)
+    if computer_surface is not None:
+        await computer_surface.wait(action.seconds)
+    else:
+        await asyncio.sleep(action.seconds)
     return [ActionFailure(exception=Exception("Wait action is treated as a failure"))]
 
 
@@ -11896,6 +12035,8 @@ async def handle_scroll_action(
     scraped_page: ScrapedPage,
     task: Task,
     step: Step,
+    *,
+    computer_surface: ComputerSurface | None = None,
 ) -> list[ActionResult]:
     if action.scroll_x is None or action.scroll_y is None:
         return [ActionFailure(Exception("ScrollAction is missing scroll_x/scroll_y coordinates"))]
@@ -12066,8 +12207,14 @@ async def handle_scroll_action(
             # so an unrelated container under it can absorb the scroll and the window offset
             # alone cannot tell a real move from a no-op.
             await EventStrategyFactory.scroll_by(page, action.scroll_x, action.scroll_y)
+    elif computer_surface is not None:
+        # Coordinate-based scrolling from CUA/UI-TARS agents. Zero is a real coordinate; only a missing pair means
+        # the current cursor (the browser surface keeps its own handling of zero).
+        has_point = action.x is not None and action.y is not None
+        await computer_surface.scroll(
+            action.x if has_point else None, action.y if has_point else None, action.scroll_x, action.scroll_y
+        )
     elif action.x and action.y:
-        # Coordinate-based scrolling from CUA/UI-TARS agents
         await EventStrategyFactory.move_cursor(page, action.x, action.y)
         await EventStrategyFactory.scroll_by(page, action.scroll_x, action.scroll_y)
     else:
@@ -12082,9 +12229,16 @@ async def handle_keypress_action(
     scraped_page: ScrapedPage,
     task: Task,
     step: Step,
+    *,
+    computer_surface: ComputerSurface | None = None,
 ) -> list[ActionResult]:
     otp_dispatch_effect.set("unknown")
-    await handler_utils.keypress(page, action.keys, hold=action.hold, duration=action.duration, repeat=action.repeat)
+    if computer_surface is not None:
+        await computer_surface.key(action.keys, hold=action.hold, duration=action.duration, repeat=action.repeat)
+    else:
+        await handler_utils.keypress(
+            page, action.keys, hold=action.hold, duration=action.duration, repeat=action.repeat
+        )
     otp_dispatch_effect.set("dispatched")
     return [ActionSuccess()]
 
@@ -12272,10 +12426,15 @@ async def handle_move_action(
     scraped_page: ScrapedPage,
     task: Task,
     step: Step,
+    *,
+    computer_surface: ComputerSurface | None = None,
 ) -> list[ActionResult]:
     if action.x is None or action.y is None:
         return [ActionFailure(Exception("MoveAction is missing x/y coordinates"))]
-    await EventStrategyFactory.move_cursor(page, action.x, action.y)
+    if computer_surface is not None:
+        await computer_surface.move(action.x, action.y)
+    else:
+        await EventStrategyFactory.move_cursor(page, action.x, action.y)
     return [ActionSuccess()]
 
 
@@ -12286,8 +12445,13 @@ async def handle_drag_action(
     scraped_page: ScrapedPage,
     task: Task,
     step: Step,
+    *,
+    computer_surface: ComputerSurface | None = None,
 ) -> list[ActionResult]:
-    await handler_utils.drag(page, action.start_x, action.start_y, action.path)
+    if computer_surface is not None:
+        await computer_surface.drag(action.start_x, action.start_y, action.path)
+    else:
+        await handler_utils.drag(page, action.start_x, action.start_y, action.path)
     return [ActionSuccess()]
 
 
@@ -12315,8 +12479,13 @@ async def handle_left_mouse_action(
     scraped_page: ScrapedPage,
     task: Task,
     step: Step,
+    *,
+    computer_surface: ComputerSurface | None = None,
 ) -> list[ActionResult]:
-    await handler_utils.left_mouse(page, action.x, action.y, action.direction)
+    if computer_surface is not None:
+        await computer_surface.left_mouse(action.x, action.y, action.direction)
+    else:
+        await handler_utils.left_mouse(page, action.x, action.y, action.direction)
     return [ActionSuccess()]
 
 
@@ -13302,7 +13471,7 @@ async def choose_auto_completion_dropdown(
                                 "Autocomplete deterministic option identity failed, resetting input before LLM fallback",
                                 element_id=matched_element_id,
                                 matched_index=matched_index,
-                                matched_label=matched_label,
+                                matched_label_length=len(str(matched_label or "")),
                             )
                             (
                                 incremental_scraped,
@@ -13328,9 +13497,9 @@ async def choose_auto_completion_dropdown(
                             LOG.info(
                                 "Autocomplete deterministic fast path: exact/stem option found, skipping LLM",
                                 element_id=matched_element_id,
-                                input_value=text,
+                                input_value_length=len(str(text)),
                                 matched_index=matched_index,
-                                matched_label=matched_label,
+                                matched_label_length=len(str(matched_label or "")),
                             )
                             try:
                                 await matched_locator.click(timeout=settings.BROWSER_ACTION_TIMEOUT_MS)
@@ -13347,14 +13516,14 @@ async def choose_auto_completion_dropdown(
                                     "Autocomplete deterministic read-back failed, resetting input before LLM fallback",
                                     element_id=matched_element_id,
                                     matched_index=matched_index,
-                                    matched_label=matched_label,
+                                    matched_label_length=len(str(matched_label or "")),
                                 )
                             except Exception:
                                 LOG.info(
                                     "Autocomplete deterministic fast-path click/read-back failed, falling through to LLM",
                                     element_id=matched_element_id,
                                     matched_index=matched_index,
-                                    matched_label=matched_label,
+                                    matched_label_length=len(str(matched_label or "")),
                                     exc_info=True,
                                 )
                             (
@@ -13385,7 +13554,7 @@ async def choose_auto_completion_dropdown(
                             "Autocomplete deterministic option detached before click, resetting input before LLM fallback",
                             element_id=matched_element_id,
                             matched_index=matched_index,
-                            matched_label=matched_label,
+                            matched_label_length=len(str(matched_label or "")),
                         )
                         (
                             incremental_scraped,
@@ -13423,7 +13592,7 @@ async def choose_auto_completion_dropdown(
                         LOG.info(
                             "Location auto-completion fast path: single option found, skipping LLM",
                             element_id=fast_path_element_id,
-                            input_value=text,
+                            input_value_length=len(str(text)),
                         )
                         try:
                             await fast_path_locator.click(timeout=settings.BROWSER_ACTION_TIMEOUT_MS)
@@ -13501,7 +13670,7 @@ async def choose_auto_completion_dropdown(
         if json_response.get("direct_searching", False):
             LOG.info(
                 "Decided to directly search with the current value",
-                value=text,
+                value_length=len(str(text)),
             )
             await skyvern_element.press_key("Enter")
             clear_input = False
@@ -13571,7 +13740,7 @@ async def choose_auto_completion_dropdown(
             "Failed to choose the auto completion dropdown",
             sampling=True,
             exc_info=True,
-            input_value=text,
+            input_value_length=len(str(text)),
         )
         result.action_result = ActionFailure(exception=e)
         return result
@@ -13664,7 +13833,7 @@ async def input_or_auto_complete_input(
         LOG.info(
             "Try the potential value for auto completion",
             sampling=True,
-            input_value=current_value,
+            input_value_length=len(str(current_value)),
         )
         is_location = input_or_select_context.is_location_input or False
         attempt_started_at = monotonic()
@@ -13716,7 +13885,7 @@ async def input_or_auto_complete_input(
                 element_id=skyvern_element.get_id(),
                 elapsed_seconds=round(_elapsed_seconds(), 1),
                 budget_seconds=retry_budget_seconds,
-                attempts=attempt_timings,
+                attempt_seconds=[attempt["seconds"] for attempt in attempt_timings],
             )
         else:
             prompt = prompt_engine.load_prompt(
@@ -13731,7 +13900,7 @@ async def input_or_auto_complete_input(
 
             LOG.info(
                 "Ask LLM to give potential values based on the current value",
-                current_value=current_value,
+                current_value_length=len(str(current_value)),
                 potential_value_count=AUTO_COMPLETION_POTENTIAL_VALUES_COUNT,
             )
             if collapse_autocomplete_fanout_enabled and action is not None:
@@ -13746,7 +13915,7 @@ async def input_or_auto_complete_input(
             if not value:
                 LOG.info(
                     "Empty potential value, skip this attempt",
-                    value=each_value,
+                    value_index=value_index,
                 )
                 continue
             if _retry_budget_exhausted():
@@ -13755,14 +13924,14 @@ async def input_or_auto_complete_input(
                     element_id=skyvern_element.get_id(),
                     elapsed_seconds=round(_elapsed_seconds(), 1),
                     budget_seconds=retry_budget_seconds,
-                    attempts=attempt_timings,
+                    attempt_seconds=[attempt["seconds"] for attempt in attempt_timings],
                     skipped_value_count=len(values) - value_index,
                 )
                 break
             LOG.info(
                 "Try the potential value for auto completion",
                 sampling=True,
-                input_value=value,
+                input_value_length=len(str(value)),
             )
             attempt_started_at = monotonic()
             result = await choose_auto_completion_dropdown(
@@ -13792,7 +13961,7 @@ async def input_or_auto_complete_input(
         if current_attemp < MAX_AUTO_COMPLETE_ATTEMP:
             LOG.info(
                 "Ask LLM to tweak the current value based on tried input values",
-                current_value=current_value,
+                current_value_length=len(str(current_value)),
                 current_attemp=current_attemp,
             )
             cleaned_new_elements = remove_duplicated_HTML_element(whole_new_elements)
@@ -13816,8 +13985,8 @@ async def input_or_auto_complete_input(
             LOG.info(
                 "Ask LLM tweaked the current value with a new value",
                 field_information=input_or_select_context.field,
-                current_value=current_value,
-                new_value=new_current_value,
+                current_value_length=len(str(current_value)),
+                new_value_length=len(str(new_current_value)),
             )
             current_value = new_current_value
 
@@ -13826,7 +13995,7 @@ async def input_or_auto_complete_input(
             LOG.info(
                 "Auto completion attempts exhausted, trying discover-all-options fallback",
                 element_id=skyvern_element.get_id(),
-                original_text=text,
+                original_text_length=len(str(text or "")),
             )
             fallback_result = await discover_and_select_from_full_dropdown(
                 context=input_or_select_context,
@@ -13845,7 +14014,7 @@ async def input_or_auto_complete_input(
             "Auto completion didn't finish, this might leave the input value to be empty.",
             sampling=True,
             **llm_response_log_metadata(input_or_select_context.model_dump()),
-            attempts=attempt_timings,
+            attempt_seconds=[attempt["seconds"] for attempt in attempt_timings],
             total_seconds=round(_elapsed_seconds(), 1),
         )
         return None
@@ -13977,7 +14146,7 @@ async def discover_and_select_from_full_dropdown(
         LOG.info(
             "Discover fallback: asking LLM to pick from actual options",
             element_id=skyvern_element.get_id(),
-            original_text=original_text,
+            original_text_length=len(str(original_text)),
         )
         json_response = await get_org_aware_secondary_llm_api_handler(default=app.AUTO_COMPLETION_LLM_API_HANDLER)(
             prompt=prompt, step=step, prompt_name="auto-completion-choose-option"
@@ -14000,7 +14169,7 @@ async def discover_and_select_from_full_dropdown(
             "Discover fallback: found suitable option, typing discovered value to trigger auto-completion",
             element_id=element_id,
             relevance_float=relevance_float,
-            discovered_value=discovered_value,
+            discovered_value_length=len(str(discovered_value)),
         )
 
         if not discovered_value:
@@ -14023,14 +14192,14 @@ async def discover_and_select_from_full_dropdown(
             await skyvern_element.press_key("Enter")
             LOG.info(
                 "Discover fallback: selected option via keyboard",
-                discovered_value=discovered_value,
+                discovered_value_length=len(str(discovered_value)),
             )
             return ActionSuccess()
         except Exception:
             LOG.info(
                 "Discover fallback: keyboard selection failed",
                 exc_info=True,
-                discovered_value=discovered_value,
+                discovered_value_length=len(str(discovered_value)),
             )
             return None
 
@@ -14038,7 +14207,7 @@ async def discover_and_select_from_full_dropdown(
         LOG.warning(
             "Discover fallback failed",
             exc_info=True,
-            original_text=original_text,
+            original_text_length=len(str(original_text)),
         )
         return None
     finally:
@@ -14824,7 +14993,7 @@ async def _custom_select_scope_confirms_committed(
         LOG.info(
             "Failed to read custom-select committed label",
             matched_element_id=matched_element_id,
-            matched_label=matched_label,
+            matched_label_length=len(str(matched_label or "")),
             exc_info=True,
         )
         return False, "none"
@@ -14972,9 +15141,9 @@ async def _resolve_custom_select_readback_scope_element(
     except Exception:
         LOG.info(
             "Failed to resolve custom-select read-back scope element; continuing with matched-element read-back",
-            target_value=target_value,
+            target_value_length=len(str(target_value or "")),
             matched_element_id=matched_element_id,
-            matched_label=matched_label,
+            matched_label_length=len(str(matched_label or "")),
             exc_info=True,
         )
         return None
@@ -15116,8 +15285,8 @@ async def _select_deterministic_custom_option(
     script_mode_run = bool(context and context.script_mode)
     gate = await _resolve_collapse_gate(
         task,
-        COLLAPSE_CUSTOM_SELECT_FANOUT_FLAG,
-        "collapse-custom-select-fanout",
+        family_flag=None,
+        log_label="collapse-custom-select-fanout",
     )
     if gate.gate_error and not post_failed_click_commit_recovery:
         emit(CustomSelectFamilyOutcome.llm_fallback_gate_error)
@@ -15237,7 +15406,7 @@ async def _select_deterministic_custom_option(
             if pre_click_anchor_value is None:
                 LOG.info(
                     "Anchor value unreadable before deterministic click; falling back to LLM path",
-                    target_value=target_value,
+                    target_value_length=len(target_value) if target_value is not None else None,
                     matched_element_id=element_id,
                 )
                 emit(CustomSelectFamilyOutcome.llm_fallback_pre_click_error)
@@ -15262,18 +15431,18 @@ async def _select_deterministic_custom_option(
         if not click_attempted or isinstance(exc, InteractWithDisabledElement):
             LOG.info(
                 "Deterministic custom-select failed; falling back to LLM path",
-                target_value=target_value,
+                target_value_length=len(target_value) if target_value is not None else None,
                 matched_element_id=element_id,
-                matched_label=matched_label,
+                matched_label_length=len(str(matched_label or "")),
                 exc_info=True,
             )
             emit(CustomSelectFamilyOutcome.llm_fallback_pre_click_error)
             return None
         LOG.info(
             "Deterministic custom-select failed after click; returning failure to avoid replaying over mutated widget",
-            target_value=target_value,
+            target_value_length=len(target_value) if target_value is not None else None,
             matched_element_id=element_id,
-            matched_label=matched_label,
+            matched_label_length=len(str(matched_label or "")),
             exc_info=True,
         )
         emit(CustomSelectFamilyOutcome.terminal_post_click_exception)
@@ -15295,16 +15464,16 @@ async def _select_deterministic_custom_option(
                 emit(CustomSelectFamilyOutcome.llm_fallback_reset_verified)
             LOG.info(
                 "Deterministic custom-select read-back inconclusive on combobox input; routing to LLM fallback",
-                target_value=target_value,
+                target_value_length=len(target_value) if target_value is not None else None,
                 matched_element_id=element_id,
-                matched_label=matched_label,
+                matched_label_length=len(str(matched_label or "")),
             )
             return None
         LOG.info(
             "Deterministic custom-select combobox reset failed; returning failure to avoid replaying over mutated widget",
-            target_value=target_value,
+            target_value_length=len(target_value) if target_value is not None else None,
             matched_element_id=element_id,
-            matched_label=matched_label,
+            matched_label_length=len(str(matched_label or "")),
         )
         emit(CustomSelectFamilyOutcome.terminal_unverified_reset)
         return _terminal_custom_select_failure(target_value=target_value, matched_label=matched_label)
@@ -15312,18 +15481,18 @@ async def _select_deterministic_custom_option(
     if not matched_option_is_choice_input:
         LOG.info(
             "Deterministic custom-select read-back inconclusive on non-choice-input option; returning terminal failure",
-            target_value=target_value,
+            target_value_length=len(target_value) if target_value is not None else None,
             matched_element_id=element_id,
-            matched_label=matched_label,
+            matched_label_length=len(str(matched_label or "")),
         )
         emit(CustomSelectFamilyOutcome.terminal_unverified_click)
         return _terminal_custom_select_failure(target_value=target_value, matched_label=matched_label)
 
     LOG.info(
         "Deterministic custom-select read-back failed after click; returning failure to avoid replaying over mutated widget",
-        target_value=target_value,
+        target_value_length=len(target_value) if target_value is not None else None,
         matched_element_id=element_id,
-        matched_label=matched_label,
+        matched_label_length=len(str(matched_label or "")),
     )
     emit(CustomSelectFamilyOutcome.terminal_unverified_toggle)
     return _terminal_custom_select_failure(target_value=target_value, matched_label=matched_label)
@@ -16229,7 +16398,7 @@ async def select_from_dropdown(
         # but only one option is clickable on the page
         LOG.debug(
             "Searching option with the same value in incremental elements",
-            value=value,
+            value_length=len(str(value)),
             elements=incremental_scraped.element_tree,
         )
         locator = await incremental_scraped.select_one_element_by_value(value=value)
@@ -16242,7 +16411,7 @@ async def select_from_dropdown(
         try:
             LOG.info(
                 "Find an alternative option with the same value. Try to select the option.",
-                value=value,
+                value_length=len(str(value)),
             )
             await EventStrategyFactory.move_to_element(page, locator)
             await locator.click(timeout=timeout)
@@ -16730,9 +16899,9 @@ async def normal_select(
             LOG.info(
                 "Deterministic normal-select failed; falling back to LLM path",
                 action=action,
-                target_value=target_value,
+                target_value_length=len(str(target_value or "")),
                 matched_index=resolution.matched_index,
-                matched_label=resolution.matched_label,
+                matched_label_length=len(str(resolution.matched_label or "")),
             )
 
     if collapse_select_fanout_enabled:
@@ -17147,6 +17316,8 @@ async def extract_information_for_navigation_goal(
         )
         # Preserve cache_key so the downstream store() can still warm the cache
         # for subsequent identical calls even when lookup() fails transiently.
+    if not scraped_page_refreshed.browser_backed:
+        cache_key, lookup_result = None, None
 
     if lookup_result is not None and lookup_result.hit and isinstance(lookup_result.value, (dict, list, str)):
         LOG.info(

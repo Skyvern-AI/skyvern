@@ -1,7 +1,7 @@
 ---
 title: Browser automation
 subtitle: Drive a browser from code with Playwright plus AI
-description: Launch a Skyvern cloud browser from Python or TypeScript, mix Playwright selectors with AI actions, extract data with JSON schemas, log in, download and upload files, work across tabs and frames, and replay agents as cached code.
+description: Launch a Skyvern cloud browser from Python or TypeScript, mix Playwright selectors with AI actions, extract data with JSON schemas, log in, download and upload files, work across tabs and frames, and replay agents as cached code on self-hosted servers.
 slug: developers/browser-automation
 keywords:
   - launch_cloud_browser
@@ -293,7 +293,7 @@ for (const file of result.downloaded_files ?? []) {
 ```
 </CodeGroup>
 
-- **`download_suffix`** sets the saved file name. Without an extension, Skyvern keeps the downloaded file's (`"statement-2026-09"` becomes `statement-2026-09.pdf`). With an extension, it's the full name. Don't pass a bare extension like `".pdf"`; that saves as `.pdf.pdf`. Without a suffix, files get a generated name like `download-<timestamp>-<random>.pdf`. To keep the name the site gave the file, use `{{ original_filename }}`, alone or with other text: `"{{ fund }}_{{ original_filename }}"` saves `Fund A_Q4 Report.pdf`. Use it as a plain placeholder, without filters.
+- **`download_suffix`** sets the saved file name. Without an extension, Skyvern keeps the downloaded file's (`"statement-2026-09"` becomes `statement-2026-09.pdf`). With an extension, it's the full name. Don't pass a bare extension like `".pdf"`; that saves as `pdf.pdf`. Without a suffix, files get a generated name like `download-<timestamp>-<random>.pdf`. To keep the name the site gave the file, use `{{ original_filename }}`, alone or with other text: `"{{ fund }}_{{ original_filename }}"` saves `Fund A_Q4 Report.pdf`. Use it as a plain placeholder, without filters.
 - **`download_timeout`** is a hint, in seconds, for how long to wait for the download to start. The overall `timeout` is what fails the call.
 - Each file has `url` (presigned, expires), `filename`, `checksum` (SHA-256), `file_size` and `modified_at`. Files stay in Skyvern's storage; fetch the URL to save a copy, as the [worked example](#worked-example-download-invoices-from-a-vendor-portal) does.
 
@@ -384,10 +384,14 @@ Use `page.agent.*` when the run must start from a browser you prepared, for exam
 
 ## Replay agents as cached code
 
-After an agent run succeeds, Skyvern can generate code from the actions it took. Later runs can execute that code directly instead of asking the model at each step, which makes them faster and cheaper.
+After an agent run succeeds, Skyvern can generate code from the actions it took. On a self-hosted server, later runs can execute that code directly instead of asking the model at each step, which makes them faster and cheaper.
 
-- In Studio, open the agent's **Start** block settings and set **Run With** to **Code**. **Skyvern Agent** always uses the model.
-- **AI Fallback (cached scripts)** is on by default: if the cached code fails, for example because the page changed, Skyvern falls back to the agent and regenerates the code.
+<Note>
+Skyvern Cloud doesn't replay the code it generates from your runs. There, a run with `run_with="code"` runs on the agent.
+</Note>
+
+- Set `run_with` to `"code"` in the agent's definition. Agents default to `"agent"`, which always uses the model.
+- `ai_fallback` is on by default: if the cached code fails, for example because the page changed, Skyvern falls back to the agent and regenerates the code.
 - From code, override the setting for one run with `run_with`:
 
 <CodeGroup>
@@ -400,7 +404,7 @@ const run = await skyvern.runWorkflow({ agent_id: "wpid_123", run_with: "code", 
 ```
 </CodeGroup>
 
-Accepted values are `"agent"` and `"code"`; leave it out to use the agent's setting. Cached code pairs well with [schedules](/cloud/runs): the first successful run produces the code and later runs reuse it.
+Accepted values are `"agent"` and `"code"`; leave it out to use the agent's setting.
 
 ## Worked example: download invoices from a vendor portal
 
@@ -574,7 +578,7 @@ The same building blocks cover most portal work:
 
 - **Data behind a login, many pages deep** (for example a records portal): log in once, save a [browser profile](/browsers) so later runs skip the login, use a residential `proxy_location` for sites that block data-center traffic, and loop `extract` plus a "next page" `click` until `validate("There is no next page")` is true.
 - **Filling application forms**: `fill` and `select_option` with prompts handle forms that differ from site to site, and `upload_file` attaches a resume or document. For job applications, the **Job Apps** recipe in the app already does this end to end.
-- **Recurring downloads and reports**: the worked example above, moved into an agent in [Studio](/cloud/studio) with cached code and a schedule.
+- **Recurring downloads and reports**: the worked example above, moved into an agent in [Studio](/cloud/studio) with a schedule.
 
 ## Next
 

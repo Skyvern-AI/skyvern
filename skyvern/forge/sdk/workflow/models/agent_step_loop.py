@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
+import re
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections import Counter, defaultdict
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal
+from urllib.parse import urlsplit, urlunsplit
 
 import pydantic_core
 import structlog
@@ -30,12 +34,14 @@ from agents import (
 from agents._tool_identity import build_function_tool_lookup_map, get_function_tool_lookup_key_for_call
 from agents.models.interface import Model
 from agents.tool_context import ToolContext
+from jsonschema import Draft202012Validator
 from openai.types.responses import ResponseFunctionToolCall, ResponseOutputMessage, ResponseOutputRefusal
 from openai.types.shared import Reasoning
 from pydantic import JsonValue, ValidationError
 
 from skyvern.config import settings
-from skyvern.exceptions import WorkflowRunNotFound
+from skyvern.constants import EMBER_RUN_CREATOR
+from skyvern.exceptions import ScrapingFailed, WorkflowRunNotFound
 from skyvern.forge import app
 from skyvern.forge.sdk.agents.skills import (
     EVERYONE_SKILL_LABEL,
@@ -47,40 +53,40 @@ from skyvern.forge.sdk.agents.skills import (
     SkillSession,
     render_skills_catalog,
 )
+from skyvern.forge.sdk.api.llm.agents_model import current_model_attempt_telemetry, model_attempt_telemetry_scope
+from skyvern.forge.sdk.api.llm.agents_model_resolver import resolve_agents_model
 from skyvern.forge.sdk.api.llm.config_registry import LLMConfigRegistry
-from skyvern.forge.sdk.api.llm.copilot_model_usage import copilot_usage_observer
+from skyvern.forge.sdk.api.llm.model_usage import model_usage_observer
+from skyvern.forge.sdk.api.llm.prompt_cache_envelope import CacheableSystemInstructions
 from skyvern.forge.sdk.artifact.models import ArtifactType
-from skyvern.forge.sdk.copilot.cache_envelope import CacheableSystemInstructions
-from skyvern.forge.sdk.copilot.model_resolver import resolve_model_config
-from skyvern.forge.sdk.copilot.model_telemetry import (
-    CopilotLitellmModel,
-    current_model_attempt_telemetry,
-    model_attempt_telemetry_scope,
-)
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.executor.run_liveness import run_write_authority
-from skyvern.forge.sdk.integrations.account_fit import block_fit, block_needs
+from skyvern.forge.sdk.integrations.account_fit import block_fit, block_needs, connection_fit
+from skyvern.forge.sdk.integrations.catalog import IntegrationAction, IntegrationEntry
 from skyvern.forge.sdk.integrations.connected_accounts import (
-    COPILOT_RUN_CREATOR,
     OrgConnection,
     org_connections_by_id,
     run_connection_ids,
     settable_connected_account_fields,
 )
 from skyvern.forge.sdk.models import Step, StepStatus
+from skyvern.forge.sdk.schemas.files import FileInfo
 from skyvern.forge.sdk.schemas.tasks import Task, TaskStatus
 from skyvern.forge.sdk.schemas.workflow_runs import AgentStepToolCall, WorkflowRunBlock
 from skyvern.forge.sdk.workflow.context_manager import WorkflowRunContext, _is_platform_smtp_aws_key
 from skyvern.forge.sdk.workflow.exceptions import InvalidWorkflowDefinition
-from skyvern.forge.sdk.workflow.models.agent_step_block import AgentStepBlock
 from skyvern.forge.sdk.workflow.models.agent_step_tools import (
+    CATALOG_ACTION_TOOLS,
     DEDICATED_BLOCK_TOOLS,
+    FAIL_DESCRIPTION,
     FILES_DESCRIPTION,
     FINISH_DESCRIPTION,
     READ_SKILL_RESOURCE_DESCRIPTION,
     RUN_BLOCK_TYPES,
     RUN_TOOL_DESCRIPTIONS,
+    SAVED_BLOCK_ONLY_TOOLS,
     BlockTool,
+    action_description,
     block_description,
     run_block_description,
 )
@@ -97,15 +103,22 @@ from skyvern.forge.sdk.workflow.models.parameter import (
 from skyvern.forge.sdk.workflow.workflow_definition_converter import block_yaml_to_block
 from skyvern.forge.taskv3.handoff_redaction import sanitize_handoff_url, string_leaves
 from skyvern.forge.taskv3.opaque_refs import _TOKEN_PREFIX, mask_opaque_urls
-from skyvern.schemas.agent_step_tool_names import ALWAYS_OFFERED_TOOLS
+from skyvern.schemas.agent_step_tool_names import (
+    ALWAYS_OFFERED_TOOLS,
+    CATALOG_TOOL_NAMES,
+    LEGACY_AGENT_STEP_TOOL_NAMES,
+    is_known_tool_name,
+)
 from skyvern.schemas.run_enums import RunEngine
-from skyvern.schemas.workflows import BlockResult, BlockStatus, BlockType
+from skyvern.schemas.workflows import BlockResult, BlockStatus, BlockType, IntegrationActionBlockYAML
 from skyvern.utils.contained_effects import contained_effect
 from skyvern.utils.secret_redaction import redact_secrets_from_text
-from skyvern.webeye.actions.actions import UploadFileAction
+from skyvern.webeye.actions.action_types import ActionType
+from skyvern.webeye.actions.actions import Action, GotoUrlAction, UploadFileAction, reasoning_is_turn_scoped
 
 if TYPE_CHECKING:
     from skyvern.core.script_generations.script_skyvern_page import ScriptSkyvernPage
+    from skyvern.forge.sdk.workflow.models.agent_step_block import AgentStepBlock
 
 LOG = structlog.get_logger()
 _MAX_TOOL_RESULT_CHARS = 20_000
@@ -113,15 +126,40 @@ _MAX_TRAIL_ARGUMENT_CHARS = 4_000
 _MAX_TRAIL_BLOCK_CHARS = 64_000
 _MAX_TRAIL_BYTES = 512 * 1024
 _TRAIL_WRITE_SECONDS = 2
+_PAGE_TITLE_SECONDS = 2
 _MASK = "*****"
 _Fact = str | list[dict[str, str]]
+# Characters that render as nothing and that json.dumps(ensure_ascii=False) leaves raw; written as the escape
+# ensure_ascii would give, so hidden page text stays visible to the model.
+_INVISIBLE_ESCAPES = {
+    code_point: json.dumps(chr(code_point))[1:-1]
+    for first, last in (
+        (0x85, 0x85),
+        (0x200B, 0x200F),
+        (0x2028, 0x202E),
+        (0x2060, 0x2060),
+        (0x2066, 0x2069),
+        (0xFEFF, 0xFEFF),
+        (0xE0000, 0xE007F),
+    )
+    for code_point in range(first, last + 1)
+}
+_OPAQUE_TOKEN = re.compile(rf"{_TOKEN_PREFIX}[0-9a-f]{{8}}")
 
 _INSTRUCTIONS = (
     "You are one step of an unattended workflow run; nobody can answer questions. "
-    "Each tool other than finish runs a workflow block, reads this run's data or acts on this run's browser page, "
+    "Each tool other than finish and fail runs a workflow block, reads this run's data "
+    "or acts on this run's browser page, "
     "and returns its status, output and error. When you have the answer, call finish with it."
 )
-_FINISH_ONLY = "Only finish can run now. Call finish with the best answer the tool results support."
+_ENDING_ONLY = "Only finish and fail can run now."
+_ENDING_TOOLS = frozenset({"finish", "fail"})
+_FAIL_SCHEMA = {
+    "type": "object",
+    "properties": {"reason": {"type": "string", "minLength": 1}},
+    "required": ["reason"],
+    "additionalProperties": False,
+}
 _SKILL_LIST_HEADER = "load_skill(name) returns a skill's instructions and file list."
 _HIDDEN_SKILL_ARGUMENTS = json.dumps({"name": EVERYONE_SKILL_LABEL})
 
@@ -148,15 +186,19 @@ class _RunState:
     credential_keys: list[str]
     ignore_workflow_system_prompt: bool
     connected_accounts: list[OrgConnection] = field(default_factory=list)
+    # The owner has a Nango Gmail account, which only a saved block can use (ADR 0033 point 8).
+    saved_block_gmail: bool = False
+    # Catalog actions offered as tools, by tool name, each with the accounts that may run it.
+    actions: dict[str, tuple[IntegrationEntry, IntegrationAction, list[OrgConnection]]] = field(default_factory=dict)
     workflow_system_prompt: str | None = None
     tools: list[str] | None = None
-    file_keys: list[str] = field(default_factory=list)
     # Kept out of run_context.parameters, which outlives this execution while child labels repeat in the next one.
     child_outputs: dict[str, OutputParameter] = field(default_factory=dict)
     calls: list[dict[str, Any]] = field(default_factory=list)
-    # The report each child block returned, by label, so read_run_data can page the text the model was shown.
+    # The report each child block or page command returned, by name, so read_run_data can page what the model saw.
     results: dict[str, dict[str, Any]] = field(default_factory=dict)
     answer: dict[str, Any] | None = None
+    fail_reason: str | None = None
     drained: bool = False
     # The SDK starts one response's tool calls as concurrent tasks even with parallel_tool_calls=False, and providers
     # still return several calls. They share the page, so each waits for its turn in the order the model wrote them.
@@ -174,6 +216,14 @@ class _RunState:
     skills: SkillSession | None = None
     # The exact text appended to the instructions, so stored model requests can swap it for the public list.
     skill_list: str | None = None
+
+    @property
+    def ending(self) -> Literal["finish", "fail"] | None:
+        if self.answer is not None:
+            return "finish"
+        if self.fail_reason is not None:
+            return "fail"
+        return None
 
 
 def _capped(text: str) -> str:
@@ -281,13 +331,14 @@ def _in_turn(
                         workflow_run_block_id=state.workflow_run_block_id,
                         exc_info=True,
                     )
-                if state.answer is not None:
+                if state.ending:
                     status = BlockStatus.skipped
-                    return "finish already returned this step's answer, so this call did not run."
-                # The drain keeps every tool listed because Anthropic rejects replayed thinking once the tool list changes.
-                if state.drained and ctx.tool_name != "finish":
+                    return "This step already ended, so this call did not run."
+                # The drain keeps every tool listed because Anthropic rejects replayed thinking once the tool list
+                # changes.
+                if state.drained and ctx.tool_name not in _ENDING_TOOLS:
                     status = BlockStatus.skipped
-                    return _FINISH_ONLY
+                    return _ENDING_ONLY
                 return await invoke(arguments)
             except (asyncio.CancelledError, _RunEnded):
                 status = BlockStatus.canceled
@@ -296,7 +347,8 @@ def _in_turn(
                 status = BlockStatus.failed
                 raise
             finally:
-                # A call no tool recorded (bad arguments, refused, or cut off by an exception) is shown but never billed.
+                # A call no tool recorded (bad arguments, refused, or cut off by an exception) is shown but never
+                # billed.
                 if started:
                     with contained_effect(
                         "agent step tool call entry", workflow_run_block_id=state.workflow_run_block_id
@@ -484,37 +536,63 @@ def _record_call(
 
 
 def resolve_agent_model(llm_key: str) -> tuple[str | Model, RunConfig]:
-    model_name, copilot_run_config, _, _ = resolve_model_config(None, llm_key_override=llm_key)
-    model = copilot_run_config.model
-    # Copilot's RunConfig also carries session callbacks that read its chat context, and an input filter that rewrites
-    # recent tool outputs. Without that filter this history only grows, so its newest tool output can be cached.
-    if isinstance(model, CopilotLitellmModel):
-        model.history_append_only = True
-    return model_name, RunConfig(
-        model=model,
-        model_provider=copilot_run_config.model_provider,
-        model_settings=copilot_run_config.model_settings,
+    resolved = resolve_agents_model(llm_key, agent_name="agent_step")
+    return resolved.model_name, RunConfig(
+        model=resolved.model,
+        model_provider=resolved.provider,
+        model_settings=resolved.model_settings,
         tracing_disabled=True,
     )
 
 
-def _finish_tool(schema: dict[str, Any], state: _RunState) -> FunctionTool:
+def _argument_facts(tool: str, answer: JsonValue, schema: dict[str, Any]) -> list[str]:
+    properties = schema.get("properties")
+    if not isinstance(answer, dict) or not isinstance(properties, dict):
+        return []
+    absent = [key for key in properties if key not in answer]
+    facts = []
+    for key, value in answer.items():
+        inside = [name for name in absent if f'<parameter name="{name}">' in value] if isinstance(value, str) else []
+        if inside:
+            tags = " and ".join(f'<parameter name="{name}">' for name in inside)
+            facts.append(f"The value of {key} contains {tags}, and the arguments have no {' or '.join(inside)} key.")
+    facts += [f"{key} is not one of {tool}'s fields." for key in answer if key not in properties]
+    return facts
+
+
+def _record_answer(state: _RunState, answer: dict[str, Any]) -> str:
+    state.answer = answer
+    return "Answer recorded."
+
+
+def _record_failure(state: _RunState, arguments: dict[str, Any]) -> str:
+    state.fail_reason = _scrubbed(state, arguments["reason"])
+    return "Failure recorded."
+
+
+def _ending_tool(
+    name: str,
+    description: str,
+    schema: dict[str, Any],
+    state: _RunState,
+    on_valid: Callable[[_RunState, dict[str, Any]], str],
+) -> FunctionTool:
     async def invoke(arguments: str) -> str:
         try:
-            answer = json.loads(arguments or "{}")
+            parsed = json.loads(arguments or "{}")
         except json.JSONDecodeError as e:
-            _record_call(state, arguments, tool="finish", status="invalid_arguments")
-            return f"finish arguments are not valid JSON ({e}). Call finish again."
-        error = _validate_response_against_json_schema(answer, schema, "finish")
-        _record_call(state, answer, tool="finish", status="invalid_arguments" if error else "completed")
+            _record_call(state, arguments, tool=name, status="invalid_arguments")
+            return f"{name} arguments are not valid JSON ({e}). Call {name} again."
+        error = _validate_response_against_json_schema(parsed, schema, name)
+        _record_call(state, parsed, tool=name, status="invalid_arguments" if error else "completed")
         if error:
-            return f"{error.rstrip('.')}. Call finish again with arguments that match its schema."
-        state.answer = answer
-        return "Answer recorded."
+            facts = "".join(f" {fact}" for fact in _argument_facts(name, parsed, schema))
+            return f"{error.rstrip('.')}.{facts} Call {name} again with arguments that match its schema."
+        return on_valid(state, parsed)
 
     return FunctionTool(
-        name="finish",
-        description=FINISH_DESCRIPTION,
+        name=name,
+        description=description,
         params_json_schema=schema,
         on_invoke_tool=_in_turn(state, invoke),
         # Strict mode would make every optional property required.
@@ -601,7 +679,10 @@ def _account_choices(accounts: list[OrgConnection], state: _RunState, needs: Seq
     return f"one of the run's connected accounts: {json.dumps(choices)}"
 
 
-def _yaml_arguments(tool: BlockTool, written: dict[str, Any], state: _RunState) -> dict[str, Any]:
+async def _yaml_arguments(
+    tool: BlockTool, written: dict[str, Any], state: _RunState, output_key: str
+) -> tuple[dict[str, Any], dict[str, FileInfo]]:
+    """The block's YAML arguments, and the run files that reach it only as a parameter for this one call."""
     if unknown := sorted(set(written) - set(tool.arguments)):
         raise ValueError(f"Unknown arguments {unknown}; the allowed arguments are {list(tool.arguments)}.")
     arguments = dict(written)
@@ -620,14 +701,24 @@ def _yaml_arguments(tool: BlockTool, written: dict[str, Any], state: _RunState) 
             raise ValueError(f"credential must be one of {state.credential_keys}.")
         parameter_keys.append(credential)
     files = arguments.pop("files", []) if "files" in pseudo else []
-    if not isinstance(files, list) or not all(isinstance(name, str) and name in state.file_keys for name in files):
-        raise ValueError(f"files must be names from {state.file_keys}.")
+    handed: dict[str, FileInfo] = {}
+    if files != []:
+        run_files = await _run_files(state)
+        accepted = [*run_files, *state.child_outputs]
+        if not isinstance(files, list) or not all(isinstance(name, str) and name in accepted for name in files):
+            raise ValueError(f"files must be names from {accepted}.")
+        for name in files:
+            if name in state.child_outputs or state.run_context.has_parameter(name):
+                continue
+            if state.run_context.has_value(name) or name == output_key:
+                raise ValueError(f"The file {name!r} can't be handed over: the run already has a value named {name!r}.")
+            handed[name] = run_files[name]
     parameter_keys += dict.fromkeys(files)
     if parameter_keys:
         arguments["parameter_keys"] = parameter_keys
     if tool.nested_agent:
         arguments |= {"engine": RunEngine.skyvern_v3, "engine_pinned": True}
-    return arguments
+    return arguments, handed
 
 
 def _dedicated_tool(block_type: BlockType, tool: BlockTool, state: _RunState) -> FunctionTool:
@@ -649,12 +740,14 @@ def _dedicated_tool(block_type: BlockType, tool: BlockTool, state: _RunState) ->
     )
 
 
-def _run_block_schema(state: _RunState, block_types: list[str]) -> dict[str, Any]:
+def _run_block_schema(
+    state: _RunState, block_types: list[str], table: Mapping[str, tuple[BlockType, BlockTool]] = RUN_BLOCK_TYPES
+) -> dict[str, Any]:
     branches: list[dict[str, Any]] = []
     # Each block's references read "#/$defs/X", which resolve against this tool's root, not the branch.
     defs: dict[str, Any] = {}
     for name in block_types:
-        branch = _arguments_schema(RUN_BLOCK_TYPES[name][1], state)
+        branch = _arguments_schema(table[name][1], state)
         defs.update(branch.pop("$defs", {}))
         branches.append(branch)
     return {
@@ -676,6 +769,12 @@ def _run_block_tool(state: _RunState, block_types: list[str]) -> FunctionTool:
         except json.JSONDecodeError:
             call = None
         if not isinstance(call, dict) or call.get("block_type") not in block_types:
+            # A prompt written before a block type became catalog tools still names it; point to the new tool.
+            renamed = LEGACY_AGENT_STEP_TOOL_NAMES.get(str(call.get("block_type"))) if isinstance(call, dict) else None
+            if renamed in state.actions:
+                return f"{call['block_type']} is now the tool {renamed}; call it directly with its own arguments."
+            if renamed in CATALOG_TOOL_NAMES:
+                return f"{call['block_type']} is now the tool {renamed}, which this run does not offer."
             return f"Pass block_type, one of {block_types}, and that block's arguments."
         block_type, tool = RUN_BLOCK_TYPES[call["block_type"]]
         return await _run_child_block("run_block", block_type, tool, call.get("arguments") or {}, state)
@@ -699,10 +798,13 @@ def _masked_text(report: dict[str, Any], run_context: WorkflowRunContext) -> str
         run_context.mask_platform_smtp_for_agent(report),
         excluded_secret_ids=run_context.agent_unmasked_platform_secret_ids(),
     )
-    return redact_secrets_from_text(
-        json.dumps(data, default=lambda value: run_context.mask_platform_smtp_for_agent(str(value))),
-        run_context.agent_redactable_secret_values(),
+    text = json.dumps(
+        data, ensure_ascii=False, default=lambda value: run_context.mask_platform_smtp_for_agent(str(value))
     )
+    # A lone surrogate can't be encoded as UTF-8 and would fail the model request, so it stays escaped.
+    return redact_secrets_from_text(
+        text.encode("utf-8", "backslashreplace").decode(), run_context.agent_redactable_secret_values()
+    ).translate(_INVISIBLE_ESCAPES)
 
 
 def _window(text: str, offset: int = 0, name: str | None = None) -> str:
@@ -737,16 +839,22 @@ def _run_tool(
             return f"Arguments are not valid JSON ({e})."
         try:
             state.run_context.reject_platform_smtp_references(written)
-            report = {"status": "completed", "output": await run(state, **written), "error": None}
+            if name in _PAGE_COMMANDS:
+                report = await _page_report(state, name, run, written)
+            else:
+                report = {"status": "completed", "output": await run(state, **written), "error": None}
         except InvalidWorkflowDefinition:
             raise
         except Exception as e:
-            report = {"status": "failed", "output": None, "error": f"{type(e).__name__}: {e}"}
+            report = {"status": "failed", "output": None, "error": _error_text(e)}
+        result_name = f"{state.label}_{name}_{len(state.trail) + 1}" if name in _PAGE_COMMANDS else None
         _record_call(state, describe(written)[1] if describe else written, tool=name, status=report["status"])
         # A read_run_data window is already masked text cut from a longer result.
         if name == "read_run_data" and report["status"] == "completed":
             return report["output"]
-        return _window(_masked_text(report, state.run_context))
+        if result_name is not None:
+            state.results[result_name] = report
+        return _window(_masked_text(report, state.run_context), 0, result_name)
 
     return FunctionTool(
         name=name,
@@ -762,39 +870,135 @@ def _run_tool(
     )
 
 
+def _is_recorded_category(value: JsonValue) -> bool:
+    # A recorded category is null or a non-empty list of entries, each holding a category or a diagnostic reason_code
+    # (writers store null, never []); a key of that name holding anything else is the author's or the page's data.
+    return value is None or (
+        isinstance(value, list)
+        and bool(value)
+        and all(isinstance(entry, dict) and ("category" in entry or "reason_code" in entry) for entry in value)
+    )
+
+
+def _without_failure_category(output: JsonValue) -> JsonValue:
+    if isinstance(output, dict):
+        return {
+            key: _without_failure_category(value)
+            for key, value in output.items()
+            if not (key == "failure_category" and _is_recorded_category(value))
+        }
+    if isinstance(output, list):
+        return [_without_failure_category(item) for item in output]
+    return output
+
+
+def _block_labels(run_context: WorkflowRunContext) -> list[str]:
+    return [*run_context.workflow_run_outputs, *sorted(run_context.carried_block_labels)]
+
+
+def _block_report(run_context: WorkflowRunContext, label: str, output: JsonValue) -> dict[str, JsonValue]:
+    outcome = run_context.get_block_outcome(label)
+    return {"output": _without_failure_category(output), "outcome": asdict(outcome) if outcome else None}
+
+
+def _reserved_names(state: _RunState) -> frozenset[str]:
+    return frozenset([*state.results, *state.child_outputs])
+
+
+async def _run_files(state: _RunState) -> dict[str, FileInfo]:
+    return await state.run_context.run_files(reserved=_reserved_names(state))
+
+
+def _error_text(e: Exception) -> str:
+    text = f"{type(e).__name__}: {e}"
+    return f"{text} {e.reason}" if isinstance(e, ScrapingFailed) and e.reason else text
+
+
+async def _page_report(
+    state: _RunState, name: str, run: Callable[..., Awaitable[Any]], written: dict[str, JsonValue]
+) -> dict[str, JsonValue]:
+    # A call the command can't take never reaches the page, so a page left from an earlier command isn't its page.
+    try:
+        inspect.signature(run).bind(state, **written)
+    except TypeError as e:
+        return {"status": "failed", "error": _error_text(e), "output": None}
+    status = "completed"
+    output: JsonValue = None
+    error: str | None = None
+    try:
+        output = await run(state, **written)
+    except InvalidWorkflowDefinition:
+        raise
+    except Exception as e:
+        status, error = "failed", _error_text(e)
+    # The error goes before the page-controlled url and title, so a cut never drops why a command failed.
+    report: dict[str, JsonValue] = {"status": status, "error": error}
+    if (page := state.page) is not None:
+        url = page.latest_scrape_url if name == "page_extract" and status == "completed" else page.page.url
+        if url is not None:
+            report["url"] = _without_userinfo(url)
+        if name != "page_extract" and (title := await _page_title(state, page)) is not None:
+            # Before a navigation commits, Chromium's title is "Loading <url being loaded>", a redirect's target included.
+            report["title"] = " ".join(_without_userinfo(word) for word in title.split(" "))
+    return {**report, "output": output}
+
+
+def _without_userinfo(url: str) -> str:
+    # Userinfo is never needed to navigate and can hold a credential; the query and fragment name the page.
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return url
+    return urlunsplit(parts._replace(netloc=parts.netloc.rpartition("@")[2])) if "@" in parts.netloc else url
+
+
+async def _page_title(state: _RunState, page: ScriptSkyvernPage) -> str | None:
+    # The raw CDP engine reads the title with an evaluate, which waits while a main-frame navigation is pending.
+    try:
+        async with asyncio.timeout(_PAGE_TITLE_SECONDS):
+            return await page.page.title()
+    except Exception:
+        LOG.warning("Could not read the page title after a page command", label=state.label, exc_info=True)
+        return None
+
+
 async def _read_run_data(state: _RunState, name: str | None = None) -> object:
     run_context = state.run_context
     platform_keys = run_context.platform_smtp_parameter_keys()
+    file_keys = run_context.file_url_parameter_keys()
     parameters = {
         key: parameter
         for key, parameter in run_context.parameters.items()
-        if parameter.parameter_type != ParameterType.OUTPUT and key not in platform_keys
+        if parameter.parameter_type != ParameterType.OUTPUT and key not in platform_keys and key not in file_keys
     }
-    if name in run_context.workflow_run_outputs:
-        outcome = run_context.get_block_outcome(name)
-        return {"output": run_context.workflow_run_outputs[name], "outcome": asdict(outcome) if outcome else None}
+    if name is not None and name in run_context.workflow_run_outputs:
+        return _block_report(run_context, name, run_context.workflow_run_outputs[name])
+    # Registering a secret overwrites a carried output of the same name with the secret's placeholder.
+    if name in parameters and is_sensitive_workflow_parameter(parameters[name]):
+        return _MASK
+    if name is not None and name in run_context.carried_block_labels:
+        return _block_report(run_context, name, run_context.values.get(name))
     if name in parameters:
-        return _MASK if is_sensitive_workflow_parameter(parameters[name]) else run_context.values.get(name)
-    files = (
-        await app.STORAGE.get_downloaded_files(state.organization_id, state.workflow_run_id)
-        if state.organization_id
-        else []
-    )
+        return run_context.values.get(name)
+    files = await _run_files(state)
     if name is None:
         return {
             "parameters": list(parameters),
             "blocks": {
                 label: outcome.status if (outcome := run_context.get_block_outcome(label)) else None
-                for label in run_context.workflow_run_outputs
+                for label in _block_labels(run_context)
             },
-            "downloaded_files": [file.filename for file in files],
+            "files": list(files),
         }
-    if file := next((file for file in files if file.filename == name), None):
+    if file := files.get(name):
         return file.model_dump(mode="json")
     raise ValueError(f"Nothing in this run is named {name!r}. Call read_run_data without a name for the names.")
 
 
 async def _read_run_data_window(state: _RunState, name: str | None = None, offset: int = 0) -> str:
+    labels = _block_labels(state.run_context)
+    if name not in state.results and name not in labels:
+        name = next((label for label in labels if f"{label}_output" == name), name)
     report = state.results.get(name) if name is not None else None
     if report is None:
         report = {"status": "completed", "output": await _read_run_data(state, name), "error": None}
@@ -844,9 +1048,10 @@ async def _run_page(state: _RunState) -> AsyncIterator[ScriptSkyvernPage]:
     )
     try:
         if state.page is not None:
+            page, state.page = state.page, None
             browser_state = app.BROWSER_MANAGER.get_for_workflow_run(state.workflow_run_id)
-            if browser_state is None or await browser_state.get_working_page() is not state.page.page:
-                state.page = None
+            if browser_state is not None and await browser_state.get_working_page() is page.page:
+                state.page = page
         if state.page is None:
             state.page = await ScriptSkyvernPage.create(browser_session_id=state.browser_session_id)
         yield state.page
@@ -854,27 +1059,22 @@ async def _run_page(state: _RunState) -> AsyncIterator[ScriptSkyvernPage]:
         context.task_id, context.step_id, context.workflow_run_block_id = previous
 
 
-async def _page_goto(state: _RunState, url: str) -> dict[str, str]:
+async def _page_goto(state: _RunState, url: str) -> None:
     async with _run_page(state) as page:
-        await page.goto(_template_literal(url))
-        return {"url": page.page.url}
+        await page.goto(_template_literal(url), max_retries=1)
 
 
-async def _page_click(state: _RunState, prompt: str) -> dict[str, str]:
+async def _page_click(state: _RunState, prompt: str) -> None:
     async with _run_page(state) as page:
         await page.click(prompt=prompt, ai="proactive")
-        return {"url": page.page.url}
 
 
-async def _page_fill(state: _RunState, prompt: str, value: str) -> dict[str, str]:
+async def _page_fill(state: _RunState, prompt: str, value: str) -> None:
     async with _run_page(state) as page:
         await page.fill(prompt=prompt, value=value, ai="proactive")
-        return {"url": page.page.url}
 
 
-async def _page_extract(
-    state: _RunState, prompt: str, schema: dict[str, Any] | None = None
-) -> dict[str, Any] | list | str | None:
+async def _page_extract(state: _RunState, prompt: str, schema: dict[str, Any] | None = None) -> JsonValue:
     # The page's AI has no block label, so an omitted system prompt resolves to the run-wide one.
     opt_out: dict[str, str | None] = (
         {"system_prompt": None}
@@ -895,6 +1095,7 @@ _RUN_TOOLS: tuple[tuple[str, dict[str, Any], list[str], Callable[..., Awaitable[
     ("page_fill", {"prompt": _TEXT, "value": _TEXT}, ["prompt", "value"], _page_fill),
     ("page_extract", {"prompt": _TEXT, "schema": {"type": "object"}}, ["prompt"], _page_extract),
 )
+_PAGE_COMMANDS = frozenset(name for name, *_ in _RUN_TOOLS) - {"read_run_data"}
 if {name for name, *_ in _RUN_TOOLS} != set(RUN_TOOL_DESCRIPTIONS) - {LOAD_SKILL_TOOL_NAME}:
     raise RuntimeError("_RUN_TOOLS and RUN_TOOL_DESCRIPTIONS must name the same tools.")
 
@@ -917,11 +1118,149 @@ def _tools(state: _RunState) -> list[FunctionTool]:
         ),
         *([_run_block_tool(state, block_types)] if block_types else []),
         *(
+            _action_tool(name, entry, action, accounts, state)
+            for name, (entry, action, accounts) in state.actions.items()
+        ),
+        *(
             _run_tool(name, RUN_TOOL_DESCRIPTIONS[name], properties, required, run, state)
             for name, properties, required, run in _RUN_TOOLS
             if _offers(state, name)
         ),
     ]
+
+
+_INTEGRATION_ACTION_TOOL = BlockTool(IntegrationActionBlockYAML, ("integration_id", "action_id", "inputs"))
+
+
+def _withheld_note(withheld: list[str], saved_block_gmail: bool = False) -> str:
+    """Tells the model why listed catalog tools are missing, so it can say so instead of guessing."""
+    saved_only = [name for name in withheld if name in SAVED_BLOCK_ONLY_TOOLS]
+    nango_gmail = [
+        name
+        for name in withheld
+        if saved_block_gmail and name in CATALOG_ACTION_TOOLS and CATALOG_ACTION_TOOLS[name][0].id == "gmail"
+    ]
+    # A listed name the step cannot offer at all, such as a saved block only one, is not told as an account problem.
+    others = [name for name in withheld if name in CATALOG_ACTION_TOOLS and name not in nango_gmail]
+    note = "".join(
+        f"\n\n{name} runs only as a saved block, not from this step; if the task needs it, say that a saved "
+        f"{entry.name}: {action.name} block must be placed before or after this step."
+        for name in saved_only
+        for entry, action in [SAVED_BLOCK_ONLY_TOOLS[name]]
+    )
+    note += "".join(
+        f"\n\n{name} is not available in this run: the run owner's connected Gmail is a Nango account, which "
+        "only a saved block can use, and no other account has the permission it needs. If the task needs it, say "
+        f"that a saved "
+        f"{entry.name}: {action.name} block must be placed before or after this step, or that a Google account "
+        "with that permission must be connected."
+        for name in nango_gmail
+        for entry, action in [CATALOG_ACTION_TOOLS[name]]
+    )
+    if others:
+        note += (
+            "\n\nThese tools this step lists are not available in this run, usually because no connected account "
+            "this run may use has the permission they need; if the task needs one, say so in your answer: "
+            f"{', '.join(others)}."
+        )
+    return note
+
+
+def _catalog_actions(state: _RunState) -> dict[str, tuple[IntegrationEntry, IntegrationAction, list[OrgConnection]]]:
+    """The catalog actions the author listed, each with the run's accounts that are not known to lack its permission.
+    An action no account can run is not offered."""
+    actions = {}
+    for name, (entry, action) in CATALOG_ACTION_TOOLS.items():
+        if entry.status != "live" or not _offers(state, name):
+            continue
+        accounts = [
+            account
+            for account in state.connected_accounts
+            if account.provider == entry.oauth_provider and connection_fit(account, action) != "no"
+        ]
+        if accounts:
+            actions[name] = (entry, action, accounts)
+    return actions
+
+
+def _action_schema(action: IntegrationAction, accounts: list[OrgConnection], state: _RunState) -> dict[str, Any]:
+    # A const input is fixed by the action (e.g. which email client), so the model never sets it.
+    properties = {name: schema for name, schema in action.inputs.get("properties", {}).items() if "const" not in schema}
+    # Built on the action's own schema, so any other keyword it uses (allOf, oneOf, if) still holds the model's call;
+    # such a keyword must not name a fixed input, which the model never sees.
+    return {
+        **action.inputs,
+        "type": "object",
+        "properties": {
+            **properties,
+            "connection_id": {
+                "type": "string",
+                "enum": [account.id for account in accounts],
+                "description": f"The id of {_account_choices(accounts, state, action.needs)}",
+            },
+        },
+        "required": [*(name for name in action.inputs.get("required", []) if name in properties), "connection_id"],
+        "additionalProperties": False,
+    }
+
+
+def _action_arguments_error(
+    written: JsonValue,
+    schema: dict[str, Any],
+    validator: Draft202012Validator,
+    accounts: list[OrgConnection],
+    state: _RunState,
+    needs: Sequence[str],
+) -> str | None:
+    if not isinstance(written, dict):
+        return "arguments must be a JSON object."
+    if written.get("connection_id") not in schema["properties"]["connection_id"]["enum"]:
+        return f"connection_id must be the id of {_account_choices(accounts, state, needs)}."
+    # An agent's text is never a template, so every value is held to the schema as written.
+    errors = sorted(validator.iter_errors(written), key=lambda e: [str(p) for p in e.path])
+    if not errors:
+        return None
+    error = errors[0]
+    field = ".".join(str(part) for part in error.path) or "arguments"
+    # These two messages name only keys; every other one repeats the value, which can be the model's whole input.
+    if error.validator in ("required", "additionalProperties"):
+        return f"{field}: {error.message}"
+    return f"{field} must satisfy {error.validator}: {json.dumps(error.validator_value, default=str)[:200]}"
+
+
+def _action_tool(
+    name: str, entry: IntegrationEntry, action: IntegrationAction, accounts: list[OrgConnection], state: _RunState
+) -> FunctionTool:
+    schema = _action_schema(action, accounts, state)
+    validator = Draft202012Validator(schema)
+
+    async def invoke(arguments: str) -> str:
+        try:
+            written = json.loads(arguments or "{}")
+        except json.JSONDecodeError as e:
+            return f"Arguments are not valid JSON ({e})."
+        # Checked here so a model's slip comes back with the schema instead of becoming a failed child block.
+        error = _action_arguments_error(written, schema, validator, accounts, state, action.needs)
+        if error is not None or not isinstance(written, dict):
+            report = {"status": "invalid_arguments", "output": None, "error": error, "argument_schema": schema}
+            _record_call(state, written, tool=name, status="invalid_arguments")
+            return _window(_masked_text(report, state.run_context))
+        inputs = {key: value for key, value in written.items() if key != "connection_id"}
+        call = {
+            "integration_id": entry.id,
+            "action_id": action.id,
+            "connection_id": written["connection_id"],
+            "inputs": inputs,
+        }
+        return await _run_child_block(name, BlockType.INTEGRATION_ACTION, _INTEGRATION_ACTION_TOOL, call, state)
+
+    return FunctionTool(
+        name=name,
+        description=action_description(entry, action),
+        params_json_schema=schema,
+        on_invoke_tool=_in_turn(state, invoke, lambda written: (BlockType.INTEGRATION_ACTION, written)),
+        strict_json_schema=False,
+    )
 
 
 def _skill_tools(state: _RunState, session: SkillSession) -> list[FunctionTool]:
@@ -1024,13 +1363,30 @@ async def _run_child_block(
         if not isinstance(written, dict):
             raise ValueError("arguments must be a JSON object.")
         state.run_context.reject_platform_smtp_references(written)
+        arguments, handed = await _yaml_arguments(tool, written, state, output_parameter.key)
         block_yaml = tool.yaml_class(
-            **_yaml_arguments(tool, written, state),
+            **arguments,
             label=label,
             ignore_workflow_system_prompt=state.ignore_workflow_system_prompt,
         )
+        handed_parameters = {
+            name: WorkflowParameter(
+                workflow_parameter_id=str(uuid.uuid4()),
+                workflow_parameter_type=WorkflowParameterType.FILE_URL,
+                workflow_id=state.workflow_id,
+                key=name,
+                created_at=now,
+                modified_at=now,
+            )
+            for name in handed
+        }
         # The send-email converter adds the platform SMTP parameters to this dict.
-        parameters = {**state.child_outputs, **state.run_context.parameters, output_parameter.key: output_parameter}
+        parameters = {
+            **state.child_outputs,
+            **handed_parameters,
+            **state.run_context.parameters,
+            output_parameter.key: output_parameter,
+        }
         child = block_yaml_to_block(block_yaml, parameters)  # type: ignore[arg-type]
     except InvalidWorkflowDefinition:
         raise
@@ -1058,6 +1414,8 @@ async def _run_child_block(
             and not state.run_context.has_parameter(parameter.key)
         ]
         try:
+            for name, file in handed.items():
+                state.run_context.values[name] = file.url
             for parameter in parameters.values():
                 if not isinstance(parameter, AWSSecretParameter):
                     continue
@@ -1074,23 +1432,27 @@ async def _run_child_block(
             report, child_block_id = await _execute_child(child, written, state)
             if page_url is not None:
                 facts["page_url_at_start"] = page_url
-            if "files" in tool.fields:
-                attempts = await _upload_attempts(state, child_block_id, written.get("files") or [])
-                if attempts is not None:
-                    facts["upload_attempts"] = attempts
+            # The note stays off the call's tool_calls entry, which names the child's row that already holds it.
+            note: dict[str, str] = {}
+            if tool.nested_agent:
+                files = (written.get("files") or []) if "files" in tool.fields else None
+                action_facts, finish_reason = await _child_action_facts(state, child_block_id, files, report["status"])
+                facts.update(action_facts)
+                note = {"finish_reason": finish_reason} if finish_reason else {}
             # Ahead of output, so the window that cuts a long output keeps them.
-            report = {"status": report["status"], **facts, **report}
+            report = {"status": report["status"], **facts, **note, **report}
             if (
                 report["status"] == BlockStatus.completed
                 and state.run_context.has_value(output_parameter.key)
                 and output_parameter.key not in state.run_context.parameters
             ):
                 state.child_outputs[output_parameter.key] = output_parameter
-                state.file_keys.append(output_parameter.key)
         finally:
             for key in temporary_smtp_keys:
                 state.run_context.parameters.pop(key, None)
                 state.run_context.values.pop(key, None)
+            for name in handed:
+                state.run_context.values.pop(name, None)
     _record_call(
         state,
         written,
@@ -1108,21 +1470,23 @@ async def _run_child_block(
 
 async def _execute_child(child: Block, written: dict[str, Any], state: _RunState) -> tuple[dict[str, Any], str | None]:
     child._agent_smtp_isolation = True
+    child._run_file_reserved_names = _reserved_names(state)
     child.mark_fields_prerendered(written)
     # Children write their own LLM cost to their own rows.
-    with copilot_usage_observer(None):
+    with model_usage_observer(None):
         result = await child.execute_safe(
             workflow_run_id=state.workflow_run_id,
             parent_workflow_run_block_id=state.workflow_run_block_id,
             organization_id=state.organization_id,
             browser_session_id=state.browser_session_id,
         )
-    report = {"status": result.status, "output": result.output_parameter_value, "error": result.failure_reason}
+    output = _without_failure_category(result.output_parameter_value)
+    report = {"status": result.status, "output": output, "error": result.failure_reason}
     return report, result.workflow_run_block_id
 
 
 def _url_fact(url: str) -> str:
-    if url == "about:blank" or url.startswith(_TOKEN_PREFIX):
+    if url == "about:blank" or _OPAQUE_TOKEN.fullmatch(url):
         return url
     return sanitize_handoff_url(url) or "unparseable url"
 
@@ -1137,40 +1501,67 @@ async def _page_url_at_start(state: _RunState) -> str | None:
         return None
 
 
-async def _upload_attempts(
-    state: _RunState, workflow_run_block_id: str | None, files: list[str]
-) -> list[dict[str, str]] | None:
+async def _child_action_facts(
+    state: _RunState, workflow_run_block_id: str | None, files: list[str] | None, status: BlockStatus
+) -> tuple[dict[str, _Fact], str | None]:
+    if workflow_run_block_id is None:
+        return {}, None
     try:
-        if workflow_run_block_id is None:
-            return None
         run_block = await app.DATABASE.observer.get_workflow_run_block(
             workflow_run_block_id, organization_id=state.organization_id
         )
-        if run_block.task_id is None:
-            return None
+    except Exception:
+        LOG.warning("Could not read a nested agent's block", label=state.label, exc_info=True)
+        return {}, None
+    # A failed or terminated child's note is its failure_reason, which the result already gives as error.
+    finish_reason = run_block.finish_reason if status == BlockStatus.completed else None
+    if run_block.task_id is None:
+        return {}, finish_reason
+    try:
         actions = await app.DATABASE.tasks.get_task_actions_hydrated(
             run_block.task_id, organization_id=state.organization_id
         )
-        handed = {key: state.run_context.values.get(key) for key in files}
-        attempts = []
-        for action in actions:
-            if not isinstance(action, UploadFileAction):
-                continue
-            # Task V3 stores the file argument as its model wrote it, so a handed signed URL is its opaque_url_ token.
-            parameter = next(
-                (
-                    key
-                    for key, value in handed.items()
-                    if mask_opaque_urls({key: value}).resolve(action.file_url) in string_leaves(value)
-                ),
-                None,
-            )
-            named = {"parameter": parameter} if parameter else {"source": _url_fact(action.file_url)}
-            attempts.append({**named, "status": action.status.value})
-        return attempts
+        facts: dict[str, _Fact] = {} if files is None else {"upload_attempts": _upload_attempts(state, actions, files)}
+        return facts | _recorded_actions(actions), finish_reason
     except Exception:
-        LOG.warning("Could not read a nested agent's uploads", label=state.label, exc_info=True)
-        return None
+        LOG.warning("Could not read a nested agent's actions", label=state.label, exc_info=True)
+        return {}, finish_reason
+
+
+def _upload_attempts(state: _RunState, actions: list[Action], files: list[str]) -> list[dict[str, str]]:
+    handed = {key: state.run_context.values.get(key) for key in files}
+    attempts = []
+    for action in actions:
+        if not isinstance(action, UploadFileAction):
+            continue
+        # Task V3 stores the file argument as its model wrote it, so a handed signed URL is its opaque_url_ token.
+        parameter = next(
+            (
+                key
+                for key, value in handed.items()
+                if mask_opaque_urls({key: value}).resolve(action.file_url) in string_leaves(value)
+            ),
+            None,
+        )
+        named = {"parameter": parameter} if parameter else {"source": _url_fact(action.file_url)}
+        attempts.append({**named, "status": action.status.value})
+    return attempts
+
+
+def _recorded_actions(actions: list[Action]) -> dict[str, _Fact]:
+    # Only Task V3 rows carry an LLM-free target label in intention; a navigation's intention holds its raw URL.
+    if not all(reasoning_is_turn_scoped(action.description) for action in actions):
+        return {}
+    entries = []
+    for action in actions:
+        if action.action_type == ActionType.GOTO_URL:
+            entry = {"action": "navigate"}
+            if isinstance(action, GotoUrlAction):
+                entry["url"] = _url_fact(action.url)
+        else:
+            entry = {"action": action.intention or action.action_type.value}
+        entries.append({**entry, "status": action.status.value})
+    return {"recorded_actions": entries}
 
 
 def _credential_keys(parameters: list[PARAMETER_TYPE]) -> list[str]:
@@ -1187,7 +1578,7 @@ _MAX_PARENT_RUN_HOPS = 2 * WorkflowTriggerBlock.MAX_TRIGGER_DEPTH
 
 
 async def _connected_accounts(organization_id: str | None, workflow_run_id: str) -> list[OrgConnection]:
-    """The accounts the run's owner may use, which every block tool's connected-account argument chooses from."""
+    """The active accounts the run's owner may use, Nango ones included although only a saved block can use those."""
     if organization_id is None:
         return []
     workflow_run = await app.DATABASE.workflow_runs.get_workflow_run(
@@ -1215,7 +1606,7 @@ async def _connected_accounts(organization_id: str | None, workflow_run_id: str)
         )
         return []
     connections = await org_connections_by_id(organization_id, workflow_run.created_by)
-    if root.created_by == COPILOT_RUN_CREATOR:
+    if root.created_by == EMBER_RUN_CREATOR:
         allowed = await run_connection_ids(organization_id, root.workflow_run_id)
         # A record is always enforced. Without one, narrowing on means none; off, the dispatching API predates
         # the record and required every account, so every account stays offered. That is why every worker turns
@@ -1230,7 +1621,7 @@ async def _connected_accounts(organization_id: str | None, workflow_run_id: str)
             )
         if allowed is not None or settings.EMBER_NARROW_AGENT_STEP_ACCOUNTS:
             connections = [connection for connection in connections if connection.id in (allowed or set())]
-    return [connection for connection in connections if connection.active and connection.agent_step_usable]
+    return [connection for connection in connections if connection.active]
 
 
 async def run_agent_step(
@@ -1253,28 +1644,37 @@ async def run_agent_step(
         browser_session_id=browser_session_id,
         run_context=run_context,
         credential_keys=_credential_keys(block.parameters),
-        file_keys=[
-            key
-            for key, parameter in run_context.parameters.items()
-            if isinstance(parameter, WorkflowParameter)
-            and parameter.workflow_parameter_type == WorkflowParameterType.FILE_URL
-        ],
         ignore_workflow_system_prompt=block.ignore_workflow_system_prompt,
         workflow_system_prompt=block.workflow_system_prompt,
         tools=block.tools,
     )
-    if any(
+    listed = [name for name in block.tools or () if name in CATALOG_TOOL_NAMES]
+    withheld: list[str] = []
+    # Saving refuses unknown names, but a stored step keeps a name the catalog later dropped without a legacy entry.
+    if unknown := sorted(name for name in block.tools or () if not is_known_tool_name(name)):
+        LOG.warning("agent_step_unknown_tools", tools=unknown, workflow_run_id=workflow_run_id)
+    if listed or any(
         _offers(state, name) and settable_connected_account_fields(tool.yaml_class, tool.fields)
         for name, (_, tool) in {**DEDICATED_BLOCK_TOOLS, **RUN_BLOCK_TYPES}.items()
     ):
-        state.connected_accounts = await _connected_accounts(organization_id, workflow_run_id)
+        accounts = await _connected_accounts(organization_id, workflow_run_id)
+        # Every block tool's connected-account argument chooses from these.
+        state.connected_accounts = [account for account in accounts if account.agent_step_usable]
+        # The owner's Nango accounts are their connected Gmail (own_connected_gmail_connections).
+        state.saved_block_gmail = any(account.provider == "nango" for account in accounts)
+    if listed:
+        state.actions = _catalog_actions(state)
+        if withheld := sorted(set(listed) - set(state.actions)):
+            # No account of the run can run it, or it runs only as a saved block.
+            LOG.warning("agent_step_catalog_tools_not_offered", tools=withheld, workflow_run_id=workflow_run_id)
     effort = LLMConfigRegistry.get_config(llm_key).reasoning_effort
     model, run_config = resolve_agent_model(llm_key)
     state.skills = await _skill_session(state)
     if state.skills:
         state.skill_list = f"{_SKILL_LIST_HEADER}\n{render_skills_catalog(state.skills)}"
-    finish = _finish_tool(block.data_schema, state)
-    tools = [*_tools(state), *(_skill_tools(state, state.skills) if state.skills else []), finish]
+    finish = _ending_tool("finish", FINISH_DESCRIPTION, block.data_schema, state, _record_answer)
+    fail = _ending_tool("fail", FAIL_DESCRIPTION, _FAIL_SCHEMA, state, _record_failure)
+    tools = [*_tools(state), *(_skill_tools(state, state.skills) if state.skills else []), finish, fail]
     run_config = replace(
         run_config,
         tool_not_found_behavior="return_error_to_model",
@@ -1283,13 +1683,14 @@ async def run_agent_step(
     agent = Agent(
         name=block.label,
         # LiteLLM's chat-to-Responses bridge drops the served service tier, which leaves GPT calls unpriced;
-        # Copilot's cacheable instructions take its direct Responses path, which keeps it.
+        # Cacheable instructions take the model's direct Responses path, which keeps it.
         # web_search needs today's date, which follows the cached prefix and stays fixed for the run.
         instructions=CacheableSystemInstructions(
             _INSTRUCTIONS,
-            f"\n\nCurrent UTC datetime: {datetime.now(UTC).isoformat(timespec='seconds')}"
+            f"\n\nStep started at (UTC): {datetime.now(UTC).isoformat(timespec='seconds')}"
             + (f"\n\n{block.workflow_system_prompt}" if block.workflow_system_prompt else "")
-            + (f"\n\n{state.skill_list}" if state.skill_list else ""),
+            + (f"\n\n{state.skill_list}" if state.skill_list else "")
+            + _withheld_note(withheld, state.saved_block_gmail),
             cache_namespace=workflow_run_block_id,
         ),
         tools=tools,
@@ -1298,7 +1699,7 @@ async def run_agent_step(
         # model_construct because Claude keys can pin "max", which openai's Reasoning type does not list.
         model_settings=ModelSettings(parallel_tool_calls=False, reasoning=Reasoning.model_construct(effort=effort)),
         tool_use_behavior=lambda _ctx, _results: ToolsToFinalOutputResult(
-            is_final_output=state.answer is not None, final_output=state.answer
+            is_final_output=state.ending is not None, final_output=state.answer
         ),
     )
     hooks = _LoopHooks(state, block_row)
@@ -1313,7 +1714,7 @@ async def run_agent_step(
         with suppress(MaxTurnsExceeded):
             await Runner.run(
                 agent,
-                [*history, {"role": "user", "content": _FINISH_ONLY}],
+                [*history, {"role": "user", "content": _ENDING_ONLY}],
                 max_turns=1,
                 run_config=run_config,
                 hooks=hooks,
@@ -1336,7 +1737,24 @@ async def run_agent_step(
             "model": {"llm_key": llm_key, "reasoning_effort": effort},
         }
 
-    async def save(value: dict[str, Any]) -> None:
+    def log_exit(value: dict[str, Any], block_status: BlockStatus | None) -> None:
+        counts: defaultdict[str, Counter[str]] = defaultdict(Counter)
+        for entry in state.trail:
+            tool = entry.block_type.value if entry.tool == "run_block" and entry.block_type else entry.tool
+            counts[tool][str(entry.status or "unknown")] += 1
+        LOG.info(
+            "Agent step finished",
+            workflow_run_id=workflow_run_id,
+            workflow_run_block_id=workflow_run_block_id,
+            ending_call=state.ending or "none",
+            stop_reason=value["stop_reason"],
+            block_status=block_status,
+            model_calls=value["usage"]["requests"],
+            llm_key=value["model"]["llm_key"],
+            tool_call_counts={tool: dict(by_status) for tool, by_status in counts.items()},
+        )
+
+    async def save(value: dict[str, Any], block_status: BlockStatus | None) -> None:
         try:
             if organization_id:
                 await app.DATABASE.observer.increment_workflow_run_block_llm_cost(
@@ -1358,17 +1776,24 @@ async def run_agent_step(
                     organization_id,
                     workflow_run_id,
                     workflow_run_block_id,
-                    decisions=sum(1 for call in state.calls if call["tool"] != "finish"),
+                    decisions=sum(1 for call in state.calls if call["tool"] not in _ENDING_TOOLS),
                 )
             finally:
                 # The display-only trail goes last, so cost, output and billing never wait on it.
                 with contained_effect("agent step final tool calls", workflow_run_block_id=workflow_run_block_id):
+                    # A canceled tool appends its trail entry while it still holds the turn lock.
+                    with suppress(TimeoutError):
+                        async with asyncio.timeout(2 * _TRAIL_WRITE_SECONDS):
+                            async with state.turn:
+                                pass
                     # One write may be in flight ahead of this final one.
                     async with asyncio.timeout(2 * _TRAIL_WRITE_SECONDS):
                         await asyncio.shield(_publish_trail(state))
+                with contained_effect("agent step exit line", workflow_run_block_id=workflow_run_block_id):
+                    log_exit(value, block_status)
 
     try:
-        with copilot_usage_observer(lambda event: costs.append(event.cost or 0.0)), model_attempt_telemetry_scope():
+        with model_usage_observer(lambda event: costs.append(event.cost or 0.0)), model_attempt_telemetry_scope():
             result = await Runner.run(
                 agent,
                 prompt,
@@ -1378,14 +1803,15 @@ async def run_agent_step(
                 error_handlers={"max_turns": lambda data: drain(data.run_data.history, "max_turns")},
             )
             # The SDK takes a plain-text reply as the run's final output, so the max_turns handler never sees it.
-            if state.answer is None and not state.drained:
+            if state.ending is None and not state.drained:
                 await drain(result.to_input_list(), "no_tool_calls")
     except asyncio.CancelledError:
         # The run's elapsed timeout cancels the block, and the run's cascade then sets the row, task and step statuses.
-        await asyncio.shield(save(output("run_ended")))
+        await asyncio.shield(save(output("run_ended"), None))
         raise
     except _Refused as e:
-        stop_reason, status, failure_reason = "refused", BlockStatus.failed, f"The model refused: {e}"
+        stop_reason, status = "refused", BlockStatus.failed
+        failure_reason = f"The model refused: {_scrubbed(state, str(e))}"
     except Exception as e:
         # A hook raises _RunEnded as is; the SDK re-raises it from a tool hook as UserError("Error running tool ...").
         ended = e if isinstance(e, _RunEnded) else e.__cause__
@@ -1393,9 +1819,12 @@ async def run_agent_step(
             stop_reason, status = "run_ended", ended.status
             failure_reason = f"The workflow run became {status} while the agent block ran."
         else:
-            stop_reason, status, failure_reason = "error", BlockStatus.failed, f"{type(e).__name__}: {e}"
+            stop_reason, status = "error", BlockStatus.failed
+            failure_reason = f"{type(e).__name__}: {_scrubbed(state, str(e))}"
     else:
-        if state.answer is None:
+        if state.fail_reason is not None:
+            status, failure_reason = BlockStatus.failed, f"The model called fail: {state.fail_reason}"
+        elif state.answer is None:
             status = BlockStatus.failed
             failure_reason = (
                 f"The agent block used its {block.max_turns} turns without a valid finish."
@@ -1405,7 +1834,7 @@ async def run_agent_step(
 
     value = output(stop_reason)
     try:
-        await save(value)
+        await save(value, status)
     finally:
         if state.task and state.step:
             await app.ARTIFACT_MANAGER.flush_step_archive(state.step.step_id)

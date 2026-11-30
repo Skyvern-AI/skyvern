@@ -95,6 +95,13 @@ class BlockDriftEntry:
 # Add the block to the client, then remove the entry here.
 _KNOWN_DRIFT_ALLOWLIST: tuple[BlockDriftEntry, ...] = (
     BlockDriftEntry(
+        block_type="computer_use",
+        ticket="SKY-21575",
+        owner="@AronPerez",
+        added_at=date(2026, 11, 26),
+        notes="Dark until a desktop client ships; runs only on a run targeted at an enrolled machine.",
+    ),
+    BlockDriftEntry(
         block_type="web_search",
         ticket="SKY-16450",
         owner="@suchintan",
@@ -128,6 +135,13 @@ _KNOWN_DRIFT_ALLOWLIST: tuple[BlockDriftEntry, ...] = (
         owner="@AronPerez",
         added_at=date(2026, 10, 29),
         notes="Offline Power BI block is accepted by raw-HTTP MCP; the typed SDK client does not have it yet.",
+    ),
+    BlockDriftEntry(
+        block_type="integration_action",
+        ticket="SKY-20689",
+        owner="@cindehaa",
+        added_at=date(2026, 11, 16),
+        notes="Generic integration action block is not in the SDK client yet.",
     ),
 )
 
