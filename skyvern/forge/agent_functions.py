@@ -60,6 +60,7 @@ from skyvern.forge.sdk.ember.config import (
 from skyvern.forge.sdk.experimentation.billing_tier import BillingTier
 from skyvern.forge.sdk.experimentation.drive_shared_drive_search import drive_shared_drive_search_enabled
 from skyvern.forge.sdk.integrations.catalog import integration_is_live
+from skyvern.forge.sdk.integrations.google import tokens as google_tokens
 from skyvern.forge.sdk.models import Step, StepStatus
 from skyvern.forge.sdk.schemas.credentials import (
     CreateCredentialRequest,
@@ -3258,40 +3259,28 @@ class AgentFunction:
         organization_id: str,
         credential_id: str,
     ) -> str | None:
-        """Mint a Google Sheets access token from the stored refresh token.
-
-        Returns None on any failure so callers can surface a reconnect prompt
-        instead of crashing. Cloud overrides this with an access-token cache
-        on top of the same backend.
-        """
-        credential_id = await self.resolve_google_credential_id(organization_id, credential_id)
-        try:
-            secrets = await google_oauth_service.load_credential_secrets(
-                organization_id=organization_id,
-                credential_id=credential_id,
-            )
-            return await google_oauth_service.access_token_from_secrets(secrets, organization_id=organization_id)
-        except google_oauth_service.EncryptionNotConfiguredError:
+        result = await google_tokens.resolve_google_access_token(
+            organization_id,
+            credential_id,
+            cache_hook=self.get_or_mint_google_access_token,
+            resolve_reference=self.resolve_google_credential_id,
+        )
+        if result.status == google_tokens.GoogleTokenStatus.ENCRYPTION_NOT_CONFIGURED:
             LOG.error(
                 "Google credential encryption is not configured; operators must enable ENABLE_ENCRYPTION",
                 organization_id=organization_id,
-                credential_id=credential_id,
+                credential_id=result.credential_id,
             )
-            return None
-        except google_oauth_service.ExpiredRefreshTokenError:
-            await google_oauth_service.mark_credential_expired(
-                organization_id,
-                credential_id,
-                expected_version=secrets.credential_version,
-            )
-            return None
-        except Exception:
-            LOG.exception(
+        elif result.status not in (
+            google_tokens.GoogleTokenStatus.READY,
+            google_tokens.GoogleTokenStatus.RECONNECT_REQUIRED,
+        ):
+            LOG.error(
                 "Failed to get Google Sheets credentials",
                 organization_id=organization_id,
-                credential_id=credential_id,
+                credential_id=result.credential_id,
             )
-            return None
+        return result.access_token
 
     async def get_microsoft_credentials(
         self,
@@ -3383,47 +3372,35 @@ class AgentFunction:
         credential_id: str,
         required_scopes: list[str] | None = None,
     ) -> Credentials | None:
-        """Return a refreshed ``google.oauth2.credentials.Credentials``, or None on failure.
-
-        ``required_scopes`` gates use of a credential whose grant does not cover
-        the API the caller is about to use.
-        """
-        credential_id = await self.resolve_google_credential_id(organization_id, credential_id)
-        try:
-            secrets = await google_oauth_service.load_credential_secrets(
+        result = await google_tokens.resolve_google_credentials(
+            organization_id,
+            credential_id,
+            required_scopes=required_scopes,
+            resolve_reference=self.resolve_google_credential_id,
+        )
+        if result.status == google_tokens.GoogleTokenStatus.MISSING_SCOPE:
+            LOG.info(
+                "Google OAuth credential missing required scopes",
                 organization_id=organization_id,
-                credential_id=credential_id,
+                credential_id=result.credential_id,
+                required_scopes=required_scopes,
             )
-            if required_scopes and not google_oauth_service.has_required_scopes(secrets.scopes, required_scopes):
-                LOG.info(
-                    "Google OAuth credential missing required scopes",
-                    organization_id=organization_id,
-                    credential_id=credential_id,
-                    required_scopes=required_scopes,
-                )
-                return None
-            return await google_oauth_service.credentials_from_secrets(secrets, organization_id=organization_id)
-        except google_oauth_service.EncryptionNotConfiguredError:
+        elif result.status == google_tokens.GoogleTokenStatus.ENCRYPTION_NOT_CONFIGURED:
             LOG.error(
                 "Google credential encryption is not configured; operators must enable ENABLE_ENCRYPTION",
                 organization_id=organization_id,
-                credential_id=credential_id,
+                credential_id=result.credential_id,
             )
-            return None
-        except google_oauth_service.ExpiredRefreshTokenError:
-            await google_oauth_service.mark_credential_expired(
-                organization_id,
-                credential_id,
-                expected_version=secrets.credential_version,
-            )
-            return None
-        except Exception:
-            LOG.exception(
+        elif result.status not in (
+            google_tokens.GoogleTokenStatus.READY,
+            google_tokens.GoogleTokenStatus.RECONNECT_REQUIRED,
+        ):
+            LOG.error(
                 "Failed to get Google Workspace credentials",
                 organization_id=organization_id,
-                credential_id=credential_id,
+                credential_id=result.credential_id,
             )
-            return None
+        return result.credentials
 
     def get_extra_email_otp_sources(self) -> list[EmailOTPSource]:
         """Email code sources a deployment adds after the built-in inbox sources."""
