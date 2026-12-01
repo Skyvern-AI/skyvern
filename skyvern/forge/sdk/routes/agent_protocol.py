@@ -59,6 +59,7 @@ from skyvern.forge.sdk.api.llm.custom_llm_registry import (
     load_custom_llm_configs_for_organization,
 )
 from skyvern.forge.sdk.api.llm.exceptions import LLMProviderError
+from skyvern.forge.sdk.artifact.har_encryption import may_hold_sealed_har
 from skyvern.forge.sdk.artifact.models import Artifact, ArtifactSignedUrl, ArtifactType
 from skyvern.forge.sdk.artifact.signing import (
     ARTIFACT_URL_EXPIRY_SECONDS,
@@ -3950,7 +3951,7 @@ async def get_artifact_content(
         headers["Content-Security-Policy"] = _HTML_ARTIFACT_CSP
     storage = app.STORAGE
     if isinstance(storage, StreamingArtifactStorage) and (
-        download_fallback is not None or storage.can_stream_artifact(artifact)
+        download_fallback is not None or (storage.can_stream_artifact(artifact) and not may_hold_sealed_har(artifact))
     ):
         response = await _stream_artifact_content(storage, artifact, request.headers.get("range"), media_type, headers)
         if not is_signed and response.status_code in (http_status.HTTP_200_OK, http_status.HTTP_206_PARTIAL_CONTENT):
