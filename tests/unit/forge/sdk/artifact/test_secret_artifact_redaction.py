@@ -452,6 +452,153 @@ _CREDENTIAL_SHAPE_ROWS = (
     ("password_with_parentheses", "password: x(Y)z12345", "password: <R>"),
     ("cli_password_with_a_comma", "--password=P@s,sw0rdXY", "--password=<R>"),
     ("password_with_an_ampersand_inside", "password: Tr0ub4dor&3xyz", "password: <R>"),
+    # Only a tag's `>` or `/>` stops an unquoted value; a field separator does not, so a second copy of the password
+    # under another name is masked with the first.
+    ("form_body_password_masks_the_next_fields", "password=Secret123&remember=1&csrf=abc", "password=<R>"),
+    *(
+        (f"repeated_or_second_password_masked_{index}", text, text[: text.index("=", text.index("ass")) + 1] + "<R>")
+        for index, text in enumerate(
+            f"{key}={value}{separator}{name}={second}"
+            for key, value, second in (
+                ("password", "Secret12", "Secret12"),
+                ("password1", "Password1", "Password1"),
+                ("password", "OldPass12", "NewPass34"),
+            )
+            for separator in ("&", ";", ",", "&amp;")
+            for name in ("cpassword", "passconf", "confirm", "repassword", "newpass", "pw2", "verify", "remember")
+        )
+    ),
+    ("reset_line_masks_the_confirmation", "POST /reset password=Secret12&confirm=Secret12", "POST /reset password=<R>"),
+    (
+        "json_post_data_masks_the_confirmation",
+        '{"postData":"password=Secret12&repassword=Secret12"}',
+        '{"postData":"password=<R>"}',
+    ),
+    ("password_equal_to_its_field_name_is_masked", "form: password1=Password1&remember=1", "form: password1=<R>"),
+    ("short_key_password_equal_to_its_field_name", "pwd123=Pwd123&x=1", "pwd123=<R>"),
+    (
+        "html_attribute_password_keeps_the_tag_end",
+        "<td data-password=Secret12>Account</td>",
+        "<td data-password=<R>>Account</td>",
+    ),
+    (
+        "self_closing_tag_password_keeps_the_slash",
+        "<input data-password=Secret12/>",
+        "<input data-password=<R>/>",
+    ),
+    # A cut value that would read as a call or an index, or fall under 6 characters once a trailing `;` or `,` is
+    # dropped, is masked to the end of the run; so is a value after a `<` that is not a tag.
+    *(
+        (f"cut_value_masked_whole_{index}", text, text[: text.index("=") + 1] + "<R>")
+        for index, text in enumerate(
+            (
+                "password=Summer(2024)&remember=1",
+                "password=Winter(24);path=/;HttpOnly",
+                "password=Qw3rt;&remember=1",
+                "DB_PASSWORD=Pa55w0rd[1]&next=/",
+                "a<b DB_PASSWORD=Secret1>Tail99",
+                "psql <seed.sql DB_PASSWORD=Secret1>Tail99",
+            )
+        )
+    ),
+    (
+        "html_call_shaped_password_is_masked_whole",
+        "<td data-password=Summer(2024)>Account</td>",
+        "<td data-password=<R></td>",
+    ),
+    ("cookie_line_password_masks_the_attributes", "password=Secret123;path=/;HttpOnly", "password=<R>"),
+    (
+        "tag_password_equal_to_its_field_name_keeps_the_tag_end",
+        "<input password1=Password1>Next",
+        "<input password1=<R>>Next",
+    ),
+    (
+        "tag_password_repeated_after_the_tag_is_masked_whole",
+        "<input data-password=Secret12>Secret12",
+        "<input data-password=<R>",
+    ),
+    (
+        "tag_after_an_escaped_newline_keeps_the_tag_end",
+        '{"html": "<form>\\n<input data-password=Secret12>Account\\n</form>"}',
+        '{"html": "<form>\\n<input data-password=<R>>Account\\n</form>"}',
+    ),
+    ("short_password_before_a_field_is_masked_whole", "DB_PASSWORD=Qz9&k=7xPw", "DB_PASSWORD=<R>"),
+    ("encoded_separators_inside_a_value_are_not_stops", "password=Secret123%26api_key%3Dabc123abc123", "password=<R>"),
+    ("encoded_bearer_query_value", "?authorization=Bearer%20Zx9Qw8Er7Ty6Ab12Cd34%3D%3D&v=1", "?authorization=<R>&v=1"),
+    (
+        "encoded_digest_value",
+        "Authorization=Digest%20username%3D%22bob%22%2C%20response%3D" + "6629fae4" * 4,
+        "Authorization=<R>",
+    ),
+    ("encoded_bearer_token_value", "access_token=Bearer%20Zx9Qw8Er7Ty6Ab12Cd34%3D", "access_token=<R>"),
+    ("encoded_sas_token_value", "?sasToken=sv%3D2022-11-02%26ss%3Db%26sig%3DZx9Qw8Er7Ty6Ab12Cd34", "?sasToken=<R>"),
+    (
+        "encoded_session_token_value",
+        "session_token=st%3D1700000000%2Cexp%3D1700003600%2Chmac%3D" + "6629fae4" * 4,
+        "session_token=<R>",
+    ),
+    ("digit_password_before_a_field_is_masked_to_the_end", "password=12345678&city=Springfield", "password=<R>"),
+    ("letter_password_before_a_field_is_masked_to_the_end", "password=abcdefgh&zip=12345", "password=<R>"),
+    # A value holding `\/` is decoded and read whole.
+    ("password_with_an_escaped_slash", '{"cmd": "DB_PASSWORD=ab12\\/cd34xy run"}', '{"cmd": "DB_PASSWORD=<R> run"}'),
+    ("encoded_separator_value_with_an_escaped_slash", "password%3Dab12\\/cd34xy", "password%3D<R>"),
+    ("entity_arrow_value_with_an_escaped_slash", "password =&gt; ab12\\/cd34xy", "password =&gt; <R>"),
+    (
+        "value_starting_with_an_escaped_slash_after_a_colon",
+        '{"log":"api_key:\\/Qw8Er7Ty6Ab12"}',
+        '{"log":"api_key:<R>"}',
+    ),
+    (
+        "bearer_token_with_an_escaped_slash",
+        '{"log": "Authorization: Bearer abc\\/def123456"}',
+        '{"log": "Authorization: Bearer <R>"}',
+    ),
+    # Text whose only escape is `\/` is decoded and read again, whatever detector the value needs.
+    *(
+        (
+            f"{scheme.lower()}_header_with_an_escaped_slash",
+            f'{{"h":"Authorization: {scheme} {token}"}}',
+            f'{{"h":"Authorization: {scheme} <R>"}}',
+        )
+        for scheme, token in (
+            ("SSWS", "Qm4Lp7Ra2Tn8Vb3Kd\\/Hs6Wc1Jf5Gy0Ue9Zx"),
+            ("ApiKey", "Qm4Lp7Ra2Tn8Vb3Kd\\/Hs6Wc1Jf5Gy0Ue9Zx"),
+            ("Negotiate", "Qm4\\/Hs6Wc1Jf5Gy0Ue9Zx"),
+        )
+    ),
+    (
+        "sigv4_header_with_escaped_slashes",
+        '{"h":"Authorization: AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE\\/20261130\\/us-east-1\\/s3\\/aws4_request, '
+        "SignedHeaders=host;x-amz-date, Signature=" + "6629fae4" * 8 + '"}',
+        '{"h":"Authorization: <R> <R>"}',
+    ),
+    (
+        "postgres_url_with_escaped_slashes",
+        '{"dsn":"postgres:\\/\\/app:Pw#9xk2Lq@db.invalid"}',
+        '{"dsn":"postgres://app:<R>@db.invalid"}',
+    ),
+    (
+        "redis_url_with_escaped_slashes",
+        '{"dsn":"redis:\\/\\/:Pw?9xk2Lq@cache.invalid"}',
+        '{"dsn":"redis://:<R>@cache.invalid"}',
+    ),
+    ("tab_separated_password_with_an_escaped_slash", '{"log":"password:\tab12\\/cd34xy"}', '{"log":"password:\t<R>"}'),
+    (
+        "password_with_a_bracket_and_an_escaped_slash",
+        '{"log":"DB_PASSWORD=ab>cd\\/ef1234"}',
+        '{"log":"DB_PASSWORD=<R>"}',
+    ),
+    (
+        "password_with_a_colon_before_an_escaped_slash",
+        '{"log":"password=scheme:\\/HighlySecret123"}',
+        '{"log":"password=<R>"}',
+    ),
+    (
+        "truncated_private_key_with_an_escaped_slash",
+        '{"k":"-----BEGIN '
+        + 'PRIVATE KEY-----\\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\\/KcwggSjAgEAAoIBAQC7Qm4Lp7Ra2Tn8Vb\\n"}',
+        '{"k":"<R>\\n"}',
+    ),
     (
         "userinfo_url_with_escaped_slashes",
         'INFO body={"u": "https:\\/\\/bob:Zq9xWv7Lm@db.example\\/x"}',
