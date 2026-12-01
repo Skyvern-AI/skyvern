@@ -28,9 +28,8 @@ from tests.unit.ember_test_helpers import skip_no_browser
 
 CAPTCHA_SOLVER_EXTENSION: Extensions = "captcha-solver"
 LOCALHOST_RECOVERY_HINT = (
-    "Run `pip install skyvern && skyvern browser serve --tunnel` to bridge "
-    "your local dev server to a cloud browser via ngrok. "
-    "Or use `local=true` in skyvern_browser_session_create for a local browser."
+    "This browser session can't open localhost URLs. If the MCP server runs on your own machine, use `local=true` in "
+    "skyvern_browser_session_create so its local browser can reach your dev server."
 )
 
 # ---------------------------------------------------------------------------
