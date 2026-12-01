@@ -1,11 +1,16 @@
 import hashlib
 import hmac
 
+import structlog
+
 from skyvern.config import settings
 from skyvern.forge.sdk.encrypt import VERSIONED_CIPHERTEXT_PREFIX, encryptor
-from skyvern.forge.sdk.encrypt.base import DEFAULT_ENCRYPT_METHOD
+from skyvern.forge.sdk.encrypt.base import DEFAULT_ENCRYPT_METHOD, TokenDecryptionError
+from skyvern.forge.sdk.utils.sanitization import sanitize_postgres_text
 
+LOG = structlog.get_logger()
 _TOTP_CODE_DIGEST_DOMAIN = b"totp-code-digest-v1"
+_plaintext_write_logged = False
 
 
 async def encrypt_totp_field(value: str) -> str:
@@ -13,8 +18,28 @@ async def encrypt_totp_field(value: str) -> str:
     return f"{VERSIONED_CIPHERTEXT_PREFIX}{DEFAULT_ENCRYPT_METHOD.value}:{ciphertext}"
 
 
+async def stored_totp_fields(code: str | None, content: str) -> dict[str, str | bool | None]:
+    """Column values for a new totp_codes row; plaintext with no marker where this process has no AES-GCM key."""
+    global _plaintext_write_logged
+    content = sanitize_postgres_text(content)
+    if not encryptor.supports(DEFAULT_ENCRYPT_METHOD):
+        if not _plaintext_write_logged:
+            _plaintext_write_logged = True
+            LOG.warning("No AES-GCM key is registered; one-time codes are stored as plain text in this process")
+        return {"code": code, "content": content, "fields_encrypted": None}
+    return {
+        "code": await encrypt_totp_field(code) if code is not None else None,
+        "content": await encrypt_totp_field(content),
+        "fields_encrypted": True,
+    }
+
+
 async def decrypt_totp_field(value: str) -> str:
-    return await encryptor.decrypt_unlabeled(value)
+    try:
+        return await encryptor.decrypt_unlabeled(value)
+    except ValueError:
+        # The encryptor raises ValueError when this process has no reader registered for the stored method.
+        raise TokenDecryptionError("Failed to decrypt token") from None
 
 
 def totp_code_digest(organization_id: str, code: str) -> str:

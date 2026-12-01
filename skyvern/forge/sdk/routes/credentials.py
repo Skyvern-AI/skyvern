@@ -838,7 +838,7 @@ async def get_totp_codes(
     offset = 0
     while len(codes) < limit and offset < scan_limit:
         page_limit = min(page_size, scan_limit - offset)
-        page = await app.DATABASE.otp.get_recent_otp_codes(
+        page, page_length = await app.DATABASE.otp.get_recent_otp_codes(
             organization_id=curr_org.organization_id,
             limit=page_limit,
             offset=offset,
@@ -847,9 +847,8 @@ async def get_totp_codes(
             workflow_run_id=workflow_run_id,
             totp_identifier=totp_identifier,
         )
-        if not page:
+        if not page_length:
             break
-        page_length = len(page)
         offset += page_length
 
         if workflow_restricted:
@@ -897,7 +896,8 @@ async def get_totp_codes(
         if page_length < page_limit:
             break
 
-    if offset >= scan_limit and len(codes) < limit:
+    # Unrestricted orgs read one page; a short result there means undecryptable rows were skipped, not an ACL miss.
+    if restricted and offset >= scan_limit and len(codes) < limit:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="OTP search reached its access scan limit; add a filter and retry.",
