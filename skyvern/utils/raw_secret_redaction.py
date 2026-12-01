@@ -474,6 +474,12 @@ _BARE_VALUE_RE = re.compile(_SCHEME_WORD + r"(?P<value>[^\s\"'`<>&,;(){}\[\]\\]{
 # A password typed into a `.env` line, YAML or a command line may hold the symbols a bare value stops at
 # (`DB_PASSWORD=ab&cd12`); after `=` or at a line's start such a value runs on to whitespace, a quote, `<` or `\`.
 _SYMBOL_PASSWORD_VALUE_RE = re.compile(r"[^\s\"'`<>&,;(){}\[\]\\$][^\s\"'`<\\]{0,%d}" % _MAX_BARE_VALUE_CHARS)
+# Inside an HTML tag an unquoted value ends at the tag's `>` or `/>`, so `<td data-password=Secret12>Account` keeps
+# `>Account`.
+_TAG_END_RE = re.compile(r"/?>")
+# A tag's name is followed by whitespace: `<td data-password=` is a tag, `<seed.sql DB_PASSWORD=` is not.
+_TAG_OPEN_RE = re.compile(r"<[A-Za-z][A-Za-z0-9-]*\s")
+_TAG_LOOKBACK_CHARS = 2048
 _SYMBOL_PASSWORD_TRAILER = ",;"
 # A call or an index, with an optional member chain after it, is code: `password = getPassword();`, `values[0],`.
 _CODE_CALL_OR_INDEX_RE = re.compile(r"[A-Za-z_$][\w$.]*(?:[(\[][^\s]*[)\]](?:\.[\w$]+(?:\(\))?)*|[(\[])")
@@ -755,6 +761,29 @@ def _scalar_value_span(
     return bare.end(), None
 
 
+def _tag_value_end(text: str, start: int, end: int) -> int:
+    if ">" not in text[start:end] or not _inside_tag(text, start):
+        return end
+    tag_end = _TAG_END_RE.search(text, start, end)
+    return end if tag_end is None else tag_end.start()
+
+
+def _inside_tag(text: str, index: int) -> bool:
+    # A tag opens with `<`, a tag name and whitespace on the value's line, not right after a word character or `<`:
+    # `level<3`, `a<b x=`, `if n<max:` and a `<<EOF` heredoc are not tags; one after a JSON `\n`, `\t` or `\r` is.
+    opened = text.rfind("<", max(0, index - _TAG_LOOKBACK_CHARS), index)
+    return (
+        opened >= 0
+        and _TAG_OPEN_RE.match(text, opened) is not None
+        and (
+            opened == 0
+            or not (text[opened - 1].isalnum() or text[opened - 1] in "<_")
+            or text[max(0, opened - 2) : opened] in ("\\n", "\\t", "\\r")
+        )
+        and not any(char in text[opened:index] for char in ">\r\n")
+    )
+
+
 def _starts_line(text: str, index: int) -> bool:
     while index > 0 and text[index - 1] in " \t":
         index -= 1
@@ -763,12 +792,20 @@ def _starts_line(text: str, index: int) -> bool:
 
 def _symbol_password_span(text: str, start: int, bare: re.Match[str] | None) -> tuple[int, int] | None:
     match = _SYMBOL_PASSWORD_VALUE_RE.match(text, start)
-    if match is None or (bare is not None and match.end() <= bare.end()):
+    if match is None or (bare is not None and match.end() <= bare.end()) or len(match.group()) > _MAX_BARE_VALUE_CHARS:
         return None
-    value = match.group().rstrip(_SYMBOL_PASSWORD_TRAILER)
-    if len(match.group()) > _MAX_BARE_VALUE_CHARS or len(value) < 6 or not _has_letter_and_digit(value):
-        return None
-    if _CODE_CALL_OR_INDEX_RE.fullmatch(value):
+    end = _tag_value_end(text, start, match.end())
+    value = text[start:end].rstrip(_SYMBOL_PASSWORD_TRAILER)
+    # A cut value that is too short, reads as code, or appears again after the cut (`Secret12>Secret12`) is masked to
+    # the end of the run, as when there is no tag.
+    if (
+        len(value) < 6
+        or not _has_letter_and_digit(value)
+        or _CODE_CALL_OR_INDEX_RE.fullmatch(value)
+        or value in match.group()[len(value) :]
+    ):
+        value = match.group().rstrip(_SYMBOL_PASSWORD_TRAILER)
+    if len(value) < 6 or not _has_letter_and_digit(value) or _CODE_CALL_OR_INDEX_RE.fullmatch(value):
         return None
     return start, start + len(value)
 
