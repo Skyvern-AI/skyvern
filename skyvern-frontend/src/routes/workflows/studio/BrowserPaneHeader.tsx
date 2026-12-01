@@ -381,7 +381,7 @@ export function BrowserPaneActions() {
                   onSelect={() => setTimeout(() => setConfirmRestart(true), 0)}
                   className={cn(
                     MENU_ITEM_CLASS,
-                    "text-destructive focus:bg-destructive/10 focus:text-destructive",
+                    "text-destructive-text focus:bg-destructive/10 focus:text-destructive-text",
                   )}
                 >
                   <PowerIcon className="h-3.5 w-3.5" />
