@@ -132,6 +132,7 @@ class IntegrationEntry(BaseModel):
     triggers: list[IntegrationTrigger] = Field(default_factory=list)
     accounts: list[IntegrationAccount] | None = None
     accounts_unavailable: AccountsUnavailable | None = None
+    native_accounts_unavailable: AccountsUnavailable | None = Field(default=None, exclude=True)
     # Set only on the page's list: the page shows the entry's managed connection as disabled, with this reason.
     unavailable_reason: IntegrationUnavailableReason | None = None
 
@@ -1014,12 +1015,21 @@ async def read_account_source(organization_id: str, entry_ids: frozenset[str], s
 
 
 def with_accounts(
-    entry: IntegrationEntry, accounts: list[IntegrationAccount] | None, unavailable: AccountsUnavailable | None
+    entry: IntegrationEntry,
+    accounts: list[IntegrationAccount] | None,
+    unavailable: AccountsUnavailable | None,
+    native_unavailable: AccountsUnavailable | None = None,
 ) -> IntegrationEntry:
     # One source being off must not hide the accounts another source found for the same entry.
     if accounts is not None and unavailable == "not_enabled":
         unavailable = None
-    return entry.model_copy(update={"accounts": accounts, "accounts_unavailable": unavailable})
+    return entry.model_copy(
+        update={
+            "accounts": accounts,
+            "accounts_unavailable": unavailable,
+            "native_accounts_unavailable": native_unavailable,
+        }
+    )
 
 
 def integration_entries(
@@ -1187,13 +1197,30 @@ async def integrations_for_org(organization_id: str, user_id: str | None = None)
         microsoft_reader(),
         app.AGENT_FUNCTION.get_cloud_integration_accounts(organization_id, user_id),
     )
+    entries = await entries_read
+    entries_by_id = {entry.id: entry for entry in entries}
     accounts: dict[str, list[IntegrationAccount]] = {}
     unavailable: dict[str, AccountsUnavailable] = {}
-    for found in reads:
+    native_unavailable: dict[str, AccountsUnavailable] = {}
+    for read_index, found in enumerate(reads):
         for entry_id, value in found.items():
             if isinstance(value, list):
                 accounts.setdefault(entry_id, []).extend(value)
-            elif unavailable.get(entry_id) != "read_failed":
-                unavailable[entry_id] = value
-    entries = await entries_read
-    return [with_accounts(entry, accounts.get(entry.id), unavailable.get(entry.id)) for entry in entries]
+            else:
+                if unavailable.get(entry_id) != "read_failed":
+                    unavailable[entry_id] = value
+                entry = entries_by_id.get(entry_id)
+                # The final read is Cloud's account map; a broker failure there does not make native state unknown.
+                if not (
+                    read_index == len(reads) - 1 and entry is not None and "nango" in entry_credential_backends(entry)
+                ):
+                    native_unavailable[entry_id] = value
+    return [
+        with_accounts(
+            entry,
+            accounts.get(entry.id),
+            unavailable.get(entry.id),
+            native_unavailable.get(entry.id),
+        )
+        for entry in entries
+    ]

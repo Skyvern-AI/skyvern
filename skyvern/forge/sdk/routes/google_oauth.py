@@ -160,7 +160,7 @@ async def _connected_account_replaces_new_native_account(
     request: CreateGoogleOAuthAuthorizeRequest, organization_id: str, user_id: str | None
 ) -> str | None:
     # Connected accounts are per user, so a caller with no user keeps the native path as its only way to connect.
-    if request.credential_id is not None or request.native_only or user_id is None:
+    if request.credential_id is not None or user_id is None:
         return None
     if request.scope_profile in _GMAIL_SCOPE_PROFILES:
         entry_id, available, has_native, detail = (

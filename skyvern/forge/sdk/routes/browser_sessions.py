@@ -505,16 +505,24 @@ async def close_browser_session(
     ),
     current_org: Organization = Depends(org_auth_service.get_current_org),
 ) -> ORJSONResponse:
-    # A plain row read: close_session's own signal already handles a workflow that is gone, so the
-    # manager's reconciling read would only add a Temporal round trip to every close.
+    # Keep the owned-row read for 404; the manager still runs for completed rows because it owns the revocation barrier.
     browser_session = await app.DATABASE.browser_sessions.get_persistent_browser_session(
         browser_session_id,
         current_org.organization_id,
     )
     if not browser_session:
         raise HTTPException(status_code=404, detail=f"Browser session {browser_session_id} not found")
-    if browser_session.completed_at is None:
-        await app.PERSISTENT_SESSIONS_MANAGER.close_session(current_org.organization_id, browser_session_id)
+    await app.PERSISTENT_SESSIONS_MANAGER.close_session(
+        current_org.organization_id,
+        browser_session_id,
+        wait_for_close_ack=True,
+    )
+    LOG.info(
+        "Browser session close acknowledged",
+        browser_session_id=browser_session_id,
+        organization_id=current_org.organization_id,
+        close_stage="ack",
+    )
     return ORJSONResponse(
         content={"message": "Browser session closed"},
         status_code=200,

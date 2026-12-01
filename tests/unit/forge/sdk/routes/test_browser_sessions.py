@@ -182,7 +182,7 @@ async def test_close_browser_session_returns_404_without_org_owned_session() -> 
 
 
 @pytest.mark.asyncio
-async def test_close_browser_session_skips_close_for_a_completed_session() -> None:
+async def test_close_browser_session_routes_a_completed_session_through_the_ack_barrier() -> None:
     app_mock = MagicMock()
     app_mock.DATABASE.browser_sessions.get_persistent_browser_session = AsyncMock(
         return_value=SimpleNamespace(status="completed", completed_at=datetime(2026, 1, 1))
@@ -193,7 +193,9 @@ async def test_close_browser_session_skips_close_for_a_completed_session() -> No
 
     assert response.status_code == 200
     assert json.loads(response.body) == {"message": "Browser session closed"}
-    app_mock.PERSISTENT_SESSIONS_MANAGER.close_session.assert_not_awaited()
+    app_mock.PERSISTENT_SESSIONS_MANAGER.close_session.assert_awaited_once_with(
+        "org_1", "pbs_1", wait_for_close_ack=True
+    )
 
 
 @pytest.mark.asyncio
@@ -209,7 +211,9 @@ async def test_close_browser_session_closes_any_session_without_completed_at(sta
 
     assert response.status_code == 200
     assert json.loads(response.body) == {"message": "Browser session closed"}
-    app_mock.PERSISTENT_SESSIONS_MANAGER.close_session.assert_awaited_once_with("org_1", "pbs_1")
+    app_mock.PERSISTENT_SESSIONS_MANAGER.close_session.assert_awaited_once_with(
+        "org_1", "pbs_1", wait_for_close_ack=True
+    )
 
 
 @pytest.mark.asyncio
