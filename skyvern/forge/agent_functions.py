@@ -1155,6 +1155,9 @@ class AgentFunction:
     def strict_otp_execution_available(self) -> bool:
         return False
 
+    def report_plaintext_totp_write(self) -> None:
+        return None
+
     async def nango_gmail_catalog_available(self, organization_id: str) -> bool:
         return False
 
