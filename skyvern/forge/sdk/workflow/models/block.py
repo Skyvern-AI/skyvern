@@ -6543,8 +6543,11 @@ async def _poll_code_block_otp(
     # every delivery east of UTC and widen the window west.
     if expected_otp_type is OTPType.MAGIC_LINK:
         created_after = naive_utc_now() - otp_service.MAGIC_LINK_ANCHOR_GRACE
-    else:
+    elif workflow_run.otp_request_id is None:
         created_after = workflow_run.started_at
+    else:
+        # A strict code is bound to this run's request and may arrive before the reserved run starts.
+        created_after = None
 
     email_context = otp_email.EmailOTPVerificationContext()
     raw_context = otp_service.RawOTPVerificationContext()

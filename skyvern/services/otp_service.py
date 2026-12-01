@@ -1127,14 +1127,16 @@ async def resolve_otp_value(
         workflow_permanent_id: str | None = None
         # Codes forwarded into the DB share a single totp_identifier across runs with no
         # run_id, so a stale code from a prior run can be handed to this one. Anchoring to
-        # the run's start time disqualifies any code that predates this run.
+        # the run's start time disqualifies any code that predates this run. A strict code is
+        # bound to this run's request instead, and may arrive while the reserved run has not started.
         run_started_at: datetime | None = None
         if task.workflow_run_id:
             workflow_run = await app.DATABASE.workflow_runs.get_workflow_run(task.workflow_run_id)
             if workflow_run:
                 workflow_id = workflow_run.workflow_id
                 workflow_permanent_id = workflow_run.workflow_permanent_id
-                run_started_at = workflow_run.started_at
+                if task.otp_request_id is None:
+                    run_started_at = workflow_run.started_at
         return await poll_otp_value(
             organization_id=task.organization_id,
             task_id=task.task_id,
