@@ -53,7 +53,8 @@ export type BrokerCredentialSelectorProps = BrokerCredentialSelectorBase &
 // The Integrations page's Connected Gmail flow, for a surface that starts a new Gmail connection.
 export type ConnectedGmailFlow = Readonly<{
   // "default": no visible native Gmail credential, so a new Gmail connection starts Connected Gmail.
-  status: "loading" | "default" | "unavailable";
+  // "unknown": the page could not determine whether a native credential exists.
+  status: "loading" | "default" | "unavailable" | "unknown";
   canConnect: boolean;
   busy: boolean;
   // A message to show for a failed attempt; a cancelled sign-in has none.
