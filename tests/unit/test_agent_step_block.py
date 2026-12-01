@@ -123,6 +123,7 @@ from skyvern.webeye.actions.actions import (
     GotoUrlAction,
     UploadFileAction,
 )
+from skyvern.webeye.actions.handler import single_target_click
 from tests.unit._script_page_fakes import ScrapedPageStub, build_navigation_page
 from tests.unit.conftest import make_block_output_parameter
 from tests.unit.ember_test_helpers import (
@@ -2751,6 +2752,7 @@ async def test_page_commands_run_under_one_agent_task_reach_page_ai_as_written_a
         return ""
 
     async def click(**_: object) -> None:
+        assert single_target_click.get() is True
         raw_page.url = "https://agent:pw@93.184.216.34/list?cp=2#/orders"
         raw_page.title = title_never_returns
 
