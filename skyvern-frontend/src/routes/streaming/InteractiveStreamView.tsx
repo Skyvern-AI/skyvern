@@ -199,20 +199,28 @@ function BufferedFrame({
   src,
   frameToken,
   onFrameLoad,
+  onShape,
+  rootRef,
+  imgProps,
   className,
+  style,
 }: {
   src: string;
   frameToken?: number;
   onFrameLoad?: (token: number) => void;
+  onShape?: (naturalWidth: number, naturalHeight: number) => void;
+  rootRef?: RefObject<HTMLDivElement>;
+  imgProps?: React.ImgHTMLAttributes<HTMLImageElement>;
   className?: string;
+  style?: React.CSSProperties;
 }) {
   const firstRef = useRef<HTMLImageElement>(null);
   const secondRef = useRef<HTMLImageElement>(null);
   const frontRef = useRef(0);
   const shownSrcRef = useRef<string | null>(null);
   const busyRef = useRef(false);
-  const latestRef = useRef({ src, frameToken, onFrameLoad });
-  latestRef.current = { src, frameToken, onFrameLoad };
+  const latestRef = useRef({ src, frameToken, onFrameLoad, onShape });
+  latestRef.current = { src, frameToken, onFrameLoad, onShape };
 
   useEffect(() => {
     if (busyRef.current) {
@@ -249,6 +257,7 @@ function BufferedFrame({
             front.style.visibility = "hidden";
           }
           frontRef.current = 1 - frontRef.current;
+          next.onShape?.(back.naturalWidth, back.naturalHeight);
           next.onFrameLoad?.(next.frameToken ?? 0);
         }
       } finally {
@@ -258,9 +267,14 @@ function BufferedFrame({
   }, [src]);
 
   return (
-    <div className={cn("relative overflow-hidden", className)}>
+    <div
+      ref={rootRef}
+      className={cn("relative overflow-hidden", className)}
+      style={style}
+    >
       {[firstRef, secondRef].map((ref, index) => (
         <img
+          {...imgProps}
           key={index}
           ref={ref}
           alt=""
@@ -294,17 +308,18 @@ function InteractiveStreamView({
   pastedCharacters,
 }: InteractiveStreamViewProps) {
   const imgDataUrl = `data:image/${streamFormat};base64,${streamImgSrc}`;
-  const imgRef = useRef<HTMLImageElement>(null);
-  // object-contain lets the img box itself go wider than the actually-visible (letterboxed)
-  // picture, so the bar can't just be "the img's width" via CSS alone -- it has to track the
-  // rendered content box directly. ResizeObserver reports that box on every frame/size change.
+  const frameRef = useRef<HTMLDivElement>(null);
+  // The window is sized to the letterboxed picture, so its width has to come from the
+  // frame's height and the picture's intrinsic aspect ratio.
   //
-  // We derive width from the observed *height* and the image's intrinsic aspect ratio rather
-  // than reading contentRect.width directly: previewWidth is fed back as this same element's
-  // `width` style, so measuring width here would create a feedback loop that can only shrink,
-  // never grow back on a wider layout. Height isn't constrained by that style, so it stays a
-  // trustworthy input.
-  const [previewWidth, setPreviewWidth] = useState<number | null>(null);
+  // We derive width from the observed *height* rather than reading contentRect.width
+  // directly: previewWidth is fed back as the frame's own width, so measuring width here
+  // would create a feedback loop that can only shrink, never grow back on a wider layout.
+  // Height isn't constrained by that style, so it stays a trustworthy input.
+  const [frameHeight, setFrameHeight] = useState<number | null>(null);
+  const [aspectRatio, setAspectRatio] = useState<number | null>(null);
+  const previewWidth =
+    frameHeight && aspectRatio ? Math.round(frameHeight * aspectRatio) : null;
   // Nothing pushes a load-complete event to the client, and the screencast repaints
   // continuously, so a reload is otherwise invisible: spin for a fixed beat purely to
   // acknowledge the click.
@@ -317,22 +332,25 @@ function InteractiveStreamView({
   }, [onFrameWidthChange]);
 
   useEffect(() => {
-    const el = imgRef.current;
+    const el = frameRef.current;
     if (!el) {
       return;
     }
     const observer = new ResizeObserver((entries) => {
       const height = entries[0]?.contentRect.height;
-      const { naturalWidth, naturalHeight } = el;
-      if (height && naturalWidth && naturalHeight) {
-        const width = Math.round((height * naturalWidth) / naturalHeight);
-        setPreviewWidth(width);
-        onFrameWidthChangeRef.current?.(width);
+      if (height) {
+        setFrameHeight(height);
       }
     });
     observer.observe(el);
     return () => observer.disconnect();
   }, []);
+
+  useEffect(() => {
+    if (previewWidth) {
+      onFrameWidthChangeRef.current?.(previewWidth);
+    }
+  }, [previewWidth]);
 
   // Leave the parent's frame full-width again rather than stuck at the width of a
   // preview that is no longer on screen.
@@ -411,9 +429,6 @@ function InteractiveStreamView({
     ) : null;
 
     const imgInteractionProps = {
-      src: imgDataUrl,
-      "data-frame-token": frameToken,
-      onLoad: () => onFrameLoad?.(frameToken ?? 0),
       onMouseDown: handlers.handleMouseDown,
       onMouseUp: handlers.handleMouseUp,
       onMouseMove: handlers.handleMouseMove,
@@ -474,7 +489,7 @@ function InteractiveStreamView({
             max-w-full keeps the window inside it and letterboxes instead of cropping. */}
         <div
           className={cn(
-            "mx-auto flex h-full max-w-full flex-col items-center overflow-hidden",
+            "mx-auto flex h-full w-full max-w-full flex-col items-center overflow-hidden",
             !parentOwnsFrame && "rounded-md shadow-elevated",
           )}
           style={
@@ -484,11 +499,22 @@ function InteractiveStreamView({
           }
         >
           {browserChrome}
-          <img
-            ref={imgRef}
-            {...imgInteractionProps}
+          <BufferedFrame
+            rootRef={frameRef}
+            src={imgDataUrl}
+            frameToken={frameToken}
+            onFrameLoad={onFrameLoad}
+            onShape={(naturalWidth, naturalHeight) => {
+              if (naturalWidth && naturalHeight) {
+                setAspectRatio(naturalWidth / naturalHeight);
+              }
+            }}
+            imgProps={imgInteractionProps}
+            // The stacked images are out of flow, so under an auto-height ancestor this
+            // is what gives the frame a height; a flexed height overrides it.
+            style={aspectRatio ? { aspectRatio } : undefined}
             className={cn(
-              "min-h-0 w-auto max-w-full flex-1 object-contain",
+              "min-h-0 w-full flex-1",
               !parentOwnsFrame && (showUrlBar ? "rounded-b-md" : "rounded-md"),
               { "cursor-default": userIsControlling },
             )}
