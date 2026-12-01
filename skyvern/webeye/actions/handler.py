@@ -1760,6 +1760,9 @@ otp_single_dispatch: ContextVar[bool] = ContextVar("otp_single_dispatch", defaul
 # What such an action did to the page: "dispatched" once the click or key press returned, "unknown" from the
 # first await that may reach the page until then, None when it is known not to have reached the page.
 otp_dispatch_effect: ContextVar[str | None] = ContextVar("otp_dispatch_effect", default=None)
+# When set, a successful click returns its own result, and a list it opens stays open for an explicit later
+# action instead of entering the sequential dropdown selection.
+single_target_click: ContextVar[bool] = ContextVar("single_target_click", default=False)
 
 
 def _suppress_redundant_desired_click() -> list[ActionResult]:
@@ -8211,6 +8214,13 @@ async def handle_click_action(
                 if bypass_static_listbox_option:
                     LOG.info(
                         "Static listbox option click; bypassing the dropdown sequential-click rescrape",
+                        element_id=skyvern_element.get_id(),
+                    )
+                    return results
+
+                if single_target_click.get():
+                    LOG.info(
+                        "Single-target click; bypassing the dropdown sequential-click rescrape",
                         element_id=skyvern_element.get_id(),
                     )
                     return results

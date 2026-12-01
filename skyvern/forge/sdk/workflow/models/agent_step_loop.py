@@ -115,6 +115,7 @@ from skyvern.utils.contained_effects import contained_effect
 from skyvern.utils.secret_redaction import redact_secrets_from_text
 from skyvern.webeye.actions.action_types import ActionType
 from skyvern.webeye.actions.actions import Action, GotoUrlAction, UploadFileAction, reasoning_is_turn_scoped
+from skyvern.webeye.actions.handler import single_target_click
 
 if TYPE_CHECKING:
     from skyvern.core.script_generations.script_skyvern_page import ScriptSkyvernPage
@@ -1066,7 +1067,11 @@ async def _page_goto(state: _RunState, url: str) -> None:
 
 async def _page_click(state: _RunState, prompt: str) -> None:
     async with _run_page(state) as page:
-        await page.click(prompt=prompt, ai="proactive")
+        token = single_target_click.set(True)
+        try:
+            await page.click(prompt=prompt, ai="proactive")
+        finally:
+            single_target_click.reset(token)
 
 
 async def _page_fill(state: _RunState, prompt: str, value: str) -> None:

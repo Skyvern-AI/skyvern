@@ -16,12 +16,18 @@ import contextlib
 from collections.abc import AsyncIterator
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from playwright.async_api import Page, async_playwright
+from playwright.async_api import Frame, Page, async_playwright
 
-from skyvern.exceptions import SkyvernPageAnalysisTimeout
+from skyvern.config import settings
+from skyvern.core.script_generations.real_skyvern_page_ai import RealSkyvernPageAi
+from skyvern.core.script_generations.script_skyvern_page import ScriptSkyvernPage
+from skyvern.exceptions import SkyvernActionFailed, SkyvernPageAnalysisTimeout
+from skyvern.forge.agent_functions import AgentFunction
+from skyvern.forge.sdk.workflow.models import agent_step_loop
 from skyvern.webeye.actions import handler
 from skyvern.webeye.actions.actions import ActionStatus, ClickAction, ClickContext
 from skyvern.webeye.actions.responses import ActionAbort, ActionFailure, ActionResult, ActionSuccess, StaleActionAbort
@@ -29,6 +35,8 @@ from skyvern.webeye.dom_inspection import (
     _READ_STATIC_LISTBOX_OPTION_SNAPSHOT,
     is_static_listbox_option_snapshot,
 )
+from skyvern.webeye.scraper import scraper
+from skyvern.webeye.scraper.scraped_page import ScrapedPage
 from skyvern.webeye.utils import dom as dom_utils
 from skyvern.webeye.utils.dom import SkyvernElement
 from tests.unit._workflow_block_engine_fakes import FakeExperimentationProvider
@@ -1503,6 +1511,141 @@ async def test_static_listbox_option_classified_inside_iframe(frame_html: str, e
         assert await handler._is_static_listbox_option(element) is expected
 
 
+_OPENER_HTML = (
+    '<input id="field" placeholder="Choose" style="width:200px"><div id="host"></div>'
+    "<script>const field = document.getElementById('field'); const host = document.getElementById('host');"
+    'field.onclick = () => { if (host.firstChild) return; host.innerHTML = \'<ul role="listbox">'
+    '<li role="option" id="opt-a">Alpha</li><li role="option" id="opt-b">Beta</li></ul>\';'
+    "host.querySelectorAll('[role=option]').forEach(o => o.onclick = () => { field.value = o.textContent;"
+    " host.innerHTML = ''; }); };</script>"
+)
+
+
+async def _keep_tree(frame: Page | Frame, url: str, tree: list[dict]) -> list[dict]:
+    return tree
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        pytest.param("legacy", id="page-click-opener-auto-selects"),
+        pytest.param("agent", id="agent-click-opener-leaves-list-open"),
+        pytest.param("agent-disabled", id="agent-click-disabled-opener-fails"),
+    ],
+)
+@_skip_no_browser
+@pytest.mark.asyncio
+async def test_agent_click_on_list_opener(monkeypatch: pytest.MonkeyPatch, scenario: str) -> None:
+    prompts: list[str] = []
+    targets = ["#field", "#opt-a"]
+    recorded: list[ActionStatus] = []
+    html = (
+        _OPENER_HTML.replace('<input id="field"', '<input id="field" disabled')
+        if scenario == "agent-disabled"
+        else _OPENER_HTML
+    )
+    async with _grid_fixture_page("") as page:
+
+        async def llm(*, prompt_name: str, **_: object) -> dict[str, object]:
+            prompts.append(prompt_name)
+            if prompt_name == "single-click-action":
+                target_id = await page.locator(targets.pop(0)).get_attribute("unique_id")
+                return {"actions": [{"action_type": "CLICK", "id": target_id, "reasoning": ""}]}
+            if prompt_name == "check-user-goal-after-click":
+                return {"user_goal_achieved": False, "thoughts": "", "page_info": ""}
+            if prompt_name == "parse-input-or-select-context":
+                return {"field": "Color", "is_required": False, "is_search_bar": False, "is_date_related": False}
+            option_id = await page.locator("#opt-a").get_attribute("unique_id")
+            return {"id": option_id, "value": "Alpha", "action_type": "click", "relevant": True, "reasoning": ""}
+
+        async def scrape_website(**kwargs: object) -> ScrapedPage:
+            return await scraper.scrape_website(browser_state, **kwargs)
+
+        async def record(_: ScriptSkyvernPage, **kwargs: object) -> None:
+            recorded.append(cast(ActionStatus, kwargs["status"]))
+
+        await page.route("http://fixture.test/", lambda route: route.fulfill(content_type="text/html", body=html))
+        await page.goto("http://fixture.test/")
+        browser_state = MagicMock(engine_selection=None, scrape_website=scrape_website)
+        browser_state.must_get_working_page = AsyncMock(return_value=page)
+        browser_state.get_working_page = AsyncMock(return_value=page)
+        task = MagicMock(
+            task_id="tsk_1",
+            workflow_run_id="wr_1",
+            organization_id="o_1",
+            navigation_goal="Pick a color",
+            navigation_payload={},
+        )
+        step = MagicMock(step_id="stp_1", order=0)
+        monkeypatch.setattr(settings, "CACHED_ACTION_DELAY_SECONDS", 0)
+        monkeypatch.setattr(handler.app, "AGENT_FUNCTION", AgentFunction())
+        monkeypatch.setattr(handler.app, "EXPERIMENTATION_PROVIDER", FakeExperimentationProvider())
+        monkeypatch.setattr(handler.app.BROWSER_MANAGER, "get_for_workflow_run", lambda *_, **__: browser_state)
+        database = SimpleNamespace(
+            tasks=SimpleNamespace(get_step=AsyncMock(return_value=step), get_task=AsyncMock(return_value=task))
+        )
+        monkeypatch.setattr(ScriptSkyvernPage, "_create_action_and_result_after_execution", record)
+        monkeypatch.setattr(ScriptSkyvernPage, "_create_screenshot_after_execution", AsyncMock())
+        monkeypatch.setattr(ScriptSkyvernPage, "_create_html_action_after_execution", AsyncMock())
+        for name, value in (
+            ("DATABASE", database),
+            ("SINGLE_CLICK_AGENT_LLM_API_HANDLER", llm),
+            ("CHECK_USER_GOAL_LLM_API_HANDLER", llm),
+            ("PARSE_SELECT_LLM_API_HANDLER", llm),
+            ("CUSTOM_SELECT_AGENT_LLM_API_HANDLER", llm),
+            ("SVG_CSS_CONVERTER_LLM_API_HANDLER", None),
+        ):
+            # Seeded first so monkeypatch restores with setattr; the app proxy rejects delattr.
+            if not hasattr(handler.app, name):
+                setattr(handler.app, name, None)
+            monkeypatch.setattr(handler.app, name, value)
+        with handler.skyvern_context.scoped(handler.skyvern_context.SkyvernContext(organization_id="o_1")):
+            scraped = await scraper.scrape_website(
+                browser_state, page.url, _keep_tree, take_screenshots=False, max_retries=0
+            )
+            state = agent_step_loop._RunState(
+                label="agent",
+                workflow_id="w_1",
+                workflow_run_id="wr_1",
+                workflow_run_block_id="wrb_1",
+                organization_id="o_1",
+                browser_session_id=None,
+                run_context=MagicMock(),
+                credential_keys=[],
+                ignore_workflow_system_prompt=False,
+                page=ScriptSkyvernPage(scraped_page=scraped, page=page, ai=RealSkyvernPageAi(scraped, page)),
+                task=task,
+                step=step,
+            )
+            if scenario == "legacy":
+                async with agent_step_loop._run_page(state) as script_page:
+                    with pytest.raises(SkyvernActionFailed, match="No element matches for the target value"):
+                        await script_page.click(prompt="Color field", ai="proactive")
+                assert recorded == [ActionStatus.failed]
+                assert prompts == [
+                    "single-click-action",
+                    "check-user-goal-after-click",
+                    "parse-input-or-select-context",
+                    "custom-select",
+                ]
+                assert await page.locator("#field").input_value() == "Alpha"
+                assert not await page.locator("[role=listbox]").is_visible()
+            elif scenario == "agent-disabled":
+                with pytest.raises(SkyvernActionFailed, match="is disabled"):
+                    await agent_step_loop._page_click(state, "Color field")
+                assert (prompts, recorded) == (["single-click-action"], [ActionStatus.failed])
+                assert not await page.locator("[role=listbox]").is_visible()
+            else:
+                await agent_step_loop._page_click(state, "Color field")
+                assert handler.single_target_click.get() is False
+                assert (prompts, recorded) == (["single-click-action"], [ActionStatus.completed])
+                assert await page.locator("#field").input_value() == ""
+                assert await page.locator("[role=listbox]").is_visible()
+                await agent_step_loop._page_click(state, "Alpha option")
+                assert recorded == [ActionStatus.completed, ActionStatus.completed]
+                assert await page.locator("#field").input_value() == "Alpha"
+
+
 @pytest.mark.parametrize(
     (
         "target",
@@ -1737,13 +1880,7 @@ def test_classify_header_checkbox_is_not_grid_row() -> None:
     )
 
 
-def test_classify_not_a_checkbox_is_not_grid_row() -> None:
-    assert handler._classify_grid_row_selection(_grid_snapshot(isCheckbox=False)) is (
-        handler._GridRowSelection.NOT_GRID_ROW
-    )
-
-
-@pytest.mark.parametrize("missing", ["hasGrid", "hasRow", "hasCell"])
+@pytest.mark.parametrize("missing", ["hasGrid", "hasRow", "hasCell", "isCheckbox"])
 def test_classify_missing_structure_is_not_grid_row(missing: str) -> None:
     assert handler._classify_grid_row_selection(_grid_snapshot(**{missing: False})) is (
         handler._GridRowSelection.NOT_GRID_ROW
