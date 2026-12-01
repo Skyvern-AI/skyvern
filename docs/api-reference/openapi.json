@@ -17769,7 +17769,8 @@
                 "type": "null"
               }
             ],
-            "title": "Json Schema"
+            "title": "Json Schema",
+            "description": "With json_schema, a separate model reads the parsed content (cut at 256,000 tokens) and the block's output is that model's answer, checked against the schema, instead of the content. A ZIP archive ignores json_schema and returns its file list."
           },
           "worksheet": {
             "anyOf": [
