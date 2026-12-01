@@ -3110,7 +3110,6 @@ async def test_authorize_route_forwards_credential_id_for_reconnect(monkeypatch:
         ({"scope_profile": "google_drive", "connected": False}, False),
         ({"scope_profile": "google_drive", "native_scopes": ["https://www.googleapis.com/auth/drive"]}, False),
         ({"scope_profile": "google_drive", "native_scopes": ["https://www.googleapis.com/auth/gmail.readonly"]}, True),
-        ({"scope_profile": "google_drive", "native_only": True}, False),
     ],
 )
 async def test_authorize_route_sends_a_new_connection_to_the_connected_account(
@@ -3123,7 +3122,6 @@ async def test_authorize_route_sends_a_new_connection_to_the_connected_account(
         "native_scopes": None,
         "user_id": "user_1",
         "native_list_fails": False,
-        "native_only": False,
         **changes,
     }
     start_mock = AsyncMock(
@@ -3147,10 +3145,7 @@ async def test_authorize_route_sends_a_new_connection_to_the_connected_account(
     )
 
     request = CreateGoogleOAuthAuthorizeRequest(
-        redirect_uri="https://x/cb",
-        scope_profile=case["scope_profile"],
-        credential_id=case["credential_id"],
-        native_only=case["native_only"],
+        redirect_uri="https://x/cb", scope_profile=case["scope_profile"], credential_id=case["credential_id"]
     )
     call_route = google_oauth_routes.google_oauth_authorize(
         request=request, current_org=SimpleNamespace(organization_id="org_1"), current_user_id=case["user_id"]

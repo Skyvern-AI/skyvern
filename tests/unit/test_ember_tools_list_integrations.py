@@ -793,20 +793,20 @@ async def test_request_connection_builds_one_card_from_the_list_entry_without_to
     reconnect_id: str | None,
     action_id: str | None,
 ) -> None:
+    monkeypatch.setattr(
+        ember_integrations,
+        "get_request_principal",
+        lambda: RequestPrincipal(ORGANIZATION_ID, AuthKind.bearer, user_id="trusted_user"),
+    )
     monkeypatch.setattr(app.AGENT_FUNCTION, "nango_gmail_catalog_available", AsyncMock(return_value=True))
     monkeypatch.setattr(app.AGENT_FUNCTION, "nango_google_drive_catalog_available", AsyncMock(return_value=True))
-    monkeypatch.setattr(
-        app.AGENT_FUNCTION,
-        "get_cloud_integration_accounts",
-        AsyncMock(
-            return_value={
-                "gmail": [catalog.IntegrationAccount(connection_id="ngc_connected", provider="nango", state="active")],
-                "google_drive": [
-                    catalog.IntegrationAccount(connection_id="ngc_drive", provider="nango", state="active")
-                ],
-            }
-        ),
+    cloud_accounts = AsyncMock(
+        return_value={
+            "gmail": [catalog.IntegrationAccount(connection_id="ngc_connected", provider="nango", state="active")],
+            "google_drive": [catalog.IntegrationAccount(connection_id="ngc_drive", provider="nango", state="active")],
+        }
     )
+    monkeypatch.setattr(app.AGENT_FUNCTION, "get_cloud_integration_accounts", cloud_accounts)
     org.google = [
         _google(
             id="goac_sheets_expired",
@@ -879,10 +879,50 @@ async def test_request_connection_builds_one_card_from_the_list_entry_without_to
             ("goac_drive", "google")
         ]
         org.google = [account for account in org.google if account.id != "goac_drive"]
-        broker_only_drive = await _request_connection(
-            "google_drive", None, make_ember_ctx(organization_id=ORGANIZATION_ID), "list_folder"
+        drive_scope_upgrade_ctx = make_ember_ctx(organization_id=ORGANIZATION_ID)
+        drive_scope_upgrade = await _request_connection(
+            "google_drive", "goac_gmail_only", drive_scope_upgrade_ctx, "upload_files"
         )
+        assert drive_scope_upgrade["data"]["status"] == "offered"
+        assert drive_scope_upgrade["data"]["reconnect_in_place"] is True
+        assert drive_scope_upgrade_ctx.connection_cards[0]["reconnectConnectionId"] == "goac_gmail_only"
+        broker_only_ctx = make_ember_ctx(organization_id=ORGANIZATION_ID)
+        broker_only_drive = await _request_connection("google_drive", None, broker_only_ctx, "list_folder")
         assert "connected_gmail_limit" not in broker_only_drive["data"]
+        broker_only_write = await _request_connection("google_drive", None, broker_only_ctx, "upload_files")
+        assert broker_only_write["data"] == {
+            "status": "not_offered",
+            "integration_id": "google_drive",
+            "action_id": "upload_files",
+            "reason": "This action requires a native Google Drive account, but new Drive connections use "
+            "Connected Google Drive in this organization.",
+            "available_action_ids": ["list_folder", "download_from_drive"],
+            "earlier_card_withdrawn": True,
+        }
+        assert broker_only_ctx.connection_cards == []
+        with monkeypatch.context() as api_key:
+            api_key.setattr(
+                ember_integrations,
+                "get_request_principal",
+                lambda: RequestPrincipal(ORGANIZATION_ID, AuthKind.api_key, user_id=f"{ORGANIZATION_ID}_user"),
+            )
+            no_user_ctx = make_ember_ctx(organization_id=ORGANIZATION_ID)
+            no_user_write = await _request_connection("google_drive", None, no_user_ctx, "upload_files")
+            assert no_user_write["data"]["status"] == "offered"
+            assert no_user_ctx.connection_cards[0]["credentialBackends"] == ["native"]
+        cloud_accounts.return_value = {"google_drive": "read_failed"}
+        broker_read_failed_ctx = make_ember_ctx(organization_id=ORGANIZATION_ID)
+        broker_read_failed_write = await _request_connection(
+            "google_drive", None, broker_read_failed_ctx, "upload_files"
+        )
+        assert broker_read_failed_write["data"]["status"] == "not_offered"
+        assert "native_accounts_unavailable" not in json.dumps(broker_read_failed_write)
+        assert broker_read_failed_ctx.connection_cards == []
+        org.failing.add("google")
+        read_failed_ctx = make_ember_ctx(organization_id=ORGANIZATION_ID)
+        read_failed_write = await _request_connection("google_drive", None, read_failed_ctx, "upload_files")
+        assert read_failed_write["data"]["status"] == "offered"
+        assert read_failed_ctx.connection_cards[0]["credentialBackends"] == ["native"]
         # A single-backend entry, such as a credential-form vault, offers every account the catalog lists for it.
         org.configured = {OrganizationAuthTokenType.bitwarden_credential}
         monkeypatch.setattr(app.AGENT_FUNCTION, "integration_setup_path", lambda entry: f"/integrations/{entry.id}")
