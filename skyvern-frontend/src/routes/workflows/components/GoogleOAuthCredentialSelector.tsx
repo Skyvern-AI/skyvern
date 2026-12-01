@@ -11,6 +11,7 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { WorkflowBlockInputTextarea } from "@/components/WorkflowBlockInputTextarea";
 import { useHasCapability } from "@/store/PageSlots";
+import { useIntegrationAppNames } from "@/hooks/useIntegrationCatalogQuery";
 import {
   getDefaultGoogleOAuthCredentialId,
   hasGoogleOAuthCredentialScopes,
@@ -75,6 +76,7 @@ function GoogleOAuthCredentialSelector({
     isFetching,
     isSuccess,
   } = useGoogleOAuthCredentials({ includeEmail: showEmail });
+  const appNames = useIntegrationAppNames();
   const canAuthorize = useHasCapability("google_oauth.authorize");
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [clearedReadAccessNode, setClearedReadAccessNode] = useState<
@@ -342,7 +344,7 @@ function GoogleOAuthCredentialSelector({
                     <p className="text-sm font-medium">
                       <SelectItemText>
                         {showEmail
-                          ? oauthAccountLabel(cred)
+                          ? oauthAccountLabel(cred, appNames)
                           : cred.credential_name || "Unnamed account"}
                       </SelectItemText>
                     </p>

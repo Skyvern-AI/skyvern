@@ -14,6 +14,7 @@ import {
   oauthAccountLabel,
   useGoogleOAuthCredentials,
 } from "@/hooks/useGoogleOAuthCredentials";
+import { useIntegrationAppNames } from "@/hooks/useIntegrationCatalogQuery";
 import {
   isMicrosoftOAuthCredentialActive,
   useMicrosoftOAuthCredentials,
@@ -50,13 +51,14 @@ function useOAuthAccounts(
     enabled: provider === "microsoft",
     includeEmail: true,
   });
+  const appNames = useIntegrationAppNames();
   if (provider === "google") {
     return {
       isLoading: google.isLoading,
       isError: Boolean(google.error),
       accounts: google.credentials.map((credential) => ({
         id: credential.id,
-        label: oauthAccountLabel(credential),
+        label: oauthAccountLabel(credential, appNames),
         active: isGoogleOAuthCredentialActive(credential),
         fit: credential.action_fit?.[actionKey] ?? "unknown",
       })),
@@ -67,7 +69,7 @@ function useOAuthAccounts(
     isError: Boolean(microsoft.error),
     accounts: microsoft.credentials.map((credential) => ({
       id: credential.id,
-      label: oauthAccountLabel(credential),
+      label: oauthAccountLabel(credential, appNames),
       active: isMicrosoftOAuthCredentialActive(credential),
       fit: "unknown",
     })),

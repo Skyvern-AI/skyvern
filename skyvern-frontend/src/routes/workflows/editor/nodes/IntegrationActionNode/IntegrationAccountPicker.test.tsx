@@ -20,6 +20,10 @@ vi.mock("@/components/WorkflowBlockInputTextarea", () => ({
     />
   ),
 }));
+vi.mock("@/hooks/useIntegrationCatalogQuery", async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  useIntegrationAppNames: () => [],
+}));
 vi.mock("@/hooks/useGoogleOAuthCredentials", async (importOriginal) => ({
   ...(await importOriginal<object>()),
   useGoogleOAuthCredentials: () => ({
