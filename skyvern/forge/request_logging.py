@@ -8,6 +8,7 @@ import time
 import typing
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from enum import StrEnum
 from functools import partial
 
 import structlog
@@ -28,6 +29,7 @@ from skyvern.forge.log_redaction import (
 )
 from skyvern.forge.payload_limits import RequestBodyTooLarge, read_request_body_limited
 from skyvern.forge.request_privacy import private_logging_scope, private_request_audit, private_request_path
+from skyvern.forge.sdk.core.security import ApiKeyGeneration
 from skyvern.forge.sdk.forge_log import exception_log_fields
 
 if typing.TYPE_CHECKING:  # pragma: no cover - import only for type hints
@@ -195,6 +197,13 @@ _raw_request_stream_success_logger: ContextVar[typing.Callable[[int, str], None]
 )
 
 
+class AuthFailureReason(StrEnum):
+    invalid = "invalid"
+    revoked = "revoked"
+    expired = "expired"
+    not_found = "not_found"
+
+
 @dataclass
 class _RequestIdentity:
     organization_id: str | None = None
@@ -205,6 +214,8 @@ class _RequestIdentity:
     principal_resolution_key: tuple[str, bytes | None] | None = None
     principal_resolution_conflict: bool = False
     bearer_identity_status: str | None = None
+    api_key_generation: ApiKeyGeneration | None = None
+    auth_failure_reason: AuthFailureReason | None = None
     principal_resolution_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     load_shed: bool = False
 
@@ -239,6 +250,25 @@ def set_request_organization(
         identity.organization_name = organization_name
     if org_age is not None:
         identity.org_age = org_age
+
+
+def set_request_api_key_generation(generation: ApiKeyGeneration) -> None:
+    identity = _request_identity.get()
+    if identity is not None:
+        identity.api_key_generation = generation
+
+
+def set_request_auth_failure_reason(reason: AuthFailureReason) -> None:
+    identity = _request_identity.get()
+    if identity is not None:
+        identity.auth_failure_reason = reason
+
+
+def clear_request_api_key_telemetry() -> None:
+    identity = _request_identity.get()
+    if identity is not None:
+        identity.api_key_generation = None
+        identity.auth_failure_reason = None
 
 
 def mark_request_load_shed() -> None:
@@ -282,6 +312,10 @@ def _identity_log_fields() -> dict[str, str | int | bool | None]:
         fields["org_age"] = identity.org_age
     if identity.integration_platform is not None:
         fields["integration_platform"] = identity.integration_platform
+    if identity.api_key_generation is not None:
+        fields["api_key_generation"] = identity.api_key_generation.value
+    if identity.auth_failure_reason is not None:
+        fields["auth_failure_reason"] = identity.auth_failure_reason.value
     if identity.principal is not None:
         # Explicit nulls: "resolved, no user" must stay distinguishable from an unauthenticated request.
         fields["auth_kind"] = identity.principal.auth_kind.value

@@ -29,8 +29,12 @@ BLOCKED_METADATA_IPS = frozenset(
 
 
 def normalize_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        return ip.ipv4_mapped
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return ip.ipv4_mapped
+        # :: and ::1 keep their IPv6 semantics; the rest of ::/96 is the deprecated IPv4-compatible form.
+        if 1 < int(ip) <= 0xFFFFFFFF:
+            return ipaddress.IPv4Address(int(ip))
     return ip
 
 
