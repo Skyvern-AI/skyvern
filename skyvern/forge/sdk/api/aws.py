@@ -676,7 +676,7 @@ class AsyncAWSClient:
             AWSClientType.BATCH, region_name=self.region_name, endpoint_url=self._endpoint_url, config=self._config
         )
 
-    async def _sse_kms_args(self, bucket: str) -> dict[str, Any]:
+    async def sse_kms_args(self, bucket: str) -> dict[str, Any]:
         # Clients with their own credentials, profile or endpoint write as someone our key does not belong to.
         key_id = settings.AWS_S3_SSE_KMS_KEY_ID
         if (
@@ -782,7 +782,7 @@ class AsyncAWSClient:
                 extra_args: dict[str, Any] = {"Tagging": self._create_tag_string(tags)} if tags else {}
                 if effective_content_type:
                     extra_args["ContentType"] = effective_content_type
-                extra_args.update(await self._sse_kms_args(parsed_uri.bucket))
+                extra_args.update(await self.sse_kms_args(parsed_uri.bucket))
                 await client.put_object(
                     Body=data,
                     Bucket=parsed_uri.bucket,
@@ -847,7 +847,7 @@ class AsyncAWSClient:
         parsed = S3Uri(uri)
 
         async def _put() -> None:
-            sse_args = await self._sse_kms_args(parsed.bucket)
+            sse_args = await self.sse_kms_args(parsed.bucket)
             async with self._s3_client() as client:
                 try:
                     await client.put_object(
@@ -896,7 +896,7 @@ class AsyncAWSClient:
                     extra_args["ContentType"] = effective_content_type
                 if tags:
                     extra_args["Tagging"] = self._create_tag_string(tags)
-                extra_args.update(await self._sse_kms_args(parsed_uri.bucket))
+                extra_args.update(await self.sse_kms_args(parsed_uri.bucket))
                 await client.upload_fileobj(
                     file_obj,
                     parsed_uri.bucket,
@@ -1019,7 +1019,7 @@ class AsyncAWSClient:
                                     fb_ct = _recording_content_type(uri)
                                     if fb_ct:
                                         fb_extra["ContentType"] = fb_ct
-                                    fb_extra.update(await self._sse_kms_args(parsed_uri.bucket))
+                                    fb_extra.update(await self.sse_kms_args(parsed_uri.bucket))
                                     await client.upload_fileobj(
                                         reader,
                                         parsed_uri.bucket,
@@ -1134,7 +1134,7 @@ class AsyncAWSClient:
         reseed_ct = _recording_content_type(uri)
         if reseed_ct:
             reseed_extra["ContentType"] = reseed_ct
-        reseed_extra.update(await self._sse_kms_args(parsed_uri.bucket))
+        reseed_extra.update(await self.sse_kms_args(parsed_uri.bucket))
         await client.upload_fileobj(
             reader,
             parsed_uri.bucket,
@@ -1197,7 +1197,7 @@ class AsyncAWSClient:
             raise ComposeUnsupportedError()
         token = uuid.uuid4().hex
         create_ct = _recording_content_type(uri)  # set on create so S3 carries it onto the completed object
-        sse_args = await self._sse_kms_args(parsed_uri.bucket)
+        sse_args = await self.sse_kms_args(parsed_uri.bucket)
         try:
             create = await client.create_multipart_upload(
                 Bucket=parsed_uri.bucket,
@@ -1424,7 +1424,7 @@ class AsyncAWSClient:
                     guessed_type, _ = guess_type(file_path)
                     if guessed_type:
                         extra_args["ContentType"] = guessed_type
-                extra_args.update(await self._sse_kms_args(parsed_uri.bucket))
+                extra_args.update(await self.sse_kms_args(parsed_uri.bucket))
                 await client.upload_file(
                     Filename=file_path,
                     Bucket=parsed_uri.bucket,

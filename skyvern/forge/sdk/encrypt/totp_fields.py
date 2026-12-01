@@ -4,6 +4,7 @@ import hmac
 import structlog
 
 from skyvern.config import settings
+from skyvern.forge import app
 from skyvern.forge.sdk.encrypt import VERSIONED_CIPHERTEXT_PREFIX, encryptor
 from skyvern.forge.sdk.encrypt.base import DEFAULT_ENCRYPT_METHOD, TokenDecryptionError
 from skyvern.forge.sdk.utils.sanitization import sanitize_postgres_text
@@ -26,6 +27,7 @@ async def stored_totp_fields(code: str | None, content: str) -> dict[str, str | 
         if not _plaintext_write_logged:
             _plaintext_write_logged = True
             LOG.warning("No AES-GCM key is registered; one-time codes are stored as plain text in this process")
+        app.AGENT_FUNCTION.report_plaintext_totp_write()
         return {"code": code, "content": content, "fields_encrypted": None}
     return {
         "code": await encrypt_totp_field(code) if code is not None else None,
