@@ -677,6 +677,14 @@ async def test_create_task_leaves_started_at_unset_for_other_statuses(monkeypatc
     assert task.started_at is None
 
 
+def _tasks_repository(factory: async_sessionmaker) -> TasksRepository:
+    repo = TasksRepository(session_factory=factory, debug_enabled=False)
+    # The class-level set is shared by every repository in the process, so it can hold a status sync another test
+    # left pending on its closed event loop, and awaiting that one raises.
+    repo._background_tasks = set()
+    return repo
+
+
 @pytest.mark.asyncio
 async def test_task_finish_claim_is_exactly_once_across_racing_finalizers(
     sqlite_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
@@ -692,7 +700,7 @@ async def test_task_finish_claim_is_exactly_once_across_racing_finalizers(
     stays with the sweep.
     """
     factory = async_sessionmaker(sqlite_engine, expire_on_commit=False)
-    repo = TasksRepository(session_factory=factory, debug_enabled=False)
+    repo = _tasks_repository(factory)
     from skyvern.forge.sdk.db.repositories import tasks as tasks_repository
 
     audit_actor = SimpleNamespace()
@@ -773,7 +781,7 @@ async def test_task_finish_claim_is_exactly_once_across_racing_finalizers(
 @pytest.mark.asyncio
 async def test_task_cancel_claim_persists_requested_fields(sqlite_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch):
     factory = async_sessionmaker(sqlite_engine, expire_on_commit=False)
-    repo = TasksRepository(session_factory=factory, debug_enabled=False)
+    repo = _tasks_repository(factory)
     monkeypatch.setattr(repo, "sync_task_run_status", AsyncMock())
 
     async with factory() as session:
@@ -907,7 +915,7 @@ async def test_resetting_a_task_for_rerun_re_arms_its_finish_claim(sqlite_engine
     sweep that does claim the row emits the PREVIOUS run's duration.
     """
     factory = async_sessionmaker(sqlite_engine, expire_on_commit=False)
-    repo = TasksRepository(session_factory=factory, debug_enabled=False)
+    repo = _tasks_repository(factory)
 
     async with factory() as session:
         session.add(
