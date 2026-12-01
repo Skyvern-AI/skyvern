@@ -2,12 +2,15 @@ import base64
 import gc
 import io
 import json
+import multiprocessing
 import random
 import time
 import tracemalloc
 import zipfile
 from collections.abc import Callable
+from concurrent.futures import ProcessPoolExecutor
 from datetime import UTC, datetime
+from itertools import repeat
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1010,6 +1013,21 @@ def _assert_scan_grows_linearly(unit: str, small_size: int, *, json_document: bo
     assert large < max(8 * small, 0.02), (unit, json_document)
 
 
+def _traced_scan_peak(unit: str, mode: str) -> tuple[int, int, int]:
+    # Runs only in a spawned pool process, so the raised budget reaches no other test; tracing allocations slows the
+    # scan several times over.
+    raw_secret_redaction.SCAN_BUDGET_SECONDS_PER_MB = 120.0
+    body = unit * ((1 << 20) // len(unit))
+    data = (json.dumps({"v": body}) if mode == "json" else body).encode()
+    tracemalloc.start()
+    try:
+        stored = redact_credential_shapes_from_bytes(data, json_document=mode == "json")
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    return peak, len(data), len(stored)
+
+
 @pytest.mark.parametrize("check", [*_LINEAR_CHECKS, "budget_256kb", *_MEMORY_CHECKS, "json_structure", "canary_recall"])
 def test_credential_shape_scan_is_linear_reads_every_canary_and_keeps_json_strings_apart(
     monkeypatch: pytest.MonkeyPatch, check: str
@@ -1047,21 +1065,14 @@ def test_credential_shape_scan_is_linear_reads_every_canary_and_keeps_json_strin
     if check.startswith("memory"):
         _, mode, group = check.split("_")
         shapes = (*[_shape_unit(shape, "\n") for shape in _SCAN_TRIGGER_SHAPES], *_MEMORY_SHAPES)
-        with monkeypatch.context() as patch:
-            # Tracing allocations slows the scan several times over.
-            patch.setattr(raw_secret_redaction, "SCAN_BUDGET_SECONDS_PER_MB", 120.0)
-            for unit in shapes[int(group) :: _MEMORY_GROUPS[mode]]:
-                body = unit * ((1 << 20) // len(unit))
-                data = (json.dumps({"v": body}) if mode == "json" else body).encode()
-                tracemalloc.start()
-                try:
-                    stored = redact_credential_shapes_from_bytes(data, json_document=mode == "json")
-                    peak = tracemalloc.get_traced_memory()[1]
-                finally:
-                    tracemalloc.stop()
+        units = shapes[int(group) :: _MEMORY_GROUPS[mode]]
+        # Two processes trace one unit each at a time, so a 2-vCPU CI shard keeps both CPUs busy; spawned, not forked,
+        # because the pytest process runs threads.
+        with ProcessPoolExecutor(2, mp_context=multiprocessing.get_context("spawn")) as pool:
+            for unit, (peak, data_size, stored_size) in zip(units, pool.map(_traced_scan_peak, units, repeat(mode))):
                 # The text, its decoded copy and the stored copy, never an entry per escape, line or span; a placeholder
                 # may be longer than the value it replaces, so the bound follows the larger text.
-                assert peak < 4.5 * max(len(data), len(stored)), (unit, mode, peak / len(data))
+                assert peak < 4.5 * max(data_size, stored_size), (unit, mode, peak / data_size)
         return
     if check == "canary_recall":
         for snippet in _CANARY_SNIPPETS:
