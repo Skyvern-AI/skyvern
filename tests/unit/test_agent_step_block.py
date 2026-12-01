@@ -39,6 +39,7 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncEngine
 from structlog.testing import capture_logs
 
+from skyvern.cli.mcp_tools.blocks import BLOCK_SUMMARIES
 from skyvern.config import settings
 from skyvern.core.script_generations import real_skyvern_page_ai
 from skyvern.core.script_generations.real_skyvern_page_ai import RealSkyvernPageAi, _render_template_with_label
@@ -70,6 +71,7 @@ from skyvern.forge.sdk.integrations.connected_accounts import (
     OrgConnection,
     _run_accounts_key,
     record_run_connection_ids,
+    settable_connected_account_fields,
 )
 from skyvern.forge.sdk.models import StepStatus
 from skyvern.forge.sdk.schemas.files import FileInfo
@@ -79,6 +81,7 @@ from skyvern.forge.sdk.schemas.workflow_runs import AgentStepToolCall
 from skyvern.forge.sdk.services.google_oauth_service import GOOGLE_GMAIL_READONLY_SCOPE, GOOGLE_SHEETS_DATA_SCOPE
 from skyvern.forge.sdk.settings_manager import SettingsManager
 from skyvern.forge.sdk.workflow import web_search_client
+from skyvern.forge.sdk.workflow.code_block_safety import SANDBOX_IMPORTABLE_MODULES
 from skyvern.forge.sdk.workflow.context_manager import WorkflowContextManager, WorkflowRunContext
 from skyvern.forge.sdk.workflow.exceptions import InvalidWorkflowDefinition
 from skyvern.forge.sdk.workflow.models import agent_step_loop, agent_step_tools
@@ -110,6 +113,7 @@ from skyvern.schemas.workflows import (
     BranchConditionYAML,
     BranchCriteriaYAML,
     ConditionalBlockYAML,
+    FileParserBlockYAML,
     SendEmailBlockYAML,
     WorkflowDefinitionYAML,
 )
@@ -124,6 +128,7 @@ from skyvern.webeye.actions.actions import (
     UploadFileAction,
 )
 from skyvern.webeye.actions.handler import single_target_click
+from skyvern.webeye.scraper import scraper
 from tests.unit._script_page_fakes import ScrapedPageStub, build_navigation_page
 from tests.unit.conftest import make_block_output_parameter
 from tests.unit.ember_test_helpers import (
@@ -591,7 +596,19 @@ async def test_authors_are_shown_exactly_the_tools_the_step_gets(
     assert "load_skill" in options
     assert "read_skill_resource" not in options
     assert "fail" not in options
-    assert all(shown[name].rstrip(".") in run_block for name in agent_step_tools.RUN_BLOCK_TYPES)
+    # With no account, email_inbox is not offered and the instructions name it.
+    offered = set(agent_step_tools.RUN_BLOCK_TYPES) - {"email_inbox"}
+    assert all(shown[name].rstrip(".") in run_block for name in offered)
+    assert "- email_inbox(" not in run_block and "email_inbox" in model.inputs[0][0]
+    assert agent_step_tools._CODE_DESCRIPTION.rstrip(".") in run_block and BLOCK_SUMMARIES["code"] not in run_block
+    assert ", ".join(sorted(SANDBOX_IMPORTABLE_MODULES)) in run_block
+    branches = _offered_run_block(model).params_json_schema["properties"]["arguments"]["anyOf"]
+    (parser,) = (branch for branch in branches if "worksheet" in branch["properties"])
+    assert (
+        parser["properties"]["json_schema"]["description"]
+        == FileParserBlockYAML.model_fields["json_schema"].description
+    )
+    assert "json_schema" not in parser.get("required", [])
 
 
 def _credential_parameter() -> WorkflowParameter:
@@ -1212,6 +1229,22 @@ def test_every_block_type_is_an_agent_tool_or_says_why_not() -> None:
         "send_email": ("credential_id",),
         "email_inbox": ("credential_id",),
     }
+    # Withheld from a run with no account that can run it: the block reads an account with its other fields at defaults.
+    always_reads_an_account = {
+        block_type.value
+        for block_type, tool in agent_step_tools.AGENT_BLOCK_TOOLS.items()
+        if isinstance(tool, agent_step_tools.BlockTool) and settable_connected_account_fields(tool.yaml_class, ())
+    }
+    assert always_reads_an_account == {"email_inbox"}
+    url_agents = [
+        tool
+        for tool in agent_step_tools.AGENT_BLOCK_TOOLS.values()
+        if isinstance(tool, agent_step_tools.BlockTool) and tool.nested_agent and "url" in tool.fields
+    ]
+    assert url_agents
+    assert all(agent_step_tools._NO_URL in (tool.description or "") for tool in url_agents)
+    assert set(agent_step_tools.PAGE_OUTLINE_KEPT_ATTRIBUTES) <= scraper.RESERVED_ATTRIBUTES
+    assert not set(agent_step_tools.PAGE_OUTLINE_DROPPED_ATTRIBUTES) & scraper.ENRICHED_RESERVED_ATTRIBUTES
 
 
 SHEETS_SCOPE = GOOGLE_SHEETS_DATA_SCOPE
@@ -1457,14 +1490,17 @@ async def test_an_account_outside_the_runs_active_accounts_is_refused_with_the_v
         ),
         # Only a read-only account: none can send, so the refusal names the permission to reconnect with.
         ([("goc_reader", [GOOGLE_GMAIL_READONLY_SCOPE])], [], ["goc_reader"], GOOGLE_GMAIL_SEND_SCOPE),
+        # No account that can read mail: email_inbox is not offered, and send_email stays.
+        ([], [], None, "no connected account is available"),
+        ([("goc_sheets", [SHEETS_SCOPE])], [], None, GOOGLE_GMAIL_SEND_SCOPE),
     ],
 )
-async def test_a_read_only_gmail_account_is_not_offered_for_send_but_stays_for_reading(
+async def test_a_read_only_gmail_account_is_not_offered_for_send_but_stays_for_reading_and_none_withholds_reading(
     monkeypatch: pytest.MonkeyPatch,
     database: AgentDB,
     accounts: list[tuple[str, list[str]]],
     senders: list[str],
-    readers: list[str],
+    readers: list[str] | None,
     refusal_names: str,
 ) -> None:
     async with database.Session() as session:
@@ -1492,10 +1528,18 @@ async def test_a_read_only_gmail_account_is_not_offered_for_send_but_stays_for_r
     schema = run_block.params_json_schema
 
     def offered(field: str) -> list[str]:
-        branch = next(b for b in schema["properties"]["arguments"]["anyOf"] if field in b["properties"])
+        arguments = schema["properties"]["arguments"]
+        branch = next(b for b in arguments.get("anyOf", [arguments]) if field in b["properties"])
         return sorted(schema["$defs"][branch["properties"]["credential_id"]["$ref"].rpartition("/")[2]].get("enum", []))
 
-    assert (offered("recipients"), offered("folder")) == (senders, readers)
+    instructions = model.inputs[0][0]
+    if readers is None:
+        assert schema["properties"]["block_type"]["enum"] == ["send_email"]
+        assert "email_inbox" in instructions
+    else:
+        assert "email_inbox" not in instructions
+        assert offered("folder") == readers
+    assert offered("recipients") == senders
     (refused,) = tool_outputs_for(model.inputs[1][1], "send")
     assert "invalid_arguments" in refused and refusal_names in refused and "goc_reader@" not in refused
 
