@@ -4,6 +4,7 @@ import os
 import time
 import weakref
 import zipfile
+import zlib
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -11,11 +12,13 @@ from typing import TYPE_CHECKING
 from urllib.parse import urlencode
 
 import structlog
+import zstandard as zstd
 from cachetools import TTLCache
 
 from skyvern.config import settings
 from skyvern.forge import app
 from skyvern.forge.sdk.api.files import create_named_temporary_file
+from skyvern.forge.sdk.artifact.har_encryption import open_retrieved_artifact, seal_har
 from skyvern.forge.sdk.artifact.models import Artifact, ArtifactType, LogEntityType
 from skyvern.forge.sdk.artifact.signing import (
     ARTIFACT_URL_EXPIRY_SECONDS,
@@ -31,6 +34,8 @@ from skyvern.forge.sdk.artifact.utils import replace_file_extension
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.db.id import generate_artifact_id
 from skyvern.forge.sdk.db.models import ArtifactModel
+from skyvern.forge.sdk.encrypt.files import ArtifactDecryptionError
+from skyvern.forge.sdk.experimentation.har_file_encryption import har_file_encryption_enabled
 from skyvern.forge.sdk.models import Step
 from skyvern.forge.sdk.schemas.ai_suggestions import AISuggestion
 from skyvern.forge.sdk.schemas.task_v2 import TaskV2, Thought
@@ -1412,7 +1417,14 @@ class ArtifactManager:
         return aio_task_key
 
     async def retrieve_artifact(self, artifact: Artifact) -> bytes | None:
-        return await app.STORAGE.retrieve_artifact(artifact)
+        data = await app.STORAGE.retrieve_artifact(artifact)
+        if data and artifact.artifact_type in (ArtifactType.HAR, ArtifactType.TASK_ARCHIVE):
+            try:
+                return await asyncio.to_thread(open_retrieved_artifact, artifact, data)
+            except (ArtifactDecryptionError, zstd.ZstdError, zipfile.BadZipFile, zlib.error):
+                LOG.error("Failed to decrypt sealed HAR", artifact_id=artifact.artifact_id, exc_info=True)
+                return None
+        return data
 
     def build_signed_content_url(
         self,
@@ -2195,6 +2207,23 @@ class ArtifactManager:
             filename: await scrub_run_bytes(artifact_type, data, workflow_run_id=archive_artifact.workflow_run_id)
             for filename, (artifact_type, data) in entries.items()
         }
+        has_har = any(artifact_type == ArtifactType.HAR for artifact_type, _ in entries.values())
+        sealing = has_har and settings.SKYVERN_ENCRYPT_HAR_FILES and await har_file_encryption_enabled()
+        if has_har and settings.SKYVERN_ENCRYPT_HAR_FILES and not sealing:
+            LOG.warning(
+                "HAR stored unsealed: HAR_FILE_ENCRYPTION did not resolve on", archive_artifact_id=archive_artifact_id
+            )
+        if sealing:
+            for filename, (artifact_type, _) in entries.items():
+                if artifact_type == ArtifactType.HAR:
+                    try:
+                        zip_entries[filename] = await asyncio.to_thread(
+                            seal_har, zip_entries[filename], organization_id=step.organization_id, uri=archive_uri
+                        )
+                    except Exception:
+                        # Never store a HAR in the clear once sealing is on; keep the rest of the archive.
+                        LOG.error("Failed to seal HAR; dropping it from the task archive", exc_info=True)
+                        del zip_entries[filename]
         zip_bytes = await asyncio.to_thread(self._build_zip, zip_entries)
         await app.STORAGE.store_artifact(archive_artifact, zip_bytes)
 
@@ -2225,6 +2254,7 @@ class ArtifactManager:
                 run_id=archive_artifact.run_id,
             )
             for filename, (artifact_type, _) in entries.items()
+            if filename in zip_entries
         ]
         await app.DATABASE.artifacts.bulk_create_artifacts([parent_model, *member_models])
 

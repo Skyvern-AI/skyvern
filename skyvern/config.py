@@ -1140,6 +1140,7 @@ class Settings(BaseSettings):
     ENCRYPTOR_AES_WRITE_VERSION: Literal["v1"] = "v1"
     ENABLE_ENCRYPTION: bool = False
     SKYVERN_ENCRYPT_BROWSER_PROFILES: bool = False
+    SKYVERN_ENCRYPT_HAR_FILES: bool = False
     SKYVERN_ARTIFACT_ENCRYPTION_KEYS: tuple[SecretStr, ...] = ()
 
     # Google OAuth settings (used by the Google Sheets connector)
@@ -1272,8 +1273,12 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _validate_artifact_writer(self) -> "Settings":
-        if self.SKYVERN_ENCRYPT_BROWSER_PROFILES:
+        if self.SKYVERN_ENCRYPT_BROWSER_PROFILES or self.SKYVERN_ENCRYPT_HAR_FILES:
             self.artifact_encryption_roots()
+        # Sealed HARs live only in task archives, which are bundled only when the keyring is set; bundled
+        # archives are served through the API, which decrypts, never as raw presigned storage URLs.
+        if self.SKYVERN_ENCRYPT_HAR_FILES and not self.ARTIFACT_CONTENT_HMAC_KEYRING:
+            raise RuntimeError("SKYVERN_ENCRYPT_HAR_FILES requires ARTIFACT_CONTENT_HMAC_KEYRING (bundled artifacts)")
         return self
 
     @model_validator(mode="after")
