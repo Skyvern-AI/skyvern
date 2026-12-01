@@ -8398,6 +8398,29 @@ _CARET_TO_END_JS = """el => {
   }
 }"""
 
+# Puts the caret right after the written text as the field now shows it, matched character by character from the
+# start, and leaves a selection the page made at or after that point for the key to replace.
+_CARET_AFTER_WRITTEN_JS = """(el, prefix) => {
+  if (el.getRootNode().activeElement !== el || !prefix) return false;
+  const v = el.value;
+  const same = (a, b) => a.toLowerCase() === b.toLowerCase();
+  let i = 0;
+  let end = -1;
+  for (let k = 0; k < prefix.length; k++) {
+    let j = i;
+    while (j < v.length && !same(v[j], prefix[k])) j++;
+    if (j < v.length) end = i = j + 1;
+  }
+  if (end < 0) return false;
+  if (el.selectionStart >= end && el.selectionStart < el.selectionEnd) return true;
+  try {
+    el.setSelectionRange(end, end);
+    return true;
+  } catch (e) {
+    return false;
+  }
+}"""
+
 # Puts the caret at the end of the focused input or textarea only when it holds exactly the given text.
 _FOCUSED_HOLDING_CARET_TO_END_JS = """(text) => {
   let el = document.activeElement;
@@ -21928,15 +21951,8 @@ def build_browser_tools(
                     with contextlib.suppress(Exception):
                         caret = await page.evaluate(_FOCUSED_HOLDING_CARET_TO_END_JS, written[:cut])
                 elif await _read_field_value(page, selector) is not None:
-                    # The key goes where the page put the caret, such as a mask's next slot, unless the text after the
-                    # caret is the end of what was just written: then the caret sits inside the tool's own text.
                     with contextlib.suppress(Exception):
-                        caret = await page.eval_on_selector(
-                            selector,
-                            "(el, prefix) => el.getRootNode().activeElement === el && el.selectionStart > 0"
-                            " && !prefix.endsWith(el.value.slice(el.selectionStart))",
-                            written[:cut],
-                        )
+                        caret = await page.eval_on_selector(selector, _CARET_AFTER_WRITTEN_JS, written[:cut])
                     if not caret:
                         with contextlib.suppress(Exception):
                             caret = await page.eval_on_selector(selector, _CARET_TO_END_JS)
