@@ -259,6 +259,7 @@ class Settings(BaseSettings):
     BROWSER_STREAMING_MODE: str = "vnc"
     EXECUTE_ALL_STEPS: bool = True
     JSON_LOGGING: bool = False
+    MAX_API_REQUEST_BODY_SIZE: int = Field(default=32 * 1024 * 1024, gt=0)
     LOG_RAW_API_REQUESTS: bool = True
     # Successful (<400) GET/HEAD/OPTIONS are skipped by default: they dominate
     # log volume (health checks, polling) while carrying no mutation to audit.
