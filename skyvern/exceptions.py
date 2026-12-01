@@ -1200,8 +1200,8 @@ class MissingStarterUrl(SkyvernException):
         self.block_label = block_label
         location = f"block '{block_label}'" if block_label else "the first browser block"
         super().__init__(
-            f"{location} has no starting URL set. The first browser block must have a URL to navigate to. "
-            "Set a URL on the block, or reference a workflow parameter (e.g. '{{ starting_url }}')."
+            f"{location} has no starting URL set, and this run's browser has not opened a page yet, so there is no page "
+            "to start on."
         )
 
 

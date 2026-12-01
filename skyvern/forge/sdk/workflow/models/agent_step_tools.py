@@ -11,6 +11,7 @@ from pydantic import BaseModel
 from skyvern.cli.mcp_tools.blocks import BLOCK_SUMMARIES
 from skyvern.forge.sdk.integrations.catalog import SKYVERN_INTEGRATIONS, IntegrationAction, IntegrationEntry
 from skyvern.forge.sdk.integrations.connected_accounts import settable_connected_account_fields
+from skyvern.forge.sdk.workflow.code_block_safety import SANDBOX_IMPORTABLE_MODULES
 from skyvern.schemas.agent_step_tool_names import (
     AGENT_STEP_TOOL_NAMES,
     ALWAYS_OFFERED_TOOLS,
@@ -43,6 +44,10 @@ from skyvern.schemas.workflows import (
 )
 
 _NO_SECOND_AGENT = " Runs on this run's current page with no separate agent."
+_NO_URL = (
+    " Without url the agent starts on the page this run's browser already shows; if this run has not opened a page "
+    "yet, a call without url fails."
+)
 _NESTED_AGENT = (
     " Each call starts a separate browser agent with its own loop, step budget, recording and run row, "
     "and you get only its result, so a call is slow and costly."
@@ -64,6 +69,32 @@ class BlockTool:
         return (*self.fields, *settable_connected_account_fields(self.yaml_class, self.fields))
 
 
+def _listed(items: tuple[str, ...]) -> str:
+    return f"{', '.join(items[:-1])} and {items[-1]}"
+
+
+_CODE_DESCRIPTION = (
+    "Run Python in a sandbox. `page` is this run's current browser page, with most of Playwright's Page API, and "
+    "`await open_page(page, url)` opens another tab. `await page.screenshot()` returns the image's bytes. "
+    "`await page.context.request.get(url)` fetches a URL with the "
+    "page's cookies; it can't reach loopback or private hosts. `await response.body()` is its bytes. "
+    "`await read_run_file(name)` returns the bytes of one of this run's files (names from read_run_data). "
+    "`await publish_file(filename, data=<bytes> | text=<str> | folder={path: bytes or text})` saves a new run file "
+    "(folder= makes a ZIP) and returns its name and size. Imports: "
+    + ", ".join(sorted(SANDBOX_IMPORTABLE_MODULES))
+    + "; any other import stops the code before it runs. `open()` cannot reach this run's downloaded files. The "
+    "code's local variables are the output."
+)
+# The element attributes the page scrape's outline keeps and drops (RESERVED_ATTRIBUTES in the scraper).
+PAGE_OUTLINE_KEPT_ATTRIBUTES = ("href", "src", "alt", "title", "aria-label", "name", "type", "value", "placeholder")
+PAGE_OUTLINE_DROPPED_ATTRIBUTES = ("id", "style", "rel", "target")
+_PAGE_EXTRACT_READS = (
+    " It answers from screenshots of the page, the page's text and an outline of the page's elements. The outline "
+    f"keeps only some attributes, among them {_listed(PAGE_OUTLINE_KEPT_ATTRIBUTES)}; others, such as "
+    f"{_listed(PAGE_OUTLINE_DROPPED_ATTRIBUTES)}, and most data-* attributes, are not in it."
+)
+_CARRIES_URL_AND_TITLE = " The result also carries the page's url and title."
+
 _CONTROL_FLOW = "Control flow: the step's own loop already repeats and decides."
 _OVERLAPS = "Covered by browser_task or the page commands; overlapping tools make tool choice worse."
 _CATALOG = "Offered as its integration catalog actions, named <integration id>__<action id>."
@@ -74,15 +105,16 @@ AGENT_BLOCK_TOOLS: dict[BlockType, BlockTool | str] = {
         TaskBlockYAML,
         ("url", "navigation_goal", "data_extraction_goal", "data_schema", "files"),
         tool_name="browser_task",
-        description="Act on this run's browser: open url if given, work toward navigation_goal, and return data "
-        "matching data_schema when data_extraction_goal is set." + _NESTED_AGENT,
+        description="Act on this run's browser: open url, work toward navigation_goal, and return data matching "
+        "data_schema when data_extraction_goal is set. The agent gets these arguments and the values of files, not "
+        "this run's credentials." + _NO_URL + _NESTED_AGENT,
         nested_agent=True,
     ),
     BlockType.LOGIN: BlockTool(
         LoginBlockYAML,
         ("credential", "url"),
         tool_name="login",
-        description="Sign in at url with one of this step's credentials." + _NESTED_AGENT,
+        description="Sign in at url with one of this step's credentials." + _NO_URL + _NESTED_AGENT,
         nested_agent=True,
     ),
     BlockType.WEB_SEARCH: BlockTool(
@@ -91,17 +123,7 @@ AGENT_BLOCK_TOOLS: dict[BlockType, BlockTool | str] = {
         tool_name="web_search",
         description="Search the web for query. With prompt, and optionally json_schema, the results are read into an answer.",
     ),
-    BlockType.CODE: BlockTool(
-        CodeBlockYAML,
-        ("code",),
-        description="Run Python in a sandbox. `page` is this run's browser page (Playwright Page API), and "
-        "`await open_page(page, url)` opens another tab in it. `await page.context.request.get(url)` fetches a URL "
-        "with the page's cookies; it can't reach loopback or private hosts. `await response.body()` is its bytes. "
-        "`await read_run_file(name)` returns the bytes of one of this run's files (names from read_run_data). "
-        "`await publish_file(filename, data=<bytes> | text=<str> | folder={path: bytes or text})` saves a new run "
-        "file (folder= makes a ZIP) and returns its name and size. Imports: asyncio, datetime, html, json, re. "
-        "open() reads and writes only under /tmp. The code's local variables are the output.",
-    ),
+    BlockType.CODE: BlockTool(CodeBlockYAML, ("code",), description=_CODE_DESCRIPTION),
     BlockType.TEXT_PROMPT: BlockTool(
         TextPromptBlockYAML,
         ("prompt", "json_schema"),
@@ -109,7 +131,13 @@ AGENT_BLOCK_TOOLS: dict[BlockType, BlockTool | str] = {
         "{llm_response: <text>}",
     ),
     BlockType.DOWNLOAD_TO_S3: BlockTool(DownloadToS3BlockYAML, ("url",)),
-    BlockType.UPLOAD_TO_S3: BlockTool(UploadToS3BlockYAML, ("path",)),
+    BlockType.UPLOAD_TO_S3: BlockTool(
+        UploadToS3BlockYAML,
+        ("path",),
+        description="Upload a file, or the files directly inside a folder, from this run's download directory to S3 "
+        "and return their S3 URIs. path is required and must be inside this run's download directory, such as a "
+        "file_path another tool returned.",
+    ),
     BlockType.FILE_UPLOAD: BlockTool(
         FileUploadBlockYAML,
         (
@@ -155,7 +183,7 @@ AGENT_BLOCK_TOOLS: dict[BlockType, BlockTool | str] = {
     BlockType.FILE_DOWNLOAD: BlockTool(
         FileDownloadBlockYAML,
         ("url", "navigation_goal", "download_timeout"),
-        description="Download a file from a page." + _NESTED_AGENT,
+        description="Download a file from a page." + _NO_URL + _NESTED_AGENT,
         nested_agent=True,
     ),
     BlockType.PDF_PARSER: "Covered by file_url_parser, which also OCRs scanned PDFs.",
@@ -279,11 +307,14 @@ RUN_TOOL_DESCRIPTIONS: dict[str, str] = {
     "run. With name: that parameter's value, that block's output and outcome (name a block by its label or its "
     "<label>_output key), or that file's URL. Secret values are masked. With offset, a cut result from that "
     "character on.",
-    "page_goto": "Open url in this run's browser.",
-    "page_click": "Click the element prompt describes." + _NO_SECOND_AGENT,
-    "page_fill": "Type value into the field prompt describes." + _NO_SECOND_AGENT,
+    "page_goto": "Open url in this run's browser. Makes one attempt." + _CARRIES_URL_AND_TITLE,
+    "page_click": "Click the element prompt describes." + _NO_SECOND_AGENT + _CARRIES_URL_AND_TITLE,
+    "page_fill": "Type value into the field prompt describes." + _NO_SECOND_AGENT + _CARRIES_URL_AND_TITLE,
     "page_extract": "Read what prompt asks for from the page, shaped by schema, a JSON schema. For a yes/no check, "
-    'pass {"type": "boolean"}.' + _NO_SECOND_AGENT,
+    'pass {"type": "boolean"}.'
+    + _NO_SECOND_AGENT
+    + _PAGE_EXTRACT_READS
+    + " The result also carries the url of the page it read.",
     "load_skill": "Return the instructions and other file paths of the skill named name. read_skill_resource(name, "
     "path) returns one of those files. Offered only when this run has skills.",
 }

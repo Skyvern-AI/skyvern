@@ -29,7 +29,7 @@ from pydantic import (
 from pydantic_core import to_jsonable_python
 
 from skyvern.config import settings
-from skyvern.constants import ERROR_CODE_REASONING_MAX_LENGTH, MAX_PDF_OCR_PAGES
+from skyvern.constants import ERROR_CODE_REASONING_MAX_LENGTH, MAX_FILE_PARSE_INPUT_TOKENS, MAX_PDF_OCR_PAGES
 from skyvern.forge.sdk.api.llm.custom_llm_registry import is_custom_llm_key
 from skyvern.forge.sdk.db.id import is_uploaded_file_id
 from skyvern.forge.sdk.settings_manager import SettingsManager
@@ -1453,7 +1453,12 @@ class FileParserBlockYAML(BlockYAML):
 
     file_url: str
     file_type: FileType = FileType.AUTO_DETECT
-    json_schema: dict[str, Any] | None = None
+    json_schema: dict[str, Any] | None = Field(
+        default=None,
+        description=f"With json_schema, a separate model reads the parsed content (cut at "
+        f"{MAX_FILE_PARSE_INPUT_TOKENS:,} tokens) and the block's output is that model's answer, checked against the "
+        "schema, instead of the content. A ZIP archive ignores json_schema and returns its file list.",
+    )
     worksheet: str | None = None
     force_ocr: bool = Field(default=False, description=FORCE_OCR_DESCRIPTION)
 
