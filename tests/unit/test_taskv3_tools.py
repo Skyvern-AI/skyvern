@@ -1253,7 +1253,9 @@ async def test_click_type_select_dispatch_raw_ops(monkeypatch: pytest.MonkeyPatc
 
 _KEYUP_PHONE_HTML = """<input id="phone" type="tel"><input id="masked" type="tel"><input id="gone" type="tel"><input id="reset" type="tel">
 <input id="qty" type="number"><input id="price" type="number"><input id="mail" type="email"><textarea id="note"></textarea>
-<textarea id="mid"></textarea><input id="code" type="tel"><input id="complete" type="tel">
+<textarea id="mid"></textarea><input id="code" type="tel"><input id="complete" type="tel"><input id="fmt" type="tel">
+<input id="upper" type="tel"><input id="inline" type="tel"><input id="inline-dash" type="tel">
+<input id="cursfx" type="tel"><input id="plus1" type="tel"><input id="seg" type="tel">
 <script>
 const el = document.getElementById('phone');
 window.__registered = '';
@@ -1285,6 +1287,28 @@ document.getElementById('complete').addEventListener('input', (e) => {
   const full = '2015550123', n = e.target.value.length;
   if (n < full.length && full.startsWith(e.target.value)) { e.target.value = full; e.target.setSelectionRange(n, full.length); }
 });
+const fmt = document.getElementById('fmt');
+fmt.addEventListener('input', () => {
+  const at = fmt.selectionStart, d = fmt.value.replace(/\\D/g, '').slice(0, 10);
+  if (d.length > 6) fmt.value = '(' + d.slice(0, 3) + ') ' + d.slice(3, 6) + '-' + d.slice(6);
+  else fmt.value = d.length > 3 ? '(' + d.slice(0, 3) + ') ' + d.slice(3) : d;
+  fmt.setSelectionRange(at, at);
+});
+document.getElementById('upper').addEventListener('input', (e) => { e.target.value = e.target.value.toUpperCase(); });
+const suggest = {AB1: 'AB1X1', AB: 'AB-X'};
+for (const id of ['inline', 'inline-dash']) document.getElementById(id).addEventListener('input', (e) => {
+  const full = suggest[e.target.value];
+  if (full) { e.target.value = full; e.target.setSelectionRange(3, full.length); }
+});
+document.getElementById('cursfx').addEventListener('input', (e) => {
+  const n = e.target.value.split('.')[0].replace(/\\D/g, '');
+  e.target.value = '$' + n + '.00';
+  e.target.setSelectionRange(1 + n.length, 1 + n.length);
+});
+document.getElementById('plus1').addEventListener('input', (e) => {
+  e.target.value = '+1 ' + e.target.value.replace(/^\\+1 /, '').replace(/\\D/g, '').slice(0, 10);
+});
+document.getElementById('seg').addEventListener('input', (e) => e.target.setSelectionRange(6, e.target.value.length));
 document.getElementById('note').addEventListener('keydown', (e) => {
   if (e.key === 'Enter') window.__submitted = true;
 });
@@ -1319,6 +1343,13 @@ async def test_type_presses_the_last_character_so_a_key_only_phone_field_registe
         "#mid": "hello",
         "#code": "AB--X",
         "#complete": "2015550123",
+        "#fmt": "2015550123",
+        "#upper": "k1a0b1",
+        "#inline": "AB1Y",
+        "#inline-dash": "ABY",
+        "#cursfx": "100",
+        "#plus1": "2015550111",
+        "#seg": "01/01/2020",
         "#qty": "-5",
         "#price": "12.5",
         "#mail": "john@example.com",
@@ -1343,7 +1374,15 @@ async def test_type_presses_the_last_character_so_a_key_only_phone_field_registe
     assert (gone.status, gone.error_class) == ("error", "text_not_held"), gone.content
     assert gone_variant == {"entry_variant": "native_tel"}, gone_variant
     assert gone_elapsed < 12, gone_elapsed
-    assert held == typed and all(r.status == "ok" for r in results.values()), (held, results)
+    reformatted = {
+        "#fmt": "(201) 555-0123",
+        "#upper": "K1A0B1",
+        "#inline-dash": "AB-Y",
+        "#cursfx": "$100.00",
+        "#plus1": "+1 2015550111",
+    }
+    assert held == {**typed, **reformatted} and all(r.status == "ok" for r in results.values()), (held, results)
+    assert results["#fmt"].ok_class == "held_as", results["#fmt"]
     assert not submitted
     # Fields that re-mount on their first input, addressed by ref and by mark; only Fax's replacement takes no focus.
     remount = {"Phone": "2015550123", "Email": "john@example.com", "Note": "hello", "Digit": "3", "Fax": "2015550123"}
