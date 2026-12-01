@@ -389,7 +389,7 @@ async def test_persistent_embedded_mode_upgrades_an_existing_sqlite_schema(tmp_p
     from skyvern.forge import app as forge_app
     from skyvern.forge.sdk.artifact.models import ArtifactType
     from skyvern.forge.sdk.db.agent_db import AgentDB
-    from skyvern.forge.sdk.db.models import Base, TaskModel, WorkflowRunBlockModel
+    from skyvern.forge.sdk.db.models import Base, OrganizationInboundEmailModel, TaskModel, WorkflowRunBlockModel
     from skyvern.forge.sdk.db.sqlite_schema import ensure_sqlite_schema
     from skyvern.library.embedded_server_factory import create_embedded_server
 
@@ -403,6 +403,8 @@ async def test_persistent_embedded_mode_upgrades_an_existing_sqlite_schema(tmp_p
         await conn.exec_driver_sql("DROP INDEX uq_totp_codes_strict_webhook_code_digest")
         await conn.exec_driver_sql("ALTER TABLE totp_codes DROP COLUMN code_digest")
         await conn.exec_driver_sql("ALTER TABLE totp_codes DROP COLUMN fields_encrypted")
+        await conn.exec_driver_sql("ALTER TABLE organization_inbound_emails DROP COLUMN fields_encrypted")
+        await conn.exec_driver_sql("ALTER TABLE organization_inbound_emails DROP COLUMN links_ciphertext")
 
     organization = await db.organizations.create_organization(organization_name="Existing SQLite organization")
     artifact_id = "a_existing_screenshot"
@@ -443,6 +445,7 @@ async def test_persistent_embedded_mode_upgrades_an_existing_sqlite_schema(tmp_p
         async with db.Session() as session:
             assert (await session.execute(select(TaskModel))).scalars().all() == []
             assert (await session.execute(select(WorkflowRunBlockModel))).scalars().all() == []
+            assert (await session.execute(select(OrganizationInboundEmailModel))).scalars().all() == []
 
         otp_codes = await db.otp.get_otp_codes(organization.organization_id, "existing@example.com")
         assert [(otp.code, otp.content) for otp in otp_codes] == [("482910", "Your code is 482910")]

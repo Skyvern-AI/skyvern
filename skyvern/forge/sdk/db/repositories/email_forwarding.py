@@ -27,6 +27,7 @@ from skyvern.forge.sdk.schemas.email_forwarding import (
     ForwardingMatchMode,
     InboundEmail,
     InboundEmailCategory,
+    inbound_email_from_row,
 )
 from skyvern.forge.sdk.schemas.totp_codes import RawTOTPCode, raw_totp_code_from_row
 from skyvern.forge.sdk.utils.sanitization import sanitize_postgres_text
@@ -756,7 +757,7 @@ class EmailForwardingRepository(BaseRepository):
                 )
                 await session.commit()
                 await session.refresh(inbound)
-                return "recorded", InboundEmail.model_validate(inbound), raw_result
+                return "recorded", await inbound_email_from_row(inbound), raw_result
             except IntegrityError:
                 await session.rollback()
                 if external_message_id is None:
@@ -794,4 +795,4 @@ class EmailForwardingRepository(BaseRepository):
                     .offset(offset)
                 )
             ).all()
-            return [InboundEmail.model_validate(row) for row in rows]
+        return [await inbound_email_from_row(row) for row in rows]

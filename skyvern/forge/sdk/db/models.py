@@ -1769,6 +1769,9 @@ class OrganizationInboundEmailModel(Base):
     category = Column(String, nullable=False)
     verdicts = Column(JSON, nullable=True)
     totp_code_id = Column(String, ForeignKey("totp_codes.totp_code_id", ondelete="SET NULL"), nullable=True)
+    # True when subject, body_text and links_ciphertext hold labeled ciphertext; links is then empty.
+    fields_encrypted = Column(Boolean, nullable=True)
+    links_ciphertext = Column(Text, nullable=True)
     created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
 
 

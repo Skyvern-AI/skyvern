@@ -20,6 +20,8 @@ _SQLITE_ADDED_COLUMNS: tuple[tuple[str, str, str], ...] = (
     ("artifacts", "download_filename", "VARCHAR"),
     ("totp_codes", "code_digest", "VARCHAR"),
     ("totp_codes", "fields_encrypted", "BOOLEAN"),
+    ("organization_inbound_emails", "fields_encrypted", "BOOLEAN"),
+    ("organization_inbound_emails", "links_ciphertext", "TEXT"),
     ("workflows", "requested_by", "VARCHAR"),
 )
 _SQLITE_ADDED_TOTP_INDEXES = frozenset({"uq_totp_codes_strict_code_digest", "uq_totp_codes_strict_webhook_code_digest"})
