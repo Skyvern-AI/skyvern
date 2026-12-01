@@ -1,3 +1,4 @@
+import { useMemo } from "react";
 import { queryOptions, useQuery } from "@tanstack/react-query";
 import { getClient, type CredentialGetter } from "@/api/AxiosClient";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
@@ -40,4 +41,11 @@ export function useIntegrationCatalogQuery<
     ...integrationCatalogQueryOptions<T>(credentialGetter, activeOrgId),
     select: (catalog) => catalog.map((entry) => entry),
   });
+}
+
+export function useIntegrationAppNames(): readonly string[] {
+  const { data } = useIntegrationCatalogQuery<
+    IntegrationCatalogEntry & { name: string }
+  >();
+  return useMemo(() => data?.map((entry) => entry.name) ?? [], [data]);
 }
