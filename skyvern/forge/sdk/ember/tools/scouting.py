@@ -8,7 +8,7 @@ import time
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager, nullcontext
 from typing import Any, Literal, NamedTuple, NotRequired, TypedDict, cast
-from urllib.parse import parse_qs, urlparse, urlsplit
+from urllib.parse import urlparse, urlsplit
 
 import structlog
 from playwright.async_api import BrowserContext, Download, Frame, Page, Response
@@ -2123,7 +2123,7 @@ async def _arm_scout_challenge_listener(ctx: AgentContext) -> None:
                 return
             if challenge_signature.CHALLENGE_VENDOR_FRAME_URL.search(
                 frame.url or ""
-            ) and not _is_invisible_recaptcha_badge(frame.url):
+            ) and not challenge_signature.is_passive_recaptcha_badge(frame.url):
                 ctx.pending_scout_challenge_frames.append(frame)
 
         # Listening before the measurement below yields, so a frame that mounts while it runs is still seen.
@@ -2282,21 +2282,8 @@ async def _on_screen_challenge_vendor(ctx: AgentContext) -> str | None:
 
 async def _rendered_vendor_reading(frames: list[Frame]) -> tuple[str | None, bool]:
     """The rendered vendor, and whether a vendor frame went unmeasured when none measured as rendered."""
-    reading = await challenge_signature.challenge_frame_reading(
-        [frame for frame in frames if not _is_invisible_recaptcha_badge(frame.url or "")]
-    )
+    reading = await challenge_signature.challenge_frame_reading(frames)
     return reading.vendor, reading.vendor is None and reading.unmeasured > 0
-
-
-def _is_invisible_recaptcha_badge(url: str) -> bool:
-    # Invisible reCAPTCHA and v3 keep this anchor on screen as a badge on every page; a challenge they raise
-    # opens in a separate bframe, which still counts.
-    parsed = urlparse(url)
-    return (
-        "/recaptcha/" in parsed.path
-        and parsed.path.endswith("/anchor")
-        and "invisible" in parse_qs(parsed.query).get("size", [])
-    )
 
 
 _PAGE_STATE_TITLE_MAX_CHARS = 240
@@ -2420,7 +2407,7 @@ def _child_frames(page: Page) -> list[Frame]:
 def _vendor_frame_present(page: Page) -> bool:
     return any(
         challenge_signature.CHALLENGE_VENDOR_FRAME_URL.search(frame.url or "")
-        and not _is_invisible_recaptcha_badge(frame.url)
+        and not challenge_signature.is_passive_recaptcha_badge(frame.url)
         for frame in _child_frames(page)
     )
 

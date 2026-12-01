@@ -11,6 +11,8 @@ from enum import StrEnum
 
 from playwright.async_api import Frame
 
+from skyvern.webeye.utils.recaptcha_variant import recaptcha_anchor
+
 CHALLENGE_VENDOR_SIGNATURE = (
     r"captcha|turnstile|challenges\.cloudflare|arkoselabs|funcaptcha|datadome|perimeterx"
     r"|verify you are human|security challenge"
@@ -157,10 +159,20 @@ class ChallengeFrameReading:
         return " ".join(sentence for sentence in sentences if sentence)
 
 
+def is_passive_recaptcha_badge(url: str | None) -> bool:
+    """Invisible reCAPTCHA and v3 keep this anchor on screen as a badge on every page; a challenge they raise opens
+    in a separate bframe, which still counts."""
+    anchor = recaptcha_anchor(url)
+    return anchor is not None and anchor[1] == "invisible"
+
+
 async def challenge_frame_reading(frames: list[Frame]) -> ChallengeFrameReading:
     # A captured frame can navigate away before this runs, so each is matched on its current URL.
     candidates = [
-        (frame, match) for frame in frames if (match := CHALLENGE_VENDOR_FRAME_URL.search(frame.url or "")) is not None
+        (frame, match)
+        for frame in frames
+        if (match := CHALLENGE_VENDOR_FRAME_URL.search(frame.url or "")) is not None
+        and not is_passive_recaptcha_badge(frame.url)
     ]
     sizes = await asyncio.gather(*(challenge_frame_rendered_size(frame) for frame, _match in candidates))
     # The vendor is named by the signature literal that matched, never by the hostname, which can carry a tenant

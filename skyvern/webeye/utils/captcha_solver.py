@@ -290,10 +290,11 @@ _CAPTCHA_MARKER_SELECTOR = ", ".join(
         ".cf-turnstile[data-sitekey]",
         ".h-captcha",
         ".h-captcha[data-sitekey]",
-        'iframe[src*="recaptcha" i]',
+        # The passive badge of invisible reCAPTCHA and v3 offers nothing to solve; a challenge it raises is a bframe.
+        'iframe[src*="recaptcha" i]:not([src*="size=invisible" i])',
         'iframe[src*="turnstile" i]',
         'iframe[src*="hcaptcha" i]',
-        'iframe[title*="recaptcha" i]',
+        'iframe[title*="recaptcha" i]:not([src*="size=invisible" i])',
         'iframe[title*="challenge" i]',
     )
 )
