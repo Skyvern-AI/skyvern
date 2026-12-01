@@ -26,6 +26,7 @@ from skyvern.forge.log_redaction import (
     strip_artifact_url_query,
     strip_url_query,
 )
+from skyvern.forge.payload_limits import RequestBodyTooLarge, read_request_body_limited
 from skyvern.forge.request_privacy import private_logging_scope, private_request_audit, private_request_path
 from skyvern.forge.sdk.forge_log import exception_log_fields
 
@@ -164,11 +165,15 @@ _RUN_PAYLOAD_CONTAINER_KEYS = frozenset({"items", "run_request", "errors", "atte
 _VALIDATION_ERROR_KEPT_KEYS = frozenset({"type", "loc", "msg"})
 _RUN_PAYLOAD_ID_RE = re.compile(r"^[a-z]{1,5}_[0-9]+$")
 _RUN_PAYLOAD_ROOT = object()
-_STREAMING_REQUEST_ENDPOINT_PATTERNS = (
+_STRIPE_WEBHOOK_ENDPOINT = "POST /api/v1/stripe_webhook"
+_ROUTE_OWNED_REQUEST_BODY_ENDPOINT_PATTERNS = (
     re.compile(r"^POST /(?:api/)?v1/email/(?:inbound/[^/]+|sns-inbound)$"),
-    # The internal Gmail send hop carries a whole encoded message; its route reads the body with its own bound.
-    re.compile(r"^POST /api/v1/internal/gmail/send$"),
+    re.compile(r"^POST /api/v1/internal/gmail/(?:inbox|attachment|send|organize|trigger-read)$"),
+    re.compile(r"^POST /api/v1/(?:clerk-webhook|email/(?:resend-webhook|unsubscribe))$"),
+    re.compile(r"^POST /v1/browser_sessions/[^/]+/action_logs$"),
+    re.compile(r"^[^ ]+ /api/v1/skyplane/(?!authority/(?:file-delivery|result-delivery)$).+$"),
 )
+_MULTIPART_REQUEST_BODY_ENDPOINTS = frozenset({"POST /v1/recipes/seo/backlinks"})
 # Binary bodies streamed on purpose; buffering them for the log would hold a whole file in memory.
 _STREAMING_RESPONSE_ENDPOINTS = frozenset({"POST /api/v1/internal/gmail/attachment"})
 _STREAMING_RESPONSE_ENDPOINTS = _STREAMING_RESPONSE_ENDPOINTS.union({"POST /api/v1/internal/drive/download"})
@@ -391,9 +396,17 @@ def _blank_run_payload_fields(key: object, value: typing.Any, parent: object = N
     return value if kept and isinstance(value, (str, int, float)) else REDACTED
 
 
-def _uses_streaming_request_body(request: Request) -> bool:
+def _route_owns_request_body(request: Request) -> bool:
     endpoint = f"{request.method.upper()} {request.url.path.rstrip('/')}"
-    return any(pattern.fullmatch(endpoint) for pattern in _STREAMING_REQUEST_ENDPOINT_PATTERNS)
+    if (
+        _SIGNED_TRIGGER_RECEIVER_ENDPOINT.fullmatch(endpoint)
+        or _AD_ATTRIBUTION_WITHDRAWAL_ENDPOINT.fullmatch(endpoint)
+        or endpoint == _STRIPE_WEBHOOK_ENDPOINT
+        or any(pattern.fullmatch(endpoint) for pattern in _ROUTE_OWNED_REQUEST_BODY_ENDPOINT_PATTERNS)
+    ):
+        return True
+    media_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
+    return endpoint in _MULTIPART_REQUEST_BODY_ENDPOINTS and media_type == "multipart/form-data"
 
 
 def _sanitize_body(request: Request, body: bytes, content_type: str | None) -> str:
@@ -565,8 +578,6 @@ def log_raw_request_exception(status_code: int) -> None:
 async def log_raw_request_middleware(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
     integration_platform = integration_platform_from_user_agent(request.headers.get("user-agent"))
     _request_identity.set(_RequestIdentity(integration_platform=integration_platform))
-    if not settings.LOG_RAW_API_REQUESTS:
-        return await call_next(request)
 
     start_time = time.monotonic()
     body_buffered = True
@@ -579,17 +590,14 @@ async def log_raw_request_middleware(request: Request, call_next: Callable[[Requ
                         return Response(status_code=413)
                     bounded.extend(chunk)
             body_bytes = bytes(bounded)
-        elif _SIGNED_TRIGGER_RECEIVER_ENDPOINT.fullmatch(
-            endpoint := f"{request.method.upper()} {request.url.path.rstrip('/')}"
-        ) or _AD_ATTRIBUTION_WITHDRAWAL_ENDPOINT.fullmatch(endpoint):
+        elif _route_owns_request_body(request):
             # Route-level body limits must see the unconsumed request stream.
             body_bytes = b""
             body_buffered = False
-        elif _uses_streaming_request_body(request):
-            body_bytes = b""
-            body_buffered = False
         else:
-            body_bytes = await request.body()
+            body_bytes = await read_request_body_limited(request, settings.MAX_API_REQUEST_BODY_SIZE)
+    except RequestBodyTooLarge:
+        return Response(status_code=413)
     except TimeoutError:
         return Response(status_code=408)
     except ClientDisconnect:
@@ -605,6 +613,9 @@ async def log_raw_request_middleware(request: Request, call_next: Callable[[Requ
             request._body = body_bytes  # type: ignore[attr-defined]
         except Exception:
             pass
+
+    if not settings.LOG_RAW_API_REQUESTS:
+        return await call_next(request)
 
     url_path = request.url.path
     http_method = request.method
