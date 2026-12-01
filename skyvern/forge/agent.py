@@ -758,6 +758,7 @@ _TASKV3_TURN_STEP_WRITE_TIMEOUT_SECONDS = 3
 _V3_SCREENSHOT_PAINT_TIMEOUT_SECONDS = 3
 _V3_SCREENSHOT_PAINT_PROBE_TIMEOUT_SECONDS = 0.5
 _V3_SCREENSHOT_PAINT_RUN_BUDGET_SECONDS = 6.0
+_V3_START_SCREENSHOT_TIMEOUT_SECONDS = 15
 # Reuse the page probe's document nonce; it is diagnostic, not a security identity.
 _V3_SCREENSHOT_PAINTED_JS = """() => {
     const documentId = window.__skyvern_doc_nonce ||= String(Math.random());
@@ -2237,6 +2238,39 @@ async def _take_v3_post_action_screenshot(browser_state: BrowserState, state: _V
         budget_remaining_seconds=round(state.remaining_seconds, 3),
     )
     return screenshot
+
+
+async def _save_v3_start_screenshot(browser_state: BrowserState, step: Step, task_id: str) -> None:
+    # The loop captures only after actions, so this is the only image of the page before the model acts.
+    # Its own paint budget, so a slow first paint cannot starve the post-action captures of theirs.
+    paint_state = _V3ScreenshotPaintState(remaining_seconds=_V3_SCREENSHOT_PAINT_RUN_BUDGET_SECONDS)
+    started = time.monotonic()
+    try:
+        async with asyncio.timeout(_V3_START_SCREENSHOT_TIMEOUT_SECONDS):
+            page = await browser_state.get_working_page(prune_excess_pages=False)
+            if page is None or page_is_dead_blank(page):
+                LOG.info(
+                    "task_v3 start-page screenshot skipped",
+                    task_id=task_id,
+                    reason="no_page" if page is None else "blank_page",
+                )
+                return
+            screenshot = await _take_v3_post_action_screenshot(browser_state, paint_state)
+        await app.ARTIFACT_MANAGER.create_artifact(
+            step=step, artifact_type=ArtifactType.SCREENSHOT_ACTION, data=screenshot
+        )
+        LOG.info(
+            "task_v3 start-page screenshot saved",
+            task_id=task_id,
+            duration_ms=round((time.monotonic() - started) * 1000),
+        )
+    except Exception:
+        LOG.warning(
+            "task_v3 failed to capture start-page screenshot",
+            task_id=task_id,
+            duration_ms=round((time.monotonic() - started) * 1000),
+            exc_info=True,
+        )
 
 
 def _task_v3_goal_check_redactor(task: Task, context: SkyvernContext | None) -> Callable[[str], str]:
@@ -4605,6 +4639,9 @@ class ForgeAgent:
                     # The gate's verdict ends the run with its own reason, not a code status the model saw earlier.
                     verification_state.last_status = None
                     raise
+
+            if not page_free_validation and start_url_download is None:
+                await _save_v3_start_screenshot(browser_state, step, task.task_id)
 
             outcome = await run_task_v3_agent_loop(
                 page_provider=_page_provider,
