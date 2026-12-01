@@ -22,6 +22,8 @@ import { cn } from "@/util/utils";
 type Props = {
   collapsed: boolean;
   billingLink?: { href: string; label: string; icon: ReactNode };
+  // A site that is not the app passes the demo form's address without the app's source tags.
+  demoUrl?: string;
 };
 
 const links = [
@@ -49,7 +51,11 @@ const links = [
   },
 ];
 
-function SidebarResourceLinks({ collapsed, billingLink }: Props) {
+function SidebarResourceLinks({
+  collapsed,
+  billingLink,
+  demoUrl = DEMO_FORM_URL,
+}: Props) {
   const { data: starCount } = useGithubStarCount();
 
   return (
@@ -93,7 +99,7 @@ function SidebarResourceLinks({ collapsed, billingLink }: Props) {
         {links.map((link) => (
           <a
             key={link.label}
-            href={link.href}
+            href={link.cta ? demoUrl : link.href}
             target="_blank"
             rel="noopener noreferrer"
             title={collapsed ? link.label : undefined}
