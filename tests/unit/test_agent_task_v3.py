@@ -214,8 +214,12 @@ async def _run_execute_task_v3(
     block_end_dom: bool = False,
     clean_up_task: AsyncMock | None = None,
     turn_dom_rate: float = 0.0,
+    # Off by default: the start-page capture reads the page and screenshots before the loop starts.
+    start_screenshot: bool = False,
     **task_overrides: Any,
 ) -> tuple[Step, Any, AsyncMock, AsyncMock]:
+    if not start_screenshot:
+        monkeypatch.setattr("skyvern.forge.agent._save_v3_start_screenshot", AsyncMock())
     monkeypatch.setattr(settings, "TASK_V3_BLOCK_END_DOM", block_end_dom)
     monkeypatch.setattr(settings, "TASK_V3_TURN_DOM_SAMPLE_RATE", turn_dom_rate)
     agent = ForgeAgent()
@@ -1637,12 +1641,14 @@ async def test_execute_task_v3_persists_per_action_screenshots_and_rows(monkeypa
         workflow_run_id="wr_v3test",
         data_extraction_goal=None,
         extracted_information_schema=None,
+        start_screenshot=True,
     )
     assert step.status == StepStatus.completed
-    # One SCREENSHOT_ACTION artifact per ACTION plus one for the terminal decision row: rows publish
-    # as each action is dispatched, so each one is shot on the page it left behind rather than
-    # sharing the frame the batch ended on. One actions-table row per action plus the decision row.
-    assert agent_mod.app.ARTIFACT_MANAGER.create_artifact.await_count == 4
+    # One SCREENSHOT_ACTION artifact of the start page before any action, one per ACTION, and one for
+    # the terminal decision row: rows publish as each action is dispatched, so each one is shot on the
+    # page it left behind rather than sharing the frame the batch ended on. One actions-table row per
+    # action plus the decision row; the start-page capture has none.
+    assert agent_mod.app.ARTIFACT_MANAGER.create_artifact.await_count == 5
     assert agent_mod.app.DATABASE.workflow_params.create_action.await_count == 4
     persisted = [c.kwargs["action"] for c in agent_mod.app.DATABASE.workflow_params.create_action.await_args_list[:-1]]
     # organization_id/task_id/step_id must be set, or GET /tasks/{id}/actions filters the rows out;
