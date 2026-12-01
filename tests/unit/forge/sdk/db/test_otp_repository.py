@@ -3,9 +3,10 @@ from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any, Literal
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
+import structlog.testing
 from sqlalchemy import func, select
 
 from skyvern.forge import agent_functions
@@ -13,8 +14,9 @@ from skyvern.forge.agent_functions import AgentFunction
 from skyvern.forge.sdk.db.agent_db import AgentDB
 from skyvern.forge.sdk.db.models import TOTPCodeModel
 from skyvern.forge.sdk.db.repositories.otp import _strict_identifier
+from skyvern.forge.sdk.encrypt import encryptor, totp_fields
 from skyvern.forge.sdk.encrypt.base import TokenDecryptionError
-from skyvern.forge.sdk.encrypt.totp_fields import encrypt_totp_field, totp_code_digest
+from skyvern.forge.sdk.encrypt.totp_fields import decrypt_totp_field, encrypt_totp_field, totp_code_digest
 from skyvern.forge.sdk.schemas.totp_codes import OTPType, RawTOTPCode, TOTPCode
 from skyvern.services import otp_service
 from skyvern.services.otp_email import EmailOTPCandidate
@@ -33,10 +35,11 @@ async def _read_codes(
             totp_identifier=totp_identifier,
         )
     if reader_name == "get_recent_otp_codes":
-        return await agent_db.otp.get_recent_otp_codes(
+        codes, _ = await agent_db.otp.get_recent_otp_codes(
             organization_id="o_test",
             totp_identifier=totp_identifier,
         )
+        return codes
     return await agent_db.otp.get_raw_otp_codes(
         organization_id="o_test",
         totp_identifier=totp_identifier,
@@ -198,6 +201,7 @@ async def test_otp_repository_readers_match_non_email_identifiers_exactly(
 async def test_promote_raw_otp_code_and_strict_claims_are_atomic(
     org_scoped_db: tuple[AgentDB, Any, str],
     registered_encryption: None,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     agent_db, _, organization_id = org_scoped_db
     async with agent_db.Session() as session:
@@ -401,7 +405,7 @@ async def test_promote_raw_otp_code_and_strict_claims_are_atomic(
         organization_id=organization_id,
         totp_identifier="shared@example.test",
     )
-    unfiltered_legacy = await agent_db.otp.get_recent_otp_codes(organization_id=organization_id)
+    unfiltered_legacy, _ = await agent_db.otp.get_recent_otp_codes(organization_id=organization_id)
     child_claim = await agent_db.otp.claim_otp_code(
         organization_id=organization_id,
         totp_identifier="workflow@example.test",
@@ -559,7 +563,47 @@ async def test_promote_raw_otp_code_and_strict_claims_are_atomic(
                 task_id=task_b.task_id,
             )
         )
+        session.add(
+            TOTPCodeModel(
+                totp_code_id="otp_undecryptable_listed",
+                organization_id=organization_id,
+                totp_identifier="broken@example.test",
+                content="skyvern_aes:aes_gcm:corrupted",
+                code="skyvern_aes:aes_gcm:corrupted",
+                fields_encrypted=True,
+                otp_type="totp",
+                parse_status="parsed",
+            )
+        )
         await session.commit()
+    listed_code = await agent_db.otp.create_otp_code(
+        organization_id=organization_id,
+        totp_identifier="broken@example.test",
+        content="Your code is 606060",
+        code="606060",
+        otp_type=OTPType.TOTP,
+    )
+    # The list page leaves out a row that does not decrypt, logs it, and still counts it as read.
+    with structlog.testing.capture_logs() as logs:
+        listed, rows_read = await agent_db.otp.get_recent_otp_codes(
+            organization_id=organization_id, totp_identifier="broken@example.test"
+        )
+    assert [(code.totp_code_id, code.code) for code in listed] == [(listed_code.totp_code_id, "606060")]
+    assert rows_read == 2
+    assert [log["totp_code_id"] for log in logs if log["log_level"] == "warning"] == ["otp_undecryptable_listed"]
+    # A process with no AES-GCM reader treats marked rows as rows that do not decrypt.
+    with patch.dict(encryptor._methods, clear=True):
+        listed, rows_read = await agent_db.otp.get_recent_otp_codes(
+            organization_id=organization_id, totp_identifier="broken@example.test"
+        )
+        assert (listed, rows_read) == ([], 2)
+        with pytest.raises(TokenDecryptionError):
+            await agent_db.otp.claim_otp_code(
+                organization_id=organization_id,
+                totp_identifier="broken@example.test",
+                otp_request_id="otpr_b",
+                task_id=task_b.task_id,
+            )
     with pytest.raises(TokenDecryptionError):
         await agent_db.otp.claim_otp_code(
             organization_id=organization_id,
@@ -637,7 +681,7 @@ async def test_promote_raw_otp_code_and_strict_claims_are_atomic(
                 select(TOTPCodeModel.totp_code_id).where(
                     TOTPCodeModel.organization_id == organization_id,
                     func.lower(TOTPCodeModel.totp_identifier) == "shared@example.test",
-                    TOTPCodeModel.code == "444444",
+                    TOTPCodeModel.code_digest == totp_code_digest(organization_id, "444444"),
                 )
             )
             is None
@@ -753,8 +797,41 @@ async def test_promote_raw_otp_code_and_strict_claims_are_atomic(
                 )
             )
         ).all()
-    assert {row.code for row in webhook_rows} == {"888111", "888222", *literal_codes}
-    assert all(row.code_digest == totp_code_digest(organization_id, row.code) for row in webhook_rows)
+    delivered_codes = {"888111", "888222", *literal_codes}
+    assert all(row.fields_encrypted for row in webhook_rows)
+    assert not delivered_codes & ({row.code for row in webhook_rows} | {row.content for row in webhook_rows})
+    stored_codes = {row.totp_code_id: await decrypt_totp_field(row.code) for row in webhook_rows}
+    assert set(stored_codes.values()) == delivered_codes
+    assert {await decrypt_totp_field(row.content) for row in webhook_rows} == delivered_codes
+    assert all(
+        row.code_digest == totp_code_digest(organization_id, stored_codes[row.totp_code_id]) for row in webhook_rows
+    )
     assert all(row.totp_identifier is None for row in webhook_rows)
     assert all(row.claimed_by_task_id == webhook_task.task_id for row in webhook_rows)
     assert all(row.claimed_at is not None for row in webhook_rows)
+
+    # A process with no AES-GCM key writes plain text, unmarked, and says so once.
+    monkeypatch.setattr(totp_fields, "_plaintext_write_logged", False)
+    with patch.dict(encryptor._methods, clear=True), structlog.testing.capture_logs() as logs:
+        unkeyed = [
+            await agent_db.otp.create_otp_code(
+                organization_id=organization_id,
+                totp_identifier="unkeyed@example.test",
+                content=f"Your code is {code}",
+                code=code,
+                otp_type=OTPType.TOTP,
+            )
+            for code in ("515151", "525252")
+        ]
+    async with agent_db.Session() as session:
+        unkeyed_rows = (
+            await session.execute(
+                select(TOTPCodeModel.code, TOTPCodeModel.fields_encrypted).where(
+                    TOTPCodeModel.totp_code_id.in_([code.totp_code_id for code in unkeyed])
+                )
+            )
+        ).all()
+    assert sorted(unkeyed_rows) == [("515151", None), ("525252", None)]
+    assert [log["event"] for log in logs if log["log_level"] == "warning"] == [
+        "No AES-GCM key is registered; one-time codes are stored as plain text in this process"
+    ]
