@@ -16368,6 +16368,8 @@ class WorkflowService:
         failure_category: list[dict[str, Any]] | None = None,
         cascade_children: bool = True,
         pre_execution: bool = False,
+        reserved_otp_request_id: str | None = None,
+        reserved_job_id: str | None = None,
     ) -> WorkflowRunDispatchFinalization:
         if failure_category is None:
             failure_category = self._classify_workflow_terminal_failure(status, failure_reason)
@@ -16381,6 +16383,8 @@ class WorkflowService:
             failure_category=failure_category,
             cascade_children=cascade_children,
             pre_execution=pre_execution,
+            reserved_otp_request_id=reserved_otp_request_id,
+            reserved_job_id=reserved_job_id,
         )
         run = result.workflow_run
         if result.disposition == "denied" or run is None:
