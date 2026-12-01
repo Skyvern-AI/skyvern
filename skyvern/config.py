@@ -520,6 +520,8 @@ class Settings(BaseSettings):
     AWS_S3_BUCKET_SCREENSHOTS: str = "skyvern-screenshots"
     AWS_S3_BUCKET_BROWSER_SESSIONS: str = "skyvern-browser-sessions"
     AWS_S3_BUCKET_UPLOADS: str = "skyvern-uploads"
+    AWS_S3_SSE_KMS_KEY_ID: str | None = None
+    AWS_S3_PRESIGN_SIGV4: bool = False
 
     # Azure Blob Storage settings
     AZURE_STORAGE_ACCOUNT_NAME: str | None = None
@@ -1270,6 +1272,15 @@ class Settings(BaseSettings):
         if not roots or any(len(root) != 32 for root in roots):
             raise RuntimeError("SKYVERN_ARTIFACT_ENCRYPTION_KEYS must contain base64-encoded 32-byte roots")
         return roots
+
+    @model_validator(mode="after")
+    def _validate_sse_kms_presign(self) -> "Settings":
+        # Presigned SigV2 GETs of SSE-KMS objects are refused, and KMS objects outlive the key setting.
+        if self.AWS_S3_SSE_KMS_KEY_ID and not self.AWS_S3_PRESIGN_SIGV4:
+            raise RuntimeError("AWS_S3_SSE_KMS_KEY_ID requires AWS_S3_PRESIGN_SIGV4=true")
+        if self.AWS_S3_PRESIGN_SIGV4 and self.PRESIGNED_URL_EXPIRATION > 7 * 24 * 60 * 60:
+            raise RuntimeError("SigV4 presigned URLs last at most 7 days; lower PRESIGNED_URL_EXPIRATION")
+        return self
 
     @model_validator(mode="after")
     def _validate_artifact_writer(self) -> "Settings":

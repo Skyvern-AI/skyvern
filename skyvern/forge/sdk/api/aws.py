@@ -24,6 +24,7 @@ from boto3.s3.transfer import TransferConfig
 from botocore.exceptions import ClientError, ProfileNotFound
 
 from skyvern.config import settings
+from skyvern.forge.sdk.experimentation.s3_sse_kms import s3_sse_kms_writes_enabled
 from skyvern.utils.content_disposition import build_attachment_disposition
 
 if TYPE_CHECKING:
@@ -32,6 +33,8 @@ if TYPE_CHECKING:
     from types_boto3_ecs.client import ECSClient
     from types_boto3_s3.client import S3Client
     from types_boto3_secretsmanager.client import SecretsManagerClient
+
+    from skyvern.forge.sdk.experimentation.providers import BaseExperimentationProvider
 
 # Register custom mime types for mimetypes guessing
 add_type("application/json", ".har")
@@ -398,7 +401,9 @@ class AsyncAWSClient:
         endpoint_url: str | None = None,
         profile_name: str | None = None,
         endpoint_resolved_ips: tuple[str, ...] | None = None,
+        sse_kms_flag_provider: BaseExperimentationProvider | None = None,
     ) -> None:
+        self._sse_kms_flag_provider = sse_kms_flag_provider
         self.region_name = region_name or settings.AWS_REGION
         # An empty endpoint_url must behave like an unset one: botocore raises
         # "ValueError: Invalid endpoint:" on "", and callers can reach here with a field that
@@ -416,7 +421,8 @@ class AsyncAWSClient:
         self._config = AioConfig(connector_args=connector_args) if connector_args else None
         # 0 lifts aiohttp's connection cap. A client per operation never shared a cap, and a fan-out on the shared
         # client (listing heads, multipart parts) must not queue behind botocore's default of 10.
-        self._s3_config = AioConfig(connector_args=connector_args, max_pool_connections=0)
+        signing = {"signature_version": "s3v4"} if settings.AWS_S3_PRESIGN_SIGV4 else {}
+        self._s3_config = AioConfig(connector_args=connector_args, max_pool_connections=0, **signing)
         # Building an S3 client creates an aiohttp connector (SSL context + CA bundle load) synchronously on the
         # event loop, so operations share one per loop. Keyed by loop because a client cannot outlive its loop.
         self._shared_s3_clients: dict[asyncio.AbstractEventLoop, _SharedS3Client] = {}
@@ -670,6 +676,26 @@ class AsyncAWSClient:
             AWSClientType.BATCH, region_name=self.region_name, endpoint_url=self._endpoint_url, config=self._config
         )
 
+    async def _sse_kms_args(self, bucket: str) -> dict[str, Any]:
+        # Clients with their own credentials, profile or endpoint write as someone our key does not belong to.
+        key_id = settings.AWS_S3_SSE_KMS_KEY_ID
+        if (
+            not key_id
+            or self._aws_access_key_id is not None
+            or self._profile_name is not None
+            or self._endpoint_url is not None
+            or bucket
+            not in (
+                settings.AWS_S3_BUCKET_ARTIFACTS,
+                settings.AWS_S3_BUCKET_BROWSER_SESSIONS,
+                settings.AWS_S3_BUCKET_UPLOADS,
+            )
+        ):
+            return {}
+        if not await s3_sse_kms_writes_enabled(self._sse_kms_flag_provider):
+            return {}
+        return {"ServerSideEncryption": "aws:kms", "SSEKMSKeyId": key_id, "BucketKeyEnabled": True}
+
     def _create_tag_string(self, tags: dict[str, str]) -> str:
         return "&".join([f"{k}={v}" for k, v in tags.items()])
 
@@ -756,6 +782,7 @@ class AsyncAWSClient:
                 extra_args: dict[str, Any] = {"Tagging": self._create_tag_string(tags)} if tags else {}
                 if effective_content_type:
                     extra_args["ContentType"] = effective_content_type
+                extra_args.update(await self._sse_kms_args(parsed_uri.bucket))
                 await client.put_object(
                     Body=data,
                     Bucket=parsed_uri.bucket,
@@ -820,6 +847,7 @@ class AsyncAWSClient:
         parsed = S3Uri(uri)
 
         async def _put() -> None:
+            sse_args = await self._sse_kms_args(parsed.bucket)
             async with self._s3_client() as client:
                 try:
                     await client.put_object(
@@ -830,6 +858,7 @@ class AsyncAWSClient:
                         ChecksumSHA256=base64.b64encode(bytes.fromhex(checksum)).decode("ascii"),
                         Metadata={"sha256_checksum": checksum},
                         StorageClass=str(storage_class),
+                        **sse_args,
                     )
                 except ClientError as exc:
                     if exc.response["ResponseMetadata"]["HTTPStatusCode"] != 412:
@@ -867,6 +896,7 @@ class AsyncAWSClient:
                     extra_args["ContentType"] = effective_content_type
                 if tags:
                     extra_args["Tagging"] = self._create_tag_string(tags)
+                extra_args.update(await self._sse_kms_args(parsed_uri.bucket))
                 await client.upload_fileobj(
                     file_obj,
                     parsed_uri.bucket,
@@ -989,6 +1019,7 @@ class AsyncAWSClient:
                                     fb_ct = _recording_content_type(uri)
                                     if fb_ct:
                                         fb_extra["ContentType"] = fb_ct
+                                    fb_extra.update(await self._sse_kms_args(parsed_uri.bucket))
                                     await client.upload_fileobj(
                                         reader,
                                         parsed_uri.bucket,
@@ -1103,6 +1134,7 @@ class AsyncAWSClient:
         reseed_ct = _recording_content_type(uri)
         if reseed_ct:
             reseed_extra["ContentType"] = reseed_ct
+        reseed_extra.update(await self._sse_kms_args(parsed_uri.bucket))
         await client.upload_fileobj(
             reader,
             parsed_uri.bucket,
@@ -1165,6 +1197,7 @@ class AsyncAWSClient:
             raise ComposeUnsupportedError()
         token = uuid.uuid4().hex
         create_ct = _recording_content_type(uri)  # set on create so S3 carries it onto the completed object
+        sse_args = await self._sse_kms_args(parsed_uri.bucket)
         try:
             create = await client.create_multipart_upload(
                 Bucket=parsed_uri.bucket,
@@ -1172,6 +1205,7 @@ class AsyncAWSClient:
                 StorageClass=str(sc),
                 Metadata={_COMPOSE_GEN_META_KEY: token},
                 **({"ContentType": create_ct} if create_ct else {}),
+                **sse_args,
             )
         except Exception as e:
             if self._is_expired_token_error(e):
@@ -1390,6 +1424,7 @@ class AsyncAWSClient:
                     guessed_type, _ = guess_type(file_path)
                     if guessed_type:
                         extra_args["ContentType"] = guessed_type
+                extra_args.update(await self._sse_kms_args(parsed_uri.bucket))
                 await client.upload_file(
                     Filename=file_path,
                     Bucket=parsed_uri.bucket,
@@ -1788,6 +1823,17 @@ class AsyncAWSClient:
                 raise
             finally:
                 client.meta.events.unregister(event_name, record_attempt)
+
+
+async def copy_encryption_args(client: Any, bucket: str, key: str) -> dict[str, Any]:
+    # A copy that names no encryption takes the destination bucket's default, which would drop the source's KMS key.
+    head = await client.head_object(Bucket=bucket, Key=key)
+    if head.get("ServerSideEncryption") != "aws:kms":
+        return {}
+    args: dict[str, Any] = {"ServerSideEncryption": "aws:kms", "SSEKMSKeyId": head["SSEKMSKeyId"]}
+    if head.get("BucketKeyEnabled"):
+        args["BucketKeyEnabled"] = True
+    return args
 
 
 async def s3_object_info_if_exists(client: AsyncAWSClient, uri: str) -> dict | None:
