@@ -18430,6 +18430,11 @@ def build_browser_tools(
                 picked = await _driver_own_label(target) if target is not None else None
                 if picked is not None:
                     label, position = picked
+                    if position is None and skin_probe.get("drawnLabel"):
+                        # The probe found this label clear at its centre, but the driver's own point is the centre of
+                        # the label's first content quad, which for an inline label can be the control's clipped box.
+                        with contextlib.suppress(Exception):
+                            position = await _off_control_position(label, target)
                     try:
                         await input_dispatch.click_handle(
                             page, label, timeout=_LABEL_CLICK_TIMEOUT_MS, position=position

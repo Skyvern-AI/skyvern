@@ -15996,6 +15996,9 @@ _CLICK_NAMED_TARGETS_HTML = """<!doctype html><html><body>
   <input id="consent" type="checkbox" aria-labelledby="consent-text" style="position:absolute;width:0;height:0;opacity:0">
   <div><input id="medium" type="checkbox" style="position:absolute;width:0;height:0;opacity:0">
   <label for="medium" style="display:inline-block;width:200px;height:24px">Medium</label></div>
+  <div style="line-height:28px"><label><input id="remote" type="checkbox"
+    style="position:absolute;width:1px;height:1px;margin:-1px;padding:0;border:0;overflow:hidden;clip:rect(0 0 0 0)">
+    <span style="display:inline-block;line-height:20px">Remote</span></label></div>
 </body></html>"""
 
 
@@ -16007,8 +16010,9 @@ _CLICK_NAMED_TARGETS_HTML = """<!doctype html><html><body>
         ("'Alerts'", "button/button 'Alerts'", ""),
         ("'I consent'", "input/checkbox 'I consent'", " (hidden native control, toggled directly)"),
         ("'Medium'", "input/checkbox 'Medium'", " via its label"),
+        ("'Remote'", "input/checkbox 'Remote'", " via its label"),
     ],
-    ids=["ordinary", "hidden-native", "label"],
+    ids=["ordinary", "hidden-native", "label", "clipped-in-inline-label"],
 )
 async def test_a_click_by_ref_names_the_control_observe_listed(needle: str, named: str, path: str) -> None:
     async with _content_page(_CLICK_NAMED_TARGETS_HTML) as page:
