@@ -1,14 +1,64 @@
-"""IP checks and pinning for outbound requests. Imports only stdlib, httpx and structlog, so the NAT proxy image can ship it alone."""
+"""Destination checks and pinning for outbound requests. Imports only stdlib, httpx and structlog, so the NAT proxy image can ship it alone."""
 
 import ipaddress
+import re
+import unicodedata
 import urllib.request
+from collections.abc import Mapping
 from typing import Any
+from urllib.parse import unquote
 
 import httpx
 import structlog
 
 LOG = structlog.get_logger(__name__)
 _env_proxy_warning_logged = False
+
+# The dnsSuffix and dualStackDnsSuffix of every partition in botocore's partitions.json.
+AWS_DNS_SUFFIXES: frozenset[str] = frozenset(
+    {
+        "amazonaws.com",
+        "api.aws",
+        "amazonaws.com.cn",
+        "api.amazonwebservices.com.cn",
+        "amazonaws.eu",
+        "api.amazonwebservices.eu",
+        "c2s.ic.gov",
+        "api.aws.ic.gov",
+        "sc2s.sgov.gov",
+        "api.aws.scloud",
+        "cloud.adc-e.uk",
+        "api.cloud-aws.adc-e.uk",
+        "csp.hci.ic.gov",
+        "api.aws.hci.ic.gov",
+    }
+)
+_AWS_STS_SERVICE_LABELS = frozenset({"sts", "sts-fips"})
+# Requiring a region's shape keeps a virtual-hosted S3 bucket named "sts" (sts.s3.amazonaws.com) from matching.
+_AWS_REGION_LABEL = re.compile(r"[a-z]+(?:-[a-z0-9]+)+-[0-9]+")
+_HOST_LABEL_SEPARATORS: dict[int, str] = {0x3002: ".", 0xFF0E: ".", 0xFF61: "."}
+
+
+def is_aws_sts_host(host: str) -> bool:
+    """Whether ``host`` is an AWS STS endpoint: ``sts`` or ``sts-fips``, an optional region, then an AWS DNS suffix."""
+    normalized = (
+        unicodedata.normalize("NFKC", unquote(host)).translate(_HOST_LABEL_SEPARATORS).strip().lower().rstrip(".")
+    )
+    service, _, rest = normalized.partition(".")
+    if service not in _AWS_STS_SERVICE_LABELS:
+        return False
+    if rest in AWS_DNS_SUFFIXES:
+        return True
+    region, _, suffix = rest.partition(".")
+    return suffix in AWS_DNS_SUFFIXES and _AWS_REGION_LABEL.fullmatch(region) is not None
+
+
+def host_header_names_aws_sts(headers: Mapping[str, str] | None) -> bool:
+    return any(
+        name.lower() == "host" and is_aws_sts_host(value.strip().partition(":")[0])
+        for name, value in (headers or {}).items()
+    )
+
 
 BLOCKED_IP_NETWORKS = tuple(
     ipaddress.ip_network(network)

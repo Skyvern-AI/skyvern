@@ -462,6 +462,9 @@ class Settings(BaseSettings):
     # Let SSRF-checked requests (webhooks, TOTP, downloads) use HTTP(S)_PROXY. A forward proxy resolves the host
     # itself, so this gives up DNS-rebinding protection; enable only where egress must go through a proxy.
     OUTBOUND_TRUST_ENV_PROXY: bool = False
+    # Refuse AWS STS endpoints (sts.amazonaws.com and its regional, FIPS and dual-stack forms) as the destination or
+    # Host header of server-side requests: HTTP request blocks, webhooks, TOTP fetches and file downloads.
+    BLOCK_AWS_STS_HOSTS: bool = False
 
     # Secret key for JWT. Please generate your own secret key in production
     SECRET_KEY: str = "PLACEHOLDER"
