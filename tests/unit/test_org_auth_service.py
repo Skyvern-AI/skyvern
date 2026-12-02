@@ -352,7 +352,9 @@ class _AuthDatabase:
 
 
 @pytest.mark.asyncio
-async def test_get_current_org_cached_rejects_rotated_key_after_invalidation() -> None:
+async def test_get_current_org_cached_rejects_rotated_key_before_cache_invalidation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     old_api_key = create_access_token("org-a", expires_delta=timedelta(hours=1))
     replacement_api_key = create_access_token("org-a", expires_delta=timedelta(hours=2))
     organizations = _RotatingAuthOrganizations({old_api_key: True})
@@ -361,11 +363,23 @@ async def test_get_current_org_cached_rejects_rotated_key_after_invalidation() -
     original_organization = await org_auth_service.get_current_org_cached(old_api_key, db)
     organizations.rotate_api_key(old_api_key, replacement_api_key)
 
-    # Control: this establishes the positive cache is active rather than a guard
-    # that always revalidates. Rotation alone does not invalidate this process.
-    cached_organization = await org_auth_service.get_current_org_cached(old_api_key, db)
-    assert cached_organization.organization_id == original_organization.organization_id == "org-a"
+    async def resolve_api_key_state(_db: object, organization_id: str, token_id: str) -> tuple[bool, None]:
+        assert organization_id == "org-a"
+        assert token_id == "oat_test"
+        return False, None
+
+    monkeypatch.setattr(
+        org_auth_service.app.AGENT_FUNCTION,
+        "resolve_api_key_state",
+        resolve_api_key_state,
+        raising=False,
+    )
+
+    with pytest.raises(HTTPException) as cached_error:
+        await org_auth_service.get_current_org_cached(old_api_key, db)
+    assert cached_error.value.status_code == 403
     assert organizations.validate_calls == 1
+    assert (old_api_key, db) not in org_auth_service._current_org_cache
 
     org_auth_service.invalidate_cached_org("org-a")
 
@@ -617,7 +631,8 @@ class _FakeAgentDB:
 
 
 @pytest.fixture(autouse=True)
-def _clear_current_org_cache() -> Iterator[None]:
+def _clear_current_org_cache(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    monkeypatch.setattr(org_auth_service.app, "AGENT_FUNCTION", AgentFunction())
     org_auth_service._current_org_cache.clear()
     yield
     org_auth_service._current_org_cache.clear()
@@ -749,6 +764,7 @@ async def test_expired_api_token_is_rejected(monkeypatch: pytest.MonkeyPatch) ->
         request_logging._request_identity.reset(identity_token)
 
     assert excinfo.value.status_code == 403
+    assert repository.validation_calls == 0
     assert identity_fields["api_key_generation"] == "v2"
     assert identity_fields["auth_failure_reason"] == "expired"
 
@@ -942,7 +958,13 @@ async def test_raw_api_key_validation_denies_scoped_keys_by_default(monkeypatch:
 @pytest.mark.asyncio
 async def test_self_hosted_credential_gate_accepts_ui_session_token(monkeypatch: pytest.MonkeyPatch) -> None:
     token, db, _ = await _mint_ui_session_token(monkeypatch)
-    monkeypatch.setattr(org_auth_service.app, "AGENT_FUNCTION", AgentFunction())
+    agent_function = AgentFunction()
+
+    async def reject_digest_lookup(_db: object, _organization_id: str, _lookup_digest: str) -> None:
+        raise AssertionError("UI sessions must not enter the API key digest path")
+
+    monkeypatch.setattr(agent_function, "resolve_api_key_by_lookup_digest", reject_digest_lookup)
+    monkeypatch.setattr(org_auth_service.app, "AGENT_FUNCTION", agent_function)
     monkeypatch.setattr(org_auth_service.app, "DATABASE", db)
 
     organization = await org_auth_service.get_current_org_for_credential_routes(x_api_key=token)

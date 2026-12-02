@@ -72,7 +72,11 @@ def _build_resolved_validation(
 ) -> SimpleNamespace:
     return SimpleNamespace(
         organization=SimpleNamespace(organization_id=organization_id),
-        token=SimpleNamespace(token_type=mcp_http_auth.OrganizationAuthTokenType.api),
+        token=SimpleNamespace(
+            id="oat_test",
+            token_type=mcp_http_auth.OrganizationAuthTokenType.api,
+            key_lookup_digest=None,
+        ),
     )
 
 
@@ -499,13 +503,20 @@ def test_stateless_transport_falls_back_to_legacy_after_unsupported_discovery_pr
 @pytest.mark.asyncio
 async def test_validate_mcp_api_key_uses_ttl_cache(monkeypatch: pytest.MonkeyPatch) -> None:
     calls = 0
+    revalidate_calls = 0
 
     async def _resolve(_api_key: str, _db: object, **_: object) -> object:
         nonlocal calls
         calls += 1
         return _build_resolved_validation("org_cached")
 
+    async def _revalidate(*_: object, **__: object) -> None:
+        nonlocal revalidate_calls
+        revalidate_calls += 1
+        return None
+
     monkeypatch.setattr(mcp_http_auth, "resolve_org_from_api_key", _resolve)
+    monkeypatch.setattr(mcp_http_auth, "revalidate_api_key_state", _revalidate, raising=False)
     _stub_auth_db(monkeypatch, object())
 
     first = await mcp_http_auth.validate_mcp_api_key("sk_test_cache")
@@ -514,6 +525,7 @@ async def test_validate_mcp_api_key_uses_ttl_cache(monkeypatch: pytest.MonkeyPat
     assert first.organization_id == "org_cached"
     assert second.organization_id == "org_cached"
     assert calls == 1
+    assert revalidate_calls == 1
 
 
 @pytest.mark.asyncio
@@ -542,7 +554,7 @@ async def test_validate_mcp_api_key_cache_expires(monkeypatch: pytest.MonkeyPatc
 async def test_validate_mcp_api_key_negative_caches_auth_failures(monkeypatch: pytest.MonkeyPatch) -> None:
     calls = 0
 
-    async def _resolve(_api_key: str, _db: object, **_: object) -> object:
+    async def _resolve(api_key: str, _db: object, **_: object) -> object:
         nonlocal calls
         calls += 1
         raise HTTPException(status_code=401, detail="Invalid credentials")
@@ -563,25 +575,38 @@ async def test_validate_mcp_api_key_negative_caches_auth_failures(monkeypatch: p
 async def test_validate_mcp_api_key_retries_transient_failure_without_negative_cache(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    calls = 0
+    resolve_calls = 0
+    revalidate_calls = 0
 
     async def _resolve(_api_key: str, _db: object, **_: object) -> object:
-        nonlocal calls
-        calls += 1
-        if calls == 1:
+        nonlocal resolve_calls
+        resolve_calls += 1
+        if resolve_calls == 1:
             raise RuntimeError("transient db error")
-        return _build_resolved_validation("org_recovered")
+        validation = _build_resolved_validation("org_recovered")
+        validation.token.key_lookup_digest = "present"
+        return validation
+
+    async def _revalidate(*_: object, **__: object) -> None:
+        nonlocal revalidate_calls
+        revalidate_calls += 1
+        if revalidate_calls == 1:
+            raise RuntimeError("transient db error")
 
     monkeypatch.setattr(mcp_http_auth, "resolve_org_from_api_key", _resolve)
+    monkeypatch.setattr(mcp_http_auth, "revalidate_api_key_state", _revalidate, raising=False)
     _stub_auth_db(monkeypatch, object())
 
     recovered_org = await mcp_http_auth.validate_mcp_api_key("sk_test_transient")
+    cached_org = await mcp_http_auth.validate_mcp_api_key("sk_test_transient")
 
     cache_key = mcp_http_auth.cache_key("sk_test_transient")
     assert mcp_http_auth._api_key_validation_cache[cache_key][0].organization_id == "org_recovered"
 
     assert recovered_org.organization_id == "org_recovered"
-    assert calls == 2
+    assert cached_org.organization_id == "org_recovered"
+    assert resolve_calls == 2
+    assert revalidate_calls == 2
 
 
 @pytest.mark.asyncio
@@ -605,6 +630,7 @@ async def test_validate_mcp_api_key_cache_keeps_keys_apart_without_key_stretchin
         return _build_resolved_validation(orgs_by_key[api_key])
 
     monkeypatch.setattr(mcp_http_auth, "resolve_org_from_api_key", _resolve)
+    monkeypatch.setattr(mcp_http_auth, "revalidate_api_key_state", AsyncMock(return_value=None))
     _stub_auth_db(monkeypatch, object())
 
     for _ in range(2):
@@ -1505,6 +1531,7 @@ async def test_validate_mcp_api_key_concurrent_callers_all_succeed(
         return _build_resolved_validation("org_concurrent")
 
     monkeypatch.setattr(mcp_http_auth, "resolve_org_from_api_key", _resolve)
+    monkeypatch.setattr(mcp_http_auth, "revalidate_api_key_state", AsyncMock(return_value=None))
     _stub_auth_db(monkeypatch, object())
 
     results = await asyncio.gather(*[mcp_http_auth.validate_mcp_api_key("test-key-concurrent") for _ in range(5)])
