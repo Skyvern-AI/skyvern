@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import dataclasses
 import decimal
+import functools
 import gc
 import html
 import html as html_lib
@@ -43,6 +44,7 @@ from playwright.async_api import Error as _PlaywrightError
 from playwright.async_api import Frame, Page, Playwright, Route
 from playwright.async_api import TimeoutError as _PlaywrightTimeout
 from playwright.async_api import async_playwright
+from pyee import EventEmitter
 from structlog.testing import capture_logs
 
 import skyvern.forge.taskv3.goal_check as taskv3_goal_check
@@ -142,8 +144,10 @@ from skyvern.forge.taskv3.tools import (
     build_browser_tools,
     pending_marker,
 )
-from skyvern.webeye.actions.handler import get_actual_value_of_parameter_if_secret_with_task
+from skyvern.webeye.actions.handler import ScopedXhrDownloadCapture, get_actual_value_of_parameter_if_secret_with_task
+from skyvern.webeye.browser_factory import _add_suggested_extension
 from skyvern.webeye.cdp_download_interceptor import CDPDownloadInterceptor
+from skyvern.webeye.real_browser_state import RealBrowserState
 from skyvern.webeye.utils.captcha_solver import ChallengeOutcome, ChallengeStatus
 from tests.unit.conftest import CARD_SECRET_RUN_ID
 from tests.unit.ember_test_helpers import page_with_unprobeable_vendor_embedder
@@ -337,6 +341,7 @@ class _FakeRequest:
         self.url = url
         self.post_data: str | None = None
         self.failure: str | None = None
+        self.redirected_from: _FakeRequest | None = None
 
 
 class _FakeObserveElementProperty:
@@ -10871,30 +10876,118 @@ async def test_a_request_record_shows_no_address_once_a_sign_in_link_is_opened()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("block", ["complete_on_download", "download_timeout_only"])
+@pytest.mark.parametrize(
+    ("prior_partial", "new_file", "prior_zip"),
+    [
+        pytest.param("complete_on_download", "statement.pdf", False, id="complete_on_download"),
+        pytest.param(None, "statement.pdf", False, id="download_timeout_only"),
+        pytest.param("session", None, False, id="prior-partial-finishes-during-504"),
+        pytest.param("session", "statement.pdf", False, id="prior-partial-and-new-file-during-504"),
+        pytest.param("local", None, False, id="prior-local-partial-finishes-during-504"),
+        pytest.param("local", "statement.pdf", False, id="prior-local-partial-and-new-file-during-504"),
+        pytest.param("local", "report.csv.zip", False, id="new-zip-polled-before-old-partial-finishes"),
+        pytest.param("local", None, True, id="prior-zip-is-not-new-on-poll"),
+        pytest.param("local-guid", None, False, id="old-completed-guid-gains-pdf-extension"),
+    ],
+)
 async def test_a_download_stored_only_in_the_browser_session_is_reported(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, block: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    prior_partial: str | None,
+    new_file: str | None,
+    prior_zip: bool,
 ) -> None:
+    complete_on_download = prior_partial == "complete_on_download"
+    prior_partial = None if complete_on_download else prior_partial
     earlier = "s3://bucket/o_1/pbs_1/earlier.pdf"
-    listings = [[earlier], [earlier, "s3://bucket/o_1/pbs_1/statement.pdf"]]
-    listing = AsyncMock(side_effect=lambda **_kwargs: listings.pop(0) if len(listings) > 1 else listings[0])
-    monkeypatch.setattr("skyvern.forge.taskv3.tools.app.STORAGE.list_downloaded_files_in_browser_session", listing)
+    old_report = "s3://bucket/o_1/pbs_1/report.csv"
+    partial = f"{old_report}.crdownload"
+    completed = [earlier]
+    downloading = [partial] if prior_partial == "session" else []
+    adds_pdf_extension = prior_partial == "local-guid"
+    is_local = prior_partial in ("local", "local-guid")
+    local_report = tmp_path / ("1e380d30-6ee9-4560-8d88-cd1555b6d612" if adds_pdf_extension else "report.csv")
+    local_partial = tmp_path / f"{local_report.name}.crdownload"
+    download_baseline = [earlier, partial, old_report] if downloading else [earlier]
+    if is_local:
+        local_partial.write_bytes(b"previous block")
+        download_baseline.extend([str(local_partial), str(local_report)])
+    if prior_zip:
+        zip_path = tmp_path / "report.csv.zip"
+        zip_path.write_bytes(b"previous archive")
+        download_baseline.append(str(zip_path))
+    storage = taskv3_tools.app.STORAGE
+    monkeypatch.setattr(storage, "list_downloaded_files_in_browser_session", AsyncMock(return_value=completed))
+    monkeypatch.setattr(storage, "list_downloading_files_in_browser_session", AsyncMock(return_value=downloading))
     page = _DownloadFakePage(tmp_path)
-
-    async def download_wait() -> None:
-        return None
+    page._click_writes = new_file if is_local else None
+    page.main_frame = MagicMock(page=page, parent_frame=None)
+    events = EventEmitter()
+    page.context = SimpleNamespace(on=events.on, remove_listener=events.remove_listener)
+    monkeypatch.setattr(page, "on", events.on)
+    monkeypatch.setattr(page, "remove_listener", events.remove_listener)
 
     # A download_timeout-only block waits on downloads and watches its frames, without the failure facts.
-    watch = DownloadFailureWatch(_fixed_page_provider(page), report_failures=block == "complete_on_download")
+    watch = DownloadFailureWatch(_fixed_page_provider(page), report_failures=complete_on_download)
+    target_url = "https://example.test/statement"
+    poll_before_rename = prior_zip or new_file == "report.csv.zip"
+    poll_answers: list[bool] = []
+
+    async def download_until(arrived: Callable[[], Awaitable[bool]]) -> None:
+        poll_answers.append(await arrived())
+        if adds_pdf_extension:
+            _add_suggested_extension(
+                {"method": "Browser.downloadProgress", "params": {"guid": local_report.name, "state": "completed"}},
+                {local_report.name: "report.pdf"},
+                tmp_path,
+            )
+            poll_answers.append(await arrived())
+        else:
+            local_partial.rename(local_report)
+
+    async def click_with_session_downloads(selector: str, timeout: int | None = None) -> None:
+        await _DownloadFakePage.click(page, selector, timeout=timeout)
+        if prior_partial:
+            if is_local:
+                if not poll_before_rename:
+                    local_partial.rename(local_report)
+            else:
+                completed.append(downloading.pop().removesuffix(".crdownload"))
+            request = _FakeRequest(method="GET", resource_type="document", url=target_url)
+            request.frame = page.main_frame  # type: ignore[attr-defined]
+            events.emit("request", request)
+            events.emit("response", SimpleNamespace(request=request, status=504, ok=False))
+            events.emit("requestfinished", request)
+        if new_file and not is_local:
+            completed.append(f"s3://bucket/o_1/pbs_1/{new_file}")
+
+    monkeypatch.setattr(page, "click", click_with_session_downloads)
+    page.locator = MagicMock(return_value=MagicMock(evaluate=AsyncMock(return_value=[target_url, "GET", ""])))  # type: ignore[attr-defined]
     tools = build_browser_tools(
-        _fixed_page_provider(page), downloads_dir=str(tmp_path), download_failures=watch, download_wait=download_wait
+        _fixed_page_provider(page),
+        downloads_dir=str(tmp_path),
+        download_failures=watch,
+        download_wait=AsyncMock(),
+        download_until=download_until if poll_before_rename or adds_pdf_extension else None,
+        download_baseline=download_baseline,
+        uses_cell_downloads=lambda: False,
     )
     with skyvern_context.scoped(SkyvernContext(organization_id="o_1", browser_session_id="pbs_1")):
-        result = await _tool(tools, "click").handler({"selector": "#dl"})
+        result = await _tool(tools, "download" if prior_partial else "click").handler({"selector": "#dl"})
     watch.close()
 
-    assert "Downloaded: statement.pdf (in the browser session's storage)" in result.content, result.content
+    assert result.attributed_download_failure_status == (504 if prior_partial and not new_file else None)
+    assert (result.data or {}).get("download_new", False) is bool(new_file)
+    notices = [line.partition(" (")[0] for line in result.content.splitlines() if line.startswith("Downloaded: ")]
+    assert notices == ([f"Downloaded: {new_file}"] if new_file else [])
+    if new_file and not is_local:
+        assert f"Downloaded: {new_file} (in the browser session's storage)" in result.content
     assert "earlier.pdf" not in result.content
+    if poll_before_rename:
+        assert poll_answers == [bool(new_file)]
+    if adds_pdf_extension:
+        assert local_report.with_suffix(".pdf").read_bytes() == b"previous block"
+        assert poll_answers == [False, False]
 
 
 @pytest.mark.asyncio
@@ -11537,8 +11630,11 @@ async def test_a_browser_download_the_interceptor_could_not_save_is_reported(
 @pytest.mark.asyncio
 async def test_the_failure_watch_waits_only_on_its_own_call_and_reports_only_the_path() -> None:
     refs = mask_opaque_urls({"export": _SIGNED_EXPORT_URL})
-    watch = DownloadFailureWatch(_fixed_page_provider(_FakePage()), refs)
-    on = watch._hooks
+    events = EventEmitter()
+    page = MagicMock(on=events.on, remove_listener=events.remove_listener)
+    page.context = SimpleNamespace(on=events.on, remove_listener=events.remove_listener)
+    watch = DownloadFailureWatch(_fixed_page_provider(page), refs)
+    on = {event: functools.partial(events.emit, event) for event in watch._hooks}
     first = await watch.begin()
     on["request"](_FakeRequest(method="GET", resource_type="fetch", url="https://app.example.test/api/hang"))
     assert await watch.settle(first, wait=False) == []
@@ -11577,11 +11673,13 @@ async def test_the_failure_watch_waits_only_on_its_own_call_and_reports_only_the
         request.frame = frame  # type: ignore[attr-defined]
         return request
 
-    def answered(request: _FakeRequest) -> _FakeRequest:
+    def answered(request: _FakeRequest, status: int = 200) -> _FakeRequest:
         headers = {"content-type": "application/pdf", "content-length": "891"}
         on["request"](request)
         on["response"](
-            SimpleNamespace(request=request, status=200, ok=True, frame=frame, url=request.url, headers=headers)
+            SimpleNamespace(
+                request=request, status=status, ok=status == 200, frame=frame, url=request.url, headers=headers
+            )
         )
         return request
 
@@ -11603,6 +11701,23 @@ async def test_the_failure_watch_waits_only_on_its_own_call_and_reports_only_the
     on["request"](load("https://app.example.test/next"))
     on["requestfailed"](superseded)
     assert watch.frame_document(frame) is None
+
+    capture = watch.target_capture = ScopedXhrDownloadCapture(page, None)
+    capture.enable()
+    for late_redirect in (False, True):
+        call = await watch.begin()
+        root = load(bill)
+        if late_redirect:
+            capture.track_navigation_target(frame, root.url, root.method)
+        on["requestfinished"](answered(root, 303 if late_redirect else 504))
+        capture.seal_navigation_target()
+        if late_redirect:
+            on["requestfinished"](answered(load(bill), 403))
+            late = load("https://app.example.test/late")
+            late.redirected_from = root
+            on["requestfinished"](answered(late, 504))
+        assert any("HTTP 504" in note for note in await watch.settle(call, wait=False))
+        assert capture.target_failure() is None
     watch.close()
 
     # A block that only waits on downloads keeps the frame documents and none of the failure facts.
@@ -11619,27 +11734,160 @@ async def test_the_failure_watch_waits_only_on_its_own_call_and_reports_only_the
 
 
 @pytest.mark.asyncio
-async def test_navigate_dead_end_reaches_the_model_through_real_handler(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "navigate-dead-end",
+        "navigate-current-504",
+        "navigate-recovered",
+        "navigate-recovered-then-503",
+        "foreign-popup",
+        *(f"late-{stage}-{method}" for stage in ("popup", "identity") for method in ("get", "post")),
+        *(f"{tool}-{file}" for file in ("partial", "saved") for tool in ("click", "download")),
+        "frame-current",
+        "frame-replaced",
+    ],
+)
+async def test_navigate_dead_end_reaches_the_model_through_real_handler(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, scenario: str
+) -> None:
     # End-to-end through the REAL navigate handler and the REAL loop (not a fake tool): a model-issued
     # navigate that lands on a hard 404 is returned to the model, whose verdict stands. Reverting the
     # tools.py dead-end flag drops the dead-end log line (RED).
     import skyvern.utils.url_validators as urlv
     from skyvern.forge.taskv3.loop import make_finish_tool, run_agent_tool_loop
+    from tests.unit.test_taskv3_loop import _run
 
     monkeypatch.setattr(urlv, "validate_fetch_url", lambda url: url)
     page = _FakePage()
 
+    if not scenario.startswith("navigate-"):
+        page = _DownloadFakePage(tmp_path)
+        page._click_writes = {"partial": "report.csv.crdownload", "saved": "report.csv"}.get(scenario.split("-")[-1])
+        events = EventEmitter()
+        emit = events.emit
+        page.context = MagicMock(pages=[page], on=events.on, remove_listener=events.remove_listener)
+        page.main_frame = MagicMock(parent_frame=None, page=page)
+        page.frames = [page.main_frame]
+        late_popup = scenario.startswith("late-popup-")
+        late_identity = scenario.startswith("late-identity-")
+        is_popup = scenario == "foreign-popup" or late_popup or late_identity
+        method = "POST" if scenario.endswith("-post") else "GET"
+        target_url = "https://example.test/export"
+
+        def billing_frame() -> MagicMock:
+            frame = MagicMock(page=page, parent_frame=page.main_frame, url=target_url)
+            frame.name = "billing"
+            frame.is_detached.return_value = False
+            return frame
+
+        target_frame = page.main_frame
+        if scenario.startswith("frame-"):
+            target_frame = billing_frame()
+            page.frames.append(target_frame)
+        popup = _FakePage()
+        popup.main_frame = MagicMock(parent_frame=None, page=popup)
+        monkeypatch.setattr(page, "on", events.on)
+        monkeypatch.setattr(page, "remove_listener", events.remove_listener)
+        target_name = "_blank" if is_popup else "billing" if target_frame is not page.main_frame else ""
+        target = [target_url, method, target_name]
+        page.locator = MagicMock(return_value=MagicMock(evaluate=AsyncMock(return_value=target)))  # type: ignore[attr-defined]
+
+        request = _FakeRequest(method=method, resource_type="document", url=target_url)
+
+        def respond(request: _FakeRequest, status: int) -> None:
+            emit("response", SimpleNamespace(request=request, status=status, ok=status == 200))
+
+        def open_popup() -> None:
+            request.frame = popup.main_frame  # type: ignore[attr-defined]
+            page.context.pages.append(popup)
+            emit("page", popup)
+            if scenario != "foreign-popup":
+                emit("popup", popup)
+
+        def finish_request() -> None:
+            redirect = late_identity and method == "POST"
+            respond(request, 303 if redirect else 504)
+            if redirect:
+                redirected = _FakeRequest(method="GET", resource_type="document", url=target_url + "/final")
+                redirected.frame = popup.main_frame  # type: ignore[attr-defined]
+                redirected.redirected_from = request
+                emit("request", redirected)
+                respond(redirected, 504)
+            if is_popup and not late_identity:
+                open_popup()
+            emit("requestfinished", request)
+
+        def send_request() -> None:
+            if not is_popup:
+                request.frame = target_frame  # type: ignore[attr-defined]
+                if target_frame is page.main_frame:
+                    page.url = target_url
+            emit("request", request)
+            if not late_identity:
+                finish_request()
+
+        async def click_with_status(selector: str, timeout: int | None = None) -> None:
+            if not late_popup:
+                send_request()
+            await _DownloadFakePage.click(page, selector, timeout=timeout)
+
+        async def download_wait() -> None:
+            if late_popup:
+                send_request()
+            elif late_identity:
+                open_popup()
+                finish_request()
+            elif scenario == "frame-replaced":
+                target_frame.is_detached.return_value = True
+                new_frame = billing_frame()
+                page.frames[-1] = new_frame
+                replacement = _FakeRequest(method="GET", resource_type="document", url=target_url)
+                replacement.frame = new_frame  # type: ignore[attr-defined]
+                emit("request", replacement)
+                respond(replacement, 200)
+
+        monkeypatch.setattr(page, "click", click_with_status)
+        uses_download = scenario.startswith("download-") or is_popup
+        page_provider = _fixed_page_provider(page)
+        tools = build_browser_tools(
+            page_provider,
+            downloads_dir=str(tmp_path),
+            download_failures=DownloadFailureWatch(page_provider, report_failures=False) if uses_download else None,
+            download_wait=download_wait if uses_download or scenario == "frame-replaced" else None,
+        ) + [make_finish_tool()]
+        script = [[("download" if uses_download else "click", {"selector": "#export"})]]
+        script.append([("finish", {"status": "failed", "reason": "Could not continue."})])
+        outcome, _ = await _run(script, tools, max_turns=10, max_tool_calls=20)
+        assert any(name == "click" for name, _ in page.calls)
+        assert outcome.status == "failed"
+        expected_504 = late_identity or scenario.endswith("-partial") or scenario == "frame-current"
+        assert outcome.target_site_failure_status == (504 if expected_504 else None)
+        return
+
+    dead_end = scenario == "navigate-dead-end"
+    commits = EventEmitter()
+    page.main_frame = SimpleNamespace(_impl_obj=SimpleNamespace(_event_emitter=commits))
+    state = RealBrowserState(MagicMock(), MagicMock(pages=[page]), page=page)  # type: ignore[arg-type]
+
     async def _goto(url: str, timeout: int | None = None, wait_until: str | None = None) -> Any:
         page.url = url
         page.calls.append(("goto", {"url": url}))
-        return SimpleNamespace(status=404)
+        request = SimpleNamespace(_guid=url)
+        commits.emit("navigated", {"newDocument": {"request": request}})
+        if "recovered" in scenario and not url.endswith("/retry"):
+            commits.emit("navigated", {"newDocument": {"request": SimpleNamespace(_guid="replacement")}})
+        status = 404 if dead_end else 503 if url.endswith("/retry") else 504
+        return SimpleNamespace(status=status, request=SimpleNamespace(_impl_obj=request))
 
     page.goto = _goto  # type: ignore[assignment]
-    all_tools = build_browser_tools(_fixed_page_provider(page)) + [make_finish_tool()]
+    all_tools = build_browser_tools(state.must_get_working_page) + [make_finish_tool()]
     script = [
         [("navigate", {"url": "https://jobs.example.test/acme/closed"})],
         [("finish", {"status": "failed", "reason": "the posting is gone"})],
     ]
+    if scenario == "navigate-recovered-then-503":
+        script.insert(1, [("navigate", {"url": "https://jobs.example.test/acme/retry"})])
     rounds: list[list[Any]] = []
 
     async def _on_round(round_actions: list[Any], _turn_text: str | None, *, round_done: bool) -> None:
@@ -11657,6 +11905,11 @@ async def test_navigate_dead_end_reaches_the_model_through_real_handler(monkeypa
         )
 
     assert (outcome.status, outcome.reason) == ("failed", "the posting is gone")
+    if not dead_end:
+        assert any("HTTP 504" in message["content"] for message in outcome.messages if message["role"] == "tool")
+        expected = {"navigate-current-504": 504, "navigate-recovered-then-503": 503}
+        assert outcome.target_site_failure_status == expected.get(scenario)
+        return
     (line,) = (entry for entry in logs if entry["event"] == "taskv3 loop navigation dead end")
     assert (line["http_status"], line["returned_to_model"]) == (404, True)
     # ...and the whole production chain behind the row the customer reads: the real spec is recordable,
@@ -34741,6 +34994,22 @@ def _walk_reread_windows(log: _WalkScriptLog) -> list[Any]:
     return [*out, *([window] if reads > 1 else [])]
 
 
+def _walk_window_probes(log: _WalkScriptLog) -> list[Counter[str]]:
+    # Probes per walk window; a window opens with a scroller step followed directly by a fingerprint poll.
+    names = {
+        taskv3_tools._MENU_SCROLLER_STEP_JS: "scroller",
+        taskv3_tools._MENU_WINDOW_FINGERPRINT_JS: "fingerprint",
+        _MENU_OPTION_TEXTS_JS: "rows",
+    }
+    windows: list[Counter[str]] = []
+    for script, following in itertools.pairwise([*log.scripts, ""]):
+        if script == taskv3_tools._MENU_SCROLLER_STEP_JS and following == taskv3_tools._MENU_WINDOW_FINGERPRINT_JS:
+            windows.append(Counter())
+        if windows and script in names:
+            windows[-1][names[script]] += 1
+    return windows
+
+
 _WALK_CASES = _walk_property_cases()
 # Rows that never move during a read: each window is read once, and a missing row still refuses.
 _WALK_STILL_FAMILIES = (
@@ -34903,8 +35172,11 @@ async def test_select_combobox_waits_for_settled_scroll_rows(scenario: str) -> N
     ids=["row_fade", "mixed_effects", "infinite_list_fade", "sibling_spinner", "long_delay", "staggered_delay"],
 )
 async def test_select_combobox_walks_stable_rows_during_decorative_animation(
-    animation_css: str, row_count: int
+    monkeypatch: pytest.MonkeyPatch, animation_css: str, row_count: int
 ) -> None:
+    # A loaded runner can spend the walk's 20 s budget before the list ends, so this walk gets 90 s and probe counts
+    # per window, not elapsed time, show that decorative motion never holds a window to a settle cap.
+    monkeypatch.setattr(taskv3_tools, "_SCROLL_SEARCH_BUDGET_S", 90.0)
     rows = [(f"Option {i:03d}", f"+{200 + i}") for i in range(row_count)]
     rows[14] = ("Canada", "+1")
     html = _cc_widget_html(rows, 0, visible_h=220)
@@ -34923,12 +35195,22 @@ async def test_select_combobox_walks_stable_rows_during_decorative_animation(
                 "document.addEventListener('transitionrun', () => window.__transitions++, true); }"
             )
         await page.add_style_tag(content=animation_css)
-        tools = build_browser_tools(_fixed_page_provider(page))
+        logged = _WalkScriptLog(page)
+        tools = build_browser_tools(_fixed_page_provider(logged))
         result = await _tool(tools, "select_combobox").handler({"selector": "#cc", "value": "Canada"})
         if "transition:" in animation_css:
             assert await page.evaluate("window.__transitions") > 0
         assert result.status == "ok", result.content
         assert await page.eval_on_selector("#phone", "el => el.value") == "+1", result.content
+    # At most three windows (scrolls that land where the list already is: its start, its clamped end) poll the
+    # fingerprint to the cap, and no window takes over three steady reads: the first equal pair, or one more if an
+    # animation ends between them.
+    probes = _walk_window_probes(logged)
+    capped = [i for i, p in enumerate(probes) if p["fingerprint"] > 3]
+    held = [(i, dict(p)) for i, p in enumerate(probes) if p["scroller"] > 4 or p["rows"] > 3]
+    assert len(capped) <= 3 and not held, (
+        f"{len(probes)} windows, {len(capped)} at the fingerprint cap {capped[:8]}, {len(held)} held {held[:3]}"
+    )
 
 
 def _remounting_list_html(*, target: int, scroll_top: int, sticky_header: bool, fade_mask: bool) -> str:

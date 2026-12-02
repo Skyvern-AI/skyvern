@@ -1340,7 +1340,9 @@ async def test_human_interaction_html_footer_lands_inside_the_document(
 ) -> None:
     block = _human_interaction_block(
         body_format="html",
-        body="<html><body><h1>Review needed</h1></body></html>",
+        body="<html><head><style>p, a { color: #fff !important } "
+        "div, p, a { background: #111 !important }</style></head>"
+        '<body style="background: #111"><h1>Review needed</h1></body></html>',
         instructions="Check <the> totals\nthen decide",
     )
     message = await _human_interaction_message(monkeypatch, block, browser_session_id="pbs_1")
@@ -1348,7 +1350,19 @@ async def test_human_interaction_html_footer_lands_inside_the_document(
     html_body = message.get_body(preferencelist=("html",)).get_content()
     run_url = f"{settings.SKYVERN_APP_URL}/runs/wr_1/overview"
     assert html_body.index("<h1>Review needed</h1>") < html_body.index("Kindly visit") < html_body.index("</body>")
-    assert f'<a href="{run_url}">{run_url}</a>' in html_body
+    soup = email_api.BeautifulSoup(html_body, "html.parser")
+    footer = soup.body.find("div", recursive=False)
+    assert footer is not None
+    for style in ("font-size: 14px", "color: #555", "background: #fff", "border-top:", "max-width: 600px"):
+        assert style in footer["style"]
+    assert "background: #fff !important" in footer["style"]
+    assert all("color: #555 !important" in paragraph.get("style", "") for paragraph in footer.find_all("p"))
+    assert all("background: #fff !important" in paragraph["style"] for paragraph in footer.find_all("p"))
+    assert len(footer.find_all("p")) == 3
+    links = footer.find_all("a")
+    assert [link["href"] for link in links] == [run_url, f"{settings.SKYVERN_APP_URL}/browser-session/pbs_1"]
+    assert all(link.get_text() == link["href"] and "color: #1a56a0 !important" in link["style"] for link in links)
+    assert all("background: #fff !important" in link["style"] for link in links)
     assert "/browser-session/pbs_1" in html_body
     assert "Check &lt;the&gt; totals<br/>then decide" in html_body
     text_body = message.get_body(preferencelist=("plain",)).get_content()

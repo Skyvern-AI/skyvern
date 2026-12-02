@@ -565,6 +565,8 @@ async def test_create_workflow_idempotency_post_commit_failure_preserves_workflo
         status: WorkflowStatus | None = None,
         actor_user_id: str | None = None,
         created_via: str | None = None,
+        previous_definition: WorkflowDefinition | None = None,
+        previous_definition_known: bool = False,
     ) -> None:
         nonlocal first_save_at
         first_save_at = object()
@@ -712,6 +714,8 @@ async def test_create_workflow_idempotency_releases_lock_before_post_commit_work
         status: WorkflowStatus | None = None,
         actor_user_id: str | None = None,
         created_via: str | None = None,
+        previous_definition: WorkflowDefinition | None = None,
+        previous_definition_known: bool = False,
     ) -> None:
         events.append("saved_hook")
 
@@ -763,6 +767,8 @@ async def test_create_workflow_idempotency_definition_failure_rolls_back_atomic_
         status: WorkflowStatus | None = None,
         actor_user_id: str | None = None,
         created_via: str | None = None,
+        previous_definition: WorkflowDefinition | None = None,
+        previous_definition_known: bool = False,
     ) -> None:
         nonlocal hook_scheduled
         hook_scheduled = True

@@ -594,6 +594,7 @@ async def test_max_retries_blank_reasoning_surfaces_meaningful_failure_reason(ag
 
     async def mock_update_task(_self, task, status, failure_reason=None, **kwargs):
         captured["failure_reason"] = failure_reason
+        captured["errors"] = kwargs["errors"]
         return task
 
     with patch("skyvern.forge.agent.app") as mock_app:
@@ -606,7 +607,8 @@ async def test_max_retries_blank_reasoning_surfaces_meaningful_failure_reason(ag
     failure_reason = captured["failure_reason"]
     assert "Max retries per step (3) exceeded" in failure_reason
     assert not failure_reason.rstrip().endswith(":")
-    assert ReachMaxRetriesError().reasoning in failure_reason
+    assert [error["error_code"] for error in captured["errors"]] == ["REACH_MAX_RETRIES"]
+    assert "(3)" in captured["errors"][0]["reasoning"]
 
 
 @pytest.mark.asyncio
