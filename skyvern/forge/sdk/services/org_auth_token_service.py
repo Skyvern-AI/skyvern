@@ -13,7 +13,7 @@ from skyvern.forge.sdk.db.repositories.organizations import OrganizationsReposit
 from skyvern.forge.sdk.schemas.organizations import OrganizationAuthToken, OrganizationAuthTokenType
 
 LOG = structlog.get_logger()
-API_KEY_LIFETIME = timedelta(weeks=5200)
+API_KEY_LIFETIME = timedelta(days=365 * 2)
 
 
 def _ui_session_expiration(token: OrganizationAuthToken, org_id: str) -> int | None:

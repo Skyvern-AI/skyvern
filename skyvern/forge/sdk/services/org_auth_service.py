@@ -13,6 +13,7 @@ from fastapi import Depends, Header, HTTPException, status
 from jwt.exceptions import PyJWTError
 from opentelemetry import trace
 from pydantic import ValidationError
+from sqlalchemy.exc import DBAPIError
 
 from skyvern.config import settings
 from skyvern.forge import app
@@ -28,6 +29,7 @@ from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.organization_age_cache import remember_organization_created_at
 from skyvern.forge.sdk.core.security import ApiKeyGeneration, api_key_generation, api_key_lookup_digest
 from skyvern.forge.sdk.db.agent_db import AgentDB
+from skyvern.forge.sdk.db.exceptions import is_connection_failure
 from skyvern.forge.sdk.models import TokenPayload
 from skyvern.forge.sdk.schemas.organizations import Organization, OrganizationAuthToken, OrganizationAuthTokenType
 from skyvern.forge.sdk.services.request_principal import (
@@ -48,6 +50,10 @@ CACHE_SIZE = 128
 ALGORITHM = "HS256"
 SKYVERN_UI_USER_AGENT = "skyvern-ui"
 POSTHOG_ATTRIBUTION_HEADER = "X-PostHog-Attribution"
+_API_KEY_VALIDATION_RETRY_EXHAUSTED_MESSAGE = "API key validation temporarily unavailable"
+_API_KEY_VALIDATION_MAX_RETRIES = 2
+_API_KEY_VALIDATION_RETRY_DELAY_SECONDS = 0.25
+_API_KEY_VALIDATION_TIMEOUT_SECONDS = 2.0
 _SAFE_JWT_ERROR_REASONS = {
     "Not enough segments",
     "Invalid payload padding",
@@ -873,13 +879,12 @@ async def resolve_org_from_api_key(
             detail="Invalid credentials",
         )
 
-    if api_key_db_obj.key_lookup_digest is not None:
-        if api_key_db_obj.valid is False:
-            set_request_auth_failure_reason(AuthFailureReason.revoked)
-            raise APIKeyStateRejected(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid credentials")
-        if _api_key_expired(api_key_db_obj.expires_at):
-            set_request_auth_failure_reason(AuthFailureReason.expired)
-            raise APIKeyStateRejected(status_code=status.HTTP_403_FORBIDDEN, detail="API key is expired")
+    if api_key_db_obj.key_lookup_digest is not None and api_key_db_obj.valid is False:
+        set_request_auth_failure_reason(AuthFailureReason.revoked)
+        raise APIKeyStateRejected(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid credentials")
+    if api_key_db_obj.token_type == OrganizationAuthTokenType.api and _api_key_expired(api_key_db_obj.expires_at):
+        set_request_auth_failure_reason(AuthFailureReason.expired)
+        raise APIKeyStateRejected(status_code=status.HTTP_403_FORBIDDEN, detail="API key is expired")
 
     try:
         _validate_token_expiry(api_key_data)
@@ -940,15 +945,37 @@ async def _revalidate_cached_api_key(
     cached_auth: _CachedOrganizationAuth,
     db: AgentDB,
 ) -> None:
-    try:
-        await revalidate_api_key_state(
-            db,
-            organization_id=cached_auth.organization.organization_id,
-            token_id=cached_auth.token_id,
-        )
-    except APIKeyStateRejected:
-        _current_org_cache.pop(cache_key, None)
-        raise
+    last_exc: BaseException | None = None
+    for attempt in range(_API_KEY_VALIDATION_MAX_RETRIES + 1):
+        try:
+            async with asyncio.timeout(_API_KEY_VALIDATION_TIMEOUT_SECONDS) as deadline:
+                await revalidate_api_key_state(
+                    db,
+                    organization_id=cached_auth.organization.organization_id,
+                    token_id=cached_auth.token_id,
+                )
+            return
+        except APIKeyStateRejected:
+            _current_org_cache.pop(cache_key, None)
+            raise
+        except TimeoutError as exc:
+            if not deadline.expired():
+                raise
+            last_exc = exc
+        except DBAPIError as exc:
+            if not is_connection_failure(exc.orig):
+                raise
+            last_exc = exc
+        if attempt < _API_KEY_VALIDATION_MAX_RETRIES:
+            await asyncio.sleep(_API_KEY_VALIDATION_RETRY_DELAY_SECONDS)
+    LOG.warning(
+        "API key validation retries exhausted",
+        attempts=_API_KEY_VALIDATION_MAX_RETRIES + 1,
+        error_type=type(last_exc).__name__,
+    )
+    raise HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=_API_KEY_VALIDATION_RETRY_EXHAUSTED_MESSAGE
+    )
 
 
 async def _get_current_org_cached(
@@ -972,31 +999,29 @@ async def _get_current_org_cached(
         try:
             cached_auth = _current_org_cache[cache_key]
         except KeyError:
-            pass
-        else:
-            await _revalidate_cached_api_key(cache_key, cached_auth, db)
+            invalidation_generation = _current_org_cache_invalidation_generation
+            validation = await resolve_org_from_api_key(
+                x_api_key,
+                db,
+                user_agent=user_agent,
+                fern_language=fern_language,
+                allow_scoped_key=True,
+            )
+            api_key_profile = await resolve_api_key_profile_identity(
+                validation.organization.organization_id, validation.token.id
+            )
+            cached_auth = _CachedOrganizationAuth(
+                validation.organization,
+                validation.token.id,
+                api_key_profile,
+            )
+
+            if invalidation_generation == _current_org_cache_invalidation_generation:
+                _current_org_cache[cache_key] = cached_auth
             return cached_auth
 
-        invalidation_generation = _current_org_cache_invalidation_generation
-        validation = await resolve_org_from_api_key(
-            x_api_key,
-            db,
-            user_agent=user_agent,
-            fern_language=fern_language,
-            allow_scoped_key=True,
-        )
-        api_key_profile = await resolve_api_key_profile_identity(
-            validation.organization.organization_id, validation.token.id
-        )
-        cached_auth = _CachedOrganizationAuth(
-            validation.organization,
-            validation.token.id,
-            api_key_profile,
-        )
-
-        if invalidation_generation == _current_org_cache_invalidation_generation:
-            _current_org_cache[cache_key] = cached_auth
-        return cached_auth
+    await _revalidate_cached_api_key(cache_key, cached_auth, db)
+    return cached_auth
 
 
 def _claims_ui_session(payload: dict[str, object] | None) -> bool:

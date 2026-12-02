@@ -322,15 +322,7 @@ class BackgroundTaskExecutor(AsyncExecutor):
         *,
         side_effects_claim_at: Any = None,
     ) -> None:
-        try:
-            api_key = await self._get_valid_api_key(workflow_run.organization_id)
-        except Exception:
-            LOG.exception(
-                "Failed to load organization API token for terminal recovery",
-                organization_id=workflow_run.organization_id,
-            )
-            api_key = None
-        kwargs: dict[str, Any] = {"api_key": api_key} if api_key is not None else {}
+        kwargs: dict[str, Any] = {}
         if side_effects_claim_at is not None:
             kwargs["side_effects_claim_at"] = side_effects_claim_at
         run_with_retries = app.WORKFLOW_SERVICE._run_terminal_side_effects_with_retries
@@ -380,6 +372,9 @@ class BackgroundTaskExecutor(AsyncExecutor):
         return True
 
     async def _get_valid_api_key(self, organization_id: str) -> str | None:
+        resolved = await app.AGENT_FUNCTION.resolve_org_api_key(organization_id)
+        if isinstance(resolved, str):
+            return resolved
         organizations = getattr(app.DATABASE, "organizations", None)
         get_valid_org_auth_token = getattr(organizations, "get_valid_org_auth_token", None)
         if organizations is None or get_valid_org_auth_token is None:

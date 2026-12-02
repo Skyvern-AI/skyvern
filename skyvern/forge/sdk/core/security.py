@@ -5,7 +5,7 @@ import time
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any, Union
 
@@ -91,6 +91,31 @@ def api_key_lookup_digest(api_key: str) -> str:
         _API_KEY_LOOKUP_DIGEST_CONTEXT + api_key.encode(),
         hashlib.sha256,
     ).hexdigest()
+
+
+def api_key_lifecycle(api_key: str) -> tuple[datetime, str] | None:
+    """Return persisted lifecycle fields for a signed v2 API key."""
+    try:
+        payload = jwt.decode(
+            api_key,
+            settings.SECRET_KEY,
+            algorithms=[settings.SIGNATURE_ALGORITHM],
+            options={"verify_exp": False},
+        )
+    except PyJWTError:
+        return None
+    expires_at = payload.get("exp")
+    if (
+        api_key_generation(payload) is not ApiKeyGeneration.v2
+        or isinstance(expires_at, bool)
+        or not isinstance(expires_at, (int, float))
+    ):
+        return None
+    try:
+        stored_expiry = datetime.fromtimestamp(expires_at, UTC).replace(tzinfo=None)
+    except (OverflowError, OSError, ValueError):
+        return None
+    return stored_expiry, api_key_lookup_digest(api_key)
 
 
 def generate_skyvern_signature(
