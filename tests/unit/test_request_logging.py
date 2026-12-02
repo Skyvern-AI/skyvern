@@ -199,6 +199,7 @@ def test_sensitive_post_bodies_are_opaque(path: str, body: str) -> None:
                 "/v1/scripts/s_1/run",
                 "/v1/runs/wr_1/retry_webhook",
                 "/v1/internal/runs/wr_1/test-webhook",
+                "/v1/internal/test-webhook",
                 "/api/v1/prompts/summarize-output",
                 "/v1/otp-bound/run/tasks",
                 "/v1/otp-bound/run/agents/",

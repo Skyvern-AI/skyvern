@@ -3199,7 +3199,7 @@ async def test_replay_projects_only_successful_default_final_workflow_delivery(
         AsyncMock(return_value=(target_url or DEFAULT_URL, ("93.184.216.34",))),
     )
     error = "timeout" if status_code is None else None
-    monkeypatch.setattr(replay_service, "_deliver_webhook", AsyncMock(return_value=(status_code, 1, "body", error)))
+    monkeypatch.setattr(replay_service, "_deliver_webhook", AsyncMock(return_value=(status_code, 1, error)))
 
     before_replay = datetime.now(UTC).replace(tzinfo=None)
     with capture_logs() as logs:
@@ -3241,13 +3241,14 @@ async def test_replay_projection_write_failure_preserves_http_result(monkeypatch
     monkeypatch.setattr(
         replay_service, "_validate_target_url", AsyncMock(return_value=(DEFAULT_URL, ("93.184.216.34",)))
     )
-    monkeypatch.setattr(replay_service, "_deliver_webhook", AsyncMock(return_value=(200, 1, "ok", None)))
+    monkeypatch.setattr(replay_service, "_deliver_webhook", AsyncMock(return_value=(200, 1, None)))
 
     response = await replay_service.replay_run_webhook("o_replay", "wr_replay", None, api_key="test-key")
 
     update.assert_awaited_once()
     assert response.status_code == 200
     assert response.error is None
+    assert response.response_body is None
 
 
 @pytest.mark.asyncio
@@ -3313,7 +3314,7 @@ async def test_webhook_preview_and_override_replay_redact_browser_address(monkey
         "_validate_target_url",
         AsyncMock(return_value=("https://example.test/override", ("93.184.216.34",))),
     )
-    deliver = AsyncMock(return_value=(200, 1, "ok", None))
+    deliver = AsyncMock(return_value=(200, 1, None))
     monkeypatch.setattr(replay_service, "_deliver_webhook", deliver)
 
     preview = await replay_service.build_run_preview(organization_id, workflow_run_id, principal)
@@ -3385,7 +3386,7 @@ async def test_webhook_projection_is_fenced_to_execution_during_http(
             )
         await session.commit()
 
-    async def during_http(**_kwargs: Any) -> httpx.Response | tuple[int, int, str, None]:
+    async def during_http(**_kwargs: Any) -> httpx.Response | tuple[int, int, None]:
         if lifecycle_change in {"reset", "refinished", "status_changed"}:
             await runs.update_workflow_run(
                 "wr_fenced",
@@ -3403,7 +3404,7 @@ async def test_webhook_projection_is_fenced_to_execution_during_http(
                 webhook_failure_reason="",
             )
         if delivery_path == "replay":
-            return status_code, 1, "response", None
+            return status_code, 1, None
         return _response(status_code, "response")
 
     deliver = AsyncMock(side_effect=during_http)

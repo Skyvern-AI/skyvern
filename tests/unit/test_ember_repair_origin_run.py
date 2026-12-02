@@ -1111,6 +1111,8 @@ _WORKFLOW_FIELDS_NOT_COMPARED = frozenset(
         "build_source",
         # Filled only by the workflow detail endpoint; never read at run time.
         "effective_default_engine",
+        "viewer_has_saved",
+        "saved_by_another_person",
         "original_created_by",
         "original_created_at",
         "created_at",
