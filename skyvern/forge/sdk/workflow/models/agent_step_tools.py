@@ -9,7 +9,12 @@ from dataclasses import dataclass
 from pydantic import BaseModel
 
 from skyvern.cli.mcp_tools.blocks import BLOCK_SUMMARIES
-from skyvern.forge.sdk.integrations.catalog import SKYVERN_INTEGRATIONS, IntegrationAction, IntegrationEntry
+from skyvern.forge.sdk.integrations.catalog import (
+    SKYVERN_INTEGRATIONS,
+    IntegrationAction,
+    IntegrationEntry,
+    released_integrations,
+)
 from skyvern.forge.sdk.integrations.connected_accounts import settable_connected_account_fields
 from skyvern.forge.sdk.workflow.code_block_safety import SANDBOX_IMPORTABLE_MODULES
 from skyvern.schemas.agent_step_tool_names import (
@@ -362,10 +367,15 @@ def run_block_description(
 
 def tool_descriptions() -> dict[str, str]:
     """Every name a step's tools list may hold. A block type is called through run_block; login needs a credential."""
+    released = {catalog_tool_name(entry.id, action.id) for entry in released_integrations() for action in entry.actions}
     return {
         **{name: block_description(block_type, tool) for name, (block_type, tool) in DEDICATED_BLOCK_TOOLS.items()},
         **{name: block_description(block_type, tool) for name, (block_type, tool) in RUN_BLOCK_TYPES.items()},
-        **{name: action_description(entry, action) for name, (entry, action) in CATALOG_ACTION_TOOLS.items()},
+        **{
+            name: action_description(entry, action)
+            for name, (entry, action) in CATALOG_ACTION_TOOLS.items()
+            if name in released
+        },
         **RUN_TOOL_DESCRIPTIONS,
         "finish": FINISH_DESCRIPTION,
         "fail": FAIL_DESCRIPTION,

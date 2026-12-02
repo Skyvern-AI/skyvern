@@ -84,6 +84,9 @@ _SENSITIVE_ENDPOINTS = {
     "POST /api/v1/stripe_webhook",
     # Identity-provider session events embed the full user record (email, name, linked Google account).
     "POST /api/v1/clerk-webhook",
+    # Invitations carry the invitee's email address.
+    "POST /v1/organizations/rbac/invitations",
+    "POST /api/v1/organizations/rbac/invitations",
     "POST /api/v1/internal/gmail/capability",
     "POST /api/v1/internal/gmail/trigger-capability",
     "POST /api/v1/internal/drive/get",

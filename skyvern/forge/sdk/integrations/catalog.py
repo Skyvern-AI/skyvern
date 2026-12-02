@@ -91,6 +91,7 @@ class IntegrationAction(BaseModel):
     # action_runners.ACTION_RUNNERS that only the integration_action block calls. There is no "nango:" kind.
     runs_via: str
     agent_step: Literal["tool", "saved_block_only"] = "tool"
+    requires_workflow_integration_updates_enabled: bool = Field(default=False, exclude=True)
 
 
 class IntegrationTrigger(BaseModel):
@@ -779,6 +780,29 @@ SKYVERN_INTEGRATIONS: tuple[IntegrationEntry, ...] = (
 )
 
 
+def action_released(action: IntegrationAction) -> bool:
+    return (
+        not action.requires_workflow_integration_updates_enabled
+        or SettingsManager.get_settings().WORKFLOW_INTEGRATION_UPDATES_ENABLED
+    )
+
+
+def released_integrations() -> tuple[IntegrationEntry, ...]:
+    return tuple(
+        entry.model_copy(update={"actions": [action for action in entry.actions if action_released(action)]})
+        for entry in SKYVERN_INTEGRATIONS
+    )
+
+
+def lookup_action(
+    integration_id: str, action_id: str
+) -> tuple[Literal["released", "hidden", "uncatalogued"], tuple[IntegrationEntry, IntegrationAction] | None]:
+    found = entry_action(SKYVERN_INTEGRATIONS, integration_id, action_id)
+    if found is None:
+        return "uncatalogued", None
+    return ("released" if action_released(found[1]) else "hidden"), found
+
+
 def drive_hop_action_ids(operation: DriveHopOperation | None = None) -> frozenset[str]:
     drive = next(entry for entry in SKYVERN_INTEGRATIONS if entry.id == _GOOGLE_DRIVE_ENTRY_ID)
     return frozenset(
@@ -1047,6 +1071,10 @@ def integration_entries(
         if entry.id in added_triggers
         else entry
         for entry in [*SKYVERN_INTEGRATIONS, *app.AGENT_FUNCTION.get_cloud_integration_entries()]
+    ]
+    entries = [
+        entry.model_copy(update={"actions": [action for action in entry.actions if action_released(action)]})
+        for entry in entries
     ]
     if not email_forwarding_available:
         hidden_ids = hidden_ids | {"email_forwarding"}

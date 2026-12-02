@@ -62,7 +62,7 @@ from skyvern.forge.sdk.artifact.models import ArtifactType
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.executor.run_liveness import run_write_authority
 from skyvern.forge.sdk.integrations.account_fit import block_fit, block_needs, connection_fit
-from skyvern.forge.sdk.integrations.catalog import IntegrationAction, IntegrationEntry
+from skyvern.forge.sdk.integrations.catalog import IntegrationAction, IntegrationEntry, action_released
 from skyvern.forge.sdk.integrations.connected_accounts import (
     OrgConnection,
     org_connections_by_id,
@@ -1139,6 +1139,8 @@ _INTEGRATION_ACTION_TOOL = BlockTool(IntegrationActionBlockYAML, ("integration_i
 
 def _withheld_note(withheld: list[str], saved_block_gmail: bool = False) -> str:
     """Tells the model which listed tools this run does not offer, and why."""
+    catalog = {**CATALOG_ACTION_TOOLS, **SAVED_BLOCK_ONLY_TOOLS}
+    withheld = [name for name in withheld if name not in catalog or action_released(catalog[name][1])]
     saved_only = [name for name in withheld if name in SAVED_BLOCK_ONLY_TOOLS]
     nango_gmail = [
         name
@@ -1171,7 +1173,7 @@ def _catalog_actions(state: _RunState) -> dict[str, tuple[IntegrationEntry, Inte
     An action no account can run is not offered."""
     actions = {}
     for name, (entry, action) in CATALOG_ACTION_TOOLS.items():
-        if entry.status != "live" or not _offers(state, name):
+        if entry.status != "live" or not action_released(action) or not _offers(state, name):
             continue
         accounts = [
             account
