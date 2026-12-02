@@ -25177,7 +25177,7 @@
               }
             ],
             "title": "Response Body",
-            "description": "Body returned by the webhook receiver (truncated to 2KB)"
+            "description": "Always null; the receiver's response body is not returned"
           },
           "error": {
             "anyOf": [
