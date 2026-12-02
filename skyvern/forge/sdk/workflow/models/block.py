@@ -510,6 +510,7 @@ from skyvern.webeye.cdp_download_interceptor import (
 )
 from skyvern.webeye.computer_surface import ComputerUseTargetRequired
 from skyvern.webeye.navigation import (
+    StartUrlSiteError,
     default_navigation_settle,
     driver_nav_error_code,
     is_egress_attributable_navigation_failure,
@@ -3224,7 +3225,7 @@ class BaseTaskBlock(Block):
                 raise Exception(f"Organization is missing organization_id={workflow_run.organization_id}")
 
             browser_state: BrowserState | None = None
-            navigation: bool | StartUrlDownload = False
+            navigation: bool | StartUrlDownload | StartUrlSiteError = False
             close_browser_on_completion = browser_session_id is None and not workflow_run.browser_address
             holds_start_url = await self._holds_start_url(task)
             working_page: Page | None = None
@@ -3244,6 +3245,13 @@ class BaseTaskBlock(Block):
                     raise
             elif is_first_task:
                 # the first task block will create the browser state and do the navigation
+                manager_navigations: list[BrowserState] = []
+
+                def before_start_navigation(state: BrowserState) -> None:
+                    manager_navigations[:] = [state]
+                    if holds_start_url:
+                        _hold_for_start_url(state)
+
                 try:
                     # SKY-8818: for file_download blocks, skip the browser factory's built-in
                     # goto (which uses wait_until='load' and stalls on slow subresources) and
@@ -3254,9 +3262,10 @@ class BaseTaskBlock(Block):
                         url=_bm_url,
                         browser_session_id=browser_session_id,
                         browser_profile_id=workflow_run.browser_profile_id,
-                        # Held from just before the manager's own navigation to the start URL, on every context it uses.
-                        before_navigation=_hold_for_start_url if holds_start_url else None,
+                        before_navigation=before_start_navigation if holds_start_url or _bm_url else None,
                     )
+                    if manager_navigations and manager_navigations[0] is browser_state:
+                        navigation = StartUrlSiteError.from_browser(browser_state) or False
                     working_page = await browser_state.must_get_working_page()
                     # SKY-8818: for file_download we passed url=None above so the factory
                     # skipped its built-in goto. We must therefore navigate explicitly to
@@ -3465,6 +3474,7 @@ class BaseTaskBlock(Block):
                         complete_verification=self.complete_verification,
                         engine=self.resolve_engine(workflow_run.workflow_run_id),
                         start_url_download=navigation if isinstance(navigation, StartUrlDownload) else None,
+                        start_url_site_error=navigation if isinstance(navigation, StartUrlSiteError) else None,
                     )
             except Exception as e:
                 # Make sure the task is marked as failed in the database before raising the exception
@@ -17239,16 +17249,27 @@ class WaitBlock(Block):
 
 def _human_interaction_html_footer(app_url: str, instructions: str, browser_session_url: str | None) -> str:
     def link(url: str) -> str:
-        return f'<a href="{html.escape(url)}">{html.escape(url)}</a>'
+        return (
+            f'<a href="{html.escape(url)}" style="color: #1a56a0 !important; '
+            f'background: #fff !important; overflow-wrap: anywhere;">{html.escape(url)}</a>'
+        )
 
     instructions_html = html.escape(instructions).replace("\n", "<br/>")
+    paragraph_style = 'style="color: #555 !important; background: #fff !important;"'
     paragraphs = [
-        f"<p>Kindly visit {link(app_url)}</p>",
-        f"<p>{instructions_html}</p>",
+        f"<p {paragraph_style}>Kindly visit {link(app_url)}</p>",
+        f"<p {paragraph_style}>{instructions_html}</p>",
     ]
     if browser_session_url:
-        paragraphs.append(f"<p>To interact with the browser session directly, visit {link(browser_session_url)}</p>")
-    return "\n".join(paragraphs)
+        paragraphs.append(
+            f"<p {paragraph_style}>To interact with the browser session directly, visit {link(browser_session_url)}</p>"
+        )
+    return (
+        '<div style="max-width: 600px; margin: 24px auto; padding: 16px; '
+        'border-top: 1px solid #ddd; background: #fff !important; color: #555; font-size: 14px; line-height: 1.5;">'
+        + "\n".join(paragraphs)
+        + "</div>"
+    )
 
 
 def _human_interaction_text_body(body: str, app_url: str, instructions: str, browser_session_url: str | None) -> str:

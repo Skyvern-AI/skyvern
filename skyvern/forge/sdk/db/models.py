@@ -904,6 +904,11 @@ class WorkflowRunGroupModel(Base):
             "modified_at",
             postgresql_where=text("status IN ('active', 'cancel_requested')"),
         ),
+        Index(
+            "idx_workflow_run_groups_paused_modified_at",
+            "modified_at",
+            postgresql_where=text("status = 'paused'"),
+        ),
     )
 
     workflow_run_group_id = Column(String, primary_key=True, default=generate_workflow_run_group_id)
@@ -945,6 +950,30 @@ class WorkflowRunGroupItemModel(Base):
     claimed_at = Column(DateTime, nullable=True)
     dispatch_attempts = Column(Integer, nullable=False, default=0)
     failure_reason = Column(String, nullable=True)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
+    modified_at = Column(
+        DateTime,
+        default=datetime.datetime.utcnow,
+        onupdate=datetime.datetime.utcnow,
+        nullable=False,
+    )
+
+
+class WorkflowRunGroupProgressSubscriptionModel(Base):
+    __tablename__ = "workflow_run_group_progress_subscriptions"
+
+    organization_id = Column(String, primary_key=True)
+    consumer_key = Column(String, primary_key=True)
+    workflow_run_group_id = Column(
+        String, ForeignKey("workflow_run_groups.workflow_run_group_id", ondelete="CASCADE"), primary_key=True
+    )
+    arm_id = Column(String, nullable=False)
+    initiated_by_user_id = Column(String, nullable=True)
+    initiated_by_api_key_id = Column(String, nullable=True)
+    target_final_count = Column(Integer, nullable=True)
+    claim_token = Column(String, nullable=True)
+    claim_expires_at = Column(DateTime, nullable=True)
+    failure_count = Column(Integer, nullable=False, default=0, server_default="0")
     created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
     modified_at = Column(
         DateTime,

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import re
 import time
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 from urllib.parse import urlsplit
 
@@ -38,7 +40,9 @@ from skyvern.utils.url_validators import (
 from skyvern.webeye.proxy_refusal_receipts import BROWSER_PROXY_REFUSALS
 
 if TYPE_CHECKING:
-    from playwright.async_api import BrowserContext
+    from playwright.async_api import BrowserContext, Frame, Locator, Page, Request, Response
+
+    from skyvern.webeye.browser_state import BrowserState
 
 LOG = structlog.get_logger()
 
@@ -60,6 +64,175 @@ _NON_NAVIGATIONAL_TARGETS = frozenset({"", "about:blank"})
 # Defensive bound on the redirect walk. Browsers cap redirect chains well below this, so it
 # only guards against a pathological/cyclic ``redirected_from`` link, not real navigation.
 _MAX_REDIRECT_HOPS = 100
+
+
+@dataclass(frozen=True)
+class StartUrlSiteError:
+    status: int
+    is_current: Callable[[], Awaitable[bool]]
+    document_is_current: Callable[[], bool]
+
+    @classmethod
+    def from_browser(cls, state: BrowserState) -> StartUrlSiteError | None:
+        evidence = getattr(state, "last_navigation_site_error", None)
+        return evidence if isinstance(evidence, cls) else None
+
+
+_DOWNLOAD_NAVIGATION_TARGET_JS = """el => {
+    const doc = el.ownerDocument;
+    const baseTarget = doc.querySelector('base[target]')?.getAttribute('target') || '';
+    const anchor = el.closest('a[href], area[href]');
+    let address, method, target;
+    if (anchor) {
+        address = anchor.getAttribute('href');
+        if (!address?.trim() || address.trim().startsWith('#')) return null;
+        method = 'GET';
+        target = anchor.getAttribute('target') ?? baseTarget;
+    } else {
+        const submitter = el.closest('button, input') ?? el.closest('label')?.control;
+        const form = submitter?.form;
+        if (!form || !['submit', 'image'].includes(submitter.type)) return null;
+        // A GET form's final URL contains form values. Leave that request diagnostic.
+        if ((submitter.getAttribute('formmethod') ?? form.getAttribute('method') ?? '').toLowerCase() !== 'post')
+            return null;
+        address = (submitter.getAttribute('formaction') ?? form.getAttribute('action')) || doc.URL;
+        method = 'POST';
+        target = submitter.getAttribute('formtarget') ?? form.getAttribute('target') ?? baseTarget;
+    }
+    const url = new URL(address, el.baseURI);
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return null;
+    url.hash = '';
+    return [url.href, method, target];
+}"""
+
+
+async def read_download_navigation_target(
+    locator: Locator, page: Page, realm: Page | Frame, *, allow_new_tab: bool = False
+) -> tuple[Frame | None, str, str] | None:
+    """Read a resolved control's native navigation target. Keep the address only in the action's browser observer."""
+    try:
+        target = await locator.evaluate(_DOWNLOAD_NAVIGATION_TARGET_JS, timeout=1000)
+        if target is None:
+            return None
+        url, method, name = target
+        frame = page.main_frame if realm is page else realm
+        if name.lower() == "_blank":
+            return (None, url, method) if allow_new_tab else None
+        if name.lower() == "_top":
+            frame = page.main_frame
+        elif name.lower() == "_parent":
+            frame = frame.parent_frame or frame
+        elif name.lower() not in ("", "_self"):
+            frames = [candidate for candidate in page.frames if candidate.name == name]
+            if len(frames) != 1:
+                return None
+            frame = frames[0]
+        return frame, url, method
+    except Exception as exc:
+        LOG.debug("Could not read the control's native navigation target", error_type=type(exc).__name__)
+        return None
+
+
+class ClickedPopupNavigation:
+    """Join a document request witnessed during dispatch with the opener's actual popup."""
+
+    def __init__(self, opener: Page, url: str, method: str) -> None:
+        self.opener = opener
+        self._context = opener.context
+        self.target = (url, method)
+        self.requests: dict[Request, int | None] = {}
+        self.popup: Page | None = None
+        self._admit_until = float("inf")
+        self._witnessed_root = False
+        self.ambiguous = False
+        self._changed = asyncio.Event()
+        try:
+            opener.on("popup", self._opened)
+            self._context.on("request", self._on_request)
+            self._context.on("response", self._on_response)
+        except Exception:
+            self.close()
+            raise
+
+    def _opened(self, page: Page) -> None:
+        self.ambiguous |= self.popup is not None
+        self.popup = page
+        self._changed.set()
+
+    def _on_request(self, request: Request) -> None:
+        with contextlib.suppress(Exception):
+            if request.resource_type != "document":
+                return
+            previous = request.redirected_from
+            if previous is not None and previous not in self.requests:
+                return
+            if previous is None and asyncio.get_running_loop().time() >= self._admit_until:
+                # A newer root in the bound popup can invalidate evidence without becoming evidence.
+                if self.popup is not None and request.frame is self.popup.main_frame:
+                    self.ambiguous = True
+                    self._changed.set()
+                return
+            # Frame identity may be unavailable on Chromium's first request for a popup.
+            if len(self.requests) < 16:
+                self.requests[request] = None
+                self._witnessed_root |= previous is None and (request.url, request.method) == self.target
+            else:
+                self.ambiguous = True
+            self._changed.set()
+
+    def _on_response(self, response: Response) -> None:
+        with contextlib.suppress(Exception):
+            if response.request in self.requests:
+                self.requests[response.request] = response.status
+                self._changed.set()
+
+    def _target_request(self) -> Request | None:
+        if self.popup is None or self.ambiguous:
+            return None
+        latest = None
+        for request in self.requests:
+            with contextlib.suppress(Exception):
+                if request.frame is not self.popup.main_frame:
+                    continue
+                if latest is None and (request.url, request.method) != self.target:
+                    return None
+                if request.redirected_from is not latest:
+                    return None
+                latest = request
+        return latest
+
+    def failure(self) -> tuple[Request, int] | None:
+        request = self._target_request()
+        if request is not None and (status := self.requests[request]) is not None and 500 <= status < 600:
+            return request, status
+        return None
+
+    def seal(self) -> None:
+        self._admit_until = 0
+
+    async def settle(self, *, admit_until: float = 0, deadline: float | None = None) -> None:
+        self._admit_until = min(self._admit_until, admit_until)
+        loop = asyncio.get_running_loop()
+        response_deadline = loop.time() + 0.25 if deadline is None else deadline
+        with contextlib.suppress(TimeoutError):
+            while not self.ambiguous:
+                request = self._target_request()
+                if request is not None and self.requests[request] not in (None, 301, 302, 303, 307, 308):
+                    return
+                until = response_deadline if self._witnessed_root else self._admit_until
+                if loop.time() >= until:
+                    return
+                self._changed.clear()
+                async with asyncio.timeout_at(until):
+                    await self._changed.wait()
+
+    def close(self) -> None:
+        with contextlib.suppress(Exception):
+            self.opener.remove_listener("popup", self._opened)
+        with contextlib.suppress(Exception):
+            self._context.remove_listener("request", self._on_request)
+        with contextlib.suppress(Exception):
+            self._context.remove_listener("response", self._on_response)
 
 
 def validate_navigation_destination(url: str) -> None:

@@ -3,15 +3,15 @@ from hashlib import sha256
 from typing import Any
 from urllib.parse import quote
 
-from jinja2.sandbox import SandboxedEnvironment
-
 from skyvern.forge.sdk.workflow.browser_profile_key import render_browser_profile_key
 from skyvern.forge.sdk.workflow.context_manager import resolve_credential_parameter_binding
+from skyvern.forge.sdk.workflow.definition_limits import (
+    render_bounded_identity_template,
+    validate_renderable_identity_template_source,
+)
 from skyvern.forge.sdk.workflow.models.block import LoginBlock, get_all_blocks
 from skyvern.forge.sdk.workflow.models.parameter import CredentialParameter, WorkflowParameter, WorkflowParameterType
 from skyvern.forge.sdk.workflow.models.workflow import Workflow
-
-_sequential_key_jinja_env = SandboxedEnvironment()
 
 _MAX_RAW_REUSE_IDENTITY_BYTES = 256
 
@@ -48,7 +48,11 @@ def render_sequential_key(
     """
     colliding = sorted(set(parameters) & set(persisted_selections)) if persisted_selections else []
     merged: dict[str, Any] = {**persisted_selections, **parameters} if persisted_selections else dict(parameters)
-    rendered = _sequential_key_jinja_env.from_string(sequential_key).render(merged) if merged else sequential_key
+    if merged:
+        rendered = render_bounded_identity_template(sequential_key, merged)
+    else:
+        validate_renderable_identity_template_source(sequential_key)
+        rendered = sequential_key
     return rendered, merged, colliding
 
 
@@ -113,7 +117,10 @@ def resolve_reuse_bound_key(
     colliding = sorted(set(parameters) & set(persisted_selections))
     merged: dict[str, Any] = {**persisted_selections, **parameters}
     if workflow.browser_profile_key:
-        rendered_profile_key = render_browser_profile_key(workflow.browser_profile_key, merged)
+        rendered_profile_key = render_browser_profile_key(
+            workflow.browser_profile_key,
+            merged,
+        )
         if not rendered_profile_key:
             raise ValueError("Browser profile key rendered to an empty reuse identity")
         return _build_reuse_identity("profile", rendered_profile_key), colliding

@@ -157,8 +157,8 @@ class SkyvernHTTPException(SkyvernException):
 class WorkflowPinnedByRunGroup(SkyvernHTTPException):
     def __init__(self, workflow_id: str) -> None:
         super().__init__(
-            f"Workflow version {workflow_id} is running as a workflow run group, so it cannot be edited in place "
-            "until that group finishes. Save the change as a new version instead.",
+            f"Workflow version {workflow_id} is in use by a workflow run group that has not finished, so it cannot be "
+            "edited in place. Save the change as a new version instead.",
             status_code=HTTPStatus.CONFLICT,
         )
 

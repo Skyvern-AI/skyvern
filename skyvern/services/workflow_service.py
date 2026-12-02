@@ -7,12 +7,13 @@ import structlog
 from fastapi import BackgroundTasks, Request
 
 from skyvern.config import settings
-from skyvern.exceptions import SkyvernHTTPException
+from skyvern.exceptions import SkyvernHTTPException, get_user_facing_exception_message
 from skyvern.forge import app
 from skyvern.forge.request_logging import get_request_principal_state
 from skyvern.forge.sdk.db.enums import BrowserSeedSource, WorkflowRunStatus, WorkflowRunTriggerType
 from skyvern.forge.sdk.executor.factory import AsyncExecutorFactory
 from skyvern.forge.sdk.schemas.organizations import Organization
+from skyvern.forge.sdk.workflow.definition_limits import WorkflowDefinitionLimitError
 from skyvern.forge.sdk.workflow.exceptions import InvalidTemplateWorkflowPermanentId
 from skyvern.forge.sdk.workflow.models.tags import TagWriteContext
 from skyvern.forge.sdk.workflow.models.validators import drop_reserved_tag_values
@@ -31,6 +32,7 @@ from skyvern.services.strict_otp_terminalization import (
     fail_unclaimed_strict_workflow_run_on_error,
 )
 from skyvern.utils.contained_effects import contained_effect
+from skyvern.utils.deferred_cleanup import finish_cleanup_deferring_cancellation
 from skyvern.webeye.real_browser_manager import (
     SelectedBrowserTypeUnsupportedError,
     ensure_runtime_supports_browser_type,
@@ -334,6 +336,7 @@ async def run_workflow_returning_owned_workflow(
     run_parameter_values: dict[str, dict[str, t.Any]] = {}
     request_identity = get_request_principal_state()
     # Only a run this call created is failed below; an existing run id may belong to another request.
+    created_run_id: str | None = None
     strict_run_id: str | None = None
     try:
         workflow: Workflow | None = None
@@ -376,6 +379,7 @@ async def run_workflow_returning_owned_workflow(
                 post_dispatch_effects=post_dispatch_effects,
                 run_parameter_values=run_parameter_values,
             )
+            created_run_id = workflow_run.workflow_run_id
             if workflow_run.otp_request_id is not None:
                 strict_run_id = workflow_run.workflow_run_id
         if workflow_run_id is not None:
@@ -484,6 +488,24 @@ async def run_workflow_returning_owned_workflow(
                 resolved_workflow_run=workflow_run if hand_off_run else None,
                 run_parameter_values=run_parameter_values.get(workflow_run.workflow_run_id),
             )
+    except WorkflowDefinitionLimitError as e:
+        failure_reason = get_user_facing_exception_message(e)
+        if strict_run_id is not None:
+            await fail_unclaimed_strict_workflow_run(strict_run_id)
+            raise SkyvernHTTPException(failure_reason, HTTPStatus.BAD_REQUEST) from e
+        if created_run_id is None:
+            raise
+        await finish_cleanup_deferring_cancellation(
+            lambda: app.WORKFLOW_SERVICE.mark_workflow_run_as_failed_if_not_final(
+                workflow_run_id=created_run_id,
+                failure_reason=failure_reason,
+                cascade_children=True,
+                only_from=[WorkflowRunStatus.created],
+                require_job_id_unset=True,
+            ),
+            workflow_run_id=created_run_id,
+        )
+        raise SkyvernHTTPException(failure_reason, HTTPStatus.BAD_REQUEST) from e
     except (Exception, asyncio.CancelledError):
         if strict_run_id is not None:
             await fail_unclaimed_strict_workflow_run(strict_run_id)

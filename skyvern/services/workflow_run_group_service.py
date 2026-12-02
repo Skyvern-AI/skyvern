@@ -5,11 +5,11 @@ import contextvars
 import hmac
 import json
 import uuid
-from collections.abc import Coroutine, Mapping
+from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from datetime import datetime, timedelta
 from hashlib import sha256
 from http import HTTPStatus
-from typing import Any
+from typing import Any, TypeVar
 
 import structlog
 from fastapi import HTTPException
@@ -21,7 +21,11 @@ from skyvern.forge import app
 from skyvern.forge.sdk.core.permissions.permission_checker_factory import PermissionCheckerFactory
 from skyvern.forge.sdk.db.datetime_utils import naive_utc_now, to_naive_utc
 from skyvern.forge.sdk.db.enums import WorkflowRunTriggerType
-from skyvern.forge.sdk.db.repositories.workflow_run_groups import scrubbed_submission_key
+from skyvern.forge.sdk.db.repositories.workflow_run_groups import (
+    MAX_PROGRESS_DELIVERY_FAILURES,
+    scrubbed_submission_key,
+)
+from skyvern.forge.sdk.db.repositories.workflows import WorkflowCreationLockTimeout
 from skyvern.forge.sdk.executor import factory as executor_factory
 from skyvern.forge.sdk.schemas.organizations import Organization
 from skyvern.forge.sdk.workflow.models.block import (
@@ -40,6 +44,9 @@ from skyvern.forge.sdk.workflow.retry_policy import resolve_workflow_retry_polic
 from skyvern.schemas.workflow_run_groups import (
     DEFAULT_MAX_CONCURRENCY,
     IN_FLIGHT_ITEM_STATES,
+    ProgressArmResult,
+    ProgressDelivery,
+    ResumeRefusal,
     WorkflowRunGroup,
     WorkflowRunGroupCreateRequest,
     WorkflowRunGroupItem,
@@ -65,6 +72,32 @@ RECOVERY_BATCH_SIZE = 200
 RECOVERY_INTERVAL_SECONDS = 60
 _FINGERPRINT_DOMAIN = b"skyvern.workflow_run_group_submission.v1\0"
 _background_tasks: set[asyncio.Task[None]] = set()
+PROGRESS_CLAIM_LEASE = timedelta(minutes=20)
+# Fits a full 900 s consumer turn plus its persistence, and still releases a hung hook before the lease lets another
+# worker claim the same delivery.
+PROGRESS_HOOK_TIMEOUT = timedelta(minutes=18)
+MAX_PROGRESS_CONSUMERS = 10
+ProgressHook = Callable[[ProgressDelivery], Awaitable[None]]
+# Delivery is at least once, so a hook must dedupe on arm_id. Without a hook, recovery claims nothing.
+progress_hook: ProgressHook | None = None
+_progress_consumers: set[asyncio.Task[None]] = set()
+
+
+_Settled = TypeVar("_Settled")
+
+
+async def _settle(write: Awaitable[_Settled]) -> _Settled:
+    # A cancel must not cut a settlement write short, nor return before it lands.
+    task = asyncio.ensure_future(write)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await task
+        raise
+
+
+class ProgressConsumerBusy(Exception):
+    """Raised by a progress hook that cannot take the delivery now; it is redelivered without counting as a failure."""
 
 
 def submission_fingerprint(request: WorkflowRunGroupCreateRequest) -> str:
@@ -157,23 +190,7 @@ async def submit_workflow_run_group(
         organization_id=organization_id,
         version=request.version,
     )
-    if not workflow.workflow_definition.blocks:
-        raise WorkflowHasNoBlocks(workflow_permanent_id=workflow.workflow_permanent_id)
-    if reason := non_fresh_browser_reason(workflow):
-        raise SkyvernHTTPException(
-            f"Workflow version {workflow.version} cannot run as a group because it has {reason}",
-            status_code=HTTPStatus.BAD_REQUEST,
-        )
-    workflow_parameters = await app.WORKFLOW_SERVICE.get_workflow_parameters(workflow_id=workflow.workflow_id)
-    input_parameters = {parameter.key: parameter for parameter in workflow_parameters}
-    for item in request.items:
-        await app.WORKFLOW_SERVICE.validate_schedule_parameters(
-            workflow, organization, item.parameters, workflow_parameters=workflow_parameters
-        )
-        # Values are otherwise converted only when a child is created, so a mistyped one would fail mid-group.
-        for key, value in item.parameters.items():
-            if value is not None and key in input_parameters:
-                app.WORKFLOW_SERVICE._serialize_workflow_run_parameter_value(input_parameters[key], value)
+    await _validate_group_version(organization, workflow, [item.parameters for item in request.items])
 
     try:
         group = await app.DATABASE.workflow_run_groups.create_group(
@@ -205,6 +222,28 @@ async def submit_workflow_run_group(
     )
     _spawn(_advance_in_org_scope(group.workflow_run_group_id, organization_id))
     return await get_workflow_run_group(group.workflow_run_group_id, organization_id)
+
+
+async def _validate_group_version(
+    organization: Organization, workflow: Workflow, item_parameters: Sequence[Mapping[str, Any]]
+) -> None:
+    if not workflow.workflow_definition.blocks:
+        raise WorkflowHasNoBlocks(workflow_permanent_id=workflow.workflow_permanent_id)
+    if reason := non_fresh_browser_reason(workflow):
+        raise SkyvernHTTPException(
+            f"Workflow version {workflow.version} cannot run as a group because it has {reason}",
+            status_code=HTTPStatus.BAD_REQUEST,
+        )
+    workflow_parameters = await app.WORKFLOW_SERVICE.get_workflow_parameters(workflow_id=workflow.workflow_id)
+    input_parameters = {parameter.key: parameter for parameter in workflow_parameters}
+    for parameters in item_parameters:
+        await app.WORKFLOW_SERVICE.validate_schedule_parameters(
+            workflow, organization, dict(parameters), workflow_parameters=workflow_parameters
+        )
+        # Values are otherwise converted only when a child is created, so a mistyped one would fail mid-group.
+        for key, value in parameters.items():
+            if value is not None and key in input_parameters:
+                app.WORKFLOW_SERVICE._serialize_workflow_run_parameter_value(input_parameters[key], value)
 
 
 def _is_task_family_only(workflow: Workflow | None) -> bool:
@@ -266,19 +305,22 @@ async def get_workflow_run_group(workflow_run_group_id: str, organization_id: st
             [item.workflow_run_id for item in items], organization_id=organization_id
         )
     }
-    failed_child_ids = [
-        run.workflow_run_id
-        for run in children.values()
-        if run.status in (WorkflowRunStatus.failed, WorkflowRunStatus.terminated)
+    failed_children = [
+        run for run in children.values() if run.status in (WorkflowRunStatus.failed, WorkflowRunStatus.terminated)
     ]
-    task_family_only = bool(failed_child_ids) and _is_task_family_only(
-        await app.DATABASE.workflows.get_workflow(group.workflow_id, organization_id)
-    )
-    step_counts = await app.DATABASE.workflow_run_groups.count_steps(failed_child_ids) if task_family_only else {}
+    # A resume can move later children onto another version, so each child is judged by its own.
+    task_family_only_versions = {
+        workflow_id
+        for workflow_id in {run.workflow_id for run in failed_children}
+        if _is_task_family_only(await app.DATABASE.workflows.get_workflow(workflow_id, organization_id))
+    }
+    counted_ids = [run.workflow_run_id for run in failed_children if run.workflow_id in task_family_only_versions]
+    step_counts = await app.DATABASE.workflow_run_groups.count_steps(counted_ids) if counted_ids else {}
     item_responses = []
     for item in items:
         child = children.get(item.workflow_run_id)
         step_count = step_counts.get(item.workflow_run_id)
+        task_family_only = child is not None and child.workflow_id in task_family_only_versions
         item_responses.append(
             WorkflowRunGroupItemResponse(
                 key=item.item_key,
@@ -305,12 +347,125 @@ async def get_workflow_run_group(workflow_run_group_id: str, organization_id: st
     )
 
 
+def _group_not_found(workflow_run_group_id: str) -> SkyvernHTTPException:
+    return SkyvernHTTPException(
+        f"Workflow run group {workflow_run_group_id} not found", status_code=HTTPStatus.NOT_FOUND
+    )
+
+
+async def hold_workflow_run_group(workflow_run_group_id: str, organization_id: str) -> WorkflowRunGroupResponse:
+    group = await app.DATABASE.workflow_run_groups.hold_group(workflow_run_group_id, organization_id)
+    if group is None:
+        raise _group_not_found(workflow_run_group_id)
+    if group.status != WorkflowRunGroupStatus.paused:
+        raise SkyvernHTTPException(
+            f"Workflow run group {workflow_run_group_id} cannot be held because it is {group.status.value}",
+            status_code=HTTPStatus.CONFLICT,
+        )
+    return await get_workflow_run_group(workflow_run_group_id, organization_id)
+
+
+_RESUME_REFUSALS: dict[ResumeRefusal, str] = {
+    "not_paused": "the group is not held",
+    "workflow_save_in_progress": "a save of this workflow is in progress; review the saved version and resume again",
+    "rows_in_flight": "rows started before the hold are still running, and they must finish before a version change",
+    "workflow_changed": "the reviewed version changed after it was reviewed",
+    "not_latest_version": "the reviewed version is no longer the latest saved version",
+}
+
+
+def _resume_refused(workflow_run_group_id: str, version: int, refusal: ResumeRefusal) -> SkyvernHTTPException:
+    return SkyvernHTTPException(
+        f"Workflow run group {workflow_run_group_id} was not resumed on version {version}: {_RESUME_REFUSALS[refusal]}",
+        status_code=HTTPStatus.CONFLICT,
+    )
+
+
+async def resume_workflow_run_group(
+    organization: Organization,
+    workflow_run_group_id: str,
+    *,
+    version: int,
+    expected_workflow_modified_at: datetime,
+) -> WorkflowRunGroupResponse:
+    """Run the held group's remaining rows on the reviewed saved version; a refusal leaves the group held."""
+    organization_id = organization.organization_id
+    group = await app.DATABASE.workflow_run_groups.get_group(workflow_run_group_id, organization_id)
+    if group is None:
+        raise _group_not_found(workflow_run_group_id)
+    if group.status != WorkflowRunGroupStatus.paused:
+        raise _resume_refused(workflow_run_group_id, version, "not_paused")
+    workflow = await app.WORKFLOW_SERVICE.get_workflow_by_permanent_id(
+        workflow_permanent_id=group.workflow_permanent_id, organization_id=organization_id, version=version
+    )
+    items = await app.DATABASE.workflow_run_groups.get_items(workflow_run_group_id)
+    await _validate_group_version(
+        organization,
+        workflow,
+        [item.parameters for item in items if item.state == WorkflowRunGroupItemState.pending],
+    )
+    # The write rechecks that this row still has the reviewed modified_at, so what was validated is what runs.
+    try:
+        async with app.DATABASE.workflows.version_write_transaction(group.workflow_permanent_id):
+            refusal = await app.DATABASE.workflow_run_groups.resume_group(
+                workflow_run_group_id,
+                organization_id,
+                workflow_id=workflow.workflow_id,
+                expected_workflow_modified_at=expected_workflow_modified_at,
+            )
+    except WorkflowCreationLockTimeout:
+        refusal = "workflow_save_in_progress"
+    if refusal == "not_found":
+        raise _group_not_found(workflow_run_group_id)
+    if refusal is not None:
+        raise _resume_refused(workflow_run_group_id, workflow.version, refusal)
+    LOG.info(
+        "Workflow run group resumed",
+        workflow_run_group_id=workflow_run_group_id,
+        workflow_id=workflow.workflow_id,
+    )
+    _spawn(_advance_in_org_scope(workflow_run_group_id, organization_id))
+    return await get_workflow_run_group(workflow_run_group_id, organization_id)
+
+
+async def arm_workflow_run_group_progress(
+    organization_id: str,
+    consumer_key: str,
+    workflow_run_group_id: str,
+    after_more_final: int | None,
+    initiated_by_user_id: str | None,
+    initiated_by_api_key_id: str | None = None,
+) -> ProgressArmResult:
+    """Arm, or replace, this consumer's one subscription to the group, due after that many more rows are final."""
+    group = await app.DATABASE.workflow_run_groups.get_group(workflow_run_group_id, organization_id)
+    if group is None:
+        raise _group_not_found(workflow_run_group_id)
+    # A row whose child already ended but is not yet marked final would count toward N once it settles, firing early.
+    await _reconcile_in_flight(group, await app.DATABASE.workflow_run_groups.get_items(workflow_run_group_id))
+    result = await app.DATABASE.workflow_run_groups.arm_progress(
+        organization_id,
+        consumer_key,
+        workflow_run_group_id,
+        after_more_final,
+        initiated_by_user_id,
+        initiated_by_api_key_id,
+    )
+    if result is None:
+        raise _group_not_found(workflow_run_group_id)
+    if result.outcome == "out_of_range":
+        remaining = result.total_count - result.final_count
+        raise SkyvernHTTPException(
+            f"after_more_final must be from 1 to {remaining}: {result.final_count} of {result.total_count} rows "
+            "are already final",
+            status_code=HTTPStatus.BAD_REQUEST,
+        )
+    return result
+
+
 async def cancel_workflow_run_group(workflow_run_group_id: str, organization_id: str) -> WorkflowRunGroupResponse:
     group = await app.DATABASE.workflow_run_groups.request_cancel(workflow_run_group_id, organization_id)
     if group is None:
-        raise SkyvernHTTPException(
-            f"Workflow run group {workflow_run_group_id} not found", status_code=HTTPStatus.NOT_FOUND
-        )
+        raise _group_not_found(workflow_run_group_id)
     await advance_workflow_run_group(workflow_run_group_id)
     return await get_workflow_run_group(workflow_run_group_id, organization_id)
 
@@ -522,7 +677,7 @@ def _worker_may_still_be_stopping(child: WorkflowRun) -> bool:
 
 async def _reconcile_in_flight(group: WorkflowRunGroup, items: list[WorkflowRunGroupItem]) -> None:
     in_flight = [item for item in items if item.state in IN_FLIGHT_ITEM_STATES]
-    canceling = group.status != WorkflowRunGroupStatus.active
+    canceling = group.status == WorkflowRunGroupStatus.cancel_requested
     if canceling:
         in_flight += [item for item in items if item.state == WorkflowRunGroupItemState.canceled]
     if not in_flight:
@@ -545,7 +700,7 @@ async def _reconcile_in_flight(group: WorkflowRunGroup, items: list[WorkflowRunG
         if item.state == WorkflowRunGroupItemState.canceled:
             continue
         if child is not None and child.status.is_final():
-            # A canceling group starts nothing after this item, so only an active one has to wait out the settle.
+            # A canceling group starts nothing after this item; any other group has to wait out the settle.
             if not canceling and _worker_may_still_be_stopping(child):
                 continue
             finished_positions.append(item.position)
@@ -574,9 +729,9 @@ async def _reconcile_in_flight(group: WorkflowRunGroup, items: list[WorkflowRunG
         )
         if reclaimed is None:
             continue
-        if reclaimed.dispatch_attempts > MAX_DISPATCH_ATTEMPTS:
+        if reclaimed.item.dispatch_attempts > MAX_DISPATCH_ATTEMPTS:
             await _fail_item_to_start(
-                reclaimed, dispatch_token, "Workflow run dispatch kept stalling", group.organization_id
+                reclaimed.item, dispatch_token, "Workflow run dispatch kept stalling", group.organization_id
             )
             continue
         if canceling:
@@ -589,7 +744,9 @@ async def _reconcile_in_flight(group: WorkflowRunGroup, items: list[WorkflowRunG
                 dispatch_token=dispatch_token,
             )
             continue
-        await _dispatch_item(group, reclaimed, dispatch_token)
+        await _dispatch_item(
+            group.model_copy(update={"workflow_id": reclaimed.workflow_id}), reclaimed.item, dispatch_token
+        )
     if finished_positions:
         await app.DATABASE.workflow_run_groups.finish_in_flight_items_done(
             group.workflow_run_group_id, finished_positions
@@ -603,11 +760,13 @@ async def advance_workflow_run_group(workflow_run_group_id: str) -> None:
     await _reconcile_in_flight(group, await app.DATABASE.workflow_run_groups.get_items(workflow_run_group_id))
     while True:
         dispatch_token = uuid.uuid4().hex
-        item = await app.DATABASE.workflow_run_groups.claim_next_item(workflow_run_group_id, dispatch_token)
-        if item is None:
+        claimed = await app.DATABASE.workflow_run_groups.claim_next_item(workflow_run_group_id, dispatch_token)
+        if claimed is None:
             break
         # The claim alone enforces the group's bound, so keep filling free slots whatever this dispatch returned.
-        await _dispatch_item(group, item, dispatch_token)
+        await _dispatch_item(
+            group.model_copy(update={"workflow_id": claimed.workflow_id}), claimed.item, dispatch_token
+        )
     await app.DATABASE.workflow_run_groups.finish_group_if_complete(workflow_run_group_id)
 
 
@@ -657,10 +816,73 @@ async def is_workflow_run_group_child(workflow_run: WorkflowRun) -> bool:
     return item is not None
 
 
+async def _run_progress_consumer(hook: ProgressHook, delivery: ProgressDelivery) -> None:
+    repository = app.DATABASE.workflow_run_groups
+    log_fields = {
+        "organization_id": delivery.organization_id,
+        "workflow_run_group_id": delivery.workflow_run_group_id,
+        "consumer_key": delivery.consumer_key,
+    }
+    try:
+        try:
+            async with asyncio.timeout(PROGRESS_HOOK_TIMEOUT.total_seconds()):
+                async with organization_log_scope(delivery.organization_id):
+                    await hook(delivery)
+        except ProgressConsumerBusy:
+            await _settle(repository.release_progress(delivery))
+            return
+        except asyncio.CancelledError:
+            try:
+                await _settle(repository.release_progress(delivery))
+            except Exception:
+                LOG.exception("Failed to release a canceled workflow run group progress delivery", **log_fields)
+            raise
+        except Exception:
+            LOG.exception("Workflow run group progress hook failed", **log_fields)
+            if await _settle(repository.release_progress(delivery, failed=True)) == "dropped":
+                LOG.error(
+                    "Dropped a workflow run group progress subscription whose hook kept failing",
+                    failures=MAX_PROGRESS_DELIVERY_FAILURES,
+                    **log_fields,
+                )
+            return
+        await _settle(repository.ack_progress(delivery))
+    except Exception:
+        LOG.exception("Failed to settle a workflow run group progress delivery", **log_fields)
+
+
+async def _deliver_due_progress() -> None:
+    hook = progress_hook
+    if hook is None or len(_progress_consumers) >= MAX_PROGRESS_CONSUMERS:
+        return
+    claimed = await app.DATABASE.workflow_run_groups.claim_due_progress(
+        MAX_PROGRESS_CONSUMERS - len(_progress_consumers), PROGRESS_CLAIM_LEASE
+    )
+    for delivery in claimed:
+        # An overlapping sweep may have filled the slots while this one was claiming.
+        if len(_progress_consumers) >= MAX_PROGRESS_CONSUMERS:
+            await app.DATABASE.workflow_run_groups.release_progress(delivery)
+            continue
+        task = asyncio.create_task(_run_progress_consumer(hook, delivery), context=contextvars.Context())
+        _progress_consumers.add(task)
+        task.add_done_callback(_progress_consumers.discard)
+
+
+async def stop_progress_consumers() -> None:
+    consumers = list(_progress_consumers)
+    for task in consumers:
+        task.cancel()
+    await asyncio.gather(*consumers, return_exceptions=True)
+
+
 async def recover_workflow_run_groups() -> None:
     groups = await app.DATABASE.workflow_run_groups.list_unfinished_groups(RECOVERY_BATCH_SIZE)
     for workflow_run_group_id, organization_id in groups:
         await _advance_in_org_scope(workflow_run_group_id, organization_id)
+    try:
+        await _deliver_due_progress()
+    except Exception:
+        LOG.exception("Failed to deliver workflow run group progress")
 
 
 async def run_workflow_run_group_recovery_loop() -> None:

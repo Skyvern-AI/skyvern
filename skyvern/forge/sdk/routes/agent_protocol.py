@@ -198,6 +198,7 @@ from skyvern.forge.sdk.services.request_reads import capture_run_status_links, n
 from skyvern.forge.sdk.services.route_authorization import require_request_actions
 from skyvern.forge.sdk.settings_manager import SettingsManager
 from skyvern.forge.sdk.workflow.browser_profile_key import build_workflow_browser_session_storage_key_from_digest
+from skyvern.forge.sdk.workflow.definition_limits import WorkflowDefinitionLimitError, validate_identity_template_source
 from skyvern.forge.sdk.workflow.exceptions import (
     FailedToCreateWorkflow,
     FailedToUpdateWorkflow,
@@ -315,7 +316,7 @@ from skyvern.services.strict_otp_terminalization import fail_unclaimed_strict_ta
 from skyvern.utils.content_disposition import build_attachment_disposition
 from skyvern.utils.organization_slug import is_org_slug_unique_violation
 from skyvern.utils.url_validators import validate_webhook_url
-from skyvern.utils.yaml_loader import format_yaml_error, safe_load_no_dates
+from skyvern.utils.yaml_loader import format_yaml_error, safe_load_workflow_definition_no_dates
 from skyvern.webeye.actions.actions import Action
 from skyvern.webeye.real_browser_manager import runtime_supports_browser_type_selection
 
@@ -869,6 +870,33 @@ async def run_workflow(
     x_max_steps_override: Annotated[int | None, Header()] = None,
     x_user_agent: Annotated[str | None, Header()] = None,
 ) -> WorkflowRunResponse:
+    return await start_workflow_run(
+        request,
+        background_tasks,
+        workflow_run_request,
+        caller,
+        user_id,
+        template=template,
+        x_api_key=x_api_key,
+        x_max_steps_override=x_max_steps_override,
+        x_user_agent=x_user_agent,
+    )
+
+
+async def start_workflow_run(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    workflow_run_request: WorkflowRunRequest,
+    caller: org_auth_service.CallerContext,
+    user_id: str | None,
+    *,
+    template: bool = False,
+    x_api_key: str | None = None,
+    x_max_steps_override: int | None = None,
+    x_user_agent: str | None = None,
+    workflow_run_id: str | None = None,
+) -> WorkflowRunResponse:
+    """Admit and create a workflow run; a caller-chosen workflow_run_id creates the run under that id."""
     _require_unambiguous_otp_admission(request, workflow_run_request.otp_request_id)
     _require_strict_local_browser_inputs(workflow_run_request, workflow_run_request.otp_request_id)
     if workflow_run_request.webhook_url:
@@ -905,6 +933,7 @@ async def run_workflow(
                 tag_write_context=_tag_write_context_from_caller(caller),
                 created_by=user_id,
                 refuse_unusable_parameters_before_create=True,
+                workflow_run_id=workflow_run_id,
             )
         except MissingBrowserAddressError as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
@@ -1100,14 +1129,27 @@ async def bulk_cancel_runs(
         raise
 
 
-def _sanitize_workflow_yaml_mapping(parsed: Any) -> dict[str, Any]:
+def _ensure_workflow_yaml_mapping(parsed: Any) -> dict[str, Any]:
     # YAML parses a bare word, number, list or empty body to a non-dict, which the sanitizer cannot copy.
     if not isinstance(parsed, dict):
         raise HTTPException(
             status_code=422,
             detail="Invalid workflow definition. The YAML must be a mapping with a title and a workflow_definition.",
         )
+    return parsed
+
+
+def _sanitize_workflow_yaml_mapping(parsed: Any) -> dict[str, Any]:
+    parsed = _ensure_workflow_yaml_mapping(parsed)
+    ensure_workflow_validation_limits(parsed)
     return sanitize_workflow_yaml_with_references(parsed)
+
+
+def _ensure_workflow_request_limits(definition: WorkflowCreateYAMLRequest) -> None:
+    ensure_workflow_validation_limits({"workflow_definition": {"blocks": definition.workflow_definition.blocks}})
+    for source in (definition.browser_profile_key, definition.sequential_key):
+        if source:
+            validate_identity_template_source(source)
 
 
 @legacy_base_router.post(
@@ -1143,15 +1185,19 @@ async def create_workflow_legacy(
     analytics.capture("skyvern-oss-agent-workflow-create-legacy")
     raw_yaml = await request.body()
     try:
-        workflow_yaml = safe_load_no_dates(raw_yaml)
+        workflow_yaml = safe_load_workflow_definition_no_dates(raw_yaml)
     except yaml.YAMLError as exc:
         raise HTTPException(status_code=422, detail=format_yaml_error(exc))
 
     # Auto-sanitize block labels and update references for imports
-    workflow_yaml = _sanitize_workflow_yaml_mapping(workflow_yaml)
+    try:
+        workflow_yaml = _sanitize_workflow_yaml_mapping(workflow_yaml)
+    except (WorkflowDefinitionLimitError, WorkflowValidationTooComplex) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     try:
         workflow_create_request = WorkflowCreateYAMLRequest.model_validate(workflow_yaml)
+        _ensure_workflow_request_limits(workflow_create_request)
         # Override folder_id if provided as query parameter
         if folder_id is not None:
             workflow_create_request.folder_id = folder_id
@@ -1183,6 +1229,8 @@ async def create_workflow_legacy(
         return mask_workflow_for_api(workflow)
     except WorkflowDefinitionValidationException as e:
         raise e
+    except (WorkflowDefinitionLimitError, WorkflowValidationTooComplex) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except (HTTPException, SkyvernHTTPException, ValidationError) as e:
         raise e
     except Exception as e:
@@ -1360,7 +1408,7 @@ async def create_workflow(
     build_source = workflow_build_source_from_user_agent(x_user_agent)
     try:
         if data.yaml_definition:
-            workflow_json_from_yaml = safe_load_no_dates(data.yaml_definition)
+            workflow_json_from_yaml = safe_load_workflow_definition_no_dates(data.yaml_definition)
             # Auto-sanitize block labels and update references for imports
             workflow_json_from_yaml = _sanitize_workflow_yaml_mapping(workflow_json_from_yaml)
             workflow_definition = WorkflowCreateYAMLRequest.model_validate(workflow_json_from_yaml)
@@ -1371,6 +1419,7 @@ async def create_workflow(
                 status_code=422,
                 detail="Invalid workflow definition. Workflow should be provided in either yaml or json format.",
             )
+        _ensure_workflow_request_limits(workflow_definition)
         # Override folder_id if provided as query parameter
         if folder_id is not None:
             workflow_definition.folder_id = folder_id
@@ -1431,6 +1480,8 @@ async def create_workflow(
         return mask_workflow_for_api(workflow)
     except yaml.YAMLError as exc:
         raise HTTPException(status_code=422, detail=format_yaml_error(exc))
+    except (WorkflowDefinitionLimitError, WorkflowValidationTooComplex) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except WorkflowCreationLockTimeout as exc:
         raise HTTPException(
             status_code=http_status.HTTP_409_CONFLICT,
@@ -1767,13 +1818,19 @@ async def update_workflow_legacy(
     # validate the workflow
     raw_yaml = await request.body()
     try:
-        workflow_yaml = safe_load_no_dates(raw_yaml)
+        workflow_yaml = safe_load_workflow_definition_no_dates(raw_yaml)
     except yaml.YAMLError as exc:
         log_save_rejected(exc)
         raise HTTPException(status_code=422, detail=format_yaml_error(exc))
 
     try:
+        workflow_yaml = _ensure_workflow_yaml_mapping(workflow_yaml)
+        ensure_workflow_validation_limits(workflow_yaml)
         workflow_create_request = WorkflowCreateYAMLRequest.model_validate(workflow_yaml)
+        _ensure_workflow_request_limits(workflow_create_request)
+    except (WorkflowDefinitionLimitError, WorkflowValidationTooComplex) as exc:
+        log_save_rejected(exc)
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except ValidationError as e:
         log_save_rejected(e)
         raise
@@ -1878,7 +1935,7 @@ async def update_workflow(
     analytics.capture("skyvern-oss-agent-workflow-update")
     try:
         if data.yaml_definition:
-            workflow_json_from_yaml = safe_load_no_dates(data.yaml_definition)
+            workflow_json_from_yaml = safe_load_workflow_definition_no_dates(data.yaml_definition)
             # Auto-sanitize block labels and update references for imports
             workflow_json_from_yaml = _sanitize_workflow_yaml_mapping(workflow_json_from_yaml)
             workflow_definition = WorkflowCreateYAMLRequest.model_validate(workflow_json_from_yaml)
@@ -1889,6 +1946,7 @@ async def update_workflow(
                 status_code=422,
                 detail="Invalid workflow definition. Workflow should be provided in either yaml or json format.",
             )
+        _ensure_workflow_request_limits(workflow_definition)
         await _authorize_definition_references(workflow_definition)
         workflow, changed_fields = await app.WORKFLOW_SERVICE.create_workflow_from_request(
             organization=current_org,
@@ -1901,6 +1959,8 @@ async def update_workflow(
         )
     except yaml.YAMLError as exc:
         raise HTTPException(status_code=422, detail=format_yaml_error(exc))
+    except (WorkflowDefinitionLimitError, WorkflowValidationTooComplex) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except WorkflowDefinitionValidationException as e:
         raise e
     except (HTTPException, SkyvernHTTPException, ValidationError) as e:
