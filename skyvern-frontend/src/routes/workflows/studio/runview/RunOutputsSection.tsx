@@ -8,7 +8,12 @@ import { OverviewCodeBlock } from "./OverviewCodeBlock";
 import { OverviewField } from "./OverviewField";
 import { RunFieldValue } from "./RunFieldValue";
 
-export type RunOutputFile = { url: string; filename: string };
+export type RunOutputFile = {
+  url: string;
+  filename: string;
+  refreshHref?: () => Promise<string | null>;
+  retryOnly?: boolean;
+};
 export type RunOutputError = Record<string, unknown>;
 
 type RunOutputsSectionProps = {
@@ -177,19 +182,47 @@ export function RunOutputsSection({
             Downloaded files
           </span>
           <div className="flex flex-col gap-1">
-            {files.map((file) => (
-              <ArtifactDownloadLink
-                key={file.url}
-                href={file.url}
-                title={file.url}
-                aria-label={`Download ${file.filename}`}
-                className="group flex items-center gap-2.5 rounded-md border border-border bg-slate-elevation2 px-3 py-2 text-sm text-foreground transition-colors hover:bg-slate-elevation3"
-              >
-                <FileIcon className="size-4 shrink-0 text-muted-foreground" />
-                <span className="min-w-0 flex-1 truncate">{file.filename}</span>
-                <DownloadIcon className="size-4 shrink-0 text-muted-foreground transition-colors group-hover:text-foreground" />
-              </ArtifactDownloadLink>
-            ))}
+            {files.map((file) => {
+              const className =
+                "group flex items-center gap-2.5 rounded-md border border-border bg-slate-elevation2 px-3 py-2 text-sm text-foreground transition-colors hover:bg-slate-elevation3";
+              const content = (
+                <>
+                  <FileIcon className="size-4 shrink-0 text-muted-foreground" />
+                  <span className="min-w-0 flex-1 truncate text-left">
+                    {file.filename}
+                  </span>
+                  <DownloadIcon className="size-4 shrink-0 text-muted-foreground transition-colors group-hover:text-foreground" />
+                </>
+              );
+              return file.retryOnly ? (
+                <button
+                  key={file.url}
+                  type="button"
+                  aria-label={`Retry download for ${file.filename}`}
+                  className={className}
+                  onClick={() => {
+                    void file.refreshHref?.().then((url) => {
+                      if (url !== null) {
+                        window.location.assign(url);
+                      }
+                    });
+                  }}
+                >
+                  {content}
+                </button>
+              ) : (
+                <ArtifactDownloadLink
+                  key={file.url}
+                  href={file.url}
+                  refreshHref={file.refreshHref}
+                  title={file.url}
+                  aria-label={`Download ${file.filename}`}
+                  className={className}
+                >
+                  {content}
+                </ArtifactDownloadLink>
+              );
+            })}
           </div>
         </div>
       ) : null}
