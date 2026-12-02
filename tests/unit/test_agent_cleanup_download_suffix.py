@@ -6,7 +6,7 @@ import io
 import os
 import time
 import zipfile
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -945,7 +945,8 @@ async def test_cleanup_task_settles_browser_download_before_finalize_and_save(tm
         task.failure_reason = "The browser action failed."
         task.errors = []
     if standalone:
-        task.started_at = task.finished_at
+        # Linux stamps file mtimes from a coarse clock that can trail datetime.now() by a timer tick.
+        task.started_at = task.finished_at - timedelta(minutes=1)
     if case == "prior_block":
         local_file.write_text(report)
     baseline = {
