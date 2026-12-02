@@ -87,6 +87,7 @@ RECOVERY_MARKER_HEADER = "x-skyvern-recovery-marker"
 CDP_DOWNLOAD_HTTP_SINK_KIND = "browser.download.http"
 
 _DETACHED_DISABLE_TASKS: set[asyncio.Task[None]] = set()
+_SETTLING_STREAM_SENDS: set[asyncio.Future[Any]] = set()
 
 
 def _own_detached_task(task: asyncio.Task[None], *, event: str, phase: str | None = None) -> None:
@@ -4311,6 +4312,16 @@ class CDPDownloadInterceptor:
         ):
             raise _DownloadScopeInvalidated
 
+        async def send_settled(method: str, params: dict[str, Any]) -> dict[str, Any]:
+            # A disconnect cancels a pending stream command just as it rejects the reply, and Playwright leaves a reply
+            # unretrieved when the cancel lands right after it, so the send runs in a task nothing cancels and a cancel
+            # only ends this wait. Shield stops observing that task once cancelled, so the callback retrieves it.
+            sending = asyncio.ensure_future(cdp_session.send(method, params))
+            _SETTLING_STREAM_SENDS.add(sending)
+            sending.add_done_callback(_SETTLING_STREAM_SENDS.discard)
+            sending.add_done_callback(lambda done: done.cancelled() or done.exception())
+            return await asyncio.shield(sending)
+
         async def send_stream_command(method: str, params: dict[str, Any]) -> dict[str, Any]:
             if not self._artifact_scope_is_active(artifact_scope_generation):
                 raise _DownloadScopeInvalidated
@@ -4319,7 +4330,7 @@ class CDPDownloadInterceptor:
                     raise _DownloadScopeInvalidated
                 admission.stream_taken = True
             self._check_response_admission(admission)
-            return await cdp_session.send(method, params)
+            return await send_settled(method, params)
 
         try:
             result = await asyncio.wait_for(
@@ -4348,7 +4359,7 @@ class CDPDownloadInterceptor:
                 if admission is not None and not admission.owner.browser.is_connected():
                     return
                 await asyncio.wait_for(
-                    cancellable_driver_call(lambda: cdp_session.send("IO.close", {"handle": stream_handle})),
+                    cancellable_driver_call(lambda: send_settled("IO.close", {"handle": stream_handle})),
                     timeout=STREAM_IO_READ_TIMEOUT_SECONDS,
                 )
             except Exception:
