@@ -303,7 +303,7 @@ Trial credits don't reset and end with the trial. Click **Subscribe** on the Hob
 
 ### Extra credits and payment
 
-On a paid plan, **Buy Extra Credits** lets you top up with a one-time purchase (\$10, \$25, \$50, \$100 or a custom amount). Some plans also offer monthly add-on credit packs under **Add more credits**. Click **Manage Payment Methods** to update your card, see invoices and change billing details. During a trial, **Payment Method** shows your saved card and the same **Manage Payment Methods** button. To delete the card during or after a trial, open the **...** menu next to it and choose **Remove card**. The menu appears only when nothing is left to charge: you have no paid plan, Settings → Billing does not say that you move to a plan on a date, and no invoice is unpaid. If it does say that, choose **Cancel trial** there first; you keep the trial until day 14 and are not charged. Resuming a trial needs a card on file.
+On a paid plan, **Buy Extra Credits** lets you top up with a one-time purchase (\$10, \$25, \$50, \$100 or a custom amount). Each one-time purchase also gets its own invoice. Some plans also offer monthly add-on credit packs under **Add more credits**. Click **Manage Payment Methods** to update your card, see invoices and change billing details. During a trial, **Payment Method** shows your saved card and the same **Manage Payment Methods** button. To delete the card during or after a trial, open the **...** menu next to it and choose **Remove card**. The menu appears only when nothing is left to charge: you have no paid plan, Settings → Billing does not say that you move to a plan on a date, and no invoice is unpaid. If it does say that, choose **Cancel trial** there first; you keep the trial until day 14 and are not charged. Resuming a trial needs a card on file.
 
 ### Runs refused for credits
 
@@ -382,7 +382,7 @@ Use a signed-in session, a role granted `audit.export`, or your organization API
 - `GET /v1/audit-events/export` exports changes.
 - `GET /v1/audit-events/runs/export` exports runs.
 
-Both return JSON by default, or CSV with `format=csv`, newest first. The default window is the last 90 days. Both endpoints clamp an earlier `since` to the 90-day cutoff; a range entirely before it returns no rows. Change events are purged after 90 days, so export them before they age out. Set timezone-aware `since` and `until` to filter by time; the changes endpoint also accepts `actor_user_id`, `action` and `resource_type`.
+Both return JSON by default, or CSV with `format=csv`, newest first. The default window is the last 90 days. Both endpoints clamp an earlier `since` to the 90-day cutoff; a range entirely before it returns no rows. Change events are purged after 90 days, so export them before they age out. Set timezone-aware `since` and `until` to filter by time; the changes endpoint also accepts `actor_user_id`, `action` and `resource_type`. In the runs export, a run started by Ember reads `Ember` in the CSV `created_by` column; JSON keeps the stored `copilot` value.
 
 Pages default to 100 rows and contain at most 500 (`limit`). For the next page, pass the JSON `next` value or CSV `X-Next-Cursor` header as `cursor`. Keep the same filters and time bounds while paging.
 
