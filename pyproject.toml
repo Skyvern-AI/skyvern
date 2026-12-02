@@ -17,6 +17,9 @@ dependencies = [
     "click>=8.4.2,<9",
     "httpx[socks]>=0.27.0",
     "rich>=13.7.0,<14",
+    # `skyvern setup` parses JSON5 and YAML client configs.
+    "json5>=0.15.0,<1",
+    "pyyaml>=6.0.1,<7",
 ]
 
 [project.optional-dependencies]
