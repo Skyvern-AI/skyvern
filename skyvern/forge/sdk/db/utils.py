@@ -611,6 +611,9 @@ async def convert_to_organization_auth_token(
             token_type=OrganizationAuthTokenType(org_auth_token.token_type),
             credential=credential,
             valid=org_auth_token.valid,
+            expires_at=org_auth_token.expires_at,
+            last_used_at=org_auth_token.last_used_at,
+            key_lookup_digest=org_auth_token.key_lookup_digest,
             created_at=org_auth_token.created_at,
             modified_at=org_auth_token.modified_at,
         )
@@ -622,6 +625,9 @@ async def convert_to_organization_auth_token(
             token_type=OrganizationAuthTokenType(org_auth_token.token_type),
             credential=credential,
             valid=org_auth_token.valid,
+            expires_at=org_auth_token.expires_at,
+            last_used_at=org_auth_token.last_used_at,
+            key_lookup_digest=org_auth_token.key_lookup_digest,
             created_at=org_auth_token.created_at,
             modified_at=org_auth_token.modified_at,
         )
@@ -633,6 +639,9 @@ async def convert_to_organization_auth_token(
             token_type=OrganizationAuthTokenType(org_auth_token.token_type),
             credential=credential,
             valid=org_auth_token.valid,
+            expires_at=org_auth_token.expires_at,
+            last_used_at=org_auth_token.last_used_at,
+            key_lookup_digest=org_auth_token.key_lookup_digest,
             created_at=org_auth_token.created_at,
             modified_at=org_auth_token.modified_at,
         )
@@ -643,6 +652,9 @@ async def convert_to_organization_auth_token(
             token_type=OrganizationAuthTokenType(org_auth_token.token_type),
             token=token,
             valid=org_auth_token.valid,
+            expires_at=org_auth_token.expires_at,
+            last_used_at=org_auth_token.last_used_at,
+            key_lookup_digest=org_auth_token.key_lookup_digest,
             created_at=org_auth_token.created_at,
             modified_at=org_auth_token.modified_at,
         )

@@ -262,6 +262,15 @@ class OrganizationModel(Base):
 
 class OrganizationAuthTokenModel(Base):
     __tablename__ = "organization_auth_tokens"
+    __table_args__ = (
+        Index(
+            "uq_organization_auth_tokens_key_lookup_digest",
+            "key_lookup_digest",
+            unique=True,
+            postgresql_where=text("valid AND key_lookup_digest IS NOT NULL"),
+            sqlite_where=text("valid AND key_lookup_digest IS NOT NULL"),
+        ),
+    )
 
     id = Column(
         String,
@@ -276,6 +285,9 @@ class OrganizationAuthTokenModel(Base):
     encrypted_token = Column(String, index=True, nullable=True)
     encrypted_method = Column(String, nullable=True)
     valid = Column(Boolean, nullable=False, default=True)
+    expires_at = Column(DateTime, nullable=True)
+    last_used_at = Column(DateTime, nullable=True)
+    key_lookup_digest = Column(String, nullable=True)
 
     created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
     modified_at = Column(
