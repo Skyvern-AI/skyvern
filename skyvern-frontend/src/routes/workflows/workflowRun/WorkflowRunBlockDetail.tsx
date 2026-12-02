@@ -1,10 +1,14 @@
 import type {
   ActionsApiResponse,
+  DownloadedFileInfo,
   WorkflowRunStatusApiResponseWithWorkflow,
 } from "@/api/types";
-import { useMemo } from "react";
+import { useContext, useMemo } from "react";
 import { FileIcon } from "@radix-ui/react-icons";
 import { ArtifactDownloadLink } from "@/components/ArtifactDownloadLink";
+import { artifactIdFromContentUrl, freshArtifactUrl } from "@/api/artifactUrls";
+import { useCredentialGetter } from "@/hooks/useCredentialGetter";
+import CloudContext from "@/store/CloudContext";
 import {
   classifyUse,
   codeBlockUses,
@@ -27,8 +31,13 @@ import {
   type WorkflowRunTimelineItem,
 } from "../types/workflowRunTypes";
 import {
+  filenameForDownloadedFileUrl,
   getBlockDownloadedFileUrls,
-  pickDownloadedFileFilename,
+  isLegacyS3DownloadUrl,
+  isRunDownloadFallbackUrl,
+  matchingRunDownloadUrl,
+  runDownloadRefresh,
+  unexpiredRunDownloadUrl,
 } from "./blockDownloadedFiles";
 import type { WorkflowRunOverviewActiveElement } from "./WorkflowRunOverview";
 import {
@@ -85,26 +94,101 @@ function BlockDownloadedFiles({
   block: WorkflowRunBlock;
   workflowRunId: string | undefined;
 }) {
-  const { data: workflowRun } = useWorkflowRunWithWorkflowQuery({
-    workflowRunId,
-  });
+  const isCloud = useContext(CloudContext);
+  const credentialGetter = useCredentialGetter();
+  const { data: workflowRun, refetch: refetchRun } =
+    useWorkflowRunWithWorkflowQuery({
+      workflowRunId,
+    });
   const files = useMemo(() => {
     const freshUrls = workflowRun?.downloaded_file_urls ?? [];
     const urls = getBlockDownloadedFileUrls(block.output, freshUrls);
     if (urls.length === 0) {
       return [];
     }
-    const filenameByUrl = new Map<string, string>();
-    for (const file of workflowRun?.downloaded_files ?? []) {
-      if (file.filename) {
-        filenameByUrl.set(file.url, file.filename);
+    const originalUrls = getBlockDownloadedFileUrls(block.output, []);
+    const storedFiles = new Map<string, DownloadedFileInfo>();
+    if (
+      isRecord(block.output) &&
+      Array.isArray(block.output.downloaded_files)
+    ) {
+      for (const entry of block.output.downloaded_files as unknown[]) {
+        if (isRecord(entry) && typeof entry.url === "string") {
+          storedFiles.set(entry.url, {
+            url: entry.url,
+            filename:
+              typeof entry.filename === "string" ? entry.filename : null,
+            checksum:
+              typeof entry.checksum === "string" ? entry.checksum : null,
+            file_size:
+              typeof entry.file_size === "number" ? entry.file_size : null,
+            modified_at:
+              typeof entry.modified_at === "string" ? entry.modified_at : null,
+            artifact_id:
+              typeof entry.artifact_id === "string" ? entry.artifact_id : null,
+          });
+        }
       }
     }
-    return urls.map((url) => ({
-      url,
-      filename: pickDownloadedFileFilename(url, filenameByUrl),
-    }));
-  }, [block.output, workflowRun]);
+    const names = new Map<string, string>();
+    if (isRecord(block.output) && Array.isArray(block.output.files)) {
+      for (const entry of block.output.files as unknown[]) {
+        if (
+          isRecord(entry) &&
+          typeof entry.url === "string" &&
+          typeof entry.filename === "string"
+        ) {
+          names.set(entry.url, entry.filename);
+        }
+      }
+    }
+    const currentFiles = workflowRun?.downloaded_files ?? [];
+    const runFiles = new Map(currentFiles.map((file) => [file.url, file]));
+    return urls.map((url, index) => {
+      const originalUrl = originalUrls[index] ?? url;
+      const storedFile = storedFiles.get(originalUrl);
+      const file = storedFile ?? runFiles.get(url);
+      const fallback = isRunDownloadFallbackUrl(url);
+      const legacy = isCloud && isLegacyS3DownloadUrl(url);
+      const match =
+        fallback || legacy ? matchingRunDownloadUrl(file, currentFiles) : null;
+      const matchArtifactId = artifactIdFromContentUrl(match);
+      const href = fallback
+        ? (unexpiredRunDownloadUrl(match) ?? unexpiredRunDownloadUrl(url))
+        : (matchArtifactId &&
+            (matchArtifactId.startsWith("a_")
+              ? match
+              : unexpiredRunDownloadUrl(match))) ||
+          url;
+      const refreshUrl =
+        legacy && match && isRunDownloadFallbackUrl(match)
+          ? match
+          : (href ?? url);
+      return {
+        key: originalUrl,
+        href,
+        filename:
+          (href && runFiles.get(href)?.filename) ||
+          file?.filename ||
+          names.get(originalUrl) ||
+          filenameForDownloadedFileUrl(url),
+        refreshHref: runDownloadRefresh(refreshUrl, file, refetchRun, (saved) =>
+          freshArtifactUrl(
+            credentialGetter,
+            saved,
+            block.workflow_run_block_id,
+          ),
+        ),
+      };
+    });
+  }, [
+    block.output,
+    block.workflow_run_block_id,
+    workflowRun,
+    refetchRun,
+    isCloud,
+    credentialGetter,
+  ]);
 
   if (files.length === 0) {
     return null;
@@ -118,17 +202,43 @@ function BlockDownloadedFiles({
       <div className="flex flex-col gap-2">
         {files.map((file) => (
           <div
-            key={file.url}
-            title={file.url}
+            key={file.key}
+            title={file.href ?? file.filename}
             className="flex items-center gap-2 text-sm"
           >
             <FileIcon className="size-4 shrink-0 text-muted-foreground" />
-            <ArtifactDownloadLink
-              href={file.url}
-              className="truncate underline underline-offset-4"
-            >
-              {file.filename}
-            </ArtifactDownloadLink>
+            {file.href ? (
+              <ArtifactDownloadLink
+                href={file.href}
+                refreshHref={file.refreshHref}
+                className="truncate underline underline-offset-4"
+              >
+                {file.filename}
+              </ArtifactDownloadLink>
+            ) : file.refreshHref ? (
+              <button
+                type="button"
+                aria-label={`Refresh download for ${file.filename}`}
+                className="truncate underline underline-offset-4"
+                onClick={(event) => {
+                  if (
+                    event.ctrlKey ||
+                    event.metaKey ||
+                    event.shiftKey ||
+                    event.altKey
+                  ) {
+                    return;
+                  }
+                  void file.refreshHref?.().then((href) => {
+                    if (href) {
+                      window.location.assign(href);
+                    }
+                  });
+                }}
+              >
+                {file.filename}
+              </button>
+            ) : null}
           </div>
         ))}
       </div>
