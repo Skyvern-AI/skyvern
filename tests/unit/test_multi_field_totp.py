@@ -6891,7 +6891,7 @@ class _OtpSite:
         )
         monkeypatch.setattr(
             otp_service.app.DATABASE.organizations,
-            "get_valid_org_auth_token",
+            "get_webhook_signing_api_key",
             AsyncMock(return_value=SimpleNamespace(token="token")),
         )
         monkeypatch.setattr(agent_module.app.DATABASE.workflow_runs, "get_workflow_run", AsyncMock(return_value=None))

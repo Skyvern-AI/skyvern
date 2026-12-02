@@ -141,7 +141,7 @@ def webhook_service(monkeypatch: pytest.MonkeyPatch) -> tuple[WorkflowService, A
     )
     monkeypatch.setattr(
         service_module.app.DATABASE.organizations,
-        "get_valid_org_auth_token",
+        "get_webhook_signing_api_key",
         AsyncMock(return_value=SimpleNamespace(token="api-key")),
     )
     monkeypatch.setattr(service_module.app.DATABASE.workflow_runs, "update_workflow_run", update_run)
@@ -216,19 +216,20 @@ async def test_prepare_workflow_webhook_builds_request_without_delivery(
         parameters={},
         extra_http_headers={"X-Api-Key": "synthetic-header-value", "X-Route": "{{ route }}"},
     )
-    signed: list[dict] = []
+    signed: list[tuple[dict, str]] = []
     monkeypatch.setattr(
         service_module,
         "generate_skyvern_webhook_signature",
         lambda payload, api_key: (
-            signed.append(payload)
+            signed.append((payload, api_key))
             or SimpleNamespace(headers={"x-skyvern-signature": "sig"}, signed_payload='{"signed":true}')
         ),
     )
 
-    webhook = await svc.prepare_workflow_webhook(_workflow_run())
+    webhook = await svc.prepare_workflow_webhook(_workflow_run(), api_key="named-runtime-key")
 
-    (payload,) = signed
+    ((payload, signing_key),) = signed
+    assert signing_key == "named-runtime-key"
     assert payload["extra_http_headers"] == {"X-Api-Key": "***", "X-Route": "{{ route }}"}
     assert webhook is not None
     assert webhook.workflow_id == "w_abc"
@@ -1866,7 +1867,7 @@ async def test_webhook_producer_to_projection(
     monkeypatch.setattr(service_module.app.DATABASE, "workflow_run_attempts", repository)
     if delivery == "no_signing_key":
         monkeypatch.setattr(
-            service_module.app.DATABASE.organizations, "get_valid_org_auth_token", AsyncMock(return_value=None)
+            service_module.app.DATABASE.organizations, "get_webhook_signing_api_key", AsyncMock(return_value=None)
         )
     deliver = AsyncMock(return_value=_response(400 if delivery == "rejected" else 200))
     monkeypatch.setattr(service_module.app.AGENT_FUNCTION, "deliver_webhook", deliver)
@@ -2201,9 +2202,12 @@ async def test_webhook_claim_requires_successful_delivery(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("later_attempt_delivered", ["final", "interim", None])
-async def test_interim_recovery_skips_delivery_once_a_later_attempt_finished(
-    monkeypatch: pytest.MonkeyPatch, later_attempt_delivered: str | None
+async def test_interim_recovery_skips_later_delivery_and_preserves_the_expired_default_signer(
+    webhook_service: tuple[WorkflowService, AsyncMock, AsyncMock],
+    monkeypatch: pytest.MonkeyPatch,
+    later_attempt_delivered: str | None,
 ) -> None:
+    svc, _build_response, _update_run = webhook_service
     run = SimpleNamespace(workflow_run_id="wr_1", organization_id="o_1")
     monkeypatch.setattr(service_module.app.DATABASE.workflow_runs, "get_workflow_run", AsyncMock(return_value=run))
     monkeypatch.setattr(
@@ -2223,8 +2227,37 @@ async def test_interim_recovery_skips_delivery_once_a_later_attempt_finished(
     monkeypatch.setattr(service_module.app.DATABASE.workflow_run_attempts, "get_attempts", AsyncMock(return_value=rows))
     claim = AsyncMock(return_value=True)
     monkeypatch.setattr(service_module.app.DATABASE.workflow_run_attempts, "claim_attempt_webhook", claim)
-    monkeypatch.setattr(service_module, "_get_recovery_api_key", AsyncMock(return_value="token"))
-    release = AsyncMock(return_value="released")
+    monkeypatch.setattr(
+        service_module.app.AGENT_FUNCTION,
+        "resolve_org_api_key",
+        AsyncMock(return_value="unexpired-named-auth-key"),
+    )
+    monkeypatch.setattr(
+        service_module.app.DATABASE.organizations,
+        "get_webhook_signing_api_key",
+        AsyncMock(
+            return_value=SimpleNamespace(
+                token="expired-default-signing-key",
+                expires_at=datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=1),
+            )
+        ),
+    )
+    signing_keys: list[str] = []
+    monkeypatch.setattr(
+        service_module,
+        "generate_skyvern_webhook_signature",
+        lambda payload, api_key: (
+            signing_keys.append(api_key)
+            or SimpleNamespace(headers={"x-skyvern-signature": "sig"}, signed_payload='{"signed":true}')
+        ),
+    )
+
+    async def release_effect(*_args: object, **kwargs: object) -> str:
+        webhook = await svc.prepare_workflow_webhook(_workflow_run(), api_key=kwargs.get("api_key"))
+        assert webhook is not None
+        return "released"
+
+    release = AsyncMock(side_effect=release_effect)
     monkeypatch.setattr(service_module.app.WORKFLOW_SERVICE, "_run_terminal_side_effects_with_retries", release)
     pending = SimpleNamespace(
         workflow_run_id="wr_1",
@@ -2240,7 +2273,8 @@ async def test_interim_recovery_skips_delivery_once_a_later_attempt_finished(
         release.assert_not_awaited()
         claim.assert_awaited_once_with("wr_1", 1, "interim")
     else:
-        release.assert_awaited_once()
+        release.assert_awaited_once_with(run, service_module.RetryDecision(True, 1, 0, True, "matched"))
+        assert signing_keys == ["expired-default-signing-key"]
         claim.assert_not_awaited()
 
 
