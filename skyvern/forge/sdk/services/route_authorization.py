@@ -283,7 +283,6 @@ ROUTE_ACTIONS: Mapping[str, str] = {
     "skyvern.forge.sdk.routes.twilio_integration.register_manual_phone_number": "twilio.execute",
     "skyvern.forge.sdk.routes.ui_session.create_ui_session_token": "ui_session.create",
     "skyvern.forge.sdk.routes.webhooks.preview_webhook_replay": "webhook.read",
-    "skyvern.forge.sdk.routes.webhooks.test_webhook": "webhook.test",
     "skyvern.forge.sdk.routes.webhooks.trigger_webhook_replay": "webhook.trigger",
     "skyvern.forge.sdk.routes.ember.list_ember_chats": EMBER_READ_ACTION,
     "skyvern.forge.sdk.routes.ember.ember_apply_proposed_workflow": "workflow.update",

@@ -1,20 +1,4 @@
-from typing import Literal
-
 from pydantic import BaseModel, Field
-
-
-class TestWebhookRequest(BaseModel):
-    webhook_url: str = Field(..., description="The webhook URL to test")
-    run_type: Literal["task", "workflow_run"] = Field(..., description="Type of run to simulate")
-    run_id: str | None = Field(None, description="Optional run ID to include in the sample payload")
-
-
-class TestWebhookResponse(BaseModel):
-    status_code: int | None = Field(None, description="HTTP status code from the webhook receiver")
-    latency_ms: int = Field(..., description="Round-trip time in milliseconds")
-    response_body: str = Field(..., description="First 2KB of the response body")
-    headers_sent: dict[str, str] = Field(..., description="Headers sent with the webhook request")
-    error: str | None = Field(None, description="Error message if the request failed")
 
 
 class RunWebhookPreviewResponse(BaseModel):
@@ -48,5 +32,5 @@ class RunWebhookReplayResponse(BaseModel):
     headers: dict[str, str] = Field(..., description="Signed headers that were generated for the replay attempt")
     status_code: int | None = Field(None, description="HTTP status code returned by the webhook receiver, if available")
     latency_ms: int | None = Field(None, description="Round-trip latency in milliseconds for the replay attempt")
-    response_body: str | None = Field(None, description="Body returned by the webhook receiver (truncated to 2KB)")
+    response_body: str | None = Field(None, description="Always null; the receiver's response body is not returned")
     error: str | None = Field(None, description="Error message if the replay attempt failed")

@@ -922,6 +922,8 @@ export type WorkflowApiResponse = {
   import_error: string | null;
   created_by?: string | null;
   edited_by?: string | null;
+  viewer_has_saved?: boolean | null;
+  saved_by_another_person?: boolean | null;
   original_created_by?: string | null;
   original_created_at?: string | null;
   copilot_authored?: boolean | null;

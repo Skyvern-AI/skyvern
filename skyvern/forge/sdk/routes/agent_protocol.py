@@ -184,8 +184,10 @@ from skyvern.forge.sdk.services.browser_session_redaction import (
     redact_browser_session_addresses,
 )
 from skyvern.forge.sdk.services.request_principal import (
+    INTERACTIVE_HUMAN_AUTH_KINDS,
     RequestPrincipal,
     get_request_principal,
+    human_user_id,
     reject_non_admin_api_key_secret_access,
 )
 from skyvern.forge.sdk.services.request_reads import capture_run_status_links, note_artifact_reads
@@ -203,6 +205,7 @@ from skyvern.forge.sdk.workflow.models.parameter import CredentialParameter, Wor
 from skyvern.forge.sdk.workflow.models.tags import CallerType, TagSource, TagWriteContext
 from skyvern.forge.sdk.workflow.models.validators import is_reserved_tag_key
 from skyvern.forge.sdk.workflow.models.workflow import (
+    WORKFLOW_HUMAN_SAVE,
     RunWorkflowResponse,
     Workflow,
     WorkflowRequestBody,
@@ -210,6 +213,7 @@ from skyvern.forge.sdk.workflow.models.workflow import (
     WorkflowRunResponseBase,
     WorkflowRunStatus,
     WorkflowRunWithWorkflowResponse,
+    viewer_saved_workflow,
     workflow_run_status_for_reads,
 )
 from skyvern.forge.sdk.workflow.retry_policy import is_retry_pending
@@ -6859,6 +6863,19 @@ async def get_workflow(
         version=version,
     )
     if not template:
+        principal = get_request_principal()
+        viewer_id = human_user_id(principal, current_org.organization_id)
+        if principal and principal.auth_kind in INTERACTIVE_HUMAN_AUTH_KINDS and viewer_id:
+            marker = workflow.requested_by
+            workflow.viewer_has_saved = viewer_saved_workflow(
+                marker, workflow.edited_for, workflow.edited_by, viewer_id
+            )
+            workflow.saved_by_another_person = bool(
+                marker
+                and marker.startswith(WORKFLOW_HUMAN_SAVE)
+                and marker[len(WORKFLOW_HUMAN_SAVE) :]
+                and marker != f"{WORKFLOW_HUMAN_SAVE}{viewer_id}"
+            )
 
         async def _is_copilot_authored() -> bool:
             if EMBER_RUN_CREATOR in (workflow.created_by, workflow.edited_by):

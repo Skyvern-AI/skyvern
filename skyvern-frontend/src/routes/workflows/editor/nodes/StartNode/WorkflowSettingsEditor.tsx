@@ -31,7 +31,6 @@ import { KeyValueInput } from "@/components/KeyValueInput";
 import { ModelSelector } from "@/components/ModelSelector";
 import { getModelDisplayLabel } from "@/components/modelLabels";
 import { ProxySelector } from "@/components/ProxySelector";
-import { TestWebhookDialog } from "@/components/TestWebhookDialog";
 import { WorkflowBlockInputTextarea } from "@/components/WorkflowBlockInputTextarea";
 import {
   Dialog,
@@ -729,33 +728,15 @@ function WorkflowSettingsEditorBody({
               <Label>Webhook Callback URL</Label>
               <HelpTooltip content="The URL of a webhook endpoint to send the agent results" />
             </div>
-            <div className="flex flex-col gap-2">
-              <Input
-                className="w-full"
-                value={localWebhookUrl}
-                placeholder="https://"
-                onChange={(event) => {
-                  setLocalWebhookUrl(event.target.value);
-                  update({ webhookCallbackUrl: event.target.value });
-                }}
-              />
-              <TestWebhookDialog
-                runType="workflow_run"
-                runId={null}
-                initialWebhookUrl={localWebhookUrl || undefined}
-                autoRunOnOpen={false}
-                trigger={
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    className="self-start"
-                    disabled={!localWebhookUrl}
-                  >
-                    Test Webhook
-                  </Button>
-                }
-              />
-            </div>
+            <Input
+              className="w-full"
+              value={localWebhookUrl}
+              placeholder="https://"
+              onChange={(event) => {
+                setLocalWebhookUrl(event.target.value);
+                update({ webhookCallbackUrl: event.target.value });
+              }}
+            />
           </div>
         </SettingsGroup>
       </Accordion>
