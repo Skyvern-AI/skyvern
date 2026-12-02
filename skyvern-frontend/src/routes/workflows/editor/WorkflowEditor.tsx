@@ -21,11 +21,16 @@ import { useFillViewportBelow } from "@/hooks/useFillViewportBelow";
 import { useMountEffect } from "@/hooks/useMountEffect";
 import { useWorkflowStudioEnabled } from "@/hooks/useWorkflowStudioEnabled";
 import { useViaEntryPointCapture } from "../hooks/useViaEntryPointCapture";
+import { useFeatureFlag } from "@/hooks/useFeatureFlag";
+import { WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG } from "@/util/featureFlags";
 
 function WorkflowEditor() {
   const fill = useFillViewportBelow<HTMLDivElement>();
   const workflowPermanentId = useWorkflowPermanentId();
   const studioEnabled = useWorkflowStudioEnabled();
+  const workflowIntegrationUpdatesEnabled = useFeatureFlag(
+    WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG,
+  );
   const {
     data: fetchedWorkflow,
     isLoading,
@@ -73,6 +78,7 @@ function WorkflowEditor() {
     fallbackRunIsLoading;
   if (
     isLoading ||
+    workflowIntegrationUpdatesEnabled === undefined ||
     isGlobalWorkflowsLoading ||
     awaitingRunFallback ||
     (fetchedWorkflow &&
