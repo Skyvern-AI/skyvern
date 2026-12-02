@@ -389,7 +389,13 @@ async def test_persistent_embedded_mode_upgrades_an_existing_sqlite_schema(tmp_p
     from skyvern.forge import app as forge_app
     from skyvern.forge.sdk.artifact.models import ArtifactType
     from skyvern.forge.sdk.db.agent_db import AgentDB
-    from skyvern.forge.sdk.db.models import Base, OrganizationInboundEmailModel, TaskModel, WorkflowRunBlockModel
+    from skyvern.forge.sdk.db.models import (
+        Base,
+        OrganizationAuthTokenModel,
+        OrganizationInboundEmailModel,
+        TaskModel,
+        WorkflowRunBlockModel,
+    )
     from skyvern.forge.sdk.db.sqlite_schema import ensure_sqlite_schema
     from skyvern.library.embedded_server_factory import create_embedded_server
 
@@ -403,6 +409,10 @@ async def test_persistent_embedded_mode_upgrades_an_existing_sqlite_schema(tmp_p
         await conn.exec_driver_sql("DROP INDEX uq_totp_codes_strict_webhook_code_digest")
         await conn.exec_driver_sql("ALTER TABLE totp_codes DROP COLUMN code_digest")
         await conn.exec_driver_sql("ALTER TABLE totp_codes DROP COLUMN fields_encrypted")
+        await conn.exec_driver_sql("DROP INDEX uq_organization_auth_tokens_key_lookup_digest")
+        await conn.exec_driver_sql("ALTER TABLE organization_auth_tokens DROP COLUMN expires_at")
+        await conn.exec_driver_sql("ALTER TABLE organization_auth_tokens DROP COLUMN last_used_at")
+        await conn.exec_driver_sql("ALTER TABLE organization_auth_tokens DROP COLUMN key_lookup_digest")
         await conn.exec_driver_sql("ALTER TABLE organization_inbound_emails DROP COLUMN fields_encrypted")
         await conn.exec_driver_sql("ALTER TABLE organization_inbound_emails DROP COLUMN links_ciphertext")
 
@@ -420,6 +430,12 @@ async def test_persistent_embedded_mode_upgrades_an_existing_sqlite_schema(tmp_p
             "INSERT INTO totp_codes (totp_code_id, totp_identifier, organization_id, content, code, source, "
             "created_at, modified_at) VALUES ('totp_existing', 'existing@example.com', ?, 'Your code is 482910', "
             "'482910', 'email', ?, ?)",
+            (organization.organization_id, now, now),
+        )
+        await conn.exec_driver_sql(
+            "INSERT INTO organization_auth_tokens "
+            "(id, organization_id, token_type, token, valid, created_at, modified_at) "
+            "VALUES ('token_existing', ?, 'api', 'not-a-key', 1, ?, ?)",
             (organization.organization_id, now, now),
         )
 
@@ -445,6 +461,10 @@ async def test_persistent_embedded_mode_upgrades_an_existing_sqlite_schema(tmp_p
         async with db.Session() as session:
             assert (await session.execute(select(TaskModel))).scalars().all() == []
             assert (await session.execute(select(WorkflowRunBlockModel))).scalars().all() == []
+            token = (
+                await session.execute(select(OrganizationAuthTokenModel).filter_by(id="token_existing"))
+            ).scalar_one()
+            assert (token.expires_at, token.last_used_at, token.key_lookup_digest) == (None, None, None)
             assert (await session.execute(select(OrganizationInboundEmailModel))).scalars().all() == []
 
         otp_codes = await db.otp.get_otp_codes(organization.organization_id, "existing@example.com")
@@ -454,6 +474,13 @@ async def test_persistent_embedded_mode_upgrades_an_existing_sqlite_schema(tmp_p
                 lambda sync_conn: {index["name"] for index in inspect(sync_conn).get_indexes("totp_codes")}
             )
         assert {"uq_totp_codes_strict_code_digest", "uq_totp_codes_strict_webhook_code_digest"} <= index_names
+        async with db.engine.connect() as conn:
+            token_index_names = await conn.run_sync(
+                lambda sync_conn: {
+                    index["name"] for index in inspect(sync_conn).get_indexes("organization_auth_tokens")
+                }
+            )
+        assert "uq_organization_auth_tokens_key_lookup_digest" in token_index_names
 
         await ensure_sqlite_schema(db.engine)
         assert await db.artifacts.get_artifact_by_id(artifact_id, organization.organization_id) == artifact
