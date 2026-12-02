@@ -9,6 +9,7 @@ export type JsonSchema = {
   enum?: unknown[];
   format?: string;
   default?: unknown;
+  examples?: unknown[];
   const?: unknown;
   anyOf?: JsonSchema[];
   $ref?: string;
@@ -23,6 +24,7 @@ export type IntegrationActionSpec = {
   name: string;
   description: string;
   inputs: JsonSchema;
+  outputs?: JsonSchema;
   needs?: string[];
   acts?: boolean;
   credentialBackends?: CredentialBackend[];

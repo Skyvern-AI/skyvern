@@ -89,6 +89,7 @@ function WorkflowBlockInputSet(props: Props) {
             <PopoverContent className="w-fit max-w-sm">
               <WorkflowBlockParameterSelect
                 nodeId={nodeId}
+                wholeKeysOnly
                 onAdd={(parameterKey) => {
                   setParameterKeys((prev) => {
                     const newSet = new Set(prev);
