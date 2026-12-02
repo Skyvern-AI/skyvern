@@ -206,6 +206,7 @@ from skyvern.forge.sdk.experimentation.workflow_block_engine import (
     unset_engine_routes_as_v1,
 )
 from skyvern.forge.sdk.forge_log import exception_log_fields
+from skyvern.forge.sdk.integrations.catalog import lookup_action
 from skyvern.forge.sdk.models import Step, StepStatus
 from skyvern.forge.sdk.schemas.browser_profiles import BrowserProfile
 from skyvern.forge.sdk.schemas.credentials import Credential, credential_auto_profile_disabled
@@ -2024,12 +2025,36 @@ async def _validate_agent_step_workflow_save(
 ) -> None:
     """Refuse an unflagged org's save holding more agent_step blocks than the replaced version, so a rollback or an
     unrelated edit is not wedged. Counts, not identity: a held block may be edited or swapped; its run still fails."""
+
+    def hidden_references(definition: WorkflowDefinition | None) -> dict[tuple[str, str, str], str]:
+        references: dict[tuple[str, str, str], str] = {}
+        for block in get_all_blocks(definition.blocks) if definition is not None else []:
+            if isinstance(block, AgentStepBlock):
+                for name in block.tools or []:
+                    integration_id, separator, action_id = name.partition("__")
+                    if separator and lookup_action(integration_id, action_id)[0] == "hidden":
+                        references.setdefault(("agent_step", integration_id, action_id), block.label)
+            elif isinstance(block, IntegrationActionBlock):
+                if lookup_action(block.integration_id, block.action_id)[0] == "hidden":
+                    references.setdefault(("integration_action", block.integration_id, block.action_id), block.label)
+        return references
+
+    hidden = hidden_references(workflow_definition)
+    prior = await prior_definition() if hidden and prior_definition is not None else None
+    if added := sorted(hidden.keys() - hidden_references(prior).keys()):
+        _, integration_id, action_id = added[0]
+        label = hidden[added[0]]
+        raise SkyvernHTTPException(
+            f"{label}: {integration_id}.{action_id} is not available yet.",
+            status_code=HTTPStatus.BAD_REQUEST,
+            error_code="integration_action_not_released",
+        )
     count = _agent_step_count(workflow_definition)
     if not count:
         return
     if await app.AGENT_FUNCTION.agent_step_enabled(organization_id):
         return
-    if prior_definition is not None and count <= _agent_step_count(await prior_definition()):
+    if prior_definition is not None and count <= _agent_step_count(prior if hidden else await prior_definition()):
         return
     raise SkyvernHTTPException(
         AGENT_STEP_NOT_ENABLED_MESSAGE,
@@ -20364,7 +20389,7 @@ class WorkflowService:
                     organization_id=organization_id,
                     workflow_definition=dispatch_definition,
                     validate_code_block_templates=False,
-                    prior_definition=runtime_workflow.workflow_definition,
+                    prior_definition=source.workflow_definition if source else None,
                     requested_by=copy_requested_by,
                 )
 
@@ -20496,7 +20521,14 @@ class WorkflowService:
         await _validate_powerbi_workflow_save(
             organization_id, workflow_definition, workflow_permanent_id=workflow_permanent_id
         )
-        await _validate_agent_step_workflow_save(organization_id, workflow_definition)
+
+        async def previous_definition() -> WorkflowDefinition | None:
+            previous = await app.DATABASE.workflows.get_workflow_by_permanent_id(
+                workflow_permanent_id, organization_id=organization_id
+            )
+            return previous.workflow_definition if previous is not None else None
+
+        await _validate_agent_step_workflow_save(organization_id, workflow_definition, previous_definition)
         _validate_integration_action_secret_inputs(workflow_definition)
         self.validate_workflow_block_graph(workflow_definition)
         self._validate_payload_templates(workflow_definition)

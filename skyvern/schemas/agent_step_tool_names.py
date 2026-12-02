@@ -47,6 +47,7 @@ CATALOG_TOOL_NAMES = frozenset(
         "gmail__read_inbox",
         "gmail__send_email",
         "google_drive__create_folder",
+        "google_drive__create_file",
         "google_drive__download_files",
         "google_drive__list_folder",
         "google_drive__move_file",

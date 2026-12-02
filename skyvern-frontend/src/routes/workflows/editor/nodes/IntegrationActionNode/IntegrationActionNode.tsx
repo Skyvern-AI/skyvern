@@ -852,7 +852,10 @@ function IntegrationActionEditor({ blockId }: { blockId: string }) {
               nodeId={blockId}
               name={key}
               schema={schema}
-              value={data.inputs[key]}
+              value={
+                data.inputs[key] ??
+                (updatesEnabled && schema.enum ? schema.default : undefined)
+              }
               disabled={!data.editable}
               connectionId={data.connectionId}
               required={required.has(key)}

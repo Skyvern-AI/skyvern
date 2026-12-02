@@ -404,6 +404,58 @@ DRIVE_FOLDER_ACTIONS: tuple[IntegrationAction, ...] = (
     ),
 )
 
+DRIVE_CREATE_FILE_ACTION = IntegrationAction(
+    id="create_file",
+    name="Create file",
+    description="Create a Google Sheet, Google Doc or text file in a folder.",
+    inputs={
+        "type": "object",
+        "properties": {
+            "folder_id": {
+                "type": "string",
+                "title": "Folder",
+                "format": "google_drive_folder",
+                "description": _DRIVE_FOLDER_HELP,
+                "pattern": r"\S",
+            },
+            "file_name": {
+                "type": "string",
+                "title": "File name",
+                "description": "Name of the new file.",
+                "pattern": r"\S",
+            },
+            "file_type": {
+                "type": "string",
+                "title": "File type",
+                "description": "Google Sheet, Google Doc or Text file.",
+                "enum": ["Google Sheet", "Google Doc", "Text file"],
+                "default": "Google Sheet",
+            },
+            "content": {
+                "type": "string",
+                "title": "Content",
+                "description": "Text written into the new file. Leave empty for a blank file. Sheets import CSV: commas separate cells and lines separate rows.",
+            },
+        },
+        "required": ["folder_id", "file_name"],
+    },
+    outputs={
+        "type": "object",
+        "properties": {
+            "id": {"type": "string", "title": "File ID"},
+            "name": {"type": "string", "title": "File name"},
+            "web_view_link": {"type": "string", "title": "File link"},
+            "parent_id": {"type": "string", "title": "Parent folder ID"},
+        },
+    },
+    needs=list(google_oauth_service.GOOGLE_DRIVE_SCOPES),
+    acts=True,
+    credential_backends=["native"],
+    runs_via="runner:google_drive_folder",
+    agent_step="saved_block_only",
+    requires_workflow_integration_updates_enabled=True,
+)
+
 _GOOGLE_GMAIL_ENTRY_ID = "gmail"
 
 _EMAIL_OUTPUTS: dict[str, Any] = {
@@ -733,6 +785,7 @@ SKYVERN_INTEGRATIONS: tuple[IntegrationEntry, ...] = (
                 agent_step="saved_block_only",
             ),
             *DRIVE_FOLDER_ACTIONS,
+            DRIVE_CREATE_FILE_ACTION,
             IntegrationAction(
                 id="download_from_drive",
                 name="Download from Google Drive",

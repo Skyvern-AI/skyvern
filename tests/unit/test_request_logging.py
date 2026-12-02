@@ -320,6 +320,7 @@ class TestIsSensitiveKey:
             "X-Ember-Credential-Recovery-Token",
             "credential_recovery_token",
             "resume_token",
+            "inbound_token",
             # Whole header dicts, masked wholesale because their inner key names are
             # caller-chosen and therefore unmatchable.
             "extra_http_headers",

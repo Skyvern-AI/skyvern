@@ -127,7 +127,11 @@ async def messages(
 
             async def reauthorize() -> bool:
                 if workflow_run_id and not await app.AGENT_FUNCTION.reauthorize_workflow_run_stream(
-                    principal, organization_id, workflow_run_id, "stream.connect", folder_action="workflow_run.execute"
+                    principal,
+                    organization_id,
+                    workflow_run_id,
+                    "browser_session.connect",
+                    folder_action="workflow_run.execute",
                 ):
                     return False
                 session = message_channel.browser_session
@@ -137,7 +141,7 @@ async def messages(
                     principal,
                     organization_id,
                     session.persistent_browser_session_id,
-                    action="stream.connect",
+                    action="browser_session.connect",
                     folder_action="workflow_run.execute",
                 )
 

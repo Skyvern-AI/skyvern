@@ -103,6 +103,7 @@ from skyvern.forge.sdk.workflow.models.parameter import (
 )
 from skyvern.forge.sdk.workflow.workflow_definition_converter import block_yaml_to_block, convert_workflow_definition
 from skyvern.forge.taskv3.opaque_refs import mask_opaque_urls
+from skyvern.schemas.agent_step_tool_names import AGENT_STEP_TOOL_NAMES, CATALOG_TOOL_NAMES
 from skyvern.schemas.llm import LLMConfig
 from skyvern.schemas.workflows import (
     AgentStepBlockYAML,
@@ -940,16 +941,21 @@ async def test_a_call_to_an_unoffered_tool_name_returns_the_right_call_and_the_s
 
 
 @pytest.mark.parametrize("name", ["run_block", "update_workflow", "create_schedule", "not_a_tool", "gmail__send_emial"])
-def test_a_tool_the_step_cannot_be_given_fails_at_save_and_the_error_lists_the_valid_tools(name: str) -> None:
+def test_a_tool_the_step_cannot_be_given_fails_at_save_and_the_error_lists_the_valid_tools(
+    name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     with pytest.raises(ValidationError) as error:
         AgentStepBlockYAML(label="agent", prompt="Find the answer.", tools=["http_request", name])
 
     message = str(error.value)
     assert f"Unknown tools [{name!r}]" in message
     # Every name the step can be given, catalog actions included, and nothing retired.
-    listable = set(agent_step_tools.tool_descriptions()) | set(agent_step_tools.SAVED_BLOCK_ONLY_TOOLS)
+    listable = AGENT_STEP_TOOL_NAMES | CATALOG_TOOL_NAMES
     assert ", ".join(sorted(listable)) in message
     assert "pdf_parser" not in message
+    for enabled in (False, True):
+        monkeypatch.setattr(SettingsManager.get_settings(), "WORKFLOW_INTEGRATION_UPDATES_ENABLED", enabled)
+        assert AgentStepBlockYAML(label="agent", prompt="p", tools=["google_drive__create_file"])
 
 
 def test_a_tools_list_validates_without_openai_agents() -> None:
