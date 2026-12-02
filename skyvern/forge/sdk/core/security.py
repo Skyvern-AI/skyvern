@@ -14,6 +14,8 @@ from jwt.exceptions import InvalidKeyError, PyJWTError
 
 from skyvern.config import settings
 
+_API_KEY_LOOKUP_DIGEST_CONTEXT = b"skyvern-api-key-lookup-v1\0"
+
 
 class ApiKeyGeneration(StrEnum):
     legacy = "legacy"
@@ -81,6 +83,14 @@ def create_access_token(
         algorithm=settings.SIGNATURE_ALGORITHM,
     )
     return encoded_jwt
+
+
+def api_key_lookup_digest(api_key: str) -> str:
+    return hmac.new(
+        settings.SECRET_KEY.encode(),
+        _API_KEY_LOOKUP_DIGEST_CONTEXT + api_key.encode(),
+        hashlib.sha256,
+    ).hexdigest()
 
 
 def generate_skyvern_signature(

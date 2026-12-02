@@ -76,7 +76,7 @@ from skyvern.forge.sdk.schemas.credentials import (
 from skyvern.forge.sdk.schemas.feedback import AgentFeedback, FeedbackEvent
 from skyvern.forge.sdk.schemas.files import FileInfo
 from skyvern.forge.sdk.schemas.har_evidence import HarEvidence, HarEvidenceAvailability
-from skyvern.forge.sdk.schemas.organizations import Organization
+from skyvern.forge.sdk.schemas.organizations import Organization, OrganizationAuthToken
 from skyvern.forge.sdk.schemas.tasks import Task, TaskRequest, TaskStatus
 from skyvern.forge.sdk.services import (
     google_drive_service,
@@ -2621,6 +2621,16 @@ class AgentFunction:
 
     async def resolve_api_key_profile(self, organization_id: str, token_id: str) -> APIKeyAuthProfile | None:
         return APIKeyAuthProfile("full_org", None, True)
+
+    async def resolve_api_key_by_lookup_digest(
+        self, db: AgentDB, organization_id: str, lookup_digest: str
+    ) -> OrganizationAuthToken | None:
+        return None
+
+    async def resolve_api_key_state(
+        self, db: AgentDB, organization_id: str, token_id: str
+    ) -> tuple[bool, datetime | None] | None:
+        return None
 
     async def resolve_org_api_key(self, organization_id: str) -> str | None:
         """Return an org-scoped API key; returns None in the base implementation."""
