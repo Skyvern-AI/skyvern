@@ -2107,6 +2107,22 @@ async def test_google_drive_list_folder_lists_at_most_the_cap_in_one_call(
         "is_folder": True,
         "web_view_link": None,
     }
+    resource_key_headers.clear()
+    await drive_routes.get_item(
+        item_id="folder_1",
+        credential_id="account",
+        current_org=SimpleNamespace(organization_id="org"),
+        resource_key="item_key",
+    )
+    assert resource_key_headers == ["folder_1/item_key"]
+    with pytest.raises(HTTPException) as bad_resource_key:
+        await drive_routes.get_item(
+            item_id="folder_1",
+            credential_id="account",
+            current_org=SimpleNamespace(organization_id="org"),
+            resource_key="bad!",
+        )
+    assert bad_resource_key.value.status_code == 400
 
     async def nango_ids(_organization_id: str, connection_ids: set[str]) -> set[str]:
         return {connection_id for connection_id in connection_ids if connection_id == "connected-drive"}

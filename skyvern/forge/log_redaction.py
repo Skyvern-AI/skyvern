@@ -50,6 +50,7 @@ SENSITIVE_HEADERS = {
     "svix-id",
     "svix-timestamp",
     "svix-signature",
+    "x-drive-resource-key",
 }
 
 # Exact field names that are always redacted.  Use a set for O(1) lookup
