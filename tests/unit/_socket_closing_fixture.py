@@ -29,7 +29,7 @@ async def _fixture_index(_request: web.Request) -> web.Response:
 
 async def _fixture_ok(request: web.Request) -> web.Response:
     if request.path == "/slow":
-        await asyncio.sleep(20)
+        await asyncio.sleep(3)
     return web.Response(text="ok")
 
 
