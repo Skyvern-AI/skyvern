@@ -420,20 +420,24 @@ function makeRun(workflow: unknown) {
   } as never;
 }
 
-function renderStudioAt(path: string) {
+function renderStudioAt(path: string, flagReady = true) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
   return render(
     <QueryClientProvider client={queryClient}>
-      <MemoryRouter initialEntries={[path]}>
-        <Routes>
-          <Route
-            path="/agents/:workflowPermanentId/studio"
-            element={<WorkflowEditor />}
-          />
-        </Routes>
-      </MemoryRouter>
+      <FeatureFlagContext.Provider
+        value={() => (flagReady ? false : undefined)}
+      >
+        <MemoryRouter initialEntries={[path]}>
+          <Routes>
+            <Route
+              path="/agents/:workflowPermanentId/studio"
+              element={<WorkflowEditor />}
+            />
+          </Routes>
+        </MemoryRouter>
+      </FeatureFlagContext.Provider>
     </QueryClientProvider>,
   );
 }
@@ -605,6 +609,13 @@ describe("WorkflowEditor deleted-agent run fallback", () => {
       data: makeRun(liveWorkflow),
       isLoading: false,
     });
+
+    const pending = renderStudioAt(
+      "/agents/wpid_live/studio?wr=wr_1&panes=editor,overview",
+      false,
+    );
+    expect(screen.queryByTestId("editor-tab-body")).toBeNull();
+    pending.unmount();
 
     // Editor open alongside the run: the authoring cluster (Save) is up too.
     renderStudioAt("/agents/wpid_live/studio?wr=wr_1&panes=editor,overview");

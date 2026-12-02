@@ -398,6 +398,9 @@ async def _reauthorize_stream_periodically(
     grace = 3 * STREAM_AUTHORIZATION_RECHECK_SECONDS
     failure_started_at: float | None = None
     while True:
+        # Python 3.11 wait_for can swallow cancellation in a nested authorization lookup.
+        if (task := asyncio.current_task()) is not None and task.cancelling():
+            raise asyncio.CancelledError
         await asyncio.sleep(STREAM_AUTHORIZATION_RECHECK_SECONDS)
         if should_reauthorize is not None:
             try:
@@ -414,7 +417,7 @@ async def _reauthorize_stream_periodically(
         attempt_started_at = time.monotonic()
         timeout = grace if failure_started_at is None else max(0.001, grace - (attempt_started_at - failure_started_at))
         try:
-            # Not wait_for: on Python 3.11 it drops a cancel that lands as the check ends, so the loop never stops.
+            # Avoid another wait_for that could swallow cancellation on Python 3.11.
             async with asyncio.timeout(timeout):
                 authorized = await reauthorize()
         except asyncio.CancelledError:

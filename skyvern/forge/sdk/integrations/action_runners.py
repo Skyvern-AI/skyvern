@@ -11,7 +11,7 @@ import structlog
 
 from skyvern.constants import EMBER_TEST_RUN_UNSUPPORTED_CODE
 from skyvern.forge import app
-from skyvern.forge.sdk.integrations.catalog import action_credential_backends, runner_action
+from skyvern.forge.sdk.integrations.catalog import action_credential_backends, lookup_action, runner_action
 from skyvern.forge.sdk.integrations.connected_accounts import UseHop, resolve_account_token
 from skyvern.forge.sdk.integrations.google.drive_download import run_drive_download
 from skyvern.forge.sdk.schemas.google_drive import (
@@ -86,6 +86,8 @@ async def run_google_drive_folder_action(
     context: ActionRunContext | None = None,
 ) -> dict[str, Any]:
     """List a folder, create a subfolder or move an item through one connected Google account of the organization."""
+    if lookup_action("google_drive", action_id)[0] == "hidden":
+        raise ActionRunFailed("Google Drive: this connected account is not available for this action yet.")
     if missing := [name for name in _DRIVE_REQUIRED_INPUTS[action_id] if not _text(inputs, name)]:
         raise ActionRunFailed(f"Google Drive: {missing[0]!r} is required.")
     # Minted for this organization's own connection, so both ends of a move go through one account of the

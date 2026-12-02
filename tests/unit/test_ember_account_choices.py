@@ -77,6 +77,8 @@ from skyvern.forge.sdk.schemas.google_oauth import GoogleOAuthCredentialBase
 from skyvern.forge.sdk.schemas.microsoft_oauth import MicrosoftOAuthCredentialBase
 from skyvern.forge.sdk.services import google_oauth_service, microsoft_oauth_service
 from skyvern.forge.sdk.services.request_principal import AuthKind, RequestPrincipal
+from skyvern.forge.sdk.settings_manager import SettingsManager
+from skyvern.forge.sdk.workflow.models import agent_step_tools
 from skyvern.forge.sdk.workflow.models.agent_step_tools import ACCOUNT_TOOL_NAMES
 from skyvern.forge.sdk.workflow.models.block import WorkflowTriggerBlock
 from skyvern.utils.yaml_loader import safe_load_no_dates
@@ -2586,6 +2588,18 @@ async def test_an_agent_step_offered_an_account_tool_acts_on_every_offered_accou
     assert listed_reader.blocker is None and listed_reader.error is None
     assert listed_sender.blocker is not None
     assert unreadable.error is not None and unreadable.blocker is None
+
+    tool_name = "google_drive__upload_files"
+    entry, action = agent_step_tools.CATALOG_ACTION_TOOLS[tool_name]
+    marked = action.model_copy(update={"requires_workflow_integration_updates_enabled": True})
+    monkeypatch.setitem(agent_step_tools.CATALOG_ACTION_TOOLS, tool_name, (entry, marked))
+    marked_agent = {**agent, "tools": [tool_name]}
+    for enabled in (False, True):
+        monkeypatch.setattr(SettingsManager.get_settings(), "WORKFLOW_INTEGRATION_UPDATES_ENABLED", enabled)
+        unapproved = await _gate(monkeypatch, {"parameters": [], "blocks": [marked_agent]})
+        listed_only = await _gate(monkeypatch, {"parameters": [], "blocks": [marked_agent]}, listed=listed)
+        assert unapproved.blocker is not None
+        assert listed_only.blocker is not None
 
 
 @pytest.mark.asyncio

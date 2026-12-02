@@ -8,10 +8,10 @@ from collections.abc import Callable, Collection
 from typing import Literal
 
 from skyvern.forge.sdk.integrations.catalog import (
-    SKYVERN_INTEGRATIONS,
     IntegrationAccount,
     IntegrationAction,
     IntegrationTrigger,
+    released_integrations,
 )
 from skyvern.forge.sdk.integrations.connected_accounts import OrgConnection
 from skyvern.forge.sdk.schemas.google_oauth import GOOGLE_GMAIL_SEND_SCOPE
@@ -81,7 +81,7 @@ def action_fits(provider: str, scopes_granted: Collection[str] | None) -> dict[s
     """The account's fit for every built-in action of its provider, keyed "<integration id>.<action id>"."""
     return {
         f"{entry.id}.{action.id}": _fit(provider, scopes_granted, action.needs)
-        for entry in SKYVERN_INTEGRATIONS
+        for entry in released_integrations()
         if entry.oauth_provider == provider
         for action in entry.actions
     }
@@ -91,7 +91,7 @@ def _step_actions(block_type: BlockType, providers: Collection[str]) -> list[Int
     # A saved-block-only action is not what a step's call of this block type runs, so its needs say nothing here.
     return [
         action
-        for entry in SKYVERN_INTEGRATIONS
+        for entry in released_integrations()
         if entry.oauth_provider in providers
         for action in entry.actions
         if action.runs_via == f"block:{block_type.value}" and action.agent_step != "saved_block_only"
