@@ -65,7 +65,7 @@
     "country-state-city": "^3.2.1",
     "cron-parser": "^5.5.0",
     "cronstrue": "^3.13.0",
-    "cross-spawn": "^7.0.6",
+    "cross-spawn": "^7.1.2",
     "driver.js": "^1.4.0",
     "embla-carousel-react": "^8.0.0",
     "express": "^4.21.2",
@@ -143,7 +143,7 @@
     "postcss-selector-parser": "^7.1.6",
     "body-parser": "^1.20.9",
     "@typescript-eslint/typescript-estree": {
-      "minimatch": "^11.0.3"
+      "minimatch": "^11.0.8"
     }
   }
 }
