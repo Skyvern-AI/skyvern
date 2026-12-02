@@ -50,7 +50,6 @@ from skyvern.schemas.agent_step_tool_names import (
     AGENT_STEP_TOOL_NAMES,
     CATALOG_TOOL_NAMES,
     current_tool_names,
-    is_known_tool_name,
 )
 from skyvern.schemas.browser_settings import BrowserSettings, require_known_timezone
 from skyvern.schemas.emails import (
@@ -1712,8 +1711,9 @@ class AgentStepBlockYAML(BlockYAML):
         if value is None:
             return None
         value = current_tool_names(value)
-        if unknown := sorted(name for name in set(value) if not is_known_tool_name(name)):
-            valid = sorted(AGENT_STEP_TOOL_NAMES | CATALOG_TOOL_NAMES)
+        valid_names = AGENT_STEP_TOOL_NAMES | CATALOG_TOOL_NAMES
+        if unknown := sorted(name for name in set(value) if name not in valid_names):
+            valid = sorted(valid_names)
             raise ValueError(f"Unknown tools {unknown}. Valid tools: {', '.join(valid)}.")
         return value
 

@@ -1,8 +1,9 @@
+import base64
 import hmac
 from typing import Annotated
 
 import structlog
-from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Query, Request, Response, status
+from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Request, Response, status
 from pydantic import ValidationError
 
 from skyvern.config import settings
@@ -11,7 +12,7 @@ from skyvern.forge.sdk.db.datetime_utils import naive_utc_now
 from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType
 from skyvern.forge.sdk.schemas.organizations import TwilioCredential
 from skyvern.forge.sdk.schemas.totp_codes import OTPType
-from skyvern.forge.sdk.services.twilio_service import build_inbound_sms_url, validate_twilio_signature
+from skyvern.forge.sdk.services.twilio_service import validate_inbound_sms_signature
 from skyvern.services.otp_service import parse_otp_login, redact_otp_identifier_for_log
 from skyvern.utils.phone_validation import normalize_phone_identifier
 
@@ -20,6 +21,9 @@ LOG = structlog.get_logger()
 sms_inbound_router = APIRouter()
 
 SMS_SIGNING_URL_UNAVAILABLE = "SMS signing URL is unavailable"
+# Manual forwarders send the per-config token in this header: load balancer access logs keep full URLs, so a
+# query parameter would persist the secret in them. Keep it in SENSITIVE_HEADERS so request logs drop it too.
+INBOUND_SMS_TOKEN_HEADER = "X-Skyvern-SMS-Token"
 
 _EMPTY_TWIML = '<?xml version="1.0" encoding="UTF-8"?><Response></Response>'
 _TWILIO_SMS_BODY_MAX_LENGTH = 1600
@@ -27,6 +31,20 @@ _TWILIO_SMS_BODY_MAX_LENGTH = 1600
 
 def _empty_twiml_response() -> Response:
     return Response(content=_EMPTY_TWIML, media_type="text/xml")
+
+
+def _presented_manual_tokens(webhook_token: str | None, authorization: str | None) -> list[bytes]:
+    # Bytes, because compare_digest raises TypeError on a non-ASCII str, which a latin-1 header value can be.
+    tokens = [] if webhook_token is None else [webhook_token.encode()]
+    scheme, _, credentials = (authorization or "").partition(" ")
+    if scheme.lower() == "basic":
+        try:
+            _, has_password, password = base64.b64decode(credentials.strip(), validate=True).partition(b":")
+        except ValueError:
+            return tokens
+        if has_password:
+            tokens.append(password)
+    return tokens
 
 
 async def _parse_and_promote(organization_id: str, totp_code_id: str, content: str) -> None:
@@ -54,7 +72,7 @@ async def receive_inbound_sms(
     sms_config_id: str,
     request: Request,
     background_tasks: BackgroundTasks,
-    token: Annotated[str | None, Query()] = None,
+    webhook_token: Annotated[str | None, Header(alias=INBOUND_SMS_TOKEN_HEADER)] = None,
     twilio_signature: Annotated[str | None, Header(alias="X-Twilio-Signature")] = None,
 ) -> Response:
     try:
@@ -66,11 +84,9 @@ async def receive_inbound_sms(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="SMS configuration not found")
 
     sms_config, webhook_secret = config_with_secret
-    if not hmac.compare_digest(token or "", webhook_secret):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid webhook token")
-
-    form = await request.form()
-    form_params = {key: value if isinstance(value, str) else str(value) for key, value in form.items()}
+    if sms_config.mode not in {"managed", "connected", "manual"}:
+        LOG.error("Rejecting unknown SMS mode", sms_config_id=sms_config_id)
+        raise HTTPException(status_code=403, detail="Invalid SMS configuration mode")
 
     auth_token: str | None = None
     if sms_config.mode == "managed":
@@ -109,13 +125,31 @@ async def receive_inbound_sms(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Connected SMS signing token is unavailable",
             )
-
-    elif sms_config.mode == "manual":
-        # Manual forwarding trusts only the per-config webhook token checked above.
-        pass
     else:
-        LOG.error("Rejecting unknown SMS mode", sms_config_id=sms_config_id)
-        raise HTTPException(status_code=403, detail="Invalid SMS configuration mode")
+        # Manual forwarding is not provider-signed, so the per-config token is its only credential, sent in the token
+        # header or as the HTTP Basic password. Twilio sends Basic credentials from a webhook URL only after a 401.
+        presented_tokens = _presented_manual_tokens(webhook_token, request.headers.get("authorization"))
+        if not presented_tokens:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail=f"Send the token in the {INBOUND_SMS_TOKEN_HEADER} header or as the HTTP Basic password",
+                headers={"WWW-Authenticate": 'Basic realm="Skyvern SMS"'},
+            )
+        if not any(hmac.compare_digest(token, webhook_secret.encode()) for token in presented_tokens):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid webhook token")
+        if "token" in request.query_params:
+            LOG.warning(
+                "Rejecting manual inbound SMS that also sends a token query parameter",
+                organization_id=sms_config.organization_id,
+                sms_config_id=sms_config.sms_config_id,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Send the token only in the {INBOUND_SMS_TOKEN_HEADER} header, not in the URL",
+            )
+
+    form = await request.form()
+    form_params = {key: value if isinstance(value, str) else str(value) for key, value in form.items()}
 
     if auth_token:
         base_url = settings.SKYVERN_BASE_URL.strip()
@@ -126,8 +160,14 @@ async def receive_inbound_sms(
                 sms_config_id=sms_config.sms_config_id,
             )
             raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=SMS_SIGNING_URL_UNAVAILABLE)
-        canonical_url = build_inbound_sms_url(base_url, sms_config_id, webhook_secret)
-        if not validate_twilio_signature(auth_token, canonical_url, form_params, twilio_signature or ""):
+        if not validate_inbound_sms_signature(
+            auth_token,
+            base_url,
+            sms_config_id,
+            webhook_secret,
+            form_params,
+            twilio_signature or "",
+        ):
             LOG.warning(
                 "Rejecting inbound SMS with invalid Twilio signature",
                 organization_id=sms_config.organization_id,
