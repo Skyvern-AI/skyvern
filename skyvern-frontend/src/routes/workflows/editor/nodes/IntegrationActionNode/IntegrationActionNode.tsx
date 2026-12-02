@@ -9,6 +9,15 @@ import {
 import { useState } from "react";
 import { useParams } from "react-router-dom";
 
+import { QuestionMarkCircledIcon } from "@radix-ui/react-icons";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
+import { useFeatureFlag } from "@/hooks/useFeatureFlag";
+import { WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG } from "@/util/featureFlags";
 import { WorkflowBlockInputTextarea } from "@/components/WorkflowBlockInputTextarea";
 import {
   Accordion,
@@ -85,6 +94,25 @@ import {
   type JsonSchema,
 } from "./types";
 import { entryNeedsAccount } from "./validate";
+
+function FieldHelp({ content }: { content: string }) {
+  return (
+    <TooltipProvider>
+      <Tooltip delayDuration={300}>
+        <TooltipTrigger asChild>
+          <button
+            type="button"
+            aria-label="Field help"
+            className="text-muted-foreground"
+          >
+            <QuestionMarkCircledIcon className="size-4" />
+          </button>
+        </TooltipTrigger>
+        <TooltipContent className="max-w-[250px]">{content}</TooltipContent>
+      </Tooltip>
+    </TooltipProvider>
+  );
+}
 
 type FieldProps = {
   nodeId: string;
@@ -538,6 +566,8 @@ function GmailInboxActionFields({
     update({
       inputs: updateActionInputs(data.inputs, changes, GMAIL_INBOX_FIELDS),
     });
+  const updatesEnabled =
+    useFeatureFlag(WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG) === true;
   const labelField = editableInputs(action.inputs).find(
     ([key]) => key === "organize_label",
   );
@@ -565,10 +595,21 @@ function GmailInboxActionFields({
           />
           {labelField ? (
             <div className="space-y-2">
-              <Label className="text-xs text-slate-300">
-                {fieldLabel(labelField[0], labelField[1])} *
-              </Label>
-              {labelField[1].description ? (
+              {updatesEnabled ? (
+                <div className="flex items-center gap-1.5">
+                  <Label className="text-xs text-slate-300">
+                    {fieldLabel(labelField[0], labelField[1])} *
+                  </Label>
+                  {labelField[1].description ? (
+                    <FieldHelp content={labelField[1].description} />
+                  ) : null}
+                </div>
+              ) : (
+                <Label className="text-xs text-slate-300">
+                  {fieldLabel(labelField[0], labelField[1])} *
+                </Label>
+              )}
+              {!updatesEnabled && labelField[1].description ? (
                 <p className="text-xs text-muted-foreground">
                   {labelField[1].description}
                 </p>
@@ -691,6 +732,8 @@ function RichActionFields(props: RichActionFieldsProps) {
 
 function IntegrationActionEditor({ blockId }: { blockId: string }) {
   const nodeSlice = useNodesData<IntegrationActionNodeType>(blockId);
+  const updatesEnabled =
+    useFeatureFlag(WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG) === true;
   const data = nodeSlice?.data;
   const nodes = useNodes<AppNode>();
   const edges = useEdges();
@@ -784,11 +827,23 @@ function IntegrationActionEditor({ blockId }: { blockId: string }) {
       ) : (
         (action ? editableInputs(action.inputs) : []).map(([key, schema]) => (
           <div key={`${blockId}:${key}`} className="space-y-2">
-            <Label className="text-xs text-slate-300">
-              {fieldLabel(key, schema)}
-              {required.has(key) ? " *" : ""}
-            </Label>
-            {schema.description ? (
+            {updatesEnabled ? (
+              <div className="flex items-center gap-1.5">
+                <Label className="text-xs text-slate-300">
+                  {fieldLabel(key, schema)}
+                  {required.has(key) ? " *" : ""}
+                </Label>
+                {schema.description ? (
+                  <FieldHelp content={schema.description} />
+                ) : null}
+              </div>
+            ) : (
+              <Label className="text-xs text-slate-300">
+                {fieldLabel(key, schema)}
+                {required.has(key) ? " *" : ""}
+              </Label>
+            )}
+            {!updatesEnabled && schema.description ? (
               <p className="text-xs text-muted-foreground">
                 {schema.description}
               </p>

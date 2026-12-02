@@ -155,7 +155,7 @@ if TYPE_CHECKING:
     from skyvern.forge.sdk.workflow.models.block import DownloadEvidenceProbe
     from skyvern.forge.sdk.workflow.models.code_block_recorder import DocumentFailureReceipt, RecordingPage
     from skyvern.forge.sdk.workflow.models.tags import CallerType
-    from skyvern.forge.sdk.workflow.models.workflow import Workflow, WorkflowRun, WorkflowRunStatus
+    from skyvern.forge.sdk.workflow.models.workflow import Workflow, WorkflowDefinition, WorkflowRun, WorkflowRunStatus
     from skyvern.forge.taskv3.answer_basis_audit import AnswerBasisAudit
     from skyvern.forge.taskv3.intercepted_submission import InterceptedSubmission
     from skyvern.forge.taskv3.loop import ToolSpec
@@ -2834,6 +2834,10 @@ class AgentFunction:
     def is_fixed_ip_browser_session_incompatibility(self, error: Exception) -> bool:
         return False
 
+    def unavailable_browser_session_requirement(self, error: Exception) -> str | None:
+        """What no available browser infrastructure can start a session with, when that refused the session."""
+        return None
+
     async def parse_enterprise_totp_secret(
         self,
         totp_secret: str,
@@ -4323,6 +4327,8 @@ class AgentFunction:
         status: WorkflowStatus | None = None,
         actor_user_id: str | None = None,
         created_via: str | None = None,
+        previous_definition: WorkflowDefinition | None = None,
+        previous_definition_known: bool = False,
     ) -> None:
         """Fired after a workflow is saved. Overrides must be best-effort and never raise."""
         return

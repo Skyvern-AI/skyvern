@@ -111,13 +111,21 @@ async def test_engine_completes_after_acting() -> None:
 
 
 @pytest.mark.asyncio
-async def test_engine_accepts_first_finish() -> None:
-    script = [[("finish", {"status": "completed", "reason": "done"})]]
+@pytest.mark.parametrize("verdict", ["completed", "failed"])
+@pytest.mark.parametrize("startup", [None, "current", "recovered", "inherited"])
+async def test_engine_accepts_first_finish(verdict: str, startup: str | None) -> None:
+    script = [[("finish", {"status": verdict, "reason": "done"})]]
     caller = _ScriptedCaller(script)
     outcome = await run_task_v3_agent_loop(
-        page_provider=_fixed_page_provider(_FakePage()), llm_caller=caller, goal="noop"
+        page_provider=_fixed_page_provider(_FakePage()),
+        llm_caller=caller,
+        goal="noop",
+        block_type=BlockType.ACTION if startup else None,
+        initial_navigation_status=504 if startup in ("current", "recovered") else None,
+        initial_target_document_check=AsyncMock(return_value=startup == "current") if startup != "inherited" else None,
     )
-    assert outcome.status == "completed" and outcome.turns == 1
+    assert outcome.status == verdict and outcome.turns == caller.calls == 1
+    assert outcome.target_site_failure_status == (504 if startup == "current" and verdict == "failed" else None)
 
 
 @pytest.mark.asyncio

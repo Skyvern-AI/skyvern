@@ -70,6 +70,7 @@ class ActionResult(BaseModel):
     # actually downloaded. Carries no URL, host, header, or body — just the integer status.
     download_failure_status: int | None = None
     _attributed_download_failure_status: int | None = PrivateAttr(default=None)
+    _target_site_failure_status: int | None = PrivateAttr(default=None)
     # None is used for old data so that we can differentiate between old and new data which only has boolean
     interacted_with_sibling: bool | None = None
     interacted_with_parent: bool | None = None
@@ -95,6 +96,13 @@ class ActionResult(BaseModel):
 
     def mark_download_failure_attributed(self, status: int) -> None:
         self._attributed_download_failure_status = status
+
+    @property
+    def target_site_failure_status(self) -> int | None:
+        return self._target_site_failure_status
+
+    def mark_target_site_failure(self, status: int | None) -> None:
+        self._target_site_failure_status = status
 
     def __str__(self) -> str:
         results = [f"ActionResult(success={self.success}"]

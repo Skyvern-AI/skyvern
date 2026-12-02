@@ -44,6 +44,7 @@ from skyvern.webeye.actions.actions import (
 from skyvern.webeye.actions.handler import (
     _BLOCKED_INLINE_PDF_RECOVERY_TIMEOUT_SECONDS,
     _INLINE_IFRAME_SRC_JS,
+    _MAX_STATUS_OBSERVATION_REQUESTS,
     DOWNLOAD_NOT_TRIGGERED_FOLLOWUP_MESSAGE,
     DOWNLOAD_TIMEOUT_FAILURE_MESSAGE,
     ActionHandler,
@@ -63,6 +64,7 @@ from skyvern.webeye.actions.handler import (
     _recover_blocked_inline_pdf_download,
     _recover_download_page,
     _remove_download_listener,
+    chain_click,
     handle_download_file_action,
 )
 from skyvern.webeye.actions.models import DetailedAgentStepOutput
@@ -74,6 +76,7 @@ from skyvern.webeye.browser_runtime_events import BrowserRuntimeLogContext
 from skyvern.webeye.cdp_download_interceptor import CDPDownloadInterceptor
 from skyvern.webeye.real_browser_state import RealBrowserState
 from skyvern.webeye.scraper.scraped_page import ScrapedPage
+from skyvern.webeye.utils.dom import SkyvernElement
 from skyvern.webeye.utils.page import BlobActionFreshness
 from tests.unit._download_provider_fakes import (
     _ActionDownloadSource,
@@ -7731,7 +7734,7 @@ async def test_download_not_triggered_without_observed_status_leaves_evidence_un
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("resource_type", "response_headers", "should_fail_fast", "targeted_frame", "popup_frame"),
+    ("resource_type", "response_headers", "should_fail_fast", "targeted_frame", "popup_frame", "control"),
     [
         pytest.param(
             "xhr",
@@ -7739,6 +7742,7 @@ async def test_download_not_triggered_without_observed_status_leaves_evidence_un
             False,
             False,
             False,
+            "link",
             id="unrelated-xhr-503-keeps-next-interaction",
         ),
         pytest.param(
@@ -7750,6 +7754,7 @@ async def test_download_not_triggered_without_observed_status_leaves_evidence_un
             False,
             False,
             False,
+            "link",
             id="xhr-attachment-503-remains-diagnostic",
         ),
         pytest.param(
@@ -7758,6 +7763,7 @@ async def test_download_not_triggered_without_observed_status_leaves_evidence_un
             True,
             False,
             False,
+            "link",
             id="main-document-json-503-fails-fast",
         ),
         pytest.param(
@@ -7766,6 +7772,7 @@ async def test_download_not_triggered_without_observed_status_leaves_evidence_un
             True,
             True,
             False,
+            "form",
             id="target-frame-document-json-503-fails-fast",
         ),
         pytest.param(
@@ -7774,10 +7781,25 @@ async def test_download_not_triggered_without_observed_status_leaves_evidence_un
             False,
             False,
             True,
+            "link",
             id="popup-document-json-503-remains-diagnostic",
         ),
+        pytest.param("document", {}, True, False, False, "cross-site-link", id="cross-site-blank-anchor-goto"),
+        pytest.param("document", {}, True, False, False, "cross-site-same-url", id="same-url-200-then-goto-503"),
+        pytest.param("document", {}, True, False, False, "cross-site-abort", id="same-url-504-then-goto-aborts"),
+        pytest.param("document", {}, False, False, False, "cross-site-full-cap", id="goto-503-outside-observation-cap"),
+        pytest.param("document", {}, True, False, False, "unknown", id="unknown-js-target"),
+        pytest.param("document", {}, True, False, False, "logout", id="xhr-export-then-unrelated-logout"),
+        pytest.param("document", {}, False, False, False, "ordinary", id="ordinary-link-503"),
+        pytest.param("fetch", {}, False, False, False, "ordinary", id="ordinary-background-503"),
+        pytest.param("document", {}, False, False, False, "ordinary-fallback", id="ordinary-coordinate-fallback"),
+        pytest.param("document", {}, False, False, False, "ordinary-slow", id="native-delayed-response"),
+        pytest.param("document", {}, False, False, True, "ordinary-slow", id="native-popup-delayed-response"),
+        pytest.param("document", {}, False, False, False, "ordinary-hung", id="native-response-never-arrives"),
+        pytest.param("document", {}, False, False, True, "ordinary-late", id="native-popup-after-admission"),
     ],
 )
+@pytest.mark.parametrize(("followup_status", "late_first_response"), [(None, False), (403, False), (200, True)])
 async def test_download_503_attribution_flows_from_capture_to_block_orchestration(
     tmp_path: Path,
     resource_type: str,
@@ -7785,6 +7807,9 @@ async def test_download_503_attribution_flows_from_capture_to_block_orchestratio
     should_fail_fast: bool,
     targeted_frame: bool,
     popup_frame: bool,
+    control: str,
+    followup_status: int | None,
+    late_first_response: bool,
 ) -> None:
     now = datetime.now(UTC)
     organization = make_organization(now)
@@ -7792,6 +7817,13 @@ async def test_download_503_attribution_flows_from_capture_to_block_orchestratio
         now=now, organization=organization, page_url="https://example.com/exports"
     )
     task = task.model_copy(update={"download_timeout": 0.01, "status": TaskStatus.running})
+    ordinary = control.startswith("ordinary")
+    delayed = control in ("ordinary-slow", "ordinary-hung", "ordinary-late")
+    page_events, context_events = _EventEmitter(), _EventEmitter()
+    action.download = not ordinary
+    for owner, events in ((page, page_events), (page.context, context_events)):
+        owner.on.side_effect = events.on
+        owner.remove_listener.side_effect = events.remove_listener
     page.context._skyvern_cdp_download_active = False
     page.evaluate = AsyncMock(return_value=[])
     browser_state.get_working_page = AsyncMock(return_value=None)
@@ -7803,32 +7835,108 @@ async def test_download_503_attribution_flows_from_capture_to_block_orchestratio
     popup_page = MagicMock()
     popup_main_frame = MagicMock()
     popup_page.main_frame = popup_main_frame
+    control_frame = action_target_frame if targeted_frame else page.main_frame
+    origin_url = page.url
+    follows_href = control.startswith("cross-site-")
+    aborts_goto = control == "cross-site-abort"
+    full_cap = control == "cross-site-full-cap"
+    export_url = "https://files.example.test/api/export" if follows_href else "https://example.com/api/export"
+    target_method = "POST" if control == "form" else "GET"
+    target = "_blank" if follows_href or popup_frame else ""
+    locator = MagicMock(
+        evaluate=AsyncMock(return_value=None if control == "unknown" else [export_url, target_method, target])
+    )
+    if target:
+        anchor = {"id": action.element_id, "tagName": "a", "attributes": {"href": export_url, "target": target}}
+        element = SkyvernElement(locator, page, anchor)
+    else:
+        element = MagicMock(locator=locator)
+        element.get_frame.return_value = control_frame if targeted_frame else page
+        element.navigate_to_a_href = AsyncMock(return_value=False)
+        element.resolve_http_href = AsyncMock(return_value=None)
 
     captures: list[ScopedXhrDownloadCapture] = []
-    real_capture_type = ScopedXhrDownloadCapture
 
-    def make_capture(*args, **kwargs):
-        capture = real_capture_type(*args, **kwargs)
+    def make_capture(*args, capture_type=ScopedXhrDownloadCapture, **kwargs):
+        capture = capture_type(*args, **kwargs)
         captures.append(capture)
         return capture
 
-    async def emit_503_from_action(*_args, **_kwargs) -> list[ActionSuccess]:
-        request = MagicMock(resource_type=resource_type, redirected_from=None)
+    def make_request(url, *, frame=control_frame, method="GET", kind="document"):
+        return MagicMock(resource_type=kind, redirected_from=None, url=url, method=method, frame=frame)
+
+    async def emit_503_from_action(*_args, dispatched_url: str | None = None, **_kwargs) -> MagicMock:
+        url = "https://example.com/logout" if control == "logout" else dispatched_url or export_url
+        frame = popup_main_frame if popup_frame else control_frame
+        request = make_request(url, frame=frame, kind=resource_type)
+        if delayed:
+            loop = asyncio.get_running_loop()
+            events = context_events if popup_frame else page_events
+            response = MagicMock(request=request, status=followup_status or 503)
+            loop.call_later(0.05 if control == "ordinary-late" else 0, events.emit, "request", request)
+            if control != "ordinary-hung":
+                loop.call_later(0.075, events.emit, "response", response)
+                if popup_frame:
+                    loop.call_later(0.075, page_events.emit, "popup", popup_page)
+            return response
+        capture = captures[-1]
         if popup_frame:
-            captures[-1]._on_new_page(popup_page)
-            request.frame = popup_main_frame
-        else:
-            request.frame = action_target_frame if targeted_frame else page.main_frame
-        captures[-1]._on_request(request)
-        response = MagicMock(
-            status=503,
-            request=request,
-            headers=response_headers,
-            url="https://example.com/api/export",
-        )
+            capture._on_new_page(popup_page)
+        on_request, on_response = capture._on_request, capture._on_response_event
+        if control in ("form", "logout"):
+            redirect = control == "form"
+            root = make_request(export_url, method="POST", kind="document" if redirect else "xhr")
+            on_request(root)
+            on_response(MagicMock(status=303 if redirect else 200, request=root, headers={}))
+            if redirect:
+                request.redirected_from = root
+                request.url = "https://example.com/result"
+        on_request(request)
+        response = MagicMock(status=503, request=request, headers=response_headers, url=request.url)
         response.body = AsyncMock(return_value=b"unavailable")
-        captures[-1]._on_response_event(response)
-        return [ActionSuccess()]
+        if not late_first_response:
+            on_response(response)
+        if followup_status is not None:
+            next_request = make_request("https://example.com/next", frame=frame, kind=resource_type)
+            on_request(next_request)
+            on_response(MagicMock(status=followup_status, request=next_request, headers={}, url=next_request.url))
+        if late_first_response:
+            on_response(response)
+        return response
+
+    dispatch = emit_503_from_action
+    if control == "ordinary-fallback" or delayed:
+        dispatch = AsyncMock(side_effect=RuntimeError("Primary click refused before dispatch"))
+        element.find_bound_label_by_attr_id = element.find_bound_label_by_direct_parent = AsyncMock(return_value=None)
+        element.is_visible = AsyncMock(return_value=True)
+        element.is_checkbox = AsyncMock(return_value=False)
+        element.find_blocking_element = AsyncMock(return_value=(None, False))
+        element.move_mouse_to = AsyncMock(return_value=(20, 20))
+        element.coordinate_click = SkyvernElement.coordinate_click.__get__(element)
+        page.mouse.click = emit_503_from_action
+
+    async def goto(url: str, **_kwargs) -> MagicMock:
+        capture = captures[-1]
+        if full_cap:
+            for _ in range(_MAX_STATUS_OBSERVATION_REQUESTS):
+                poll = MagicMock(resource_type="xhr", redirected_from=None, frame=page.main_frame)
+                capture._on_request(poll)
+                capture._on_request_finished(poll)
+        if control == "cross-site-same-url" or aborts_goto:
+            unrelated = make_request(url, frame=page.main_frame)
+            capture._on_request(unrelated)
+            capture._on_response_event(MagicMock(status=504 if aborts_goto else 200, request=unrelated, headers={}))
+        if aborts_goto:
+            raise RuntimeError("Page.goto: net::ERR_ABORTED")
+        page.url = url
+        return await emit_503_from_action(dispatched_url=url)
+
+    page.goto = goto
+
+    async def dispatch_inner(task, scraped_page, page, action, download_capture=None, **_kwargs):
+        return await chain_click(
+            task, scraped_page, page, action, element, timeout=300, download_capture=download_capture
+        )
 
     handler_app = MagicMock()
     handler_app.BROWSER_MANAGER.get_for_task.return_value = browser_state
@@ -7839,7 +7947,9 @@ async def test_download_503_attribution_flows_from_capture_to_block_orchestratio
     run_dir = tmp_path / "run"
     run_dir.mkdir()
     with (
-        patch.object(ActionHandler, "_handle_action", side_effect=emit_503_from_action),
+        patch.object(ActionHandler, "_handle_action", side_effect=dispatch_inner),
+        patch("skyvern.webeye.actions.handler.EventStrategyFactory.click_element", dispatch),
+        patch("skyvern.webeye.actions.handler.DomUtil.resolve_effective_click_target", AsyncMock(return_value=element)),
         patch(
             "skyvern.webeye.actions.handler.resolve_locator",
             AsyncMock(return_value=(MagicMock(), action_target_frame)),
@@ -7849,7 +7959,10 @@ async def test_download_503_attribution_flows_from_capture_to_block_orchestratio
         patch("skyvern.webeye.actions.handler.get_run_temp_dir", return_value=str(run_dir)),
         patch("skyvern.webeye.actions.handler.list_files_in_directory", return_value=[]),
         patch("skyvern.webeye.actions.handler.skyvern_context.current", return_value=None),
+        patch("skyvern.webeye.actions.handler.BROWSER_DOWNLOAD_EVENT_ADMISSION_GRACE_SECONDS", 0.025),
         patch("skyvern.webeye.actions.handler.app", handler_app),
+        patch("skyvern.webeye.actions.handler.validate_fetch_url", side_effect=lambda href: href),
+        patch("skyvern.webeye.utils.dom.validate_fetch_url", side_effect=lambda href: href),
     ):
         action_results = await ActionHandler.handle_action(
             scraped_page=scraped_page,
@@ -7861,16 +7974,22 @@ async def test_download_503_attribution_flows_from_capture_to_block_orchestratio
 
     if targeted_frame:
         resolve_target_frame.assert_awaited_once()
+    if delayed:
+        await asyncio.sleep(0.08)
+    if ordinary:
+        assert not any(page_events.listeners.values()) and not any(context_events.listeners.values())
 
-    assert action_results[-1].download_failure_status == 503
-    assert action_results[-1].attributed_download_failure_status == (503 if should_fail_fast else None)
+    assert page.url == (export_url if follows_href and not aborts_goto else origin_url)
+    expected_diagnostic = None if full_cap or ordinary else 504 if aborts_goto else 503
+    assert action_results[-1].download_failure_status == expected_diagnostic
+    assert action_results[-1].attributed_download_failure_status == (expected_diagnostic if should_fail_fast else None)
     assert "attributed_download_failure_status" not in action_results[-1].model_dump()
     step.output = AgentStepOutput(
         action_results=action_results,
         actions_and_results=[(action, action_results)],
     )
     assert step.output.actions_and_results[0][1][-1].attributed_download_failure_status == (
-        503 if should_fail_fast else None
+        expected_diagnostic if should_fail_fast else None
     )
     step.status = StepStatus.completed
     detailed_output = DetailedAgentStepOutput(
@@ -7881,8 +8000,15 @@ async def test_download_503_attribution_flows_from_capture_to_block_orchestratio
         action_results=action_results,
         actions_and_results=[(action, action_results)],
     )
-    persisted_step = step.model_copy(update={"output": AgentStepOutput.model_validate(step.output.model_dump())})
-    assert persisted_step.output.actions_and_results[0][1][-1].attributed_download_failure_status is None
+    stored_output = AgentStepOutput.model_validate(step.output.to_database_output())
+    persisted_step = step.model_copy(update={"output": stored_output})
+    evidence = ForgeAgent._terminal_target_site_evidence([persisted_step])
+    status = evidence[0] if evidence is not None else None
+    native = should_fail_fast and control in ("link", "form")
+    ordinary_document = ordinary and resource_type == "document" and control not in ("ordinary-hung", "ordinary-late")
+    owned = not aborts_goto and (follows_href or native or ordinary_document)
+    assert status == (503 if owned and followup_status is None else None)
+    assert "target_site_failure_status" not in stored_output.model_dump()
     task_block = FileDownloadBlock(
         label="export",
         output_parameter=OutputParameter(
@@ -7947,7 +8073,7 @@ async def test_download_503_attribution_flows_from_capture_to_block_orchestratio
         assert result_next_step is None
         assert result_step.is_last is True
         assert update_task.await_args.kwargs["status"] == TaskStatus.failed
-        assert "HTTP 503" in update_task.await_args.kwargs["failure_reason"]
+        assert f"HTTP {expected_diagnostic}" in update_task.await_args.kwargs["failure_reason"]
         handle_step.assert_not_awaited()
     else:
         assert result_next_step is next_step

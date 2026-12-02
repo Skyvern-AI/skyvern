@@ -406,6 +406,98 @@ DRIVE_FOLDER_ACTIONS: tuple[IntegrationAction, ...] = (
 
 _GOOGLE_GMAIL_ENTRY_ID = "gmail"
 
+_EMAIL_OUTPUTS: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "emails": {
+            "type": "array",
+            "title": "Emails",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string", "title": "Message ID"},
+                    "subject": {"type": "string", "title": "Subject"},
+                    "from_email": {"type": "string", "title": "From"},
+                    "body_text": {"type": "string", "title": "Body"},
+                },
+            },
+        },
+        "matched_count": {"type": "integer", "title": "Matched count"},
+    },
+}
+_ACTION_OUTPUTS: dict[tuple[str, str], dict[str, Any]] = {
+    ("google_drive", "upload_files"): {"type": "array", "title": "Uploaded file links", "items": {"type": "string"}},
+    ("google_drive", "download_files"): {
+        "type": "object",
+        "properties": {
+            "downloaded_file_urls": {"type": "array", "title": "Downloaded file links", "items": {"type": "string"}},
+        },
+    },
+    ("google_drive", "create_folder"): {
+        "type": "object",
+        "properties": {
+            "id": {"type": "string", "title": "Folder ID"},
+            "web_view_link": {"type": ["string", "null"], "title": "Folder link"},
+            "name": {"type": "string", "title": "Folder name"},
+            "parent_id": {"type": "string", "title": "Parent folder ID"},
+            "shared_drive_id": {"type": ["string", "null"], "title": "Shared drive ID"},
+        },
+    },
+    ("google_drive", "list_folder"): {
+        "type": "object",
+        "properties": {
+            "files": {
+                "type": "array",
+                "title": "Items",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string", "title": "File ID"},
+                        "name": {"type": "string", "title": "File name"},
+                        "web_view_link": {"type": ["string", "null"], "title": "File link"},
+                    },
+                },
+            },
+            "count": {"type": "integer", "title": "Count"},
+            "folder_id": {"type": "string", "title": "Folder ID"},
+            "has_more": {"type": "boolean", "title": "Has more"},
+        },
+    },
+    ("google_drive", "move_file"): {
+        "type": "object",
+        "properties": {
+            "id": {"type": "string", "title": "File ID"},
+            "name": {"type": "string", "title": "File name"},
+            "web_view_link": {"type": ["string", "null"], "title": "File link"},
+            "parent_id": {"type": "string", "title": "Parent folder ID"},
+            "previous_parent_ids": {
+                "type": "array",
+                "title": "Previous parent folder IDs",
+                "items": {"type": "string"},
+            },
+            "moved": {"type": "boolean", "title": "Moved"},
+        },
+    },
+    ("gmail", "read_inbox"): _EMAIL_OUTPUTS,
+    ("outlook", "read_inbox"): _EMAIL_OUTPUTS,
+    ("gmail", "send_email"): {
+        "type": "object",
+        "properties": {
+            "provider_message_id": {"type": ["string", "null"], "title": "Message ID"},
+            "success": {"type": "boolean", "title": "Sent"},
+            "outcome": {"type": "string", "title": "Outcome"},
+        },
+    },
+}
+for _action_id in ("label_email", "archive_email", "move_email", "mark_email_read"):
+    _ACTION_OUTPUTS[("gmail", _action_id)] = {
+        "type": "object",
+        "properties": {
+            **_EMAIL_OUTPUTS["properties"],
+            "organized_count": {"type": "integer", "title": "Organized count"},
+        },
+    }
+
 SKYVERN_INTEGRATIONS: tuple[IntegrationEntry, ...] = (
     IntegrationEntry(
         id="google_sheets",
@@ -1076,6 +1168,20 @@ def integration_entries(
         entry.model_copy(update={"actions": [action for action in entry.actions if action_released(action)]})
         for entry in entries
     ]
+    if SettingsManager.get_settings().WORKFLOW_INTEGRATION_UPDATES_ENABLED:
+        entries = [
+            entry.model_copy(
+                update={
+                    "actions": [
+                        action.model_copy(update={"outputs": _ACTION_OUTPUTS[(entry.id, action.id)]})
+                        if (entry.id, action.id) in _ACTION_OUTPUTS
+                        else action
+                        for action in entry.actions
+                    ]
+                }
+            )
+            for entry in entries
+        ]
     if not email_forwarding_available:
         hidden_ids = hidden_ids | {"email_forwarding"}
     unavailable = unavailable or {}

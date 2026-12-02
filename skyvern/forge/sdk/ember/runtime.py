@@ -1267,7 +1267,15 @@ async def acquire_fresh_exit_browser_session(
         )
     except TooManyStartingBrowserSessions as refusal:
         return _browser_session_acquisition_failure_result(_start_capacity_failure(refusal))
-    except Exception:
+    except Exception as e:
+        if isinstance(e, SkyvernHTTPException) and (
+            requirement := app.AGENT_FUNCTION.unavailable_browser_session_requirement(e)
+        ):
+            return _browser_session_acquisition_failure_result(
+                BuildTestConnectFailure(
+                    state="browser_requirement_unavailable", diagnostic=requirement, retry_action=None
+                )
+            )
         LOG.warning("Failed to create a fresh-exit browser session for a build test", exc_info=True)
         return _browser_session_acquisition_failure_result(BuildTestConnectFailure(state="provisioning_unavailable"))
 
@@ -1277,6 +1285,8 @@ def browser_session_acquisition_failure_sentence(failure: BuildTestConnectFailur
         return failure.diagnostic
     if failure.state == "billing_credit_admission_refusal":
         return "Browser session did not start because credits are exhausted. Upgrade your plan in Billing."
+    if failure.state == "browser_requirement_unavailable":
+        return f"Browser session did not start: no available browser can start a session with {failure.diagnostic}."
     if failure.state == "browser_start_capacity":
         return build_test_connect_failure_sentence(failure)
     return "Failed to create browser session"
@@ -1296,7 +1306,7 @@ def _browser_session_acquisition_failure_result(failure: BuildTestConnectFailure
                 }
             },
         }
-    if failure.state == "browser_start_capacity":
+    if failure.state in ("browser_start_capacity", "browser_requirement_unavailable"):
         return {
             "ok": False,
             "error": sentence,
@@ -1554,6 +1564,14 @@ async def _provision_browser_session(
             and app.AGENT_FUNCTION.is_fixed_ip_browser_session_incompatibility(e)
         ):
             return BuildTestConnectFailure(state="fixed_ip_incompatible", retry_action=None)
+        if (
+            session is None
+            and isinstance(e, SkyvernHTTPException)
+            and (requirement := app.AGENT_FUNCTION.unavailable_browser_session_requirement(e))
+        ):
+            return BuildTestConnectFailure(
+                state="browser_requirement_unavailable", diagnostic=requirement, retry_action=None
+            )
         LOG.warning("Failed to auto-create browser session", error=str(e), exc_info=True)
         # Cleanup keys off the local `session`, not ctx.browser_session_id --
         # if the failure happened between create_session returning and the

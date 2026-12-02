@@ -293,6 +293,7 @@ from skyvern.forge.sdk.workflow.credential_selection import (
     normalize_selection_strategy,
     select_credential_for_run,
 )
+from skyvern.forge.sdk.workflow.definition_limits import WorkflowDefinitionLimitError
 from skyvern.forge.sdk.workflow.exceptions import (
     BlockEngineNotEnabledError,
     CodeBlockInsecureCodeError,
@@ -6813,7 +6814,10 @@ class WorkflowService:
                 ) from exc
 
         try:
-            rendered_key = render_browser_profile_key(workflow.browser_profile_key, parameter_values)
+            rendered_key = render_browser_profile_key(
+                workflow.browser_profile_key,
+                parameter_values,
+            )
         except Exception as exc:
             raise SkyvernHTTPException(
                 message=f"Failed to render browser profile segment key: {get_user_facing_exception_message(exc)}"
@@ -7295,6 +7299,8 @@ class WorkflowService:
                     )
                 if (timezone_id := requested_timezone_id(workflow_run.browser_settings)) is not None:
                     reuse_bound_key = partition_reuse_bound_key_by_timezone(reuse_bound_key, timezone_id)
+            except WorkflowDefinitionLimitError:
+                raise
             except Exception:
                 LOG.warning(
                     "Reusable browser identity is unresolvable; using a fresh browser for this run",
@@ -13820,6 +13826,7 @@ class WorkflowService:
                 status=new_workflow.status,
                 actor_user_id=actor_user_id,
                 created_via=created_via,
+                previous_definition_known=settings.WORKFLOW_INTEGRATION_UPDATES_ENABLED,
             )
 
         return new_workflow
@@ -14047,6 +14054,8 @@ class WorkflowService:
         status: WorkflowStatus | None = None,
         actor_user_id: str | None = None,
         created_via: str | None = None,
+        previous_definition: WorkflowDefinition | None = None,
+        previous_definition_known: bool = False,
     ) -> None:
         hook_kwargs: dict[str, Any] = {
             "organization_id": organization_id,
@@ -14059,6 +14068,9 @@ class WorkflowService:
         }
         if created_via is not None:
             hook_kwargs["created_via"] = created_via
+        if previous_definition_known:
+            hook_kwargs["previous_definition"] = previous_definition
+            hook_kwargs["previous_definition_known"] = True
         try:
             hook_coroutine = app.AGENT_FUNCTION.on_workflow_saved(**hook_kwargs)
         except TypeError as exc:
@@ -14084,6 +14096,8 @@ class WorkflowService:
         status: WorkflowStatus | None = None,
         actor_user_id: str | None = None,
         created_via: str | None = None,
+        previous_definition: WorkflowDefinition | None = None,
+        previous_definition_known: bool = False,
     ) -> None:
         try:
             self.schedule_workflow_saved_hook(
@@ -14095,6 +14109,8 @@ class WorkflowService:
                 status=status,
                 actor_user_id=actor_user_id,
                 created_via=created_via,
+                previous_definition=previous_definition,
+                previous_definition_known=previous_definition_known,
             )
         except Exception:
             LOG.warning(
@@ -14250,6 +14266,13 @@ class WorkflowService:
         overwritten_workflow = (
             await self._read_overwritten_workflow(workflow_id, organization_id) if pinned_v1_blocks else None
         )
+        analytics_previous = prior_definition
+        if settings.WORKFLOW_INTEGRATION_UPDATES_ENABLED and notify_workflow_saved and workflow_definition is not None:
+            if analytics_previous is None:
+                previous_workflow = overwritten_workflow or await self._read_overwritten_workflow(
+                    workflow_id, organization_id
+                )
+                analytics_previous = previous_workflow.workflow_definition if previous_workflow is not None else None
         if workflow_definition is not None:
             if organization_id is None and any(
                 isinstance(
@@ -14394,6 +14417,10 @@ class WorkflowService:
                 status=updated_workflow.status,
                 actor_user_id=cast("str | None", edited_by) if edited_by is not _UNSET else updated_workflow.edited_by,
                 created_via=created_via,
+                previous_definition=analytics_previous,
+                previous_definition_known=(
+                    settings.WORKFLOW_INTEGRATION_UPDATES_ENABLED and analytics_previous is not None
+                ),
             )
 
         return updated_workflow
@@ -20517,6 +20544,7 @@ class WorkflowService:
             status=created_workflow.status,
             actor_user_id=edited_by,
             created_via=created_via,
+            previous_definition_known=settings.WORKFLOW_INTEGRATION_UPDATES_ENABLED,
         )
         await self.maybe_delete_cached_code(
             created_workflow,
@@ -20795,6 +20823,8 @@ class WorkflowService:
                 status=saved_workflow.status,
                 actor_user_id=edited_by,
                 created_via=created_via,
+                previous_definition=existing_latest_workflow.workflow_definition if existing_latest_workflow else None,
+                previous_definition_known=settings.WORKFLOW_INTEGRATION_UPDATES_ENABLED,
             )
             return saved_workflow, built_definition
 

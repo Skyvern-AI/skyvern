@@ -112,6 +112,7 @@ TerminalCause = Literal[
     "occupied",
     "billing_credit_admission_refusal",
     "fixed_ip_incompatible",
+    "browser_requirement_unavailable",
     "saved_profile_unresolved",
     "saved_profile_not_applied",
     "unsaved_browser_profile_pick",

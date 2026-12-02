@@ -481,6 +481,26 @@ class InMemoryTaskStepRepo:
     async def get_task(self, task_id: str, organization_id: str | None = None) -> Task | None:
         return self.task if self.task is not None and self.task.task_id == task_id else None
 
+    async def set_final_failure_diagnostic(
+        self,
+        task_id: str,
+        organization_id: str,
+        finished_at: datetime,
+        *,
+        system_errors: list[dict[str, Any]],
+        compose_failure_reason: Callable[[str | None], str],
+    ) -> Task | None:
+        task = await self.get_task(task_id, organization_id)
+        eligible = {TaskStatus.failed, TaskStatus.terminated}
+        if task is None or task.finished_at != finished_at or task.status not in eligible:
+            return None
+        present = {(row["error_type"], row["error_code"]) for row in task.errors or []}
+        missing = [row for row in system_errors if (row["error_type"], row["error_code"]) not in present]
+        if missing:
+            task.errors = [*(task.errors or []), *missing]
+            task.failure_reason = compose_failure_reason(task.failure_reason)
+        return task
+
     async def update_task(self, task_id: str, organization_id: str | None = None, **updates: Any) -> Task:
         updated, _ = await self.update_task_and_claim_finish(task_id, organization_id=organization_id, **updates)
         return updated
@@ -580,6 +600,7 @@ class InMemoryTaskStepRepo:
             "create_task",
             "create_step",
             "get_task",
+            "set_final_failure_diagnostic",
             "update_task",
             "update_task_and_claim_finish",
             "update_task_and_claim_finish_for_cancel",

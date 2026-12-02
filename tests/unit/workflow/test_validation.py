@@ -728,6 +728,10 @@ def test_validation_limits_any_nested_block_list_before_schema_validation() -> N
     with pytest.raises(WorkflowValidationTooComplex, match="nested block lists"):
         validate_workflow_definition(_definition(blocks))
 
+    aliased_block = {"block_type": "navigation", "label": "shared"}
+    with pytest.raises(WorkflowValidationTooComplex, match="at most 500 blocks"):
+        validate_workflow_definition(_definition([aliased_block] * 501))
+
 
 def test_stored_workflow_limits_run_before_yaml_conversion(monkeypatch: pytest.MonkeyPatch) -> None:
     blocks = [FileDownloadBlock.model_construct(label="leaf")]
