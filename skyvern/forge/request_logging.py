@@ -127,6 +127,7 @@ _RUN_PAYLOAD_ENDPOINT_PATTERNS = (
     re.compile(r"^POST /(?:api/)?v1/webhook/trigger/[^/]+$"),
     # Webhook replays return the run's delivered payload, and output summaries take and return run output.
     re.compile(r"^POST /(?:api/)?v1/(?:runs|tasks)/[^/]+/retry_webhook$"),
+    # The removed /internal/test-webhook stays listed: a POST that 404s still logs its body.
     re.compile(r"^POST /(?:api/)?v1/internal/(?:runs/[^/]+/)?test-webhook$"),
     re.compile(r"^POST /(?:api/)?v1/prompts/summarize-output$"),
 )

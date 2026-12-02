@@ -15,6 +15,7 @@ from pydantic import (
     model_serializer,
     model_validator,
 )
+from pydantic.json_schema import SkipJsonSchema
 from typing_extensions import Self, deprecated
 
 from skyvern.forge.sdk.db.enums import (
@@ -249,6 +250,10 @@ EMBER_TEST_WORKFLOW_CREATOR = "copilot_test"
 WORKFLOW_HUMAN_SAVE = "interactive_human:"
 
 
+def viewer_saved_workflow(requested_by: str | None, edited_for: str | None, edited_by: str | None, viewer: str) -> bool:
+    return requested_by == f"{WORKFLOW_HUMAN_SAVE}{viewer}" and (edited_for or edited_by) == viewer
+
+
 class Workflow(BaseModel):
     workflow_id: str
     organization_id: str
@@ -301,6 +306,8 @@ class Workflow(BaseModel):
     edited_for: str | None = Field(default=None, exclude=True)
     # Kept out of the API: None means the save provenance is unknown.
     requested_by: str | None = Field(default=None, exclude=True)
+    viewer_has_saved: SkipJsonSchema[bool | None] = None
+    saved_by_another_person: SkipJsonSchema[bool | None] = None
     build_source: WorkflowBuildSource | None = Field(
         default=None,
         description=(
@@ -350,6 +357,10 @@ class Workflow(BaseModel):
             data.pop("effective_default_engine", None)
         if not self._original_created_by_computed:
             data.pop("original_created_by", None)
+        if self.viewer_has_saved is None:
+            data.pop("viewer_has_saved", None)
+        if self.saved_by_another_person is None:
+            data.pop("saved_by_another_person", None)
         return data
 
     def set_effective_default_engine(self, engine: RunEngine | None) -> None:
