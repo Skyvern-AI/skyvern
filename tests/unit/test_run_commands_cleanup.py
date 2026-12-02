@@ -479,11 +479,16 @@ def test_standalone_mcp_origin_validation_precedes_api_key_auth(monkeypatch: pyt
             raise HTTPException(status_code=401, detail="Invalid API key")
         return SimpleNamespace(
             organization=SimpleNamespace(organization_id="STORMBREAKER-org"),
-            token=SimpleNamespace(token_type=mcp_http_auth.OrganizationAuthTokenType.api),
+            token=SimpleNamespace(
+                id="oat_test",
+                token_type=mcp_http_auth.OrganizationAuthTokenType.api,
+                key_lookup_digest=None,
+            ),
         )
 
     monkeypatch.setattr(mcp_http_auth, "get_auth_db", lambda: auth_db)
     monkeypatch.setattr(mcp_http_auth, "resolve_org_from_api_key", resolve_org_from_api_key)
+    monkeypatch.setattr(mcp_http_auth, "revalidate_api_key_state", AsyncMock(return_value=None))
     mcp_http_auth._api_key_validation_cache.clear()
 
     async def mcp_endpoint(request: Request) -> JSONResponse:

@@ -75,14 +75,20 @@ def test_is_sqlite_false_for_postgres_string() -> None:
 
 
 @pytest_asyncio.fixture
-async def sqlite_bootstrap_db():  # type: ignore[no-untyped-def]  # pytest fixture
+async def sqlite_bootstrap_db(monkeypatch: pytest.MonkeyPatch):  # type: ignore[no-untyped-def]  # pytest fixture
     """Swap in a disposable SQLite AgentDB for bootstrap tests."""
     from skyvern.forge import app as forge_app
+    from skyvern.forge.agent_functions import AgentFunction
     from skyvern.forge.sdk.db.agent_db import AgentDB
 
     db = AgentDB("sqlite+aiosqlite:///:memory:")
     original_db = forge_app.DATABASE
     forge_app.DATABASE = db  # type: ignore[assignment]
+    monkeypatch.setattr(
+        forge_app.AGENT_FUNCTION,
+        "resolve_api_key_by_lookup_digest",
+        AgentFunction().resolve_api_key_by_lookup_digest,
+    )
     try:
         yield db
     finally:
