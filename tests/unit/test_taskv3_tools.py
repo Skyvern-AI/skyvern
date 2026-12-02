@@ -20518,16 +20518,31 @@ async def test_type_waits_out_an_aria_disabled_field_the_page_releases() -> None
 @pytest.mark.usefixtures("short_action_timeout")
 @_skip_no_browser
 @pytest.mark.asyncio
-async def test_type_reports_readonly_when_the_page_locks_the_field_during_the_grace() -> None:
+async def test_type_reports_readonly_when_the_page_locks_the_field_during_the_grace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     # A page that answers the grace by making the field readonly has made it un-typable for a different
     # reason, so the grace must re-read rather than only poll the driver's enabled answer.
     html = '<input id="soon" type="text" aria-disabled="true" style="width:200px;height:30px">'
+    real = taskv3_tools._engine_enabled
+    refused = False
+
+    async def _locks_after_a_refusal(realm: Page | Frame, selector: str) -> bool:
+        # The field locks only once the driver has refused it, so the lock always lands inside the grace. It lands
+        # just before a driver read, so a grace that takes an enabled answer without re-reading readonly fails.
+        nonlocal refused
+        if refused:
+            await realm.evaluate(
+                "() => { const f = document.getElementById('soon'); f.readOnly = true;"
+                " f.removeAttribute('aria-disabled'); }"
+            )
+        enabled = await real(realm, selector)
+        refused = refused or not enabled
+        return enabled
+
+    monkeypatch.setattr(taskv3_tools, "_engine_enabled", _locks_after_a_refusal)
     async with _content_page(html) as page:
         tools = build_browser_tools(_fixed_page_provider(page))
-        await page.evaluate(
-            "() => setTimeout(() => { const f = document.getElementById('soon');"
-            " f.readOnly = true; f.removeAttribute('aria-disabled'); }, 300)"
-        )
         r = await _tool(tools, "type").handler({"selector": "#soon", "text": "Iowa City"})
     assert r.error_class == "not_editable", r.content
     assert "is readonly" in r.content, r.content
