@@ -119,9 +119,6 @@ vi.mock("@/routes/workflows/components/BrowserProfileControl", () => ({
 vi.mock("@/components/KeyValueInput", () => ({
   KeyValueInput: () => <div data-testid="key-value-input" />,
 }));
-vi.mock("@/components/TestWebhookDialog", () => ({
-  TestWebhookDialog: () => null,
-}));
 vi.mock("@/components/ui/accordion", () => ({
   Accordion: ({ children }: { children: ReactNode }) => <div>{children}</div>,
   AccordionContent: ({ children }: { children: ReactNode }) => (

@@ -397,6 +397,8 @@ const saveData = (blocks: Array<BlockYAML>): WorkflowSaveData =>
     settings: { proxyLocation: "RESIDENTIAL" },
     workflow: {
       title: "T",
+      workflow_permanent_id: "wpid_1",
+      version: 1,
       workflow_definition: { version: 2, blocks: [], parameters: [] },
     },
   }) as unknown as WorkflowSaveData;
@@ -421,6 +423,7 @@ describe("SaveButton confirmation gating", () => {
       getSaveData: () => null,
       saveIsPending: false,
       saveBlockedReason: null,
+      baseVersions: {},
     });
     useWorkflowYamlEditorStore.setState({
       active: false,
@@ -535,19 +538,94 @@ describe("SaveButton confirmation gating", () => {
   );
 
   test.each([
-    [true, 1],
-    [false, 0],
+    { name: "existing changes", hasChanges: true, expectedSave: true },
+    {
+      name: "change check fails with existing changes",
+      hasChanges: true,
+      checkThrows: true,
+      expectedSave: true,
+    },
+    {
+      name: "dirty check fails after a save hint",
+      viewerHasSaved: false,
+      savedByAnotherPerson: false,
+      baseVersion: 1,
+      dirtyCheckThrows: true,
+    },
+    {
+      name: "dirty check fails after a confirmation hint",
+      viewerHasSaved: false,
+      savedByAnotherPerson: true,
+      baseVersion: 1,
+      dirtyCheckThrows: true,
+    },
+    {
+      name: "no owner marker",
+      viewerHasSaved: false,
+      savedByAnotherPerson: false,
+      baseVersion: 1,
+      expectedSave: true,
+    },
+    {
+      name: "other saver",
+      viewerHasSaved: false,
+      savedByAnotherPerson: true,
+      baseVersion: 1,
+      expectedConfirm: true,
+    },
+    {
+      name: "stale base with other saver",
+      viewerHasSaved: false,
+      savedByAnotherPerson: true,
+      baseVersion: 2,
+    },
+    {
+      name: "stale base",
+      viewerHasSaved: false,
+      savedByAnotherPerson: false,
+      baseVersion: 2,
+    },
+    { name: "already saved", viewerHasSaved: true, baseVersion: 1 },
+    { name: "null hint", viewerHasSaved: null, baseVersion: 1 },
+    { name: "missing hint", baseVersion: 1 },
   ])(
-    "a draft matching the baseline saves with no confirmation only when the editor has changes (hasChanges %s)",
-    (hasChanges, saves) => {
+    "Save with $name",
+    ({
+      hasChanges = false,
+      viewerHasSaved,
+      savedByAnotherPerson,
+      baseVersion,
+      checkThrows = false,
+      dirtyCheckThrows = false,
+      expectedSave = false,
+      expectedConfirm = false,
+    }) => {
       const clean = saveData([block("a", { url: "x" })]);
+      clean.workflow.viewer_has_saved = viewerHasSaved;
+      clean.workflow.saved_by_another_person = savedByAnotherPerson;
+      const snapshot = snapshotOf(clean);
+      if (dirtyCheckThrows) {
+        Object.defineProperty(clean, "blocks", {
+          get: () => {
+            throw new Error("dirty check failed");
+          },
+        });
+      }
+      let saved = false;
+      saveWorkflowSpy.mockImplementationOnce(async () => {
+        saved = true;
+      });
       useWorkflowHasChangesStore.setState({
-        getSaveData: () => clean,
+        getSaveData: () => {
+          if (checkThrows) throw new Error("change check failed");
+          return clean;
+        },
         saveIsPending: false,
         hasChanges,
+        baseVersions: baseVersion === undefined ? {} : { wpid_1: baseVersion },
       });
       useWorkflowSnapshotStore.setState({
-        snapshot: snapshotOf(clean),
+        snapshot,
         contentDirty: false,
         userHasEdited: false,
       });
@@ -556,7 +634,21 @@ describe("SaveButton confirmation gating", () => {
       fireEvent.click(screen.getByRole("button", { name: "Save workflow" }));
 
       expect(screen.queryByText("Saving Changes")).toBeNull();
-      expect(saveWorkflowSpy).toHaveBeenCalledTimes(saves);
+      expect(saved).toBe(expectedSave);
+      if (expectedConfirm) {
+        expect(screen.getByText("Save without changes?")).toBeTruthy();
+        expect(
+          screen.getByText(
+            "Another person saved this workflow last. If you save it, their scheduled and triggered runs of this workflow will fail at connected-account steps until they save it again. Save only if this workflow should run for you.",
+          ),
+        ).toBeTruthy();
+        fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+        expect(saved).toBe(false);
+        fireEvent.click(screen.getByRole("button", { name: "Save workflow" }));
+        fireEvent.click(screen.getByRole("button", { name: "Save" }));
+        expect(saved).toBe(true);
+      }
+      saveWorkflowSpy.mockReset();
     },
   );
 
