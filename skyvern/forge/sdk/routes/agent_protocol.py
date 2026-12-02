@@ -67,8 +67,12 @@ from skyvern.forge.sdk.artifact.signing import (
     ARTIFACT_URL_EXPIRY_SECONDS_MIN,
     ARTIFACT_URL_ON_DEMAND_EXPIRY_SECONDS,
     S3_DOWNLOAD_FALLBACK_PREFIX,
-    decode_s3_download_fallback,
+    S3_SESSION_FALLBACK_PREFIX,
+    ArtifactHmacKeyring,
+    S3ArtifactFallback,
+    decode_s3_artifact_fallback,
     parse_keyring,
+    sign_s3_artifact_fallback_url,
     verify_artifact_signature,
 )
 from skyvern.forge.sdk.artifact.storage.base import (
@@ -3706,6 +3710,8 @@ def _artifact_response_config(artifact: Artifact) -> tuple[str, str]:
         media_type = _ARTIFACT_CONTENT_TYPES.get(artifact.artifact_type, _ARTIFACT_CONTENT_TYPE_DEFAULT)
     if artifact.artifact_type == ArtifactType.DOWNLOAD:
         return media_type, build_attachment_disposition(artifact.download_filename or raw_name)
+    if artifact.artifact_type == ArtifactType.RECORDING and artifact.download_filename:
+        return media_type, build_attachment_disposition(artifact.download_filename).replace("attachment;", "inline;", 1)
     return media_type, "inline"
 
 
@@ -3842,6 +3848,34 @@ async def _stream_artifact_content(
     )
 
 
+def _decode_s3_fallback(
+    artifact_id: str, keyring: ArtifactHmacKeyring, kid: str | None = None
+) -> S3ArtifactFallback | None:
+    return decode_s3_artifact_fallback(
+        artifact_id,
+        uploads_bucket=settings.AWS_S3_BUCKET_UPLOADS,
+        artifacts_bucket=settings.AWS_S3_BUCKET_ARTIFACTS,
+        environment=settings.ENV,
+        kid=kid,
+        keyring=keyring,
+    )
+
+
+def _artifact_from_s3_fallback(artifact_id: str, fallback: S3ArtifactFallback) -> Artifact:
+    now = datetime.now(UTC)
+    return Artifact(
+        artifact_id=artifact_id,
+        artifact_type=fallback.artifact_type,
+        uri=f"s3://{fallback.bucket}/{fallback.key}",
+        organization_id=fallback.organization_id,
+        browser_session_id=fallback.browser_session_id,
+        download_filename=fallback.filename,
+        created_at=now,
+        modified_at=now,
+    )
+
+
+@base_router.head("/artifacts/{artifact_id}/content", include_in_schema=False)
 @base_router.get(
     "/artifacts/{artifact_id}/content",
     tags=["Artifacts"],
@@ -3868,8 +3902,7 @@ async def get_artifact_content(
     authorization: Annotated[str | None, Header(include_in_schema=False)] = None,
 ) -> Response:
     artifact = None
-    download_fallback = None
-    is_fallback = artifact_id.startswith(S3_DOWNLOAD_FALLBACK_PREFIX)
+    is_fallback = artifact_id.startswith((S3_DOWNLOAD_FALLBACK_PREFIX, S3_SESSION_FALLBACK_PREFIX))
 
     if sig is not None and expiry is not None and kid is not None:
         # HMAC-signed URL path — no org-level API key required.
@@ -3900,19 +3933,9 @@ async def get_artifact_content(
                 detail="Invalid or expired artifact URL",
             )
         if is_fallback:
-            download_fallback = decode_s3_download_fallback(
-                artifact_id, bucket=settings.AWS_S3_BUCKET_UPLOADS, environment=settings.ENV, kid=kid, keyring=keyring
-            )
-            if download_fallback is not None:
-                now = datetime.now(UTC)
-                artifact = Artifact(
-                    artifact_id=artifact_id,
-                    artifact_type=ArtifactType.DOWNLOAD,
-                    uri=f"s3://{settings.AWS_S3_BUCKET_UPLOADS}/{download_fallback.key}",
-                    organization_id=download_fallback.organization_id,
-                    created_at=now,
-                    modified_at=now,
-                )
+            fallback = _decode_s3_fallback(artifact_id, keyring, kid)
+            if fallback is not None:
+                artifact = _artifact_from_s3_fallback(artifact_id, fallback)
         else:
             artifact = await app.DATABASE.artifacts.get_artifact_by_id_no_org(artifact_id=artifact_id)
     elif is_fallback:
@@ -3937,8 +3960,6 @@ async def get_artifact_content(
     if not is_signed:
         await _authorize_artifact_read(artifact)
     media_type, content_disposition = _artifact_response_config(artifact)
-    if download_fallback is not None:
-        content_disposition = build_attachment_disposition(download_fallback.filename)
     signed_expiry_unix: int | None = None
     if is_signed and expiry is not None:
         try:
@@ -3955,14 +3976,22 @@ async def get_artifact_content(
         headers["Content-Security-Policy"] = _HTML_ARTIFACT_CSP
     storage = app.STORAGE
     if isinstance(storage, StreamingArtifactStorage) and (
-        download_fallback is not None or (storage.can_stream_artifact(artifact) and not may_hold_sealed_har(artifact))
+        is_fallback or (storage.can_stream_artifact(artifact) and not may_hold_sealed_har(artifact))
     ):
+        if request.method == "HEAD":
+            version = await storage.stat_artifact(artifact)
+            if version is None:
+                raise HTTPException(status_code=http_status.HTTP_404_NOT_FOUND, detail="Artifact content not available")
+            headers["Content-Length"] = str(version.size)
+            return Response(media_type=media_type, headers=headers)
         response = await _stream_artifact_content(storage, artifact, request.headers.get("range"), media_type, headers)
         if not is_signed and response.status_code in (http_status.HTTP_200_OK, http_status.HTTP_206_PARTIAL_CONTENT):
             note_artifact_reads((artifact,))
         return response
-    if download_fallback is not None:
+    if is_fallback:
         raise HTTPException(status_code=http_status.HTTP_404_NOT_FOUND, detail="Artifact content not available")
+    if request.method == "HEAD":
+        return Response(status_code=http_status.HTTP_405_METHOD_NOT_ALLOWED, headers={"Allow": "GET"})
     content = await app.ARTIFACT_MANAGER.retrieve_artifact(artifact)
     if content is None:
         raise HTTPException(
@@ -4012,7 +4041,54 @@ async def get_artifact_content(
 async def get_artifact_signed_url(
     artifact_id: str,
     current_org: Organization = Depends(org_auth_service.get_current_org),
+    kid: Annotated[str | None, Query(include_in_schema=False)] = None,
+    workflow_run_block_id: Annotated[str | None, Query(include_in_schema=False)] = None,
 ) -> ArtifactSignedUrl:
+    if artifact_id.startswith(S3_SESSION_FALLBACK_PREFIX) or (
+        kid is not None and workflow_run_block_id is not None and artifact_id.startswith(S3_DOWNLOAD_FALLBACK_PREFIX)
+    ):
+        if not settings.ARTIFACT_CONTENT_HMAC_KEYRING:
+            raise HTTPException(
+                status_code=http_status.HTTP_503_SERVICE_UNAVAILABLE, detail="Artifact signing temporarily unavailable"
+            )
+        keyring = parse_keyring(settings.ARTIFACT_CONTENT_HMAC_KEYRING)
+        content_kid = kid if artifact_id.startswith(S3_DOWNLOAD_FALLBACK_PREFIX) else None
+        fallback = _decode_s3_fallback(artifact_id, keyring, content_kid)
+        if (
+            workflow_run_block_id is not None
+            and fallback is not None
+            and fallback.organization_id == current_org.organization_id
+            and fallback.run_id
+        ):
+            fallback_signed_url = await app.WORKFLOW_SERVICE.renew_workflow_download_fallback(
+                fallback, keyring, workflow_run_block_id
+            )
+            fallback_expiry = int(parse_qs(urlparse(fallback_signed_url).query)["expiry"][0])
+            return ArtifactSignedUrl(
+                artifact_id=artifact_id, signed_url=fallback_signed_url, expires_at=fallback_expiry
+            )
+        if (
+            fallback is None
+            or fallback.organization_id != current_org.organization_id
+            or not fallback.browser_session_id
+            or not await app.DATABASE.browser_sessions.get_persistent_browser_session(
+                fallback.browser_session_id, current_org.organization_id
+            )
+        ):
+            raise HTTPException(status_code=http_status.HTTP_404_NOT_FOUND, detail="Artifact content not available")
+        await _authorize_artifact_read(_artifact_from_s3_fallback(artifact_id, fallback))
+        if not await app.AGENT_FUNCTION.can_access_browser_session_artifacts(
+            get_request_principal(), fallback.organization_id, fallback.browser_session_id
+        ):
+            raise HTTPException(status_code=http_status.HTTP_403_FORBIDDEN, detail="Artifact access denied")
+        fallback_signed_url = sign_s3_artifact_fallback_url(
+            settings.SKYVERN_BASE_URL,
+            fallback=fallback,
+            keyring=keyring,
+            expiry_seconds=ARTIFACT_URL_ON_DEMAND_EXPIRY_SECONDS,
+        )
+        fallback_expiry = int(parse_qs(urlparse(fallback_signed_url).query)["expiry"][0])
+        return ArtifactSignedUrl(artifact_id=artifact_id, signed_url=fallback_signed_url, expires_at=fallback_expiry)
     artifact = await app.DATABASE.artifacts.get_artifact_by_id(
         artifact_id=artifact_id,
         organization_id=current_org.organization_id,
@@ -4028,6 +4104,10 @@ async def get_artifact_signed_url(
         expiry_seconds=ARTIFACT_URL_ON_DEMAND_EXPIRY_SECONDS,
     )
     if not signed_url:
+        if settings.SKYVERN_STORAGE_TYPE == "s3cloud" and not settings.ARTIFACT_CONTENT_HMAC_KEYRING:
+            raise HTTPException(
+                status_code=http_status.HTTP_503_SERVICE_UNAVAILABLE, detail="Artifact signing temporarily unavailable"
+            )
         raise HTTPException(
             status_code=http_status.HTTP_404_NOT_FOUND,
             detail="Artifact content not available",

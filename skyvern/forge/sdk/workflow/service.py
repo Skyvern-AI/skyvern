@@ -28,6 +28,8 @@ from urllib.parse import SplitResult, parse_qsl, unquote, urlsplit
 import structlog
 from botocore.exceptions import UnknownRegionError
 from botocore.handlers import VALID_BUCKET
+from botocore.session import get_session as get_botocore_session
+from fastapi import HTTPException
 from jinja2 import TemplateSyntaxError
 from jinja2 import meta as jinja2_meta
 from pydantic import BaseModel
@@ -51,6 +53,7 @@ from skyvern import analytics
 from skyvern.config import settings
 from skyvern.constants import (
     DEFAULT_WORKFLOW_TITLES,
+    DOWNLOAD_FILE_PREFIX,
     EMBER_RUN_CREATOR,
     GET_DOWNLOADED_FILES_TIMEOUT,
     SAVE_DOWNLOADED_FILES_TIMEOUT,
@@ -114,7 +117,17 @@ from skyvern.forge.prompts import prompt_engine
 from skyvern.forge.sdk.api.aws import S3Uri
 from skyvern.forge.sdk.api.files import discard_temp_working_dir, is_temp_working_dir, resolve_run_download_id
 from skyvern.forge.sdk.artifact.models import Artifact, ArtifactType
-from skyvern.forge.sdk.artifact.signing import parse_artifact_content_url
+from skyvern.forge.sdk.artifact.signing import (
+    ARTIFACT_URL_ON_DEMAND_EXPIRY_SECONDS,
+    S3_DOWNLOAD_FALLBACK_PREFIX,
+    ArtifactHmacKeyring,
+    S3ArtifactFallback,
+    decode_s3_artifact_fallback,
+    parse_artifact_content_url,
+    parse_keyring,
+    scoped_s3_artifact_fallback,
+    sign_s3_artifact_fallback_url,
+)
 from skyvern.forge.sdk.artifact.storage.azure import AzureStorage
 from skyvern.forge.sdk.artifact.storage.base import _file_infos_from_download_artifacts, artifact_filename_from_uri
 from skyvern.forge.sdk.artifact.storage.browser_profile_archive import (
@@ -146,7 +159,9 @@ from skyvern.forge.sdk.db.enums import (
     WorkflowBuildSource,
     WorkflowRunTriggerType,
 )
+from skyvern.forge.sdk.db.exceptions import NotFoundError
 from skyvern.forge.sdk.db.id import (
+    TASK_V2_ID,
     WORKFLOW_RUN_PREFIX,
     generate_output_parameter_id,
     generate_workflow_id,
@@ -216,6 +231,7 @@ from skyvern.forge.sdk.schemas.persistent_browser_sessions import (
 from skyvern.forge.sdk.schemas.tasks import Task, TaskStatus
 from skyvern.forge.sdk.schemas.workflow_runs import WorkflowRunBlock, WorkflowRunTimeline, WorkflowRunTimelineType
 from skyvern.forge.sdk.schemas.workflow_schedules import OneTimeDispatchStatus
+from skyvern.forge.sdk.services.artifact_read_access import authorize_artifact_read
 from skyvern.forge.sdk.services.artifact_reference_access import (
     bound_to_run,
     drop_withheld_downloads,
@@ -228,6 +244,7 @@ from skyvern.forge.sdk.services.browser_session_artifacts import (
     TIMELINE_BLOCK_METADATA,
     BrowserSessionArtifactAccess,
     browser_session_artifact_access,
+    browser_session_artifact_read_scope,
     browser_session_artifact_system_read,
     child_run_artifact_access,
     redact_descendant_entity,
@@ -1264,6 +1281,7 @@ def _run_status_artifact_urls(response: WorkflowRunResponseBase | RunResponse) -
 
 # Bound optional provenance enrichment separately from the existing request audit writer.
 _STORED_STATUS_LINK_LIMIT = 128
+_STORED_DOWNLOAD_BATCH_SIZE = 128
 _STORED_STATUS_LINK_TIMEOUT = 0.5
 _STORED_STATUS_LINK_MAX_LENGTH = 8192
 _S3_STATUS_LINK_HOST = re.compile(
@@ -1272,11 +1290,15 @@ _S3_STATUS_LINK_HOST = re.compile(
     r"(?P<suffix>\.amazonaws\.com(?:\.cn)?)"
 )
 _S3_STATUS_QUERY_KEYS = frozenset({"awsaccesskeyid", "expires", "signature"})
+_S3_DOWNLOAD_HOST_SUFFIXES = {
+    "aws": ".amazonaws.com",
+    "aws-cn": ".amazonaws.com.cn",
+    "aws-us-gov": ".amazonaws.com",
+}
 _AZURE_STATUS_QUERY_KEYS = frozenset({"sp", "st", "se", "spr", "sip", "sv", "sr", "sig", "rscd", "rsct"})
 
 
-def _s3_status_link_uri(parts: SplitResult, host: re.Match[str]) -> str | None:
-    """Reverse an ordinary S3 address only within the initialized signer's namespace."""
+def _s3_link_uri(parts: SplitResult, host: re.Match[str]) -> str | None:
     query = [(key.lower(), value) for key, value in parse_qsl(parts.query, keep_blank_values=True)]
     if not all(
         key.startswith(("x-amz-", "response-")) or key in _S3_STATUS_QUERY_KEYS or (key, value) == ("x-id", "GetObject")
@@ -1301,9 +1323,14 @@ def _s3_status_link_uri(parts: SplitResult, host: re.Match[str]) -> str | None:
     # The AWS serializer quotes the Key as data, including a POSIX filename's backslash. Confirm
     # the key round-trips through the URI parser used for both upload and GetObject.
     uri = f"s3://{bucket}/{key}"
-    if S3Uri(uri).key != key:
-        return None
+    return uri if S3Uri(uri).key == key else None
 
+
+def _s3_status_link_uri(parts: SplitResult, host: re.Match[str]) -> str | None:
+    """Reverse an ordinary S3 address only within the initialized signer's namespace."""
+    uri = _s3_link_uri(parts, host)
+    if uri is None:
+        return None
     storage = app.STORAGE
     if not isinstance(storage, S3Storage):
         return None
@@ -1351,6 +1378,147 @@ def _s3_status_link_uri(parts: SplitResult, host: re.Match[str]) -> str | None:
     except UnknownRegionError:
         return None
     return uri
+
+
+def _download_output_files(value: dict[str, Any]) -> Iterator[tuple[dict[str, Any], str | None]]:
+    """Pair stored file entries with their explicit or unambiguously aligned registration ID."""
+    files = value.get("downloaded_files")
+    if not isinstance(files, list):
+        return
+    ids = value.get("downloaded_file_artifact_ids")
+    urls = value.get("downloaded_file_urls")
+    # Modern mixed lists compact the ID array. Older entries can omit the ID or serialize it as null.
+    if (
+        isinstance(ids, list)
+        and isinstance(urls, list)
+        and len(files) == len(ids) == len(urls)
+        and all(
+            isinstance(file, dict)
+            and isinstance(url, str)
+            and file.get("url") == url
+            and isinstance(aid, str)
+            and aid
+            and file.get("artifact_id") in (None, aid)
+            for file, url, aid in zip(files, urls, ids, strict=True)
+        )
+    ):
+        yield from zip(files, ids, strict=True)
+        return
+    for file in files:
+        if isinstance(file, dict):
+            aid = file.get("artifact_id")
+            yield file, aid if isinstance(aid, str) and aid else None
+
+
+def _download_output_links(value: Any) -> Iterator[tuple[str, str | None]]:
+    children: Iterable[Any]
+    if isinstance(value, dict):
+        if isinstance(urls := value.get("downloaded_file_urls"), list):
+            yield from ((url, None) for url in urls if isinstance(url, str))
+        for file, aid in _download_output_files(value):
+            if isinstance(url := file.get("url"), str):
+                yield url, aid
+        children = value.values()
+    elif isinstance(value, list):
+        children = value
+    else:
+        return
+    for child in children:
+        if isinstance(child, (dict, list)):
+            yield from _download_output_links(child)
+
+
+def _stored_download_locators(
+    links: Iterable[tuple[str, str | None]], organization_id: str, storage: S3Storage, keyring: ArtifactHmacKeyring
+) -> tuple[dict[str, str], dict[str, set[str]]]:
+    urls: dict[str, str] = {}
+    registered: dict[str, set[str]] = {}
+    aws = None
+    partition = None
+    for url, artifact_id in links:
+        if url in urls:
+            if artifact_id is not None and urls[url].startswith("s3://"):
+                registered.setdefault(urls[url], set()).add(artifact_id)
+            continue
+        if len(url) > _STORED_STATUS_LINK_MAX_LENGTH or re.search(r"[\\\x00-\x1f\x7f]", url):
+            continue
+        parsed = parse_artifact_content_url(url, settings.SKYVERN_BASE_URL)
+        if parsed is not None:
+            if re.fullmatch(r"a_[0-9]{1,20}", parsed.artifact_id):
+                urls[url] = parsed.artifact_id
+                continue
+            if not parsed.artifact_id.startswith(S3_DOWNLOAD_FALLBACK_PREFIX):
+                continue
+            fallback = decode_s3_artifact_fallback(
+                parsed.artifact_id,
+                uploads_bucket=settings.AWS_S3_BUCKET_UPLOADS,
+                artifacts_bucket=settings.AWS_S3_BUCKET_ARTIFACTS,
+                environment=settings.ENV,
+                kid=parsed.kid,
+                keyring=keyring,
+            )
+            if fallback is not None and fallback.organization_id == organization_id:
+                urls[url] = f"s3://{fallback.bucket}/{fallback.key}"
+                if artifact_id is not None:
+                    registered.setdefault(urls[url], set()).add(artifact_id)
+            continue
+        if storage.async_client._endpoint_url is not None or not url.startswith("https://"):
+            continue
+        try:
+            parts = urlsplit(url)
+        except ValueError:
+            continue
+        host = _S3_STATUS_LINK_HOST.fullmatch(parts.netloc)
+        if host is None or parts.fragment or (uri := _s3_link_uri(parts, host)) is None:
+            continue
+        try:
+            storage.assert_managed_file_access(uri, organization_id)
+            if aws is None:
+                aws = get_botocore_session()
+                partition = aws.get_partition_for_region(storage.async_client.region_name)
+            region = host["region"]
+            host_partition = "aws" if region in (None, "external-1") else aws.get_partition_for_region(region)
+            if host_partition != partition or host["suffix"] != _S3_DOWNLOAD_HOST_SUFFIXES.get(host_partition):
+                continue
+        except (PermissionError, UnknownRegionError):
+            continue
+        urls[url] = uri
+        if artifact_id is not None:
+            registered.setdefault(uri, set()).add(artifact_id)
+    return urls, registered
+
+
+def _output_url_strings(value: Any) -> Iterator[str]:
+    if isinstance(value, str) and value.startswith(("https://", "http://")):
+        yield value
+    elif isinstance(value, dict):
+        for child in value.values():
+            yield from _output_url_strings(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from _output_url_strings(child)
+
+
+def _fallback_attempt_number(fallback: S3ArtifactFallback) -> int | None:
+    tail = fallback.key.split("/", 4)[-1]
+    if not tail.startswith("attempts/"):
+        return 1
+    number, _, filename = tail.removeprefix("attempts/").partition("/")
+    return int(number) if filename and re.fullmatch(r"[1-9][0-9]{0,8}", number) and number != "1" else None
+
+
+def _replace_output_download_urls(value: Any, urls: Mapping[str, str | None]) -> Any:
+    if isinstance(value, str):
+        return urls.get(value, value)
+    if isinstance(value, list):
+        return [
+            _replace_output_download_urls(child, urls)
+            for child in value
+            if not (isinstance(child, str) and child in urls and urls[child] is None)
+        ]
+    if isinstance(value, dict):
+        return {key: _replace_output_download_urls(child, urls) for key, child in value.items()}
+    return value
 
 
 def _stored_status_link_locator(url: str) -> tuple[Literal["artifact_id", "uri"], str] | None:
@@ -1475,7 +1643,7 @@ async def _retain_workflow_status_links(
             LOG.warning("Workflow status stored-link metadata unavailable")
         else:
             for artifact_id, artifact_type, storage_uri in rows:
-                if not artifact_type:
+                if not artifact_id or not artifact_type:
                     continue
                 if storage_uri is None:
                     known_by_id[artifact_id] = (artifact_type, artifact_id)
@@ -3512,6 +3680,330 @@ class WorkflowService:
                 download_ids.extend(d)
         return screenshot_ids, download_ids
 
+    async def _resolve_stored_downloads(
+        self,
+        organization_id: str,
+        workflow_run_id: str,
+        storage: S3Storage,
+        keyring: ArtifactHmacKeyring,
+        locators: Sequence[str],
+        registered_uris: Mapping[str, set[str]] | None = None,
+        *,
+        attempt_rows: Sequence[Any] | None = None,
+        attempt_number: int | None = None,
+        download_run_id: str | None = None,
+        task_v2_id: str | None = None,
+        expiry_seconds: int | None = None,
+        withheld: set[str] | None = None,
+    ) -> dict[str, str | None]:
+        resolved: dict[str, str | None] = {}
+        check_read_access = browser_session_artifact_read_scope() is not None
+        principal = get_request_principal()
+        checked_access: set[tuple[str, str, str]] = set()
+        rowless_allowed: dict[str, bool] = {}
+        registered_uris = registered_uris or {}
+        async with app.DATABASE.Session.released():
+            try:
+                async with asyncio.timeout(GET_DOWNLOADED_FILES_TIMEOUT):
+                    task_download_prefix = (
+                        f"s3://{settings.AWS_S3_BUCKET_UPLOADS}/{DOWNLOAD_FILE_PREFIX}/{settings.ENV}"
+                        f"/{organization_id}/{TASK_V2_ID}_"
+                    )
+                    if task_v2_id is None and any(locator.startswith(task_download_prefix) for locator in locators):
+                        task_v2 = await app.DATABASE.observer.get_task_v2_by_workflow_run_id(
+                            workflow_run_id, organization_id=organization_id
+                        )
+                        task_v2_id = task_v2.observer_cruise_id if task_v2 else None
+                    if attempt_rows is None:
+                        attempt_rows = await app.DATABASE.workflow_run_attempts.get_attempts(workflow_run_id)
+                    if attempt_number is None:
+                        attempt_number = max((row.attempt_number for row in attempt_rows), default=1)
+                    attempt = next((row for row in attempt_rows if row.attempt_number == attempt_number), None)
+                    if attempt is None and (attempt_rows or attempt_number != 1):
+                        return resolved
+                    started = attempt.started_at if attempt is not None else None
+                    successor = self._successor_attempt_boundary(attempt_rows, attempt_number)
+                    attempt_ids: set[str] | None = None
+                    if attempt_rows:
+                        attempt_artifacts = await self._list_download_artifacts_for_attempt(
+                            run_id=download_run_id or workflow_run_id,
+                            organization_id=organization_id,
+                            attempt_rows=attempt_rows,
+                            attempt_number=attempt_number,
+                            attribution_workflow_run_id=workflow_run_id,
+                        )
+                        attempt_ids = {artifact.artifact_id for artifact in attempt_artifacts}
+                        if task_v2_id and task_v2_id != (download_run_id or workflow_run_id):
+                            task_artifacts = await self._list_download_artifacts_for_attempt(
+                                run_id=task_v2_id,
+                                organization_id=organization_id,
+                                attempt_rows=attempt_rows,
+                                attempt_number=attempt_number,
+                                attribution_workflow_run_id=workflow_run_id,
+                            )
+                            attempt_ids.update(artifact.artifact_id for artifact in task_artifacts)
+                    if expiry_seconds is None:
+                        expiry_seconds = await app.ARTIFACT_MANAGER.resolve_artifact_url_expiry_seconds(organization_id)
+            except Exception:
+                LOG.warning("Stored workflow download scope could not be resolved", workflow_run_id=workflow_run_id)
+                return resolved
+
+            for offset in range(0, len(locators), _STORED_DOWNLOAD_BATCH_SIZE):
+                batch = locators[offset : offset + _STORED_DOWNLOAD_BATCH_SIZE]
+                uris = [key for key in batch if key.startswith("s3://")]
+                ids = [key for key in batch if not key.startswith("s3://")]
+                try:
+                    async with asyncio.timeout(GET_DOWNLOADED_FILES_TIMEOUT):
+                        rows = await app.DATABASE.artifacts.get_workflow_status_artifact_locators(
+                            organization_id=organization_id,
+                            workflow_run_id=workflow_run_id,
+                            task_v2_id=task_v2_id,
+                            artifact_ids=ids,
+                            storage_uris=uris,
+                            include_uri_conflicts=True,
+                        )
+                        seen = {uri for _, _, uri in rows if uri is not None}
+                        registered_ids = {uri: aid for aid, _, uri in rows if uri is not None}
+                        rowless: dict[str, S3ArtifactFallback] = {}
+                        for uri in uris:
+                            expected = registered_uris.get(uri)
+                            if expected is not None and (
+                                not registered_ids.get(uri) or expected - {registered_ids[uri]}
+                            ):
+                                resolved[uri] = None
+                                if withheld is not None:
+                                    withheld.add(uri)
+                                continue
+                            obj = S3Uri(uri)
+                            fallback = scoped_s3_artifact_fallback(
+                                bucket=obj.bucket,
+                                key=obj.key,
+                                filename=artifact_filename_from_uri(uri),
+                                uploads_bucket=settings.AWS_S3_BUCKET_UPLOADS,
+                                artifacts_bucket=settings.AWS_S3_BUCKET_ARTIFACTS,
+                                environment=settings.ENV,
+                            )
+                            if (
+                                fallback is None
+                                or fallback.organization_id != organization_id
+                                or not fallback.run_id
+                                or fallback.run_id not in {workflow_run_id, task_v2_id}
+                            ):
+                                continue
+                            if _fallback_attempt_number(fallback) != attempt_number:
+                                resolved[uri] = None
+                            elif uri not in seen and (started is not None or not attempt_rows):
+                                rowless[uri] = fallback
+                        downloads = {
+                            aid: uri
+                            for aid, kind, uri in rows
+                            if aid and kind == ArtifactType.DOWNLOAD and uri is not None
+                        }
+                        direct_ids = {
+                            aid for aid, kind, uri in rows if aid and kind == ArtifactType.DOWNLOAD and uri is None
+                        }
+                        artifacts = await app.DATABASE.artifacts.get_artifacts_by_ids(
+                            list(downloads.keys() | direct_ids), organization_id
+                        )
+                        for artifact in artifacts:
+                            if (
+                                artifact.organization_id != organization_id
+                                or artifact.artifact_type != ArtifactType.DOWNLOAD
+                            ):
+                                continue
+                            aid = artifact.artifact_id
+                            addresses = [aid] if aid in direct_ids else []
+                            if (
+                                not artifact.bundle_key
+                                and downloads.get(aid) == artifact.uri
+                                and artifact.uri not in resolved
+                            ):
+                                addresses.append(artifact.uri)
+                            if not addresses:
+                                continue
+                            if attempt_ids is not None and artifact.artifact_id not in attempt_ids:
+                                resolved.update(dict.fromkeys(addresses))
+                                continue
+                            try:
+                                if check_read_access:
+                                    await authorize_artifact_read(artifact, principal, checked_access)
+                            except HTTPException as error:
+                                if error.status_code in (403, 404, 410):
+                                    resolved.update(dict.fromkeys(addresses))
+                                    if withheld is not None:
+                                        withheld.update((aid, artifact.uri))
+                                continue
+                            if url := await app.ARTIFACT_MANAGER.resolve_share_url(
+                                artifact, expiry_seconds=expiry_seconds
+                            ):
+                                resolved.update(dict.fromkeys(addresses, url))
+                        for uri in set(downloads.values()) - {artifact.uri for artifact in artifacts}:
+                            resolved[uri] = None
+                        resolved.update(dict.fromkeys(direct_ids - {artifact.artifact_id for artifact in artifacts}))
+
+                        if not rowless:
+                            continue
+                        for uri, fallback in list(rowless.items()):
+                            owner = fallback.run_id or workflow_run_id
+                            if owner not in rowless_allowed:
+                                rowless_allowed[owner] = await self._can_read_download_prefix(
+                                    organization_id, workflow_run_id, task_v2_id if owner != workflow_run_id else None
+                                )
+                            if not rowless_allowed[owner]:
+                                resolved[uri] = None
+                                if withheld is not None:
+                                    withheld.add(uri)
+                                del rowless[uri]
+                        infos = await storage._bounded_get_object_infos(list(rowless), distinguish_missing=True)
+                        for (uri, fallback), info in zip(rowless.items(), infos, strict=True):
+                            if info == {}:
+                                resolved[uri] = None
+                                continue
+                            modified = (info or {}).get("LastModified")
+                            if not isinstance(modified, datetime):
+                                continue
+                            if (started is not None and _as_utc(modified) < _as_utc(started)) or (
+                                successor is not None and _as_utc(modified) >= _as_utc(successor)
+                            ):
+                                resolved[uri] = None
+                                continue
+                            filename = ((info or {}).get("Metadata") or {}).get("original_filename", fallback.filename)
+                            resolved[uri] = sign_s3_artifact_fallback_url(
+                                settings.SKYVERN_BASE_URL,
+                                fallback=fallback._replace(filename=filename),
+                                keyring=keyring,
+                                expiry_seconds=expiry_seconds,
+                            )
+                except Exception:
+                    LOG.warning(
+                        "Stored workflow download batch could not be refreshed", workflow_run_id=workflow_run_id
+                    )
+        return resolved
+
+    @staticmethod
+    async def _can_read_download_prefix(
+        organization_id: str, workflow_run_id: str, task_v2_id: str | None = None
+    ) -> bool:
+        run = await app.DATABASE.workflow_runs.get_workflow_run(workflow_run_id, organization_id=organization_id)
+        if run is None:
+            return False
+        if browser_session_artifact_read_scope() is None:
+            return True
+        now = datetime.now(UTC)
+        try:
+            await authorize_artifact_read(
+                Artifact(
+                    artifact_id=workflow_run_id,
+                    artifact_type=ArtifactType.DOWNLOAD,
+                    organization_id=organization_id,
+                    workflow_run_id=workflow_run_id,
+                    observer_cruise_id=task_v2_id,
+                    uri="",
+                    created_at=now,
+                    modified_at=now,
+                ),
+                get_request_principal(),
+            )
+        except HTTPException as error:
+            if error.status_code in (403, 404, 410):
+                return False
+            raise
+        return True
+
+    async def _refresh_stored_download_urls(
+        self,
+        value: Any,
+        organization_id: str,
+        workflow_run_id: str,
+        *,
+        links: Iterable[tuple[str, str | None]] | None = None,
+        attempt_rows: Sequence[Any] | None = None,
+        attempt_number: int | None = None,
+        download_run_id: str | None = None,
+        task_v2_id: str | None = None,
+        withheld: set[str] | None = None,
+    ) -> Any:
+        signing = settings.ARTIFACT_CONTENT_HMAC_KEYRING
+        if settings.SKYVERN_STORAGE_TYPE != "s3cloud" or not signing or not isinstance(app.STORAGE, S3Storage):
+            return value
+        keyring = parse_keyring(signing)
+        urls, registered = _stored_download_locators(
+            links if links is not None else _download_output_links(value), organization_id, app.STORAGE, keyring
+        )
+        if not urls:
+            return value
+        if withheld is None:
+            withheld = set()
+        resolved = await self._resolve_stored_downloads(
+            organization_id,
+            workflow_run_id,
+            app.STORAGE,
+            keyring,
+            tuple(dict.fromkeys(urls.values())),
+            registered,
+            attempt_rows=attempt_rows,
+            attempt_number=attempt_number,
+            download_run_id=download_run_id,
+            task_v2_id=task_v2_id,
+            withheld=withheld,
+        )
+        replacements = {url: resolved[key] for url, key in urls.items() if key in resolved}
+        if withheld:
+            aliases, _ = _stored_download_locators(
+                ((url, None) for url in _output_url_strings(value)), organization_id, app.STORAGE, keyring
+            )
+            replacements.update(dict.fromkeys(url for url, key in (urls | aliases).items() if key in withheld))
+        return _replace_output_download_urls(value, replacements) if replacements else value
+
+    async def renew_workflow_download_fallback(
+        self, fallback: S3ArtifactFallback, keyring: ArtifactHmacKeyring, workflow_run_block_id: str
+    ) -> str:
+        owner = fallback.run_id
+        attempt_number = _fallback_attempt_number(fallback)
+        if not isinstance(app.STORAGE, S3Storage) or not owner or attempt_number is None:
+            raise HTTPException(status_code=404, detail="Artifact content not available")
+        try:
+            block = await app.DATABASE.observer.get_workflow_run_block(
+                workflow_run_block_id, organization_id=fallback.organization_id
+            )
+        except NotFoundError:
+            raise HTTPException(status_code=404, detail="Artifact content not available") from None
+        if (block.attempt_number or 1) != attempt_number:
+            raise HTTPException(status_code=404, detail="Artifact content not available")
+        run_id = block.workflow_run_id
+        task_v2_id = None
+        if owner != run_id:
+            task_v2 = await app.DATABASE.observer.get_task_v2_by_workflow_run_id(
+                run_id, organization_id=fallback.organization_id
+            )
+            if task_v2 is None or task_v2.observer_cruise_id != owner:
+                raise HTTPException(status_code=404, detail="Artifact content not available")
+            task_v2_id = owner
+        if not await self._can_read_download_prefix(fallback.organization_id, run_id, task_v2_id):
+            raise HTTPException(status_code=403, detail="Artifact access denied")
+        uri = f"s3://{fallback.bucket}/{fallback.key}"
+        urls, registered = _stored_download_locators(
+            _download_output_links(block.output), fallback.organization_id, app.STORAGE, keyring
+        )
+        if uri not in urls.values():
+            raise HTTPException(status_code=404, detail="Artifact content not available")
+        resolved = await self._resolve_stored_downloads(
+            fallback.organization_id,
+            run_id,
+            app.STORAGE,
+            keyring,
+            (uri,),
+            registered,
+            attempt_number=attempt_number,
+            task_v2_id=task_v2_id,
+            expiry_seconds=ARTIFACT_URL_ON_DEMAND_EXPIRY_SECONDS,
+        )
+        if uri not in resolved:
+            raise HTTPException(status_code=503, detail="Artifact content temporarily unavailable")
+        if not (url := resolved[uri]):
+            raise HTTPException(status_code=404, detail="Artifact content not available")
+        return url
+
     async def _refresh_output_urls(
         self,
         value: Any,
@@ -3526,11 +4018,16 @@ class WorkflowService:
         run_task_ids: frozenset[str] | None = None,
         *,
         remember_artifact_rows: Callable[[Sequence[Artifact]], None] | None = None,
+        task_v2_id: str | None = None,
+        withheld_download_locators: set[str] | None = None,
     ) -> Any:
         """Two-pass batch URL refresh: scan artifact IDs (sync), fetch all in 2 parallel DB calls, substitute in-place."""
         if not organization_id:
             return value
         comparison = comparison or ResponseComparison()
+        stored_download_links = (
+            list(_download_output_links(value)) if settings.SKYVERN_STORAGE_TYPE == "s3cloud" else None
+        )
 
         screenshot_ids, download_ids = WorkflowService._collect_artifact_ids(value)
         download_scope_active = bool(attempt_rows and attempt_number is not None)
@@ -3604,7 +4101,7 @@ class WorkflowService:
                         artifact_id=artifact.artifact_id,
                     )
 
-        return await self._substitute_artifact_urls(
+        refreshed = await self._substitute_artifact_urls(
             value,
             url_map,
             fileinfo_map,
@@ -3620,6 +4117,17 @@ class WorkflowService:
             canonical=canonical,
             run_task_ids=run_task_ids,
             remember_artifact_rows=remember_artifact_rows,
+        )
+        return await self._refresh_stored_download_urls(
+            refreshed,
+            organization_id,
+            workflow_run_id,
+            links=stored_download_links,
+            attempt_rows=attempt_rows,
+            attempt_number=attempt_number,
+            download_run_id=download_run_id,
+            task_v2_id=task_v2_id,
+            withheld=withheld_download_locators,
         )
 
     async def _substitute_artifact_urls(
@@ -3661,14 +4169,28 @@ class WorkflowService:
                     ]
                 if value.get("downloaded_file_artifact_ids"):
                     # A download whose lookup this response already failed or missed keeps its stored entry.
-                    for entry in value.get("downloaded_files") or []:
-                        aid = entry.get("artifact_id") if isinstance(entry, dict) else None
-                        if isinstance(aid, str) and aid in unresolved:
+                    stored_files = list(_download_output_files(value))
+                    for entry, aid in stored_files:
+                        if aid is not None and aid in unresolved:
                             with suppress(ValueError):
-                                fileinfo_map = {aid: FileInfo.model_validate(entry), **fileinfo_map}
+                                fileinfo_map = {
+                                    aid: FileInfo.model_validate({**entry, "artifact_id": aid}),
+                                    **fileinfo_map,
+                                }
                     refreshed = [
                         fileinfo_map[aid] for aid in value["downloaded_file_artifact_ids"] if aid in fileinfo_map
                     ]
+                    if settings.SKYVERN_STORAGE_TYPE == "s3cloud":
+                        registered = {fi.artifact_id: fi for fi in refreshed}
+                        mixed: list[FileInfo] = []
+                        for entry, aid in stored_files:
+                            if aid is not None and (file_info := registered.pop(aid, None)) is not None:
+                                mixed.append(file_info)
+                            elif aid is None and isinstance(entry.get("url"), str):
+                                with suppress(ValueError):
+                                    mixed.append(FileInfo.model_validate(entry))
+                        if any(fi.artifact_id is None for fi in mixed):
+                            refreshed = mixed + list(registered.values())
                     unique = await unique_pdf_file_infos(
                         refreshed,
                         organization_id,
@@ -3687,7 +4209,17 @@ class WorkflowService:
                     if unique or download_scope_active:
                         value["downloaded_files"] = [fi.model_dump(mode="json") for fi in unique]
                         value["downloaded_file_urls"] = [fi.url for fi in unique]
-                elif value.get("downloaded_files") and organization_id:
+                elif (
+                    value.get("downloaded_files")
+                    and organization_id
+                    and not (
+                        settings.SKYVERN_STORAGE_TYPE == "s3cloud"
+                        and (
+                            bool(value.get("downloaded_file_urls"))
+                            or any(isinstance(file, dict) and "url" in file for file in value["downloaded_files"])
+                        )
+                    )
+                ):
                     # Fallback for snapshots persisted without downloaded_file_artifact_ids:
                     # one query for the whole run, filtered by filename.
                     stored_filenames: set[str] = set()
@@ -13439,8 +13971,11 @@ class WorkflowService:
             if not isinstance(block_output_parameter, dict):
                 continue
 
-            block_output_parameter["created_at"] = output_parameter.created_at
-            labels_to_outputs[label] = block_output_parameter
+            labels_to_outputs[label] = await self._refresh_stored_download_urls(
+                {**block_output_parameter, "created_at": output_parameter.created_at},
+                organization_id,
+                block_run.workflow_run_id,
+            )
 
         for run_id, count in masked_counts.items():
             LOG.info(
@@ -17779,6 +18314,7 @@ class WorkflowService:
         recording_url = recording_urls[-1] if recording_urls else None
 
         outputs = None
+        withheld_downloads: set[str] = set()
         masked_output_count = 0
         EXTRACTED_INFORMATION_KEY = "extracted_information"
         if output_parameter_tuples:
@@ -17826,6 +18362,8 @@ class WorkflowService:
                             + ([task_v2.observer_cruise_id] if task_v2 and task_v2.observer_cruise_id else [])
                         ),
                         remember_artifact_rows=remember_artifact_rows,
+                        task_v2_id=task_v2.observer_cruise_id if task_v2 else None,
+                        withheld_download_locators=withheld_downloads,
                     )
             # The refresh expands artifact IDs into presigned URLs and FileInfo objects —
             # ~25x on an ID-dense value — so a value that fit before it can exceed the cap
@@ -17834,6 +18372,21 @@ class WorkflowService:
             # to detect. The pre-refresh pass above still stands: it bounds the refresh walk.
             if cap_output_values:
                 outputs = {key: _cap(value, key) for key, value in outputs.items()}
+
+        signing = settings.ARTIFACT_CONTENT_HMAC_KEYRING
+        if withheld_downloads and downloaded_files and signing and isinstance(app.STORAGE, S3Storage):
+            aliases, _ = _stored_download_locators(
+                ((file.url, None) for file in downloaded_files),
+                workflow_run.organization_id,
+                app.STORAGE,
+                parse_keyring(signing),
+            )
+            downloaded_files = [
+                file
+                for file in downloaded_files
+                if file.artifact_id not in withheld_downloads and aliases.get(file.url) not in withheld_downloads
+            ]
+            downloaded_file_urls = [file.url for file in downloaded_files]
 
         if omitted_output_count:
             outputs = outputs or {}
@@ -20565,7 +21118,24 @@ class WorkflowService:
                         workflow_run_block_id=timeline.block.workflow_run_block_id,
                         field="output",
                     )
-                timeline.block = await self._project_block_downloads(timeline.block, organization_id, downloads)
+            if settings.SKYVERN_STORAGE_TYPE == "s3cloud":
+                blocks_by_attempt: dict[int, list[WorkflowRunBlock]] = {}
+                for timeline in block_map.values():
+                    if timeline.block is not None:
+                        blocks_by_attempt.setdefault(timeline.block.attempt_number or 1, []).append(timeline.block)
+                for attempt, blocks in blocks_by_attempt.items():
+                    refreshed = await self._refresh_stored_download_urls(
+                        [block.output for block in blocks],
+                        organization_id,
+                        workflow_run_id,
+                        attempt_rows=downloads.attempts.get(workflow_run_id),
+                        attempt_number=attempt,
+                    )
+                    for block, output in zip(blocks, refreshed, strict=True):
+                        block.output = output
+            for timeline in block_map.values():
+                if timeline.block is not None:
+                    timeline.block = await self._project_block_downloads(timeline.block, organization_id, downloads)
 
         if cap_output_values:
             for timeline in block_map.values():

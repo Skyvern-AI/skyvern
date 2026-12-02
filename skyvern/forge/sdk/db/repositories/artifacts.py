@@ -537,7 +537,8 @@ class ArtifactsRepository(BaseRepository):
         task_v2_id: str | None,
         artifact_ids: Collection[str],
         storage_uris: Collection[str],
-    ) -> list[tuple[str, str | None, str | None]]:
+        include_uri_conflicts: bool = False,
+    ) -> list[tuple[str | None, str | None, str | None]]:
         """Resolve requested addresses against host metadata for one workflow and its task artifacts."""
         task_ids = select(TaskModel.task_id).where(
             TaskModel.workflow_run_id == workflow_run_id, TaskModel.organization_id == organization_id
@@ -557,10 +558,19 @@ class ArtifactsRepository(BaseRepository):
         # A raw object URL cannot distinguish duplicate registrations or a member inside a shared bundle.
         by_uri = (
             select(func.min(ArtifactModel.artifact_id), func.min(ArtifactModel.artifact_type), ArtifactModel.uri)
-            .where(*scope, ArtifactModel.uri.in_(storage_uris), ArtifactModel.bundle_key.is_(None))
+            .where(*scope, ArtifactModel.uri.in_(storage_uris))
             .group_by(ArtifactModel.uri)
-            .having(func.count() == 1)
         )
+        if include_uri_conflicts:
+            # A conflicting registration must never be treated as a rowless object.
+            unique = and_(func.count() == 1, func.count(ArtifactModel.bundle_key) == 0)
+            by_uri = by_uri.with_only_columns(
+                case((unique, func.min(ArtifactModel.artifact_id))),
+                func.min(ArtifactModel.artifact_type),
+                ArtifactModel.uri,
+            )
+        else:
+            by_uri = by_uri.where(ArtifactModel.bundle_key.is_(None)).having(func.count() == 1)
         async with self.Session() as session:
             rows = (await session.execute(by_id.union_all(by_uri))).tuples().all()
             return [(artifact_id, artifact_type, storage_uri) for artifact_id, artifact_type, storage_uri in rows]
