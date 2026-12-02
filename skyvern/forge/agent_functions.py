@@ -1185,7 +1185,7 @@ class AgentFunction:
         )
 
     async def get_nango_google_drive_item(
-        self, *, principal: RequestPrincipal, connection_id: str, item: str
+        self, *, principal: RequestPrincipal, connection_id: str, item: str, resource_key: str | None = None
     ) -> dict[str, Any]:
         raise google_drive_service.GoogleDriveAPIError(
             status=404, code="integration_unavailable", message="Google Drive integration unavailable"

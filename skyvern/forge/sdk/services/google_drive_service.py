@@ -1076,9 +1076,9 @@ def _folder_id(value: str | None) -> str:
     return "root" if candidate.lower() == "root" else extract_item_id(candidate)
 
 
-async def get_item(*, access_token: str, item: str) -> dict[str, Any]:
+async def get_item(*, access_token: str, item: str, resource_key: str | None = None) -> dict[str, Any]:
     """Read the metadata needed to distinguish a selected file from a folder."""
-    reference = extract_item_reference(item)
+    reference = item_reference(item, resource_key)
     headers = {"Authorization": f"Bearer {access_token}"}
     if reference.resource_key:
         headers["X-Goog-Drive-Resource-Keys"] = f"{reference.file_id}/{reference.resource_key}"
@@ -1090,6 +1090,16 @@ def extract_item_reference(value: str) -> GoogleDriveFileReference:
     if not value.strip():
         raise ValueError("A Google Drive file or folder ID or link is required")
     return _extract_drive_reference(value, file_links_only=False)
+
+
+def item_reference(item: str, resource_key: str | None) -> GoogleDriveFileReference:
+    """An explicit resource key wins over one in the item's link."""
+    reference = extract_item_reference(item)
+    if resource_key is None:
+        return reference
+    if not is_valid_drive_id(resource_key):
+        raise ValueError("Google Drive resource key is invalid")
+    return GoogleDriveFileReference(file_id=reference.file_id, resource_key=resource_key)
 
 
 def folder_reference(folder: str | None, resource_key: str | None) -> GoogleDriveFileReference:
