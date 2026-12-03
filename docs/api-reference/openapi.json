@@ -6040,7 +6040,7 @@
           "Runs"
         ],
         "summary": "Get all runs",
-        "description": "List workflow runs across all workflows for the current organization.\n\nResults are paginated and can be filtered by **status**, **search_key**, and **error_code**. All filters are combined with **AND** logic — a run must match every supplied filter to be returned.\n\n### search_key\n\nA case-insensitive substring search that matches against **any** of the following fields:\n\n| Searched field | Description |\n|---|---|\n| `workflow_run_id` | The unique run identifier (e.g. `wr_123…`) |\n| `workflow_permanent_id` | The permanent ID of the workflow that ran (e.g. `wpid_123…`) |\n| Workflow **title** | The title of the workflow that ran |\n| Parameter **key** | The `key` of any workflow parameter definition associated with the run |\n| Parameter **description** | The `description` of any workflow parameter definition |\n| Run parameter **value** | The actual value supplied for any parameter when the run was created |\n| `extra_http_headers` | Extra HTTP headers attached to the run (searched as raw JSON text) |\n| `webhook_callback_url` | The webhook URL the run posts its result to |\n\nSoft-deleted parameter definitions are excluded from key/description matching. A run is returned if **any** of the fields above contain the search term.\n\nA **complete** identifier also matches the run that used it, by exact equality:\n\n| Identifier | Description |\n|---|---|\n| `browser_profile_id` | The browser profile the run used (e.g. `bp_123…`) |\n| `browser_session_id` | The browser session the run used (e.g. `pbs_123…`) |\n| **Credential id** | A credential the run used (e.g. `cred_123…`) |\n| `workflow_run_id` | The run itself (e.g. `wr_123…`) |\n| **Task id** | The workflow run the task ran in, when that run is top-level (e.g. `tsk_123…`) |\n\nA complete browser profile, browser session, workflow run or task id is matched against those identifiers only, not the text fields above. A credential id matches a run when it is the run's sequential credential, the credential the run selected from a pool or fell back to, or the credential bound by a credential parameter on the run's workflow version when the run was created and the run recorded no selection for that parameter. Other pool and fallback members the run did not use do not match.\n\n### Default search window\n\nA `search_key` other than a complete browser profile, browser session, workflow run or task id is matched only against runs created in the **30 days before `created_at_end`** (or before now) unless the request supplies `created_at_start`. This includes complete credential ids. Supply `created_at_start` (and optionally `created_at_end`) to search a different range. Explicit bounds apply to every search, complete ids included. Listings without `search_key` are not windowed. To fetch one run by its id, use `GET /v1/runs/{run_id}`.\n\n### created_at_start / created_at_end\n\nOptional ISO 8601 bounds on the run's creation time: `created_at_start` is inclusive and `created_at_end` is exclusive. A timestamp without an offset is read as UTC.\n\n### error_code\n\nAn **exact-match** filter against the `error_code` field inside each task's `errors` JSON array. A run matches if **any** of its tasks contains an error object with a matching `error_code` value. Error codes are user-defined strings set during workflow execution (e.g. `INVALID_CREDENTIALS`, `LOGIN_FAILED`, `CAPTCHA_DETECTED`).\n\n### Combining filters\n\nAll query parameters use AND logic:\n- `?status=failed` — only failed runs\n- `?status=failed&error_code=LOGIN_FAILED` — failed runs **and** have a LOGIN_FAILED error\n- `?status=failed&error_code=LOGIN_FAILED&search_key=prod_credential` — all three conditions must match (searched over the last 30 days)\n- `?search_key=prod_credential&created_at_start=2026-01-01T00:00:00Z&created_at_end=2026-02-01T00:00:00Z` — search one explicit month",
+        "description": "List workflow runs across all workflows for the current organization.\n\nResults are paginated and can be filtered by **status**, **search_key**, and **error_code**. All filters are combined with **AND** logic — a run must match every supplied filter to be returned.\n\n### search_key\n\nA case-insensitive substring search that matches against **any** of the following fields:\n\n| Searched field | Description |\n|---|---|\n| `workflow_run_id` | The unique run identifier (e.g. `wr_123…`) |\n| `workflow_permanent_id` | The permanent ID of the workflow that ran (e.g. `wpid_123…`) |\n| Workflow **title** | The title of the workflow that ran |\n| Parameter **key** | The `key` of any workflow parameter definition associated with the run |\n| Parameter **description** | The `description` of any workflow parameter definition |\n| Run parameter **value** | The actual value supplied for any parameter when the run was created |\n| `extra_http_headers` | Extra HTTP headers attached to the run (header names, and values that are a bare `{{ parameter }}` reference) |\n| `webhook_callback_url` | The webhook URL the run posts its result to |\n\nSoft-deleted parameter definitions are excluded from key/description matching. A run is returned if **any** of the fields above contain the search term.\n\nA **complete** identifier also matches the run that used it, by exact equality:\n\n| Identifier | Description |\n|---|---|\n| `browser_profile_id` | The browser profile the run used (e.g. `bp_123…`) |\n| `browser_session_id` | The browser session the run used (e.g. `pbs_123…`) |\n| **Credential id** | A credential the run used (e.g. `cred_123…`) |\n| `workflow_run_id` | The run itself (e.g. `wr_123…`) |\n| **Task id** | The workflow run the task ran in, when that run is top-level (e.g. `tsk_123…`) |\n\nA complete browser profile, browser session, workflow run or task id is matched against those identifiers only, not the text fields above. A credential id matches a run when it is the run's sequential credential, the credential the run selected from a pool or fell back to, or the credential bound by a credential parameter on the run's workflow version when the run was created and the run recorded no selection for that parameter. Other pool and fallback members the run did not use do not match.\n\n### Default search window\n\nA `search_key` other than a complete browser profile, browser session, workflow run or task id is matched only against runs created in the **30 days before `created_at_end`** (or before now) unless the request supplies `created_at_start`. This includes complete credential ids. Supply `created_at_start` (and optionally `created_at_end`) to search a different range. Explicit bounds apply to every search, complete ids included. Listings without `search_key` are not windowed. To fetch one run by its id, use `GET /v1/runs/{run_id}`.\n\n### created_at_start / created_at_end\n\nOptional ISO 8601 bounds on the run's creation time: `created_at_start` is inclusive and `created_at_end` is exclusive. A timestamp without an offset is read as UTC.\n\n### error_code\n\nAn **exact-match** filter against the `error_code` field inside each task's `errors` JSON array. A run matches if **any** of its tasks contains an error object with a matching `error_code` value. Error codes are user-defined strings set during workflow execution (e.g. `INVALID_CREDENTIALS`, `LOGIN_FAILED`, `CAPTCHA_DETECTED`).\n\n### Combining filters\n\nAll query parameters use AND logic:\n- `?status=failed` — only failed runs\n- `?status=failed&error_code=LOGIN_FAILED` — failed runs **and** have a LOGIN_FAILED error\n- `?status=failed&error_code=LOGIN_FAILED&search_key=prod_credential` — all three conditions must match (searched over the last 30 days)\n- `?search_key=prod_credential&created_at_start=2026-01-01T00:00:00Z&created_at_end=2026-02-01T00:00:00Z` — search one explicit month",
         "operationId": "get_workflow_runs_v1_workflows_runs_get",
         "parameters": [
           {
@@ -9969,6 +9969,7 @@
           "pdf",
           "step_archive",
           "task_archive",
+          "search_response",
           "download",
           "unknown"
         ],
@@ -11025,7 +11026,8 @@
           "data_export",
           "terminate",
           "agent_step",
-          "integration_action"
+          "integration_action",
+          "computer_use"
         ],
         "title": "BlockType"
       },
@@ -12562,6 +12564,440 @@
           "code"
         ],
         "title": "CodeBlockYAML"
+      },
+      "ComputerUseBlock": {
+        "properties": {
+          "label": {
+            "type": "string",
+            "title": "Label",
+            "description": "Author-facing identifier for a block; unique within a workflow."
+          },
+          "next_block_label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Block Label",
+            "description": "Optional pointer to the next block label when constructing a DAG. Defaults to sequential order when omitted."
+          },
+          "block_type": {
+            "type": "string",
+            "const": "computer_use",
+            "title": "Block Type",
+            "default": "computer_use"
+          },
+          "output_parameter": {
+            "$ref": "#/components/schemas/OutputParameter"
+          },
+          "continue_on_failure": {
+            "type": "boolean",
+            "title": "Continue On Failure",
+            "default": false
+          },
+          "model": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "disable_cache": {
+            "type": "boolean",
+            "title": "Disable Cache",
+            "default": false
+          },
+          "ignore_workflow_system_prompt": {
+            "type": "boolean",
+            "title": "Ignore Workflow System Prompt",
+            "default": false
+          },
+          "next_loop_on_failure": {
+            "type": "boolean",
+            "title": "Next Loop On Failure",
+            "default": false
+          },
+          "task_type": {
+            "type": "string",
+            "title": "Task Type",
+            "default": "general"
+          },
+          "url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Url"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title",
+            "default": ""
+          },
+          "engine": {
+            "$ref": "#/components/schemas/RunEngine",
+            "default": "anthropic-cua"
+          },
+          "engine_pinned": {
+            "type": "boolean",
+            "title": "Engine Pinned",
+            "default": false
+          },
+          "complete_criterion": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Complete Criterion"
+          },
+          "complete_criterion_is_untrusted": {
+            "type": "boolean",
+            "title": "Complete Criterion Is Untrusted",
+            "default": false
+          },
+          "terminate_criterion": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Terminate Criterion"
+          },
+          "navigation_goal": {
+            "type": "string",
+            "title": "Navigation Goal"
+          },
+          "data_extraction_goal": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Data Extraction Goal"
+          },
+          "data_schema": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "items": {},
+                "type": "array"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Data Schema"
+          },
+          "error_code_mapping": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Code Mapping"
+          },
+          "max_retries": {
+            "type": "integer",
+            "title": "Max Retries",
+            "default": 0
+          },
+          "max_steps_per_run": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Steps Per Run"
+          },
+          "parameters": {
+            "items": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/WorkflowParameter"
+                },
+                {
+                  "$ref": "#/components/schemas/ContextParameter"
+                },
+                {
+                  "$ref": "#/components/schemas/AWSSecretParameter"
+                },
+                {
+                  "$ref": "#/components/schemas/AzureSecretParameter"
+                },
+                {
+                  "$ref": "#/components/schemas/BitwardenLoginCredentialParameter"
+                },
+                {
+                  "$ref": "#/components/schemas/BitwardenSensitiveInformationParameter"
+                },
+                {
+                  "$ref": "#/components/schemas/BitwardenCreditCardDataParameter"
+                },
+                {
+                  "$ref": "#/components/schemas/OnePasswordCredentialParameter"
+                },
+                {
+                  "$ref": "#/components/schemas/AzureVaultCredentialParameter"
+                },
+                {
+                  "$ref": "#/components/schemas/OutputParameter"
+                },
+                {
+                  "$ref": "#/components/schemas/CredentialParameter"
+                }
+              ],
+              "discriminator": {
+                "propertyName": "parameter_type",
+                "mapping": {
+                  "aws_secret": "#/components/schemas/AWSSecretParameter",
+                  "azure_secret": "#/components/schemas/AzureSecretParameter",
+                  "azure_vault_credential": "#/components/schemas/AzureVaultCredentialParameter",
+                  "bitwarden_credit_card_data": "#/components/schemas/BitwardenCreditCardDataParameter",
+                  "bitwarden_login_credential": "#/components/schemas/BitwardenLoginCredentialParameter",
+                  "bitwarden_sensitive_information": "#/components/schemas/BitwardenSensitiveInformationParameter",
+                  "context": "#/components/schemas/ContextParameter",
+                  "credential": "#/components/schemas/CredentialParameter",
+                  "onepassword": "#/components/schemas/OnePasswordCredentialParameter",
+                  "output": "#/components/schemas/OutputParameter",
+                  "workflow": "#/components/schemas/WorkflowParameter"
+                }
+              }
+            },
+            "type": "array",
+            "title": "Parameters",
+            "default": []
+          },
+          "complete_on_download": {
+            "type": "boolean",
+            "title": "Complete On Download",
+            "default": false
+          },
+          "download_suffix": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Download Suffix"
+          },
+          "totp_verification_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Totp Verification Url"
+          },
+          "totp_identifier": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Totp Identifier"
+          },
+          "complete_verification": {
+            "type": "boolean",
+            "title": "Complete Verification",
+            "default": true
+          },
+          "include_action_history_in_verification": {
+            "type": "boolean",
+            "title": "Include Action History In Verification",
+            "default": false
+          },
+          "download_timeout": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Download Timeout"
+          },
+          "include_extracted_text": {
+            "type": "boolean",
+            "title": "Include Extracted Text",
+            "default": true
+          }
+        },
+        "type": "object",
+        "required": [
+          "label",
+          "output_parameter",
+          "navigation_goal"
+        ],
+        "title": "ComputerUseBlock",
+        "description": "A computer-use task on the run's leased desktop machine; it never opens a hosted browser."
+      },
+      "ComputerUseBlockYAML": {
+        "properties": {
+          "block_type": {
+            "type": "string",
+            "const": "computer_use",
+            "title": "Block Type",
+            "default": "computer_use"
+          },
+          "label": {
+            "type": "string",
+            "title": "Label",
+            "description": "Author-facing identifier; must be unique per workflow."
+          },
+          "next_block_label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Block Label",
+            "description": "Optional pointer to the label of the next block. When omitted, it will default to sequential order. See [[s-4bnl]]."
+          },
+          "continue_on_failure": {
+            "type": "boolean",
+            "title": "Continue On Failure",
+            "default": false
+          },
+          "model": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "ignore_workflow_system_prompt": {
+            "type": "boolean",
+            "title": "Ignore Workflow System Prompt",
+            "default": false
+          },
+          "next_loop_on_failure": {
+            "type": "boolean",
+            "title": "Next Loop On Failure",
+            "default": false
+          },
+          "navigation_goal": {
+            "type": "string",
+            "title": "Navigation Goal"
+          },
+          "engine": {
+            "$ref": "#/components/schemas/RunEngine",
+            "default": "anthropic-cua"
+          },
+          "max_retries": {
+            "type": "integer",
+            "title": "Max Retries",
+            "default": 0
+          },
+          "max_steps_per_run": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Steps Per Run",
+            "description": "Action-step budget for one run, not an exact stop. On the skyvern-3.0 (Task V3) engine, except on action and validation blocks, the effective budget is never below 24: a positive value under 24 runs as 24, and a run still making progress can be granted steps past the budget."
+          },
+          "parameter_keys": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Parameter Keys"
+          },
+          "complete_criterion": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Complete Criterion"
+          },
+          "terminate_criterion": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Terminate Criterion"
+          }
+        },
+        "type": "object",
+        "required": [
+          "label",
+          "navigation_goal"
+        ],
+        "title": "ComputerUseBlockYAML"
       },
       "ConditionalBlock": {
         "properties": {
@@ -17333,7 +17769,8 @@
                 "type": "null"
               }
             ],
-            "title": "Json Schema"
+            "title": "Json Schema",
+            "description": "With json_schema, a separate model reads the parsed content (cut at 256,000 tokens) and the block's output is that model's answer, checked against the schema, instead of the content. A ZIP archive ignores json_schema and returns its file list."
           },
           "worksheet": {
             "anyOf": [
@@ -18281,6 +18718,9 @@
                 },
                 {
                   "$ref": "#/components/schemas/AgentStepBlock"
+                },
+                {
+                  "$ref": "#/components/schemas/ComputerUseBlock"
                 }
               ],
               "discriminator": {
@@ -18289,6 +18729,7 @@
                   "action": "#/components/schemas/ActionBlock",
                   "agent_step": "#/components/schemas/AgentStepBlock",
                   "code": "#/components/schemas/CodeBlock",
+                  "computer_use": "#/components/schemas/ComputerUseBlock",
                   "conditional": "#/components/schemas/ConditionalBlock",
                   "data_export": "#/components/schemas/DataExportBlock",
                   "download_to_s3": "#/components/schemas/DownloadToS3Block",
@@ -18591,6 +19032,9 @@
                 },
                 {
                   "$ref": "#/components/schemas/IntegrationActionBlockYAML"
+                },
+                {
+                  "$ref": "#/components/schemas/ComputerUseBlockYAML"
                 }
               ],
               "discriminator": {
@@ -18599,6 +19043,7 @@
                   "action": "#/components/schemas/ActionBlockYAML",
                   "agent_step": "#/components/schemas/AgentStepBlockYAML",
                   "code": "#/components/schemas/CodeBlockYAML",
+                  "computer_use": "#/components/schemas/ComputerUseBlockYAML",
                   "conditional": "#/components/schemas/ConditionalBlockYAML",
                   "data_export": "#/components/schemas/DataExportBlockYAML",
                   "download_to_s3": "#/components/schemas/DownloadToS3BlockYAML",
@@ -24732,7 +25177,7 @@
               }
             ],
             "title": "Response Body",
-            "description": "Body returned by the webhook receiver (truncated to 2KB)"
+            "description": "Always null; the receiver's response body is not returned"
           },
           "error": {
             "anyOf": [
@@ -31613,6 +32058,9 @@
                 },
                 {
                   "$ref": "#/components/schemas/AgentStepBlock"
+                },
+                {
+                  "$ref": "#/components/schemas/ComputerUseBlock"
                 }
               ],
               "discriminator": {
@@ -31621,6 +32069,7 @@
                   "action": "#/components/schemas/ActionBlock",
                   "agent_step": "#/components/schemas/AgentStepBlock",
                   "code": "#/components/schemas/CodeBlock",
+                  "computer_use": "#/components/schemas/ComputerUseBlock",
                   "conditional": "#/components/schemas/ConditionalBlock",
                   "data_export": "#/components/schemas/DataExportBlock",
                   "download_to_s3": "#/components/schemas/DownloadToS3Block",
@@ -31851,6 +32300,9 @@
                 },
                 {
                   "$ref": "#/components/schemas/IntegrationActionBlockYAML"
+                },
+                {
+                  "$ref": "#/components/schemas/ComputerUseBlockYAML"
                 }
               ],
               "discriminator": {
@@ -31859,6 +32311,7 @@
                   "action": "#/components/schemas/ActionBlockYAML",
                   "agent_step": "#/components/schemas/AgentStepBlockYAML",
                   "code": "#/components/schemas/CodeBlockYAML",
+                  "computer_use": "#/components/schemas/ComputerUseBlockYAML",
                   "conditional": "#/components/schemas/ConditionalBlockYAML",
                   "data_export": "#/components/schemas/DataExportBlockYAML",
                   "download_to_s3": "#/components/schemas/DownloadToS3BlockYAML",
@@ -32525,7 +32978,7 @@
               }
             ],
             "title": "Extra Http Headers",
-            "description": "On PUT updates, omission keeps the stored value, null clears it, and a supplied value replaces it. An empty object ({}) clears the header map. Values, including ***, are literal."
+            "description": "On PUT updates, omission keeps the stored value, null clears it, and a supplied value replaces it. An empty object ({}) clears the header map. Responses show each value as *** unless it is one bare parameter reference such as {{ token }}. On updates and runs, a *** value keeps the stored value for that key, and a *** value for a key with no stored value is rejected with 422. A new workflow has no stored values, so creating one drops *** entries."
           },
           "cdp_connect_headers": {
             "anyOf": [
@@ -32823,6 +33276,9 @@
                 },
                 {
                   "$ref": "#/components/schemas/AgentStepBlock"
+                },
+                {
+                  "$ref": "#/components/schemas/ComputerUseBlock"
                 }
               ],
               "discriminator": {
@@ -32831,6 +33287,7 @@
                   "action": "#/components/schemas/ActionBlock",
                   "agent_step": "#/components/schemas/AgentStepBlock",
                   "code": "#/components/schemas/CodeBlock",
+                  "computer_use": "#/components/schemas/ComputerUseBlock",
                   "conditional": "#/components/schemas/ConditionalBlock",
                   "data_export": "#/components/schemas/DataExportBlock",
                   "download_to_s3": "#/components/schemas/DownloadToS3Block",
@@ -33125,6 +33582,9 @@
                 },
                 {
                   "$ref": "#/components/schemas/IntegrationActionBlockYAML"
+                },
+                {
+                  "$ref": "#/components/schemas/ComputerUseBlockYAML"
                 }
               ],
               "discriminator": {
@@ -33133,6 +33593,7 @@
                   "action": "#/components/schemas/ActionBlockYAML",
                   "agent_step": "#/components/schemas/AgentStepBlockYAML",
                   "code": "#/components/schemas/CodeBlockYAML",
+                  "computer_use": "#/components/schemas/ComputerUseBlockYAML",
                   "conditional": "#/components/schemas/ConditionalBlockYAML",
                   "data_export": "#/components/schemas/DataExportBlockYAML",
                   "download_to_s3": "#/components/schemas/DownloadToS3BlockYAML",

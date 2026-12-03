@@ -76,6 +76,17 @@ _SITE_THROTTLE_RE = re.compile(
     r"\brate[\s-]?limit|too many requests|requested too many times|\b(?:http|status(?: code)?|error)\s*:?\s*429\b"
 )
 _SITE_FORBIDDEN_RE = re.compile(r"\b403 (?:error|forbidden)\b|\b(?:http|status(?: code)?|error)\s*:?\s*403\b")
+# Our own solve_captcha replies ("no captcha challenge was detected") reach model-written reasons, and saying no captcha
+# was there is not evidence one blocked the run; a captcha solved and then rejected still counts.
+_FAILED_SOLVE_NEARBY = r"(?![^.;]{0,25}\b(?:solv|solution|token|answer|respon|result))"
+_ABSENT_CAPTCHA_MENTION_RE = re.compile(
+    r"\bsolve_captcha\b(?=[^.;]{0,80}?\b(?:found nothing|no (?:\w+ )?(?:captcha|challenge)(?: \w+){0,2} (?:detected|found|present))\b)"
+    + r"|\bthere (?:is|was|were) no (?:re|h)?captcha"
+    + _FAILED_SOLVE_NEARBY
+    + r"|\bno (?:visible |active |interactive |blocking )?(?:re|h)?captcha"
+    + _FAILED_SOLVE_NEARBY
+    + r"(?=[^.;]{0,40}?\b(?:detected|found|present|visible|shown|exposed)\b)"
+)
 # Integration, vault and storage APIs report their own quota or status, which no site produced. Each "<block_type>
 # block failed|terminated|timed out" prefix (loops, conditionals and workflow triggers forward their child's) is read
 # before the reason it wraps, and an unlisted block type counts as an integration so a new one is never labeled bot
@@ -260,7 +271,8 @@ def classify_from_failure_reason(
     )
 
     # "http_request block failed" contains "request block", so integration failures skip the keyword list.
-    if not _is_pageless_failure(reason) and any(kw in reason for kw in _antibot_keywords):
+    antibot_scan_reason = _ABSENT_CAPTCHA_MENTION_RE.sub(" ", reason)
+    if not _is_pageless_failure(reason) and any(kw in antibot_scan_reason for kw in _antibot_keywords):
         categories.append(
             {
                 "category": FailureCategory.ANTI_BOT_DETECTION.value,

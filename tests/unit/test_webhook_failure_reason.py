@@ -13,6 +13,7 @@ from skyvern.exceptions import FailedToSendWebhook
 from skyvern.forge import agent as agent_module
 from skyvern.forge import app
 from skyvern.forge.agent import ForgeAgent
+from skyvern.forge.sdk.schemas.task_v2 import TaskV2, TaskV2Status
 from skyvern.forge.sdk.schemas.tasks import Task, TaskStatus
 from skyvern.schemas.run_enums import RunType
 from skyvern.services import task_v2_service
@@ -254,9 +255,31 @@ async def test_task_v2_webhook_delivery_exception_persists_failure_reason(
         AsyncMock(side_effect=httpx.ReadTimeout("")),
     )
 
-    with pytest.raises(FailedToSendWebhook):
-        await task_v2_service.send_task_v2_webhook(_make_task_v2())
+    signed: list[dict] = []
+    monkeypatch.setattr(
+        task_v2_service,
+        "generate_skyvern_webhook_signature",
+        lambda payload, api_key: (
+            signed.append(payload)
+            or SimpleNamespace(headers={"x-skyvern-signature": "sig"}, signed_payload='{"signed":true}')
+        ),
+    )
+    now = datetime.now(UTC)
+    task_v2 = TaskV2(
+        observer_cruise_id="oc_1",
+        status=TaskV2Status.completed,
+        organization_id="o_1",
+        created_at=now,
+        modified_at=now,
+        webhook_callback_url="https://example.com/hook",
+        extra_http_headers={"X-Api-Key": "synthetic-header-value", "X-Route": "{{ route }}"},
+    )
 
+    with pytest.raises(FailedToSendWebhook):
+        await task_v2_service.send_task_v2_webhook(task_v2)
+
+    (payload,) = signed
+    assert payload["extra_http_headers"] == {"X-Api-Key": "***", "X-Route": "{{ route }}"}
     task_v2_webhook_update.assert_awaited_once()
     reason = task_v2_webhook_update.await_args.kwargs["webhook_failure_reason"]
     assert "ReadTimeout" in reason

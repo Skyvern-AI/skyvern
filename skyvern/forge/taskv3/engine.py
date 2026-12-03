@@ -343,6 +343,8 @@ async def run_task_v3_agent_loop(
     pending_marker: Callable[[str], Awaitable[str | None]] | None = None,
     download_wait: DownloadWait | None = None,
     download_until: DownloadUntil | None = None,
+    download_baseline: Collection[str] = (),
+    uses_cell_downloads: Callable[[], bool] | None = None,
     download_settle: DownloadSettle | None = None,
     unsaved_downloads: UnsavedDownloads | None = None,
     hold_completed_on_landed_file: bool = False,
@@ -352,6 +354,7 @@ async def run_task_v3_agent_loop(
     staged_downloads: set[str] | None = None,
     verification_blocker: VerificationBlocker | None = None,
     initial_navigation_status: int | None = None,
+    initial_target_document_check: Callable[[], Awaitable[bool]] | None = None,
     initial_navigation_url: str | None = None,
     initial_navigation_requested_url: str | None = None,
     caller_known_urls: frozenset[str] = frozenset(),
@@ -534,6 +537,8 @@ async def run_task_v3_agent_loop(
             download_failures=failure_watch,
             download_wait=download_wait,
             download_until=download_until,
+            download_baseline=download_baseline,
+            uses_cell_downloads=uses_cell_downloads,
             recover_page=_recover if recover_page is not None else None,
         )
     )
@@ -825,12 +830,6 @@ async def run_task_v3_agent_loop(
             application_payload_qualified, age_text_withheld=context_age_text is None
         )
         defaults_text = context_task_text or ""
-    authorized_agent_text = (
-        None
-        if page_free or refuse_input_entry or refuse_navigation
-        else app.AGENT_FUNCTION.task_v3_authorized_agent_default()
-    )
-    defaults_text = "\n\n".join(text for text in (authorized_agent_text, defaults_text) if text)
     declaring = application_context is not None
     # Read before each wrapped call: a declaring run's audit stays out of the way until this turns true.
     armed = application_context.audit_armed if application_context else None
@@ -923,6 +922,7 @@ async def run_task_v3_agent_loop(
             verification_blocker=verification_blocker,
             staged_downloads=staged_downloads,
             initial_navigation_status=initial_navigation_status,
+            initial_target_document_check=initial_target_document_check,
             initial_navigation_url=initial_navigation_url,
             initial_navigation_requested_url=initial_navigation_requested_url,
             caller_known_urls=caller_known_urls,
@@ -1028,7 +1028,6 @@ async def run_task_v3_agent_loop(
             else application_context.delivered and bool(context_age_text)
         ),
         age_default_reason=age_default_reason,
-        authorized_agent_default_rendered=bool(authorized_agent_text),
         application_defaults_rendered=(
             bool(application_defaults_text) if application_context is None else application_context.delivered
         ),

@@ -10,7 +10,8 @@ from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.schemas.tasks import TaskStatus
 from skyvern.forge.sdk.workflow.models import block as block_module
-from skyvern.forge.sdk.workflow.models.block import Block, TaskBlock
+from skyvern.forge.sdk.workflow.models.block import Block, ComputerUseBlock, TaskBlock
+from skyvern.schemas.workflows import BlockStatus
 from tests.unit._task_block_fakes import mock_block_execute_deps, output_parameter
 from tests.unit.helpers import make_organization, make_task
 
@@ -21,13 +22,24 @@ from tests.unit.helpers import make_organization, make_task
     [None, [{"category": "ANTI_BOT_DETECTION", "confidence_float": 0.9, "reasoning": "captcha"}]],
     ids=["classified_from_reason", "recorded_category"],
 )
-async def test_a_task_block_failing_on_captcha_text_retries_as_configured(failure_category: list | None) -> None:
-    block = TaskBlock(
+@pytest.mark.parametrize("block_type", [TaskBlock, ComputerUseBlock], ids=["task", "computer_use"])
+@pytest.mark.parametrize(
+    ("refusal", "max_retries"),
+    [(None, 1), ("Run effects cannot be replayed", 1), (None, 0)],
+    ids=["retry_allowed", "retry_refused", "no_retries"],
+)
+async def test_a_task_block_failing_on_captcha_text_retries_as_configured(
+    failure_category: list | None,
+    block_type: type[TaskBlock] | type[ComputerUseBlock],
+    refusal: str | None,
+    max_retries: int,
+) -> None:
+    block = block_type(
         label="nav",
         url="https://example.com",
         navigation_goal="go",
         output_parameter=output_parameter(),
-        max_retries=1,
+        max_retries=max_retries,
     )
     now = datetime.now(timezone.utc)
     organization = make_organization(now)
@@ -46,6 +58,10 @@ async def test_a_task_block_failing_on_captcha_text_retries_as_configured(failur
         mock_block_execute_deps(working_page_url="https://example.com") as deps,
         patch.object(Block, "record_output_parameter_value", new_callable=AsyncMock),
     ):
+        block_module.app.AGENT_FUNCTION.get_computer_surface = AsyncMock(return_value=object())
+        block_module.app.AGENT_FUNCTION.get_workflow_run_retry_refusal = AsyncMock(
+            return_value=refusal, side_effect=AssertionError("unexpected retry check") if max_retries == 0 else None
+        )
         deps.browser_manager.get_for_workflow_run = MagicMock(return_value=None)
         deps.tasks_db.get_last_task_for_workflow_run = AsyncMock(side_effect=[None, first])
         deps.tasks_db.get_task = AsyncMock(side_effect=[first, second])
@@ -63,4 +79,14 @@ async def test_a_task_block_failing_on_captcha_text_retries_as_configured(failur
             workflow_run_id="wr_task_block_test", workflow_run_block_id="wrb_test", organization_id="o_test"
         )
 
-    assert result.success is True
+    assert result.success is (refusal is None and max_retries > 0)
+    assert result.status == (BlockStatus.completed if result.success else BlockStatus.failed)
+    assert isinstance(result.output_parameter_value, dict)
+    assert result.output_parameter_value["task_id"] == ("tsk_second" if result.success else "tsk_first")
+    if refusal:
+        assert result.failure_reason is not None
+        assert "retry" in result.failure_reason.lower()
+        assert "refused" in result.failure_reason.lower()
+        assert refusal in result.failure_reason
+    elif not max_retries:
+        assert result.failure_reason == first.failure_reason

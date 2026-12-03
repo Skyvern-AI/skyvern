@@ -611,6 +611,9 @@ async def convert_to_organization_auth_token(
             token_type=OrganizationAuthTokenType(org_auth_token.token_type),
             credential=credential,
             valid=org_auth_token.valid,
+            expires_at=org_auth_token.expires_at,
+            last_used_at=org_auth_token.last_used_at,
+            key_lookup_digest=org_auth_token.key_lookup_digest,
             created_at=org_auth_token.created_at,
             modified_at=org_auth_token.modified_at,
         )
@@ -622,6 +625,9 @@ async def convert_to_organization_auth_token(
             token_type=OrganizationAuthTokenType(org_auth_token.token_type),
             credential=credential,
             valid=org_auth_token.valid,
+            expires_at=org_auth_token.expires_at,
+            last_used_at=org_auth_token.last_used_at,
+            key_lookup_digest=org_auth_token.key_lookup_digest,
             created_at=org_auth_token.created_at,
             modified_at=org_auth_token.modified_at,
         )
@@ -633,6 +639,9 @@ async def convert_to_organization_auth_token(
             token_type=OrganizationAuthTokenType(org_auth_token.token_type),
             credential=credential,
             valid=org_auth_token.valid,
+            expires_at=org_auth_token.expires_at,
+            last_used_at=org_auth_token.last_used_at,
+            key_lookup_digest=org_auth_token.key_lookup_digest,
             created_at=org_auth_token.created_at,
             modified_at=org_auth_token.modified_at,
         )
@@ -643,6 +652,9 @@ async def convert_to_organization_auth_token(
             token_type=OrganizationAuthTokenType(org_auth_token.token_type),
             token=token,
             valid=org_auth_token.valid,
+            expires_at=org_auth_token.expires_at,
+            last_used_at=org_auth_token.last_used_at,
+            key_lookup_digest=org_auth_token.key_lookup_digest,
             created_at=org_auth_token.created_at,
             modified_at=org_auth_token.modified_at,
         )
@@ -671,6 +683,7 @@ def convert_to_artifact(artifact_model: ArtifactModel, debug_enabled: bool = Fal
         bundle_key=artifact_model.bundle_key,
         checksum=artifact_model.checksum,
         configured_name_sha256=artifact_model.configured_name_sha256,
+        download_filename=artifact_model.download_filename,
         file_size=artifact_model.file_size,
         task_id=artifact_model.task_id,
         step_id=artifact_model.step_id,
@@ -752,6 +765,7 @@ def convert_to_workflow(
         created_by=workflow_model.created_by,
         edited_by=workflow_model.edited_by,
         edited_for=workflow_model.edited_for,
+        requested_by=workflow_model.requested_by,
         build_source=workflow_model.build_source,
     )
 

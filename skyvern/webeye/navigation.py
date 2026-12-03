@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import re
 import time
 from collections.abc import Awaitable, Callable
-from typing import Literal
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Literal
 from urllib.parse import urlsplit
 
 import structlog
@@ -27,6 +29,7 @@ from skyvern.exceptions import (
     UnresolvableNavigationHost,
 )
 from skyvern.forge import app
+from skyvern.forge.sdk.browser_egress_policy import normalize_host, to_ascii_host
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.utils.url_validators import (
     HostVerdict,
@@ -34,12 +37,21 @@ from skyvern.utils.url_validators import (
     classify_host,
     host_has_no_address_record,
 )
+from skyvern.webeye.proxy_refusal_receipts import BROWSER_PROXY_REFUSALS
+
+if TYPE_CHECKING:
+    from playwright.async_api import BrowserContext, Frame, Locator, Page, Request, Response
+
+    from skyvern.webeye.browser_state import BrowserState
 
 LOG = structlog.get_logger()
 
 # Both carry no part of the URL, so a redacting caller can re-raise the refusal verbatim.
 _NO_ADDRESS_RECORD_REFUSAL = "refused before dispatch: the resolver reports no address record"
 _UNVERIFIABLE_HOST_REASON = "unverifiable host: the destination could not be resolved for review"
+PROXY_POLICY_REFUSAL_MESSAGE = (
+    "The proxy provider refused this domain. The run could not reach it through the selected proxy."
+)
 
 NavigateFunc = Callable[[str], Awaitable[object]]
 SettleFunc = Callable[[], Awaitable[None]]
@@ -52,6 +64,175 @@ _NON_NAVIGATIONAL_TARGETS = frozenset({"", "about:blank"})
 # Defensive bound on the redirect walk. Browsers cap redirect chains well below this, so it
 # only guards against a pathological/cyclic ``redirected_from`` link, not real navigation.
 _MAX_REDIRECT_HOPS = 100
+
+
+@dataclass(frozen=True)
+class StartUrlSiteError:
+    status: int
+    is_current: Callable[[], Awaitable[bool]]
+    document_is_current: Callable[[], bool]
+
+    @classmethod
+    def from_browser(cls, state: BrowserState) -> StartUrlSiteError | None:
+        evidence = getattr(state, "last_navigation_site_error", None)
+        return evidence if isinstance(evidence, cls) else None
+
+
+_DOWNLOAD_NAVIGATION_TARGET_JS = """el => {
+    const doc = el.ownerDocument;
+    const baseTarget = doc.querySelector('base[target]')?.getAttribute('target') || '';
+    const anchor = el.closest('a[href], area[href]');
+    let address, method, target;
+    if (anchor) {
+        address = anchor.getAttribute('href');
+        if (!address?.trim() || address.trim().startsWith('#')) return null;
+        method = 'GET';
+        target = anchor.getAttribute('target') ?? baseTarget;
+    } else {
+        const submitter = el.closest('button, input') ?? el.closest('label')?.control;
+        const form = submitter?.form;
+        if (!form || !['submit', 'image'].includes(submitter.type)) return null;
+        // A GET form's final URL contains form values. Leave that request diagnostic.
+        if ((submitter.getAttribute('formmethod') ?? form.getAttribute('method') ?? '').toLowerCase() !== 'post')
+            return null;
+        address = (submitter.getAttribute('formaction') ?? form.getAttribute('action')) || doc.URL;
+        method = 'POST';
+        target = submitter.getAttribute('formtarget') ?? form.getAttribute('target') ?? baseTarget;
+    }
+    const url = new URL(address, el.baseURI);
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return null;
+    url.hash = '';
+    return [url.href, method, target];
+}"""
+
+
+async def read_download_navigation_target(
+    locator: Locator, page: Page, realm: Page | Frame, *, allow_new_tab: bool = False
+) -> tuple[Frame | None, str, str] | None:
+    """Read a resolved control's native navigation target. Keep the address only in the action's browser observer."""
+    try:
+        target = await locator.evaluate(_DOWNLOAD_NAVIGATION_TARGET_JS, timeout=1000)
+        if target is None:
+            return None
+        url, method, name = target
+        frame = page.main_frame if realm is page else realm
+        if name.lower() == "_blank":
+            return (None, url, method) if allow_new_tab else None
+        if name.lower() == "_top":
+            frame = page.main_frame
+        elif name.lower() == "_parent":
+            frame = frame.parent_frame or frame
+        elif name.lower() not in ("", "_self"):
+            frames = [candidate for candidate in page.frames if candidate.name == name]
+            if len(frames) != 1:
+                return None
+            frame = frames[0]
+        return frame, url, method
+    except Exception as exc:
+        LOG.debug("Could not read the control's native navigation target", error_type=type(exc).__name__)
+        return None
+
+
+class ClickedPopupNavigation:
+    """Join a document request witnessed during dispatch with the opener's actual popup."""
+
+    def __init__(self, opener: Page, url: str, method: str) -> None:
+        self.opener = opener
+        self._context = opener.context
+        self.target = (url, method)
+        self.requests: dict[Request, int | None] = {}
+        self.popup: Page | None = None
+        self._admit_until = float("inf")
+        self._witnessed_root = False
+        self.ambiguous = False
+        self._changed = asyncio.Event()
+        try:
+            opener.on("popup", self._opened)
+            self._context.on("request", self._on_request)
+            self._context.on("response", self._on_response)
+        except Exception:
+            self.close()
+            raise
+
+    def _opened(self, page: Page) -> None:
+        self.ambiguous |= self.popup is not None
+        self.popup = page
+        self._changed.set()
+
+    def _on_request(self, request: Request) -> None:
+        with contextlib.suppress(Exception):
+            if request.resource_type != "document":
+                return
+            previous = request.redirected_from
+            if previous is not None and previous not in self.requests:
+                return
+            if previous is None and asyncio.get_running_loop().time() >= self._admit_until:
+                # A newer root in the bound popup can invalidate evidence without becoming evidence.
+                if self.popup is not None and request.frame is self.popup.main_frame:
+                    self.ambiguous = True
+                    self._changed.set()
+                return
+            # Frame identity may be unavailable on Chromium's first request for a popup.
+            if len(self.requests) < 16:
+                self.requests[request] = None
+                self._witnessed_root |= previous is None and (request.url, request.method) == self.target
+            else:
+                self.ambiguous = True
+            self._changed.set()
+
+    def _on_response(self, response: Response) -> None:
+        with contextlib.suppress(Exception):
+            if response.request in self.requests:
+                self.requests[response.request] = response.status
+                self._changed.set()
+
+    def _target_request(self) -> Request | None:
+        if self.popup is None or self.ambiguous:
+            return None
+        latest = None
+        for request in self.requests:
+            with contextlib.suppress(Exception):
+                if request.frame is not self.popup.main_frame:
+                    continue
+                if latest is None and (request.url, request.method) != self.target:
+                    return None
+                if request.redirected_from is not latest:
+                    return None
+                latest = request
+        return latest
+
+    def failure(self) -> tuple[Request, int] | None:
+        request = self._target_request()
+        if request is not None and (status := self.requests[request]) is not None and 500 <= status < 600:
+            return request, status
+        return None
+
+    def seal(self) -> None:
+        self._admit_until = 0
+
+    async def settle(self, *, admit_until: float = 0, deadline: float | None = None) -> None:
+        self._admit_until = min(self._admit_until, admit_until)
+        loop = asyncio.get_running_loop()
+        response_deadline = loop.time() + 0.25 if deadline is None else deadline
+        with contextlib.suppress(TimeoutError):
+            while not self.ambiguous:
+                request = self._target_request()
+                if request is not None and self.requests[request] not in (None, 301, 302, 303, 307, 308):
+                    return
+                until = response_deadline if self._witnessed_root else self._admit_until
+                if loop.time() >= until:
+                    return
+                self._changed.clear()
+                async with asyncio.timeout_at(until):
+                    await self._changed.wait()
+
+    def close(self) -> None:
+        with contextlib.suppress(Exception):
+            self.opener.remove_listener("popup", self._opened)
+        with contextlib.suppress(Exception):
+            self._context.remove_listener("request", self._on_request)
+        with contextlib.suppress(Exception):
+            self._context.remove_listener("response", self._on_response)
 
 
 def validate_navigation_destination(url: str) -> None:
@@ -241,6 +422,38 @@ async def _proxy_unreachable_navigation_host(
     return (host, status) if status is not None else None
 
 
+async def _proxy_policy_refused_navigation(
+    url: str, error_message: str, since_wall: float, browser_context: BrowserContext | None = None
+) -> bool:
+    if driver_nav_error_code(error_message) != "net::ERR_TUNNEL_CONNECTION_FAILED":
+        return False
+    try:
+        host = canonical_navigation_host(url)
+    except InvalidUrl:
+        return False
+    if not host:
+        return False
+    host_key = to_ascii_host(normalize_host(host.removeprefix("[").removesuffix("]"))).lower()
+    local_refusal = (
+        BROWSER_PROXY_REFUSALS.get(browser_context, {}).get(host_key) if browser_context is not None else None
+    )
+    if local_refusal is not None and local_refusal[0] >= since_wall:
+        return local_refusal[1:] == (452, "blocked")
+    context = skyvern_context.current()
+    if context is None:
+        return False
+    if not context.browser_session_id:
+        return False
+    try:
+        refusal = await app.AGENT_FUNCTION.proxy_provider_refusal(
+            browser_session_id=context.browser_session_id, host=host, since_wall=since_wall
+        )
+    except Exception:
+        LOG.warning("Failed to read a proxy refusal for navigation", exc_info=True)
+        return False
+    return refusal is not None and refusal.status == 452 and refusal.reason == "blocked"
+
+
 async def reported_nav_error_code(error: BaseException, url: str | None) -> str | None:
     """The driver's code for a navigation raised outside ``navigate_with_retry``.
 
@@ -319,6 +532,7 @@ async def navigate_with_retry(
     log_url: str | None = None,
     stop_retrying: Callable[[], bool] | None = None,
     download_started: Callable[[], bool] | None = None,
+    browser_context: BrowserContext | None = None,
 ) -> int | None:
     # Returns the final navigation response's HTTP status when one is available (None when the
     # navigation produced no response object). Additive: every caller today ignores the return; the
@@ -360,6 +574,7 @@ async def navigate_with_retry(
         strategy = degradation[min(attempt, len(degradation) - 1)]
         LOG.info("Trying to navigate to url", url=display_url, retry_time=attempt, wait_until=strategy)
         try:
+            start_wall = time.time()
             start_time = time.monotonic()
             response = await navigate(strategy)
             # Revalidate the followed redirect chain: page.goto follows redirects at the network
@@ -432,6 +647,13 @@ async def navigate_with_retry(
                         error_message=safe_error_str,
                         nav_error_code=driver_nav_error_code(error_str),
                     ) from (None if redacting else error)
+
+                if await _proxy_policy_refused_navigation(url, error_str, start_wall, browser_context):
+                    raise FailedToNavigateToUrl(
+                        url="<redacted>",
+                        error_message=f"{PROXY_POLICY_REFUSAL_MESSAGE} net::ERR_TUNNEL_CONNECTION_FAILED",
+                        nav_error_code="net::ERR_TUNNEL_CONNECTION_FAILED",
+                    ) from None
 
                 LOG.warning(
                     "Non-retriable navigation error, failing immediately",

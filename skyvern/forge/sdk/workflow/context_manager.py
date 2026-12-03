@@ -8,7 +8,7 @@ import re
 import string
 import threading
 from collections import Counter
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -124,6 +124,7 @@ from skyvern.utils.templating import get_jinja_template_variable_roots, get_miss
 if TYPE_CHECKING:
     from skyvern.forge.sdk.workflow.models.block import SendEmailBlock
     from skyvern.forge.sdk.workflow.models.workflow import Workflow, WorkflowRunParameter
+    from skyvern.webeye.browser_artifacts import DownloadBinding
 
 LOG = structlog.get_logger()
 
@@ -392,6 +393,16 @@ def _swap_secret(value: Any, secret: str, canary: str, ancestors: frozenset[int]
     return value
 
 
+def _held_only_by_login_identifiers(
+    secrets: dict[str, Any], value: str, login_identifier_secret_ids: Collection[str]
+) -> bool:
+    if not login_identifier_secret_ids:
+        return False
+    login = {key: secret for key, secret in secrets.items() if key in login_identifier_secret_ids}
+    other = {key: secret for key, secret in secrets.items() if key not in login_identifier_secret_ids}
+    return value in collect_redactable_secret_values(login) and value not in collect_redactable_secret_values(other)
+
+
 def register_secret_derived_output(
     secrets: dict[str, Any],
     template: Template,
@@ -400,6 +411,7 @@ def register_secret_derived_output(
     rendered: str,
     *,
     excluded_secret_ids: set[str] | None = None,
+    login_identifier_secret_ids: Collection[str] = (),
 ) -> None:
     """Register the span of `rendered` that changes when each secret is swapped for a canary, so redactors
     fed from the `secrets` registry also match a secret a Jinja filter transformed (`{{ token|reverse }}`)."""
@@ -475,18 +487,27 @@ def register_secret_derived_output(
         if not coverings:
             continue
         start, end = min(span[0] for span in coverings), max(span[1] for span in coverings)
-        if canary_render_failed or end - start > _BROAD_DERIVED_SPAN_CHARS:
-            # Every redactor re-encodes registered values per call, so a broad span costs the rest of the run.
-            LOG.warning(
-                "Registering a broad secret-derived template span",
-                span_length=end - start,
-                canary_render_failed=canary_render_failed,
-                canary_error=canary_error,
-            )
         # Each changed segment protects the pieces a consumer may split out (a decoded `| json` list). The covering
         # span is registered too when failing closed or a segment is too short to register (`token|list|join('-')`).
         protected = [_register_derived_span(secrets, rendered, *segment) for segment in set(segments)]
-        if canary_render_failed or not segments or not all(protected):
+        # A slice of a login username can be too short to register, and its covering span would hide the unrelated
+        # text between slices. For a value only login usernames hold, the changed segments are registered without it.
+        if (
+            canary_render_failed
+            or not segments
+            or (
+                not all(protected)
+                and not _held_only_by_login_identifiers(source_secrets, secret, login_identifier_secret_ids)
+            )
+        ):
+            if canary_render_failed or end - start > _BROAD_DERIVED_SPAN_CHARS:
+                # Every redactor re-encodes registered values per call, so a broad span costs the rest of the run.
+                LOG.warning(
+                    "Registering a broad secret-derived template span",
+                    span_length=end - start,
+                    canary_render_failed=canary_render_failed,
+                    canary_error=canary_error,
+                )
             _register_derived_span(secrets, rendered, start, end)
 
 
@@ -781,6 +802,8 @@ class WorkflowRunContext:
         self.workflow_permanent_id = workflow_permanent_id
         self.workflow_run_id = workflow_run_id
         self.parent_workflow_run_id = parent_workflow_run_id
+        # Keep the observed browser binding until the run finishes, even if its cached wrapper retires.
+        self.browser_session_download_binding: tuple[str, str, DownloadBinding] | None = None
         self.requested_by = requested_by
         self._powerbi_hop_tokens = dict(powerbi_hop_tokens or {})
         self._powerbi_hop_refusals = dict(powerbi_hop_refusals or {})
@@ -1237,6 +1260,7 @@ class WorkflowRunContext:
                 template_data,
                 rendered,
                 excluded_secret_ids=self.agent_unmasked_platform_secret_ids(),
+                login_identifier_secret_ids=self.login_identifier_secret_ids,
             )
             return rendered.strip() or raw
         except Exception:
@@ -1358,6 +1382,7 @@ class WorkflowRunContext:
             template_data,
             rendered,
             excluded_secret_ids=self.agent_unmasked_platform_secret_ids(),
+            login_identifier_secret_ids=self.login_identifier_secret_ids,
         )
         return rendered
 
@@ -2059,11 +2084,15 @@ class WorkflowRunContext:
         definition = workflow.workflow_definition if workflow is not None else None
         blocks = []
         if definition is not None and workflow is not None:
-            workflow_metadata = (
-                workflow.model_dump(mode="json", exclude={"workflow_definition"})
-                if hasattr(workflow, "model_dump")
-                else {key: value for key, value in vars(workflow).items() if key != "workflow_definition"}
-            )
+            if hasattr(workflow, "model_dump"):
+                workflow_metadata = workflow.model_dump(mode="json", exclude={"workflow_definition"})
+                # The serializer masks header values, which can reference the secret.
+                workflow_metadata["extra_http_headers"] = workflow.extra_http_headers
+                workflow_metadata["cdp_connect_headers"] = workflow.cdp_connect_headers
+            else:
+                workflow_metadata = {
+                    key: value for key, value in vars(workflow).items() if key != "workflow_definition"
+                }
             if references(workflow_metadata):
                 return False
             if references(definition.model_dump(mode="json", exclude={"blocks", "parameters"})):
@@ -2140,17 +2169,30 @@ class WorkflowRunContext:
             await self._enforce_context_credential_use(
                 self.organization_id, deny_platform_smtp=aws_key in PLATFORM_SMTP_AWS_KEYS.values()
             )
-        # If the parameter is an AWS secret, fetch the secret value and store it in the secrets dict
-        # The value of the parameter will be the random secret id with format `secret_<uuid>`.
-        # We'll replace the random secret id with the actual secret value when we need to use it.
-        secret_name = settings.platform_secret_name(aws_key) if aws_key in PLATFORM_SMTP_AWS_KEYS.values() else aws_key
-        secret_value = await self._aws_client.get_secret(secret_name)
+        secret_value = await self._resolve_aws_workflow_secret(aws_key, PLATFORM_SMTP_AWS_KEYS.values())
         if secret_value is not None:
             random_secret_id = self.register_secret_value(secret_value)
             if is_platform_smtp:
                 self._platform_smtp_secret_ids[random_secret_id] = aws_key
             self.values[parameter.key] = random_secret_id
             self.parameters[parameter.key] = parameter
+
+    async def _resolve_aws_workflow_secret(self, aws_key: str, platform_names: Iterable[str]) -> str | None:
+        platform_name = next((name for name in platform_names if name == aws_key), None)
+        directory = settings.PLATFORM_WORKFLOW_SECRETS_DIR
+        if directory is not None and platform_name is not None:
+            try:
+                value = (await asyncio.to_thread((directory / platform_name).read_bytes)).decode("utf-8")
+            except FileNotFoundError:
+                value = ""
+            except (OSError, UnicodeError):
+                raise InvalidWorkflowDefinition("Unable to read an injected platform workflow credential.") from None
+            if value:
+                return value
+        if settings.REQUIRE_INJECTED_PLATFORM_SECRETS:
+            raise InvalidWorkflowDefinition("The worker requires an injected value for this workflow secret.")
+        secret_name = settings.platform_secret_name(platform_name) if platform_name is not None else aws_key
+        return await self._aws_client.get_secret(secret_name)
 
     async def register_azure_secret_parameter_value(
         self,
@@ -2337,16 +2379,13 @@ class WorkflowRunContext:
                     )
             if any(not value and _is_platform_smtp_aws_key(aws_keys[index]) for index, value in enumerate(configured)):
                 raise InvalidWorkflowDefinition("Platform-managed secrets are restricted to platform email delivery.")
-            secret_names = [
-                settings.platform_secret_name(key) if key in BITWARDEN_AWS_KEY_DEFAULTS.values() else key
-                for key in aws_keys
+            client_id, client_secret, master_password = [
+                value or await self._resolve_aws_workflow_secret(key, BITWARDEN_AWS_KEY_DEFAULTS.values())
+                for key, value in zip(aws_keys, configured, strict=True)
             ]
-            client_id = configured[0] or await self._aws_client.get_secret(secret_names[0])
-            client_secret = configured[1] or await self._aws_client.get_secret(secret_names[1])
-            master_password = configured[2] or await self._aws_client.get_secret(secret_names[2])
-        except Exception as e:
-            LOG.error(f"Failed to get Bitwarden login credentials from AWS secrets. Error: {e}")
-            raise e
+        except Exception as exc:
+            LOG.error("Failed to get global Bitwarden credentials", error_type=type(exc).__name__)
+            raise
 
         return client_id, client_secret, master_password, None
 

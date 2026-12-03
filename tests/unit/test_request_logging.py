@@ -199,6 +199,7 @@ def test_sensitive_post_bodies_are_opaque(path: str, body: str) -> None:
                 "/v1/scripts/s_1/run",
                 "/v1/runs/wr_1/retry_webhook",
                 "/v1/internal/runs/wr_1/test-webhook",
+                "/v1/internal/test-webhook",
                 "/api/v1/prompts/summarize-output",
                 "/v1/otp-bound/run/tasks",
                 "/v1/otp-bound/run/agents/",
@@ -319,6 +320,7 @@ class TestIsSensitiveKey:
             "X-Ember-Credential-Recovery-Token",
             "credential_recovery_token",
             "resume_token",
+            "inbound_token",
             # Whole header dicts, masked wholesale because their inner key names are
             # caller-chosen and therefore unmatchable.
             "extra_http_headers",
@@ -1680,37 +1682,185 @@ class TestRenderedRawRequestLine:
 
 
 class TestClientDisconnectDuringBodyRead:
-    """A client closing the connection mid-body must not surface as an unhandled error."""
+    """Request body admission must stay bounded without breaking replay or disconnect handling."""
 
+    @pytest.mark.parametrize(
+        (
+            "raw_logging_enabled",
+            "path",
+            "headers",
+            "chunks",
+            "expected_status",
+            "expected_body",
+            "expected_receive_count",
+        ),
+        [
+            (True, "/v1/tasks", [(b"content-length", b"5")], [], 413, None, 0),
+            (False, "/v1/tasks", [(b"content-length", b"5")], [], 413, None, 0),
+            (True, "/v1/tasks", [], [b"abc", b"de"], 413, None, 2),
+            (True, "/v1/tasks", [], [b"ab", b"cd"], 200, b"abcd", 2),
+            (True, "/v1/tasks", [], [ClientDisconnect()], 499, None, 1),
+            (
+                False,
+                "/api/v1/skyplane/authority/file-delivery",
+                [(b"content-length", b"5")],
+                [],
+                413,
+                None,
+                0,
+            ),
+            (
+                False,
+                "/v1/recipes/seo/backlinks",
+                [(b"content-length", b"5"), (b"content-type", b"application/json")],
+                [],
+                413,
+                None,
+                0,
+            ),
+        ],
+        ids=[
+            "declared-over-limit",
+            "declared-over-limit-logging-off",
+            "streamed-over-limit",
+            "exact-limit",
+            "disconnect",
+            "skyplane-file-delivery-keeps-global-limit",
+            "seo-json-keeps-global-limit",
+        ],
+    )
     @pytest.mark.asyncio
-    async def test_disconnect_short_circuits_without_error_log(self, log_mock: MagicMock) -> None:
-        request = MagicMock()
-        request.method = "POST"
-        request.url.path = "/v1/tasks"
-        request.body = AsyncMock(side_effect=ClientDisconnect())
-        call_next = AsyncMock()
+    async def test_request_body_limit_and_disconnect_behavior(
+        self,
+        log_mock: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
+        raw_logging_enabled: bool,
+        path: str,
+        headers: list[tuple[bytes, bytes]],
+        chunks: list[bytes | ClientDisconnect],
+        expected_status: int,
+        expected_body: bytes | None,
+        expected_receive_count: int,
+    ) -> None:
+        monkeypatch.setattr(request_logging.settings, "MAX_API_REQUEST_BODY_SIZE", 4, raising=False)
+        monkeypatch.setattr(request_logging.settings, "LOG_RAW_API_REQUESTS", raw_logging_enabled)
+        pending = list(chunks)
+        receive_count = 0
+
+        async def receive() -> dict[str, object]:
+            nonlocal receive_count
+            receive_count += 1
+            item = pending.pop(0)
+            if isinstance(item, ClientDisconnect):
+                raise item
+            return {"type": "http.request", "body": item, "more_body": bool(pending)}
+
+        scope = {
+            "type": "http",
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "https",
+            "path": path,
+            "raw_path": path.encode(),
+            "query_string": b"",
+            "headers": headers,
+            "client": ("test", 1),
+            "server": ("api.test", 443),
+        }
+        request = Request(scope.copy(), receive)
+        downstream_bodies: list[bytes] = []
+
+        async def call_next(received_request: Request) -> StreamingResponse:
+            downstream_bodies.append(await received_request.body())
+            return StreamingResponse(iter([b'{"ok":true}']), media_type="application/json")
 
         response = await log_raw_request_middleware(request, call_next)
 
-        assert response.status_code == 499
-        call_next.assert_not_awaited()
-        log_mock.error.assert_not_called()
-        log_mock.exception.assert_not_called()
+        assert response.status_code == expected_status
+        assert downstream_bodies == ([] if expected_body is None else [expected_body])
+        assert receive_count == expected_receive_count
 
     @pytest.mark.asyncio
-    async def test_disconnect_when_logging_disabled_still_calls_downstream(
-        self, log_mock: MagicMock, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize(
+        ("path", "headers"),
+        [
+            ("/api/v1/triggers/etr_1/events", []),
+            ("/api/v1/ad-attribution/withdraw", []),
+            ("/api/v1/stripe_webhook", []),
+            ("/api/v1/email/inbound/ec_1", []),
+            ("/api/v1/email/sns-inbound", []),
+            ("/api/v1/internal/gmail/inbox", []),
+            ("/api/v1/internal/gmail/attachment", []),
+            ("/api/v1/internal/gmail/send", []),
+            ("/api/v1/internal/gmail/organize", []),
+            ("/api/v1/internal/gmail/trigger-read", []),
+            ("/api/v1/clerk-webhook", []),
+            ("/api/v1/email/resend-webhook", []),
+            ("/api/v1/email/unsubscribe", []),
+            ("/v1/browser_sessions/pbs_test/action_logs", []),
+            ("/api/v1/skyplane/authority/session", []),
+            ("/v1/recipes/seo/backlinks", [(b"content-type", b"multipart/form-data; boundary=test")]),
+        ],
+        ids=[
+            "signed-trigger",
+            "ad-withdrawal",
+            "stripe",
+            "inbound-email",
+            "sns-inbound-email",
+            "gmail-inbox",
+            "gmail-attachment",
+            "gmail-send",
+            "gmail-organize",
+            "gmail-trigger-read",
+            "clerk",
+            "resend",
+            "unsubscribe",
+            "action-logs",
+            "skyplane",
+            "seo-multipart",
+        ],
+    )
+    async def test_route_owned_body_when_logging_disabled_still_calls_downstream(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        path: str,
+        headers: list[tuple[bytes, bytes]],
     ) -> None:
         monkeypatch.setattr(request_logging.settings, "LOG_RAW_API_REQUESTS", False)
-        request = MagicMock()
-        request.body = AsyncMock(side_effect=ClientDisconnect())
-        sentinel = MagicMock()
-        call_next = AsyncMock(return_value=sentinel)
+        receive_count = 0
+
+        async def receive() -> dict[str, object]:
+            nonlocal receive_count
+            receive_count += 1
+            raise AssertionError("middleware must not consume the route-owned stream")
+
+        request = Request(
+            {
+                "type": "http",
+                "http_version": "1.1",
+                "method": "POST",
+                "scheme": "https",
+                "path": path,
+                "raw_path": path.encode(),
+                "query_string": b"",
+                "headers": headers,
+                "client": ("test", 1),
+                "server": ("api.test", 443),
+            },
+            receive,
+        )
+        sentinel = Response(status_code=204)
+        downstream_requests: list[Request] = []
+
+        async def call_next(received_request: Request) -> Response:
+            downstream_requests.append(received_request)
+            return sentinel
 
         response = await log_raw_request_middleware(request, call_next)
 
         assert response is sentinel
-        request.body.assert_not_awaited()
+        assert downstream_requests == [request]
+        assert receive_count == 0
 
 
 class TestRawRequestLogLevel:

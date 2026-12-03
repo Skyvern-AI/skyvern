@@ -262,6 +262,15 @@ class OrganizationModel(Base):
 
 class OrganizationAuthTokenModel(Base):
     __tablename__ = "organization_auth_tokens"
+    __table_args__ = (
+        Index(
+            "uq_organization_auth_tokens_key_lookup_digest",
+            "key_lookup_digest",
+            unique=True,
+            postgresql_where=text("valid AND key_lookup_digest IS NOT NULL"),
+            sqlite_where=text("valid AND key_lookup_digest IS NOT NULL"),
+        ),
+    )
 
     id = Column(
         String,
@@ -276,6 +285,9 @@ class OrganizationAuthTokenModel(Base):
     encrypted_token = Column(String, index=True, nullable=True)
     encrypted_method = Column(String, nullable=True)
     valid = Column(Boolean, nullable=False, default=True)
+    expires_at = Column(DateTime, nullable=True)
+    last_used_at = Column(DateTime, nullable=True)
+    key_lookup_digest = Column(String, nullable=True)
 
     created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
     modified_at = Column(
@@ -453,6 +465,7 @@ class ArtifactModel(Base):
     file_size = Column(BigInteger, nullable=True)
     # The checksum of the content a configured download name was given to; it vouches for no other content.
     configured_name_sha256 = Column(String(64), nullable=True)
+    download_filename = Column(String, nullable=True)
     created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
     modified_at = Column(
         DateTime,
@@ -787,6 +800,8 @@ class WorkflowModel(SoftDeleteMixin, Base):
     # The person a Copilot save was made for; run start holds them accountable for the version's Trigger targets.
     edited_for = Column(String, nullable=True)
     build_source = Column(String, nullable=True)  # WorkflowBuildSource
+    # Key actor or verified interactive save marker; null means save provenance is unknown.
+    requested_by = Column(String, nullable=True)
 
     created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
     modified_at = Column(
@@ -889,6 +904,11 @@ class WorkflowRunGroupModel(Base):
             "modified_at",
             postgresql_where=text("status IN ('active', 'cancel_requested')"),
         ),
+        Index(
+            "idx_workflow_run_groups_paused_modified_at",
+            "modified_at",
+            postgresql_where=text("status = 'paused'"),
+        ),
     )
 
     workflow_run_group_id = Column(String, primary_key=True, default=generate_workflow_run_group_id)
@@ -930,6 +950,30 @@ class WorkflowRunGroupItemModel(Base):
     claimed_at = Column(DateTime, nullable=True)
     dispatch_attempts = Column(Integer, nullable=False, default=0)
     failure_reason = Column(String, nullable=True)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
+    modified_at = Column(
+        DateTime,
+        default=datetime.datetime.utcnow,
+        onupdate=datetime.datetime.utcnow,
+        nullable=False,
+    )
+
+
+class WorkflowRunGroupProgressSubscriptionModel(Base):
+    __tablename__ = "workflow_run_group_progress_subscriptions"
+
+    organization_id = Column(String, primary_key=True)
+    consumer_key = Column(String, primary_key=True)
+    workflow_run_group_id = Column(
+        String, ForeignKey("workflow_run_groups.workflow_run_group_id", ondelete="CASCADE"), primary_key=True
+    )
+    arm_id = Column(String, nullable=False)
+    initiated_by_user_id = Column(String, nullable=True)
+    initiated_by_api_key_id = Column(String, nullable=True)
+    target_final_count = Column(Integer, nullable=True)
+    claim_token = Column(String, nullable=True)
+    claim_expires_at = Column(DateTime, nullable=True)
+    failure_count = Column(Integer, nullable=False, default=0, server_default="0")
     created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
     modified_at = Column(
         DateTime,
@@ -1534,6 +1578,31 @@ class TOTPCodeModel(Base):
             ),
         ),
         Index(
+            "uq_totp_codes_strict_code_digest",
+            "organization_id",
+            "otp_request_id",
+            "totp_identifier",
+            "code_digest",
+            unique=True,
+            postgresql_where=text("otp_request_id IS NOT NULL AND code_digest IS NOT NULL"),
+            sqlite_where=text("otp_request_id IS NOT NULL AND code_digest IS NOT NULL"),
+        ),
+        Index(
+            "uq_totp_codes_strict_webhook_code_digest",
+            "organization_id",
+            "otp_request_id",
+            "code_digest",
+            unique=True,
+            postgresql_where=text(
+                "otp_request_id IS NOT NULL AND totp_identifier IS NULL "
+                "AND source = 'verification_url' AND code_digest IS NOT NULL"
+            ),
+            sqlite_where=text(
+                "otp_request_id IS NOT NULL AND totp_identifier IS NULL "
+                "AND source = 'verification_url' AND code_digest IS NOT NULL"
+            ),
+        ),
+        Index(
             "uq_totp_codes_org_external_message_id",
             "organization_id",
             "external_message_id",
@@ -1559,6 +1628,9 @@ class TOTPCodeModel(Base):
     rejected_at = Column(DateTime, nullable=True)
     content = Column(String, nullable=False)
     code = Column(String)
+    code_digest = Column(String, nullable=True)
+    # Set only by our writer. Readers never infer ciphertext from a value's prefix, so caller text is never decrypted.
+    fields_encrypted = Column(Boolean, nullable=True)
     source = Column(String)
     external_message_id = Column(String, nullable=True)
     created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False, index=True)
@@ -1738,6 +1810,9 @@ class OrganizationInboundEmailModel(Base):
     category = Column(String, nullable=False)
     verdicts = Column(JSON, nullable=True)
     totp_code_id = Column(String, ForeignKey("totp_codes.totp_code_id", ondelete="SET NULL"), nullable=True)
+    # True when subject, body_text and links_ciphertext hold labeled ciphertext; links is then empty.
+    fields_encrypted = Column(Boolean, nullable=True)
+    links_ciphertext = Column(Text, nullable=True)
     created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
 
 

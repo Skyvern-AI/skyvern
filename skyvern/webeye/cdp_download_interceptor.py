@@ -72,6 +72,7 @@ from skyvern.forge.sdk.core.http_request_authorization import (
 )
 from skyvern.settings_manager import SettingsManager
 from skyvern.webeye.action_deadline import cancellable_driver_call
+from skyvern.webeye.browser_download_events import BROWSER_DOWNLOAD_WILL_BEGIN, set_browser_download_behavior
 from skyvern.webeye.browser_response_capture import BrowserResponseAdmission, BrowserResponseCapture
 from skyvern.webeye.utils.page import BlobTooLargeError, SkyvernFrame
 
@@ -86,6 +87,7 @@ RECOVERY_MARKER_HEADER = "x-skyvern-recovery-marker"
 CDP_DOWNLOAD_HTTP_SINK_KIND = "browser.download.http"
 
 _DETACHED_DISABLE_TASKS: set[asyncio.Task[None]] = set()
+_SETTLING_STREAM_SENDS: set[asyncio.Future[Any]] = set()
 
 
 def _own_detached_task(task: asyncio.Task[None], *, event: str, phase: str | None = None) -> None:
@@ -2243,10 +2245,7 @@ class CDPDownloadInterceptor:
                 # filesystem, not the client's, so a local tempdir path would be invalid.
                 # Browser.downloadWillBegin events still fire with eventsEnabled=True, giving us
                 # the URL to download directly.
-                await browser_session.send(
-                    "Browser.setDownloadBehavior",
-                    {"behavior": "deny", "eventsEnabled": True},
-                )
+                await set_browser_download_behavior(browser_session, "deny")
             except BaseException:
                 try:
                     await browser_session.detach()
@@ -2257,7 +2256,7 @@ class CDPDownloadInterceptor:
             def download_listener(event: dict[str, Any]) -> None:
                 self._schedule_browser_download_handler(event)
 
-            browser_session.on("Browser.downloadWillBegin", download_listener)
+            browser_session.on(BROWSER_DOWNLOAD_WILL_BEGIN, download_listener)
             self._browser_session = browser_session
             self._browser_context = browser_context
             self._browser_download_listener = download_listener
@@ -4313,6 +4312,16 @@ class CDPDownloadInterceptor:
         ):
             raise _DownloadScopeInvalidated
 
+        async def send_settled(method: str, params: dict[str, Any]) -> dict[str, Any]:
+            # A disconnect cancels a pending stream command just as it rejects the reply, and Playwright leaves a reply
+            # unretrieved when the cancel lands right after it, so the send runs in a task nothing cancels and a cancel
+            # only ends this wait. Shield stops observing that task once cancelled, so the callback retrieves it.
+            sending = asyncio.ensure_future(cdp_session.send(method, params))
+            _SETTLING_STREAM_SENDS.add(sending)
+            sending.add_done_callback(_SETTLING_STREAM_SENDS.discard)
+            sending.add_done_callback(lambda done: done.cancelled() or done.exception())
+            return await asyncio.shield(sending)
+
         async def send_stream_command(method: str, params: dict[str, Any]) -> dict[str, Any]:
             if not self._artifact_scope_is_active(artifact_scope_generation):
                 raise _DownloadScopeInvalidated
@@ -4321,7 +4330,7 @@ class CDPDownloadInterceptor:
                     raise _DownloadScopeInvalidated
                 admission.stream_taken = True
             self._check_response_admission(admission)
-            return await cdp_session.send(method, params)
+            return await send_settled(method, params)
 
         try:
             result = await asyncio.wait_for(
@@ -4350,7 +4359,7 @@ class CDPDownloadInterceptor:
                 if admission is not None and not admission.owner.browser.is_connected():
                     return
                 await asyncio.wait_for(
-                    cancellable_driver_call(lambda: cdp_session.send("IO.close", {"handle": stream_handle})),
+                    cancellable_driver_call(lambda: send_settled("IO.close", {"handle": stream_handle})),
                     timeout=STREAM_IO_READ_TIMEOUT_SECONDS,
                 )
             except Exception:

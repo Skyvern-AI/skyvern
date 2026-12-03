@@ -29,7 +29,7 @@ from pydantic import (
 from pydantic_core import to_jsonable_python
 
 from skyvern.config import settings
-from skyvern.constants import ERROR_CODE_REASONING_MAX_LENGTH, MAX_PDF_OCR_PAGES
+from skyvern.constants import ERROR_CODE_REASONING_MAX_LENGTH, MAX_FILE_PARSE_INPUT_TOKENS, MAX_PDF_OCR_PAGES
 from skyvern.forge.sdk.api.llm.custom_llm_registry import is_custom_llm_key
 from skyvern.forge.sdk.db.id import is_uploaded_file_id
 from skyvern.forge.sdk.settings_manager import SettingsManager
@@ -50,7 +50,6 @@ from skyvern.schemas.agent_step_tool_names import (
     AGENT_STEP_TOOL_NAMES,
     CATALOG_TOOL_NAMES,
     current_tool_names,
-    is_known_tool_name,
 )
 from skyvern.schemas.browser_settings import BrowserSettings, require_known_timezone
 from skyvern.schemas.emails import (
@@ -61,7 +60,8 @@ from skyvern.schemas.emails import (
     EmailOrganizeAction,
     EmailTransport,
 )
-from skyvern.schemas.runs import GeoTarget, ProxyLocation, RunEngine, normalize_browser_type
+from skyvern.schemas.runs import CUA_ENGINES, GeoTarget, ProxyLocation, RunEngine, normalize_browser_type
+from skyvern.utils.header_masking import mask_literal_header_values
 from skyvern.utils.secret_headers import mask_header_values
 from skyvern.utils.strings import sanitize_identifier
 from skyvern.utils.templating import (
@@ -199,7 +199,7 @@ def _normalize_llm_selection(
         return block
 
     # Local on purpose: config_registry imports litellm, and the stdio MCP server must not load it at boot.
-    from skyvern.forge.sdk.api.llm.config_registry import LLMConfigRegistry  # noqa: PLC0415
+    from skyvern.forge.sdk.api.llm.config_registry import LLMConfigRegistry
 
     if raw_llm_key in LLMConfigRegistry.get_model_names():
         block.llm_key = raw_llm_key
@@ -587,6 +587,7 @@ class BlockType(StrEnum):
     TERMINATE = "terminate"
     AGENT_STEP = "agent_step"
     INTEGRATION_ACTION = "integration_action"
+    COMPUTER_USE = "computer_use"
 
 
 class AIFallbackMode(StrEnum):
@@ -1451,7 +1452,12 @@ class FileParserBlockYAML(BlockYAML):
 
     file_url: str
     file_type: FileType = FileType.AUTO_DETECT
-    json_schema: dict[str, Any] | None = None
+    json_schema: dict[str, Any] | None = Field(
+        default=None,
+        description=f"With json_schema, a separate model reads the parsed content (cut at "
+        f"{MAX_FILE_PARSE_INPUT_TOKENS:,} tokens) and the block's output is that model's answer, checked against the "
+        "schema, instead of the content. A ZIP archive ignores json_schema and returns its file list.",
+    )
     worksheet: str | None = None
     force_ocr: bool = Field(default=False, description=FORCE_OCR_DESCRIPTION)
 
@@ -1524,6 +1530,25 @@ class NavigationBlockYAML(BlockYAML):
     terminate_criterion: str | None = None
     complete_verification: bool = True
     include_action_history_in_verification: bool = False
+
+
+class ComputerUseBlockYAML(BlockYAML):
+    block_type: Literal[BlockType.COMPUTER_USE] = BlockType.COMPUTER_USE  # type: ignore
+
+    navigation_goal: str
+    engine: RunEngine = RunEngine.anthropic_cua
+    max_retries: int = 0
+    max_steps_per_run: int | None = Field(default=None, description=MAX_STEPS_PER_RUN_DESCRIPTION)
+    parameter_keys: list[str] | None = None
+    complete_criterion: str | None = None
+    terminate_criterion: str | None = None
+
+    @field_validator("engine")
+    @classmethod
+    def _computer_use_engine(cls, engine: RunEngine) -> RunEngine:
+        if engine not in CUA_ENGINES:
+            raise ValueError(f"A computer_use block needs a computer-use engine, not {engine}")
+        return engine
 
 
 class ExtractionBlockYAML(BlockYAML):
@@ -1686,8 +1711,9 @@ class AgentStepBlockYAML(BlockYAML):
         if value is None:
             return None
         value = current_tool_names(value)
-        if unknown := sorted(name for name in set(value) if not is_known_tool_name(name)):
-            valid = sorted(AGENT_STEP_TOOL_NAMES | CATALOG_TOOL_NAMES)
+        valid_names = AGENT_STEP_TOOL_NAMES | CATALOG_TOOL_NAMES
+        if unknown := sorted(name for name in set(value) if name not in valid_names):
+            valid = sorted(valid_names)
             raise ValueError(f"Unknown tools {unknown}. Valid tools: {', '.join(valid)}.")
         return value
 
@@ -2109,6 +2135,7 @@ BLOCK_YAML_SUBCLASSES = (
     | GoogleSheetsWriteBlockYAML
     | PowerBIQueryBlockYAML
     | IntegrationActionBlockYAML
+    | ComputerUseBlockYAML
 )
 BLOCK_YAML_TYPES = Annotated[BLOCK_YAML_SUBCLASSES, Field(discriminator="block_type")]
 BLOCK_TYPE_MAP: dict[str, type[BlockYAML]] = {
@@ -2276,7 +2303,10 @@ class WorkflowCreateYAMLRequest(BaseModel):
         default=None,
         description=(
             "On PUT updates, omission keeps the stored value, null clears it, and a supplied value replaces it. "
-            "An empty object ({}) clears the header map. Values, including ***, are literal."
+            "An empty object ({}) clears the header map. Responses show each value as *** unless it is one bare "
+            "parameter reference such as {{ token }}. On updates and runs, a *** value keeps the stored value for "
+            "that key, and a *** value for a key with no stored value is rejected with 422. A new workflow has no "
+            "stored values, so creating one drops *** entries."
         ),
     )
     cdp_connect_headers: dict[str, str] | None = Field(
@@ -2329,6 +2359,10 @@ class WorkflowCreateYAMLRequest(BaseModel):
     @field_serializer("cdp_connect_headers")
     def _mask_cdp_connect_headers(self, headers: dict[str, str] | None) -> dict[str, str] | None:
         return mask_header_values(headers)
+
+    @field_serializer("extra_http_headers")
+    def _mask_extra_http_headers(self, headers: dict[str, str] | None) -> dict[str, str] | None:
+        return mask_literal_header_values(headers)
 
 
 class WorkflowRequest(BaseModel):

@@ -24,6 +24,7 @@ vi.mock("@/store/PageSlots", async (importOriginal) => ({
 vi.mock("@/hooks/useGoogleOAuthCredentials", async (importOriginal) => ({
   ...(await importOriginal<object>()),
   useGoogleOAuthCredentials: () => ({
+    isSuccess: true,
     credentials: [
       { id: "goc_1", state: "active", scopes_granted: ["gmail.readonly"] },
     ],
@@ -31,7 +32,7 @@ vi.mock("@/hooks/useGoogleOAuthCredentials", async (importOriginal) => ({
 }));
 vi.mock("@/hooks/useMicrosoftOAuthCredentials", async (importOriginal) => ({
   ...(await importOriginal<object>()),
-  useMicrosoftOAuthCredentials: () => ({ credentials: [] }),
+  useMicrosoftOAuthCredentials: () => ({ isSuccess: true, credentials: [] }),
 }));
 
 import {
@@ -93,6 +94,13 @@ describe("WorkflowNodeLibraryPanel apps", () => {
     id: "send_email",
     name: "Send email",
     description: "",
+    runsVia: "block:send_email",
+    inputs: { properties: { transport: { const: "gmail" } } },
+  };
+  const listLabels = {
+    id: "list_labels",
+    name: "List labels",
+    description: "",
     inputs: {},
   };
   beforeEach(() => {
@@ -110,13 +118,13 @@ describe("WorkflowNodeLibraryPanel apps", () => {
         status: "live",
         oauthProvider: "google",
         requiredScopes: ["gmail.readonly"],
-        actions: [sendEmail],
+        actions: [sendEmail, listLabels],
         triggers: [{ id: "new_email", name: "New email" }],
       },
     ];
   });
 
-  test("lists connected apps first and adds one actionless block per app", () => {
+  test("lists connected apps first and adds the block an app action runs", () => {
     const added: Array<Record<string, unknown>> = [];
     render(
       <WorkflowNodeLibraryPanel onNodeClick={(props) => added.push(props)} />,
@@ -126,28 +134,37 @@ describe("WorkflowNodeLibraryPanel apps", () => {
       "block-library-app-gmail",
       "block-library-app-outlook",
     ]);
-    expect(apps[0]?.textContent).toContain("Connected");
+    expect(apps[0]?.textContent).toContain("Account connected");
+    expect(apps[1]?.textContent).toContain("No account connected");
 
     fireEvent.click(screen.getByTestId("block-library-app-gmail"));
-    expect(added).toMatchObject([
-      {
-        nodeType: "integrationAction",
-        label: "gmail",
-        integrationAction: { integrationId: "gmail", actionId: "" },
-      },
-    ]);
-
-    fireEvent.click(
-      screen.getByRole("button", { name: "Show Gmail triggers" }),
-    );
+    expect(added).toEqual([]);
     fireEvent.click(
       screen.getByTestId("block-library-app-trigger-gmail-new_email"),
     );
     expect(openPanes).toContain("triggers");
+
+    fireEvent.click(
+      screen.getByTestId("block-library-app-action-gmail-send_email"),
+    );
+    fireEvent.click(
+      screen.getByTestId("block-library-app-action-gmail-list_labels"),
+    );
+    expect(added).toMatchObject([
+      { nodeType: "sendEmail", data: { transport: "gmail" } },
+      {
+        nodeType: "integrationAction",
+        label: "gmail",
+        integrationAction: { integrationId: "gmail", actionId: "list_labels" },
+      },
+    ]);
   });
 
   test("search finds the action in every app next to the built-in block", () => {
-    render(<WorkflowNodeLibraryPanel onNodeClick={vi.fn()} />);
+    const added: Array<Record<string, unknown>> = [];
+    const { rerender } = render(
+      <WorkflowNodeLibraryPanel onNodeClick={(props) => added.push(props)} />,
+    );
     fireEvent.change(screen.getByPlaceholderText("Search blocks..."), {
       target: { value: "send email" },
     });
@@ -158,5 +175,33 @@ describe("WorkflowNodeLibraryPanel apps", () => {
       screen.getByTestId("block-library-app-action-outlook-send_email"),
     ).toBeTruthy();
     expect(screen.getByTestId("block-library-item-sendEmail")).toBeTruthy();
+    fireEvent.change(screen.getByPlaceholderText("Search blocks..."), {
+      target: { value: "create file" },
+    });
+    expect(
+      screen.queryByTestId("block-library-app-action-google_drive-create_file"),
+    ).toBeNull();
+    catalogState.data?.push({
+      id: "google_drive",
+      name: "Google Drive",
+      status: "live",
+      oauthProvider: "google",
+      actions: [{ id: "create_file", name: "Create file", inputs: {} }],
+    });
+    rerender(
+      <WorkflowNodeLibraryPanel onNodeClick={(props) => added.push(props)} />,
+    );
+    fireEvent.click(
+      screen.getByTestId("block-library-app-action-google_drive-create_file"),
+    );
+    expect(added).toMatchObject([
+      {
+        nodeType: "integrationAction",
+        integrationAction: {
+          integrationId: "google_drive",
+          actionId: "create_file",
+        },
+      },
+    ]);
   });
 });

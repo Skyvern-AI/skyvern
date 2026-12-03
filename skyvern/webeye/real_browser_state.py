@@ -13,7 +13,7 @@ from typing import Any, Literal, Protocol, TypedDict, TypeGuard, runtime_checkab
 from urllib.parse import urlparse
 
 import structlog
-from playwright.async_api import Browser, BrowserContext, Page, Playwright, Request, Response, async_playwright
+from playwright.async_api import Browser, BrowserContext, Frame, Page, Playwright, Request, Response, async_playwright
 
 from skyvern.config import settings
 from skyvern.constants import (
@@ -43,6 +43,7 @@ from skyvern.forge import app
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.trace import traced
 from skyvern.schemas.runs import ProxyLocationInput
+from skyvern.webeye.actions.actions import Action
 from skyvern.webeye.browser_acquisition_sample import (
     begin_browser_acquisition_sample,
     close_browser_acquisition_sample,
@@ -79,6 +80,7 @@ from skyvern.webeye.driver_connection import (
 )
 from skyvern.webeye.main_world_eval import default_evaluate_to_main_world
 from skyvern.webeye.navigation import (
+    StartUrlSiteError,
     driver_nav_error_code,
     is_permanent_navigation_error,
     is_proxy_transport_navigation_error,
@@ -235,7 +237,7 @@ class _MainFrameNavigation:
     so the page's own scripts cannot report it.
     """
 
-    def __init__(self, page: Page, *, observed_from_creation: bool = False) -> None:
+    def __init__(self, page: Page, *, observed_from_creation: bool = False, child: Frame | None = None) -> None:
         # Weak, so the browser state's per-page registry does not keep a closed page alive.
         self._page_ref = weakref.ref(page)
         self._request: Request | None = None
@@ -251,6 +253,7 @@ class _MainFrameNavigation:
         # its earlier redirect hops, when that commit was observed for the pending request it answered; None when the
         # document's request is unknown.
         self._committed: tuple[tuple[Request, ...], tuple[tuple[Request, ...] | None, ...]] | None = None
+        self.document_id: str | None = None
         self.closed = False
         self._idle = asyncio.Event()
         self._idle.set()
@@ -262,6 +265,8 @@ class _MainFrameNavigation:
             "close": self._on_gone,
             "crash": self._on_gone,
         }
+        if child is not None:
+            self._handlers = {}
         attached: list[str] = []
         try:
             if isinstance(page.main_frame, _FrameIdentified):
@@ -271,7 +276,7 @@ class _MainFrameNavigation:
             else:
                 # The same event used by expect_navigation(wait_until="commit") carries the
                 # committed request identity. Headers and same-document events cannot prove commit.
-                emitter = page.main_frame._impl_obj._event_emitter
+                emitter = (child or page.main_frame)._impl_obj._event_emitter
                 self._commit_emitter_ref = weakref.ref(emitter)
                 emitter.on("navigated", self._on_document_navigated)
             for event, handler in self._handlers.items():
@@ -302,6 +307,7 @@ class _MainFrameNavigation:
         handlers, self._handlers = self._handlers, {}
         # A detached observer can no longer see the navigation; wake any waiter as closed.
         self.closed = True
+        self.document_id = None
         self._committed = None
         self._forget_sent()
         self._settle()
@@ -385,6 +391,7 @@ class _MainFrameNavigation:
         document = event.get("newDocument")
         if "error" in event or document is None:
             return
+        self.document_id = getattr(document.get("request"), "_guid", "")
         if self._request is not None and document.get("request") is self._request._impl_obj._channel:
             sent = self._request_sent
             self._committed = (sent, self._request_hops) if sent is not None else None
@@ -396,6 +403,7 @@ class _MainFrameNavigation:
     def _on_cdp_frame_navigated(self, frame: Any) -> None:
         page = self._page_ref()
         if page is not None and frame is page.main_frame:
+            self.document_id = getattr(frame, "loader_id", None)
             # The raw-CDP engine matches commits by URL only, which cannot tell repeated loads apart.
             self._committed = None
         if (
@@ -526,6 +534,8 @@ class RealBrowserState(BrowserState):
         self.last_navigation_status: int | None = None
         # The URL that status came back on, recorded from the same response so the pair cannot disagree.
         self.last_navigation_url: str | None = None
+        self.last_navigation_site_error: StartUrlSiteError | None = None
+        self._action_site_error: tuple[str, datetime | None, tuple[str, int], StartUrlSiteError] | None = None
         # The proxy this browser was actually built with. Downstream layers see only a flattened
         # sentence, which cannot say which hop it went through.
         self.built_with_proxy_location: ProxyLocationInput = None
@@ -1066,18 +1076,81 @@ class RealBrowserState(BrowserState):
             total_wait_ms += random.randint(0, SETTLE_JITTER_MS)
         await asyncio.sleep(total_wait_ms / 1000)
 
+    def _site_error_for_response(self, page: Page, response: Response | None) -> StartUrlSiteError | None:
+        return self.site_request_error(page, getattr(response, "request", None), getattr(response, "status", None))
+
+    @staticmethod
+    def observe_action_frame(page: Page, frame: Frame) -> None:
+        # Reuse the commit event on the selected child only. Raw CDP frames expose their loader directly.
+        if frame is not page.main_frame and not isinstance(frame, _FrameIdentified):
+            if not hasattr(frame, "_skyvern_action_navigation"):
+                frame._skyvern_action_navigation = _MainFrameNavigation(page, child=frame)  # type: ignore[attr-defined]
+
+    def site_request_error(
+        self, page: Page, request: Request | None, status: int | None, *, frame: Frame | None = None
+    ) -> StartUrlSiteError | None:
+        if type(status) is not int or not 500 <= status < 600:
+            return None
+        document_id = getattr(request, "loader_id", None) or getattr(getattr(request, "_impl_obj", None), "_guid", None)
+        if type(document_id) is not str:
+            return None
+        owner = frame.page if frame is not None else page
+        navigation = getattr(self, "_main_frame_navigations", {}).get(owner)
+        if frame is not None and frame is not owner.main_frame:
+            navigation = getattr(frame, "_skyvern_action_navigation", None)
+        if navigation is None and not isinstance(frame, _FrameIdentified):
+            return None
+        if getattr(navigation, "closed", False):
+            return None
+        # Playwright announces an owned popup after its first document commits. If no later commit
+        # was observed, the capture's exact initial request supplies that commit's identity.
+        if owner is not page and navigation is not None and navigation.document_id is None:
+            navigation.document_id = getattr(frame, "loader_id", document_id)
+
+        def document_is_current() -> bool:
+            current = navigation.document_id if navigation is not None else getattr(frame, "loader_id", None)
+            return (
+                not getattr(navigation, "closed", False)
+                and (frame is None or not frame.is_detached())
+                and (frame is not None and frame is not page.main_frame or self.__page is page)
+                and current == document_id
+            )
+
+        async def is_current() -> bool:
+            if navigation is not None and navigation.document_id != document_id:
+                return False
+            return await self.get_working_page(prune_excess_pages=False) is owner and document_is_current()
+
+        return StartUrlSiteError(status, is_current, document_is_current)
+
+    def record_action_site_error(
+        self, task_id: str, started_at: datetime | None, action: Action, evidence: StartUrlSiteError | None
+    ) -> int | None:
+        self._action_site_error = None
+        if evidence and action.step_id is not None and action.action_order is not None:
+            self._action_site_error = (task_id, started_at, (action.step_id, action.action_order), evidence)
+        return evidence.status if evidence else None
+
+    def revoked_site_action(self, task_id: str, started_at: datetime | None) -> tuple[str, int] | None:
+        receipt = getattr(self, "_action_site_error", None)
+        if receipt is not None and (task_id, started_at) == receipt[:2] and not receipt[3].document_is_current():
+            return receipt[2]
+        return None
+
     async def navigate_to_url(
         self,
         page: Page,
         url: str,
         retry_times: int = NAVIGATION_MAX_RETRY_TIME,
         wait_until: Literal["load", "domcontentloaded", "commit"] = "load",
-    ) -> None:
+    ) -> int | None:
+        self.last_navigation_site_error = None
         self._refuse_after_connection_loss()
         landed_url: str | None = None
+        site_error: StartUrlSiteError | None = None
 
         async def goto(strategy: str) -> object:
-            nonlocal landed_url
+            nonlocal landed_url, site_error
             response = await page.goto(url, timeout=settings.BROWSER_LOADING_TIMEOUT_MS, wait_until=strategy)
             # Read off the SAME response the status is read from (duck-typed like _navigation_status:
             # whichever engine's response object this is, its url is the last redirect hop's). The settle
@@ -1086,6 +1159,7 @@ class RealBrowserState(BrowserState):
             # page would pair the status with a page the status was never about (SKY-16271).
             response_url = getattr(response, "url", None)
             landed_url = response_url if isinstance(response_url, str) else None
+            site_error = self._site_error_for_response(page, response)
             return response
 
         browser_context = getattr(self, "_browser_context", None)
@@ -1103,7 +1177,7 @@ class RealBrowserState(BrowserState):
         page.on("request", _on_request)
         self.begin_navigation()
         try:
-            self.last_navigation_status = await navigate_with_retry(
+            status = await navigate_with_retry(
                 navigate=goto,
                 url=url,
                 retry_times=retry_times,
@@ -1113,6 +1187,7 @@ class RealBrowserState(BrowserState):
                 download_started=lambda: _navigation_started_download(
                     browser_context, page, downloads_before, navigation_urls
                 ),
+                browser_context=page.context,
             )
         except NavigationStartedDownload:
             # The server answered with a file, so the address and proxy worked.
@@ -1123,9 +1198,12 @@ class RealBrowserState(BrowserState):
             raise
         finally:
             page.remove_listener("request", _on_request)
+        self.last_navigation_status = status
         self.last_navigation_url = landed_url
+        self.last_navigation_site_error = site_error
         await self.record_navigation_result(None, url=url)
         await self._wait_for_challenge_solver(page=page)
+        return status
 
     async def _wait_for_challenge_solver(self, page: Page) -> None:
         await app.AGENT_FUNCTION.wait_for_challenge_solver(page=page)
@@ -1422,6 +1500,7 @@ class RealBrowserState(BrowserState):
             self._main_frame_navigations[page] = _MainFrameNavigation(
                 page, observed_from_creation=observed_from_creation
             )
+            page._skyvern_site_error = weakref.WeakMethod(self._site_error_for_response)  # type: ignore[attr-defined]
         except Exception:
             LOG.debug("Failed to observe main-frame navigation", exc_info=True)
 

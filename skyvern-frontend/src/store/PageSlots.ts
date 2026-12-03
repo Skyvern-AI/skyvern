@@ -15,6 +15,13 @@ export type WorkflowTriggersPanelProps = Readonly<{
   // Changes on every request to focus, so asking again for the same trigger reopens it.
   focusRequest?: number;
 }>;
+export type WorkflowInputFields = Readonly<{
+  inputKey: string;
+  logo?: string;
+  fields: ReadonlyArray<
+    Readonly<{ label: string; path: string; example: string | null }>
+  >;
+}>;
 export type AgentStartsBadgeProps = Readonly<{ workflowPermanentId: string }>;
 export type TriggerCreatedCardSlotProps = Readonly<{
   trigger: CreatedTrigger;
@@ -53,7 +60,8 @@ export type BrokerCredentialSelectorProps = BrokerCredentialSelectorBase &
 // The Integrations page's Connected Gmail flow, for a surface that starts a new Gmail connection.
 export type ConnectedGmailFlow = Readonly<{
   // "default": no visible native Gmail credential, so a new Gmail connection starts Connected Gmail.
-  status: "loading" | "default" | "unavailable";
+  // "unknown": the page could not determine whether a native credential exists.
+  status: "loading" | "default" | "unavailable" | "unknown";
   canConnect: boolean;
   busy: boolean;
   // A message to show for a failed attempt; a cancelled sign-in has none.
@@ -148,6 +156,12 @@ export type PageSlots = {
   >;
   workflowAnalyticsPanel?: React.ComponentType<WorkflowAnalyticsPanelProps>;
   workflowTriggersPanel?: React.ComponentType<WorkflowTriggersPanelProps>;
+  workflowInputFields?: React.ComponentType<
+    Readonly<{
+      workflowPermanentId: string;
+      children: (inputs: ReadonlyArray<WorkflowInputFields>) => React.ReactNode;
+    }>
+  >;
   // How an agent starts (triggers, schedule, manual), on the Agents list.
   agentStartsBadge?: React.ComponentType<AgentStartsBadgeProps>;
   // The Ember trigger card with the trigger's live state and a Turn on switch.

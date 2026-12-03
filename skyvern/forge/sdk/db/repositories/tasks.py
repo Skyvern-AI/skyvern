@@ -10,7 +10,7 @@ import structlog
 from sqlalchemy import ColumnElement, and_, delete, func, inspect, or_, select, tuple_, update
 from sqlalchemy.exc import IntegrityError
 
-from skyvern.errors.errors import is_anti_bot_system_error
+from skyvern.errors.errors import TARGET_SITE_ERROR_CODE, ErrorType, is_anti_bot_system_error
 from skyvern.forge.failure_classifier import (
     DIAGNOSABLE_FAILURE_STATUSES,
     HAR_ANTI_BOT_DIAGNOSTIC_REASON_CODE,
@@ -29,6 +29,7 @@ from skyvern.forge.sdk.db.base_repository import BaseRepository
 from skyvern.forge.sdk.db.datetime_utils import naive_utc_now, to_naive_utc
 from skyvern.forge.sdk.db.enums import TaskType
 from skyvern.forge.sdk.db.exceptions import NotFoundError, OTPRequestAlreadyBoundError
+from skyvern.forge.sdk.db.id import WORKFLOW_RUN_PREFIX
 from skyvern.forge.sdk.db.models import (
     ActionModel,
     OTPRequestBindingModel,
@@ -60,6 +61,7 @@ from skyvern.forge.sdk.trace import traced
 from skyvern.forge.sdk.utils.sanitization import sanitize_postgres_text
 from skyvern.schemas.runs import ProxyLocationInput, RunStatus, RunType
 from skyvern.schemas.steps import AgentStepOutput
+from skyvern.utils.run_data_scrub import scrub_failure_category, scrub_run_errors, scrub_run_text
 from skyvern.webeye.actions.action_types import ActionType
 from skyvern.webeye.actions.actions import Action
 
@@ -122,6 +124,11 @@ def _without_inserted_user_errors(errors: list[dict[str, Any]], inserted: list[s
             continue
         kept.append(error)
     return list(reversed(kept))
+
+
+def _task_run_workflow_run_id(run_id: str) -> str | None:
+    # Other run types have no workflow-run context of their own, so their scrub follows the current context.
+    return run_id if run_id.startswith(f"{WORKFLOW_RUN_PREFIX}_") else None
 
 
 class TasksRepository(BaseRepository):
@@ -668,7 +675,7 @@ class TasksRepository(BaseRepository):
         if status is not None:
             values.update(_step_status_values(status))
         if output is not None:
-            values["output"] = output.model_dump(exclude_none=True)
+            values["output"] = output.to_database_output()
         if is_last is not None:
             values["is_last"] = is_last
         if retry_index is not None:
@@ -713,7 +720,7 @@ class TasksRepository(BaseRepository):
         write_authority_for_run: Callable[[str], RunWriteAuthority | None] | None = None,
     ) -> None:
         """`update_step`'s status and output write without reading the row back, for a caller that has no use for it."""
-        values = {**_step_status_values(status), "output": output.model_dump(exclude_none=True)}
+        values = {**_step_status_values(status), "output": output.to_database_output()}
         if write_authority_for_run is not None:
             await self._write_step_outcome(task_id, step_id, organization_id, values, write_authority_for_run)
         else:
@@ -944,7 +951,7 @@ class TasksRepository(BaseRepository):
                 )
                 .values(
                     status=TaskStatus.failed,
-                    failure_reason=failure_reason,
+                    failure_reason=scrub_run_text(failure_reason),
                     finished_at=naive_utc_now(),
                 )
                 .returning(TaskModel)
@@ -983,9 +990,9 @@ class TasksRepository(BaseRepository):
                 "finished_at": func.coalesce(TaskModel.finished_at, naive_utc_now()),
             }
             if failure_reason is not None:
-                values["failure_reason"] = failure_reason
+                values["failure_reason"] = scrub_run_text(failure_reason, task.workflow_run_id)
             if errors is not None:
-                values["errors"] = (task.errors or []) + errors
+                values["errors"] = (task.errors or []) + scrub_run_errors(errors, task.workflow_run_id)
             if extracted_information is not None:
                 values["extracted_information"] = extracted_information
             if webhook_failure_reason is not None:
@@ -1076,15 +1083,15 @@ class TasksRepository(BaseRepository):
                 if extracted_information is not None:
                     task.extracted_information = extracted_information
                 if failure_reason is not None:
-                    task.failure_reason = failure_reason
+                    task.failure_reason = scrub_run_text(failure_reason, task.workflow_run_id)
                 if errors is not None:
-                    task.errors = (task.errors or []) + errors
+                    task.errors = (task.errors or []) + scrub_run_errors(errors, task.workflow_run_id)
                 if max_steps_per_run is not None:
                     task.max_steps_per_run = max_steps_per_run
                 if webhook_failure_reason is not None:
                     task.webhook_failure_reason = webhook_failure_reason
                 if failure_category is not None:
-                    task.failure_category = failure_category
+                    task.failure_category = scrub_failure_category(failure_category, task.workflow_run_id)
                 await session.commit()
                 updated_task = await self.get_task(task_id, organization_id=organization_id)
                 if not updated_task:
@@ -1115,8 +1122,10 @@ class TasksRepository(BaseRepository):
         task_id: str,
         organization_id: str,
         finished_at: datetime | None,
-        entry: dict[str, Any],
+        entry: dict[str, Any] | None = None,
         system_errors: Sequence[dict[str, Any]] = (),
+        *,
+        compose_failure_reason: Callable[[str | None], str] | None = None,
     ) -> Task | None:
         """Add a reporting-only failure_category entry and the system errors it supports to the failed execution that
         produced them; None when the task has since been reset, rerun or was never a failure, so a late cleanup cannot
@@ -1133,15 +1142,31 @@ class TasksRepository(BaseRepository):
             ).first()
             if task is None or task.status not in DIAGNOSABLE_FAILURE_STATUSES or task.finished_at != finished_at:
                 return None
+            if compose_failure_reason is not None and task.status not in (TaskStatus.failed, TaskStatus.terminated):
+                return None
             present = {(e.get("error_type"), e.get("error_code")) for e in task.errors or [] if isinstance(e, dict)}
             missing = [e for e in system_errors if (e["error_type"], e["error_code"]) not in present]
-            with_entry = has_classifier_primary(task.failure_category)
-            if not with_entry and not missing:
+            if entry is None or not has_classifier_primary(task.failure_category):
+                entry = None
+            if entry is None and not missing:
+                if compose_failure_reason is not None and system_errors:
+                    return convert_to_task(task, debug_enabled=self.debug_enabled)
                 return None
-            if with_entry:
-                task.failure_category = with_diagnostic_entry(task.failure_category, entry)
+            if entry is not None:
+                task.failure_category = scrub_failure_category(
+                    with_diagnostic_entry(task.failure_category, entry), task.workflow_run_id
+                )
             if missing:
-                task.errors = [*(task.errors or []), *missing]
+                task.errors = [*(task.errors or []), *scrub_run_errors(missing, task.workflow_run_id)]
+                if compose_failure_reason is not None:
+                    reason = compose_failure_reason(task.failure_reason)
+                    task.failure_reason = scrub_run_text(reason, task.workflow_run_id)
+            if compose_failure_reason is not None:
+                await session.flush()
+                await session.refresh(task)
+                snapshot = convert_to_task(task, debug_enabled=self.debug_enabled)
+                await session.commit()
+                return snapshot
             await session.commit()
             await session.refresh(task)
             return convert_to_task(task, debug_enabled=self.debug_enabled)
@@ -1173,7 +1198,9 @@ class TasksRepository(BaseRepository):
                 return False
             if final_har_user_mapping_digest(task.error_code_mapping) != source.get("mapping"):
                 return False
-            task.failure_category = with_final_har_user_match_claim(task.failure_category, identity, source)
+            task.failure_category = scrub_failure_category(
+                with_final_har_user_match_claim(task.failure_category, identity, source), task.workflow_run_id
+            )
             await session.commit()
             return True
 
@@ -1206,11 +1233,14 @@ class TasksRepository(BaseRepository):
                 return None
             present = {(e.get("error_type"), e.get("error_code")) for e in task.errors or [] if isinstance(e, dict)}
             inserted = [e for e in user_errors if (e["error_type"], e["error_code"]) not in present]
-            task.failure_category = with_final_har_user_match_result(
-                task.failure_category, identity, source, [e["error_code"] for e in inserted]
+            task.failure_category = scrub_failure_category(
+                with_final_har_user_match_result(
+                    task.failure_category, identity, source, [e["error_code"] for e in inserted]
+                ),
+                task.workflow_run_id,
             )
             if inserted:
-                task.errors = [*(task.errors or []), *inserted]
+                task.errors = [*(task.errors or []), *scrub_run_errors(inserted, task.workflow_run_id)]
             await session.commit()
             await session.refresh(task)
             return convert_to_task(task, debug_enabled=self.debug_enabled)
@@ -1243,6 +1273,18 @@ class TasksRepository(BaseRepository):
                 # that execution, not the rerun.
                 if any(is_anti_bot_system_error(error) for error in task.errors or []):
                     task.errors = [error for error in task.errors if not is_anti_bot_system_error(error)]
+                if task.errors:
+                    retained_errors = [
+                        error
+                        for error in task.errors
+                        if not (
+                            isinstance(error, dict)
+                            and error.get("error_type") == ErrorType.SYSTEM_DEFINED_ERROR
+                            and error.get("error_code") == TARGET_SITE_ERROR_CODE
+                        )
+                    ]
+                    if len(retained_errors) != len(task.errors):
+                        task.errors = retained_errors
                 # Only the rows the final match itself inserted; an equal row the task already had stays.
                 inserted = final_har_user_match_inserted(task.failure_category)
                 if inserted:
@@ -1337,7 +1379,8 @@ class TasksRepository(BaseRepository):
                 if status.is_final():
                     update_values["finished_at"] = func.coalesce(TaskModel.finished_at, naive_utc_now())
             if failure_reason:
-                update_values["failure_reason"] = failure_reason
+                # Task ids carry no run id, so only the current context's run, if any, is scrubbed.
+                update_values["failure_reason"] = scrub_run_text(failure_reason)
 
             if not update_values:
                 return []
@@ -1375,7 +1418,9 @@ class TasksRepository(BaseRepository):
             if new_status.is_final():
                 update_values["finished_at"] = func.coalesce(TaskModel.finished_at, naive_utc_now())
             if failure_reason is not None:
-                update_values["failure_reason"] = failure_reason
+                update_values["failure_reason"] = scrub_run_text(
+                    failure_reason, workflow_run_ids[0] if len(workflow_run_ids) == 1 else None
+                )
 
             update_stmt = (
                 update(TaskModel)
@@ -1749,7 +1794,7 @@ class TasksRepository(BaseRepository):
         # script_run, started_at, finished_at are intentionally omitted here —
         # they are set via update_task_run() after the run starts/finishes (PRs 2-5).
     ) -> Run:
-        searchable_text = " ".join(filter(None, [title, url]))
+        searchable_text = scrub_run_text(" ".join(filter(None, [title, url])), _task_run_workflow_run_id(run_id))
         async with self.Session() as session:
             task_run = TaskRunModel(
                 task_run_type=task_run_type,
@@ -1808,7 +1853,12 @@ class TasksRepository(BaseRepository):
 
             # Recompute searchable_text when title or url changes
             if title is not None or url is not None:
-                task_run.searchable_text = " ".join(filter(None, [task_run.title, task_run.url])) or None
+                task_run.searchable_text = (
+                    scrub_run_text(
+                        " ".join(filter(None, [task_run.title, task_run.url])), _task_run_workflow_run_id(run_id)
+                    )
+                    or None
+                )
 
             await session.commit()
 

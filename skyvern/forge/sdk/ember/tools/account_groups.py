@@ -376,8 +376,9 @@ def account_group_submit_enabled() -> bool:
 
 def workflow_definition_hash(workflow: Workflow) -> str:
     fields = strip_inert_block_fields(workflow.model_dump(mode="json", include=set(_VERIFIED_WORKFLOW_FIELDS)))
-    # The model serializer masks every cdp_connect_headers value, so a changed header would hash the same.
+    # The model serializer masks header values, so a changed header would hash the same.
     fields["cdp_connect_headers"] = workflow.cdp_connect_headers
+    fields["extra_http_headers"] = workflow.extra_http_headers
     # Keyed because the digest leaves the server on the review card and covers raw header values.
     message = EMBER_ACCOUNT_GROUP_DEFINITION_HASH_DOMAIN + json.dumps(fields, sort_keys=True).encode()
     return hmac.new(settings.SECRET_KEY.encode(), message, sha256).hexdigest()
@@ -1362,7 +1363,7 @@ async def build_single_run_review(
 
 async def _recheck_single_run(ctx: EmberContext, review: AccountGroupReview) -> None:
     if not single_run_submit_enabled():
-        raise AccountGroupRefused("Starting runs from Copilot was turned off after the review, so nothing was started.")
+        raise AccountGroupRefused("Starting runs from Ember was turned off after the review, so nothing was started.")
     await _require_run_role()
     if await _chat_has_pending_proposal(ctx):
         raise AccountGroupRefused(_SINGLE_RUN_PENDING_PROPOSAL_REFUSAL)
@@ -1432,7 +1433,7 @@ async def _recheck_draft_save(
 ) -> EmberChat | Workflow:
     """The chat to save the reviewed draft from, or the version an Accept already saved from it."""
     if not single_run_submit_enabled():
-        raise AccountGroupRefused("Starting runs from Copilot was turned off after the review, so nothing was started.")
+        raise AccountGroupRefused("Starting runs from Ember was turned off after the review, so nothing was started.")
     await _require_run_role()
     await _require_save_permission(chat_id)
     await _recheck_single_run_inputs(ctx, review)
@@ -1625,6 +1626,7 @@ async def _start_saved_draft_run(
             saved_workflow_id=saved.workflow_id,
             saved_version=saved.version,
             rollback_workflow=saved.model_dump(mode="json"),
+            rollback_requested_by=saved.requested_by,
         )
         current = await app.DATABASE.workflows.get_workflow_by_permanent_id(
             workflow_permanent_id=saved.workflow_permanent_id, organization_id=organization.organization_id

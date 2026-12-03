@@ -117,6 +117,7 @@ from tests.unit.conftest import (
     RUN_GROUP_ORG,
     RUN_GROUP_WPID,
     GroupEnv,
+    as_requester,
     make_block_output_parameter,
     run_group_definition,
     run_group_task_block,
@@ -291,17 +292,6 @@ async def _seed_run(
     return workflow_run_id
 
 
-@contextmanager
-def _as_requester(principal: RequestPrincipal) -> Iterator[None]:
-    token = request_principal._request_principal.set(
-        (("fixture", None, None, None), principal, BearerIdentityStatus.no_bearer)
-    )
-    try:
-        yield
-    finally:
-        request_principal._request_principal.reset(token)
-
-
 def _start(
     chat: Chat, credential_ids: list[str], **overrides: str | dict[str, str] | None
 ) -> asyncio.Task[AccountGroupSubmission | AccountGroupRefusal]:
@@ -312,7 +302,7 @@ def _start(
         **overrides,
     }
     # Submitting needs a requester allowed to run workflows; a principal the test already set wins.
-    with _as_requester(request_principal.get_request_principal() or ORG_KEY):
+    with as_requester(request_principal.get_request_principal() or ORG_KEY):
         return asyncio.create_task(
             run_for_accounts(chat.ctx, tool_call_id=uuid4().hex, credential_ids=credential_ids, **arguments)
         )
@@ -1728,7 +1718,7 @@ async def test_turning_on_browser_memory_counts_as_a_binding_change(chat: Chat, 
 async def _accept(chat: Chat, revision: int = 1) -> None:
     chat_id = chat.ctx.workflow_copilot_chat_id
     assert chat_id is not None
-    with _as_requester(ORG_KEY):
+    with as_requester(ORG_KEY):
         await routes.ember_apply_proposed_workflow(
             EmberApplyProposedWorkflowRequest(
                 workflow_copilot_chat_id=chat_id, owner_turn_id="turn_draft", revision=revision
@@ -2375,7 +2365,7 @@ def _limit_groups(monkeypatch: pytest.MonkeyPatch, max_items: int, max_concurren
 def _start_rows(
     chat: Chat, rows: list[dict[str, JsonValue]], at_once: int = 3
 ) -> asyncio.Task[AccountGroupSubmission | AccountGroupRefusal]:
-    with _as_requester(request_principal.get_request_principal() or ORG_KEY):
+    with as_requester(request_principal.get_request_principal() or ORG_KEY):
         return asyncio.create_task(
             run_for_inputs(
                 chat.ctx, tool_call_id=uuid4().hex, rows=rows, at_once=at_once, action_summary="Look up the note"
@@ -2571,7 +2561,7 @@ async def test_a_large_input_group_pages_in_submission_order_and_its_results_sta
     read = _spy_run_reads(monkeypatch)
     pages: list[RunGroupResults] = []
     cursor = None
-    with _as_requester(ORG_KEY):
+    with as_requester(ORG_KEY):
         while True:
             page = await run_group_results(chat.ctx, group_id, cursor=cursor)
             assert isinstance(page, RunGroupResults) and page.rows is not None
@@ -2709,7 +2699,7 @@ async def test_login_group_status_keeps_logins_hidden_from_this_user_out_of_its_
     monkeypatch.setattr(account_groups, "load_credentials", AsyncMock(return_value=[]))
 
     status = await account_group_status(chat.ctx, group_id)
-    with _as_requester(ORG_KEY):
+    with as_requester(ORG_KEY):
         results = await run_group_results(chat.ctx, group_id)
         refused = await run_group_results(chat.ctx, group_id, row_keys=["cred_1"])
 
@@ -2724,7 +2714,7 @@ async def _results_label_login_rows_with_the_masked_account(chat: Chat, monkeypa
     group_id = await _running_group_of_three(chat)
 
     status = await account_group_status(chat.ctx, group_id)
-    with _as_requester(ORG_KEY):
+    with as_requester(ORG_KEY):
         results = await run_group_results(chat.ctx, group_id)
         named = await run_group_results(chat.ctx, group_id, row_keys=["cred_2"])
 
@@ -2860,7 +2850,7 @@ async def _results_index_pages_stay_in_budget(chat: Chat, monkeypatch: pytest.Mo
 
     pages: list[RunGroupResults] = []
     cursor = None
-    with _as_requester(ORG_KEY):
+    with as_requester(ORG_KEY):
         while True:
             page = await run_group_results(chat.ctx, group_id, cursor=cursor)
             assert isinstance(page, RunGroupResults) and page.rows is not None
@@ -2916,7 +2906,7 @@ async def _results_refused(chat: Chat, monkeypatch: pytest.MonkeyPatch, case: st
     else:
         cursor, row_keys = f"{group_id}:0", [keys[0]]
 
-    with _as_requester(ORG_KEY):
+    with as_requester(ORG_KEY):
         refused = await run_group_results(chat.ctx, group_id, cursor=cursor, row_keys=row_keys)
 
     assert isinstance(refused, AccountGroupRefusal)
@@ -2961,7 +2951,7 @@ async def _results_named_rows(chat: Chat, monkeypatch: pytest.MonkeyPatch) -> No
     alpha, secret, zero, silent, removed, redacted, capped, null, large, waiting, queued = keys
     read = _spy_run_reads(monkeypatch)
 
-    with _as_requester(ORG_KEY):
+    with as_requester(ORG_KEY):
         named = await run_group_results(
             chat.ctx, group_id, row_keys=[alpha, zero, alpha, silent, waiting, queued, secret]
         )
@@ -2992,7 +2982,7 @@ async def _results_named_rows(chat: Chat, monkeypatch: pytest.MonkeyPatch) -> No
 
     read.clear()
     monkeypatch.setattr(account_groups, "_RUN_RESULTS_DETAIL_CHAR_BUDGET", 1_200)
-    with _as_requester(ORG_KEY):
+    with as_requester(ORG_KEY):
         stopped = await run_group_results(chat.ctx, group_id, row_keys=[alpha, large, zero])
     assert isinstance(stopped, RunGroupResults) and stopped.row_results is not None
     assert [row.row_key for row in stopped.row_results] == [alpha]
@@ -3000,7 +2990,7 @@ async def _results_named_rows(chat: Chat, monkeypatch: pytest.MonkeyPatch) -> No
     assert len(stopped.model_dump_json(exclude_none=True)) <= 1_200
 
     monkeypatch.setattr(account_groups, "_RUN_RESULTS_DETAIL_CHAR_BUDGET", 1)
-    with _as_requester(ORG_KEY):
+    with as_requester(ORG_KEY):
         bounded = await run_group_results(chat.ctx, group_id, row_keys=[large, zero, silent])
     assert isinstance(bounded, RunGroupResults) and bounded.row_results is not None
     [first] = bounded.row_results
@@ -3032,7 +3022,7 @@ async def _results_unreadable_rows(chat: Chat, monkeypatch: pytest.MonkeyPatch) 
 
     monkeypatch.setattr(app.DATABASE.workflow_runs, "get_workflow_run_parameters", fail_inputs)
     monkeypatch.setattr(run_service, "build_workflow_and_run_from_workflow_run_id", fail_run)
-    with _as_requester(ORG_KEY):
+    with as_requester(ORG_KEY):
         page = await run_group_results(chat.ctx, group_id)
         named = await run_group_results(chat.ctx, group_id, row_keys=keys)
 
@@ -3065,7 +3055,7 @@ async def _results_after_an_in_place_edit(chat: Chat, monkeypatch: pytest.Monkey
         chat, CodeBlock(label="login", code="result = 1", output_parameter=make_block_output_parameter("login"))
     )
 
-    with _as_requester(ORG_KEY):
+    with as_requester(ORG_KEY):
         page = await run_group_results(chat.ctx, group_id)
         named = await run_group_results(chat.ctx, group_id, row_keys=keys)
 
@@ -3089,7 +3079,7 @@ async def _results_after_a_credential_input_became_text(chat: Chat, monkeypatch:
         session.add(WorkflowParameterModel(workflow_id="wf_1", key="note", workflow_parameter_type="string"))
         await session.commit()
 
-    with _as_requester(ORG_KEY):
+    with as_requester(ORG_KEY):
         page = await run_group_results(chat.ctx, group_id)
         named = await run_group_results(chat.ctx, group_id, row_keys=keys)
 

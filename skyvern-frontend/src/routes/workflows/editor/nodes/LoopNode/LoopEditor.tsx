@@ -52,8 +52,10 @@ function LoopEditorBody({
 
   return (
     <div data-testid="loop-block-form" className="space-y-4">
+      {/* Automatic activation changes the saved loop type whenever the While tab gains focus, such as from an arrow key. */}
       <Tabs
         value={loopKind}
+        activationMode="manual"
         onValueChange={(v) => {
           if (!editable) {
             return;

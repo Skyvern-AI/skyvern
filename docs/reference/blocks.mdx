@@ -226,14 +226,14 @@ Google supports site restrictions. With a single `site:domain` or `site:domain/p
 | **Search Query**    | text     | Required query. Supports input and output parameter references.          |
 | **Search Provider** | selector | Automatic (default), Google, or Exa. Google uses SerpAPI.                |
 | **Maximum Results** | integer  | Between 1 and 100; default 10. The provider may return fewer results.    |
-| **Prompt**          | text     | Optional instructions to summarize, rank, extract, or transform results. |
+| **Prompt (optional)** | text   | Instructions to summarize, rank, extract, or transform results. |
 | **Model**           | selector | Model for Prompt, Data Schema, and error detection.                      |
 | **Data Schema**     | JSON     | Optional output shape. Works with or without a Prompt.                   |
 | **Error Messages**  | mapping  | Error codes and descriptions that the model checks against the outcome.  |
 
 Automatic starts with Google. It tries Exa only if Google fails before returning results and the server has an Exa key. Empty results do not trigger fallback. Selecting Google or Exa uses only that provider.
 
-A Prompt receives the normalized results, including an empty list. Without a Data Schema, its answer is text. A Data Schema alone asks the model to return the results in that shape. The answer is stored in `prompt_output`. Invalid schemas are rejected when you save. Schemas with parameter references are checked after those references are filled in. A response that fails validation retries once before the block fails.
+A Prompt receives the query, the normalized results (including an empty list), and `local_results`, `knowledge_graph` and `shopping_results`. Without a Data Schema, its answer is text. A Data Schema alone asks the model to return the results in that shape. The answer is stored in `prompt_output`. Invalid schemas are rejected when you save. Schemas with parameter references are checked after those references are filled in. A response that fails validation retries once before the block fails.
 
 Leave Prompt and Data Schema blank to skip result processing. Error Messages still make an LLM call when configured on the block or workflow. Block entries override workflow entries with the same code. The model checks results, processed answers, and block failures against those descriptions, including failures before the search starts.
 
@@ -247,8 +247,12 @@ The output always includes:
 - `provider`: `google` or `exa`.
 - `results`: objects with `title`, `link`, `snippet`, `display_link`, and one-based `position`.
 - `total_count`: the number of returned results.
+- `local_results`: Google's local listings, objects with `title`, `website`, `phone`, `address`, and `rating`.
+- `knowledge_graph`: Google's knowledge panel, an object with `title`, `type`, `website`, `phone`, `address`, and `description`, or null.
+- `shopping_results`: Google's product listings, objects with `title`, `source`, `price`, and `link`. `link` is null when the listing has no direct web link.
 - `prompt_output`: null, text, or the JSON value defined by Data Schema.
-- `raw_response.pages`: provider responses, with credentials removed.
+
+`local_results`, `knowledge_graph` and `shopping_results` come from Google's first results page. A value the page lacks is null. They are empty lists and null for Exa and for a query the block filters to a single site, as described above. The provider's full responses, with credentials removed, are stored as the block run's `search_response` artifact, not in the output. Storing the artifact is best-effort: if it fails, the block's status and output do not change.
 
 With Exa, a result's `snippet` is empty when Exa has no cached copy of the page or when the request for page highlights fails.
 
@@ -295,7 +299,7 @@ ZIP inputs are unzipped, and the block outputs the extracted file list as `file_
 
 For a CSV, Skyvern picks the delimiter from comma, tab, semicolon, pipe and colon. When none of them fits, it uses comma, or tab for a `.tsv` file. A one-column file stays one column, and a space-separated file parses as one column. The exception is a file whose lines, up to the first five, all hold the same number of colons, at least one, such as a list of URLs or times with no header row. Skyvern splits that file at the colons. A header row with no colon in it keeps the file in one column. A UTF-8 byte order mark is dropped, so the first column's name is the header the file shows.
 
-Very large files can exceed the parser's time budget and fail the block. When a File Parser sits inside a loop, set **On block failure** (Advanced Settings) to *Skip to next iteration* so files that cannot be parsed are skipped and the rest of the list still runs.
+Very large files can exceed the parser's time budget and fail the block. A CSV or Excel file also fails when it passes a parse limit, which by default is 250,000 rows, 5,000,000 cells, or 200 MiB of data once decoded. A worksheet's cells are counted from A1 to its last filled cell, and a zipped workbook (`.xlsx`, `.xlsm`, `.xlsb`, `.ods`) counts its uncompressed size. The message names the limit the file passed, so split the file into smaller files, or remove unused rows and columns, and run it again. When a File Parser sits inside a loop, set **On block failure** (Advanced Settings) to *Skip to next iteration* so files that cannot be parsed are skipped and the rest of the list still runs.
 
 | Field | Type | Description |
 |-------|------|-------------|
@@ -434,7 +438,7 @@ Additional fields in **Advanced Settings:**
 | Field | Type | Description |
 |-------|------|-------------|
 | **Error Messages** | JSON | Custom error codes for failure reasons |
-| **Input Parameters** | select | Parameters to evaluate |
+| **Inputs** | select | Parameters to evaluate |
 
 <Frame>
 <img width="400" src="/images/cloud/ai_val_block.png" alt="AI Validation block configuration with Complete if and Terminate if fields" />
@@ -447,14 +451,14 @@ Execute custom Python code. The block's inputs are available as global variables
 | Field | Type | Description |
 |-------|------|-------------|
 | **View** | toggle | **Plain** shows the Goal, the returned data schema and the steps. **Code** shows the steps, Inputs and the code. A new block opens in **Plain**. |
-| **Goal** | text | In **Plain**. What the block does, in plain language. **Generate** (**Regenerate** once the block has code) has Copilot write the code and steps from the Goal, and opens the Copilot pane. |
+| **Goal** | text | In **Plain**. What the block does, in plain language. **Generate** (**Regenerate** once the block has code) has Ember write the code and steps from the Goal, and opens the Ember pane. |
 | **Returned data schema** | read-only | In **Plain**, when the block has one. The fields of the block's output, shown as a list or as JSON. |
 | **Steps** | list | A plain-language outline of the code, rebuilt from the code on save. In **Code**, click a step to highlight its lines. |
 | **Inputs** | select | In **Code**. Inputs available as globals in the code |
 | **Code Input** | code editor | In **Code**. Python code to execute |
 | **Error Messages** | JSON | Error codes the code may raise, each with the condition it reports. Raise one with `raise ErrorCode("code", "reason")`. A code that isn't listed fails the block like any other exception. |
 
-After you edit the Goal, the block shows **Goal changed — not applied yet** in place of **Generate**. **Apply new Goal** has Copilot rebuild the code to match, and **Undo** restores the old Goal. When you edit the code of a block that has a Goal, it shows **Code changed — Goal may be out of date**, with **Update Goal** and **Keep Goal**.
+After you edit the Goal, the block shows **Goal changed — not applied yet** in place of **Generate**. **Apply new Goal** has Ember rebuild the code to match, and **Undo** restores the old Goal. When you edit the code of a block that has a Goal, it shows **Code changed — Goal may be out of date**, with **Update Goal** and **Keep Goal**.
 
 Code can import `asyncio`, `datetime`, `html`, `json` and `re`. Each one binds the
 sandbox's own version of the module, which carries part of the standard library and
@@ -518,7 +522,7 @@ A tool named after a block, such as **Browser Task** or **HTTP Request**, runs t
 
 To sign in, check **Login** in Tools and add a credential to Inputs. Login is checked by default; it is offered to the model only when Inputs has a credential. Skyvern masks the run's registered secrets in the tool results the model reads and in the recorded tool calls. The answer is saved as the model returns it, so do not ask the model to return a secret.
 
-[Copilot](/cloud/studio#build-with-copilot) can add an Agent block to your agent and choose its Tools.
+[Ember](/cloud/studio#build-with-ember) can add an Agent block to your agent and choose its Tools.
 
 <Frame>
 <img width="400" src="/images/cloud/agent_block.png" alt="Agent block configuration with Prompt, Data Schema, Inputs, Max Turns and Tools fields" />
@@ -586,8 +590,8 @@ When **URL** points straight at a file, the browser starts a download instead of
 | **URL** | text | Starting URL (optional). Not needed when the block reads from SFTP. |
 | **Download Goal** | text | Instructions for finding and downloading the file. Hidden when the block reads from SFTP. |
 | **Download Timeout (sec)** | number | Seconds to wait for the download to complete. Defaults to 120 when empty. Hidden when the block reads from SFTP. |
-| **Download Target** | select | **Website** keeps the downloaded files in Skyvern. **AWS S3**, **Azure Blob Storage**, **Google Drive** and **SFTP** send them to that storage, with the same fields as the [Cloud Storage](#cloud-storage) block. |
-| **Files to Send (Optional)** | text | Shown when the target is not **Website**. Describes which downloaded files to send, such as only the PDF files whose names contain "invoice". Leave it empty to send all of them. |
+| **Save files to** | select | **Keep in Skyvern** keeps the downloaded files in Skyvern. **AWS S3**, **Azure Blob Storage**, **Google Drive** and **SFTP** send them to that storage, with the same fields as the [Cloud Storage](#cloud-storage) block. |
+| **Files to Send (Optional)** | text | Shown when **Save files to** is not **Keep in Skyvern**. Describes which downloaded files to send, such as only the PDF files whose names contain "invoice". Leave it empty to send all of them. |
 | **Google Drive Source Account (Optional)** | selector | Shown when the URL is a Google Drive link and the target is AWS S3, Azure Blob Storage or SFTP. For a private Drive link, the file is fetched through this connected account instead of the browser. |
 
 Additional fields in **Advanced Settings:**
@@ -609,10 +613,10 @@ Upload files that earlier blocks downloaded to Amazon S3, Azure Blob Storage, Go
 
 | Field | Type | Description |
 |-------|------|-------------|
-| **Storage Type** | select | `Amazon S3` (default), `Azure Blob Storage`, `Google Drive` or `SFTP` |
+| **Save files to** | select | `Amazon S3` (default), `Azure Blob Storage`, `Google Drive` or `SFTP` |
 | **Prompt** | text | Optional. Describes which downloaded files to upload, such as only the PDF files whose names contain "invoice". Leave it empty to upload every downloaded file. |
 
-The other fields depend on the storage type. For S3 and Azure, **Folder Path** starts as `{{ workflow_run_id }}`, so each run uploads to its own folder.
+The other fields depend on where files are saved. For S3 and Azure, **Folder Path** starts as `{{ workflow_run_id }}`, so each run uploads to its own folder.
 
 <Accordion title="S3 fields">
 
@@ -705,14 +709,14 @@ Send an email notification, optionally with file attachments from previous block
 
 | Field | Type | Description |
 |-------|------|-------------|
-| **Send with** | select | `SMTP` (default) sends through Skyvern's sender or your own SMTP server. `Connected Gmail account` sends from a Gmail account connected on [Integrations](/cloud/integrations) with **Send email** turned on. |
-| **Gmail account** | selector | Only with `Connected Gmail account`. The account the email is sent from. |
+| **Send from** | select | `Skyvern or your SMTP server` (default) sends through Skyvern's sender or your own SMTP server. `Gmail account` sends from a Gmail account connected on [Integrations](/cloud/integrations) with **Send email** turned on. |
+| **Gmail account** | selector | Only when **Send from** is `Gmail account`. The account the email is sent from. |
 | **Recipients** / **To** | text | Comma-separated email addresses. The label reads **To** when sending with Gmail. |
-| **Cc** | text | Only with `Connected Gmail account`. Comma-separated email addresses. |
-| **Bcc** | text | Only with `Connected Gmail account`. Comma-separated email addresses. A Gmail send needs at least one address in To, Cc or Bcc. |
+| **Cc** | text | Only when **Send from** is `Gmail account`. Comma-separated email addresses. |
+| **Bcc** | text | Only when **Send from** is `Gmail account`. Comma-separated email addresses. A Gmail send needs at least one address in To, Cc or Bcc. |
 | **Subject** | text | Email subject line. Supports [parameter references](/cloud/studio#inputs) — add `{{workflow_run_id}}` to tag the subject with the run, e.g. `Your Run is Finished {{workflow_run_id}}`. |
 | **Body** | text | Email body. Supports [parameter references](/cloud/studio#inputs). |
-| **Body format** | select | `Text` (default) sends the body exactly as written. `HTML` renders the body as a formatted email and adds a plain-text version for clients that cannot show HTML; `<script>`, `<iframe>`, `<object>`, `<embed>`, `<svg>`, `<math>`, meta refresh directives, event-handler attributes and links whose scheme is not `http`, `https`, `mailto`, `tel` or `cid` (inline `data:image` sources are kept) are removed before sending. Mail clients strip inline SVG anyway, so use a raster image instead. `{{ }}` and `{% %}` are parameter syntax, so wrap literal braces in `{% raw %}…{% endraw %}`. |
+| **Format** | select | `Text` (default) sends the body exactly as written. `HTML` renders the body as a formatted email and adds a plain-text version for clients that cannot show HTML; `<script>`, `<iframe>`, `<object>`, `<embed>`, `<svg>`, `<math>`, meta refresh directives, event-handler attributes and links whose scheme is not `http`, `https`, `mailto`, `tel` or `cid` (inline `data:image` sources are kept) are removed before sending. Mail clients strip inline SVG anyway, so use a raster image instead. `{{ }}` and `{% %}` are parameter syntax, so wrap literal braces in `{% raw %}…{% endraw %}`. |
 | **File Attachments** | text | With SMTP, fixed to the run's download folder, so files that earlier blocks downloaded are attached. With Gmail, comma-separated file paths from this run, uploaded files or file URLs, up to 25 MB in total. Folders and the download folder are not attached. |
 
 Fields in **Advanced Settings** (SMTP only):
@@ -772,7 +776,7 @@ Pause the agent and request human input. Optionally sends an email notification 
 | **Recipients** | text | Email addresses to notify (comma-separated) |
 | **Subject** | text | Notification email subject |
 | **Body** | text | Notification email body |
-| **Body format** | select | `Text` (default) or `HTML`, as in the Send Email block. In HTML mode the run link, the instructions and the browser-session link are appended as an HTML footer inside `</body>` when the body is a full document. |
+| **Format** | select | `Text` (default) or `HTML`, as in the Send Email block. In HTML mode the run link, the instructions and the browser-session link are appended as an HTML footer inside `</body>` when the body is a full document. |
 
 Additional fields in **Advanced Settings:**
 
@@ -793,8 +797,8 @@ Read messages from a connected Gmail or Outlook account and keep the ones a prom
 
 | Field | Type | Description |
 |-------|------|-------------|
-| **Email Client** | select | `Gmail` or `Outlook` |
-| **Google Account** / **Microsoft Account** | selector | The connected account to read from. The label follows the Email Client. |
+| **Inbox** | select | `Gmail` or `Outlook` |
+| **Gmail account** / **Outlook account** | selector | The connected account to read from. The label follows the **Inbox** choice. |
 | **Folder** | text | Gmail label or Outlook folder to read. Defaults to the inbox. |
 | **Match prompt** | text | Describes which emails to keep. Leave it blank to keep every email the filters return. |
 

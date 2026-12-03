@@ -27,6 +27,7 @@ from skyvern.forge.sdk.integrations.catalog import (
     IntegrationAccount,
     IntegrationEntry,
     action_credential_backends,
+    connect_via,
     ember_payload,
     entry_credential_backends,
     integrations_for_org,
@@ -90,7 +91,8 @@ async def _request_connection(
             "ok": False,
             "error": f"No integration has the id `{integration_id}`; use an `id` from list_integrations.",
         }
-    action_backends = entry_credential_backends(entry)
+    entry_backends = entry_credential_backends(entry)
+    action_backends = entry_backends
     connected_gmail_only = False
     if action_id is not None:
         action = next((action for action in entry.actions if action.id == action_id), None)
@@ -126,6 +128,45 @@ async def _request_connection(
                 **({"earlier_card_withdrawn": True} if withdrawn else {}),
             },
         }
+    target: OrgConnection | None = None
+    if connection_id is not None:
+        connections = await org_connections_by_id(ctx.organization_id, request_user_id(ctx.organization_id))
+        target = next((connection for connection in connections if connection.id == connection_id), None)
+    # A Google reconnect keeps the row and adds the entry's profile to its grants; Microsoft has no in-place
+    # reconnect from chat. A Google sign-in account cannot gain a Connected Gmail action, so it is not reconnected
+    # for one.
+    reconnect_in_place = (
+        not connected_gmail_only and target is not None and target.provider == entry.oauth_provider == "google"
+    )
+    has_native_drive_account = any(account.provider == "google" for account in entry.accounts or [])
+    if (
+        entry.id == "google_drive"
+        and action_id is not None
+        and action_backends == frozenset({"native"})
+        and "nango" in entry_backends
+        and user_id is not None
+        and entry.native_accounts_unavailable != "read_failed"
+        and not has_native_drive_account
+        and not reconnect_in_place
+    ):
+        kept = [c for c in ctx.connection_cards if c["integrationId"] != entry.id]
+        withdrawn = len(kept) < len(ctx.connection_cards)
+        ctx.connection_cards = kept
+        available_action_ids = [
+            candidate.id for candidate in entry.actions if "nango" in action_credential_backends(entry, candidate)
+        ]
+        return {
+            "ok": True,
+            "data": {
+                "status": "not_offered",
+                "integration_id": entry.id,
+                "action_id": action_id,
+                "reason": "This action requires a native Google Drive account, but new Drive connections use "
+                "Connected Google Drive in this organization.",
+                "available_action_ids": available_action_ids,
+                **({"earlier_card_withdrawn": True} if withdrawn else {}),
+            },
+        }
     unavailable = {"accounts_unavailable": entry.accounts_unavailable} if entry.accounts_unavailable else {}
     # A not_enabled entry's page shows it as unavailable on this deployment, so it is no way through.
     offered_elsewhere = entry.status == "live" and entry.accounts_unavailable != "not_enabled"
@@ -148,16 +189,6 @@ async def _request_connection(
             "data": {"status": "not_offered", "integration_status": entry.status, "kind": entry.kind, **unavailable},
         }
     required_scopes = list(entry.required_scopes or [])
-    target: OrgConnection | None = None
-    if connection_id is not None:
-        connections = await org_connections_by_id(ctx.organization_id, request_user_id(ctx.organization_id))
-        target = next((connection for connection in connections if connection.id == connection_id), None)
-    # A Google reconnect keeps the row and adds the entry's profile to its grants; Microsoft has no in-place
-    # reconnect from chat. A Google sign-in account cannot gain a Connected Gmail action, so it is not reconnected
-    # for one.
-    reconnect_in_place = (
-        not connected_gmail_only and target is not None and target.provider == entry.oauth_provider == "google"
-    )
     card: ConnectionCardPayload = {
         "integrationId": entry.id,
         "integrationName": entry.name,
@@ -212,12 +243,12 @@ def _offered_accounts(entry: IntegrationEntry, backends: frozenset[str]) -> list
 
 
 def _own_connected_gmail(entry: IntegrationEntry, connected_gmail_only: bool) -> IntegrationAccount | None:
-    # A visible native Gmail credential keeps native sign-in as the card's flow, and that can add another account.
+    # The shared precedence table decides the card's flow: a native one (an org with native Gmail) can add accounts.
     if entry.id != "gmail" or "nango" not in (entry.additional_credential_backends or []):
         return None
-    accounts = entry.accounts or []
-    if not connected_gmail_only and any(account.provider == "google" for account in accounts):
+    if not connected_gmail_only and connect_via(entry) != "broker":
         return None
+    accounts = entry.accounts or []
     return next(
         (account for account in accounts if account.provider == "nango" and account.state == STATE_ACTIVE),
         None,

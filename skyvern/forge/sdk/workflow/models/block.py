@@ -168,7 +168,6 @@ from skyvern.forge import app
 from skyvern.forge.failure_classifier import CLASSIFIER_LABEL_REASON_CODES, FailureCategory, is_v3_stop_entry
 from skyvern.forge.prompts import prompt_engine
 from skyvern.forge.sdk.api import email
-from skyvern.forge.sdk.api.aws import AsyncAWSClient
 from skyvern.forge.sdk.api.files import (
     _sibling_filename,
     calculate_sha256_for_file,
@@ -215,8 +214,14 @@ from skyvern.forge.sdk.api.llm.utils import (
     llm_response_log_metadata,
 )
 from skyvern.forge.sdk.artifact.models import ArtifactType
-from skyvern.forge.sdk.artifact.storage.base import get_download_retry_started_at, is_file_from_retry_attempt
+from skyvern.forge.sdk.artifact.storage.base import (
+    get_download_retry_started_at,
+    is_cell_download_session,
+    is_file_from_retry_attempt,
+    list_run_cell_downloads,
+)
 from skyvern.forge.sdk.artifact.storage.unique_pdfs import run_stoppable_comparison, unique_pdf_paths
+from skyvern.forge.sdk.artifact.utils import load_verified_cell_download, write_cell_download_copy
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.aiohttp_helper import aiohttp_request
 from skyvern.forge.sdk.core.hashing import diagnostic_fingerprint
@@ -401,7 +406,6 @@ from skyvern.forge.sdk.workflow.secret_encryption import (
     SENSITIVE_SEND_EMAIL_FIELDS,
     decrypt_secret_field_value,
     is_encrypted_secret,
-    is_full_template_reference,
 )
 from skyvern.forge.taskv3.goal_composition import (
     CodeExecutedCall,
@@ -469,6 +473,7 @@ from skyvern.utils.templating import (
     TransformedPlaceholderError,
     get_available_keys,
     get_missing_variables,
+    is_full_template_reference,
     reject_jinja_transformations_on_variable,
 )
 from skyvern.utils.token_counter import count_tokens, decode_tokens, encode_tokens
@@ -495,13 +500,17 @@ from skyvern.webeye.browser_state import (
 from skyvern.webeye.cdp_download_interceptor import (
     ORIGINAL_FILENAME_MARKER,
     ORIGINAL_FILENAME_TEMPLATE_VARIABLE,
+    _payload_contradiction_reason,
     begin_replay_candidate_hold,
     end_replay_candidate_holds,
     normalize_download_filename,
     replay_candidate_holds,
     settle_browser_downloads_for_context,
+    unique_download_filename,
 )
+from skyvern.webeye.computer_surface import ComputerUseTargetRequired
 from skyvern.webeye.navigation import (
+    StartUrlSiteError,
     default_navigation_settle,
     driver_nav_error_code,
     is_egress_attributable_navigation_failure,
@@ -719,10 +728,9 @@ def download_binding_of(browser_state: BrowserState | None) -> DownloadBinding:
 
 
 def session_download_lane_active(browser_state: BrowserState | None) -> bool:
-    """A session-keyed DOWNLOAD row only reaches a run-scoped read on the artifact-first path; without
-    HMAC signing that read falls back to an S3 listing under the run prefix, which never holds one."""
-    return download_binding_of(browser_state) is DownloadBinding.SESSION_DIR and bool(
-        settings.ARTIFACT_CONTENT_HMAC_KEYRING
+    binding = download_binding_of(browser_state)
+    return binding is DownloadBinding.CELL_SESSION or (
+        binding is DownloadBinding.SESSION_DIR and bool(settings.ARTIFACT_CONTENT_HMAC_KEYRING)
     )
 
 
@@ -1889,7 +1897,7 @@ class Block(BaseModel, abc.ABC):
                 skyvern_context.current(), fallback_run_id=workflow_run_id
             )
             try:
-                if browser_state.browser_artifacts.download_binding == DownloadBinding.SESSION_DIR:
+                if DownloadBinding.is_session_owned(browser_state.browser_artifacts.download_binding):
                     # Defense-in-depth: a mismatched caller (e.g. a cached adopted state fetched without a
                     # browser_session_id) must never rebind a provider-owned remote binding off its
                     # provider-selected destination.
@@ -2007,6 +2015,7 @@ class Block(BaseModel, abc.ABC):
             template_data,
             rendered,
             excluded_secret_ids=workflow_run_context.agent_unmasked_platform_secret_ids(),
+            login_identifier_secret_ids=workflow_run_context.login_identifier_secret_ids,
         )
         if page_derived_capture is not None:
             page_derived_capture(env or jinja_sandbox_env, template_data, rendered)
@@ -2192,10 +2201,6 @@ class Block(BaseModel, abc.ABC):
                 workflow_permanent_id=workflow.workflow_permanent_id,
             )
             return None
-
-    @staticmethod
-    def get_async_aws_client() -> AsyncAWSClient:
-        return app.WORKFLOW_CONTEXT_MANAGER.aws_client
 
     @abc.abstractmethod
     async def execute(
@@ -3220,11 +3225,33 @@ class BaseTaskBlock(Block):
                 raise Exception(f"Organization is missing organization_id={workflow_run.organization_id}")
 
             browser_state: BrowserState | None = None
-            navigation: bool | StartUrlDownload = False
+            navigation: bool | StartUrlDownload | StartUrlSiteError = False
             close_browser_on_completion = browser_session_id is None and not workflow_run.browser_address
             holds_start_url = await self._holds_start_url(task)
-            if is_first_task:
+            working_page: Page | None = None
+            if self.block_type == BlockType.COMPUTER_USE:
+                # Acts only through the run's bound desktop surface, so it never acquires or navigates a browser.
+                try:
+                    if await app.AGENT_FUNCTION.get_computer_surface(task) is None:
+                        raise ComputerUseTargetRequired()
+                except Exception as e:
+                    await self._handle_task_failure_with_error_detection(
+                        task=task,
+                        step=step,
+                        browser_state=None,
+                        failure_reason=str(e),
+                        organization_id=workflow_run.organization_id,
+                    )
+                    raise
+            elif is_first_task:
                 # the first task block will create the browser state and do the navigation
+                manager_navigations: list[BrowserState] = []
+
+                def before_start_navigation(state: BrowserState) -> None:
+                    manager_navigations[:] = [state]
+                    if holds_start_url:
+                        _hold_for_start_url(state)
+
                 try:
                     # SKY-8818: for file_download blocks, skip the browser factory's built-in
                     # goto (which uses wait_until='load' and stalls on slow subresources) and
@@ -3235,9 +3262,10 @@ class BaseTaskBlock(Block):
                         url=_bm_url,
                         browser_session_id=browser_session_id,
                         browser_profile_id=workflow_run.browser_profile_id,
-                        # Held from just before the manager's own navigation to the start URL, on every context it uses.
-                        before_navigation=_hold_for_start_url if holds_start_url else None,
+                        before_navigation=before_start_navigation if holds_start_url or _bm_url else None,
                     )
+                    if manager_navigations and manager_navigations[0] is browser_state:
+                        navigation = StartUrlSiteError.from_browser(browser_state) or False
                     working_page = await browser_state.must_get_working_page()
                     # SKY-8818: for file_download we passed url=None above so the factory
                     # skipped its built-in goto. We must therefore navigate explicitly to
@@ -3427,7 +3455,7 @@ class BaseTaskBlock(Block):
                         )
                         raise e
 
-            if self._allow_blank_start:
+            if self._allow_blank_start and working_page is not None:
                 self._allow_blank_start = page_is_dead_blank(working_page)
 
             try:
@@ -3446,6 +3474,7 @@ class BaseTaskBlock(Block):
                         complete_verification=self.complete_verification,
                         engine=self.resolve_engine(workflow_run.workflow_run_id),
                         start_url_download=navigation if isinstance(navigation, StartUrlDownload) else None,
+                        start_url_site_error=navigation if isinstance(navigation, StartUrlSiteError) else None,
                     )
             except Exception as e:
                 # Make sure the task is marked as failed in the database before raising the exception
@@ -3485,6 +3514,13 @@ class BaseTaskBlock(Block):
                     organization_id=workflow_run.organization_id,
                 )
                 success = updated_task.status == TaskStatus.completed
+                producing_session_id = browser_session_id or current_context.browser_session_id
+                if success and browser_state is not None and producing_session_id:
+                    workflow_run_context.browser_session_download_binding = (
+                        workflow_run.organization_id,
+                        producing_session_id,
+                        browser_state.browser_artifacts.download_binding,
+                    )
 
                 downloaded_files: list[FileInfo] | None = None
                 try:
@@ -3611,6 +3647,17 @@ class BaseTaskBlock(Block):
                     workflow_run_id=workflow_run_id,
                     organization_id=workflow_run.organization_id,
                 )
+                retry_refusal = (
+                    await app.AGENT_FUNCTION.get_workflow_run_retry_refusal(workflow_run) if will_retry else None
+                )
+                if retry_refusal is not None:
+                    will_retry = False
+                    LOG.warning(
+                        "Task retry refused",
+                        workflow_run_id=workflow_run_id,
+                        task_id=updated_task.task_id,
+                        reason=_redact_run_secrets(retry_refusal),
+                    )
                 if will_retry:
                     next_task_order = await self.get_task_order(workflow_run_id, current_retry)
                 # The retry is admitted only after every await above, so a loss during one ends the block here.
@@ -3649,7 +3696,8 @@ class BaseTaskBlock(Block):
                         error_codes.append(BROWSER_CONNECTION_LOST_ERROR_CODE)
                     return await self.build_block_result(
                         success=False,
-                        failure_reason=(
+                        failure_reason=(f"Task retry refused: {retry_refusal}. " if retry_refusal is not None else "")
+                        + (
                             updated_task.failure_reason
                             or f"Task {updated_task.task_id} failed with status {updated_task.status}"
                         ),
@@ -6505,8 +6553,11 @@ async def _poll_code_block_otp(
     # every delivery east of UTC and widen the window west.
     if expected_otp_type is OTPType.MAGIC_LINK:
         created_after = naive_utc_now() - otp_service.MAGIC_LINK_ANCHOR_GRACE
-    else:
+    elif workflow_run.otp_request_id is None:
         created_after = workflow_run.started_at
+    else:
+        # A strict code is bound to this run's request and may arrive before the reserved run starts.
+        created_after = None
 
     email_context = otp_email.EmailOTPVerificationContext()
     raw_context = otp_service.RawOTPVerificationContext()
@@ -6706,6 +6757,7 @@ def _bind_code_block_magic_link(
             settle=default_navigation_settle,
             log_url=redact_url_secrets(link),
             stop_retrying=lambda: workflow_run_id is not None and _run_lost_its_browser(workflow_run_id),
+            browser_context=getattr(_raw_code_block_page(page), "context", None),
         )
 
     return magic_link
@@ -6791,9 +6843,11 @@ async def _registered_download_source(
 ) -> RegisteredDownloadSource | None:
     """What a claimed download can be resolved from when its bytes never reach this worker's disk."""
     # Without artifact signing the run-scoped listing carries no artifact ids, so no row could ever resolve.
-    if download_evidence is None or not organization_id or not settings.ARTIFACT_CONTENT_HMAC_KEYRING:
+    if download_evidence is None or not organization_id:
         return None
-    if download_binding is not DownloadBinding.SESSION_DIR and not _download_monitor_owns_binding(page):
+    if not settings.ARTIFACT_CONTENT_HMAC_KEYRING and download_binding is not DownloadBinding.CELL_SESSION:
+        return None
+    if not DownloadBinding.is_session_owned(download_binding) and not _download_monitor_owns_binding(page):
         return None
     identities = await _registered_download_identities(download_evidence)
     return RegisteredDownloadSource(
@@ -6857,7 +6911,7 @@ async def _code_block_click_and_claim_download_builtin(
         if outcome_recorder is not None:
             outcome_recorder.record(outcome)
 
-    if download_binding is None or download_binding not in (DownloadBinding.RUN_DIR, DownloadBinding.SESSION_DIR):
+    if not isinstance(download_binding, DownloadBinding):
         _record("raised")
         raise CodeBlockDownloadClaimError(
             "click_and_claim_download is only supported when downloads are bound to a known destination."
@@ -6871,7 +6925,7 @@ async def _code_block_click_and_claim_download_builtin(
     # the extra registration read is taken for those claims alone.
     if registered_downloads is not None:
         registered_before_click = registered_downloads.baseline
-    elif download_binding is DownloadBinding.SESSION_DIR or _download_monitor_owns_binding(page):
+    elif DownloadBinding.is_session_owned(download_binding) or _download_monitor_owns_binding(page):
         registered_before_click = await _registered_download_identities(download_evidence)
     else:
         registered_before_click = None
@@ -6880,7 +6934,7 @@ async def _code_block_click_and_claim_download_builtin(
     # since registration evidence, not the event, is that binding's proof of delivery.
     # Always finite: Playwright removes an abandoned claim's listeners only when its timeout fires,
     # so an unbounded window would strand them on a page later blocks reuse.
-    if download_binding is DownloadBinding.SESSION_DIR:
+    if DownloadBinding.is_session_owned(download_binding):
         observe_seconds: float = min(
             timeout_seconds if timeout_seconds is not None else _DOWNLOAD_CLAIM_SESSION_OBSERVE_SECONDS,
             _DOWNLOAD_CLAIM_SESSION_OBSERVE_SECONDS,
@@ -6922,7 +6976,7 @@ async def _code_block_click_and_claim_download_builtin(
         )
         delivered_name = (
             await _newly_registered_download_name(download_evidence, registered_before_click)
-            if download_binding is DownloadBinding.SESSION_DIR or claim_monitor_owns_binding
+            if DownloadBinding.is_session_owned(download_binding) or claim_monitor_owns_binding
             else None
         )
         if click_error is not None:
@@ -6935,7 +6989,7 @@ async def _code_block_click_and_claim_download_builtin(
             # failing here would fail a download that arrived.
             _record("returned_proven")
             return delivered_name
-        if download_binding is DownloadBinding.SESSION_DIR or claim_monitor_owns_binding:
+        if DownloadBinding.is_session_owned(download_binding) or claim_monitor_owns_binding:
             # The click landed, and this binding's delivery belongs to the session watcher or to the
             # monitor -- which denies browser-native downloads and fetches the bytes itself, so no
             # Download event need ever reach this page. Failing here would fail a download that
@@ -12440,8 +12494,7 @@ class DownloadToS3Block(Block):
 
     async def _upload_file_to_s3(self, uri: str, file_path: str, cleanup_file: bool = True) -> None:
         try:
-            client = self.get_async_aws_client()
-            await client.upload_file_from_path(uri=uri, file_path=file_path)
+            await app.STORAGE.upload_managed_file_from_path(uri=uri, file_path=file_path)
         finally:
             # Clean up the temporary file since it's created with delete=False
             if cleanup_file:
@@ -12611,7 +12664,6 @@ class UploadToS3Block(Block):
         uploads_organization_id = _resolve_uploads_organization_id(organization_id)
         s3_uris = []
         try:
-            client = self.get_async_aws_client()
             # is the file path a file or a directory?
             if os.path.isdir(resolved_path):
                 attempt_started_at = await get_download_retry_started_at(
@@ -12641,11 +12693,11 @@ class UploadToS3Block(Block):
                 for file_path in file_paths:
                     s3_uri = self._get_s3_uri(uploads_organization_id, workflow_run_id, file_path)
                     s3_uris.append(s3_uri)
-                    await client.upload_file_from_path(uri=s3_uri, file_path=file_path)
+                    await app.STORAGE.upload_managed_file_from_path(uri=s3_uri, file_path=file_path)
             else:
                 s3_uri = self._get_s3_uri(uploads_organization_id, workflow_run_id, resolved_path)
                 s3_uris.append(s3_uri)
-                await client.upload_file_from_path(uri=s3_uri, file_path=resolved_path)
+                await app.STORAGE.upload_managed_file_from_path(uri=s3_uri, file_path=resolved_path)
         except Exception as e:
             LOG.exception("UploadToS3Block Failed to upload file to S3", file_path=self.path)
             raise e
@@ -13092,6 +13144,75 @@ class FileDestinationBlock(Block):
             sftp_remote_path=remote_path,
             sftp_host_key=host_key,
         )
+
+    async def _uses_cell_downloads(
+        self,
+        *,
+        workflow_run_id: str,
+        organization_id: str,
+        session_id: str,
+        allow_local_fallback: bool = False,
+        download_binding: tuple[str, str, DownloadBinding] | None = None,
+    ) -> bool:
+        state = app.BROWSER_MANAGER.get_for_workflow_run(workflow_run_id)
+        if state is not None:
+            return download_binding_of(state) is DownloadBinding.CELL_SESSION
+        if download_binding is not None and download_binding[:2] == (organization_id, session_id):
+            return download_binding[2] is DownloadBinding.CELL_SESSION
+        try:
+            async with asyncio.timeout(GET_DOWNLOADED_FILES_TIMEOUT):
+                session = await app.DATABASE.browser_sessions.get_persistent_browser_session(
+                    session_id, organization_id
+                )
+        except Exception as exc:
+            if not allow_local_fallback:
+                raise
+            LOG.warning(
+                "Browser session lookup failed for local file upload",
+                workflow_run_id=workflow_run_id,
+                error_type=type(exc).__name__,
+            )
+            return False
+        return is_cell_download_session(session)
+
+    async def _append_cell_downloads(
+        self,
+        files: list[str],
+        *,
+        run_dir: Path,
+        run_id: str,
+        organization_id: str,
+        browser_session_id: str,
+        attempt_started_at: datetime | None,
+        task_id: str | None = None,
+    ) -> None:
+        async with asyncio.timeout(GET_DOWNLOADED_FILES_TIMEOUT):
+            registered = await list_run_cell_downloads(
+                organization_id=organization_id,
+                browser_session_id=browser_session_id,
+                run_id=run_id,
+                attempt_started_at=attempt_started_at,
+                task_id=task_id,
+            )
+        names = {Path(file).name for file in files}
+        for artifact in registered.values():
+            verified = await load_verified_cell_download(run_dir, artifact, app.STORAGE.retrieve_artifact)
+            if verified is None:
+                raise ValueError("Could not read the registered browser cell download")
+            copy, data = verified
+            captured_name = Path(artifact.uri).name
+            name = artifact.download_filename or captured_name
+            filename = unique_download_filename(name, Path(name).suffix, names)
+            if (
+                copy is None
+                and artifact.download_filename is None
+                and _payload_contradiction_reason(data, "", captured_name, allow_typed_extensionless_html=True)
+            ):
+                continue
+            if copy is None or copy.name != filename:
+                copy = write_cell_download_copy(run_dir, artifact.artifact_id, filename, data)
+            names.add(copy.name)
+            files.append(str(copy))
 
     async def _dispatch_files_to_storage(
         self,
@@ -13694,6 +13815,33 @@ class FileUploadBlock(FileDestinationBlock):
                     stop=stop,
                 )
             )
+            session_id = browser_session_id or (context.browser_session_id if context else None)
+            storage_org_id = organization_id or workflow_run_context.organization_id
+            if (
+                run_download_id
+                and storage_org_id
+                and session_id
+                and await self._uses_cell_downloads(
+                    workflow_run_id=workflow_run_id,
+                    organization_id=storage_org_id,
+                    session_id=session_id,
+                    allow_local_fallback=bool(files_to_upload),
+                    download_binding=workflow_run_context.browser_session_download_binding,
+                )
+            ):
+                await self._append_cell_downloads(
+                    files_to_upload,
+                    run_dir=Path(download_files_path),
+                    run_id=run_download_id,
+                    organization_id=storage_org_id,
+                    browser_session_id=session_id,
+                    attempt_started_at=attempt_started_at,
+                )
+                if files_to_upload and not self._selects_files_by_prompt():
+                    scoped_files = files_to_upload
+                    files_to_upload = await run_stoppable_comparison(lambda stop: unique_pdf_paths(scoped_files, stop))
+                if len(files_to_upload) > max_file_count:
+                    raise ValueError(f"Too many files in the directory, not uploading. Max: {max_file_count}")
 
             if not files_to_upload and not self.continue_on_empty:
                 (
@@ -14276,7 +14424,7 @@ class SendEmailBlock(Block):
                 self.custom_smtp_password, workflow_run_context
             )
 
-    def _decrypt_smtp_parameters(self, workflow_run_context: WorkflowRunContext) -> tuple[str, int, str, str]:
+    def _decrypt_smtp_parameters(self, workflow_run_context: WorkflowRunContext) -> tuple[str, str, str, str]:
         smtp_host_value = workflow_run_context.resolve_smtp_secret(self, self.smtp_host)
         smtp_port_value = workflow_run_context.resolve_smtp_secret(self, self.smtp_port)
         smtp_username_value = workflow_run_context.resolve_smtp_secret(self, self.smtp_username)
@@ -14285,10 +14433,17 @@ class SendEmailBlock(Block):
         email_config_problems = []
         if smtp_host_value is None:
             email_config_problems.append("Missing SMTP server")
+        smtp_port = 0
         if smtp_port_value is None:
             email_config_problems.append("Missing SMTP port")
-        elif not smtp_port_value.isdigit():
-            email_config_problems.append("SMTP port should be a number")
+        else:
+            try:
+                if isinstance(smtp_port_value, str) and smtp_port_value.isdecimal():
+                    smtp_port = int(smtp_port_value)
+            except ValueError:
+                smtp_port = 0
+            if not 1 <= smtp_port <= 65535:
+                email_config_problems.append("SMTP port must be an integer from 1 to 65535")
         if smtp_username_value is None:
             email_config_problems.append("Missing SMTP username")
         if smtp_password_value is None:
@@ -14994,7 +15149,7 @@ class SendEmailBlock(Block):
                     message=message,
                 )
             else:
-                smtp_client = smtplib.SMTP(smtp_host_value, smtp_port_value)
+                smtp_client = smtplib.SMTP(smtp_host_value, int(smtp_port_value))
                 LOG.info("SendEmailBlock Connected to SMTP server")
                 smtp_client.starttls()
                 smtp_client.login(smtp_username_value, smtp_password_value)
@@ -17094,16 +17249,27 @@ class WaitBlock(Block):
 
 def _human_interaction_html_footer(app_url: str, instructions: str, browser_session_url: str | None) -> str:
     def link(url: str) -> str:
-        return f'<a href="{html.escape(url)}">{html.escape(url)}</a>'
+        return (
+            f'<a href="{html.escape(url)}" style="color: #1a56a0 !important; '
+            f'background: #fff !important; overflow-wrap: anywhere;">{html.escape(url)}</a>'
+        )
 
     instructions_html = html.escape(instructions).replace("\n", "<br/>")
+    paragraph_style = 'style="color: #555 !important; background: #fff !important;"'
     paragraphs = [
-        f"<p>Kindly visit {link(app_url)}</p>",
-        f"<p>{instructions_html}</p>",
+        f"<p {paragraph_style}>Kindly visit {link(app_url)}</p>",
+        f"<p {paragraph_style}>{instructions_html}</p>",
     ]
     if browser_session_url:
-        paragraphs.append(f"<p>To interact with the browser session directly, visit {link(browser_session_url)}</p>")
-    return "\n".join(paragraphs)
+        paragraphs.append(
+            f"<p {paragraph_style}>To interact with the browser session directly, visit {link(browser_session_url)}</p>"
+        )
+    return (
+        '<div style="max-width: 600px; margin: 24px auto; padding: 16px; '
+        'border-top: 1px solid #ddd; background: #fff !important; color: #555; font-size: 14px; line-height: 1.5;">'
+        + "\n".join(paragraphs)
+        + "</div>"
+    )
 
 
 def _human_interaction_text_body(body: str, app_url: str, instructions: str, browser_session_url: str | None) -> str:
@@ -17472,6 +17638,17 @@ class ActionBlock(BaseTaskBlock):
 
     selector: str | None = None
     ai_fallback: AIFallbackMode = AIFallbackMode.FALLBACK
+
+
+class ComputerUseBlock(BaseTaskBlock):
+    """A computer-use task on the run's leased desktop machine; it never opens a hosted browser."""
+
+    # There is a mypy bug with Literal. Without the type: ignore, mypy will raise an error:
+    # Parameter 1 of Literal[...] cannot be of type "Any"
+    block_type: Literal[BlockType.COMPUTER_USE] = BlockType.COMPUTER_USE  # type: ignore
+
+    navigation_goal: str
+    engine: RunEngine = RunEngine.anthropic_cua  # type: ignore[assignment]
 
 
 class NavigationBlock(BaseTaskBlock):
@@ -18240,13 +18417,45 @@ class FileDownloadBlock(BaseTaskBlock, FileDestinationBlock):
                 ):
                     files_to_upload.append(local_file)
 
-            if not files_to_upload:
-                return result
+            context = skyvern_context.current()
+            session_id = browser_session_id or (context.browser_session_id if context else None)
+            storage_org_id = organization_id or workflow_run_context.organization_id
+            if (
+                direct_download is None
+                and session_id
+                and storage_org_id
+                and await self._uses_cell_downloads(
+                    workflow_run_id=workflow_run_id,
+                    organization_id=storage_org_id,
+                    session_id=session_id,
+                    allow_local_fallback=bool(files_to_upload),
+                    download_binding=workflow_run_context.browser_session_download_binding,
+                )
+            ):
+                producing_block = await app.DATABASE.observer.get_workflow_run_block(
+                    workflow_run_block_id, storage_org_id
+                )
+                if producing_block.workflow_run_id != workflow_run_id or producing_block.task_id is None:
+                    raise ValueError("Could not establish the task that produced the browser cell download")
+                await self._append_cell_downloads(
+                    files_to_upload,
+                    run_dir=Path(download_files_path),
+                    run_id=run_download_id,
+                    organization_id=storage_org_id,
+                    browser_session_id=session_id,
+                    attempt_started_at=attempt_started_at,
+                    task_id=producing_block.task_id,
+                )
+                if not files_to_upload:
+                    raise ValueError("No registered browser cell downloads from this block were available for delivery")
 
-            if not (self.prompt and self.prompt.strip()):
+            if files_to_upload and not (self.prompt and self.prompt.strip()):
                 # Automatic delivery sends each PDF content once; a prompt's explicit selection keeps duplicates.
                 scoped_files = files_to_upload
                 files_to_upload = await run_stoppable_comparison(lambda stop: unique_pdf_paths(scoped_files, stop))
+
+            if not files_to_upload:
+                return result
             if len(files_to_upload) > max_file_count:
                 raise ValueError(f"Too many scoped downloaded files to upload. Max: {max_file_count}")
 
@@ -22170,6 +22379,7 @@ BlockSubclasses = Union[
     DataExportBlock,
     TerminateBlock,
     AgentStepBlock,
+    ComputerUseBlock,
 ]
 BlockTypeVar = Annotated[BlockSubclasses, Field(discriminator="block_type")]
 

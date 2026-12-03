@@ -83,6 +83,7 @@ ARTIFACT_URL_EXPIRY_SECONDS_MAX = 7 * 24 * 60 * 60  # 7 days
 _ARTIFACT_CONTENT_PATH_TEMPLATE = "/v1/artifacts/{artifact_id}/content"
 _ARTIFACT_CONTENT_PATH_RE = re.compile(r"^/v1/artifacts/(?P<artifact_id>[^/]+)/content$")
 S3_DOWNLOAD_FALLBACK_PREFIX = "s3-download-"
+S3_SESSION_FALLBACK_PREFIX = "s3-session-"
 _S3_DOWNLOAD_FALLBACK_KEY_INFO = b"skyvern.artifact-content.s3-download-fallback.v1"
 _S3_DOWNLOAD_FALLBACK_NONCE_BYTES = 12
 
@@ -94,10 +95,17 @@ class ParsedArtifactContentUrl(NamedTuple):
     sig: str | None
 
 
-class S3DownloadFallback(NamedTuple):
+class S3ArtifactFallback(NamedTuple):
+    bucket: str
     key: str
     organization_id: str
     filename: str
+    artifact_type: ArtifactType
+    browser_session_id: str | None = None
+
+    @property
+    def run_id(self) -> str | None:
+        return self.key.split("/", 4)[3] if self.browser_session_id is None else None
 
 
 def _s3_download_fallback_cipher(secret: bytes) -> AESGCM:
@@ -110,23 +118,28 @@ def _s3_download_fallback_cipher(secret: bytes) -> AESGCM:
     return AESGCM(key)
 
 
-def sign_s3_download_fallback_url(
+def sign_s3_artifact_fallback_url(
     base_url: str,
     *,
-    bucket: str,
-    key: str,
-    filename: str,
+    fallback: S3ArtifactFallback,
     keyring: "ArtifactHmacKeyring",
     expiry_seconds: int,
 ) -> str:
     kid = keyring.current_kid
     secret = keyring.get_secret_bytes(kid)
     if secret is None:
-        raise ValueError("No current key for standalone download fallback")
-    payload = json.dumps([bucket, key, filename], separators=(",", ":"), ensure_ascii=False).encode()
+        raise ValueError("No current key for S3 artifact fallback")
+    payload = json.dumps(
+        [fallback.bucket, fallback.key, fallback.filename], separators=(",", ":"), ensure_ascii=False
+    ).encode()
     nonce = os.urandom(_S3_DOWNLOAD_FALLBACK_NONCE_BYTES)
     ciphertext = _s3_download_fallback_cipher(secret).encrypt(nonce, payload, kid.encode())
-    artifact_id = S3_DOWNLOAD_FALLBACK_PREFIX + base64.urlsafe_b64encode(nonce + ciphertext).rstrip(b"=").decode()
+    encoded = base64.urlsafe_b64encode(nonce + ciphertext).rstrip(b"=").decode()
+    if fallback.browser_session_id:
+        encoded_kid = base64.urlsafe_b64encode(kid.encode()).rstrip(b"=").decode()
+        artifact_id = f"{S3_SESSION_FALLBACK_PREFIX}{encoded_kid}.{encoded}"
+    else:
+        artifact_id = f"{S3_DOWNLOAD_FALLBACK_PREFIX}{encoded}"
     return sign_artifact_url(
         base_url,
         artifact_id,
@@ -135,16 +148,69 @@ def sign_s3_download_fallback_url(
     )
 
 
-def decode_s3_download_fallback(
-    artifact_id: str, *, bucket: str, environment: str, kid: str, keyring: "ArtifactHmacKeyring"
-) -> S3DownloadFallback | None:
-    if not artifact_id.startswith(S3_DOWNLOAD_FALLBACK_PREFIX):
+def scoped_s3_artifact_fallback(
+    *,
+    bucket: str,
+    key: str,
+    filename: str,
+    uploads_bucket: str,
+    artifacts_bucket: str,
+    environment: str,
+) -> S3ArtifactFallback | None:
+    parts = key.split("/")
+    if (
+        any(part in {"", ".", ".."} for part in parts)
+        or any(ord(char) < 32 or ord(char) == 127 for char in key)
+        or "\\" in key
+        or key.endswith(BROWSER_DOWNLOADING_SUFFIX)
+    ):
         return None
-    secret = keyring.get_secret_bytes(kid)
-    if secret is None:
+    if bucket == uploads_bucket and len(parts) >= 5 and parts[:2] == [DOWNLOAD_FILE_PREFIX, environment]:
+        return S3ArtifactFallback(bucket, key, parts[2], filename, ArtifactType.DOWNLOAD)
+    if (
+        bucket != artifacts_bucket
+        or len(parts) < 7
+        or parts[:2] != ["v1", environment]
+        or parts[3] != "browser_sessions"
+    ):
         return None
-    encoded = artifact_id.removeprefix(S3_DOWNLOAD_FALLBACK_PREFIX)
+    if parts[5] == "downloads":
+        artifact_type = ArtifactType.DOWNLOAD
+    elif parts[5] == "videos" and parts[-1].lower().endswith((".mp4", ".webm")):
+        artifact_type = ArtifactType.RECORDING
+    else:
+        return None
+    return S3ArtifactFallback(bucket, key, parts[2], filename, artifact_type, parts[4])
+
+
+def decode_s3_artifact_fallback(
+    artifact_id: str,
+    *,
+    uploads_bucket: str,
+    artifacts_bucket: str,
+    environment: str,
+    kid: str | None = None,
+    keyring: "ArtifactHmacKeyring",
+) -> S3ArtifactFallback | None:
+    is_session = artifact_id.startswith(S3_SESSION_FALLBACK_PREFIX)
     try:
+        if is_session:
+            encoded_kid, separator, encoded = artifact_id.removeprefix(S3_SESSION_FALLBACK_PREFIX).partition(".")
+            if not separator:
+                return None
+            embedded_kid = base64.b64decode(
+                encoded_kid + "=" * (-len(encoded_kid) % 4), altchars=b"-_", validate=True
+            ).decode()
+            if kid is not None and kid != embedded_kid:
+                return None
+            kid = embedded_kid
+        elif artifact_id.startswith(S3_DOWNLOAD_FALLBACK_PREFIX):
+            encoded = artifact_id.removeprefix(S3_DOWNLOAD_FALLBACK_PREFIX)
+        else:
+            return None
+        secret = keyring.get_secret_bytes(kid) if kid is not None else None
+        if secret is None or kid is None:
+            return None
         sealed = base64.b64decode(encoded + "=" * (-len(encoded) % 4), altchars=b"-_", validate=True)
         nonce = sealed[:_S3_DOWNLOAD_FALLBACK_NONCE_BYTES]
         ciphertext = sealed[_S3_DOWNLOAD_FALLBACK_NONCE_BYTES:]
@@ -153,18 +219,16 @@ def decode_s3_download_fallback(
         return None
     if not isinstance(payload, list) or len(payload) != 3 or not all(isinstance(item, str) for item in payload):
         return None
-    download_bucket, key, filename = payload
-    if download_bucket != bucket or not key.startswith(f"{DOWNLOAD_FILE_PREFIX}/{environment}/"):
-        return None
-    parts = key.split("/")
-    if (
-        len(parts) < 5
-        or any(part in {"", ".", ".."} for part in parts)
-        or any(ord(char) < 32 for char in key)
-        or key.endswith(BROWSER_DOWNLOADING_SUFFIX)
-    ):
-        return None
-    return S3DownloadFallback(key=key, organization_id=parts[2], filename=filename)
+    bucket, key, filename = payload
+    fallback = scoped_s3_artifact_fallback(
+        bucket=bucket,
+        key=key,
+        filename=filename,
+        uploads_bucket=uploads_bucket,
+        artifacts_bucket=artifacts_bucket,
+        environment=environment,
+    )
+    return fallback if fallback is not None and bool(fallback.browser_session_id) == is_session else None
 
 
 def parse_artifact_content_url(url: str, base_url: str) -> ParsedArtifactContentUrl | None:
@@ -331,7 +395,7 @@ def verify_artifact_signature(
     except ValueError:
         return False
 
-    if expiry_ts < int(time.time()):
+    if expiry_ts < int(time.time()) or not sig.isascii():
         return False
 
     secret_bytes = keyring.get_secret_bytes(kid)

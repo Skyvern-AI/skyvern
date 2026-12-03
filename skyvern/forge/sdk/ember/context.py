@@ -1298,6 +1298,7 @@ class AgentResult:
     # The turn took over another turn's stored candidate and authored nothing since, so it has no turn-end write.
     proposal_adopted: bool = False
     proposal_workflow_run_id: str | None = None
+    proposal_canvas_rename: tuple[str, str] | None = None
     # The version a run card saved this turn: the turn's rollback target, and it rules out an auto-accept commit.
     run_card_saved_workflow: Workflow | None = None
     code_artifact_metadata: dict[str, dict[str, Any]] | None = None
@@ -1618,6 +1619,8 @@ class EmberContext(AgentContext):
     kept_note_labels: dict[str, dict[str, str]] = field(default_factory=dict)
     # The pending proposal when only a canvas edit kept it from being restored this turn.
     canvas_rejected_proposal_yaml: str | None = None
+    # (proposal title, canvas title) when the user renamed the canvas without saving while a proposal was pending.
+    proposal_canvas_rename: tuple[str, str] | None = None
     # Blocks whose notes in that proposal differ from the saved notes this turn reads.
     unrestored_proposal_note_labels: list[str] = field(default_factory=list)
     # A single in-process writer at a time; the row-level CAS below this lock is the

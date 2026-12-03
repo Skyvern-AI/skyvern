@@ -27,6 +27,7 @@ from skyvern.utils.url_validators import (
     SAFE_REDIRECT_STATUS_CODES,
     redact_url_for_display,
     resolve_fetch_host_ips,
+    validate_fetch_host_header,
     validate_fetch_url_with_resolved_ips,
     validate_redirect_url_with_resolved_ips,
 )
@@ -363,6 +364,7 @@ async def aiohttp_request(
         Tuple of (status_code, response_headers, response_body)
         where response_body can be dict (for JSON) or str (for text)
     """
+    validate_fetch_host_header(headers)
     resolver = SSRFGuardedResolver()
     if proxy:
         resolver.trust_proxy_url(proxy)

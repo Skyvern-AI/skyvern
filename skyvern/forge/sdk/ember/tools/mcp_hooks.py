@@ -109,7 +109,14 @@ from skyvern.forge.sdk.workflow.models.workflow import WorkflowRunStatus
 from skyvern.forge.sdk.workflow.reached_download_target import download_claim_helper_contract
 from skyvern.forge.sdk.workflow.schedules import MIN_SCHEDULE_INTERVAL_SECONDS
 from skyvern.forge.sdk.workflow.web_search import WEB_SEARCH_HELPER_CONTRACT
-from skyvern.forge.sdk.workflow.web_search_client import SearchProvider, SearchResponse, SearchResult
+from skyvern.forge.sdk.workflow.web_search_client import (
+    KnowledgeGraph,
+    LocalResult,
+    SearchProvider,
+    SearchResponse,
+    SearchResult,
+    ShoppingResult,
+)
 from skyvern.schemas.workflows import (
     AGENT_STEP_BLOCK_SUMMARY,
     BLOCK_IMAGE_FIELDS,
@@ -516,7 +523,7 @@ async def _block_schema_pre_hook_result(
     return {
         "ok": False,
         "error": (
-            f"Block type {block_type!r} is not available in the workflow copilot. "
+            f"Block type {block_type!r} is not available in Ember. "
             f"{_render_block_policy_detail(normalized, policy)} {_ember_banned_block_alternatives(ctx)}"
         ),
     }
@@ -710,12 +717,19 @@ _WEB_SEARCH_BLOCK_OUTPUT: dict[str, JsonValue] = {
         "provider": f"the provider that answered, one of {list(get_args(SearchProvider))}",
         "results": {"item_keys": list(SearchResult.__annotations__)},
         "total_count": "number of items in results",
+        "local_results": {"item_keys": list(LocalResult.__annotations__)},
+        "knowledge_graph": {"keys": list(KnowledgeGraph.__annotations__)},
+        "shopping_results": {"item_keys": list(ShoppingResult.__annotations__)},
         "prompt_output": (
             "null when the block has neither prompt nor json_schema; the json_schema-shaped answer when "
             "json_schema is set; the prompt's plain answer when prompt is set without json_schema"
         ),
-        "raw_response": {"pages": "the provider's unprocessed response pages"},
     },
+    "page_facts": (
+        "local_results, knowledge_graph and shopping_results come from Google's first page, and are [], null "
+        "and [] for an Exa search or a query with a single site:domain or site:domain/path filter and no "
+        "quotation marks, parentheses, | or OR; a missing value inside them is null"
+    ),
     "when_not_completed": (
         "the same fields plus status, failure_reason, errors and failure_category, and available_keys "
         "or render_failure when the failure produced them"
@@ -971,6 +985,14 @@ async def _get_workflow_knowledge_post_hook(
             choosing["content"] = f"{_AGENT_STEP_CHOOSING_ENTRY}\n\n{choosing['content']}"
         if capability.code_blocks and capability.agent_blocks:
             choosing["content"] = f"{AUTHORING_FAMILY_GUIDANCE}\n\n{choosing['content']}"
+    if capability.code_blocks and capability.agent_blocks:
+        for block_type, summary in AGENT_FAMILY_BLOCK_SUMMARIES.items():
+            topic = sections.get(f"{block_type}_block")
+            if isinstance(topic, dict) and isinstance(topic.get("content"), str):
+                sections[f"{block_type}_block"] = {
+                    **topic,
+                    "content": f"`{block_type}` is a Browser Task block: {summary}.\n\n{topic['content']}",
+                }
     if not ember_sees_notes(ctx):
         sections.pop(NOTES_KNOWLEDGE_TOPIC, None)
     return result

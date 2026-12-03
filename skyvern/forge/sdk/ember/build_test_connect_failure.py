@@ -12,6 +12,7 @@ BuildTestConnectFailureState = Literal[
     "occupied",
     "billing_credit_admission_refusal",
     "fixed_ip_incompatible",
+    "browser_requirement_unavailable",
     "saved_profile_unresolved",
     "saved_profile_not_applied",
     "unsaved_browser_profile_pick",
@@ -20,6 +21,7 @@ BuildTestConnectFailureState = Literal[
 _NO_RETRY_STATES = (
     "billing_credit_admission_refusal",
     "fixed_ip_incompatible",
+    "browser_requirement_unavailable",
     "saved_profile_unresolved",
     "saved_profile_not_applied",
     "unsaved_browser_profile_pick",
@@ -95,6 +97,8 @@ def build_test_connect_failure_sentence(failure: BuildTestConnectFailure) -> str
             "Build test did not start. The selected browser infrastructure cannot use the requested fixed IP "
             "with these browser settings."
         )
+    if failure.state == "browser_requirement_unavailable":
+        return f"Build test did not start: no available browser can start a session with {failure.diagnostic}."
     if failure.state == "saved_profile_unresolved":
         return (
             "Build test did not start: looking up the saved browser profile this workflow would load failed with "
@@ -113,7 +117,7 @@ def build_test_connect_failure_sentence(failure: BuildTestConnectFailure) -> str
         )
     if failure.state == "browser_start_capacity":
         return (
-            f"No browser session started: {failure.starting_sessions} Copilot browser sessions are already starting "
+            f"No browser session started: {failure.starting_sessions} Ember browser sessions are already starting "
             f"for this organization, which is its limit of {failure.max_starting_sessions}. The capacity check "
             f"suggests retrying after {failure.retry_after_seconds} seconds."
         )

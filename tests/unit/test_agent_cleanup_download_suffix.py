@@ -6,7 +6,7 @@ import io
 import os
 import time
 import zipfile
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -35,6 +35,8 @@ from skyvern.webeye.actions.handler import _download_target_path
 from skyvern.webeye.actions.models import DetailedAgentStepOutput
 from skyvern.webeye.actions.responses import ActionSuccess
 from skyvern.webeye.cdp_download_interceptor import ORIGINAL_FILENAME_MARKER, CDPDownloadInterceptor
+from skyvern.webeye.navigation import StartUrlSiteError
+from tests.unit import helpers as unit_helpers
 from tests.unit._fingerprint_expectations import expected_fingerprint
 from tests.unit.conftest import settle_or_fail
 from tests.unit.helpers import ParkedOperation, register_download, start_pooled_operation, stop_pooled_operations
@@ -63,7 +65,7 @@ def _make_task(
     *,
     task_id: str = "task-1",
     organization_id: str = "org-1",
-    workflow_run_id: str = "wr-1",
+    workflow_run_id: str | None = "wr-1",
 ) -> MagicMock:
     task = MagicMock()
     task.task_id = task_id
@@ -887,17 +889,78 @@ async def test_complete_on_download_ignores_unsolicited_download_failures() -> N
 
 
 @pytest.mark.asyncio
-async def test_cleanup_task_settles_browser_download_before_finalize_and_save(tmp_path) -> None:
+@pytest.mark.parametrize(
+    "case",
+    [
+        "legacy_suffix",
+        "late_saved",
+        "prior_block",
+        "prior_partial",
+        "unregistered",
+        "prior_session_partial",
+        "late_session",
+        "standalone_saved",
+        "standalone_unregistered",
+        "standalone_prior_execution",
+        "earlier_action_only",
+        "earlier_action_then_late_save",
+        "earlier_classic_only",
+        "earlier_classic_then_late_save",
+        "earlier_classic_suffix_only",
+        "earlier_classic_suffix_then_late_save",
+    ],
+)
+async def test_cleanup_task_settles_browser_download_before_finalize_and_save(tmp_path: Path, case: str) -> None:
     agent = ForgeAgent()
-    task = _make_task()
+    standalone = case.startswith("standalone_")
+    task = _make_task(workflow_run_id=None if standalone else "wr-1")
     last_step = MagicMock(step_id="step-1")
     release = asyncio.Event()
     handler_published = asyncio.Event()
     interceptor = MagicMock()
+    registered: list[SimpleNamespace] = []
+    local_file = tmp_path / "report.csv"
+    report = "order,total\n1,10\n"
+
+    def local_receipt(file: Path) -> SimpleNamespace:
+        return SimpleNamespace(uri=managed_file_uri(tmp_path / "storage" / file.name))
+
+    session_uri = "s3://downloads/session/report.csv"
+    in_session = case in ("prior_session_partial", "late_session")
+    earlier_action = case.startswith("earlier_")
+    classic = case.startswith("earlier_classic_")
+    suffix = "export-{{original_filename}}" if "_suffix_" in case else None
+    scope = None
+    if classic:
+        scope = SkyvernContext(task_id=task.task_id, workflow_run_id=task.workflow_run_id)
+        scope.download_completed_task_ids.add(task.task_id)
+    late_after_earlier = case.endswith("_then_late_save")
+    earlier_file = tmp_path / "earlier.csv"
+    if earlier_action:
+        earlier_file.write_text("prior receipt")
+        registered.append(local_receipt(earlier_file))
+    if case != "legacy_suffix":
+        task.status = TaskStatus.failed
+        task.finished_at = datetime.now(UTC)
+        task.failure_reason = "The browser action failed."
+        task.errors = []
+    if standalone:
+        # Linux stamps file mtimes from a coarse clock that can trail datetime.now() by a timer tick.
+        task.started_at = task.finished_at - timedelta(minutes=1)
+    if case == "prior_block":
+        local_file.write_text(report)
+    baseline = {
+        "prior_block": [str(local_file)],
+        "prior_partial": [f"{local_file}.crdownload"],
+        "prior_session_partial": [f"{session_uri}.crdownload"],
+    }.get(case, [])
+    task.browser_session_id = "pbs_test" if in_session else None
 
     class _Settle:
         async def __aenter__(self) -> None:
             await release.wait()
+            if late_after_earlier or case in ("late_saved", "prior_partial", "unregistered"):
+                local_file.write_text(report)
             handler_published.set()
 
         async def __aexit__(self, *args: object) -> None:
@@ -905,40 +968,85 @@ async def test_cleanup_task_settles_browser_download_before_finalize_and_save(tm
 
     interceptor.settle_browser_downloads.return_value = _Settle()
     browser_context = MagicMock()
-    browser_context._skyvern_cdp_download_interceptor = interceptor
+    browser_context._skyvern_cdp_download_interceptor = None if standalone else interceptor
     browser_state = MagicMock(browser_context=browser_context)
 
-    async def finalize_side_effect(*args: object, **kwargs: object) -> list[str]:
+    real_finalize = agent._finalize_downloaded_files_for_task
+
+    async def finalize_side_effect(*args, **kwargs) -> list[str]:
         assert handler_published.is_set()
-        return ["final.txt"]
+        return await real_finalize(*args, **kwargs) if suffix else ["final.txt"]
 
     async def save_side_effect(**kwargs: object) -> None:
+        if standalone:
+            assert kwargs["run_id"] == task.task_id
+            local_file.write_text(report)
+            if case == "standalone_prior_execution":
+                os.utime(local_file, (0, 0))
+            handler_published.set()
         assert handler_published.is_set()
+        if suffix:
+            registered.extend(local_receipt(file) for file in tmp_path.glob("export-*.csv"))
+            assert not earlier_file.exists() and any(tmp_path.glob("export-*earlier*.csv"))
+        elif local_file.is_file() and case not in ("unregistered", "standalone_unregistered"):
+            registered.append(local_receipt(local_file))
+        if in_session:
+            registered.append(SimpleNamespace(uri=session_uri))
+
+    async def listed(*, run_id: str, **kwargs: object) -> list[SimpleNamespace]:
+        return list(registered) if run_id == (task.workflow_run_id or task.task_id) else []
 
     with (
         patch("skyvern.forge.agent.analytics.capture"),
-        patch("skyvern.forge.agent.skyvern_context.current", return_value=None),
+        patch("skyvern.forge.agent.skyvern_context.current", return_value=scope),
+        patch("skyvern.forge.agent.get_path_for_workflow_download_directory", return_value=tmp_path),
+        patch("skyvern.forge.agent.get_download_retry_started_at", AsyncMock(return_value=None)),
         patch.object(agent, "_finalize_downloaded_files_for_task", AsyncMock(side_effect=finalize_side_effect)),
+        patch.object(agent, "cleanup_browser_and_create_artifacts", AsyncMock(return_value=None)),
+        patch("skyvern.forge.agent.annotate_failed_task", AsyncMock(return_value=task)),
+        patch("skyvern.forge.agent.uploaded_file_service.delete_files_attached_to_run", AsyncMock()),
         patch("skyvern.forge.agent.app") as mock_app,
     ):
-        mock_app.DATABASE.tasks.get_task = AsyncMock(return_value=task)
+        mock_app.DATABASE.tasks = unit_helpers.InMemoryTaskStepRepo(task=task)
+        output = AgentStepOutput(
+            target_site_failure_status=504,
+            target_site_download_baseline=[hashlib.sha256(str(earlier_file).encode()).hexdigest()] if classic else None,
+        )
+        assert "target_site_download_baseline" not in output.model_dump()
+        stored = AgentStepOutput.model_validate(output.to_database_output())
+        outputs = [stored, AgentStepOutput()] if classic else [stored]
+        steps = [SimpleNamespace(status=StepStatus.failed, created_by=None, output=row) for row in outputs]
+        mock_app.DATABASE.tasks.get_task_steps = AsyncMock(return_value=steps)
+        mock_app.DATABASE.artifacts.list_artifacts_for_run_by_type = AsyncMock(side_effect=listed)
         mock_app.BROWSER_MANAGER.get_for_task.return_value = browser_state
+        mock_app.ARTIFACT_MANAGER.wait_for_upload_aiotasks = AsyncMock()
         mock_app.STORAGE.save_downloaded_files = AsyncMock(side_effect=save_side_effect)
+        mock_app.STORAGE.list_downloaded_files_in_browser_session = AsyncMock(
+            side_effect=lambda **_: [receipt.uri for receipt in registered if receipt.uri == session_uri]
+        )
         cleanup = asyncio.create_task(
             agent.clean_up_task(
                 task,
                 last_step=last_step,
                 need_final_screenshot=False,
-                download_suffix="req-123",
-                list_files_before=[],
+                need_call_webhook=False,
+                download_suffix="req-123" if case == "legacy_suffix" else suffix,
+                list_files_before=baseline,
+                target_site_download_baseline=(str(earlier_file),) if earlier_action and not classic else None,
             )
         )
-        await asyncio.sleep(0)
-        assert not cleanup.done()
+        if not standalone:
+            await asyncio.sleep(0)
+            assert not cleanup.done()
         release.set()
-        await asyncio.wait_for(cleanup, timeout=2)
+        result = await asyncio.wait_for(cleanup, timeout=2)
 
-    interceptor.settle_browser_downloads.assert_called_once_with()
+    if not standalone:
+        interceptor.settle_browser_downloads.assert_called_once_with()
+    if case != "legacy_suffix":
+        saved = late_after_earlier or case in ("late_saved", "late_session", "standalone_saved")
+        expected = [] if saved else ["TARGET_SITE_ERROR"]
+        assert [row["error_code"] for row in result.errors] == expected
 
 
 @pytest.mark.asyncio
@@ -1287,6 +1395,7 @@ async def test_execute_step_complete_on_download_verifies_a_saved_file_behind_a_
 @pytest.mark.asyncio
 async def test_execute_step_reuses_initial_download_baseline_across_recursive_steps(tmp_path) -> None:
     agent = ForgeAgent()
+    startup = StartUrlSiteError(504, AsyncMock(), lambda: False)
     download_dir = tmp_path / "downloads"
     download_dir.mkdir()
 
@@ -1329,6 +1438,7 @@ async def test_execute_step_reuses_initial_download_baseline_across_recursive_st
     context = SkyvernContext(task_id=task.task_id, download_suffix=task_block.download_suffix)
 
     async def agent_step_side_effect(*args, **kwargs):
+        assert kwargs["start_url_site_error"] is startup
         current_step = args[1]
         if current_step.step_id == "step-1":
             _download_target_path(download_dir, "report.pdf").write_bytes(_VALID_TEST_PDF)
@@ -1409,6 +1519,7 @@ async def test_execute_step_reuses_initial_download_baseline_across_recursive_st
             close_browser_on_completion=True,
             complete_verification=True,
             engine=RunEngine.skyvern_v1,
+            start_url_site_error=startup,
         )
 
     assert (download_dir / "Fund_report.pdf").exists()

@@ -2332,6 +2332,7 @@ def _make_agent_result(
         result.proposal_revision = ctx.proposal_revision
         result.proposal_adopted = ctx.proposal_adopted
         result.proposal_workflow_run_id = ctx.proposal_workflow_run_id
+        result.proposal_canvas_rename = ctx.proposal_canvas_rename
         result.clear_persisted_completion_contract = ctx.clear_persisted_completion_contract
         result.work_plan = ctx.work_plan if ctx.work_plan is None else list(ctx.work_plan)
         if ctx.eval_mode == EmberEvalMode.BROWSER_ABLATION:
@@ -3359,7 +3360,7 @@ def _recorded_failure_reply(
         if saved:
             return f"I couldn't verify the saved workflow: {reason}.{status_sentence}"
         return f"I built {block_phrase}, but I couldn't verify it: {reason}.{status_sentence}"
-    return f"I couldn't finish the Copilot turn: {reason}.{status_sentence}"
+    return f"I couldn't finish the Ember turn: {reason}.{status_sentence}"
 
 
 def _build_wip_exit_result(
@@ -4743,15 +4744,15 @@ def _build_request_policy_clarification_result(
 
 
 PENDING_PROPOSAL_TEST_NOT_RESTORED_REPLY = (
-    "Nothing was run: the pending Copilot proposal changed before this test started, so it would not have "
+    "Nothing was run: the pending Ember proposal changed before this test started, so it would not have "
     "run the proposal as offered. Reload and test the current proposal."
 )
 ACCOUNT_PICK_PROPOSAL_CHANGED_REPLY = (
-    "Nothing was run: the pending Copilot proposal changed after the account picker was shown. "
+    "Nothing was run: the pending Ember proposal changed after the account picker was shown. "
     "Test the current proposal again."
 )
 PICKED_ACCOUNT_NOT_ACTIVE_REPLY = (
-    "Nothing was run: Copilot could not confirm the account you picked is an active connection this test can use. "
+    "Nothing was run: Ember could not confirm the account you picked is an active connection this test can use. "
     "Pick it again, or reconnect it on the Integrations page if it was disconnected."
 )
 
@@ -5193,6 +5194,7 @@ async def run_ember_agent(
     persisted_workflow_yaml: str | None = None,
     saved_workflow: Workflow | None = None,
     opening_workflow_title: str | None = None,
+    proposal_canvas_rename: tuple[str, str] | None = None,
     prior_executed_block_fingerprints: dict[str, set[str]] | None = None,
     eval_capture_case_id: str | None = None,
     eval_mode: EmberEvalMode | None = None,
@@ -5249,6 +5251,7 @@ async def run_ember_agent(
                     persisted_workflow_yaml=persisted_workflow_yaml,
                     saved_workflow=saved_workflow,
                     opening_workflow_title=opening_workflow_title,
+                    proposal_canvas_rename=proposal_canvas_rename,
                     prior_executed_block_fingerprints=prior_executed_block_fingerprints,
                     eval_capture_case_id=eval_capture_case_id,
                     eval_mode=eval_mode,
@@ -5399,6 +5402,7 @@ async def _run_ember_turn_impl(
     persisted_workflow_yaml: str | None = None,
     saved_workflow: Workflow | None = None,
     opening_workflow_title: str | None = None,
+    proposal_canvas_rename: tuple[str, str] | None = None,
     prior_executed_block_fingerprints: dict[str, set[str]] | None = None,
     eval_capture_case_id: str | None = None,
     eval_mode: EmberEvalMode | None = None,
@@ -5436,7 +5440,7 @@ async def _run_ember_turn_impl(
                 workflow_permanent_id=chat_request.workflow_permanent_id,
             )
             missing_sdk_reply = (
-                "Copilot backend is missing the OpenAI Agents SDK dependency. "
+                "Ember backend is missing the OpenAI Agents SDK dependency. "
                 "Rebuild or redeploy the backend image so `openai-agents` is installed."
             )
             # ctx isn't constructed yet at this exit (deploy-state check fires
@@ -5475,6 +5479,7 @@ async def _run_ember_turn_impl(
         saved_workflow=saved_workflow,
         private_workflow_settings=private_workflow_settings or {},
         opening_workflow_title=opening_workflow_title,
+        proposal_canvas_rename=proposal_canvas_rename,
         api_key=api_key,
         user_message=chat_request.message,
         workflow_copilot_chat_id=chat_request.workflow_copilot_chat_id,

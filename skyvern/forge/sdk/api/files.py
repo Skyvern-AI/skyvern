@@ -60,6 +60,7 @@ from skyvern.utils.url_validators import (
     MAX_SAFE_REDIRECTS,
     SAFE_REDIRECT_STATUS_CODES,
     encode_url,
+    validate_fetch_host_header,
 )
 
 if TYPE_CHECKING:
@@ -430,6 +431,7 @@ async def fetch_file_bytes(
 
     check_active = check_active or (lambda: None)
     check_active()
+    validate_fetch_host_header(headers)
     resolver = SSRFGuardedResolver()
     current_url = await validate_and_pin_fetch_url(url, resolver)
     check_active()
@@ -764,6 +766,7 @@ async def download_file(
             LOG.info("Downloading file from local file system", url=url)
             return local_path
 
+        validate_fetch_host_header(headers)
         resolver = SSRFGuardedResolver()
         current_url = await validate_and_pin_fetch_url(url, resolver)
         if canonicalize_origin(current_url) is None:
@@ -1539,10 +1542,10 @@ def sanitize_filename(filename: str) -> str:
     return "".join(c for c in filename if c.isalnum() or c in ["-", "_", ".", "%", " "])
 
 
-def guess_extension_from_file(file_path: str | Path) -> str:
+def guess_extension_from_file(file_path: str | Path | bytes) -> str:
     """Infer a file's extension (with leading dot) from its magic bytes, or "" if unreadable/unknown."""
     try:
-        kind = filetype.guess(str(file_path))
+        kind = filetype.guess(file_path if isinstance(file_path, bytes) else str(file_path))
     except OSError:
         return ""
     return f".{kind.extension}" if kind else ""

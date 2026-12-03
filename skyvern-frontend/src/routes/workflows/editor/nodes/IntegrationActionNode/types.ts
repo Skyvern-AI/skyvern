@@ -9,6 +9,7 @@ export type JsonSchema = {
   enum?: unknown[];
   format?: string;
   default?: unknown;
+  examples?: unknown[];
   const?: unknown;
   anyOf?: JsonSchema[];
   $ref?: string;
@@ -23,6 +24,7 @@ export type IntegrationActionSpec = {
   name: string;
   description: string;
   inputs: JsonSchema;
+  outputs?: JsonSchema;
   needs?: string[];
   acts?: boolean;
   credentialBackends?: CredentialBackend[];
@@ -33,6 +35,41 @@ export function isGenericActionAvailable(
   action: IntegrationActionSpec,
 ): boolean {
   return action.inputs.properties?.credential_source?.const !== "nango";
+}
+
+const BUILT_IN_BLOCKS = {
+  send_email: "sendEmail",
+  email_inbox: "emailInbox",
+  file_download: "fileDownload",
+  file_upload: "fileUpload",
+  google_sheets_read: "googleSheetsRead",
+  google_sheets_write: "googleSheetsWrite",
+  powerbi_query: "powerBIQuery",
+} as const;
+
+// An action that one of our blocks runs is added as that block, preset with the
+// action's pinned inputs, so the library's app rows and block rows open one editor.
+export function builtInBlockFor(action: IntegrationActionSpec) {
+  const blockType = action.runsVia?.startsWith("block:")
+    ? action.runsVia.slice("block:".length)
+    : "";
+  if (!Object.prototype.hasOwnProperty.call(BUILT_IN_BLOCKS, blockType)) {
+    return null;
+  }
+  const key = blockType as keyof typeof BUILT_IN_BLOCKS;
+  const pinned = Object.entries(action.inputs.properties ?? {}).filter(
+    ([, schema]) => schema.const !== undefined,
+  );
+  return {
+    blockType: key,
+    nodeType: BUILT_IN_BLOCKS[key],
+    data: Object.fromEntries(
+      pinned.map(([field, schema]) => [
+        field.replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase()),
+        schema.const,
+      ]),
+    ),
+  };
 }
 
 export type IntegrationCatalogEntryWithActions = IntegrationCatalogEntry & {

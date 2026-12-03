@@ -135,7 +135,11 @@ from skyvern.forge.sdk.api.llm.api_handler_factory import (
 from skyvern.forge.sdk.api.llm.exceptions import BaseLLMError, LLMProviderError
 from skyvern.forge.sdk.api.llm.schema_validator import extraction_shape_matches, validate_and_fill_extraction_result
 from skyvern.forge.sdk.api.llm.utils import llm_response_log_metadata
-from skyvern.forge.sdk.artifact.storage.base import get_download_retry_started_at, is_file_from_retry_attempt
+from skyvern.forge.sdk.artifact.storage.base import (
+    get_download_retry_started_at,
+    is_file_from_retry_attempt,
+    scope_session_downloads,
+)
 from skyvern.forge.sdk.artifact.storage.unique_pdfs import starts_like_pdf
 from skyvern.forge.sdk.browser_action_preflight import preflight_action, preflight_derived_action
 from skyvern.forge.sdk.cache import extraction_cache, extraction_shadow
@@ -259,11 +263,13 @@ from skyvern.webeye.dom_inspection import (
 )
 from skyvern.webeye.main_world_eval import evaluate_in_main_world
 from skyvern.webeye.navigation import (
+    ClickedPopupNavigation,
     clear_task_nav_error_code,
+    read_download_navigation_target,
     record_task_nav_error_code,
     revalidate_redirect_chain,
 )
-from skyvern.webeye.real_browser_state import is_external_browser_state
+from skyvern.webeye.real_browser_state import RealBrowserState, is_external_browser_state
 from skyvern.webeye.scraper.scraped_page import (
     CleanupElementTreeFunc,
     ElementTreeBuilder,
@@ -1756,6 +1762,9 @@ otp_single_dispatch: ContextVar[bool] = ContextVar("otp_single_dispatch", defaul
 # What such an action did to the page: "dispatched" once the click or key press returned, "unknown" from the
 # first await that may reach the page until then, None when it is known not to have reached the page.
 otp_dispatch_effect: ContextVar[str | None] = ContextVar("otp_dispatch_effect", default=None)
+# When set, a successful click returns its own result, and a list it opens stays open for an explicit later
+# action instead of entering the sequential dropdown selection.
+single_target_click: ContextVar[bool] = ContextVar("single_target_click", default=False)
 
 
 def _suppress_redundant_desired_click() -> list[ActionResult]:
@@ -4741,12 +4750,15 @@ class ScopedXhrDownloadCapture:
 
     Automatically attaches to new pages opened during the action window
     (e.g. target="_blank" links) so XHR responses on child tabs are captured.
+
+    Without a download directory, listens only for the click's bound document
+    request on the acting page.
     """
 
     def __init__(
         self,
         page: Page,
-        download_dir: Path,
+        download_dir: Path | None,
         timeout_seconds: float = BROWSER_DOWNLOAD_TIMEOUT,
         monotonic: Callable[[], float] = time.monotonic,
         target_frame: Page | Frame | None = None,
@@ -4767,6 +4779,14 @@ class ScopedXhrDownloadCapture:
         # frame is attributable without initiator instrumentation.
         self._observed_download_failure_status: int | None = None
         self._attributed_download_failure_status: int | None = None
+        self.download_navigation_target: tuple[Frame | None, str, str] | None = None
+        self._clicked_popup: ClickedPopupNavigation | None = None
+        self._latest_target_request: Request | None = None
+        self._latest_main_document_request: Request | None = None
+        self.target_site_failure_status: int | None = None
+        self._target_started = asyncio.Event()
+        self._target_admit_until = float("inf")
+        self._target_response = asyncio.Event()
         # Response-body drain count is separate from request-lifecycle tracking for the bounded wait extension.
         self._in_flight = 0
         self._response_tasks: set[asyncio.Task[None]] = set()
@@ -4811,12 +4831,112 @@ class ScopedXhrDownloadCapture:
             return True
         return self._monotonic() < deadline
 
+    def track_navigation_target(self, frame: Frame | None, url: str, method: str) -> None:
+        if frame is None:
+            self._clicked_popup = ClickedPopupNavigation(self._page, url, method)
+        else:
+            self.download_navigation_target = (frame, url, method)
+
+    def seal_navigation_target(self) -> None:
+        self.download_navigation_target = None
+        if self._clicked_popup is not None:
+            self._clicked_popup.seal()
+
+    def target_failure(self) -> tuple[Request, int] | None:
+        if self._active and self._clicked_popup is not None:
+            return self._clicked_popup.failure()
+        request, status = self._latest_target_request, self.target_site_failure_status
+        if self._active and request is not None and status is not None and request.frame.is_detached() is not True:
+            return request, status
+        return None
+
+    def site_failure_status(self, task: Task, action: Action, state: BrowserState | None) -> int | None:
+        request, status = self._latest_target_request, self.target_site_failure_status
+        if isinstance(state, RealBrowserState) and request is not None and status is not None:
+            evidence = state.site_request_error(self._page, request, status, frame=request.frame)
+            return state.record_action_site_error(task.task_id, task.started_at, action, evidence)
+        return status
+
+    async def settle_popup(self) -> None:
+        if self._clicked_popup is not None:
+            await self._clicked_popup.settle()
+
+    async def settle_navigation_target(self, *, input_ack_only: bool, deadline: float) -> None:
+        now = asyncio.get_running_loop().time()
+        admit_until = min(deadline, now + BROWSER_DOWNLOAD_EVENT_ADMISSION_GRACE_SECONDS) if input_ack_only else now
+        if self._clicked_popup is not None:
+            await self._clicked_popup.settle(admit_until=admit_until, deadline=deadline)
+            return
+        if input_ack_only and self.download_navigation_target is not None:
+            self._target_admit_until = admit_until
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout_at(admit_until):
+                    await self._target_started.wait()
+        self.seal_navigation_target()
+        if self._latest_target_request is not None:
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout_at(deadline):
+                    await self._target_response.wait()
+
+    def reset_navigation_target(self) -> None:
+        self.finish_navigation_target(keep_popup=False)
+        self._latest_target_request = self.target_site_failure_status = None
+        self._target_started.clear()
+        self._target_admit_until = float("inf")
+        self._target_response = asyncio.Event()
+
+    def finish_navigation_target(self, *, keep_popup: bool = True) -> None:
+        self.download_navigation_target = None
+        if popup := self._clicked_popup:
+            if keep_popup and (evidence := popup.failure()) is not None:
+                self._latest_target_request, self.target_site_failure_status = evidence
+            popup.close()
+            self._clicked_popup = None
+
+    def record_goto_response(self, response: Response) -> None:
+        # The driver confirms which request goto made. A later main-frame navigation can supersede it
+        # before goto returns, even when both requests asked for the same URL.
+        with contextlib.suppress(Exception):
+            request = response.request
+            if request.resource_type != "document":
+                return
+            latest = self._latest_main_document_request
+            if request.frame == self._page.main_frame and latest is not None and latest is not request:
+                return
+            status = response.status
+            self._latest_target_request = request
+            self.target_site_failure_status = status if 500 <= status < 600 else None
+
     def _on_request(self, request: Request) -> None:
         if not self._active:
             return
 
         resource_type = request.resource_type
         if resource_type == "document":
+            previous = request.redirected_from
+            with contextlib.suppress(Exception):
+                if (previous is None and request.frame == self._page.main_frame) or (
+                    previous is not None and previous is self._latest_main_document_request
+                ):
+                    self._latest_main_document_request = request
+                if previous is not None and previous is self._latest_target_request:
+                    self._latest_target_request = request
+                    self.target_site_failure_status = None
+                elif previous is None and self.download_navigation_target is not None:
+                    if self.download_navigation_target == (request.frame, request.url, request.method) and (
+                        asyncio.get_running_loop().time() < self._target_admit_until
+                    ):
+                        self.download_navigation_target = None
+                        self._latest_target_request = request
+                        self.target_site_failure_status = None
+                        self._target_started.set()
+                elif previous is None and self._latest_target_request is not None:
+                    if request.frame == self._latest_target_request.frame:
+                        self._latest_target_request = None
+                        self.target_site_failure_status = None
+                        self._target_response.set()
+            if self._download_dir is None:
+                return
             # A Document request is evidence only if it began during this action window; it never extends
             # the download wait, and its redirects retain the initiating request's observation scope.
             if request.redirected_from is None and not self._within_status_observation_window():
@@ -4827,7 +4947,7 @@ class ScopedXhrDownloadCapture:
                 bootstrap_provenance_in_window=False,
             )
             return
-        if resource_type not in ("xhr", "fetch"):
+        if self._download_dir is None or resource_type not in ("xhr", "fetch"):
             return
 
         redirected_from_admitted_request = request.redirected_from in self._admitted_requests
@@ -4960,10 +5080,15 @@ class ScopedXhrDownloadCapture:
         data is retained, and this callback never raises into the event loop.
         """
         try:
-            if response.request not in self._status_observation_requests:
-                return
+            request = response.request
             status = response.status
             if not isinstance(status, int):
+                return
+            if request is self._latest_target_request:
+                self.target_site_failure_status = status if 500 <= status < 600 else None
+                if not 300 <= status < 400:
+                    self._target_response.set()
+            if request not in self._status_observation_requests:
                 return
 
             resource_type = response.request.resource_type
@@ -4993,6 +5118,8 @@ class ScopedXhrDownloadCapture:
             LOG.warning("Unhandled XHR download response capture failure", exc_info=exception)
 
     async def _on_response(self, response: Response) -> None:
+        if self._download_dir is None:
+            return
         try:
             if response.request not in self._admitted_requests:
                 return
@@ -5088,9 +5215,15 @@ class ScopedXhrDownloadCapture:
         page.remove_listener("requestfinished", self._on_request_finished)
         page.remove_listener("requestfailed", self._on_request_finished)
 
-    def enable(self) -> None:
-        self._capture_responses = not getattr(self._page.context, "_skyvern_cdp_download_active", False)
+    def enable(self, *, capture_responses: bool = True) -> None:
         self._active = True
+        if self._download_dir is None:
+            self._page.on("request", self._on_request)
+            self._page.on("response", self._observe_download_failure_status)
+            return
+        self._capture_responses = capture_responses and not getattr(
+            self._page.context, "_skyvern_cdp_download_active", False
+        )
         self._accept_new_requests = True
         self._attach_page(self._page)
         self._page.context.on("page", self._on_new_page)
@@ -5098,8 +5231,13 @@ class ScopedXhrDownloadCapture:
     def disable(self) -> None:
         if not self._active:
             return
+        self.finish_navigation_target(keep_popup=False)
         self._active = False
         self._accept_new_requests = False
+        if self._download_dir is None:
+            self._page.remove_listener("request", self._on_request)
+            self._page.remove_listener("response", self._observe_download_failure_status)
+            return
         self._detach_page(self._page)
         self._page.context.remove_listener("page", self._on_new_page)
         for page in self._extra_pages:
@@ -5113,6 +5251,7 @@ class ScopedXhrDownloadCapture:
         self._status_observation_requests.clear()
         self._status_observation_child_pages.clear()
         self._status_observation_deadline = None
+        self._latest_main_document_request = None
 
 
 # Terminate and complete are how a task ends, so a navigation failure before one of them is the
@@ -5285,6 +5424,10 @@ class ActionHandler:
         # exceptional-exit fallback below stamps this execution, not the previous one.
         action.finished_at = None
         browser_state = app.BROWSER_MANAGER.get_for_task(task.task_id, workflow_run_id=task.workflow_run_id)
+        cell_downloads = (
+            browser_state is not None
+            and browser_state.browser_artifacts.download_binding is DownloadBinding.CELL_SESSION
+        )
         # Ownership transfer: this action's incoming page is now accepted navigation state, so retire any
         # stale task-scoped popup claim for that exact Page left by an earlier action that never got a durable
         # download credit. Identity-based, before any action-specific branch so it covers the false-click,
@@ -5475,7 +5618,7 @@ class ActionHandler:
                             # Persistence and every side effect it needs (run id, download dir, storage
                             # listing, creation, persist, finalize) stay grace-gated; at grace=0 we skip all
                             # of it and only the popup cleanup/restore below runs.
-                            if not persist_false_click_download:
+                            if not persist_false_click_download or cell_downloads:
                                 return
                             context = skyvern_context.current()
                             run_id = resolve_run_download_id(context, task.workflow_run_id or task.task_id)
@@ -5485,10 +5628,14 @@ class ActionHandler:
                             async def list_false_click_files(extra: Path | None = None) -> list[str]:
                                 files = list_files_in_directory(download_dir, attempt_started_at=attempt_started_at)
                                 if task.browser_session_id:
-                                    files += await app.STORAGE.list_downloaded_files_in_browser_session(
+                                    session_files, _ = await scope_session_downloads(
                                         organization_id=task.organization_id,
                                         browser_session_id=task.browser_session_id,
+                                        run_id=run_id,
+                                        attempt_started_at=attempt_started_at,
+                                        storage=app.STORAGE,
                                     )
+                                    files += session_files
                                 if (
                                     extra
                                     and extra.is_file()
@@ -5662,7 +5809,7 @@ class ActionHandler:
         attempt_started_at = await get_download_retry_started_at(task.organization_id, run_id)
         download_event: asyncio.Future[Download] = asyncio.get_running_loop().create_future()
         eager_blob_capture = _EagerAdoptedBlobCapture(
-            enabled=bool(task.browser_session_id),
+            enabled=bool(task.browser_session_id) and not cell_downloads,
             clicked_page=page,
             workflow_run_id=task.workflow_run_id,
         )
@@ -5691,8 +5838,8 @@ class ActionHandler:
                     task.task_id,
                     popup_page,
                     baseline_files=list_files_in_directory(download_dir, attempt_started_at=attempt_started_at)
-                    + session_download_baseline,
-                    session_observed=bool(task.browser_session_id),
+                    + (session_download_baseline or []),
+                    session_observed=session_observed,
                     # Augment the per-page session baseline so the action-finally resnapshot (which re-records
                     # this same popup) can union a later, more conservative session view over this one.
                     session_baseline_files=session_download_baseline,
@@ -5701,19 +5848,30 @@ class ActionHandler:
         def _download_signal_identity(file: str) -> str:
             return _normalize_download_identity(file)
 
-        async def _list_download_signal_files(*, capture_session_into: list[str] | None = None) -> list[str]:
+        async def _list_session_downloads(*, include_partial: bool = False) -> list[str] | None:
+            if not task.browser_session_id:
+                return []
+            try:
+                scoped, _ = await scope_session_downloads(
+                    organization_id=task.organization_id,
+                    browser_session_id=task.browser_session_id,
+                    run_id=run_id,
+                    attempt_started_at=attempt_started_at,
+                    cell_session=cell_downloads,
+                    include_partials=include_partial,
+                    raise_on_lookup_error=cell_downloads,
+                    storage=app.STORAGE,
+                )
+            except Exception:
+                if not cell_downloads:
+                    raise
+                return None
+            return scoped
+
+        async def _list_download_signal_files() -> list[str]:
             files = list_files_in_directory(download_dir, attempt_started_at=attempt_started_at)
-            if task.browser_session_id:
-                downloading_files_in_browser_session = await app.STORAGE.list_downloading_files_in_browser_session(
-                    organization_id=task.organization_id, browser_session_id=task.browser_session_id
-                )
-                downloaded_files_in_browser_session = await app.STORAGE.list_downloaded_files_in_browser_session(
-                    organization_id=task.organization_id, browser_session_id=task.browser_session_id
-                )
-                session_files = downloaded_files_in_browser_session + downloading_files_in_browser_session
-                if capture_session_into is not None:
-                    capture_session_into.extend(session_files)
-                files = files + session_files
+            if session_download_baseline is not None:
+                files += (await _list_session_downloads(include_partial=True)) or []
             return files
 
         async def _list_final_download_files() -> list[str]:
@@ -5722,10 +5880,8 @@ class ActionHandler:
                 for file in list_files_in_directory(download_dir, attempt_started_at=attempt_started_at)
                 if not file.endswith(BROWSER_DOWNLOADING_SUFFIX)
             ]
-            if task.browser_session_id:
-                files += await app.STORAGE.list_downloaded_files_in_browser_session(
-                    organization_id=task.organization_id, browser_session_id=task.browser_session_id
-                )
+            if session_download_baseline is not None:
+                files += (await _list_session_downloads()) or []
             return files
 
         # Provider-owned downloads (vendor remote sessions) are observed per action. The source is
@@ -5795,14 +5951,13 @@ class ActionHandler:
         if browser_state:
             initial_page_count = len(await browser_state.list_valid_pages())
 
-        # The per-claim session baseline is the SESSION portion of the single authoritative pre-click read
-        # below -- captured in one listing, never a second one. Pre-click, so it can never include this
-        # action's own download (round-14 invariant); if the read fails, the whole action fails on the
-        # authoritative baseline (as before this PR) rather than minting false durable credit.
-        session_download_baseline: list[str] = []
+        # Read the session once before clicking. An unavailable Cell baseline cannot support a delta,
+        # including later popup recovery. Local files still have their own baseline.
+        local_download_baseline = list_files_in_directory(download_dir, attempt_started_at=attempt_started_at)
+        session_download_baseline = await _list_session_downloads(include_partial=True)
+        session_observed = bool(task.browser_session_id) and session_download_baseline is not None
         signal_file_identities_before = {
-            _download_signal_identity(file)
-            for file in await _list_download_signal_files(capture_session_into=session_download_baseline)
+            _download_signal_identity(file) for file in local_download_baseline + (session_download_baseline or [])
         }
         list_files_before = list(signal_file_identities_before)
         sampler = _DownloadProgressSampler(download_dir, attempt_started_at, signal_file_identities_before)
@@ -5856,7 +6011,9 @@ class ActionHandler:
         # sessions and any context bound to a CDPDownloadInterceptor (which includes pooled sessions).
         # A page that mints a PDF blob and synchronously revokes it drops the object URL before the
         # interceptor's post-event in-page read; retention defers the revoke so the read can recover it.
-        retention_armed = bool(task.browser_session_id) or has_download_interceptor_for_context(page.context)
+        retention_armed = not cell_downloads and (
+            bool(task.browser_session_id) or has_download_interceptor_for_context(page.context)
+        )
         try:
             if retention_armed:
                 # Install before the interaction so the createObjectURL/revokeObjectURL patch is in place
@@ -5870,7 +6027,10 @@ class ActionHandler:
                         "Failed to install blob URL retention before download action",
                         workflow_run_id=task.workflow_run_id,
                     )
-            xhr_capture.enable()
+            if cell_downloads:
+                xhr_capture.enable(capture_responses=False)
+            else:
+                xhr_capture.enable()
             with traced_span(_tracer, "skyvern.agent.action.handle_inner") as _hi_span:
                 apply_context_attrs(_hi_span)
                 results = await ActionHandler._handle_action(
@@ -5881,6 +6041,7 @@ class ActionHandler:
                     action=action,
                     allow_stale_refresh=allow_stale_refresh,
                     computer_surface=computer_surface,
+                    download_capture=xhr_capture if isinstance(action, ClickAction) else None,
                 )
             # The execution window ends when the inner action completes: the download wait
             # below (up to BROWSER_DOWNLOAD_TIMEOUT) is settle observation, excluded to match
@@ -5985,6 +6146,7 @@ class ActionHandler:
 
                             if (
                                 task.browser_session_id
+                                and not cell_downloads
                                 and captured_download is not None
                                 and not download_event_fallback_attempted
                             ):
@@ -6410,7 +6572,7 @@ class ActionHandler:
                 download_dir=download_dir,
                 attempt_started_at=attempt_started_at,
                 session_baseline_files=session_download_baseline,
-                session_observed=bool(task.browser_session_id),
+                session_observed=session_observed,
             )
             if explicit_delta.context_replaced:
                 with contained_effect("record download popup context replacement"):
@@ -6434,6 +6596,7 @@ class ActionHandler:
                     _remove_popup_listener(page, _register_download_popup)
                 except Exception:
                     LOG.warning("Failed to remove download popup registrar", exc_info=True)
+            site_status = xhr_capture.site_failure_status(task, action, browser_state)
             xhr_capture.disable()
             try:
                 await xhr_capture.drain(timeout_seconds=0)
@@ -6457,6 +6620,8 @@ class ActionHandler:
                     results[-1].download_failure_status = observed_failure_status
                 if (attributed_failure_status := xhr_capture.attributed_download_failure_status) is not None:
                     results[-1].mark_download_failure_attributed(attributed_failure_status)
+                if site_status is not None:
+                    results[-1].mark_target_site_failure(site_status)
             if browser_state is not None and download_triggered:
                 # get the page count after download
                 pages_after_download = await browser_state.list_valid_pages()
@@ -6496,6 +6661,7 @@ class ActionHandler:
             if download_error is not None and "results" in locals() and results:
                 preserved_download_failure_status = results[-1].download_failure_status
                 preserved_attributed_failure_status = results[-1].attributed_download_failure_status
+                preserved_site_status = results[-1].target_site_failure_status
                 results[-1] = ActionFailure(
                     Exception(download_error["reasoning"]),
                     download_triggered=download_triggered,
@@ -6503,6 +6669,7 @@ class ActionHandler:
                 results[-1].download_failure_status = preserved_download_failure_status
                 if preserved_attributed_failure_status is not None:
                     results[-1].mark_download_failure_attributed(preserved_attributed_failure_status)
+                results[-1].mark_target_site_failure(preserved_site_status)
             if "results" in locals() and results:
                 action.status = _terminal_action_status(results)
             persisted_action = await app.DATABASE.workflow_params.create_action(
@@ -6521,6 +6688,7 @@ class ActionHandler:
         action: Action,
         allow_stale_refresh: bool = False,
         computer_surface: ComputerSurface | None = None,
+        download_capture: ScopedXhrDownloadCapture | None = None,
     ) -> list[ActionResult]:
         action.tel_input_outcome = None
         await app.AGENT_FUNCTION.wait_for_challenge_solver(page=page)
@@ -6614,7 +6782,17 @@ class ActionHandler:
                     # do the handler
                     handler = ActionHandler._handled_action_types[action.action_type]
                     action_phase.mark_action_phase(ActionPhase.HANDLER)
-                    if computer_surface is not None and action.action_type in (
+                    if download_capture is not None and handler is handle_click_action:
+                        results = await cast(Callable[..., Awaitable[list[ActionResult]]], handler)(
+                            cast(ClickAction, action),
+                            page,
+                            scraped_page,
+                            task,
+                            step,
+                            computer_surface=computer_surface,
+                            download_capture=download_capture,
+                        )
+                    elif computer_surface is not None and action.action_type in (
                         ActionType.CLICK,
                         ActionType.INPUT_TEXT,
                         ActionType.WAIT,
@@ -7918,6 +8096,7 @@ async def handle_click_action(
     step: Step,
     *,
     computer_surface: ComputerSurface | None = None,
+    download_capture: ScopedXhrDownloadCapture | None = None,
 ) -> list[ActionResult]:
     # Get wait config once for this handler
     wait_config = await get_or_create_wait_config(task.task_id, task.workflow_run_id, task.organization_id)
@@ -8090,7 +8269,9 @@ async def handle_click_action(
             )
 
     if action.download:
-        results = await handle_click_to_download_file_action(action, page, scraped_page, task, step)
+        results = await handle_click_to_download_file_action(
+            action, page, scraped_page, task, step, download_capture=download_capture
+        )
 
     elif action.file_url:
         upload_file_action = UploadFileAction(
@@ -8140,6 +8321,7 @@ async def handle_click_action(
                 timeout=settings.BROWSER_ACTION_TIMEOUT_MS,
                 incremental_scraped=incremental_scraped,
                 skyvern_frame=skyvern_frame,
+                download_capture=download_capture,
             )
             action_phase.mark_action_phase(ActionPhase.POST_CLICK)
             if page.url != original_url:
@@ -8183,6 +8365,13 @@ async def handle_click_action(
                 if bypass_static_listbox_option:
                     LOG.info(
                         "Static listbox option click; bypassing the dropdown sequential-click rescrape",
+                        element_id=skyvern_element.get_id(),
+                    )
+                    return results
+
+                if single_target_click.get():
+                    LOG.info(
+                        "Single-target click; bypassing the dropdown sequential-click rescrape",
                         element_id=skyvern_element.get_id(),
                     )
                     return results
@@ -8489,11 +8678,13 @@ async def handle_click_to_download_file_action(
     scraped_page: ScrapedPage,
     task: Task,
     step: Step,
+    *,
+    download_capture: ScopedXhrDownloadCapture | None = None,
 ) -> list[ActionResult]:
     dom = DomUtil(scraped_page=scraped_page, page=page)
     skyvern_element = await dom.get_skyvern_element_by_id(action.element_id)
 
-    results = await chain_click(task, scraped_page, page, action, skyvern_element)
+    results = await chain_click(task, scraped_page, page, action, skyvern_element, download_capture=download_capture)
     try:
         await page.wait_for_load_state(timeout=settings.BROWSER_LOADING_TIMEOUT_MS)
     except Exception:
@@ -12481,6 +12672,10 @@ async def handle_goto_url_action(
     # next step re-scrapes before any later actions run against the new DOM.
     result = ActionSuccess()
     result.skip_remaining_actions = True
+    state = scraped_page._browser_state
+    if isinstance(state, RealBrowserState):
+        evidence = state._site_error_for_response(page, response)
+        result.mark_target_site_failure(state.record_action_site_error(task.task_id, task.started_at, action, evidence))
     return [result]
 
 
@@ -12849,7 +13044,10 @@ async def chain_click(
     timeout: int = settings.BROWSER_ACTION_TIMEOUT_MS,
     incremental_scraped: IncrementalScrapePage | None = None,
     skyvern_frame: SkyvernFrame | None = None,
+    *,
+    download_capture: ScopedXhrDownloadCapture | None = None,
 ) -> List[ActionResult]:
+    deadline = asyncio.get_running_loop().time() + timeout / 1000
     # Add a defensive page handler here in case a click action opens a file chooser.
     # This automatically dismisses the dialog
     # File choosers are impossible to close if you don't expect one. Instead of dealing with it, close it!
@@ -12915,10 +13113,60 @@ async def chain_click(
     engine_selection = resolve_engine_selection_for_task(task, app.BROWSER_MANAGER)
     # Tracks the return value so the finally block can inspect click success.
     action_results: list[ActionResult] = []
+    target_capture = download_capture if click_count == 1 and not is_upload_action else None
+    click_capture = None
+    if target_capture is None and isinstance(action, ClickAction) and click_count == 1 and not is_upload_action:
+        click_capture = target_capture = ScopedXhrDownloadCapture(page, None)
+        click_capture.enable()
+
+    async def dispatch(
+        element: SkyvernElement,
+        click: Callable[..., Awaitable[None]],
+        *args: Any,
+        target_locator: Locator | None = None,
+        input_ack_only: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        if target_capture is not None:
+            target_capture.reset_navigation_target()
+            with contextlib.suppress(Exception):
+                if target := await read_download_navigation_target(
+                    target_locator if target_locator is not None else element.locator,
+                    page,
+                    element.get_frame(),
+                    allow_new_tab=True,
+                ):
+                    if target[0] is not None:
+                        RealBrowserState.observe_action_frame(page, target[0])
+                    target_capture.track_navigation_target(*target)
+        try:
+            await click(*args, **kwargs)
+            if target_capture is not None:
+                await target_capture.settle_navigation_target(input_ack_only=input_ack_only, deadline=deadline)
+        finally:
+            if target_capture is not None:
+                target_capture.seal_navigation_target()
+
+    async def click_at(x: float, y: float) -> None:
+        await dispatch(skyvern_element, page.mouse.click, x, y, input_ack_only=True)
+
+    async def dispatch_locator(element: SkyvernElement, locator: Locator, *, origin: bool = False) -> None:
+        await dispatch(
+            element,
+            _locator_click,
+            locator,
+            click_count,
+            timeout=timeout,
+            position={"x": 0, "y": 0} if origin else None,
+            target_locator=locator,
+        )
+
     # Marked before the first await that may reach the page, so a cancellation mid-click keeps the press.
     otp_dispatch_effect.set("unknown")
     try:
-        if not await skyvern_element.navigate_to_a_href(page=page):
+        if not await skyvern_element.navigate_to_a_href(
+            page=page, on_response=target_capture.record_goto_response if target_capture is not None else None
+        ):
             if resolved_href := await skyvern_element.resolve_http_href(page):
                 await asyncio.to_thread(validate_fetch_url, resolved_href)
             if click_count == 1:
@@ -12926,7 +13174,7 @@ async def chain_click(
                 # dispatch their own click sequence (explicit mouse.down/up).
                 # Multi-click variants (dblclick / triple-click) still go through
                 # _locator_click because they rely on Playwright's click_count arg.
-                await EventStrategyFactory.click_element(page, locator, timeout=timeout)
+                await dispatch(skyvern_element, EventStrategyFactory.click_element, page, locator, timeout=timeout)
             else:
                 await EventStrategyFactory.move_to_element(page, locator)
                 await _locator_click(locator, click_count, timeout=timeout)
@@ -12944,7 +13192,10 @@ async def chain_click(
                 otp_dispatch_effect.set("dispatched")
             elif isinstance(e, FailToOpenLink) or is_engine_timeout_error(e, engine_selection):
                 otp_dispatch_effect.set(None)
-            return [ActionSuccess()] if post_dispatch else [ActionFailure(FailToClick(action.element_id, msg=str(e)))]
+            action_results = (
+                [ActionSuccess()] if post_dispatch else [ActionFailure(FailToClick(action.element_id, msg=str(e)))]
+            )
+            return action_results
         if is_post_dispatch_click_timeout(e, engine_selection):
             LOG.info(
                 "Chain click: physical click dispatched; navigation-wait timed out — skipping fallback",
@@ -12954,6 +13205,8 @@ async def chain_click(
             action_results = [ActionSuccess()]
             return action_results
 
+        if target_capture is not None:
+            target_capture.reset_navigation_target()
         # A refused or unresolvable href cannot be made safe by dispatching a click fallback.
         if isinstance(e, BlockedHost):
             action_results = [ActionFailure(FailToClick(action.element_id, msg=str(e)))]
@@ -12970,7 +13223,7 @@ async def chain_click(
                     locator=locator,
                 )
                 if bound_element := await skyvern_element.find_label_for(dom=dom):
-                    await _locator_click(bound_element.get_locator(), click_count, timeout=timeout)
+                    await dispatch_locator(bound_element, bound_element.get_locator())
                     action_results.append(ActionSuccess())
                     return action_results
             except Exception as e:
@@ -12996,7 +13249,7 @@ async def chain_click(
                 if bound_element := await skyvern_element.find_element_in_label_children(
                     dom=dom, element_type=InteractiveElement.INPUT
                 ):
-                    await _locator_click(bound_element.get_locator(), click_count, timeout=timeout)
+                    await dispatch_locator(bound_element, bound_element.get_locator())
                     action_results.append(ActionSuccess())
                     return action_results
             except Exception as e:
@@ -13022,7 +13275,7 @@ async def chain_click(
                 )
                 if bound_locator := await skyvern_element.find_bound_label_by_attr_id():
                     # click on (0, 0) to avoid playwright clicking on the wrong element by accident
-                    await _locator_click(bound_locator, click_count, timeout=timeout, position={"x": 0, "y": 0})
+                    await dispatch_locator(skyvern_element, bound_locator, origin=True)
                     action_results.append(ActionSuccess())
                     return action_results
             except Exception as e:
@@ -13047,7 +13300,7 @@ async def chain_click(
                 )
                 if bound_locator := await skyvern_element.find_bound_label_by_direct_parent():
                     # click on (0, 0) to avoid playwright clicking on the wrong element by accident
-                    await _locator_click(bound_locator, click_count, timeout=timeout, position={"x": 0, "y": 0})
+                    await dispatch_locator(skyvern_element, bound_locator, origin=True)
                     action_results.append(ActionSuccess())
                     return action_results
             except Exception as e:
@@ -13108,8 +13361,16 @@ async def chain_click(
                     and action.y is None
                     and skyvern_element.get_tag_name() == InteractiveElement.A
                 ):
+                    if (href_capture := target_capture) is None:
+                        click_capture = href_capture = ScopedXhrDownloadCapture(page, None)
+                    with contextlib.suppress(Exception):
+                        frame = skyvern_element.get_frame()
+                        if not is_page_like(frame):
+                            RealBrowserState.observe_action_frame(page, cast(Frame, frame))
                     try:
-                        navigated_href = await skyvern_element.try_navigate_via_href(page=page)
+                        navigated_href = await skyvern_element.try_navigate_via_href(
+                            page=page, on_response=href_capture.record_goto_response
+                        )
                     except BlockedHost as e:
                         action_results = [ActionFailure(FailToClick(action.element_id, msg=str(e)))]
                         return action_results
@@ -13147,7 +13408,9 @@ async def chain_click(
             if not skip_coordinate_click:
                 try:
                     skyvern_element = await dom.resolve_effective_click_target(composite_source)
-                    await skyvern_element.coordinate_click(page=page, click_count=click_count)
+                    await skyvern_element.coordinate_click(
+                        page=page, click_count=click_count, click_at=click_at if target_capture is not None else None
+                    )
                 except Exception as e:
                     coordinate_error = e
 
@@ -13197,7 +13460,7 @@ async def chain_click(
             )
             try:
                 skyvern_element = await dom.resolve_effective_click_target(composite_source)
-                await skyvern_element.click_in_javascript()
+                await dispatch(skyvern_element, skyvern_element.click_in_javascript, input_ack_only=True)
             except Exception as e:
                 action_results.append(ActionFailure(FailToClick(action.element_id, anchor="self_js", msg=str(e))))
                 return action_results
@@ -13236,7 +13499,7 @@ async def chain_click(
                     locator=locator,
                 )
 
-                await blocking_element.get_locator().click(timeout=timeout)
+                await dispatch(blocking_element, blocking_element.get_locator().click, timeout=timeout)
                 action_results.append(ActionSuccess())
                 return action_results
         except Exception as e:
@@ -13264,7 +13527,7 @@ async def chain_click(
             locator=locator,
         )
         try:
-            await skyvern_element.click_in_javascript()
+            await dispatch(skyvern_element, skyvern_element.click_in_javascript, input_ack_only=True)
             if await _did_page_respond(incremental_scraped, skyvern_frame):
                 action_results.append(ActionSuccess())
                 return action_results
@@ -13282,6 +13545,15 @@ async def chain_click(
             return action_results
 
     finally:
+        if target_capture is not None:
+            target_capture.finish_navigation_target()
+        if click_capture is not None:
+            try:
+                if action_results:
+                    state = getattr(scraped_page, "_browser_state", None)
+                    action_results[-1].mark_target_site_failure(click_capture.site_failure_status(task, action, state))
+            finally:
+                click_capture.disable()
         click_succeeded = any(isinstance(r, ActionSuccess) for r in action_results)
 
         if is_filechooser_trigger:

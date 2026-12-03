@@ -3000,10 +3000,13 @@ async def test_flag_on_mid_stream_disconnect_restores_when_persisted_and_not_aut
         workflow_definition=None,
     )
     proposal = (
-        MagicMock(spec=["model_dump", "workflow_permanent_id", "organization_id"]) if has_valid_proposal else None
+        MagicMock(spec=["model_dump", "workflow_permanent_id", "organization_id", "title"])
+        if has_valid_proposal
+        else None
     )
     if proposal is not None:
         proposal.model_dump.return_value = {"workflow_id": "wf-canonical"}
+        proposal.title = "Original"
     agent_result = AgentResult(
         user_response="done",
         updated_workflow=proposal,
@@ -3125,7 +3128,7 @@ async def test_flag_on_pre_agent_failure_persists_recoverable_reply(
     ]
     assert len(assistant_contents) == 1
     assert "An unexpected error occurred. Please try again." not in assistant_contents[0]
-    assert "Copilot hit an internal error before it could finish this turn" in assistant_contents[0]
+    assert "Ember hit an internal error before it could finish this turn" in assistant_contents[0]
     assert "The workflow was not modified" in assistant_contents[0]
     assert "reference cpe_" in assistant_contents[0]
 
@@ -3141,8 +3144,8 @@ async def test_flag_on_pre_agent_failure_persists_recoverable_reply(
 @pytest.mark.parametrize(
     ("error", "expected_summary"),
     [
-        (RuntimeError("route boom"), "Copilot hit an internal error before it could finish this turn"),
-        (LLMProviderError("OPENAI_GPT5_5"), "A Copilot dependency stopped responding"),
+        (RuntimeError("route boom"), "Ember hit an internal error before it could finish this turn"),
+        (LLMProviderError("OPENAI_GPT5_5"), "An Ember dependency stopped responding"),
     ],
 )
 async def test_flag_on_route_error_after_chat_persists_recoverable_reply(
@@ -4720,10 +4723,13 @@ async def test_proposed_workflow_cleared_on_restore(
         workflow_definition=None,
     )
     proposal = (
-        MagicMock(spec=["model_dump", "workflow_permanent_id", "organization_id"]) if has_valid_proposal else None
+        MagicMock(spec=["model_dump", "workflow_permanent_id", "organization_id", "title"])
+        if has_valid_proposal
+        else None
     )
     if proposal is not None:
         proposal.model_dump.return_value = {"workflow_id": "wf-canonical"}
+        proposal.title = "Original"
     agent_result = AgentResult(
         user_response="done",
         updated_workflow=proposal,
@@ -5047,6 +5053,7 @@ async def test_persist_state_keeps_verified_review_tested_proposal(monkeypatch: 
         proposal_revision=None,
         proposal_adopted=False,
         proposal_workflow_run_id=None,
+        proposal_canvas_rename=None,
         run_card_saved_workflow=None,
     )
     _, workflow_params = setup_new_ember_mocks(
@@ -5078,6 +5085,7 @@ def _make_bypassed_proposal_agent_result(**overrides: object) -> SimpleNamespace
         "proposal_revision": None,
         "proposal_adopted": False,
         "proposal_workflow_run_id": None,
+        "proposal_canvas_rename": None,
         "run_card_saved_workflow": None,
     }
     fields.update(overrides)
@@ -5515,6 +5523,9 @@ async def test_a_saved_workflow_with_inputs_but_no_blocks_is_the_review_baseline
         ("studio_shows_the_proposal", {"ai_fallback": False}, {}),
         ("studio_shows_the_proposal", {}, {"enable_self_healing": True}),
         ("studio_mask_secrets_off", {}, {}),
+        ("studio_renamed", {}, {}),
+        ("studio_renamed_blocks_deleted", {}, {}),
+        ("studio_renamed_mask_secrets_off", {}, {}),
     ],
 )
 async def test_a_pending_proposal_restores_over_the_canvas_of_a_blank_saved_workflow(
@@ -5569,7 +5580,13 @@ async def test_a_pending_proposal_restores_over_the_canvas_of_a_blank_saved_work
                 **STUDIO_CANVAS_SETTINGS,
                 **saved_settings,
                 "description": original_workflow.description,
-                "mask_secrets": canvas == "studio_shows_the_proposal",
+                "mask_secrets": not canvas.endswith("mask_secrets_off"),
+                **({"title": "Renamed in Studio"} if canvas.startswith("studio_renamed") else {}),
+                **(
+                    {"workflow_definition": {"parameters": [], "blocks": []}}
+                    if canvas == "studio_renamed_blocks_deleted"
+                    else {}
+                ),
             }
         )
     )
@@ -5586,7 +5603,9 @@ async def test_a_pending_proposal_restores_over_the_canvas_of_a_blank_saved_work
     ]
     restored = "Seed_Rows" in (agent_mock.await_args.kwargs["prior_ember_workflow_yaml"] or "")
     assert (restored, decisions) == (
-        (False, ["canvas_custody_mismatch"]) if canvas == "studio_mask_secrets_off" else (True, [1])
+        (False, ["canvas_custody_mismatch"])
+        if canvas in ("studio_mask_secrets_off", "studio_renamed_blocks_deleted", "studio_renamed_mask_secrets_off")
+        else (True, [1])
     )
 
 
@@ -6040,6 +6059,7 @@ async def test_proposal_header_secrets_stay_server_side_across_endpoints(
             response = await client.post("/chat", json=request, headers={"x-api-key": "synthetic-test-key"})
             assert response.status_code == 200, response.text
             assert b"synthetic-secret" not in response.content
+            assert b"synthetic-visible-http" not in response.content
             frames = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
             proposals = [frame.get("updated_workflow") or frame.get("workflow") for frame in frames]
             proposals = [proposal for proposal in proposals if proposal is not None]
@@ -6050,6 +6070,7 @@ async def test_proposal_header_secrets_stay_server_side_across_endpoints(
             history = await client.get("/history", params={"workflow_copilot_chat_id": "chat-1"})
             assert history.status_code == 200, history.text
             assert b"synthetic-secret" not in history.content
+            assert b"synthetic-visible-http" not in history.content
             visible = history.json()["proposed_workflow"]
             visible_yaml = yaml.safe_load(visible["_copilot_yaml"])
             assert visible_yaml["cdp_connect_headers"] == {"x-api-key": "***"}
@@ -6064,7 +6085,9 @@ async def test_proposal_header_secrets_stay_server_side_across_endpoints(
         accepted = await client.post("/accept", json={"workflow_copilot_chat_id": "chat-1"})
         assert accepted.status_code == 200, accepted.text
         assert b"synthetic-secret" not in accepted.content
-        assert save.await_args.kwargs["request"].cdp_connect_headers == {"x-api-key": "synthetic-secret"}
+        saved_request = save.await_args.kwargs["request"]
+        assert saved_request.cdp_connect_headers == {"x-api-key": "synthetic-secret"}
+        assert saved_request.extra_http_headers == {"X-Test": "synthetic-visible-http"}
 
 
 @pytest.mark.parametrize("yaml_case", ["headers", "malformed", "no_headers"])
@@ -6086,7 +6109,9 @@ def test_proposal_response_serialization_preserves_private_recovery_state(yaml_c
         + dump_workflow_yaml(document)
         + ("\nbroken: [" if yaml_case == "malformed" else ""),
     }
-    pending = _make_pending_turn("turn-private", 0, pre_turn_proposed_workflow=proposal)
+    pending = _make_pending_turn(
+        "turn-private", 0, pre_turn_proposed_workflow=proposal, pre_turn_requested_by="member_api_key:tok_private"
+    )
     chat = _make_persisted_chat([pending], proposed_workflow=proposal)
     response = EmberStreamResponseUpdate(
         workflow_copilot_chat_id="chat-1", message="done", response_time=_NOW, updated_workflow=proposal
@@ -6108,6 +6133,7 @@ def test_proposal_response_serialization_preserves_private_recovery_state(yaml_c
     draft = EmberWorkflowDraftUpdate(block_count=0, timestamp=_NOW, workflow=proposal)
     history = EmberChatHistoryResponse(proposed_workflow=proposal)
 
+    assert b"tok_private" not in chat.model_dump_json().encode()
     for model in (chat, response, response.model_copy(update={"cancelled": True}), ablation, draft, history):
         assert b"synthetic-secret" not in model.model_dump_json().encode()
         assert b"***" in model.model_dump_json().encode()
@@ -6126,6 +6152,7 @@ def test_proposal_response_serialization_preserves_private_recovery_state(yaml_c
             assert "code: |\n" in visible["_copilot_yaml"]
             assert "Vérifiez le résultat 日本語" in visible["_copilot_yaml"]
     assert pending.model_dump(mode="json")["pre_turn_proposed_workflow"] == proposal
+    assert pending.model_dump(mode="json")["pre_turn_requested_by"] == "member_api_key:tok_private"
     assert chat.proposed_workflow == proposal
     assert chat.pending_turns["turn-private"].pre_turn_proposed_workflow == proposal
 
@@ -6542,7 +6569,7 @@ async def test_every_accept_refusal_after_the_claim_releases_it(
     if refusal.startswith("yaml_"):
         assert isinstance(exc_info.value, HTTPException)
         assert exc_info.value.status_code == 400
-        assert exc_info.value.detail.startswith("Proposed copilot YAML is invalid:")
+        assert exc_info.value.detail.startswith("Proposed Ember YAML is invalid:")
         assert "WorkflowCreateYAMLRequest" in exc_info.value.detail
     if refusal != "create_failed":
         create.assert_not_awaited()
@@ -7357,20 +7384,23 @@ async def test_chat_history_leaves_a_turn_inside_its_enforcement_budget_alone(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("field_name", ["cdp_connect_headers", "extra_http_headers"])
 async def test_reconcile_restores_real_cdp_headers_not_the_masked_snapshot(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, field_name: str
 ) -> None:
-    """The pre-turn snapshot is a JSON dump, which masks cdp_connect_headers; restoring it verbatim would destroy them."""
+    """The pre-turn snapshot is a JSON dump, which can mask header values; restoring it verbatim would destroy them."""
     pre_turn = _make_ember_workflow("Before the turn", _NOW - timedelta(hours=2))
-    pre_turn.cdp_connect_headers = {"x-api-key": "real-secret"}
+    setattr(pre_turn, field_name, {"x-api-key": "real-secret"})
     mid_turn_draft = _make_ember_workflow("Half-built draft", datetime.now(UTC) - timedelta(seconds=1500))
-    mid_turn_draft.cdp_connect_headers = {"x-api-key": "real-secret"}
+    setattr(mid_turn_draft, field_name, {"x-api-key": "real-secret"})
+    snapshot = pre_turn.model_dump(mode="json")
+    snapshot[field_name] = {"x-api-key": "***"}
     chat = _make_persisted_chat(
         [
             _make_pending_turn(
                 "turn-a",
                 RECONCILE_ABANDON_AFTER_SECONDS + 60,
-                pre_turn_workflow=pre_turn.model_dump(mode="json"),
+                pre_turn_workflow=snapshot,
                 canonical_write_fingerprint=_fingerprint_of(mid_turn_draft),
             )
         ]
@@ -7381,7 +7411,7 @@ async def test_reconcile_restores_real_cdp_headers_not_the_masked_snapshot(
     await _load_history()
 
     restore_mock.assert_awaited_once()
-    assert restore_mock.await_args.args[0].cdp_connect_headers == {"x-api-key": "real-secret"}
+    assert getattr(restore_mock.await_args.args[0], field_name) == {"x-api-key": "real-secret"}
 
 
 @pytest.mark.asyncio
@@ -9235,6 +9265,7 @@ async def test_test_end_to_end_route_hands_the_proposal_bound_account_to_the_age
     # Drives the real stream handler rather than the action helper: the reported defect was the
     # route never supplying the account, which a helper-only test cannot catch.
     proposal_yaml = (
+        "title: Proposed\n"
         "totp_identifier: synthetic-identifier\n"
         "totp_verification_url: https://example.test/totp\n"
         "extra_http_headers:\n"
@@ -9273,17 +9304,20 @@ async def test_test_end_to_end_route_hands_the_proposal_bound_account_to_the_age
     monkeypatch.setattr(ember_route, "run_ember_agent", agent_mock)
 
     request = _make_chat_request(mode="build", product_action=product_action)
-    request.workflow_yaml = proposal_yaml.replace("synthetic-identifier", "synthetic-unsaved-identifier")
+    request.workflow_yaml = proposal_yaml.replace("synthetic-identifier", "synthetic-unsaved-identifier").replace(
+        "title: Proposed", "title: Renamed In Studio"
+    )
     response = await ember_chat_post(api_key_request, request, organization)
     assert response is captured["sentinel"]
     await captured["handler"](ember_stream)
 
-    dispatched = agent_mock.await_args.kwargs["chat_request"]
+    agent_kwargs = agent_mock.await_args.kwargs
+    dispatched = agent_kwargs["chat_request"]
     if product_action:
         assert dispatched.selected_connected_account_id == "goac_route_bound"
         assert dispatched.selected_connected_account_from_pending_proposal is True
 
-    private_settings = agent_mock.await_args.kwargs["private_workflow_settings"]
+    private_settings = agent_kwargs["private_workflow_settings"]
     expected_yaml = yaml.safe_load(proposal_yaml)
     expected_settings = {
         key: expected_yaml[key]
@@ -9296,11 +9330,14 @@ async def test_test_end_to_end_route_hands_the_proposal_bound_account_to_the_age
     expected_yaml.pop("totp_verification_url")
     expected_yaml["extra_http_headers"] = {"Authorization": "***"}
     expected_yaml["cdp_connect_headers"] = {"Cookie": "***"}
+    expected_yaml["title"] = "Proposed" if product_action else "Renamed In Studio"
     assert yaml.safe_load(dispatched.workflow_yaml) == expected_yaml
     if product_action:
-        assert yaml.safe_load(agent_mock.await_args.kwargs["prior_ember_workflow_yaml"]) == expected_yaml
+        assert yaml.safe_load(agent_kwargs["prior_ember_workflow_yaml"]) == expected_yaml
     else:
-        assert agent_mock.await_args.kwargs["prior_ember_workflow_yaml"] is None
+        assert agent_kwargs["prior_ember_workflow_yaml"] is None
+    # The Test action replaces the canvas with the proposal, so the turn gets the rename the canvas carried.
+    assert agent_kwargs["proposal_canvas_rename"] == (("Proposed", "Renamed In Studio") if product_action else None)
     assert chat.proposed_workflow["_copilot_yaml"] == proposal_yaml
 
 
@@ -9407,8 +9444,11 @@ def test_an_out_of_band_rename_does_not_forfeit_canonical_ownership() -> None:
 async def test_rolling_back_an_interrupted_turn_keeps_a_rename_that_landed_during_it(
     monkeypatch: pytest.MonkeyPatch, snapshot_title: str
 ) -> None:
-    pre_turn = _make_ember_workflow(snapshot_title, _NOW)
-    current = _make_ember_workflow("Download Vendor Invoices", _NOW + timedelta(seconds=5))
+    headers = {"X-Api-Key": "synthetic-live-key", "X-Org": "{{ org_id }}"}
+    pre_turn = _make_ember_workflow(snapshot_title, _NOW).model_copy(update={"extra_http_headers": headers})
+    current = _make_ember_workflow("Download Vendor Invoices", _NOW + timedelta(seconds=5)).model_copy(
+        update={"extra_http_headers": headers}
+    )
     chat = SimpleNamespace(workflow_copilot_chat_id="chat-1", workflow_permanent_id="wpid-1", proposed_workflow=None)
     monkeypatch.setattr(
         app.DATABASE, "workflows", SimpleNamespace(get_workflow_by_permanent_id=AsyncMock(return_value=current))
@@ -9421,7 +9461,11 @@ async def test_rolling_back_an_interrupted_turn_keeps_a_rename_that_landed_durin
             update_ember_chat=AsyncMock(),
         ),
     )
-    update = AsyncMock()
+    restored: dict[str, Any] = {}
+
+    async def update(**kwargs: Any) -> None:
+        restored.update(kwargs)
+
     monkeypatch.setattr(
         app,
         "WORKFLOW_SERVICE",
@@ -9434,12 +9478,16 @@ async def test_rolling_back_an_interrupted_turn_keeps_a_rename_that_landed_durin
         turn_id="turn-a",
         started_at=_NOW,
         pre_turn_workflow=pre_turn.model_dump(mode="json"),
+        pre_turn_requested_by="member_api_key:tok_1",
         canonical_write_fingerprint=_fingerprint_of(current),
     )
 
     assert await ember_route._restore_canonical_after_interrupted_turn(chat, "org-1", entry) is True
 
-    assert update.await_args.kwargs["title"] == "Download Vendor Invoices"
+    assert restored["title"] == "Download Vendor Invoices"
+    assert restored["extra_http_headers"] == headers
+    # The Workflow dump omits requested_by, so the restore takes it from the turn's own field.
+    assert restored["requested_by"] == "member_api_key:tok_1"
 
 
 @pytest.mark.asyncio
@@ -9613,7 +9661,7 @@ async def test_a_database_outage_reaches_the_user_as_a_dependency_failure_not_an
     ]
     assert errors, "a persistent outage must still terminate the stream"
     assert "dependency stopped responding" in errors[-1]
-    assert "Copilot hit an internal error" not in errors[-1]
+    assert "Ember hit an internal error" not in errors[-1]
 
 
 @pytest.mark.asyncio
@@ -9656,7 +9704,7 @@ async def test_recovery_writes_exactly_one_assistant_row_naming_the_cause(
         if call.kwargs["sender"] == EmberChatSender.AI
     ]
     assert len(ai_rows) == 1
-    assert "Copilot hit an internal error" in ai_rows[0]["content"]
+    assert "Ember hit an internal error" in ai_rows[0]["content"]
 
 
 @pytest.mark.asyncio
@@ -9907,6 +9955,7 @@ async def test_restore_records_only_a_rollback_that_landed(
         created_by=None,
         edited_by=None,
         edited_for=None,
+        requested_by=None,
         build_source=None,
     )
     update = AsyncMock(side_effect=RuntimeError("canonical write failed") if update_fails else None)
@@ -9929,8 +9978,13 @@ async def test_restore_records_only_a_rollback_that_landed(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("canvas_rename", "expected_title"),
+    [(None, "Last verified"), (("Last verified", "Renamed In Studio"), "Renamed In Studio")],
+    ids=["no-canvas-rename", "canvas-renamed-before-the-failed-edit"],
+)
 async def test_a_salvaged_last_good_workflow_replaces_the_candidate_it_is_shown_instead_of(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, canvas_rename: tuple[str, str] | None, expected_title: str
 ) -> None:
     """When a later edit fails testing, the turn answers with the last verified shape. The stored
     candidate has to become that shape too: the card renders what the turn returned, and Accept
@@ -9964,6 +10018,7 @@ async def test_a_salvaged_last_good_workflow_replaces_the_candidate_it_is_shown_
     )
     agent_result.proposal_owner_turn_id = "turn-a"
     agent_result.proposal_revision = 1
+    agent_result.proposal_canvas_rename = canvas_rename
     republished = {
         "workflow_id": "wf-salvaged",
         "title": "Last verified",
@@ -9994,7 +10049,11 @@ async def test_a_salvaged_last_good_workflow_replaces_the_candidate_it_is_shown_
     # has to go through publication and take a revision of its own.
     enrich.assert_not_awaited()
     persisted = publish.await_args.kwargs["proposal"]
-    assert persisted["_copilot_yaml"] == "title: Last verified\n"
+    # A canvas rename made before the failed edit survives the new revision, which would otherwise reset it.
+    assert (yaml.safe_load(persisted["_copilot_yaml"]), persisted["title"]) == (
+        {"title": expected_title},
+        expected_title,
+    )
     assert persisted["workflow_id"] == "wf-salvaged"
     # The terminal frame carries this token, so it must name the revision the user will act on.
     assert agent_result.proposal_revision == 2

@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from time import perf_counter
 
 import httpx
@@ -25,14 +24,12 @@ from skyvern.forge.sdk.core.security import generate_skyvern_webhook_signature
 from skyvern.forge.sdk.db.datetime_utils import naive_utc_now
 from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType
 from skyvern.forge.sdk.schemas.task_v2 import TaskV2
-from skyvern.forge.sdk.schemas.tasks import Task, TaskRequest, TaskResponse, TaskStatus
+from skyvern.forge.sdk.schemas.tasks import Task
 from skyvern.forge.sdk.services.browser_session_artifacts import browser_session_artifact_read
 from skyvern.forge.sdk.services.browser_session_redaction import redact_browser_session_addresses
 from skyvern.forge.sdk.services.request_principal import RequestPrincipal, get_request_principal
 from skyvern.forge.sdk.workflow.models.workflow import (
     WorkflowRun,
-    WorkflowRunResponseBase,
-    WorkflowRunStatus,
 )
 from skyvern.forge.sdk.workflow.retry_policy import (
     RETRY_DECISION_ABANDONED,
@@ -42,12 +39,9 @@ from skyvern.forge.sdk.workflow.retry_policy import (
 )
 from skyvern.schemas.run_enums import WebhookDeliveryStatus
 from skyvern.schemas.runs import (
-    ProxyLocation,
     RunStatus,
     RunType,
-    TaskRunRequest,
     TaskRunResponse,
-    WorkflowRunRequest,
     WorkflowRunResponse,
 )
 from skyvern.schemas.webhooks import RunWebhookPreviewResponse, RunWebhookReplayResponse
@@ -56,164 +50,6 @@ from skyvern.services.webhook_delivery import log_workflow_webhook_delivery_fina
 from skyvern.utils.url_validators import redact_url_for_display, validate_fetch_url_with_resolved_ips
 
 LOG = structlog.get_logger()
-
-RESPONSE_BODY_TRUNCATION_LIMIT = 2048
-
-
-def _now() -> datetime:
-    return datetime.now(timezone.utc)
-
-
-def build_sample_task_payload(run_id: str | None = None) -> dict:
-    """
-    Build a sample task webhook payload using the real TaskResponse + TaskRunResponse models
-    so schema changes are reflected automatically.
-    """
-    task_id = run_id or "tsk_sample_123456789"
-    now = _now()
-
-    task_request = TaskRequest(
-        url="https://example.com/start",
-        webhook_callback_url="https://webhook.example.com/receive",
-        navigation_goal="Visit the sample site and capture details",
-        data_extraction_goal="Collect sample output data",
-        navigation_payload={"sample_field": "sample_value"},
-        proxy_location=ProxyLocation.RESIDENTIAL,
-        extra_http_headers={"x-sample-header": "value"},
-    )
-
-    task_response = TaskResponse(
-        request=task_request,
-        task_id=task_id,
-        status=TaskStatus.completed,
-        created_at=now,
-        modified_at=now,
-        queued_at=now,
-        started_at=now,
-        finished_at=now,
-        extracted_information={
-            "sample_field": "sample_value",
-            "example_data": "This is sample extracted data from the task",
-        },
-        action_screenshot_urls=[
-            "https://example.com/screenshots/task-action-1.png",
-            "https://example.com/screenshots/task-action-2.png",
-        ],
-        screenshot_url="https://example.com/screenshots/task-final.png",
-        recording_url="https://example.com/recordings/task.mp4",
-        downloaded_files=[],
-        downloaded_file_urls=[],
-        errors=[],
-        max_steps_per_run=10,
-    )
-
-    payload_dict = json.loads(task_response.model_dump_json(exclude={"request"}))
-
-    task_run_response = TaskRunResponse(
-        run_id=task_id,
-        run_type=RunType.task_v1,
-        status=RunStatus.completed,
-        output=payload_dict.get("extracted_information"),
-        downloaded_files=None,
-        recording_url=payload_dict.get("recording_url"),
-        screenshot_urls=payload_dict.get("action_screenshot_urls"),
-        failure_reason=payload_dict.get("failure_reason"),
-        created_at=now,
-        modified_at=now,
-        queued_at=now,
-        started_at=now,
-        finished_at=now,
-        app_url=f"https://app.skyvern.com/tasks/{task_id}",
-        browser_session_id="pbs_sample_123456",
-        max_screenshot_scrolls=payload_dict.get("max_screenshot_scrolls"),
-        script_run=None,
-        errors=payload_dict.get("errors"),
-        run_request=TaskRunRequest(
-            prompt="Visit the sample site and collect information",
-            url=task_request.url,
-            webhook_url=task_request.webhook_callback_url,
-            data_extraction_schema=task_request.extracted_information_schema,
-            error_code_mapping=task_request.error_code_mapping,
-            proxy_location=task_request.proxy_location,
-            extra_http_headers=task_request.extra_http_headers,
-            browser_session_id=None,
-        ),
-    )
-
-    payload_dict.update(json.loads(task_run_response.model_dump_json(exclude_unset=True)))
-    return payload_dict
-
-
-def build_sample_workflow_run_payload(run_id: str | None = None) -> dict:
-    """
-    Build a sample workflow webhook payload using the real WorkflowRunResponseBase + WorkflowRunResponse models
-    so schema changes are reflected automatically.
-    """
-    workflow_run_id = run_id or "wr_sample_123456789"
-    workflow_id = "wpid_sample_123"
-    now = _now()
-
-    workflow_base = WorkflowRunResponseBase(
-        workflow_id=workflow_id,
-        workflow_run_id=workflow_run_id,
-        status=WorkflowRunStatus.completed,
-        proxy_location=ProxyLocation.RESIDENTIAL,
-        webhook_callback_url="https://webhook.example.com/receive",
-        queued_at=now,
-        started_at=now,
-        finished_at=now,
-        created_at=now,
-        modified_at=now,
-        parameters={"sample_param": "sample_value"},
-        screenshot_urls=["https://example.com/screenshots/workflow-step.png"],
-        recording_url="https://example.com/recordings/workflow.mp4",
-        downloaded_files=[],
-        downloaded_file_urls=[],
-        outputs={"result": "success", "data": "Sample workflow output"},
-        total_steps=5,
-        total_cost=None,
-        credits_used=5,
-        cached_credits_used=2,
-        workflow_title="Sample Workflow",
-        browser_session_id="pbs_sample_123456",
-        errors=[],
-    )
-
-    payload_dict = json.loads(workflow_base.model_dump_json())
-
-    app_url = f"{settings.SKYVERN_APP_URL.rstrip('/')}/runs/{workflow_run_id}"
-
-    workflow_run_response = WorkflowRunResponse(
-        run_id=workflow_run_id,
-        run_type=RunType.workflow_run,
-        status=RunStatus.completed,
-        output=payload_dict.get("outputs"),
-        downloaded_files=None,
-        recording_url=payload_dict.get("recording_url"),
-        screenshot_urls=payload_dict.get("screenshot_urls"),
-        failure_reason=payload_dict.get("failure_reason"),
-        created_at=now,
-        modified_at=now,
-        queued_at=payload_dict.get("queued_at"),
-        started_at=payload_dict.get("started_at"),
-        finished_at=payload_dict.get("finished_at"),
-        app_url=app_url,
-        browser_session_id=payload_dict.get("browser_session_id"),
-        browser_seed_source=payload_dict.get("browser_seed_source"),
-        max_screenshot_scrolls=payload_dict.get("max_screenshot_scrolls"),
-        script_run=None,
-        errors=payload_dict.get("errors"),
-        run_request=WorkflowRunRequest(
-            workflow_id=workflow_id,
-            title=payload_dict.get("workflow_title"),
-            parameters=payload_dict.get("parameters"),
-            proxy_location=ProxyLocation.RESIDENTIAL,
-            webhook_url=payload_dict.get("webhook_callback_url"),
-        ),
-    )
-
-    payload_dict.update(json.loads(workflow_run_response.model_dump_json(exclude_unset=True)))
-    return payload_dict
 
 
 @dataclass
@@ -288,7 +124,7 @@ async def replay_run_webhook(
 
     validated_url, resolved_ips = await _validate_target_url(url_to_use)
 
-    status_code, latency_ms, response_body, error = await _deliver_webhook(
+    status_code, latency_ms, error = await _deliver_webhook(
         url=validated_url,
         payload=signed_data.signed_payload,
         headers=signed_data.headers,
@@ -338,7 +174,6 @@ async def replay_run_webhook(
         headers=signed_data.headers,
         status_code=status_code,
         latency_ms=latency_ms,
-        response_body=response_body,
         error=error,
     )
 
@@ -580,10 +415,9 @@ async def _deliver_webhook(
     organization_id: str | None = None,
     run_id: str | None = None,
     resolved_ips: tuple[str, ...] | None = None,
-) -> tuple[int | None, int, str | None, str | None]:
+) -> tuple[int | None, int, str | None]:
     start = perf_counter()
     status_code: int | None = None
-    response_body: str | None = None
     error: str | None = None
 
     try:
@@ -596,12 +430,8 @@ async def _deliver_webhook(
             run_id=run_id,
             resolved_ips=resolved_ips,
         )
+        # Never return the receiver's body: with a caller-chosen URL it would echo back whatever that host serves.
         status_code = response.status_code
-        body_text = response.text or ""
-        if len(body_text) > RESPONSE_BODY_TRUNCATION_LIMIT:
-            response_body = f"{body_text[:RESPONSE_BODY_TRUNCATION_LIMIT]}\n... (truncated)"
-        else:
-            response_body = body_text or None
     except httpx.TimeoutException:
         error = "Request timed out after 60 seconds."
         LOG.warning("Webhook replay timed out", url=redact_url_for_display(url))
@@ -617,7 +447,7 @@ async def _deliver_webhook(
         LOG.error("Webhook replay unexpected error", url=redact_url_for_display(url), error=str(exc), exc_info=True)
 
     latency_ms = int((perf_counter() - start) * 1000)
-    return status_code, latency_ms, response_body, error
+    return status_code, latency_ms, error
 
 
 def _as_run_type_str(run_type: RunType | str | None) -> str:

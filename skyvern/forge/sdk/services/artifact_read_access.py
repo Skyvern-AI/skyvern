@@ -53,6 +53,7 @@ DESCENDANT_CHECKED_ARTIFACT_TYPES = frozenset(
         ArtifactType.LLM_RESPONSE,
         ArtifactType.LLM_RESPONSE_PARSED,
         ArtifactType.LLM_RESPONSE_RENDERED,
+        ArtifactType.SEARCH_RESPONSE,
     }
 )
 

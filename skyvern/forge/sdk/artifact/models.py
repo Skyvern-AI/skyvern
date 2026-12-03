@@ -71,6 +71,8 @@ class ArtifactType(StrEnum):
     # Task archive: one ZIP per task containing task-level cleanup artifacts (HAR, console log, trace, final screenshot)
     TASK_ARCHIVE = "task_archive"
 
+    SEARCH_RESPONSE = "search_response"
+
     # Files downloaded by the browser during a run (stored in the uploads bucket, not the artifacts bucket).
     DOWNLOAD = "download"
 
@@ -100,6 +102,7 @@ class Artifact(BaseModel):
     bundle_key: str | None = None
     checksum: str | None = None
     configured_name_sha256: str | None = Field(default=None, exclude=True)
+    download_filename: str | None = Field(default=None, exclude=True)
     file_size: int | None = None
     task_id: str | None = None
     step_id: str | None = None

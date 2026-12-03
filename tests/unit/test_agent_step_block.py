@@ -39,6 +39,7 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncEngine
 from structlog.testing import capture_logs
 
+from skyvern.cli.mcp_tools.blocks import BLOCK_SUMMARIES
 from skyvern.config import settings
 from skyvern.core.script_generations import real_skyvern_page_ai
 from skyvern.core.script_generations.real_skyvern_page_ai import RealSkyvernPageAi, _render_template_with_label
@@ -70,6 +71,7 @@ from skyvern.forge.sdk.integrations.connected_accounts import (
     OrgConnection,
     _run_accounts_key,
     record_run_connection_ids,
+    settable_connected_account_fields,
 )
 from skyvern.forge.sdk.models import StepStatus
 from skyvern.forge.sdk.schemas.files import FileInfo
@@ -78,6 +80,8 @@ from skyvern.forge.sdk.schemas.tasks import TaskStatus
 from skyvern.forge.sdk.schemas.workflow_runs import AgentStepToolCall
 from skyvern.forge.sdk.services.google_oauth_service import GOOGLE_GMAIL_READONLY_SCOPE, GOOGLE_SHEETS_DATA_SCOPE
 from skyvern.forge.sdk.settings_manager import SettingsManager
+from skyvern.forge.sdk.workflow import web_search_client
+from skyvern.forge.sdk.workflow.code_block_safety import SANDBOX_IMPORTABLE_MODULES
 from skyvern.forge.sdk.workflow.context_manager import WorkflowContextManager, WorkflowRunContext
 from skyvern.forge.sdk.workflow.exceptions import InvalidWorkflowDefinition
 from skyvern.forge.sdk.workflow.models import agent_step_loop, agent_step_tools
@@ -99,6 +103,7 @@ from skyvern.forge.sdk.workflow.models.parameter import (
 )
 from skyvern.forge.sdk.workflow.workflow_definition_converter import block_yaml_to_block, convert_workflow_definition
 from skyvern.forge.taskv3.opaque_refs import mask_opaque_urls
+from skyvern.schemas.agent_step_tool_names import AGENT_STEP_TOOL_NAMES, CATALOG_TOOL_NAMES
 from skyvern.schemas.llm import LLMConfig
 from skyvern.schemas.workflows import (
     AgentStepBlockYAML,
@@ -109,6 +114,7 @@ from skyvern.schemas.workflows import (
     BranchConditionYAML,
     BranchCriteriaYAML,
     ConditionalBlockYAML,
+    FileParserBlockYAML,
     SendEmailBlockYAML,
     WorkflowDefinitionYAML,
 )
@@ -122,6 +128,8 @@ from skyvern.webeye.actions.actions import (
     GotoUrlAction,
     UploadFileAction,
 )
+from skyvern.webeye.actions.handler import single_target_click
+from skyvern.webeye.scraper import scraper
 from tests.unit._script_page_fakes import ScrapedPageStub, build_navigation_page
 from tests.unit.conftest import make_block_output_parameter
 from tests.unit.ember_test_helpers import (
@@ -589,7 +597,19 @@ async def test_authors_are_shown_exactly_the_tools_the_step_gets(
     assert "load_skill" in options
     assert "read_skill_resource" not in options
     assert "fail" not in options
-    assert all(shown[name].rstrip(".") in run_block for name in agent_step_tools.RUN_BLOCK_TYPES)
+    # With no account, email_inbox is not offered and the instructions name it.
+    offered = set(agent_step_tools.RUN_BLOCK_TYPES) - {"email_inbox"}
+    assert all(shown[name].rstrip(".") in run_block for name in offered)
+    assert "- email_inbox(" not in run_block and "email_inbox" in model.inputs[0][0]
+    assert agent_step_tools._CODE_DESCRIPTION.rstrip(".") in run_block and BLOCK_SUMMARIES["code"] not in run_block
+    assert ", ".join(sorted(SANDBOX_IMPORTABLE_MODULES)) in run_block
+    branches = _offered_run_block(model).params_json_schema["properties"]["arguments"]["anyOf"]
+    (parser,) = (branch for branch in branches if "worksheet" in branch["properties"])
+    assert (
+        parser["properties"]["json_schema"]["description"]
+        == FileParserBlockYAML.model_fields["json_schema"].description
+    )
+    assert "json_schema" not in parser.get("required", [])
 
 
 def _credential_parameter() -> WorkflowParameter:
@@ -921,16 +941,21 @@ async def test_a_call_to_an_unoffered_tool_name_returns_the_right_call_and_the_s
 
 
 @pytest.mark.parametrize("name", ["run_block", "update_workflow", "create_schedule", "not_a_tool", "gmail__send_emial"])
-def test_a_tool_the_step_cannot_be_given_fails_at_save_and_the_error_lists_the_valid_tools(name: str) -> None:
+def test_a_tool_the_step_cannot_be_given_fails_at_save_and_the_error_lists_the_valid_tools(
+    name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     with pytest.raises(ValidationError) as error:
         AgentStepBlockYAML(label="agent", prompt="Find the answer.", tools=["http_request", name])
 
     message = str(error.value)
     assert f"Unknown tools [{name!r}]" in message
     # Every name the step can be given, catalog actions included, and nothing retired.
-    listable = set(agent_step_tools.tool_descriptions()) | set(agent_step_tools.SAVED_BLOCK_ONLY_TOOLS)
+    listable = AGENT_STEP_TOOL_NAMES | CATALOG_TOOL_NAMES
     assert ", ".join(sorted(listable)) in message
     assert "pdf_parser" not in message
+    for enabled in (False, True):
+        monkeypatch.setattr(SettingsManager.get_settings(), "WORKFLOW_INTEGRATION_UPDATES_ENABLED", enabled)
+        assert AgentStepBlockYAML(label="agent", prompt="p", tools=["google_drive__create_file"])
 
 
 def test_a_tools_list_validates_without_openai_agents() -> None:
@@ -1210,6 +1235,22 @@ def test_every_block_type_is_an_agent_tool_or_says_why_not() -> None:
         "send_email": ("credential_id",),
         "email_inbox": ("credential_id",),
     }
+    # Withheld from a run with no account that can run it: the block reads an account with its other fields at defaults.
+    always_reads_an_account = {
+        block_type.value
+        for block_type, tool in agent_step_tools.AGENT_BLOCK_TOOLS.items()
+        if isinstance(tool, agent_step_tools.BlockTool) and settable_connected_account_fields(tool.yaml_class, ())
+    }
+    assert always_reads_an_account == {"email_inbox"}
+    url_agents = [
+        tool
+        for tool in agent_step_tools.AGENT_BLOCK_TOOLS.values()
+        if isinstance(tool, agent_step_tools.BlockTool) and tool.nested_agent and "url" in tool.fields
+    ]
+    assert url_agents
+    assert all(agent_step_tools._NO_URL in (tool.description or "") for tool in url_agents)
+    assert set(agent_step_tools.PAGE_OUTLINE_KEPT_ATTRIBUTES) <= scraper.RESERVED_ATTRIBUTES
+    assert not set(agent_step_tools.PAGE_OUTLINE_DROPPED_ATTRIBUTES) & scraper.ENRICHED_RESERVED_ATTRIBUTES
 
 
 SHEETS_SCOPE = GOOGLE_SHEETS_DATA_SCOPE
@@ -1455,14 +1496,17 @@ async def test_an_account_outside_the_runs_active_accounts_is_refused_with_the_v
         ),
         # Only a read-only account: none can send, so the refusal names the permission to reconnect with.
         ([("goc_reader", [GOOGLE_GMAIL_READONLY_SCOPE])], [], ["goc_reader"], GOOGLE_GMAIL_SEND_SCOPE),
+        # No account that can read mail: email_inbox is not offered, and send_email stays.
+        ([], [], None, "no connected account is available"),
+        ([("goc_sheets", [SHEETS_SCOPE])], [], None, GOOGLE_GMAIL_SEND_SCOPE),
     ],
 )
-async def test_a_read_only_gmail_account_is_not_offered_for_send_but_stays_for_reading(
+async def test_a_read_only_gmail_account_is_not_offered_for_send_but_stays_for_reading_and_none_withholds_reading(
     monkeypatch: pytest.MonkeyPatch,
     database: AgentDB,
     accounts: list[tuple[str, list[str]]],
     senders: list[str],
-    readers: list[str],
+    readers: list[str] | None,
     refusal_names: str,
 ) -> None:
     async with database.Session() as session:
@@ -1490,10 +1534,18 @@ async def test_a_read_only_gmail_account_is_not_offered_for_send_but_stays_for_r
     schema = run_block.params_json_schema
 
     def offered(field: str) -> list[str]:
-        branch = next(b for b in schema["properties"]["arguments"]["anyOf"] if field in b["properties"])
+        arguments = schema["properties"]["arguments"]
+        branch = next(b for b in arguments.get("anyOf", [arguments]) if field in b["properties"])
         return sorted(schema["$defs"][branch["properties"]["credential_id"]["$ref"].rpartition("/")[2]].get("enum", []))
 
-    assert (offered("recipients"), offered("folder")) == (senders, readers)
+    instructions = model.inputs[0][0]
+    if readers is None:
+        assert schema["properties"]["block_type"]["enum"] == ["send_email"]
+        assert "email_inbox" in instructions
+    else:
+        assert "email_inbox" not in instructions
+        assert offered("folder") == readers
+    assert offered("recipients") == senders
     (refused,) = tool_outputs_for(model.inputs[1][1], "send")
     assert "invalid_arguments" in refused and refusal_names in refused and "goc_reader@" not in refused
 
@@ -2565,6 +2617,84 @@ async def test_a_cut_child_result_names_the_read_run_data_call_that_continues_it
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("num_results", [10, 30])
+async def test_a_web_search_result_keeps_listings_panel_and_products_and_drops_raw_pages(
+    monkeypatch: pytest.MonkeyPatch, database: AgentDB, tmp_path: Path, num_results: int
+) -> None:
+    monkeypatch.setitem(LLMConfigRegistry._configs, LUNA_MEDIUM, _pinned("medium"))
+    monkeypatch.setattr(app, "ARTIFACT_MANAGER", ArtifactManager())
+    monkeypatch.setattr(app, "STORAGE", LocalStorage(str(tmp_path)))
+    monkeypatch.setattr(web_search_client.settings, "SERPAPI_API_KEY", "test-google-key")
+    places = [
+        {"title": "North Pharmacy", "phone": "(555) 010-0001", "links": {"website": "https://north.example.com/"}},
+        {"title": "South Pharmacy", "phone": "(555) 010-0002", "links": {"website": "https://south.example.org/"}},
+        {"title": "East Pharmacy", "phone": "(555) 010-0003", "links": {"website": "https://east.example.net/"}},
+    ]
+    page = {
+        "search_metadata": {"status": "Success", "json_endpoint": "https://serpapi.com/searches/abc.json"},
+        "organic_results": [
+            {
+                "link": f"https://result{index}.example.com/",
+                "title": f"Result {index}",
+                "snippet": "s" * 750,
+                "displayed_link": f"result{index}.example.com",
+                "serpapi_link": "https://serpapi.com/x" * 20,
+            }
+            for index in range(num_results)
+        ],
+        "local_results": {"places": places, "more_locations_link": "https://serpapi.com/more"},
+        "knowledge_graph": {"title": "North Pharmacy", "website": "https://north.example.com/about"},
+        "shopping_results": [{"title": "Kit A", "price": "$19.99", "link": "https://shop.example.com/kit-a"}],
+        "immersive_products": [{"title": "Kit B", "price": "USD 24.50", "serpapi_link": "https://serpapi.com/y"}],
+        "inline_images": [{"thumbnail": "https://serpapi.com/thumb/" + "t" * 300} for _ in range(100)],
+    }
+    monkeypatch.setattr(web_search_client, "request", AsyncMock(return_value=page))
+    model = _ScriptedModel(
+        [
+            [
+                scripted_call(
+                    "web_search", {"query": "pharmacy near example town", "num_results": num_results}, call_id="search"
+                )
+            ],
+            VALID_FINISH,
+        ]
+    )
+
+    result, _ = await _run_agent_block(monkeypatch, LUNA_MEDIUM, model)
+
+    assert result.status == BlockStatus.completed
+    assert len(json.dumps(page)) > 43_000
+    (text,) = tool_outputs_for(model.inputs[1][1], "search")
+    assert '"raw_response"' not in text
+    if num_results == 30:
+        assert "read_run_data(" in text
+        for fact in (
+            '"local_results"',
+            '"knowledge_graph"',
+            '"shopping_results"',
+            "(555) 010-0003",
+            "https://north.example.com/about",
+            "https://shop.example.com/kit-a",
+            "USD 24.50",
+        ):
+            assert fact in text
+        return
+    assert "read_run_data(" not in text
+    output = json.loads(text)["output"]
+    assert 8_500 < len(json.dumps(output["results"])) < 9_500
+    assert [(place["website"], place["phone"]) for place in output["local_results"]] == [
+        ("https://north.example.com/", "(555) 010-0001"),
+        ("https://south.example.org/", "(555) 010-0002"),
+        ("https://east.example.net/", "(555) 010-0003"),
+    ]
+    assert output["knowledge_graph"]["website"] == "https://north.example.com/about"
+    assert [(item["price"], item["link"]) for item in output["shopping_results"]] == [
+        ("$19.99", "https://shop.example.com/kit-a"),
+        ("USD 24.50", None),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_bad_read_run_data_reads_fail_within_the_cap_and_page_results_arrive_unescaped_and_pageable_by_name(
     monkeypatch: pytest.MonkeyPatch, database: AgentDB
 ) -> None:
@@ -2575,7 +2705,7 @@ async def test_bad_read_run_data_reads_fail_within_the_cap_and_page_results_arri
 
     class Page:
         page = SimpleNamespace(url="https://example.com/")
-        page_ai = _page_ai("https://example.com/")
+        latest_scrape_url = "https://example.com/"
 
         async def extract(self, prompt: str, schema: dict[str, Any] | None = None) -> str:
             return extracts["menu" if "menu" in prompt else "everything"]
@@ -2623,7 +2753,7 @@ async def test_bad_read_run_data_reads_fail_within_the_cap_and_page_results_arri
     assert len(unknown) < 20_100
     assert "read_run_data(" not in unknown[20_000:]
     url = "https://example.com/"
-    page_text = json.dumps({"status": "completed", "url": url, "output": "p" * 30_000, "error": None})
+    page_text = json.dumps({"status": "completed", "error": None, "url": url, "output": "p" * 30_000})
     (page,) = tool_outputs_for(model.inputs[3][1], "page")
     assert page.startswith(page_text[:20_000])
     assert _CUT_NOTICE.findall(page[20_000:]) == [("agent_page_extract_5", "20000")]
@@ -2663,6 +2793,7 @@ async def test_page_commands_run_under_one_agent_task_reach_page_ai_as_written_a
     async def navigate(url: str, **_: object) -> None:
         navigations.append(url)
         if url == "https://93.184.216.35/":
+            raw_page.title = AsyncMock(return_value="Loading https://agent:pw@93.184.216.35/held http://[bad")
             raise PlaywrightTimeoutError("Timeout 60000ms exceeded.")
         raw_page.url = url
 
@@ -2671,6 +2802,8 @@ async def test_page_commands_run_under_one_agent_task_reach_page_ai_as_written_a
         return ""
 
     async def click(**_: object) -> None:
+        assert single_target_click.get() is True
+        raw_page.url = "https://agent:pw@93.184.216.34/list?cp=2#/orders"
         raw_page.title = title_never_returns
 
     async def extract(prompt: str, schema: dict[str, Any] | None = None) -> str:
@@ -2680,7 +2813,7 @@ async def test_page_commands_run_under_one_agent_task_reach_page_ai_as_written_a
             raw_page.url = "about:blank"
             working_page_errors.append(RuntimeError("page closed"))
             raise ScrapingFailedBlankPage()
-        page.page_ai.scraped_page = SimpleNamespace(url=scraped_url)
+        page._ai.scraped_page = SimpleNamespace(url=scraped_url)
         return _render_template_with_label(prompt)
 
     raw_page.goto = navigate
@@ -2710,13 +2843,13 @@ async def test_page_commands_run_under_one_agent_task_reach_page_ai_as_written_a
         for call_id in ("goto", "missing", "hung", "click", "template", "blank", "stale")
     }
     assert [list(report) for report in reports.values()] == [
-        ["status", "url", "title", "output", "error"],
-        ["status", "output", "error"],
-        ["status", "url", "title", "output", "error"],
-        ["status", "url", "output", "error"],
-        ["status", "url", "output", "error"],
-        ["status", "url", "output", "error"],
-        ["status", "output", "error"],
+        ["status", "error", "url", "title", "output"],
+        ["status", "error", "output"],
+        ["status", "error", "url", "title", "output"],
+        ["status", "error", "url", "output"],
+        ["status", "error", "url", "output"],
+        ["status", "error", "url", "output"],
+        ["status", "error", "output"],
     ]
     assert reports["goto"] == {
         "status": "completed",
@@ -2726,19 +2859,21 @@ async def test_page_commands_run_under_one_agent_task_reach_page_ai_as_written_a
         "error": None,
     }
     assert navigations == ["https://93.184.216.34/", "https://93.184.216.35/"]
-    assert (reports["hung"]["status"], reports["hung"]["error"]) == (
+    assert (reports["hung"]["status"], reports["hung"]["error"], reports["hung"]["title"]) == (
         "failed",
         "TimeoutError: Timeout 60000ms exceeded.",
+        "Loading https://93.184.216.35/held http://[bad",
     )
-    assert reports["click"] == {"status": "completed", "url": "https://93.184.216.34/", "output": None, "error": None}
-    assert (reports["template"]["url"], reports["template"]["output"]) == (scraped_url, "Echo {{ api_token }}")
-    assert reports["blank"] == {
-        "status": "failed",
-        "url": "about:blank",
+    assert reports["click"] == {
+        "status": "completed",
+        "error": None,
+        "url": "https://93.184.216.34/list?cp=2#/orders",
         "output": None,
-        "error": "ScrapingFailedBlankPage: Scraping failed. It's a blank page. Please ensure there is a non-blank page "
-        "for Skyvern to work with.",
     }
+    assert (reports["template"]["url"], reports["template"]["output"]) == (scraped_url, "Echo {{ api_token }}")
+    blank_error = reports["blank"].pop("error")
+    assert reports["blank"] == {"status": "failed", "url": "about:blank", "output": None}
+    assert ScrapingFailedBlankPage().reason in blank_error
     assert (reports["missing"]["status"], reports["stale"]) == (
         "failed",
         {"status": "failed", "output": None, "error": "RuntimeError: page closed"},

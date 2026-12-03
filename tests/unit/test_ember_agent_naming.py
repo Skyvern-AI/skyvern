@@ -4,6 +4,7 @@ import asyncio
 import json
 from collections.abc import Iterator
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -244,11 +245,21 @@ async def test_a_replay_harness_without_a_stream_still_renames(repo: WorkflowsRe
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("workflow_yaml", "canvas_rename"),
+    [(NAMED_YAML, None), (DEFAULT_YAML, ("New Agent", "Renamed In Studio"))],
+    ids=["canvas-shows-the-rename", "restored-proposal-replaced-the-renamed-canvas"],
+)
 async def test_unsaved_editor_rename_wins(
-    repo: WorkflowsRepository, title_llm: AsyncMock, naming_tasks: set[asyncio.Task[str | None]]
+    repo: WorkflowsRepository,
+    title_llm: AsyncMock,
+    naming_tasks: set[asyncio.Task[str | None]],
+    workflow_yaml: str,
+    canvas_rename: tuple[str, str] | None,
 ) -> None:
     await _add_row(repo)
-    ctx = _ctx(workflow_yaml=NAMED_YAML)
+    ctx = _ctx(workflow_yaml=workflow_yaml)
+    ctx.proposal_canvas_rename = canvas_rename
 
     schedule_agent_naming(ctx, _policy(), None)
 
@@ -537,28 +548,60 @@ async def test_a_restored_proposal_yields_to_a_rename_saved_since_it_was_frozen(
 
 
 @pytest.mark.asyncio
-async def test_a_restored_proposal_keeps_its_title_over_a_still_default_row(
-    repo: WorkflowsRepository, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("structured", "canvas", "edited_title", "published_title"),
+    [
+        (True, "", MODEL_TITLE, MODEL_TITLE),
+        (True, RUNNABLE_YAML.replace("New Agent", "Renamed In Studio"), MODEL_TITLE, "Renamed In Studio"),
+        (False, RUNNABLE_YAML.replace("New Agent", "Renamed In Studio"), MODEL_TITLE, "Renamed In Studio"),
+        (True, RUNNABLE_YAML.replace("New Agent", "Renamed In Studio"), "Chosen By Model", "Chosen By Model"),
+    ],
+    ids=["no-canvas", "structured-canvas-rename", "yaml-only-canvas-rename", "model-renames-in-its-edit"],
+)
+async def test_a_restored_proposal_keeps_its_title_and_its_next_revision_keeps_a_canvas_rename(
+    repo: WorkflowsRepository,
+    monkeypatch: pytest.MonkeyPatch,
+    structured: bool,
+    canvas: str,
+    edited_title: str,
+    published_title: str,
 ) -> None:
     await _add_row(repo)
-    frozen_yaml = DEFAULT_YAML.replace("New Agent", MODEL_TITLE)
+    frozen_yaml = (RUNNABLE_YAML if canvas else DEFAULT_YAML).replace("New Agent", MODEL_TITLE)
     frozen = await _seam(frozen_yaml, DEFAULT_YAML)
-    proposal = dict(frozen.model_dump(mode="json"))
+    proposal = dict(frozen.model_dump(mode="json")) if structured else {}
     proposal["_copilot_yaml"] = frozen_yaml
+    published: dict[str, Any] = {}
+
+    async def publish(**kwargs: object) -> SimpleNamespace:
+        published.update(kwargs)
+        return SimpleNamespace(
+            proposed_workflow={
+                "_copilot_proposal": {
+                    "owner_turn_id": "turn-2",
+                    "revision": 2,
+                    "canonical_fingerprint": "fp",
+                    "canonical_title": kwargs["canonical_title"],
+                    "disposition": kwargs["disposition"],
+                }
+            }
+        )
+
     monkeypatch.setattr(
         app.DATABASE,
         "workflow_params",
         SimpleNamespace(
             get_ember_chat_by_id=AsyncMock(
                 return_value=SimpleNamespace(workflow_permanent_id=WPID, proposed_workflow=proposal)
-            )
+            ),
+            publish_ember_candidate=publish,
         ),
     )
     ctx = make_ember_ctx(
         organization_id=ORG_ID,
         workflow_id=WORKFLOW_ID,
         workflow_permanent_id=WPID,
-        workflow_yaml="",
+        workflow_yaml=canvas,
         workflow_copilot_chat_id="chat-1",
         opening_workflow_title="New Agent",
         stream=FakeEmberStream(),
@@ -568,6 +611,14 @@ async def test_a_restored_proposal_keeps_its_title_over_a_still_default_row(
 
     assert ctx.staged_workflow is not None
     assert ctx.staged_workflow.title == MODEL_TITLE
+    assert workflow_yaml_title(ctx.staged_workflow_yaml) == MODEL_TITLE
+
+    edited_yaml = (ctx.staged_workflow_yaml or "").replace(MODEL_TITLE, edited_title)
+    stored = await publish_workflow_candidate(
+        ctx, workflow=await _seam(edited_yaml, DEFAULT_YAML), workflow_yaml=edited_yaml
+    )
+
+    assert (workflow_yaml_title(stored), published["proposal"]["title"]) == (published_title, published_title)
 
 
 @pytest.mark.asyncio

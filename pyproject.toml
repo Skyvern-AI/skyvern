@@ -3,7 +3,7 @@ name = "skyvern"
 version = "1.0.58"
 description = ""
 authors = [{ name = "Skyvern AI", email = "info@skyvern.com" }]
-requires-python = ">=3.11,<3.15"
+requires-python = ">=3.11.5,<3.15"
 readme = "README.md"
 
 dependencies = [
@@ -17,6 +17,9 @@ dependencies = [
     "click>=8.4.2,<9",
     "httpx[socks]>=0.27.0",
     "rich>=13.7.0,<14",
+    # `skyvern setup` parses JSON5 and YAML client configs.
+    "json5>=0.15.0,<1",
+    "pyyaml>=6.0.1,<7",
 ]
 
 [project.optional-dependencies]
@@ -201,6 +204,7 @@ cloud = [
     "guarddog>=3.0.2,<3.1",
     "xlsxwriter>=3.2.9,<4",
     "fpdf2>=2.8.8,<3",
+    "brotli>=1.2.0,<2",
 ]
 dev = [
     "grpcio-tools==1.80.0",

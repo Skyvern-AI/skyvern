@@ -16,6 +16,7 @@ from skyvern.errors.errors import UserDefinedError, filter_to_user_defined_codes
 from skyvern.forge import app
 from skyvern.forge.failure_classifier import FailureCategory
 from skyvern.forge.prompts import prompt_engine
+from skyvern.forge.sdk.artifact.models import ArtifactType
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.workflow import web_search_client
 from skyvern.forge.sdk.workflow.context_manager import WorkflowRunContext
@@ -426,7 +427,12 @@ class WebSearchBlock(Block):
                                 "never the schema definition itself. "
                                 + "Use an empty array for an array schema; otherwise, use its shape with empty collections "
                                 + "or short statements in its text fields.\n\n"
-                                + json.dumps({"query": response.query, "results": response.results}, ensure_ascii=False)
+                                + json.dumps(
+                                    sanitize(
+                                        {"query": response.query, "results": response.results, **response.facts()}
+                                    ),
+                                    ensure_ascii=False,
+                                )
                             )
                             try:
                                 outcome = await prompt_block.send_prompt_with_schema_retries(
@@ -532,6 +538,23 @@ class WebSearchBlock(Block):
 
         if context is None:
             context = self.get_workflow_run_context(workflow_run_id)
+        if response.pages:
+            try:
+                workflow_run_block = await app.DATABASE.observer.get_workflow_run_block(
+                    workflow_run_block_id, organization_id
+                )
+                await app.ARTIFACT_MANAGER.create_workflow_run_block_artifact(
+                    workflow_run_block=workflow_run_block,
+                    artifact_type=ArtifactType.SEARCH_RESPONSE,
+                    data=json.dumps(sanitize({"pages": response.pages})).encode("utf-8"),
+                )
+            except Exception:
+                LOG.warning(
+                    "Failed to store the search provider response",
+                    workflow_run_id=workflow_run_id,
+                    workflow_run_block_id=workflow_run_block_id,
+                    exc_info=True,
+                )
         await self.record_output_parameter_value(context, workflow_run_id, output)
         return await self.build_block_result(
             success=status == BlockStatus.completed,

@@ -43,7 +43,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import aliased, load_only, undefer
 from sqlalchemy.sql.compiler import SQLCompiler
+from sqlalchemy.sql.functions import FunctionElement
 from sqlalchemy.sql.selectable import CompoundSelect, Join
+from sqlalchemy.types import Boolean
 
 from skyvern.exceptions import (
     InvalidWorkflowParameter,
@@ -151,6 +153,7 @@ from skyvern.schemas.browser_settings import BrowserSettings, BrowserSettingsRec
 from skyvern.schemas.run_enums import WebhookDeliveryStatus, resolve_webhook_delivery_projection
 from skyvern.schemas.runs import MAX_SEARCH_FETCH_LIMIT, TERMINAL_STATUSES, ProxyLocationInput, RunType
 from skyvern.schemas.workflows import BlockStatus, BlockType
+from skyvern.utils.run_data_scrub import scrub_failure_category, scrub_run_text
 
 LOG = structlog.get_logger()
 _OTP_REQUEST_BINDING_PK = "otp_request_bindings_pkey"
@@ -411,6 +414,41 @@ class _AncestryJoin(Join):
 def _compile_ancestry_join(element: _AncestryJoin, compiler: SQLCompiler, **kwargs: Any) -> str:
     # SQLite only preserves loop order for CROSS JOIN, including when parent-id statistics are sparse.
     return compiler.visit_join(element, **kwargs).replace(" JOIN ", " CROSS JOIN ", 1)
+
+
+class _HeaderSearchMatch(FunctionElement[bool]):
+    """A header name, or a value that is one bare parameter reference, matches the LIKE pattern."""
+
+    type = Boolean()
+    inherit_cache = True
+
+
+@compiles(_HeaderSearchMatch)
+def _compile_header_search_match(element: _HeaderSearchMatch, compiler: SQLCompiler, **kwargs: Any) -> str:
+    headers, pattern = (compiler.process(clause, **kwargs) for clause in element.clauses)
+    # Rows may hold a JSON null rather than SQL NULL, which json_each_text rejects. The regex mirrors
+    # _FULL_TEMPLATE_REFERENCE_RE in skyvern/utils/templating.py.
+    return (
+        f"EXISTS (SELECT 1 FROM json_each_text(CASE WHEN json_typeof({headers}) = 'object' THEN {headers} "
+        f"ELSE '{{}}'::json END) AS header WHERE header.key ILIKE {pattern} ESCAPE '/' OR "
+        f"(header.value ~ '^\\s*\\{{\\{{\\s*[A-Za-z_][A-Za-z0-9_]*\\s*\\}}\\}}\\s*$' "
+        f"AND header.value ILIKE {pattern} ESCAPE '/'))"
+    )
+
+
+@compiles(_HeaderSearchMatch, "sqlite")
+def _compile_header_search_match_sqlite(element: _HeaderSearchMatch, compiler: SQLCompiler, **kwargs: Any) -> str:
+    # SQLite has no regex operator, so only header names match.
+    headers, pattern = (compiler.process(clause, **kwargs) for clause in element.clauses)
+    return (
+        f"EXISTS (SELECT 1 FROM json_each(CASE WHEN json_type({headers}) = 'object' THEN {headers} ELSE '{{}}' END) "
+        f"AS header WHERE header.key LIKE {pattern} ESCAPE '/')"
+    )
+
+
+def _contains_pattern(search_key: str) -> str:
+    escaped = search_key.replace("/", "//").replace("%", "/%").replace("_", "/_")
+    return f"%{escaped}%"
 
 
 def _bounded_interim_outputs(outputs: Sequence[WorkflowRunOutputParameterModel]) -> dict[str, Any]:
@@ -707,6 +745,8 @@ class WorkflowRunsRepository(BaseRepository):
         failure_category: list[dict[str, Any]] | None = None,
         cascade_children: bool = True,
         pre_execution: bool = False,
+        reserved_otp_request_id: str | None = None,
+        reserved_job_id: str | None = None,
     ) -> WorkflowRunDispatchFinalization:
         denied = WorkflowRunDispatchFinalization(
             "denied", None, attempt_number, dispatch_claim_started_at, pre_execution
@@ -754,8 +794,16 @@ class WorkflowRunsRepository(BaseRepository):
                 .order_by(WorkflowRunAttemptModel.attempt_number.desc())
                 .limit(1)
             )
+            # A strict dispatch reserves its run as running; only that dispatch may fail it before it starts.
+            pre_execution_status_allowed = run.status in (WorkflowRunStatus.created, WorkflowRunStatus.queued) or (
+                reserved_otp_request_id is not None
+                and reserved_job_id is not None
+                and run.status == WorkflowRunStatus.running
+                and run.otp_request_id == reserved_otp_request_id
+                and run.job_id == reserved_job_id
+            )
             if pre_execution and (
-                run.status not in (WorkflowRunStatus.created, WorkflowRunStatus.queued)
+                not pre_execution_status_allowed
                 or run.started_at is not None
                 or (
                     attempt is not None
@@ -785,9 +833,9 @@ class WorkflowRunsRepository(BaseRepository):
             if not terminal:
                 run.status, run.finished_at = status.value, now
                 if failure_reason is not None:
-                    run.failure_reason = failure_reason
+                    run.failure_reason = scrub_run_text(failure_reason, workflow_run_id)
                 if failure_category is not None:
-                    run.failure_category = failure_category
+                    run.failure_category = scrub_failure_category(failure_category, workflow_run_id)
                 changed = True
             elif repair_timeout and run.finished_at is None:
                 run.finished_at = now
@@ -1520,7 +1568,7 @@ class WorkflowRunsRepository(BaseRepository):
                 if status and status.is_final() and workflow_run.finished_at is None:
                     workflow_run.finished_at = naive_utc_now()
                 if failure_reason:
-                    workflow_run.failure_reason = failure_reason
+                    workflow_run.failure_reason = scrub_run_text(failure_reason, workflow_run_id)
                 if webhook_failure_reason is not None:
                     workflow_run.webhook_failure_reason = webhook_failure_reason
                 if webhook_delivery_status is not _UNSET:
@@ -1595,7 +1643,7 @@ class WorkflowRunsRepository(BaseRepository):
                         typing_cast(ProxyLocationInput, proxy_location)
                     )
                 if failure_category is not None:
-                    workflow_run.failure_category = failure_category
+                    workflow_run.failure_category = scrub_failure_category(failure_category, workflow_run_id)
                 if status == WorkflowRunStatus.completed:
                     # Emit SQL NULL even if this session loaded NULL before a failure committed.
                     workflow_run.failure_attribution = null()
@@ -1667,7 +1715,9 @@ class WorkflowRunsRepository(BaseRepository):
             )
             if newer_attempt is not None:
                 return None
-            run.failure_category = with_diagnostic_entry(run.failure_category, entry)
+            run.failure_category = scrub_failure_category(
+                with_diagnostic_entry(run.failure_category, entry), run.workflow_run_id
+            )
             await session.commit()
             await session.refresh(run)
             return convert_to_workflow_run(run)
@@ -1766,7 +1816,9 @@ class WorkflowRunsRepository(BaseRepository):
                 return False
             if not await self._mapping_source_is_current(session, run, attempt_number, source):
                 return False
-            run.failure_category = with_final_har_user_match_claim(run.failure_category, identity, source)
+            run.failure_category = scrub_failure_category(
+                with_final_har_user_match_claim(run.failure_category, identity, source), run.workflow_run_id
+            )
             await session.commit()
             return True
 
@@ -1790,8 +1842,9 @@ class WorkflowRunsRepository(BaseRepository):
                 return None
             if not await self._mapping_source_is_current(session, run, attempt_number, source):
                 return None
-            run.failure_category = with_final_har_user_match_result(
-                run.failure_category, identity, source, [], user_errors
+            run.failure_category = scrub_failure_category(
+                with_final_har_user_match_result(run.failure_category, identity, source, [], user_errors),
+                run.workflow_run_id,
             )
             await session.commit()
             await session.refresh(run)
@@ -1904,13 +1957,13 @@ class WorkflowRunsRepository(BaseRepository):
         if status == WorkflowRunStatus.running and not reserve_for_dispatch:
             values["started_at"] = func.coalesce(WorkflowRunModel.started_at, now)
         if failure_reason is not None:
-            values["failure_reason"] = failure_reason
+            values["failure_reason"] = scrub_run_text(failure_reason, workflow_run_id)
         if run_with is not None:
             values["run_with"] = run_with
         if ai_fallback is not None:
             values["ai_fallback"] = ai_fallback
         if failure_category is not None:
-            values["failure_category"] = failure_category
+            values["failure_category"] = scrub_failure_category(failure_category, workflow_run_id)
         if job_id:
             values["job_id"] = job_id
         if depends_on_workflow_run_id:
@@ -2029,13 +2082,16 @@ class WorkflowRunsRepository(BaseRepository):
         now = naive_utc_now()
         values: dict[str, Any] = {"finished_at": now}
         if failure_reason is not None:
-            values["failure_reason"] = func.coalesce(WorkflowRunModel.failure_reason, failure_reason)
+            values["failure_reason"] = func.coalesce(
+                WorkflowRunModel.failure_reason, scrub_run_text(failure_reason, workflow_run_id)
+            )
         if run_with is not None:
             values["run_with"] = func.coalesce(WorkflowRunModel.run_with, run_with)
         if failure_category is not None:
+            scrubbed_category = scrub_failure_category(failure_category, workflow_run_id)
             values["failure_category"] = func.coalesce(
                 WorkflowRunModel.failure_category,
-                literal(failure_category, type_=WorkflowRunModel.failure_category.type),
+                literal(scrubbed_category, type_=WorkflowRunModel.failure_category.type),
             )
         # Overwrite (strengthen) the provisional attribution the bulk sweep wrote: this repair
         # only reaches an unfinished timed_out row, so the value here is the bulk sweep's
@@ -2094,7 +2150,7 @@ class WorkflowRunsRepository(BaseRepository):
             merged = merge(row.failure_category)
             if merged is None:
                 return False
-            row.failure_category = merged
+            row.failure_category = scrub_failure_category(merged, row.workflow_run_id)
             row.failure_attribution = derive_failure_attribution(merged)
             await session.commit()
             return True
@@ -2157,7 +2213,9 @@ class WorkflowRunsRepository(BaseRepository):
                     if failure_reason is None:
                         update_values["failure_reason"] = None
             if failure_reason:
-                update_values["failure_reason"] = failure_reason
+                update_values["failure_reason"] = scrub_run_text(
+                    failure_reason, workflow_run_ids[0] if len(workflow_run_ids) == 1 else None
+                )
 
             if not update_values:
                 return []
@@ -3535,10 +3593,9 @@ class WorkflowRunsRepository(BaseRepository):
             .where(WorkflowRunParameterModel.workflow_run_id == workflow_run_id_col)
             .where(WorkflowRunParameterModel.value.icontains(search_key, autoescape=True))
         )
-        # Match extra HTTP headers (cast JSON to text for search, skip NULLs).
         extra_headers_match = and_(
             extra_http_headers_col.isnot(None),
-            func.cast(extra_http_headers_col, Text()).icontains(search_key, autoescape=True),
+            _HeaderSearchMatch(extra_http_headers_col, bindparam(None, _contains_pattern(search_key), Text())),
         )
         access = RUN_INPUT_SEARCH_ACCESS.get()
         return [

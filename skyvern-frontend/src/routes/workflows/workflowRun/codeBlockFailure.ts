@@ -144,9 +144,9 @@ const FAILURE_TEMPLATES: Record<string, CodeBlockFailureTemplate> = {
   },
   busy: {
     kind: "infrastructure",
-    title: "The code sandbox was already busy",
+    title: "All code sandboxes were busy",
     guidance:
-      "Another code block held the sandbox, so this one was turned away. Retry the run.",
+      "Every code sandbox stayed busy with other runs, so this block never started. Retry the run, or start fewer runs at once.",
     recovery: "retry",
   },
   cancelled: {

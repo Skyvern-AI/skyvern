@@ -37,6 +37,7 @@ import { useWorkflowHistoryAccessStore } from "@/store/WorkflowHistoryAccessStor
 import { cn } from "@/util/utils";
 import { DocKeyLabel, DocKeyTooltip } from "./DocKeyLabel";
 import { useSaveWorkflow } from "../hooks/useSaveWorkflow";
+import { unchangedSaveAction } from "../unchangedSaveAction";
 import { PendingGoalChangesDialog } from "../PendingGoalChangesDialog";
 import { useUndoRedoShortcutLabels } from "../controls/useUndoRedoShortcutLabels";
 import { WorkflowBlockIcon } from "../nodes/WorkflowBlockIcon";
@@ -1090,7 +1091,22 @@ export function DocEditBar({
   };
   const saveShortcut = useRef<() => void>(() => {});
   saveShortcut.current = () => {
-    if (!proposalPending && hasChanges && !saving) saveNow();
+    if (proposalPending || saving) return;
+    if (hasChanges) {
+      saveNow();
+      return;
+    }
+    const changes = useWorkflowHasChangesStore.getState();
+    try {
+      const saveData = changes.getSaveData();
+      const workflow = saveData?.workflow;
+      const baseVersion = workflow
+        ? changes.baseVersions[workflow.workflow_permanent_id]
+        : undefined;
+      if (unchangedSaveAction(workflow, baseVersion) === "save") saveNow();
+    } catch (error) {
+      console.error("Failed to check workflow save status", error);
+    }
   };
   useEffect(() => {
     const onKey = (event: globalThis.KeyboardEvent) => {

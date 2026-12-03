@@ -4,8 +4,19 @@ import {
   FileIcon,
   ReloadIcon,
 } from "@radix-ui/react-icons";
-import { useEffect, useMemo, useRef, useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FocusEvent,
+  type ReactNode,
+} from "react";
+import {
+  useQueries,
+  useQueryClient,
+  type UseQueryResult,
+} from "@tanstack/react-query";
 import { useDebounce } from "use-debounce";
 import {
   DrivePicker,
@@ -22,9 +33,12 @@ import {
 } from "@/components/ui/popover";
 import { Skeleton } from "@/components/ui/skeleton";
 import { WorkflowBlockInputTextarea } from "@/components/WorkflowBlockInputTextarea";
+import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import {
+  googleDriveItemQuery,
   useGoogleDriveFiles,
   useGoogleDriveItem,
+  type GoogleDriveItem,
 } from "@/hooks/useGoogleDriveFiles";
 import {
   getGoogleOAuthCredentialScopesGranted,
@@ -39,6 +53,7 @@ import { isReconnectRequired } from "@/util/googleSheetsErrors";
 import { isTemplateExpression } from "@/util/googleSheetsUrl";
 import {
   driveIdFromValue,
+  driveItemReference,
   drivePickerConfig,
   drivePickerConfigured,
   drivePickerUnavailableReason,
@@ -71,6 +86,238 @@ type ListProps = Omit<Props, "kind" | "value" | "onChange"> & {
   value: string[];
   onChange: (value: string[]) => void;
 };
+
+// Each name in a Drive list is one Drive API call, so names load in list order with at most this many
+// lookups in flight; each settled lookup starts the next.
+const DRIVE_NAME_LOOKUP_CONCURRENCY = 4;
+
+function driveItemLookupReference(credentialId: string, value: string) {
+  return !credentialId || isTemplateExpression(credentialId)
+    ? null
+    : driveItemReference(value);
+}
+
+// The item route reads with the account's own access, so the chosen item's name needs no picker key.
+function useDriveItemForValue(credentialId: string, value: string) {
+  return useGoogleDriveItem(
+    credentialId || undefined,
+    driveItemLookupReference(credentialId, value),
+  );
+}
+
+function DriveItemNameLine({
+  item,
+  value,
+}: {
+  item: GoogleDriveItem | undefined;
+  value: string;
+}) {
+  return (
+    <p className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground dark:text-slate-400">
+      {!item?.name ? (
+        <span className="truncate" title={value}>
+          —
+        </span>
+      ) : (
+        <>
+          {item.is_folder ? (
+            <FolderIcon className="size-3.5 shrink-0" />
+          ) : (
+            <FileIcon className="size-3.5 shrink-0" />
+          )}
+          <span className="truncate" title={value}>
+            {item.name}
+          </span>
+        </>
+      )}
+    </p>
+  );
+}
+
+// Shows a chosen item by its name; clicking it edits the stored ID as text. The field stays text while it
+// is being edited, while `open` (its browse list is showing), before the name loads, and when the lookup fails.
+function DriveItemChipField({
+  credentialId,
+  value,
+  open = false,
+  disabled,
+  className,
+  children,
+  ...ariaProps
+}: {
+  credentialId: string;
+  value: string;
+  open?: boolean;
+  disabled?: boolean;
+  className?: string;
+  children: ReactNode;
+  "aria-invalid"?: boolean;
+  "aria-describedby"?: string;
+}) {
+  const [editing, setEditing] = useState(false);
+  const fieldRef = useRef<HTMLDivElement>(null);
+  const chipRef = useRef<HTMLButtonElement>(null);
+  const focusInputOnEdit = useRef(false);
+  // A click inside the field (its parameter menu, its browse list) blurs the text first; that blur is not
+  // the end of an edit, so it must not swap the text back to the chip under the pointer.
+  const pointerDownInside = useRef(false);
+  const item = useDriveItemForValue(credentialId, value);
+  const notFound =
+    item.isError &&
+    isAxiosError(item.error) &&
+    item.error.response?.status === 404;
+  const chipItem = !editing && !open ? item.data : undefined;
+
+  useEffect(() => {
+    if (!editing || !focusInputOnEdit.current) return;
+    focusInputOnEdit.current = false;
+    fieldRef.current?.querySelector("textarea")?.focus();
+  }, [editing]);
+
+  // Picking from the browse list removes the focused row, which fires no blur, so the list closing with
+  // focus outside the field also ends the edit.
+  const wasOpen = useRef(open);
+  useEffect(() => {
+    if (
+      wasOpen.current &&
+      !open &&
+      !fieldRef.current?.contains(document.activeElement)
+    ) {
+      setEditing(false);
+    }
+    wasOpen.current = open;
+  }, [open]);
+
+  const isChipEvent = (event: FocusEvent<HTMLDivElement>) => {
+    const target: EventTarget = event.target;
+    return target === chipRef.current;
+  };
+
+  const handleBlur = (event: FocusEvent<HTMLDivElement>) => {
+    if (isChipEvent(event)) return;
+    if (pointerDownInside.current) {
+      pointerDownInside.current = false;
+      return;
+    }
+    const next = event.relatedTarget;
+    if (next instanceof Node && event.currentTarget.contains(next)) return;
+    setEditing(false);
+  };
+
+  return (
+    <div
+      ref={fieldRef}
+      className="space-y-1"
+      onFocus={(event) => {
+        if (!isChipEvent(event)) setEditing(true);
+      }}
+      onBlur={handleBlur}
+      onPointerDownCapture={() => {
+        pointerDownInside.current = true;
+      }}
+      onPointerUpCapture={() => {
+        pointerDownInside.current = false;
+      }}
+    >
+      {chipItem?.name ? (
+        <button
+          ref={chipRef}
+          type="button"
+          disabled={disabled}
+          title={value}
+          onClick={() => {
+            focusInputOnEdit.current = true;
+            setEditing(true);
+          }}
+          {...ariaProps}
+          className={cn(
+            "nopan flex min-h-9 w-full items-center gap-2 rounded-md border border-input bg-transparent px-3 py-1 text-left text-xs hover:bg-muted disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:bg-transparent dark:hover:bg-slate-700",
+            ariaProps["aria-invalid"] && "border-destructive",
+            className,
+          )}
+        >
+          {chipItem.is_folder ? (
+            <FolderIcon className="size-4 shrink-0" />
+          ) : (
+            <FileIcon className="size-4 shrink-0" />
+          )}
+          <span className="min-w-0 flex-1 truncate">{chipItem.name}</span>
+        </button>
+      ) : (
+        children
+      )}
+      {notFound ? (
+        <p className="text-xs text-muted-foreground dark:text-slate-400">
+          Not found in this account
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+function useBoundedDriveItems(
+  credentialId: string,
+  values: string[],
+): UseQueryResult<GoogleDriveItem>[] {
+  const credentialGetter = useCredentialGetter();
+  const queryClient = useQueryClient();
+  const opened = new Set<string>();
+  // Settled lookups stay enabled (their names come from the cache); unsettled ones open in list order.
+  const queries = values.map((value) => {
+    const reference = driveItemLookupReference(credentialId, value);
+    const query = googleDriveItemQuery(
+      credentialGetter,
+      credentialId,
+      reference,
+    );
+    if (!reference) return query;
+    const status = queryClient.getQueryState(query.queryKey)?.status;
+    if (status === "success" || status === "error" || opened.has(reference)) {
+      return query;
+    }
+    if (opened.size < DRIVE_NAME_LOOKUP_CONCURRENCY) {
+      opened.add(reference);
+      return query;
+    }
+    return googleDriveItemQuery(credentialGetter, credentialId, null);
+  });
+  // A failed lookup leaves data unchanged, so status changes also re-render to open the next lookup.
+  // Names are display-only (the saved value is the ID), so no automatic refetch or retry of a cached
+  // failure on remount can burst past the limit.
+  return useQueries({
+    queries: queries.map((query) => ({
+      ...query,
+      notifyOnChangeProps: ["data", "status"] as const,
+      staleTime: Infinity,
+      refetchOnWindowFocus: false,
+      refetchOnReconnect: false,
+      retryOnMount: false,
+    })),
+  });
+}
+
+function DriveItemNameList({
+  credentialId,
+  values,
+}: {
+  credentialId: string;
+  values: string[];
+}) {
+  const results = useBoundedDriveItems(credentialId, values);
+  // One row per line, in order, so a line without a name keeps its row and later names stay beside their IDs.
+  if (!results.some((result) => result.data?.name)) return null;
+  return (
+    <>
+      {results.map((result, index) => (
+        <DriveItemNameLine
+          key={`${values[index]}:${index}`}
+          item={result.data}
+          value={values[index] ?? ""}
+        />
+      ))}
+    </>
+  );
+}
 
 function DriveFileCombobox({
   nodeId,
@@ -179,77 +426,95 @@ function DriveFileCombobox({
     if (!id) return;
     onChange(id);
     void queryClient.invalidateQueries({ queryKey: ["googleDrive", "files"] });
+    // A pasted ID can have a cached 404 from before the picker granted access to it.
+    void queryClient.invalidateQueries({
+      queryKey: ["googleDrive", "item", credentialId, id],
+      exact: true,
+    });
   };
 
   return (
     <div className="space-y-1">
-      <Popover open={isOpen && canPick} onOpenChange={setIsOpen}>
-        <PopoverAnchor asChild>
-          <div ref={anchorRef} className="relative">
-            <WorkflowBlockInputTextarea
-              name={name}
-              nodeId={nodeId}
-              value={value}
-              onChange={(next) => {
-                if (templateMode && !next) setTemplateMode(false);
-                onChange(next);
-              }}
-              onFocus={() => canPick && setIsOpen(true)}
-              placeholder={
-                effectiveTemplateMode
-                  ? kind === "folder"
-                    ? "{{ target_folder_url }}"
-                    : "{{ source_file_url }}"
-                  : placeholder
+      <DriveItemChipField
+        credentialId={credentialId}
+        value={pastedId ? value : ""}
+        open={isOpen && canPick}
+        disabled={disabled}
+        className={className}
+        {...ariaProps}
+      >
+        <Popover open={isOpen && canPick} onOpenChange={setIsOpen}>
+          <PopoverAnchor asChild>
+            <div ref={anchorRef} className="relative">
+              <WorkflowBlockInputTextarea
+                name={name}
+                nodeId={nodeId}
+                value={value}
+                onChange={(next) => {
+                  if (templateMode && !next) setTemplateMode(false);
+                  onChange(next);
+                }}
+                onFocus={() => canPick && setIsOpen(true)}
+                disabled={disabled}
+                placeholder={
+                  effectiveTemplateMode
+                    ? kind === "folder"
+                      ? "{{ target_folder_url }}"
+                      : "{{ source_file_url }}"
+                    : placeholder
+                }
+                className={cn("nopan text-xs", className)}
+                {...ariaProps}
+              />
+            </div>
+          </PopoverAnchor>
+          <PopoverContent
+            align="start"
+            sideOffset={4}
+            onOpenAutoFocus={(e) => e.preventDefault()}
+            onInteractOutside={(e) => {
+              if (anchorRef.current?.contains(e.target as Node)) {
+                e.preventDefault();
               }
-              className={cn("nopan text-xs", className)}
-              {...ariaProps}
+            }}
+            className="nopan w-[var(--radix-popover-trigger-width)] overflow-hidden rounded-md border border-border bg-slate-elevation1 p-0 shadow-lg"
+          >
+            <DriveListPanel
+              credentialId={credentialId}
+              kind={kind}
+              query={searchQuery}
+              onPick={(id) => {
+                onChange(id);
+                setIsOpen(false);
+              }}
             />
-          </div>
-        </PopoverAnchor>
-        <PopoverContent
-          align="start"
-          sideOffset={4}
-          onOpenAutoFocus={(e) => e.preventDefault()}
-          onInteractOutside={(e) => {
-            if (anchorRef.current?.contains(e.target as Node)) {
-              e.preventDefault();
-            }
-          }}
-          className="nopan w-[var(--radix-popover-trigger-width)] overflow-hidden rounded-md border border-border bg-slate-elevation1 p-0 shadow-lg"
-        >
-          <DriveListPanel
-            credentialId={credentialId}
-            kind={kind}
-            query={searchQuery}
-            onPick={(id) => {
-              onChange(id);
-              setIsOpen(false);
-            }}
-          />
-          <div className="border-t border-border">
-            <button
-              type="button"
-              disabled={drivePickerUnavailableReason !== null}
-              onClick={() => openPicker()}
-              className="flex w-full flex-col gap-0.5 px-3 py-2 text-left text-xs text-foreground hover:bg-muted disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:bg-transparent dark:text-slate-200 dark:hover:bg-slate-700"
-            >
-              <span>Choose more from Drive…</span>
-              {drivePickerUnavailableReason ? (
-                <span className="text-muted-foreground dark:text-slate-400">
-                  {drivePickerUnavailableReason}
-                </span>
-              ) : null}
-            </button>
-          </div>
-          <TemplateExpressionRow
-            onClick={() => {
-              setIsOpen(false);
-              setTemplateMode(true);
-            }}
-          />
-        </PopoverContent>
-      </Popover>
+            {/* Only a native chosen-files account can use the picker; any other account's list already covers its Drive. */}
+            {wholeDrive === false ? (
+              <div className="border-t border-border">
+                <button
+                  type="button"
+                  disabled={drivePickerUnavailableReason !== null}
+                  onClick={() => openPicker()}
+                  className="flex w-full flex-col gap-0.5 px-3 py-2 text-left text-xs text-foreground hover:bg-muted disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:bg-transparent dark:text-slate-200 dark:hover:bg-slate-700"
+                >
+                  <span>Choose more from Drive…</span>
+                  {drivePickerUnavailableReason ? (
+                    <span className="text-muted-foreground dark:text-slate-400">
+                      {drivePickerUnavailableReason}
+                    </span>
+                  ) : null}
+                </button>
+              </div>
+            ) : null}
+            <TemplateExpressionRow
+              onClick={() => {
+                setIsOpen(false);
+                setTemplateMode(true);
+              }}
+            />
+          </PopoverContent>
+        </Popover>
+      </DriveItemChipField>
 
       {showGiveAccess || grantedCheckFailed || wholeDrive !== null ? (
         <div className="flex items-start justify-between gap-2 text-xs">
@@ -500,28 +765,38 @@ function DriveFileInput(props: Props) {
   const item = useGoogleDriveItem(
     props.credentialId || undefined,
     drivePickerConfigured && narrowAccount && !isTemplateExpression(props.value)
-      ? itemId
+      ? driveItemReference(props.value)
       : null,
   );
   const refusalMessage =
     pickerError?.credentialId === props.credentialId
       ? pickerError.message
       : null;
+  // The server lists Drive with the account's own token, so a full-Drive account can browse without the picker.
   const textInput =
-    narrowAccount && props.kind !== "any" ? (
+    props.kind !== "any" ? (
       <DriveFileCombobox {...props} />
     ) : (
-      <WorkflowBlockInputTextarea
-        name={props.name}
-        nodeId={props.nodeId}
+      <DriveItemChipField
+        credentialId={props.credentialId}
         value={props.value}
-        onChange={props.onChange}
-        placeholder={props.placeholder}
         disabled={props.disabled}
+        className={props.className}
         aria-invalid={props["aria-invalid"]}
         aria-describedby={props["aria-describedby"]}
-        className={cn("nopan text-xs", props.className)}
-      />
+      >
+        <WorkflowBlockInputTextarea
+          name={props.name}
+          nodeId={props.nodeId}
+          value={props.value}
+          onChange={props.onChange}
+          placeholder={props.placeholder}
+          disabled={props.disabled}
+          aria-invalid={props["aria-invalid"]}
+          aria-describedby={props["aria-describedby"]}
+          className={cn("nopan text-xs", props.className)}
+        />
+      </DriveItemChipField>
     );
 
   const openPicker = () => {
@@ -671,21 +946,16 @@ function DriveFileInput(props: Props) {
 }
 
 function DriveFileListItem({
-  credentialId,
+  item,
   value,
   disabled,
   onRemove,
 }: {
-  credentialId: string;
+  item: UseQueryResult<GoogleDriveItem>;
   value: string;
   disabled?: boolean;
   onRemove: () => void;
 }) {
-  const itemId = driveIdFromValue(value);
-  const item = useGoogleDriveItem(
-    credentialId || undefined,
-    drivePickerConfigured && !isTemplateExpression(value) ? itemId : null,
-  );
   const label = item.data?.name ?? value;
   const isFolder = item.data?.is_folder ?? value.includes("/folders/");
   const notFound =
@@ -723,6 +993,33 @@ function DriveFileListItem({
   );
 }
 
+function DriveFileListRows({
+  credentialId,
+  values,
+  disabled,
+  onRemove,
+}: {
+  credentialId: string;
+  values: string[];
+  disabled?: boolean;
+  onRemove: (index: number) => void;
+}) {
+  const results = useBoundedDriveItems(credentialId, values);
+  return (
+    <div className="space-y-1">
+      {results.map((result, index) => (
+        <DriveFileListItem
+          key={`${values[index]}:${index}`}
+          item={result}
+          value={values[index] ?? ""}
+          disabled={disabled}
+          onRemove={() => onRemove(index)}
+        />
+      ))}
+    </div>
+  );
+}
+
 function DriveFileListInput(props: ListProps) {
   const { credentials } = useGoogleOAuthCredentials();
   const account = credentials.find((c) => c.id === props.credentialId);
@@ -745,24 +1042,30 @@ function DriveFileListInput(props: ListProps) {
       ? pickerError.message
       : null;
   const textInput = (
-    <WorkflowBlockInputTextarea
-      name={props.name}
-      nodeId={props.nodeId}
-      value={props.value.join("\n")}
-      onChange={(text) =>
-        props.onChange(
-          text
-            .split(/\r?\n/)
-            .map((value) => value.trim())
-            .filter(Boolean),
-        )
-      }
-      placeholder={props.placeholder}
-      disabled={props.disabled}
-      aria-invalid={props["aria-invalid"]}
-      aria-describedby={props["aria-describedby"]}
-      className={cn("nopan text-xs", props.className)}
-    />
+    <div className="space-y-1">
+      <WorkflowBlockInputTextarea
+        name={props.name}
+        nodeId={props.nodeId}
+        value={props.value.join("\n")}
+        onChange={(text) =>
+          props.onChange(
+            text
+              .split(/\r?\n/)
+              .map((value) => value.trim())
+              .filter(Boolean),
+          )
+        }
+        placeholder={props.placeholder}
+        disabled={props.disabled}
+        aria-invalid={props["aria-invalid"]}
+        aria-describedby={props["aria-describedby"]}
+        className={cn("nopan text-xs", props.className)}
+      />
+      <DriveItemNameList
+        credentialId={props.credentialId}
+        values={props.value}
+      />
+    </div>
   );
 
   const openPicker = () => {
@@ -782,10 +1085,18 @@ function DriveFileListInput(props: ListProps) {
     const ids = event.detail.docs?.flatMap(({ id }) => (id ? [id] : [])) ?? [];
     setPicker(null);
     if (ids.length === 0) return;
+    const existing = new Set(props.value);
     props.onChange(Array.from(new Set([...props.value, ...ids])));
-    void queryClient.invalidateQueries({
-      queryKey: ["googleDrive", "item", props.credentialId],
-    });
+    // A pick may have a cached 404 from before the picker granted access, so a failed listed item is dropped
+    // from the cache for the bounded loader to re-request; a listed item with a name refetches nothing.
+    for (const id of new Set(ids)) {
+      const queryKey = ["googleDrive", "item", props.credentialId, id];
+      if (!existing.has(id)) {
+        void queryClient.invalidateQueries({ queryKey, exact: true });
+      } else if (queryClient.getQueryState(queryKey)?.status === "error") {
+        queryClient.removeQueries({ queryKey, exact: true });
+      }
+    }
   };
 
   if (!drivePickerConfigured || !narrowAccount) {
@@ -834,19 +1145,14 @@ function DriveFileListInput(props: ListProps) {
       {textMode ? (
         textInput
       ) : (
-        <div className="space-y-1">
-          {props.value.map((value, index) => (
-            <DriveFileListItem
-              key={`${value}:${index}`}
-              credentialId={props.credentialId}
-              value={value}
-              disabled={props.disabled}
-              onRemove={() =>
-                props.onChange(props.value.filter((_, item) => item !== index))
-              }
-            />
-          ))}
-        </div>
+        <DriveFileListRows
+          credentialId={props.credentialId}
+          values={props.value}
+          disabled={props.disabled}
+          onRemove={(index) =>
+            props.onChange(props.value.filter((_, item) => item !== index))
+          }
+        />
       )}
       <Button
         type="button"

@@ -28,14 +28,15 @@ from tests.unit._task_block_fakes import mock_block_execute_deps, output_paramet
 def test_missing_starter_url_message_uses_block_label() -> None:
     exc = MissingStarterUrl(block_label="open_vendor_url")
     assert "open_vendor_url" in str(exc)
-    assert "starting URL" in str(exc)
-    assert "workflow parameter" in str(exc)
+    assert "URL" in str(exc)
+    assert "{{" not in str(exc)
 
 
 def test_missing_starter_url_message_without_label() -> None:
     exc = MissingStarterUrl()
     assert "first browser block" in str(exc)
-    assert "starting URL" in str(exc)
+    assert "URL" in str(exc)
+    assert "{{" not in str(exc)
 
 
 @pytest.mark.asyncio

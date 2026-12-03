@@ -173,8 +173,10 @@ from skyvern.forge.sdk.ember.tools.workflow_update import (
     ember_canvas_fingerprint,
     ember_workflow_yaml_matches,
     private_workflow_settings_from_proposal,
+    proposal_canvas_rename,
     proposal_is_displayable,
     proposal_workflow_fingerprint,
+    resolve_revision_title,
     strip_ember_yaml_headers,
 )
 from skyvern.forge.sdk.ember.turn_outcome import (
@@ -659,7 +661,7 @@ async def _ember_control_allowed(organization_id: str, starter_user_id: str | No
         LOG.warning("Ember turn control check failed", organization_id=organization_id, control=control, exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Copilot could not check whether you can do this. Retry shortly.",
+            detail="Ember could not check whether you can do this. Retry shortly.",
             headers={"Retry-After": "2"},
         ) from None
 
@@ -1309,6 +1311,22 @@ def _record_offered_test_proposal(
     )
 
 
+def _retitle_new_revision(
+    proposed_workflow_data: dict[str, Any], updated_workflow: Workflow, agent_result: AgentResult, title: str
+) -> None:
+    if title == updated_workflow.title:
+        return
+    proposed_workflow_data["title"] = title
+    stored_yaml = proposed_workflow_data.get(EMBER_PROPOSAL_YAML_KEY)
+    if isinstance(stored_yaml, str):
+        proposed_workflow_data[EMBER_PROPOSAL_YAML_KEY] = strip_ember_yaml_headers(
+            with_workflow_yaml_title(stored_yaml, title)
+        )
+    updated_workflow.title = title
+    if isinstance(agent_result.workflow_yaml, str):
+        agent_result.workflow_yaml = with_workflow_yaml_title(agent_result.workflow_yaml, title)
+
+
 async def _persist_proposed_workflow_state(
     chat: Any,
     agent_result: AgentResult,
@@ -1372,6 +1390,17 @@ async def _persist_proposed_workflow_state(
                     # later edit failed. That is a new candidate, not a marker update, so it takes a
                     # revision of its own; enriching would be refused for changing the bytes and
                     # would leave the failed draft durable behind the card.
+                    _retitle_new_revision(
+                        proposed_workflow_data,
+                        updated_workflow,
+                        agent_result,
+                        resolve_revision_title(
+                            updated_workflow.title,
+                            canonical_title=None,
+                            opening_title=opening_workflow_title,
+                            canvas_rename=agent_result.proposal_canvas_rename,
+                        ),
+                    )
                     updated_chat = await app.DATABASE.workflow_params.publish_ember_candidate(
                         organization_id=chat.organization_id,
                         workflow_copilot_chat_id=chat.workflow_copilot_chat_id,
@@ -1429,18 +1458,17 @@ async def _persist_proposed_workflow_state(
                             "narrativeSummary": agent_result.user_response,
                         }
                     return
-                if opening_workflow_title is not None and canonical.title and canonical.title != opening_workflow_title:
-                    proposed_workflow_data["title"] = canonical.title
-                    stored_yaml = proposed_workflow_data.get(EMBER_PROPOSAL_YAML_KEY)
-                    if isinstance(stored_yaml, str):
-                        proposed_workflow_data[EMBER_PROPOSAL_YAML_KEY] = strip_ember_yaml_headers(
-                            with_workflow_yaml_title(stored_yaml, canonical.title)
-                        )
-                    updated_workflow.title = canonical.title
-                    if isinstance(agent_result.workflow_yaml, str):
-                        agent_result.workflow_yaml = with_workflow_yaml_title(
-                            agent_result.workflow_yaml, canonical.title
-                        )
+                _retitle_new_revision(
+                    proposed_workflow_data,
+                    updated_workflow,
+                    agent_result,
+                    resolve_revision_title(
+                        updated_workflow.title,
+                        canonical_title=canonical.title,
+                        opening_title=opening_workflow_title,
+                        canvas_rename=agent_result.proposal_canvas_rename,
+                    ),
+                )
                 updated_chat = await app.DATABASE.workflow_params.publish_ember_candidate(
                     organization_id=chat.organization_id,
                     workflow_copilot_chat_id=chat.workflow_copilot_chat_id,
@@ -2485,6 +2513,7 @@ async def _restore_workflow_definition(original_workflow: Workflow | None, organ
         edited_by=original_workflow.edited_by,
         # The rollback restores who the saved version answers to, not whoever's request is rolling it back.
         edited_for=original_workflow.edited_for,
+        requested_by=original_workflow.requested_by,
         build_source=original_workflow.build_source,
         preserve_completion_contract=False,
         validate_code_block_templates=False,
@@ -2633,7 +2662,7 @@ def _account_pick_test_promotion(
     if chat_request.workflow_yaml and not (
         ember_workflow_yaml_matches(
             chat_request.workflow_yaml,
-            proposal_yaml,
+            title_exempt_source=proposal_yaml,
             inherited_proxy_location=canonical.proxy_location,
             inherited_code_version=canonical.code_version,
         )
@@ -3171,8 +3200,10 @@ async def _new_ember_chat_post(
             if account_pick_test is not None:
                 chat_request.product_action = "test_end_to_end"
                 chat_request.selected_connected_account_id = account_pick_test.connection_id
+            canvas_rename: tuple[str, str] | None = None
             if chat_request.product_action == "test_end_to_end":
                 # Read before the Test action and the blockless fallback replace the submitted canvas.
+                test_canvas_yaml = chat_request.workflow_yaml
                 picker_canvas_fingerprint = ember_canvas_fingerprint(
                     chat_request.workflow_yaml,
                     inherited_proxy_location=original_workflow.proxy_location,
@@ -3218,6 +3249,9 @@ async def _new_ember_chat_post(
                         detail="No pending proposal to test end to end.",
                     )
                 _stamp_test_click_approval(chat_request, validated_proposal, account_pick_test)
+                canvas_rename = proposal_canvas_rename(
+                    test_canvas_yaml, validated_proposal[EMBER_PROPOSAL_YAML_KEY], original_workflow.title
+                )
                 _apply_test_end_to_end_action(
                     chat_request, validated_proposal[EMBER_PROPOSAL_YAML_KEY], write_receipt=account_pick_test is None
                 )
@@ -3271,7 +3305,7 @@ async def _new_ember_chat_post(
                 await stream.send(
                     EmberStreamErrorUpdate(
                         type=EmberStreamMessageType.ERROR,
-                        error="Copilot is not configured for this organization. Contact support.",
+                        error="Ember is not configured for this organization. Contact support.",
                         failure_kind="configuration",
                         turn_id=turn_id,
                         narrative_summary=None,
@@ -3319,6 +3353,7 @@ async def _new_ember_chat_post(
                         if eval_llm_overrides is not None
                         else None,
                         pre_turn_workflow=original_workflow.model_dump(mode="json"),
+                        pre_turn_requested_by=original_workflow.requested_by,
                         pre_turn_proposed_workflow=proposed_workflow_at_turn_start,
                         keep_pending_proposal=chat_request.keep_pending_proposal,
                         copilot_effective_mode=effective_mode,
@@ -3469,6 +3504,7 @@ async def _new_ember_chat_post(
                     persisted_workflow_yaml=persisted_workflow_yaml,
                     saved_workflow=original_workflow,
                     opening_workflow_title=original_workflow.title,
+                    proposal_canvas_rename=canvas_rename,
                     prior_executed_block_fingerprints=prior_executed_block_fingerprints,
                     eval_capture_case_id=(
                         (request.headers.get("x-ember-eval-case") or request.headers.get("x-copilot-eval-case"))
@@ -4170,7 +4206,7 @@ async def ember_chat_post(
         if not chat_request.demonstration_id:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="demonstration_id is required for a Copilot demonstration",
+                detail="demonstration_id is required for an Ember demonstration",
             )
         try:
             demonstration = await validate_demonstration_for_replay(
@@ -4196,13 +4232,13 @@ async def ember_chat_post(
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Unsupported Copilot eval mode",
+                detail="Unsupported Ember eval mode",
             ) from exc
         if (
             not settings.EMBER_BROWSER_ABLATION_ENABLED
             or organization.organization_id not in settings.EMBER_BROWSER_ABLATION_ORGANIZATION_IDS
         ):
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Copilot eval mode is disabled")
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Ember eval mode is disabled")
         return await _new_ember_chat_post(
             request,
             chat_request,
@@ -4280,10 +4316,14 @@ async def _restore_canonical_after_interrupted_turn(
         chat.proposed_workflow = stashed_draft
 
     pre_turn_workflow = Workflow.model_validate(entry.pre_turn_workflow)
-    # The snapshot was taken with model_dump, which masks cdp_connect_headers, so restoring it
-    # verbatim would overwrite the live browser credentials with the mask string.
+    pre_turn_workflow.requested_by = entry.pre_turn_requested_by
+    # The snapshot was taken with model_dump, which masks both header maps, so restoring it
+    # verbatim would overwrite the live credentials with the mask string.
     pre_turn_workflow.cdp_connect_headers = merge_masked_headers(
         pre_turn_workflow.cdp_connect_headers, current.cdp_connect_headers
+    )
+    pre_turn_workflow.extra_http_headers = merge_masked_headers(
+        pre_turn_workflow.extra_http_headers, current.extra_http_headers
     )
     await _restore_workflow_definition(pre_turn_workflow, organization_id)
     return True
@@ -4796,7 +4836,7 @@ async def ember_question_response(
         organization.organization_id, question_response.workflow_copilot_chat_id
     )
     if chat is None:
-        raise HTTPException(status_code=404, detail="Unknown Copilot chat")
+        raise HTTPException(status_code=404, detail="Chat not found")
     turn = _pending_turn_with_question(chat, question_response.interaction_id)
     review = next(
         (
@@ -4980,7 +5020,7 @@ async def ember_credential_deletion(
 ) -> QuestionInteraction:
     """Confirm a deletion card: claim it once, delete the chosen credentials, and record each outcome on it."""
     if not credential_delete_enabled():
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Credential deletion from Copilot is off")
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Credential deletion from Ember is off")
     organization_id = organization.organization_id
     # Credential routes sit outside the folder guard, but this one acts on a chat that belongs to a workflow.
     await app.AGENT_FUNCTION.enforce_folder_access(
@@ -5034,7 +5074,7 @@ async def ember_steer(
         organization.organization_id, steer_request.workflow_copilot_chat_id
     )
     if chat is None:
-        raise HTTPException(status_code=404, detail="Unknown Copilot chat")
+        raise HTTPException(status_code=404, detail="Chat not found")
     turn = _pending_turn_with_cancel_token(chat, steer_request.cancel_token)
     await _require_ember_turn_control(organization.organization_id, turn, "steer")
     eval_llm_overrides = admit_eval_llm_overrides(
@@ -5104,7 +5144,7 @@ async def ember_message_feedback(
         workflow_copilot_chat_id=feedback_request.workflow_copilot_chat_id,
     )
     if chat is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Unknown Copilot chat")
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Chat not found")
     message_id = feedback_request.workflow_copilot_chat_message_id
     if message_id is None and feedback_request.turn_id is not None:
         row = await _assistant_row_for_turn(chat, feedback_request.turn_id)
@@ -5166,7 +5206,7 @@ async def ember_cancel(
             organization.organization_id, cancel_request.workflow_copilot_chat_id
         )
         if chat is None:
-            raise HTTPException(status_code=404, detail="Unknown Copilot chat")
+            raise HTTPException(status_code=404, detail="Chat not found")
         await _require_ember_turn_control(
             organization.organization_id, _pending_turn_with_cancel_token(chat, cancel_request.cancel_token), "cancel"
         )
@@ -5175,7 +5215,7 @@ async def ember_cancel(
                 organization.organization_id, cancel_request.workflow_copilot_chat_id, cancel_request.cancel_token
             )
         except NotFoundError as exc:
-            raise HTTPException(status_code=404, detail="Unknown Copilot chat") from exc
+            raise HTTPException(status_code=404, detail="Chat not found") from exc
     cache = getattr(app, "CACHE", None)
     if cache is None:
         if cancelled_questions:
@@ -5215,7 +5255,7 @@ async def _resolve_manual_sign_in(
                 browser_session_id=claim.sign_in.browser_session_id,
                 login_urls=claim.sign_in.login_urls,
                 name=claim.sign_in.profile_name,
-                description="Saved when you signed in yourself from the Copilot credential card.",
+                description="Saved when you signed in yourself from the Ember credential card.",
             ),
             MANUAL_SIGN_IN_SAVE_TIMEOUT_SECONDS,
         )
@@ -5979,7 +6019,7 @@ async def ember_clear_proposed_workflow(
     except NotFoundError:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Chat not found")
     except EmberProposalConflictError:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Copilot proposal changed; reload required")
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Ember proposal changed; reload required")
     LOG.info(
         "Ember proposal rejected",
         organization_id=organization.organization_id,

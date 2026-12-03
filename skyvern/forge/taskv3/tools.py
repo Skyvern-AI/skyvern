@@ -44,8 +44,13 @@ from skyvern.config import settings
 from skyvern.constants import BROWSER_DOWNLOADING_SUFFIX
 from skyvern.exceptions import ActionDeadlineExceeded
 from skyvern.forge import app
-from skyvern.forge.sdk.api.files import resolve_run_download_id
-from skyvern.forge.sdk.artifact.storage.base import get_download_retry_started_at, is_file_from_retry_attempt
+from skyvern.forge.sdk.api.files import normalize_download_identity, resolve_run_download_id
+from skyvern.forge.sdk.artifact.storage.base import (
+    get_download_retry_started_at,
+    is_cell_download_session,
+    is_file_from_retry_attempt,
+    scope_session_downloads,
+)
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.skyvern_context import (
     URL_IN_TEXT,
@@ -149,6 +154,7 @@ from skyvern.utils.date_values import canonical_iso_date
 from skyvern.webeye.action_deadline import cancellable_driver_call, under_action_deadline
 from skyvern.webeye.actions.handler import (
     _BLOCKED_INLINE_PDF_RECOVERY_TIMEOUT_SECONDS,
+    ScopedXhrDownloadCapture,
     _download_target_path,
     _record_configured_target,
 )
@@ -168,7 +174,13 @@ from skyvern.webeye.cdp_download_interceptor import (
     set_replay_candidate_mode_for_context,
 )
 from skyvern.webeye.native_downloads import NativeDownloadAttempt
-from skyvern.webeye.navigation import driver_nav_error_code, record_task_nav_error_code, redact_url_secrets
+from skyvern.webeye.navigation import (
+    StartUrlSiteError,
+    driver_nav_error_code,
+    read_download_navigation_target,
+    record_task_nav_error_code,
+    redact_url_secrets,
+)
 from skyvern.webeye.utils.challenge_signature import (
     CHALLENGE_VENDOR_FRAME_URL,
     CHALLENGE_VENDOR_SIGNATURE,
@@ -8393,6 +8405,29 @@ _CARET_TO_END_JS = """el => {
   }
 }"""
 
+# Puts the caret right after the written text as the field now shows it, matched character by character from the
+# start, and leaves a selection the page made at or after that point for the key to replace.
+_CARET_AFTER_WRITTEN_JS = """(el, prefix) => {
+  if (el.getRootNode().activeElement !== el || !prefix) return false;
+  const v = el.value;
+  const same = (a, b) => a.toLowerCase() === b.toLowerCase();
+  let i = 0;
+  let end = -1;
+  for (let k = 0; k < prefix.length; k++) {
+    let j = i;
+    while (j < v.length && !same(v[j], prefix[k])) j++;
+    if (j < v.length) end = i = j + 1;
+  }
+  if (end < 0) return false;
+  if (el.selectionStart >= end && el.selectionStart < el.selectionEnd) return true;
+  try {
+    el.setSelectionRange(end, end);
+    return true;
+  } catch (e) {
+    return false;
+  }
+}"""
+
 # Puts the caret at the end of the focused input or textarea only when it holds exactly the given text.
 _FOCUSED_HOLDING_CARET_TO_END_JS = """(text) => {
   let el = document.activeElement;
@@ -14595,6 +14630,26 @@ async def _realm_document_id(target: Any) -> str:
     return f"{url}|{loader}"
 
 
+async def _target_document_check(realm: Any) -> Callable[[], Awaitable[bool]]:
+    is_detached = getattr(realm, "is_detached", lambda: False)
+
+    async def sample() -> str | None:
+        with contextlib.suppress(Exception):
+            async with asyncio.timeout(0.5):
+                identity = await _realm_document_id(realm)
+                # The loader distinguishes same-URL reloads and survives same-document URL changes.
+                return None if _document_unidentifiable(identity) else identity.rsplit("|", 1)[-1]
+        return None
+
+    before = await sample()
+
+    async def still_current() -> bool:
+        after = None if is_detached() is True else await sample()
+        return is_detached() is not True and (before is None or after is None or before == after)
+
+    return still_current
+
+
 async def _observable_child_frames(page: Any) -> tuple[list[Any], int, int]:
     """The child frames observe reads, in Playwright frame order, plus how many the caps left out and
     how many could not be judged.
@@ -15067,6 +15122,8 @@ def build_browser_tools(
     download_failures: DownloadFailureWatch | None = None,
     download_wait: Callable[[], Awaitable[None]] | None = None,
     download_until: DownloadUntil | None = None,
+    download_baseline: Collection[str] = (),
+    uses_cell_downloads: Callable[[], bool] | None = None,
     recover_page: Callable[[Any], Awaitable[bool | None]] | None = None,
 ) -> list[ToolSpec]:
     """Raw-browser tools that resolve their page from `page_provider` on every call.
@@ -15378,6 +15435,7 @@ def build_browser_tools(
     # For a ref, the selector observe recorded for it, the tag the model was shown and the document it was read in, for
     # the same single call.
     _acted_rebind: list[tuple[str, str, str, dict[str, Any]]] = []
+    navigation_watch = download_failures or DownloadFailureWatch(page_provider, report_failures=False)
 
     async def _resolve_page() -> tuple[Any, ToolResult | None]:
         # Single-use handoff from the preflight wrapper so a preflighted call resolves the page
@@ -17015,7 +17073,9 @@ def build_browser_tools(
 
             spec.handler = wrapped
 
-    def _take_unreported(page: Any, read: _PageText, seq: int, *, shown_whole: bool = False) -> str:
+    def _take_unreported(
+        page: Any, read: _PageText, seq: int, *, shown_whole: bool = False, before_this_call: bool = True
+    ) -> str:
         """The section for `read`'s lines no report carried, which then count as reported. A document no observe or
         whole-page text read showed the model counts every line, since seeding its baseline showed none of them."""
         prior = text_baselines.get(page)
@@ -17029,7 +17089,7 @@ def build_browser_tools(
         perceived.add(hash(read.nonce))
         if not risen or since is None:
             return ""
-        shown, cut = _text_delta_cut(risen, seq - since, _render_delta_line, before_this_call=True)
+        shown, cut = _text_delta_cut(risen, seq - since, _render_delta_line, before_this_call=before_this_call)
         # Cut lines are held for the next report only when they rose on a document the model has seen. A whole
         # unseen document is quoted once, its count telling the model to read the rest, rather than 300 characters
         # per hold; a whole-page read already showed every line.
@@ -17037,7 +17097,7 @@ def build_browser_tools(
             _defer(page, [risen[i][0] for i in cut], same, since)
         return "\n" + shown
 
-    async def _unreported_text() -> str:
+    async def _unreported_text(before_this_call: bool = True) -> str:
         """The section for the current tab's lines no report carried; "" when there are none or the read fails."""
         loop_seq = current_tool_call_seq()
         seq = loop_seq if loop_seq is not None else browser_calls[0] + 1
@@ -17074,8 +17134,9 @@ def build_browser_tools(
             # A page no read showed the model (one an action just landed on) is judged from that action's result,
             # as before this check: holding there would cost a turn on nearly every submit-then-finish. A finish
             # before any browser call judged no page at all, so it is held on the whole page.
+            navigated.add(page)  # else the next acting call skips its before-action read and reports nothing
             return ""
-        section = _take_unreported(page, read, seq)
+        section = _take_unreported(page, read, seq, before_this_call=before_this_call)
         return _take_flushed(seq)[0] + section
 
     async def get_html(args: dict[str, Any]) -> ToolResult:
@@ -18083,9 +18144,24 @@ def build_browser_tools(
             # Unreadable: the click proceeds as it did before this check, through the marker path's own errors.
             return False
 
-    async def _click_marker(realm: Any, selector: str, *, force: bool) -> str:
+    async def _click_marker(realm: Any, selector: str, *, force: bool, retry: bool = False) -> str:
         """Click through the driver's locator; for an act marker it never resolved, click the resolver's live handle,
         as v1's click chain degrades to the element itself."""
+        with contextlib.suppress(Exception):
+            capture = navigation_watch.target_capture
+            if capture is not None:
+                capture.reset_navigation_target()
+            opener = _current_page()
+            if target := await read_download_navigation_target(
+                realm.locator(selector), opener, realm, allow_new_tab=True
+            ):
+                if capture is None:
+                    navigation_watch.target_capture = capture = ScopedXhrDownloadCapture(opener, None)
+                    capture.enable()
+                capture.track_navigation_target(*target)
+        if retry:
+            await input_dispatch.click(realm, selector, timeout=5000, force=True)
+            return "locator"
         try:
             await input_dispatch.click(realm, selector, timeout=_ACTION_TIMEOUT_MS, force=True if force else None)
             return "locator"
@@ -18398,6 +18474,11 @@ def build_browser_tools(
                 picked = await _driver_own_label(target) if target is not None else None
                 if picked is not None:
                     label, position = picked
+                    if position is None and skin_probe.get("drawnLabel"):
+                        # The probe found this label clear at its centre, but the driver's own point is the centre of
+                        # the label's first content quad, which for an inline label can be the control's clipped box.
+                        with contextlib.suppress(Exception):
+                            position = await _off_control_position(label, target)
                     try:
                         await input_dispatch.click_handle(
                             page, label, timeout=_LABEL_CLICK_TIMEOUT_MS, position=position
@@ -18446,7 +18527,11 @@ def build_browser_tools(
                     # With label_over_control the probe already answered: the only thing "over" this control is
                     # its own label (slotted, or a sibling for=id), which the driver's containment check would
                     # wait 15s to reject.
-                    click_path = await _click_marker(page, selector, force=bool(label_over_control))
+                    try:
+                        click_path = await _click_marker(page, selector, force=bool(label_over_control))
+                    finally:
+                        if active_capture := navigation_watch.target_capture:
+                            active_capture.seal_navigation_target()
                 except Exception as wait_exc:
                     # A press whose navigation (a slow form POST) outlasts the driver's wait landed if the document
                     # was replaced, as v1's click chain reports it. The call log quotes page text, so only the
@@ -18564,7 +18649,11 @@ def build_browser_tools(
                             return ToolResult.ok(f"{selector} is already selected — no change needed")
                     try:
                         await page.locator(selector).first.wait_for(state="visible", timeout=3000)
-                        await input_dispatch.click(page, selector, timeout=5000, force=True)
+                        try:
+                            await _click_marker(page, selector, force=True, retry=True)
+                        finally:
+                            if active_capture := navigation_watch.target_capture:
+                                active_capture.seal_navigation_target()
                     except Exception:
                         await _note_click_dispatch(page, marker_armed=marker_armed)
                         raise e from None
@@ -21919,15 +22008,8 @@ def build_browser_tools(
                     with contextlib.suppress(Exception):
                         caret = await page.evaluate(_FOCUSED_HOLDING_CARET_TO_END_JS, written[:cut])
                 elif await _read_field_value(page, selector) is not None:
-                    # The key goes where the page put the caret, such as a mask's next slot, unless the text after the
-                    # caret is the end of what was just written: then the caret sits inside the tool's own text.
                     with contextlib.suppress(Exception):
-                        caret = await page.eval_on_selector(
-                            selector,
-                            "(el, prefix) => el.getRootNode().activeElement === el && el.selectionStart > 0"
-                            " && !prefix.endsWith(el.value.slice(el.selectionStart))",
-                            written[:cut],
-                        )
+                        caret = await page.eval_on_selector(selector, _CARET_AFTER_WRITTEN_JS, written[:cut])
                     if not caret:
                         with contextlib.suppress(Exception):
                             caret = await page.eval_on_selector(selector, _CARET_TO_END_JS)
@@ -24761,10 +24843,21 @@ def build_browser_tools(
         # Spelled literally per branch, not looked up: `ok_class` is only type-checked inside loop.py,
         # so a computed value here would be checked by nothing.
         if reached == "load":
-            return ToolResult.ok(f"navigated to {landed}{status}", data=data, ok_class="loaded")
-        if reached == "domcontentloaded":
-            return ToolResult.ok(f"navigated to {landed}{status}{readiness}", data=data, ok_class="document_ready")
-        return ToolResult.ok(f"navigated to {landed}{status}{readiness}", data=data, ok_class="committed_not_loaded")
+            result = ToolResult.ok(f"navigated to {landed}{status}", data=data, ok_class="loaded")
+        elif reached == "domcontentloaded":
+            result = ToolResult.ok(f"navigated to {landed}{status}{readiness}", data=data, ok_class="document_ready")
+        else:
+            result = ToolResult.ok(
+                f"navigated to {landed}{status}{readiness}", data=data, ok_class="committed_not_loaded"
+            )
+        owner = getattr(page, "_skyvern_site_error", None)
+        site_error: Callable[[Page, Response | None], StartUrlSiteError | None] | None
+        if isinstance(owner, weakref.WeakMethod) and (site_error := owner()) is not None:
+            evidence = site_error(page, response)
+            if evidence is not None and evidence.document_is_current():
+                result.attributed_download_failure_status = evidence.status
+                result.target_site_document_check = evidence.is_current
+        return result
 
     async def file_upload(args: dict[str, Any]) -> ToolResult:
         # Lazy import: keeps this module importable for unit tests without the full forge/storage graph.
@@ -26286,7 +26379,16 @@ def build_browser_tools(
     # Inside the download signal, so download lines and failures follow the page-text delta.
     _apply_text_delta(tools)
     _apply_download_signal(
-        tools, downloads_dir, download_failures, download_wait, page_provider, download_until, opaque_refs
+        tools,
+        downloads_dir,
+        download_failures,
+        download_wait,
+        page_provider,
+        download_until,
+        opaque_refs,
+        download_baseline=download_baseline,
+        navigation_watch=navigation_watch,
+        uses_cell_downloads=uses_cell_downloads,
     )
     if observe_screenshot_width:
         # Outermost, so the screenshot line is the result's last line, after text-delta and download lines.
@@ -26295,6 +26397,7 @@ def build_browser_tools(
                 _tool_spec.handler = _with_observe_screenshot(_tool_spec.handler)
     if unseen_text is not None:
         unseen_text.unreported = _unreported_text
+        unseen_text.since_last_call = lambda: _unreported_text(before_this_call=False)
     return tools
 
 
@@ -26772,6 +26875,7 @@ class DownloadFailureWatch:
         self._owns_candidate_mode = False
         self._open_calls = 0
         self._call_seq = 0
+        self.target_capture: ScopedXhrDownloadCapture | None = None
         self._unattached_logged = False
         # Tracked requests not yet finished: the call that started each, None for one started between calls.
         self._live: dict[Request, int | None] = {}
@@ -26887,6 +26991,12 @@ class DownloadFailureWatch:
         # own address.
         showing = str(frame.url).split("#", 1)[0] == document[0].split("#", 1)[0]
         return None if showing else document
+
+    def finish_download_target(self) -> None:
+        if capture := self.target_capture:
+            self.target_capture = None
+            with contextlib.suppress(Exception):
+                capture.disable()
 
     def documents_not_shown(self, frames: Iterable[Frame]) -> dict[Frame, tuple[str, str, int | None]]:
         """The frames whose latest navigation received a document the browser neither displayed nor saved."""
@@ -27038,6 +27148,7 @@ class DownloadFailureWatch:
         return (self.facts.deliver() if deliver else []) + pending
 
     def close(self) -> None:
+        self.finish_download_target()
         for working_page in list(self._named_pages):
             with contextlib.suppress(Exception):
                 working_page.remove_listener("download", self._on_download)
@@ -27306,16 +27417,27 @@ def _apply_download_signal(
     page_provider: PageProvider | None = None,
     download_until: DownloadUntil | None = None,
     opaque_refs: OpaqueUrlRefs | None = None,
+    *,
+    download_baseline: Collection[str] = (),
+    navigation_watch: DownloadFailureWatch | None = None,
+    uses_cell_downloads: Callable[[], bool] | None = None,
 ) -> None:
     """Wrap every tool so the next wrapped result reports files landing in `downloads_dir` and failures `failure_watch`
     saw. A billable call, or one that leaves a download in flight, first awaits `download_wait` so it names its file.
     `download` alone first waits through `download_until` for a file, or for a frame that did not show its document."""
-    if not downloads_dir and failure_watch is None:
-        return
-
+    local_dir = Path(downloads_dir) if downloads_dir else None
+    # Exclude only the old partial's final name. A baseline identity is not an observed rename source.
+    prior_local_partial_names = {
+        Path(normalize_download_identity(path)).name
+        for path in download_baseline
+        if path.endswith(BROWSER_DOWNLOADING_SUFFIX) and Path(path).parent == local_dir
+    }
     seen_completed: set[str] = set()
     seen_started: set[str] = set()
-    seen_session: set[str] = set()
+    # A session partial already present at block start remains an older file once it settles.
+    seen_session = {
+        normalize_download_identity(path) for path in download_baseline if path.endswith(BROWSER_DOWNLOADING_SUFFIX)
+    }
     session_baselined = False
     session_baseline_late = False
     block_files: list[str] = []
@@ -27339,7 +27461,11 @@ def _apply_download_signal(
             )
         except OSError:
             return [], []
-        completed = [n for n in names if not n.endswith(BROWSER_DOWNLOADING_SUFFIX)]
+        # An observed old completion can be the source of a later extension rename.
+        seen_completed.update(prior_local_partial_names.intersection(names))
+        completed = [
+            n for n in names if not n.endswith(BROWSER_DOWNLOADING_SUFFIX) and n not in prior_local_partial_names
+        ]
         in_progress = [n for n in names if n.endswith(BROWSER_DOWNLOADING_SUFFIX)]
         # The browser saves a download with no extension and its handler adds one a moment later. A listing between
         # the two has seen the file, so the renamed file is that download, not a new one.
@@ -27353,17 +27479,46 @@ def _apply_download_signal(
         context = skyvern_context.current()
         return bool(context and context.browser_session_id and context.organization_id)
 
-    async def _session_files() -> list[str] | None:
-        """A persistent browser session's stored downloads, which never reach downloads_dir; None when unknown."""
+    async def _session_files(*, in_progress: bool = False, for_attribution: bool = False) -> list[str] | None:
+        """Read a persistent session's downloads; None when the snapshot is unknown."""
         context = skyvern_context.current()
-        if failure_watch is None and download_wait is None:
+        if not (in_progress or for_attribution) and failure_watch is None and download_wait is None:
             return []
         if context is None or not context.browser_session_id or not context.organization_id:
             return []
         try:
             # Every wrapped call lists, so a slow store must not hold up the call's own result.
             async with asyncio.timeout(_SESSION_DOWNLOAD_LIST_TIMEOUT_SECONDS):
-                return await app.STORAGE.list_downloaded_files_in_browser_session(
+                if uses_cell_downloads is None:
+                    session = await app.DATABASE.browser_sessions.get_persistent_browser_session(
+                        context.browser_session_id, context.organization_id
+                    )
+                    if session is None:
+                        return None
+                    cell_session = is_cell_download_session(session)
+                else:
+                    cell_session = uses_cell_downloads()
+                if cell_session:
+                    if in_progress:
+                        return []  # Cell downloads become visible only after registration.
+                    run_id = resolve_run_download_id(context)
+                    if run_id is None:
+                        return None
+                    files, _ = await scope_session_downloads(
+                        organization_id=context.organization_id,
+                        browser_session_id=context.browser_session_id,
+                        run_id=run_id,
+                        attempt_started_at=attempt_started_at,
+                        cell_session=True,
+                        raise_on_lookup_error=True,
+                    )
+                    return files
+                list_files = (
+                    app.STORAGE.list_downloading_files_in_browser_session
+                    if in_progress
+                    else app.STORAGE.list_downloaded_files_in_browser_session
+                )
+                return await list_files(
                     organization_id=context.organization_id, browser_session_id=context.browser_session_id
                 )
         except Exception:
@@ -27412,19 +27567,8 @@ def _apply_download_signal(
 
     async def _session_downloading() -> set[str] | None:
         """The session's rows still marked downloading; None when the listing could not be read."""
-        context = skyvern_context.current()
-        if context is None or not context.browser_session_id or not context.organization_id:
-            return set()
-        try:
-            async with asyncio.timeout(_SESSION_DOWNLOAD_LIST_TIMEOUT_SECONDS):
-                return set(
-                    await app.STORAGE.list_downloading_files_in_browser_session(
-                        organization_id=context.organization_id, browser_session_id=context.browser_session_id
-                    )
-                )
-        except Exception:
-            LOG.info("taskv3 browser session in-progress listing failed", exc_info=True)
-            return None
+        files = await _session_files(in_progress=True)
+        return set(files) if files is not None else None
 
     def _documents_not_shown(browser_page: Page | None) -> dict[Frame, tuple[str, str, int | None]]:
         if browser_page is None or failure_watch is None:
@@ -27478,6 +27622,7 @@ def _apply_download_signal(
         # completing during the same call still gets reported.
         staged_name = (result.data or {}).get("staged_download")
         completed, in_progress = _list_split()
+        landed_files: list[str] = []
         new_lines: list[str] = []
         for name in completed:
             if name in seen_completed:
@@ -27493,6 +27638,7 @@ def _apply_download_signal(
             display = _DOWNLOAD_NOTICE_SANITIZE_RE.sub("", page_names.get(name, name))[:_DOWNLOAD_FAILURE_URL_MAX]
             new_lines.append(downloaded_line(display, size))
             block_files.append(f"{display}, {_human_download_size(size)}")
+            landed_files.append(os.path.join(downloads_dir or "", name))
         for uri in session_files:
             if uri in seen_session:
                 continue
@@ -27504,6 +27650,7 @@ def _apply_download_signal(
             display = _DOWNLOAD_NOTICE_SANITIZE_RE.sub("", name)[:_DOWNLOAD_FAILURE_URL_MAX]
             new_lines.append(downloaded_line(display, None, in_session=True))
             block_files.append(f"{display}, in the browser session's storage")
+            landed_files.append(uri)
         for name in in_progress:
             identity = _download_signal_identity(name)
             if identity in seen_started or identity in seen_completed:
@@ -27525,12 +27672,22 @@ def _apply_download_signal(
         return dataclasses.replace(
             result,
             content=result.content + "\n" + "\n".join(capped),
+            download_files_landed=tuple(landed_files),
             # download_new marks a download detected on THIS call; a compactable tool
             # replaying retained pending lines carries only download_notice.
             data={**(result.data or {}), "download_notice": True, "download_new": bool(new_lines)},
         ), bool(new_lines)
 
+    async def with_target_capture(handler: ToolHandler, args: dict[str, Any]) -> ToolResult:
+        try:
+            return await handler(args)
+        finally:
+            if navigation_watch is not None:
+                navigation_watch.finish_download_target()
+
     for tool_spec in tools:
+        if not downloads_dir and failure_watch is None and tool_spec.name != "click":
+            continue
 
         async def wrapped(
             args: dict[str, Any],
@@ -27570,13 +27727,32 @@ def _apply_download_signal(
             session_downloading_before = await _session_downloading() if downloading else set()
             # What had landed before the click, reported yet or not, so an earlier file cannot end this wait.
             landed_before = set(_list_split()[0]) if downloading else set()
-            session_before = await _session_files() if downloading else []
+            site_action = _tool_name in ("click", "download", "navigate")
+            session_before = (
+                await _session_files(for_attribution=True)
+                if downloading or (site_action and failure_watch is None and download_wait is None)
+                else []
+            )
             if downloading and session_before is not None and not session_baselined:
                 # The first reading that succeeds is the baseline. Taken after the click it would absorb this call's file.
                 seen_session.update(session_before)
                 session_baselined = True
                 # On the block's first call that reading precedes every action, so it is not a late baseline.
                 session_baseline_late = session_baseline_late and not first_call
+            action_files_before: frozenset[str] | None = None
+            if site_action:
+                # This extra snapshot is for the diagnostic and must leave dispatch alone if it fails.
+                with contextlib.suppress(Exception):
+                    completed, partials = _list_split()
+                    action_files_before = frozenset(
+                        normalize_download_identity(path)
+                        for path in (
+                            *(os.path.join(downloads_dir or "", name) for name in (*completed, *partials)),
+                            *seen_session,
+                            *(session_before or ()),
+                            *(session_downloading_before or ()),
+                        )
+                    )
             call = await failure_watch.begin() if failure_watch is not None else 0
             try:
                 result = await _handler(args)
@@ -27633,10 +27809,11 @@ def _apply_download_signal(
             # Whether this call got a file, read before the file lines are built (they mark every file they name as
             # seen). None when a session's storage cannot say, which is neither a file nor its absence.
             got_a_file: bool | None = False
+            session_file: bool | None = False
             if downloading and kind == "control":
-                got_a_file = _landed_a_file_this_call(partial_before, landed_before) or (
-                    _session_file_this_call(session_files, session_before) if _in_browser_session() else False
-                )
+                if _in_browser_session():
+                    session_file = _session_file_this_call(session_files, session_before)
+                got_a_file = _landed_a_file_this_call(partial_before, landed_before) or session_file
             if downloading and kind == "control" and clicked and got_a_file is not True:
                 new_hidden = _new_documents_not_shown(page_before, not_shown_before)
             reported: bool | None = None
@@ -27658,6 +27835,25 @@ def _apply_download_signal(
                 result = dataclasses.replace(
                     result, content=result.content + "\n" + _block_files_line(block_files, len(_list_split()[1]))
                 )
+            if navigation_watch is not None and (capture := navigation_watch.target_capture) is not None:
+                await capture.settle_popup()
+                if (
+                    (evidence := capture.target_failure()) is not None
+                    and clicked
+                    and reported is not None
+                    and not set(result.download_files_landed).difference(action_files_before or ())
+                    and (_tool_name == "click" or (downloading and kind == "control" and session_file is False))
+                ):
+                    request, status = evidence
+                    with contextlib.suppress(Exception):
+                        frame = request.frame
+                        owner = frame.page
+                        realm = owner if frame is owner.main_frame else frame
+                        result.target_site_document_check = await _target_document_check(realm)
+                    if capture.target_failure() == evidence:
+                        result.attributed_download_failure_status = status
+            if result.attributed_download_failure_status is not None or result.target_site_document_check is not None:
+                result.target_site_download_baseline = action_files_before
             if downloading:
                 in_session = _in_browser_session()
                 # Absence is stated only when it is known, and in a session not beside a line naming a file an earlier
@@ -27690,7 +27886,9 @@ def _apply_download_signal(
                 data={**(result.data or {}), "download_failure_at": len(result.content)},
             )
 
-        tool_spec.handler = wrapped
+        tool_spec.handler = (
+            functools.partial(with_target_capture, wrapped) if tool_spec.name in ("click", "download") else wrapped
+        )
 
 
 def _with_preflight(

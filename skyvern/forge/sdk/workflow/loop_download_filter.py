@@ -23,7 +23,9 @@ def _normalize_downloaded_file_signature(value: Any) -> DownloadedFileSignature 
 
 
 def to_downloaded_file_signature(file_info: FileInfo) -> DownloadedFileSignature:
-    """Converts a FileInfo object into a tuple representation suitable for use as a downloaded file signature"""
+    """Use object identity for eligible unbundled S3 run downloads from rows or listings, or the queryless URL."""
+    if file_info._s3_object_signature is not None:
+        return file_info.filename, file_info.checksum, file_info._s3_object_signature
     parsed = urllib.parse.urlsplit(file_info.url)
     url_without_query = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
     return file_info.filename, file_info.checksum, url_without_query

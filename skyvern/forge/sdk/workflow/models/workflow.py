@@ -15,6 +15,7 @@ from pydantic import (
     model_serializer,
     model_validator,
 )
+from pydantic.json_schema import SkipJsonSchema
 from typing_extensions import Self, deprecated
 
 from skyvern.forge.sdk.db.enums import (
@@ -58,6 +59,7 @@ from skyvern.schemas.runs import (
     normalize_browser_type,
 )
 from skyvern.schemas.workflows import WorkflowRetryPolicy, WorkflowStatus
+from skyvern.utils.header_masking import mask_literal_header_values
 from skyvern.utils.secret_headers import mask_header_values
 from skyvern.utils.url_validators import validate_url
 
@@ -245,6 +247,11 @@ class WorkflowDefinition(BaseModel):
 
 
 EMBER_TEST_WORKFLOW_CREATOR = "copilot_test"
+WORKFLOW_HUMAN_SAVE = "interactive_human:"
+
+
+def viewer_saved_workflow(requested_by: str | None, edited_for: str | None, edited_by: str | None, viewer: str) -> bool:
+    return requested_by == f"{WORKFLOW_HUMAN_SAVE}{viewer}" and (edited_for or edited_by) == viewer
 
 
 class Workflow(BaseModel):
@@ -297,6 +304,10 @@ class Workflow(BaseModel):
     edited_by: str | None = None
     # Kept out of the API: a Copilot rollback writes it back, so a restored version answers to its original person.
     edited_for: str | None = Field(default=None, exclude=True)
+    # Kept out of the API: None means the save provenance is unknown.
+    requested_by: str | None = Field(default=None, exclude=True)
+    viewer_has_saved: SkipJsonSchema[bool | None] = None
+    saved_by_another_person: SkipJsonSchema[bool | None] = None
     build_source: WorkflowBuildSource | None = Field(
         default=None,
         description=(
@@ -334,6 +345,10 @@ class Workflow(BaseModel):
     def _mask_cdp_connect_headers(self, headers: dict[str, str] | None) -> dict[str, str] | None:
         return mask_header_values(headers)
 
+    @field_serializer("extra_http_headers")
+    def _mask_extra_http_headers(self, headers: dict[str, str] | None) -> dict[str, str] | None:
+        return mask_literal_header_values(headers)
+
     # No return annotation: pydantic would publish it as the response schema in place of the model's fields.
     @model_serializer(mode="wrap")
     def _omit_uncomputed_fields(self, handler: SerializerFunctionWrapHandler):  # type: ignore[no-untyped-def]
@@ -342,6 +357,10 @@ class Workflow(BaseModel):
             data.pop("effective_default_engine", None)
         if not self._original_created_by_computed:
             data.pop("original_created_by", None)
+        if self.viewer_has_saved is None:
+            data.pop("viewer_has_saved", None)
+        if self.saved_by_another_person is None:
+            data.pop("saved_by_another_person", None)
         return data
 
     def set_effective_default_engine(self, engine: RunEngine | None) -> None:
@@ -456,6 +475,10 @@ class WorkflowRun(BaseModel):
     @field_serializer("cdp_connect_headers")
     def _mask_cdp_connect_headers(self, headers: dict[str, str] | None) -> dict[str, str] | None:
         return mask_header_values(headers)
+
+    @field_serializer("extra_http_headers")
+    def _mask_extra_http_headers(self, headers: dict[str, str] | None) -> dict[str, str] | None:
+        return mask_literal_header_values(headers)
 
     @field_serializer("status", when_used="json")
     def _serialize_status_for_reads(self, status: WorkflowRunStatus) -> WorkflowRunStatus:
@@ -694,6 +717,10 @@ class WorkflowRunResponseBase(BaseModel):
     @field_serializer("cdp_connect_headers")
     def _mask_cdp_connect_headers(self, headers: dict[str, str] | None) -> dict[str, str] | None:
         return mask_header_values(headers)
+
+    @field_serializer("extra_http_headers")
+    def _mask_extra_http_headers(self, headers: dict[str, str] | None) -> dict[str, str] | None:
+        return mask_literal_header_values(headers)
 
 
 class WorkflowRunWithWorkflowResponse(WorkflowRunResponseBase):

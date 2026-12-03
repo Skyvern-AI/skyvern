@@ -944,8 +944,28 @@ def _paused_run_database() -> MagicMock:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("nested", [False, True])
 @pytest.mark.parametrize("selector", ["Report", "smtp_password"])
+@pytest.mark.parametrize(
+    ("source", "port"),
+    [
+        pytest.param("legacy", "587", id="legacy"),
+        pytest.param("rotate", "587", id="rotating-projection"),
+        pytest.param("strict", "1", id="minimum-port"),
+        pytest.param("strict", "65535", id="maximum-port"),
+        pytest.param("strict", None, id="missing-port"),
+        pytest.param("strict", "", id="empty-port"),
+        pytest.param("strict", "bad-port", id="nonnumeric-port"),
+        pytest.param("strict", "0", id="zero-port"),
+        pytest.param("strict", "70000", id="port-above-maximum"),
+    ],
+)
 async def test_platform_email_runs_with_synthesized_secrets(
-    monkeypatch: pytest.MonkeyPatch, offline_address_validation: None, nested: bool, selector: str
+    monkeypatch: pytest.MonkeyPatch,
+    offline_address_validation: None,
+    tmp_path: Path,
+    nested: bool,
+    selector: str,
+    source: str,
+    port: str | None,
 ) -> None:
     email_yaml = SendEmailBlockYAML(
         label="email",
@@ -979,56 +999,103 @@ async def test_platform_email_runs_with_synthesized_secrets(
         created_at=now,
         modified_at=now,
     )
-    values = dict(zip(PLATFORM_SMTP_AWS_KEYS.values(), ("smtp.example.com", "587", "user", "password"), strict=True))
+    username, first_password = " fixture-user ", " first-password\r\n"
+    values = dict(
+        zip(PLATFORM_SMTP_AWS_KEYS.values(), ("smtp.example.com", port, username, first_password), strict=True)
+    )
+    monkeypatch.setattr(settings, "PLATFORM_WORKFLOW_SECRETS_DIR", tmp_path)
+    monkeypatch.setattr(settings, "REQUIRE_INJECTED_PLATFORM_SECRETS", source != "legacy")
+    if source != "legacy":
+        for name, value in values.items():
+            if value is not None:
+                (tmp_path / name).write_bytes(value.encode())
     manager = WorkflowContextManager()
-    manager.aws_client = MagicMock(get_secret=AsyncMock(side_effect=values.get))
+    manager.aws_client = SimpleNamespace(
+        get_secret=AsyncMock(
+            side_effect=values.__getitem__ if source == "legacy" else AssertionError("Strict mode reached AWS")
+        )
+    )
     monkeypatch.setattr(app, "WORKFLOW_CONTEXT_MANAGER", manager)
     monkeypatch.setattr(app, "DATABASE", _paused_run_database())
     monkeypatch.setattr(
         app, "EXPERIMENTATION_PROVIDER", SimpleNamespace(is_feature_enabled_cached=AsyncMock(return_value=False))
     )
     monkeypatch.setattr(block_module, "get_download_retry_started_at", AsyncMock(return_value=None))
-    smtp_client = MagicMock()
-    monkeypatch.setattr(block_module.smtplib, "SMTP", MagicMock(return_value=smtp_client))
+    logins: list[tuple[str, str]] = []
+    sent: list[EmailMessage] = []
+
+    def smtp(host: str, connected_port: int) -> SimpleNamespace:
+        assert port in {"1", "587", "65535"} and (host, connected_port) == ("smtp.example.com", int(port))
+        return SimpleNamespace(
+            starttls=lambda: None,
+            login=lambda user, password: logins.append((user, password)),
+            send_message=sent.append,
+            quit=lambda: None,
+        )
+
+    monkeypatch.setattr(block_module.smtplib, "SMTP", smtp)
 
     selector_parameter = next(p for p in definition.parameters if isinstance(p, WorkflowParameter))
-    context = await manager.initialize_workflow_run_context(
-        organization=organization,
+
+    run_parameter = WorkflowRunParameter(
         workflow_run_id="wr_1",
+        workflow_parameter_id=selector_parameter.workflow_parameter_id,
+        value=selector,
+        created_at=now,
+    )
+    initialize = partial(
+        manager.initialize_workflow_run_context,
+        organization=organization,
         workflow_title=workflow.title,
         workflow_id=workflow.workflow_id,
         workflow_permanent_id=workflow.workflow_permanent_id,
-        workflow_parameter_tuples=[
-            (
-                selector_parameter,
-                WorkflowRunParameter(
-                    workflow_run_id="wr_1",
-                    workflow_parameter_id=selector_parameter.workflow_parameter_id,
-                    value=selector,
-                    created_at=now,
-                ),
-            )
-        ],
         workflow_output_parameters=[p for p in definition.parameters if isinstance(p, OutputParameter)],
         context_parameters=[],
         secret_parameters=[p for p in definition.parameters if isinstance(p, AWSSecretParameter)],
         workflow=workflow,
     )
+
     email = definition.blocks[1]
     if nested:
         assert isinstance(email, ForLoopBlock)
         email = email.loop_blocks[0]
     assert isinstance(email, SendEmailBlock)
-    result = await email.execute("wr_1", "wrb_1", organization_id="o_1")
+    if port is None or port == "":
+        with pytest.raises(InvalidWorkflowDefinition, match="requires an injected value"):
+            await initialize(workflow_run_id="wr_1", workflow_parameter_tuples=[(selector_parameter, run_parameter)])
+        assert not logins and not sent
+        return
 
-    smtp_client.login.assert_called_once_with("user", "password")
-    if selector == "smtp_password":
-        assert result.success is False
-        smtp_client.send_message.assert_not_called()
-        assert context.values["smtp_password"] not in str(result.output_parameter_value)
-    else:
-        assert result.success is True, result.failure_reason
-        assert smtp_client.send_message.call_args.args[0]["To"] == "recipient@example.com"
+    passwords = (first_password, " rotated-password\r\n") if source == "rotate" else (first_password,)
+    for index, password in enumerate(passwords, start=1):
+        if index > 1:
+            replacement = tmp_path / "replacement"
+            replacement.write_bytes(password.encode())
+            replacement.replace(tmp_path / PLATFORM_SMTP_AWS_KEYS["smtp_password"])
+        run_id = f"wr_{index}"
+        context = await initialize(
+            workflow_run_id=run_id,
+            workflow_parameter_tuples=[
+                (selector_parameter, run_parameter.model_copy(update={"workflow_run_id": run_id}))
+            ],
+        )
+        block = email.model_copy(deep=True)
+        if port not in {"1", "587", "65535"}:
+            with pytest.raises(InvalidEmailClientConfiguration, match="SMTP port") as excinfo:
+                await block.execute(run_id, f"wrb_{index}", organization_id="o_1")
+            assert first_password not in str(excinfo.value) and username not in str(excinfo.value)
+            assert not logins and not sent
+            continue
+
+        result = await block.execute(run_id, f"wrb_{index}", organization_id="o_1")
+        assert logins[-1] == (username, password)
+        if selector == "smtp_password":
+            assert result.success is False
+            assert not sent
+            assert context.values["smtp_password"] not in str(result.output_parameter_value)
+        else:
+            assert result.success is True, result.failure_reason
+            assert sent[-1]["To"] == "recipient@example.com"
 
 
 async def _human_interaction_message(
@@ -1273,7 +1340,9 @@ async def test_human_interaction_html_footer_lands_inside_the_document(
 ) -> None:
     block = _human_interaction_block(
         body_format="html",
-        body="<html><body><h1>Review needed</h1></body></html>",
+        body="<html><head><style>p, a { color: #fff !important } "
+        "div, p, a { background: #111 !important }</style></head>"
+        '<body style="background: #111"><h1>Review needed</h1></body></html>',
         instructions="Check <the> totals\nthen decide",
     )
     message = await _human_interaction_message(monkeypatch, block, browser_session_id="pbs_1")
@@ -1281,7 +1350,19 @@ async def test_human_interaction_html_footer_lands_inside_the_document(
     html_body = message.get_body(preferencelist=("html",)).get_content()
     run_url = f"{settings.SKYVERN_APP_URL}/runs/wr_1/overview"
     assert html_body.index("<h1>Review needed</h1>") < html_body.index("Kindly visit") < html_body.index("</body>")
-    assert f'<a href="{run_url}">{run_url}</a>' in html_body
+    soup = email_api.BeautifulSoup(html_body, "html.parser")
+    footer = soup.body.find("div", recursive=False)
+    assert footer is not None
+    for style in ("font-size: 14px", "color: #555", "background: #fff", "border-top:", "max-width: 600px"):
+        assert style in footer["style"]
+    assert "background: #fff !important" in footer["style"]
+    assert all("color: #555 !important" in paragraph.get("style", "") for paragraph in footer.find_all("p"))
+    assert all("background: #fff !important" in paragraph["style"] for paragraph in footer.find_all("p"))
+    assert len(footer.find_all("p")) == 3
+    links = footer.find_all("a")
+    assert [link["href"] for link in links] == [run_url, f"{settings.SKYVERN_APP_URL}/browser-session/pbs_1"]
+    assert all(link.get_text() == link["href"] and "color: #1a56a0 !important" in link["style"] for link in links)
+    assert all("background: #fff !important" in link["style"] for link in links)
     assert "/browser-session/pbs_1" in html_body
     assert "Check &lt;the&gt; totals<br/>then decide" in html_body
     text_body = message.get_body(preferencelist=("plain",)).get_content()

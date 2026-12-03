@@ -28,9 +28,9 @@ class GmailHopRefusal(StrEnum):
 
 # Shared by the inbox and send blocks, which word the rest of their refusal differently.
 CONNECTED_ACCOUNT_RESAVE_REASON = (
-    "This Gmail account can be used only by whoever last saved this workflow. Have the person this run belongs to "
-    "open and save it — for a schedule, whoever last created or changed the schedule; for an event trigger, whoever "
-    "last changed its mapping or secret."
+    "This Gmail account can be used only by whoever last saved this workflow and every workflow that triggered it. "
+    "Have the person this run belongs to open and save each of them — for a schedule, whoever last created or changed "
+    "the schedule; for an event trigger, whoever last changed its mapping or secret."
 )
 CONNECTED_ACCOUNT_OWNER_UNCONFIRMED_REASON = (
     "This Gmail account was not used because Skyvern could not confirm the person this run acts for. That person "
@@ -51,8 +51,8 @@ def is_connected_gmail_id(value: str | None) -> bool:
 
 
 CONNECTED_ACCOUNT_EMBER_TEST_RUN_REASON = (
-    "Copilot test runs can't use a Connected Gmail account, except the run Test end-to-end starts in the editor (not"
-    " workflows it triggers). Otherwise, save the workflow and run it to use this account."
+    "Ember test runs can't use a Connected Gmail account, including runs started with Test end-to-end; save the"
+    " workflow and run it to use this account."
 )
 
 

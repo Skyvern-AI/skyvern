@@ -1,8 +1,13 @@
-import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import {
+  queryOptions,
+  useInfiniteQuery,
+  useQuery,
+} from "@tanstack/react-query";
 import { isAxiosError } from "axios";
 import { getClient } from "@/api/AxiosClient";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import type { GoogleDriveFile } from "@/api/types";
+import { driveItemRequest } from "@/util/googleDrivePicker";
 
 type PagedGoogleDriveFiles = {
   files: GoogleDriveFile[];
@@ -55,25 +60,45 @@ export function useGoogleDriveFiles({
   });
 }
 
+export function googleDriveItemQuery(
+  credentialGetter: ReturnType<typeof useCredentialGetter>,
+  credentialId: string | undefined,
+  itemId: string | null,
+) {
+  return queryOptions<GoogleDriveItem>({
+    queryKey: ["googleDrive", "item", credentialId, itemId],
+    queryFn: async () => {
+      const client = await getClient(credentialGetter);
+      const request = driveItemRequest(itemId!);
+      const response = await client.get(
+        `/integrations/google/drive/files/${encodeURIComponent(request?.id ?? itemId!)}`,
+        {
+          params: { credential_id: credentialId },
+          headers: request?.resourceKey
+            ? { "X-Drive-Resource-Key": request.resourceKey }
+            : undefined,
+        },
+      );
+      return response.data as GoogleDriveItem;
+    },
+    enabled: Boolean(credentialId && itemId),
+    // Other 4xx responses will not clear on retry; 408 and 429 can. A retrying lookup stays pending,
+    // so list lookups keep their slot in the bounded loader while they back off.
+    retry: (failureCount, error) =>
+      !(
+        isAxiosError(error) &&
+        error.response !== undefined &&
+        error.response.status < 500 &&
+        error.response.status !== 408 &&
+        error.response.status !== 429
+      ) && failureCount < 3,
+  });
+}
+
 export function useGoogleDriveItem(
   credentialId: string | undefined,
   itemId: string | null,
 ) {
   const credentialGetter = useCredentialGetter();
-
-  return useQuery<GoogleDriveItem>({
-    queryKey: ["googleDrive", "item", credentialId, itemId],
-    queryFn: async () => {
-      const client = await getClient(credentialGetter);
-      const response = await client.get(
-        `/integrations/google/drive/files/${encodeURIComponent(itemId!)}`,
-        { params: { credential_id: credentialId } },
-      );
-      return response.data as GoogleDriveItem;
-    },
-    enabled: Boolean(credentialId && itemId),
-    retry: (failureCount, error) =>
-      !(isAxiosError(error) && error.response?.status === 404) &&
-      failureCount < 3,
-  });
+  return useQuery(googleDriveItemQuery(credentialGetter, credentialId, itemId));
 }

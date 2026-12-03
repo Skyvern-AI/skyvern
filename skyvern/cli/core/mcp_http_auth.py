@@ -29,7 +29,10 @@ from skyvern.forge.agent_functions import AuditEvent
 from skyvern.forge.sdk.core.aiohttp_helper import aiohttp_request
 from skyvern.forge.sdk.db.agent_db import AgentDB
 from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType
-from skyvern.forge.sdk.services.org_auth_service import resolve_org_from_api_key
+from skyvern.forge.sdk.services.org_auth_service import (
+    resolve_org_from_api_key,
+    revalidate_api_key_state,
+)
 from skyvern.forge.sdk.services.request_principal import (
     AuthKind,
     RequestPrincipal,
@@ -88,6 +91,7 @@ _OrgAuthTokenGetter = Callable[[str, OrganizationAuthTokenType], Awaitable[Any |
 class MCPAPIKeyValidation:
     organization_id: str
     token_type: OrganizationAuthTokenType
+    token_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -427,6 +431,7 @@ async def validate_mcp_api_key(
             fern_language = fern_language or request.headers.get("x-fern-language")
     key = cache_key(api_key)
 
+    cached_api_key_validation: MCPAPIKeyValidation | None = None
     # Check cache first.
     with _api_key_cache_lock:
         cached = _api_key_validation_cache.get(key)
@@ -437,18 +442,27 @@ async def validate_mcp_api_key(
                 if cached_validation is None:
                     raise HTTPException(status_code=401, detail="Invalid API key")
                 if isinstance(cached_validation, MCPAPIKeyValidation):
-                    return cached_validation
-                # The shared cache also stores OAuth resolutions under a different
-                # key namespace; treat any unexpected value here as a cache miss.
+                    cached_api_key_validation = cached_validation
+                else:
+                    # The shared cache also stores OAuth resolutions under a different
+                    # key namespace; treat any unexpected value here as a cache miss.
+                    _api_key_validation_cache.pop(key, None)
+            else:
                 _api_key_validation_cache.pop(key, None)
-            _api_key_validation_cache.pop(key, None)
 
-    # Cache miss — do the DB lookup with simple retry on transient errors.
+    # Run cache misses and digest-row revalidation through the same transient retry policy.
     last_exc: Exception | None = None
     for attempt in range(_MAX_VALIDATION_RETRIES + 1):
         if attempt > 0:
             await asyncio.sleep(_RETRY_DELAY_SECONDS)
         try:
+            if cached_api_key_validation is not None:
+                await revalidate_api_key_state(
+                    get_auth_db(),
+                    organization_id=cached_api_key_validation.organization_id,
+                    token_id=cached_api_key_validation.token_id or "",
+                )
+                return cached_api_key_validation
             validation = await resolve_org_from_api_key(
                 api_key,
                 get_auth_db(),
@@ -459,6 +473,7 @@ async def validate_mcp_api_key(
             caller_validation = MCPAPIKeyValidation(
                 organization_id=validation.organization.organization_id,
                 token_type=validation.token.token_type,
+                token_id=validation.token.id,
             )
             with _api_key_cache_lock:
                 _api_key_validation_cache[key] = (
@@ -476,7 +491,7 @@ async def validate_mcp_api_key(
                     _api_key_validation_cache.move_to_end(key)
                     while len(_api_key_validation_cache) > _API_KEY_CACHE_MAX_SIZE:
                         _api_key_validation_cache.popitem(last=False)
-                raise
+                raise HTTPException(status_code=401, detail=e.detail) from e
             last_exc = e
         except Exception as e:
             last_exc = e

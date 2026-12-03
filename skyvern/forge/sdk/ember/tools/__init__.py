@@ -1366,7 +1366,8 @@ async def list_integrations_tool(ctx: RunContextWrapper) -> str:
     product, so a Sheets connection cannot read Gmail and binding it to a mail block
     fails at run time. A connection whose `state` is `active` can mint an access token.
     A connection whose `state` is `error` remains listed but cannot mint one until it
-    is authorized again.
+    is authorized again; so does a broker row in any state other than `active`, such as
+    one whose sign-in failed or was never finished.
 
     When the current request identifies one active, scope-compatible row, bind its
     exact `connection_id` as the native block's `credential_id` and continue.
@@ -1461,6 +1462,10 @@ async def request_connection_tool(
     only, and a `not_offered` result that removed an earlier card for the entry says `earlier_card_withdrawn`.
     Otherwise `action_id` does not change the card. A test run Ember starts cannot use a Connected Gmail account; a
     saved run can, including one from a schedule or trigger that a person owns.
+
+    For a native-only Google Drive action, `status` is `not_offered` when this organization sends new Drive
+    connections through Connected Google Drive and has no native Drive account. `available_action_ids` lists the
+    Drive actions that Connected Google Drive can run, and an earlier Drive card from this turn is withdrawn.
 
     When `connected_gmail_limit` is present, the user already has their one Connected Gmail account and the card
     cannot add another: say so, and never tell the user a second Gmail account is being added.

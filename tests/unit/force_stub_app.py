@@ -111,6 +111,7 @@ def create_forge_stub_app() -> ForgeApp:
     fake_app_module.AGENT_FUNCTION.relay_http_request_hop = base_agent_function.relay_http_request_hop
     fake_app_module.AGENT_FUNCTION.relay_http_download_hop = base_agent_function.relay_http_download_hop
     fake_app_module.AGENT_FUNCTION.classify_failure = base_agent_function.classify_failure
+    fake_app_module.AGENT_FUNCTION.scheduled_run_skip_reason = base_agent_function.scheduled_run_skip_reason
     fake_app_module.AGENT_FUNCTION.note_page_action = base_agent_function.note_page_action
     fake_app_module.AGENT_FUNCTION.page_submission_evidence = base_agent_function.page_submission_evidence
     fake_app_module.AGENT_FUNCTION.settle_page_reload_signal = base_agent_function.settle_page_reload_signal
@@ -142,9 +143,6 @@ def create_forge_stub_app() -> ForgeApp:
     # Class constant, not a method — _LazyNamespace would auto-mock it into a non-iterable AsyncMock
     # and break every caller that scans it for close-page phrases.
     fake_app_module.AGENT_FUNCTION.MAGIC_LINK_CLOSE_SIGNALS = base_agent_function.MAGIC_LINK_CLOSE_SIGNALS
-    fake_app_module.AGENT_FUNCTION.task_v3_authorized_agent_default = (
-        base_agent_function.task_v3_authorized_agent_default
-    )
     fake_app_module.AGENT_FUNCTION.task_v3_age_default = base_agent_function.task_v3_age_default
     fake_app_module.AGENT_FUNCTION.task_v3_application_defaults = base_agent_function.task_v3_application_defaults
     fake_app_module.AGENT_FUNCTION.task_v3_application_context_texts = (
@@ -172,6 +170,9 @@ def create_forge_stub_app() -> ForgeApp:
     # the return value directly. Match the real OSS defaults.
     fake_app_module.AGENT_FUNCTION.browser_session_creation_disallows_fallback = (
         base_agent_function.browser_session_creation_disallows_fallback
+    )
+    fake_app_module.AGENT_FUNCTION.unavailable_browser_session_requirement = (
+        base_agent_function.unavailable_browser_session_requirement
     )
     fake_app_module.AGENT_FUNCTION.resolve_ember_dispatch_trigger_type = MagicMock(return_value=None)
     fake_app_module.AGENT_FUNCTION.allow_ember_inline_code_execution = MagicMock(return_value=False)

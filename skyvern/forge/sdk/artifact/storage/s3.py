@@ -1,11 +1,12 @@
 import asyncio
+import hashlib
 import io
 import os
 import re
 import threading
 import uuid
 import zipfile
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import aclosing
 from datetime import datetime, timezone
 from functools import partial
@@ -18,7 +19,11 @@ from anyio.lowlevel import RunVar
 from botocore.exceptions import ClientError
 
 from skyvern.config import settings
-from skyvern.constants import BROWSER_DOWNLOADING_SUFFIX, DOWNLOAD_FILE_PREFIX
+from skyvern.constants import (
+    BROWSER_CELL_DOWNLOAD_URI_SEGMENT,
+    BROWSER_DOWNLOADING_SUFFIX,
+    DOWNLOAD_FILE_PREFIX,
+)
 from skyvern.exceptions import DownloadSaveIncompleteError
 from skyvern.forge import app
 from skyvern.forge.sdk.api.aws import (
@@ -40,8 +45,10 @@ from skyvern.forge.sdk.artifact.models import Artifact, ArtifactType, LogEntityT
 from skyvern.forge.sdk.artifact.signing import (
     ARTIFACT_URL_EXPIRY_SECONDS_MIN,
     SENSITIVE_ARTIFACT_URL_EXPIRY_SECONDS,
+    artifact_url_expiry_seconds_for_type,
     parse_keyring,
-    sign_s3_download_fallback_url,
+    scoped_s3_artifact_fallback,
+    sign_s3_artifact_fallback_url,
 )
 from skyvern.forge.sdk.artifact.storage.base import (
     FILE_EXTENTSION_MAP,
@@ -74,7 +81,12 @@ from skyvern.forge.sdk.artifact.storage.run_recording_clips import (
     sync_run_recording_clips,
 )
 from skyvern.forge.sdk.artifact.storage.unique_pdfs import settle
-from skyvern.forge.sdk.artifact.utils import replace_file_extension
+from skyvern.forge.sdk.artifact.utils import (
+    browser_cell_download_artifact_id,
+    is_browser_cell_download_artifact,
+    is_browser_cell_download_uri,
+    replace_file_extension,
+)
 from skyvern.forge.sdk.models import Step
 from skyvern.forge.sdk.schemas.ai_suggestions import AISuggestion
 from skyvern.forge.sdk.schemas.files import FileInfo
@@ -285,6 +297,14 @@ def empty_read_decision(
     }
 
 
+def _uses_api_run_download_fallback() -> bool:
+    return settings.INFRA_PROVIDER == "standalone" or settings.SKYVERN_STORAGE_TYPE == "s3cloud"
+
+
+def _s3_download_object_signature(uri: str) -> str:
+    return f"s3-object:{hashlib.sha256(uri.encode()).hexdigest()}"
+
+
 class S3Storage(BaseStorage, StreamingArtifactStorage):
     _PATH_VERSION = "v1"
     # Caps concurrent head_object calls from S3 listing reads. /browser_sessions/history fans out over up to 100
@@ -460,6 +480,9 @@ class S3Storage(BaseStorage, StreamingArtifactStorage):
         return await _S3ZipReader(self.async_client, uri, size, etag).extract(bundle_key)
 
     async def retrieve_artifact(self, artifact: Artifact) -> bytes | None:
+        if is_browser_cell_download_artifact(artifact.artifact_id, artifact.uri):
+            self.assert_managed_file_access(artifact.uri, artifact.organization_id)
+            return await self.async_client.download_file(artifact.uri)
         compressed = artifact.uri.endswith(S3_ZSTD_COMPRESSED_SUFFIX)
         try:
             if artifact.bundle_key and not compressed:
@@ -509,6 +532,9 @@ class S3Storage(BaseStorage, StreamingArtifactStorage):
         return share_urls[0] if share_urls else None
 
     async def get_share_links(self, artifacts: list[Artifact]) -> list[str] | None:
+        if settings.SKYVERN_STORAGE_TYPE == "s3cloud":
+            # A missing cloud signing key must not switch customer delivery back to direct S3.
+            return None
         return await presign_with_sensitive_cap(
             artifacts,
             presign=self.async_client.create_presigned_urls,
@@ -633,7 +659,7 @@ class S3Storage(BaseStorage, StreamingArtifactStorage):
             self._workflow_session_uris(organization_id, workflow_permanent_id),
             organization_id,
             workflow_permanent_id,
-            download=self.async_client.download_file,
+            download=self._download_profile_archive,
             stat=self._profile_object_info,
             purpose=WORKFLOW_SESSION_ENCRYPTION_PURPOSE,
             allow_sealed_fallback=allow_sealed_fallback,
@@ -647,6 +673,13 @@ class S3Storage(BaseStorage, StreamingArtifactStorage):
     def _profile_uris(organization_id: str, profile_id: str) -> tuple[str, str]:
         base = f"s3://{settings.AWS_S3_BUCKET_BROWSER_SESSIONS}/{settings.ENV}"
         return profile_archive_uris(base, organization_id, profile_id)
+
+    async def _download_profile_archive(
+        self, uri: str, *, log_exception: bool, raise_on_error: bool = False, on_version: Callable[[str], None]
+    ) -> bytes | None:
+        return await self.async_client.download_file(
+            uri, log_exception=log_exception, raise_on_error=raise_on_error, on_version=on_version
+        )
 
     async def _profile_object_info(self, uri: str) -> dict | None:
         return await s3_object_info_if_exists(self.async_client, uri)
@@ -704,7 +737,7 @@ class S3Storage(BaseStorage, StreamingArtifactStorage):
             self._profile_uris(organization_id, profile_id),
             organization_id,
             profile_id,
-            download=self.async_client.download_file,
+            download=self._download_profile_archive,
             stat=self._profile_object_info,
         )
 
@@ -799,10 +832,9 @@ class S3Storage(BaseStorage, StreamingArtifactStorage):
                 # Honour the partial-vs-final discriminator the agent expects.
                 return [a.uri for a in artifacts if a.uri and a.uri.endswith(BROWSER_DOWNLOADING_SUFFIX) == in_progress]
 
-        bucket = settings.AWS_S3_BUCKET_ARTIFACTS
-        uri = f"s3://{bucket}/{self._PATH_VERSION}/{settings.ENV}/{organization_id}/browser_sessions/{browser_session_id}/downloads"
-        files = [f"s3://{bucket}/{file}" for file in await self.async_client.list_files(uri=uri)]
-        return [f for f in files if f.endswith(BROWSER_DOWNLOADING_SUFFIX) == in_progress]
+        return list(
+            await self._list_session_download_objects(organization_id, browser_session_id, in_progress=in_progress)
+        )
 
     async def get_shared_downloaded_files_in_browser_session(
         self, organization_id: str, browser_session_id: str
@@ -819,7 +851,7 @@ class S3Storage(BaseStorage, StreamingArtifactStorage):
                 )
             except Exception:
                 LOG.warning(
-                    "Failed to look up browser-session download artifacts; falling back to presigned S3 URLs",
+                    "Failed to look up browser-session download artifacts; falling back to S3 listing",
                     organization_id=organization_id,
                     browser_session_id=browser_session_id,
                     exc_info=True,
@@ -835,14 +867,18 @@ class S3Storage(BaseStorage, StreamingArtifactStorage):
             organization_id=organization_id, browser_session_id=browser_session_id
         )
 
-    async def _safe_get_object_info(self, uri: str) -> dict | None:
+    async def _safe_get_object_info(self, uri: str, *, distinguish_missing: bool = False) -> dict | None:
         try:
             return await self.async_client.get_object_info(uri)
-        except Exception:
+        except Exception as error:
+            if distinguish_missing and self.async_client._error_code(error) in {"404", "NoSuchKey", "NotFound"}:
+                return {}
             LOG.warning("Object info retrieval failed", uri=uri, exc_info=True)
             return None
 
-    async def _bounded_get_object_infos(self, keys: list[str]) -> list[dict | None]:
+    async def _bounded_get_object_infos(
+        self, keys: list[str], *, distinguish_missing: bool = False
+    ) -> list[dict | None]:
         """Fan out head_object across keys under the instance-wide cap.
 
         Uses ``self._head_object_semaphore`` so concurrent callers on the same
@@ -855,6 +891,8 @@ class S3Storage(BaseStorage, StreamingArtifactStorage):
 
         async def _bounded(uri: str) -> dict | None:
             async with self._head_object_semaphore:
+                if distinguish_missing:
+                    return await self._safe_get_object_info(uri, distinguish_missing=True)
                 return await self._safe_get_object_info(uri)
 
         return await asyncio.gather(*[_bounded(key) for key in keys])
@@ -894,25 +932,27 @@ class S3Storage(BaseStorage, StreamingArtifactStorage):
         # Direct S3 LIST, only for OSS deployments without a keyring and for a
         # failed row lookup. ``list_downloaded_files_in_browser_session`` returns
         # S3 URIs, not presigned FileInfos, so it is not reused here.
-        bucket = settings.AWS_S3_BUCKET_ARTIFACTS
-        listing_uri = f"s3://{bucket}/{self._PATH_VERSION}/{settings.ENV}/{organization_id}/browser_sessions/{browser_session_id}/downloads"
-        object_keys = [
-            f"s3://{bucket}/{file}"
-            for file in await self.async_client.list_files(uri=listing_uri)
-            if not file.endswith(BROWSER_DOWNLOADING_SUFFIX)
-        ]
-        if len(object_keys) == 0:
-            return []
+        objects = await self._list_session_download_objects(organization_id, browser_session_id, in_progress=False)
+        file_infos: list[FileInfo] = []
+        if settings.SKYVERN_STORAGE_TYPE == "s3cloud":
+            registered = [row for row in objects.values() if row is not None]
+            file_infos = await _file_infos_from_download_artifacts(registered)
+            objects = {uri: row for uri, row in objects.items() if row is None}
+        object_keys = list(objects)
+        if not object_keys:
+            return file_infos
 
         object_infos = await self._bounded_get_object_infos(object_keys)
         filenames = [
-            ((object_info or {}).get("Metadata") or {}).get("original_filename", os.path.basename(key))
+            getattr(objects[key], "download_filename", None)
+            or ((object_info or {}).get("Metadata") or {}).get("original_filename", os.path.basename(key))
             for key, object_info in zip(object_keys, object_infos)
         ]
-        presigned_urls = await self._resilient_presign(object_keys, attachment_filenames=filenames)
+        urls = await self._session_listing_urls(
+            organization_id, browser_session_id, ArtifactType.DOWNLOAD, object_keys, filenames
+        )
 
-        file_infos: list[FileInfo] = []
-        for object_info, filename, url in zip(object_infos, filenames, presigned_urls):
+        for object_info, filename, url in zip(object_infos, filenames, urls):
             if url is None:
                 continue
             metadata = (object_info or {}).get("Metadata") or {}
@@ -931,6 +971,108 @@ class S3Storage(BaseStorage, StreamingArtifactStorage):
             )
 
         return file_infos
+
+    async def _listed_artifact_url_expiry(self, organization_id: str) -> int:
+        try:
+            return await app.ARTIFACT_MANAGER.resolve_artifact_url_expiry_seconds(organization_id)
+        except Exception as error:
+            LOG.warning("Using minimum artifact fallback URL expiry", error_type=type(error).__name__)
+            return ARTIFACT_URL_EXPIRY_SECONDS_MIN
+
+    async def _session_listing_urls(
+        self,
+        organization_id: str,
+        browser_session_id: str,
+        artifact_type: ArtifactType,
+        object_uris: list[str],
+        filenames: list[str],
+    ) -> list[str | None]:
+        signing_keyring = settings.ARTIFACT_CONTENT_HMAC_KEYRING
+        if settings.SKYVERN_STORAGE_TYPE != "s3cloud":
+            return await self._resilient_presign(
+                object_uris, attachment_filenames=list(filenames) if artifact_type == ArtifactType.DOWNLOAD else None
+            )
+        if not signing_keyring:
+            return [None] * len(object_uris)
+
+        keyring = parse_keyring(signing_keyring)
+        expiry_seconds = await self._listed_artifact_url_expiry(organization_id)
+        expiry_seconds = artifact_url_expiry_seconds_for_type(artifact_type, expiry_seconds) or expiry_seconds
+        urls: list[str | None] = []
+        for object_uri, filename in zip(object_uris, filenames, strict=True):
+            uri = S3Uri(object_uri)
+            fallback = scoped_s3_artifact_fallback(
+                bucket=uri.bucket,
+                key=uri.key,
+                filename=filename,
+                uploads_bucket=settings.AWS_S3_BUCKET_UPLOADS,
+                artifacts_bucket=settings.AWS_S3_BUCKET_ARTIFACTS,
+                environment=settings.ENV,
+            )
+            if (
+                fallback is None
+                or fallback.organization_id != organization_id
+                or fallback.browser_session_id != browser_session_id
+                or fallback.artifact_type != artifact_type
+            ):
+                urls.append(None)
+                continue
+            urls.append(
+                sign_s3_artifact_fallback_url(
+                    settings.SKYVERN_BASE_URL,
+                    fallback=fallback,
+                    keyring=keyring,
+                    expiry_seconds=expiry_seconds,
+                )
+            )
+        return urls
+
+    async def _list_session_download_objects(
+        self, organization_id: str, browser_session_id: str, *, in_progress: bool
+    ) -> dict[str, Artifact | None]:
+        bucket = settings.AWS_S3_BUCKET_ARTIFACTS
+        base = (
+            f"s3://{bucket}/{self._PATH_VERSION}/{settings.ENV}/{organization_id}/browser_sessions/{browser_session_id}"
+        )
+        prefix = f"{S3Uri(base).key}/downloads/"
+        keys = [
+            f"s3://{bucket}/{key}"
+            for key in await self.async_client.list_files(uri=f"{base}/downloads")
+            if key.startswith(prefix) and key.endswith(BROWSER_DOWNLOADING_SUFFIX) == in_progress
+        ]
+        cell_keys = {key for key in keys if is_browser_cell_download_uri(key)}
+        registered = {}
+        if cell_keys:
+            try:
+                rows = await app.DATABASE.artifacts.list_artifacts_for_browser_session_by_type(
+                    browser_session_id, organization_id, ArtifactType.DOWNLOAD
+                )
+                registered = {row.uri: row for row in rows}
+            except Exception:
+                LOG.warning(
+                    "Browser cell download registration unavailable",
+                    browser_session_id=browser_session_id,
+                    exc_info=True,
+                )
+        legacy_session = False
+        if cell_keys.difference(registered):
+            # The controller also uploads nested paths with no date directory. Only a positively
+            # identified ordinary session can expose a key whose Cell registration is unproven.
+            try:
+                async with asyncio.timeout(2):
+                    session = await app.DATABASE.browser_sessions.get_persistent_browser_session(
+                        browser_session_id, organization_id
+                    )
+                legacy_session = (
+                    session is not None
+                    and session.browser_vendor != "skyvern_sandbox"
+                    and (session.browser_vendor is not None or session.started_at is not None)
+                )
+            except Exception:
+                LOG.warning(
+                    "Browser session download provider could not be confirmed", browser_session_id=browser_session_id
+                )
+        return {key: registered.get(key) for key in keys if legacy_session or key in registered or key not in cell_keys}
 
     async def list_downloading_files_in_browser_session(
         self, organization_id: str, browser_session_id: str
@@ -956,9 +1098,8 @@ class S3Storage(BaseStorage, StreamingArtifactStorage):
 
         When the keyring is configured, RECORDING rows scoped to the session are
         the source of truth: build short signed ``/v1/artifacts/{id}/content``
-        URLs from them, and return nothing when there are none. The S3 LIST +
-        presigned URLs path runs only when the row lookup raises or the keyring
-        is unset (OSS default, no HMAC signing).
+        URLs from them, and return nothing when there are none. Listing S3
+        covers lookup failures and self-hosted deployments without signing.
         """
         if settings.ARTIFACT_CONTENT_HMAC_KEYRING:
             try:
@@ -969,7 +1110,7 @@ class S3Storage(BaseStorage, StreamingArtifactStorage):
                 )
             except Exception:
                 LOG.warning(
-                    "Failed to look up browser-session recording artifacts; falling back to presigned S3 URLs",
+                    "Failed to look up browser-session recording artifacts; falling back to S3 listing",
                     organization_id=organization_id,
                     browser_session_id=browser_session_id,
                     exc_info=True,
@@ -998,7 +1139,12 @@ class S3Storage(BaseStorage, StreamingArtifactStorage):
         # failed row lookup. Every call is a billable ListObjects request.
         bucket = settings.AWS_S3_BUCKET_ARTIFACTS
         listing_uri = f"s3://{bucket}/{self._PATH_VERSION}/{settings.ENV}/{organization_id}/browser_sessions/{browser_session_id}/videos"
-        all_keys = [f"s3://{bucket}/{file}" for file in await self.async_client.list_files(uri=listing_uri)]
+        prefix = f"{S3Uri(listing_uri).key}/"
+        all_keys = [
+            f"s3://{bucket}/{file}"
+            for file in await self.async_client.list_files(uri=listing_uri)
+            if file.startswith(prefix)
+        ]
         if len(all_keys) == 0:
             return []
 
@@ -1030,24 +1176,28 @@ class S3Storage(BaseStorage, StreamingArtifactStorage):
 
         object_keys = [key for key, _ in kept]
         object_infos = [info for _, info in kept]
-        presigned_urls = await self._resilient_presign(object_keys)
+        filenames = [
+            ((info or {}).get("Metadata") or {}).get("original_filename", os.path.basename(key)) for key, info in kept
+        ]
+        urls = await self._session_listing_urls(
+            organization_id, browser_session_id, ArtifactType.RECORDING, object_keys, filenames
+        )
 
         file_infos: list[FileInfo] = []
-        for key, object_info, url in zip(object_keys, object_infos, presigned_urls):
+        for object_info, filename, url in zip(object_infos, filenames, urls):
             if url is None:
                 continue
             metadata = (object_info or {}).get("Metadata") or {}
             modified_at: datetime | None = (object_info or {}).get("LastModified")
             content_length: int | None = (object_info or {}).get("ContentLength")
 
-            filename = os.path.basename(key)
             checksum = metadata.get("sha256_checksum") if metadata else None
 
             file_infos.append(
                 FileInfo(
                     url=url,
                     checksum=checksum,
-                    filename=metadata.get("original_filename", filename) if metadata else filename,
+                    filename=filename,
                     file_size=content_length,
                     modified_at=modified_at,
                 )
@@ -1221,6 +1371,8 @@ class S3Storage(BaseStorage, StreamingArtifactStorage):
                         rows_present_but_unresolvable=bool(download_artifacts),
                         listed=False,
                     )
+                elif _uses_api_run_download_fallback():
+                    self._set_run_download_object_signatures(file_infos, download_artifacts, organization_id, run_id)
                 return file_infos
 
         file_infos = await self._get_downloaded_files_via_s3_listing(
@@ -1239,6 +1391,30 @@ class S3Storage(BaseStorage, StreamingArtifactStorage):
                 listed=True,
             )
         return file_infos
+
+    @staticmethod
+    def _set_run_download_object_signatures(
+        file_infos: list[FileInfo], artifacts: list[Artifact], organization_id: str, run_id: str
+    ) -> None:
+        bucket = settings.AWS_S3_BUCKET_UPLOADS
+        bucket_uri = f"s3://{bucket}/"
+        run_prefix = f"{bucket_uri}{DOWNLOAD_FILE_PREFIX}/{settings.ENV}/{organization_id}/{run_id}/"
+        uris_by_id = {
+            artifact.artifact_id: artifact.uri
+            for artifact in artifacts
+            if not artifact.bundle_key and artifact.uri.startswith(run_prefix)
+        }
+        for file_info in file_infos:
+            uri = uris_by_id.get(file_info.artifact_id or "")
+            if uri is not None and scoped_s3_artifact_fallback(
+                bucket=bucket,
+                key=uri.removeprefix(bucket_uri),
+                filename=file_info.filename or "",
+                uploads_bucket=bucket,
+                artifacts_bucket=settings.AWS_S3_BUCKET_ARTIFACTS,
+                environment=settings.ENV,
+            ):
+                file_info._s3_object_signature = _s3_download_object_signature(uri)
 
     def _log_empty_downloads_read(
         self,
@@ -1295,12 +1471,12 @@ class S3Storage(BaseStorage, StreamingArtifactStorage):
         download_artifacts: list[Artifact] | None = None,
     ) -> list[FileInfo]:
         standalone = settings.INFRA_PROVIDER == "standalone"
-        keyring = None
-        if standalone:
-            if run_id is None or not settings.ARTIFACT_CONTENT_HMAC_KEYRING:
-                LOG.warning("Standalone download fallback requires a run and artifact signing")
-                return []
-            keyring = parse_keyring(settings.ARTIFACT_CONTENT_HMAC_KEYRING)
+        api_fallback = _uses_api_run_download_fallback()
+        signing_keyring = settings.ARTIFACT_CONTENT_HMAC_KEYRING
+        if (standalone and run_id is None) or (api_fallback and not signing_keyring):
+            LOG.warning("Cloud download fallback unavailable without a scoped signing path")
+            return []
+        keyring = parse_keyring(signing_keyring) if api_fallback and signing_keyring else None
         if download_artifacts is None and run_id is not None:
             download_artifacts, _ = await self._list_download_artifacts_safe(
                 organization_id=organization_id,
@@ -1310,22 +1486,49 @@ class S3Storage(BaseStorage, StreamingArtifactStorage):
         bucket = settings.AWS_S3_BUCKET_UPLOADS
         key_prefix = f"{DOWNLOAD_FILE_PREFIX}/{settings.ENV}/{organization_id}/{run_id}"
         uri = f"s3://{bucket}/{key_prefix}"
-        object_keys = await self.async_client.list_files(uri=f"{uri}/" if standalone else uri)
-        if len(object_keys) == 0:
+        object_keys = await self.async_client.list_files(uri=f"{uri}/" if keyring is not None else uri)
+        if standalone and not object_keys:
             return []
 
-        expiry_seconds = ARTIFACT_URL_EXPIRY_SECONDS_MIN
-        if keyring is not None:
-            try:
-                expiry_seconds = await app.ARTIFACT_MANAGER.resolve_artifact_url_expiry_seconds(organization_id)
-            except Exception as error:
-                LOG.warning("Using minimum standalone download link expiry", error_type=type(error).__name__)
+        expiry_seconds = (
+            await self._listed_artifact_url_expiry(organization_id)
+            if keyring is not None
+            else ARTIFACT_URL_EXPIRY_SECONDS_MIN
+        )
 
         file_infos: list[FileInfo] = []
+        # Standalone serves registered rows through signed artifact URLs; its fallback only serves the run prefix.
+        for cell_artifact in download_artifacts or []:
+            if (
+                standalone
+                or cell_artifact.browser_session_id is None
+                or not is_browser_cell_download_artifact(cell_artifact.artifact_id, cell_artifact.uri)
+            ):
+                continue
+            self.assert_managed_file_access(cell_artifact.uri, organization_id)
+            display_name = cell_artifact.download_filename or os.path.basename(cell_artifact.uri)
+            if keyring is not None:
+                url = await app.ARTIFACT_MANAGER.resolve_share_url(cell_artifact, expiry_seconds=expiry_seconds)
+            else:
+                urls = await self.async_client.create_presigned_urls(
+                    [cell_artifact.uri], attachment_filenames=[display_name]
+                )
+                url = urls[0] if urls else None
+            if url:
+                file_infos.append(
+                    FileInfo(
+                        url=url,
+                        filename=display_name,
+                        checksum=cell_artifact.checksum,
+                        file_size=cell_artifact.file_size,
+                        modified_at=cell_artifact.modified_at,
+                        artifact_id=cell_artifact.artifact_id,
+                    )
+                )
         for key in object_keys:
             if key.endswith(BROWSER_DOWNLOADING_SUFFIX):
                 continue
-            if standalone and not key.startswith(f"{key_prefix}/"):
+            if keyring is not None and not key.startswith(f"{key_prefix}/"):
                 continue
             object_uri = f"s3://{bucket}/{key}"
 
@@ -1345,11 +1548,19 @@ class S3Storage(BaseStorage, StreamingArtifactStorage):
             artifact = artifacts_by_uri.get(object_uri)
 
             if keyring is not None:
-                url = sign_s3_download_fallback_url(
-                    settings.SKYVERN_BASE_URL,
+                fallback = scoped_s3_artifact_fallback(
                     bucket=bucket,
                     key=key,
                     filename=display_name,
+                    uploads_bucket=bucket,
+                    artifacts_bucket=settings.AWS_S3_BUCKET_ARTIFACTS,
+                    environment=settings.ENV,
+                )
+                if fallback is None:
+                    continue
+                url = sign_s3_artifact_fallback_url(
+                    settings.SKYVERN_BASE_URL,
+                    fallback=fallback,
                     keyring=keyring,
                     expiry_seconds=expiry_seconds,
                 )
@@ -1361,16 +1572,17 @@ class S3Storage(BaseStorage, StreamingArtifactStorage):
                     continue
                 url = presigned_urls[0]
 
-            file_infos.append(
-                FileInfo(
-                    url=url,
-                    checksum=checksum,
-                    filename=display_name,
-                    file_size=content_length,
-                    modified_at=artifact.modified_at if artifact is not None else blob_modified_at,
-                    artifact_id=artifact.artifact_id if artifact is not None else None,
-                )
+            file_info = FileInfo(
+                url=url,
+                checksum=checksum,
+                filename=display_name,
+                file_size=content_length,
+                modified_at=artifact.modified_at if artifact is not None else blob_modified_at,
+                artifact_id=artifact.artifact_id if artifact is not None else None,
             )
+            if keyring is not None and (artifact is None or not artifact.bundle_key):
+                file_info._s3_object_signature = _s3_download_object_signature(object_uri)
+            file_infos.append(file_info)
         return file_infos
 
     async def save_legacy_file(
@@ -1442,6 +1654,44 @@ class S3Storage(BaseStorage, StreamingArtifactStorage):
         if date:
             return f"{base}/{date}/{remote_path}"
         return f"{base}/{remote_path}"
+
+    async def store_observed_session_download(
+        self,
+        *,
+        organization_id: str,
+        browser_session_id: str,
+        download_id: uuid.UUID,
+        filename: str,
+        data: bytes,
+        run_id: str | None,
+        observed_at: datetime,
+        register: Callable[..., Awaitable[None]] | None = None,
+    ) -> str:
+        if not filename or filename in {".", ".."} or "/" in filename or "\\" in filename:
+            raise ValueError("session download requires a filename")
+        uri = self._build_browser_session_uri(
+            organization_id,
+            browser_session_id,
+            BROWSER_CELL_DOWNLOAD_URI_SEGMENT.strip("/"),
+            f"{download_id}/{filename}",
+        )
+        self.assert_managed_file_access(uri, organization_id)
+        checksum = hashlib.sha256(data).hexdigest()
+        artifact_id = browser_cell_download_artifact_id(uri)
+        storage_class = await self._get_storage_class_for_org(organization_id, self.bucket, object_size_bytes=len(data))
+        await self.async_client.put_file_if_absent(uri, data, checksum, storage_class)
+        register = register or app.DATABASE.artifacts.register_observed_session_download
+        await register(
+            artifact_id=artifact_id,
+            organization_id=organization_id,
+            browser_session_id=browser_session_id,
+            uri=uri,
+            checksum=checksum,
+            file_size=len(data),
+            run_id=run_id,
+            observed_at=observed_at,
+        )
+        return artifact_id
 
     async def sync_browser_session_file(
         self,

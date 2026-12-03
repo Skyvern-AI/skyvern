@@ -21,6 +21,7 @@ from skyvern.forge import app
 from skyvern.forge.agent_functions import AgentFunction
 from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType
 from skyvern.forge.sdk.encrypt.base import DEFAULT_ENCRYPT_METHOD, EncryptMethod
+from skyvern.forge.sdk.experimentation import drive_shared_drive_search
 from skyvern.forge.sdk.experimentation.drive_shared_drive_search import DRIVE_SHARED_DRIVE_SEARCH_FLAG
 from skyvern.forge.sdk.experimentation.sheets_save_as_sheet import SHEETS_SAVE_AS_SHEET_FLAG
 from skyvern.forge.sdk.routes import google_oauth as google_oauth_routes
@@ -819,6 +820,7 @@ async def test_google_drive_uploads_zero_byte_file_as_multipart(
     source = tmp_path / "empty"
     source.write_bytes(b"")
     requests: list[str] = []
+    real_client = httpx.AsyncClient
 
     async def handler(request: httpx.Request) -> httpx.Response:
         requests.append(request.url.params["uploadType"])
@@ -836,6 +838,63 @@ async def test_google_drive_uploads_zero_byte_file_as_multipart(
 
     assert uploaded.id == "file_empty"
     assert requests == ["multipart"]
+
+    created_requests: list[httpx.Request] = []
+
+    async def create_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(
+                200, json={"id": "folder_123", "mimeType": google_drive_service.GOOGLE_FOLDER_MIME_TYPE}
+            )
+        await request.aread()
+        created_requests.append(request)
+        if request.url.params.get("uploadType") == "resumable":
+            return httpx.Response(200, headers={"Location": "https://www.googleapis.com/upload/session"})
+        return httpx.Response(200, json={"id": "new_file", "webViewLink": "https://drive.google.com/file/d/new_file"})
+
+    monkeypatch.setattr(google_drive_service.httpx, "AsyncClient", real_client)
+    _install_google_drive_transport(monkeypatch, create_handler)
+    for file_type, mime_type, media_type, content in (
+        ("Google Sheet", google_drive_service.GOOGLE_SHEET_MIME_TYPE, "text/csv", 'a,b\n"c,d",e'),
+        ("Google Doc", google_drive_service.GOOGLE_DOC_MIME_TYPE, "text/plain", " first\nsecond "),
+        ("Text file", "text/plain", "text/plain", "plain text"),
+    ):
+        result = await google_drive_service.create_file(
+            access_token="at-1", parent_folder="folder_123", name="Report", file_type=file_type, content=content
+        )
+        request = created_requests[-1]
+        assert result == {
+            "id": "new_file",
+            "name": "Report",
+            "web_view_link": "https://drive.google.com/file/d/new_file",
+            "parent_id": "folder_123",
+        }
+        assert _drive_upload_metadata_and_media_type(request) == (
+            {"name": "Report", "mimeType": mime_type, "parents": ["folder_123"]},
+            media_type,
+        )
+        assert content.encode() in request.content
+
+    await google_drive_service.create_file(
+        access_token="at-1", parent_folder="folder_123", name="Blank", file_type="Google Sheet", content=""
+    )
+    assert json.loads(created_requests[-1].content) == {
+        "name": "Blank",
+        "mimeType": google_drive_service.GOOGLE_SHEET_MIME_TYPE,
+        "parents": ["folder_123"],
+    }
+    large_content = "a" * (google_drive_service.DRIVE_MULTIPART_FILE_MAX_BYTES + 1)
+    await google_drive_service.create_file(
+        access_token="at-1", parent_folder="folder_123", name="Large", file_type="Google Sheet", content=large_content
+    )
+    initiation, chunk = created_requests[-2:]
+    assert json.loads(initiation.content) == {
+        "name": "Large",
+        "mimeType": google_drive_service.GOOGLE_SHEET_MIME_TYPE,
+        "parents": ["folder_123"],
+    }
+    assert initiation.headers["X-Upload-Content-Type"] == "text/csv"
+    assert chunk.content == large_content.encode()
 
 
 @pytest.mark.asyncio
@@ -2037,6 +2096,7 @@ async def test_google_drive_list_folder_lists_at_most_the_cap_in_one_call(
     cap = google_drive_service.DRIVE_LIST_FOLDER_MAX_RESULTS
     page_sizes: list[int] = []
     resource_key_headers: list[str | None] = []
+    empty_pages: list[bool] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         resource_key_headers.append(request.headers.get("X-Goog-Drive-Resource-Keys"))
@@ -2047,6 +2107,8 @@ async def test_google_drive_list_folder_lists_at_most_the_cap_in_one_call(
         assert request.url.path == "/drive/v3/files"
         page_size = int(request.url.params["pageSize"])
         page_sizes.append(page_size)
+        if empty_pages:
+            return httpx.Response(200, json={"files": [], "nextPageToken": "again"})
         # Like Drive, return at most 1,000 items a page, from a folder that always has more.
         files = [
             {"id": f"f{len(page_sizes)}_{i}", "name": "item", "resourceKey": "child_key"}
@@ -2076,6 +2138,12 @@ async def test_google_drive_list_folder_lists_at_most_the_cap_in_one_call(
         assert resource_key_headers == [expected_header, expected_header]
     with pytest.raises(ValueError, match="resource key"):
         await google_drive_service.list_folder(access_token="token", folder="folder_1", resource_key="bad!")
+    page_sizes.clear()
+    empty_pages.append(True)
+    with pytest.raises(google_drive_service.GoogleDriveAPIError) as page_limit:
+        await google_drive_service.list_folder(access_token="token", folder="folder_1")
+    assert page_limit.value.code == "pageLimitExceeded" and "pages without finishing" in str(page_limit.value)
+    assert len(page_sizes) == google_drive_service.DRIVE_LIST_FOLDER_MAX_PAGES
     assert (
         await google_drive_service.get_item(
             access_token="token", item="https://drive.google.com/drive/folders/folder_1"
@@ -2097,6 +2165,22 @@ async def test_google_drive_list_folder_lists_at_most_the_cap_in_one_call(
         "is_folder": True,
         "web_view_link": None,
     }
+    resource_key_headers.clear()
+    await drive_routes.get_item(
+        item_id="folder_1",
+        credential_id="account",
+        current_org=SimpleNamespace(organization_id="org"),
+        resource_key="item_key",
+    )
+    assert resource_key_headers == ["folder_1/item_key"]
+    with pytest.raises(HTTPException) as bad_resource_key:
+        await drive_routes.get_item(
+            item_id="folder_1",
+            credential_id="account",
+            current_org=SimpleNamespace(organization_id="org"),
+            resource_key="bad!",
+        )
+    assert bad_resource_key.value.status_code == 400
 
     async def nango_ids(_organization_id: str, connection_ids: set[str]) -> set[str]:
         return {connection_id for connection_id in connection_ids if connection_id == "connected-drive"}
@@ -2118,7 +2202,7 @@ async def test_google_drive_list_folder_lists_at_most_the_cap_in_one_call(
         "get_request_principal",
         lambda: SimpleNamespace(organization_id="org"),
     )
-    monkeypatch.setattr(drive_routes, "drive_shared_drive_search_enabled", AsyncMock(return_value=False))
+    monkeypatch.setattr(drive_shared_drive_search, "drive_shared_drive_search_enabled", AsyncMock(return_value=False))
     nango_item_response = await drive_routes.get_item(
         item_id="nango-file", credential_id="connected-drive", current_org=SimpleNamespace(organization_id="org")
     )
@@ -2133,7 +2217,7 @@ async def test_google_drive_list_folder_lists_at_most_the_cap_in_one_call(
     }
     assert nango_list_response.model_dump(exclude_unset=True) == {
         "files": [{"id": "nango-file", "name": "from-nango"}],
-        "next_page_token": "nango-next",
+        "next_page_token": "user:nango-next",
     }
 
     async def database_unavailable(*_args: Any, **_kwargs: Any) -> set[str]:
@@ -3091,20 +3175,25 @@ async def test_authorize_route_forwards_credential_id_for_reconnect(monkeypatch:
         ({"scope_profile": "gmail_read_send"}, True),
         ({"credential_id": "goac_existing"}, False),
         ({"scope_profile": "google_sheets"}, False),
-        ({"connected_gmail": False}, False),
-        ({"native_gmail_scopes": ["https://www.googleapis.com/auth/gmail.readonly"]}, False),
+        ({"connected": False}, False),
+        ({"native_scopes": ["https://www.googleapis.com/auth/gmail.readonly"]}, False),
         ({"user_id": None}, False),
         ({"native_list_fails": True}, False),
+        ({"scope_profile": "google_drive"}, True),
+        ({"scope_profile": "google_drive", "credential_id": "goac_existing"}, False),
+        ({"scope_profile": "google_drive", "connected": False}, False),
+        ({"scope_profile": "google_drive", "native_scopes": ["https://www.googleapis.com/auth/drive"]}, False),
+        ({"scope_profile": "google_drive", "native_scopes": ["https://www.googleapis.com/auth/gmail.readonly"]}, True),
     ],
 )
-async def test_authorize_route_sends_a_new_gmail_connection_to_connected_gmail(
+async def test_authorize_route_sends_a_new_connection_to_the_connected_account(
     monkeypatch: pytest.MonkeyPatch, changes: dict[str, Any], refused: bool
 ) -> None:
     case = {
         "scope_profile": "gmail",
         "credential_id": None,
-        "connected_gmail": True,
-        "native_gmail_scopes": None,
+        "connected": True,
+        "native_scopes": None,
         "user_id": "user_1",
         "native_list_fails": False,
         **changes,
@@ -3115,13 +3204,12 @@ async def test_authorize_route_sends_a_new_gmail_connection_to_connected_gmail(
         )
     )
     monkeypatch.setattr(google_oauth_routes.google_oauth_service, "start_authorization", start_mock)
-    monkeypatch.setattr(
-        app.AGENT_FUNCTION, "nango_gmail_catalog_available", AsyncMock(return_value=case["connected_gmail"])
-    )
+    for available in ("nango_gmail_catalog_available", "nango_google_drive_catalog_available"):
+        monkeypatch.setattr(app.AGENT_FUNCTION, available, AsyncMock(return_value=case["connected"]))
     sheets = SimpleNamespace(scopes_requested=list(google_oauth_service.GOOGLE_SHEETS_SCOPES), scopes_granted=[])
     visible = [sheets]
-    if case["native_gmail_scopes"]:
-        visible.append(SimpleNamespace(scopes_requested=[], scopes_granted=case["native_gmail_scopes"]))
+    if case["native_scopes"]:
+        visible.append(SimpleNamespace(scopes_requested=[], scopes_granted=case["native_scopes"]))
     monkeypatch.setattr(
         google_oauth_routes.google_oauth_service,
         "get_visible_credentials_for_org",
@@ -4019,9 +4107,9 @@ async def test_get_visible_credentials_for_org_delegates_to_repo(monkeypatch: py
 @pytest.mark.asyncio
 async def test_list_google_oauth_credentials_surfaces_error_state(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
-        google_oauth_routes.SettingsManager,
-        "get_settings",
-        lambda: SimpleNamespace(ENABLE_ORGANIZATION_GOOGLE_OAUTH_CLIENT_CONFIG=True),
+        google_oauth_routes.SettingsManager.get_settings(),
+        "ENABLE_ORGANIZATION_GOOGLE_OAUTH_CLIENT_CONFIG",
+        True,
     )
     now = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
     credential = GoogleOAuthCredentialBase(

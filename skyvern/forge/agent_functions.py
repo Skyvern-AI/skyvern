@@ -60,6 +60,7 @@ from skyvern.forge.sdk.ember.config import (
 from skyvern.forge.sdk.experimentation.billing_tier import BillingTier
 from skyvern.forge.sdk.experimentation.drive_shared_drive_search import drive_shared_drive_search_enabled
 from skyvern.forge.sdk.integrations.catalog import integration_is_live
+from skyvern.forge.sdk.integrations.google import tokens as google_tokens
 from skyvern.forge.sdk.models import Step, StepStatus
 from skyvern.forge.sdk.schemas.credentials import (
     CreateCredentialRequest,
@@ -75,7 +76,7 @@ from skyvern.forge.sdk.schemas.credentials import (
 from skyvern.forge.sdk.schemas.feedback import AgentFeedback, FeedbackEvent
 from skyvern.forge.sdk.schemas.files import FileInfo
 from skyvern.forge.sdk.schemas.har_evidence import HarEvidence, HarEvidenceAvailability
-from skyvern.forge.sdk.schemas.organizations import Organization
+from skyvern.forge.sdk.schemas.organizations import Organization, OrganizationAuthToken
 from skyvern.forge.sdk.schemas.tasks import Task, TaskRequest, TaskStatus
 from skyvern.forge.sdk.services import (
     google_drive_service,
@@ -154,7 +155,7 @@ if TYPE_CHECKING:
     from skyvern.forge.sdk.workflow.models.block import DownloadEvidenceProbe
     from skyvern.forge.sdk.workflow.models.code_block_recorder import DocumentFailureReceipt, RecordingPage
     from skyvern.forge.sdk.workflow.models.tags import CallerType
-    from skyvern.forge.sdk.workflow.models.workflow import Workflow, WorkflowRun, WorkflowRunStatus
+    from skyvern.forge.sdk.workflow.models.workflow import Workflow, WorkflowDefinition, WorkflowRun, WorkflowRunStatus
     from skyvern.forge.taskv3.answer_basis_audit import AnswerBasisAudit
     from skyvern.forge.taskv3.intercepted_submission import InterceptedSubmission
     from skyvern.forge.taskv3.loop import ToolSpec
@@ -1155,6 +1156,9 @@ class AgentFunction:
     def strict_otp_execution_available(self) -> bool:
         return False
 
+    def report_plaintext_totp_write(self) -> None:
+        return None
+
     async def nango_gmail_catalog_available(self, organization_id: str) -> bool:
         return False
 
@@ -1181,7 +1185,7 @@ class AgentFunction:
         )
 
     async def get_nango_google_drive_item(
-        self, *, principal: RequestPrincipal, connection_id: str, item: str
+        self, *, principal: RequestPrincipal, connection_id: str, item: str, resource_key: str | None = None
     ) -> dict[str, Any]:
         raise google_drive_service.GoogleDriveAPIError(
             status=404, code="integration_unavailable", message="Google Drive integration unavailable"
@@ -1815,11 +1819,6 @@ class AgentFunction:
     async def task_v3_justify_hold_enabled(self, *, task_id: str | None, organization_id: str | None) -> bool:
         return not settings.DISABLE_TASK_V3_JUSTIFY_HOLD
 
-    # Text appended to the task message of every page-aware v3 run except extraction and validation blocks, or None.
-    # OSS supplies none.
-    def task_v3_authorized_agent_default(self) -> str | None:
-        return None
-
     # (text appended to a page-aware v3 run's task message or None, reason logged on the loop-finished line), given
     # the run's payload. OSS supplies no default.
     def task_v3_age_default(self, parameters: dict[str, Any] | None) -> tuple[str | None, str] | None:
@@ -1936,6 +1935,10 @@ class AgentFunction:
 
     def is_backup_queue_organization(self, organization_id: str) -> bool:
         return False
+
+    async def scheduled_run_skip_reason(self, organization_id: str) -> str | None:
+        """Let a deployment name a reason to skip a recurring schedule's fire."""
+        return None
 
     workflow_schedules_enabled: bool = settings.ENABLE_WORKFLOW_SCHEDULES
     """Whether the workflow scheduler routes should serve traffic on this build.
@@ -2106,9 +2109,6 @@ class AgentFunction:
         Cloud gates this on viewer presence so unwatched runs skip uploads entirely.
         OSS default keeps the historical always-publish behavior."""
         return True
-
-    async def html_content_bounded_transport_enabled(self) -> bool:
-        return False
 
     async def resolve_recording_video_size(
         self,
@@ -2622,6 +2622,16 @@ class AgentFunction:
     async def resolve_api_key_profile(self, organization_id: str, token_id: str) -> APIKeyAuthProfile | None:
         return APIKeyAuthProfile("full_org", None, True)
 
+    async def resolve_api_key_by_lookup_digest(
+        self, db: AgentDB, organization_id: str, lookup_digest: str
+    ) -> OrganizationAuthToken | None:
+        return None
+
+    async def resolve_api_key_state(
+        self, db: AgentDB, organization_id: str, token_id: str
+    ) -> tuple[bool, datetime | None] | None:
+        return None
+
     async def resolve_org_api_key(self, organization_id: str) -> str | None:
         """Return an org-scoped API key; returns None in the base implementation."""
         return None
@@ -2756,8 +2766,16 @@ class AgentFunction:
     ) -> None:
         return
 
-    async def before_run_target_dispatch(self, *, organization_id: str, run_id: str, run_kind: str) -> None:
-        """Cloud may reserve a desktop target; OSS keeps the existing browser path."""
+    async def before_run_target_dispatch(
+        self,
+        *,
+        organization_id: str,
+        run_id: str,
+        run_kind: str,
+        computer_use_engines: frozenset[RunEngine] | None = None,
+    ) -> None:
+        """Cloud may reserve a desktop target; OSS keeps the existing browser path. `computer_use_engines` is set only
+        for a workflow whose every block is a computer-use block, and holds their engines."""
         return
 
     async def on_run_target_terminal(self, *, organization_id: str, run_id: str, run_kind: str) -> None:
@@ -2815,6 +2833,10 @@ class AgentFunction:
 
     def is_fixed_ip_browser_session_incompatibility(self, error: Exception) -> bool:
         return False
+
+    def unavailable_browser_session_requirement(self, error: Exception) -> str | None:
+        """What no available browser infrastructure can start a session with, when that refused the session."""
+        return None
 
     async def parse_enterprise_totp_secret(
         self,
@@ -3251,40 +3273,28 @@ class AgentFunction:
         organization_id: str,
         credential_id: str,
     ) -> str | None:
-        """Mint a Google Sheets access token from the stored refresh token.
-
-        Returns None on any failure so callers can surface a reconnect prompt
-        instead of crashing. Cloud overrides this with an access-token cache
-        on top of the same backend.
-        """
-        credential_id = await self.resolve_google_credential_id(organization_id, credential_id)
-        try:
-            secrets = await google_oauth_service.load_credential_secrets(
-                organization_id=organization_id,
-                credential_id=credential_id,
-            )
-            return await google_oauth_service.access_token_from_secrets(secrets, organization_id=organization_id)
-        except google_oauth_service.EncryptionNotConfiguredError:
+        result = await google_tokens.resolve_google_access_token(
+            organization_id,
+            credential_id,
+            cache_hook=self.get_or_mint_google_access_token,
+            resolve_reference=self.resolve_google_credential_id,
+        )
+        if result.status == google_tokens.GoogleTokenStatus.ENCRYPTION_NOT_CONFIGURED:
             LOG.error(
                 "Google credential encryption is not configured; operators must enable ENABLE_ENCRYPTION",
                 organization_id=organization_id,
-                credential_id=credential_id,
+                credential_id=result.credential_id,
             )
-            return None
-        except google_oauth_service.ExpiredRefreshTokenError:
-            await google_oauth_service.mark_credential_expired(
-                organization_id,
-                credential_id,
-                expected_version=secrets.credential_version,
-            )
-            return None
-        except Exception:
-            LOG.exception(
+        elif result.status not in (
+            google_tokens.GoogleTokenStatus.READY,
+            google_tokens.GoogleTokenStatus.RECONNECT_REQUIRED,
+        ):
+            LOG.error(
                 "Failed to get Google Sheets credentials",
                 organization_id=organization_id,
-                credential_id=credential_id,
+                credential_id=result.credential_id,
             )
-            return None
+        return result.access_token
 
     async def get_microsoft_credentials(
         self,
@@ -3376,47 +3386,35 @@ class AgentFunction:
         credential_id: str,
         required_scopes: list[str] | None = None,
     ) -> Credentials | None:
-        """Return a refreshed ``google.oauth2.credentials.Credentials``, or None on failure.
-
-        ``required_scopes`` gates use of a credential whose grant does not cover
-        the API the caller is about to use.
-        """
-        credential_id = await self.resolve_google_credential_id(organization_id, credential_id)
-        try:
-            secrets = await google_oauth_service.load_credential_secrets(
+        result = await google_tokens.resolve_google_credentials(
+            organization_id,
+            credential_id,
+            required_scopes=required_scopes,
+            resolve_reference=self.resolve_google_credential_id,
+        )
+        if result.status == google_tokens.GoogleTokenStatus.MISSING_SCOPE:
+            LOG.info(
+                "Google OAuth credential missing required scopes",
                 organization_id=organization_id,
-                credential_id=credential_id,
+                credential_id=result.credential_id,
+                required_scopes=required_scopes,
             )
-            if required_scopes and not google_oauth_service.has_required_scopes(secrets.scopes, required_scopes):
-                LOG.info(
-                    "Google OAuth credential missing required scopes",
-                    organization_id=organization_id,
-                    credential_id=credential_id,
-                    required_scopes=required_scopes,
-                )
-                return None
-            return await google_oauth_service.credentials_from_secrets(secrets, organization_id=organization_id)
-        except google_oauth_service.EncryptionNotConfiguredError:
+        elif result.status == google_tokens.GoogleTokenStatus.ENCRYPTION_NOT_CONFIGURED:
             LOG.error(
                 "Google credential encryption is not configured; operators must enable ENABLE_ENCRYPTION",
                 organization_id=organization_id,
-                credential_id=credential_id,
+                credential_id=result.credential_id,
             )
-            return None
-        except google_oauth_service.ExpiredRefreshTokenError:
-            await google_oauth_service.mark_credential_expired(
-                organization_id,
-                credential_id,
-                expected_version=secrets.credential_version,
-            )
-            return None
-        except Exception:
-            LOG.exception(
+        elif result.status not in (
+            google_tokens.GoogleTokenStatus.READY,
+            google_tokens.GoogleTokenStatus.RECONNECT_REQUIRED,
+        ):
+            LOG.error(
                 "Failed to get Google Workspace credentials",
                 organization_id=organization_id,
-                credential_id=credential_id,
+                credential_id=result.credential_id,
             )
-            return None
+        return result.credentials
 
     def get_extra_email_otp_sources(self) -> list[EmailOTPSource]:
         """Email code sources a deployment adds after the built-in inbox sources."""
@@ -4329,6 +4327,8 @@ class AgentFunction:
         status: WorkflowStatus | None = None,
         actor_user_id: str | None = None,
         created_via: str | None = None,
+        previous_definition: WorkflowDefinition | None = None,
+        previous_definition_known: bool = False,
     ) -> None:
         """Fired after a workflow is saved. Overrides must be best-effort and never raise."""
         return

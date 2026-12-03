@@ -1,8 +1,7 @@
 import { ClickIcon } from "@/components/icons/ClickIcon";
-import { GoogleDriveIcon } from "@/components/icons/GoogleDriveIcon";
 import { GoogleSheetsIcon } from "@/components/icons/GoogleSheetsIcon";
+import { integrationLogo } from "@/components/icons/integrationLogos";
 import { PowerBIIcon } from "@/components/icons/PowerBIIcon";
-import type { ComponentType } from "react";
 import { WorkflowBlockType } from "../../types/workflowTypes";
 import {
   CheckCircledIcon,
@@ -35,19 +34,13 @@ type Props = {
   integrationLogo?: string;
 };
 
-const integrationLogoIcons: Record<
-  string,
-  ComponentType<{ className?: string }>
-> = {
-  google_drive: GoogleDriveIcon,
-  google_sheets: GoogleSheetsIcon,
-};
-
 function WorkflowBlockIcon({
   workflowBlockType,
   className,
-  integrationLogo,
+  integrationLogo: logoKey,
 }: Props) {
+  const IntegrationLogo = integrationLogo(logoKey);
+  if (IntegrationLogo) return <IntegrationLogo className={className} />;
   switch (workflowBlockType) {
     case "action": {
       return <ClickIcon className={className} />;
@@ -151,10 +144,6 @@ function WorkflowBlockIcon({
       return <PowerBIIcon className={className} />;
     }
     case "integration_action": {
-      const IntegrationLogo = integrationLogo
-        ? integrationLogoIcons[integrationLogo]
-        : undefined;
-      if (IntegrationLogo) return <IntegrationLogo className={className} />;
       return <Link2Icon className={className} />;
     }
   }

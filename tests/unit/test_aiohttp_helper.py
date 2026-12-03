@@ -24,6 +24,7 @@ from skyvern.forge.sdk.core.aiohttp_helper import (
     aiohttp_request,
 )
 from skyvern.forge.sdk.core.http_request_authorization import GuardedHTTPHopResponse
+from skyvern.settings_manager import SettingsManager
 from skyvern.utils.url_validators import MAX_SAFE_REDIRECTS, validate_fetch_url
 
 
@@ -1044,10 +1045,32 @@ async def test_aiohttp_request_rebuilds_multipart_for_307_redirect() -> None:
 
 
 @pytest.mark.asyncio
-async def test_aiohttp_request_rejects_unsafe_redirect_target() -> None:
+@pytest.mark.parametrize(
+    ("url", "headers", "location", "expected_requests"),
+    [
+        ("https://example.com/start", None, "http://169.254.169.254/latest/meta-data", ["https://example.com/start"]),
+        (
+            "https://example.com/start",
+            None,
+            "https://sts.amazonaws.com/?Action=AssumeRoleWithWebIdentity",
+            ["https://example.com/start"],
+        ),
+        ("https://STS.us-east-1.amazonaws.com./?Action=AssumeRoleWithWebIdentity", None, None, []),
+        ("https://sts-fips.us-gov-west-1.api.aws/", None, None, []),
+        ("https://example.com/start", {"host": "sts.amazonaws.com:443"}, None, []),
+    ],
+)
+async def test_aiohttp_request_refuses_unsafe_destinations(
+    url: str,
+    headers: dict[str, str] | None,
+    location: str | None,
+    expected_requests: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(SettingsManager.get_settings(), "BLOCK_AWS_STS_HOSTS", True)
     redirect_response = AsyncMock()
     redirect_response.status = 302
-    redirect_response.headers = {"Location": "http://169.254.169.254/latest/meta-data"}
+    redirect_response.headers = {"Location": location or "https://example.com/next"}
     redirect_response.__aenter__ = AsyncMock(return_value=redirect_response)
     redirect_response.__aexit__ = AsyncMock(return_value=None)
 
@@ -1066,11 +1089,12 @@ async def test_aiohttp_request_rejects_unsafe_redirect_target() -> None:
         with pytest.raises(BlockedHost):
             await aiohttp_request(
                 method="GET",
-                url="https://example.com/start",
+                url=url,
+                headers=headers,
                 follow_redirects=True,
             )
 
-    assert requested_urls == ["https://example.com/start"]
+    assert requested_urls == expected_requests
 
 
 @pytest.mark.asyncio

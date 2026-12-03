@@ -11,6 +11,7 @@ import {
 } from "@/api/types";
 import { useToast } from "@/components/ui/use-toast";
 import { useHasCapability } from "@/store/PageSlots";
+import { accountLabel } from "@/util/accountLabel";
 import {
   GOOGLE_GMAIL_REQUIRED_SCOPES,
   GOOGLE_GMAIL_SEND_REQUIRED_SCOPES,
@@ -86,6 +87,21 @@ export function credentialsWithActionFit(
     ...credential,
     action_fit: data.action_fit?.[credential.id],
   }));
+}
+
+export function oauthAccountLabel(
+  credential: {
+    credential_name: string;
+    email_address?: string | null;
+  },
+  appNames: readonly string[],
+): string {
+  return accountLabel(
+    credential.credential_name,
+    credential.email_address,
+    appNames,
+    "Unnamed account",
+  );
 }
 
 export function isGoogleOAuthCredentialActive(
@@ -200,6 +216,7 @@ export function useGoogleOAuthCredentials({
     data: credentials,
     isLoading,
     isFetching,
+    isSuccess,
     error,
     refetch: refetchCredentials,
   } = useQuery<GoogleOAuthCredential[]>({
@@ -360,6 +377,7 @@ export function useGoogleOAuthCredentials({
     credentials: credentials ?? [],
     isLoading,
     isFetching,
+    isSuccess,
     error,
     refetchCredentials,
     startAuthorize: authorizeMutation.mutateAsync,

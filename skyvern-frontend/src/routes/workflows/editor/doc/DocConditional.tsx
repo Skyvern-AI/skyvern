@@ -352,7 +352,7 @@ export function DocConditional({
                           )}
                           {canRemove && (
                             <DropdownMenuItem
-                              className="text-destructive focus:text-destructive"
+                              className="text-destructive-text focus:text-destructive-text"
                               onSelect={() => setTimeout(removeSelected, 0)}
                             >
                               Remove

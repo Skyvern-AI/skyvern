@@ -17,12 +17,15 @@ import pytest
 from fastapi.testclient import TestClient
 
 from skyvern.config import settings
+from skyvern.forge import app as forge_app
 from skyvern.forge.api_app import SecurityHeadersMiddleware
+from skyvern.forge.sdk.artifact.manager import ArtifactManager
 from skyvern.forge.sdk.artifact.models import Artifact, ArtifactType
 from skyvern.forge.sdk.artifact.signing import (
     ARTIFACT_URL_ON_DEMAND_EXPIRY_SECONDS,
     SENSITIVE_ARTIFACT_URL_EXPIRY_SECONDS,
 )
+from skyvern.forge.sdk.artifact.storage.s3 import S3Storage
 from skyvern.forge.sdk.schemas.organizations import Organization
 from tests.unit.shared_route_app import shared_route_app
 
@@ -282,9 +285,16 @@ class TestSensitiveArtifactEmbeddedUrl:
 
 
 class TestKeyringUnsetFallback:
-    def test_falls_back_to_storage_presigned_url(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Self-host deployments without a keyring still get a working URL."""
+    @pytest.mark.parametrize(("storage_type", "status"), [("s3", 200), ("s3cloud", 503)])
+    def test_existing_artifact_renewal_when_keyring_is_unavailable(
+        self, monkeypatch: pytest.MonkeyPatch, storage_type: str, status: int
+    ) -> None:
         artifact = _make_artifact()
+        storage = S3Storage()
+        direct = "https://bucket.s3.amazonaws.com/a_1.png?X-Amz-Signature=abc"
+        monkeypatch.setattr(settings, "SKYVERN_STORAGE_TYPE", storage_type)
+        monkeypatch.setattr(forge_app, "STORAGE", storage)
+        monkeypatch.setattr(storage.async_client, "create_presigned_urls", AsyncMock(return_value=[direct]))
         with (
             patch.object(settings, "ARTIFACT_CONTENT_HMAC_KEYRING", None),
             _patch_app() as app_module,
@@ -294,15 +304,16 @@ class TestKeyringUnsetFallback:
             ),
         ):
             app_module.DATABASE.artifacts.get_artifact_by_id = AsyncMock(return_value=artifact)
-            app_module.ARTIFACT_MANAGER.resolve_share_url = AsyncMock(
-                return_value="https://bucket.s3.amazonaws.com/a_1.png?X-Amz-Signature=abc"
-            )
+            app_module.ARTIFACT_MANAGER = ArtifactManager()
             resp = _make_client(monkeypatch).get("/v1/artifacts/a_1/signed-url", headers={"x-api-key": "key"})
 
-        assert resp.status_code == 200
+        assert resp.status_code == status
         body = resp.json()
-        assert body["signed_url"] == "https://bucket.s3.amazonaws.com/a_1.png?X-Amz-Signature=abc"
-        assert body["expires_at"] is None
+        if status == 200:
+            assert body["signed_url"] == direct
+            assert body["expires_at"] is None
+        else:
+            assert "signed_url" not in body
 
 
 class TestArtifactContentCsp:
