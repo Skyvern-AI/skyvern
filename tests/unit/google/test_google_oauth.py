@@ -820,6 +820,7 @@ async def test_google_drive_uploads_zero_byte_file_as_multipart(
     source = tmp_path / "empty"
     source.write_bytes(b"")
     requests: list[str] = []
+    real_client = httpx.AsyncClient
 
     async def handler(request: httpx.Request) -> httpx.Response:
         requests.append(request.url.params["uploadType"])
@@ -837,6 +838,63 @@ async def test_google_drive_uploads_zero_byte_file_as_multipart(
 
     assert uploaded.id == "file_empty"
     assert requests == ["multipart"]
+
+    created_requests: list[httpx.Request] = []
+
+    async def create_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(
+                200, json={"id": "folder_123", "mimeType": google_drive_service.GOOGLE_FOLDER_MIME_TYPE}
+            )
+        await request.aread()
+        created_requests.append(request)
+        if request.url.params.get("uploadType") == "resumable":
+            return httpx.Response(200, headers={"Location": "https://www.googleapis.com/upload/session"})
+        return httpx.Response(200, json={"id": "new_file", "webViewLink": "https://drive.google.com/file/d/new_file"})
+
+    monkeypatch.setattr(google_drive_service.httpx, "AsyncClient", real_client)
+    _install_google_drive_transport(monkeypatch, create_handler)
+    for file_type, mime_type, media_type, content in (
+        ("Google Sheet", google_drive_service.GOOGLE_SHEET_MIME_TYPE, "text/csv", 'a,b\n"c,d",e'),
+        ("Google Doc", google_drive_service.GOOGLE_DOC_MIME_TYPE, "text/plain", " first\nsecond "),
+        ("Text file", "text/plain", "text/plain", "plain text"),
+    ):
+        result = await google_drive_service.create_file(
+            access_token="at-1", parent_folder="folder_123", name="Report", file_type=file_type, content=content
+        )
+        request = created_requests[-1]
+        assert result == {
+            "id": "new_file",
+            "name": "Report",
+            "web_view_link": "https://drive.google.com/file/d/new_file",
+            "parent_id": "folder_123",
+        }
+        assert _drive_upload_metadata_and_media_type(request) == (
+            {"name": "Report", "mimeType": mime_type, "parents": ["folder_123"]},
+            media_type,
+        )
+        assert content.encode() in request.content
+
+    await google_drive_service.create_file(
+        access_token="at-1", parent_folder="folder_123", name="Blank", file_type="Google Sheet", content=""
+    )
+    assert json.loads(created_requests[-1].content) == {
+        "name": "Blank",
+        "mimeType": google_drive_service.GOOGLE_SHEET_MIME_TYPE,
+        "parents": ["folder_123"],
+    }
+    large_content = "a" * (google_drive_service.DRIVE_MULTIPART_FILE_MAX_BYTES + 1)
+    await google_drive_service.create_file(
+        access_token="at-1", parent_folder="folder_123", name="Large", file_type="Google Sheet", content=large_content
+    )
+    initiation, chunk = created_requests[-2:]
+    assert json.loads(initiation.content) == {
+        "name": "Large",
+        "mimeType": google_drive_service.GOOGLE_SHEET_MIME_TYPE,
+        "parents": ["folder_123"],
+    }
+    assert initiation.headers["X-Upload-Content-Type"] == "text/csv"
+    assert chunk.content == large_content.encode()
 
 
 @pytest.mark.asyncio
@@ -2107,6 +2165,22 @@ async def test_google_drive_list_folder_lists_at_most_the_cap_in_one_call(
         "is_folder": True,
         "web_view_link": None,
     }
+    resource_key_headers.clear()
+    await drive_routes.get_item(
+        item_id="folder_1",
+        credential_id="account",
+        current_org=SimpleNamespace(organization_id="org"),
+        resource_key="item_key",
+    )
+    assert resource_key_headers == ["folder_1/item_key"]
+    with pytest.raises(HTTPException) as bad_resource_key:
+        await drive_routes.get_item(
+            item_id="folder_1",
+            credential_id="account",
+            current_org=SimpleNamespace(organization_id="org"),
+            resource_key="bad!",
+        )
+    assert bad_resource_key.value.status_code == 400
 
     async def nango_ids(_organization_id: str, connection_ids: set[str]) -> set[str]:
         return {connection_id for connection_id in connection_ids if connection_id == "connected-drive"}
@@ -3110,7 +3184,6 @@ async def test_authorize_route_forwards_credential_id_for_reconnect(monkeypatch:
         ({"scope_profile": "google_drive", "connected": False}, False),
         ({"scope_profile": "google_drive", "native_scopes": ["https://www.googleapis.com/auth/drive"]}, False),
         ({"scope_profile": "google_drive", "native_scopes": ["https://www.googleapis.com/auth/gmail.readonly"]}, True),
-        ({"scope_profile": "google_drive", "native_only": True}, False),
     ],
 )
 async def test_authorize_route_sends_a_new_connection_to_the_connected_account(
@@ -3123,7 +3196,6 @@ async def test_authorize_route_sends_a_new_connection_to_the_connected_account(
         "native_scopes": None,
         "user_id": "user_1",
         "native_list_fails": False,
-        "native_only": False,
         **changes,
     }
     start_mock = AsyncMock(
@@ -3147,10 +3219,7 @@ async def test_authorize_route_sends_a_new_connection_to_the_connected_account(
     )
 
     request = CreateGoogleOAuthAuthorizeRequest(
-        redirect_uri="https://x/cb",
-        scope_profile=case["scope_profile"],
-        credential_id=case["credential_id"],
-        native_only=case["native_only"],
+        redirect_uri="https://x/cb", scope_profile=case["scope_profile"], credential_id=case["credential_id"]
     )
     call_route = google_oauth_routes.google_oauth_authorize(
         request=request, current_org=SimpleNamespace(organization_id="org_1"), current_user_id=case["user_id"]
@@ -4038,9 +4107,9 @@ async def test_get_visible_credentials_for_org_delegates_to_repo(monkeypatch: py
 @pytest.mark.asyncio
 async def test_list_google_oauth_credentials_surfaces_error_state(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
-        google_oauth_routes.SettingsManager,
-        "get_settings",
-        lambda: SimpleNamespace(ENABLE_ORGANIZATION_GOOGLE_OAUTH_CLIENT_CONFIG=True),
+        google_oauth_routes.SettingsManager.get_settings(),
+        "ENABLE_ORGANIZATION_GOOGLE_OAUTH_CLIENT_CONFIG",
+        True,
     )
     now = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
     credential = GoogleOAuthCredentialBase(

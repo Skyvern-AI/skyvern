@@ -1,7 +1,12 @@
+import dataclasses
 import datetime
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
+from typing import Protocol
 
+import structlog
+from google.oauth2.credentials import Credentials
 from sqlalchemy.exc import SQLAlchemyError
 
 from skyvern.forge import app
@@ -114,4 +119,159 @@ async def resolve_drive_picker_token(
         DrivePickerTokenStatus.READY,
         access_token=refreshed.access_token,
         expires_at=refreshed.expires_at,
+    )
+
+
+LOG = structlog.get_logger()
+
+
+class GoogleTokenStatus(StrEnum):
+    READY = "ready"
+    NOT_FOUND = "not_found"
+    RECONNECT_REQUIRED = "reconnect_required"
+    MISSING_SCOPE = "missing_scope"
+    MISSING_TOKEN = "missing_token"
+    DATABASE_UNAVAILABLE = "database_unavailable"
+    ENCRYPTION_NOT_CONFIGURED = "encryption_not_configured"
+    CONFIGURATION_UNAVAILABLE = "configuration_unavailable"
+    LOAD_FAILURE = "load_failure"
+    OTHER_FAILURE = "other_failure"
+
+
+@dataclass(frozen=True)
+class GoogleTokenResult:
+    status: GoogleTokenStatus
+    access_token: str | None = field(default=None, repr=False)
+    credentials: Credentials | None = field(default=None, repr=False)
+    credential_id: str | None = None
+
+
+class GoogleTokenCacheHook(Protocol):
+    def __call__(
+        self,
+        organization_id: str,
+        credential_id: str,
+        mint: Callable[[], Awaitable[str]],
+        *,
+        lock_wait_seconds: int = google_oauth_service.GOOGLE_ACCESS_TOKEN_CACHE_LOCK_BLOCKING_TIMEOUT_SECONDS,
+        rejected_token: str | None = None,
+    ) -> Awaitable[str]: ...
+
+
+class _GoogleTokenFailure(Exception):
+    def __init__(self, result: GoogleTokenResult) -> None:
+        self.result = result
+
+
+def _log_google_token_failure(organization_id: str, credential_id: str) -> None:
+    LOG.warning(
+        "Failed to resolve Google credential",
+        organization_id=organization_id,
+        credential_id=credential_id,
+        exc_info=True,  # noqa: LOG014
+    )
+
+
+async def _resolve_google_token(
+    organization_id: str,
+    credential_id: str,
+    *,
+    operation: Callable[
+        [str, Callable[[], Awaitable[google_oauth_service.GoogleCredentialSecrets]]], Awaitable[GoogleTokenResult]
+    ],
+    required_scopes: list[str] | tuple[str, ...] | None = None,
+    resolve_reference: Callable[[str, str], Awaitable[str]] | None = None,
+) -> GoogleTokenResult:
+    # Reconnect and revoke invalidate cache keys by credential id, not connection name.
+    resolve_reference = resolve_reference or app.AGENT_FUNCTION.resolve_google_credential_id
+    credential_id = await resolve_reference(organization_id, credential_id)
+    secrets: google_oauth_service.GoogleCredentialSecrets | None = None
+
+    async def load() -> google_oauth_service.GoogleCredentialSecrets:
+        nonlocal secrets
+        try:
+            secrets = await google_oauth_service.load_credential_secrets(
+                organization_id=organization_id, credential_id=credential_id
+            )
+        except google_oauth_service.EncryptionNotConfiguredError:
+            raise _GoogleTokenFailure(GoogleTokenResult(GoogleTokenStatus.ENCRYPTION_NOT_CONFIGURED))
+        except ValueError:
+            _log_google_token_failure(organization_id, credential_id)
+            raise _GoogleTokenFailure(GoogleTokenResult(GoogleTokenStatus.NOT_FOUND))
+        except SQLAlchemyError:
+            _log_google_token_failure(organization_id, credential_id)
+            raise _GoogleTokenFailure(GoogleTokenResult(GoogleTokenStatus.DATABASE_UNAVAILABLE))
+        except Exception:  # noqa: BLE001
+            _log_google_token_failure(organization_id, credential_id)
+            raise _GoogleTokenFailure(GoogleTokenResult(GoogleTokenStatus.LOAD_FAILURE))
+        if required_scopes and not google_oauth_service.has_required_scopes(secrets.scopes, required_scopes):
+            raise _GoogleTokenFailure(GoogleTokenResult(GoogleTokenStatus.MISSING_SCOPE))
+        return secrets
+
+    try:
+        result = await operation(credential_id, load)
+    except _GoogleTokenFailure as exc:
+        result = exc.result
+    except google_oauth_service.ExpiredRefreshTokenError:
+        await google_oauth_service.mark_credential_expired(
+            organization_id, credential_id, expected_version=secrets.credential_version if secrets is not None else None
+        )
+        result = GoogleTokenResult(GoogleTokenStatus.RECONNECT_REQUIRED)
+    except google_oauth_service.MissingAccessTokenError:
+        _log_google_token_failure(organization_id, credential_id)
+        result = GoogleTokenResult(GoogleTokenStatus.MISSING_TOKEN)
+    except google_oauth_service.OrganizationClientConfigUnavailableError:
+        _log_google_token_failure(organization_id, credential_id)
+        result = GoogleTokenResult(GoogleTokenStatus.CONFIGURATION_UNAVAILABLE)
+    except Exception:  # noqa: BLE001
+        _log_google_token_failure(organization_id, credential_id)
+        result = GoogleTokenResult(GoogleTokenStatus.OTHER_FAILURE)
+    return dataclasses.replace(result, credential_id=credential_id)
+
+
+async def resolve_google_access_token(
+    organization_id: str,
+    credential_id: str,
+    *,
+    cache_hook: GoogleTokenCacheHook | None = None,
+    lock_wait_seconds: int = google_oauth_service.GOOGLE_ACCESS_TOKEN_CACHE_LOCK_BLOCKING_TIMEOUT_SECONDS,
+    rejected_token: str | None = None,
+    resolve_reference: Callable[[str, str], Awaitable[str]] | None = None,
+) -> GoogleTokenResult:
+    async def operation(
+        resolved_id: str, load: Callable[[], Awaitable[google_oauth_service.GoogleCredentialSecrets]]
+    ) -> GoogleTokenResult:
+        async def mint() -> str:
+            return await google_oauth_service.access_token_from_secrets(await load(), organization_id=organization_id)
+
+        hook = cache_hook or app.AGENT_FUNCTION.get_or_mint_google_access_token
+        token = await hook(
+            organization_id, resolved_id, mint, lock_wait_seconds=lock_wait_seconds, rejected_token=rejected_token
+        )
+        return GoogleTokenResult(GoogleTokenStatus.READY, access_token=token)
+
+    return await _resolve_google_token(
+        organization_id, credential_id, operation=operation, resolve_reference=resolve_reference
+    )
+
+
+async def resolve_google_credentials(
+    organization_id: str,
+    credential_id: str,
+    *,
+    required_scopes: list[str] | tuple[str, ...] | None = None,
+    resolve_reference: Callable[[str, str], Awaitable[str]] | None = None,
+) -> GoogleTokenResult:
+    async def operation(
+        resolved_id: str, load: Callable[[], Awaitable[google_oauth_service.GoogleCredentialSecrets]]
+    ) -> GoogleTokenResult:
+        credentials = await google_oauth_service.credentials_from_secrets(await load(), organization_id=organization_id)
+        return GoogleTokenResult(GoogleTokenStatus.READY, credentials=credentials)
+
+    return await _resolve_google_token(
+        organization_id,
+        credential_id,
+        operation=operation,
+        required_scopes=required_scopes,
+        resolve_reference=resolve_reference,
     )

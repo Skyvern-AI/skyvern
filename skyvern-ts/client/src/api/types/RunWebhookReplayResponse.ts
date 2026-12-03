@@ -17,7 +17,7 @@ export interface RunWebhookReplayResponse {
     status_code?: number;
     /** Round-trip latency in milliseconds for the replay attempt */
     latency_ms?: number;
-    /** Body returned by the webhook receiver (truncated to 2KB) */
+    /** Always null; the receiver's response body is not returned */
     response_body?: string;
     /** Error message if the replay attempt failed */
     error?: string;

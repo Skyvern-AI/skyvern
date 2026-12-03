@@ -21,8 +21,7 @@ LOG = structlog.get_logger()
 
 IDENTICAL_REPLY_BLOCKED_TERMINAL_REASON = "identical_reply_blocked"
 # Agent-loop exits spell a user cancel "cancel"; the route layer spells its own "user_cancelled"
-# and stamps RECOVER itself, so that value never reaches the labelers here. See
-# ROUTE_OWNED_TERMINAL_REASONS in dev_scripts/replay_turn_outcome_kind.py for the full split.
+# and stamps RECOVER itself, so that value never reaches the labelers here.
 CANCEL_TERMINAL_REASON = "cancel"
 UNEXPECTED_ERROR_TERMINAL_REASON = "unexpected_error"
 EmberComposerMode = Literal["build", "code"]

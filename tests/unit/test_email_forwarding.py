@@ -5,6 +5,7 @@ import json
 import threading
 import time
 from collections.abc import AsyncIterator, Generator
+from datetime import datetime
 from email import _header_value_parser
 from email.message import EmailMessage
 from pathlib import Path
@@ -42,9 +43,11 @@ from skyvern.forge.sdk.db.models import (
     TOTPCodeModel,
 )
 from skyvern.forge.sdk.db.repositories import email_forwarding as email_forwarding_repository
+from skyvern.forge.sdk.encrypt.totp_fields import encrypt_totp_field
 from skyvern.forge.sdk.routes import email_forwarding as email_routes
 from skyvern.forge.sdk.routes.routers import base_router
 from skyvern.forge.sdk.schemas.email_forwarding import (
+    UNDECRYPTABLE_INBOUND_EMAIL_SUBJECT,
     EmailConfigCreate,
     ForwardingAddressCreate,
     ForwardingAddressRotate,
@@ -414,7 +417,7 @@ async def test_receiver_auth_dedupe_and_raw_storage(agent_db: AgentDB, monkeypat
 
 @pytest.mark.asyncio
 async def test_original_recipient_and_confirmation_diversion(
-    agent_db: AgentDB, monkeypatch: pytest.MonkeyPatch
+    agent_db: AgentDB, monkeypatch: pytest.MonkeyPatch, registered_encryption: None
 ) -> None:
     monkeypatch.setattr(email_forwarding.app, "DATABASE", agent_db)
     config = await agent_db.email_forwarding.create_config(
@@ -453,6 +456,56 @@ async def test_original_recipient_and_confirmation_diversion(
     assert await email_forwarding.ingest_inbound_email(config, after_confirmation) == "otp"
     listed = await agent_db.email_forwarding.list_addresses("o_test")
     assert listed[0].has_pending_confirmation is False
+
+    links = [{"url": "https://service.example/verify", "text": "Verify"}]
+    future = datetime(2099, 1, 1)
+    async with agent_db.Session() as session:
+        for message_id, subject, body, links_ciphertext, minute in (
+            (
+                "encrypted",
+                await encrypt_totp_field("Your code"),
+                await encrypt_totp_field("Code 445566"),
+                await encrypt_totp_field(json.dumps(links)),
+                5,
+            ),
+            ("corrupted", "skyvern_aes:aes_gcm:corrupted", "skyvern_aes:aes_gcm:corrupted", "x", 4),
+            (
+                "not-a-list",
+                await encrypt_totp_field("Hi"),
+                await encrypt_totp_field("Body"),
+                await encrypt_totp_field("{}"),
+                3,
+            ),
+            (
+                "bad-shape",
+                await encrypt_totp_field("Hi"),
+                await encrypt_totp_field("Body"),
+                await encrypt_totp_field('[{"url": 1}]'),
+                2,
+            ),
+            ("no-ciphertext", await encrypt_totp_field("Hi"), await encrypt_totp_field("Body"), None, 1),
+        ):
+            session.add(
+                OrganizationInboundEmailModel(
+                    organization_id="o_test",
+                    forwarding_address_id=address.forwarding_address_id,
+                    external_message_id=message_id,
+                    from_address="alerts@service.example",
+                    subject=subject,
+                    body_text=body,
+                    links=[],
+                    links_ciphertext=links_ciphertext,
+                    category=InboundEmailCategory.OTP,
+                    fields_encrypted=True,
+                    created_at=future.replace(minute=minute),
+                )
+            )
+        await session.commit()
+    inbox = await agent_db.email_forwarding.list_inbound_emails(address.forwarding_address_id, "o_test", 5, 0)
+    assert [(email.subject, email.body_text, email.links) for email in inbox] == [
+        ("Your code", "Code 445566", links),
+        *[(UNDECRYPTABLE_INBOUND_EMAIL_SUBJECT, "", [])] * 4,
+    ]
 
 
 @pytest.mark.asyncio

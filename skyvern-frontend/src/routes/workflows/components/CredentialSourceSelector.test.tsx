@@ -3,6 +3,10 @@ import { afterEach, expect, it, vi } from "vitest";
 import { PageSlotsProvider } from "@/store/PageSlots";
 import { CredentialSourceSelector } from "./CredentialSourceSelector";
 
+vi.mock("@/hooks/useIntegrationCatalogQuery", async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  useIntegrationAppNames: () => [],
+}));
 vi.mock("@/hooks/useGoogleOAuthCredentials", async (importActual) => ({
   ...(await importActual<typeof import("@/hooks/useGoogleOAuthCredentials")>()),
   useGoogleOAuthCredentials: () => ({

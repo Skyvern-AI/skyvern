@@ -11,6 +11,7 @@ import {
 } from "@/api/types";
 import { useToast } from "@/components/ui/use-toast";
 import { useHasCapability } from "@/store/PageSlots";
+import { accountLabel } from "@/util/accountLabel";
 import {
   GOOGLE_GMAIL_REQUIRED_SCOPES,
   GOOGLE_GMAIL_SEND_REQUIRED_SCOPES,
@@ -88,15 +89,19 @@ export function credentialsWithActionFit(
   }));
 }
 
-// The Integrations page's account format: "Name (address)", one of them when they match or one is missing,
-// else "Unnamed account".
-export function oauthAccountLabel(credential: {
-  credential_name: string;
-  email_address?: string | null;
-}): string {
-  const { credential_name: name, email_address: email } = credential;
-  if (name && email && email !== name) return `${name} (${email})`;
-  return name || email || "Unnamed account";
+export function oauthAccountLabel(
+  credential: {
+    credential_name: string;
+    email_address?: string | null;
+  },
+  appNames: readonly string[],
+): string {
+  return accountLabel(
+    credential.credential_name,
+    credential.email_address,
+    appNames,
+    "Unnamed account",
+  );
 }
 
 export function isGoogleOAuthCredentialActive(

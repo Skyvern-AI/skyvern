@@ -745,6 +745,8 @@ class WorkflowRunsRepository(BaseRepository):
         failure_category: list[dict[str, Any]] | None = None,
         cascade_children: bool = True,
         pre_execution: bool = False,
+        reserved_otp_request_id: str | None = None,
+        reserved_job_id: str | None = None,
     ) -> WorkflowRunDispatchFinalization:
         denied = WorkflowRunDispatchFinalization(
             "denied", None, attempt_number, dispatch_claim_started_at, pre_execution
@@ -792,8 +794,16 @@ class WorkflowRunsRepository(BaseRepository):
                 .order_by(WorkflowRunAttemptModel.attempt_number.desc())
                 .limit(1)
             )
+            # A strict dispatch reserves its run as running; only that dispatch may fail it before it starts.
+            pre_execution_status_allowed = run.status in (WorkflowRunStatus.created, WorkflowRunStatus.queued) or (
+                reserved_otp_request_id is not None
+                and reserved_job_id is not None
+                and run.status == WorkflowRunStatus.running
+                and run.otp_request_id == reserved_otp_request_id
+                and run.job_id == reserved_job_id
+            )
             if pre_execution and (
-                run.status not in (WorkflowRunStatus.created, WorkflowRunStatus.queued)
+                not pre_execution_status_allowed
                 or run.started_at is not None
                 or (
                     attempt is not None

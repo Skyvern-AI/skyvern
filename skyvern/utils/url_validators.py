@@ -1,6 +1,7 @@
 import ipaddress
 import re
 import socket
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from http import HTTPStatus
@@ -12,7 +13,14 @@ from pydantic import AfterValidator, AnyHttpUrl, HttpUrl, ValidationError, Valid
 
 from skyvern.config import settings
 from skyvern.exceptions import BlockedHost, InvalidUrl, SkyvernHTTPException, UnresolvableHost
-from skyvern.utils.pinned_transport import PinnedIPTransport, is_blocked_ip, normalize_ip
+from skyvern.settings_manager import SettingsManager
+from skyvern.utils.pinned_transport import (
+    PinnedIPTransport,
+    host_header_names_aws_sts,
+    is_aws_sts_host,
+    is_blocked_ip,
+    normalize_ip,
+)
 
 SAFE_REDIRECT_STATUS_CODES = {301, 302, 303, 307, 308}
 BLOCKED_HOST_ALLOWLIST_HINT = "The host is blocked by SSRF protection. Self-hosted deployments can add the host to ALLOWED_HOSTS or set ENABLE_URL_VALIDATION=false."
@@ -317,9 +325,17 @@ def is_blocked_host(host: str, *, resolve_dns: bool = False) -> bool:
     return classify_host(host, resolve_dns=resolve_dns) is not HostVerdict.ALLOW
 
 
+def validate_fetch_host_header(headers: Mapping[str, str] | None) -> None:
+    if SettingsManager.get_settings().BLOCK_AWS_STS_HOSTS and host_header_names_aws_sts(headers):
+        raise BlockedHost(host="Host", field_name="headers")
+
+
 def resolve_fetch_host_ips(host: str) -> tuple[str, ...]:
     normalized = _normalize_host(host)
     if not normalized:
+        raise BlockedHost(host=host)
+    # Checked before ALLOWED_HOSTS and the ENABLE_URL_VALIDATION kill switch, which do not govern it.
+    if SettingsManager.get_settings().BLOCK_AWS_STS_HOSTS and is_aws_sts_host(normalized):
         raise BlockedHost(host=host)
 
     allowed = _is_allowed_host(host)

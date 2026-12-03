@@ -2,7 +2,7 @@ import asyncio
 import contextlib
 import hmac
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from datetime import timedelta
 from hashlib import sha256
 from typing import Any
@@ -10,9 +10,10 @@ from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
+import pytest_asyncio
 from fastapi import HTTPException
 from pydantic import ValidationError
-from sqlalchemy import func, select, update
+from sqlalchemy import Executable, Update, func, select, update
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -33,9 +34,11 @@ from skyvern.forge.sdk.db.models import (
     WorkflowModel,
     WorkflowRunGroupItemModel,
     WorkflowRunGroupModel,
+    WorkflowRunGroupProgressSubscriptionModel,
     WorkflowRunModel,
 )
 from skyvern.forge.sdk.db.repositories import workflow_run_groups as workflow_run_groups_repository
+from skyvern.forge.sdk.db.repositories import workflows as workflows_repository
 from skyvern.forge.sdk.schemas.organizations import Organization
 from skyvern.forge.sdk.schemas.runs import Run
 from skyvern.forge.sdk.workflow.models.block import (
@@ -55,6 +58,8 @@ from skyvern.forge.sdk.workflow.service import WorkflowService
 from skyvern.schemas.workflow_run_groups import (
     DEFAULT_MAX_CONCURRENCY,
     IN_FLIGHT_ITEM_STATES,
+    ProgressArmResult,
+    ProgressDelivery,
     RunGroupLimits,
     WorkflowRunGroup,
     WorkflowRunGroupCreateRequest,
@@ -74,6 +79,8 @@ from tests.unit.conftest import (
     run_group_definition,
     run_group_task_block,
 )
+
+USER = "user_1"
 
 
 def _looped_trigger(browser_session_id: str | None = None, wait_for_completion: bool = True) -> ForLoopBlock:
@@ -96,6 +103,16 @@ def _http_block() -> HttpRequestBlock:
 @pytest.fixture
 def env(run_group_env: GroupEnv) -> GroupEnv:
     return run_group_env
+
+
+@pytest_asyncio.fixture
+async def progress_consumers(env: GroupEnv, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[set[asyncio.Task[None]]]:
+    consumers: set[asyncio.Task[None]] = set()
+    monkeypatch.setattr(group_service, "_progress_consumers", consumers)
+    yield consumers
+    for consumer in consumers:
+        consumer.cancel()
+    await asyncio.gather(*consumers, return_exceptions=True)
 
 
 def _request(
@@ -271,7 +288,9 @@ async def test_a_mistyped_value_in_any_item_rejects_the_whole_group(env: GroupEn
 
 
 @pytest.mark.asyncio
-async def test_identical_retry_after_workflow_saves_returns_the_same_group(env: GroupEnv) -> None:
+async def test_identical_retry_after_workflow_saves_returns_the_same_group(
+    env: GroupEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
     async with env.database.Session() as session:
         session.add(
             WorkflowModel(
@@ -301,27 +320,17 @@ async def test_identical_retry_after_workflow_saves_returns_the_same_group(env: 
         )
         await session.commit()
     retry = await group_service.submit_workflow_run_group(env.organization, _request())
-
-    assert retry.workflow_run_group_id == first.workflow_run_group_id
-    assert retry.workflow_id == "wf_1"
-    assert [item.workflow_run_id for item in retry.items] == [item.workflow_run_id for item in first.items]
-    assert await count_rows(env, WorkflowRunGroupModel) == 1
-
-
-@pytest.mark.asyncio
-async def test_identical_retry_with_submission_disabled_returns_the_same_group(
-    env: GroupEnv, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    first = await group_service.submit_workflow_run_group(env.organization, _request())
     monkeypatch.setattr(settings, "WORKFLOW_RUN_GROUPS_SUBMIT_ENABLED", False)
-
-    retry = await group_service.submit_workflow_run_group(env.organization, _request())
+    retry_while_disabled = await group_service.submit_workflow_run_group(env.organization, _request())
     with pytest.raises(SkyvernHTTPException) as exc_info:
         await group_service.submit_workflow_run_group(env.organization, _request(key="sub-2"))
 
-    assert retry.workflow_run_group_id == first.workflow_run_group_id
+    assert retry.workflow_run_group_id == retry_while_disabled.workflow_run_group_id == first.workflow_run_group_id
+    assert retry.workflow_id == "wf_1"
+    assert [item.workflow_run_id for item in retry.items] == [item.workflow_run_id for item in first.items]
     assert exc_info.value.status_code == 503
     assert await count_rows(env, WorkflowRunGroupModel) == 1
+    assert env.limiter.calls == [ORG]
 
 
 @pytest.mark.asyncio
@@ -378,18 +387,18 @@ async def test_slow_owner_cannot_execute_after_recovery_reclaims_its_item(env: G
     group_id = await _submit(env)
     run_ids = await _run_ids(env, group_id)
     group = await env.database.workflow_run_groups.get_group(group_id)
-    slow_item = await env.database.workflow_run_groups.claim_next_item(group_id, "slow-owner")
-    assert group is not None and slow_item is not None
+    slow_claim = await env.database.workflow_run_groups.claim_next_item(group_id, "slow-owner")
+    assert group is not None and slow_claim is not None
     await _age_claims(env)
     reclaimed = await env.database.workflow_run_groups.reclaim_stale_item(
         group_id, 0, dispatch_token="new-owner", stale_before=naive_utc_now() - group_service.DISPATCH_GRACE
     )
     assert reclaimed is not None
 
-    assert await group_service._dispatch_item(group, slow_item, "slow-owner") is True
+    assert await group_service._dispatch_item(group, slow_claim.item, "slow-owner") is True
     assert env.executor.executed == []
 
-    assert await group_service._dispatch_item(group, reclaimed, "new-owner") is True
+    assert await group_service._dispatch_item(group, reclaimed.item, "new-owner") is True
     assert env.executor.executed == [run_ids[0]]
     assert await count_rows(env, WorkflowRunModel) == 1
 
@@ -401,8 +410,8 @@ async def test_stale_owner_interrupted_prep_leaves_the_new_owners_child_alone(
     group_id = await _submit(env)
     run_ids = await _run_ids(env, group_id)
     group = await env.database.workflow_run_groups.get_group(group_id)
-    stale_item = await env.database.workflow_run_groups.claim_next_item(group_id, "stale-owner")
-    assert group is not None and stale_item is not None
+    stale_claim = await env.database.workflow_run_groups.claim_next_item(group_id, "stale-owner")
+    assert group is not None and stale_claim is not None
     await _age_claims(env)
     reclaimed = await env.database.workflow_run_groups.reclaim_stale_item(
         group_id, 0, dispatch_token="new-owner", stale_before=naive_utc_now() - group_service.DISPATCH_GRACE
@@ -413,13 +422,13 @@ async def test_stale_owner_interrupted_prep_leaves_the_new_owners_child_alone(
 
     async def stale_owner_runs_mid_preparation(**kwargs: Any) -> Run:
         if not status_after_stale_owner:
-            assert await group_service._dispatch_item(group, stale_item, "stale-owner") is False
+            assert await group_service._dispatch_item(group, stale_claim.item, "stale-owner") is False
             status_after_stale_owner.append(await _status(env, run_ids[0]))
         return await create_task_run(**kwargs)
 
     monkeypatch.setattr(env.database.tasks, "create_task_run", stale_owner_runs_mid_preparation)
 
-    assert await group_service._dispatch_item(group, reclaimed, "new-owner") is True
+    assert await group_service._dispatch_item(group, reclaimed.item, "new-owner") is True
 
     assert status_after_stale_owner == [WorkflowRunStatus.created]
     assert env.executor.executed == [run_ids[0]]
@@ -486,7 +495,7 @@ async def test_failing_an_item_whose_child_was_just_canceled_holds_the_next_item
         )
         await session.commit()
 
-    assert await group_service._dispatch_item(group, claimed, "owner") is False
+    assert await group_service._dispatch_item(group, claimed.item, "owner") is False
     assert (await _states(env, group_id))[0] == WorkflowRunGroupItemState.dispatched
     await group_service.advance_workflow_run_group(group_id)
     assert env.executor.executed == []
@@ -560,18 +569,21 @@ async def test_cancel_between_claim_and_dispatch_never_executes(env: GroupEnv) -
     assert group is not None and claimed is not None
 
     await group_service.cancel_workflow_run_group(group_id, ORG)
-    still_in_flight = await group_service._dispatch_item(group, claimed, "owner")
+    still_in_flight = await group_service._dispatch_item(group, claimed.item, "owner")
 
     assert still_in_flight is False
     assert env.executor.executed == []
-    child = await env.database.workflow_runs.get_workflow_run(claimed.workflow_run_id)
+    child = await env.database.workflow_runs.get_workflow_run(claimed.item.workflow_run_id)
     assert child is not None and child.status == WorkflowRunStatus.canceled
     assert await _states(env, group_id) == [WorkflowRunGroupItemState.canceled] * 3
 
 
 @pytest.mark.asyncio
-async def test_in_place_edit_of_a_pinned_version_is_refused_until_the_group_finishes(env: GroupEnv) -> None:
+@pytest.mark.parametrize("held", [False, True])
+async def test_in_place_edit_of_a_pinned_version_is_refused_until_the_group_finishes(env: GroupEnv, held: bool) -> None:
     group_id = await _submit(env)
+    if held:
+        await group_service.hold_workflow_run_group(group_id, ORG)
 
     for edit in (
         {"title": "Edited"},
@@ -615,48 +627,30 @@ async def test_submit_bound_to_a_reviewed_version_refuses_an_edit_that_landed_af
 
 
 @pytest.mark.asyncio
-async def test_cancel_while_a_child_runs_gives_every_item_an_outcome(env: GroupEnv) -> None:
-    group_id = await _submit(env)
-    run_ids = await _run_ids(env, group_id)
-    await group_service.advance_workflow_run_group(group_id)
-    await env.database.workflow_runs.update_workflow_run(run_ids[0], status=WorkflowRunStatus.running)
-
-    await group_service.cancel_workflow_run_group(group_id, ORG)
-    await group_service.recover_workflow_run_groups()
-
-    assert env.executor.executed == [run_ids[0]]
-    group = await group_service.get_workflow_run_group(group_id, ORG)
-    assert group.status == WorkflowRunGroupStatus.finished
-    assert [item.run_status for item in group.items] == [WorkflowRunStatus.canceled, None, None]
-    assert [item.outcome for item in group.items] == [
-        WorkflowRunGroupItemOutcome.unknown,
-        WorkflowRunGroupItemOutcome.canceled,
-        WorkflowRunGroupItemOutcome.canceled,
-    ]
-
-
-@pytest.mark.asyncio
-async def test_cancel_with_two_children_in_flight_cancels_both_and_gives_every_item_an_outcome(
-    env: GroupEnv, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(("count", "running"), [(3, 1), (4, 2)])
+async def test_cancel_while_children_run_cancels_them_and_gives_every_item_an_outcome(
+    env: GroupEnv, monkeypatch: pytest.MonkeyPatch, count: int, running: int
 ) -> None:
-    _set_limits(monkeypatch, 25, 2)
-    group_id = await _submit(env, _request(count=4, max_concurrency=2))
+    _set_limits(monkeypatch, 25, running)
+    group_id = await _submit(env, _request(count=count, max_concurrency=running))
     run_ids = await _run_ids(env, group_id)
     await group_service.advance_workflow_run_group(group_id)
-    assert await _in_flight(env.database, group_id) == 2
-    for run_id in run_ids[:2]:
+    assert await _in_flight(env.database, group_id) == running
+    for run_id in run_ids[:running]:
         await _set_child_status(env, run_id, WorkflowRunStatus.running)
 
     await group_service.cancel_workflow_run_group(group_id, ORG)
     await group_service.recover_workflow_run_groups()
 
-    assert env.executor.executed == run_ids[:2]
+    assert env.executor.executed == run_ids[:running]
     group = await group_service.get_workflow_run_group(group_id, ORG)
     assert group.status == WorkflowRunGroupStatus.finished
-    assert [item.run_status for item in group.items] == [WorkflowRunStatus.canceled] * 2 + [None] * 2
-    assert [item.outcome for item in group.items] == [WorkflowRunGroupItemOutcome.unknown] * 2 + [
+    assert [item.run_status for item in group.items] == [WorkflowRunStatus.canceled] * running + [None] * (
+        count - running
+    )
+    assert [item.outcome for item in group.items] == [WorkflowRunGroupItemOutcome.unknown] * running + [
         WorkflowRunGroupItemOutcome.canceled
-    ] * 2
+    ] * (count - running)
 
 
 @pytest.mark.asyncio
@@ -1123,22 +1117,17 @@ async def test_an_edit_landing_between_validation_and_insert_refuses_the_submit(
 async def test_another_organization_cannot_read_or_cancel_a_group(env: GroupEnv) -> None:
     group_id = await _submit(env)
 
-    for call in (group_service.get_workflow_run_group, group_service.cancel_workflow_run_group):
+    for call in (
+        group_service.get_workflow_run_group,
+        group_service.cancel_workflow_run_group,
+        group_service.hold_workflow_run_group,
+    ):
         with pytest.raises(SkyvernHTTPException) as exc_info:
             await call(group_id, OTHER_ORG)
         assert exc_info.value.status_code == 404
 
     group = await env.database.workflow_run_groups.get_group(group_id)
     assert group is not None and group.status == WorkflowRunGroupStatus.active
-
-
-@pytest.mark.asyncio
-async def test_a_new_group_consumes_a_submit_token_and_a_replay_does_not(env: GroupEnv) -> None:
-    first = await _submit(env)
-    replay = await _submit(env)
-
-    assert replay == first
-    assert env.limiter.calls == [ORG]
 
 
 @pytest.mark.asyncio
@@ -1160,9 +1149,15 @@ async def test_item_parameters_are_cleared_once_the_item_leaves_dispatch(env: Gr
     ]
     assert [item.parameters for item in items] == [{}, {}, {"login": "cred_2"}]
 
+    await group_service.hold_workflow_run_group(group_id, ORG)
     await group_service.cancel_workflow_run_group(group_id, ORG)
 
-    assert [item.parameters for item in await env.database.workflow_run_groups.get_items(group_id)] == [{}, {}, {}]
+    items = await env.database.workflow_run_groups.get_items(group_id)
+    assert [item.parameters for item in items] == [{}, {}, {}]
+    assert items[2].state == WorkflowRunGroupItemState.canceled
+    with pytest.raises(SkyvernHTTPException) as exc_info:
+        await group_service.hold_workflow_run_group(group_id, ORG)
+    assert exc_info.value.status_code == 409
 
 
 @pytest.mark.asyncio
@@ -1295,14 +1290,18 @@ async def test_two_concurrent_repeat_checked_creations_on_postgres_admit_one_gro
 
 
 @pytest.mark.asyncio
-async def test_one_advance_fills_every_slot_the_group_allows(env: GroupEnv, monkeypatch: pytest.MonkeyPatch) -> None:
-    _set_limits(monkeypatch, 500, 4)
+async def test_advances_fill_the_slots_the_group_stored_and_no_more_after_the_limit_rises(
+    env: GroupEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    limits = _set_limits(monkeypatch, 500, 4)
     read_parameters = AsyncMock(wraps=app.WORKFLOW_SERVICE.get_workflow_parameters)
     monkeypatch.setattr(app.WORKFLOW_SERVICE, "get_workflow_parameters", read_parameters)
     response = await group_service.submit_workflow_run_group(env.organization, _request(count=30, max_concurrency=4))
     assert len(response.items) == 30
     assert read_parameters.await_count == 1
+    limits.return_value = RunGroupLimits(500, 8)
 
+    await group_service.advance_workflow_run_group(response.workflow_run_group_id)
     await group_service.advance_workflow_run_group(response.workflow_run_group_id)
 
     assert await _in_flight(env.database, response.workflow_run_group_id) == 4
@@ -1310,7 +1309,7 @@ async def test_one_advance_fills_every_slot_the_group_allows(env: GroupEnv, monk
 
 
 @pytest.mark.asyncio
-async def test_a_finished_child_frees_exactly_one_slot_for_the_next_item(
+async def test_each_finished_child_frees_exactly_one_slot_for_the_next_item(
     env: GroupEnv, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _set_limits(monkeypatch, 25, 3)
@@ -1325,21 +1324,11 @@ async def test_a_finished_child_frees_exactly_one_slot_for_the_next_item(
     assert env.executor.submitted == run_ids[:4]
     assert await _in_flight(env.database, group_id) == 3
 
-
-@pytest.mark.asyncio
-async def test_children_finishing_together_are_all_reconciled_by_one_advance(
-    env: GroupEnv, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _set_limits(monkeypatch, 25, 3)
-    group_id = await _submit(env, _request(count=6, max_concurrency=3))
-    run_ids = await _run_ids(env, group_id)
-    await group_service.advance_workflow_run_group(group_id)
-
     await _set_child_status(env, run_ids[0], WorkflowRunStatus.failed)
     await _set_child_status(env, run_ids[2], WorkflowRunStatus.completed)
     await group_service.advance_workflow_run_group(group_id)
 
-    assert env.executor.submitted == run_ids[:5]
+    assert env.executor.submitted == run_ids[:6]
     assert await _in_flight(env.database, group_id) == 3
 
 
@@ -1406,20 +1395,6 @@ def test_fingerprint_at_the_default_concurrency_matches_the_payload_without_the_
 
     assert request.max_concurrency == DEFAULT_MAX_CONCURRENCY
     assert group_service.submission_fingerprint(request) == expected
-
-
-@pytest.mark.asyncio
-async def test_running_group_keeps_its_stored_max_concurrency_when_the_limit_changes(
-    env: GroupEnv, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    limits = _set_limits(monkeypatch, 500, 2)
-    group_id = await _submit(env, _request(count=10, max_concurrency=2))
-    limits.return_value = RunGroupLimits(500, 4)
-
-    await group_service.advance_workflow_run_group(group_id)
-    await group_service.advance_workflow_run_group(group_id)
-
-    assert await _in_flight(env.database, group_id) == 2
 
 
 @pytest.mark.asyncio
@@ -1498,3 +1473,374 @@ async def test_resubmitting_a_key_with_a_different_max_concurrency_conflicts(
         await _submit(env, _request(max_concurrency=2))
 
     assert exc_info.value.status_code == 409
+
+
+async def _subscriptions(env: GroupEnv) -> dict[str, WorkflowRunGroupProgressSubscriptionModel]:
+    async with env.database.Session() as session:
+        rows = await session.scalars(select(WorkflowRunGroupProgressSubscriptionModel))
+        return {row.consumer_key: row for row in rows}
+
+
+async def _hold(group_id: str) -> None:
+    await group_service.hold_workflow_run_group(group_id, ORG)
+
+
+async def _save_version(
+    env: GroupEnv,
+    version: int,
+    definition: dict[str, Any] | None = None,
+    login_type: WorkflowParameterType = WorkflowParameterType.CREDENTIAL_ID,
+) -> Workflow:
+    async with env.database.Session() as session:
+        session.add(
+            WorkflowModel(
+                workflow_id=f"wf_{version}",
+                workflow_permanent_id=WPID,
+                organization_id=ORG,
+                title="Workflow",
+                version=version,
+                workflow_definition=definition or run_group_definition(run_group_task_block()),
+            )
+        )
+        await session.commit()
+    await env.database.workflow_params.create_workflow_parameter(
+        workflow_id=f"wf_{version}", workflow_parameter_type=login_type, key="login", default_value=None
+    )
+    saved = await env.database.workflows.get_workflow(workflow_id=f"wf_{version}", organization_id=ORG)
+    assert saved is not None
+    return saved
+
+
+async def _child_versions(env: GroupEnv, run_ids: Sequence[str]) -> list[str | None]:
+    runs = [await env.database.workflow_runs.get_workflow_run(run_id) for run_id in run_ids]
+    return [run.workflow_id if run else None for run in runs]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hold_at", ["before_claim", "between_claim_and_flip", "before_the_last_row_settles"])
+async def test_a_held_group_starts_no_new_row_and_its_pending_inputs_survive_recovery(
+    env: GroupEnv, hold_at: str
+) -> None:
+    group_id = await _submit(env, _request(count=1 if hold_at == "before_the_last_row_settles" else 3))
+    run_ids = await _run_ids(env, group_id)
+    inputs = [item.parameters for item in await env.database.workflow_run_groups.get_items(group_id)]
+
+    if hold_at == "before_claim":
+        await _hold(group_id)
+        await _hold(group_id)
+        await group_service.advance_workflow_run_group(group_id)
+    elif hold_at == "between_claim_and_flip":
+        group = await env.database.workflow_run_groups.get_group(group_id)
+        claimed = await env.database.workflow_run_groups.claim_next_item(group_id, "owner")
+        assert group is not None and claimed is not None
+        await _hold(group_id)
+        assert await group_service._dispatch_item(group, claimed.item, "owner") is True
+        await _set_child_status(env, run_ids[0], WorkflowRunStatus.running)
+        await group_service.recover_workflow_run_groups()
+        assert await _status(env, run_ids[0]) == WorkflowRunStatus.running
+        await _set_child_status(env, run_ids[0], WorkflowRunStatus.completed)
+    else:
+        await group_service.advance_workflow_run_group(group_id)
+        await _hold(group_id)
+        await _set_child_status(env, run_ids[0], WorkflowRunStatus.completed)
+        # The process died after marking the last row done and before finishing the group.
+        await env.database.workflow_run_groups.finish_in_flight_items_done(group_id, [0])
+    await group_service.recover_workflow_run_groups()
+
+    group_after = await env.database.workflow_run_groups.get_group(group_id)
+    items = await env.database.workflow_run_groups.get_items(group_id)
+    started = 0 if hold_at == "before_claim" else 1
+    assert env.executor.executed == run_ids[:started]
+    assert [item.state for item in items[:started]] == [WorkflowRunGroupItemState.done] * started
+    assert [item.state for item in items[started:]] == [WorkflowRunGroupItemState.pending] * (len(items) - started)
+    assert [item.parameters for item in items[started:]] == inputs[started:]
+    assert group_after is not None
+    expected_status = WorkflowRunGroupStatus.finished if not items[started:] else WorkflowRunGroupStatus.paused
+    assert group_after.status == expected_status
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("refusal", "status_code"),
+    [
+        ("edited_after_review", 409),
+        ("newer_version_saved", 409),
+        ("save_in_progress", 409),
+        ("no_blocks", 400),
+        ("invalid_row_input", 400),
+        ("not_held", 409),
+        ("not_held_and_invalid_row_input", 409),
+        ("rows_in_flight_on_a_version_change", 409),
+    ],
+)
+async def test_an_invalid_resume_writes_nothing_and_leaves_the_group_as_it_was(
+    env: GroupEnv, monkeypatch: pytest.MonkeyPatch, refusal: str, status_code: int
+) -> None:
+    group_id = await _submit(env)
+    if refusal == "rows_in_flight_on_a_version_change":
+        await group_service.advance_workflow_run_group(group_id)
+    if not refusal.startswith("not_held"):
+        await _hold(group_id)
+    reviewed = await _save_version(
+        env,
+        2,
+        definition=run_group_definition() if refusal == "no_blocks" else None,
+        login_type=WorkflowParameterType.INTEGER
+        if refusal.endswith("invalid_row_input")
+        else WorkflowParameterType.CREDENTIAL_ID,
+    )
+    if refusal == "edited_after_review":
+        await app.WORKFLOW_SERVICE.update_workflow_definition(workflow_id="wf_2", organization_id=ORG, title="Edited")
+    if refusal == "newer_version_saved":
+        await _save_version(env, 3)
+    group_before = await env.database.workflow_run_groups.get_group(group_id)
+    items_before = await env.database.workflow_run_groups.get_items(group_id)
+    spawned_before = len(env.spawned)
+
+    with pytest.raises(SkyvernHTTPException) as exc_info:
+        async with contextlib.AsyncExitStack() as save:
+            if refusal == "save_in_progress":
+                monkeypatch.setattr(workflows_repository, "WORKFLOW_CREATION_LOCK_TIMEOUT_SECONDS", 0.05)
+                await save.enter_async_context(env.database._sqlite_workflow_creation_lock)
+            await group_service.resume_workflow_run_group(
+                env.organization, group_id, version=2, expected_workflow_modified_at=reviewed.modified_at
+            )
+
+    assert exc_info.value.status_code == status_code
+    assert await env.database.workflow_run_groups.get_group(group_id) == group_before
+    assert await env.database.workflow_run_groups.get_items(group_id) == items_before
+    assert len(env.spawned) == spawned_before
+
+
+@pytest.mark.asyncio
+async def test_resume_on_a_reviewed_new_version_runs_only_the_remaining_rows_on_it(env: GroupEnv) -> None:
+    group_id = await _submit(env)
+    run_ids = await _run_ids(env, group_id)
+    await group_service.advance_workflow_run_group(group_id)
+    await _hold(group_id)
+    # Only a version change waits for the running row; resuming on the version it runs on does not.
+    running_version = await env.database.workflows.get_workflow(workflow_id="wf_1", organization_id=ORG)
+    assert running_version is not None
+    same_version = await group_service.resume_workflow_run_group(
+        env.organization, group_id, version=1, expected_workflow_modified_at=running_version.modified_at
+    )
+    assert (same_version.status, same_version.workflow_id) == (WorkflowRunGroupStatus.active, "wf_1")
+    await _hold(group_id)
+    await _set_child_status(env, run_ids[0], WorkflowRunStatus.completed)
+    await group_service.recover_workflow_run_groups()
+    snapshot_before_resume = await env.database.workflow_run_groups.get_group(group_id)
+    assert snapshot_before_resume is not None
+    reviewed = await _save_version(env, 2)
+
+    resumed = await group_service.resume_workflow_run_group(
+        env.organization, group_id, version=2, expected_workflow_modified_at=reviewed.modified_at
+    )
+    assert (resumed.status, resumed.workflow_id, resumed.requested_version) == (
+        WorkflowRunGroupStatus.active,
+        "wf_2",
+        None,
+    )
+    # A claim made after the resume, then reclaimed by a sweep still holding the pre-resume snapshot.
+    assert await env.database.workflow_run_groups.claim_next_item(group_id, "dead-owner") is not None
+    await _age_claims(env)
+    await group_service._reconcile_in_flight(
+        snapshot_before_resume, await env.database.workflow_run_groups.get_items(group_id)
+    )
+    await _set_child_status(env, run_ids[1], WorkflowRunStatus.completed)
+    await group_service.advance_workflow_run_group(group_id)
+
+    assert env.executor.executed == run_ids
+    assert await _child_versions(env, run_ids) == ["wf_1", "wf_2", "wf_2"]
+    retry = await group_service.submit_workflow_run_group(env.organization, _request())
+    assert (retry.workflow_run_group_id, retry.workflow_id) == (group_id, "wf_2")
+    assert await count_rows(env, WorkflowRunGroupModel) == 1
+
+
+@pytest.mark.asyncio
+async def test_progress_subscriptions_on_six_rows_come_due_at_their_target_or_when_the_group_finishes(
+    env: GroupEnv,
+) -> None:
+    repository = env.database.workflow_run_groups
+    group_id = await _submit(env, _request(count=6))
+
+    async def arm(consumer_key: str, after_more_final: int | None, user_id: str | None = USER) -> ProgressArmResult:
+        return await group_service.arm_workflow_run_group_progress(
+            ORG, consumer_key, group_id, after_more_final, user_id
+        )
+
+    async def finish_rows(state: WorkflowRunGroupItemState, *positions: int) -> None:
+        for position in positions:
+            assert await repository.finish_item(
+                group_id, position, state=state, from_states=(WorkflowRunGroupItemState.pending,)
+            )
+        await repository.finish_group_if_complete(group_id)
+
+    lease = group_service.PROGRESS_CLAIM_LEASE
+
+    async def due() -> dict[str, ProgressDelivery]:
+        claimed = await repository.claim_due_progress(10, lease)
+        return {delivery.consumer_key: delivery for delivery in claimed}
+
+    for out_of_range in (0, 7):
+        with pytest.raises(SkyvernHTTPException) as exc_info:
+            await arm("after", out_of_range)
+        assert exc_info.value.status_code == 400
+        assert "from 1 to 6: 0 of 6 rows" in str(exc_info.value)
+    assert await count_rows(env, WorkflowRunGroupProgressSubscriptionModel) == 0
+    assert (await arm("after", 2)).outcome == "armed"
+    assert (await arm("finish", None)).outcome == "armed"
+
+    await finish_rows(WorkflowRunGroupItemState.failed_to_start, 0)
+    assert await due() == {}
+    await finish_rows(WorkflowRunGroupItemState.canceled, 1)
+    first = (await due())["after"]
+    assert (first.target_final_count, first.initiated_by_user_id) == (2, USER)
+    assert await repository.renew_progress(first, timedelta(hours=1)) is True
+    assert await repository.renew_progress(first.model_copy(update={"claim_token": "stale"}), lease) is False
+    assert (await _subscriptions(env))["after"].claim_expires_at > naive_utc_now() + lease
+
+    replaced = await arm("after", 1, None)
+    assert replaced.outcome == "replaced" and replaced.arm_id != first.arm_id
+    assert await repository.ack_progress(first) is False
+    assert await repository.renew_progress(first, lease) is False
+    assert await due() == {}
+    stored = await _subscriptions(env)
+    assert (stored["after"].arm_id, stored["after"].initiated_by_user_id) == (replaced.arm_id, None)
+    assert stored["finish"].initiated_by_user_id == USER
+
+    await finish_rows(WorkflowRunGroupItemState.done, 2, 3, 4, 5)
+    final = await due()
+    assert sorted(final) == ["after", "finish"]
+    assert (final["after"].arm_id, final["after"].target_final_count) == (replaced.arm_id, 3)
+    assert (final["after"].initiated_by_user_id, final["finish"].initiated_by_user_id) == (None, USER)
+    assert (await arm("after", 1)).outcome == "already_finished"
+    assert await repository.ack_progress(final["after"]) is True
+    assert await count_rows(env, WorkflowRunGroupProgressSubscriptionModel) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("hook_result", "deliveries_per_sweep"),
+    [
+        ("returns", [1, 0]),
+        ("another_worker_claimed_after_this_sweep_read", [0]),
+        ("crashed_before_ack", [0, 1, 0]),
+        ("busy", [1] * 6),
+        ("canceled", [1] * 6),
+        ("raises", [1] * 5 + [0]),
+        ("hangs", [1] * 5 + [0]),
+        ("more_due_than_slots", [group_service.MAX_PROGRESS_CONSUMERS]),
+    ],
+)
+async def test_recovery_gives_a_due_delivery_one_owner_and_settles_it_by_what_the_hook_did(
+    env: GroupEnv,
+    monkeypatch: pytest.MonkeyPatch,
+    progress_consumers: set[asyncio.Task[None]],
+    hook_result: str,
+    deliveries_per_sweep: list[int],
+) -> None:
+    repository = env.database.workflow_run_groups
+    group_id = await _submit(env, _request(key="watched", count=1))
+    other_group_id = await _submit(env, _request(key="other"))
+    consumer_count = group_service.MAX_PROGRESS_CONSUMERS + 1 if hook_result == "more_due_than_slots" else 1
+    for n in range(consumer_count):
+        await group_service.arm_workflow_run_group_progress(ORG, f"consumer-{n}", group_id, None, USER)
+    await repository.finish_item(
+        group_id, 0, state=WorkflowRunGroupItemState.canceled, from_states=(WorkflowRunGroupItemState.pending,)
+    )
+    await repository.finish_group_if_complete(group_id)
+    if hook_result == "crashed_before_ack":
+        assert len(await repository.claim_due_progress(10, group_service.PROGRESS_CLAIM_LEASE)) == 1
+    deliveries: list[ProgressDelivery] = []
+    hook_started = asyncio.Event()
+
+    async def hook(delivery: ProgressDelivery) -> None:
+        deliveries.append(delivery)
+        hook_started.set()
+        if hook_result == "busy":
+            raise group_service.ProgressConsumerBusy
+        if hook_result == "raises":
+            raise RuntimeError("consumer failed")
+        if hook_result in ("hangs", "canceled", "more_due_than_slots"):
+            await asyncio.Event().wait()
+
+    consumers = progress_consumers
+    monkeypatch.setattr(group_service, "progress_hook", hook)
+    if hook_result == "hangs":
+        monkeypatch.setattr(group_service, "PROGRESS_HOOK_TIMEOUT", timedelta(milliseconds=50))
+    if hook_result == "another_worker_claimed_after_this_sweep_read":
+        scalar = AsyncSession.scalar
+
+        async def scalar_after_another_workers_claim(
+            session: AsyncSession, statement: Executable, *args: Any, **kwargs: Any
+        ) -> Any:
+            table = WorkflowRunGroupProgressSubscriptionModel.__tablename__
+            if isinstance(statement, Update) and statement.table.name == table:
+                await session.execute(
+                    update(WorkflowRunGroupProgressSubscriptionModel).values(
+                        claim_token="another-worker", claim_expires_at=naive_utc_now() + timedelta(minutes=20)
+                    )
+                )
+            return await scalar(session, statement, *args, **kwargs)
+
+        monkeypatch.setattr(AsyncSession, "scalar", scalar_after_another_workers_claim)
+    if hook_result == "more_due_than_slots":
+        claim_due_progress = repository.claim_due_progress
+        both_sweeps_sized_their_claims = asyncio.Event()
+        claim_limits: list[int] = []
+        one_claim_at_a_time = asyncio.Lock()
+
+        async def claim_once_both_sweeps_overlap(limit: int, lease: timedelta) -> list[ProgressDelivery]:
+            claim_limits.append(limit)
+            if len(claim_limits) == 2:
+                both_sweeps_sized_their_claims.set()
+            async with asyncio.timeout(5):
+                await both_sweeps_sized_their_claims.wait()
+            async with one_claim_at_a_time:
+                return await claim_due_progress(limit, lease)
+
+        monkeypatch.setattr(repository, "claim_due_progress", claim_once_both_sweeps_overlap)
+
+    for sweep, expected in enumerate(deliveries_per_sweep):
+        delivered_before = len(deliveries)
+        hook_started.clear()
+        # A release lets a second sweep in the same round redeliver, so only cases that never release race two sweeps.
+        recoveries = 2 if hook_result in ("returns", "more_due_than_slots") else 1
+        await asyncio.gather(*(group_service.recover_workflow_run_groups() for _ in range(recoveries)))
+        if hook_result == "more_due_than_slots":
+            break
+        if hook_result == "canceled" and consumers:
+            await hook_started.wait()
+            for consumer in consumers:
+                consumer.cancel()
+        await asyncio.gather(*consumers, return_exceptions=True)
+        assert len(deliveries) - delivered_before == expected, f"sweep {sweep}"
+        if hook_result == "crashed_before_ack" and sweep == 0:
+            async with env.database.Session() as session:
+                await session.execute(
+                    update(WorkflowRunGroupProgressSubscriptionModel).values(
+                        claim_expires_at=naive_utc_now() - timedelta(seconds=1)
+                    )
+                )
+                await session.commit()
+
+    subscriptions = list((await _subscriptions(env)).values())
+    assert all(delivery.initiated_by_user_id == USER for delivery in deliveries)
+    assert env.executor.executed == (await _run_ids(env, other_group_id))[:1]
+    if hook_result == "more_due_than_slots":
+        assert len(consumers) == group_service.MAX_PROGRESS_CONSUMERS
+        assert sum(subscription.claim_token is not None for subscription in subscriptions) == len(consumers)
+        async with asyncio.timeout(5):
+            while len(deliveries) < len(consumers):
+                await asyncio.sleep(0.01)
+        for consumer in consumers:
+            consumer.cancel()
+        await asyncio.gather(*consumers, return_exceptions=True)
+        released = (await _subscriptions(env)).values()
+        assert [subscription.claim_token for subscription in released] == [None] * consumer_count
+    elif hook_result == "another_worker_claimed_after_this_sweep_read":
+        assert [subscription.claim_token for subscription in subscriptions] == ["another-worker"]
+    elif deliveries_per_sweep[-1]:
+        assert [(s.claim_token, s.failure_count) for s in subscriptions] == [(None, 0)]
+    else:
+        assert subscriptions == []

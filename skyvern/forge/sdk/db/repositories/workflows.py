@@ -171,9 +171,13 @@ async def _refuse_if_pinned_by_run_group(session: AsyncSession, workflow_id: str
     pinned = await session.scalar(
         select(WorkflowRunGroupModel.workflow_run_group_id)
         .where(WorkflowRunGroupModel.workflow_id == workflow_id)
+        # Two branches, so each stays inside its own partial index on workflow_run_groups.
         .where(
-            WorkflowRunGroupModel.status.in_(
-                [WorkflowRunGroupStatus.active.value, WorkflowRunGroupStatus.cancel_requested.value]
+            or_(
+                WorkflowRunGroupModel.status.in_(
+                    [WorkflowRunGroupStatus.active.value, WorkflowRunGroupStatus.cancel_requested.value]
+                ),
+                WorkflowRunGroupModel.status == WorkflowRunGroupStatus.paused.value,
             )
         )
         .limit(1)

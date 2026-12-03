@@ -603,21 +603,27 @@ class TestChainClickBlockedAnchorNavigation:
         assert "The current page is unchanged." in message
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", [200, 504])
     async def test_blocked_anchor_navigates_via_href_and_skips_coordinate_click(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, status: int
     ) -> None:
         from skyvern.webeye.actions.responses import ActionSuccess
 
+        monkeypatch.setattr(dom_module, "validate_fetch_url", validate_fetch_url)
+        monkeypatch.setattr("skyvern.utils.url_validators.socket.getaddrinfo", _public_resolver)
         results, coord_click, navigate = await self._run_chain_click(
             monkeypatch,
             blocked=True,
             tag=InteractiveElement.A,
             href="/billpay?requestedFlow=S",
+            real_href_navigation=True,
+            navigation_response=SimpleNamespace(status=status, request=MagicMock(resource_type="document")),
         )
 
         navigate.assert_awaited_once()
         coord_click.assert_not_called()
         assert results and isinstance(results[-1], ActionSuccess)
+        assert results[-1].target_site_failure_status == (504 if status == 504 else None)
 
     @pytest.mark.asyncio
     async def test_blocked_non_anchor_still_uses_coordinate_click(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2271,7 +2277,7 @@ class TestChainClickBlockingLabelGuard:
             blocking_element=blocker,
         )
 
-        blocker_locator.evaluate.assert_not_awaited()
+        assert all("base[target]" in call.args[0] for call in blocker_locator.evaluate.await_args_list)
         blocker_locator.click.assert_awaited_once()
         coordinate_click.assert_not_awaited()
         assert results and isinstance(results[-1], ActionSuccess)

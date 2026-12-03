@@ -31,7 +31,7 @@ ORG_ID = "o_test"
 
 
 def _make_org() -> Organization:
-    now = dt.datetime.now(dt.timezone.utc)
+    now = dt.datetime.now(dt.UTC)
     return Organization(
         organization_id=ORG_ID,
         organization_name="Test Org",
@@ -63,6 +63,80 @@ def test_update_workflow_without_definition_returns_422(client: TestClient) -> N
     assert resp.status_code == 422, resp.text
     assert "json" in resp.json()["detail"].lower()
 
+    aliases = [
+        "title: t",
+        "workflow_definition:",
+        "  parameters: []",
+        "  seed: &seed",
+        "    - block_type: task",
+        "      label: shared",
+    ]
+    previous = "seed"
+    for index in range(8):
+        current = f"level_{index}"
+        aliases.extend(
+            (
+                f"  {current}: &{current}",
+                "    - block_type: for_loop",
+                f"      label: {current}_left",
+                f"      loop_blocks: *{previous}",
+                "    - block_type: for_loop",
+                f"      label: {current}_right",
+                f"      loop_blocks: *{previous}",
+            )
+        )
+        previous = current
+    aliases.append(f"  blocks: *{previous}")
+    mock_app = MagicMock()
+    mock_app.EXPERIMENTATION_PROVIDER = None
+    with (
+        patch("skyvern.forge.sdk.routes.agent_protocol.app", mock_app),
+        patch("skyvern.forge.sdk.routes.agent_protocol.analytics.capture", lambda *_: None),
+    ):
+        limited = client.post("/v1/workflows/wpid_test", json={"yaml_definition": "\n".join(aliases)})
+        profile_limited = client.post(
+            "/v1/workflows/wpid_test",
+            json={
+                "json_definition": {
+                    "title": "t",
+                    "browser_profile_key": "{{ " + "(" * 1_500 + "a" + ")" * 1_500 + " }}",
+                    "workflow_definition": {"parameters": [], "blocks": []},
+                }
+            },
+        )
+        legacy_limited = client.post(
+            "/api/v1/workflows",
+            content=(
+                "title: t\n"
+                "browser_profile_key: \"{{ 'x' * 2 }}\"\n"
+                "workflow_definition:\n"
+                "  parameters: []\n"
+                "  blocks: []\n"
+            ),
+            headers={"Content-Type": "application/x-yaml"},
+        )
+        legacy_malformed = client.post(
+            "/api/v1/workflows",
+            content=('title: t\nsequential_key: "{{ account"\nworkflow_definition:\n  parameters: []\n  blocks: []\n'),
+            headers={"Content-Type": "application/x-yaml"},
+        )
+        legacy_non_mapping = client.put(
+            "/api/v1/workflows/wpid_test",
+            content="- not\n- a mapping\n",
+            headers={"Content-Type": "application/x-yaml"},
+        )
+
+    assert limited.status_code == 422, limited.text
+    assert "10000 graph visits" in limited.text
+    assert profile_limited.status_code == 422, profile_limited.text
+    assert "nesting is too deep" in profile_limited.text
+    assert legacy_limited.status_code == 422, legacy_limited.text
+    assert "name, item, and attribute lookups" in legacy_limited.text
+    assert legacy_malformed.status_code == 422, legacy_malformed.text
+    assert "valid workflow identity template" in legacy_malformed.text
+    assert legacy_non_mapping.status_code == 422, legacy_non_mapping.text
+    assert "must be a mapping" in legacy_non_mapping.text
+
 
 @pytest.mark.parametrize("legacy", [False, True], ids=["current", "legacy"])
 def test_workflow_save_lock_timeout_returns_retryable_conflict(client: TestClient, legacy: bool) -> None:
@@ -89,7 +163,7 @@ def test_workflow_save_lock_timeout_returns_retryable_conflict(client: TestClien
 
 
 def _stored_workflow() -> Workflow:
-    now = dt.datetime.now(dt.timezone.utc)
+    now = dt.datetime.now(dt.UTC)
     return Workflow(
         workflow_id="w_test",
         organization_id=ORG_ID,
@@ -104,7 +178,7 @@ def _stored_workflow() -> Workflow:
 
 
 def test_workflow_detail_masks_inline_secrets_without_mutating_stored_workflow(client: TestClient) -> None:
-    now = dt.datetime.now(dt.timezone.utc)
+    now = dt.datetime.now(dt.UTC)
     output = OutputParameter(
         output_parameter_id="op_download",
         workflow_id="w_test",

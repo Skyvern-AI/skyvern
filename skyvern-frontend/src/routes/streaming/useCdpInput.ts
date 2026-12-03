@@ -40,6 +40,9 @@ interface UseCdpInputOptions {
   onClipboardPaste?: (text: string) => void;
   onClipboardPasteError?: () => void;
   onClipboardCopy?: () => void;
+  // The remote selection for a copySelection request; null when it couldn't be read.
+  onCopiedText?: (text: string | null) => void;
+  onPasteFailed?: () => void;
   // Also deliver Cmd/Ctrl+C to the remote page, so apps with their own
   // selection model (canvas grids, editors) still copy there.
   forwardCopyShortcut?: boolean;
@@ -64,6 +67,9 @@ interface UseCdpInputReturn {
   historyNavigate: (action: HistoryAction) => void;
   navigateError: string | null;
   pasteClipboard: () => void;
+  // Both return false when the input socket isn't open or its server predates them.
+  insertText: (text: string) => boolean;
+  copySelection: () => boolean;
   consoleAvailable: boolean;
   evaluateExpression: (expression: string) => Promise<ConsoleResult>;
 }
@@ -98,6 +104,8 @@ export function useCdpInput({
   onClipboardPaste,
   onClipboardPasteError,
   onClipboardCopy,
+  onCopiedText,
+  onPasteFailed,
   forwardCopyShortcut = false,
   onInput,
   onToggleConsole,
@@ -114,6 +122,7 @@ export function useCdpInput({
   const logging = useLogging();
 
   const inputSocketRef = useRef<WebSocket | null>(null);
+  const serverClipboardRef = useRef(false);
   const containerRef = useRef<HTMLDivElement>(null);
   const userIsControllingRef = useRef(false);
   const inputReconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
@@ -150,12 +159,16 @@ export function useCdpInput({
   const onClipboardPasteRef = useRef(onClipboardPaste);
   const onClipboardPasteErrorRef = useRef(onClipboardPasteError);
   const onClipboardCopyRef = useRef(onClipboardCopy);
+  const onCopiedTextRef = useRef(onCopiedText);
+  const onPasteFailedRef = useRef(onPasteFailed);
   const onInputRef = useRef(onInput);
   const onToggleConsoleRef = useRef(onToggleConsole);
   const consoleAvailableRef = useRef(consoleAvailable);
   onClipboardPasteRef.current = onClipboardPaste;
   onClipboardPasteErrorRef.current = onClipboardPasteError;
   onClipboardCopyRef.current = onClipboardCopy;
+  onCopiedTextRef.current = onCopiedText;
+  onPasteFailedRef.current = onPasteFailed;
   const forwardCopyShortcutRef = useRef(forwardCopyShortcut);
   forwardCopyShortcutRef.current = forwardCopyShortcut;
   onInputRef.current = onInput;
@@ -226,6 +239,7 @@ export function useCdpInput({
               "[cdp-input] Server ready, sending current control state",
             );
             inputReconnectAttemptsRef.current = 0;
+            serverClipboardRef.current = msg.clipboard === true;
             setInputReady(true);
             setNavigateError(null);
             if (userIsControllingRef.current) {
@@ -245,6 +259,16 @@ export function useCdpInput({
                 url: typeof msg.url === "string" ? msg.url : undefined,
               });
             }
+          }
+          if (msg.kind === "paste-failed") {
+            onPasteFailedRef.current?.();
+          }
+          if (msg.kind === "copied-text") {
+            onCopiedTextRef.current?.(
+              msg.failed !== true && typeof msg.text === "string"
+                ? msg.text
+                : null,
+            );
           }
           if (msg.kind === "navigate-error") {
             setNavigateError(
@@ -267,6 +291,7 @@ export function useCdpInput({
         console.log("[cdp-input] WebSocket closed", event.code, event.reason);
         if (inputSocketRef.current !== ws) return;
         setInputReady(false);
+        serverClipboardRef.current = false;
         setConsoleAvailable(false);
         settlePendingEvaluations("The connection to the browser closed.");
         userIsControllingRef.current = false;
@@ -446,7 +471,7 @@ export function useCdpInput({
         );
         inputEventCountRef.current++;
       }
-      return;
+      return false;
     }
     if (inputEventCountRef.current < 3) {
       console.log("[cdp-input] Sending:", payload.type, payload.eventType);
@@ -454,7 +479,20 @@ export function useCdpInput({
     }
     onInputRef.current?.();
     ws.send(JSON.stringify(payload));
+    return true;
   }, []);
+
+  const insertText = useCallback(
+    (text: string) =>
+      serverClipboardRef.current &&
+      sendInputEvent({ type: "insertText", text }),
+    [sendInputEvent],
+  );
+  const copySelection = useCallback(
+    () =>
+      serverClipboardRef.current && sendInputEvent({ type: "copySelection" }),
+    [sendInputEvent],
+  );
 
   const flushMouseMove = useCallback(() => {
     mouseMoveAnimationFrameRef.current = null;
@@ -704,6 +742,8 @@ export function useCdpInput({
     historyNavigate,
     navigateError,
     pasteClipboard,
+    insertText,
+    copySelection,
     consoleAvailable,
     evaluateExpression,
   };

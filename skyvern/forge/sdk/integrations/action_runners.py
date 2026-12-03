@@ -11,13 +11,20 @@ import structlog
 
 from skyvern.constants import EMBER_TEST_RUN_UNSUPPORTED_CODE
 from skyvern.forge import app
-from skyvern.forge.sdk.integrations.catalog import action_credential_backends, runner_action
+from skyvern.forge.sdk.integrations.catalog import (
+    DRIVE_CREATE_FILE_ACTION,
+    action_credential_backends,
+    lookup_action,
+    runner_action,
+)
 from skyvern.forge.sdk.integrations.connected_accounts import UseHop, resolve_account_token
 from skyvern.forge.sdk.integrations.google.drive_download import run_drive_download
 from skyvern.forge.sdk.schemas.google_drive import (
     GOOGLE_DRIVE_EMBER_TEST_RUN_REASON,
     GOOGLE_DRIVE_LITERAL_SELECTION_REASON,
+    GOOGLE_DRIVE_OWNER_UNCONFIRMED_REASON,
     GOOGLE_DRIVE_RESAVE_REASON,
+    GOOGLE_DRIVE_RUN_NOT_SUPPORTED_REASON,
     GoogleDriveHopRefusal,
 )
 from skyvern.forge.sdk.services import google_drive_service, google_oauth_service
@@ -27,6 +34,7 @@ LOG = structlog.get_logger()
 _DRIVE_REQUIRED_INPUTS: dict[str, tuple[str, ...]] = {
     "list_folder": ("google_drive_folder_id",),
     "create_folder": ("parent_folder_id", "folder_name"),
+    "create_file": ("folder_id", "file_name"),
     "move_file": ("file_id", "destination_folder_id"),
 }
 
@@ -65,6 +73,10 @@ def google_drive_hop_refusal(context: ActionRunContext) -> ActionRunFailed | Non
                 GOOGLE_DRIVE_EMBER_TEST_RUN_REASON,
                 error_code=EMBER_TEST_RUN_UNSUPPORTED_CODE,
             )
+        if context.hop_refusal == GoogleDriveHopRefusal.run_not_supported:
+            return ActionRunFailed(GOOGLE_DRIVE_RUN_NOT_SUPPORTED_REASON)
+        if context.hop_refusal == GoogleDriveHopRefusal.owner_unconfirmed:
+            return ActionRunFailed(GOOGLE_DRIVE_OWNER_UNCONFIRMED_REASON)
         if context.hop_refusal == GoogleDriveHopRefusal.unsafe_selection_input_source:
             return ActionRunFailed(GOOGLE_DRIVE_LITERAL_SELECTION_REASON)
         if context.hop_refusal == GoogleDriveHopRefusal.resave_required:
@@ -80,6 +92,8 @@ async def run_google_drive_folder_action(
     context: ActionRunContext | None = None,
 ) -> dict[str, Any]:
     """List a folder, create a subfolder or move an item through one connected Google account of the organization."""
+    if lookup_action("google_drive", action_id)[0] == "hidden":
+        raise ActionRunFailed("Google Drive: this connected account is not available for this action yet.")
     if missing := [name for name in _DRIVE_REQUIRED_INPUTS[action_id] if not _text(inputs, name)]:
         raise ActionRunFailed(f"Google Drive: {missing[0]!r} is required.")
     # Minted for this organization's own connection, so both ends of a move go through one account of the
@@ -126,6 +140,17 @@ async def run_google_drive_folder_action(
                 access_token=access_token,
                 parent_folder=_text(inputs, "parent_folder_id"),
                 name=_text(inputs, "folder_name"),
+            )
+        elif action_id == "create_file":
+            content = inputs.get("content")
+            output = await google_drive_service.create_file(
+                access_token=access_token,
+                parent_folder=_text(inputs, "folder_id"),
+                name=_text(inputs, "file_name"),
+                file_type=(
+                    _text(inputs, "file_type") or DRIVE_CREATE_FILE_ACTION.inputs["properties"]["file_type"]["default"]
+                ),
+                content=content if isinstance(content, str) else "",
             )
         else:
             output = await google_drive_service.move_file(

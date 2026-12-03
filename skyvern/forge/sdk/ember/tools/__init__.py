@@ -1463,6 +1463,10 @@ async def request_connection_tool(
     Otherwise `action_id` does not change the card. A test run Ember starts cannot use a Connected Gmail account; a
     saved run can, including one from a schedule or trigger that a person owns.
 
+    For a native-only Google Drive action, `status` is `not_offered` when this organization sends new Drive
+    connections through Connected Google Drive and has no native Drive account. `available_action_ids` lists the
+    Drive actions that Connected Google Drive can run, and an earlier Drive card from this turn is withdrawn.
+
     When `connected_gmail_limit` is present, the user already has their one Connected Gmail account and the card
     cannot add another: say so, and never tell the user a second Gmail account is being added.
     """

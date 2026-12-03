@@ -60,7 +60,13 @@ from skyvern.forge.sdk.ember.workflow_credential_utils import (
 )
 from skyvern.forge.sdk.ember.workflow_yaml import dump_workflow_yaml
 from skyvern.forge.sdk.integrations.account_fit import connection_fit
-from skyvern.forge.sdk.integrations.catalog import SKYVERN_INTEGRATIONS, runner_action
+from skyvern.forge.sdk.integrations.catalog import (
+    SKYVERN_INTEGRATIONS,
+    IntegrationAction,
+    lookup_action,
+    released_integrations,
+    runner_action,
+)
 from skyvern.forge.sdk.integrations.connected_accounts import (
     IncompleteConnectionRead,
     OrgConnection,
@@ -686,6 +692,23 @@ def clear_connection_denials(ctx: AgentContext, *, raised_by_create: bool) -> No
 
 def _block_can_use(written: Mapping[str, Any], connection: OrgConnection) -> bool:
     block = as_run_block(written)
+    if (
+        written.get("block_type") == BlockType.INTEGRATION_ACTION.value
+        and lookup_action(str(written.get("integration_id")), str(written.get("action_id")))[0] == "hidden"
+    ):
+        return False
+
+    # The catalog actions this block runs: same block type, and every input the action pins (e.g. email_client).
+    def matches(action: IntegrationAction) -> bool:
+        return action.runs_via == f"block:{block.get('block_type')}" and all(
+            block.get(name, spec["const"]) == spec["const"]
+            for name, spec in action.inputs.get("properties", {}).items()
+            if "const" in spec
+        )
+
+    actions = [(entry, action) for entry in released_integrations() for action in entry.actions if matches(action)]
+    if not actions and any(matches(action) for entry in SKYVERN_INTEGRATIONS for action in entry.actions):
+        return False
     if block.get("credential_source") == "nango":
         return connection.provider == "nango"
     # An action that runs as our own code is judged by itself, since no block type stands for it.
@@ -693,18 +716,6 @@ def _block_can_use(written: Mapping[str, Any], connection: OrgConnection) -> boo
         found := runner_action(str(written.get("integration_id")), str(written.get("action_id")))
     ):
         return found[0].oauth_provider == connection.provider and connection_fit(connection, found[1]) != "no"
-    # The catalog actions this block runs: same block type, and every input the action pins (e.g. email_client).
-    actions = [
-        (entry, action)
-        for entry in SKYVERN_INTEGRATIONS
-        for action in entry.actions
-        if action.runs_via == f"block:{block.get('block_type')}"
-        and all(
-            block.get(name, spec["const"]) == spec["const"]
-            for name, spec in action.inputs.get("properties", {}).items()
-            if "const" in spec
-        )
-    ]
     if not actions:
         return True
     return any(

@@ -171,6 +171,9 @@ def create_forge_stub_app() -> ForgeApp:
     fake_app_module.AGENT_FUNCTION.browser_session_creation_disallows_fallback = (
         base_agent_function.browser_session_creation_disallows_fallback
     )
+    fake_app_module.AGENT_FUNCTION.unavailable_browser_session_requirement = (
+        base_agent_function.unavailable_browser_session_requirement
+    )
     fake_app_module.AGENT_FUNCTION.resolve_ember_dispatch_trigger_type = MagicMock(return_value=None)
     fake_app_module.AGENT_FUNCTION.allow_ember_inline_code_execution = MagicMock(return_value=False)
     fake_app_module.AGENT_FUNCTION.is_backup_queue_organization = base_agent_function.is_backup_queue_organization

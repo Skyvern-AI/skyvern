@@ -62,7 +62,7 @@ from skyvern.forge.sdk.artifact.models import ArtifactType
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.executor.run_liveness import run_write_authority
 from skyvern.forge.sdk.integrations.account_fit import block_fit, block_needs, connection_fit
-from skyvern.forge.sdk.integrations.catalog import IntegrationAction, IntegrationEntry
+from skyvern.forge.sdk.integrations.catalog import IntegrationAction, IntegrationEntry, action_released
 from skyvern.forge.sdk.integrations.connected_accounts import (
     OrgConnection,
     org_connections_by_id,
@@ -115,6 +115,7 @@ from skyvern.utils.contained_effects import contained_effect
 from skyvern.utils.secret_redaction import redact_secrets_from_text
 from skyvern.webeye.actions.action_types import ActionType
 from skyvern.webeye.actions.actions import Action, GotoUrlAction, UploadFileAction, reasoning_is_turn_scoped
+from skyvern.webeye.actions.handler import single_target_click
 
 if TYPE_CHECKING:
     from skyvern.core.script_generations.script_skyvern_page import ScriptSkyvernPage
@@ -1066,7 +1067,11 @@ async def _page_goto(state: _RunState, url: str) -> None:
 
 async def _page_click(state: _RunState, prompt: str) -> None:
     async with _run_page(state) as page:
-        await page.click(prompt=prompt, ai="proactive")
+        token = single_target_click.set(True)
+        try:
+            await page.click(prompt=prompt, ai="proactive")
+        finally:
+            single_target_click.reset(token)
 
 
 async def _page_fill(state: _RunState, prompt: str, value: str) -> None:
@@ -1133,35 +1138,32 @@ _INTEGRATION_ACTION_TOOL = BlockTool(IntegrationActionBlockYAML, ("integration_i
 
 
 def _withheld_note(withheld: list[str], saved_block_gmail: bool = False) -> str:
-    """Tells the model why listed catalog tools are missing, so it can say so instead of guessing."""
+    """Tells the model which listed tools this run does not offer, and why."""
+    catalog = {**CATALOG_ACTION_TOOLS, **SAVED_BLOCK_ONLY_TOOLS}
+    withheld = [name for name in withheld if name not in catalog or action_released(catalog[name][1])]
     saved_only = [name for name in withheld if name in SAVED_BLOCK_ONLY_TOOLS]
     nango_gmail = [
         name
         for name in withheld
         if saved_block_gmail and name in CATALOG_ACTION_TOOLS and CATALOG_ACTION_TOOLS[name][0].id == "gmail"
     ]
-    # A listed name the step cannot offer at all, such as a saved block only one, is not told as an account problem.
-    others = [name for name in withheld if name in CATALOG_ACTION_TOOLS and name not in nango_gmail]
+    others = [name for name in withheld if name not in saved_only and name not in nango_gmail]
     note = "".join(
-        f"\n\n{name} runs only as a saved block, not from this step; if the task needs it, say that a saved "
-        f"{entry.name}: {action.name} block must be placed before or after this step."
+        f"\n\n{name} runs only as a saved {entry.name}: {action.name} block placed before or after this step, not "
+        "from this step."
         for name in saved_only
         for entry, action in [SAVED_BLOCK_ONLY_TOOLS[name]]
     )
     note += "".join(
-        f"\n\n{name} is not available in this run: the run owner's connected Gmail is a Nango account, which "
-        "only a saved block can use, and no other account has the permission it needs. If the task needs it, say "
-        f"that a saved "
-        f"{entry.name}: {action.name} block must be placed before or after this step, or that a Google account "
-        "with that permission must be connected."
+        f"\n\n{name} is not available in this run: the run owner's connected Gmail is a Nango account, which only a "
+        f"saved {entry.name}: {action.name} block can use, and no other account has the permission it needs."
         for name in nango_gmail
         for entry, action in [CATALOG_ACTION_TOOLS[name]]
     )
     if others:
         note += (
             "\n\nThese tools this step lists are not available in this run, usually because no connected account "
-            "this run may use has the permission they need; if the task needs one, say so in your answer: "
-            f"{', '.join(others)}."
+            "this run may use has the permission they need: " + ", ".join(others) + "."
         )
     return note
 
@@ -1171,7 +1173,7 @@ def _catalog_actions(state: _RunState) -> dict[str, tuple[IntegrationEntry, Inte
     An action no account can run is not offered."""
     actions = {}
     for name, (entry, action) in CATALOG_ACTION_TOOLS.items():
-        if entry.status != "live" or not _offers(state, name):
+        if entry.status != "live" or not action_released(action) or not _offers(state, name):
             continue
         accounts = [
             account
@@ -1662,11 +1664,21 @@ async def run_agent_step(
         state.connected_accounts = [account for account in accounts if account.agent_step_usable]
         # The owner's Nango accounts are their connected Gmail (own_connected_gmail_connections).
         state.saved_block_gmail = any(account.provider == "nango" for account in accounts)
+        # A listed block type that reads an account with its other fields at their defaults cannot run without one.
+        withheld = [
+            name
+            for name, (_, tool) in RUN_BLOCK_TYPES.items()
+            if _offers(state, name)
+            and settable_connected_account_fields(tool.yaml_class, ())
+            and not _tool_accounts(tool, state)
+        ]
+        state.tools = [name for name in state.tools or () if name not in withheld]
     if listed:
         state.actions = _catalog_actions(state)
-        if withheld := sorted(set(listed) - set(state.actions)):
-            # No account of the run can run it, or it runs only as a saved block.
-            LOG.warning("agent_step_catalog_tools_not_offered", tools=withheld, workflow_run_id=workflow_run_id)
+        # No account of the run can run it, or it runs only as a saved block.
+        withheld = sorted([*withheld, *(set(listed) - set(state.actions))])
+    if withheld:
+        LOG.warning("agent_step_catalog_tools_not_offered", tools=withheld, workflow_run_id=workflow_run_id)
     effort = LLMConfigRegistry.get_config(llm_key).reasoning_effort
     model, run_config = resolve_agent_model(llm_key)
     state.skills = await _skill_session(state)

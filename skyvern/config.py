@@ -259,6 +259,7 @@ class Settings(BaseSettings):
     BROWSER_STREAMING_MODE: str = "vnc"
     EXECUTE_ALL_STEPS: bool = True
     JSON_LOGGING: bool = False
+    MAX_API_REQUEST_BODY_SIZE: int = Field(default=32 * 1024 * 1024, gt=0)
     LOG_RAW_API_REQUESTS: bool = True
     # Successful (<400) GET/HEAD/OPTIONS are skipped by default: they dominate
     # log volume (health checks, polling) while carrying no mutation to audit.
@@ -461,6 +462,9 @@ class Settings(BaseSettings):
     # Let SSRF-checked requests (webhooks, TOTP, downloads) use HTTP(S)_PROXY. A forward proxy resolves the host
     # itself, so this gives up DNS-rebinding protection; enable only where egress must go through a proxy.
     OUTBOUND_TRUST_ENV_PROXY: bool = False
+    # Refuse AWS STS endpoints (sts.amazonaws.com and its regional, FIPS and dual-stack forms) as the destination or
+    # Host header of server-side requests: HTTP request blocks, webhooks, TOTP fetches and file downloads.
+    BLOCK_AWS_STS_HOSTS: bool = False
 
     # Secret key for JWT. Please generate your own secret key in production
     SECRET_KEY: str = "PLACEHOLDER"
@@ -520,6 +524,8 @@ class Settings(BaseSettings):
     AWS_S3_BUCKET_SCREENSHOTS: str = "skyvern-screenshots"
     AWS_S3_BUCKET_BROWSER_SESSIONS: str = "skyvern-browser-sessions"
     AWS_S3_BUCKET_UPLOADS: str = "skyvern-uploads"
+    AWS_S3_SSE_KMS_KEY_ID: str | None = None
+    AWS_S3_PRESIGN_SIGV4: bool = False
 
     # Azure Blob Storage settings
     AZURE_STORAGE_ACCOUNT_NAME: str | None = None
@@ -996,6 +1002,7 @@ class Settings(BaseSettings):
     TOTP_RAW_CONTENT_MAX_LENGTH: int = 65536
     TOTP_MULTI_FIELD_MIN_REMAINING_SECONDS: int = 20
     TWILIO_SMS_2FA_ENABLED: bool = False
+    WORKFLOW_INTEGRATION_UPDATES_ENABLED: bool = False
     VERIFICATION_CODE_INITIAL_WAIT_TIME_SECS: int = 40
     VERIFICATION_CODE_POLLING_TIMEOUT_MINS: int = 15
 
@@ -1270,6 +1277,15 @@ class Settings(BaseSettings):
         if not roots or any(len(root) != 32 for root in roots):
             raise RuntimeError("SKYVERN_ARTIFACT_ENCRYPTION_KEYS must contain base64-encoded 32-byte roots")
         return roots
+
+    @model_validator(mode="after")
+    def _validate_sse_kms_presign(self) -> "Settings":
+        # Presigned SigV2 GETs of SSE-KMS objects are refused, and KMS objects outlive the key setting.
+        if self.AWS_S3_SSE_KMS_KEY_ID and not self.AWS_S3_PRESIGN_SIGV4:
+            raise RuntimeError("AWS_S3_SSE_KMS_KEY_ID requires AWS_S3_PRESIGN_SIGV4=true")
+        if self.AWS_S3_PRESIGN_SIGV4 and self.PRESIGNED_URL_EXPIRATION > 7 * 24 * 60 * 60:
+            raise RuntimeError("SigV4 presigned URLs last at most 7 days; lower PRESIGNED_URL_EXPIRATION")
+        return self
 
     @model_validator(mode="after")
     def _validate_artifact_writer(self) -> "Settings":

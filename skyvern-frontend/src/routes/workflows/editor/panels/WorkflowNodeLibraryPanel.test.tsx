@@ -161,7 +161,10 @@ describe("WorkflowNodeLibraryPanel apps", () => {
   });
 
   test("search finds the action in every app next to the built-in block", () => {
-    render(<WorkflowNodeLibraryPanel onNodeClick={vi.fn()} />);
+    const added: Array<Record<string, unknown>> = [];
+    const { rerender } = render(
+      <WorkflowNodeLibraryPanel onNodeClick={(props) => added.push(props)} />,
+    );
     fireEvent.change(screen.getByPlaceholderText("Search blocks..."), {
       target: { value: "send email" },
     });
@@ -172,5 +175,33 @@ describe("WorkflowNodeLibraryPanel apps", () => {
       screen.getByTestId("block-library-app-action-outlook-send_email"),
     ).toBeTruthy();
     expect(screen.getByTestId("block-library-item-sendEmail")).toBeTruthy();
+    fireEvent.change(screen.getByPlaceholderText("Search blocks..."), {
+      target: { value: "create file" },
+    });
+    expect(
+      screen.queryByTestId("block-library-app-action-google_drive-create_file"),
+    ).toBeNull();
+    catalogState.data?.push({
+      id: "google_drive",
+      name: "Google Drive",
+      status: "live",
+      oauthProvider: "google",
+      actions: [{ id: "create_file", name: "Create file", inputs: {} }],
+    });
+    rerender(
+      <WorkflowNodeLibraryPanel onNodeClick={(props) => added.push(props)} />,
+    );
+    fireEvent.click(
+      screen.getByTestId("block-library-app-action-google_drive-create_file"),
+    );
+    expect(added).toMatchObject([
+      {
+        nodeType: "integrationAction",
+        integrationAction: {
+          integrationId: "google_drive",
+          actionId: "create_file",
+        },
+      },
+    ]);
   });
 });

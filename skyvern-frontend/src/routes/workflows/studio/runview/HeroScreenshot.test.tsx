@@ -277,10 +277,15 @@ describe("HeroScreenshot selection", () => {
     expect(src()).toBe(atFailure.signed_url);
     const sawUnavailable = watchForText("Screenshot unavailable.");
 
-    fireEvent.error(image);
+    // Flush the mint, latch and retry-timer effects in act; a timer scheduled after the clock jump waits another 5s.
+    await act(async () => {
+      fireEvent.error(image);
+    });
     await waitFor(() => expect(src()).toBe(secondAction.signed_url));
 
-    await act(() => vi.advanceTimersByTimeAsync(5000));
+    await act(() => vi.advanceTimersByTimeAsync(4000));
+    expect(src()).toBe(secondAction.signed_url);
+    await act(() => vi.advanceTimersByTimeAsync(1000));
     await waitFor(() => expect(src()).toBe(atFailure.signed_url));
     expect(sawUnavailable()).toBe(false);
   });

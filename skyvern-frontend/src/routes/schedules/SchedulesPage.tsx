@@ -573,7 +573,7 @@ function SchedulesPage() {
                             onSelect={() =>
                               setDeleteDialog({ open: true, schedule })
                             }
-                            className="text-destructive"
+                            className="text-destructive-text focus:text-destructive-text"
                           >
                             <TrashIcon className="mr-2 size-4" />
                             Delete

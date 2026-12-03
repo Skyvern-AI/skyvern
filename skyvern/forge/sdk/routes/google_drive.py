@@ -1,6 +1,6 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response
 from pydantic import BaseModel
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -133,6 +133,8 @@ async def get_item(
     item_id: str,
     credential_id: Annotated[str, Query(description="Stored Google OAuth credential id")],
     current_org: Annotated[Organization, Depends(org_auth_service.get_current_org)],
+    # A link-shared item's resource key travels in a header because access logs record request URLs.
+    resource_key: Annotated[str | None, Header(alias="X-Drive-Resource-Key")] = None,
 ) -> GoogleDriveItem:
     try:
         if credential_id in await app.AGENT_FUNCTION.nango_connection_ids(current_org.organization_id, {credential_id}):
@@ -140,11 +142,13 @@ async def get_item(
             if principal is None or principal.organization_id != current_org.organization_id:
                 raise HTTPException(status_code=403, detail="Organization access required")
             item = await app.AGENT_FUNCTION.get_nango_google_drive_item(
-                principal=principal, connection_id=credential_id, item=item_id
+                principal=principal, connection_id=credential_id, item=item_id, resource_key=resource_key
             )
         else:
             access_token = await _mint_access_token(current_org.organization_id, credential_id)
-            item = await google_drive_service.get_item(access_token=access_token, item=item_id)
+            item = await google_drive_service.get_item(
+                access_token=access_token, item=item_id, resource_key=resource_key
+            )
     except SQLAlchemyError as exc:
         raise _picker_error(503, "Database unavailable") from exc
     except ValueError as exc:

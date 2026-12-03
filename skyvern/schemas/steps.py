@@ -2,12 +2,19 @@ from __future__ import annotations
 
 from typing import Any, Literal, cast
 
-from pydantic import BaseModel, SerializerFunctionWrapHandler, model_serializer
+from pydantic import BaseModel, Field, SerializerFunctionWrapHandler, model_serializer
 
 from skyvern.errors.errors import UserDefinedError
+from skyvern.exceptions import (
+    BrowserSessionDegraded,
+    FailedToParseActionInstruction,
+    MissingBrowserStatePage,
+    ScreenshotTargetClosed,
+)
 from skyvern.utils.action_redaction import redact_action_for_log
-from skyvern.webeye.actions.actions import Action
-from skyvern.webeye.actions.responses import ActionResult
+from skyvern.webeye.actions.action_types import ActionType
+from skyvern.webeye.actions.actions import Action, ActionStatus
+from skyvern.webeye.actions.responses import ActionAbort, ActionResult
 
 
 class BrowserMetadata(BaseModel):
@@ -49,10 +56,67 @@ class AgentStepOutput(BaseModel):
     terminal_user_errors: bool = False
     browser_metadata: BrowserMetadata | None = None
     step_exception: str | None = None
+    # Internal evidence is persisted by to_database_output and omitted from task API step output.
+    target_site_failure_status: int | None = Field(default=None, exclude=True)
+    target_site_action: tuple[str, int] | None = Field(default=None, exclude=True)
+    start_url_site_failure_status: int | None = Field(default=None, exclude=True)
+    # Digests of the normalized files already present when the failing action began.
+    target_site_download_baseline: list[str] | None = Field(default=None, exclude=True)
+    instruction_failure: bool = Field(default=False, exclude=True)
     # Task V3 turn steps only: how long the turn's model call took (retries included) and what it called.
     llm_seconds: float | None = None
     tool_calls: list[StepToolCall] | None = None
     page_dom: StepPageDom | None = None
+
+    def blocks_target_site_error(self) -> bool:
+        return self.instruction_failure or self.step_exception in {
+            BrowserSessionDegraded.__name__,
+            FailedToParseActionInstruction.__name__,
+            MissingBrowserStatePage.__name__,
+            ScreenshotTargetClosed.__name__,
+            "CancelledError",
+        }
+
+    def last_browser_action(self) -> tuple[Action, list[ActionResult]] | None:
+        for action, results in reversed(self.actions_and_results or []):
+            if action.status == ActionStatus.skipped or action.action_type in {
+                ActionType.COMPLETE,
+                ActionType.TERMINATE,
+                ActionType.WAIT,
+                ActionType.NULL_ACTION,
+                ActionType.EXTRACT,
+            }:
+                continue
+            if any(
+                result.target_site_failure_status is not None
+                or result.downloaded_files
+                or (result.success and not isinstance(result, ActionAbort) and not result.desired_state_reached)
+                for result in results
+            ):
+                return action, results
+        return None
+
+    def observed_target_site_failure(self) -> int | None:
+        if "target_site_failure_status" in self.model_fields_set:
+            return self.target_site_failure_status
+        if (effect := self.last_browser_action()) and not any(result.downloaded_files for result in effect[1]):
+            return effect[1][-1].target_site_failure_status
+        return None
+
+    def to_database_output(self) -> dict[str, Any]:
+        output = self.model_dump(exclude_none=True)
+        status = self.observed_target_site_failure()
+        if status is not None or "target_site_failure_status" in self.model_fields_set:
+            output["target_site_failure_status"] = status
+            if self.target_site_action is not None:
+                output["target_site_action"] = self.target_site_action
+            if status is not None and self.target_site_download_baseline is not None:
+                output["target_site_download_baseline"] = self.target_site_download_baseline
+        if self.instruction_failure:
+            output["instruction_failure"] = True
+        if "start_url_site_failure_status" in self.model_fields_set:
+            output["start_url_site_failure_status"] = self.start_url_site_failure_status
+        return output
 
     @model_serializer(mode="wrap")
     def serialize_model(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:

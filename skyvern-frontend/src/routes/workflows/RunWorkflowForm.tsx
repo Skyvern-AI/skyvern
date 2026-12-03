@@ -84,7 +84,6 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { RotatingCredentialField } from "./components/RotatingCredentialField";
-import { TestWebhookDialog } from "@/components/TestWebhookDialog";
 import {
   browserTypeSelectionDisabled,
   extractBrowserTypeSetting,
@@ -1233,37 +1232,14 @@ function RunWorkflowForm({
                     </FormLabel>
                     <div className="w-full space-y-2">
                       <FormControl>
-                        <div className="flex flex-col gap-2">
-                          <Input
-                            className="w-full"
-                            {...field}
-                            placeholder="https://"
-                            value={
-                              field.value === null
-                                ? ""
-                                : (field.value as string)
-                            }
-                          />
-                          <TestWebhookDialog
-                            runType="workflow_run"
-                            runId={null}
-                            initialWebhookUrl={
-                              field.value === null
-                                ? undefined
-                                : (field.value as string)
-                            }
-                            trigger={
-                              <Button
-                                type="button"
-                                variant="secondary"
-                                className="self-start"
-                                disabled={!field.value}
-                              >
-                                Test Webhook
-                              </Button>
-                            }
-                          />
-                        </div>
+                        <Input
+                          className="w-full"
+                          {...field}
+                          placeholder="https://"
+                          value={
+                            field.value === null ? "" : (field.value as string)
+                          }
+                        />
                       </FormControl>
                       <FormMessage />
                     </div>
