@@ -816,6 +816,8 @@ describe("ConnectionCard", () => {
     );
 
     expect(screen.queryByRole("button", { name: "Connect" })).toBeNull();
+    expect(screen.getByText("Account connection unavailable.")).toBeTruthy();
+    expect(screen.queryByText("Connect an account to use Gmail.")).toBeNull();
     expect(screen.getByRole("alert").textContent).toContain(blocked.failure);
     expect(
       screen
