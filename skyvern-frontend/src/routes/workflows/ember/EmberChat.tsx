@@ -158,6 +158,7 @@ import {
   EmberApplyProposedWorkflowRequest,
   EmberAudioUploadResponse,
   QuestionInteraction,
+  SkillWriteReview,
   QuestionResponse,
   EmberQuestionRequired,
   EmberQuestionResolved,
@@ -236,6 +237,8 @@ import {
   SkillWriteReceipt,
   SkillWriteReviewCard,
 } from "./cards/SkillWriteCard";
+import { UsedSkillsLine } from "./UsedSkillsLine";
+import { savedSkillVersion, usedSkills } from "./usedSkills";
 import {
   QUESTION_DETAIL_ID,
   QUESTION_PROMPT_ID,
@@ -1732,6 +1735,8 @@ export function EmberChat({
   const {
     workflowTriggersPanel,
     triggerCreatedCard: LiveTriggerCreatedCard = TriggerCreatedCard,
+    emberSkillsPill: SkillsPill,
+    emberSkillSavedCard: SkillSavedCard,
   } = usePageSlots();
   const hasTriggersPanel = Boolean(workflowTriggersPanel);
   const openTriggerInPanel = (eventTriggerId: string) => {
@@ -5064,6 +5069,17 @@ export function EmberChat({
   const headerControlsDisabled =
     isLoading || isLoadingHistory || acceptHoldReason !== null;
   const newChatDisabled = isLoadingHistory || acceptHoldReason !== null;
+  const { usedSkyvernSkill, usedSkillCount } = useMemo(() => {
+    const names = new Set<string>();
+    let skyvern = false;
+    for (const message of messages) {
+      if (!message.narrative) continue;
+      const used = usedSkills(message.narrative);
+      used.names.forEach((name) => names.add(name));
+      skyvern ||= used.skyvern;
+    }
+    return { usedSkyvernSkill: skyvern, usedSkillCount: names.size };
+  }, [messages]);
   useEffect(() => {
     if (!docked) {
       return;
@@ -5078,6 +5094,8 @@ export function EmberChat({
       disabled: headerControlsDisabled,
       newChatDisabled,
       navigationLockedReason: acceptHoldReason,
+      usedSkyvernSkill,
+      usedSkillCount,
     });
     return () => store.setControls(null);
   }, [
@@ -5087,6 +5105,8 @@ export function EmberChat({
     headerControlsDisabled,
     newChatDisabled,
     acceptHoldReason,
+    usedSkyvernSkill,
+    usedSkillCount,
   ]);
 
   const applyWorkflowUpdate = useCallback(
@@ -10952,6 +10972,31 @@ export function EmberChat({
     ? "Do something in the browser first"
     : null;
 
+  const renderSkillWriteReceipt = (
+    interaction: QuestionInteraction,
+    review: SkillWriteReview,
+  ) => {
+    const savedVersion =
+      review.action === "save"
+        ? savedSkillVersion(
+            [narrative, ...messages.map((message) => message.narrative)],
+            interaction.tool_call_id,
+          )
+        : null;
+    return (
+      <Fragment key={interaction.interaction_id}>
+        <SkillWriteReceipt interaction={interaction} review={review} />
+        {SkillSavedCard && savedVersion !== null ? (
+          <SkillSavedCard
+            name={review.name}
+            previousVersion={review.live_version}
+            savedVersion={savedVersion}
+          />
+        ) : null}
+      </Fragment>
+    );
+  };
+
   const renderQuestionReceipt = (interaction: QuestionInteraction) =>
     interaction.account_group_review ? (
       <AccountGroupReceiptCard
@@ -10976,11 +11021,7 @@ export function EmberChat({
         review={interaction.credential_delete_review}
       />
     ) : interaction.skill_write_review ? (
-      <SkillWriteReceipt
-        key={interaction.interaction_id}
-        interaction={interaction}
-        review={interaction.skill_write_review}
-      />
+      renderSkillWriteReceipt(interaction, interaction.skill_write_review)
     ) : (
       <QuestionReceipt
         key={interaction.interaction_id}
@@ -11122,6 +11163,13 @@ export function EmberChat({
               className="flex items-center gap-2"
               onMouseDown={(e) => e.stopPropagation()}
             >
+              {SkillsPill ? (
+                <SkillsPill
+                  emberChatId={emberChatId}
+                  usedSkyvernSkill={usedSkyvernSkill}
+                  usedSkillCount={usedSkillCount}
+                />
+              ) : null}
               <EmberHistory
                 workflowPermanentId={workflowPermanentId}
                 currentChatId={emberChatId}
@@ -11446,6 +11494,7 @@ export function EmberChat({
                           anchored={anchored}
                         />
                       </AgentStepCallsLoaderContext.Provider>
+                      <UsedSkillsLine turn={message.narrative} />
                       {message.narrative.outputFiles.length > 0 ? (
                         <div className="flex flex-wrap gap-2">
                           {message.narrative.outputFiles.map((file) => (

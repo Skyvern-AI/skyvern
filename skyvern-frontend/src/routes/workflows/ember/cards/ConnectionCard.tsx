@@ -630,6 +630,19 @@ function ConnectionCardBody({
         {failure ? (
           <div role="alert" className="mt-2 text-xs text-destructive">
             {failure}
+            {gmailFlow?.failureLink && failure === gmailFlow.failure ? (
+              <>
+                {" "}
+                <a
+                  href={gmailFlow.failureLink}
+                  className="underline"
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  Open the Integrations page
+                </a>
+              </>
+            ) : null}
           </div>
         ) : null}
         {isGoogle &&
@@ -686,7 +699,8 @@ function ConnectionCardBody({
               canAuthorize
                 ? undefined
                 : connectedGmailUnavailable
-                  ? "Connected Gmail is not available right now. Reload the page and try again."
+                  ? (gmailFlow?.failure ??
+                    "Connected Gmail is not available right now. Reload the page and try again.")
                   : "Organization admin access is required."
             }
             onClick={() =>
