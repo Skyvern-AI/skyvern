@@ -18,6 +18,7 @@ from skyvern.forge.sdk.integrations.catalog import (
     runner_action,
 )
 from skyvern.forge.sdk.integrations.connected_accounts import UseHop, resolve_account_token
+from skyvern.forge.sdk.integrations.credential_resolution import CONNECT_ACCOUNT_DIRECTLY
 from skyvern.forge.sdk.integrations.google.drive_download import run_drive_download
 from skyvern.forge.sdk.schemas.google_drive import (
     GOOGLE_DRIVE_EMBER_TEST_RUN_REASON,
@@ -70,8 +71,6 @@ def _text(inputs: Mapping[str, Any], name: str) -> str:
 def google_drive_hop_refusal(context: ActionRunContext) -> ActionRunFailed | None:
     if context.broker_connection and not context.hop_token:
         if context.hop_refusal == GoogleDriveHopRefusal.reconnect:
-            from skyvern.forge.sdk.integrations.credential_resolution import CONNECT_ACCOUNT_DIRECTLY
-
             return ActionRunFailed(CONNECT_ACCOUNT_DIRECTLY, error_code="reconnect_required")
         if context.hop_refusal == GoogleDriveHopRefusal.ember_test_run:
             return ActionRunFailed(
