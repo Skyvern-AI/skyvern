@@ -74,6 +74,7 @@ def create_forge_stub_app() -> ForgeApp:
     # Sync lookup feeding the redactor's placeholder exemption — _LazyNamespace would auto-mock it as
     # a non-iterable AsyncMock and make every redacting call site raise.
     fake_app_module.WORKFLOW_CONTEXT_MANAGER.registered_placeholder_ids_for_run = MagicMock(return_value=frozenset())
+    fake_app_module.WORKFLOW_CONTEXT_MANAGER.redacted_values_for_run = MagicMock(return_value=frozenset())
     fake_app_module.WORKFLOW_CONTEXT_MANAGER.get_attempt_number = MagicMock(return_value=1)
     # Sync liveness predicate — _LazyNamespace would auto-mock it as a truthy (never-awaited) AsyncMock,
     # making every wr_ alias read as a live sharer. Default to "no run is live" so tests must opt a run

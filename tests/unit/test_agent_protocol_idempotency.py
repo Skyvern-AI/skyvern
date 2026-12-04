@@ -839,8 +839,8 @@ async def test_workflow_save_publishes_no_version_before_its_definition(
         build_definition = workflow_service.make_workflow_definition
         observed_mid_save: list[tuple[int, int]] = []
 
-        async def observe_then_fail(workflow_id: str, workflow_definition_yaml: Any) -> Any:
-            await build_definition(workflow_id, workflow_definition_yaml)
+        async def observe_then_fail(*args: Any) -> Any:
+            await build_definition(*args)
             observed_mid_save.append(await asyncio.create_task(latest_visible_version()))
             raise RuntimeError("definition build failed")
 
