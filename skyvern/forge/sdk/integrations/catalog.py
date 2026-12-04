@@ -293,9 +293,9 @@ def _organize_action(action_id: str, action: EmailOrganizeAction, name: str, des
         name=name,
         description=f"{description} Works only with a Connected Gmail account.",
         inputs=inputs,
+        needs=[google_oauth_service.GOOGLE_GMAIL_MODIFY_SCOPE],
         acts=True,
         runs_via=_block(BlockType.EMAIL_INBOX),
-        # Connected accounts report no scopes, so needs stays empty; a saved block is what the run capability binds.
         agent_step="saved_block_only",
     )
 
@@ -1277,6 +1277,7 @@ def integration_entries(
     email_forwarding_available: bool = True,
     powerbi_available: bool = False,
     gmail_available: bool = False,
+    gmail_native_organize_available: bool = False,
     google_drive_available: bool = False,
     hidden_ids: frozenset[str] = frozenset(),
     powerbi_native_available: bool = False,
@@ -1343,6 +1344,37 @@ def integration_entries(
         for entry in entries
         if entry.id not in hidden_ids or entry.id in unavailable
     ]
+    if gmail_native_organize_available:
+        entries = [
+            entry.model_copy(
+                update={
+                    "actions": [
+                        action.model_copy(
+                            update={
+                                "description": action.description.removesuffix(
+                                    " Works only with a Connected Gmail account."
+                                ),
+                                "inputs": {
+                                    **action.inputs,
+                                    "properties": {
+                                        name: value
+                                        for name, value in action.inputs["properties"].items()
+                                        if name != "credential_source"
+                                    },
+                                },
+                                "credential_backends": ["native", "nango"],
+                            }
+                        )
+                        if action.id in {"label_email", "archive_email", "move_email", "mark_email_read"}
+                        else action
+                        for action in entry.actions
+                    ]
+                }
+            )
+            if entry.id == _GOOGLE_GMAIL_ENTRY_ID
+            else entry
+            for entry in entries
+        ]
     if gmail_available:
         entries = [
             entry.model_copy(update={"additional_credential_backends": ["nango"]})
@@ -1396,7 +1428,12 @@ def runner_action(integration_id: str, action_id: str) -> tuple[IntegrationEntry
 
 def all_integration_entries() -> list[IntegrationEntry]:
     """Every entry with every backend it can have, for lookups that must not depend on an org's availability gates."""
-    return integration_entries(powerbi_available=True, gmail_available=True, google_drive_available=True)
+    return integration_entries(
+        powerbi_available=True,
+        gmail_available=True,
+        gmail_native_organize_available=True,
+        google_drive_available=True,
+    )
 
 
 async def _unavailable_reasons(organization_id: str) -> dict[str, IntegrationUnavailableReason]:
@@ -1463,6 +1500,10 @@ async def integration_entries_for_org(
     except Exception:  # noqa: BLE001 - availability failures leave Gmail dark.
         gmail_available = False
     try:
+        gmail_native_organize_available = (await app.AGENT_FUNCTION.google_gmail_organize_available()) is True
+    except Exception:  # noqa: BLE001 - unavailable permissions must not break the catalog.
+        gmail_native_organize_available = False
+    try:
         google_drive_available = await app.AGENT_FUNCTION.nango_google_drive_catalog_available(organization_id)
     except Exception:  # noqa: BLE001 - availability failures leave Drive's Nango option dark.
         google_drive_available = False
@@ -1482,6 +1523,7 @@ async def integration_entries_for_org(
         email_forwarding_available=email_forwarding_available,
         powerbi_available=powerbi_available,
         gmail_available=gmail_available,
+        gmail_native_organize_available=gmail_native_organize_available,
         google_drive_available=google_drive_available or migrated_drive_only,
         hidden_ids=await app.AGENT_FUNCTION.hidden_integration_ids(organization_id),
         powerbi_native_available=powerbi_native_available,

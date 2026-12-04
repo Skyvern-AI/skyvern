@@ -106,6 +106,11 @@ class GoogleOAuthCredentialBase(BaseModel):
 
     @computed_field  # type: ignore[prop-decorator]
     @property
+    def gmail_organize_upgrade_ready(self) -> bool:
+        return self.state == STATE_ACTIVE and bool(self.google_subject)
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
     def account_recorded(self) -> bool:
         return bool(self.google_subject or self.email_address)
 
@@ -117,6 +122,7 @@ class GoogleOAuthCredentialResponse(BaseModel):
 
 class GoogleOAuthCredentialListResponse(BaseModel):
     credentials: list[GoogleOAuthCredentialBase]
+    gmail_organize_available: bool = False
     # Per credential id, its fit for each catalog action keyed "<integration id>.<action id>". Labels only.
     action_fit: dict[str, dict[str, Literal["yes", "no", "unknown"]]] = Field(default_factory=dict)
     # Per credential id, whether the signed-in person connected it; never the user id itself.
@@ -126,13 +132,15 @@ class GoogleOAuthCredentialListResponse(BaseModel):
 class CreateGoogleOAuthAuthorizeRequest(BaseModel):
     redirect_uri: str = Field(..., description="Redirect URI the consent flow will return to")
     credential_name: str = Field(default="Default", description="Human-readable name for this credential")
-    scope_profile: Literal["google_sheets", "gmail", "google_drive", "gmail_send", "gmail_read_send"] | None = Field(
+    scope_profile: (
+        Literal["google_sheets", "gmail", "google_drive", "gmail_send", "gmail_read_send", "gmail_organize"] | None
+    ) = Field(
         default=None,
         description="Allowed Google OAuth scope profile to request. Defaults to google_sheets. "
         "gmail_read_send connects one account for both reading and sending. "
         "gmail_send or gmail_read_send with credential_id adds that permission to the connection and keeps "
-        "its existing grants.",
-        examples=["google_sheets", "gmail", "google_drive", "gmail_send", "gmail_read_send"],
+        "its existing grants. gmail_organize adds permission to organize messages.",
+        examples=["google_sheets", "gmail", "google_drive", "gmail_send", "gmail_read_send", "gmail_organize"],
     )
     app_origin: str | None = Field(
         default=None,

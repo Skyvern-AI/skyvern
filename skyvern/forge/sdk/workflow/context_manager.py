@@ -3341,6 +3341,7 @@ class WorkflowContextManager:
         if workflow is not None:
             from skyvern.forge.sdk.integrations.catalog import DRIVE_READ_ACTION_IDS
             from skyvern.forge.sdk.workflow.models.block import get_all_blocks
+            from skyvern.forge.sdk.workflow.models.email_inbox_block import EmailInboxBlock
             from skyvern.forge.sdk.workflow.models.integration_action_block import (
                 IntegrationActionBlock,
                 nango_account_ids,
@@ -3355,7 +3356,10 @@ class WorkflowContextManager:
                 block.label
                 for block in all_blocks
                 if block.block_type in (BlockType.EMAIL_INBOX, BlockType.SEND_EMAIL)
-                and block.credential_source == "nango"
+                and (
+                    block.credential_source == "nango"
+                    or (isinstance(block, EmailInboxBlock) and block.organize_action is not None)
+                )
             ]
             powerbi_block_labels += [
                 block.label
