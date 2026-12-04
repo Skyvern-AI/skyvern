@@ -218,3 +218,20 @@ class TestComputeSelectorOptions:
         # Name should be #1 (ranked above ID)
         assert options[0][0] == 'input[name="credentials.passcode"]'
         assert options[0][1] == "form element name"
+
+    @pytest.mark.parametrize(
+        "attr, tag, selector_prefix",
+        [
+            ("aria-label", "button", 'button[aria-label="'),
+            ("placeholder", "input", 'input[placeholder="'),
+            ("data-testid", "div", '[data-testid="'),
+            ("id", "div", '[id="'),
+        ],
+    )
+    def test_line_break_in_attribute_value_is_escaped(self, attr, tag, selector_prefix):
+        """A raw line break ends a quoted CSS string, so it must be written as an escape."""
+        elem = {"tagName": tag, "text": "", "attributes": {attr: "Save\r\nchanges"}}
+        selectors = [s for s, _ in compute_selector_options(elem)]
+        escaped = [s for s in selectors if s.startswith(selector_prefix)]
+        assert escaped == [selector_prefix + 'Save\\d \\a changes"]']
+        assert all("\n" not in s and "\r" not in s for s in selectors)
