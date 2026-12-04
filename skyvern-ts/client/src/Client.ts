@@ -3935,7 +3935,7 @@ export class SkyvernClient {
     }
 
     /**
-     * Update a live browser session. Currently supports toggling generate_browser_profile, which is read when the session ends to decide whether to save its browser profile.
+     * Update a live browser session. Currently supports toggling generate_browser_profile, which is read when the session ends to decide whether to save its browser profile. A session hosted by an external browser provider fixes it at creation and returns 409.
      *
      * @param {string} browserSessionId - The ID of the browser session. browser_session_id starts with `pbs_`
      * @param {Skyvern.UpdateBrowserSessionRequest} request
