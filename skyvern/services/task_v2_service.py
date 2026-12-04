@@ -53,7 +53,7 @@ from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.hashing import generate_url_hash
 from skyvern.forge.sdk.core.security import generate_skyvern_webhook_signature
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
-from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType, WorkflowBuildSource, WorkflowRunTriggerType
+from skyvern.forge.sdk.db.enums import WorkflowBuildSource, WorkflowRunTriggerType
 from skyvern.forge.sdk.executor.run_liveness import (
     acquire_run_lease,
     run_lease_final_write_blocked,
@@ -3357,10 +3357,7 @@ async def send_task_v2_webhook(task_v2: TaskV2, *, success_marker: str = "") -> 
     organization_id = task_v2.organization_id
     if not organization_id:
         return
-    api_key = await app.DATABASE.organizations.get_valid_org_auth_token(
-        organization_id,
-        OrganizationAuthTokenType.api.value,
-    )
+    api_key = await app.DATABASE.organizations.get_webhook_signing_api_key(organization_id)
     if not api_key:
         LOG.warning(
             "No valid API key found for the organization of task v2",

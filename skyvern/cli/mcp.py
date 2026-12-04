@@ -4,13 +4,15 @@ import base64
 import hashlib
 import hmac
 import json
-from datetime import datetime, timedelta
+import uuid
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from rich.panel import Panel
 from rich.prompt import Confirm
 
 from skyvern.forge import app
+from skyvern.forge.sdk.core import security
 from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType
 
 from .console import console
@@ -26,7 +28,7 @@ from .setup_commands import (
 if TYPE_CHECKING:
     from skyvern.forge.sdk.schemas.organizations import Organization
 
-API_KEY_LIFETIME = timedelta(weeks=5200)
+API_KEY_LIFETIME = timedelta(days=365 * 2)
 SKYVERN_LOCAL_ORG = "Skyvern-local"
 SKYVERN_LOCAL_DOMAIN = "skyvern.local"
 
@@ -41,9 +43,9 @@ def _create_local_access_token(subject: str, expires_delta: timedelta) -> str:
     if settings.SIGNATURE_ALGORITHM != "HS256":
         raise RuntimeError("Local quickstart token bootstrap only supports HS256 SIGNATURE_ALGORITHM")
 
-    expire = datetime.utcnow() + expires_delta
+    expire = datetime.now(UTC) + expires_delta
     header = {"alg": "HS256", "typ": "JWT"}
-    payload = {"exp": int(expire.timestamp()), "sub": str(subject)}
+    payload = {"exp": int(expire.timestamp()), "sub": str(subject), "jti": uuid.uuid4().hex}
     signing_input = ".".join(
         [
             _base64url_encode(json.dumps(header, separators=(",", ":")).encode("utf-8")),
@@ -83,7 +85,15 @@ async def setup_local_organization(database: Any | None = None) -> str:
         organization_id=organization.organization_id,
         token_type=OrganizationAuthTokenType.api.value,
     )
-    return org_auth_token.token if org_auth_token else ""
+    if org_auth_token is not None:
+        return org_auth_token.token
+    api_key = _create_local_access_token(organization.organization_id, expires_delta=API_KEY_LIFETIME)
+    created = await database.organizations.create_org_auth_token(
+        organization_id=organization.organization_id,
+        token=api_key,
+        token_type=OrganizationAuthTokenType.api,
+    )
+    return created.token
 
 
 async def setup_local_organization_from_database_string(database_string: str) -> str:
@@ -106,7 +116,7 @@ async def setup_local_organization_from_database_string(database_string: str) ->
 
             if not organization_id:
                 organization_id = generate_org_id()
-                now = datetime.utcnow()
+                now = datetime.now(UTC).replace(tzinfo=None)
                 await connection.execute(
                     text(
                         """
@@ -140,49 +150,6 @@ async def setup_local_organization_from_database_string(database_string: str) ->
                         "modified_at": now,
                     },
                 )
-                api_key = _create_local_access_token(
-                    organization_id,
-                    expires_delta=API_KEY_LIFETIME,
-                )
-                await connection.execute(
-                    text(
-                        """
-                        INSERT INTO organization_auth_tokens (
-                            id,
-                            organization_id,
-                            token_type,
-                            token,
-                            encrypted_token,
-                            encrypted_method,
-                            valid,
-                            created_at,
-                            modified_at
-                        )
-                        VALUES (
-                            :id,
-                            :organization_id,
-                            :token_type,
-                            :token,
-                            :encrypted_token,
-                            :encrypted_method,
-                            :valid,
-                            :created_at,
-                            :modified_at
-                        )
-                        """
-                    ),
-                    {
-                        "id": generate_organization_auth_token_id(),
-                        "organization_id": organization_id,
-                        "token_type": OrganizationAuthTokenType.api.value,
-                        "token": api_key,
-                        "encrypted_token": "",
-                        "encrypted_method": "",
-                        "valid": True,
-                        "created_at": now,
-                        "modified_at": now,
-                    },
-                )
 
             token = (
                 await connection.execute(
@@ -193,6 +160,7 @@ async def setup_local_organization_from_database_string(database_string: str) ->
                         WHERE organization_id = :organization_id
                           AND token_type = :token_type
                           AND valid = true
+                          AND (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP)
                         ORDER BY created_at DESC
                         LIMIT 1
                         """
@@ -203,7 +171,58 @@ async def setup_local_organization_from_database_string(database_string: str) ->
                     },
                 )
             ).scalar_one_or_none()
-            return token or ""
+            if token is not None:
+                return token
+
+            api_key = _create_local_access_token(organization_id, expires_delta=API_KEY_LIFETIME)
+            expires_at, key_lookup_digest = security.api_key_lifecycle(api_key) or (None, None)
+            now = datetime.now(UTC).replace(tzinfo=None)
+            await connection.execute(
+                text(
+                    """
+                    INSERT INTO organization_auth_tokens (
+                        id,
+                        organization_id,
+                        token_type,
+                        token,
+                        encrypted_token,
+                        encrypted_method,
+                        valid,
+                        expires_at,
+                        key_lookup_digest,
+                        created_at,
+                        modified_at
+                    )
+                    VALUES (
+                        :id,
+                        :organization_id,
+                        :token_type,
+                        :token,
+                        :encrypted_token,
+                        :encrypted_method,
+                        :valid,
+                        :expires_at,
+                        :key_lookup_digest,
+                        :created_at,
+                        :modified_at
+                    )
+                    """
+                ),
+                {
+                    "id": generate_organization_auth_token_id(),
+                    "organization_id": organization_id,
+                    "token_type": OrganizationAuthTokenType.api.value,
+                    "token": api_key,
+                    "encrypted_token": "",
+                    "encrypted_method": "",
+                    "valid": True,
+                    "expires_at": expires_at,
+                    "key_lookup_digest": key_lookup_digest,
+                    "created_at": now,
+                    "modified_at": now,
+                },
+            )
+            return api_key
     finally:
         await engine.dispose()
 

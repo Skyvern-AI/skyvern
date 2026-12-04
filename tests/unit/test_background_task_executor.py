@@ -445,7 +445,6 @@ async def test_recovery_reconstructs_undecided_terminal_attempt(
     execute = AsyncMock()
     monkeypatch.setattr(svc, "deliver_prepared_workflow_webhook", deliver)
     monkeypatch.setattr(svc, "execute_workflow_with_retries", execute)
-    monkeypatch.setattr(service_module, "_get_recovery_api_key", AsyncMock(return_value="test-key"))
     monkeypatch.setattr(BackgroundTaskExecutor, "_get_valid_api_key", AsyncMock(return_value="test-key"))
     monkeypatch.setattr(background_task_executor_module, "initialize_skyvern_state_file", AsyncMock())
     monkeypatch.setattr(background_task_executor_module, "prepare_org_llm_runtime", AsyncMock())
@@ -630,7 +629,6 @@ async def test_recovery_sweep_paginates_undecided_attempts_after_finalizing_each
 
     monkeypatch.setattr(database.workflow_run_attempts, "list_attempts_needing_recovery", small_page)
     monkeypatch.setattr(service_module, "ATTEMPT_RECOVERY_BATCH_SIZE", 2)
-    monkeypatch.setattr(service_module, "_get_recovery_api_key", AsyncMock(return_value="test-key"))
     deliver = AsyncMock(return_value=True)
     monkeypatch.setattr(svc, "deliver_prepared_workflow_webhook", deliver)
     await svc.recover_pending_workflow_attempts(release_only=True)
@@ -884,7 +882,11 @@ async def test_recovered_interim_payload_describes_target_attempt(
 
     downloads: list[FileInfo] = []
     monkeypatch.setattr(app.STORAGE, "get_downloaded_files", AsyncMock(side_effect=lambda **kwargs: list(downloads)))
-    monkeypatch.setattr(service_module, "_get_recovery_api_key", AsyncMock(return_value="test-key"))
+    monkeypatch.setattr(
+        database.organizations,
+        "get_webhook_signing_api_key",
+        AsyncMock(return_value=SimpleNamespace(token="test-key")),
+    )
     deliver = AsyncMock(return_value=httpx.Response(200))
     monkeypatch.setattr(app.AGENT_FUNCTION, "deliver_webhook", deliver)
     async with database.Session() as session:
@@ -1722,7 +1724,6 @@ async def test_recovery_releases_earlier_interim_without_abandoning_retry(
     )
     delivery = AsyncMock(return_value=False)
     monkeypatch.setattr(svc, "deliver_prepared_workflow_webhook", delivery)
-    monkeypatch.setattr(service_module, "_get_recovery_api_key", AsyncMock(return_value="test-key"))
     for succeeds in [False, True]:
         delivery.return_value = succeeds
         if sweep == "background":

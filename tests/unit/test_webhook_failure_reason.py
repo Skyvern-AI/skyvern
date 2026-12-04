@@ -224,7 +224,7 @@ def task_v2_webhook_update(
     update_task_v2 = AsyncMock()
     monkeypatch.setattr(
         task_v2_service.app.DATABASE.organizations,
-        "get_valid_org_auth_token",
+        "get_webhook_signing_api_key",
         AsyncMock(return_value=SimpleNamespace(token="api-key")),
     )
     monkeypatch.setattr(task_v2_service.app.DATABASE.observer, "update_task_v2", update_task_v2)

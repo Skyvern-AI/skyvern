@@ -155,7 +155,6 @@ from skyvern.forge.sdk.db.datetime_utils import naive_utc_now, to_naive_utc
 from skyvern.forge.sdk.db.enums import (
     BrowserSeedSource,
     DispatchFinalizationStatus,
-    OrganizationAuthTokenType,
     WorkflowBuildSource,
     WorkflowRunTriggerType,
 )
@@ -250,7 +249,6 @@ from skyvern.forge.sdk.services.browser_session_artifacts import (
     child_run_artifact_access,
     redact_descendant_entity,
 )
-from skyvern.forge.sdk.services.org_auth_token_service import get_valid_org_api_token
 from skyvern.forge.sdk.services.request_principal import RequestPrincipal, get_request_principal
 from skyvern.forge.sdk.services.request_reads import (
     ArtifactLink,
@@ -2648,21 +2646,6 @@ def _browser_lease_failure_category(exc: Exception, workflow_run: WorkflowRun) -
     ]
 
 
-async def _get_recovery_api_key(organization_id: str) -> str | None:
-    organizations = getattr(app.DATABASE, "organizations", None)
-    get_valid_org_auth_token = getattr(organizations, "get_valid_org_auth_token", None)
-    if organizations is None or get_valid_org_auth_token is None:
-        return None
-    try:
-        org_auth_token = await get_valid_org_api_token(organizations, organization_id)
-    except Exception:
-        LOG.exception(
-            "Failed to load organization API token for workflow retry recovery", organization_id=organization_id
-        )
-        return None
-    return org_auth_token.token if org_auth_token else None
-
-
 async def _recover_stale_retry_attempt(attempt: Any) -> None:
     workflow_run = await app.DATABASE.workflow_runs.get_workflow_run(
         workflow_run_id=attempt.workflow_run_id,
@@ -2697,11 +2680,9 @@ async def _recover_stale_retry_attempt(attempt: Any) -> None:
         )
         return
 
-    api_key = await _get_recovery_api_key(workflow_run.organization_id)
     await app.WORKFLOW_SERVICE._run_terminal_side_effects_with_retries(
         workflow_run,
         decision,
-        api_key=api_key,
     )
 
 
@@ -2765,11 +2746,9 @@ async def _recover_prepared_attempt(attempt: Any) -> None:
         )
         return
 
-    api_key = await _get_recovery_api_key(workflow_run.organization_id)
     await app.WORKFLOW_SERVICE._run_terminal_side_effects_with_retries(
         workflow_run,
         decision,
-        api_key=api_key,
     )
 
 
@@ -2811,10 +2790,7 @@ async def _recover_undecided_terminal_attempt(
             )
     except AttemptRecoverySuperseded:
         return None
-    api_key = await _get_recovery_api_key(workflow_run.organization_id)
-    outcome = await app.WORKFLOW_SERVICE._run_terminal_side_effects_with_retries(
-        workflow_run, decision, api_key=api_key
-    )
+    outcome = await app.WORKFLOW_SERVICE._run_terminal_side_effects_with_retries(workflow_run, decision)
     if not decision.retry or outcome in {"lease_held_by_other_young", "fenced_out"}:
         return None
     attempts = await app.DATABASE.workflow_run_attempts.get_attempts(attempt.workflow_run_id)
@@ -2871,9 +2847,8 @@ async def _recover_unreleased_terminal_attempt(attempt: Any, *, interim: bool = 
             send_webhook_now=True,
             decision_reason=attempt.decision_reason,
         )
-    api_key = await _get_recovery_api_key(workflow_run.organization_id)
     side_effects_claim_at = getattr(attempt, "side_effects_released_at", None)
-    kwargs: dict[str, Any] = {"api_key": api_key}
+    kwargs: dict[str, Any] = {}
     if side_effects_claim_at is not None:
         kwargs.update(
             {
@@ -19485,12 +19460,8 @@ class WorkflowService:
 
         signing_api_key = api_key
         if not signing_api_key:
-            org_api_key = await app.DATABASE.organizations.get_valid_org_auth_token(
-                workflow_run.organization_id,
-                OrganizationAuthTokenType.api.value,
-            )
-            if org_api_key:
-                signing_api_key = org_api_key.token
+            org_api_key = await app.DATABASE.organizations.get_webhook_signing_api_key(workflow_run.organization_id)
+            signing_api_key = org_api_key.token if org_api_key else None
 
         if not signing_api_key:
             LOG.warning(

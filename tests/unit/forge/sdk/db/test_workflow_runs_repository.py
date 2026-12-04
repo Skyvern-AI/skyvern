@@ -4680,7 +4680,6 @@ async def test_stale_retry_recovery_checks_ownership_and_decision_cas(
     monkeypatch.setattr(app, "WORKFLOW_SERVICE", svc)
     release = AsyncMock()
     monkeypatch.setattr(svc, "_run_terminal_side_effects_with_retries", release)
-    monkeypatch.setattr(workflow_service_module, "_get_recovery_api_key", AsyncMock(return_value=None))
 
     async def execution_status(_run: Any) -> str:
         if prepared_during_check:

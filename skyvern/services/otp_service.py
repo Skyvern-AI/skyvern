@@ -34,7 +34,6 @@ from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.aiohttp_helper import DEFAULT_REQUEST_TIMEOUT
 from skyvern.forge.sdk.core.security import generate_skyvern_webhook_signature
 from skyvern.forge.sdk.db.datetime_utils import to_naive_utc
-from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType
 from skyvern.forge.sdk.schemas.organizations import OrganizationAuthToken
 from skyvern.forge.sdk.schemas.totp_codes import OTPType, RawTOTPCode, TOTPCode
 from skyvern.forge.sdk.services.credentials import (
@@ -1298,9 +1297,7 @@ async def poll_otp_value(
                 if org_token is None:
                     # The org token is only needed for webhook polling. Email
                     # and DB-only polling should not fail on missing webhook auth.
-                    org_token = await app.DATABASE.organizations.get_valid_org_auth_token(
-                        organization_id, OrganizationAuthTokenType.api.value
-                    )
+                    org_token = await app.DATABASE.organizations.get_webhook_signing_api_key(organization_id)
                 if not org_token:
                     LOG.error("Failed to get organization token when trying to get otp value")
                     return None

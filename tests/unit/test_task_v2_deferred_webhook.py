@@ -66,7 +66,7 @@ class Harness:
             ),
         )
         monkeypatch.setattr(
-            db.organizations, "get_valid_org_auth_token", AsyncMock(return_value=SimpleNamespace(token="k"))
+            db.organizations, "get_webhook_signing_api_key", AsyncMock(return_value=SimpleNamespace(token="k"))
         )
         monkeypatch.setattr(
             task_v2_service,
