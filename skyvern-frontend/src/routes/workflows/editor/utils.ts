@@ -140,6 +140,9 @@ const getInitialParameters = (workflow: WorkflowApiResponse) => {
           dataType: parameter.workflow_parameter_type,
           defaultValue: parameter.default_value,
           description: parameter.description,
+          ...(parameter.sensitivity
+            ? { sensitivity: parameter.sensitivity }
+            : {}),
         };
       } else if (parameter.parameter_type === WorkflowParameterTypes.Context) {
         return {

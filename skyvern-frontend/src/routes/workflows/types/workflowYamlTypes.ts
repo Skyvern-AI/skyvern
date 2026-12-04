@@ -79,6 +79,7 @@ export type WorkflowParameterYAML = ParameterYAMLBase & {
   parameter_type: "workflow";
   workflow_parameter_type: string;
   default_value?: unknown;
+  sensitivity?: "permissive" | "redacted";
 };
 
 export type BitwardenLoginCredentialParameterYAML = ParameterYAMLBase & {

@@ -109,10 +109,13 @@ export type WorkflowParameter = WorkflowParameterBase & {
   workflow_parameter_id: string;
   workflow_parameter_type: WorkflowParameterValueType;
   default_value: unknown;
+  sensitivity?: WorkflowParameterSensitivity;
   created_at: string;
   modified_at: string;
   deleted_at: string | null;
 };
+
+export type WorkflowParameterSensitivity = "permissive" | "redacted";
 
 export type ContextParameter = WorkflowParameterBase & {
   parameter_type: "context";

@@ -188,6 +188,21 @@ Choose the **credential** value type to pass a login or secret without putting i
 
 Skyvern fetches the value at run time and masks it in logs and outputs. [Credentials and 2FA](/credentials) covers saving credentials and connecting a vault.
 
+### Redacted inputs
+
+Some inputs carry personal data the AI model has to read, such as a name, a phone number or a birth date. Check **Redact from stored data** on the input to keep that value out of what Skyvern stores. The Inputs panel marks the input **Redacted**.
+
+- The model still sees the value and uses it as usual.
+- Skyvern removes the value from stored text: page HTML, prompts, model responses and logs.
+- Matching is best-effort and loose on purpose. It ignores upper and lower case, phone number punctuation and common date layouts, and it matches each word of a short name on its own. It can blank out more than the exact value.
+- Screenshots and recordings are not covered.
+- Run inputs and block outputs shown in the app are not changed.
+- It works whether **Mask Secrets** is on or off.
+
+Passwords and API keys belong in a [credential input](#credential-inputs), not a redacted one.
+
+In the API, set `sensitivity: redacted` on a workflow parameter.
+
 ### Values every agent has
 
 These names are built in, so you can't use them as input keys:

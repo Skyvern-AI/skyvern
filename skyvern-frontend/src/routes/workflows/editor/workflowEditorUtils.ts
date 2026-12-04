@@ -5425,6 +5425,9 @@ function convertParametersToParameterYAML(
             parameter_type: WorkflowParameterTypes.Workflow,
             workflow_parameter_type: parameter.workflow_parameter_type,
             default_value: defaultValue,
+            ...(parameter.sensitivity
+              ? { sensitivity: parameter.sensitivity }
+              : {}),
           };
         }
         case WorkflowParameterTypes.Credential: {
