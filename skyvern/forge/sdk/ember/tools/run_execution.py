@@ -6277,11 +6277,16 @@ RunSelectedBy = Literal["explicit", "carried_from_chat", "latest_for_workflow"]
 _FINAL_RUN_STATUSES = [status for status in WorkflowRunStatus if status.is_final()]
 _NEWER_FINISHED_RUNS_LIMIT = 5
 _BROWSER_FAMILY_NOT_RECORDED = "not_recorded"
+_BROWSER_FAMILY_UNAVAILABLE = "unavailable"
 _BROWSER_CATEGORY_PHRASES: dict[RunBrowserCategory, str] = {
     "skyvern_run": "a Skyvern-run browser",
     "outside_provider": "a hosted browser from an outside provider",
 }
 _BROWSER_NOT_RECORDED_TEXT = "This run's browser was not recorded."
+_BROWSER_CATEGORY_UNKNOWN_TEXT = (
+    "This run's browser was recorded, but whether it was Skyvern-run or from an outside provider is not known."
+)
+_BROWSER_LOOKUP_FAILED_TEXT = "This run's browser could not be looked up."
 _CHAT_TESTS_MIXED_BROWSERS_TEXT = " The build tests in this chat used more than one kind of browser."
 
 
@@ -6309,7 +6314,7 @@ class RunBrowserFacts(NamedTuple):
 
 def _run_browser_text(category: RunBrowserCategory | None, test_categories: set[RunBrowserCategory | None]) -> str:
     if category is None:
-        return _BROWSER_NOT_RECORDED_TEXT
+        return _BROWSER_CATEGORY_UNKNOWN_TEXT
     text = f"This run used {_BROWSER_CATEGORY_PHRASES[category]}."
     known_test_categories = {test_category for test_category in test_categories if test_category is not None}
     if len(known_test_categories) > 1:
@@ -6330,14 +6335,14 @@ async def _runs_browser_facts(ctx: EmberContext, run_ids: list[str]) -> dict[str
         )
     except Exception:
         LOG.warning("Run browser records unavailable", run_ids=run_ids, exc_info=True)
-        test_run_ids, records = [], {}
+        return {run_id: RunBrowserFacts(_BROWSER_LOOKUP_FAILED_TEXT, _BROWSER_FAMILY_UNAVAILABLE) for run_id in run_ids}
     facts: dict[str, RunBrowserFacts] = {}
     for run_id in run_ids:
         if run_id not in records:
             facts[run_id] = RunBrowserFacts(_BROWSER_NOT_RECORDED_TEXT, _BROWSER_FAMILY_NOT_RECORDED)
             continue
         test_categories = {
-            records[test_id].category for test_id in test_run_ids if test_id != run_id and test_id in records
+            records[test_id].category if test_id in records else None for test_id in test_run_ids if test_id != run_id
         }
         facts[run_id] = RunBrowserFacts(
             _run_browser_text(records[run_id].category, test_categories), records[run_id].family

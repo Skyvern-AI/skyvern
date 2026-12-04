@@ -1710,10 +1710,10 @@ async def test_workflow_from_blank_browser_tool(
     items one after another in the run's one browser, within the run's time limit.
 
     The result's browser says whether the test used a Skyvern-run browser or a hosted browser from an outside
-    provider; browser_family is the stored family ("not_recorded" when none was recorded). A saved run started
-    without a browser session can use a different kind of browser; a pass in one is not evidence for a run in
-    another, and the same family can still differ in proxy and profile. get_run_results shows the latest
-    non-test run's browser. Never name a vendor or family to the user.
+    provider; browser_family is the stored family ("not_recorded" when none was recorded, "unavailable" when the
+    lookup failed). A saved run started without a browser session can use a different kind of browser; a pass in
+    one is not evidence for a run in another, and the same family can still differ in proxy and profile.
+    get_run_results shows the latest non-test run's browser. Never name a vendor or family to the user.
     """
     ember_ctx = ctx.context
     await await_pending_credential_pause(ember_ctx)
@@ -1760,10 +1760,10 @@ holds at most {_NEWER_FINISHED_RUNS_LIMIT}, so more may exist. When that lookup 
 newer_finished_runs_unavailable instead, so a missing list is not "none".
 The returned run and each newer_finished_runs entry start with browser, a plain statement of whether that run
 used a Skyvern-run browser or a hosted browser from an outside provider, and how that compares with this chat's
-recorded build tests; browser_family is the stored family ("not_recorded" when none was recorded). Copilot
-tests and saved runs started without a browser session can use different browsers. A pass in one kind of
-browser is not evidence for a run in another, and the same browser_family does not mean the same browser: proxy
-and profile can still differ. With no workflow_run_id and no carried run, the result is the latest non-test run,
+recorded build tests; browser_family is the stored family ("not_recorded" when none was recorded,
+"unavailable" when the lookup failed). Copilot tests and saved runs started without a browser session can use
+different browsers. A pass in one kind of browser is not evidence for a run in another, and the same
+browser_family does not mean the same browser: proxy and profile can still differ. With no workflow_run_id and no carried run, the result is the latest non-test run,
 with its browser. Toward the user, use the wording in browser; never name a vendor or family.
 execution_source with source_kind run_version describes the saved version the run executed, which may
 differ from the current draft (current_draft_code_matches compares each code block); disposition
