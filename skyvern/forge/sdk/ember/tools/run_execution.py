@@ -37,6 +37,7 @@ from skyvern.exceptions import (
     WorkflowNotFound,
 )
 from skyvern.forge import app
+from skyvern.forge.agent_functions import RunBrowserCategory
 from skyvern.forge.failure_classifier import without_output_only_categories, without_output_only_labels
 from skyvern.forge.sdk.artifact.models import Artifact, ArtifactType
 from skyvern.forge.sdk.artifact.storage.base import artifact_filename_from_uri
@@ -5008,6 +5009,9 @@ async def _run_blocks_with_minted_browser_claim(
     run_submission_attempted = False
     # Set before a re-entry of this call, which owns the minted browser from then on.
     keep_run_session = False
+    # Put back if setup raises before submission: no result is recorded then, so `last_run` still names
+    # the earlier run, and its page must be scrubbed with that run's values.
+    prior_origin_registry = ctx.origin_run_redaction_registry
     # Held, not re-read later: the turn clears it from the context as its stream unwinds, which can
     # happen before this call's own cancellation is delivered.
     turn_deadline = ctx.model_stream_deadline
@@ -5561,6 +5565,8 @@ async def _run_blocks_with_minted_browser_claim(
                 _withhold_browser_until_run_secrets_arrive(ctx, origin_registry, run_session_id)
             secret_run_session_lock.release()
             secret_run_session_lock = None
+        if not run_submission_attempted:
+            ctx.origin_run_redaction_registry = prior_origin_registry
         if interim_run_id is not None and not run_submission_attempted:
             _forget_interim_run_start(ctx, interim_run_id)
         # No executor ever received this run, and a proposal it is bound to must not read as having a live test.
@@ -6037,11 +6043,14 @@ async def _run_blocks_with_minted_browser_claim(
 
         solver_attempt = _capture_solver_facts_and_strip_traces(results)
 
+        browser_facts = (await _runs_browser_facts(ctx, [workflow_run.workflow_run_id]))[workflow_run.workflow_run_id]
         result_data: dict[str, Any] = {
+            "browser": browser_facts.browser,
             **({"new_exit": new_exit_receipt.model_dump(mode="json")} if new_exit_receipt is not None else {}),
             "workflow_run_id": workflow_run.workflow_run_id,
             "workflow_id": snapshot.workflow.workflow_id,
             "browser_session_id": run_session_id,
+            "browser_family": browser_facts.browser_family,
             "overall_status": final_status,
             "credits_used": _run_credits_used(run),
             "requested_block_labels": list(block_labels),
@@ -6264,13 +6273,22 @@ RunSelectedBy = Literal["explicit", "carried_from_chat", "latest_for_workflow"]
 
 _FINAL_RUN_STATUSES = [status for status in WorkflowRunStatus if status.is_final()]
 _NEWER_FINISHED_RUNS_LIMIT = 5
+_BROWSER_FAMILY_NOT_RECORDED = "not_recorded"
+_BROWSER_CATEGORY_PHRASES: dict[RunBrowserCategory, str] = {
+    "skyvern_run": "a Skyvern-run browser",
+    "outside_provider": "a hosted browser from an outside provider",
+}
+_BROWSER_NOT_RECORDED_TEXT = "This run's browser was not recorded."
+_CHAT_TESTS_MIXED_BROWSERS_TEXT = " The build tests in this chat used more than one kind of browser."
 
 
 class NewerFinishedRun(TypedDict):
+    browser: NotRequired[str]
     workflow_run_id: str
     status: str
     created_at: str
     trigger_type: str | None
+    browser_family: NotRequired[str]
 
 
 class RunSelectionFacts(TypedDict):
@@ -6279,6 +6297,49 @@ class RunSelectionFacts(TypedDict):
     trigger_type: NotRequired[str | None]
     newer_finished_runs: NotRequired[list[NewerFinishedRun]]
     newer_finished_runs_unavailable: NotRequired[Literal[True]]
+
+
+class RunBrowserFacts(NamedTuple):
+    browser: str
+    browser_family: str
+
+
+def _run_browser_text(category: RunBrowserCategory | None, test_categories: set[RunBrowserCategory | None]) -> str:
+    if category is None:
+        return _BROWSER_NOT_RECORDED_TEXT
+    text = f"This run used {_BROWSER_CATEGORY_PHRASES[category]}."
+    known_test_categories = {test_category for test_category in test_categories if test_category is not None}
+    if len(known_test_categories) > 1:
+        return text + _CHAT_TESTS_MIXED_BROWSERS_TEXT
+    if None in test_categories or not known_test_categories:
+        return text
+    (test_category,) = known_test_categories
+    if test_category == category:
+        return text
+    return f"{text} The build tests in this chat used {_BROWSER_CATEGORY_PHRASES[test_category]}."
+
+
+async def _runs_browser_facts(ctx: EmberContext, run_ids: list[str]) -> dict[str, RunBrowserFacts]:
+    try:
+        test_run_ids = list(dict.fromkeys([*ctx.chat_recorded_test_run_ids, *ctx.dispatched_run_ids_this_turn]))
+        records = await app.AGENT_FUNCTION.get_run_browser_records(
+            ctx.organization_id, list(dict.fromkeys([*run_ids, *test_run_ids]))
+        )
+    except Exception:
+        LOG.warning("Run browser records unavailable", run_ids=run_ids, exc_info=True)
+        test_run_ids, records = [], {}
+    facts: dict[str, RunBrowserFacts] = {}
+    for run_id in run_ids:
+        if run_id not in records:
+            facts[run_id] = RunBrowserFacts(_BROWSER_NOT_RECORDED_TEXT, _BROWSER_FAMILY_NOT_RECORDED)
+            continue
+        test_categories = {
+            records[test_id].category for test_id in test_run_ids if test_id != run_id and test_id in records
+        }
+        facts[run_id] = RunBrowserFacts(
+            _run_browser_text(records[run_id].category, test_categories), records[run_id].family
+        )
+    return facts
 
 
 def _run_credits_used(run: WorkflowRun | None) -> int | None:
@@ -6430,16 +6491,32 @@ async def _get_run_results(
         workflow_permanent_id=ctx.workflow_permanent_id,
         selected_by=selected_by,
     )
+    browser_facts = await _runs_browser_facts(
+        ctx,
+        [workflow_run_id, *(entry["workflow_run_id"] for entry in selection_facts.get("newer_finished_runs", []))],
+    )
+    if "newer_finished_runs" in selection_facts:
+        selection_facts["newer_finished_runs"] = [
+            NewerFinishedRun(
+                browser=browser_facts[entry["workflow_run_id"]].browser,
+                **entry,
+                browser_family=browser_facts[entry["workflow_run_id"]].browser_family,
+            )
+            for entry in selection_facts["newer_finished_runs"]
+        ]
+    newer_finished_runs = selection_facts.get("newer_finished_runs", [])
     LOG.info(
         "Ember run results selected",
         workflow_run_id=workflow_run_id,
         selected_by=selected_by,
-        newer_finished_run_ids=[entry["workflow_run_id"] for entry in selection_facts.get("newer_finished_runs", [])],
+        newer_finished_run_ids=[entry["workflow_run_id"] for entry in newer_finished_runs],
     )
     result_data: dict[str, Any] = {
+        "browser": browser_facts[workflow_run_id].browser,
         "workflow_run_id": workflow_run_id,
         **selection_facts,
         "browser_session_id": run.browser_session_id,
+        "browser_family": browser_facts[workflow_run_id].browser_family,
         "overall_status": run.status,
         "credits_used": _run_credits_used(run),
         "requested_block_labels": [result["label"] for result in results if result.get("label")],
@@ -7241,16 +7318,19 @@ def _record_run_blocks_result(
     ember_ctx.completion_verification_result = None
     ember_ctx.last_run_blocks_workflow_run_id = run_id if isinstance(run_id, str) else None
     ember_ctx.last_test_run_started = bool(run_id) or (isinstance(data, dict) and bool(data.get("blocks")))
-    run_browser_session_id = data.get("browser_session_id") if isinstance(data, dict) else None
-    if run_browser_session_id in ember_ctx.superseded_minted_browser_sessions:
-        ember_ctx.last_run_blocks_browser_session_id = None
-        ember_ctx.last_run_binding_unavailable_reason = _SUPERSEDED_LAST_RUN_REASON
-    else:
-        ember_ctx.last_run_blocks_browser_session_id = (
-            run_browser_session_id if isinstance(run_browser_session_id, str) and run_browser_session_id else None
-        )
-        # The refusal sentence described the run these pointers used to name.
-        ember_ctx.last_run_binding_unavailable_reason = None
+    # A refusal before dispatch ran nothing, so `last_run` keeps naming the page the last actual run left.
+    if run_id or not _is_undispatched_run(result):
+        ember_ctx.last_run_browser_workflow_run_id = ember_ctx.last_run_blocks_workflow_run_id
+        run_browser_session_id = data.get("browser_session_id") if isinstance(data, dict) else None
+        if run_browser_session_id in ember_ctx.superseded_minted_browser_sessions:
+            ember_ctx.last_run_blocks_browser_session_id = None
+            ember_ctx.last_run_binding_unavailable_reason = _SUPERSEDED_LAST_RUN_REASON
+        else:
+            ember_ctx.last_run_blocks_browser_session_id = (
+                run_browser_session_id if isinstance(run_browser_session_id, str) and run_browser_session_id else None
+            )
+            # The refusal sentence described the run these pointers used to name.
+            ember_ctx.last_run_binding_unavailable_reason = None
     ember_ctx.last_successful_run_blocks_workflow_run_id = run_id if run_ok and isinstance(run_id, str) else None
     # Watchdog cancels normally count as ok=False; only a coincident total
     # timeout softens to ``None`` to keep the unvalidated WIP rescue open.
@@ -8744,11 +8824,13 @@ def build_test_evidence_packet(
         attempted_block_labels=attempted_labels,
         executed_block_labels=executed_labels,
         run=BuildTestPacketRun(
+            browser_used=_packet_string(data.get("browser")),
             execution_source=data.get("execution_source"),
             loop_inputs=data.get(LOOP_INPUTS_KEY),
             browser_start=data.get("browser_start"),
             workflow_run_id=run_id,
             browser_session_id=_packet_string(data.get("browser_session_id")),
+            browser_family=_packet_string(data.get("browser_family")),
             status=run_status,
             browser=_packet_run_browser(data),
             credits_used=data.get("credits_used"),

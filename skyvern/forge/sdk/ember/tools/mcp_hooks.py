@@ -887,7 +887,7 @@ def _task_v3_pure_schema(schema: dict[str, JsonValue]) -> dict[str, JsonValue]:
 
 
 _ENGINE_FIELD_DESCRIPTION = (
-    f"Omit on a new block: Copilot-authored Browser Task blocks run on the {_TASK_V3_ENGINE} engine and it is "
+    f"Omit on a new block: Browser Task blocks you write run on the {_TASK_V3_ENGINE} engine and it is "
     "filled in. A saved block keeps the engine it has unless the user asks to change it."
 )
 _AGENT_STEP_CHOOSING_ENTRY = f"`agent_step`: {AGENT_STEP_BLOCK_SUMMARY}. See the {AGENT_STEP_KNOWLEDGE_TOPIC} topic."
@@ -3118,7 +3118,7 @@ def _build_skyvern_mcp_overlays(
         ),
         "list_workflow_runs": SchemaOverlay(
             description=(
-                "List the saved runs of the workflow open in this chat, newest first. Copilot chat runs are "
+                "List the saved runs of the workflow open in this chat, newest first. Ember test runs are "
                 "left out, and so are child runs unless include_child_runs=true. Filter by status, e.g. "
                 'status=["terminated"]. Read '
                 "one run's blocks and failure with get_run_results(workflow_run_id=<run_id>)."

@@ -159,7 +159,7 @@ class EmberBrowserLivenessUndetermined(RuntimeError):
     def __init__(self) -> None:
         # Distinct wording on purpose: _is_unrecoverable_browser_session_error reads this text, and
         # an undetermined signal must not count toward aborting the turn as session loss.
-        super().__init__("Browser liveness for this copilot session could not be determined")
+        super().__init__("Browser liveness for this Ember session could not be determined")
 
 
 def _playwright_private_impl(browser_context: object) -> object | None:
@@ -936,7 +936,7 @@ async def _mcp_browser_context_impl(
             session_id=browser_session_id,
             organization_id=ctx.organization_id,
         )
-        raise RuntimeError("Copilot agent context missing api_key")
+        raise RuntimeError("Ember agent context missing api_key")
 
     browser_state: BrowserState | None
     working_page: Page | None = None
@@ -1117,7 +1117,7 @@ async def mcp_browser_context(ctx: AgentContext, *, session_id_override: str | N
         if isinstance(operation, BrowserOperationRejected):
             raise EmberBrowserGenerationRetired(browser_session_id, operation.reason)
         if operation_task is None:
-            raise RuntimeError("A Copilot browser context requires an asyncio task")
+            raise RuntimeError("An Ember browser context requires an asyncio task")
         ctx.admitted_browser_operations.setdefault(browser_session_id, set()).add(operation_task)
         scope_token = _ACTIVE_MCP_BROWSER_CONTEXT.set(
             _ActiveMcpBrowserContext(

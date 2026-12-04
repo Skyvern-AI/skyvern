@@ -191,6 +191,14 @@ class ActionFailure(ActionResult):
         )
 
 
+class ActionNotRun(ActionFailure):
+    """The screen cannot do the action as asked, so it was not run. Its message is the tool result, and the rest of
+    the batch still runs, so every tool call in the turn gets an answer."""
+
+    def __init__(self, exception: Exception) -> None:
+        super().__init__(exception, stop_execution_on_failure=False)
+
+
 # TODO: action is aborted. but action chains need to be continued in forge/agent.agent_step
 # so set success to True for right now.
 class ActionAbort(ActionResult):

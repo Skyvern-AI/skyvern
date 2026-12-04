@@ -285,11 +285,11 @@ async def execution_for_message_channel(
     Resolve an ExecutionChannel for a given message channel.
 
     Prefers the VNC pipeline (remote CDP via VncChannel.browser_session.browser_address) when a
-    VncChannel is registered for this client. Falls back to the in-process Page held by
+    VncChannel is registered under this channel's key. Falls back to the in-process Page held by
     PERSISTENT_SESSIONS_MANAGER, which is what local dev (and any single-process deployment) uses.
     """
 
-    vnc_channel = get_vnc_channel(message_channel.client_id)
+    vnc_channel = get_vnc_channel(message_channel.channel_key)
 
     if vnc_channel is not None:
         async with execution_channel(vnc_channel) as execute:

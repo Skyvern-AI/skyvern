@@ -753,7 +753,9 @@ async def download_file(
                 published = await asyncio.to_thread(_publish_bytes_preserving_existing, data, filename, staging_dir)
                 LOG.info(f"Downloaded file to {published}")
                 return published
-            temp_file = create_named_temporary_file(delete=False, file_name=filename)
+            temp_file = create_named_temporary_file(
+                delete=False, file_name=filename, temp_dir=make_run_temp_directory(prefix=DOWNLOAD_TEMP_DIR_PREFIX)
+            )
             LOG.info(f"Downloaded file to {temp_file.name}")
             temp_file.write(data)
             return temp_file.name
@@ -804,7 +806,7 @@ async def download_file(
                     download_dir_path = Path(output_dir)
                     download_dir_path.mkdir(parents=True, exist_ok=True)
                 else:
-                    download_dir_path = Path(make_temp_directory(prefix="skyvern_downloads_"))
+                    download_dir_path = Path(make_run_temp_directory(prefix=DOWNLOAD_TEMP_DIR_PREFIX))
 
                 download_dir_resolved = download_dir_path.resolve()
                 file_name = _determine_download_filename(filename, response_headers, url)
@@ -1273,6 +1275,7 @@ def dump_download_visibility_inputs(name: str, payload: dict[str, Any]) -> None:
 
 
 RUN_TEMP_NAMESPACE = "runs"
+DOWNLOAD_TEMP_DIR_PREFIX = "skyvern_downloads_"
 
 
 def _is_single_path_component(value: str) -> bool:
@@ -1623,8 +1626,10 @@ def discard_temp_working_dir(path: str | None) -> None:
         shutil.rmtree(path, ignore_errors=True)
 
 
-def create_named_temporary_file(delete: bool = True, file_name: str | None = None) -> tempfile._TemporaryFileWrapper:
-    temp_dir = settings.TEMP_PATH
+def create_named_temporary_file(
+    delete: bool = True, file_name: str | None = None, temp_dir: str | None = None
+) -> tempfile._TemporaryFileWrapper:
+    temp_dir = temp_dir or settings.TEMP_PATH
     create_folder_if_not_exist(temp_dir)
 
     if file_name:

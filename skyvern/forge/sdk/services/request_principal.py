@@ -1,6 +1,6 @@
 import asyncio
 import hashlib
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import StrEnum
@@ -178,6 +178,17 @@ def human_user_id(principal: RequestPrincipal | None, organization_id: str) -> s
     return principal.user_id
 
 
+# API keys, staff impersonation and non-interactive callers never count as an account's owner.
+def interactive_human_user_id(principal: RequestPrincipal | None, organization_id: str) -> str | None:
+    if (
+        principal is None
+        or principal.impersonator_user_id is not None
+        or principal.auth_kind not in INTERACTIVE_HUMAN_AUTH_KINDS
+    ):
+        return None
+    return human_user_id(principal, organization_id)
+
+
 def reject_non_admin_api_key_secret_access(principal: RequestPrincipal | None) -> None:
     if not isinstance(principal, RequestPrincipal):
         return
@@ -219,27 +230,40 @@ async def resolve_api_key_profile_identity(organization_id: str, token_id: str) 
     return profile
 
 
-async def _resolve_bearer_identity(
-    bearer_token: str, organization_id: str, *, bearer_authenticated: bool
+async def resolve_bearer_identity_with_timeout(
+    resolver: Callable[..., Awaitable[BearerIdentityResolution]],
+    bearer_token: str,
+    organization_id: str,
+    *,
+    bearer_authenticated: bool,
 ) -> BearerIdentityResolution:
     try:
         resolution = await asyncio.wait_for(
-            app.AGENT_FUNCTION.resolve_bearer_identity(
-                bearer_token, organization_id, bearer_authenticated=bearer_authenticated
-            ),
+            resolver(bearer_token, organization_id, bearer_authenticated=bearer_authenticated),
             timeout=BEARER_IDENTITY_TIMEOUT_SECONDS,
         )
     except TimeoutError:
         return BearerIdentityResolution(None, BearerIdentityStatus.lookup_timed_out)
     except HTTPException:
         return BearerIdentityResolution(None, BearerIdentityStatus.invalid_bearer)
-    except Exception:  # noqa: BLE001 - identity attribution must never reject an authenticated request.
+    except Exception:
         LOG.warning("Failed to resolve the bearer identity for the request principal", exc_info=True)
         return BearerIdentityResolution(None, BearerIdentityStatus.lookup_failed)
     return (
         resolution
         if isinstance(resolution, BearerIdentityResolution)
         else BearerIdentityResolution(None, BearerIdentityStatus.lookup_failed)
+    )
+
+
+async def _resolve_bearer_identity(
+    bearer_token: str, organization_id: str, *, bearer_authenticated: bool
+) -> BearerIdentityResolution:
+    return await resolve_bearer_identity_with_timeout(
+        app.AGENT_FUNCTION.resolve_bearer_identity,
+        bearer_token,
+        organization_id,
+        bearer_authenticated=bearer_authenticated,
     )
 
 

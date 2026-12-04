@@ -303,7 +303,7 @@ async def _get_current_org_for_token_types(
             if not x_api_key:
                 raise
         else:
-            bearer_token = _extract_bearer_token(authorization)
+            bearer_token = extract_bearer_token(authorization)
             scoped_api_key: _CachedOrganizationAuth | None = None
             if x_api_key:
                 try:
@@ -376,7 +376,7 @@ async def _get_current_org_for_token_types(
         ),
         api_key_profile=api_key_profile,
         api_key_profile_resolved=api_key_profile is not None,
-        bearer_token=_extract_bearer_token(authorization),
+        bearer_token=extract_bearer_token(authorization),
     )
     return validation.organization
 
@@ -459,7 +459,7 @@ async def get_current_org_with_authentication(
     )
 
 
-def _extract_bearer_token(authorization: str | None) -> str | None:
+def extract_bearer_token(authorization: str | None) -> str | None:
     """Return the bearer token, or None for any other scheme.
 
     Self-hosted deployments commonly gate the UI origin with HTTP basic auth, so the browser
@@ -480,7 +480,7 @@ async def authenticate_helper(
     attribution_header: str | None = None,
 ) -> Organization:
     organization = await _authenticate_bearer_organization(authorization, attribution_header)
-    await resolve_request_principal(organization.organization_id, bearer_token=_extract_bearer_token(authorization))
+    await resolve_request_principal(organization.organization_id, bearer_token=extract_bearer_token(authorization))
     return organization
 
 
@@ -488,7 +488,7 @@ async def _authenticate_bearer_organization(
     authorization: str,
     attribution_header: str | None = None,
 ) -> Organization:
-    token = _extract_bearer_token(authorization)
+    token = extract_bearer_token(authorization)
     if not token:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -611,7 +611,7 @@ async def get_current_user_id_or_none(
             is_member = await app.AGENT_FUNCTION.validate_user_organization_membership(
                 user_id=user_id,
                 organization_id=key_org.organization_id,
-                bearer_token=_extract_bearer_token(authorization),
+                bearer_token=extract_bearer_token(authorization),
             )
             if not is_member:
                 LOG.warning(
@@ -642,7 +642,7 @@ async def get_current_user_id_with_authentication(
 
 
 async def authenticate_user_helper(authorization: str) -> str:
-    token = _extract_bearer_token(authorization)
+    token = extract_bearer_token(authorization)
     if not token:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -1085,7 +1085,7 @@ async def get_current_org_cached(
         api_key_token_id=token_id,
         api_key_profile=api_key_profile if not _claims_ui_session(payload) else None,
         api_key_profile_resolved=not _claims_ui_session(payload),
-        bearer_token=_extract_bearer_token(authorization),
+        bearer_token=extract_bearer_token(authorization),
     )
     return organization
 
@@ -1157,7 +1157,7 @@ async def get_current_caller_context(
         )
         apply_request_org_context(organization)
         # Resolved here, not in the gathered task: a context write there would not reach this task.
-        await resolve_request_principal(organization.organization_id, bearer_token=_extract_bearer_token(authorization))
+        await resolve_request_principal(organization.organization_id, bearer_token=extract_bearer_token(authorization))
         return CallerContext(
             organization=organization,
             caller_id=user_id,

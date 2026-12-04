@@ -2069,9 +2069,11 @@ async def _validate_powerbi_workflow_save(
     workflow_permanent_id: str | None = None,
 ) -> None:
     try:
-        powerbi_live = await app.AGENT_FUNCTION.nango_powerbi_catalog_available(
-            organization_id
-        ) or await app.AGENT_FUNCTION.powerbi_native_connections_available(organization_id)
+        powerbi_live = (
+            await app.AGENT_FUNCTION.nango_powerbi_catalog_available(organization_id)
+            or await app.AGENT_FUNCTION.powerbi_native_connections_available(organization_id)
+            or await app.AGENT_FUNCTION.migrated_powerbi_workflow_available(organization_id)
+        )
     except Exception:  # noqa: BLE001 - fail closed when checking nested Power BI workflow sources.
         powerbi_live = False
 
@@ -2089,6 +2091,7 @@ async def _validate_powerbi_workflow_save(
     root_key = workflow_permanent_id
     definitions: dict[str | None, WorkflowDefinition] = {root_key: workflow_definition}
     direct_connection_ids: list[str] = []
+    nango_connection_ids: list[str] = []
     credential_sources: set[str] = set()
 
     async def collect_workflows(definition: WorkflowDefinition, depth: int = 0) -> None:
@@ -2101,6 +2104,9 @@ async def _validate_powerbi_workflow_save(
                 error_code="unsafe_query_input_source",
             )
         direct_connection_ids.extend(block.connection_id for block in powerbi_blocks)
+        nango_connection_ids.extend(
+            block.connection_id for block in powerbi_blocks if block.credential_source == "nango"
+        )
         credential_sources.update(block.credential_source for block in powerbi_blocks)
         if not powerbi_live or depth >= WorkflowTriggerBlock.MAX_TRIGGER_DEPTH:
             return
@@ -2135,7 +2141,9 @@ async def _validate_powerbi_workflow_save(
         )
     try:
         await app.AGENT_FUNCTION.ensure_powerbi_queries_available(
-            organization_id, credential_sources=frozenset(credential_sources)
+            organization_id,
+            credential_sources=frozenset(credential_sources),
+            connection_ids=tuple(dict.fromkeys(nango_connection_ids)),
         )
     except NotImplementedError as exc:
         raise SkyvernHTTPException(
@@ -5159,6 +5167,16 @@ class WorkflowService:
         resolved_workflow_id: str | None = None,
     ) -> Workflow:
         """Resolve the workflow version a new run executes, raising WorkflowNotFound when there is none."""
+        template_authority = None
+        epoch = None
+        if is_template_workflow:
+            template_authority = await app.AGENT_FUNCTION.read_template_workflow_authority_epoch(
+                workflow_permanent_id, resolved_workflow_id, version
+            )
+        else:
+            epoch = await app.AGENT_FUNCTION.read_workflow_authority_epoch(
+                organization.organization_id, workflow_permanent_id
+            )
         if resolved_workflow_id is not None:
             workflow = await app.DATABASE.workflows.get_workflow(
                 workflow_id=resolved_workflow_id,
@@ -5173,6 +5191,9 @@ class WorkflowService:
         if workflow is None:
             LOG.warning(f"Workflow {workflow_permanent_id} not found", workflow_version=version)
             raise WorkflowNotFound(workflow_permanent_id=workflow_permanent_id, version=version)
+        if template_authority is not None:
+            workflow._authority_workflow_id, workflow._authority_workflow_organization_id, epoch = template_authority
+        workflow._authority_epoch = epoch
         return workflow
 
     async def setup_workflow_run(
@@ -14893,7 +14914,9 @@ class WorkflowService:
                     )
 
         if workflow is None:
+            epoch = await app.AGENT_FUNCTION.read_workflow_authority_epoch(organization_id, workflow_permanent_id)
             workflow = await self.get_workflow(workflow_id=workflow_id)
+            workflow._authority_epoch = epoch
         definition_sha256 = workflow_definition_sha256(workflow.workflow_definition)
         if workflow_run_id is None and parent_workflow_run_id is None:
             workflow_run_id = app.AGENT_FUNCTION.generate_root_workflow_run_id(trigger_type)
@@ -14977,6 +15000,7 @@ class WorkflowService:
                     created_by=created_by,
                     requested_by=requested_by,
                     workflow_definition_sha256=definition_sha256,
+                    authority_workflow=workflow,
                     browser_settings=workflow.workflow_definition.browser_settings,
                 )
                 # A block run creates its block-run rows only after setup, so the caller's intent
@@ -15048,6 +15072,7 @@ class WorkflowService:
             created_by=created_by,
             requested_by=requested_by,
             workflow_definition_sha256=definition_sha256,
+            authority_workflow=workflow,
             browser_settings=workflow.workflow_definition.browser_settings,
         )
         if not block_scoped:

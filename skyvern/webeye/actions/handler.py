@@ -225,6 +225,7 @@ from skyvern.webeye.actions.responses import (
     STALE_TARGET_TOOL_RESULT,
     ActionAbort,
     ActionFailure,
+    ActionNotRun,
     ActionResult,
     ActionSuccess,
     StaleActionAbort,
@@ -256,7 +257,7 @@ from skyvern.webeye.cdp_download_interceptor import (
     redacted_exception_origin,
     settle_browser_downloads_for_context,
 )
-from skyvern.webeye.computer_surface import BrowserComputerSurface, ComputerSurface
+from skyvern.webeye.computer_surface import BrowserComputerSurface, ComputerSurface, HeldKeysNotSupported
 from skyvern.webeye.dom_inspection import (
     is_static_listbox_option_snapshot,
     read_static_listbox_option_snapshot,
@@ -385,6 +386,7 @@ _PASTE_TEXT_CLIPBOARD_LOCK = asyncio.Lock()
 
 _MULTI_FIELD_TOTP_OPERATION_TIMEOUT_MS = 2000
 _MULTI_FIELD_TOTP_OPERATION_TIMEOUT_SECONDS = _MULTI_FIELD_TOTP_OPERATION_TIMEOUT_MS / 1000
+_DESKTOP_DRAG_STEPS = 5
 
 FIX_TEL_INPUT_DIGIT_DROP_FLAG = "FIX_TEL_INPUT_DIGIT_DROP"
 COLLAPSE_SELECT_FANOUT_FLAG = "COLLAPSE_SELECT_FANOUT"
@@ -715,7 +717,7 @@ _NON_BROWSER_SURFACE_ACTION_TYPES = _NON_BROWSER_SURFACE_INPUT_TYPES | {
 }
 
 
-def _secret_derived_input(workflow_run_id: str | None, parameter: str, value: str) -> bool:
+def secret_derived_input(workflow_run_id: str | None, parameter: str, value: str) -> bool:
     """Whether typed text came from a run secret: a resolved placeholder, alone or embedded, or a secret or fetched
     code the model typed literally. Uses the unfloored registries, not the redaction set. Fails closed."""
     if value != parameter:
@@ -6907,6 +6909,10 @@ class ActionHandler:
                     tool_result_content = STALE_TARGET_TOOL_RESULT
                 else:
                     tool_result_content = "Tool executed successfully"
+            elif (
+                actions_result and isinstance(actions_result[-1], ActionNotRun) and actions_result[-1].exception_message
+            ):
+                tool_result_content = actions_result[-1].exception_message
             else:
                 tool_result_content = "Tool execution failed"
                 # either actions_result is empty or the last action is a failure
@@ -8103,6 +8109,9 @@ async def handle_click_action(
 
     # Before any page or DOM access: a desktop surface's frame has neither.
     if computer_surface is not None and action.x is not None and action.y is not None:
+        # A desktop's click command carries no held key, so a held-key click there would run as a plain click.
+        if action.held_keys and not isinstance(computer_surface, BrowserComputerSurface):
+            return [ActionNotRun(HeldKeysNotSupported(action.held_keys))]
         await computer_surface.click(action.x, action.y, action.button, action.repeat)
         return [ActionSuccess()]
     dom = DomUtil(scraped_page=scraped_page, page=page)
@@ -9945,7 +9954,7 @@ async def _handle_input_text_action(
         if (
             computer_surface is not None
             and not isinstance(computer_surface, BrowserComputerSurface)
-            and _secret_derived_input(task.workflow_run_id, action.text, cua_text)
+            and secret_derived_input(task.workflow_run_id, action.text, cua_text)
         ):
             refused = ActionFailure(
                 SkyvernException("This surface cannot mask a secret value, so it was not typed."),
@@ -10126,7 +10135,7 @@ async def _handle_input_text_action(
             action=action,
         )
         action.set_has_mini_agent()
-        return await handle_select_option_action(
+        select_results = await handle_select_option_action(
             select_action,
             page,
             scraped_page,
@@ -10134,6 +10143,16 @@ async def _handle_input_text_action(
             step,
             entry_action_type="input_text_converted",
         )
+        if is_secret_value or is_card_secret or secret_derived_input(task.workflow_run_id, action.text, select_text):
+            # The select ran on the resolved plaintext, which results echo into step output and the next prompt.
+            for result in select_results:
+                result.committed_option = result.committed_value = result.followup_message = None
+                if result.exception_message:
+                    # Failure messages may quote the value in a normalized or truncated form, so replace them whole.
+                    result.exception_message = (
+                        f"{result.exception_type or 'Error'}: details hidden because the typed value is a secret."
+                    )
+        return select_results
 
     select_action = SelectOptionAction(
         reasoning=action.reasoning,
@@ -12612,7 +12631,24 @@ async def handle_drag_action(
     computer_surface: ComputerSurface | None = None,
 ) -> list[ActionResult]:
     if computer_surface is not None:
-        await computer_surface.drag(action.start_x, action.start_y, action.path)
+        path = action.path
+        start_x, start_y = action.start_x, action.start_y
+        if (
+            len(path) == 1
+            and start_x is not None
+            and start_y is not None
+            and not isinstance(computer_surface, BrowserComputerSurface)
+        ):
+            # Native toolkits start a drag only after the pointer moves while pressed, so one jump to the end is a click.
+            end_x, end_y = path[0]
+            path = [
+                (
+                    start_x + (end_x - start_x) * i // _DESKTOP_DRAG_STEPS,
+                    start_y + (end_y - start_y) * i // _DESKTOP_DRAG_STEPS,
+                )
+                for i in range(1, _DESKTOP_DRAG_STEPS + 1)
+            ]
+        await computer_surface.drag(start_x, start_y, path)
     else:
         await handler_utils.drag(page, action.start_x, action.start_y, action.path)
     return [ActionSuccess()]
@@ -15423,6 +15459,19 @@ def _terminal_custom_select_failure(
     return action_failure, matched_label
 
 
+def _verified_custom_select_success(verified_label: str | None) -> ActionSuccess:
+    # Without the verified option in its result, a model that cannot read the closed control reopens the dropdown.
+    committed_label = _collapse_select_shadow_field(verified_label)
+    if not committed_label:
+        return ActionSuccess()
+    result = ActionSuccess(committed_option=committed_label, committed_value=committed_label)
+    result.followup_message = (
+        f'The dropdown option "{committed_label}" was selected and verified as the field\'s value. '
+        "Do not reopen this dropdown to select it again; continue with the next part of the goal."
+    )
+    return result
+
+
 def _is_terminal_custom_select_failure(action_result: ActionResult | None) -> bool:
     return (
         isinstance(action_result, ActionFailure)
@@ -16035,7 +16084,9 @@ async def select_from_emerging_elements(
         engine_selection=engine_selection,
     )
     if deterministic_result is not None:
-        action_result, _matched_label = deterministic_result
+        action_result, matched_label = deterministic_result
+        if isinstance(action_result, ActionSuccess):
+            return _verified_custom_select_success(matched_label)
         return action_result
 
     prompt = prompt_engine.load_prompt(
@@ -16207,7 +16258,7 @@ async def select_from_emerging_elements(
         recovery_succeeded=False,
     )
     if verified:
-        return ActionSuccess()
+        return _verified_custom_select_success(requested_value)
 
     recovery_settles: list[_CustomSelectRenderSettle] = []
     recovery_reason = "not_committed"
@@ -16228,7 +16279,7 @@ async def select_from_emerging_elements(
                 recovery_attempted=False,
                 recovery_succeeded=False,
             )
-            return ActionSuccess()
+            return _verified_custom_select_success(requested_value)
         ownership = _custom_select_anchor_ownership(original_anchor)
         if ownership is None:
             raise ValueError("Custom-select recovery ownership is missing")
@@ -16312,7 +16363,7 @@ async def select_from_emerging_elements(
         recovery_succeeded=recovery_committed,
     )
     if recovery_committed and recovery_result is not None:
-        return recovery_result[0]
+        return _verified_custom_select_success(recovered_label)
     return _terminal_custom_select_failure(
         target_value=requested_value or "",
         matched_label=requested_value,

@@ -5501,6 +5501,7 @@ async def _run_ember_turn_impl(
         doc_editor_enabled=chat_request.doc_editor_enabled,
         client_supports_credential_pause=chat_request.supports_credential_pause,
         client_supports_credential_pause_recovery=chat_request.supports_credential_pause_recovery,
+        client_supports_account_question_part=chat_request.supports_account_question_part,
         client_supports_credential_generation=chat_request.supports_credential_generation,
         credential_recovery_armed=chat_request.client_detached,
         credential_recovery_token_digest=credential_recovery_token_digest(
@@ -5555,6 +5556,7 @@ async def _run_ember_turn_impl(
     last_run_seed_id = _run_to_inherit(
         chat_request.workflow_run_id, ctx.proposal_workflow_run_id, safe_prior_user_messages
     )
+    ctx.chat_recorded_test_run_ids = _recorded_run_ids(safe_prior_user_messages)
     repair_origin_binding = await seed_repair_origin_run(ctx, workflow_run_id=last_run_seed_id)
     if (
         ctx.proposal_workflow_run_id is not None
@@ -5564,6 +5566,7 @@ async def _run_ember_turn_impl(
         # Exact candidate ownership wins over the generic latest-final-run fallback even when
         # the run has no retained browser or row details are no longer available.
         ctx.last_run_blocks_workflow_run_id = associated_run_id
+        ctx.last_run_browser_workflow_run_id = associated_run_id
     # The same run, read as the packet a same-turn test would have produced. The route's own
     # rendering of these blocks carries no error code and no failing line. Every message sent from
     # a run page carries that run's id, so this reads the run once it is over — a run that reports
@@ -5603,9 +5606,7 @@ async def _run_ember_turn_impl(
     # different ids and correlation would silently break. Uses a real
     # conditional so the check survives ``python -O``.
     if ctx.turn_id != turn_id:
-        raise RuntimeError(
-            f"CopilotContext.turn_id ({ctx.turn_id!r}) diverged from route-supplied turn_id ({turn_id!r})"
-        )
+        raise RuntimeError(f"EmberContext.turn_id ({ctx.turn_id!r}) diverged from route-supplied turn_id ({turn_id!r})")
     policy_inputs = RequestPolicyGuardrailInputs(
         user_message=chat_request.message,
         workflow_yaml=safe_workflow_yaml,
@@ -5958,6 +5959,7 @@ async def _run_ember_turn_impl(
         mode=eval_mode,
         native_tools=ember_native_tools(
             supports_question_tool=chat_request.supports_question_tool,
+            supports_account_question_part=chat_request.supports_account_question_part,
             supports_account_group_card=chat_request.supports_account_group_card,
             supports_connection_card=chat_request.supports_connection_card,
             supports_single_run_card=chat_request.supports_single_run_card,

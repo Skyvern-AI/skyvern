@@ -14,6 +14,7 @@ from jwt.exceptions import InvalidKeyError, PyJWTError
 
 from skyvern.config import settings
 
+API_KEY_LIFETIME = timedelta(days=365 * 2)
 _API_KEY_LOOKUP_DIGEST_CONTEXT = b"skyvern-api-key-lookup-v1\0"
 
 

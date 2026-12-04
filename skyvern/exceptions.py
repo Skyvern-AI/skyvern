@@ -1021,8 +1021,8 @@ class DisabledFeature(SkyvernException):
 
 
 class UnknownBrowserType(SkyvernException):
-    def __init__(self, browser_type: str) -> None:
-        super().__init__(f"Unknown browser type {browser_type}")
+    def __init__(self) -> None:
+        super().__init__("The selected browser type is unavailable.")
 
 
 class CdpConnectionConfigurationError(SkyvernException):

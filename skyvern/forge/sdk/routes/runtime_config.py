@@ -4,6 +4,7 @@ from pydantic import BaseModel, Field
 
 from skyvern.config import CodeBlockMode, settings
 from skyvern.forge.sdk.routes.routers import base_router, legacy_base_router
+from skyvern.forge.sdk.settings_manager import SettingsManager
 
 BrowserStreamingMode = Literal["cdp", "vnc"]
 _ALLOWED_STREAMING_MODES: set[str] = {"cdp", "vnc"}
@@ -19,6 +20,7 @@ class RuntimeConfig(BaseModel):
         description="Deprecated: the value of EMBER_CODE_BLOCK_MODE, kept for OSS UI v1.0.53 to v1.0.57.",
     )
     code_block_access: bool | None = None
+    workflow_integration_updates_enabled: bool = False
     warnings: list[str] = []
 
 
@@ -46,5 +48,6 @@ async def get_runtime_config() -> RuntimeConfig:
         environment=settings.ENV,
         workflow_copilot_code_block_mode=settings.EMBER_CODE_BLOCK_MODE if expose_oss_code_config else None,
         code_block_access=(settings.CODE_BLOCK_MODE is CodeBlockMode.enabled if expose_oss_code_config else None),
+        workflow_integration_updates_enabled=SettingsManager.get_settings().WORKFLOW_INTEGRATION_UPDATES_ENABLED,
         warnings=warnings,
     )

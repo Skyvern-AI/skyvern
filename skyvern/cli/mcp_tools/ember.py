@@ -348,9 +348,16 @@ def _question_action(item: dict[str, Any], expires_at: str | None, studio: str |
                             "text": choice.get("text"),
                             "recommended": choice.get("recommended", False),
                             **({"detail_prompt": choice["detail_prompt"]} if choice.get("detail_prompt") else {}),
+                            # Picking a choice with an account approves that account, so the answerer must see it.
+                            **({"account": choice["account"]} if choice.get("account") else {}),
                         }
                         for choice in part.get("choices") or []
                         if isinstance(choice, dict)
+                    ]
+                    + [
+                        {"choice_id": account.get("connection_id"), "account": account}
+                        for account in part.get("account_choices") or []
+                        if isinstance(account, dict) and account.get("state") == "active"
                     ],
                 }
                 for part in parts

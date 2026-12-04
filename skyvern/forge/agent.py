@@ -110,6 +110,7 @@ from skyvern.experimentation.wait_utils import get_or_create_wait_config, get_wa
 from skyvern.forge import app
 from skyvern.forge.antibot_evidence import prompt_evidence_str
 from skyvern.forge.async_operations import AgentPhase, AsyncOperationPool
+from skyvern.forge.computer_use_agent import execute_computer_use_agent
 from skyvern.forge.failure_classifier import (
     V3_BLANK_PAGE_REASON_CODE,
     V3_BROWSER_CONNECTION_LOST_REASON_CODE,
@@ -262,6 +263,7 @@ from skyvern.forge.sdk.workflow.models.block import (
     ActionBlock,
     BaseTaskBlock,
     CodeBlock,
+    ComputerUseBlock,
     FileDownloadBlock,
     ValidationBlock,
     _task_block_supports_v3,
@@ -317,6 +319,7 @@ from skyvern.forge.validation_evidence_router import (
 )
 from skyvern.schemas.runs import CUA_ENGINES, ProxyLocation, RunEngine
 from skyvern.schemas.steps import AgentStepOutput
+from skyvern.schemas.workflows import ComputerUseAgentLoop
 from skyvern.services import run_service, service_utils, uploaded_file_service
 from skyvern.services.action_service import get_action_history
 from skyvern.services.error_detection_service import detect_user_defined_errors_for_task
@@ -2756,7 +2759,7 @@ class ForgeAgent:
                         recorded_into.append(str(cell_copy))
                     continue
             local_file_name = file
-            if file.startswith(("s3://", "gs://")):
+            if cell_artifact is not None or file.startswith(("s3://", "gs://")):
                 if cell_artifact is None:
                     if file.startswith("s3://"):
                         file_data = await get_aws_client().download_file(file, log_exception=False)
@@ -3858,7 +3861,7 @@ class ForgeAgent:
             def _kept_after_recording(recorded: list[str], outputs: list[str]) -> list[str]:
                 # What still names a recorded file: its run-directory output, and a session id (never removed). A local
                 # name the rename vacated is excluded no longer, so a later download saved under it is still new.
-                return [*outputs, *(name for name in recorded if name.startswith(("s3://", "gs://")))]
+                return [*outputs, *(name for name in recorded if name.startswith(("s3://", "gs://", "azure://")))]
 
             def _download_lines(files: list[str], outputs: list[str], sizes: dict[str, int]) -> list[str]:
                 cell_copies = {Path(file).parent.name: Path(file) for file in outputs if is_cell_download_copy(file)}
@@ -3872,7 +3875,7 @@ class ForgeAgent:
                     line = downloaded_line(
                         copy.name if copy is not None else Path(file).name,
                         sizes.get(file),
-                        file.startswith(("s3://", "gs://")),
+                        file.startswith(("s3://", "gs://", "azure://")),
                     )
                     if copy is not None:
                         with contextlib.suppress(OSError), copy.open("rb") as payload:
@@ -5529,6 +5532,19 @@ class ForgeAgent:
                     need_call_webhook=True,
                     # A goto-only workflow block never took a final screenshot; the full-page capture costs seconds.
                     need_final_screenshot=task.workflow_run_id is None,
+                    close_browser_on_completion=close_browser_on_completion,
+                    browser_session_id=browser_session_id,
+                )
+                return step, detailed_output, None
+
+            if isinstance(task_block, ComputerUseBlock) and task_block.agent_loop == ComputerUseAgentLoop.vendor_sdk:
+                # The whole task runs in the vendor's SDK loop; no next step, so neither retry nor recursion re-enters.
+                step, task = await execute_computer_use_agent(
+                    self,
+                    task=task,
+                    step=step,
+                    max_steps=max_steps_per_run,
+                    api_key=api_key,
                     close_browser_on_completion=close_browser_on_completion,
                     browser_session_id=browser_session_id,
                 )

@@ -113,7 +113,7 @@ CONNECTED_ACCOUNT_CONDITION_MARK = "x-skyvern-connected-account-when"
 CONNECTED_ACCOUNT_ACTS_MARK = "x-skyvern-connected-account-acts"
 
 
-def _connected_account_field(*, acts: bool = False, **condition: str) -> dict[str, Any]:
+def _connected_account_field(*, acts: bool = False, **condition: str | tuple[str, ...]) -> dict[str, Any]:
     extra: dict[str, Any] = {CONNECTED_ACCOUNT_SCHEMA_MARK: True}
     if condition:
         extra[CONNECTED_ACCOUNT_CONDITION_MARK] = condition
@@ -588,6 +588,13 @@ class BlockType(StrEnum):
     AGENT_STEP = "agent_step"
     INTEGRATION_ACTION = "integration_action"
     COMPUTER_USE = "computer_use"
+
+
+class ComputerUseAgentLoop(StrEnum):
+    """Which loop a computer_use block runs: today's step loop, or the computer-use vendor's own SDK loop."""
+
+    task_v1 = "task_v1"
+    vendor_sdk = "vendor_sdk"
 
 
 class AIFallbackMode(StrEnum):
@@ -1268,15 +1275,15 @@ class CodeBlockYAML(BlockYAML):
     )
     user_owned_goal: bool | None = Field(
         default=None,
-        description="True when a person wrote this block's Goal, so copilot regenerations keep their text. Set by the editor or the workflow API; a value the copilot submits is ignored in favour of the stored one",
+        description="True when a person wrote this block's Goal, so Ember regenerations keep their text. Set by the editor or the workflow API; a value Ember submits is ignored in favour of the stored one",
     )
     goal_needs_regeneration: bool | None = Field(
         default=None,
-        description="True when a person edited the Goal and the code has not been rebuilt from it yet. Set by the editor or the workflow API; a value the copilot submits is ignored in favour of the stored one",
+        description="True when a person edited the Goal and the code has not been rebuilt from it yet. Set by the editor or the workflow API; a value Ember submits is ignored in favour of the stored one",
     )
     code_edited_by_hand: bool | None = Field(
         default=None,
-        description="True when a person edited this block's code in the editor's code field since the Goal was last confirmed, so the Goal may no longer describe the code. Set by the editor; a value the copilot submits is ignored in favour of the stored one",
+        description="True when a person edited this block's code in the editor's code field since the Goal was last confirmed, so the Goal may no longer describe the code. Set by the editor; a value Ember submits is ignored in favour of the stored one",
     )
 
     @model_validator(mode="before")
@@ -1396,7 +1403,7 @@ class SendEmailBlockYAML(BlockYAML):
     custom_smtp_port: int | None = Field(default=None, ge=1, le=65535)
     custom_smtp_username: str | None = None
     custom_smtp_password: str | None = None
-    sender: str = Field(default="", description="From address. Required unless transport is 'gmail'.")
+    sender: str = Field(default="", description="From address. Required for SMTP.")
     recipients: list[str]
     subject: str
     body: str
@@ -1404,14 +1411,14 @@ class SendEmailBlockYAML(BlockYAML):
     file_attachments: list[str] | None = None
     transport: EmailTransport | None = Field(
         default=None,
-        description="How the email is sent. Omit for SMTP. 'gmail' sends from the connected Google account named "
-        "by credential_id; sender and the SMTP settings are then unused.",
+        description="How the email is sent. Omit for SMTP. Connected email transports use credential_id "
+        "and do not use sender or SMTP settings.",
     )
     credential_id: str | None = Field(
         default=None,
-        description="ID of a connected Google account that has send permission. Used only with transport 'gmail'.",
+        description="ID of a connected account with send permission.",
         json_schema_extra=_connected_account_field(
-            acts=True, transport=EmailTransport.GMAIL.value, credential_source="native"
+            acts=True, transport=(EmailTransport.GMAIL.value, EmailTransport.OUTLOOK.value), credential_source="native"
         ),
     )
     credential_source: Literal["native", "nango"] = Field(
@@ -1436,14 +1443,14 @@ class SendEmailBlockYAML(BlockYAML):
             raise ValueError("credential_source 'nango' is only supported with the gmail transport")
         if self.credential_source == "nango" and self.reply_to_message_id is not None:
             raise ValueError("reply_to_message_id is not supported with credential_source 'nango'")
-        if self.transport == EmailTransport.GMAIL:
+        if self.transport in (EmailTransport.GMAIL, EmailTransport.OUTLOOK):
             custom_smtp_text = (self.custom_smtp_host, self.custom_smtp_username, self.custom_smtp_password)
             if self.custom_smtp_port is not None or any(value and value.strip() for value in custom_smtp_text):
-                raise ValueError("custom SMTP settings cannot be combined with the gmail transport")
+                raise ValueError(f"custom SMTP settings cannot be combined with the {self.transport} transport")
         elif "sender" not in self.model_fields_set:
             raise ValueError("sender is required unless the transport is gmail")
         elif any(entry.strip() for entry in (*self.cc, *self.bcc)):
-            raise ValueError("cc and bcc are only supported with the gmail transport")
+            raise ValueError("cc and bcc are only supported with connected email transports")
         return self
 
 
@@ -1537,6 +1544,7 @@ class ComputerUseBlockYAML(BlockYAML):
 
     navigation_goal: str
     engine: RunEngine = RunEngine.anthropic_cua
+    agent_loop: ComputerUseAgentLoop = ComputerUseAgentLoop.task_v1
     max_retries: int = 0
     max_steps_per_run: int | None = Field(default=None, description=MAX_STEPS_PER_RUN_DESCRIPTION)
     parameter_keys: list[str] | None = None
@@ -1549,6 +1557,14 @@ class ComputerUseBlockYAML(BlockYAML):
         if engine not in CUA_ENGINES:
             raise ValueError(f"A computer_use block needs a computer-use engine, not {engine}")
         return engine
+
+    @model_validator(mode="after")
+    def _vendor_sdk_engine(self) -> "ComputerUseBlockYAML":
+        if self.agent_loop == ComputerUseAgentLoop.vendor_sdk and self.engine != RunEngine.anthropic_cua:
+            raise ValueError(
+                f"agent_loop vendor_sdk has no adapter for engine {self.engine} yet; use engine anthropic-cua"
+            )
+        return self
 
 
 class ExtractionBlockYAML(BlockYAML):
@@ -2216,7 +2232,7 @@ class WorkflowDefinitionYAML(BaseModel):
     workflow_system_prompt: str | None = None
     completion_contract: dict[str, Any] | None = Field(
         default=None,
-        description="Copilot-managed: what a run of this workflow must produce, graded at run finalization. Derived from the request when a workflow is accepted; not intended to be authored by hand.",
+        description="Ember-managed: what a run of this workflow must produce, graded at run finalization. Derived from the request when a workflow is accepted; not intended to be authored by hand.",
     )
     browser_settings: BrowserSettings | None = Field(
         default=None,

@@ -40,6 +40,10 @@ class _MarkedField:
     acts: bool
 
 
+def _matches_condition(actual: Any, expected: Any) -> bool:
+    return actual in expected if isinstance(expected, (list, tuple)) else actual == expected
+
+
 def _marked_fields(model: type[BaseModel]) -> tuple[_MarkedField, ...]:
     marked: list[_MarkedField] = []
     for name, info in model.model_fields.items():
@@ -80,7 +84,9 @@ def settable_connected_account_fields(
         field.name
         for field in _marked_fields(model)
         if (field.acts or not acting_only)
-        and all(key in settable or default == value for key, (value, default) in field.condition.items())
+        and all(
+            key in settable or _matches_condition(default, value) for key, (value, default) in field.condition.items()
+        )
     )
 
 
@@ -102,7 +108,7 @@ def connected_account_fields(block: Mapping[str, Any], *, acting_only: bool = Fa
         field.name
         for field in _connected_account_fields().get(str(block.get("block_type")), ())
         if (field.acts or acts or not acting_only)
-        and all(block.get(key, default) == value for key, (value, default) in field.condition.items())
+        and all(_matches_condition(block.get(key, default), value) for key, (value, default) in field.condition.items())
     )
 
 

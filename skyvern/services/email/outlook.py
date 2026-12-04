@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import re
 from collections.abc import Collection
 from dataclasses import dataclass
@@ -10,6 +11,15 @@ from urllib.parse import quote, urlparse
 import httpx
 import structlog
 
+from skyvern.schemas.emails import GmailSendErrorCode, GmailSendOutcome
+from skyvern.services.email.gmail import GmailSendResult
+from skyvern.services.email.response_limits import (
+    EMAIL_MAX_RESPONSE_BYTES,
+    EMAIL_MAX_RETAINED_BODY_BYTES,
+    ResponseTooLargeError,
+    body_bytes,
+    get_capped,
+)
 from skyvern.services.email.types import EmailAttachment, EmailMessage
 from skyvern.utils.email_validation import SAFE_EMAIL_ADDRESS_PATTERN
 
@@ -69,6 +79,42 @@ class OutlookAPIError(RuntimeError):
         self.message = message
 
 
+async def send_raw_message(
+    access_token: str, mime_bytes: bytes, client: httpx.AsyncClient | None = None
+) -> GmailSendResult:
+    async def post(client_: httpx.AsyncClient) -> httpx.Response:
+        return await client_.post(
+            f"{GRAPH_API_BASE}/me/sendMail",
+            content=base64.b64encode(mime_bytes),
+            headers={"Authorization": f"Bearer {access_token}", "Content-Type": "text/plain"},
+            timeout=120.0,
+        )
+
+    try:
+        if client is not None:
+            response = await post(client)
+        else:
+            async with httpx.AsyncClient() as owned_client:
+                response = await post(owned_client)
+    except httpx.HTTPError:
+        return GmailSendResult(GmailSendOutcome.UNKNOWN, error_code=GmailSendErrorCode.OUTCOME_UNKNOWN)
+    if response.status_code == 202:
+        return GmailSendResult(GmailSendOutcome.ACCEPTED)
+    errors = {
+        400: GmailSendErrorCode.PROVIDER_REJECTED,
+        401: GmailSendErrorCode.RECONNECT,
+        403: GmailSendErrorCode.RECONNECT,
+        413: GmailSendErrorCode.ATTACHMENT_TOO_LARGE,
+        429: GmailSendErrorCode.RATE_LIMITED,
+    }
+    error = errors.get(response.status_code)
+    return GmailSendResult(
+        GmailSendOutcome.FAILED if error else GmailSendOutcome.UNKNOWN,
+        error_code=error or GmailSendErrorCode.OUTCOME_UNKNOWN,
+        provider_status=response.status_code,
+    )
+
+
 def _compute_backoff(attempt: int, retry_after: str | None) -> float:
     if retry_after:
         value = retry_after.strip()
@@ -102,11 +148,14 @@ async def _get_json(
             headers = {"Authorization": f"Bearer {access_token}", "Accept": "application/json"}
             if prefer:
                 headers["Prefer"] = ", ".join(prefer)
-            response = await client.get(
-                url,
-                params=params,
-                headers=headers,
-            )
+            response = await get_capped(client, url, params=params, headers=headers, max_bytes=EMAIL_MAX_RESPONSE_BYTES)
+        except ResponseTooLargeError:
+            raise OutlookAPIError(
+                status=413,
+                code="response_too_large",
+                message="Microsoft Graph response exceeded the read size limit; lower max_results or narrow "
+                "the sender, subject or date filters",
+            ) from None
         except (httpx.TransportError, httpx.TimeoutException) as exc:
             if attempt == _MAX_ATTEMPTS:
                 raise OutlookAPIError(
@@ -942,6 +991,7 @@ async def list_folder_messages(
         request_url: str | None = f"{GRAPH_API_BASE}/me/mailFolders/{quote(folder_id, safe='')}/messages"
         request_params: dict[str, Any] | None = params
         truncated = False
+        retained_body_bytes = 0
 
         while request_url and len(messages) < max_results_clamped:
             payload = await _get_json(client_, request_url, access_token=access_token, params=request_params)
@@ -974,6 +1024,14 @@ async def list_folder_messages(
                         attachment_list_error = exc.code or "attachment_list_failed"
                 message = _message_from_graph(item, item_attachments, include_body=include_body)
                 if message:
+                    retained_body_bytes += body_bytes(message)
+                    if retained_body_bytes > EMAIL_MAX_RETAINED_BODY_BYTES:
+                        raise OutlookAPIError(
+                            status=413,
+                            code="inbox_too_large",
+                            message="The matching emails are too large to read together; lower max_results or "
+                            "narrow the sender, subject or date filters",
+                        )
                     message.attachment_list_error = attachment_list_error
                     messages.append(message)
                 if len(messages) >= max_results_clamped:

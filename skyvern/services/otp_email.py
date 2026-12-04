@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 
 MAX_SEEN_EMAIL_MESSAGE_IDS = 500
 MAX_HYDRATION_FAILURE_WITHHOLDS = 2
+SEO_PERSONAL_MAILBOX_REASON = "This SEO run can read codes only from a shared mailbox; choose a shared account."
 _HYDRATION_FAILURE_COUNTS_STATE_KEY = "gmail_hydration_failure_counts"
 
 
@@ -71,6 +72,8 @@ class EmailOTPSourceContext:
     label: str | None = None
     # Set by a source whose access changed after the run started, so only a new run can read that inbox.
     rerun_required: bool = False
+    # Set by a source that applies to this step but holds no permission to read any inbox for it.
+    permission_missing: bool = False
     provider_state: dict[str, dict] = field(default_factory=dict)
 
     def has_seen_message(self, credential_id: str, message_id: str) -> bool:
@@ -99,6 +102,7 @@ class EmailOTPVerificationContext:
     """Whole-poll cache: one EmailOTPSourceContext per source name."""
 
     per_source: dict[str, EmailOTPSourceContext] = field(default_factory=dict)
+    gmail_restriction_reason: str | None = None
     # Types seen but rejected for not matching the caller's expected_otp_type. A rejected
     # message is never persisted, so this is the only surviving record that a wrong-verb
     # caller waited out its budget while the other kind of OTP was sitting in the inbox.

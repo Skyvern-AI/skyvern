@@ -135,6 +135,7 @@ from skyvern.forge.sdk.workflow.credential_selection import clear_credential_sel
 from skyvern.forge.sdk.workflow.models.parameter import WorkflowParameter
 from skyvern.forge.sdk.workflow.models.workflow import (
     MIXED_RUN_DEFINITION_DIGEST,
+    Workflow,
     WorkflowDefinition,
     WorkflowRun,
     WorkflowRunOutputParameter,
@@ -1237,6 +1238,7 @@ class WorkflowRunsRepository(BaseRepository):
         requested_by: str | None = None,
         workflow_definition_sha256: str | None = None,
         browser_settings: BrowserSettings | None = None,
+        authority_workflow: Workflow | None = None,
     ) -> WorkflowRun:
         async with self.Session() as session:
             kwargs: dict[str, Any] = {}
@@ -1336,6 +1338,8 @@ class WorkflowRunsRepository(BaseRepository):
             # The flush already holds what a post-commit refresh would reread: Python defaults are set at flush and
             # any server default returns through the INSERT. Only a trigger could differ; add a refresh if one lands.
             await session.flush()
+            if authority_workflow is not None:
+                await app.AGENT_FUNCTION.capture_workflow_run_authority(session, workflow_run, authority_workflow)
             if otp_request_id is not None and parent_workflow_run_id is None:
                 try:
                     session.add(

@@ -2107,7 +2107,7 @@ def _build_navigate_statement(
 def _build_gmail_send_email_statement(block: dict[str, Any]) -> cst.SimpleStatementLine:
     # Only the label and the connection are emitted: the cached call is logged, and the helper reads the
     # recipients, subject and body from the workflow definition by label.
-    fields: list[tuple[str, Any]] = [("transport", "gmail")]
+    fields: list[tuple[str, Any]] = [("transport", block["transport"])]
     if block.get("credential_id"):
         fields.append(("credential_id", block["credential_id"]))
     args = [
@@ -2142,7 +2142,7 @@ def _build_gmail_send_email_statement(block: dict[str, Any]) -> cst.SimpleStatem
 
 def _build_send_email_statement(block: dict[str, Any]) -> cst.SimpleStatementLine:
     """Build a skyvern.send_email statement."""
-    if block.get("transport") == "gmail":
+    if block.get("transport") in ("gmail", "outlook"):
         return _build_gmail_send_email_statement(block)
     args = [
         cst.Arg(

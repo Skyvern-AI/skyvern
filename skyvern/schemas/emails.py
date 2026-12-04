@@ -13,6 +13,7 @@ class EmailBodyFormat(StrEnum):
 class EmailTransport(StrEnum):
     SMTP = "smtp"
     GMAIL = "gmail"
+    OUTLOOK = "outlook"
 
 
 class GmailHopRefusal(StrEnum):
@@ -24,6 +25,7 @@ class GmailHopRefusal(StrEnum):
     resave_required = "resave_required"
     owner_unconfirmed = "owner_unconfirmed"
     ember_test_run = "copilot_test_run"
+    organize_unavailable = "organize_unavailable"
 
 
 # Shared by the inbox and send blocks, which word the rest of their refusal differently.

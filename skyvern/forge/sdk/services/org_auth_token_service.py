@@ -13,7 +13,6 @@ from skyvern.forge.sdk.db.repositories.organizations import OrganizationsReposit
 from skyvern.forge.sdk.schemas.organizations import OrganizationAuthToken, OrganizationAuthTokenType
 
 LOG = structlog.get_logger()
-API_KEY_LIFETIME = timedelta(days=365 * 2)
 
 
 def _ui_session_expiration(token: OrganizationAuthToken, org_id: str) -> int | None:
@@ -64,7 +63,7 @@ async def create_org_api_token(org_id: str) -> OrganizationAuthToken:
     # [START create_org_api_token]
     api_key = security.create_access_token(
         org_id,
-        expires_delta=API_KEY_LIFETIME,
+        expires_delta=security.API_KEY_LIFETIME,
     )
     # generate OrganizationAutoToken
     org_auth_token = await app.DATABASE.organizations.create_org_auth_token(

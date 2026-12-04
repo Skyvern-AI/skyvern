@@ -975,7 +975,7 @@ class BrowserContextFactory:
         try:
             creator = cls._creators.get(browser_type)
             if not creator:
-                raise UnknownBrowserType(browser_type)
+                raise UnknownBrowserType()
             local_storage = None
             if (
                 requested_profile_id

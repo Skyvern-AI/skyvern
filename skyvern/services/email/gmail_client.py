@@ -14,6 +14,7 @@ from skyvern.forge.sdk.integrations.google.client import (
     is_rate_limit_refusal,
 )
 from skyvern.forge.sdk.integrations.http import compute_backoff
+from skyvern.services.email.response_limits import EMAIL_MAX_RESPONSE_BYTES, ResponseTooLargeError, get_capped
 
 GMAIL_API_BASE = "https://gmail.googleapis.com/gmail/v1"
 GMAIL_RATE_LIMIT_REASONS = RATE_LIMIT_REASONS
@@ -36,15 +37,23 @@ async def get_json(
     *,
     access_token: str,
     params: dict[str, Any] | None = None,
+    max_response_bytes: int | None = EMAIL_MAX_RESPONSE_BYTES,
 ) -> dict[str, Any]:
     response: httpx.Response | None = None
     for attempt in range(1, _MAX_ATTEMPTS + 1):
         try:
-            response = await client.get(
+            response = await get_capped(
+                client,
                 url,
                 params=params,
                 headers={"Authorization": f"Bearer {access_token}", "Accept": "application/json"},
+                max_bytes=max_response_bytes,
             )
+        except ResponseTooLargeError:
+            # The code callers already treat as one skippable message, never a reason to retry.
+            raise GmailAPIError(
+                status=413, code="message_too_large", message="Gmail response exceeded the read size limit"
+            ) from None
         except (httpx.TransportError, httpx.TimeoutException) as exc:
             if attempt == _MAX_ATTEMPTS:
                 raise GmailAPIError(

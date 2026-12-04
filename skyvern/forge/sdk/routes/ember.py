@@ -5662,6 +5662,14 @@ async def ember_demonstration_control(
         demonstration,
         "cancel" if control_request.action in {"stop", "cancel"} else "steer",
     )
+    if control_request.action == "fill_credential" and control_request.credential_id:
+        # The recorder fills under the starter's request context, so the sender's own credential use is checked here.
+        try:
+            await app.AGENT_FUNCTION.enforce_credential_use(
+                organization.organization_id, control_request.credential_id, principal=get_request_principal()
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You can't use this login") from exc
     try:
         seq = await append_demonstration_control(
             cache,

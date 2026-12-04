@@ -1,0 +1,83 @@
+syntax = "proto3";
+
+package skyvern.file_transfer.v1;
+
+service FileTransfer {
+  rpc Upload(stream UploadRequest) returns (UploadResponse);
+  rpc Download(DownloadRequest) returns (stream DownloadResponse);
+}
+
+message Connection {
+  string host = 1;
+  uint32 port = 2;
+  string username = 3;
+  string password = 4;
+  string private_key = 5;
+  string private_key_passphrase = 6;
+  string host_key = 7;
+  uint32 connect_timeout_seconds = 8;
+}
+
+message UploadStart {
+  Connection connection = 1;
+  string file_name = 2;
+  string remote_path = 3;
+  uint64 file_size = 4;
+  uint64 max_bytes = 5;
+  double timeout_seconds = 6;
+}
+
+message TransferChunk {
+  uint32 sequence = 1;
+  bytes data = 2;
+}
+
+message TransferEnd {
+  uint32 chunk_count = 1;
+  uint64 total_bytes = 2;
+  bytes sha256 = 3;
+}
+
+message UploadRequest {
+  oneof message {
+    UploadStart start = 1;
+    TransferChunk chunk = 2;
+    TransferEnd end = 3;
+  }
+}
+
+message TransferError {
+  string code = 1;
+  uint64 bytes_transferred = 2;
+}
+
+message UploadResult {
+  string remote_target = 1;
+}
+
+message UploadResponse {
+  oneof message {
+    UploadResult result = 1;
+    TransferError error = 2;
+  }
+}
+
+message DownloadRequest {
+  Connection connection = 1;
+  string remote_path = 2;
+  uint64 max_bytes = 3;
+  double timeout_seconds = 4;
+}
+
+message DownloadStart {
+  string file_name = 1;
+}
+
+message DownloadResponse {
+  oneof message {
+    DownloadStart start = 1;
+    TransferChunk chunk = 2;
+    TransferEnd end = 3;
+    TransferError error = 4;
+  }
+}

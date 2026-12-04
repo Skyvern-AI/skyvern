@@ -643,6 +643,9 @@ class EmberChatRequest(BaseModel):
     supports_connection_card: bool = Field(
         False, description="The client can display the account connection card for an integration list entry."
     )
+    supports_account_question_part: bool = Field(
+        False, description="The client can display and answer an ask_user part that picks a connected account."
+    )
     supports_demonstration_offer: bool = Field(
         False, description="The client can display the demonstration offer card and start a demonstration from it."
     )

@@ -665,6 +665,7 @@ class Skyvern(AsyncSkyvern):
         extensions: list[Extensions] | None = None,
         browser_profile_id: str | None = None,
         browser_type: PersistentBrowserType | None = None,
+        generate_browser_profile: bool = False,
     ) -> SkyvernBrowser:
         """Launch a new cloud-hosted browser session.
 
@@ -678,6 +679,8 @@ class Skyvern(AsyncSkyvern):
             extensions: Browser extensions to install in the session.
             browser_profile_id: Browser profile ID to load into the session.
             browser_type: Browser engine for the session (msedge, chrome, or stealth-chromium).
+            generate_browser_profile: Save the session's browser state when it ends, so a browser profile can be
+                created from the session.
 
         Returns:
             SkyvernBrowser: A browser instance connected to the new cloud session.
@@ -693,6 +696,8 @@ class Skyvern(AsyncSkyvern):
             create_kwargs["browser_profile_id"] = browser_profile_id
         if browser_type is not None:
             create_kwargs["browser_type"] = browser_type
+        if generate_browser_profile:
+            create_kwargs["generate_browser_profile"] = True
         browser_session = await self.create_browser_session(**create_kwargs)
         if self._environment == SkyvernEnvironment.CLOUD:
             LOG.info(

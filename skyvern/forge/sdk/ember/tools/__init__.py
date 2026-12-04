@@ -615,7 +615,7 @@ async def edit_block_and_run_tool(
     Pass current non-secret values for runtime workflow parameters in ``parameters``. For a raw
     secret value (for example, a password), do NOT pass an inline value; do not build or run with the raw value.
 
-    `reuse_outputs_from_run_id` names a finished run of this workflow, including an earlier Copilot test run.
+    `reuse_outputs_from_run_id` names a finished run of this workflow, including an earlier Ember test run.
     For this call only, its recorded block outputs are the first source for the outputs of blocks this
     test does not run, under the same checks as any reused output: unchanged upstream blocks, equal
     inputs and execution settings. The result's `reused_block_outputs` lists each output used and its
@@ -1125,8 +1125,8 @@ async def ask_user_tool(ctx: ToolContext[EmberContext], parts: list[QuestionInpu
     needs a detail they did not give, ask for that detail. When something only the user can supply is
     still missing, including a part they skipped or left unanswered, ask for it again with this tool,
     offering choices when there are only a few possible answers, rather than listing it in your reply.
-    Use request_credential for credentials; an ordinary answer does not change existing action or
-    credential permissions.
+    Use request_credential for saved logins. Text the user types counts as their own words, as a chat
+    message does.
 
     When you already prefer one choice, set `recommended` on it; the card lists it first and tags
     it. The card always ends the choices with its own "Other" that takes a typed answer, so never
@@ -1616,7 +1616,7 @@ async def run_blocks_tool(
     `new_exit` receipt says whether that happened or why no different exit
     was available, in which case nothing runs.
 
-    `reuse_outputs_from_run_id` names a finished run of this workflow, including an earlier Copilot test run.
+    `reuse_outputs_from_run_id` names a finished run of this workflow, including an earlier Ember test run.
     For this call only, its recorded block outputs are the first source for the outputs of blocks this
     test does not run, under the same checks as any reused output: unchanged upstream blocks, equal
     inputs and execution settings. The result's `reused_block_outputs` lists each output used and its
@@ -1708,6 +1708,12 @@ async def test_workflow_from_blank_browser_tool(
     By default the test stops when a loop iteration ends on a failed block and returns that failure.
     Set `run_every_loop_iteration` true to run every iteration, as a saved run would. A loop runs its
     items one after another in the run's one browser, within the run's time limit.
+
+    The result's browser says whether the test used a Skyvern-run browser or a hosted browser from an outside
+    provider; browser_family is the stored family ("not_recorded" when none was recorded). A saved run started
+    without a browser session can use a different kind of browser; a pass in one is not evidence for a run in
+    another, and the same family can still differ in proxy and profile. get_run_results shows the latest
+    non-test run's browser. Never name a vendor or family to the user.
     """
     ember_ctx = ctx.context
     await await_pending_credential_pause(ember_ctx)
@@ -1745,13 +1751,20 @@ If workflow_run_id is omitted, fetches the run this chat carries: its last
 successful test run, else the last run it tested or was opened about. When
 it carries none, fetches the most recently created finished run
 ({join_phrases([status.value for status in _FINAL_RUN_STATUSES], "or")}) that is not a
-Copilot test run. selected_by says which of these happened ("carried_from_chat",
+Ember test run. selected_by says which of these happened ("carried_from_chat",
 "latest_for_workflow", or "explicit" when workflow_run_id was passed), and
 created_at and trigger_type describe the returned run.
 newer_finished_runs lists finished runs of this workflow created after the
-returned run, excluding Copilot test runs, newest first; it
+returned run, excluding Ember test runs, newest first; it
 holds at most {_NEWER_FINISHED_RUNS_LIMIT}, so more may exist. When that lookup fails the result has
 newer_finished_runs_unavailable instead, so a missing list is not "none".
+The returned run and each newer_finished_runs entry start with browser, a plain statement of whether that run
+used a Skyvern-run browser or a hosted browser from an outside provider, and how that compares with this chat's
+recorded build tests; browser_family is the stored family ("not_recorded" when none was recorded). Copilot
+tests and saved runs started without a browser session can use different browsers. A pass in one kind of
+browser is not evidence for a run in another, and the same browser_family does not mean the same browser: proxy
+and profile can still differ. With no workflow_run_id and no carried run, the result is the latest non-test run,
+with its browser. Toward the user, use the wording in browser; never name a vendor or family.
 execution_source with source_kind run_version describes the saved version the run executed, which may
 differ from the current draft (current_draft_code_matches compares each code block); disposition
 unavailable means that version cannot be proven, so no executed source is given."""
@@ -1911,7 +1924,7 @@ async def update_and_run_blocks_tool(
     page read) for the page that block acts on.
     For authored code blocks, include `code_artifact_metadata`.
 
-    `reuse_outputs_from_run_id` names a finished run of this workflow, including an earlier Copilot test run.
+    `reuse_outputs_from_run_id` names a finished run of this workflow, including an earlier Ember test run.
     For this call only, its recorded block outputs are the first source for the outputs of blocks this
     test does not run, under the same checks as any reused output: unchanged upstream blocks, equal
     inputs and execution settings. The result's `reused_block_outputs` lists each output used and its
@@ -2826,10 +2839,30 @@ _LIST_INTEGRATIONS_RUN_GUIDANCE = (
 )
 
 
+_ASK_USER_CREDENTIAL_SENTENCE = "Use request_credential for saved logins."
+_ASK_USER_ACCOUNT_PART_DESCRIPTION = (
+    " A part with `account_provider` and no choices shows the organization's connected accounts of that provider."
+    " Picking one approves that account for this chat if it is still active; the part's result carries the picked"
+    " `choice` with its `connection_id`. A picked ordinary choice approves a connected account for this chat only"
+    " when you set that account's `connection_id` on the choice; the card shows that account on the choice, and a"
+    " label alone approves nothing."
+)
+
+
+def _without_account_part(schema: dict[str, Any]) -> dict[str, Any]:
+    schema = copy.deepcopy(schema)
+    for name, field in (("QuestionInput", "account_provider"), ("QuestionChoiceInput", "connection_id")):
+        model = schema["$defs"][name]
+        model["properties"].pop(field, None)
+        model["required"] = [required for required in model.get("required", []) if required != field]
+    return schema
+
+
 def ember_native_tools(
     *,
     supports_question_tool: bool,
     browser_code_available: bool,
+    supports_account_question_part: bool = False,
     authoring_capability: AuthoringCapability | BlockAuthoringPolicy | str | None = None,
     run_tools_available: bool,
     supports_account_group_card: bool = False,
@@ -2873,6 +2906,15 @@ def ember_native_tools(
         if tool.name == REPLY_TOOL_NAME:
             tools.append(tool)
             continue
+        if tool.name == ask_user_tool.name and supports_account_question_part:
+            tool = dataclasses.replace(
+                tool,
+                description=tool.description.replace(
+                    _ASK_USER_CREDENTIAL_SENTENCE, _ASK_USER_CREDENTIAL_SENTENCE + _ASK_USER_ACCOUNT_PART_DESCRIPTION
+                ),
+            )
+        elif tool.name == ask_user_tool.name:
+            tool = dataclasses.replace(tool, params_json_schema=_without_account_part(tool.params_json_schema))
         if tool.name == BROWSER_CODE_TOOL_NAME:
             tool = dataclasses.replace(
                 tool, description=render_browser_code_description(browser_pattern_accepting_calls)

@@ -61,6 +61,7 @@ from skyvern.forge.sdk.db.id import (
     generate_org_id,
     generate_organization_auth_token_id,
     generate_organization_bitwarden_collection_id,
+    generate_outlook_send_dispatch_id,
     generate_output_parameter_id,
     generate_persistent_browser_session_id,
     generate_phone_number_id,
@@ -2800,6 +2801,28 @@ class GmailSendDispatchModel(Base):
         onupdate=datetime.datetime.utcnow,
         nullable=False,
     )
+
+
+class OutlookSendDispatchModel(Base):
+    __tablename__ = "outlook_send_dispatches"
+    __table_args__ = (
+        UniqueConstraint("workflow_run_id", "execution_key", name="uq_outlook_send_dispatches_execution"),
+        CheckConstraint(
+            "status IN ('dispatching', 'accepted', 'failed', 'unknown')", name="ck_outlook_send_dispatches_status"
+        ),
+    )
+
+    outlook_send_dispatch_id = Column(String, primary_key=True, default=generate_outlook_send_dispatch_id)
+    organization_id = Column(String, nullable=False)
+    workflow_run_id = Column(String, nullable=False)
+    execution_key = Column(String, nullable=False)
+    block_label = Column(String, nullable=False)
+    credential_id = Column(String, nullable=False)
+    status = Column(String, nullable=False, default="dispatching")
+    error_code = Column(String, nullable=True)
+    provider_status = Column(Integer, nullable=True)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
+    modified_at = Column(DateTime, default=datetime.datetime.utcnow, onupdate=datetime.datetime.utcnow, nullable=False)
 
 
 class MicrosoftOAuthCredentialModel(Base):

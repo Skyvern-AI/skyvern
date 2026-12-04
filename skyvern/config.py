@@ -257,6 +257,8 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("EMBER_EVAL_AUTH_FIXTURE_ENABLED", "COPILOT_EVAL_AUTH_FIXTURE_ENABLED"),
     )
     BROWSER_STREAMING_MODE: str = "vnc"
+    # Access recheck interval for message sockets and screenshot streams; VNC and CDP input keep a fixed interval.
+    MESSAGE_SCREENSHOT_STREAM_RECHECK_SECONDS: float = Field(default=5.0, gt=0, allow_inf_nan=False)
     EXECUTE_ALL_STEPS: bool = True
     JSON_LOGGING: bool = False
     MAX_API_REQUEST_BODY_SIZE: int = Field(default=32 * 1024 * 1024, gt=0)
@@ -496,6 +498,9 @@ class Settings(BaseSettings):
     # Cluster-local gRPC endpoint for credential-free FileParserBlock decoding. Empty keeps the OSS/local parser;
     # managed worker charts always set it and therefore fail closed rather than parsing beside worker credentials.
     FILE_PARSER_SERVICE_TARGET: str = ""
+    # Cluster-local gRPC endpoint for the no-secret file-transfer connector. Empty keeps SFTP direct during the
+    # staged rollout; once configured, connector outages fail closed with no direct fallback.
+    FILE_TRANSFER_SERVICE_TARGET: str = ""
     # CSV and Excel parse limits for the local FileParserBlock; the isolated parser service uses the constants.
     FILE_PARSER_MAX_ROWS: int = Field(default=constants.FILE_PARSER_MAX_ROWS, gt=0)
     FILE_PARSER_MAX_CELLS: int = Field(default=constants.FILE_PARSER_MAX_CELLS, gt=0)
@@ -703,6 +708,9 @@ class Settings(BaseSettings):
     # ANTHROPIC
     ANTHROPIC_API_KEY: str | None = None
     ANTHROPIC_CUA_LLM_KEY: str = "ANTHROPIC_CLAUDE4.6_SONNET"
+    # The model of a computer_use block with agent_loop vendor_sdk: a registered direct key (not a router) whose
+    # route is the server's Anthropic client, Bedrock or the Claude API. Empty means Haiku 5.5 on that client's route.
+    COMPUTER_USE_AGENT_LLM_KEY: str = ""
     # Task V3 native engine (skyvern-3.0) model; empty falls back to LLM_KEY. Cloud pins the validated model.
     TASK_V3_LLM_KEY: str = ""
     # Fraction of Task V3 runs (keyed by workflow run, else task) that persist their last pre-submit
