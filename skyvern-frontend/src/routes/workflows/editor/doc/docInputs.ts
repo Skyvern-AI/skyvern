@@ -142,6 +142,11 @@ export function parseDocInputForm(
       dataType: form.dataType,
       description: form.description.trim() || null,
       defaultValue,
+      ...(existing?.parameterType === "workflow" &&
+      existing.sensitivity &&
+      form.dataType !== WorkflowParameterValueType.CredentialId
+        ? { sensitivity: existing.sensitivity }
+        : {}),
     },
   };
 }

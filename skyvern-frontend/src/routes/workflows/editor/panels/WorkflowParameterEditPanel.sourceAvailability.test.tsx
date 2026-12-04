@@ -99,6 +99,20 @@ function renderPanel(isCloud: boolean) {
   openSourceSelect();
 }
 
+describe("WorkflowParameterEditPanel redact checkbox", () => {
+  it("is named by its label, and the label toggles it", () => {
+    render(panel(false));
+    const checkbox = screen.getByRole("checkbox", {
+      name: "Redact from stored data",
+    });
+    expect(checkbox.getAttribute("aria-checked")).toBe("false");
+
+    fireEvent.click(screen.getByText("Redact from stored data"));
+
+    expect(checkbox.getAttribute("aria-checked")).toBe("true");
+  });
+});
+
 describe("WorkflowParameterEditPanel Skyvern source availability", () => {
   it("shows Skyvern in OSS when the credentials query succeeds", () => {
     credentialsQuery.isSuccess = true;

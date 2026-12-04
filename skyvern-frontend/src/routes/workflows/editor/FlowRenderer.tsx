@@ -331,6 +331,9 @@ function convertToParametersYAML(
             ...(parameter.defaultValue === null
               ? {}
               : { default_value: defaultValue }),
+            ...(parameter.sensitivity
+              ? { sensitivity: parameter.sensitivity }
+              : {}),
           };
         } else if (
           parameter.parameterType === WorkflowEditorParameterTypes.Context

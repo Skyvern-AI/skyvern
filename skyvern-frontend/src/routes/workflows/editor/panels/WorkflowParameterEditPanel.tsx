@@ -274,6 +274,11 @@ function WorkflowParameterEditPanel({
         },
   );
 
+  const [redacted, setRedacted] = useState(
+    initialValues?.parameterType === "workflow" &&
+      initialValues.sensitivity === "redacted",
+  );
+
   // A Skyvern/custom credential can be left without a default so the workflow runs at-will
   // (the credential is supplied at run time, or the run proceeds unauthenticated). This
   // mirrors the "Use Default Value" opt-in on other input parameters, defaulting to on.
@@ -610,6 +615,22 @@ function WorkflowParameterEditPanel({
                       value={defaultValueState.defaultValue}
                     />
                   )}
+                  <div className="flex items-center gap-2">
+                    <Checkbox
+                      id="workflow-input-redacted"
+                      checked={redacted}
+                      onCheckedChange={(checked) =>
+                        setRedacted(Boolean(checked))
+                      }
+                    />
+                    <Label
+                      htmlFor="workflow-input-redacted"
+                      className="text-xs text-tertiary-foreground"
+                    >
+                      Redact from stored data
+                    </Label>
+                    <HelpTooltip content="For personal data such as names, phone numbers or birth dates. The AI model still sees the value. Skyvern removes it from stored text such as page HTML, prompts, model responses and logs on a best-effort basis. Screenshots and recordings are not covered. For passwords and API keys, use a credential instead." />
+                  </div>
                 </div>
               )}
             </>
@@ -1177,6 +1198,7 @@ function WorkflowParameterEditPanel({
                     defaultValue: defaultValueState.hasDefaultValue
                       ? defaultValue
                       : null,
+                    sensitivity: redacted ? "redacted" : "permissive",
                   });
                   return;
                 }
