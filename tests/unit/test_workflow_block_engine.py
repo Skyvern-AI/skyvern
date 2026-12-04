@@ -2038,17 +2038,30 @@ async def test_both_cutoff_rules_share_one_birth_read(
     ],
 )
 @pytest.mark.asyncio
-async def test_effective_default_engine_follows_the_chosen_engine_cutoff(
-    monkeypatch: pytest.MonkeyPatch, cutoff: datetime | None, born_at: datetime, expected: RunEngine | None
+async def test_default_engine_follows_the_chosen_engine_cutoff_with_or_without_a_provider(
+    scoped_context: SkyvernContext,
+    monkeypatch: pytest.MonkeyPatch,
+    cutoff: datetime | None,
+    born_at: datetime,
+    expected: RunEngine | None,
 ) -> None:
     monkeypatch.setattr(settings, "TASK_V3_CHOSEN_ENGINE_CUTOFF", cutoff)
     with patch(WORKFLOW_BLOCK_ENGINE_APP_TARGET) as mock_app:
-        mock_app.EXPERIMENTATION_PROVIDER = FakeExperimentationProvider()
         mock_app.DATABASE.workflows.get_workflow_permanent_id_created_at = AsyncMock(return_value=born_at)
-        assert await effective_default_engine("wpid_1", "org_1") == expected
-        # With no flag provider the resolver never applies the rule, so the editor must not claim it.
-        mock_app.EXPERIMENTATION_PROVIDER = NoOpExperimentationProvider()
-        assert await effective_default_engine("wpid_1", "org_1") is None
+        for provider in (FakeExperimentationProvider(), NoOpExperimentationProvider()):
+            mock_app.EXPERIMENTATION_PROVIDER = provider
+            assert await effective_default_engine("wpid_1", "org_1") == expected
+    # A deployment with no flag provider sets the cutoff to make v3 its default, so a run there must route an
+    # unset block the way the editor says it will.
+    block = _make_block(TaskBlock, label="unset")
+    await resolve_arm(
+        scoped_context,
+        NoOpExperimentationProvider(),
+        workflow_run_id="wr_no_provider",
+        ineligibility_reason=v3_ab_ineligibility_reason([block]),
+        first_version_created_at=born_at,
+    )
+    assert block.resolve_engine("wr_no_provider") == (expected or RunEngine.skyvern_v1)
 
 
 @pytest.mark.parametrize(
