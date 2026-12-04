@@ -5,6 +5,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -25,25 +26,29 @@ from skyvern.forge import app
 from skyvern.forge.agent_functions import EmberOrganizationUsage
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
-from skyvern.forge.sdk.db.enums import WorkflowRunTriggerType
+from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType, WorkflowRunTriggerType
 from skyvern.forge.sdk.db.models import (
     BrowserProfileModel,
     CredentialModel,
+    OrganizationAuthTokenModel,
     OutputParameterModel,
     WorkflowModel,
     WorkflowParameterModel,
     WorkflowRunBlockModel,
     WorkflowRunGroupItemModel,
     WorkflowRunGroupModel,
+    WorkflowRunGroupProgressSubscriptionModel,
     WorkflowRunModel,
     WorkflowRunOutputParameterModel,
     WorkflowRunParameterModel,
 )
 from skyvern.forge.sdk.ember import agent as agent_module
+from skyvern.forge.sdk.ember import run_group_check_backs as check_backs
 from skyvern.forge.sdk.ember.ask_user import AccountGroupReview, QuestionInteraction
 from skyvern.forge.sdk.ember.browser_ablation import resolve_ember_tool_surface
 from skyvern.forge.sdk.ember.canonical_ownership import workflow_content_fingerprint
-from skyvern.forge.sdk.ember.context import EmberContext
+from skyvern.forge.sdk.ember.config import EmberConfig
+from skyvern.forge.sdk.ember.context import AgentResult, EmberContext
 from skyvern.forge.sdk.ember.request_policy import RequestPolicy
 from skyvern.forge.sdk.ember.secret_scrub import register_secret_scrub_value
 from skyvern.forge.sdk.ember.tools import account_groups
@@ -54,10 +59,14 @@ from skyvern.forge.sdk.ember.tools.account_groups import (
     AccountGroupRefusal,
     AccountGroupState,
     AccountGroupSubmission,
+    RunGroupCheckBackSet,
     RunGroupResults,
     SingleRunSubmission,
     account_group_status,
     cancel_account_group,
+    check_back_on_run_group,
+    hold_account_group,
+    resume_account_group,
     run_for_accounts,
     run_for_inputs,
     run_group_results,
@@ -67,6 +76,7 @@ from skyvern.forge.sdk.ember.tools.workflow_update import (
     proposal_workflow_fingerprint,
     proposal_workflow_fingerprint_matches,
 )
+from skyvern.forge.sdk.ember.turn_outcome import CANCEL_TERMINAL_REASON, build_minimal_turn_outcome
 from skyvern.forge.sdk.routes import ember as routes
 from skyvern.forge.sdk.schemas.ember import (
     EmberApplyProposedWorkflowRequest,
@@ -583,7 +593,7 @@ async def test_only_an_approved_cancel_card_cancels_the_group(chat: Chat, answer
 
 
 @pytest.mark.parametrize("withheld_by", [None, "browser_authority", "rollback_flag"])
-def test_withholding_submission_hides_only_the_run_tool(
+def test_withholding_submission_hides_only_the_tools_that_start_runs(
     monkeypatch: pytest.MonkeyPatch, withheld_by: str | None
 ) -> None:
     if withheld_by == "rollback_flag":
@@ -593,6 +603,7 @@ def test_withholding_submission_hides_only_the_run_tool(
         native_tools=ember_native_tools(
             supports_question_tool=True,
             supports_account_group_card=True,
+            supports_run_group_resume_card=True,
             browser_code_available=False,
             run_tools_available=True,
         ),
@@ -604,6 +615,7 @@ def test_withholding_submission_hides_only_the_run_tool(
     names = set(surface.ordered_native_names)
     assert {"get_account_group_status", "get_run_group_results", "cancel_account_group"} <= names
     assert ("run_workflow_for_accounts" in names) is (withheld_by is None)
+    assert ("resume_account_group" in names) is (withheld_by != "rollback_flag")
 
 
 @pytest.mark.asyncio
@@ -2511,23 +2523,68 @@ async def test_a_refused_input_group_shows_no_card_and_names_a_way_through(
 
 
 @pytest.mark.asyncio
-async def test_an_input_that_takes_a_login_after_the_review_refuses_the_approval(chat: Chat) -> None:
-    task = _start_rows(chat, [{"note": "alpha"}])
-    card = await _card(chat)
-    async with chat.env.database.Session() as session:
-        await session.execute(
-            update(WorkflowParameterModel)
-            .where(WorkflowParameterModel.key == "note")
-            .values(workflow_parameter_type=WorkflowParameterType.CREDENTIAL_ID.value)
-        )
-        await session.commit()
+@pytest.mark.parametrize("approval", ["submit", "resume"])
+async def test_an_input_that_takes_a_login_after_the_review_refuses_the_approval(chat: Chat, approval: str) -> None:
+    group_id = None
+    if approval == "resume":
+        submitted = await _approve_every_row(chat, _start_rows(chat, [{"note": "alpha"}, {"note": "beta"}], at_once=1))
+        group_id = submitted.workflow_run_group_id
+        assert group_id is not None
+        with as_requester(ORG_KEY):
+            assert isinstance(await hold_account_group(chat.ctx, group_id), AccountGroupState)
+        async with chat.env.database.Session() as session:
+            session.add(
+                WorkflowModel(
+                    workflow_id="wf_2",
+                    workflow_permanent_id=RUN_GROUP_WPID,
+                    organization_id=RUN_GROUP_ORG,
+                    title="Workflow",
+                    version=2,
+                    workflow_definition=run_group_definition(run_group_task_block()),
+                )
+            )
+            await session.commit()
+        for key in ("login", "note"):
+            await chat.env.database.workflow_params.create_workflow_parameter(
+                workflow_id="wf_2",
+                workflow_parameter_type=WorkflowParameterType.CREDENTIAL_ID,
+                key=key,
+                default_value=None,
+            )
+        with as_requester(ORG_KEY):
+            task = asyncio.create_task(
+                resume_account_group(chat.ctx, tool_call_id="call-resume", workflow_run_group_id=group_id)
+            )
+        card = await _card(chat)
+        assert card["account_group_resume"]["version"] == 2
+        decision: dict[str, Any] = {"approved": True, "credential_ids": []}
+    else:
+        task = _start_rows(chat, [{"note": "alpha"}])
+        card = await _card(chat)
+        async with chat.env.database.Session() as session:
+            await session.execute(
+                update(WorkflowParameterModel)
+                .where(WorkflowParameterModel.key == "note")
+                .values(workflow_parameter_type=WorkflowParameterType.CREDENTIAL_ID.value)
+            )
+            await session.commit()
+        decision = {
+            "approved": True,
+            "item_keys": [row["credential_id"] for row in card["account_group_review"]["rows"]],
+        }
 
-    keys = [row["credential_id"] for row in card["account_group_review"]["rows"]]
-    assert await _decide(chat, card, {"approved": True, "item_keys": keys}) == 200
+    with as_requester(ORG_KEY):
+        assert await _decide(chat, card, decision) == 200
     result = await asyncio.wait_for(task, 5)
 
     assert isinstance(result, AccountGroupRefusal) and "run_workflow_for_accounts" in result.error
-    assert await _groups_from_this_chat(chat) == 0
+    if group_id is None:
+        assert await _groups_from_this_chat(chat) == 0
+    else:
+        group = await group_service.get_workflow_run_group(group_id, RUN_GROUP_ORG)
+        assert group.status == WorkflowRunGroupStatus.paused and group.workflow_id == "wf_1"
+        items = await chat.env.database.workflow_run_groups.get_items(group_id)
+        assert (items[1].state, items[1].parameters) == (WorkflowRunGroupItemState.pending, {"note": "beta"})
 
 
 @pytest.mark.asyncio
@@ -2639,6 +2696,42 @@ async def test_history_links_an_input_group_whose_record_failed_by_rebuilding_it
             {"supports_input_group_card": True, "supports_account_group_card": True},
             False,
         ),
+        ("ask_user", "EMBER_RUN_GROUP_CHECK_BACKS_ENABLED", True, {"unattended": True}, False),
+        (
+            "cancel_account_group",
+            "EMBER_RUN_GROUP_CHECK_BACKS_ENABLED",
+            True,
+            {"supports_account_group_card": True, "unattended": True},
+            False,
+        ),
+        (
+            "hold_account_group",
+            "EMBER_RUN_GROUP_CHECK_BACKS_ENABLED",
+            True,
+            {"supports_account_group_card": True, "unattended": True},
+            True,
+        ),
+        (
+            "check_back_on_run_group",
+            "EMBER_RUN_GROUP_CHECK_BACKS_ENABLED",
+            True,
+            {"supports_account_group_card": True, "unattended": True},
+            True,
+        ),
+        (
+            "check_back_on_run_group",
+            "EMBER_RUN_GROUP_CHECK_BACKS_ENABLED",
+            False,
+            {"supports_account_group_card": True},
+            False,
+        ),
+        (
+            "hold_account_group",
+            "EMBER_RUN_GROUP_CHECK_BACKS_ENABLED",
+            False,
+            {"supports_account_group_card": True},
+            False,
+        ),
     ],
 )
 def test_a_run_tool_is_offered_only_to_clients_that_render_its_card(
@@ -2726,8 +2819,7 @@ async def _results_label_login_rows_with_the_masked_account(chat: Chat, monkeypa
     assert named.row_results[0].label == results.rows[1].label
 
 
-@pytest.mark.asyncio
-async def test_a_completed_row_proposed_again_with_its_number_as_text_starts_unchecked(chat: Chat) -> None:
+async def _a_completed_row_proposed_again_with_its_number_as_text_starts_unchecked(chat: Chat) -> None:
     await chat.env.database.workflow_params.create_workflow_parameter(
         workflow_id="wf_1", workflow_parameter_type=WorkflowParameterType.INTEGER, key="count", default_value=None
     )
@@ -2742,8 +2834,7 @@ async def test_a_completed_row_proposed_again_with_its_number_as_text_starts_unc
     await asyncio.wait_for(later, 5)
 
 
-@pytest.mark.asyncio
-async def test_a_json_null_input_is_a_different_row_from_one_that_leaves_it_to_its_default(chat: Chat) -> None:
+async def _a_json_null_input_is_a_different_row_from_one_that_leaves_it_to_its_default(chat: Chat) -> None:
     await chat.env.database.workflow_params.create_workflow_parameter(
         workflow_id="wf_1", workflow_parameter_type=WorkflowParameterType.JSON, key="options", default_value={"x": 1}
     )
@@ -2752,6 +2843,15 @@ async def test_a_json_null_input_is_a_different_row_from_one_that_leaves_it_to_i
     assert len(card["account_group_review"]["rows"]) == 2
     assert await _decide(chat, card, {"approved": False}) == 200
     await asyncio.wait_for(proposed, 5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["number_as_text", "json_null"])
+async def test_an_input_row_is_matched_by_its_typed_value(chat: Chat, case: str) -> None:
+    if case == "number_as_text":
+        await _a_completed_row_proposed_again_with_its_number_as_text_starts_unchecked(chat)
+    else:
+        await _a_json_null_input_is_a_different_row_from_one_that_leaves_it_to_its_default(chat)
 
 
 @pytest.mark.asyncio
@@ -3123,3 +3223,653 @@ async def test_group_results_disclose_only_this_groups_rows_within_budget(
         await _results_refused(chat, monkeypatch, case)
     else:
         await _RESULTS_CASES[case](chat, monkeypatch)
+
+
+USER = RequestPrincipal(RUN_GROUP_ORG, AuthKind.bearer, "user_1")
+
+
+@dataclass
+class CheckBack:
+    group_id: str
+    model_calls: list[EmberChatRequest]
+    agent_failures: list[Exception]
+    api_keys: list[str | None]
+
+
+async def _org_key(chat: Chat, secret: str) -> RequestPrincipal:
+    token = await chat.env.database.organizations.create_org_auth_token(
+        RUN_GROUP_ORG, OrganizationAuthTokenType.api, secret
+    )
+    return RequestPrincipal(RUN_GROUP_ORG, AuthKind.api_key, api_key_token_id=token.id, api_key_access_mode="full_org")
+
+
+async def _armed_check_back(
+    chat: Chat, monkeypatch: pytest.MonkeyPatch, *, finish: int = 1, arming: RequestPrincipal = USER
+) -> CheckBack:
+    with as_requester(USER):
+        submitted = await _approve_every_row(chat, _start_rows(chat, [{"note": "a"}, {"note": "b"}, {"note": "c"}]))
+        group_id = submitted.workflow_run_group_id
+        assert group_id is not None
+    with as_requester(arming):
+        armed = await check_back_on_run_group(chat.ctx, group_id, 1)
+    assert isinstance(armed, RunGroupCheckBackSet) and armed.rows_not_final == 3
+    await _end_turn_into_history(chat, await _restored_review(chat))
+    await _complete_first(chat, group_id, finish)
+    model_calls: list[EmberChatRequest] = []
+    agent_failures: list[Exception] = []
+    api_keys: list[str | None] = []
+
+    async def fake_agent(
+        *,
+        chat_request: EmberChatRequest,
+        persist_canonical_user_message: Callable[[str], Awaitable[None]],
+        api_key: str | None,
+        **_: object,
+    ) -> AgentResult:
+        model_calls.append(chat_request)
+        api_keys.append(api_key)
+        await persist_canonical_user_message(f"{chat_request.message} (screened)")
+        if agent_failures:
+            raise agent_failures.pop()
+        return AgentResult(
+            user_response="Two rows finished.",
+            updated_workflow=None,
+            global_llm_context=None,
+            turn_outcome=build_minimal_turn_outcome("Two rows finished.", ResponseKind.ANSWER),
+        )
+
+    monkeypatch.setattr(routes, "run_ember_agent", fake_agent)
+    monkeypatch.setattr(app.AGENT_FUNCTION, "get_ember_config_for_request", AsyncMock(return_value=EmberConfig()))
+    monkeypatch.setattr(group_service, "progress_hook", check_backs.deliver_check_back)
+    return CheckBack(group_id, model_calls, agent_failures, api_keys)
+
+
+async def _sweep() -> None:
+    await group_service.deliver_due_progress()
+    await asyncio.gather(*group_service._progress_consumers)
+
+
+async def _subscription(chat: Chat) -> WorkflowRunGroupProgressSubscriptionModel | None:
+    async with chat.env.database.Session() as session:
+        return (await session.scalars(select(WorkflowRunGroupProgressSubscriptionModel))).first()
+
+
+async def _rows(chat: Chat) -> list[Any]:
+    return await chat.env.database.workflow_params.get_ember_chat_messages(
+        workflow_copilot_chat_id=chat.ctx.workflow_copilot_chat_id
+    )
+
+
+async def _check_back_opens_one_product_turn_in_its_chat(chat: Chat, monkeypatch: pytest.MonkeyPatch) -> None:
+    check_back = await _armed_check_back(chat, monkeypatch)
+    subscription = await _subscription(chat)
+    assert subscription is not None
+    arm_id = subscription.arm_id
+
+    await _sweep()
+    await _sweep()
+
+    assert len(check_back.model_calls) == 1
+    request = check_back.model_calls[0]
+    assert (request.product_action, request.check_back_workflow_run_group_id) == ("check_back", check_back.group_id)
+    rows = await _rows(chat)
+    product = [row for row in rows if row.sender == EmberChatSender.PRODUCT]
+    reports = [row for row in rows if row.turn_outcome is not None and row.turn_outcome.check_back_arm_id == arm_id]
+    assert [row.content for row in product] == [
+        routes.CHECK_BACK_TURN_MESSAGE.format(workflow_run_group_id=check_back.group_id)
+    ]
+    assert [(row.sender, row.content) for row in reports] == [(EmberChatSender.AI, "Two rows finished.")]
+    assert await _subscription(chat) is None
+    history = await chat.client.get("/history", params={"workflow_copilot_chat_id": chat.ctx.workflow_copilot_chat_id})
+    served = [message["turn_outcome"] for message in history.json()["chat_history"] if message["turn_outcome"]]
+    assert served and all(outcome.get("check_back_arm_id") is None for outcome in served)
+
+
+async def _check_back_waits_for_a_running_turn(chat: Chat, monkeypatch: pytest.MonkeyPatch) -> None:
+    check_back = await _armed_check_back(chat, monkeypatch)
+    repo = chat.env.database.workflow_params
+    await repo.start_ember_turn(
+        organization_id=RUN_GROUP_ORG,
+        workflow_copilot_chat_id=chat.ctx.workflow_copilot_chat_id,
+        pending_turn=EmberPendingTurn(turn_id="live", started_at=datetime.now(UTC), cancel_token="live-token"),
+        user_message="Still talking",
+    )
+
+    await _sweep()
+
+    subscription = await _subscription(chat)
+    assert check_back.model_calls == []
+    assert subscription is not None and (subscription.claim_token, subscription.failure_count) == (None, 0)
+    stored = await repo.get_ember_chat_by_id(RUN_GROUP_ORG, chat.ctx.workflow_copilot_chat_id)
+    assert stored is not None and list(stored.pending_turns) == ["live"]
+
+    await repo.clear_pending_ember_turn(RUN_GROUP_ORG, chat.ctx.workflow_copilot_chat_id, "live")
+    await _sweep()
+    assert len(check_back.model_calls) == 1 and await _subscription(chat) is None
+
+
+async def _user_turn_stops_a_woken_turn_that_registered_after_its_chat_load(
+    chat: Chat, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = chat.env.database.workflow_params
+    chat_id = chat.ctx.workflow_copilot_chat_id
+    assert chat_id is not None
+    await repo.clear_pending_ember_turn(RUN_GROUP_ORG, chat_id, "turn")
+    loaded = await repo.get_ember_chat_by_id(RUN_GROUP_ORG, chat_id)
+    assert loaded is not None and loaded.pending_turns == {}
+    await repo.start_ember_turn(
+        RUN_GROUP_ORG,
+        chat_id,
+        EmberPendingTurn(turn_id="woken", started_at=datetime.now(UTC), cancel_token="woken-token"),
+        user_message="",
+        sender=EmberChatSender.PRODUCT,
+    )
+
+    registered_before: list[EmberPendingTurn] = []
+    await repo.start_ember_turn(
+        RUN_GROUP_ORG,
+        chat_id,
+        EmberPendingTurn(turn_id="user", started_at=datetime.now(UTC), cancel_token="user-token"),
+        user_message="hello",
+        registered_before=registered_before,
+    )
+
+    from_load = await routes._turns_a_new_turn_supersedes(
+        None, RUN_GROUP_ORG, chat_id, loaded.pending_turns.values(), "user", "user-token"
+    )
+    after_insert = await routes._turns_a_new_turn_supersedes(
+        None, RUN_GROUP_ORG, chat_id, registered_before, "user", "user-token"
+    )
+    assert from_load == []
+    assert [entry.turn_id for entry in after_insert] == ["woken"]
+
+
+async def _check_back_whose_setter_lost_access_waits_for_it(chat: Chat, monkeypatch: pytest.MonkeyPatch) -> None:
+    check_back = await _armed_check_back(chat, monkeypatch)
+    real_principal = app.AGENT_FUNCTION.ember_check_back_principal
+    real_role = app.AGENT_FUNCTION.enforce_request_role
+    monkeypatch.setattr(app.AGENT_FUNCTION, "ember_check_back_principal", AsyncMock(return_value=None))
+    for _ in range(group_service.MAX_PROGRESS_DELIVERY_FAILURES + 1):
+        await _sweep()
+    monkeypatch.setattr(app.AGENT_FUNCTION, "ember_check_back_principal", real_principal)
+
+    async def deny_run_read(
+        principal: RequestPrincipal, action: str | None, identity: BearerIdentityStatus | None
+    ) -> None:
+        if action == "workflow_run.read":
+            raise HTTPException(status_code=403, detail="denied")
+        await real_role(principal, action, identity)
+
+    monkeypatch.setattr(app.AGENT_FUNCTION, "enforce_request_role", deny_run_read)
+    await _sweep()
+    monkeypatch.setattr(
+        app.AGENT_FUNCTION,
+        "enforce_request_role",
+        AsyncMock(side_effect=HTTPException(status_code=503, detail="Could not verify your organization role.")),
+    )
+    await _sweep()
+
+    subscription = await _subscription(chat)
+    assert check_back.model_calls == []
+    assert subscription is not None and (subscription.claim_token, subscription.failure_count) == (None, 0)
+    facts = [row for row in await _rows(chat) if row.sender == EmberChatSender.PRODUCT]
+    assert [row.content for row in facts] == [
+        check_backs.CHECK_BACK_REFUSED_MESSAGE.format(workflow_run_group_id=check_back.group_id)
+    ]
+
+    monkeypatch.setattr(app.AGENT_FUNCTION, "enforce_request_role", real_role)
+    await _sweep()
+    assert len(check_back.model_calls) == 1 and await _subscription(chat) is None
+
+
+async def _failed_check_back_turn_is_retried_and_reported_once(chat: Chat, monkeypatch: pytest.MonkeyPatch) -> None:
+    check_back = await _armed_check_back(chat, monkeypatch)
+    check_back.agent_failures.append(RuntimeError("model unavailable"))
+
+    await _sweep()
+    subscription = await _subscription(chat)
+    assert subscription is not None and subscription.failure_count == 1
+
+    await _sweep()
+    await _sweep()
+
+    arm_id = subscription.arm_id
+    delivered = [
+        row
+        for row in await _rows(chat)
+        if row.turn_outcome is not None
+        and row.turn_outcome.check_back_arm_id == arm_id
+        and row.content == "Two rows finished."
+    ]
+    assert len(check_back.model_calls) == 2 and len(delivered) == 1
+    assert await _subscription(chat) is None
+
+
+async def _redelivery_after_the_report_opens_no_second_turn(chat: Chat, monkeypatch: pytest.MonkeyPatch) -> None:
+    check_back = await _armed_check_back(chat, monkeypatch)
+    [first] = await chat.env.database.workflow_run_groups.claim_due_progress(1, timedelta(minutes=20))
+    await check_backs.deliver_check_back(first)
+    async with chat.env.database.Session() as session:
+        await session.execute(
+            update(WorkflowRunGroupProgressSubscriptionModel).values(
+                claim_expires_at=datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=1)
+            )
+        )
+        await session.commit()
+
+    await _sweep()
+
+    reports = [
+        row
+        for row in await _rows(chat)
+        if row.sender == EmberChatSender.AI
+        and row.turn_outcome is not None
+        and row.turn_outcome.check_back_arm_id == first.arm_id
+    ]
+    assert len(check_back.model_calls) == 1 and [row.content for row in reports] == ["Two rows finished."]
+    assert reports[0].turn_outcome is not None and reports[0].turn_outcome.copilot_turn_id is not None
+    receipts = [row.content for row in await _rows(chat) if row.sender == EmberChatSender.PRODUCT]
+    assert receipts == [routes.CHECK_BACK_TURN_MESSAGE.format(workflow_run_group_id=check_back.group_id)]
+    assert await _subscription(chat) is None
+
+
+async def _two_concurrent_sweeps_open_one_turn(chat: Chat, monkeypatch: pytest.MonkeyPatch) -> None:
+    check_back = await _armed_check_back(chat, monkeypatch)
+
+    await asyncio.gather(group_service.deliver_due_progress(), group_service.deliver_due_progress())
+    await asyncio.gather(*group_service._progress_consumers)
+
+    assert len(check_back.model_calls) == 1 and await _subscription(chat) is None
+
+
+async def _arm_replaced_during_delivery_opens_no_turn_for_the_old_arm(
+    chat: Chat, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    check_back = await _armed_check_back(chat, monkeypatch)
+    [old] = await chat.env.database.workflow_run_groups.claim_due_progress(1, group_service.PROGRESS_CLAIM_LEASE)
+    with as_requester(USER):
+        replaced = await check_back_on_run_group(chat.ctx, check_back.group_id, 1)
+    assert isinstance(replaced, RunGroupCheckBackSet) and replaced.replaced_earlier
+
+    await group_service._run_progress_consumer(check_backs.deliver_check_back, old)
+
+    subscription = await _subscription(chat)
+    assert check_back.model_calls == []
+    assert subscription is not None and subscription.arm_id != old.arm_id and subscription.claim_token is None
+
+
+async def _stopped_mid_turn_leaves_the_check_back_due(chat: Chat, monkeypatch: pytest.MonkeyPatch) -> None:
+    check_back = await _armed_check_back(chat, monkeypatch)
+    answering = routes.run_ember_agent
+    started = asyncio.Event()
+
+    async def hanging_agent(*, chat_request: EmberChatRequest, **_: object) -> AgentResult:
+        check_back.model_calls.append(chat_request)
+        started.set()
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    monkeypatch.setattr(routes, "run_ember_agent", hanging_agent)
+    await group_service.deliver_due_progress()
+    await asyncio.wait_for(started.wait(), 5)
+
+    await group_service.stop_progress_consumers()
+
+    subscription = await _subscription(chat)
+    assert subscription is not None and (subscription.claim_token, subscription.failure_count) == (None, 0)
+    monkeypatch.setattr(routes, "run_ember_agent", answering)
+    await _sweep()
+    assert len(check_back.model_calls) == 2 and await _subscription(chat) is None
+    receipt = routes.CHECK_BACK_TURN_MESSAGE.format(workflow_run_group_id=check_back.group_id)
+    rows = await _rows(chat)
+    assert [row.content for row in rows if row.sender == EmberChatSender.PRODUCT] == [receipt, receipt]
+    assert all(row.content != routes.UNSCREENED_MESSAGE_PLACEHOLDER for row in rows)
+
+
+async def _check_back_whose_org_key_is_no_longer_valid_is_refused_once(
+    chat: Chat, monkeypatch: pytest.MonkeyPatch, *, expired: bool
+) -> None:
+    arming = await _org_key(chat, "sk-arming-key")
+    assert arming.api_key_token_id is not None
+    check_back = await _armed_check_back(chat, monkeypatch, arming=arming)
+    if expired:
+        async with chat.env.database.Session() as session:
+            await session.execute(
+                update(OrganizationAuthTokenModel)
+                .where(OrganizationAuthTokenModel.id == arming.api_key_token_id)
+                .values(expires_at=datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=1))
+            )
+            await session.commit()
+    else:
+        await chat.env.database.organizations.invalidate_org_auth_token(
+            RUN_GROUP_ORG, OrganizationAuthTokenType.api, arming.api_key_token_id
+        )
+    await _org_key(chat, "sk-another-valid-key")
+
+    await _sweep()
+    await _sweep()
+
+    assert check_back.model_calls == []
+    facts = [row.content for row in await _rows(chat) if row.sender == EmberChatSender.PRODUCT]
+    assert facts == [check_backs.CHECK_BACK_KEY_INVALID_MESSAGE.format(workflow_run_group_id=check_back.group_id)]
+    assert await _subscription(chat) is None
+
+
+async def _named_org_key_arms_and_delivers_with_its_own_key(chat: Chat, monkeypatch: pytest.MonkeyPatch) -> None:
+    arming = await _org_key(chat, "sk-named-arming-key")
+    await _org_key(chat, "sk-newer-default-key")
+    check_back = await _armed_check_back(chat, monkeypatch, arming=arming)
+    subscription = await _subscription(chat)
+    assert subscription is not None
+    assert (subscription.initiated_by_user_id, subscription.initiated_by_api_key_id) == (None, arming.api_key_token_id)
+
+    await _sweep()
+
+    assert check_back.api_keys == ["sk-named-arming-key"] and await _subscription(chat) is None
+
+
+async def _recovery_sweep_delivers_with_no_client(chat: Chat, monkeypatch: pytest.MonkeyPatch) -> None:
+    check_back = await _armed_check_back(chat, monkeypatch)
+
+    await group_service.recover_workflow_run_groups()
+    await asyncio.gather(*group_service._progress_consumers)
+
+    assert len(check_back.model_calls) == 1 and await _subscription(chat) is None
+
+
+async def _recovery_without_a_hook_claims_nothing(chat: Chat, monkeypatch: pytest.MonkeyPatch) -> None:
+    check_back = await _armed_check_back(chat, monkeypatch)
+    monkeypatch.setattr(group_service, "progress_hook", None)
+
+    await group_service.recover_workflow_run_groups()
+
+    subscription = await _subscription(chat)
+    assert check_back.model_calls == [] and group_service._progress_consumers == set()
+    assert subscription is not None and subscription.claim_token is None
+
+
+async def _check_back_turn_never_auto_accepts_a_draft(chat: Chat, monkeypatch: pytest.MonkeyPatch) -> None:
+    check_back = await _armed_check_back(chat, monkeypatch, finish=3)
+    await chat.env.database.workflow_params.update_ember_chat(
+        workflow_copilot_chat_id=chat.ctx.workflow_copilot_chat_id, organization_id=RUN_GROUP_ORG, auto_accept=True
+    )
+    saved = await chat.env.database.workflows.get_workflow("wf_1")
+    assert saved is not None
+    drafted = saved.model_copy(update={"title": "Drafted while nobody watched"})
+
+    async def drafting_agent(*, chat_request: EmberChatRequest, **_: object) -> AgentResult:
+        check_back.model_calls.append(chat_request)
+        return AgentResult(
+            user_response="Drafted a fix.",
+            updated_workflow=drafted,
+            global_llm_context=None,
+            workflow_yaml=workflow_to_authoring_yaml(drafted),
+            proposal_disposition="auto_applicable",
+            has_staged_proposal=True,
+            staged_workflow=drafted,
+            turn_outcome=build_minimal_turn_outcome("Drafted a fix.", ResponseKind.BUILD),
+        )
+
+    monkeypatch.setattr(routes, "run_ember_agent", drafting_agent)
+
+    await _sweep()
+
+    assert len(check_back.model_calls) == 1
+    async with chat.env.database.Session() as session:
+        versions = (
+            await session.execute(
+                select(WorkflowModel.title, WorkflowModel.requested_by).where(
+                    WorkflowModel.workflow_permanent_id == RUN_GROUP_WPID
+                )
+            )
+        ).all()
+    assert [tuple(version) for version in versions] == [("Workflow", saved.requested_by)]
+
+
+async def _only_a_person_or_the_org_key_sets_a_check_back(chat: Chat, principal: RequestPrincipal) -> None:
+    with as_requester(USER):
+        submitted = await _approve_every_row(chat, _start_rows(chat, [{"note": "a"}, {"note": "b"}]))
+    group_id = submitted.workflow_run_group_id
+    assert group_id is not None
+
+    with as_requester(principal):
+        result = await check_back_on_run_group(chat.ctx, group_id, 1)
+
+    assert isinstance(result, AccountGroupRefusal) and "No check-back was set" in result.error
+    assert await _subscription(chat) is None
+
+
+async def _arming_a_finished_or_overshot_group_is_a_fact(chat: Chat, after: int | None) -> None:
+    with as_requester(USER):
+        submitted = await _approve_every_row(chat, _start_rows(chat, [{"note": "a"}, {"note": "b"}], at_once=2))
+    group_id = submitted.workflow_run_group_id
+    assert group_id is not None
+    if after is None:
+        await _complete_first(chat, group_id, 2)
+
+    with as_requester(USER):
+        result = await check_back_on_run_group(chat.ctx, group_id, after)
+
+    assert isinstance(result, AccountGroupRefusal)
+    assert ("already has a final outcome" in result.error) is (after is None)
+    assert await _subscription(chat) is None
+
+
+async def _held_group_resumes_only_for_its_submitter_and_cancels_from_its_chat(
+    chat: Chat, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    submitted = await _approve_every_row(chat, _start_rows(chat, [{"note": "a"}, {"note": "b"}], at_once=1))
+    group_id = submitted.workflow_run_group_id
+    assert group_id is not None
+    with as_requester(ORG_KEY):
+        held = await hold_account_group(chat.ctx, group_id)
+    assert isinstance(held, AccountGroupState) and held.status == WorkflowRunGroupStatus.paused
+
+    with as_requester(USER):
+        refused = await resume_account_group(chat.ctx, tool_call_id="call-resume", workflow_run_group_id=group_id)
+    assert isinstance(refused, AccountGroupRefusal) and "only whoever started" in refused.error
+    shown = [chat.frames.get_nowait() for _ in range(chat.frames.qsize())]
+    assert all(frame["type"] != "question_required" for frame in shown)
+
+    with as_requester(ORG_KEY):
+        task = asyncio.create_task(
+            cancel_account_group(chat.ctx, tool_call_id="call-cancel", workflow_run_group_id=group_id)
+        )
+        card = await _card(chat)
+        assert await _decide(chat, card, {"approved": True, "credential_ids": []}) == 200
+        canceled = await asyncio.wait_for(task, 5)
+    assert isinstance(canceled, AccountGroupState) and canceled.cancel_approved is True
+    items = await chat.env.database.workflow_run_groups.get_items(group_id)
+    assert all(item.state != WorkflowRunGroupItemState.pending for item in items)
+
+
+async def _group_naming_this_chat_without_its_review_is_not_controlled_here(
+    chat: Chat, _: pytest.MonkeyPatch, control: str
+) -> None:
+    forged = await group_service.submit_workflow_run_group(
+        chat.env.organization,
+        WorkflowRunGroupCreateRequest(
+            workflow_id=RUN_GROUP_WPID,
+            submission_key=f"{account_groups.account_group_key_prefix(chat.ctx.workflow_copilot_chat_id)}forged:hash",
+            items=[WorkflowRunGroupItemRequest(key=key, parameters={"note": key}) for key in ("a", "b")],
+            max_concurrency=1,
+        ),
+    )
+    group_id = forged.workflow_run_group_id
+    expected = WorkflowRunGroupStatus.active
+    if control == "resume":
+        expected = (await group_service.hold_workflow_run_group(group_id, RUN_GROUP_ORG)).status
+    with as_requester(USER):
+        if control == "hold":
+            result = await hold_account_group(chat.ctx, group_id)
+        elif control == "cancel":
+            result = await cancel_account_group(chat.ctx, tool_call_id="call-cancel", workflow_run_group_id=group_id)
+        elif control == "resume":
+            result = await resume_account_group(chat.ctx, tool_call_id="call-resume", workflow_run_group_id=group_id)
+        else:
+            result = await check_back_on_run_group(chat.ctx, group_id, 1)
+
+    assert isinstance(result, AccountGroupRefusal) and "approval of group" in result.error
+    shown = [chat.frames.get_nowait() for _ in range(chat.frames.qsize())]
+    assert all(frame["type"] != "question_required" for frame in shown)
+    group = await group_service.get_workflow_run_group(group_id, RUN_GROUP_ORG)
+    assert group.status == expected and await _subscription(chat) is None
+
+
+async def _resume_approved_after_its_run_grant_was_revoked_starts_nothing(
+    chat: Chat, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    submitted = await _approve_every_row(chat, _start_rows(chat, [{"note": "a"}, {"note": "b"}], at_once=1))
+    group_id = submitted.workflow_run_group_id
+    assert group_id is not None
+    with as_requester(ORG_KEY):
+        assert isinstance(await hold_account_group(chat.ctx, group_id), AccountGroupState)
+        task = asyncio.create_task(
+            resume_account_group(chat.ctx, tool_call_id="call-resume", workflow_run_group_id=group_id)
+        )
+    card = await _card(chat)
+    runs_before = await _run_count(chat)
+    real_role = app.AGENT_FUNCTION.enforce_request_role
+
+    async def deny_run(principal: RequestPrincipal, action: str | None, identity: BearerIdentityStatus | None) -> None:
+        if action == "workflow.run":
+            raise HTTPException(status_code=403, detail="Forbidden")
+        await real_role(principal, action, identity)
+
+    monkeypatch.setattr(app.AGENT_FUNCTION, "enforce_request_role", deny_run)
+    with as_requester(ORG_KEY):
+        assert await _decide(chat, card, {"approved": True, "credential_ids": []}) == 403
+    monkeypatch.setattr(app.AGENT_FUNCTION, "enforce_request_role", real_role)
+    with as_requester(ORG_KEY):
+        assert await _decide(chat, card, {"approved": False}) == 200
+    result = await asyncio.wait_for(task, 5)
+
+    assert isinstance(result, AccountGroupState) and result.resume_approved is False
+    group = await group_service.get_workflow_run_group(group_id, RUN_GROUP_ORG)
+    assert group.status == WorkflowRunGroupStatus.paused and await _run_count(chat) == runs_before
+
+
+async def _woken_turn_the_user_stopped_is_not_opened_again(chat: Chat, monkeypatch: pytest.MonkeyPatch) -> None:
+    check_back = await _armed_check_back(chat, monkeypatch)
+
+    async def stopped_agent(*, chat_request: EmberChatRequest, **_: object) -> AgentResult:
+        check_back.model_calls.append(chat_request)
+        stopped = build_minimal_turn_outcome("Stopped.", ResponseKind.RECOVER).model_copy(
+            update={"terminal_reason": CANCEL_TERMINAL_REASON}
+        )
+        return AgentResult(
+            user_response="Stopped.", updated_workflow=None, global_llm_context=None, turn_outcome=stopped
+        )
+
+    monkeypatch.setattr(routes, "run_ember_agent", stopped_agent)
+    await _sweep()
+    await _sweep()
+
+    assert len(check_back.model_calls) == 1 and await _subscription(chat) is None
+
+
+async def _stale_turn_in_another_chat_on_the_workflow_does_not_hold_it(
+    chat: Chat, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    check_back = await _armed_check_back(chat, monkeypatch)
+    repo = chat.env.database.workflow_params
+    this_chat = await repo.get_ember_chat_by_id(RUN_GROUP_ORG, chat.ctx.workflow_copilot_chat_id)
+    assert this_chat is not None
+    other = await repo.create_ember_chat(RUN_GROUP_ORG, this_chat.workflow_permanent_id)
+    await repo.start_ember_turn(
+        RUN_GROUP_ORG,
+        other.workflow_copilot_chat_id,
+        EmberPendingTurn(turn_id="dead", started_at=datetime.now(UTC) - timedelta(days=1), cancel_token="dead-token"),
+        user_message="left behind by a process that died",
+    )
+
+    await _sweep()
+
+    assert len(check_back.model_calls) == 1 and await _subscription(chat) is None
+
+
+async def _last_failed_try_leaves_a_note_in_the_chat(chat: Chat, monkeypatch: pytest.MonkeyPatch) -> None:
+    check_back = await _armed_check_back(chat, monkeypatch)
+    async with chat.env.database.Session() as session:
+        await session.execute(
+            update(WorkflowRunGroupProgressSubscriptionModel).values(
+                failure_count=group_service.MAX_PROGRESS_DELIVERY_FAILURES - 1
+            )
+        )
+        await session.commit()
+    check_back.agent_failures.append(RuntimeError("model unavailable"))
+
+    await _sweep()
+
+    notes = [
+        row.content
+        for row in await _rows(chat)
+        if row.turn_outcome is not None
+        and row.turn_outcome.terminal_reason == check_backs.CHECK_BACK_DROPPED_TERMINAL_REASON
+    ]
+    assert notes == [
+        check_backs.CHECK_BACK_DROPPED_MESSAGE.format(
+            workflow_run_group_id=check_back.group_id, failures=group_service.MAX_PROGRESS_DELIVERY_FAILURES
+        )
+    ]
+    assert await _subscription(chat) is None
+
+
+_CHECK_BACK_CASES: dict[str, Callable[[Chat, pytest.MonkeyPatch], Awaitable[None]]] = {
+    "user_stopped_woken_turn_is_delivered": _woken_turn_the_user_stopped_is_not_opened_again,
+    "stale_turn_in_another_chat": _stale_turn_in_another_chat_on_the_workflow_does_not_hold_it,
+    "last_failed_try_leaves_a_note": _last_failed_try_leaves_a_note_in_the_chat,
+    "opens_one_product_turn_in_its_chat": _check_back_opens_one_product_turn_in_its_chat,
+    "waits_for_a_running_turn": _check_back_waits_for_a_running_turn,
+    "user_turn_stops_a_woken_turn_registered_after_its_load": (
+        _user_turn_stops_a_woken_turn_that_registered_after_its_chat_load
+    ),
+    "setter_lost_access": _check_back_whose_setter_lost_access_waits_for_it,
+    "failed_turn_retried": _failed_check_back_turn_is_retried_and_reported_once,
+    "redelivered_after_its_report": _redelivery_after_the_report_opens_no_second_turn,
+    "two_concurrent_sweeps": _two_concurrent_sweeps_open_one_turn,
+    "replacement_during_delivery": _arm_replaced_during_delivery_opens_no_turn_for_the_old_arm,
+    "interrupted_stays_due": _stopped_mid_turn_leaves_the_check_back_due,
+    "org_key_revoked": lambda chat, mp: _check_back_whose_org_key_is_no_longer_valid_is_refused_once(
+        chat, mp, expired=False
+    ),
+    "org_key_expired": lambda chat, mp: _check_back_whose_org_key_is_no_longer_valid_is_refused_once(
+        chat, mp, expired=True
+    ),
+    "named_key_arms_and_delivers": _named_org_key_arms_and_delivers_with_its_own_key,
+    "oss_recover_loop_driver": _recovery_sweep_delivers_with_no_client,
+    "no_hook_claims_nothing": _recovery_without_a_hook_claims_nothing,
+    "never_auto_accepts": _check_back_turn_never_auto_accepts_a_draft,
+    "armed_by_org_key_with_no_id": lambda chat, _: _only_a_person_or_the_org_key_sets_a_check_back(chat, ORG_KEY),
+    "armed_while_impersonated": lambda chat, _: _only_a_person_or_the_org_key_sets_a_check_back(
+        chat, RequestPrincipal(RUN_GROUP_ORG, AuthKind.bearer, "user_1", impersonator_user_id="staff_1")
+    ),
+    "armed_by_scoped_key": lambda chat, _: _only_a_person_or_the_org_key_sets_a_check_back(
+        chat,
+        RequestPrincipal(
+            RUN_GROUP_ORG,
+            AuthKind.scoped_api_key_and_bearer,
+            "user_1",
+            api_key_token_id="tok_1",
+            api_key_access_mode="scoped",
+        ),
+    ),
+    "armed_on_a_finished_group": lambda chat, _: _arming_a_finished_or_overshot_group_is_a_fact(chat, None),
+    "armed_past_the_unfinished_rows": lambda chat, _: _arming_a_finished_or_overshot_group_is_a_fact(chat, 5),
+    "held_group_resume_and_cancel": _held_group_resumes_only_for_its_submitter_and_cancels_from_its_chat,
+    "resume_run_grant_revoked_while_its_card_waits": _resume_approved_after_its_run_grant_was_revoked_starts_nothing,
+    **{
+        f"{control}_refused_without_its_review": partial(
+            _group_naming_this_chat_without_its_review_is_not_controlled_here, control=control
+        )
+        for control in ("hold", "cancel", "resume", "check_back")
+    },
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", list(_CHECK_BACK_CASES))
+async def test_run_group_check_backs_and_held_group_controls(
+    chat: Chat, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    await _CHECK_BACK_CASES[case](chat, monkeypatch)

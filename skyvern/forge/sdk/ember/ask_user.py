@@ -135,6 +135,9 @@ class QuestionAnswer(BaseModel):
 ACCOUNT_GROUP_SUBMIT_TOOL_NAME = "run_workflow_for_accounts"
 ACCOUNT_GROUP_STATUS_TOOL_NAME = "get_account_group_status"
 ACCOUNT_GROUP_CANCEL_TOOL_NAME = "cancel_account_group"
+ACCOUNT_GROUP_HOLD_TOOL_NAME = "hold_account_group"
+ACCOUNT_GROUP_RESUME_TOOL_NAME = "resume_account_group"
+RUN_GROUP_CHECK_BACK_TOOL_NAME = "check_back_on_run_group"
 RUN_GROUP_RESULTS_TOOL_NAME = "get_run_group_results"
 SINGLE_RUN_TOOL_NAME = "run_saved_workflow"
 INPUT_GROUP_TOOL_NAME = "run_workflow_for_inputs"
@@ -261,6 +264,16 @@ class AccountGroupCancelReview(BaseModel):
     decision: AccountGroupDecision | None = Field(default=None, exclude_if=lambda decision: decision is None)
 
 
+class AccountGroupResumeReview(BaseModel):
+    workflow_run_group_id: str
+    version: int
+    start_version: int | None
+    pending_count: int
+    workflow_id: str
+    workflow_modified_at: datetime
+    decision: AccountGroupDecision | None = Field(default=None, exclude_if=lambda decision: decision is None)
+
+
 class SkillWriteReview(BaseModel):
     action: Literal["save", "delete"]
     name: str
@@ -351,6 +364,9 @@ class QuestionInteraction(BaseModel):
     account_group_cancel: AccountGroupCancelReview | None = Field(
         default=None, exclude_if=lambda review: review is None
     )
+    account_group_resume: AccountGroupResumeReview | None = Field(
+        default=None, exclude_if=lambda review: review is None
+    )
     credential_delete_review: CredentialDeleteReview | None = Field(
         default=None, exclude_if=lambda review: review is None
     )
@@ -391,6 +407,8 @@ class QuestionInteraction(BaseModel):
             return self.account_group_review.decision
         if self.skill_write_review is not None:
             return self.skill_write_review.decision
+        if self.account_group_resume is not None:
+            return self.account_group_resume.decision
         return self.account_group_cancel.decision if self.account_group_cancel is not None else None
 
     def _picked(self) -> list[tuple[QuestionPart, str]]:
@@ -498,6 +516,16 @@ class QuestionInteraction(BaseModel):
                 "tool_call_id": self.tool_call_id,
                 "workflow_run_group_id": self.account_group_cancel.workflow_run_group_id,
                 "cancel_approved": decision is not None and decision.approved,
+            }
+        if self.account_group_resume is not None:
+            decision = self.account_group_decision
+            return {
+                "ok": True,
+                "interaction_id": self.interaction_id,
+                "tool_call_id": self.tool_call_id,
+                "workflow_run_group_id": self.account_group_resume.workflow_run_group_id,
+                "version": self.account_group_resume.version,
+                "resume_approved": decision is not None and decision.approved,
             }
         if self.skill_write_review is not None:
             decision = self.account_group_decision
@@ -638,6 +666,14 @@ def _validate_account_group_decision(
         if decision is not None and (decision.credential_ids or decision.item_keys is not None):
             raise ValueError("A cancel review stops the whole group, not chosen accounts")
         return
+    if interaction.account_group_resume is not None:
+        if response.answers or response.text is not None:
+            raise ValueError("A resume review takes only a decision")
+        if decision is None and not response.skipped:
+            raise ValueError("A resume review requires a decision")
+        if decision is not None and (decision.credential_ids or decision.item_keys is not None):
+            raise ValueError("A resume review resumes the whole group, not chosen rows")
+        return
     if review is None:
         if decision is not None:
             raise ValueError("This question has no account review")
@@ -707,6 +743,10 @@ def resolve_question_response(
         )
     if interaction.skill_write_review is not None:
         decided["skill_write_review"] = interaction.skill_write_review.model_copy(
+            update={"decision": account_group_decision}
+        )
+    if interaction.account_group_resume is not None:
+        decided["account_group_resume"] = interaction.account_group_resume.model_copy(
             update={"decision": account_group_decision}
         )
     return interaction.model_copy(

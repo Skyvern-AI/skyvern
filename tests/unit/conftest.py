@@ -1411,6 +1411,7 @@ async def run_group_env(monkeypatch: pytest.MonkeyPatch, sqlite_engine: AsyncEng
         app.AGENT_FUNCTION, "get_organization_usage_quota", AgentFunction().get_organization_usage_quota
     )
     monkeypatch.setattr(app.AGENT_FUNCTION, "ember_run_stop_rule", AgentFunction().ember_run_stop_rule)
+    monkeypatch.setattr(app.AGENT_FUNCTION, "ember_check_back_principal", AgentFunction().ember_check_back_principal)
     monkeypatch.setattr(AsyncExecutorFactory, "get_executor", lambda: executor)
     monkeypatch.setattr(group_service, "_spawn", spawned.append)
     monkeypatch.setattr(service, "_schedule_workflow_run_terminal_hooks", lambda **_: None)

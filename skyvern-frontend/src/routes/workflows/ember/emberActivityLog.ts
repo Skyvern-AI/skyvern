@@ -261,6 +261,7 @@ const CARD_TOOLS = new Set([
   SINGLE_RUN_TOOL,
   INPUT_GROUP_TOOL,
   "cancel_account_group",
+  "resume_account_group",
   "delete_saved_credentials",
   "save_org_skill",
   "delete_org_skill",

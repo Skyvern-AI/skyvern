@@ -39,6 +39,7 @@ from skyvern.forge.sdk.core.pending_operation import (
 )
 from skyvern.forge.sdk.ember import streaming_adapter
 from skyvern.forge.sdk.ember.ask_user import (
+    ACCOUNT_GROUP_RESUME_TOOL_NAME,
     ACCOUNT_GROUP_SUBMIT_TOOL_NAME,
     ASK_USER_TOOL_NAME,
     INPUT_GROUP_TOOL_NAME,
@@ -178,6 +179,7 @@ BUDGET_DRAIN_EXCLUDED_TOOLS = (
     | SKILL_WRITE_TOOL_NAMES
     | {
         ACCOUNT_GROUP_SUBMIT_TOOL_NAME,
+        ACCOUNT_GROUP_RESUME_TOOL_NAME,
         INPUT_GROUP_TOOL_NAME,
         SINGLE_RUN_TOOL_NAME,
         CREATE_WEBHOOK_TRIGGER_TOOL_NAME,

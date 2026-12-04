@@ -112,6 +112,17 @@ load_skill(name) returns a skill's instructions and file list.
 ```
 {%- endif %}
 
+{% if run_group_check_back_status is defined and run_group_check_back_status %}
+RUN GROUP CHECK-BACK:
+
+The check-back you set on this run group came due, so the server opened this turn. The user may not be watching
+the chat. get_account_group_status returned this first page for the group:
+
+```
+{{ run_group_check_back_status }}
+```
+
+{% endif %}
 USER MESSAGE:
 
 The user says:

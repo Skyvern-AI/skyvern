@@ -8,7 +8,7 @@ import json
 import re
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Coroutine, Iterator, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal, TypeVar, cast, get_args
@@ -286,10 +286,10 @@ from skyvern.forge.sdk.services.credential.credential_creation_service import (
 )
 from skyvern.forge.sdk.services.credential.credential_vault_service import CredentialVaultService
 from skyvern.forge.sdk.services.request_principal import (
-    INTERACTIVE_HUMAN_AUTH_KINDS,
     enforce_principal_role,
     get_request_principal,
     human_user_id,
+    is_interactive_human,
 )
 from skyvern.forge.sdk.services.route_authorization import (
     EMBER_MANAGE_ACTION,
@@ -397,6 +397,7 @@ EMBER_RECOVERABLE_FAILURE_TERMINAL_REASON = "copilot_recoverable_failure"
 USER_CANCELLED_TERMINAL_REASON = "user_cancelled"
 TEST_END_TO_END_TURN_MESSAGE = "Test this workflow end to end."
 DIAGNOSE_RUN_TURN_MESSAGE = "Diagnose run {run_id} and repair the workflow."
+CHECK_BACK_TURN_MESSAGE = "Check-back on run group {workflow_run_group_id}: the condition set for it was met."
 
 # The id is interpolated into a row the transcript renders as a product utterance, so anything
 # that could read as prose is refused rather than echoed.
@@ -412,7 +413,7 @@ _UNUSABLE_DIAGNOSE_RUN_REFUSALS = frozenset(
 
 
 def _turn_opener_sender(chat_request: EmberChatRequest) -> EmberChatSender:
-    if chat_request.product_action == "diagnose_run":
+    if chat_request.product_action in ("diagnose_run", "check_back"):
         return EmberChatSender.PRODUCT
     return EmberChatSender.USER
 
@@ -422,7 +423,10 @@ def _turn_opener_message_for_persistence(
     *,
     canonical_message: str | None = None,
 ) -> str:
-    return chat_request.message if canonical_message is None else canonical_message
+    # A product opener is a server template over a validated id, never caller prose, so it is stored final.
+    if canonical_message is None or _turn_opener_sender(chat_request) == EmberChatSender.PRODUCT:
+        return chat_request.message
+    return canonical_message
 
 
 async def _apply_diagnose_run_action(
@@ -734,7 +738,8 @@ async def _cancel_already_requested(cache: BaseCache | None, organization_id: st
 async def _turns_a_new_turn_supersedes(
     cache: BaseCache | None,
     organization_id: str,
-    chat: EmberChat,
+    workflow_copilot_chat_id: str,
+    pending_turns: Iterable[EmberPendingTurn],
     turn_id: str,
     own_cancel_token: str | None,
 ) -> list[EmberPendingTurn]:
@@ -742,7 +747,7 @@ async def _turns_a_new_turn_supersedes(
     # and an Admin Stop has to unblock the chat before then. So is one whose outcome is already saved.
     live = [
         entry
-        for entry in chat.pending_turns.values()
+        for entry in pending_turns
         if entry.turn_id != turn_id
         and entry.cancel_token
         and entry.cancel_token != own_cancel_token
@@ -752,7 +757,7 @@ async def _turns_a_new_turn_supersedes(
     if not live:
         return live
     ended = await app.DATABASE.workflow_params.get_ended_ember_turn_ids(
-        organization_id, chat.workflow_copilot_chat_id, [entry.turn_id for entry in live]
+        organization_id, workflow_copilot_chat_id, [entry.turn_id for entry in live]
     )
     return [entry for entry in live if entry.turn_id not in ended]
 
@@ -853,8 +858,6 @@ async def _stop_older_live_turns(
     turn_id: str,
     superseded_turns: list[EmberPendingTurn],
 ) -> None:
-    # ponytail: the markers come from the chat load, so a turn saved after this request loaded the chat is not seen.
-    # Returning the other markers from start_copilot_turn's locked read would close that window.
     for entry in superseded_turns:
         if not entry.cancel_token:
             continue
@@ -2128,9 +2131,9 @@ async def _finalise_normal_turn(
         chat.workflow_copilot_chat_id,
         getattr(chat_request, "idempotency_key", None),
     )
-    if idempotency_digest and agent_result.turn_outcome is not None:
+    if (idempotency_digest or chat_request.check_back_arm_id) and agent_result.turn_outcome is not None:
         agent_result.turn_outcome = agent_result.turn_outcome.model_copy(
-            update={"idempotency_digest": idempotency_digest}
+            update={"idempotency_digest": idempotency_digest, "check_back_arm_id": chat_request.check_back_arm_id}
         )
 
     # Persist rollback / proposed-workflow state and the chat
@@ -2619,8 +2622,7 @@ def _stamp_test_click_approval(
         chat_request.test_proposal_owner_turn_id, chat_request.test_proposal_revision = expected
     metadata = ember_proposal_metadata(proposal)
     chat_request.test_click_approved = (
-        principal is not None
-        and principal.auth_kind in INTERACTIVE_HUMAN_AUTH_KINDS
+        is_interactive_human(principal)
         and metadata is not None
         and chat_request.test_proposal_owner_turn_id is not None
         and chat_request.test_proposal_revision is not None
@@ -2770,6 +2772,1120 @@ def _ensure_ember_workflow_yaml(
     return private_settings
 
 
+async def run_ember_turn(
+    chat_request: EmberChatRequest,
+    organization: Organization,
+    raw_stream: EventSourceStream,
+    *,
+    resolve_api_key: Callable[[], Awaitable[str | None]],
+    request_started_at: float,
+    eval_case_header: str | None = None,
+    eval_mode: EmberEvalMode | None = None,
+    eval_entrypoint_url: str | None = None,
+    eval_llm_overrides: EvalLLMOverrides | None = None,
+    eval_cost_enabled: bool = False,
+) -> None:
+    """Run one Copilot turn and stream it to ``raw_stream``. On a mid-stream failure the workflow definition is
+    rolled back to ``original_workflow`` so a half-persisted draft is not left behind."""
+    stream = _FirstEventTimingStream(raw_stream, request_started_at, include_eval_cost=eval_cost_enabled)
+    LOG.info(
+        "Ember agent chat request",
+        workflow_copilot_chat_id=chat_request.workflow_copilot_chat_id,
+        workflow_permanent_id=chat_request.workflow_permanent_id,
+        workflow_run_id=chat_request.workflow_run_id,
+        **_ember_ingress_log_fields(chat_request.message),
+        workflow_yaml_length=len(chat_request.workflow_yaml or ""),
+        organization_id=organization.organization_id,
+        product_action=chat_request.product_action,
+    )
+
+    # Canonical turn_id for the whole HTTP request. Generated before any
+    # try-block so route-level error paths and the agent's TURN_START
+    # envelope all carry the same identifier.
+    turn_id = uuid.uuid4().hex
+    turn_id_for_log = turn_id
+    route_exit: RouteExit = "error"
+    turn_outcome_for_log: TurnOutcome | None = None
+    failure_kind_for_log: str | None = None
+
+    original_workflow: Workflow | None = None
+    chat = None
+    turn_started = False
+    # Unconfirmed until resolution replaces them: a failure inside the lookup itself still reaches
+    # recovery, which must not persist the user's row without the files they attached.
+    new_attached_files = [
+        EmberAttachedFile(file_id=file_id, filename="", available=False)
+        for file_id in _normalized_attachment_ids(chat_request.attached_file_ids)
+    ]
+    # Snapshot before any write this turn — lets a recovery handler tell
+    # "this turn's own write already superseded it" from "the write itself
+    # is what failed", which agent_result.updated_workflow alone can't.
+    proposed_workflow_at_turn_start: Any = None
+    agent_result: AgentResult | None = None
+    turn_ctx_sink: list[EmberContext] = []
+    global_llm_context: str | None = None
+    terminal_frame_emitted = False
+    # Set before the shielded _finalise_normal_turn. A cancel arriving mid-write
+    # raises at that await while the shielded write continues, so without this the
+    # cancel handler would insert a second row for the same turn concurrently --
+    # the read-then-create idempotency has no unique constraint to catch it.
+    finalise_started = False
+    # Set by ``_restore_workflow_definition`` itself, so it means the rollback landed rather
+    # than that some finalizer tried one.
+    canonical_rolled_back: list[bool] = [False]
+    _CANONICAL_ROLLED_BACK.set(canonical_rolled_back)
+    # Set by the finalizer once ``_commit_staged_workflow`` returns, so it means the commit
+    # landed rather than that auto-accept was on when the turn started.
+    staged_commit_landed: list[bool] = [False]
+    _STAGED_COMMIT_LANDED.set(staged_commit_landed)
+    cancel_watcher: asyncio.Task[None] | None = None
+    current_code_available = False
+    turn_index = 0
+    effective_mode: PersistedEmberComposerMode | None = _effective_ember_build_mode(chat_request)
+    prior_turn_outcome: TurnOutcome | None = None
+    picker_canvas_fingerprint: str | None = None
+
+    def capture_code_mode_opt_out_after_persist() -> None:
+        if chat is None:
+            return
+        _capture_ember_code_mode_opt_out(
+            prior_turn_outcome=prior_turn_outcome,
+            to_mode=effective_mode,
+            workflow_copilot_chat_id=chat.workflow_copilot_chat_id,
+            workflow_permanent_id=chat.workflow_permanent_id,
+            organization_id=organization.organization_id,
+            turn_id=turn_id,
+        )
+
+    # Released in the route's finally, after every post-agent write, so reconcile cannot mark the
+    # row final while this handler can still write.
+    finalisation_fence = contextlib.AsyncExitStack()
+    ownership_claim: list[asyncio.Future[bool]] = []
+    post_agent_writes: list[asyncio.Future[Any]] = []
+
+    async def claim_turn_ownership() -> bool:
+        if chat is None or not turn_started:
+            return True
+        await finalisation_fence.enter_async_context(
+            app.DATABASE.workflow_params.hold_ember_turn_finalisation(chat.workflow_copilot_chat_id, turn_id)
+        )
+        owned = await _claim_turn_finalisation(chat, turn_id)
+        if not owned:
+            LOG.info(
+                "Ember turn finished after reconcile claimed it; leaving its interrupted row final",
+                organization_id=organization.organization_id,
+                workflow_copilot_chat_id=chat.workflow_copilot_chat_id,
+                turn_id=turn_id,
+            )
+        return owned
+
+    def turn_still_owned() -> Awaitable[bool]:
+        # One claim per handler: a second concurrent acquire of the lock would wait on this one.
+        if not ownership_claim:
+            ownership_claim.append(asyncio.ensure_future(claim_turn_ownership()))
+        return asyncio.shield(ownership_claim[0])
+
+    async def turn_owned_or_left_to_reconcile() -> bool:
+        # For error arms with nothing else to report: an unclaimed marker stays for reconcile.
+        try:
+            return await turn_still_owned()
+        except Exception:
+            LOG.warning("Could not claim the ember turn's finalisation", turn_id=turn_id, exc_info=True)
+            return False
+
+    def tracked_write(write: Coroutine[Any, Any, _T]) -> Awaitable[_T]:
+        # Shielded writes outlive a cancelled handler; the finally waits for them before releasing the lock.
+        task = asyncio.ensure_future(write)
+        post_agent_writes.append(task)
+        return asyncio.shield(task)
+
+    async def _emit_unpersisted_failure(
+        failure: RecoverableFailure,
+        *,
+        failure_kind: EmberFailureKind,
+        writer_exc: BaseException,
+    ) -> None:
+        """Terminal frame for a turn whose own row could not be written.
+
+        ``exc_info`` is the writer's failure; the ``diagnosed_`` fields name what failed the turn.
+        """
+        nonlocal failure_kind_for_log, route_exit, terminal_frame_emitted
+        route_exit = "error"
+        failure_kind_for_log = failure.failure_kind
+        LOG.exception(
+            "Ember could not persist this turn's terminal row",
+            organization_id=organization.organization_id,
+            workflow_copilot_chat_id=chat.workflow_copilot_chat_id if chat is not None else None,
+            diagnosed_failure_kind=failure.failure_kind,
+            diagnosed_internal_error_id=failure.internal_error_id,
+            diagnosed_exception_type=failure.exception_type,
+            writer_exception_type=type(writer_exc).__name__,
+        )
+        terminal_frame_emitted = True
+        await stream.send(
+            EmberStreamErrorUpdate(
+                type=EmberStreamMessageType.ERROR,
+                error=format_recoverable_failure_reply(failure),
+                failure_kind=failure_kind,
+                turn_id=turn_id,
+                narrative_summary=None,
+            )
+        )
+
+    async def _recover_from_route_exception(
+        exc: BaseException,
+        *,
+        restore_log_context: str,
+        translated_log_message: str,
+        none_chat_log_message: str,
+        none_chat_user_message: str,
+        failure_kind: EmberFailureKind,
+    ) -> None:
+        """Shared by the LLMProviderError and generic Exception handlers below —
+        only their log/user-facing strings and failure kind differ."""
+        nonlocal failure_kind_for_log, route_exit, terminal_frame_emitted, turn_outcome_for_log
+        route_exit = "error"
+        failure_kind_for_log = failure_kind
+        database_down = any(isinstance(item, DatabaseConnectionUnavailableError) for item in iter_exception_chain(exc))
+        claim_failure: Exception | None = None
+        if not database_down:
+            try:
+                if not await turn_still_owned():
+                    return
+            except Exception as error:
+                claim_failure = error
+        if database_down or claim_failure is not None:
+            # Rolling the workflow back and writing the reply are both database work, against a
+            # database that just exhausted a full reconnection budget. Report what is already
+            # known rather than spending more of the caller's wait on writes that cannot land;
+            # the pending turn is left for reconcile-on-read.
+            #
+            # A rollback this turn actually completed is the only thing that makes the agent's
+            # edits gone; a finalizer that attempted one and failed leaves them in place, and
+            # during an outage that is the likely shape. The staged commit is the normal
+            # finalizer's alone, and a staged turn leaves ``workflow_was_persisted`` false even
+            # after committing, so it has to be read separately or the reply denies a change the
+            # user can see.
+            committed_staged = _staged_commit_landed()
+            rolled_back = canonical_rolled_back[0]
+            persisted_directly = agent_result is not None and agent_result.workflow_was_persisted and not rolled_back
+            failure = build_recoverable_failure(
+                exc,
+                workflow_modified=committed_staged or persisted_directly,
+            )
+            await _emit_unpersisted_failure(
+                failure,
+                failure_kind=failure_kind,
+                writer_exc=claim_failure or exc,
+            )
+            return
+        restored = chat is not None and _should_restore_persisted_workflow(
+            chat.auto_accept,
+            agent_result,
+        )
+        restore_failed = False
+        if restored:
+            try:
+                await _restore_workflow_definition(
+                    _rollback_target(original_workflow, agent_result), organization.organization_id
+                )
+            except Exception:
+                LOG.warning(
+                    f"Workflow restore failed inside {restore_log_context}",
+                    organization_id=organization.organization_id,
+                    exc_info=True,
+                )
+                restore_failed = True
+        if chat is not None:
+            # A landed staged commit modified the workflow even though it leaves
+            # workflow_was_persisted False; the receipt below and the stale-card clear both
+            # depend on that.
+            workflow_modified = (
+                agent_result is not None and agent_result.workflow_was_persisted and not restored
+            ) or _staged_commit_landed()
+            # Pre-bake restored here: the recovered AgentResult has workflow_was_persisted=False,
+            # so _persist_proposed_workflow_state's own restored check would always read False.
+            recovered_result, failure = _build_recoverable_route_agent_result(
+                exc,
+                workflow_modified=workflow_modified,
+                # agent_result is the real completed result when the exception hit AFTER
+                # run_copilot_agent returned (e.g. mid-finalisation) — honor its own
+                # explicit clear decision the same way the non-recovery path does.
+                clear_proposed_workflow=(
+                    (restored and not chat_request.keep_pending_proposal)
+                    or workflow_modified
+                    or getattr(agent_result, "clear_proposed_workflow", False)
+                    # A failed rollback leaves canonical's true state unverified — don't
+                    # honor keep_pending_proposal against an assumption that didn't hold.
+                    or restore_failed
+                    # Compares against the turn-start snapshot, not agent_result.updated_workflow:
+                    # that field only means a write was ATTEMPTED, not that it SUCCEEDED — if the
+                    # write itself is what raised, chat.proposed_workflow never changed and an
+                    # older, legitimately keep_pending_proposal-protected proposal must survive.
+                    or chat.proposed_workflow is not proposed_workflow_at_turn_start
+                ),
+                authoring_barred=agent_result is not None and agent_result.authoring_barred,
+                global_llm_context=global_llm_context,
+                turn_id=turn_id,
+                turn_index=turn_index,
+                prior_turn_outcome=prior_turn_outcome,
+                executed_block_fingerprints=_turn_receipts(agent_result, turn_ctx_sink),
+            )
+            recovered_result.turn_outcome = _with_current_ember_code_mode_metadata(
+                recovered_result.turn_outcome,
+                effective_mode=effective_mode,
+                code_available=current_code_available,
+                turn_id=turn_id,
+            )
+            failure_kind_for_log = failure.failure_kind
+            turn_outcome_for_log = recovered_result.turn_outcome
+            if agent_result is not None:
+                # Without this turn's candidate token the recovered result reads as owning whatever
+                # the row holds now, so its clear would take a candidate another turn published.
+                recovered_result.proposal_owner_turn_id = agent_result.proposal_owner_turn_id
+                recovered_result.proposal_revision = agent_result.proposal_revision
+                recovered_result.proposal_adopted = agent_result.proposal_adopted
+            elif turn_ctx_sink and turn_ctx_sink[0].proposal_adopted:
+                recovered_result.proposal_adopted = True
+            LOG.error(
+                translated_log_message,
+                organization_id=organization.organization_id,
+                workflow_copilot_chat_id=chat.workflow_copilot_chat_id,
+                failure_kind=failure.failure_kind,
+                internal_error_id=failure.internal_error_id,
+                exception_type=failure.exception_type,
+                exc_info=True,
+            )
+            opener_is_server_authored = _turn_opener_sender(chat_request) == EmberChatSender.PRODUCT
+            recovery_chat_request = (
+                chat_request
+                if turn_started or opener_is_server_authored
+                else chat_request.model_copy(update={"message": UNSCREENED_MESSAGE_PLACEHOLDER})
+            )
+            try:
+                await tracked_write(
+                    _finalise_normal_turn(
+                        stream=stream,
+                        chat=chat,
+                        organization_id=organization.organization_id,
+                        original_workflow=original_workflow,
+                        chat_request=recovery_chat_request,
+                        agent_result=recovered_result,
+                        turn_id=turn_id,
+                        user_row_already_persisted=turn_started,
+                        # Only a turn that never started writes the user row here, and it must
+                        # keep the files the normal start would have saved with it.
+                        attached_files=new_attached_files,
+                        picker_canvas_fingerprint=picker_canvas_fingerprint,
+                    )
+                )
+            except Exception as writer_exc:
+                # The writer reads history too, so an outage that caused ``exc`` can take this
+                # recovery down with it. Report the cause already diagnosed rather than letting
+                # a second failure replace it with an unattributed one.
+                await _emit_unpersisted_failure(failure, failure_kind=failure_kind, writer_exc=writer_exc)
+                return
+            terminal_frame_emitted = True
+            capture_code_mode_opt_out_after_persist()
+        else:
+            LOG.error(
+                none_chat_log_message,
+                organization_id=organization.organization_id,
+                error=str(exc),
+                exc_info=True,
+            )
+            terminal_frame_emitted = True
+            await stream.send(
+                EmberStreamErrorUpdate(
+                    type=EmberStreamMessageType.ERROR,
+                    error=none_chat_user_message,
+                    failure_kind=failure_kind,
+                    turn_id=turn_id,
+                    narrative_summary=None,
+                )
+            )
+
+    # Single-element list used as a closure flag (mutable bool by reference).
+    # The watcher sets [0] = True before issuing handler_task.cancel() so the
+    # except CancelledError block can distinguish a user-driven cancel from
+    # operational cancels (server shutdown / deploy drain) and only persist
+    # a stop-report chat row in the user case.
+    user_cancel_observed: list[bool] = [False]
+    # Which gesture asked for it, when the client said; None for a legacy
+    # client or a cancel that named no source.
+    user_cancel_source: list[EmberCancelSource | None] = [None]
+
+    try:
+        await stream.send(
+            EmberProcessingUpdate(
+                type=EmberStreamMessageType.PROCESSING_UPDATE,
+                status="Processing...",
+                timestamp=datetime.now(UTC),
+            )
+        )
+
+        chat = await _get_or_create_ember_chat(
+            organization_id=organization.organization_id,
+            workflow_permanent_id=chat_request.workflow_permanent_id,
+            workflow_copilot_chat_id=chat_request.workflow_copilot_chat_id,
+        )
+        proposed_workflow_at_turn_start = chat.proposed_workflow
+        chat_request.workflow_copilot_chat_id = chat.workflow_copilot_chat_id
+        if (principal := get_request_principal()) is not None and principal.unattended:
+            # Nobody is watching this turn, so nothing it drafts is saved as the user's own save.
+            chat.auto_accept = False
+        superseded_turns = await _turns_a_new_turn_supersedes(
+            getattr(app, "CACHE", None),
+            organization.organization_id,
+            chat.workflow_copilot_chat_id,
+            chat.pending_turns.values(),
+            turn_id,
+            chat_request.cancel_token,
+        )
+        # A client's own check for a running turn can race another client's start; this refusal can't.
+        if chat_request.refuse_if_turn_running and superseded_turns:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=EMBER_TURN_RUNNING_REFUSED)
+        await _require_control_of_superseded_turns(organization.organization_id, superseded_turns)
+        # Before any await that could raise into the recovery writer: that writer opens the row
+        # with the product sender, so the caller's prose must already be gone.
+        await _apply_diagnose_run_action(
+            chat_request,
+            organization_id=chat.organization_id,
+            workflow_permanent_id=chat.workflow_permanent_id,
+        )
+        chat_request.audio_artifact_id = await _validate_ember_audio_artifact_id(
+            audio_artifact_id=chat_request.audio_artifact_id,
+            organization_id=organization.organization_id,
+            workflow_copilot_chat_id=chat.workflow_copilot_chat_id,
+        )
+
+        chat_messages = await app.DATABASE.workflow_params.get_ember_chat_messages(
+            workflow_copilot_chat_id=chat.workflow_copilot_chat_id,
+        )
+        turn_attached_files = await _resolve_ember_attached_files(
+            file_ids=_turn_attachment_ids(chat_request, chat_messages),
+            organization_id=organization.organization_id,
+            known_filenames=_attachment_filenames_from_history(chat_messages),
+            known_video_safety_statuses=_attachment_video_safety_statuses_from_history(chat_messages),
+            known_video_processing_statuses=_attachment_video_processing_statuses_from_history(chat_messages),
+            known_video_evidence=_attachment_video_evidence_from_history(chat_messages),
+        )
+        new_attached_files = [
+            attached for attached in turn_attached_files if attached.file_id in set(chat_request.attached_file_ids)
+        ]
+        prior_turn_outcome = _latest_assistant_turn_outcome(chat_messages)
+        ember_config = await _resolve_ember_request_config(
+            organization.organization_id,
+            chat_request,
+        )
+        current_code_available = ember_config.code_block_available
+        effective_mode = "code" if ember_config.effective_code_block_mode else _effective_ember_build_mode(chat_request)
+        global_llm_context = _prior_global_llm_context(chat_messages)
+
+        original_workflow = await app.DATABASE.workflows.get_workflow_by_permanent_id(
+            workflow_permanent_id=chat_request.workflow_permanent_id,
+            organization_id=organization.organization_id,
+        )
+
+        if not original_workflow:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Workflow not found")
+
+        chat_request.workflow_id = original_workflow.workflow_id
+        persisted_workflow_yaml = _run_grant_workflow_yaml(original_workflow)
+
+        submitted_private_settings = private_workflow_settings_from_yaml(chat_request.workflow_yaml)
+        account_pick_test = _account_pick_test_promotion(
+            prior_turn_outcome, chat_request, chat.proposed_workflow, original_workflow
+        )
+        if account_pick_test is not None:
+            chat_request.product_action = "test_end_to_end"
+            chat_request.selected_connected_account_id = account_pick_test.connection_id
+        canvas_rename: tuple[str, str] | None = None
+        if chat_request.product_action == "test_end_to_end":
+            # Read before the Test action and the blockless fallback replace the submitted canvas.
+            test_canvas_yaml = chat_request.workflow_yaml
+            picker_canvas_fingerprint = ember_canvas_fingerprint(
+                chat_request.workflow_yaml,
+                inherited_proxy_location=original_workflow.proxy_location,
+                inherited_code_version=original_workflow.code_version,
+                editor_settings_digest=chat_request.editor_settings_digest,
+            )
+        proposal_context = EmberContext(
+            organization_id=organization.organization_id,
+            workflow_id=original_workflow.workflow_id,
+            workflow_permanent_id=chat.workflow_permanent_id,
+            workflow_copilot_chat_id=chat.workflow_copilot_chat_id,
+            workflow_yaml=None
+            if chat_request.product_action == "test_end_to_end"
+            else strip_ember_yaml_headers(chat_request.workflow_yaml),
+            persisted_workflow_yaml=persisted_workflow_yaml,
+            saved_workflow=original_workflow,
+            browser_session_id=None,
+            stream=stream,
+        )
+        validated_pending = await _validated_pending_workflow_proposal(
+            proposal_context,
+            required_workflow_run_id=chat_request.workflow_run_id
+            if chat_request.product_action == "diagnose_run"
+            else None,
+        )
+        validated_proposal = validated_pending[0] if validated_pending is not None else None
+        blockless_fallback = _blockless_submission_fallback(
+            proposed_workflow=validated_proposal,
+            submitted_workflow_yaml=chat_request.workflow_yaml,
+        )
+        if blockless_fallback is not None and chat.proposed_workflow is not None:
+            chat_request.workflow_yaml = blockless_fallback
+
+        # Provenance is server-owned on every turn, so a client-sent value can never label a
+        # human pick as server-derived; only the action below sets it true.
+        chat_request.selected_connected_account_from_pending_proposal = False
+        chat_request.test_click_approved = False
+
+        if chat_request.product_action == "test_end_to_end":
+            if validated_proposal is None:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="No pending proposal to test end to end.",
+                )
+            _stamp_test_click_approval(chat_request, validated_proposal, account_pick_test)
+            canvas_rename = proposal_canvas_rename(
+                test_canvas_yaml, validated_proposal[EMBER_PROPOSAL_YAML_KEY], original_workflow.title
+            )
+            _apply_test_end_to_end_action(
+                chat_request, validated_proposal[EMBER_PROPOSAL_YAML_KEY], write_receipt=account_pick_test is None
+            )
+            # The Test action runs the proposal under its own settings, never the editor's.
+            submitted_private_settings = {}
+
+        await stream.send(
+            EmberProcessingUpdate(
+                type=EmberStreamMessageType.PROCESSING_UPDATE,
+                status="Thinking...",
+                timestamp=datetime.now(UTC),
+            )
+        )
+
+        # No early exit on disconnect (SKY-8986): the agent runs to
+        # completion even after the SSE stream drops so its reply is
+        # persisted to the chat history and visible after reconnect.
+
+        private_workflow_settings = _ensure_ember_workflow_yaml(
+            chat_request,
+            original_workflow,
+            persisted_workflow_yaml=persisted_workflow_yaml,
+            submitted_private_settings=submitted_private_settings,
+        )
+
+        prior_ember_workflow_yaml = _prior_ember_workflow_yaml(
+            proposed_workflow=validated_proposal,
+            persisted_workflow_yaml=persisted_workflow_yaml,
+        )
+        prior_executed_block_fingerprints = _assistant_execution_receipts(chat_messages, validated_proposal)
+
+        llm_api_handler = await _resolve_ember_agent_handler(
+            chat_request.workflow_permanent_id, organization.organization_id
+        )
+        raw_secret_safety_handler = await resolve_raw_secret_safety_handler(
+            chat_request.workflow_permanent_id,
+            organization.organization_id,
+        )
+        api_key = await resolve_api_key()
+
+        if not api_key:
+            failure_kind_for_log = "configuration"
+            LOG.warning(
+                "Ember cannot resolve an org API token; refusing to start the agent",
+                organization_id=organization.organization_id,
+                workflow_permanent_id=chat.workflow_permanent_id,
+            )
+            # Mark the terminal frame before sending so a send failure cannot
+            # trigger a second terminal frame from the outer exception handler.
+            terminal_frame_emitted = True
+            await stream.send(
+                EmberStreamErrorUpdate(
+                    type=EmberStreamMessageType.ERROR,
+                    error="Ember is not configured for this organization. Contact support.",
+                    failure_kind="configuration",
+                    turn_id=turn_id,
+                    narrative_summary=None,
+                )
+            )
+            return
+
+        # Zero-based turn ordinal. The current user message has not been
+        # appended to chat_messages at this point, so ``sum(...)`` already
+        # counts only prior user turns and equals the index of the
+        # about-to-start turn.
+        turn_index = sum(1 for m in chat_messages if m.sender in TURN_OPENER_SENDERS)
+
+        # Prefer the FE-submitted yaml — canonical still has 0 blocks
+        # mid-iteration before Accept and would mis-classify the chip.
+        prior_block_count: int | None = None
+        submitted_count = _workflow_yaml_block_count(chat_request.workflow_yaml)
+        if submitted_count > 0:
+            prior_block_count = submitted_count
+        elif original_workflow is not None and original_workflow.workflow_definition is not None:
+            prior_block_count = len(original_workflow.workflow_definition.blocks or [])
+
+        registered_before: list[EmberPendingTurn] = []
+        try:
+            pending_user_message = await app.DATABASE.workflow_params.start_ember_turn(
+                organization_id=organization.organization_id,
+                workflow_copilot_chat_id=chat.workflow_copilot_chat_id,
+                pending_turn=EmberPendingTurn(
+                    turn_id=turn_id,
+                    started_at=datetime.now(UTC),
+                    cancel_token=chat_request.cancel_token,
+                    question_client_grace_seconds=int(DETACHED_QUESTION_CLIENT_GRACE.total_seconds())
+                    if chat_request.client_detached
+                    else None,
+                    starter_user_id=human_user_id(get_request_principal(), organization.organization_id),
+                    request_browser_allocations=EmberRequestBrowserAllocations(
+                        organization_id=organization.organization_id,
+                        workflow_permanent_id=chat.workflow_permanent_id,
+                        workflow_copilot_chat_id=chat.workflow_copilot_chat_id,
+                        turn_id=turn_id,
+                        request_cancel_token=chat_request.cancel_token,
+                        allocations=[],
+                        recording_incomplete=False,
+                        truncated=False,
+                    )
+                    if eval_llm_overrides is not None
+                    else None,
+                    pre_turn_workflow=original_workflow.model_dump(mode="json"),
+                    pre_turn_requested_by=original_workflow.requested_by,
+                    pre_turn_proposed_workflow=proposed_workflow_at_turn_start,
+                    keep_pending_proposal=chat_request.keep_pending_proposal,
+                    copilot_effective_mode=effective_mode,
+                    copilot_code_available=current_code_available,
+                    idempotency_digest=_ember_idempotency_digest(
+                        organization.organization_id,
+                        chat.workflow_copilot_chat_id,
+                        chat_request.idempotency_key,
+                    ),
+                ),
+                # The safety screen runs inside the agent guardrail, so user prose starts as a
+                # placeholder; a product opener is saved as its final receipt.
+                user_message=_turn_opener_message_for_persistence(
+                    chat_request,
+                    canonical_message=UNSCREENED_MESSAGE_PLACEHOLDER,
+                ),
+                audio_artifact_id=chat_request.audio_artifact_id,
+                attached_files=new_attached_files,
+                sender=_turn_opener_sender(chat_request),
+                cancelled_tokens=_cancelled_tokens(getattr(app, "CACHE", None), organization.organization_id)
+                if chat_request.refuse_if_turn_running
+                else None,
+                registered_before=registered_before,
+            )
+        except EmberTurnRunningError:
+            route_exit = "refused"
+            terminal_frame_emitted = True
+            await stream.send(
+                EmberStreamErrorUpdate(
+                    type=EmberStreamMessageType.ERROR,
+                    error=EMBER_TURN_RUNNING_REFUSED,
+                    narrative_summary=None,
+                )
+            )
+            return
+        except DuplicateEmberTurnError as exc:
+            route_exit = "duplicate"
+            turn_id_for_log = exc.turn_id
+            terminal_frame_emitted = True
+            LOG.info(
+                "Ember duplicate turn rejected",
+                organization_id=organization.organization_id,
+                workflow_permanent_id=chat_request.workflow_permanent_id,
+                workflow_copilot_chat_id=chat.workflow_copilot_chat_id,
+                turn_id=exc.turn_id,
+            )
+            await stream.send(
+                EmberStreamErrorUpdate(
+                    type=EmberStreamMessageType.ERROR,
+                    error="That account selection is already being processed.",
+                    turn_id=exc.turn_id,
+                    narrative_summary=None,
+                )
+            )
+            return
+        turn_started = True
+
+        # Cancellation becomes user-actionable only after the durable safe opener exists.
+        # This ordering closes the race where Stop could otherwise persist the unscreened
+        # request while starting the turn.
+        cache = getattr(app, "CACHE", None)
+        if cache is not None and not chat_request.refuse_if_turn_running:
+            # A turn that registered between the chat load and this insert is stopped too, if this caller may.
+            known = {entry.turn_id for entry in superseded_turns}
+            superseded_turns += [
+                entry
+                for entry in await _turns_a_new_turn_supersedes(
+                    cache,
+                    organization.organization_id,
+                    chat.workflow_copilot_chat_id,
+                    registered_before,
+                    turn_id,
+                    chat_request.cancel_token,
+                )
+                if entry.turn_id not in known
+                and await _ember_control_allowed(organization.organization_id, entry.starter_user_id, "cancel")
+            ]
+        if cache is not None:
+            await _stop_older_live_turns(cache, organization.organization_id, chat, turn_id, superseded_turns)
+        if chat_request.cancel_token and cache is not None:
+            handler_task = asyncio.current_task()
+            if handler_task is not None:
+                cancel_watcher = asyncio.create_task(
+                    _watch_for_cancel(
+                        cache,
+                        organization.organization_id,
+                        chat_request.cancel_token,
+                        handler_task,
+                        user_cancel_observed,
+                        user_cancel_source,
+                    )
+                )
+
+        async def persist_canonical_user_message(content: str) -> None:
+            await app.DATABASE.workflow_params.replace_ember_chat_message(
+                organization_id=organization.organization_id,
+                workflow_copilot_chat_message_id=pending_user_message.workflow_copilot_chat_message_id,
+                content=_turn_opener_message_for_persistence(chat_request, canonical_message=content),
+                global_llm_context=None,
+                turn_outcome=None,
+                narrative_payload=None,
+            )
+
+        async def persist_unsafe_video_file_ids(file_ids: frozenset[str]) -> None:
+            await app.DATABASE.workflow_params.mark_ember_video_attachments_unsafe(
+                organization_id=organization.organization_id,
+                workflow_copilot_chat_id=chat.workflow_copilot_chat_id,
+                file_ids=file_ids,
+            )
+
+        async def persist_too_long_video_file_ids(file_ids: frozenset[str]) -> None:
+            await app.DATABASE.workflow_params.mark_ember_video_attachments_too_long(
+                organization_id=organization.organization_id,
+                workflow_copilot_chat_id=chat.workflow_copilot_chat_id,
+                file_ids=file_ids,
+            )
+
+        async def persist_video_evidence_artifacts(
+            artifacts: dict[str, EmberVideoEvidenceArtifact],
+        ) -> None:
+            await app.DATABASE.workflow_params.persist_ember_video_evidence_artifacts(
+                organization_id=organization.organization_id,
+                workflow_copilot_chat_id=chat.workflow_copilot_chat_id,
+                artifacts=artifacts,
+            )
+
+        async def persist_browser_allocation(allocation_id: str, browser_session_id: str | None) -> None:
+            await app.DATABASE.workflow_params.record_ember_browser_allocation(
+                organization_id=organization.organization_id,
+                workflow_copilot_chat_id=chat.workflow_copilot_chat_id,
+                workflow_permanent_id=chat.workflow_permanent_id,
+                turn_id=turn_id,
+                request_cancel_token=chat_request.cancel_token,
+                allocation_id=allocation_id,
+                browser_session_id=browser_session_id,
+            )
+
+        with _bind_ember_session_id(chat):
+            agent_result = await run_ember_agent(
+                stream=stream,
+                organization_id=organization.organization_id,
+                chat_request=chat_request,
+                chat_history=convert_to_history_messages(chat_messages[-CHAT_HISTORY_CONTEXT_MESSAGES:]),
+                prior_user_messages=convert_to_history_messages(chat_messages),
+                attached_files=turn_attached_files,
+                global_llm_context=global_llm_context,
+                llm_api_handler=llm_api_handler,
+                raw_secret_safety_handler=raw_secret_safety_handler,
+                api_key=api_key,
+                config=ember_config,
+                turn_index=turn_index,
+                turn_id=turn_id,
+                prior_ember_workflow_yaml=prior_ember_workflow_yaml,
+                prior_block_count=prior_block_count,
+                stored_completion_criteria=None,
+                prior_turn_outcome=prior_turn_outcome,
+                persist_canonical_user_message=persist_canonical_user_message,
+                persist_unsafe_video_file_ids=persist_unsafe_video_file_ids,
+                persist_too_long_video_file_ids=persist_too_long_video_file_ids,
+                persist_video_evidence_artifacts=persist_video_evidence_artifacts,
+                browser_allocation_recorder=(persist_browser_allocation if eval_llm_overrides is not None else None),
+                persisted_workflow_yaml=persisted_workflow_yaml,
+                saved_workflow=original_workflow,
+                opening_workflow_title=original_workflow.title,
+                proposal_canvas_rename=canvas_rename,
+                prior_executed_block_fingerprints=prior_executed_block_fingerprints,
+                eval_capture_case_id=eval_case_header if settings.ENV == "local" else None,
+                eval_mode=eval_mode,
+                eval_entrypoint_url=eval_entrypoint_url,
+                auto_accept=chat.auto_accept,
+                private_workflow_settings=private_workflow_settings,
+                ctx_sink=turn_ctx_sink,
+            )
+
+        agent_result.turn_outcome = _with_current_ember_code_mode_metadata(
+            agent_result.turn_outcome,
+            effective_mode=effective_mode,
+            code_available=current_code_available,
+            turn_id=turn_id,
+        )
+        turn_outcome_for_log = agent_result.turn_outcome
+
+        if getattr(agent_result, "cancelled", False):
+            route_exit = "cancelled"
+            # The agent absorbed the CancelledError and returned a result
+            # carrying ``workflow_was_persisted`` so rollback proceeds normally.
+            # Nobody pressed Stop on a cancellation the user never asked for, so
+            # that turn is recorded as interrupted rather than as their intent.
+            # Set before the shielded write for the same reason as the success path below.
+            finalise_started = True
+            cancelled_agent_result = agent_result
+
+            async def persist_cancel_if_owned() -> bool:
+                nonlocal terminal_frame_emitted
+                if not await turn_still_owned():
+                    return False
+                await _persist_cancel_turn(
+                    stream=stream,
+                    chat=chat,
+                    organization_id=organization.organization_id,
+                    original_workflow=original_workflow,
+                    user_message=chat_request.message,
+                    agent_result=cancelled_agent_result,
+                    audio_artifact_id=chat_request.audio_artifact_id,
+                    turn_id=turn_id,
+                    keep_pending_proposal=chat_request.keep_pending_proposal,
+                    user_row_already_persisted=turn_started,
+                    sender=_turn_opener_sender(chat_request),
+                    record_as_interrupted=not user_cancel_observed[0],
+                    cancel_source=user_cancel_source[0],
+                    effective_mode=effective_mode,
+                    code_available=current_code_available,
+                    request_cancel_token=chat_request.cancel_token,
+                )
+                # Set inside the shield: a cancelled handler skips the line after its await,
+                # and the finally would send a second, false terminal frame.
+                terminal_frame_emitted = True
+                return True
+
+            if not await tracked_write(persist_cancel_if_owned()):
+                return
+            capture_code_mode_opt_out_after_persist()
+            LOG.info(
+                "Ember agent turn cancelled",
+                workflow_copilot_chat_id=chat_request.workflow_copilot_chat_id,
+                workflow_permanent_id=chat_request.workflow_permanent_id,
+                turn_id=turn_id,
+                user_cancel_observed=user_cancel_observed[0],
+                cancel_source=user_cancel_source[0],
+            )
+            return
+
+        # Atomic finalisation — a late cancel that fires here cannot tear
+        # the success-path writes apart mid-way (no half-written turn,
+        # no duplicate user/AI rows). The ownership claim sits inside the
+        # shield for the same reason.
+        finalise_started = True
+        finalised_agent_result = agent_result
+
+        async def finalise_if_owned() -> bool:
+            nonlocal terminal_frame_emitted
+            if not await turn_still_owned():
+                return False
+            await _finalise_normal_turn(
+                stream=stream,
+                chat=chat,
+                organization_id=organization.organization_id,
+                original_workflow=original_workflow,
+                chat_request=chat_request,
+                agent_result=finalised_agent_result,
+                turn_id=turn_id,
+                user_row_already_persisted=turn_started,
+                picker_canvas_fingerprint=picker_canvas_fingerprint,
+            )
+            terminal_frame_emitted = True
+            return True
+
+        if not await tracked_write(finalise_if_owned()):
+            return
+        capture_code_mode_opt_out_after_persist()
+        route_exit = "completed"
+    except DemonstrationRejection as rejection:
+        if turn_started:
+            await _recover_from_route_exception(
+                rejection,
+                restore_log_context="demonstration replay handler",
+                translated_log_message="Demonstration replay refusal translated to recoverable Ember reply",
+                none_chat_log_message="Demonstration replay refused after the Ember turn started",
+                none_chat_user_message=rejection.detail,
+                failure_kind="server",
+            )
+            return
+        route_exit = "refused"
+        terminal_frame_emitted = True
+        LOG.warning(
+            "Ember demonstration replay claim refused",
+            status_code=rejection.status_code,
+            organization_id=organization.organization_id,
+            workflow_copilot_chat_id=(
+                chat.workflow_copilot_chat_id if chat is not None else chat_request.workflow_copilot_chat_id
+            ),
+            turn_id=turn_id,
+        )
+        await stream.send(
+            EmberStreamErrorUpdate(
+                type=EmberStreamMessageType.ERROR,
+                error=rejection.detail,
+                failure_kind=None,
+                turn_id=turn_id,
+                narrative_summary=None,
+            )
+        )
+    except HTTPException as exc:
+        failure_kind_for_log = _http_exception_failure_kind(exc)
+        http_exception_log = LOG.error if exc.status_code >= 500 else LOG.warning
+        http_exception_log(
+            "Ember turn failed with HTTPException",
+            status_code=exc.status_code,
+            detail=exc.detail,
+            organization_id=organization.organization_id,
+            workflow_copilot_chat_id=(
+                chat.workflow_copilot_chat_id if chat is not None else chat_request.workflow_copilot_chat_id
+            ),
+            turn_id=turn_id,
+            workflow_permanent_id=chat_request.workflow_permanent_id,
+            exc_info=exc.status_code >= 500,
+        )
+        if (
+            chat is not None
+            and _should_restore_persisted_workflow(
+                chat.auto_accept,
+                agent_result,
+            )
+            and await turn_owned_or_left_to_reconcile()
+        ):
+            try:
+                await _restore_workflow_definition(
+                    _rollback_target(original_workflow, agent_result), organization.organization_id
+                )
+            except Exception:
+                LOG.warning(
+                    "Workflow restore failed inside HTTPException handler",
+                    organization_id=organization.organization_id,
+                    exc_info=True,
+                )
+        terminal_frame_emitted = True
+        await stream.send(
+            EmberStreamErrorUpdate(
+                type=EmberStreamMessageType.ERROR,
+                error=exc.detail,
+                failure_kind=failure_kind_for_log,
+                turn_id=turn_id,
+                narrative_summary=None,
+            )
+        )
+    except LLMProviderError as exc:
+        await _recover_from_route_exception(
+            exc,
+            restore_log_context="LLMProviderError handler",
+            translated_log_message="LLM provider error translated to recoverable Ember reply",
+            none_chat_log_message="LLM provider error (Ember)",
+            none_chat_user_message="Failed to process your request. Please try again.",
+            failure_kind="provider",
+        )
+    except asyncio.CancelledError:
+        route_exit = "cancelled"
+        turn_outcome_for_log = agent_result.turn_outcome if agent_result is not None else None
+        if not await turn_owned_or_left_to_reconcile():
+            raise
+        if chat is not None and _should_restore_persisted_workflow(
+            chat.auto_accept,
+            agent_result,
+        ):
+            try:
+                await tracked_write(
+                    _restore_workflow_definition(
+                        _rollback_target(original_workflow, agent_result), organization.organization_id
+                    )
+                )
+            except Exception:
+                LOG.warning(
+                    "Workflow restore failed inside cancel-error handler",
+                    organization_id=organization.organization_id,
+                    exc_info=True,
+                )
+        if user_cancel_observed[0] and chat is not None and agent_result is None:
+            # No agent_result reached the route: the cancel landed before the agent started or after it
+            # built its ctx, so receipts come from the ctx sink and rollback is skipped.
+            try:
+                await tracked_write(
+                    _persist_cancel_turn(
+                        stream=stream,
+                        chat=chat,
+                        organization_id=organization.organization_id,
+                        original_workflow=None,
+                        user_message=chat_request.message,
+                        agent_result=None,
+                        audio_artifact_id=chat_request.audio_artifact_id,
+                        turn_id=turn_id,
+                        keep_pending_proposal=chat_request.keep_pending_proposal,
+                        prior_global_llm_context=global_llm_context,
+                        user_row_already_persisted=turn_started,
+                        cancel_source=user_cancel_source[0],
+                        sender=_turn_opener_sender(chat_request),
+                        effective_mode=effective_mode,
+                        code_available=current_code_available,
+                        request_cancel_token=chat_request.cancel_token,
+                        ctx_sink=turn_ctx_sink,
+                    )
+                )
+            except Exception as writer_exc:
+                # This handler has no sibling: the route-level ``except Exception`` is its peer,
+                # so without this the stop report dies with no attributable frame at all.
+                await _emit_unpersisted_failure(
+                    build_recoverable_failure(writer_exc, workflow_modified=False),
+                    failure_kind="server",
+                    writer_exc=writer_exc,
+                )
+                return
+            terminal_frame_emitted = True
+            LOG.info(
+                "Ember agent cancelled by user before returning a result",
+                workflow_copilot_chat_id=chat_request.workflow_copilot_chat_id,
+                workflow_permanent_id=chat_request.workflow_permanent_id,
+                turn_id=turn_id,
+                cancel_source=user_cancel_source[0],
+            )
+            return
+        else:
+            # Operational cancel (worker shutdown, deploy drain). Don't manufacture
+            # a stop-report chat row — chat history should not record an
+            # operational cancel as user intent. When finalisation already started,
+            # its shielded write owns this turn's row and wins; if it dies before
+            # committing, the pending turn is left for reconcile-on-read to recover.
+            LOG.info(
+                "Ember agent task cancelled (operational or post-finalisation)",
+                workflow_copilot_chat_id=chat_request.workflow_copilot_chat_id,
+                workflow_permanent_id=chat_request.workflow_permanent_id,
+                turn_id=turn_id,
+                user_cancel_observed=user_cancel_observed[0],
+                finalise_started=finalise_started,
+            )
+            if chat is not None and turn_started and not finalise_started:
+                # Shielded so the row lands even though this await re-raises the
+                # cancellation immediately; nothing may follow it in this branch.
+                # A write that cannot reach the database leaves the pending turn for
+                # reconcile-on-read; the cancellation still has to propagate.
+                with contained_effect(
+                    "interrupted-turn row for an operational cancel",
+                    workflow_copilot_chat_id=chat.workflow_copilot_chat_id,
+                    turn_id=turn_id,
+                ):
+                    await tracked_write(
+                        _persist_interrupted_turn(
+                            chat,
+                            turn_id,
+                            facts=_interruption_facts(
+                                chat,
+                                original_workflow,
+                                agent_result,
+                                authored_edits_saved=None,
+                            ),
+                            user_message=chat_request.message,
+                            user_row_already_persisted=turn_started,
+                            sender=_turn_opener_sender(chat_request),
+                            effective_mode=effective_mode,
+                            code_available=current_code_available,
+                            request_cancel_token=chat_request.cancel_token,
+                            executed_block_fingerprints=_turn_receipts(agent_result, turn_ctx_sink),
+                        )
+                    )
+            raise
+    except Exception as exc:
+        await _recover_from_route_exception(
+            exc,
+            restore_log_context="generic-error handler",
+            translated_log_message="Unexpected Ember error translated to recoverable reply",
+            none_chat_log_message="Unexpected error in Ember",
+            none_chat_user_message="An error occurred. Please try again.",
+            failure_kind="server",
+        )
+    finally:
+        try:
+            # A cancelled handler reaches here while its shielded writes still run. A further cancel
+            # must not cut the wait short, or the lock drops under a live write; it is re-raised below.
+            cancelled_while_waiting = False
+            for pending_write in (*ownership_claim, *post_agent_writes):
+                while not pending_write.done():
+                    try:
+                        await asyncio.shield(pending_write)
+                    except asyncio.CancelledError:
+                        cancelled_while_waiting = cancelled_while_waiting or not pending_write.done()
+                    except Exception:
+                        break
+            try:
+                await finalisation_fence.aclose()
+            except Exception:
+                with contained_effect("ember turn finalisation lock release failure", turn_id=turn_id):
+                    LOG.warning("Could not release the ember turn finalisation lock", turn_id=turn_id, exc_info=True)
+            if cancel_watcher is not None and not cancel_watcher.done():
+                cancel_watcher.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await cancel_watcher
+            await _ensure_terminal_frame(
+                stream,
+                terminal_frame_emitted,
+                turn_id=turn_id,
+                organization_id=organization.organization_id,
+                workflow_permanent_id=chat_request.workflow_permanent_id,
+                workflow_copilot_chat_id=(
+                    chat.workflow_copilot_chat_id if chat is not None else chat_request.workflow_copilot_chat_id
+                ),
+            )
+            if eval_mode == EmberEvalMode.BROWSER_ABLATION and agent_result is not None:
+                metadata = agent_result.browser_ablation_metadata
+                browser_session_id = metadata.get("browser_session_id") if isinstance(metadata, dict) else None
+                if isinstance(browser_session_id, str) and browser_session_id:
+                    await close_browser_session_quietly(
+                        organization.organization_id,
+                        browser_session_id,
+                        reason=BrowserSessionCloseReason.user_requested,
+                    )
+            if cancelled_while_waiting:
+                raise asyncio.CancelledError
+        finally:
+            with contained_effect("ember turn outcome log"):
+                LOG.info(
+                    "Ember turn outcome",
+                    organization_id=organization.organization_id,
+                    workflow_permanent_id=chat_request.workflow_permanent_id,
+                    workflow_copilot_chat_id=(
+                        chat.workflow_copilot_chat_id if chat is not None else chat_request.workflow_copilot_chat_id
+                    ),
+                    turn_id=turn_id_for_log,
+                    route_exit=route_exit,
+                    product_action=chat_request.product_action,
+                    terminal_reason=(
+                        turn_outcome_for_log.terminal_reason if turn_outcome_for_log is not None else None
+                    ),
+                    response_kind=(turn_outcome_for_log.response_kind if turn_outcome_for_log is not None else None),
+                    failure_kind=failure_kind_for_log,
+                    proposal_disposition=(
+                        _proposal_disposition(agent_result)
+                        if route_exit == "completed" and agent_result is not None
+                        else None
+                    ),
+                    duration_seconds=time.monotonic() - request_started_at,
+                    first_event_seconds=stream.first_event_seconds,
+                )
+
+
 async def _new_ember_chat_post(
     request: Request,
     chat_request: EmberChatRequest,
@@ -2788,1100 +3904,23 @@ async def _new_ember_chat_post(
     a half-persisted draft.
     """
     request_started_at = time.monotonic()
-
-    async def stream_handler(raw_stream: EventSourceStream) -> None:
-        stream = _FirstEventTimingStream(raw_stream, request_started_at, include_eval_cost=eval_cost_enabled)
-        LOG.info(
-            "Ember agent chat request",
-            workflow_copilot_chat_id=chat_request.workflow_copilot_chat_id,
-            workflow_permanent_id=chat_request.workflow_permanent_id,
-            workflow_run_id=chat_request.workflow_run_id,
-            **_ember_ingress_log_fields(chat_request.message),
-            workflow_yaml_length=len(chat_request.workflow_yaml or ""),
-            organization_id=organization.organization_id,
-            product_action=chat_request.product_action,
-        )
-
-        # Canonical turn_id for the whole HTTP request. Generated before any
-        # try-block so route-level error paths and the agent's TURN_START
-        # envelope all carry the same identifier.
-        turn_id = uuid.uuid4().hex
-        turn_id_for_log = turn_id
-        route_exit: RouteExit = "error"
-        turn_outcome_for_log: TurnOutcome | None = None
-        failure_kind_for_log: str | None = None
-
-        original_workflow: Workflow | None = None
-        chat = None
-        turn_started = False
-        # Unconfirmed until resolution replaces them: a failure inside the lookup itself still reaches
-        # recovery, which must not persist the user's row without the files they attached.
-        new_attached_files = [
-            EmberAttachedFile(file_id=file_id, filename="", available=False)
-            for file_id in _normalized_attachment_ids(chat_request.attached_file_ids)
-        ]
-        # Snapshot before any write this turn — lets a recovery handler tell
-        # "this turn's own write already superseded it" from "the write itself
-        # is what failed", which agent_result.updated_workflow alone can't.
-        proposed_workflow_at_turn_start: Any = None
-        agent_result: AgentResult | None = None
-        turn_ctx_sink: list[EmberContext] = []
-        global_llm_context: str | None = None
-        terminal_frame_emitted = False
-        # Set before the shielded _finalise_normal_turn. A cancel arriving mid-write
-        # raises at that await while the shielded write continues, so without this the
-        # cancel handler would insert a second row for the same turn concurrently --
-        # the read-then-create idempotency has no unique constraint to catch it.
-        finalise_started = False
-        # Set by ``_restore_workflow_definition`` itself, so it means the rollback landed rather
-        # than that some finalizer tried one.
-        canonical_rolled_back: list[bool] = [False]
-        _CANONICAL_ROLLED_BACK.set(canonical_rolled_back)
-        # Set by the finalizer once ``_commit_staged_workflow`` returns, so it means the commit
-        # landed rather than that auto-accept was on when the turn started.
-        staged_commit_landed: list[bool] = [False]
-        _STAGED_COMMIT_LANDED.set(staged_commit_landed)
-        cancel_watcher: asyncio.Task[None] | None = None
-        current_code_available = False
-        turn_index = 0
-        effective_mode: PersistedEmberComposerMode | None = _effective_ember_build_mode(chat_request)
-        prior_turn_outcome: TurnOutcome | None = None
-        picker_canvas_fingerprint: str | None = None
-
-        def capture_code_mode_opt_out_after_persist() -> None:
-            if chat is None:
-                return
-            _capture_ember_code_mode_opt_out(
-                prior_turn_outcome=prior_turn_outcome,
-                to_mode=effective_mode,
-                workflow_copilot_chat_id=chat.workflow_copilot_chat_id,
-                workflow_permanent_id=chat.workflow_permanent_id,
-                organization_id=organization.organization_id,
-                turn_id=turn_id,
-            )
-
-        # Released in the route's finally, after every post-agent write, so reconcile cannot mark the
-        # row final while this handler can still write.
-        finalisation_fence = contextlib.AsyncExitStack()
-        ownership_claim: list[asyncio.Future[bool]] = []
-        post_agent_writes: list[asyncio.Future[Any]] = []
-
-        async def claim_turn_ownership() -> bool:
-            if chat is None or not turn_started:
-                return True
-            await finalisation_fence.enter_async_context(
-                app.DATABASE.workflow_params.hold_ember_turn_finalisation(chat.workflow_copilot_chat_id, turn_id)
-            )
-            owned = await _claim_turn_finalisation(chat, turn_id)
-            if not owned:
-                LOG.info(
-                    "Ember turn finished after reconcile claimed it; leaving its interrupted row final",
-                    organization_id=organization.organization_id,
-                    workflow_copilot_chat_id=chat.workflow_copilot_chat_id,
-                    turn_id=turn_id,
-                )
-            return owned
-
-        def turn_still_owned() -> Awaitable[bool]:
-            # One claim per handler: a second concurrent acquire of the lock would wait on this one.
-            if not ownership_claim:
-                ownership_claim.append(asyncio.ensure_future(claim_turn_ownership()))
-            return asyncio.shield(ownership_claim[0])
-
-        async def turn_owned_or_left_to_reconcile() -> bool:
-            # For error arms with nothing else to report: an unclaimed marker stays for reconcile.
-            try:
-                return await turn_still_owned()
-            except Exception:
-                LOG.warning("Could not claim the ember turn's finalisation", turn_id=turn_id, exc_info=True)
-                return False
-
-        def tracked_write(write: Coroutine[Any, Any, _T]) -> Awaitable[_T]:
-            # Shielded writes outlive a cancelled handler; the finally waits for them before releasing the lock.
-            task = asyncio.ensure_future(write)
-            post_agent_writes.append(task)
-            return asyncio.shield(task)
-
-        async def _emit_unpersisted_failure(
-            failure: RecoverableFailure,
-            *,
-            failure_kind: EmberFailureKind,
-            writer_exc: BaseException,
-        ) -> None:
-            """Terminal frame for a turn whose own row could not be written.
-
-            ``exc_info`` is the writer's failure; the ``diagnosed_`` fields name what failed the turn.
-            """
-            nonlocal failure_kind_for_log, route_exit, terminal_frame_emitted
-            route_exit = "error"
-            failure_kind_for_log = failure.failure_kind
-            LOG.exception(
-                "Ember could not persist this turn's terminal row",
-                organization_id=organization.organization_id,
-                workflow_copilot_chat_id=chat.workflow_copilot_chat_id if chat is not None else None,
-                diagnosed_failure_kind=failure.failure_kind,
-                diagnosed_internal_error_id=failure.internal_error_id,
-                diagnosed_exception_type=failure.exception_type,
-                writer_exception_type=type(writer_exc).__name__,
-            )
-            terminal_frame_emitted = True
-            await stream.send(
-                EmberStreamErrorUpdate(
-                    type=EmberStreamMessageType.ERROR,
-                    error=format_recoverable_failure_reply(failure),
-                    failure_kind=failure_kind,
-                    turn_id=turn_id,
-                    narrative_summary=None,
-                )
-            )
-
-        async def _recover_from_route_exception(
-            exc: BaseException,
-            *,
-            restore_log_context: str,
-            translated_log_message: str,
-            none_chat_log_message: str,
-            none_chat_user_message: str,
-            failure_kind: EmberFailureKind,
-        ) -> None:
-            """Shared by the LLMProviderError and generic Exception handlers below —
-            only their log/user-facing strings and failure kind differ."""
-            nonlocal failure_kind_for_log, route_exit, terminal_frame_emitted, turn_outcome_for_log
-            route_exit = "error"
-            failure_kind_for_log = failure_kind
-            database_down = any(
-                isinstance(item, DatabaseConnectionUnavailableError) for item in iter_exception_chain(exc)
-            )
-            claim_failure: Exception | None = None
-            if not database_down:
-                try:
-                    if not await turn_still_owned():
-                        return
-                except Exception as error:
-                    claim_failure = error
-            if database_down or claim_failure is not None:
-                # Rolling the workflow back and writing the reply are both database work, against a
-                # database that just exhausted a full reconnection budget. Report what is already
-                # known rather than spending more of the caller's wait on writes that cannot land;
-                # the pending turn is left for reconcile-on-read.
-                #
-                # A rollback this turn actually completed is the only thing that makes the agent's
-                # edits gone; a finalizer that attempted one and failed leaves them in place, and
-                # during an outage that is the likely shape. The staged commit is the normal
-                # finalizer's alone, and a staged turn leaves ``workflow_was_persisted`` false even
-                # after committing, so it has to be read separately or the reply denies a change the
-                # user can see.
-                committed_staged = _staged_commit_landed()
-                rolled_back = canonical_rolled_back[0]
-                persisted_directly = (
-                    agent_result is not None and agent_result.workflow_was_persisted and not rolled_back
-                )
-                failure = build_recoverable_failure(
-                    exc,
-                    workflow_modified=committed_staged or persisted_directly,
-                )
-                await _emit_unpersisted_failure(
-                    failure,
-                    failure_kind=failure_kind,
-                    writer_exc=claim_failure or exc,
-                )
-                return
-            restored = chat is not None and _should_restore_persisted_workflow(
-                chat.auto_accept,
-                agent_result,
-            )
-            restore_failed = False
-            if restored:
-                try:
-                    await _restore_workflow_definition(
-                        _rollback_target(original_workflow, agent_result), organization.organization_id
-                    )
-                except Exception:
-                    LOG.warning(
-                        f"Workflow restore failed inside {restore_log_context}",
-                        organization_id=organization.organization_id,
-                        exc_info=True,
-                    )
-                    restore_failed = True
-            if chat is not None:
-                # A landed staged commit modified the workflow even though it leaves
-                # workflow_was_persisted False; the receipt below and the stale-card clear both
-                # depend on that.
-                workflow_modified = (
-                    agent_result is not None and agent_result.workflow_was_persisted and not restored
-                ) or _staged_commit_landed()
-                # Pre-bake restored here: the recovered AgentResult has workflow_was_persisted=False,
-                # so _persist_proposed_workflow_state's own restored check would always read False.
-                recovered_result, failure = _build_recoverable_route_agent_result(
-                    exc,
-                    workflow_modified=workflow_modified,
-                    # agent_result is the real completed result when the exception hit AFTER
-                    # run_copilot_agent returned (e.g. mid-finalisation) — honor its own
-                    # explicit clear decision the same way the non-recovery path does.
-                    clear_proposed_workflow=(
-                        (restored and not chat_request.keep_pending_proposal)
-                        or workflow_modified
-                        or getattr(agent_result, "clear_proposed_workflow", False)
-                        # A failed rollback leaves canonical's true state unverified — don't
-                        # honor keep_pending_proposal against an assumption that didn't hold.
-                        or restore_failed
-                        # Compares against the turn-start snapshot, not agent_result.updated_workflow:
-                        # that field only means a write was ATTEMPTED, not that it SUCCEEDED — if the
-                        # write itself is what raised, chat.proposed_workflow never changed and an
-                        # older, legitimately keep_pending_proposal-protected proposal must survive.
-                        or chat.proposed_workflow is not proposed_workflow_at_turn_start
-                    ),
-                    authoring_barred=agent_result is not None and agent_result.authoring_barred,
-                    global_llm_context=global_llm_context,
-                    turn_id=turn_id,
-                    turn_index=turn_index,
-                    prior_turn_outcome=prior_turn_outcome,
-                    executed_block_fingerprints=_turn_receipts(agent_result, turn_ctx_sink),
-                )
-                recovered_result.turn_outcome = _with_current_ember_code_mode_metadata(
-                    recovered_result.turn_outcome,
-                    effective_mode=effective_mode,
-                    code_available=current_code_available,
-                    turn_id=turn_id,
-                )
-                failure_kind_for_log = failure.failure_kind
-                turn_outcome_for_log = recovered_result.turn_outcome
-                if agent_result is not None:
-                    # Without this turn's candidate token the recovered result reads as owning whatever
-                    # the row holds now, so its clear would take a candidate another turn published.
-                    recovered_result.proposal_owner_turn_id = agent_result.proposal_owner_turn_id
-                    recovered_result.proposal_revision = agent_result.proposal_revision
-                    recovered_result.proposal_adopted = agent_result.proposal_adopted
-                elif turn_ctx_sink and turn_ctx_sink[0].proposal_adopted:
-                    recovered_result.proposal_adopted = True
-                LOG.error(
-                    translated_log_message,
-                    organization_id=organization.organization_id,
-                    workflow_copilot_chat_id=chat.workflow_copilot_chat_id,
-                    failure_kind=failure.failure_kind,
-                    internal_error_id=failure.internal_error_id,
-                    exception_type=failure.exception_type,
-                    exc_info=True,
-                )
-                opener_is_server_authored = _turn_opener_sender(chat_request) == EmberChatSender.PRODUCT
-                recovery_chat_request = (
-                    chat_request
-                    if turn_started or opener_is_server_authored
-                    else chat_request.model_copy(update={"message": UNSCREENED_MESSAGE_PLACEHOLDER})
-                )
-                try:
-                    await tracked_write(
-                        _finalise_normal_turn(
-                            stream=stream,
-                            chat=chat,
-                            organization_id=organization.organization_id,
-                            original_workflow=original_workflow,
-                            chat_request=recovery_chat_request,
-                            agent_result=recovered_result,
-                            turn_id=turn_id,
-                            user_row_already_persisted=turn_started,
-                            # Only a turn that never started writes the user row here, and it must
-                            # keep the files the normal start would have saved with it.
-                            attached_files=new_attached_files,
-                            picker_canvas_fingerprint=picker_canvas_fingerprint,
-                        )
-                    )
-                except Exception as writer_exc:
-                    # The writer reads history too, so an outage that caused ``exc`` can take this
-                    # recovery down with it. Report the cause already diagnosed rather than letting
-                    # a second failure replace it with an unattributed one.
-                    await _emit_unpersisted_failure(failure, failure_kind=failure_kind, writer_exc=writer_exc)
-                    return
-                terminal_frame_emitted = True
-                capture_code_mode_opt_out_after_persist()
-            else:
-                LOG.error(
-                    none_chat_log_message,
-                    organization_id=organization.organization_id,
-                    error=str(exc),
-                    exc_info=True,
-                )
-                terminal_frame_emitted = True
-                await stream.send(
-                    EmberStreamErrorUpdate(
-                        type=EmberStreamMessageType.ERROR,
-                        error=none_chat_user_message,
-                        failure_kind=failure_kind,
-                        turn_id=turn_id,
-                        narrative_summary=None,
-                    )
-                )
-
-        # Single-element list used as a closure flag (mutable bool by reference).
-        # The watcher sets [0] = True before issuing handler_task.cancel() so the
-        # except CancelledError block can distinguish a user-driven cancel from
-        # operational cancels (server shutdown / deploy drain) and only persist
-        # a stop-report chat row in the user case.
-        user_cancel_observed: list[bool] = [False]
-        # Which gesture asked for it, when the client said; None for a legacy
-        # client or a cancel that named no source.
-        user_cancel_source: list[EmberCancelSource | None] = [None]
-
-        try:
-            await stream.send(
-                EmberProcessingUpdate(
-                    type=EmberStreamMessageType.PROCESSING_UPDATE,
-                    status="Processing...",
-                    timestamp=datetime.now(UTC),
-                )
-            )
-
-            chat = await _get_or_create_ember_chat(
-                organization_id=organization.organization_id,
-                workflow_permanent_id=chat_request.workflow_permanent_id,
-                workflow_copilot_chat_id=chat_request.workflow_copilot_chat_id,
-            )
-            proposed_workflow_at_turn_start = chat.proposed_workflow
-            chat_request.workflow_copilot_chat_id = chat.workflow_copilot_chat_id
-            superseded_turns = await _turns_a_new_turn_supersedes(
-                getattr(app, "CACHE", None), organization.organization_id, chat, turn_id, chat_request.cancel_token
-            )
-            # A client's own check for a running turn can race another client's start; this refusal can't.
-            if chat_request.refuse_if_turn_running and superseded_turns:
-                raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=EMBER_TURN_RUNNING_REFUSED)
-            await _require_control_of_superseded_turns(organization.organization_id, superseded_turns)
-            # Before any await that could raise into the recovery writer: that writer opens the row
-            # with the product sender, so the caller's prose must already be gone.
-            await _apply_diagnose_run_action(
-                chat_request,
-                organization_id=chat.organization_id,
-                workflow_permanent_id=chat.workflow_permanent_id,
-            )
-            chat_request.audio_artifact_id = await _validate_ember_audio_artifact_id(
-                audio_artifact_id=chat_request.audio_artifact_id,
-                organization_id=organization.organization_id,
-                workflow_copilot_chat_id=chat.workflow_copilot_chat_id,
-            )
-
-            chat_messages = await app.DATABASE.workflow_params.get_ember_chat_messages(
-                workflow_copilot_chat_id=chat.workflow_copilot_chat_id,
-            )
-            turn_attached_files = await _resolve_ember_attached_files(
-                file_ids=_turn_attachment_ids(chat_request, chat_messages),
-                organization_id=organization.organization_id,
-                known_filenames=_attachment_filenames_from_history(chat_messages),
-                known_video_safety_statuses=_attachment_video_safety_statuses_from_history(chat_messages),
-                known_video_processing_statuses=_attachment_video_processing_statuses_from_history(chat_messages),
-                known_video_evidence=_attachment_video_evidence_from_history(chat_messages),
-            )
-            new_attached_files = [
-                attached for attached in turn_attached_files if attached.file_id in set(chat_request.attached_file_ids)
-            ]
-            prior_turn_outcome = _latest_assistant_turn_outcome(chat_messages)
-            ember_config = await _resolve_ember_request_config(
-                organization.organization_id,
-                chat_request,
-            )
-            current_code_available = ember_config.code_block_available
-            effective_mode = (
-                "code" if ember_config.effective_code_block_mode else _effective_ember_build_mode(chat_request)
-            )
-            global_llm_context = _prior_global_llm_context(chat_messages)
-
-            original_workflow = await app.DATABASE.workflows.get_workflow_by_permanent_id(
-                workflow_permanent_id=chat_request.workflow_permanent_id,
-                organization_id=organization.organization_id,
-            )
-
-            if not original_workflow:
-                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Workflow not found")
-
-            chat_request.workflow_id = original_workflow.workflow_id
-            persisted_workflow_yaml = _run_grant_workflow_yaml(original_workflow)
-
-            submitted_private_settings = private_workflow_settings_from_yaml(chat_request.workflow_yaml)
-            account_pick_test = _account_pick_test_promotion(
-                prior_turn_outcome, chat_request, chat.proposed_workflow, original_workflow
-            )
-            if account_pick_test is not None:
-                chat_request.product_action = "test_end_to_end"
-                chat_request.selected_connected_account_id = account_pick_test.connection_id
-            canvas_rename: tuple[str, str] | None = None
-            if chat_request.product_action == "test_end_to_end":
-                # Read before the Test action and the blockless fallback replace the submitted canvas.
-                test_canvas_yaml = chat_request.workflow_yaml
-                picker_canvas_fingerprint = ember_canvas_fingerprint(
-                    chat_request.workflow_yaml,
-                    inherited_proxy_location=original_workflow.proxy_location,
-                    inherited_code_version=original_workflow.code_version,
-                    editor_settings_digest=chat_request.editor_settings_digest,
-                )
-            proposal_context = EmberContext(
-                organization_id=organization.organization_id,
-                workflow_id=original_workflow.workflow_id,
-                workflow_permanent_id=chat.workflow_permanent_id,
-                workflow_copilot_chat_id=chat.workflow_copilot_chat_id,
-                workflow_yaml=None
-                if chat_request.product_action == "test_end_to_end"
-                else strip_ember_yaml_headers(chat_request.workflow_yaml),
-                persisted_workflow_yaml=persisted_workflow_yaml,
-                saved_workflow=original_workflow,
-                browser_session_id=None,
-                stream=stream,
-            )
-            validated_pending = await _validated_pending_workflow_proposal(
-                proposal_context,
-                required_workflow_run_id=chat_request.workflow_run_id
-                if chat_request.product_action == "diagnose_run"
-                else None,
-            )
-            validated_proposal = validated_pending[0] if validated_pending is not None else None
-            blockless_fallback = _blockless_submission_fallback(
-                proposed_workflow=validated_proposal,
-                submitted_workflow_yaml=chat_request.workflow_yaml,
-            )
-            if blockless_fallback is not None and chat.proposed_workflow is not None:
-                chat_request.workflow_yaml = blockless_fallback
-
-            # Provenance is server-owned on every turn, so a client-sent value can never label a
-            # human pick as server-derived; only the action below sets it true.
-            chat_request.selected_connected_account_from_pending_proposal = False
-            chat_request.test_click_approved = False
-
-            if chat_request.product_action == "test_end_to_end":
-                if validated_proposal is None:
-                    raise HTTPException(
-                        status_code=status.HTTP_400_BAD_REQUEST,
-                        detail="No pending proposal to test end to end.",
-                    )
-                _stamp_test_click_approval(chat_request, validated_proposal, account_pick_test)
-                canvas_rename = proposal_canvas_rename(
-                    test_canvas_yaml, validated_proposal[EMBER_PROPOSAL_YAML_KEY], original_workflow.title
-                )
-                _apply_test_end_to_end_action(
-                    chat_request, validated_proposal[EMBER_PROPOSAL_YAML_KEY], write_receipt=account_pick_test is None
-                )
-                # The Test action runs the proposal under its own settings, never the editor's.
-                submitted_private_settings = {}
-
-            await stream.send(
-                EmberProcessingUpdate(
-                    type=EmberStreamMessageType.PROCESSING_UPDATE,
-                    status="Thinking...",
-                    timestamp=datetime.now(UTC),
-                )
-            )
-
-            # No early exit on disconnect (SKY-8986): the agent runs to
-            # completion even after the SSE stream drops so its reply is
-            # persisted to the chat history and visible after reconnect.
-
-            private_workflow_settings = _ensure_ember_workflow_yaml(
-                chat_request,
-                original_workflow,
-                persisted_workflow_yaml=persisted_workflow_yaml,
-                submitted_private_settings=submitted_private_settings,
-            )
-
-            prior_ember_workflow_yaml = _prior_ember_workflow_yaml(
-                proposed_workflow=validated_proposal,
-                persisted_workflow_yaml=persisted_workflow_yaml,
-            )
-            prior_executed_block_fingerprints = _assistant_execution_receipts(chat_messages, validated_proposal)
-
-            llm_api_handler = await _resolve_ember_agent_handler(
-                chat_request.workflow_permanent_id, organization.organization_id
-            )
-            raw_secret_safety_handler = await resolve_raw_secret_safety_handler(
-                chat_request.workflow_permanent_id,
-                organization.organization_id,
-            )
-            api_key = await _resolve_ember_api_key(request, organization.organization_id)
-
-            if not api_key:
-                failure_kind_for_log = "configuration"
-                LOG.warning(
-                    "Ember cannot resolve an org API token; refusing to start the agent",
-                    organization_id=organization.organization_id,
-                    workflow_permanent_id=chat.workflow_permanent_id,
-                )
-                # Mark the terminal frame before sending so a send failure cannot
-                # trigger a second terminal frame from the outer exception handler.
-                terminal_frame_emitted = True
-                await stream.send(
-                    EmberStreamErrorUpdate(
-                        type=EmberStreamMessageType.ERROR,
-                        error="Ember is not configured for this organization. Contact support.",
-                        failure_kind="configuration",
-                        turn_id=turn_id,
-                        narrative_summary=None,
-                    )
-                )
-                return
-
-            # Zero-based turn ordinal. The current user message has not been
-            # appended to chat_messages at this point, so ``sum(...)`` already
-            # counts only prior user turns and equals the index of the
-            # about-to-start turn.
-            turn_index = sum(1 for m in chat_messages if m.sender in TURN_OPENER_SENDERS)
-
-            # Prefer the FE-submitted yaml — canonical still has 0 blocks
-            # mid-iteration before Accept and would mis-classify the chip.
-            prior_block_count: int | None = None
-            submitted_count = _workflow_yaml_block_count(chat_request.workflow_yaml)
-            if submitted_count > 0:
-                prior_block_count = submitted_count
-            elif original_workflow is not None and original_workflow.workflow_definition is not None:
-                prior_block_count = len(original_workflow.workflow_definition.blocks or [])
-
-            try:
-                pending_user_message = await app.DATABASE.workflow_params.start_ember_turn(
-                    organization_id=organization.organization_id,
-                    workflow_copilot_chat_id=chat.workflow_copilot_chat_id,
-                    pending_turn=EmberPendingTurn(
-                        turn_id=turn_id,
-                        started_at=datetime.now(UTC),
-                        cancel_token=chat_request.cancel_token,
-                        question_client_grace_seconds=int(DETACHED_QUESTION_CLIENT_GRACE.total_seconds())
-                        if chat_request.client_detached
-                        else None,
-                        starter_user_id=human_user_id(get_request_principal(), organization.organization_id),
-                        request_browser_allocations=EmberRequestBrowserAllocations(
-                            organization_id=organization.organization_id,
-                            workflow_permanent_id=chat.workflow_permanent_id,
-                            workflow_copilot_chat_id=chat.workflow_copilot_chat_id,
-                            turn_id=turn_id,
-                            request_cancel_token=chat_request.cancel_token,
-                            allocations=[],
-                            recording_incomplete=False,
-                            truncated=False,
-                        )
-                        if eval_llm_overrides is not None
-                        else None,
-                        pre_turn_workflow=original_workflow.model_dump(mode="json"),
-                        pre_turn_requested_by=original_workflow.requested_by,
-                        pre_turn_proposed_workflow=proposed_workflow_at_turn_start,
-                        keep_pending_proposal=chat_request.keep_pending_proposal,
-                        copilot_effective_mode=effective_mode,
-                        copilot_code_available=current_code_available,
-                        idempotency_digest=_ember_idempotency_digest(
-                            organization.organization_id,
-                            chat.workflow_copilot_chat_id,
-                            chat_request.idempotency_key,
-                        ),
-                    ),
-                    # The semantic safety screen runs inside the agent guardrail, so user prose
-                    # starts as a placeholder. A validated refinement has a server-authored receipt
-                    # that is safe to show even if the agent stops before replacing this row.
-                    user_message=_turn_opener_message_for_persistence(
-                        chat_request,
-                        canonical_message=UNSCREENED_MESSAGE_PLACEHOLDER,
-                    ),
-                    audio_artifact_id=chat_request.audio_artifact_id,
-                    attached_files=new_attached_files,
-                    sender=_turn_opener_sender(chat_request),
-                    cancelled_tokens=_cancelled_tokens(getattr(app, "CACHE", None), organization.organization_id)
-                    if chat_request.refuse_if_turn_running
-                    else None,
-                )
-            except EmberTurnRunningError:
-                route_exit = "refused"
-                terminal_frame_emitted = True
-                await stream.send(
-                    EmberStreamErrorUpdate(
-                        type=EmberStreamMessageType.ERROR,
-                        error=EMBER_TURN_RUNNING_REFUSED,
-                        narrative_summary=None,
-                    )
-                )
-                return
-            except DuplicateEmberTurnError as exc:
-                route_exit = "duplicate"
-                turn_id_for_log = exc.turn_id
-                terminal_frame_emitted = True
-                LOG.info(
-                    "Ember duplicate turn rejected",
-                    organization_id=organization.organization_id,
-                    workflow_permanent_id=chat_request.workflow_permanent_id,
-                    workflow_copilot_chat_id=chat.workflow_copilot_chat_id,
-                    turn_id=exc.turn_id,
-                )
-                await stream.send(
-                    EmberStreamErrorUpdate(
-                        type=EmberStreamMessageType.ERROR,
-                        error="That account selection is already being processed.",
-                        turn_id=exc.turn_id,
-                        narrative_summary=None,
-                    )
-                )
-                return
-            turn_started = True
-
-            # Cancellation becomes user-actionable only after the durable safe opener exists.
-            # This ordering closes the race where Stop could otherwise persist the unscreened
-            # request while starting the turn.
-            cache = getattr(app, "CACHE", None)
-            if cache is not None:
-                await _stop_older_live_turns(cache, organization.organization_id, chat, turn_id, superseded_turns)
-            if chat_request.cancel_token and cache is not None:
-                handler_task = asyncio.current_task()
-                if handler_task is not None:
-                    cancel_watcher = asyncio.create_task(
-                        _watch_for_cancel(
-                            cache,
-                            organization.organization_id,
-                            chat_request.cancel_token,
-                            handler_task,
-                            user_cancel_observed,
-                            user_cancel_source,
-                        )
-                    )
-
-            async def persist_canonical_user_message(content: str) -> None:
-                await app.DATABASE.workflow_params.replace_ember_chat_message(
-                    organization_id=organization.organization_id,
-                    workflow_copilot_chat_message_id=pending_user_message.workflow_copilot_chat_message_id,
-                    content=_turn_opener_message_for_persistence(chat_request, canonical_message=content),
-                    global_llm_context=None,
-                    turn_outcome=None,
-                    narrative_payload=None,
-                )
-
-            async def persist_unsafe_video_file_ids(file_ids: frozenset[str]) -> None:
-                await app.DATABASE.workflow_params.mark_ember_video_attachments_unsafe(
-                    organization_id=organization.organization_id,
-                    workflow_copilot_chat_id=chat.workflow_copilot_chat_id,
-                    file_ids=file_ids,
-                )
-
-            async def persist_too_long_video_file_ids(file_ids: frozenset[str]) -> None:
-                await app.DATABASE.workflow_params.mark_ember_video_attachments_too_long(
-                    organization_id=organization.organization_id,
-                    workflow_copilot_chat_id=chat.workflow_copilot_chat_id,
-                    file_ids=file_ids,
-                )
-
-            async def persist_video_evidence_artifacts(
-                artifacts: dict[str, EmberVideoEvidenceArtifact],
-            ) -> None:
-                await app.DATABASE.workflow_params.persist_ember_video_evidence_artifacts(
-                    organization_id=organization.organization_id,
-                    workflow_copilot_chat_id=chat.workflow_copilot_chat_id,
-                    artifacts=artifacts,
-                )
-
-            async def persist_browser_allocation(allocation_id: str, browser_session_id: str | None) -> None:
-                await app.DATABASE.workflow_params.record_ember_browser_allocation(
-                    organization_id=organization.organization_id,
-                    workflow_copilot_chat_id=chat.workflow_copilot_chat_id,
-                    workflow_permanent_id=chat.workflow_permanent_id,
-                    turn_id=turn_id,
-                    request_cancel_token=chat_request.cancel_token,
-                    allocation_id=allocation_id,
-                    browser_session_id=browser_session_id,
-                )
-
-            with _bind_ember_session_id(chat):
-                agent_result = await run_ember_agent(
-                    stream=stream,
-                    organization_id=organization.organization_id,
-                    chat_request=chat_request,
-                    chat_history=convert_to_history_messages(chat_messages[-CHAT_HISTORY_CONTEXT_MESSAGES:]),
-                    prior_user_messages=convert_to_history_messages(chat_messages),
-                    attached_files=turn_attached_files,
-                    global_llm_context=global_llm_context,
-                    llm_api_handler=llm_api_handler,
-                    raw_secret_safety_handler=raw_secret_safety_handler,
-                    api_key=api_key,
-                    config=ember_config,
-                    turn_index=turn_index,
-                    turn_id=turn_id,
-                    prior_ember_workflow_yaml=prior_ember_workflow_yaml,
-                    prior_block_count=prior_block_count,
-                    stored_completion_criteria=None,
-                    prior_turn_outcome=prior_turn_outcome,
-                    persist_canonical_user_message=persist_canonical_user_message,
-                    persist_unsafe_video_file_ids=persist_unsafe_video_file_ids,
-                    persist_too_long_video_file_ids=persist_too_long_video_file_ids,
-                    persist_video_evidence_artifacts=persist_video_evidence_artifacts,
-                    browser_allocation_recorder=(
-                        persist_browser_allocation if eval_llm_overrides is not None else None
-                    ),
-                    persisted_workflow_yaml=persisted_workflow_yaml,
-                    saved_workflow=original_workflow,
-                    opening_workflow_title=original_workflow.title,
-                    proposal_canvas_rename=canvas_rename,
-                    prior_executed_block_fingerprints=prior_executed_block_fingerprints,
-                    eval_capture_case_id=(
-                        (request.headers.get("x-ember-eval-case") or request.headers.get("x-copilot-eval-case"))
-                        if settings.ENV == "local"
-                        else None
-                    ),
-                    eval_mode=eval_mode,
-                    eval_entrypoint_url=eval_entrypoint_url,
-                    auto_accept=chat.auto_accept,
-                    private_workflow_settings=private_workflow_settings,
-                    ctx_sink=turn_ctx_sink,
-                )
-
-            agent_result.turn_outcome = _with_current_ember_code_mode_metadata(
-                agent_result.turn_outcome,
-                effective_mode=effective_mode,
-                code_available=current_code_available,
-                turn_id=turn_id,
-            )
-            turn_outcome_for_log = agent_result.turn_outcome
-
-            if getattr(agent_result, "cancelled", False):
-                route_exit = "cancelled"
-                # The agent absorbed the CancelledError and returned a result
-                # carrying ``workflow_was_persisted`` so rollback proceeds normally.
-                # Nobody pressed Stop on a cancellation the user never asked for, so
-                # that turn is recorded as interrupted rather than as their intent.
-                # Set before the shielded write for the same reason as the success path below.
-                finalise_started = True
-                cancelled_agent_result = agent_result
-
-                async def persist_cancel_if_owned() -> bool:
-                    nonlocal terminal_frame_emitted
-                    if not await turn_still_owned():
-                        return False
-                    await _persist_cancel_turn(
-                        stream=stream,
-                        chat=chat,
-                        organization_id=organization.organization_id,
-                        original_workflow=original_workflow,
-                        user_message=chat_request.message,
-                        agent_result=cancelled_agent_result,
-                        audio_artifact_id=chat_request.audio_artifact_id,
-                        turn_id=turn_id,
-                        keep_pending_proposal=chat_request.keep_pending_proposal,
-                        user_row_already_persisted=turn_started,
-                        sender=_turn_opener_sender(chat_request),
-                        record_as_interrupted=not user_cancel_observed[0],
-                        cancel_source=user_cancel_source[0],
-                        effective_mode=effective_mode,
-                        code_available=current_code_available,
-                        request_cancel_token=chat_request.cancel_token,
-                    )
-                    # Set inside the shield: a cancelled handler skips the line after its await,
-                    # and the finally would send a second, false terminal frame.
-                    terminal_frame_emitted = True
-                    return True
-
-                if not await tracked_write(persist_cancel_if_owned()):
-                    return
-                capture_code_mode_opt_out_after_persist()
-                LOG.info(
-                    "Ember agent turn cancelled",
-                    workflow_copilot_chat_id=chat_request.workflow_copilot_chat_id,
-                    workflow_permanent_id=chat_request.workflow_permanent_id,
-                    turn_id=turn_id,
-                    user_cancel_observed=user_cancel_observed[0],
-                    cancel_source=user_cancel_source[0],
-                )
-                return
-
-            # Atomic finalisation — a late cancel that fires here cannot tear
-            # the success-path writes apart mid-way (no half-written turn,
-            # no duplicate user/AI rows). The ownership claim sits inside the
-            # shield for the same reason.
-            finalise_started = True
-            finalised_agent_result = agent_result
-
-            async def finalise_if_owned() -> bool:
-                nonlocal terminal_frame_emitted
-                if not await turn_still_owned():
-                    return False
-                await _finalise_normal_turn(
-                    stream=stream,
-                    chat=chat,
-                    organization_id=organization.organization_id,
-                    original_workflow=original_workflow,
-                    chat_request=chat_request,
-                    agent_result=finalised_agent_result,
-                    turn_id=turn_id,
-                    user_row_already_persisted=turn_started,
-                    picker_canvas_fingerprint=picker_canvas_fingerprint,
-                )
-                terminal_frame_emitted = True
-                return True
-
-            if not await tracked_write(finalise_if_owned()):
-                return
-            capture_code_mode_opt_out_after_persist()
-            route_exit = "completed"
-        except DemonstrationRejection as rejection:
-            if turn_started:
-                await _recover_from_route_exception(
-                    rejection,
-                    restore_log_context="demonstration replay handler",
-                    translated_log_message="Demonstration replay refusal translated to recoverable Ember reply",
-                    none_chat_log_message="Demonstration replay refused after the Ember turn started",
-                    none_chat_user_message=rejection.detail,
-                    failure_kind="server",
-                )
-                return
-            route_exit = "refused"
-            terminal_frame_emitted = True
-            LOG.warning(
-                "Ember demonstration replay claim refused",
-                status_code=rejection.status_code,
-                organization_id=organization.organization_id,
-                workflow_copilot_chat_id=(
-                    chat.workflow_copilot_chat_id if chat is not None else chat_request.workflow_copilot_chat_id
-                ),
-                turn_id=turn_id,
-            )
-            await stream.send(
-                EmberStreamErrorUpdate(
-                    type=EmberStreamMessageType.ERROR,
-                    error=rejection.detail,
-                    failure_kind=None,
-                    turn_id=turn_id,
-                    narrative_summary=None,
-                )
-            )
-        except HTTPException as exc:
-            failure_kind_for_log = _http_exception_failure_kind(exc)
-            http_exception_log = LOG.error if exc.status_code >= 500 else LOG.warning
-            http_exception_log(
-                "Ember turn failed with HTTPException",
-                status_code=exc.status_code,
-                detail=exc.detail,
-                organization_id=organization.organization_id,
-                workflow_copilot_chat_id=(
-                    chat.workflow_copilot_chat_id if chat is not None else chat_request.workflow_copilot_chat_id
-                ),
-                turn_id=turn_id,
-                workflow_permanent_id=chat_request.workflow_permanent_id,
-                exc_info=exc.status_code >= 500,
-            )
-            if (
-                chat is not None
-                and _should_restore_persisted_workflow(
-                    chat.auto_accept,
-                    agent_result,
-                )
-                and await turn_owned_or_left_to_reconcile()
-            ):
-                try:
-                    await _restore_workflow_definition(
-                        _rollback_target(original_workflow, agent_result), organization.organization_id
-                    )
-                except Exception:
-                    LOG.warning(
-                        "Workflow restore failed inside HTTPException handler",
-                        organization_id=organization.organization_id,
-                        exc_info=True,
-                    )
-            terminal_frame_emitted = True
-            await stream.send(
-                EmberStreamErrorUpdate(
-                    type=EmberStreamMessageType.ERROR,
-                    error=exc.detail,
-                    failure_kind=failure_kind_for_log,
-                    turn_id=turn_id,
-                    narrative_summary=None,
-                )
-            )
-        except LLMProviderError as exc:
-            await _recover_from_route_exception(
-                exc,
-                restore_log_context="LLMProviderError handler",
-                translated_log_message="LLM provider error translated to recoverable Ember reply",
-                none_chat_log_message="LLM provider error (Ember)",
-                none_chat_user_message="Failed to process your request. Please try again.",
-                failure_kind="provider",
-            )
-        except asyncio.CancelledError:
-            route_exit = "cancelled"
-            turn_outcome_for_log = agent_result.turn_outcome if agent_result is not None else None
-            if not await turn_owned_or_left_to_reconcile():
-                raise
-            if chat is not None and _should_restore_persisted_workflow(
-                chat.auto_accept,
-                agent_result,
-            ):
-                try:
-                    await tracked_write(
-                        _restore_workflow_definition(
-                            _rollback_target(original_workflow, agent_result), organization.organization_id
-                        )
-                    )
-                except Exception:
-                    LOG.warning(
-                        "Workflow restore failed inside cancel-error handler",
-                        organization_id=organization.organization_id,
-                        exc_info=True,
-                    )
-            if user_cancel_observed[0] and chat is not None and agent_result is None:
-                # No agent_result reached the route: the cancel landed before the agent started or after it
-                # built its ctx, so receipts come from the ctx sink and rollback is skipped.
-                try:
-                    await tracked_write(
-                        _persist_cancel_turn(
-                            stream=stream,
-                            chat=chat,
-                            organization_id=organization.organization_id,
-                            original_workflow=None,
-                            user_message=chat_request.message,
-                            agent_result=None,
-                            audio_artifact_id=chat_request.audio_artifact_id,
-                            turn_id=turn_id,
-                            keep_pending_proposal=chat_request.keep_pending_proposal,
-                            prior_global_llm_context=global_llm_context,
-                            user_row_already_persisted=turn_started,
-                            cancel_source=user_cancel_source[0],
-                            sender=_turn_opener_sender(chat_request),
-                            effective_mode=effective_mode,
-                            code_available=current_code_available,
-                            request_cancel_token=chat_request.cancel_token,
-                            ctx_sink=turn_ctx_sink,
-                        )
-                    )
-                except Exception as writer_exc:
-                    # This handler has no sibling: the route-level ``except Exception`` is its peer,
-                    # so without this the stop report dies with no attributable frame at all.
-                    await _emit_unpersisted_failure(
-                        build_recoverable_failure(writer_exc, workflow_modified=False),
-                        failure_kind="server",
-                        writer_exc=writer_exc,
-                    )
-                    return
-                terminal_frame_emitted = True
-                LOG.info(
-                    "Ember agent cancelled by user before returning a result",
-                    workflow_copilot_chat_id=chat_request.workflow_copilot_chat_id,
-                    workflow_permanent_id=chat_request.workflow_permanent_id,
-                    turn_id=turn_id,
-                    cancel_source=user_cancel_source[0],
-                )
-                return
-            else:
-                # Operational cancel (worker shutdown, deploy drain). Don't manufacture
-                # a stop-report chat row — chat history should not record an
-                # operational cancel as user intent. When finalisation already started,
-                # its shielded write owns this turn's row and wins; if it dies before
-                # committing, the pending turn is left for reconcile-on-read to recover.
-                LOG.info(
-                    "Ember agent task cancelled (operational or post-finalisation)",
-                    workflow_copilot_chat_id=chat_request.workflow_copilot_chat_id,
-                    workflow_permanent_id=chat_request.workflow_permanent_id,
-                    turn_id=turn_id,
-                    user_cancel_observed=user_cancel_observed[0],
-                    finalise_started=finalise_started,
-                )
-                if chat is not None and turn_started and not finalise_started:
-                    # Shielded so the row lands even though this await re-raises the
-                    # cancellation immediately; nothing may follow it in this branch.
-                    # A write that cannot reach the database leaves the pending turn for
-                    # reconcile-on-read; the cancellation still has to propagate.
-                    with contained_effect(
-                        "interrupted-turn row for an operational cancel",
-                        workflow_copilot_chat_id=chat.workflow_copilot_chat_id,
-                        turn_id=turn_id,
-                    ):
-                        await tracked_write(
-                            _persist_interrupted_turn(
-                                chat,
-                                turn_id,
-                                facts=_interruption_facts(
-                                    chat,
-                                    original_workflow,
-                                    agent_result,
-                                    authored_edits_saved=None,
-                                ),
-                                user_message=chat_request.message,
-                                user_row_already_persisted=turn_started,
-                                sender=_turn_opener_sender(chat_request),
-                                effective_mode=effective_mode,
-                                code_available=current_code_available,
-                                request_cancel_token=chat_request.cancel_token,
-                                executed_block_fingerprints=_turn_receipts(agent_result, turn_ctx_sink),
-                            )
-                        )
-                raise
-        except Exception as exc:
-            await _recover_from_route_exception(
-                exc,
-                restore_log_context="generic-error handler",
-                translated_log_message="Unexpected Ember error translated to recoverable reply",
-                none_chat_log_message="Unexpected error in Ember",
-                none_chat_user_message="An error occurred. Please try again.",
-                failure_kind="server",
-            )
-        finally:
-            try:
-                # A cancelled handler reaches here while its shielded writes still run. A further cancel
-                # must not cut the wait short, or the lock drops under a live write; it is re-raised below.
-                cancelled_while_waiting = False
-                for pending_write in (*ownership_claim, *post_agent_writes):
-                    while not pending_write.done():
-                        try:
-                            await asyncio.shield(pending_write)
-                        except asyncio.CancelledError:
-                            cancelled_while_waiting = cancelled_while_waiting or not pending_write.done()
-                        except Exception:
-                            break
-                try:
-                    await finalisation_fence.aclose()
-                except Exception:
-                    with contained_effect("ember turn finalisation lock release failure", turn_id=turn_id):
-                        LOG.warning(
-                            "Could not release the ember turn finalisation lock", turn_id=turn_id, exc_info=True
-                        )
-                if cancel_watcher is not None and not cancel_watcher.done():
-                    cancel_watcher.cancel()
-                    with contextlib.suppress(asyncio.CancelledError, Exception):
-                        await cancel_watcher
-                await _ensure_terminal_frame(
-                    stream,
-                    terminal_frame_emitted,
-                    turn_id=turn_id,
-                    organization_id=organization.organization_id,
-                    workflow_permanent_id=chat_request.workflow_permanent_id,
-                    workflow_copilot_chat_id=(
-                        chat.workflow_copilot_chat_id if chat is not None else chat_request.workflow_copilot_chat_id
-                    ),
-                )
-                if eval_mode == EmberEvalMode.BROWSER_ABLATION and agent_result is not None:
-                    metadata = agent_result.browser_ablation_metadata
-                    browser_session_id = metadata.get("browser_session_id") if isinstance(metadata, dict) else None
-                    if isinstance(browser_session_id, str) and browser_session_id:
-                        await close_browser_session_quietly(
-                            organization.organization_id,
-                            browser_session_id,
-                            reason=BrowserSessionCloseReason.user_requested,
-                        )
-                if cancelled_while_waiting:
-                    raise asyncio.CancelledError
-            finally:
-                with contained_effect("ember turn outcome log"):
-                    LOG.info(
-                        "Ember turn outcome",
-                        organization_id=organization.organization_id,
-                        workflow_permanent_id=chat_request.workflow_permanent_id,
-                        workflow_copilot_chat_id=(
-                            chat.workflow_copilot_chat_id if chat is not None else chat_request.workflow_copilot_chat_id
-                        ),
-                        turn_id=turn_id_for_log,
-                        route_exit=route_exit,
-                        terminal_reason=(
-                            turn_outcome_for_log.terminal_reason if turn_outcome_for_log is not None else None
-                        ),
-                        response_kind=(
-                            turn_outcome_for_log.response_kind if turn_outcome_for_log is not None else None
-                        ),
-                        failure_kind=failure_kind_for_log,
-                        proposal_disposition=(
-                            _proposal_disposition(agent_result)
-                            if route_exit == "completed" and agent_result is not None
-                            else None
-                        ),
-                        duration_seconds=time.monotonic() - request_started_at,
-                        first_event_seconds=stream.first_event_seconds,
-                    )
+    eval_case_header = request.headers.get("x-ember-eval-case") or request.headers.get("x-copilot-eval-case")
 
     async def scoped_stream_handler(raw_stream: EventSourceStream) -> None:
         cost_scope = ember_cost_scope() if eval_cost_enabled else contextlib.nullcontext()
         with eval_llm_override_scope(eval_llm_overrides, chat_request.workflow_permanent_id), cost_scope:
-            await stream_handler(raw_stream)
+            await run_ember_turn(
+                chat_request,
+                organization,
+                raw_stream,
+                resolve_api_key=lambda: _resolve_ember_api_key(request, organization.organization_id),
+                request_started_at=request_started_at,
+                eval_case_header=eval_case_header,
+                eval_mode=eval_mode,
+                eval_entrypoint_url=eval_entrypoint_url,
+                eval_llm_overrides=eval_llm_overrides,
+                eval_cost_enabled=eval_cost_enabled,
+            )
 
     return FastAPIEventSourceStream.create(request, scoped_stream_handler)
 
@@ -4199,6 +4238,12 @@ async def ember_chat_post(
     )
     eval_cost_enabled = _ember_eval_cost_enabled(organization.organization_id)
     eval_entrypoint_url = _validated_eval_entrypoint_url(request, chat_request, organization)
+    if (
+        chat_request.product_action == "check_back"
+        or chat_request.check_back_workflow_run_group_id is not None
+        or chat_request.check_back_arm_id is not None
+    ):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="check_back is opened only by the server")
     if demonstration_cache() is None:
         # Copilot must not offer a demonstration this backend cannot start.
         chat_request.supports_demonstration_offer = False
@@ -4839,21 +4884,26 @@ async def ember_question_response(
     if chat is None:
         raise HTTPException(status_code=404, detail="Chat not found")
     turn = _pending_turn_with_question(chat, question_response.interaction_id)
-    review = next(
+    interaction = next(
         (
-            item.skill_write_review
+            item
             for item in (turn.question_interactions if turn else [])
             if item.interaction_id == question_response.interaction_id
         ),
         None,
     )
-    await _require_ember_turn_control(organization.organization_id, turn, "approve" if review else "answer")
+    review = interaction.skill_write_review if interaction is not None else None
+    approval = review is not None or (interaction is not None and interaction.account_group_resume is not None)
+    await _require_ember_turn_control(organization.organization_id, turn, "approve" if approval else "answer")
     decision = question_response.account_group_decision
     if review is not None and decision is not None and decision.approved:
         # The approval authorizes the write, so it is checked against the approver's role, folders and run access now.
         await app.AGENT_FUNCTION.authorize_skill_card_approval(
             get_request_principal(), organization.organization_id, review.action, review.from_runs
         )
+    if interaction is not None and interaction.account_group_resume is not None and decision and decision.approved:
+        # The waiting turn's role checks reuse the role it started with, so only this request sees a revoked run grant.
+        await enforce_principal_role(get_request_principal(), "workflow.run")
     eval_llm_overrides = admit_eval_llm_overrides(
         request.headers.get(EMBER_EVAL_LLM_OVERRIDES_HEADER) or request.headers.get(EVAL_LLM_OVERRIDES_HEADER),
         organization.organization_id,
@@ -6170,7 +6220,7 @@ def _served_turn_outcome(outcome: TurnOutcome | None) -> TurnOutcome | None:
     if outcome is None:
         return None
     # The canvas fingerprint covers raw private settings and no client reads it.
-    update: dict[str, object] = {"test_proposal_canvas_fingerprint": None}
+    update: dict[str, object] = {"test_proposal_canvas_fingerprint": None, "check_back_arm_id": None}
     # Nothing in this backend replaces a stored assistant row, so an interrupted row written before
     # the flag existed is final too; serving it unflagged would hold the chat's save lock forever.
     if outcome.terminal_reason == INTERRUPTED_TERMINAL_REASON and not outcome.interrupted_row_final:

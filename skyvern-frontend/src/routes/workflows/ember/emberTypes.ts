@@ -141,6 +141,14 @@ export interface AccountGroupCancelReview {
   decision?: AccountGroupDecision | null;
 }
 
+export interface AccountGroupResumeReview {
+  workflow_run_group_id: string;
+  version: number;
+  start_version: number | null;
+  pending_count: number;
+  decision?: AccountGroupDecision | null;
+}
+
 export interface AccountGroupDecision {
   approved: boolean;
   credential_ids: string[];
@@ -189,6 +197,7 @@ export interface QuestionInteraction {
   resolved_at: string | null;
   account_group_review?: AccountGroupReview;
   account_group_cancel?: AccountGroupCancelReview;
+  account_group_resume?: AccountGroupResumeReview;
   credential_delete_review?: CredentialDeleteReview;
   skill_write_review?: SkillWriteReview;
 }
@@ -295,6 +304,7 @@ export interface EmberChatRequest {
   supports_account_group_card?: boolean;
   supports_single_run_card?: boolean;
   supports_input_group_card?: boolean;
+  supports_run_group_resume_card?: boolean;
   supports_credential_delete_card?: boolean;
   supports_skill_write_card?: boolean;
   supports_connection_card?: boolean;

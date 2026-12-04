@@ -32,10 +32,13 @@ from skyvern.forge.sdk.agents.skills import (
 from skyvern.forge.sdk.core.pending_operation import pending_operation
 from skyvern.forge.sdk.ember.ask_user import (
     ACCOUNT_GROUP_CANCEL_TOOL_NAME,
+    ACCOUNT_GROUP_HOLD_TOOL_NAME,
+    ACCOUNT_GROUP_RESUME_TOOL_NAME,
     ACCOUNT_GROUP_STATUS_TOOL_NAME,
     ACCOUNT_GROUP_SUBMIT_TOOL_NAME,
     CREDENTIAL_DELETE_TOOL_NAME,
     INPUT_GROUP_TOOL_NAME,
+    RUN_GROUP_CHECK_BACK_TOOL_NAME,
     RUN_GROUP_RESULTS_TOOL_NAME,
     SINGLE_RUN_TOOL_NAME,
     AskUserArguments,
@@ -112,8 +115,12 @@ from skyvern.forge.sdk.ember.tools.account_groups import (
     account_group_status,
     account_group_submit_enabled,
     cancel_account_group,
+    check_back_on_run_group,
+    hold_account_group,
+    resume_account_group,
     run_for_accounts,
     run_for_inputs,
+    run_group_check_backs_enabled,
     run_group_results,
     run_saved_workflow,
     single_run_submit_enabled,
@@ -1305,6 +1312,55 @@ async def cancel_account_group_tool(ctx: ToolContext[EmberContext], workflow_run
     run_workflow_for_inputs. Nothing is canceled unless the user approves; returns the group's status, shaped as
     get_account_group_status returns it, and whether they approved."""
     result = await cancel_account_group(
+        ctx.context, tool_call_id=ctx.tool_call_id, workflow_run_group_id=workflow_run_group_id
+    )
+    return result.model_dump_json(exclude_none=True)
+
+
+@function_tool(failure_error_function=ember_tool_failure, name_override=RUN_GROUP_CHECK_BACK_TOOL_NAME)
+async def check_back_on_run_group_tool(
+    ctx: ToolContext[EmberContext], workflow_run_group_id: str, after_more_finished: int | None = None
+) -> str:
+    """Have the server open a new turn in this chat to look at a group this chat started with
+    run_workflow_for_accounts or run_workflow_for_inputs. With after_more_finished=N (from 1 to the rows not yet
+    final) the turn opens once N more rows reach a final outcome; without it, the turn opens when the group finishes.
+    A group that finishes opens it whatever N was. A chat has one check-back per group, and a new call replaces the
+    earlier one. The server checks for due check-backs periodically, so the turn can open late, and it waits while
+    another turn runs on this workflow. A held group's unstarted rows reach no outcome until it is resumed. A person
+    signed in themselves or the organization key can set one, except a person where sign-in is OIDC with roles
+    enforced; the opened turn runs with that person's permissions at the time it opens, or as the organization key,
+    and opens no turn while the person cannot be confirmed to edit this workflow. The opened turn's input is the
+    group's get_account_group_status first page, and nobody may be watching the chat when it runs."""
+    authority_error = _authority_tool_error(ctx.context, RUN_GROUP_CHECK_BACK_TOOL_NAME)
+    if authority_error is not None:
+        return json.dumps({"ok": False, "error": authority_error})
+    result = await check_back_on_run_group(ctx.context, workflow_run_group_id, after_more_finished)
+    return result.model_dump_json(exclude_none=True)
+
+
+@function_tool(failure_error_function=ember_tool_failure, name_override=ACCOUNT_GROUP_HOLD_TOOL_NAME)
+async def hold_account_group_tool(ctx: ToolContext[EmberContext], workflow_run_group_id: str) -> str:
+    """Stop a group this chat started from starting more rows; no card is shown. Runs already going keep running
+    and finish. Unstarted rows stay pending with their inputs, spend nothing while held, and start only after
+    resume_account_group. cancel_account_group still works on a held group. Returns the group's status, shaped as
+    get_account_group_status returns it."""
+    authority_error = _authority_tool_error(ctx.context, ACCOUNT_GROUP_HOLD_TOOL_NAME)
+    if authority_error is not None:
+        return json.dumps({"ok": False, "error": authority_error})
+    result = await hold_account_group(ctx.context, workflow_run_group_id)
+    return result.model_dump_json(exclude_none=True)
+
+
+@function_tool(failure_error_function=ember_tool_failure, name_override=ACCOUNT_GROUP_RESUME_TOOL_NAME)
+async def resume_account_group_tool(ctx: ToolContext[EmberContext], workflow_run_group_id: str) -> str:
+    """Ask the user to start the unstarted rows of a held group this chat started, on the workflow's saved version.
+    The card names that version and the version the group started on. Nothing runs unless the user approves, and the
+    card waits for an answer until the turn's time limit. Returns the group's status, shaped as
+    get_account_group_status returns it, whether they approved, and the version it resumed on."""
+    authority_error = _authority_tool_error(ctx.context, ACCOUNT_GROUP_RESUME_TOOL_NAME)
+    if authority_error is not None:
+        return json.dumps({"ok": False, "error": authority_error})
+    result = await resume_account_group(
         ctx.context, tool_call_id=ctx.tool_call_id, workflow_run_group_id=workflow_run_group_id
     )
     return result.model_dump_json(exclude_none=True)
@@ -2612,6 +2668,9 @@ ACCOUNT_GROUP_TOOL_NAMES = frozenset(
         ACCOUNT_GROUP_STATUS_TOOL_NAME,
         ACCOUNT_GROUP_CANCEL_TOOL_NAME,
         RUN_GROUP_RESULTS_TOOL_NAME,
+        RUN_GROUP_CHECK_BACK_TOOL_NAME,
+        ACCOUNT_GROUP_HOLD_TOOL_NAME,
+        ACCOUNT_GROUP_RESUME_TOOL_NAME,
     }
 )
 
@@ -2660,6 +2719,9 @@ NATIVE_TOOLS = [
     get_account_group_status_tool,
     get_run_group_results_tool,
     cancel_account_group_tool,
+    check_back_on_run_group_tool,
+    hold_account_group_tool,
+    resume_account_group_tool,
     delete_saved_credentials_tool,
     reply_tool,
 ]
@@ -2868,6 +2930,7 @@ def ember_native_tools(
     supports_account_group_card: bool = False,
     supports_single_run_card: bool = False,
     supports_input_group_card: bool = False,
+    supports_run_group_resume_card: bool = False,
     supports_credential_delete_card: bool = False,
     supports_skill_write_card: bool = False,
     supports_connection_card: bool = False,
@@ -2876,17 +2939,42 @@ def ember_native_tools(
     trigger_sources: list[EmberTriggerSource] | None = None,
     skills_available: bool = False,
     skill_writes_available: bool = False,
+    unattended: bool = False,
 ) -> list[FunctionTool]:
     capability = _normalized_authoring_capability(authoring_capability)
     trigger_sources_text = render_trigger_sources(trigger_sources or [])
     both_families = capability.code_blocks and capability.agent_blocks
     appended = SCHEMA_FIRST_GUIDANCE if not both_families else f"{AUTHORING_FAMILY_GUIDANCE}\n\n{SCHEMA_FIRST_GUIDANCE}"
+    # A turn the server opens with nobody present gets no tool whose card waits for a person to answer it.
+    person_card_tools = (
+        frozenset(
+            {
+                "ask_user",
+                ACCOUNT_GROUP_SUBMIT_TOOL_NAME,
+                INPUT_GROUP_TOOL_NAME,
+                SINGLE_RUN_TOOL_NAME,
+                ACCOUNT_GROUP_CANCEL_TOOL_NAME,
+                ACCOUNT_GROUP_RESUME_TOOL_NAME,
+                CREDENTIAL_DELETE_TOOL_NAME,
+                CONNECTION_CARD_TOOL_NAME,
+                DEMONSTRATION_OFFER_TOOL_NAME,
+            }
+        )
+        | SKILL_WRITE_TOOL_NAMES
+        if unattended
+        else frozenset()
+    )
     tools: list[FunctionTool] = []
     for tool in NATIVE_TOOLS:
         if (
-            (tool.name == "ask_user" and not supports_question_tool)
+            tool.name in person_card_tools
+            or (tool.name == "ask_user" and not supports_question_tool)
             or (tool.name == BROWSER_CODE_TOOL_NAME and not browser_code_available)
             or (tool.name in ACCOUNT_GROUP_TOOL_NAMES and not supports_account_group_card)
+            or (
+                tool.name in {RUN_GROUP_CHECK_BACK_TOOL_NAME, ACCOUNT_GROUP_HOLD_TOOL_NAME}
+                and not run_group_check_backs_enabled()
+            )
             or (tool.name == CONNECTION_CARD_TOOL_NAME and not supports_connection_card)
             or (tool.name == DEMONSTRATION_OFFER_TOOL_NAME and not supports_demonstration_offer)
             or (tool.name in SKILL_TOOL_NAMES and not skills_available)
@@ -2897,6 +2985,10 @@ def ember_native_tools(
                 and not (supports_input_group_card and supports_account_group_card and account_group_submit_enabled())
             )
             or (tool.name == SINGLE_RUN_TOOL_NAME and not (supports_single_run_card and single_run_submit_enabled()))
+            or (
+                tool.name == ACCOUNT_GROUP_RESUME_TOOL_NAME
+                and not (supports_run_group_resume_card and account_group_submit_enabled())
+            )
             or (
                 tool.name == CREDENTIAL_DELETE_TOOL_NAME
                 and not (supports_credential_delete_card and credential_delete_enabled())
