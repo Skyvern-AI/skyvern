@@ -492,6 +492,7 @@ async def test_interrupted_draft_turn_restoration_and_run_hydration_stay_coheren
     restored_run_ids: list[str | None] = []
     seeded: list[tuple[str | None, str, str | None]] = []
     hydrated: list[tuple[str, str, str | None, bool]] = []
+    last_run_ids: list[tuple[str | None, str | None]] = []
 
     async def restore_proposal(ctx: EmberContext, *, required_workflow_run_id: str | None = None) -> None:
         restored_run_ids.append(required_workflow_run_id)
@@ -508,6 +509,7 @@ async def test_interrupted_draft_turn_restoration_and_run_hydration_stay_coheren
         ctx: EmberContext, *, workflow_run_id: str, queue_failure_frame: bool = False
     ) -> dict[str, dict[str, str]]:
         hydrated.append((workflow_run_id, ctx.workflow_yaml, ctx.proposal_workflow_run_id, queue_failure_frame))
+        last_run_ids.append((ctx.last_run_blocks_workflow_run_id, ctx.last_run_browser_workflow_run_id))
         return {"run": {"workflow_run_id": workflow_run_id, "status": "failed"}}
 
     monkeypatch.setattr(agent_module, "restore_pending_workflow_proposal", restore_proposal)
@@ -558,6 +560,7 @@ async def test_interrupted_draft_turn_restoration_and_run_hydration_stay_coheren
     assert restored_run_ids == [expected_restore_run_id]
     assert seeded == [(expected_seed_run_id, expected_workflow_yaml, expected_proposal_run_id)]
     assert hydrated == [(expected_run_id, expected_workflow_yaml, expected_proposal_run_id, True)]
+    assert last_run_ids[0][0] == last_run_ids[0][1]
     assert build_context.call_args.kwargs["workflow_yaml"] == expected_workflow_yaml
     run_packet_text = build_context.call_args.kwargs["debug_run_info_text"]
     assert (

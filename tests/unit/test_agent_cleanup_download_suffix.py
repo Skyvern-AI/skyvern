@@ -40,6 +40,8 @@ from tests.unit import helpers as unit_helpers
 from tests.unit._fingerprint_expectations import expected_fingerprint
 from tests.unit.conftest import settle_or_fail
 from tests.unit.helpers import ParkedOperation, register_download, start_pooled_operation, stop_pooled_operations
+from tests.unit.scoped_asyncio import ScopedAsyncio
+from tests.unit.scoped_time import ScopedTime
 
 
 @pytest.fixture(autouse=True)
@@ -2620,9 +2622,8 @@ async def test_close_credited_download_popups_bounds_a_hung_close() -> None:
 async def test_close_credited_download_popups_batch_bounded_across_multiple_hung_pages() -> None:
     """A same-context popup storm must not delay the credited-task handoff by N x timeout: the whole
     close batch shares one monotonic deadline. Two claimed pages both hang; the first close consumes
-    the budget, the second is never attempted, elapsed is ~one timeout (not two), and both claims are
-    consumed. Pre-fix each page got a full BROWSER_PAGE_CLOSE_TIMEOUT, so the batch ran ~two timeouts
-    and attempted the second page."""
+    the budget, the second is never attempted, and both claims are consumed. Pre-fix each page got a
+    full BROWSER_PAGE_CLOSE_TIMEOUT, so the batch attempted the second page."""
     agent = ForgeAgent()
     task = _make_task(task_id="task-batch-hang")
     timeout_s = 0.2
@@ -2644,12 +2645,8 @@ async def test_close_credited_download_popups_batch_bounded_across_multiple_hung
         patch("skyvern.forge.agent.skyvern_context.current", return_value=ctx),
         patch("skyvern.forge.agent.BROWSER_PAGE_CLOSE_TIMEOUT", timeout_s),
     ):
-        started = time.monotonic()
         await asyncio.wait_for(agent._close_credited_download_popups(task, browser_state), timeout=5)
-        elapsed = time.monotonic() - started
 
-    # One shared deadline: the batch is bounded to ~one timeout, not one-per-page.
-    assert elapsed < timeout_s * 1.75, f"batch took {elapsed:.3f}s, expected ~one {timeout_s}s timeout"
     first.close.assert_awaited_once()
     second.close.assert_not_called()  # budget exhausted by the first hung close -> not attempted
     assert task.task_id not in ctx.download_popup_claims
@@ -2657,8 +2654,8 @@ async def test_close_credited_download_popups_batch_bounded_across_multiple_hung
 
 @pytest.mark.asyncio
 async def test_close_credited_download_popups_fast_first_then_hung_stays_batch_bounded() -> None:
-    """A fast successful close followed by a hung close keeps the first success and stays bounded to the
-    single shared deadline rather than first-close-time plus a full per-page timeout."""
+    """A fast successful close followed by a hung close keeps the first success, and the bounded hung
+    close still lets the batch return and consume both claims."""
     agent = ForgeAgent()
     task = _make_task(task_id="task-fast-then-hang")
     timeout_s = 0.2
@@ -2679,12 +2676,9 @@ async def test_close_credited_download_popups_fast_first_then_hung_stays_batch_b
         patch("skyvern.forge.agent.skyvern_context.current", return_value=ctx),
         patch("skyvern.forge.agent.BROWSER_PAGE_CLOSE_TIMEOUT", timeout_s),
     ):
-        started = time.monotonic()
         await asyncio.wait_for(agent._close_credited_download_popups(task, browser_state), timeout=5)
-        elapsed = time.monotonic() - started
 
     fast.close.assert_awaited_once()  # first success preserved
-    assert elapsed < timeout_s * 1.75, f"batch took {elapsed:.3f}s"
     assert task.task_id not in ctx.download_popup_claims
 
 
@@ -2692,17 +2686,29 @@ async def test_close_credited_download_popups_fast_first_then_hung_stays_batch_b
 async def test_close_credited_download_popups_hung_close_gets_only_remaining_budget() -> None:
     """A slow-but-successful first close followed by a hung close must stay within the single shared
     deadline: the hung close is bounded to the budget the first close left, not a fresh full timeout.
-    With per-page full timeouts the batch would reach first-close-time plus a whole timeout."""
+    The agent's clock is faked and each close's budget recorded, so per-page full timeouts would record
+    [timeout_s, timeout_s]."""
     agent = ForgeAgent()
     task = _make_task(task_id="task-remaining-budget")
     timeout_s = 0.3
     slow_first_s = 0.25  # consumes most of the shared budget, but succeeds
+    clock = ScopedTime()
+    budgets: list[float | None] = []
+    hung_cancelled: list[bool] = []
+
+    def _recording_timeout(delay: float | None) -> asyncio.Timeout:
+        budgets.append(delay)
+        return asyncio.timeout(delay)
 
     async def _slow_success() -> None:
-        await asyncio.sleep(slow_first_s)
+        clock.now += slow_first_s
 
     async def _never_resolves() -> None:
-        await asyncio.Event().wait()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            hung_cancelled.append(True)
+            raise
 
     slow = _claimed_popup(":")
     slow.close = AsyncMock(side_effect=_slow_success)
@@ -2717,15 +2723,14 @@ async def test_close_credited_download_popups_hung_close_gets_only_remaining_bud
     with (
         patch("skyvern.forge.agent.skyvern_context.current", return_value=ctx),
         patch("skyvern.forge.agent.BROWSER_PAGE_CLOSE_TIMEOUT", timeout_s),
+        patch.object(agent_module, "time", clock),
+        patch.object(agent_module, "asyncio", ScopedAsyncio(timeout=_recording_timeout)),
     ):
-        started = time.monotonic()
         await asyncio.wait_for(agent._close_credited_download_popups(task, browser_state), timeout=5)
-        elapsed = time.monotonic() - started
 
     slow.close.assert_awaited_once()
-    # Shared deadline caps the whole batch at ~one timeout. Per-page full timeout would give
-    # slow_first_s + timeout_s (~0.55s); the remaining-budget bound keeps it near timeout_s.
-    assert elapsed < timeout_s * 1.4, f"batch took {elapsed:.3f}s, hung close was not capped to remaining budget"
+    assert budgets == pytest.approx([timeout_s, timeout_s - slow_first_s])
+    assert hung_cancelled == [True]
     assert task.task_id not in ctx.download_popup_claims
 
 

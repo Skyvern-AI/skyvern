@@ -183,16 +183,13 @@ async def test_sftp_service_download_file_enforces_overall_timeout(tmp_path, mon
 
 
 @pytest.mark.asyncio
-async def test_sftp_service_download_file_requires_a_pinned_host_key(tmp_path):
+async def test_sftp_service_download_file_enforces_host_key(tmp_path):
     async with _sftp_test_server(tmp_path) as (server, _server_key):
         with pytest.raises(sftp_service.SFTPDownloadError) as error:
             await _download_from_server(server, None, output_dir=str(tmp_path / "downloads"))
 
     assert error.value.category == sftp_service.SFTPDownloadErrorCategory.HOST_KEY_MISSING
 
-
-@pytest.mark.asyncio
-async def test_sftp_service_download_file_rejects_mismatched_host_key(tmp_path):
     async with _sftp_test_server(tmp_path) as (server, _server_key):
         mismatched_key = asyncssh.generate_private_key("ssh-ed25519")
         with pytest.raises(sftp_service.SFTPDownloadError) as error:
@@ -281,9 +278,16 @@ async def test_sftp_service_download_file_rejects_truncated_transfer(tmp_path, m
 
 
 @pytest.mark.asyncio
-async def test_sftp_service_download_file_classifies_blocked_host(tmp_path):
+@pytest.mark.parametrize(
+    ("resolution_error", "expected"),
+    [
+        (BlockedHost(host="127.0.0.1"), sftp_service.SFTPDownloadErrorCategory.HOST_BLOCKED),
+        (UnresolvableHost(host="sftp.test"), sftp_service.SFTPDownloadErrorCategory.HOST_UNREACHABLE),
+    ],
+)
+async def test_sftp_service_download_file_classifies_destination_failure(tmp_path, resolution_error, expected):
     with (
-        patch.object(sftp_service, "resolve_fetch_host_ips", side_effect=BlockedHost(host="127.0.0.1")),
+        patch.object(sftp_service, "resolve_fetch_host_ips", side_effect=resolution_error),
         pytest.raises(sftp_service.SFTPDownloadError) as error,
     ):
         await sftp_service.download_file(
@@ -296,26 +300,7 @@ async def test_sftp_service_download_file_classifies_blocked_host(tmp_path):
             host_key="ssh-ed25519 AAAA",
         )
 
-    assert error.value.category == sftp_service.SFTPDownloadErrorCategory.HOST_BLOCKED
-
-
-@pytest.mark.asyncio
-async def test_sftp_service_download_file_classifies_unresolvable_host(tmp_path):
-    with (
-        patch.object(sftp_service, "resolve_fetch_host_ips", side_effect=UnresolvableHost(host="sftp.test")),
-        pytest.raises(sftp_service.SFTPDownloadError) as error,
-    ):
-        await sftp_service.download_file(
-            host="sftp.test",
-            port=22,
-            username="user",
-            password="pw",
-            remote_path="/report.csv",
-            output_dir=str(tmp_path / "downloads"),
-            host_key="ssh-ed25519 AAAA",
-        )
-
-    assert error.value.category == sftp_service.SFTPDownloadErrorCategory.HOST_UNREACHABLE
+    assert error.value.category == expected
 
 
 @pytest.mark.asyncio

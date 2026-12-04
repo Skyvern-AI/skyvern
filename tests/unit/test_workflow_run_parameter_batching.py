@@ -8,7 +8,7 @@ persists them in a single batch insert, and that validation failures
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Awaitable, Callable, Generator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -60,6 +60,14 @@ from skyvern.forge.sdk.workflow.service import WorkflowService
 from skyvern.schemas.workflows import WorkflowCreateYAMLRequest
 from skyvern.services import workflow_service as workflow_service_module
 from tests.unit.shared_route_app import shared_route_app
+
+
+@contextmanager
+def _patch_workflow_app() -> Generator[MagicMock]:
+    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+        mock_app.AGENT_FUNCTION.read_workflow_authority_epoch = AsyncMock(return_value=None)
+        mock_app.AGENT_FUNCTION.capture_workflow_run_authority = AsyncMock(return_value=None)
+        yield mock_app
 
 
 def _make_workflow_parameter(
@@ -157,7 +165,7 @@ def reset_context() -> Generator[None]:
 async def test_apply_initial_run_metadata_tags_uses_system_source_for_fallback_context() -> None:
     explicit_context = TagWriteContext(caller_id="user_test", source=TagSource.MANUAL, caller_type=CallerType.USER)
 
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.DATABASE.tags.apply_run_tag_changes = AsyncMock()
 
@@ -189,7 +197,7 @@ async def test_setup_workflow_run_writes_run_metadata_as_run_tags() -> None:
     request = WorkflowRequestBody(data={}, run_metadata={"env": "prod", "team": "growth"})
     tag_context = TagWriteContext(caller_id="user_test", source=TagSource.MANUAL, caller_type=CallerType.USER)
 
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
         mock_app.AGENT_FUNCTION.should_use_flex_llm_routing = AsyncMock(return_value=False)
@@ -218,7 +226,7 @@ async def test_setup_workflow_run_continues_when_initial_run_tag_write_fails() -
     service, organization, workflow_run = _make_service_with_mocks(workflow_parameters=[])
     request = WorkflowRequestBody(data={}, run_metadata={"env": "prod"})
 
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
         mock_app.AGENT_FUNCTION.should_use_flex_llm_routing = AsyncMock(return_value=False)
@@ -240,7 +248,7 @@ async def test_setup_workflow_run_writes_create_time_system_tags() -> None:
     service, organization, workflow_run = _make_service_with_mocks(workflow_parameters=[])
 
     with (
-        patch("skyvern.forge.sdk.workflow.service.app") as mock_app,
+        _patch_workflow_app() as mock_app,
         patch(
             "skyvern.forge.sdk.workflow.service.workflow_script_service.resolve_target_domain_for_run_provenance",
             return_value="jobs.example.com",
@@ -282,7 +290,7 @@ async def test_setup_workflow_run_defers_integration_platform_tag_to_post_dispat
     post_dispatch_effects: list[Callable[[], Awaitable[None]]] = []
 
     with (
-        patch("skyvern.forge.sdk.workflow.service.app") as mock_app,
+        _patch_workflow_app() as mock_app,
         patch(
             "skyvern.forge.sdk.workflow.service.workflow_script_service.resolve_target_domain_for_run_provenance",
             return_value=None,
@@ -323,7 +331,7 @@ async def test_setup_workflow_run_writes_trigger_tag_when_target_domain_is_unava
     service, organization, workflow_run = _make_service_with_mocks(workflow_parameters=[])
 
     with (
-        patch("skyvern.forge.sdk.workflow.service.app") as mock_app,
+        _patch_workflow_app() as mock_app,
         patch(
             "skyvern.forge.sdk.workflow.service.workflow_script_service.detect_workflow_platform_for_tagging",
             return_value=None,
@@ -355,7 +363,7 @@ async def test_setup_workflow_run_continues_when_creation_tag_write_fails() -> N
     service, organization, workflow_run = _make_service_with_mocks(workflow_parameters=[])
 
     with (
-        patch("skyvern.forge.sdk.workflow.service.app") as mock_app,
+        _patch_workflow_app() as mock_app,
         patch(
             "skyvern.forge.sdk.workflow.service.workflow_script_service.detect_workflow_platform_for_tagging",
             return_value="known_platform",
@@ -382,7 +390,7 @@ async def test_setup_workflow_run_writes_provenance_tags_when_platform_detection
     service, organization, workflow_run = _make_service_with_mocks(workflow_parameters=[])
 
     with (
-        patch("skyvern.forge.sdk.workflow.service.app") as mock_app,
+        _patch_workflow_app() as mock_app,
         patch(
             "skyvern.forge.sdk.workflow.service.workflow_script_service.resolve_target_domain_for_run_provenance",
             return_value="jobs.example.com",
@@ -422,7 +430,7 @@ async def test_setup_workflow_run_raises_on_missing_required_parameters() -> Non
 
     request = WorkflowRequestBody(data={})  # no data for api_key
 
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
 
@@ -448,7 +456,7 @@ async def test_setup_workflow_run_allows_missing_at_will_credential() -> None:
 
     request = WorkflowRequestBody(data={})
 
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
         mock_app.AGENT_FUNCTION.should_use_flex_llm_routing = AsyncMock(return_value=False)
@@ -477,7 +485,7 @@ async def test_setup_workflow_run_rejects_misspelled_credential_key() -> None:
 
     request = WorkflowRequestBody(data={"credentials": "cred_123"})
 
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
         mock_app.AGENT_FUNCTION.should_use_flex_llm_routing = AsyncMock(return_value=False)
@@ -509,7 +517,7 @@ async def test_setup_workflow_run_allows_unrelated_unknown_key_alongside_an_omit
 
     request = WorkflowRequestBody(data={"client_request_id": "req-abc-123"})
 
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
         mock_app.AGENT_FUNCTION.should_use_flex_llm_routing = AsyncMock(return_value=False)
@@ -538,7 +546,7 @@ async def test_setup_workflow_run_allows_unknown_keys_when_the_credential_was_op
 
     request = WorkflowRequestBody(data={"credentials_default": opted_out_value, "leftover_key": "whatever"})
 
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
         mock_app.AGENT_FUNCTION.should_use_flex_llm_routing = AsyncMock(return_value=False)
@@ -562,7 +570,7 @@ async def test_setup_workflow_run_ignores_unknown_keys_when_nothing_is_unresolve
 
     request = WorkflowRequestBody(data={"api_key": "value", "leftover_key": "whatever"})
 
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
         mock_app.AGENT_FUNCTION.should_use_flex_llm_routing = AsyncMock(return_value=False)
@@ -601,7 +609,7 @@ async def test_setup_workflow_run_accepts_credential_parameter_override_key() ->
 
     request = WorkflowRequestBody(data={"rotating_login": "cred_backup"})
 
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
         mock_app.AGENT_FUNCTION.should_use_flex_llm_routing = AsyncMock(return_value=False)
@@ -626,7 +634,7 @@ async def test_setup_workflow_run_treats_blank_value_as_absent_for_at_will_crede
 
     request = WorkflowRequestBody(data={"credential": "   "})
 
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
         mock_app.AGENT_FUNCTION.should_use_flex_llm_routing = AsyncMock(return_value=False)
@@ -651,7 +659,7 @@ async def test_setup_workflow_run_still_validates_provided_credential_for_at_wil
 
     request = WorkflowRequestBody(data={"credential": "cred_missing"})
 
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
         mock_app.AGENT_FUNCTION.enforce_credential_use = AsyncMock()
@@ -681,7 +689,7 @@ async def test_setup_workflow_run_credential_with_default_uses_default() -> None
 
     request = WorkflowRequestBody(data={})
 
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
         mock_app.AGENT_FUNCTION.enforce_credential_use = AsyncMock()
@@ -749,7 +757,7 @@ async def test_setup_workflow_run_logs_client_4xx_as_warning_without_traceback()
     request = WorkflowRequestBody(data={})
 
     with (
-        patch("skyvern.forge.sdk.workflow.service.app") as mock_app,
+        _patch_workflow_app() as mock_app,
         patch("skyvern.forge.sdk.workflow.service.LOG") as mock_log,
     ):
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
@@ -781,7 +789,7 @@ async def test_setup_workflow_run_logs_unexpected_defect_as_error_with_traceback
     request = WorkflowRequestBody(data={})
 
     with (
-        patch("skyvern.forge.sdk.workflow.service.app") as mock_app,
+        _patch_workflow_app() as mock_app,
         patch("skyvern.forge.sdk.workflow.service.LOG") as mock_log,
     ):
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
@@ -829,7 +837,7 @@ async def test_setup_workflow_run_persistence_error_identifies_specific_failing_
 
     request = WorkflowRequestBody(data={"alpha_count": 5, "middle_label": "test", "zebra_url": "https://z.com"})
 
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
 
@@ -862,7 +870,7 @@ async def test_setup_workflow_run_raises_on_non_string_credential_id() -> None:
 
     request = WorkflowRequestBody(data={"credential": 12345})  # not a string
 
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
 
@@ -896,7 +904,7 @@ async def test_setup_workflow_run_validates_credentials_before_preparing_managed
 
     request = WorkflowRequestBody(data={"credential": "cred_missing"})
 
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
         mock_app.AGENT_FUNCTION.should_use_flex_llm_routing = AsyncMock(return_value=False)
@@ -930,7 +938,7 @@ async def test_setup_workflow_run_batches_credential_validation() -> None:
 
     request = WorkflowRequestBody(data={})
 
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
 
@@ -963,7 +971,7 @@ async def test_setup_workflow_run_skips_credential_lookup_when_no_credentials() 
 
     request = WorkflowRequestBody(data={})
 
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
 
@@ -992,7 +1000,7 @@ async def test_setup_workflow_run_raises_invalid_credential_when_missing() -> No
 
     request = WorkflowRequestBody(data={})
 
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
 
@@ -1026,7 +1034,7 @@ async def test_setup_workflow_run_surfaces_all_missing_credentials() -> None:
 
     request = WorkflowRequestBody(data={})
 
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
 
@@ -1066,7 +1074,7 @@ async def test_setup_workflow_run_dedupes_repeated_credential_ids() -> None:
 
     request = WorkflowRequestBody(data={})
 
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
 
@@ -1092,7 +1100,7 @@ async def test_setup_workflow_run_dedupes_repeated_credential_ids() -> None:
 async def test_setup_workflow_run_defaults_missing_trigger_type_to_api() -> None:
     service, organization, _ = _make_service_with_mocks(workflow_parameters=[])
 
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
         mock_app.AGENT_FUNCTION.should_use_flex_llm_routing = AsyncMock(return_value=False)
@@ -1146,7 +1154,7 @@ async def _assert_effective_strict_browser_resources_are_rejected_before_create(
         )
         parent_workflow_run_id = "wr_parent" if parent_marker else None
 
-        with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+        with _patch_workflow_app() as mock_app:
             mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
             mock_app.DATABASE.workflow_runs.get_workflow_run = AsyncMock(
                 return_value=SimpleNamespace(otp_request_id=parent_marker, organization_id="org_test")
@@ -1171,7 +1179,7 @@ async def _assert_strict_fresh_browser_policy_is_allowed() -> None:
     )
     request = WorkflowRequestBody(data={}, otp_request_id="otpr_root", reuse_browser_session=False)
 
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
         mock_app.AGENT_FUNCTION.should_use_flex_llm_routing = AsyncMock(return_value=False)
@@ -1197,7 +1205,7 @@ async def _assert_strict_fresh_browser_policy_is_allowed() -> None:
         start_fresh_browser=True,
     )
 
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
         mock_app.AGENT_FUNCTION.should_use_flex_llm_routing = AsyncMock(return_value=False)
@@ -1227,7 +1235,7 @@ async def test_setup_workflow_run_inherits_missing_trigger_type_from_parent_cont
         )
     )
 
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
         mock_app.AGENT_FUNCTION.should_use_flex_llm_routing = AsyncMock(return_value=False)
@@ -1263,7 +1271,7 @@ async def test_setup_workflow_run_explicit_trigger_type_overrides_parent_context
         )
     )
 
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
         mock_app.AGENT_FUNCTION.should_use_flex_llm_routing = AsyncMock(return_value=False)
@@ -1303,7 +1311,7 @@ async def test_setup_workflow_run_preserves_parent_loop_state_when_replacing_con
     )
     skyvern_context.set(parent_context)
 
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
 
@@ -1351,7 +1359,7 @@ async def test_setup_workflow_run_keeps_org_age_when_replacing_context(
     if parent_age is not None:
         skyvern_context.set(SkyvernContext(org_age=parent_age))
 
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
         mock_app.AGENT_FUNCTION.should_use_flex_llm_routing = AsyncMock(return_value=False)
@@ -1391,7 +1399,7 @@ async def test_setup_workflow_run_opens_one_outer_session() -> None:
             return None
 
     request = WorkflowRequestBody(data={"k": "v"})
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
 
@@ -1447,7 +1455,7 @@ async def test_setup_workflow_run_rolls_back_outer_session_on_batch_failure() ->
             rollback_index.append(call_counter["n"])
 
     request = WorkflowRequestBody(data={"a": "1", "b": "2"})
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
 
@@ -1479,7 +1487,7 @@ async def test_setup_workflow_run_skips_browser_inheritance_for_fallback_retry()
     )
     request = WorkflowRequestBody(data={}, browser_profile_id=None, browser_session_id=None, cdp_connect_headers=None)
 
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
         mock_app.AGENT_FUNCTION.should_use_flex_llm_routing = AsyncMock(return_value=False)
@@ -1528,7 +1536,7 @@ async def test_setup_workflow_run_inherits_browser_profile_for_normal_run(
         extra_http_headers=requested_extra_headers,
     )
 
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
         mock_app.AGENT_FUNCTION.should_use_flex_llm_routing = AsyncMock(return_value=False)
@@ -1602,7 +1610,7 @@ async def _run_setup_with_bitwarden_item_id(
     service.get_workflow_output_parameters = AsyncMock(  # type: ignore[method-assign]
         return_value=[SimpleNamespace(key=key) for key in output_parameter_keys or []]
     )
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
         mock_app.AGENT_FUNCTION.should_use_flex_llm_routing = AsyncMock(return_value=False)
@@ -1649,7 +1657,7 @@ async def test_setup_marks_run_failed_on_invalid_bitwarden_item_id() -> None:
         workflow_parameters=[],
         definition_parameters=[_make_bitwarden_login_parameter("not-a-uuid")],
     )
-    with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+    with _patch_workflow_app() as mock_app:
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
         mock_app.AGENT_FUNCTION.should_use_flex_llm_routing = AsyncMock(return_value=False)
@@ -1815,6 +1823,7 @@ async def run_submission_lab(
     monkeypatch.setattr(app.WORKFLOW_CONTEXT_MANAGER, "remove_workflow_run_context", Mock())
     monkeypatch.setattr(app.EXPERIMENTATION_PROVIDER, "is_feature_enabled_cached", AsyncMock(return_value=False))
     monkeypatch.setattr(app.AGENT_FUNCTION, "should_defer_workflow_browser_creation", AsyncMock(return_value=False))
+    monkeypatch.setattr(app.AGENT_FUNCTION, "read_workflow_authority_epoch", AsyncMock(return_value=None))
     monkeypatch.setattr(agent_protocol.analytics, "capture", lambda *args, **kwargs: None)
     execute_workflow = AsyncMock()
     monkeypatch.setattr(

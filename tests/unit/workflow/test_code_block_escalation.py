@@ -10,6 +10,8 @@ import asyncio
 import base64
 import html
 import json
+import os
+import socket
 import urllib.parse
 from collections.abc import Callable
 from datetime import datetime, timezone
@@ -1996,8 +1998,12 @@ async def test_declared_inputs_keep_their_payload_and_win_over_a_referenced_name
 async def test_fallback_never_receives_a_referenced_value_carrying_a_secret(
     monkeypatch: pytest.MonkeyPatch, ai_fallback_flag: Callable[[str | None], None], secret: str
 ) -> None:
-    # Keep the unrelated screenshot duration deterministic without weakening the log scan.
+    # Pin logged values that vary by machine or run, so none can contain the PIN by chance.
     monkeypatch.setattr("skyvern.webeye.utils.page._monotonic", lambda: 0.0)
+    block_module = "skyvern.forge.sdk.workflow.models.block"
+    monkeypatch.setattr(f"{block_module}.monotonic", lambda: 0.0)
+    monkeypatch.setattr(f"{block_module}.os", SimpleNamespace(**(vars(os) | {"getpid": lambda: 1})))
+    monkeypatch.setattr(f"{block_module}.socket", SimpleNamespace(**(vars(socket) | {"gethostname": lambda: "host"})))
     ai_fallback_flag("o_test")
     context = _make_context()
     if secret.startswith(RANDOM_SECRET_ID_PREFIX):

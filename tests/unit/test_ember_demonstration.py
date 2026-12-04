@@ -359,7 +359,7 @@ async def test_replay_contract_never_touches_a_browser_and_consumes_once(monkeyp
 
     cache.store[demonstration_controls_key("org-1", "demo-1")] = "[]"
     history = await replay_demonstration(ctx, server)
-    with pytest.raises(ValueError, match="not available on this Copilot surface"):
+    with pytest.raises(ValueError, match="not available on this Ember surface"):
         await server._call_tool("click", {"selector": "#company"})
 
     calls = [item for item in history if item.get("type") == "function_call"]

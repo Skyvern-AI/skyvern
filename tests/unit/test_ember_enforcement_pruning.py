@@ -32,6 +32,7 @@ from skyvern.forge.sdk.ember.enforcement import (
     KEEP_RECENT_TOOL_OUTPUTS,
     NUDGE_SENTINEL,
     SCREENSHOT_PLACEHOLDER,
+    SCREENSHOT_SENTINEL,
     TOTAL_TIMEOUT_SECONDS,
     _cap_tool_outputs,
     _mark_ember_total_timeout,
@@ -684,7 +685,7 @@ def _tool_history(
         if interleave_screenshots:
             items.append(
                 _history_item(
-                    {"role": "user", "content": f"[copilot:screenshot] frame {index}"},
+                    {"role": "user", "content": f"{SCREENSHOT_SENTINEL}frame {index}"},
                     attr_style=attr_style,
                 )
             )
@@ -734,8 +735,8 @@ def test_aggressive_prune_emits_one_signal_when_screenshots_are_dropped() -> Non
     call = _fc("call_navigate")
     output = _fco("call_navigate", "Navigation complete. A screenshot is attached.")
     screenshots = [
-        {"role": "user", "content": "[copilot:screenshot] frame one"},
-        {"role": "user", "content": "[copilot:screenshot] frame two"},
+        {"role": "user", "content": SCREENSHOT_SENTINEL + "frame one"},
+        {"role": "user", "content": SCREENSHOT_SENTINEL + "frame two"},
     ]
 
     pruned = aggressive_prune([opening, call, output, *screenshots])
@@ -763,7 +764,7 @@ def test_aggressive_prune_does_not_duplicate_retained_screenshot_drop_signal() -
         _fc("call_navigate"),
         _fco("call_navigate", "Navigation complete. A screenshot is attached."),
         existing_signal,
-        {"role": "user", "content": "[copilot:screenshot] frame"},
+        {"role": "user", "content": SCREENSHOT_SENTINEL + "frame"},
     ]
 
     pruned = aggressive_prune(history)
@@ -798,7 +799,7 @@ def test_aggressive_prune_never_keeps_orphaned_tool_results(
     assert _orphaned_tool_result_ids(pruned) == []
     assert history == original
     assert pruned[0] is history[0]
-    assert all(not str(_history_field(item, "content") or "").startswith("[copilot:screenshot]") for item in pruned)
+    assert all(not str(_history_field(item, "content") or "").startswith(SCREENSHOT_SENTINEL) for item in pruned)
     assert len(_screenshot_dropped_signals(pruned)) == int(interleave_screenshots)
     retained_original_items = [item for item in pruned if not _screenshot_dropped_signals([item])]
     retained_indexes = [
@@ -887,7 +888,7 @@ def test_the_no_session_prune_keeps_every_tool_payload_and_only_the_newest_scree
             {"type": "function_call", "call_id": f"c{index}", "name": "run_browser_code", "arguments": "x" * 600},
             _fco(f"c{index}", json.dumps(page)),
             _reasoning(),
-            {"role": "user", "content": f"[copilot:screenshot] frame {index}"},
+            {"role": "user", "content": f"{SCREENSHOT_SENTINEL}frame {index}"},
         ]
     items.append(_fco("c_big", "y" * (_RECENT_TOOL_OUTPUT_CHAR_CAP + 1)))
 
@@ -1394,7 +1395,7 @@ def _batch(order: str) -> list[dict[str, Any]]:
     return [item for cid in call_ids for item in (_run_results_call(cid), _run_results_output(cid))]
 
 
-@pytest.mark.parametrize("trailing", [[], [{"role": "user", "content": "[copilot:nudge] keep going"}]])
+@pytest.mark.parametrize("trailing", [[], [{"role": "user", "content": NUDGE_SENTINEL + "keep going"}]])
 def test_a_parallel_batch_the_model_has_not_read_is_never_summarized(trailing: list[dict[str, Any]]) -> None:
     items = [{"role": "user", "content": "goal"}, _reasoning(), *_batch("calls_then_outputs"), *trailing]
     outputs = [item["output"] for item in items if item.get("type") == "function_call_output"]

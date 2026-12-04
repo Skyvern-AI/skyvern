@@ -67,6 +67,7 @@ from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.db.agent_db import AgentDB
 from skyvern.forge.sdk.db.models import GoogleOAuthCredentialModel, WorkflowRunBlockModel, WorkflowRunModel
 from skyvern.forge.sdk.experimentation.providers import NoOpExperimentationProvider
+from skyvern.forge.sdk.integrations.catalog import action_released
 from skyvern.forge.sdk.integrations.connected_accounts import (
     OrgConnection,
     _run_accounts_key,
@@ -577,9 +578,13 @@ async def test_a_failed_model_call_store_leaves_the_step_outcome_and_model_input
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("integration_updates_enabled", [False, True])
 async def test_authors_are_shown_exactly_the_tools_the_step_gets(
-    monkeypatch: pytest.MonkeyPatch, database: AgentDB
+    monkeypatch: pytest.MonkeyPatch, database: AgentDB, integration_updates_enabled: bool
 ) -> None:
+    monkeypatch.setattr(
+        SettingsManager.get_settings(), "WORKFLOW_INTEGRATION_UPDATES_ENABLED", integration_updates_enabled
+    )
     monkeypatch.setitem(LLMConfigRegistry._configs, LUNA_MEDIUM, _pinned("medium"))
     model = _ScriptedModel([VALID_FINISH])
 
@@ -591,7 +596,8 @@ async def test_authors_are_shown_exactly_the_tools_the_step_gets(
     assert given == {name: shown[name] for name in given}
     # This run has no credential parameter, no skills and no account for a catalog action, so the step is not given
     # login, load_skill or any catalog action.
-    catalog = set(agent_step_tools.CATALOG_ACTION_TOOLS)
+    catalog = {name for name, (_, action) in agent_step_tools.CATALOG_ACTION_TOOLS.items() if action_released(action)}
+    assert ("outlook__send_email" in shown) is integration_updates_enabled
     assert set(given) | set(agent_step_tools.RUN_BLOCK_TYPES) | {"login", "load_skill"} | catalog == set(shown)
     options = {option.name for option in agent_step_tools.tool_options()}
     assert "load_skill" in options

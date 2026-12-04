@@ -2385,6 +2385,18 @@ class TestCodeBlockOtpBudget:
         raw_context.store_queried = True
 
     @staticmethod
+    def _extra_source_without_permission(
+        email_context: EmailOTPVerificationContext, raw_context: RawOTPVerificationContext
+    ) -> None:
+        email_context.for_source(GmailOTPSource.name).credential_ids = []
+        email_context.for_source(OutlookOTPSource.name).credential_ids = []
+        extra = email_context.for_source("extra_inbox")
+        extra.label = "Extra"
+        extra.credential_ids = []
+        extra.permission_missing = True
+        raw_context.store_queried = True
+
+    @staticmethod
     def _store_queried_only(email_context: EmailOTPVerificationContext, raw_context: RawOTPVerificationContext) -> None:
         raw_context.store_queried = True
 
@@ -2491,6 +2503,12 @@ class TestCodeBlockOtpBudget:
             ),
             (
                 "otp@example.com",
+                _extra_source_without_permission,
+                ["Extra not available to this Login step"],
+                ["No Gmail, Outlook or Extra inbox is connected", "no Extra inbox connected"],
+            ),
+            (
+                "otp@example.com",
                 _nothing_consulted,
                 ["No delivery source was checked before the wait ended."],
                 ["No Gmail or Outlook inbox is connected", "no code has been stored"],
@@ -2520,6 +2538,7 @@ class TestCodeBlockOtpBudget:
             "one-message-singular",
             "extra-source-only-inbox",
             "extra-source-no-inbox",
+            "extra-source-without-permission",
             "nothing-queried",
             "sms-identifier",
         ],

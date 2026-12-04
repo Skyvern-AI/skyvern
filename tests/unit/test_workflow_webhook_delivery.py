@@ -215,6 +215,7 @@ async def test_prepare_workflow_webhook_builds_request_without_delivery(
         modified_at=now,
         parameters={},
         extra_http_headers={"X-Api-Key": "synthetic-header-value", "X-Route": "{{ route }}"},
+        copilot_session_id="wcc_abc",
     )
     signed: list[tuple[dict, str]] = []
     monkeypatch.setattr(
@@ -231,6 +232,7 @@ async def test_prepare_workflow_webhook_builds_request_without_delivery(
     ((payload, signing_key),) = signed
     assert signing_key == "named-runtime-key"
     assert payload["extra_http_headers"] == {"X-Api-Key": "***", "X-Route": "{{ route }}"}
+    assert payload["ember_session_id"] == payload["copilot_session_id"] == "wcc_abc"
     assert webhook is not None
     assert webhook.workflow_id == "w_abc"
     assert webhook.workflow_run_id == "wr_abc"

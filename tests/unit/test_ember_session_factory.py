@@ -42,6 +42,8 @@ from skyvern.forge.sdk.ember.enforcement import (
     _TOOL_OUTPUT_SUMMARIZE_THRESHOLD,
     IMAGE_REMOVED_PLACEHOLDER,
     NUDGE_SENTINEL,
+    PAIRED_OBSERVATION_MARKER,
+    SCREENSHOT_SENTINEL,
     TOKEN_BUDGET,
     TOOL_WINDOW_SUMMARIZED,
     estimate_tokens,
@@ -556,7 +558,7 @@ class TestSessionInputCallback:
             "content": [
                 {
                     "type": "input_text",
-                    "text": "[copilot:screenshot] [copilot:paired-observation] Frame provenance",
+                    "text": SCREENSHOT_SENTINEL + PAIRED_OBSERVATION_MARKER + "Frame provenance",
                 },
                 {"type": "input_image", "image_url": "data:image/jpeg;base64,dGVzdA=="},
             ],
@@ -574,7 +576,7 @@ class TestSessionInputCallback:
         generic = {
             "role": "user",
             "content": [
-                {"type": "input_text", "text": "[copilot:screenshot] generic tool frame"},
+                {"type": "input_text", "text": SCREENSHOT_SENTINEL + "generic tool frame"},
                 {"type": "input_image", "image_url": "data:image/jpeg;base64,dGVzdA=="},
             ],
         }
@@ -598,7 +600,7 @@ class TestSessionInputCallback:
                 {"type": "reasoning", "summary": []},
             )
         ]
-        new = [{"role": "user", "content": "[copilot:nudge] please finish"}]
+        new = [{"role": "user", "content": NUDGE_SENTINEL + "please finish"}]
 
         combined = ember_session_input_callback([goal, *tool_items], new)
 
@@ -607,7 +609,7 @@ class TestSessionInputCallback:
     def test_unread_batch_at_the_end_of_the_middle_is_not_summarized(self) -> None:
         goal = {"role": "user", "content": "please build me a workflow"}
         batch = _unread_run_results_batch()
-        nudge = [{"role": "user", "content": "[copilot:nudge] please finish"}]
+        nudge = [{"role": "user", "content": NUDGE_SENTINEL + "please finish"}]
 
         combined = ember_session_input_callback([goal, *batch], nudge)
 
@@ -1049,7 +1051,7 @@ class TestStagedScreenshotBinding:
 
         result = ember_call_model_input_filter(_mk_input_data([{"role": "user", "content": "inspect"}], context=ctx))
 
-        assert result.input[-1]["content"][0]["text"].startswith("[copilot:screenshot] [copilot:paired-observation] ")
+        assert result.input[-1]["content"][0]["text"].startswith(SCREENSHOT_SENTINEL + PAIRED_OBSERVATION_MARKER)
 
     def test_a_non_vision_fallback_model_gets_no_image(self) -> None:
         # The frame was staged while the primary was still vision-capable; a retriable failure
@@ -1161,7 +1163,7 @@ class TestStagedScreenshotBinding:
             if item.get("role") == "user" and "demonstrated step fact packet" in item.get("content", "")
         ]
         assert len(notices) == 1
-        assert notices[0].startswith("[copilot:nudge] ")
+        assert notices[0].startswith(NUDGE_SENTINEL)
 
 
 @pytest.mark.asyncio

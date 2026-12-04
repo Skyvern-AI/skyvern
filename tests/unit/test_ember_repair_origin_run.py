@@ -22,6 +22,7 @@ from structlog.testing import capture_logs
 from skyvern.constants import SCRUBBED_VALUE
 from skyvern.exceptions import WorkflowParameterNotFound, WorkflowRunNotFound
 from skyvern.forge import app
+from skyvern.forge.agent_functions import RunBrowserRecord
 from skyvern.forge.sdk.db.agent_db import AgentDB
 from skyvern.forge.sdk.db.enums import WorkflowRunTriggerType
 from skyvern.forge.sdk.db.models import WorkflowModel, WorkflowRunModel
@@ -85,6 +86,7 @@ class _Ctx:
     workflow_permanent_id: str | None = WPID
     last_run_blocks_workflow_run_id: str | None = None
     last_run_blocks_browser_session_id: str | None = None
+    last_run_browser_workflow_run_id: str | None = None
     last_run_binding_unavailable_reason: str | None = None
     repair_origin_input_values: tuple[tuple[WorkflowParameter, WorkflowRunParameter], ...] = field(default=())
     repair_origin_is_copilot_run: bool = False
@@ -142,6 +144,7 @@ async def test_seeds_the_browser_the_failed_run_used(monkeypatch: pytest.MonkeyP
 
     assert binding.usable
     assert ctx.last_run_blocks_workflow_run_id == RUN
+    assert ctx.last_run_browser_workflow_run_id == RUN
     assert ctx.last_run_blocks_browser_session_id == RUN_BROWSER
 
 
@@ -471,9 +474,56 @@ def _newer_run_ids(data: dict[str, Any]) -> list[str]:
     return [entry["workflow_run_id"] for entry in data["newer_finished_runs"]]
 
 
+_OUTSIDE = RunBrowserRecord(family="browser-use", category="outside_provider")
+_SKYVERN_RUN = RunBrowserRecord(family="stealth-chromium", category="skyvern_run")
+_NOT_RECORDED = ("This run's browser was not recorded.", "not_recorded")
+_OUTSIDE_TEXT = "This run used a hosted browser from an outside provider."
+_SKYVERN_RUN_TEXT = "This run used a Skyvern-run browser."
+_MIXED_TESTS = " The build tests in this chat used more than one kind of browser."
+_SKYVERN_RUN_AFTER_OUTSIDE_TESTS = (
+    _SKYVERN_RUN_TEXT + " The build tests in this chat used a hosted browser from an outside provider.",
+    "stealth-chromium",
+)
+_BOTH_RUNS = {"wr-1": _OUTSIDE, "wr-scheduled": _SKYVERN_RUN}
+
+
+@pytest.mark.parametrize(
+    ("records", "test_run_ids", "selected", "newer"),
+    [
+        ({}, [], _NOT_RECORDED, _NOT_RECORDED),
+        (RuntimeError("dimensions store unreachable"), ["wr-t1"], _NOT_RECORDED, _NOT_RECORDED),
+        (
+            {**_BOTH_RUNS, "wr-t1": _OUTSIDE},
+            ["wr-t1"],
+            (_OUTSIDE_TEXT, "browser-use"),
+            _SKYVERN_RUN_AFTER_OUTSIDE_TESTS,
+        ),
+        (
+            {**_BOTH_RUNS, "wr-t1": _OUTSIDE, "wr-t2": _SKYVERN_RUN},
+            ["wr-t1", "wr-t2"],
+            (_OUTSIDE_TEXT + _MIXED_TESTS, "browser-use"),
+            (_SKYVERN_RUN_TEXT + _MIXED_TESTS, "stealth-chromium"),
+        ),
+        (_BOTH_RUNS, [], (_OUTSIDE_TEXT, "browser-use"), (_SKYVERN_RUN_TEXT, "stealth-chromium")),
+        (
+            {
+                "wr-1": RunBrowserRecord(family="new-family", category=None),
+                "wr-scheduled": _SKYVERN_RUN,
+                "wr-t1": _OUTSIDE,
+            },
+            ["wr-t1"],
+            ("This run's browser was not recorded.", "new-family"),
+            _SKYVERN_RUN_AFTER_OUTSIDE_TESTS,
+        ),
+    ],
+)
 @pytest.mark.asyncio
 async def test_a_carried_run_is_returned_with_the_newer_scheduled_run_beside_it(
     monkeypatch: pytest.MonkeyPatch,
+    records: dict[str, RunBrowserRecord] | Exception,
+    test_run_ids: list[str],
+    selected: tuple[str, str],
+    newer: tuple[str, str],
 ) -> None:
     ctx = install_get_run_results_harness(
         monkeypatch,
@@ -484,6 +534,10 @@ async def test_a_carried_run_is_returned_with_the_newer_scheduled_run_beside_it(
             harness_run("wr-scheduled", created_at=LATER, trigger_type=WorkflowRunTriggerType.scheduled),
         ],
     )
+    ctx.chat_recorded_test_run_ids = test_run_ids
+    monkeypatch.setattr(
+        run_execution.app.AGENT_FUNCTION, "get_run_browser_records", AsyncMock(side_effect=[records]), raising=False
+    )
 
     result = await run_execution._get_run_results({}, ctx, read_live_page=False)
     data = sanitize_tool_result_for_llm("get_run_results", result)["data"]
@@ -492,14 +546,19 @@ async def test_a_carried_run_is_returned_with_the_newer_scheduled_run_beside_it(
     assert data["selected_by"] == "carried_from_chat"
     assert data["created_at"] == "2026-04-21T12:00:00+00:00"
     assert data["trigger_type"] is None
+    assert next(iter(data)) == "browser"
+    assert (data["browser"], data["browser_family"]) == selected
     assert data["newer_finished_runs"] == [
         {
+            "browser": newer[0],
             "workflow_run_id": "wr-scheduled",
             "status": "completed",
             "created_at": "2026-04-21T13:00:00+00:00",
             "trigger_type": "scheduled",
+            "browser_family": newer[1],
         }
     ]
+    assert next(iter(data["newer_finished_runs"][0])) == "browser"
 
 
 @pytest.mark.asyncio

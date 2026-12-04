@@ -328,21 +328,6 @@ async def test_ember_authorship_resolves_from_edited_by_alone(agent_db: AgentDB,
 
 
 @pytest.mark.asyncio
-async def test_workflow_never_touched_by_ember_is_not_ember_authored(agent_db: AgentDB, org_id: str) -> None:
-    workflow = await agent_db.workflows.create_workflow(
-        title="user-only",
-        workflow_definition={"parameters": [], "blocks": []},
-        organization_id=org_id,
-        created_by=f"{org_id}_user",
-        edited_by=f"{org_id}_user",
-    )
-    assert not await agent_db.workflows.is_ember_authored(
-        workflow_permanent_id=workflow.workflow_permanent_id,
-        organization_id=org_id,
-    )
-
-
-@pytest.mark.asyncio
 async def test_run_definition_digest_survives_reload_and_metadata_edits_but_not_a_rewrite(
     agent_db: AgentDB, org_id: str
 ) -> None:

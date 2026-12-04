@@ -847,7 +847,7 @@ async def test_vnc_holds_relay_during_state_change_authorization_then_closes_on_
 @pytest.mark.asyncio
 async def test_vnc_close_cancels_in_flight_authorization() -> None:
     channel, _ = _vnc_authorization_channel(None)
-    channel.client_id = "client_close_auth"
+    channel.channel_key = ("org_auth", "pbs_auth", "client_close_auth")
     channel.websocket = SimpleNamespace(close=AsyncMock())
     channel._stream_authorization_task = asyncio.create_task(asyncio.Event().wait())
 

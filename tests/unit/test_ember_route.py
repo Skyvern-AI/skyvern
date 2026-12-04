@@ -10611,11 +10611,16 @@ async def test_a_ember_turn_records_the_person_who_started_it(
     )
     result = AgentResult(user_response="done", updated_workflow=None, global_llm_context=None)
     setup_new_ember_mocks(monkeypatch, chat, original_workflow, result)
-    monkeypatch.setattr(ember_route, "run_ember_agent", AsyncMock(return_value=result))
+
+    async def run_agent(*args: Any, **kwargs: Any) -> AgentResult:
+        return result
+
+    monkeypatch.setattr(ember_route, "run_ember_agent", run_agent)
     # An organization key sent with a bearer acts for the organization, so it records no person.
     starter = RequestPrincipal("org-1", auth_kind, "user_starter", "org:member")
     monkeypatch.setattr(ember_route, "get_request_principal", lambda: starter)
 
+    api_key_request.headers["authorization"] = "Bearer ember-user-token-canary"
     await ember_chat_post(api_key_request, _make_chat_request(), organization)
     await captured["handler"](ember_stream)
 

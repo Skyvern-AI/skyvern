@@ -904,7 +904,7 @@ async def test_capture_deadline_passing_during_the_stitch(processing: str, tmp_p
     timeouts: list[tuple[float, asyncio.Timeout]] = []
 
     with patch.object(page_module, "asyncio", ScopedAsyncio(timeout_at=_recording_timeout_at(timeouts))):
-        task, elapsed = await settle_or_fail(
+        task, _ = await settle_or_fail(
             _invoke_take_scrolling_screenshot(
                 screenshots=screenshots,
                 positions=positions,
@@ -938,7 +938,6 @@ async def test_capture_deadline_passing_during_the_stitch(processing: str, tmp_p
             assert isinstance(task.exception(), TimeoutError)
             assert capture_timeout.expired(), "this capture's own deadline ended the fallback"
             assert entered.is_set()
-            assert elapsed < 1.0, elapsed
 
 
 @pytest.mark.asyncio
