@@ -5515,6 +5515,9 @@ async def _run_blocks_with_minted_browser_claim(
             inline_run_context = skyvern_context.current()
             if inline_run_context is not None:
                 inline_run_context.ember_inline_execution = True
+                # prepare_workflow inherited the chat's label, which is the browser session id. A run owns its
+                # downloads by run id, as a dispatched run does, and a browser cell refuses a session id as owner.
+                inline_run_context.run_id = workflow_run.workflow_run_id
 
             inline_fence_failure = _inline_sequential_credential_fence_failure(
                 workflow_run_id=workflow_run.workflow_run_id,
