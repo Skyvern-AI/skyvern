@@ -776,8 +776,9 @@ class Settings(BaseSettings):
     # Workflows whose permanent id was born at or after this instant, in every billing tier, honor each
     # task block's chosen engine and run a block with no engine on Task V3 (or on the per-run split of
     # WORKFLOW_TASK_V3_AB_NEW_WORKFLOWS for a listed org or workflow), outside WORKFLOW_TASK_V3_AB.
-    # Excludes the same per-call platform workflows as the cutoff above. None disables the rule, as does
-    # having no flag provider; DISABLE_TASK_V3 still wins. A naive value is read as UTC.
+    # Excludes the same per-call platform workflows as the cutoff above. None disables the rule (the OSS
+    # default); DISABLE_TASK_V3 still wins. A naive value is read as UTC. The rule also applies with no flag
+    # provider; DISABLE_TASK_V3 is a flag, so there unsetting this is the only way back to skyvern-1.0.
     TASK_V3_CHOSEN_ENGINE_CUTOFF: datetime | None = None
 
     # VOLCENGINE (Doubao)
