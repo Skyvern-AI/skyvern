@@ -216,6 +216,7 @@ export * from "./WorkflowDefinitionYaml.js";
 export * from "./WorkflowDefinitionYamlBlocksItem.js";
 export * from "./WorkflowDefinitionYamlParametersItem.js";
 export * from "./WorkflowParameter.js";
+export * from "./WorkflowParameterSensitivity.js";
 export * from "./WorkflowParameterType.js";
 export * from "./WorkflowParameterYaml.js";
 export * from "./WorkflowRequest.js";
