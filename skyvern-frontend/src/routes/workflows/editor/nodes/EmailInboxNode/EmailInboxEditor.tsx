@@ -28,12 +28,12 @@ import {
 } from "@/routes/workflows/components/MicrosoftOAuthCredentialSelector";
 
 import { helpTooltips } from "../../helpContent";
-import { containsJinjaReference } from "../../jinjaReferences";
 import { useUpdate } from "../../useUpdate";
 import { getAvailableOutputParameterKeys } from "../../workflowEditorUtils";
 import { type AppNode } from "..";
 import { ParametersMultiSelect } from "../TaskNode/ParametersMultiSelect";
 import {
+  emailInboxCredentialUpdate,
   type EmailClient,
   type EmailInboxNode,
   type EmailInboxNodeData,
@@ -50,11 +50,6 @@ function parseNullablePositiveInteger(value: string): number | null {
 function parsePositiveInteger(value: string, fallback: number): number {
   const parsed = Number.parseInt(value, 10);
   return Number.isNaN(parsed) ? fallback : parsed;
-}
-
-function getTemplateParameterKey(value: string): string | null {
-  const match = /^\s*\{\{\s*([A-Za-z_]\w*)\s*\}\}\s*$/.exec(value);
-  return match?.[1] ?? null;
 }
 
 function FieldLabel({
@@ -310,28 +305,7 @@ function EmailInboxEditorBody({
     credentialId: string,
     extra: Partial<EmailInboxNodeData> = {},
   ) => {
-    const parameterKey = getTemplateParameterKey(credentialId);
-    const previousParameterKey = getTemplateParameterKey(data.credentialId);
-    const previousParameterKeyIsUsedElsewhere = previousParameterKey
-      ? [
-          data.folder,
-          data.prompt,
-          data.sender,
-          data.subject,
-          data.messageId,
-        ].some((value) => containsJinjaReference(value, previousParameterKey))
-      : false;
-    const parameterKeys = previousParameterKeyIsUsedElsewhere
-      ? [...data.parameterKeys]
-      : data.parameterKeys.filter((key) => key !== previousParameterKey);
-    if (parameterKey && !parameterKeys.includes(parameterKey)) {
-      parameterKeys.push(parameterKey);
-    }
-    update({
-      credentialId,
-      parameterKeys,
-      ...extra,
-    });
+    update({ ...emailInboxCredentialUpdate(data, credentialId), ...extra });
   };
 
   return (

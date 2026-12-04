@@ -246,8 +246,11 @@ class LoopInputsUnavailable(BaseModel):
 class BuildTestPacketRun(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
+    # Named apart from ``browser``, which already says whether the run used this chat's browser.
+    browser_used: str | None = None
     workflow_run_id: str | None = None
     browser_session_id: str | None = None
+    browser_family: str | None = None
     status: str | None = None
     browser: BuildTestPacketRunBrowser | None = None
     execution_source: dict[str, Any] | None = None
@@ -436,7 +439,7 @@ DOWNLOAD_TEXT_AFTER_PARSE_TIMEOUT = (
     "downloads[].text omitted for registered downloads read after one exceeded its parse time limit."
 )
 DOWNLOAD_TEXT_AFTER_TIME_LIMIT = (
-    "downloads[].text omitted for registered downloads not read before the copilot time limit."
+    "downloads[].text omitted for registered downloads not read before this turn's time limit."
 )
 DOWNLOAD_TEXT_WITHHELD = "downloads[].text withheld: this run's secret values are not registered for redaction yet."
 DOWNLOAD_TEXT_OVER_PACKET_LIMIT = "downloads[].text shortened to keep the packet under its character limit."

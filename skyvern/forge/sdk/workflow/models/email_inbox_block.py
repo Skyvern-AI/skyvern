@@ -447,6 +447,12 @@ class EmailInboxBlock(Block):
                             code="reconnect_required",
                             message="reconnect it on the Integrations page, then select it again in this block",
                         )
+                    if refusal == GmailHopRefusal.organize_unavailable:
+                        raise email.GmailAPIError(
+                            status=403,
+                            code="organize_failed",
+                            message="This account cannot organize email yet. Nothing was changed.",
+                        )
                     if refusal == GmailHopRefusal.resave_required:
                         raise email.GmailAPIError(
                             status=403, code="resave_required", message=CONNECTED_ACCOUNT_RESAVE_REASON
@@ -569,13 +575,13 @@ class EmailInboxBlock(Block):
                 organization_id=organization_id,
             )
 
-        # A connected-account message too large to read in full is left out, but named in the output so the skip
-        # is visible; the id stays out of logs.
+        # A Gmail message too large to read in full is left out, but named in the output so the skip is visible;
+        # the id stays out of logs.
         candidate_count = len(candidates)
         skipped = [c for c in candidates if c.attachment_list_error == "message_too_large"]
         if skipped:
             LOG.warning(
-                "Skipped Gmail messages over the connected-account read limit",
+                "Skipped Gmail messages over the read size limit",
                 workflow_run_block_id=workflow_run_block_id,
                 skipped_count=len(skipped),
             )

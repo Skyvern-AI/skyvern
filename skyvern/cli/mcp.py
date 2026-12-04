@@ -28,7 +28,6 @@ from .setup_commands import (
 if TYPE_CHECKING:
     from skyvern.forge.sdk.schemas.organizations import Organization
 
-API_KEY_LIFETIME = timedelta(days=365 * 2)
 SKYVERN_LOCAL_ORG = "Skyvern-local"
 SKYVERN_LOCAL_DOMAIN = "skyvern.local"
 
@@ -68,7 +67,7 @@ async def get_or_create_local_organization(database: Any | None = None) -> Organ
         )
         api_key = _create_local_access_token(
             organization.organization_id,
-            expires_delta=API_KEY_LIFETIME,
+            expires_delta=security.API_KEY_LIFETIME,
         )
         await database.organizations.create_org_auth_token(
             organization_id=organization.organization_id,
@@ -87,7 +86,7 @@ async def setup_local_organization(database: Any | None = None) -> str:
     )
     if org_auth_token is not None:
         return org_auth_token.token
-    api_key = _create_local_access_token(organization.organization_id, expires_delta=API_KEY_LIFETIME)
+    api_key = _create_local_access_token(organization.organization_id, expires_delta=security.API_KEY_LIFETIME)
     created = await database.organizations.create_org_auth_token(
         organization_id=organization.organization_id,
         token=api_key,
@@ -174,7 +173,7 @@ async def setup_local_organization_from_database_string(database_string: str) ->
             if token is not None:
                 return token
 
-            api_key = _create_local_access_token(organization_id, expires_delta=API_KEY_LIFETIME)
+            api_key = _create_local_access_token(organization_id, expires_delta=security.API_KEY_LIFETIME)
             expires_at, key_lookup_digest = security.api_key_lifecycle(api_key) or (None, None)
             now = datetime.now(UTC).replace(tzinfo=None)
             await connection.execute(

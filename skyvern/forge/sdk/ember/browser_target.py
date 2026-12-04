@@ -96,8 +96,8 @@ def last_run_facts(ember_ctx: AgentContext, failed_browser_session_id: str | Non
     if not run_session_id or run_session_id == failed_browser_session_id:
         return {}
     facts = {"last_run_browser_session_id": run_session_id}
-    if ember_ctx.last_run_blocks_workflow_run_id:
-        facts["last_run_workflow_run_id"] = ember_ctx.last_run_blocks_workflow_run_id
+    if ember_ctx.last_run_browser_workflow_run_id:
+        facts["last_run_workflow_run_id"] = ember_ctx.last_run_browser_workflow_run_id
     return facts
 
 
@@ -130,7 +130,7 @@ def resolve_browser_session_binding(ember_ctx: AgentContext, arguments: dict[str
             source_matches_target=True,
         )
     run_session_id = ember_ctx.last_run_blocks_browser_session_id
-    workflow_run_id = ember_ctx.last_run_blocks_workflow_run_id
+    workflow_run_id = ember_ctx.last_run_browser_workflow_run_id
     if not run_session_id:
         return BrowserSessionBinding(
             target=BrowserTarget.LAST_RUN,

@@ -8,10 +8,14 @@ const STABLE_CALLBACK_HOST_BY_API_BASE: Record<string, string> = {
   "https://api.eu.skyvern.com/api/v1": "https://app.eu.skyvern.com",
 };
 
-export function buildGoogleOAuthRedirectUri(): string {
+export function buildOAuthRedirectUri(path: string): string {
   const apiBase = import.meta.env.VITE_API_BASE_URL ?? "";
   const callbackHost = STABLE_CALLBACK_HOST_BY_API_BASE[apiBase];
-  return `${callbackHost ?? window.location.origin}${GOOGLE_OAUTH_REDIRECT_PATH}`;
+  return `${callbackHost ?? window.location.origin}${path}`;
+}
+
+export function buildGoogleOAuthRedirectUri(): string {
+  return buildOAuthRedirectUri(GOOGLE_OAUTH_REDIRECT_PATH);
 }
 
 export function getGoogleOAuthAppOrigin(): string {

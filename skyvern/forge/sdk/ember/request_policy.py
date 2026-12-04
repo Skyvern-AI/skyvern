@@ -1128,9 +1128,12 @@ class RequestPolicy:
     selected_connected_account_id: str | None = None
     selected_connected_account_scopes: list[str] = field(default_factory=list)
     selected_connected_account_provider: str | None = None
-    # Test end to end derived the pick from the pending proposal, so it is recorded as reads-only whatever else
-    # approves the account this turn: a saved binding stops approving once it is removed.
+    # Test end to end derived the pick from the pending proposal, so it is recorded as reads-only unless the user
+    # also picks the account during this turn: a saved binding stops approving once it is removed.
     selected_connected_account_from_pending_proposal: bool = False
+    # Accounts the user picked during this turn (an ask_user account part, or an ordinary choice the model marked with
+    # that account); each is recorded as durable approval at turn end, alongside the turn-start pick.
+    turn_approved_connection_ids: list[str] = field(default_factory=list)
     # Sorted at the trace/JSON boundary; YAML traversal uses sets.
     existing_workflow_credential_origins: dict[str, list[str]] = field(default_factory=dict)
     classifier_status: str = "not_run"
@@ -1195,8 +1198,16 @@ class RequestPolicy:
             None,
         )
 
-    def project_question_response_sites(self, interaction: QuestionInteraction) -> None:
-        project_question_response_sites(self, interaction)
+    def project_question_response(self, interaction: QuestionInteraction) -> None:
+        project_question_response(self, interaction)
+
+    def approve_connection_pick(self, connection_id: str) -> None:
+        if connection_id not in self.run_approved_connection_ids:
+            self.run_approved_connection_ids.append(connection_id)
+        if connection_id in self.reads_only_connection_ids:
+            self.reads_only_connection_ids.remove(connection_id)
+        if connection_id not in self.turn_approved_connection_ids:
+            self.turn_approved_connection_ids.append(connection_id)
 
     def project_steer_message(self, steer: EmberSteerMessage) -> None:
         # A delivered steer is more of the current user turn, so exact credential citations read it too.
@@ -4499,10 +4510,15 @@ def user_provided_site_url_match(policy: RequestPolicy, page_url: str) -> tuple[
     return None, False
 
 
-def project_question_response_sites(policy: RequestPolicy, interaction: QuestionInteraction) -> None:
-    if interaction.response is not None and interaction.response.raw_secret_detected:
+def project_question_response(policy: RequestPolicy, interaction: QuestionInteraction) -> None:
+    response = interaction.response
+    if interaction.status != "resolved" or response is None or response.skipped:
+        return
+    if response.raw_secret_detected:
         policy.apply_raw_secret_redacted_draft()
         return
+    # What the user typed is more of the current user turn, as a delivered steer is.
+    policy.canonical_user_message = "\n".join([policy.canonical_user_message, *interaction.typed_texts()]).strip()
     _project_user_provided_sites(policy, _accepted_question_response_url_texts(interaction), reset=False)
 
 
@@ -4884,7 +4900,7 @@ async def admit_credential_for_live_page(
             False,
             steer=(
                 f"{_AMBIGUOUS_URL_CREDENTIAL_QUESTION} Call `request_credential` with this sign-in page URL "
-                "so the user can select or add the credential in Copilot."
+                "so the user can select or add the credential in this chat."
             ),
         )
     if resolution.verdict == "resolved":

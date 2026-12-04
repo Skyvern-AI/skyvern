@@ -79,7 +79,7 @@ class TranscriptContext(BaseModel):
     omitted_any: bool
 
 
-EMBER_TESTS_ENDED_AFTER_THEIR_TURN_KEY = "copilot_tests_ended_after_their_turn"
+EMBER_TESTS_ENDED_AFTER_THEIR_TURN_KEY = "ember_tests_ended_after_their_turn"
 
 
 class RunContext(BaseModel):

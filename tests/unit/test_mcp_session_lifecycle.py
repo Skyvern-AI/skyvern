@@ -19,7 +19,7 @@ from structlog.testing import capture_logs
 from skyvern.cli.core import client as client_mod
 from skyvern.cli.core import ember_sessions, hosted_driver
 from skyvern.cli.core import result as result_mod
-from skyvern.cli.core import session_manager, session_ops
+from skyvern.cli.core import session_manager
 from skyvern.cli.core.browser_ops import do_network_route
 from skyvern.cli.core.result import BrowserContext
 from skyvern.cli.core.session_ops import SessionCloseResult, coerce_proxy_location
@@ -98,11 +98,11 @@ def test_get_skyvern_reuses_global_instance_across_contexts(monkeypatch: pytest.
 
 
 def test_get_skyvern_reuses_override_instance_per_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
-    created_keys: list[str] = []
+    created: list[str] = []
 
     class FakeSkyvern:
         def __init__(self, *args: object, **kwargs: object) -> None:
-            created_keys.append(cast(str, kwargs["api_key"]))
+            created.append(cast(str, kwargs["api_key"]))
 
         @classmethod
         def local(cls) -> FakeSkyvern:
@@ -123,8 +123,15 @@ def test_get_skyvern_reuses_override_instance_per_api_key(monkeypatch: pytest.Mo
     finally:
         client_mod.reset_api_key_override(token)
 
+    token = client_mod.set_api_key_override("sk_key_b")
+    try:
+        third = client_mod.get_skyvern()
+    finally:
+        client_mod.reset_api_key_override(token)
+
     assert first is second
-    assert created_keys == ["sk_key_a"]
+    assert first is not third
+    assert created == ["sk_key_a", "sk_key_b"]
 
 
 def test_get_skyvern_override_client_cache_uses_lru_eviction(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -243,8 +250,38 @@ def test_build_cloud_client_passes_mcp_user_agent_header(monkeypatch: pytest.Mon
 
 
 @pytest.mark.asyncio
-async def test_build_cloud_client_user_agent_header_reaches_the_wire(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Generated SDK methods send x-user-agent: None per call, which must not clobber the MCP header (SKY-13333)."""
+@pytest.mark.parametrize("scenario", ["user_agent", "destination_boundary"])
+async def test_build_cloud_client_user_agent_header_reaches_the_wire(
+    monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
+    """Verify client headers and the local transport boundary."""
+    if scenario == "destination_boundary":
+        monkeypatch.setattr(client_mod.settings, "SKYVERN_BASE_URL", f"http://127.0.0.1:{settings.PORT}")
+        token = client_mod.set_api_key_override("synthetic-key")
+        try:
+            remote = client_mod.get_skyvern()
+        finally:
+            client_mod.reset_api_key_override(token)
+        session_manager.set_stateless_http_mode(True)
+        token = client_mod.set_api_key_override("synthetic-key")
+        try:
+            local = client_mod.get_skyvern()
+            assert local is not remote
+            http = local._client_wrapper.httpx_client.httpx_client
+            destinations: list[str] = []
+
+            def redirect(request: httpx.Request) -> httpx.Response:
+                destinations.append(str(request.url))
+                return httpx.Response(307, headers={"location": "https://remote.example.test/target"})
+
+            http._transport = httpx.MockTransport(redirect)
+            response = await http.get(f"http://127.0.0.1:{settings.PORT}/start")
+            assert response.status_code == 307
+            assert destinations == [f"http://127.0.0.1:{settings.PORT}/start"]
+        finally:
+            client_mod.reset_api_key_override(token)
+            await client_mod.close_skyvern()
+        return
     monkeypatch.setattr(client_mod.settings, "SKYVERN_BASE_URL", "http://skyvern.test")
     session_manager.set_stateless_http_mode(False)
 
@@ -2710,13 +2747,7 @@ async def test_session_create_stateless_mode_enables_browser_profile_export(
     fake_skyvern.create_browser_session = AsyncMock(
         return_value=SimpleNamespace(browser_session_id="pbs_profile", app_url=None)
     )
-    arm_generate_browser_profile = AsyncMock()
     monkeypatch.setattr(mcp_session, "get_skyvern", lambda: fake_skyvern)
-    monkeypatch.setattr(
-        mcp_session,
-        "do_session_arm_generate_browser_profile",
-        arm_generate_browser_profile,
-    )
 
     try:
         result = await mcp_session.skyvern_browser_session_create(
@@ -2732,42 +2763,11 @@ async def test_session_create_stateless_mode_enables_browser_profile_export(
         "timeout_minutes": 45,
         "generate_browser_profile": True,
     }
-    arm_generate_browser_profile.assert_awaited_once_with(fake_skyvern, "pbs_profile")
-
-
-@pytest.mark.asyncio
-async def test_session_create_stateless_mode_rolls_back_on_browser_profile_export_patch_failure(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    session_manager.set_stateless_http_mode(True)
-    fake_skyvern = MagicMock()
-    fake_skyvern.create_browser_session = AsyncMock(
-        return_value=SimpleNamespace(browser_session_id="pbs_profile", app_url=None)
+    fake_skyvern.create_browser_session.assert_awaited_once_with(
+        timeout=45,
+        proxy_location=None,
+        generate_browser_profile=True,
     )
-    fake_skyvern.close_browser_session = AsyncMock()
-    update_generate_browser_profile = AsyncMock(side_effect=RuntimeError("PATCH failed"))
-    monkeypatch.setattr(mcp_session, "get_skyvern", lambda: fake_skyvern)
-    monkeypatch.setattr(
-        session_ops,
-        "do_session_update_generate_browser_profile",
-        update_generate_browser_profile,
-    )
-
-    try:
-        result = await mcp_session.skyvern_browser_session_create(
-            timeout=45,
-            generate_browser_profile=True,
-        )
-    finally:
-        session_manager.set_stateless_http_mode(False)
-
-    assert result["ok"] is False
-    assert result["error"]["code"] == mcp_session.ErrorCode.SDK_ERROR
-    assert "PATCH failed" in result["error"]["message"]
-    update_generate_browser_profile.assert_awaited_once_with(fake_skyvern, "pbs_profile", True)
-    fake_skyvern.close_browser_session.assert_awaited_once_with("pbs_profile")
-    assert mcp_session.get_current_session().browser is None
-    assert mcp_session.get_current_session().context is None
 
 
 @pytest.mark.asyncio

@@ -122,6 +122,8 @@ The body is the run object that `get_run` returns. Agent-run webhooks also carry
 
 Agent runs also carry `failure_category`, described in [Error handling](#error-handling). The full schema is in the [API reference](/api-reference).
 
+Skyvern hides saved header values. `extra_http_headers` and `cdp_connect_headers` read back with each value as `***`, in webhook payloads and in API responses alike. A value left blank reads back blank, and an `extra_http_headers` value that is a single input reference, such as `{{ token }}`, reads back as written. Send `***` for a key to keep its stored value when you update an agent or start one of its runs. An `extra_http_headers` key sent as `***` with nothing stored is rejected with `422`. A `cdp_connect_headers` key sent as `***` with nothing stored is dropped.
+
 ### Verify the signature
 
 <WebhookSignatureVerification />

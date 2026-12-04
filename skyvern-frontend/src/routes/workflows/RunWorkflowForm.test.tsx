@@ -1,15 +1,29 @@
 // @vitest-environment jsdom
 
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
+  QueryClient,
+  QueryClientProvider,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
+import {
+  act,
   cleanup,
   fireEvent,
   render,
   screen,
   waitFor,
 } from "@testing-library/react";
-import type { ReactNode, SelectHTMLAttributes } from "react";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { useState, type ReactNode, type SelectHTMLAttributes } from "react";
+import {
+  MemoryRouter,
+  Route,
+  Routes,
+  createMemoryRouter,
+  RouterProvider,
+  Link,
+  useBlocker,
+} from "react-router-dom";
 import type * as ReactRouterDom from "react-router-dom";
 import {
   afterAll,
@@ -22,8 +36,10 @@ import {
   vi,
 } from "vitest";
 import posthog from "posthog-js";
+import { AxiosError, AxiosHeaders } from "axios";
 
 import { ProxyLocation } from "@/api/types";
+import { ActiveOrgContext } from "@/store/ActiveOrgContext";
 import {
   getRecoveryGuidanceRetryNavigation,
   type RecoveryGuidanceTelemetryContext,
@@ -36,6 +52,12 @@ type RunRequestPayload = {
 
 const mocks = vi.hoisted(() => ({
   navigate: vi.fn(),
+  integrationEnabled: false as boolean | undefined,
+  workflowFetching: false,
+  workflowError: false,
+  liveWorkflowQuery: false,
+  readCachedWorkflow: false,
+  get: vi.fn(),
   post: vi.fn<
     (
       url: string,
@@ -50,6 +72,10 @@ const mocks = vi.hoisted(() => ({
         label: string;
         url?: string | null;
         parameters?: Array<unknown> | null;
+        integration_id?: string;
+        action_id?: string;
+        connection_id?: string;
+        inputs?: Record<string, unknown>;
       }>,
       parameters: [],
     },
@@ -74,16 +100,37 @@ vi.mock("react-router-dom", async () => {
 });
 
 vi.mock("@/api/AxiosClient", () => ({
-  getClient: async () => ({ post: mocks.post }),
+  getClient: async () => ({ post: mocks.post, get: mocks.get }),
 }));
 vi.mock("@/hooks/useCredentialGetter", () => ({
   useCredentialGetter: () => vi.fn(),
 }));
 vi.mock("@/hooks/useApiCredential", () => ({
-  useApiCredential: () => null,
+  useCopyApiCredential: () => null,
 }));
 vi.mock("@/routes/workflows/hooks/useWorkflowQuery", () => ({
-  useWorkflowQuery: () => ({ data: mocks.workflow }),
+  useWorkflowQuery: () => {
+    const client = useQueryClient();
+    const [isError, setIsError] = useState(mocks.workflowError);
+    const query = useQuery({
+      queryKey: ["workflow", "wpid_test"],
+      queryFn: async () => {
+        const response = await mocks.get("/workflows/wpid_test");
+        return response.data;
+      },
+      enabled: mocks.liveWorkflowQuery,
+      retry: false,
+    });
+    if (mocks.liveWorkflowQuery) return query;
+    return {
+      data: mocks.readCachedWorkflow
+        ? client.getQueryData(["workflow", "wpid_test"])
+        : mocks.workflow,
+      isFetching: mocks.workflowFetching,
+      isError,
+      refetch: () => setIsError(false),
+    };
+  },
 }));
 vi.mock("@/routes/workflows/hooks/useCredentialsQuery", () => ({
   useCredentialsQuery: () => ({ data: [] }),
@@ -92,7 +139,10 @@ vi.mock("@/hooks/useWorkflowStudioEnabled", () => ({
   useWorkflowStudioEnabled: () => false,
 }));
 vi.mock("@/hooks/useFeatureFlag", () => ({
-  useFeatureFlag: (flag: string) => flag === "browser_memory_v1",
+  useFeatureFlag: (flag: string) =>
+    flag === "WORKFLOW_INTEGRATION_UPDATES_ENABLED"
+      ? mocks.integrationEnabled
+      : flag === "browser_memory_v1",
 }));
 vi.mock("posthog-js/react", () => ({
   useFeatureFlagVariantKey: () => undefined,
@@ -159,6 +209,7 @@ import {
   recordRecoveryGuidanceRetryCreated,
   type RunWorkflowFormType,
 } from "./RunWorkflowForm";
+import { WorkflowRunParameters } from "./WorkflowRunParameters";
 
 function formValues(
   overrides: Partial<RunWorkflowFormType>,
@@ -179,39 +230,92 @@ function formValues(
   } as unknown as RunWorkflowFormType;
 }
 
-function renderRunWorkflowForm() {
+function renderRunWorkflowForm(
+  includeCatalog = true,
+  cachedCatalogError = false,
+) {
   const queryClient = new QueryClient({
     defaultOptions: {
-      queries: { retry: false },
+      queries: { retry: false, staleTime: Infinity },
       mutations: { retry: false },
     },
   });
+  if (includeCatalog)
+    queryClient.setQueryData(
+      ["integrationCatalog", "org_test"],
+      [
+        {
+          id: "google_drive",
+          name: "Google Drive",
+          status: "live",
+          oauthProvider: "google",
+          actions: [
+            {
+              id: "download_from_drive",
+              name: "Download",
+              description: "",
+              inputs: {
+                properties: { items: { type: "array", title: "Items" } },
+                required: ["items"],
+              },
+            },
+          ],
+        },
+        {
+          id: "gmail",
+          name: "Gmail",
+          status: "live",
+          oauthProvider: "google",
+          actions: [
+            {
+              id: "send_email",
+              name: "Send",
+              description: "",
+              inputs: {
+                properties: {
+                  recipients: { type: "array", title: "Recipients" },
+                },
+                required: ["recipients"],
+              },
+            },
+          ],
+        },
+      ],
+    );
+  if (cachedCatalogError) {
+    queryClient
+      .getQueryCache()
+      .build(queryClient, { queryKey: ["integrationCatalog", "org_test"] })
+      .setState({ status: "error", error: new Error("catalog unavailable") });
+  }
   return render(
     <QueryClientProvider client={queryClient}>
-      <MemoryRouter initialEntries={["/workflows/wpid_test/run"]}>
-        <Routes>
-          <Route
-            path="/workflows/:workflowPermanentId/run"
-            element={
-              <RunWorkflowForm
-                workflowParameters={[]}
-                initialValues={{}}
-                initialSettings={{
-                  proxyLocation: ProxyLocation.Residential,
-                  webhookCallbackUrl: "",
-                  reuseBrowserSession: false,
-                  cdpAddress: null,
-                  maxScreenshotScrolls: null,
-                  extraHttpHeaders: null,
-                  browserProfileId: null,
-                  cdpConnectHeaders: null,
-                  runWith: "agent",
-                }}
-              />
-            }
-          />
-        </Routes>
-      </MemoryRouter>
+      <ActiveOrgContext.Provider value="org_test">
+        <MemoryRouter initialEntries={["/workflows/wpid_test/run"]}>
+          <Routes>
+            <Route
+              path="/workflows/:workflowPermanentId/run"
+              element={
+                <RunWorkflowForm
+                  workflowParameters={[]}
+                  initialValues={{}}
+                  initialSettings={{
+                    proxyLocation: ProxyLocation.Residential,
+                    webhookCallbackUrl: "",
+                    reuseBrowserSession: false,
+                    cdpAddress: null,
+                    maxScreenshotScrolls: null,
+                    extraHttpHeaders: null,
+                    browserProfileId: null,
+                    cdpConnectHeaders: null,
+                    runWith: "agent",
+                  }}
+                />
+              }
+            />
+          </Routes>
+        </MemoryRouter>
+      </ActiveOrgContext.Provider>
     </QueryClientProvider>,
   );
 }
@@ -228,6 +332,12 @@ beforeAll(() => {
 });
 
 beforeEach(() => {
+  mocks.integrationEnabled = false;
+  mocks.workflowFetching = false;
+  mocks.workflowError = false;
+  mocks.liveWorkflowQuery = false;
+  mocks.readCachedWorkflow = false;
+  mocks.get.mockReset();
   mocks.navigate.mockReset();
   mocks.post.mockReset();
   mocks.post.mockResolvedValue({ data: { workflow_run_id: "wr_test" } });
@@ -242,33 +352,24 @@ afterAll(() => {
 });
 
 describe("getRunWorkflowRequestBody — start-fresh vs profile override (flag-on)", () => {
-  test("start fresh drops the (settings-derived) profile override and sets the flag", () => {
-    const body = getRunWorkflowRequestBody(
-      formValues({ browserProfileId: "bp_x", startFreshBrowser: true }),
-      [],
-      undefined,
-      true,
-    );
-    expect(body.browser_profile_id).toBeNull();
-    expect(body.start_fresh_browser).toBe(true);
-  });
-
-  test("a profile override without start fresh is preserved", () => {
-    const body = getRunWorkflowRequestBody(
-      formValues({ browserProfileId: "bp_x", startFreshBrowser: false }),
-      [],
-      undefined,
-      true,
-    );
-    expect(body.browser_profile_id).toBe("bp_x");
-    expect(body.start_fresh_browser).toBe(false);
-  });
-
-  test("no override and no start fresh sends a null profile and a false flag", () => {
-    const body = getRunWorkflowRequestBody(formValues({}), [], undefined, true);
-    expect(body.browser_profile_id).toBeNull();
-    expect(body.start_fresh_browser).toBe(false);
-  });
+  test.each([
+    ["start fresh", "bp_x", true, undefined, null, true],
+    ["profile override", "bp_x", false, undefined, "bp_x", false],
+    ["no override", null, false, undefined, null, false],
+    ["plain agent", "bp_x", false, null, "bp_x", false],
+  ] as const)(
+    "sends the expected profile for %s",
+    (_label, profile, fresh, profileKey, expectedProfile, expectedFresh) => {
+      const body = getRunWorkflowRequestBody(
+        formValues({ browserProfileId: profile, startFreshBrowser: fresh }),
+        [],
+        profileKey,
+        true,
+      );
+      expect(body.browser_profile_id).toBe(expectedProfile);
+      expect(body.start_fresh_browser).toBe(expectedFresh);
+    },
+  );
 
   test("an attached live session suppresses start fresh (backend rejects the combo)", () => {
     const body = getRunWorkflowRequestBody(
@@ -294,37 +395,6 @@ describe("getRunWorkflowRequestBody — start-fresh vs profile override (flag-on
       true,
     );
     expect(body.browser_profile_id).toBeNull();
-  });
-
-  test("a plain agent keeps the rerun-seeded override", () => {
-    const body = getRunWorkflowRequestBody(
-      formValues({ browserProfileId: "bp_x", startFreshBrowser: false }),
-      [],
-      null,
-      true,
-    );
-    expect(body.browser_profile_id).toBe("bp_x");
-  });
-
-  test("an untouched form sends null to inherit the workflow default", () => {
-    const body = getRunWorkflowRequestBody(formValues({}), []);
-    expect(body.reuse_browser_session).toBeNull();
-  });
-
-  test("an explicit On selection sends true", () => {
-    const body = getRunWorkflowRequestBody(
-      formValues({ reuseBrowserSession: true }),
-      [],
-    );
-    expect(body.reuse_browser_session).toBe(true);
-  });
-
-  test("an explicit Off selection sends false", () => {
-    const body = getRunWorkflowRequestBody(
-      formValues({ reuseBrowserSession: false }),
-      [],
-    );
-    expect(body.reuse_browser_session).toBe(false);
   });
 });
 
@@ -395,11 +465,771 @@ describe("RunWorkflowForm empty agent", () => {
     }
   });
 
+  const makeDriveAction = () => ({
+    block_type: "integration_action",
+    label: "download",
+    integration_id: "google_drive",
+    action_id: "download_from_drive",
+    connection_id: "account",
+    inputs: { items: [] as string[] },
+  });
+
   test("an agent with one block is runnable", async () => {
     renderRunWorkflowForm();
     const runButton = await screen.findByRole("button", { name: "Run agent" });
     expect(runButton.hasAttribute("disabled")).toBe(false);
     expect(screen.queryByText("This agent has no blocks yet")).toBeNull();
+  });
+
+  test("does not expose credentials or log disabled catalog errors", async () => {
+    const original = mocks.workflow.workflow_definition.blocks;
+    const savedAction = makeDriveAction();
+    try {
+      const consoleError = vi
+        .spyOn(console, "error")
+        .mockImplementation((message) => {
+          if (
+            message ===
+            "Failed to load the integration catalog for run validation"
+          )
+            throw new Error("Disabled catalog validation logged an error");
+        });
+      try {
+        mocks.workflow.workflow_definition.blocks = [savedAction];
+        renderRunWorkflowForm(true, true);
+        expect(
+          screen
+            .getByRole("button", { name: "Run agent" })
+            .hasAttribute("disabled"),
+        ).toBe(false);
+        cleanup();
+
+        mocks.integrationEnabled = true;
+        mocks.workflowError = true;
+        mocks.workflow.workflow_definition.blocks = original;
+        renderRunWorkflowForm(true, true);
+        expect(
+          screen
+            .getByRole("button", { name: "Run agent" })
+            .hasAttribute("disabled"),
+        ).toBe(false);
+        cleanup();
+      } finally {
+        consoleError.mockRestore();
+      }
+
+      mocks.workflowError = false;
+      mocks.integrationEnabled = true;
+      mocks.workflow.workflow_definition.blocks = [savedAction];
+      savedAction.inputs = { items: [] };
+      const catalogFailure = new AxiosError(
+        "catalog unavailable",
+        "ERR_NETWORK",
+      );
+      catalogFailure.config = {
+        headers: new AxiosHeaders({ Authorization: "Bearer synthetic-secret" }),
+      };
+      const loggedDetails: string[] = [];
+      const safeLogger = vi
+        .spyOn(console, "error")
+        .mockImplementation((_message, details) => {
+          loggedDetails.push(String(JSON.stringify(details)));
+        });
+      try {
+        mocks.get.mockImplementation((path: string) =>
+          path === "/integrations"
+            ? Promise.reject(catalogFailure)
+            : Promise.resolve({ data: [] }),
+        );
+        renderRunWorkflowForm(false);
+        await waitFor(() =>
+          expect(
+            screen
+              .getByRole("button", { name: "Run agent" })
+              .hasAttribute("disabled"),
+          ).toBe(false),
+        );
+        expect(screen.queryByText("download: Items is required.")).toBeNull();
+        await waitFor(() =>
+          expect(loggedDetails).toContain('{"code":"ERR_NETWORK"}'),
+        );
+        expect(loggedDetails.join(" ")).not.toContain("synthetic-secret");
+        cleanup();
+      } finally {
+        safeLogger.mockRestore();
+      }
+    } finally {
+      mocks.workflow.workflow_definition.blocks = original;
+      mocks.integrationEnabled = false;
+      mocks.workflowFetching = false;
+      mocks.workflowError = false;
+      mocks.readCachedWorkflow = false;
+      mocks.liveWorkflowQuery = false;
+    }
+  });
+
+  test("validates saved app actions when integration updates are enabled", async () => {
+    const original = mocks.workflow.workflow_definition.blocks;
+    const savedAction = makeDriveAction();
+    try {
+      mocks.integrationEnabled = true;
+      mocks.workflowError = true;
+      savedAction.inputs = { items: ["file"] };
+      mocks.workflow.workflow_definition.blocks = [savedAction];
+      renderRunWorkflowForm();
+      expect(
+        screen
+          .getByRole("button", { name: "Run agent" })
+          .hasAttribute("disabled"),
+      ).toBe(true);
+      expect(
+        screen.getByText("Unable to validate app actions. Please try again."),
+      ).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+      await waitFor(() =>
+        expect(
+          screen
+            .getByRole("button", { name: "Run agent" })
+            .hasAttribute("disabled"),
+        ).toBe(false),
+      );
+      cleanup();
+      mocks.workflowError = false;
+      mocks.integrationEnabled = false;
+      savedAction.inputs = { items: [] };
+      mocks.workflow.workflow_definition.blocks = [savedAction];
+      renderRunWorkflowForm();
+      expect(
+        screen
+          .getByRole("button", { name: "Run agent" })
+          .hasAttribute("disabled"),
+      ).toBe(false);
+      cleanup();
+
+      mocks.integrationEnabled = true;
+      renderRunWorkflowForm();
+      expect(
+        await screen.findByText("download: Items is required."),
+      ).toBeTruthy();
+      expect(
+        screen
+          .getByRole("button", { name: "Run agent" })
+          .hasAttribute("disabled"),
+      ).toBe(true);
+      cleanup();
+
+      savedAction.inputs = { items: ["file"] };
+      mocks.workflowFetching = true;
+      renderRunWorkflowForm();
+      expect(
+        screen
+          .getByRole("button", { name: "Run agent" })
+          .hasAttribute("disabled"),
+      ).toBe(true);
+      cleanup();
+      mocks.workflowFetching = false;
+      renderRunWorkflowForm();
+      await waitFor(() =>
+        expect(
+          screen
+            .getByRole("button", { name: "Run agent" })
+            .hasAttribute("disabled"),
+        ).toBe(false),
+      );
+      expect(screen.queryByText("download: Items is required.")).toBeNull();
+      cleanup();
+
+      mocks.workflow.workflow_definition.blocks = [
+        {
+          block_type: "integration_action",
+          label: "send",
+          integration_id: "gmail",
+          action_id: "send_email",
+          connection_id: "account",
+          inputs: { recipients: [] },
+        },
+      ];
+      renderRunWorkflowForm();
+      expect(
+        await screen.findByText("send: Recipients is required."),
+      ).toBeTruthy();
+      expect(
+        screen
+          .getByRole("button", { name: "Run agent" })
+          .hasAttribute("disabled"),
+      ).toBe(true);
+      cleanup();
+      for (const extra of [
+        { reply_to_message_id: "message-id" },
+        { cc: ["cc@example.test"] },
+        { bcc: ["bcc@example.test"] },
+      ]) {
+        mocks.workflow.workflow_definition.blocks = [
+          {
+            block_type: "integration_action",
+            label: "send",
+            integration_id: "gmail",
+            action_id: "send_email",
+            connection_id: "account",
+            inputs: { recipients: [], ...extra },
+          },
+        ];
+        renderRunWorkflowForm();
+        await waitFor(() =>
+          expect(
+            screen
+              .getByRole("button", { name: "Run agent" })
+              .hasAttribute("disabled"),
+          ).toBe(false),
+        );
+        expect(screen.queryByText("send: Recipients is required.")).toBeNull();
+        cleanup();
+      }
+    } finally {
+      mocks.workflow.workflow_definition.blocks = original;
+      mocks.integrationEnabled = false;
+      mocks.workflowFetching = false;
+      mocks.workflowError = false;
+      mocks.readCachedWorkflow = false;
+      mocks.liveWorkflowQuery = false;
+    }
+  });
+
+  test("validates the saved version selected during navigation", async () => {
+    const original = mocks.workflow.workflow_definition.blocks;
+    const savedAction = makeDriveAction();
+    try {
+      mocks.integrationEnabled = true;
+      // Exercise the navigation decision with the real run-form query and a stale cached definition.
+      mocks.readCachedWorkflow = true;
+      for (const [choice, savedItems, draftItems, expectedBlocked] of [
+        ["discard", [], ["file"], true],
+        ["discard", ["file"], [], false],
+        ["save", [], ["file"], false],
+      ] as const) {
+        let saved = {
+          ...mocks.workflow,
+          workflow_definition: {
+            ...mocks.workflow.workflow_definition,
+            blocks: [{ ...savedAction, inputs: { items: [...savedItems] } }],
+          },
+        };
+        const draft = {
+          ...saved,
+          workflow_definition: {
+            ...saved.workflow_definition,
+            blocks: [{ ...savedAction, inputs: { items: [...draftItems] } }],
+          },
+        };
+        mocks.get.mockImplementation(async (path: string) => ({
+          data: path === "/workflows/wpid_test" ? saved : [],
+        }));
+        const client = new QueryClient({
+          defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+        });
+        client.setQueryData(["workflow", "wpid_test"], draft);
+        client.setQueryData(
+          ["integrationCatalog", "org_test"],
+          [
+            {
+              id: "google_drive",
+              name: "Google Drive",
+              status: "live",
+              oauthProvider: "google",
+              actions: [
+                {
+                  id: "download_from_drive",
+                  name: "Download",
+                  description: "",
+                  inputs: {
+                    properties: { items: { type: "array", title: "Items" } },
+                    required: ["items"],
+                  },
+                },
+              ],
+            },
+          ],
+        );
+        const EditorDecision = () => {
+          const blocker = useBlocker(true);
+          return (
+            <>
+              <Link to="/workflows/wpid_test/run">Run</Link>
+              {blocker.state === "blocked" && (
+                <>
+                  <button
+                    onClick={() => {
+                      saved = draft;
+                      blocker.proceed();
+                    }}
+                  >
+                    Save changes
+                  </button>
+                  <button onClick={() => blocker.proceed()}>
+                    Continue without saving
+                  </button>
+                </>
+              )}
+            </>
+          );
+        };
+        const router = createMemoryRouter(
+          [
+            { path: "/edit", element: <EditorDecision /> },
+            {
+              path: "/workflows/:workflowPermanentId/run",
+              element: <WorkflowRunParameters />,
+            },
+          ],
+          { initialEntries: ["/edit"] },
+        );
+        const view = render(
+          <QueryClientProvider client={client}>
+            <ActiveOrgContext.Provider value="org_test">
+              <RouterProvider router={router} />
+            </ActiveOrgContext.Provider>
+          </QueryClientProvider>,
+        );
+        fireEvent.click(screen.getByRole("link", { name: "Run" }));
+        fireEvent.click(
+          screen.getByRole("button", {
+            name:
+              choice === "save" ? "Save changes" : "Continue without saving",
+          }),
+        );
+        const run = await screen.findByRole("button", { name: "Run agent" });
+        await waitFor(() =>
+          expect(run.hasAttribute("disabled")).toBe(expectedBlocked),
+        );
+        expect(
+          Boolean(screen.queryByText("download: Items is required.")),
+        ).toBe(expectedBlocked);
+        view.unmount();
+        client.clear();
+      }
+    } finally {
+      mocks.workflow.workflow_definition.blocks = original;
+      mocks.integrationEnabled = false;
+      mocks.workflowFetching = false;
+      mocks.workflowError = false;
+      mocks.readCachedWorkflow = false;
+      mocks.liveWorkflowQuery = false;
+    }
+  });
+
+  test("initializes run settings from the first settled refresh", async () => {
+    const original = mocks.workflow.workflow_definition.blocks;
+    const savedAction = makeDriveAction();
+    try {
+      mocks.integrationEnabled = undefined;
+      mocks.liveWorkflowQuery = true;
+      const cached = {
+        ...mocks.workflow,
+        webhook_callback_url: "https://cached.example.test/hook",
+        max_screenshot_scrolls: 2,
+        workflow_definition: {
+          ...mocks.workflow.workflow_definition,
+          blocks: [{ ...savedAction, inputs: { items: ["file"] } }],
+          parameters: [] as Array<{
+            key: string;
+            parameter_type: "workflow";
+            workflow_parameter_type: "boolean";
+            default_value: null;
+          }>,
+        },
+      };
+      let resolveInitial:
+        | ((value: { data: typeof cached }) => void)
+        | undefined;
+      mocks.get.mockImplementation((path: string) => {
+        if (path !== "/workflows/wpid_test")
+          return Promise.resolve({ data: [] });
+        return new Promise((resolve) => {
+          resolveInitial = resolve;
+        });
+      });
+      const initialClient = new QueryClient({
+        defaultOptions: { queries: { retry: false, staleTime: 300_000 } },
+      });
+      initialClient.setQueryData(["workflow", "wpid_test"], cached);
+      initialClient.setQueryData(
+        ["integrationCatalog", "org_test"],
+        [
+          {
+            id: "google_drive",
+            name: "Google Drive",
+            status: "live",
+            oauthProvider: "google",
+            actions: [
+              {
+                id: "download_from_drive",
+                name: "Download",
+                inputs: {
+                  properties: { items: { type: "array", title: "Items" } },
+                  required: ["items"],
+                },
+              },
+            ],
+          },
+        ],
+      );
+      const initialTree = () => (
+        <QueryClientProvider client={initialClient}>
+          <ActiveOrgContext.Provider value="org_test">
+            <MemoryRouter initialEntries={["/workflows/wpid_test/run"]}>
+              <Routes>
+                <Route
+                  path="/workflows/:workflowPermanentId/run"
+                  element={<WorkflowRunParameters />}
+                />
+              </Routes>
+            </MemoryRouter>
+          </ActiveOrgContext.Provider>
+        </QueryClientProvider>
+      );
+      const initialView = render(initialTree());
+      expect(screen.queryByRole("button", { name: "Run agent" })).toBeNull();
+      mocks.integrationEnabled = true;
+      initialView.rerender(initialTree());
+      await waitFor(() => expect(resolveInitial).toBeDefined());
+      expect(screen.queryByRole("button", { name: "Run agent" })).toBeNull();
+      await act(async () =>
+        resolveInitial?.({
+          data: {
+            ...cached,
+            webhook_callback_url: "https://fresh.example.test/hook",
+            workflow_definition: {
+              ...cached.workflow_definition,
+              blocks: [{ ...savedAction, inputs: { items: [] } }],
+            },
+          },
+        }),
+      );
+      expect(
+        ((await screen.findByPlaceholderText("https://")) as HTMLInputElement)
+          .value,
+      ).toBe("https://fresh.example.test/hook");
+      expect(
+        await screen.findByText("download: Items is required."),
+      ).toBeTruthy();
+      expect(
+        screen
+          .getByRole("button", { name: "Run agent" })
+          .hasAttribute("disabled"),
+      ).toBe(true);
+      const blockedRun = screen.getByRole("button", { name: "Run agent" });
+      mocks.integrationEnabled = undefined;
+      initialView.rerender(initialTree());
+      expect(screen.getByRole("button", { name: "Run agent" })).toBe(
+        blockedRun,
+      );
+      expect(blockedRun.hasAttribute("disabled")).toBe(true);
+      expect(screen.getByText("download: Items is required.")).toBeTruthy();
+      mocks.integrationEnabled = true;
+      initialView.rerender(initialTree());
+      act(() => {
+        initialClient.setQueryData(["workflow", "wpid_test"], {
+          ...cached,
+          workflow_definition: {
+            ...cached.workflow_definition,
+            parameters: [
+              {
+                key: "required_boolean",
+                parameter_type: "workflow",
+                workflow_parameter_type: "boolean",
+                default_value: null,
+              },
+            ],
+          },
+        });
+      });
+      expect(await screen.findByText("This field is required")).toBeTruthy();
+      expect(screen.queryByText("download: Items is required.")).toBeNull();
+      expect(
+        screen
+          .getByRole("button", { name: "Run agent" })
+          .hasAttribute("disabled"),
+      ).toBe(true);
+      initialView.unmount();
+      initialClient.clear();
+    } finally {
+      mocks.workflow.workflow_definition.blocks = original;
+      mocks.integrationEnabled = false;
+      mocks.workflowFetching = false;
+      mocks.workflowError = false;
+      mocks.readCachedWorkflow = false;
+      mocks.liveWorkflowQuery = false;
+    }
+  });
+
+  test("preserves edited inputs and validates refreshed defaults across retry", async () => {
+    const original = mocks.workflow.workflow_definition.blocks;
+    const savedAction = makeDriveAction();
+    try {
+      mocks.integrationEnabled = true;
+      mocks.liveWorkflowQuery = true;
+      const cached = {
+        ...mocks.workflow,
+        webhook_callback_url: "https://cached.example.test/hook",
+        max_screenshot_scrolls: 2,
+        workflow_definition: {
+          ...mocks.workflow.workflow_definition,
+          blocks: [{ ...savedAction, inputs: { items: ["file"] } }],
+          parameters: [] as Array<{
+            key: string;
+            parameter_type: "workflow";
+            workflow_parameter_type: "boolean";
+            default_value: null;
+          }>,
+        },
+      };
+      let rejectRetry: (error: Error) => void = () => {};
+      let resolveRetry: (value: { data: typeof cached }) => void = () => {};
+      let failuresRemaining = 2;
+      mocks.get.mockImplementation((path: string) => {
+        if (path !== "/workflows/wpid_test")
+          return Promise.resolve({ data: [] });
+        if (failuresRemaining > 0) {
+          failuresRemaining -= 1;
+          return Promise.reject(new Error("workflow unavailable"));
+        }
+        return new Promise((resolve, reject) => {
+          resolveRetry = resolve;
+          rejectRetry = reject;
+        });
+      });
+      const client = new QueryClient({
+        defaultOptions: { queries: { retry: false, staleTime: 0 } },
+      });
+      client.setQueryData(["workflow", "wpid_test"], cached, { updatedAt: 1 });
+      client.setQueryData(
+        ["integrationCatalog", "org_test"],
+        [
+          {
+            id: "google_drive",
+            name: "Google Drive",
+            status: "live",
+            oauthProvider: "google",
+            actions: [
+              {
+                id: "download_from_drive",
+                name: "Download",
+                description: "",
+                inputs: {
+                  properties: { items: { type: "array", title: "Items" } },
+                  required: ["items"],
+                },
+              },
+            ],
+          },
+        ],
+      );
+      const view = render(
+        <QueryClientProvider client={client}>
+          <ActiveOrgContext.Provider value="org_test">
+            <MemoryRouter initialEntries={["/workflows/wpid_test/run"]}>
+              <Routes>
+                <Route
+                  path="/workflows/:workflowPermanentId/run"
+                  element={<WorkflowRunParameters />}
+                />
+              </Routes>
+            </MemoryRouter>
+          </ActiveOrgContext.Provider>
+        </QueryClientProvider>,
+      );
+      await screen.findByRole("button", { name: "Retry" });
+      const webhook = screen.getByPlaceholderText(
+        "https://",
+      ) as HTMLInputElement;
+      fireEvent.change(webhook, {
+        target: { value: "https://example.test/hook" },
+      });
+      webhook.focus();
+      fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+      await waitFor(() =>
+        expect(
+          client.getQueryState(["workflow", "wpid_test"])?.fetchStatus,
+        ).toBe("fetching"),
+      );
+      expect(screen.getByPlaceholderText("https://")).toBe(webhook);
+      expect(webhook.value).toBe("https://example.test/hook");
+      expect(document.activeElement).toBe(webhook);
+      expect(screen.getByRole("status").textContent).toBe("Refreshing agent…");
+      expect(
+        screen
+          .getByRole("button", { name: "Retrying…" })
+          .hasAttribute("disabled"),
+      ).toBe(true);
+      expect(
+        screen
+          .getByRole("button", { name: "Run agent" })
+          .hasAttribute("disabled"),
+      ).toBe(true);
+      await act(async () => rejectRetry(new Error("workflow unavailable")));
+      await screen.findByRole("button", { name: "Retry" });
+      expect(screen.getByPlaceholderText("https://")).toBe(webhook);
+      expect(webhook.value).toBe("https://example.test/hook");
+      expect(document.activeElement).toBe(webhook);
+      expect(client.getQueryState(["workflow", "wpid_test"])?.fetchStatus).toBe(
+        "idle",
+      );
+      const scrolls = screen.getByRole("spinbutton", {
+        name: /max screenshot scrolls/i,
+      }) as HTMLInputElement;
+      expect(scrolls.value).toBe("2");
+      fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+      await waitFor(() =>
+        expect(
+          client.getQueryState(["workflow", "wpid_test"])?.fetchStatus,
+        ).toBe("fetching"),
+      );
+      await act(async () =>
+        resolveRetry({
+          data: {
+            ...cached,
+            webhook_callback_url: "https://refreshed.example.test/hook",
+            max_screenshot_scrolls: 7,
+            workflow_definition: {
+              ...cached.workflow_definition,
+              parameters: [
+                {
+                  key: "required_boolean",
+                  parameter_type: "workflow",
+                  workflow_parameter_type: "boolean",
+                  default_value: null,
+                },
+              ],
+            },
+          },
+        }),
+      );
+      await waitFor(() => expect(scrolls.value).toBe("7"));
+      expect(webhook.value).toBe("https://example.test/hook");
+      expect(document.activeElement).toBe(webhook);
+      expect(await screen.findByText("This field is required")).toBeTruthy();
+      expect(
+        screen
+          .getByRole("button", { name: "Run agent" })
+          .hasAttribute("disabled"),
+      ).toBe(true);
+      view.unmount();
+      client.clear();
+    } finally {
+      mocks.workflow.workflow_definition.blocks = original;
+      mocks.integrationEnabled = false;
+      mocks.workflowFetching = false;
+      mocks.workflowError = false;
+      mocks.readCachedWorkflow = false;
+      mocks.liveWorkflowQuery = false;
+    }
+  });
+
+  test("keeps legacy run form behavior when updates are disabled", async () => {
+    const original = mocks.workflow.workflow_definition.blocks;
+    const savedAction = makeDriveAction();
+    try {
+      mocks.liveWorkflowQuery = true;
+      const cached = {
+        ...mocks.workflow,
+        webhook_callback_url: "https://cached.example.test/hook",
+        max_screenshot_scrolls: 2,
+        workflow_definition: {
+          ...mocks.workflow.workflow_definition,
+          blocks: [{ ...savedAction, inputs: { items: ["file"] } }],
+          parameters: [] as Array<{
+            key: string;
+            parameter_type: "workflow";
+            workflow_parameter_type: "boolean";
+            default_value: null;
+          }>,
+        },
+      };
+      mocks.integrationEnabled = undefined;
+      let resolveOff: ((value: { data: typeof cached }) => void) | undefined;
+      mocks.get.mockImplementation((path: string) => {
+        if (path !== "/workflows/wpid_test")
+          return Promise.resolve({ data: [] });
+        return new Promise((resolve) => {
+          resolveOff = resolve;
+        });
+      });
+      const offClient = new QueryClient({
+        defaultOptions: { queries: { retry: false, staleTime: 300_000 } },
+      });
+      offClient.setQueryData(["workflow", "wpid_test"], cached);
+      const offTree = () => (
+        <QueryClientProvider client={offClient}>
+          <ActiveOrgContext.Provider value="org_test">
+            <MemoryRouter initialEntries={["/workflows/wpid_test/run"]}>
+              <Routes>
+                <Route
+                  path="/workflows/:workflowPermanentId/run"
+                  element={<WorkflowRunParameters />}
+                />
+              </Routes>
+            </MemoryRouter>
+          </ActiveOrgContext.Provider>
+        </QueryClientProvider>
+      );
+      const offView = render(offTree());
+      expect(screen.queryByRole("button", { name: "Run agent" })).toBeNull();
+      mocks.integrationEnabled = false;
+      offView.rerender(offTree());
+      const offWebhook = (await screen.findByPlaceholderText(
+        "https://",
+      )) as HTMLInputElement;
+      fireEvent.change(offWebhook, {
+        target: { value: "https://edited.example.test/hook" },
+      });
+      offWebhook.focus();
+      mocks.integrationEnabled = undefined;
+      offView.rerender(offTree());
+      expect(screen.getByPlaceholderText("https://")).toBe(offWebhook);
+      expect(offWebhook.value).toBe("https://edited.example.test/hook");
+      expect(document.activeElement).toBe(offWebhook);
+      mocks.integrationEnabled = false;
+      offView.rerender(offTree());
+      act(() => {
+        offClient.setQueryData(["workflow", "wpid_test"], {
+          ...cached,
+          title: "Updated workflow",
+          webhook_callback_url: "https://changed.example.test/hook",
+          max_screenshot_scrolls: 7,
+        });
+      });
+      await screen.findByRole("heading", { name: "Inputs - Updated workflow" });
+      expect(offWebhook.value).toBe("https://edited.example.test/hook");
+      expect(
+        (
+          screen.getByRole("spinbutton", {
+            name: /max screenshot scrolls/i,
+          }) as HTMLInputElement
+        ).value,
+      ).toBe("2");
+
+      resolveOff = undefined;
+      act(() => {
+        void offClient.refetchQueries({ queryKey: ["workflow", "wpid_test"] });
+      });
+      await waitFor(() => expect(resolveOff).toBeDefined());
+      await waitFor(() =>
+        expect(screen.queryByRole("button", { name: "Run agent" })).toBeNull(),
+      );
+      await act(async () => resolveOff?.({ data: cached }));
+      expect(
+        await screen.findByRole("button", { name: "Run agent" }),
+      ).toBeTruthy();
+      offView.unmount();
+      offClient.clear();
+    } finally {
+      mocks.workflow.workflow_definition.blocks = original;
+      mocks.integrationEnabled = false;
+      mocks.workflowFetching = false;
+      mocks.workflowError = false;
+      mocks.readCachedWorkflow = false;
+      mocks.liveWorkflowQuery = false;
+    }
   });
 });
 

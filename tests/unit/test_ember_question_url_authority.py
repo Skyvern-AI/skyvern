@@ -253,7 +253,7 @@ def test_immediate_question_projection_appends_without_replacing_composer_urls()
         }
     )
 
-    policy.project_question_response_sites(interaction)
+    policy.project_question_response(interaction)
 
     assert policy.user_provided_site_urls == [
         "https://first.example.com/login",
@@ -284,7 +284,7 @@ def test_question_response_with_detected_raw_secret_grants_no_url_authority() ->
         }
     )
 
-    policy.project_question_response_sites(interaction)
+    policy.project_question_response(interaction)
 
     assert policy.user_provided_site_urls == []
     assert policy.user_site_url_sources == {}

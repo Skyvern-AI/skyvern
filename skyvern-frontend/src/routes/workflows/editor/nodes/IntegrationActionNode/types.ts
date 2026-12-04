@@ -91,6 +91,9 @@ export type IntegrationActionNodeData = NodeBaseData & {
   connectionId: string;
   inputs: Record<string, unknown>;
   parameterKeys: Array<string>;
+  storedAsEmailBlock?: boolean;
+  storedEmailAction?: IntegrationActionSpec;
+  storedEmailData?: Record<string, unknown>;
 };
 
 export type IntegrationActionNode = Node<
@@ -195,3 +198,20 @@ export function actionAcceptsAccount(
 }
 
 export type AccountFit = "yes" | "no" | "unknown";
+
+export function hasRichActionFields(integrationId: string, actionId: string) {
+  return (
+    (integrationId === "outlook" && actionId === "send_email") ||
+    (integrationId === "google_sheets" &&
+      (actionId === "read_rows" || actionId === "write_rows")) ||
+    (integrationId === "gmail" &&
+      [
+        "read_inbox",
+        "send_email",
+        "label_email",
+        "archive_email",
+        "move_email",
+        "mark_email_read",
+      ].includes(actionId))
+  );
+}

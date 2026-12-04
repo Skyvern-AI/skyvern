@@ -50,12 +50,17 @@ export interface QuestionChoice {
   text: string;
   recommended?: boolean;
   detail_prompt?: string | null;
+  // The connected account picking this choice approves, read by the server.
+  account?: ConnectedAccountChoice | null;
 }
 
 export interface QuestionPart {
   part_id: string;
   prompt: string;
   choices: QuestionChoice[];
+  // An answer picks one of these by sending its connection_id as the choice_id.
+  account_provider?: "google";
+  account_choices?: ConnectedAccountChoice[];
 }
 
 export interface QuestionAnswer {
@@ -286,6 +291,7 @@ export interface EmberChatRequest {
   credential_recovery_token?: string;
   supports_credential_pause_recovery?: boolean;
   supports_question_tool?: boolean;
+  supports_account_question_part?: boolean;
   supports_account_group_card?: boolean;
   supports_single_run_card?: boolean;
   supports_input_group_card?: boolean;

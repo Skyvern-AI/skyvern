@@ -43,6 +43,7 @@ class GoogleOAuthClientConfigResponse(BaseModel):
 
 class UpdateGoogleOAuthClientConfigRequest(BaseModel):
     client_id: str = Field(..., min_length=1)
+    confirmed_affected_count: int | None = Field(default=None, ge=0)
     client_secret: str | None = Field(
         default=None,
         description="Google OAuth client secret. Omit or leave blank to preserve the current organization-level secret.",
@@ -83,6 +84,8 @@ class GoogleOAuthCredentialBase(BaseModel):
     scopes_requested: list[str] = Field(default_factory=list)
     scopes_granted: list[str] = Field(default_factory=list)
     initiating_user_id: str | None = Field(default=None, exclude=True, repr=False)
+    is_shared: bool = False
+    can_make_personal: bool = False
     created_at: datetime
     modified_at: datetime
 
@@ -116,6 +119,8 @@ class GoogleOAuthCredentialListResponse(BaseModel):
     credentials: list[GoogleOAuthCredentialBase]
     # Per credential id, its fit for each catalog action keyed "<integration id>.<action id>". Labels only.
     action_fit: dict[str, dict[str, Literal["yes", "no", "unknown"]]] = Field(default_factory=dict)
+    # Per credential id, whether the signed-in person connected it; never the user id itself.
+    connected_by_you: dict[str, bool] = Field(default_factory=dict)
 
 
 class CreateGoogleOAuthAuthorizeRequest(BaseModel):

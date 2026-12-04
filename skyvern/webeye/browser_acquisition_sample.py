@@ -51,7 +51,7 @@ class BrowserAcquisitionSample:
 
     A zero ``provider_create_attempts`` means no *instrumented* application-level provider create
     ran: a local launch performs none, and a vendor family that creates its session implicitly at
-    the CDP dial (BrightData, UndetectIO) has no separate throttled create — its only
+    the CDP dial has no separate throttled create — its only
     application-level retry is the CDP connect, counted in ``cdp_connect_attempts``. It never means
     SDK-internal HTTP retries were zero; those are deliberately folded into the first
     application-level invocation and not instrumented. (Browserbase is not in this taxonomy: its

@@ -455,9 +455,9 @@ Sent only when you pass it
 | `sequential_key` | `str \| None` |  |
 | `folder_id` | `str \| None` |  |
 | `import_error` | `str \| None` |  |
-| `created_by` | `str \| None` |  |
-| `edited_by` | `str \| None` |  |
-| `copilot_authored` | `bool \| None` |  |
+| `created_by` | `str \| None` | Who created this version: a user ID, or `copilot` when Ember did. `copilot` means Ember; `copilot_test` marks a draft Ember saved to test a build. |
+| `edited_by` | `str \| None` | Who last edited this version: a user ID, or `copilot`. `copilot` means Ember. |
+| `copilot_authored` | `bool \| None` | Deprecated: same value as `ember_authored`. |
 | `created_at` | `datetime` |  |
 | `modified_at` | `datetime` |  |
 | `deleted_at` | `datetime \| None` |  |

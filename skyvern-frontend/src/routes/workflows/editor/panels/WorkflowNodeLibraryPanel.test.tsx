@@ -11,12 +11,18 @@ import { beforeEach, describe, expect, test, vi } from "vitest";
 
 const catalogState = vi.hoisted(() => ({
   data: undefined as unknown[] | undefined,
+  updatesEnabled: false,
 }));
 
 vi.mock("@/hooks/useIntegrationCatalogQuery", () => ({
   useIntegrationCatalogQuery: () => ({ data: catalogState.data }),
 }));
-vi.mock("@/hooks/useFeatureFlag", () => ({ useFeatureFlag: () => true }));
+vi.mock("@/hooks/useFeatureFlag", () => ({
+  useFeatureFlag: (flag: string) =>
+    flag === "WORKFLOW_INTEGRATION_UPDATES_ENABLED"
+      ? catalogState.updatesEnabled
+      : true,
+}));
 vi.mock("@/store/PageSlots", async (importOriginal) => ({
   ...(await importOriginal<object>()),
   usePageSlots: () => ({ workflowTriggersPanel: () => null }),
@@ -103,14 +109,19 @@ describe("WorkflowNodeLibraryPanel apps", () => {
     description: "",
     inputs: {},
   };
+  const outlookSend = {
+    ...sendEmail,
+    inputs: { properties: { transport: { const: "outlook" } } },
+  };
   beforeEach(() => {
+    catalogState.updatesEnabled = false;
     catalogState.data = [
       {
         id: "outlook",
         name: "Outlook",
         status: "live",
         oauthProvider: "microsoft",
-        actions: [sendEmail],
+        actions: [outlookSend],
       },
       {
         id: "gmail",
@@ -126,7 +137,7 @@ describe("WorkflowNodeLibraryPanel apps", () => {
 
   test("lists connected apps first and adds the block an app action runs", () => {
     const added: Array<Record<string, unknown>> = [];
-    render(
+    const { rerender } = render(
       <WorkflowNodeLibraryPanel onNodeClick={(props) => added.push(props)} />,
     );
     const apps = screen.getAllByTestId(/^block-library-app-[a-z]+$/);
@@ -158,6 +169,27 @@ describe("WorkflowNodeLibraryPanel apps", () => {
         integrationAction: { integrationId: "gmail", actionId: "list_labels" },
       },
     ]);
+    catalogState.updatesEnabled = true;
+    rerender(
+      <WorkflowNodeLibraryPanel onNodeClick={(props) => added.push(props)} />,
+    );
+    fireEvent.click(
+      screen.getByTestId("block-library-app-action-gmail-send_email"),
+    );
+    expect(added[added.length - 1]).toMatchObject({
+      nodeType: "integrationAction",
+      integrationAction: { integrationId: "gmail", actionId: "send_email" },
+      data: { storedAsEmailBlock: true, storedEmailAction: sendEmail },
+    });
+    fireEvent.click(screen.getByTestId("block-library-app-outlook"));
+    fireEvent.click(
+      screen.getByTestId("block-library-app-action-outlook-send_email"),
+    );
+    expect(added[added.length - 1]).toMatchObject({
+      nodeType: "integrationAction",
+      integrationAction: { integrationId: "outlook", actionId: "send_email" },
+      data: { storedAsEmailBlock: true, storedEmailAction: outlookSend },
+    });
   });
 
   test("search finds the action in every app next to the built-in block", () => {
@@ -203,5 +235,28 @@ describe("WorkflowNodeLibraryPanel apps", () => {
         },
       },
     ]);
+    fireEvent.change(screen.getByPlaceholderText("Search blocks..."), {
+      target: { value: "Find a file or folder" },
+    });
+    expect(
+      screen.queryByTestId("block-library-app-action-google_drive-search"),
+    ).toBeNull();
+    catalogState.data?.pop();
+    catalogState.data?.push({
+      id: "google_drive",
+      name: "Google Drive",
+      status: "live",
+      actions: [{ id: "search", name: "Find a file or folder", inputs: {} }],
+    });
+    rerender(
+      <WorkflowNodeLibraryPanel onNodeClick={(props) => added.push(props)} />,
+    );
+    fireEvent.click(
+      screen.getByTestId("block-library-app-action-google_drive-search"),
+    );
+    expect(added[1]).toMatchObject({
+      nodeType: "integrationAction",
+      integrationAction: { integrationId: "google_drive", actionId: "search" },
+    });
   });
 });

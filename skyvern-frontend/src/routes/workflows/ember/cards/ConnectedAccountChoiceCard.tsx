@@ -1,6 +1,7 @@
 import type { KeyboardEvent } from "react";
 import { CheckIcon, Link2Icon } from "@radix-ui/react-icons";
 
+import { cn } from "@/util/utils";
 import type { ConnectedAccountChoice } from "../emberTypes";
 import {
   AttentionMarker,
@@ -20,6 +21,8 @@ type ConnectedAccountChoiceCardProps = {
   accountKind?: string;
   // Set when the chat docks this picker above the composer instead of in the transcript.
   tray?: AttentionTrayPresentation;
+  // Set inside a question tray, where a pick stays editable until the answer is sent.
+  toggleSelection?: boolean;
 };
 
 function withArticle(word: string): string {
@@ -33,6 +36,7 @@ export function ConnectedAccountChoiceCard({
   onSelect,
   accountKind,
   tray,
+  toggleSelection = false,
 }: ConnectedAccountChoiceCardProps) {
   const chooseTitle = accountKind
     ? `Choose ${withArticle(accountKind)} account`
@@ -104,10 +108,14 @@ export function ConnectedAccountChoiceCard({
           <button
             key={choice.connection_id}
             type="button"
-            disabled={disabled || selected}
+            disabled={disabled || (selected && !toggleSelection)}
             aria-pressed={selected}
             onClick={() => onSelect(choice.connection_id)}
-            className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left outline-none transition-colors hover:bg-accent focus-visible:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-default disabled:opacity-60"
+            className={cn(
+              "flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left outline-none transition-colors hover:bg-accent focus-visible:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-default disabled:opacity-60",
+              toggleSelection &&
+                "border border-transparent aria-pressed:border-success aria-pressed:bg-accent",
+            )}
           >
             {content}
           </button>
@@ -142,7 +150,7 @@ export function ConnectedAccountChoiceCard({
 
   return (
     <div
-      className="overflow-hidden rounded-lg border border-border bg-slate-elevation2"
+      className="shrink-0 overflow-hidden rounded-lg border border-border bg-slate-elevation2"
       role="group"
       aria-label={groupLabel}
     >

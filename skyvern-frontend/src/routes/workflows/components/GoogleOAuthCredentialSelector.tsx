@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { useRequiredFieldAria } from "@/routes/workflows/editor/nodes/RequiredField";
 import {
   CustomSelectItem,
   Select,
@@ -70,6 +71,7 @@ function GoogleOAuthCredentialSelector({
   showEmail = false,
   additionalAccounts,
 }: Readonly<Props>) {
+  const requiredAria = useRequiredFieldAria();
   const {
     credentials: allCredentials,
     isLoading,
@@ -235,6 +237,7 @@ function GoogleOAuthCredentialSelector({
       {useAdvanced ? (
         <>
           <WorkflowBlockInputTextarea
+            {...requiredAria}
             name="credentialId:google"
             nodeId={nodeId}
             value={value}
@@ -317,6 +320,7 @@ function GoogleOAuthCredentialSelector({
             disabled={disabled}
           >
             <SelectTrigger
+              {...requiredAria}
               className={
                 showEmail ? "nopan ph-no-capture text-xs" : "nopan text-xs"
               }

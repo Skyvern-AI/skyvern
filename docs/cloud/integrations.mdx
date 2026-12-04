@@ -18,7 +18,7 @@ keywords:
   - Workato
 ---
 
-Open **Integrations** in the sidebar to connect outside services to your agents. The page lists everything you have connected at the top under **Connected**, then every integration you can add under **Available**. Each section is one list. A row shows the integration's logo, name, category and, where it has one, a status badge. Rows under **Available** carry their button; rows under **Connected** open to the accounts on them. Search by name, or filter with the category chips (**Workspace**, **Communication**, **Docs**, **Agent Orchestrators**, **Credentials**).
+Open **Integrations** in the sidebar to connect outside services to your agents. The page lists everything you have connected at the top under **Connected**, then every integration you can add under **Available**. An integration with no working account appears in **Needs attention**, above **Connected**, and the **Connected** count includes only working accounts. Each section is one list. A row shows the integration's logo, name, category and, where it has one, a status badge. Rows under **Available** carry their button; rows under **Connected** open to the accounts on them. Search by name, or filter with the category chips (**Workspace**, **Communication**, **Docs**, **Agent Orchestrators**, **Credentials**).
 
 <img src="/images/cloud/cloud-integrations-page.png" alt="Integrations page with the search box, category filters, connected Google Sheets and Gmail cards, and the Available grid" />
 
@@ -93,6 +93,16 @@ With role-based access control on, these controls follow the same grants. Withou
 <Warning>
 Disconnecting cannot be undone. Agents that use the account fail on their next run until you reconnect it or pick another account in their blocks.
 </Warning>
+
+### Who may use a connected account in a run
+
+A run uses a **Connected Gmail** or **Connected Google Drive** account only when the agent version it runs was saved in the app by the person the run belongs to, and every agent that reached it through an **Agent Trigger** block was saved by that person too. A version saved with an API key records the key, not a person, and a version saved before Skyvern started recording this carries no record at all, so neither one can use the account.
+
+Who starts the run matters too. A run you start directly can use a **Connected Gmail** account only when you are signed in to the app. A **Connected Google Drive** account also works in a run started with the key bound to you, the key an MCP client gets when you sign in. A run started with any other API key, including the organization API key, can use neither account. Neither account works in a schedule or event trigger last created or changed with an API key, or in an agent reached through **Agent Trigger** from a run an API key started.
+
+When the saved-version record doesn't match, the block fails and says the account can be used only by whoever last saved the agent and every agent that triggered it. Open each one in Studio and save it. For a schedule, the person the run belongs to is whoever last created or changed the schedule; for an event trigger, whoever last changed its mapping or secret.
+
+When Skyvern can't confirm who the run acts for, the block fails with a different message, and saving the agents again won't fix it by itself. Check that the person who started the run, or last changed its schedule or trigger, is still a member of your organization. Also check that each **Agent Trigger** block passes only values from its own agent's inputs, not another block's output. Then run it again.
 
 ## Password vaults
 

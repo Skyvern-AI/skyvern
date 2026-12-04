@@ -4,6 +4,7 @@ description: Build and edit Skyvern agents in Studio, with Ember or by hand. Add
 keywords:
   - Studio
   - Ember
+  - Copilot
   - editor
   - blocks
   - inputs
@@ -21,7 +22,7 @@ Studio is where you open an agent to build it, change it, run it and watch it. Y
 
 To open Studio, click **Open in Editor** (the pencil) in an agent's row on **Agents** → **All Agents**, or create one with **New Agent** in the sidebar. Clicking the row itself opens the agent's past runs. The address is `/agents/<agent id>/studio`.
 
-<img src="/images/cloud/cloud-studio-overview.png" alt="Studio with the Copilot, Browser and Editor panes side by side, the pane toggles in the top bar, and Inputs and Run on the right" />
+<img src="/images/cloud/cloud-studio-overview.png" alt="Studio with the Ember, Browser and Editor panes side by side, the pane toggles in the top bar, and Inputs and Run on the right" />
 
 ## The layout
 
@@ -66,7 +67,7 @@ Every change Ember makes arrives as a **Proposed changes** card:
 **Test end-to-end** performs real actions. It can submit forms, place orders or send messages.
 </Warning>
 
-When a block uses a [Connected Gmail account](/cloud/integrations#google-and-microsoft-accounts), the **Test end-to-end** confirmation says so: that one run is allowed to use the account. Tests Ember starts on its own, and tests started through the API or an MCP client, are not; save the agent and run it to use the account.
+When a block uses a [Connected Gmail or Connected Google Drive account](/cloud/integrations#who-may-use-a-connected-account-in-a-run), no test uses it. **Test end-to-end**, the tests Ember starts on its own, and tests started through the API or an MCP client all fail that block and tell you to save the agent and run it to use the account. The card's offer to run the test once with your account does not reach these accounts.
 
 Other things you can do in the Ember pane:
 
@@ -77,7 +78,7 @@ Other things you can do in the Ember pane:
 
 If a run fails, the Run pane offers **Fix with Ember**, which sends the failure to Ember to diagnose and propose a fix.
 
-<img src="/images/cloud/cloud-copilot-proposal.png" alt="Copilot reply with the extracted posts and a Proposed changes card marked Tested, with Accept, its Always accept option, Review and Reject" />
+<img src="/images/cloud/cloud-ember-proposal.png" alt="Ember reply with the extracted posts and a Proposed changes card marked Tested, with Accept, its Always accept option, Review and Reject" />
 
 ### Demonstrate a task
 
@@ -233,6 +234,8 @@ The **⋯** menu on a row holds:
 | **Save as template** / **Remove from template** | Adds or removes the agent from your organization's templates |
 | **Export** | Downloads the agent as **YAML** or **JSON** |
 | **Delete** | Deletes the agent, and its [schedules](/cloud/runs#manage-schedules), after you confirm |
+
+**Duplicate Agent** and **Export** keep the agent's header names but blank every value that reads back as `***` (see [Advanced Settings](/cloud/runs#run-an-agent)), and a toast lists which ones. Re-enter them in the copy, or in the agent you import from the downloaded file.
 
 **Import** uploads one or more agents from `.yaml`, `.yml`, `.json` or `.zip` files. A `.pdf` procedure (SOP) is turned into a new agent.
 

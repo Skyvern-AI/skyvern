@@ -1,5 +1,64 @@
 import { Status } from "@/api/types";
 import type { WorkflowRunBlock } from "../types/workflowRunTypes";
+import {
+  fieldLabel,
+  type IntegrationActionSpec,
+} from "../editor/nodes/IntegrationActionNode/types";
+import { isTruncationMarker } from "./responseValueCaps";
+
+function arrayCount(value: unknown[]): number | null {
+  const last = value[value.length - 1];
+  if (!isTruncationMarker(last)) return value.length;
+  const count = last.original_count;
+  return typeof count === "number" &&
+    Number.isSafeInteger(count) &&
+    count >= value.length - 1
+    ? count
+    : null;
+}
+
+export function getAppActionResultSummary(
+  block: WorkflowRunBlock,
+  action: IntegrationActionSpec,
+): string | null {
+  if (
+    block.status !== Status.Completed ||
+    !block.output ||
+    typeof block.output !== "object"
+  ) {
+    return null;
+  }
+  if (Array.isArray(block.output)) {
+    const count = arrayCount(block.output);
+    return action.outputs?.type === "array" &&
+      action.outputs.title &&
+      count !== null
+      ? `${action.outputs.title} ${count}`
+      : null;
+  }
+  const output = block.output as Record<string, unknown>;
+  const values = Object.entries(action.outputs?.properties ?? {}).flatMap(
+    ([key, schema]) => {
+      const value = output[key];
+      if (schema.type === "array" && Array.isArray(value)) {
+        const count = arrayCount(value);
+        return count === null
+          ? []
+          : [{ label: fieldLabel(key, schema), value: String(count) }];
+      }
+      return (typeof value === "string" && value) ||
+        typeof value === "number" ||
+        typeof value === "boolean"
+        ? [{ label: fieldLabel(key, schema), value: String(value) }]
+        : [];
+    },
+  );
+  const result =
+    values.find(({ value }) => /^https?:\/\//.test(value)) ?? values[0];
+  return result
+    ? `${result.label} ${result.value.replace(/^https?:\/\//, "")}`
+    : null;
+}
 
 export function getWebSearchResultSummary(
   block: WorkflowRunBlock,

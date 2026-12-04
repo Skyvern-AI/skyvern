@@ -36,6 +36,7 @@ _DRIVE_REQUIRED_INPUTS: dict[str, tuple[str, ...]] = {
     "create_folder": ("parent_folder_id", "folder_name"),
     "create_file": ("folder_id", "file_name"),
     "move_file": ("file_id", "destination_folder_id"),
+    "search": ("name_contains",),
 }
 
 
@@ -135,6 +136,14 @@ async def run_google_drive_folder_action(
                     folder=_text(inputs, "google_drive_folder_id"),
                     max_results=int(inputs.get("max_results") or 100),
                 )
+        elif action_id == "search":
+            output = await google_drive_service.find_files(
+                access_token=access_token,
+                name=_text(inputs, "name_contains"),
+                folder=_text(inputs, "folder_id"),
+                kind=_text(inputs, "kind") or "Files",
+                max_results=int(inputs.get("max_results") or 10),
+            )
         elif action_id == "create_folder":
             output = await google_drive_service.create_folder(
                 access_token=access_token,

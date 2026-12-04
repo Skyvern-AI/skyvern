@@ -183,7 +183,7 @@ describe("WorkflowBlockInputTextarea action visibility", () => {
       );
       const mappedControl = screen.getByRole("button", {
         name: "Mapped prompt",
-        description: "Required",
+        description: "source › id Required",
       });
       expect(mappedControl.getAttribute("id")).toBe("mapped-textarea");
       expect(mappedControl.getAttribute("name")).toBe("prompt");

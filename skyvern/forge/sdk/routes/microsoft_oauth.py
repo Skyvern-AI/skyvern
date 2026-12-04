@@ -6,9 +6,11 @@ from typing import Annotated
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, status
 
+from skyvern.config import settings
 from skyvern.forge import app
 from skyvern.forge.agent_functions import record_request_audit_event
 from skyvern.forge.sdk.db.repositories.microsoft_oauth import STATE_ACTIVE
+from skyvern.forge.sdk.integrations.account_fit import action_fits
 from skyvern.forge.sdk.schemas.microsoft_oauth import (
     CreateMicrosoftOAuthAuthorizeRequest,
     CreateMicrosoftOAuthCallbackRequest,
@@ -19,11 +21,12 @@ from skyvern.forge.sdk.schemas.microsoft_oauth import (
     UpdateMicrosoftOAuthCredentialRequest,
 )
 from skyvern.forge.sdk.schemas.organizations import Organization
-from skyvern.forge.sdk.services import microsoft_oauth_service, org_auth_service
+from skyvern.forge.sdk.services import microsoft_oauth_service, oauth_consent, org_auth_service
 from skyvern.forge.sdk.services.microsoft_oauth_service import InvalidAppOriginError
 from skyvern.forge.sdk.services.request_principal import synthetic_user_id
 from skyvern.forge.sdk.services.route_authorization import require_request_actions
 from skyvern.services.email import outlook
+from skyvern.settings_manager import SettingsManager
 from skyvern.utils.email_validation import normalize_email_address
 
 LOG = structlog.get_logger()
@@ -230,6 +233,13 @@ async def microsoft_oauth_callback(
             detail="No refresh token received. Ensure offline_access is included in the OAuth flow.",
         )
     scopes_granted = _require_scopes_from_token(token_data)
+    if microsoft_oauth_service.has_required_scopes(context.scopes_requested, ["Mail.Send"]) and not (
+        microsoft_oauth_service.has_required_scopes(scopes_granted, ["Mail.Send"])
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="Grant every required Microsoft permission and try again. The previous connection is unchanged.",
+        )
     tenant_id, object_id = microsoft_oauth_service.identity_from_id_token(token_data.get("id_token"))
     is_reconnect = context.state in {
         microsoft_oauth_service.STATE_ACTIVE,
@@ -302,6 +312,30 @@ async def microsoft_oauth_callback(
             credential.id,
         )
 
+    if request.state.startswith(oauth_consent.RECONNECT_STATE_PREFIX):
+        try:
+            reconnect_result = await app.AGENT_FUNCTION.finish_identity_reconnect(
+                organization_id=current_org.organization_id,
+                owner_user_id=current_user_id,
+                credential_id=credential.id,
+                credential_version=credential.modified_at,
+                state=request.state,
+                provider="microsoft",
+                access_token=token_data.get("access_token")
+                if isinstance(token_data.get("access_token"), str)
+                else None,
+                id_token=token_data.get("id_token") if isinstance(token_data.get("id_token"), str) else None,
+            )
+        except Exception as exc:  # noqa: BLE001 - callback failures may contain provider tokens.
+            LOG.warning("Microsoft account reconnect could not be completed", error_type=type(exc).__name__)
+            raise HTTPException(
+                status_code=503, detail="Account connected, but reconnect could not be completed."
+            ) from None
+        if reconnect_result is not True:
+            raise HTTPException(
+                status_code=409, detail="Account connected, but the saved account could not be reconnected."
+            )
+
     try:
         await app.AGENT_FUNCTION.on_integration_connected(
             organization_id=current_org.organization_id,
@@ -369,11 +403,26 @@ async def list_microsoft_oauth_credentials(
     current_org: Annotated[Organization, Depends(org_auth_service.get_current_org_for_credential_routes)],
     current_user_id: Annotated[str | None, Depends(org_auth_service.get_current_user_id_or_none)],
     include_email: bool = False,
+    outlook_send_only: bool = False,
 ) -> MicrosoftOAuthCredentialListResponse:
-    credentials = await microsoft_oauth_service.get_visible_credentials_for_org(
-        organization_id=current_org.organization_id,
-        user_id=current_user_id,
-    )
+    owners: dict[str, bool] | None = None
+    if outlook_send_only and SettingsManager.get_settings().WORKFLOW_INTEGRATION_UPDATES_ENABLED:
+        owners = await app.AGENT_FUNCTION.outlook_send_visible_owners(current_org.organization_id, current_user_id)
+
+    async def visible_credentials() -> list[MicrosoftOAuthCredentialBase]:
+        credentials = await microsoft_oauth_service.get_visible_credentials_for_org(
+            organization_id=current_org.organization_id,
+            user_id=current_user_id,
+        )
+        if owners is None:
+            return credentials
+        return [
+            credential if owners[credential.id] else credential.model_copy(update={"state": "error"})
+            for credential in credentials
+            if credential.id in owners
+        ]
+
+    credentials = await visible_credentials()
     if include_email:
         try:
             async with asyncio.timeout(10):
@@ -386,11 +435,15 @@ async def list_microsoft_oauth_credentials(
         except Exception:
             LOG.warning("Failed to backfill Microsoft account emails", exc_info=True)
         # A rejected refresh during the backfill moves a row to error; re-read so the response shows it.
-        credentials = await microsoft_oauth_service.get_visible_credentials_for_org(
-            organization_id=current_org.organization_id,
-            user_id=current_user_id,
-        )
-    return MicrosoftOAuthCredentialListResponse(credentials=credentials)
+        credentials = await visible_credentials()
+    return MicrosoftOAuthCredentialListResponse(
+        credentials=credentials,
+        action_fit=(
+            {credential.id: action_fits("microsoft", credential.scopes_granted) for credential in credentials}
+            if settings.WORKFLOW_INTEGRATION_UPDATES_ENABLED
+            else None
+        ),
+    )
 
 
 @microsoft_oauth_router.patch("/oauth/credentials/{credential_id}")

@@ -19,7 +19,7 @@ const mocks = vi.hoisted(() => ({
   assign: vi.fn(),
 }));
 // prettier-ignore
-const state = vi.hoisted(() => ({ twilio: { apiKeySid: null as string | null, available: false, loading: false, fetching: false, error: false }, registry: { status: "disabled" as OrganizationPhoneNumber["status"], provider: "twilio", credentialId: "cred_existing", loading: false, fetching: false, error: false }, phone: { sid: "PN1", id: "pn_1", number: "+15551234567", enabled: false, loading: false, fetching: false, error: false, removed: false }, enable: { mutateAsync: vi.fn(), isPending: false }, disable: { mutateAsync: vi.fn(), isPending: false }, save: { mutate: vi.fn(), isPending: false }, delete: { mutate: vi.fn(), isPending: false }, useRealRegistry: false, useRealCredential: false, useRealEnable: false, useRealSave: false, client: { get: vi.fn(), post: vi.fn() }, toast: vi.fn(), makeTakeoverError: () => new Error() }));
+const state = vi.hoisted(() => ({ twilio: { apiKeySid: null as string | null, available: false, loading: false, fetching: false, error: false }, registry: { status: "disabled" as OrganizationPhoneNumber["status"], provider: "twilio", credentialId: "cred_existing", loading: false, fetching: false, error: false }, phone: { sid: "PN1", id: "pn_1", number: "+15551234567", enabled: false, loading: false, fetching: false, error: false, removed: false }, enable: { mutateAsync: vi.fn(), isPending: false }, disable: { mutateAsync: vi.fn(), isPending: false }, save: { mutate: vi.fn(), isPending: false }, delete: { mutate: vi.fn(), isPending: false }, useRealRegistry: false, useRealCredential: false, useRealEnable: false, useRealSave: false, client: { get: vi.fn(), post: vi.fn(), put: vi.fn(), delete: vi.fn() }, toast: vi.fn(), makeTakeoverError: () => new Error() }));
 vi.mock("@/hooks/useGoogleOAuthCredentials", async (importActual) => {
   const actual = await importActual<typeof GoogleOAuthCredentialsModule>();
   return {
@@ -162,12 +162,130 @@ describe("Integrations reconnect", () => {
     );
   });
 
-  it("offers reconnect on an active connection too", () => {
+  it("offers reconnect on an active connection too", async () => {
     installHook([credential("goac_active", "Sheets Bot", "active")]);
-    render(<Integrations />);
+    const view = render(<Integrations />);
 
     expect(screen.getByText("Active")).toBeTruthy();
     expect(screen.getByRole("button", { name: /reconnect/i })).toBeTruthy();
+
+    view.unmount();
+    const { GoogleOAuthClientConfigForm } = await vi.importActual<
+      typeof import("@/components/GoogleOAuthClientConfigForm")
+    >("@/components/GoogleOAuthClientConfigForm");
+    const config = {
+      configured: true,
+      source: "organization",
+      encryption_enabled: true,
+      client_id: "old-client",
+      redirect_uris: [],
+      app_origins: [],
+    };
+    let impactFailure = false;
+    let saveFailure = false;
+    let clearFailure = false;
+    const writes: unknown[] = [];
+    const deletes: unknown[] = [];
+    const impacts: unknown[] = [];
+    const notices: string[] = [];
+    state.toast.mockImplementation((notice: { description: string }) =>
+      notices.push(notice.description),
+    );
+    state.client.get.mockImplementation(
+      async (path: string, options?: { params: unknown }) => {
+        if (path.endsWith("/impact")) {
+          impacts.push(options?.params);
+          if (impactFailure) throw new Error("Impact unavailable");
+          return { data: { affected_count: 2 } };
+        }
+        return { data: { config } };
+      },
+    );
+    state.client.put.mockImplementation(
+      async (_path: string, body: unknown) => {
+        if (saveFailure) throw new Error("Save unavailable");
+        writes.push(body);
+        return { data: { config } };
+      },
+    );
+    state.client.delete.mockImplementation(
+      async (path: string, options: unknown) => {
+        if (clearFailure) throw new Error("Clear unavailable");
+        deletes.push({ path, options });
+        return { data: {} };
+      },
+    );
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <GoogleOAuthClientConfigForm />
+      </QueryClientProvider>,
+    );
+    await screen.findByDisplayValue("old-client");
+    fireEvent.change(screen.getByLabelText("Client ID"), {
+      target: { value: "new-client" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save Configuration" }));
+    expect((await screen.findByRole("dialog")).textContent).toContain(
+      "2 connected account(s) will need to reconnect",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(writes).toEqual([]);
+    impactFailure = true;
+    fireEvent.click(screen.getByRole("button", { name: "Save Configuration" }));
+    await waitFor(() => expect(notices).toContain("Impact unavailable"));
+    expect(writes).toEqual([]);
+    impactFailure = false;
+    fireEvent.click(screen.getByRole("button", { name: "Save Configuration" }));
+    await screen.findByRole("dialog");
+    saveFailure = true;
+    fireEvent.click(screen.getByRole("button", { name: "Save configuration" }));
+    await waitFor(() => expect(notices).toContain("Save unavailable"));
+    expect(writes).toEqual([]);
+    saveFailure = false;
+    fireEvent.click(screen.getByRole("button", { name: "Save Configuration" }));
+    await screen.findByRole("dialog");
+    fireEvent.click(screen.getByRole("button", { name: "Save configuration" }));
+    await waitFor(() =>
+      expect(writes).toMatchObject([
+        { client_id: "new-client", confirmed_affected_count: 2 },
+      ]),
+    );
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    fireEvent.click(
+      screen.getByRole("button", { name: "Clear Configuration" }),
+    );
+    expect((await screen.findByRole("dialog")).textContent).toContain(
+      "2 connected account(s) will need to reconnect",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(deletes).toEqual([]);
+    clearFailure = true;
+    fireEvent.click(
+      screen.getByRole("button", { name: "Clear Configuration" }),
+    );
+    await screen.findByRole("dialog");
+    fireEvent.click(
+      screen.getByRole("button", { name: "Clear configuration" }),
+    );
+    await waitFor(() => expect(notices).toContain("Clear unavailable"));
+    expect(deletes).toEqual([]);
+    clearFailure = false;
+    fireEvent.click(
+      screen.getByRole("button", { name: "Clear Configuration" }),
+    );
+    await screen.findByRole("dialog");
+    fireEvent.click(
+      screen.getByRole("button", { name: "Clear configuration" }),
+    );
+    await waitFor(() =>
+      expect(deletes).toEqual([
+        {
+          path: "/google/oauth/config",
+          options: { params: { confirmed_affected_count: 2 } },
+        },
+      ]),
+    );
+    expect(impacts).toContainEqual({ clear: true });
   });
 });
 

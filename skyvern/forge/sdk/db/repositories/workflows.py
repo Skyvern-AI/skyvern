@@ -12,6 +12,7 @@ from sqlalchemy import Subquery, exists, func, or_, select, text, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from sqlalchemy.orm import aliased
+from sqlalchemy.sql.elements import ColumnElement
 
 from skyvern.constants import DEFAULT_SCRIPT_RUN_ID, DEFAULT_WORKFLOW_TITLES, EMBER_RUN_CREATOR
 from skyvern.exceptions import WorkflowPinnedByRunGroup
@@ -76,6 +77,10 @@ if TYPE_CHECKING:
 
 LOG = structlog.get_logger()
 WORKFLOW_CREATION_LOCK_TIMEOUT_SECONDS = 10
+
+
+def is_saved_workflow_version(model: type[WorkflowModel]) -> ColumnElement[bool]:
+    return or_(model.created_by.is_(None), model.created_by != EMBER_TEST_WORKFLOW_CREATOR)
 
 
 def _ember_edited_for(organization_id: str | None, edited_by: str | None) -> str | None:
@@ -575,7 +580,7 @@ class WorkflowsRepository(BaseRepository):
             # saved-workflow resolution must not select an in-flight test snapshot.
             get_workflow_query = get_workflow_query.filter(
                 WorkflowModel.deleted_at.is_(None),
-                or_(WorkflowModel.created_by.is_(None), WorkflowModel.created_by != EMBER_TEST_WORKFLOW_CREATOR),
+                is_saved_workflow_version(WorkflowModel),
             )
         if organization_id:
             get_workflow_query = get_workflow_query.filter_by(organization_id=organization_id)

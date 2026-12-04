@@ -113,7 +113,12 @@ async def _request_connection(
         action_id is None
         and any(c["integrationId"] == entry.id and c.get("connectedGmailOnly") for c in ctx.connection_cards)
     )
-    if connected_gmail_only and "nango" not in (entry.additional_credential_backends or []):
+    # A new Connected Gmail account cannot be added; only a usable or repairable existing one gets a card.
+    if (
+        connected_gmail_only
+        and entry.accounts_unavailable != "read_failed"
+        and _own_connected_gmail(entry, connected_gmail_only, allow_reconnect=True) is None
+    ):
         kept = [c for c in ctx.connection_cards if c["integrationId"] != entry.id]
         withdrawn = len(kept) < len(ctx.connection_cards)
         ctx.connection_cards = kept
@@ -123,7 +128,10 @@ async def _request_connection(
                 "status": "not_offered",
                 "integration_id": entry.id,
                 "action_id": action_id,
-                "reason": "This action runs only with a Connected Gmail account, and Connected Gmail is not "
+                "reason": "This action runs only with an existing Connected Gmail account, and new Connected Gmail "
+                "accounts can't be added."
+                if "nango" in (entry.additional_credential_backends or [])
+                else "This action runs only with a Connected Gmail account, and Connected Gmail is not "
                 "available to this organization.",
                 **({"earlier_card_withdrawn": True} if withdrawn else {}),
             },
@@ -148,6 +156,7 @@ async def _request_connection(
         and entry.native_accounts_unavailable != "read_failed"
         and not has_native_drive_account
         and not reconnect_in_place
+        and connect_via(entry) == "broker"
     ):
         kept = [c for c in ctx.connection_cards if c["integrationId"] != entry.id]
         withdrawn = len(kept) < len(ctx.connection_cards)
@@ -207,6 +216,7 @@ async def _request_connection(
         "provider": entry.oauth_provider,
         "reconnect_in_place": reconnect_in_place,
         "accounts": _offered_accounts(entry, action_backends),
+        **unavailable,
     }
     # Connected Gmail grants its own fixed mailbox access, not the entry's required_scopes.
     if connected_gmail_only:
@@ -242,7 +252,9 @@ def _offered_accounts(entry: IntegrationEntry, backends: frozenset[str]) -> list
     ]
 
 
-def _own_connected_gmail(entry: IntegrationEntry, connected_gmail_only: bool) -> IntegrationAccount | None:
+def _own_connected_gmail(
+    entry: IntegrationEntry, connected_gmail_only: bool, *, allow_reconnect: bool = False
+) -> IntegrationAccount | None:
     # The shared precedence table decides the card's flow: a native one (an org with native Gmail) can add accounts.
     if entry.id != "gmail" or "nango" not in (entry.additional_credential_backends or []):
         return None
@@ -250,7 +262,15 @@ def _own_connected_gmail(entry: IntegrationEntry, connected_gmail_only: bool) ->
         return None
     accounts = entry.accounts or []
     return next(
-        (account for account in accounts if account.provider == "nango" and account.state == STATE_ACTIVE),
+        (
+            account
+            for account in accounts
+            if account.provider == "nango"
+            and (
+                account.state == STATE_ACTIVE
+                or (allow_reconnect and account.state == "needs_reconnect" and account.sign_in_failed)
+            )
+        ),
         None,
     )
 

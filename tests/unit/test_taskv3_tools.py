@@ -17131,13 +17131,14 @@ async def test_a_typed_selector_that_matches_nothing_says_so_without_claiming_a_
     async with _live_page(_two_copy_rail("visibility:hidden")) as page:
         tools = build_browser_tools(_fixed_page_provider(page))
 
-        result, refused = await _dispatch(tools, "click", {"selector": "text=Closed Items"})
+        for selector in ("text=Closed Items", 'text="Closed Items"'):
+            result, refused = await _dispatch(tools, "click", {"selector": selector})
 
-        assert (result.error_class, refused) == ("stale_selector", True), result.content
-        assert "matches nothing on the page" in result.content
-        assert "re-rendered" not in result.content
-        # The flag poisons the rest of the batch and reads as page progress; nothing moved here.
-        assert not (result.data or {}).get("page_state_changed")
+            assert (result.error_class, refused) == ("stale_selector", True), result.content
+            assert "matches nothing on the page" in result.content
+            assert "re-rendered" not in result.content
+            # The flag poisons the rest of the batch and reads as page progress; nothing moved here.
+            assert not (result.data or {}).get("page_state_changed")
 
 
 # Every event a real act on the page would raise, recorded in the capture phase before any handler.

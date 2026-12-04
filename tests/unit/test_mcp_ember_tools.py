@@ -272,6 +272,30 @@ def _question_with_a_detail_choice() -> dict[str, Any]:
     history = _recorded_history("question")
     pending = next(item for item in history["question_interactions"] if item["status"] == "pending")
     pending["parts"][0]["choices"][0]["detail_prompt"] = "Which account number?"
+    pending["parts"][0]["choices"][0]["account"] = {
+        "connection_id": "goac_team",
+        "name": "Team sheets",
+        "state": "active",
+        "email_address": "team@example.test",
+    }
+    return history
+
+
+def _question_with_an_account_part() -> dict[str, Any]:
+    history = _question_with_a_detail_choice()
+    pending = next(item for item in history["question_interactions"] if item["status"] == "pending")
+    pending["parts"].append(
+        {
+            "part_id": "account",
+            "prompt": "Which Google account?",
+            "choices": [],
+            "account_provider": "google",
+            "account_choices": [
+                {"connection_id": "goac_live", "name": "Live", "state": "active", "email_address": None},
+                {"connection_id": "goac_off", "name": "Off", "state": "error", "email_address": None},
+            ],
+        }
+    )
     return history
 
 
@@ -415,6 +439,10 @@ EDITED_MAPPER_CASES: dict[str, tuple[Callable[[], dict[str, Any]], tuple[str, st
         _question_with_a_detail_choice,
         ("waiting_for_user", "you", ["question"], "skyvern_ember_answer"),
     ),
+    "question_with_an_account_part": (
+        _question_with_an_account_part,
+        ("waiting_for_user", "you", ["question"], "skyvern_ember_answer"),
+    ),
     "full_page_run_approval": (
         _full_page_run_approval,
         ("waiting_for_user", "you", ["run_approval"], "skyvern_ember_decide"),
@@ -513,16 +541,29 @@ def test_mapper_contract_on_recorded_history_payloads(case: str) -> None:
         if action["kind"] == "question":
             parts = items[action["item_id"]]["parts"]
             assert [option["part_id"] for option in action["options"]] == [part["part_id"] for part in parts]
-            detail_keys = [
-                [{key: choice[key] for key in choice if key == "detail_prompt"} for choice in option["choices"]]
+            # The account a marked choice approves must reach an MCP answerer, as it does the web tray.
+            shown_keys = [
+                [
+                    {key: choice[key] for key in choice if key in ("detail_prompt", "account")}
+                    for choice in option["choices"]
+                ]
                 for option in action["options"]
             ]
-            assert detail_keys == [
+            active_rows = [
+                [row for row in part.get("account_choices") or [] if row["state"] == "active"] for part in parts
+            ]
+            # An account part's active rows are its choices over MCP, answered by connection id.
+            assert [
+                [choice["choice_id"] for choice in option["choices"] if "text" not in choice]
+                for option in action["options"]
+            ] == [[row["connection_id"] for row in rows] for rows in active_rows]
+            assert shown_keys == [
                 [
-                    {"detail_prompt": choice["detail_prompt"]} if choice.get("detail_prompt") else {}
+                    {key: choice[key] for key in ("detail_prompt", "account") if choice.get(key)}
                     for choice in part["choices"][:10]
                 ]
-                for part in parts
+                + [{"account": row} for row in rows]
+                for part, rows in zip(parts, active_rows, strict=True)
             ]
         if action["kind"] == "run_approval":
             review = items[action["item_id"]]["account_group_review"]

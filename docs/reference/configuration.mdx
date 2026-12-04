@@ -727,11 +727,12 @@ With `ENABLE_ENCRYPTION=true`, Skyvern encrypts stored secrets such as organizat
 Never change `ENCRYPTOR_AES_SECRET_KEY`, `ENCRYPTOR_AES_SALT` or `ENCRYPTOR_AES_IV` after secrets are stored. Skyvern can't decrypt anything stored under the old values.
 </Warning>
 
-Saved browser profiles and saved browser-session state are files, not stored secrets, so `ENABLE_ENCRYPTION` doesn't cover them. They have their own setting and their own keys.
+Saved browser profiles, saved browser-session state and a run's recorded network traffic are files, not stored secrets, so `ENABLE_ENCRYPTION` doesn't cover them. They have their own settings and their own keys.
 
 | Variable | Default | What it does |
 |---|---|---|
 | `SKYVERN_ENCRYPT_BROWSER_PROFILES` | `false` | Encrypts saved browser profiles and saved browser-session state with AES-GCM before writing them, on every [storage](#storage) backend. The server refuses to start with this on and no valid key. |
+| `SKYVERN_ENCRYPT_HAR_FILES` | `false` | Compresses the recorded network traffic (the `har.har` file in a run's task archive) with zstd and encrypts it with AES-GCM before writing it. The server refuses to start with this on and no valid key, or with [`ARTIFACT_CONTENT_HMAC_KEYRING`](#storage) unset. Leave this on once recordings have been written with it: with it off, a task archive downloaded from `s3` storage still has its recording encrypted. |
 | `SKYVERN_ARTIFACT_ENCRYPTION_KEYS` | empty | JSON list of base64-encoded 32-byte keys, such as `SKYVERN_ARTIFACT_ENCRYPTION_KEYS=["<base64 key>"]`. Generate one with `openssl rand -base64 32`. The first key encrypts; reading an encrypted file needs the key it was written with, so keep every key still in use. These keys are separate from `ENCRYPTOR_AES_SECRET_KEY`. |
 
 Deploy the keys to every server before you turn encryption on. A profile that is already encrypted stays encrypted when you turn `SKYVERN_ENCRYPT_BROWSER_PROFILES` back off, so a server without the keys can't read it.
@@ -778,7 +779,8 @@ Whoever can start a task chooses the URLs Skyvern fetches. With validation off, 
 |---|---|---|
 | `ARTIFACT_STORAGE_PATH` | `artifacts/` inside the installed `skyvern` package (`/data/artifacts` in Docker) | `local` |
 | `VIDEO_PATH`, `HAR_PATH`, `LOG_PATH` | `./video`, `./har`, `./log` | All. Recordings are written here, then uploaded to the backend. |
-| `PRESIGNED_URL_EXPIRATION` | `86400` (24 hours) | `s3`. Lifetime of the signed links in run responses, such as links to downloaded files. Screenshot and recording links last at most 1 hour. On `azureblob` and `gcs`, links last 24 hours (1 hour for screenshots and recordings) and this variable is not used. |
+| `PRESIGNED_URL_EXPIRATION` | `86400` (24 hours) | `s3`. Lifetime of the signed links in run responses, such as links to downloaded files. Screenshot and recording links last at most 1 hour. On `azureblob` and `gcs`, links last 24 hours (1 hour for screenshots and recordings) and this variable is not used. With `ARTIFACT_CONTENT_HMAC_KEYRING` set, run responses carry links from your server instead, so this variable does not apply to them. |
+| `ARTIFACT_CONTENT_HMAC_KEYRING` | unset | All. JSON keys your server signs its own artifact links with, such as `{"current_kid":"v1","keys":{"v1":{"secret":"<secret>"}}}`. Generate the secret with `openssl rand -base64 32`. With this set, links in run responses point to your server instead of the storage backend, so set `SKYVERN_BASE_URL` to the address your clients use to reach it. The links work without an API key and last 12 hours by default, or 1 hour for screenshots and recordings. |
 | `MAX_UPLOAD_FILE_SIZE` | `31457280` (30 MB) | All |
 
 Each cloud backend uses four buckets (containers on Azure). The defaults are `skyvern-artifacts`, `skyvern-screenshots`, `skyvern-browser-sessions` and `skyvern-uploads`.
@@ -846,6 +848,15 @@ aws s3api put-bucket-lifecycle-configuration \
 ```
 
 Turn on server-side encryption and access logging on the buckets as your policies require. On "Access Denied", check the policy, that the buckets exist, and that `AWS_REGION` matches the bucket region.
+
+To write new objects under a KMS key of your own instead of the bucket default, set both of these.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `AWS_S3_SSE_KMS_KEY_ID` | unset | Writes new objects in the artifacts, browser-sessions and uploads buckets with SSE-KMS under this key, with an S3 Bucket Key. The screenshots bucket and any client configured with its own credentials, profile or endpoint keep the bucket default. Give the server's IAM role permission to use the key, or reads and writes fail. |
+| `AWS_S3_PRESIGN_SIGV4` | `false` | Signs S3 requests with Signature Version 4, so signed links are SigV4 instead of SigV2. Required with `AWS_S3_SSE_KMS_KEY_ID`: the server refuses to start with a key set and this off, because a SigV2 signed link to an SSE-KMS object is refused. SigV4 links last at most 7 days, so the server also refuses to start with this on and `PRESIGNED_URL_EXPIRATION` above `604800`. |
+
+Objects already written under the key stay encrypted with it when you unset `AWS_S3_SSE_KMS_KEY_ID`, so keep the key, its permissions and `AWS_S3_PRESIGN_SIGV4` in place afterwards.
 
 ### Azure Blob Storage
 

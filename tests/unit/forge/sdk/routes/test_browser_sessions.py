@@ -160,6 +160,26 @@ async def test_an_unconfirmed_extension_is_accepted_not_failed() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("armed", [False, True])
+async def test_profile_capture_cannot_change_on_a_session_whose_infrastructure_fixed_it(armed: bool) -> None:
+    # A vendor browser not started for capture is gone at teardown, so a late arm would lose the profile.
+    session = SimpleNamespace(status="running", generate_browser_profile=armed)
+    app_mock = MagicMock()
+    app_mock.PERSISTENT_SESSIONS_MANAGER.get_session = AsyncMock(return_value=session)
+    app_mock.AGENT_FUNCTION.browser_session_profile_capture_fixed = MagicMock(return_value=True)
+
+    with patch.object(browser_sessions_mod, "app", app_mock), pytest.raises(HTTPException) as exc_info:
+        await browser_sessions_mod.update_browser_session(
+            browser_sessions_mod.UpdateBrowserSessionRequest(generate_browser_profile=not armed),
+            "pbs_1",
+            current_org=SimpleNamespace(organization_id="org_1"),
+        )
+
+    assert exc_info.value.status_code == 409
+    assert "Create a new session with generate_browser_profile" in exc_info.value.detail
+
+
+@pytest.mark.asyncio
 async def test_close_browser_session_returns_404_without_org_owned_session() -> None:
     app_mock = MagicMock()
     app_mock.DATABASE.browser_sessions.get_persistent_browser_session = AsyncMock(return_value=None)
@@ -838,7 +858,7 @@ async def test_browser_session_mutation_responses_only_reveal_connect_token_to_a
     session_id = "pbs_test_mutation_token_redaction"
     organization_id = "org_test_mutation_token_redaction"
     address = f"wss://router.test/{session_id}?token=secret&region=eu"
-    session = SimpleNamespace(status="running", browser_vendor=None)
+    session = SimpleNamespace(status="running", browser_vendor=None, generate_browser_profile=False)
     response = BrowserSessionResponse(
         browser_session_id=session_id,
         organization_id=organization_id,
@@ -848,6 +868,7 @@ async def test_browser_session_mutation_responses_only_reveal_connect_token_to_a
         vnc_streaming_supported=True,
     )
     app_mock = MagicMock()
+    app_mock.AGENT_FUNCTION.browser_session_profile_capture_fixed = MagicMock(return_value=False)
     app_mock.AGENT_FUNCTION.validate_enterprise_feature_access = AsyncMock()
     app_mock.AGENT_FUNCTION.browser_session_ids_authorized_for_connect = AsyncMock(
         return_value={session_id} if connect_authorized else set()

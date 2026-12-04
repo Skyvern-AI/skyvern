@@ -89,6 +89,11 @@ async def build_workflow_and_run_from_workflow_run_id(
 
     workflow_run_status_api_response["workflow"] = workflow
 
+    if settings.WORKFLOW_INTEGRATION_UPDATES_ENABLED:
+        workflow_run_status_api_response["started_by"] = await app.AGENT_FUNCTION.workflow_run_started_by(
+            organization_id, workflow_run_id
+        )
+
     response = WorkflowRunWithWorkflowResponse.model_validate(workflow_run_status_api_response)
 
     return response

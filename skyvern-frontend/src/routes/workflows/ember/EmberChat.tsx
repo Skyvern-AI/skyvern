@@ -9221,6 +9221,7 @@ export function EmberChat({
             ),
             credential_recovery_token: credentialRecoveryToken ?? undefined,
             supports_question_tool: true,
+            supports_account_question_part: true,
             supports_account_group_card: true,
             supports_single_run_card: true,
             supports_input_group_card: true,

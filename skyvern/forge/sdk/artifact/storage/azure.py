@@ -1,6 +1,7 @@
+import hashlib
 import os
 import uuid
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from datetime import datetime, timezone
 from functools import partial
 from typing import Any, BinaryIO
@@ -8,7 +9,7 @@ from typing import Any, BinaryIO
 import structlog
 
 from skyvern.config import settings
-from skyvern.constants import BROWSER_DOWNLOADING_SUFFIX, DOWNLOAD_FILE_PREFIX
+from skyvern.constants import BROWSER_CELL_DOWNLOAD_URI_SEGMENT, BROWSER_DOWNLOADING_SUFFIX, DOWNLOAD_FILE_PREFIX
 from skyvern.exceptions import DownloadSaveIncompleteError
 from skyvern.forge import app
 from skyvern.forge.sdk.api.azure import AzureUri, StandardBlobTier
@@ -45,7 +46,11 @@ from skyvern.forge.sdk.artifact.storage.browser_profile_archive import (
     workflow_session_archive_uris,
 )
 from skyvern.forge.sdk.artifact.storage.run_recording_clips import RUN_RECORDING_PATH_SEGMENT, sync_run_recording_clips
-from skyvern.forge.sdk.artifact.utils import replace_file_extension
+from skyvern.forge.sdk.artifact.utils import (
+    browser_cell_download_artifact_id,
+    is_browser_cell_download_artifact,
+    replace_file_extension,
+)
 from skyvern.forge.sdk.models import Step
 from skyvern.forge.sdk.schemas.ai_suggestions import AISuggestion
 from skyvern.forge.sdk.schemas.files import FileInfo
@@ -203,6 +208,8 @@ class AzureStorage(BaseStorage, StreamingArtifactStorage):
         return _AzureBlobStream(await self.async_client.open_blob_download(artifact.uri, etag))
 
     async def retrieve_artifact(self, artifact: Artifact) -> bytes | None:
+        if is_browser_cell_download_artifact(artifact.artifact_id, artifact.uri):
+            self.assert_managed_file_access(artifact.uri, artifact.organization_id)
         return await self.async_client.download_file(artifact.uri)
 
     async def get_share_link(self, artifact: Artifact) -> str | None:
@@ -792,12 +799,30 @@ class AzureStorage(BaseStorage, StreamingArtifactStorage):
                 run_id=run_id,
             )
         artifacts_by_uri = {artifact.uri: artifact for artifact in download_artifacts or []}
+        file_infos: list[FileInfo] = []
+        for cell_artifact in download_artifacts or []:
+            if cell_artifact.browser_session_id is None or not is_browser_cell_download_artifact(
+                cell_artifact.artifact_id, cell_artifact.uri
+            ):
+                continue
+            self.assert_managed_file_access(cell_artifact.uri, organization_id)
+            cell_filename = cell_artifact.download_filename or os.path.basename(cell_artifact.uri)
+            cell_urls = await self.async_client.create_sas_urls(
+                [cell_artifact.uri], attachment_filenames=[cell_filename]
+            )
+            if cell_urls:
+                file_infos.append(
+                    FileInfo(
+                        url=cell_urls[0],
+                        checksum=cell_artifact.checksum,
+                        filename=cell_filename,
+                        file_size=cell_artifact.file_size,
+                        modified_at=cell_artifact.modified_at,
+                        artifact_id=cell_artifact.artifact_id,
+                    )
+                )
         uri = f"azure://{settings.AZURE_STORAGE_CONTAINER_UPLOADS}/{DOWNLOAD_FILE_PREFIX}/{settings.ENV}/{organization_id}/{run_id}"
         object_keys = await self.async_client.list_files(uri=uri)
-        if len(object_keys) == 0:
-            return []
-
-        file_infos: list[FileInfo] = []
         for key in object_keys:
             if key.endswith(BROWSER_DOWNLOADING_SUFFIX):
                 continue
@@ -903,6 +928,46 @@ class AzureStorage(BaseStorage, StreamingArtifactStorage):
         if date:
             return f"{base}/{date}/{remote_path}"
         return f"{base}/{remote_path}"
+
+    async def store_observed_session_download(
+        self,
+        *,
+        organization_id: str,
+        browser_session_id: str,
+        download_id: uuid.UUID,
+        filename: str,
+        data: bytes,
+        run_id: str | None,
+        observed_at: datetime,
+        register: Callable[..., Awaitable[None]] | None = None,
+    ) -> str:
+        """Store a file a browser cell downloaded, then register it. Mirrors S3Storage.store_observed_session_download."""
+        if not filename or filename in {".", ".."} or "/" in filename or "\\" in filename:
+            raise ValueError("session download requires a filename")
+        uri = self._build_browser_session_uri(
+            organization_id,
+            browser_session_id,
+            BROWSER_CELL_DOWNLOAD_URI_SEGMENT.strip("/"),
+            f"{download_id}/{filename}",
+        )
+        self.assert_managed_file_access(uri, organization_id)
+        checksum = hashlib.sha256(data).hexdigest()
+        artifact_id = browser_cell_download_artifact_id(uri)
+        await self.async_client.put_file_if_absent(
+            uri, data, checksum, await self._get_storage_tier_for_org(organization_id)
+        )
+        register = register or app.DATABASE.artifacts.register_observed_session_download
+        await register(
+            artifact_id=artifact_id,
+            organization_id=organization_id,
+            browser_session_id=browser_session_id,
+            uri=uri,
+            checksum=checksum,
+            file_size=len(data),
+            run_id=run_id,
+            observed_at=observed_at,
+        )
+        return artifact_id
 
     async def sync_browser_session_file(
         self,

@@ -3669,10 +3669,21 @@ _ROW_SEMANTICS_JS = (
   // that it is an option, so it has to clear every hazard the promotion path clears for a real one.
   // (isNavRow is already applied to every candidate in the loop above, so it is not repeated here.)
   const safeToTag = (el) => !wrapsDeparture(el) && !wrapsReset(el) && !stacksRows(el);
+  // Typeahead libraries render each option as <a role="option" href="#">, which stays on the page.
+  // A bare href="#" link (log out, a toggle) still departs, and so does one a <base href> points elsewhere.
+  const staysOnPage = (n) => {
+    try {
+      return n.href.split('#')[0] === n.ownerDocument.URL.split('#')[0];
+    } catch (_) {
+      // Fail closed: an href that cannot be resolved (an SVG <a>) counts as departing.
+      return false;
+    }
+  };
+  const departs = (n) => isShown(n) && !(n.matches('a[href="#"][role="option"]') && staysOnPage(n));
   const wrapsDeparture = (el) => {
     try {
-      if (el.matches(DEPARTURE_SEL) && isShown(el)) return true;
-      for (const n of el.querySelectorAll(DEPARTURE_SEL)) if (isShown(n)) return true;
+      if (el.matches(DEPARTURE_SEL) && departs(el)) return true;
+      for (const n of el.querySelectorAll(DEPARTURE_SEL)) if (departs(n)) return true;
       return false;
     } catch (e) { return true; }
   };
@@ -15369,6 +15380,8 @@ def build_browser_tools(
     # both wrappers clear it in a finally. Relies on the loop dispatching tool calls sequentially — a concurrent
     # dispatcher or a twice-resolving handler must replace this handoff, not reuse it.
     _prefetched_page: list[Any] = []
+    # Non-empty only while a handler runs after the live-row release cleared another field in this same call.
+    _live_row_released: list[bool] = []
 
     # Per-run set-of-marks from the most recent look(): mark index -> {handle, tag, label}. A
     # fresh look replaces it (marks renumber), and act-by-mark resolves mark=N against it at act time.
@@ -17792,7 +17805,9 @@ def build_browser_tools(
         except Exception:
             return 1
 
-    async def _rendered_target(target: Any, selector: str, *, mirrored: bool = False) -> str:
+    async def _rendered_target(
+        target: Page | Frame, selector: str, *, mirrored: bool = False, refuse_empty: bool = False
+    ) -> str:
         """For a model-written selector naming several elements, the single one the page renders.
 
         `_require_single_target` counts only what observe minted, so a selector the model wrote reaches a
@@ -17802,13 +17817,27 @@ def build_browser_tools(
         choice is not forced: nothing rendered, several rendered, the rendered one already first, or a hidden
         match a visible label of its own still reaches, which click's label path acts on.
         """
-        if _TV3_MARKER_ANYWHERE_RE.search(selector) or (
-            _is_host_anchored_selector(selector) and not _ENGINE_SELECTOR_RE.match(selector.strip())
-        ):
+        stripped = selector.strip()
+        engine = bool(_ENGINE_SELECTOR_RE.match(stripped))
+        if _TV3_MARKER_ANYWHERE_RE.search(selector) or (_is_host_anchored_selector(selector) and not engine):
             return selector
         handles: list[Any] = []
+        read_at = time.gmtime()
         try:
             handles = await target.locator(selector).element_handles()
+            if refuse_empty and not handles and engine:
+                at = time.strftime("%H:%M:%S", read_at)
+                found = (
+                    f": when they were read at {at} UTC, no element had exactly that text"
+                    if stripped.startswith("text=") and _TV3_QUOTED_VALUE_RE.fullmatch(stripped[5:])
+                    else f", read at {at} UTC"
+                )
+                # Releasing another field's typeahead text before this call already changed the page.
+                done = "" if _live_row_released else " Nothing was done."
+                raise ToolRefusal(
+                    f"{selector} matches nothing on the page or in any visible frame on it{found}.{done}",
+                    error_class="stale_selector",
+                )
             if not 2 <= len(handles) <= _RENDERED_TARGET_MATCH_CAP:
                 return selector
             rendered: Any = None
@@ -17833,6 +17862,8 @@ def build_browser_tools(
             if mirrored and await _resolve_mirrored_host_control(target, selector) != selector:
                 return selector
             act_selector = await _resolve_handle_selector(target, rendered)
+        except ToolRefusal:
+            raise
         except Exception:
             return selector
         finally:
@@ -17857,7 +17888,10 @@ def build_browser_tools(
             if not isinstance(selector, str) or not selector or not _prefetched_page:
                 return await handler(args)
             realm = _acted_realm[0] if _acted_realm else _prefetched_page[0]
-            narrowed = await _rendered_target(realm, selector, mirrored=mirrored)
+            try:
+                narrowed = await _rendered_target(realm, selector, mirrored=mirrored, refuse_empty=True)
+            except ToolRefusal as refusal:
+                return refusal.as_result()
             if narrowed == selector:
                 return await handler(args)
             try:
@@ -20246,10 +20280,13 @@ def build_browser_tools(
                 finally:
                     await _discard_live_row_offer(field)
             _prefetched_page.append(_current_page())
+            if released_input:
+                _live_row_released.append(True)
             try:
                 result = await handler(args)
             finally:
                 _prefetched_page.clear()
+                _live_row_released.clear()
             if released_input and result.refused:
                 # Releasing the previous field already acted on the page, so this call is charged.
                 result = dataclasses.replace(result, touched_page=True)

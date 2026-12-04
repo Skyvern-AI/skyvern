@@ -588,6 +588,20 @@ class EmailForwardingRepository(BaseRepository):
             ).first()
             return ForwardingAddress.model_validate(row) if row else None
 
+    @db_operation("find_registered_forwarding_emails")
+    async def find_registered_emails(self, organization_id: str, email_addresses: list[str]) -> set[str]:
+        normalized = {normalize_email_address(email_address) for email_address in email_addresses}
+        if not normalized:
+            return set()
+        async with self.Session() as session:
+            rows = await session.scalars(
+                select(func.lower(OrganizationForwardingAddressModel.email_address)).where(
+                    OrganizationForwardingAddressModel.organization_id == organization_id,
+                    func.lower(OrganizationForwardingAddressModel.email_address).in_(normalized),
+                )
+            )
+            return set(rows)
+
     @db_operation("record_inbound_email")
     async def record_inbound(
         self,

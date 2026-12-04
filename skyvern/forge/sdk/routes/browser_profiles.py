@@ -968,6 +968,7 @@ async def _wait_for_closing_session_archive(
     organization_id: str,
     browser_session_id: str,
     source_profile_id: str,
+    require_ended: bool = False,
 ) -> Literal["found", "session_ended", "timed_out"]:
     # Teardown uploads the archive before it stamps completed_at, so a row read before the storage
     # check that is already terminal means no archive is coming.
@@ -980,9 +981,10 @@ async def _wait_for_closing_session_archive(
             browser_session_id, organization_id
         )
         archive_exists = await _session_archive_exists(organization_id=organization_id, profile_id=source_profile_id)
-        if archive_exists:
+        ended = browser_session is None or browser_session.completed_at is not None
+        if archive_exists and (ended or not require_ended):
             return "found"
-        if archive_exists is False and (browser_session is None or browser_session.completed_at is not None):
+        if archive_exists is False and ended:
             return "session_ended"
     return "timed_out"
 
@@ -1146,17 +1148,38 @@ async def _create_profile_from_session_locked(
         browser_profile_id=loaded_profile_id,
         generate_browser_profile=browser_session.generate_browser_profile,
     )
-    snapshot = await app.STORAGE.retrieve_browser_profile_snapshot(
-        organization_id=organization_id,
-        profile_id=source_profile_id,
-    )
     archive_wait_seconds = 0.0
     wait_outcome: Literal["found", "session_ended", "timed_out"] | None = None
+    # A capture on infrastructure that fixed it at creation writes its archive before teardown ends the browser, and
+    # a retried teardown writes it again, so it is read only after teardown, never a copy a retry would recreate.
+    if (
+        browser_session.completed_at is None
+        and browser_session.generate_browser_profile
+        and browser_session.should_export_profile()
+        and app.AGENT_FUNCTION.browser_session_profile_capture_fixed(browser_session)
+    ):
+        wait_started = time.monotonic()
+        wait_outcome = await _wait_for_closing_session_archive(
+            organization_id=organization_id,
+            browser_session_id=browser_session_id,
+            source_profile_id=source_profile_id,
+            require_ended=True,
+        )
+        archive_wait_seconds = round(time.monotonic() - wait_started, 3)
+    snapshot = (
+        None
+        if wait_outcome == "timed_out"
+        else await app.STORAGE.retrieve_browser_profile_snapshot(
+            organization_id=organization_id,
+            profile_id=source_profile_id,
+        )
+    )
     # The close call returns before teardown uploads the archive, so only a closing session that exports under its own
     # id waits for it. A pure-reuse session reads its bp_ archive as it stood before the session, because teardown
     # writes the session's changes back over that archive later.
     if (
         snapshot is None
+        and wait_outcome is None
         and browser_session.close_requested_at is not None
         and browser_session.completed_at is None
         and browser_session.should_export_profile()

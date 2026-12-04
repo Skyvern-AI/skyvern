@@ -27,7 +27,7 @@ ROUTE_ACTIONS: Mapping[str, str] = {
     "skyvern.forge.sdk.routes.agent_protocol.batch_get_run_tags_post": "workflow_run.execute",
     "skyvern.forge.sdk.routes.agent_protocol.batch_get_workflow_tags": "tag.read",
     "skyvern.forge.sdk.routes.agent_protocol.batch_get_workflow_tags_post": "tag.execute",
-    "skyvern.forge.sdk.routes.agent_protocol.bulk_cancel_runs": "workflow_run.execute",
+    "skyvern.forge.sdk.routes.agent_protocol.bulk_cancel_runs": "workflow_run.cancel",
     "skyvern.forge.sdk.routes.agent_protocol.cancel_persistent_browser_session_workflow_run": "workflow_run.cancel",
     "skyvern.forge.sdk.routes.agent_protocol.cancel_run": "workflow_run.cancel",
     "skyvern.forge.sdk.routes.agent_protocol.cancel_task": "task.cancel",
@@ -208,7 +208,9 @@ ROUTE_ACTIONS: Mapping[str, str] = {
     "skyvern.forge.sdk.routes.google_oauth.google_oauth_authorize": "google_oauth.authorize",
     "skyvern.forge.sdk.routes.google_oauth.google_oauth_callback": "google_oauth.callback",
     "skyvern.forge.sdk.routes.google_oauth.list_google_oauth_credentials": "google_oauth.list",
+    "skyvern.forge.sdk.routes.google_oauth.google_oauth_client_config_impact": "google_oauth.read",
     "skyvern.forge.sdk.routes.google_oauth.rename_google_oauth_credential": "google_oauth.update",
+    "skyvern.forge.sdk.routes.google_oauth.make_google_oauth_credential_personal": "google_oauth.make_personal",
     "skyvern.forge.sdk.routes.google_oauth.update_google_oauth_client_config": "google_oauth.update",
     "skyvern.forge.sdk.routes.google_sheets.create_sheet_tab": "google_sheet.create",
     "skyvern.forge.sdk.routes.google_sheets.create_spreadsheet": "google_sheet.create",
@@ -394,7 +396,7 @@ async def observe_request_authorization(connection: HTTPConnection) -> AsyncIter
         action = None
     token = pending_route_action.set(action)
     endpoint = getattr(connection.scope.get("route"), "endpoint", None)
-    # Task screenshots do not yet reauthorize, so they retain the ordinary role check.
+    # Task screenshots keep the ordinary role check at connect.
     task_screenshot = (
         getattr(endpoint, "__module__", None) == "skyvern.forge.sdk.routes.streaming.screenshot"
         and getattr(endpoint, "__name__", None) == "task_stream"

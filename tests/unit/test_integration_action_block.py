@@ -10,6 +10,7 @@ from skyvern.forge import app
 from skyvern.forge.agent_functions import AgentFunction
 from skyvern.forge.sdk.integrations.action_runners import ACTION_RUNNERS, ActionRunContext, ActionRunFailed
 from skyvern.forge.sdk.integrations.connected_accounts import connected_account_fields
+from skyvern.forge.sdk.settings_manager import SettingsManager
 from skyvern.forge.sdk.workflow.models import block as block_module
 from skyvern.forge.sdk.workflow.models.block import Block, FileUploadBlock, SendEmailBlock
 from skyvern.forge.sdk.workflow.models.email_inbox_block import EmailInboxBlock
@@ -122,6 +123,18 @@ def _run_context(monkeypatch: pytest.MonkeyPatch) -> None:
             False,
         ),
         (
+            "outlook",
+            "send_email",
+            {"recipients": ["a@example.invalid"], "subject": "private", "body": "private"},
+            SendEmailBlock,
+            "transport",
+            True,
+            False,
+            False,
+            False,
+            False,
+        ),
+        (
             "google_drive",
             "upload_files",
             {"google_drive_folder_id": "folder"},
@@ -155,6 +168,7 @@ def _run_context(monkeypatch: pytest.MonkeyPatch) -> None:
         "sheets-read",
         "sheets-write",
         "gmail-send",
+        "outlook-send",
         "drive-upload",
         "drive-upload-nango-blocked",
         "outlook-read",
@@ -175,6 +189,8 @@ async def test_an_action_runs_the_block_it_wraps_as_the_connected_account(
     nango: bool | None,
     runtime_blocked: bool,
 ) -> None:
+    if integration_id == "outlook" and action_id == "send_email":
+        monkeypatch.setattr(SettingsManager.get_settings(), "WORKFLOW_INTEGRATION_UPDATES_ENABLED", True)
     context = FakeWorkflowRunContext(values={"account": "goac_acct"})
 
     async def nango_connection_ids(organization_id: str, connection_ids: set[str]) -> set[str]:

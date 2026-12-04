@@ -23,6 +23,9 @@ class MicrosoftOAuthCredentialResponse(BaseModel):
 
 class MicrosoftOAuthCredentialListResponse(BaseModel):
     credentials: list[MicrosoftOAuthCredentialBase]
+    action_fit: dict[str, dict[str, Literal["yes", "no", "unknown"]]] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class CreateMicrosoftOAuthAuthorizeRequest(BaseModel):

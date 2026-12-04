@@ -272,7 +272,7 @@ def resolve_executed_browser_code_source(
     if retained.last_run_workflow_run_id is not None:
         # A last-run cell is pinned to that run's browser, not the chat's, so it is checked against the
         # run it was pinned to; the chat's continuity generation does not apply to it.
-        if ember_ctx.last_run_blocks_workflow_run_id != retained.last_run_workflow_run_id:
+        if ember_ctx.last_run_browser_workflow_run_id != retained.last_run_workflow_run_id:
             return ExecutedBrowserCodeSourceResolution(status="wrong_session")
         expected_generation = 0
         expected_session_id = ember_ctx.last_run_blocks_browser_session_id
@@ -709,9 +709,7 @@ async def _run_bound_cell(
             cell,
             browser_session_id=browser_session_id,
             browser_session_generation=generation,
-            last_run_workflow_run_id=(
-                ember_ctx.last_run_blocks_workflow_run_id if binding.session_id_override is not None else None
-            ),
+            last_run_workflow_run_id=binding.workflow_run_id if binding.session_id_override is not None else None,
         )
         if cell.interpreter_restarted:
             # The host this call holds is unchanged, so a restart on the far side is invisible here

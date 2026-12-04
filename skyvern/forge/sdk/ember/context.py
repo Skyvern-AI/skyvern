@@ -955,20 +955,23 @@ def record_approved_credentials_in_global_llm_context(ctx: EmberContext, raw_con
     holds by construction. A credential a live login page vouched for is left out: its
     evidence is that page, which a later turn has not seen, so it must be re-earned there.
 
-    Google connections are recorded on the same terms but from the account the user picked,
+    Google connections are recorded on the same terms but from the accounts the user picked,
     since connections never enter resolved_credentials. Without this the pick authorizes only
     the turn it arrived on, and a workflow that has not yet persisted re-asks every turn.
     """
     policy = ctx.request_policy
-    if policy is None or not (policy.resolved_credentials or policy.selected_connected_account_id):
+    if policy is None or not (
+        policy.resolved_credentials or policy.selected_connected_account_id or policy.turn_approved_connection_ids
+    ):
         return raw_context
     sc = StructuredContext.from_json_str(raw_context)
-    selected = policy.selected_connected_account_id
-    if selected is not None:
-        reads_only = policy.selected_connected_account_from_pending_proposal
-        prior = next((record for record in sc.approved_connections if record.credential_id == selected), None)
+    picks = [(connection_id, False) for connection_id in policy.turn_approved_connection_ids]
+    if policy.selected_connected_account_id is not None:
+        picks.insert(0, (policy.selected_connected_account_id, policy.selected_connected_account_from_pending_proposal))
+    for picked, reads_only in picks:
+        prior = next((record for record in sc.approved_connections if record.credential_id == picked), None)
         if prior is None:
-            sc.approved_connections.append(ApprovedCredential(credential_id=selected, reads_only=reads_only))
+            sc.approved_connections.append(ApprovedCredential(credential_id=picked, reads_only=reads_only))
             if len(sc.approved_connections) > _MAX_APPROVED_CREDENTIALS:
                 sc.approved_connections = sc.approved_connections[-_MAX_APPROVED_CREDENTIALS:]
         elif not reads_only:
@@ -1415,6 +1418,7 @@ class EmberContext(AgentContext):
     # chat request at construction; the rest are owned by maybe_credential_pause.
     client_supports_credential_pause: bool = False
     client_supports_credential_pause_recovery: bool = False
+    client_supports_account_question_part: bool = False
     client_supports_credential_generation: bool = False
     credential_recovery_token_digest: str | None = field(default=None, repr=False)
     credential_recovery_armed: bool = False
@@ -1520,6 +1524,8 @@ class EmberContext(AgentContext):
     # Runs this turn actually dispatched. ``last_run_blocks_workflow_run_id`` cannot answer that:
     # a repair turn is seeded with the run it was opened about, which this turn never dispatched.
     dispatched_run_ids_this_turn: set[str] = field(default_factory=set)
+    # Test runs this chat's earlier turns recorded, oldest first, read from the full message log at turn start.
+    chat_recorded_test_run_ids: list[str] = field(default_factory=list)
     # Keyed by run id and drained by that run's own tool result, so a parallel sibling never shows these.
     pending_test_inputs: dict[str, list[EmberTestInput]] = field(default_factory=dict)
     # Redacted, display-clamped labels of blocks this turn's writes changed, in first-write order.

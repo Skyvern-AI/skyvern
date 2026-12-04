@@ -1,5 +1,6 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+import { useState } from "react";
 import { PageSlotsProvider } from "@/store/PageSlots";
 import { CredentialSourceSelector } from "./CredentialSourceSelector";
 
@@ -26,6 +27,18 @@ vi.mock("@/hooks/useGoogleOAuthCredentials", async (importActual) => ({
         scopes_granted: [
           "https://www.googleapis.com/auth/gmail.send",
           ...(read ? ["https://www.googleapis.com/auth/gmail.readonly"] : []),
+        ],
+      })),
+      ...["modify", "full"].map((grant) => ({
+        id: `goac_${grant}`,
+        credential_name: `SYNTHETIC_${grant.toUpperCase()}`,
+        state: "active",
+        gmail_send_ready: true,
+        scopes_granted: [
+          "https://www.googleapis.com/auth/gmail.send",
+          grant === "modify"
+            ? "https://www.googleapis.com/auth/gmail.modify"
+            : "https://mail.google.com/",
         ],
       })),
     ],
@@ -76,26 +89,43 @@ const props = {
   onChange: vi.fn(),
 };
 
-it.each(["send", "reply"] as const)(
-  "filters native Gmail accounts for %s",
-  (purpose) => {
+it.each([
+  ["send", ""],
+  ["reply", "goac_modify"],
+  ["reply", "goac_full"],
+] as const)(
+  "filters native Gmail accounts for %s with saved account %s",
+  (purpose, savedId) => {
     const onChange = vi.fn();
-    render(
-      <CredentialSourceSelector
-        {...props}
-        provider="gmail"
-        purpose={purpose}
-        nodeId="email"
-        credentialId=""
-        credentialSource="native"
-        onChange={onChange}
-      />,
-    );
+    function Selector() {
+      const [credentialId, setCredentialId] = useState<string>(savedId);
+      return (
+        <>
+          <CredentialSourceSelector
+            {...props}
+            provider="gmail"
+            purpose={purpose}
+            nodeId="email"
+            credentialId={credentialId}
+            credentialSource="native"
+            onChange={(source, id) => {
+              onChange(source, id);
+              setCredentialId(id);
+            }}
+          />
+          <output data-testid="saved-account">{credentialId}</output>
+        </>
+      );
+    }
+    render(<Selector />);
+    expect(screen.getByTestId("saved-account").textContent).toBe(savedId);
     fireEvent.click(screen.getByRole("combobox", { name: "Gmail account" }));
     expect(Boolean(screen.queryByText("SYNTHETIC_SEND_ONLY"))).toBe(
       purpose === "send",
     );
     expect(screen.queryByText(/SYNTHETIC_EMAIL_LABEL/)).toBeNull();
+    expect(screen.getAllByText("SYNTHETIC_MODIFY").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("SYNTHETIC_FULL").length).toBeGreaterThan(0);
     fireEvent.click(screen.getByText("SYNTHETIC_REPLY"));
     expect(onChange).toHaveBeenCalledWith("native", "goac_reply");
   },

@@ -99,6 +99,8 @@ def otp_sources_checked(
     """Counts only: addresses, credential ids, identifiers and codes must never reach this text."""
     # Leading facts come first because every downstream cap slices a prefix.
     lead_facts = ["verification webhook returned no code"] if webhook_checked else []
+    if email_context.gmail_restriction_reason:
+        lead_facts.insert(0, email_context.gmail_restriction_reason)
     inbox_facts: list[str] = []
     # An identifier without an "@" never reaches the inbox search, so no mailbox fact holds for it.
     inboxes_apply = "@" in totp_identifier
@@ -138,6 +140,10 @@ def otp_sources_checked(
             source = email_context.per_source.get(source_name)
             if source is None:
                 inbox_facts.append(f"{label} inboxes not checked")
+                connected_everywhere_empty = False
+            elif source.permission_missing:
+                # Not an absent inbox: the step may have one connected that it was never permitted to read.
+                inbox_facts.append(f"{label} not available to this Login step")
                 connected_everywhere_empty = False
             elif source.credential_ids is None:
                 inbox_facts.append(f"{label} inbox list never loaded")

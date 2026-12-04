@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import json
 import re
@@ -34,6 +35,8 @@ from agents import (
 from agents._tool_identity import build_function_tool_lookup_map, get_function_tool_lookup_key_for_call
 from agents.models.interface import Model
 from agents.tool_context import ToolContext
+from jinja2 import TemplateSyntaxError
+from jinja2 import meta as jinja2_meta
 from jsonschema import Draft202012Validator
 from openai.types.responses import ResponseFunctionToolCall, ResponseOutputMessage, ResponseOutputRefusal
 from openai.types.shared import Reasoning
@@ -73,8 +76,16 @@ from skyvern.forge.sdk.models import Step, StepStatus
 from skyvern.forge.sdk.schemas.files import FileInfo
 from skyvern.forge.sdk.schemas.tasks import Task, TaskStatus
 from skyvern.forge.sdk.schemas.workflow_runs import AgentStepToolCall, WorkflowRunBlock
+from skyvern.forge.sdk.workflow.block_notes import definition_step_notes
 from skyvern.forge.sdk.workflow.context_manager import WorkflowRunContext, _is_platform_smtp_aws_key
 from skyvern.forge.sdk.workflow.exceptions import InvalidWorkflowDefinition
+from skyvern.forge.sdk.workflow.models.agent_step_data_flow import (
+    DATA_FLOW_FLAG,
+    OUTPUT_NAMESPACES,
+    TOOL_DATA_FLOW,
+    observe_call,
+    observe_prompt,
+)
 from skyvern.forge.sdk.workflow.models.agent_step_tools import (
     CATALOG_ACTION_TOOLS,
     DEDICATED_BLOCK_TOOLS,
@@ -90,7 +101,12 @@ from skyvern.forge.sdk.workflow.models.agent_step_tools import (
     block_description,
     run_block_description,
 )
-from skyvern.forge.sdk.workflow.models.block import Block, WorkflowTriggerBlock, _validate_response_against_json_schema
+from skyvern.forge.sdk.workflow.models.block import (
+    Block,
+    WorkflowTriggerBlock,
+    _globals_free_jinja_env,
+    _validate_response_against_json_schema,
+)
 from skyvern.forge.sdk.workflow.models.parameter import (
     PARAMETER_TYPE,
     AWSSecretParameter,
@@ -217,6 +233,10 @@ class _RunState:
     skills: SkillSession | None = None
     # The exact text appended to the instructions, so stored model requests can swap it for the public list.
     skill_list: str | None = None
+    # ADR 0040 in shadow mode: calls are observed and logged, never refused.
+    data_flow_shadow: bool = False
+    # What first put private data in the model's context, or None while the step is clean.
+    private_read: str | None = None
 
     @property
     def ending(self) -> Literal["finish", "fail"] | None:
@@ -340,6 +360,17 @@ def _in_turn(
                 if state.drained and ctx.tool_name not in _ENDING_TOOLS:
                     status = BlockStatus.skipped
                     return _ENDING_ONLY
+                if state.data_flow_shadow:
+                    with contained_effect("agent step data flow", workflow_run_block_id=state.workflow_run_block_id):
+                        state.private_read = observe_call(
+                            ctx.tool_name,
+                            arguments,
+                            state.private_read,
+                            state.results,
+                            workflow_run_id=state.workflow_run_id,
+                            workflow_run_block_id=state.workflow_run_block_id,
+                            organization_id=state.organization_id,
+                        )
                 return await invoke(arguments)
             except (asyncio.CancelledError, _RunEnded):
                 status = BlockStatus.canceled
@@ -1103,6 +1134,12 @@ _RUN_TOOLS: tuple[tuple[str, dict[str, Any], list[str], Callable[..., Awaitable[
 _PAGE_COMMANDS = frozenset(name for name, *_ in _RUN_TOOLS) - {"read_run_data"}
 if {name for name, *_ in _RUN_TOOLS} != set(RUN_TOOL_DESCRIPTIONS) - {LOAD_SKILL_TOOL_NAME}:
     raise RuntimeError("_RUN_TOOLS and RUN_TOOL_DESCRIPTIONS must name the same tools.")
+if _unlabelled := [
+    name
+    for name, properties, *_ in _RUN_TOOLS
+    if set(properties) != {*TOOL_DATA_FLOW[name].destinations, *TOOL_DATA_FLOW[name].other}
+]:
+    raise RuntimeError(f"TOOL_DATA_FLOW must put each argument of these in destinations or other: {_unlabelled}")
 
 
 def _offers(state: _RunState, name: str) -> bool:
@@ -1650,6 +1687,44 @@ async def run_agent_step(
         workflow_system_prompt=block.workflow_system_prompt,
         tools=block.tools,
     )
+    with contained_effect("agent step data flow", workflow_run_block_id=workflow_run_block_id):
+        state.data_flow_shadow = await app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached(
+            DATA_FLOW_FLAG, workflow_run_id, properties={"organization_id": organization_id}
+        )
+        if state.data_flow_shadow:
+            definition = run_context.workflow.workflow_definition if run_context.workflow else None
+            # The workflow system prompt, own and inherited, and the step's notes are rendered into the instructions too.
+            templates = [block.prompt]
+            if not block.ignore_workflow_system_prompt:
+                templates += [
+                    template
+                    for template in (
+                        run_context.inherited_workflow_system_prompt,
+                        definition.workflow_system_prompt if definition else None,
+                    )
+                    if isinstance(template, str)
+                ]
+            if definition and (notes := definition_step_notes(definition).get(block.label)):
+                templates.append(notes)
+            roots: set[str] = set()
+            for template in templates:
+                # A template that is not valid Jinja reads nothing, and must not hide what the others read.
+                with contextlib.suppress(TemplateSyntaxError):
+                    roots |= jinja2_meta.find_undeclared_variables(_globals_free_jinja_env.parse(template))
+            state.private_read = observe_prompt(
+                roots,
+                set(run_context.parameters),
+                {key for key, value in run_context.parameters.items() if is_sensitive_workflow_parameter(value)},
+                {
+                    *OUTPUT_NAMESPACES,
+                    *run_context.blocks_metadata,
+                    *_block_labels(run_context),
+                    *(key for key, value in run_context.parameters.items() if isinstance(value, OutputParameter)),
+                },
+                workflow_run_id=workflow_run_id,
+                workflow_run_block_id=workflow_run_block_id,
+                organization_id=organization_id,
+            )
     listed = [name for name in block.tools or () if name in CATALOG_TOOL_NAMES]
     withheld: list[str] = []
     # Saving refuses unknown names, but a stored step keeps a name the catalog later dropped without a legacy entry.
@@ -1764,6 +1839,7 @@ async def run_agent_step(
             model_calls=value["usage"]["requests"],
             llm_key=value["model"]["llm_key"],
             tool_call_counts={tool: dict(by_status) for tool, by_status in counts.items()},
+            **({"data_flow_private_read": state.private_read or "none"} if state.data_flow_shadow else {}),
         )
 
     async def save(value: dict[str, Any], block_status: BlockStatus | None) -> None:

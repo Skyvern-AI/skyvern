@@ -222,7 +222,7 @@ def _platform_email_parameter_usage(
                 return "denied"
         excluded_fields = {"loop_blocks"}
         if isinstance(block, SendEmailBlock):
-            if block.transport == EmailTransport.GMAIL or block.has_custom_smtp():
+            if block.transport in (EmailTransport.GMAIL, EmailTransport.OUTLOOK) or block.has_custom_smtp():
                 excluded_fields.update(PLATFORM_SMTP_AWS_KEYS)
             else:
                 for field, smtp_parameter in _platform_smtp_bindings(block, definition.parameters).items():
@@ -1490,7 +1490,7 @@ class WorkflowRunContext:
 
             if (
                 not isinstance(block, SendEmailBlock)
-                or block.transport == EmailTransport.GMAIL
+                or block.transport in (EmailTransport.GMAIL, EmailTransport.OUTLOOK)
                 or block.has_custom_smtp()
                 or not isinstance(value, str)
                 or self._platform_smtp_secret_ids.get(value) != parameter.aws_key
@@ -2112,7 +2112,7 @@ class WorkflowRunContext:
         for block in blocks:
             data = block.model_dump(mode="json", exclude={"loop_blocks"})
             if isinstance(block, SendEmailBlock):
-                if block.transport == EmailTransport.GMAIL or block.has_custom_smtp():
+                if block.transport in (EmailTransport.GMAIL, EmailTransport.OUTLOOK) or block.has_custom_smtp():
                     for field in PLATFORM_SMTP_AWS_KEYS:
                         data.pop(field, None)
                 else:

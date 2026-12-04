@@ -220,6 +220,10 @@ import {
   isIntegrationActionNode,
   type IntegrationCatalogEntryWithActions,
 } from "./nodes/IntegrationActionNode/types";
+import {
+  providerBlockFromStoredEmail,
+  storedEmailNodeFor,
+} from "./nodes/IntegrationActionNode/emailProviderBlocks";
 import { knownAccountBackends } from "./nodes/IntegrationActionNode/knownAccounts";
 import { validateIntegrationActionNode } from "./nodes/IntegrationActionNode/validate";
 import {
@@ -2532,6 +2536,7 @@ function getElements(
   settings: WorkflowSettings,
   editable: boolean,
   effectiveDefaultEngine?: RunEngine | null,
+  options?: { emailProviderCatalog?: IntegrationCatalogEntryWithActions[] },
 ): {
   nodes: Array<AppNode>;
   edges: Array<Edge>;
@@ -2920,7 +2925,15 @@ function getElements(
     edge.hidden = branchHidden || nodeHidden;
   });
 
-  return { nodes, edges, validationError };
+  return {
+    nodes: options?.emailProviderCatalog
+      ? nodes.map((node) =>
+          providerBlockFromStoredEmail(node, options.emailProviderCatalog),
+        )
+      : nodes,
+    edges,
+    validationError,
+  };
 }
 
 function createNode(
@@ -3642,6 +3655,8 @@ function getWorkflowBlock(
   edges: Array<Edge>,
   walk: InheritedMergeWalk,
 ): BlockYAML {
+  const storedEmail = storedEmailNodeFor(node);
+  if (storedEmail) return getWorkflowBlock(storedEmail, nodes, edges, walk);
   // Compute next_block_label from edges/graph structure
   const nextBlockLabel = findNextBlockLabel(node.id, nodes, edges, walk);
 
@@ -3963,13 +3978,16 @@ function getWorkflowBlock(
       };
     }
     case "sendEmail": {
-      if (node.data.transport === "gmail") {
-        // Gmail sends from the connected account and never carries a sender,
-        // SMTP settings or the download-directory attachment default.
+      if (
+        node.data.transport === "gmail" ||
+        node.data.transport === "outlook"
+      ) {
+        // Connected accounts send without a sender, SMTP settings or the
+        // download-directory attachment default.
         return {
           ...base,
           block_type: "send_email",
-          transport: "gmail",
+          transport: node.data.transport,
           credential_id: node.data.credentialId || null,
           ...(node.data.credentialSource === "nango"
             ? {
@@ -3987,7 +4005,8 @@ function getWorkflowBlock(
           file_attachments: splitEmailList(node.data.fileAttachments).filter(
             (attachment) => attachment !== SKYVERN_DOWNLOAD_DIRECTORY,
           ),
-          ...(node.data.replyToMessageId &&
+          ...(node.data.transport === "gmail" &&
+            node.data.replyToMessageId &&
             node.data.credentialSource !== "nango" && {
               reply_to_message_id: node.data.replyToMessageId,
             }),
@@ -5138,9 +5157,16 @@ function urlMayBeGoogleDrive(url: string): boolean {
 
   try {
     const parsed = new URL(candidate);
+    const segments = parsed.pathname.split("/").filter(Boolean);
+    const queryIds = parsed.searchParams.getAll("id").filter(Boolean);
     return (
       parsed.protocol === "https:" &&
-      (driveFilePathByHost[parsed.hostname]?.test(parsed.pathname) ?? false)
+      ((driveFilePathByHost[parsed.hostname]?.test(parsed.pathname) ?? false) ||
+        (parsed.hostname === "drive.google.com" &&
+          segments.length === 1 &&
+          (segments[0] === "open" || segments[0] === "uc") &&
+          queryIds.length === 1 &&
+          bareDriveFileId.test(queryIds[0]!)))
     );
   } catch {
     return false;
@@ -5922,7 +5948,7 @@ function convertBlocksToBlockYAML(
           body: block.body,
           body_format: block.body_format,
           file_attachments: block.file_attachments,
-          ...(block.transport === "gmail"
+          ...(block.transport === "gmail" || block.transport === "outlook"
             ? {
                 transport: block.transport,
                 credential_id: block.credential_id ?? null,
@@ -6375,10 +6401,15 @@ function pendingGoalErrors(nodes: Array<AppNode>): Array<string> {
 function blockRunErrors(
   nodes: Array<AppNode>,
   blockLabel: string,
-  activeOrgId?: ActiveOrgId,
+  activeOrgId: ActiveOrgId | undefined,
+  integrationUpdatesEnabled: boolean,
 ): Array<string> {
   const pendingGoals = new Set(pendingGoalErrors(nodes));
-  return getWorkflowErrors(nodes, activeOrgId).filter(
+  return getWorkflowErrors(
+    nodes,
+    activeOrgId,
+    integrationUpdatesEnabled,
+  ).filter(
     (error) => error.startsWith(`${blockLabel}:`) || pendingGoals.has(error),
   );
 }
@@ -6386,7 +6417,8 @@ function blockRunErrors(
 // activeOrgId picks that org's cached app catalog for app action checks; without it they check ids only.
 function getWorkflowErrors(
   nodes: Array<AppNode>,
-  activeOrgId?: ActiveOrgId,
+  activeOrgId: ActiveOrgId | undefined,
+  integrationUpdatesEnabled: boolean,
 ): Array<string> {
   const errors: Array<string> = [...pendingGoalErrors(nodes)];
 
@@ -6803,6 +6835,7 @@ function getWorkflowErrors(
           node,
           integrationCatalog,
           knownAccountBackends(),
+          integrationUpdatesEnabled,
         ),
       ),
     );

@@ -20,6 +20,7 @@ from skyvern.forge.sdk.db.repositories.google_oauth import (
     STATE_ERROR,
     STATE_PENDING_CONSENT,
     STATE_REVOKED,
+    GoogleCredentialAccess,
     GoogleOAuthRepository,
 )
 from skyvern.forge.sdk.encrypt import encryptor
@@ -1170,6 +1171,9 @@ async def _stored_connection(engine: AsyncEngine, credential_id: str = "goac_gma
 def gmail_send_oauth(monkeypatch: pytest.MonkeyPatch, repo: GoogleOAuthRepository) -> SimpleNamespace:
     organizations = SimpleNamespace(get_valid_org_auth_token=AsyncMock(return_value=None))
     monkeypatch.setattr(app, "DATABASE", SimpleNamespace(google_oauth=repo, organizations=organizations))
+    monkeypatch.setattr(app, "CACHE", SimpleNamespace(set=AsyncMock()), raising=False)
+    monkeypatch.setattr(app.AGENT_FUNCTION, "google_credential_access", AgentFunction().google_credential_access)
+    monkeypatch.setattr(app.AGENT_FUNCTION, "refresh_google_credential", AgentFunction().refresh_google_credential)
     monkeypatch.setattr(google_oauth_service.settings, "ENABLE_ENCRYPTION", True, raising=False)
     monkeypatch.setattr(google_oauth_service.settings, "GOOGLE_OAUTH_CLIENT_ID", "cid", raising=False)
     monkeypatch.setattr(google_oauth_service.settings, "GOOGLE_OAUTH_CLIENT_SECRET", "csecret", raising=False)
@@ -2033,7 +2037,9 @@ async def test_gmail_send_authorization_reconnects_when_the_connection_changes_b
     await _seed_gmail_connection(repo, engine, SEND_GRANT, subject="subject-1")
     load_active_ciphertext = repo.load_active_ciphertext
 
-    async def reconnect_then_load(organization_id: str, credential_id: str) -> object:
+    async def reconnect_then_load(
+        organization_id: str, credential_id: str, *, access: GoogleCredentialAccess | None = None
+    ) -> object:
         await repo.update_active_refresh_token(
             organization_id=organization_id,
             credential_id=credential_id,
@@ -2042,7 +2048,7 @@ async def test_gmail_send_authorization_reconnects_when_the_connection_changes_b
             now=datetime.datetime.now(datetime.UTC).replace(tzinfo=None) + datetime.timedelta(seconds=5),
             expected_encrypted_refresh_token="cipher-goac_gmail",
         )
-        return await load_active_ciphertext(organization_id=organization_id, credential_id=credential_id)
+        return await load_active_ciphertext(organization_id=organization_id, credential_id=credential_id, access=access)
 
     monkeypatch.setattr(repo, "load_active_ciphertext", reconnect_then_load)
 

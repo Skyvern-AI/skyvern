@@ -632,14 +632,18 @@ async def extend_browser_session(
     },
     description=(
         "Update a live browser session. Currently supports toggling generate_browser_profile, which is read "
-        "when the session ends to decide whether to save its browser profile."
+        "when the session ends to decide whether to save its browser profile. A session hosted by an external "
+        "browser provider fixes it at creation and returns 409."
     ),
     summary="Update a session",
     responses={
         200: {"description": "Successfully updated browser session"},
         404: {"description": "Browser session not found"},
         403: {"description": "Unauthorized - Invalid or missing authentication"},
-        409: {"description": "Conflict - browser session has already ended and can no longer be updated"},
+        409: {
+            "description": "Conflict - browser session has already ended, or its generate_browser_profile was fixed "
+            "when it was created"
+        },
     },
 )
 @base_router.patch(
@@ -663,6 +667,17 @@ async def update_browser_session(
         raise HTTPException(
             status_code=409,
             detail=f"Browser session {browser_session_id} has already ended and can no longer be updated.",
+        )
+    if request.generate_browser_profile != existing.generate_browser_profile and (
+        app.AGENT_FUNCTION.browser_session_profile_capture_fixed(existing)
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Browser session {browser_session_id} was started with generate_browser_profile="
+                f"{str(existing.generate_browser_profile).lower()}, which cannot change after creation. "
+                "Create a new session with generate_browser_profile set to capture a browser profile."
+            ),
         )
     updated = await app.DATABASE.browser_sessions.update_persistent_browser_session(
         browser_session_id,

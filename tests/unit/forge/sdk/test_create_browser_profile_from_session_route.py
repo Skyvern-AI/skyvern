@@ -139,6 +139,7 @@ def _build_client(
         engine_enabled=AsyncMock(return_value=True),
         observe_session=AsyncMock(),
         release_observed_session=AsyncMock(),
+        capture_fixed=Mock(return_value=False),
         sleep=AsyncMock(side_effect=_sleep),
         cache=LocalCache(),
         clock=clock,
@@ -159,6 +160,7 @@ def _build_client(
             AGENT_FUNCTION=SimpleNamespace(
                 is_browser_memory_engine_enabled_for_org=mocks.engine_enabled,
                 enforce_folder_access_for_ids=mocks.enforce_folder_access_for_ids,
+                browser_session_profile_capture_fixed=mocks.capture_fixed,
             ),
             RATE_LIMITER=SimpleNamespace(rate_limit_submit_run=mocks.rate_limit_submit_run),
             PERSISTENT_SESSIONS_MANAGER=SimpleNamespace(
@@ -1566,8 +1568,9 @@ def test_save_from_closing_session_waits_for_the_archive_upload(monkeypatch: pyt
 
 
 @pytest.mark.parametrize("teardown_finishes", [False, True])
+@pytest.mark.parametrize("vendor_capture_archive_written", [False, True])
 def test_save_from_closing_session_400s_when_no_archive_arrives(
-    monkeypatch: pytest.MonkeyPatch, teardown_finishes: bool
+    monkeypatch: pytest.MonkeyPatch, teardown_finishes: bool, vendor_capture_archive_written: bool
 ) -> None:
     client, mocks = _build_client(monkeypatch)
     closing = _closing_session()
@@ -1576,9 +1579,19 @@ def test_save_from_closing_session_400s_when_no_archive_arrives(
     else:
         mocks.get_session.return_value = closing
     mocks.retrieve_profile.return_value = None
+    if vendor_capture_archive_written:
+        # A vendor capture's archive exists before its teardown ends; a retried teardown would rewrite it after a
+        # promote, so it is promoted only once the row is terminal.
+        mocks.capture_fixed.return_value = True
+        mocks.profile_exists.return_value = True
+        mocks.retrieve_profile.return_value = "/tmp/session_dir"
 
     response = client.post("/v1/browser_profiles/", json={"name": "my profile", "browser_session_id": "pbs_1"})
 
+    if vendor_capture_archive_written and teardown_finishes:
+        assert response.status_code == 200
+        assert mocks.clock.now == browser_profiles_route._CLOSING_SESSION_ARCHIVE_FIRST_POLL_SECONDS
+        return
     assert response.status_code == 400
     # Past the bound teardown may still upload, so the client should retry; once the row is terminal it shouldn't.
     assert (_RETRYABLE_HINT in response.json()["detail"]) is not teardown_finishes

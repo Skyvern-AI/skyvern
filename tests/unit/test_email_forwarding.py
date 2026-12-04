@@ -457,6 +457,22 @@ async def test_original_recipient_and_confirmation_diversion(
     listed = await agent_db.email_forwarding.list_addresses("o_test")
     assert listed[0].has_pending_confirmation is False
 
+    dedicated = await agent_db.email_forwarding.create_address(
+        "o_test", config.email_config_id, "victim@inbound.example", "test", ForwardingMatchMode.DEDICATED, None, None
+    )
+    forged = email_forwarding.parse_raw_email(
+        b"Delivered-To: Victim@inbound.example\r\n"
+        b"To: forward@inbound.example\r\n"
+        b"From: alerts@service.example\r\n"
+        b"Subject: Security code\r\n"
+        b"Message-ID: <forged@service.example>\r\n\r\n"
+        b"Use security code 112233 to finish signing in.\r\n"
+    )
+    forged.recipients = [address.email_address]
+    assert await email_forwarding.ingest_inbound_email(config, forged) == "otp"
+    assert await agent_db.otp.get_raw_otp_codes("o_test", dedicated.email_address) == []
+    forged_rows = await agent_db.otp.get_raw_otp_codes("o_test", address.email_address)
+    assert any("112233" in row.content for row in forged_rows)
     links = [{"url": "https://service.example/verify", "text": "Verify"}]
     future = datetime(2099, 1, 1)
     async with agent_db.Session() as session:

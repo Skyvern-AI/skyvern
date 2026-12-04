@@ -3009,6 +3009,9 @@ async def list_tag_keys(
     _tagging_gate: None = Depends(require_workflow_tagging),
 ) -> list[TagKey]:
     organization_id = current_org.organization_id
+    # Registry rows carry no folder, so they are listed only for callers who can see every folder.
+    if await app.AGENT_FUNCTION.accessible_workflow_folder_ids(get_request_principal()) is not None:
+        return []
     rows = await app.DATABASE.tags.list_tag_keys(organization_id=organization_id)
     counts = await app.DATABASE.tags.count_active_workflows_per_key(organization_id=organization_id)
     return [TagKey(key=row.key, description=row.description, workflow_count=counts.get(row.key, 0)) for row in rows]
@@ -3114,6 +3117,8 @@ async def list_tag_values(
     _tagging_gate: None = Depends(require_workflow_tagging),
 ) -> list[TagValue]:
     organization_id = current_org.organization_id
+    if await app.AGENT_FUNCTION.accessible_workflow_folder_ids(get_request_principal()) is not None:
+        return []
     rows = await app.DATABASE.tags.list_tag_values(organization_id=organization_id, key=key)
     counts = await app.DATABASE.tags.count_active_workflows_per_value(organization_id=organization_id)
     return [
@@ -5463,8 +5468,10 @@ async def get_runs(
         )
     await app.WORKFLOW_SERVICE._attach_latest_attempt_views([run for run in runs if isinstance(run, WorkflowRun)])
     workflow_runs = iter(
-        await _redact_workflow_run_list(
-            [run for run in runs if isinstance(run, WorkflowRun)], current_org.organization_id
+        await _project_run_list_for_role(
+            await _redact_workflow_run_list(
+                [run for run in runs if isinstance(run, WorkflowRun)], current_org.organization_id
+            )
         )
     )
     tasks = [run for run in runs if isinstance(run, Task)]

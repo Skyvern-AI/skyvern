@@ -1,3 +1,5 @@
+import { useIntegrationCatalogQuery } from "@/hooks/useIntegrationCatalogQuery";
+import type { IntegrationCatalogEntryWithActions } from "./nodes/IntegrationActionNode/types";
 import { apiWorkflowToSettings } from "@/routes/workflows/editor/apiWorkflowToSettings";
 import { ReactFlowProvider } from "@xyflow/react";
 import { isAxiosError } from "axios";
@@ -27,6 +29,8 @@ import { WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG } from "@/util/featureFlags";
 function WorkflowEditor() {
   const fill = useFillViewportBelow<HTMLDivElement>();
   const workflowPermanentId = useWorkflowPermanentId();
+  const { data: emailCatalog, isLoading: catalogLoading } =
+    useIntegrationCatalogQuery<IntegrationCatalogEntryWithActions>();
   const studioEnabled = useWorkflowStudioEnabled();
   const workflowIntegrationUpdatesEnabled = useFeatureFlag(
     WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG,
@@ -79,6 +83,7 @@ function WorkflowEditor() {
   if (
     isLoading ||
     workflowIntegrationUpdatesEnabled === undefined ||
+    (workflowIntegrationUpdatesEnabled === true && catalogLoading) ||
     isGlobalWorkflowsLoading ||
     awaitingRunFallback ||
     (fetchedWorkflow &&
@@ -117,6 +122,10 @@ function WorkflowEditor() {
     settings,
     !isGlobalWorkflow && !workflowDeleted,
     workflow.effective_default_engine,
+    {
+      emailProviderCatalog:
+        workflowIntegrationUpdatesEnabled === true ? emailCatalog : undefined,
+    },
   );
 
   return (

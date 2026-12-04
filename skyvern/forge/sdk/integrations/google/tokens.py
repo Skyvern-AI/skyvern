@@ -11,6 +11,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from skyvern.forge import app
 from skyvern.forge.sdk.db.repositories.google_oauth import STATE_ACTIVE, STATE_ERROR
+from skyvern.forge.sdk.schemas.google_credential_authorization import GoogleCredentialAuthorizationContext
 from skyvern.forge.sdk.schemas.google_oauth import GoogleOAuthCredentialBase
 from skyvern.forge.sdk.services import google_oauth_service
 
@@ -26,6 +27,10 @@ class DrivePickerTokenStatus(StrEnum):
     CONFIGURATION_UNAVAILABLE = "configuration_unavailable"
 
 
+class _PickerCredentialChanged(ValueError):
+    pass
+
+
 @dataclass(frozen=True)
 class DrivePickerToken:
     status: DrivePickerTokenStatus
@@ -39,7 +44,13 @@ async def _owned_credential(
     current_user_id: str | None,
 ) -> tuple[DrivePickerTokenStatus | None, GoogleOAuthCredentialBase | None]:
     try:
-        credential = await app.DATABASE.google_oauth.get_credential(organization_id, credential_id)
+        credential = await app.DATABASE.google_oauth.get_credential(
+            organization_id,
+            credential_id,
+            access=await app.AGENT_FUNCTION.google_credential_access(
+                organization_id, "use", credential_id=credential_id
+            ),
+        )
     except SQLAlchemyError:
         return DrivePickerTokenStatus.DATABASE_UNAVAILABLE, None
     if credential is None or current_user_id is None or credential.initiating_user_id != current_user_id:
@@ -64,23 +75,28 @@ async def resolve_drive_picker_token(
     if google_oauth_service.GOOGLE_DRIVE_FILE_SCOPE not in credential.scopes_granted:
         return DrivePickerToken(DrivePickerTokenStatus.PICKER_RECONNECT_REQUIRED)
 
-    try:
+    async def refresh_for_picker() -> google_oauth_service.GoogleRefreshResult:
         credential_secrets = await google_oauth_service.load_credential_secrets(organization_id, credential_id)
-    except ValueError:
-        return DrivePickerToken(DrivePickerTokenStatus.RECONNECT_REQUIRED)
-    except SQLAlchemyError:
-        return DrivePickerToken(DrivePickerTokenStatus.DATABASE_UNAVAILABLE)
-
-    if credential_secrets.credential_version != credential.modified_at:
-        return DrivePickerToken(DrivePickerTokenStatus.RETRY_REQUIRED)
-
-    try:
-        refreshed = await google_oauth_service.refresh_and_rotate(
+        if credential_secrets.credential_version != credential.modified_at:
+            raise _PickerCredentialChanged
+        return await google_oauth_service.refresh_and_rotate(
             organization_id=organization_id,
             credential_id=credential_id,
             credential_secrets=credential_secrets,
             requested_scopes=(google_oauth_service.GOOGLE_DRIVE_FILE_SCOPE,),
         )
+
+    try:
+        refreshed = await app.AGENT_FUNCTION.refresh_google_credential(
+            organization_id,
+            credential_id,
+            refresh_for_picker,
+            required_scopes=(google_oauth_service.GOOGLE_DRIVE_FILE_SCOPE,),
+        )
+    except _PickerCredentialChanged:
+        return DrivePickerToken(DrivePickerTokenStatus.RETRY_REQUIRED)
+    except SQLAlchemyError:
+        return DrivePickerToken(DrivePickerTokenStatus.DATABASE_UNAVAILABLE)
     except google_oauth_service.InvalidScopeError:
         return DrivePickerToken(DrivePickerTokenStatus.PICKER_RECONNECT_REQUIRED)
     except google_oauth_service.ExpiredRefreshTokenError:
@@ -88,7 +104,7 @@ async def resolve_drive_picker_token(
             await google_oauth_service.mark_credential_expired(
                 organization_id,
                 credential_id,
-                expected_version=credential_secrets.credential_version,
+                expected_version=credential.modified_at,
             )
         except SQLAlchemyError:
             return DrivePickerToken(DrivePickerTokenStatus.DATABASE_UNAVAILABLE)
@@ -101,6 +117,8 @@ async def resolve_drive_picker_token(
         return DrivePickerToken(DrivePickerTokenStatus.RECONNECT_REQUIRED)
     except google_oauth_service.OrganizationClientConfigUnavailableError:
         return DrivePickerToken(DrivePickerTokenStatus.CONFIGURATION_UNAVAILABLE)
+    except ValueError:
+        return DrivePickerToken(DrivePickerTokenStatus.RECONNECT_REQUIRED)
 
     if not google_oauth_service.is_narrow_drive_grant(refreshed.granted_scopes):
         return DrivePickerToken(DrivePickerTokenStatus.TOKEN_TOO_BROAD)
@@ -155,6 +173,8 @@ class GoogleTokenCacheHook(Protocol):
         *,
         lock_wait_seconds: int = google_oauth_service.GOOGLE_ACCESS_TOKEN_CACHE_LOCK_BLOCKING_TIMEOUT_SECONDS,
         rejected_token: str | None = None,
+        authorization_context: GoogleCredentialAuthorizationContext | None = None,
+        required_scopes: list[str] | tuple[str, ...] | None = None,
     ) -> Awaitable[str]: ...
 
 
@@ -181,6 +201,7 @@ async def _resolve_google_token(
     ],
     required_scopes: list[str] | tuple[str, ...] | None = None,
     resolve_reference: Callable[[str, str], Awaitable[str]] | None = None,
+    authorization_context: GoogleCredentialAuthorizationContext | None = None,
 ) -> GoogleTokenResult:
     # Reconnect and revoke invalidate cache keys by credential id, not connection name.
     resolve_reference = resolve_reference or app.AGENT_FUNCTION.resolve_google_credential_id
@@ -191,7 +212,9 @@ async def _resolve_google_token(
         nonlocal secrets
         try:
             secrets = await google_oauth_service.load_credential_secrets(
-                organization_id=organization_id, credential_id=credential_id
+                organization_id=organization_id,
+                credential_id=credential_id,
+                **({"authorization_context": authorization_context} if authorization_context else {}),
             )
         except google_oauth_service.EncryptionNotConfiguredError:
             raise _GoogleTokenFailure(GoogleTokenResult(GoogleTokenStatus.ENCRYPTION_NOT_CONFIGURED))
@@ -214,7 +237,10 @@ async def _resolve_google_token(
         result = exc.result
     except google_oauth_service.ExpiredRefreshTokenError:
         await google_oauth_service.mark_credential_expired(
-            organization_id, credential_id, expected_version=secrets.credential_version if secrets is not None else None
+            organization_id,
+            credential_id,
+            expected_version=secrets.credential_version if secrets is not None else None,
+            **({"authorization_context": authorization_context} if authorization_context else {}),
         )
         result = GoogleTokenResult(GoogleTokenStatus.RECONNECT_REQUIRED)
     except google_oauth_service.MissingAccessTokenError:
@@ -237,6 +263,8 @@ async def resolve_google_access_token(
     lock_wait_seconds: int = google_oauth_service.GOOGLE_ACCESS_TOKEN_CACHE_LOCK_BLOCKING_TIMEOUT_SECONDS,
     rejected_token: str | None = None,
     resolve_reference: Callable[[str, str], Awaitable[str]] | None = None,
+    authorization_context: GoogleCredentialAuthorizationContext | None = None,
+    required_scopes: list[str] | tuple[str, ...] | None = None,
 ) -> GoogleTokenResult:
     async def operation(
         resolved_id: str, load: Callable[[], Awaitable[google_oauth_service.GoogleCredentialSecrets]]
@@ -246,12 +274,23 @@ async def resolve_google_access_token(
 
         hook = cache_hook or app.AGENT_FUNCTION.get_or_mint_google_access_token
         token = await hook(
-            organization_id, resolved_id, mint, lock_wait_seconds=lock_wait_seconds, rejected_token=rejected_token
+            organization_id,
+            resolved_id,
+            mint,
+            lock_wait_seconds=lock_wait_seconds,
+            rejected_token=rejected_token,
+            authorization_context=authorization_context,
+            required_scopes=required_scopes,
         )
         return GoogleTokenResult(GoogleTokenStatus.READY, access_token=token)
 
     return await _resolve_google_token(
-        organization_id, credential_id, operation=operation, resolve_reference=resolve_reference
+        organization_id,
+        credential_id,
+        operation=operation,
+        resolve_reference=resolve_reference,
+        authorization_context=authorization_context,
+        required_scopes=required_scopes,
     )
 
 

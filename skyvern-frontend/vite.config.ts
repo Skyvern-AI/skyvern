@@ -53,6 +53,7 @@ export function createUiSessionDevPlugin({
   const apiBaseUrl = resolveServerApiBaseUrl(env);
   const organizationApiKey = resolveOrganizationApiKey(env);
   const nonceManager = createUiSessionNonceManager();
+  const oidcConfig = resolveOidcRuntimeConfig(env);
   const serveUiSession = createUiSessionHandler({
     apiBaseUrl,
     organizationApiKey,
@@ -60,10 +61,9 @@ export function createUiSessionDevPlugin({
     logger,
     requestTimeoutMs,
     nonceManager,
+    requireSignIn: Boolean(oidcConfig.issuer_url),
   });
-  const serveOidcRuntimeConfig = createRuntimeConfigHandler(
-    resolveOidcRuntimeConfig(env),
-  );
+  const serveOidcRuntimeConfig = createRuntimeConfigHandler(oidcConfig);
   const servePostHogRuntimeConfig = createRuntimeConfigHandler(
     resolvePostHogRuntimeConfig(env),
   );

@@ -62,10 +62,8 @@ def create_forge_stub_app() -> ForgeApp:
     fake_app_module.WORKFLOW_CONTEXT_MANAGER = _LazyNamespace()
     fake_app_module.WORKFLOW_CONTEXT_MANAGER.workflow_run_contexts = {}
     fake_app_module.WORKFLOW_CONTEXT_MANAGER.mask_secrets_enabled_for_run = MagicMock(return_value=False)
-    fake_app_module.WORKFLOW_CONTEXT_MANAGER.redaction_inputs_for_run = (
-        lambda workflow_run_id: fake_app_module.WORKFLOW_CONTEXT_MANAGER.workflow_run_contexts.get(workflow_run_id)
-        if workflow_run_id
-        else None
+    fake_app_module.WORKFLOW_CONTEXT_MANAGER.redaction_inputs_for_run = lambda workflow_run_id: (
+        fake_app_module.WORKFLOW_CONTEXT_MANAGER.workflow_run_contexts.get(workflow_run_id) if workflow_run_id else None
     )
     fake_app_module.WORKFLOW_CONTEXT_MANAGER.secret_redaction_enabled_for_run = MagicMock(return_value=False)
     fake_app_module.WORKFLOW_CONTEXT_MANAGER.artifact_redaction_enabled = MagicMock(return_value=False)
@@ -154,6 +152,9 @@ def create_forge_stub_app() -> ForgeApp:
     fake_app_module.AGENT_FUNCTION.redact_codeblock_parameter_values = (
         base_agent_function.redact_codeblock_parameter_values
     )
+    fake_app_module.AGENT_FUNCTION.can_redact_codeblock_parameter_values = (
+        base_agent_function.can_redact_codeblock_parameter_values
+    )
     fake_app_module.AGENT_FUNCTION.prepare_codeblock_control_flow_exception = (
         base_agent_function.prepare_codeblock_control_flow_exception
     )
@@ -196,6 +197,11 @@ def create_forge_stub_app() -> ForgeApp:
     fake_app_module.AGENT_FUNCTION.supports_image_captcha_ocr = base_agent_function.supports_image_captcha_ocr
     # Auto-mocked, the read-through would hand the Sheets routes a mock instead of the minted token.
     fake_app_module.AGENT_FUNCTION.get_or_mint_google_access_token = base_agent_function.get_or_mint_google_access_token
+    fake_app_module.AGENT_FUNCTION.google_credential_access = base_agent_function.google_credential_access
+    fake_app_module.AGENT_FUNCTION.refresh_google_credential = base_agent_function.refresh_google_credential
+    fake_app_module.AGENT_FUNCTION.google_client_config_requires_shared_lock = (
+        base_agent_function.google_client_config_requires_shared_lock
+    )
     fake_app_module.AGENT_FUNCTION.challenge_solve_recording = base_agent_function.challenge_solve_recording
     # Credential write-lock gating — _LazyNamespace would auto-mock these as truthy AsyncMocks,
     # forcing the update/delete credential routes down the lock path and handing `async with` a
@@ -244,6 +250,7 @@ def create_forge_stub_app() -> ForgeApp:
     fake_app_module.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
     fake_app_module.STORAGE = _LazyNamespace()
     fake_app_module.CACHE = _LazyNamespace()
+    fake_app_module.CACHE.get_lock = None
     # The real app starts with no bearer authentication; without the attributes a bearer raises AttributeError.
     fake_app_module.authentication_function = None
     fake_app_module.authenticate_user_function = None

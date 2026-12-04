@@ -352,6 +352,7 @@ RUN_TEXT_COLUMNS: frozenset[str] = frozenset(
         "workflow_run_attempts.failure_reason",
         "workflow_run_attempts.failure_category",
         "observer_cruises.failure_category",
+        "outlook_send_dispatches.block_label",
         "workflow_run_blocks.output",
         "workflow_run_blocks.capped_output",
         "workflow_run_blocks.failure_reason",

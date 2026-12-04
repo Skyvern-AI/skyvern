@@ -79,13 +79,14 @@ export function getGoogleOAuthCredentialScopesRequested(
   return normalizeGoogleOAuthScopes(credential.scopes_requested) ?? [];
 }
 
-// The list response keys each account's per-action fit by credential id; carry it on the credential.
+// The list response keys each account's action fit and owner flag by credential id; carry them on the credential.
 export function credentialsWithActionFit(
   data: GoogleOAuthCredentialListResponse,
 ): GoogleOAuthCredential[] {
   return data.credentials.map((credential) => ({
     ...credential,
     action_fit: data.action_fit?.[credential.id],
+    connected_by_you: data.connected_by_you?.[credential.id],
   }));
 }
 
@@ -133,7 +134,11 @@ export function attemptedGoogleOAuthIntegrationScopes(
   const requested = getGoogleOAuthCredentialScopesRequested(credential);
   if (requested.length > 0) {
     const requestedSet = new Set(requested);
-    return requiredScopes.every((scope) => requestedSet.has(scope));
+    return requiredScopes.every((scope) =>
+      scope === GOOGLE_GMAIL_REQUIRED_SCOPES[0]
+        ? (GOOGLE_REQUIRED_SCOPE_RULES.get(scope)?.(requested) ?? false)
+        : requestedSet.has(scope),
+    );
   }
   return hasGoogleOAuthCredentialScopes(credential, capabilityScopes);
 }
@@ -179,7 +184,10 @@ export function getDefaultGoogleOAuthCredentialId(
 
 type ApiError = { response?: { data?: { detail?: string } } } & Error;
 
-function extractApiErrorMessage(error: unknown, fallback: string): string {
+export function extractApiErrorMessage(
+  error: unknown,
+  fallback: string,
+): string {
   const err = error as ApiError | undefined;
   return err?.response?.data?.detail || err?.message || fallback;
 }
@@ -341,6 +349,30 @@ export function useGoogleOAuthCredentials({
     },
   });
 
+  const makePersonalMutation = useMutation({
+    mutationFn: async (credentialId: string) => {
+      const client = await getClient(credentialGetter);
+      return await client.post(
+        `/google/oauth/credentials/${credentialId}/make-personal`,
+      );
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["googleOAuthCredentials"] });
+      broadcastGoogleOAuthCredentialsChanged();
+      toast({ title: "Account is personal" });
+    },
+    onError: (error: unknown) => {
+      toast({
+        title: "Error",
+        description: extractApiErrorMessage(
+          error,
+          "Failed to make account personal",
+        ),
+        variant: "destructive",
+      });
+    },
+  });
+
   const deleteCredentialMutation = useMutation({
     mutationFn: async (credentialId: string) => {
       if (!canDelete) {
@@ -390,5 +422,7 @@ export function useGoogleOAuthCredentials({
     isDeletingCredential: deleteCredentialMutation.isPending,
     renameCredentialAsync: renameCredentialMutation.mutateAsync,
     isRenamingCredential: renameCredentialMutation.isPending,
+    makePersonalAsync: makePersonalMutation.mutateAsync,
+    isMakingPersonal: makePersonalMutation.isPending,
   };
 }

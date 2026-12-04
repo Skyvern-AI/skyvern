@@ -156,8 +156,8 @@ def convert_workflow_definition(
     context_parameter_yamls = []
 
     send_email_blocks = _collect_send_email_blocks(workflow_definition_yaml.blocks)
-    sends_only_via_gmail = bool(send_email_blocks) and all(
-        block_yaml.transport == EmailTransport.GMAIL for block_yaml in send_email_blocks
+    sends_only_via_connected_email = bool(send_email_blocks) and all(
+        block_yaml.transport in (EmailTransport.GMAIL, EmailTransport.OUTLOOK) for block_yaml in send_email_blocks
     )
 
     for parameter in workflow_definition_yaml.parameters:
@@ -166,9 +166,9 @@ def convert_workflow_definition(
             duplicate_parameter_keys.add(parameter.key)
             continue
         now = datetime.now(UTC)
-        # A run resolves every saved secret when it starts, and a workflow that sends only through Gmail uses none.
+        # A workflow that sends only through connected email accounts uses no platform SMTP secrets.
         if (
-            sends_only_via_gmail
+            sends_only_via_connected_email
             and parameter.parameter_type == ParameterType.AWS_SECRET
             and parameter.aws_key in PLATFORM_SMTP_AWS_KEYS.values()
         ):
@@ -635,11 +635,11 @@ def block_yaml_to_block(
             "smtp_password": block_yaml.smtp_password_secret_parameter_key,
         }
         has_custom_smtp_host = bool(block_yaml.custom_smtp_host and block_yaml.custom_smtp_host.strip())
-        is_gmail = block_yaml.transport == EmailTransport.GMAIL
+        is_connected_email = block_yaml.transport in (EmailTransport.GMAIL, EmailTransport.OUTLOOK)
         missing_smtp_keys = [
             key
             for key in smtp_parameter_keys.values()
-            if key and key not in parameters and not has_custom_smtp_host and not is_gmail
+            if key and key not in parameters and not has_custom_smtp_host and not is_connected_email
         ]
         if missing_smtp_keys:
             raise InvalidWorkflowDefinition(
@@ -651,20 +651,19 @@ def block_yaml_to_block(
         def _smtp_parameter(name: str) -> AWSSecretParameter:
             key = smtp_parameter_keys[name] or name
             declared = parameters.get(key)
-            # A Gmail block never carries the workflow's real SMTP secrets, even when another block declares them.
-            if isinstance(declared, AWSSecretParameter) and not is_gmail:
+            # Connected email blocks never carry the workflow's SMTP secrets.
+            if isinstance(declared, AWSSecretParameter) and not is_connected_email:
                 return declared
             now = datetime.now(UTC)
-            if has_custom_smtp_host or is_gmail:
+            if has_custom_smtp_host or is_connected_email:
                 # The custom path never reads the platform-sender secrets, but the model
                 # requires them structurally, so this stub stays out of `parameters`.
                 return AWSSecretParameter(
                     parameter_type=ParameterType.AWS_SECRET,
-                    # Code without the Gmail transport reads this block as SMTP and looks its secrets up by key,
-                    # so a Gmail placeholder gets a key no workflow parameter can have.
-                    key=f"gmail-unused-{name}" if is_gmail else name,
-                    description="Unused placeholder; this block sends via Gmail."
-                    if is_gmail
+                    # Code without a connected transport must not find a real SMTP secret under this key.
+                    key=f"gmail-unused-{name}" if is_connected_email else name,
+                    description=f"Unused placeholder; this block sends via {block_yaml.transport.capitalize()}."
+                    if is_connected_email and block_yaml.transport
                     else "Unused placeholder; this block sends via custom SMTP.",
                     aws_key=UNUSED_CUSTOM_SMTP_PLACEHOLDER_AWS_KEY,
                     aws_secret_parameter_id=f"placeholder_{name}",
@@ -811,6 +810,7 @@ def block_yaml_to_block(
         return ComputerUseBlock(
             **base_kwargs,
             engine=block_yaml.engine,
+            agent_loop=block_yaml.agent_loop,
             parameters=_resolve_block_parameters(block_yaml, parameters),
             navigation_goal=block_yaml.navigation_goal,
             max_steps_per_run=block_yaml.max_steps_per_run,

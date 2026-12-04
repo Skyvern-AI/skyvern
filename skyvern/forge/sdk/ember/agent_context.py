@@ -482,6 +482,9 @@ class AgentContext:
     last_good_workflow_yaml: str | None = None
     last_run_blocks_workflow_run_id: str | None = None
     last_run_blocks_browser_session_id: str | None = None
+    # The run that recorded the browser above. Unlike last_run_blocks_workflow_run_id, an edit keeps it,
+    # so it names what `last_run` inspects and never vouches for the edited draft.
+    last_run_browser_workflow_run_id: str | None = None
     last_run_binding_unavailable_reason: str | None = None
     last_artifact_health_blocker_reason: str | None = None
     last_artifact_health_blocker_labels: list[str] = field(default_factory=list)

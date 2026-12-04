@@ -32,7 +32,7 @@ the `skyvern/forge/sdk/routes/streaming` directory. It looks correct.
 │   (Skyvern)     │
 └────────┬────────┘
          │
-         │ Two WebSocket Connections (paired via client_id)
+         │ Two WebSocket Connections (paired via ChannelKey)
          │
     ┌────┴────┬──────────────────────────────────────────┐
     │         │                                          │
@@ -44,8 +44,8 @@ the `skyvern/forge/sdk/routes/streaming` directory. It looks correct.
 │                    API Server                               │
 │  ┌────────────────────────────────────────────────────────┐ │
 │  │              Registries (In-Memory State)              │ │
-│  │  - vnc_channels: dict[client_id -> VncChannel]         │ │
-│  │  - message_channels: dict[client_id -> MessageChannel] │ │
+│  │  - vnc_channels: dict[ChannelKey -> VncChannel]        │ │
+│  │  - message_channels: dict[ChannelKey -> MessageChannel]│ │
 │  └────────────────────────────────────────────────────────┘ │
 │                                                             │
 │  VNC Channel Logic:           Message Channel Logic:        │
@@ -74,19 +74,22 @@ the `skyvern/forge/sdk/routes/streaming` directory. It looks correct.
 
 **Critical Design Constraint** (legacy VNC viewers): The VNC and Message channels
 for a given frontend instance MUST connect to the same API server instance because
-they coordinate via in-memory registries keyed by `client_id`. The CDP
+they coordinate via in-memory registries keyed by `ChannelKey`. The CDP
 path opens only the Message channel here, so there is no cross-socket pairing to break.
+
+A `ChannelKey` is the organization, the workflow run the socket was opened for (otherwise its
+browser session), and `client_id`. Two sockets pair only when all three match.
 
 ```
 Frontend Instance (client_id="abc123")
     │
     ├─→ VNC Channel ─────→ API Server Instance #2
     │                           ↓
-    │                      vnc_channels["abc123"] = VncChannel
-    │                           ↕ (coordinate via client_id)
+    │                      vnc_channels[(org, session, "abc123")] = VncChannel
+    │                           ↕ (coordinate via ChannelKey)
     └─→ Message Channel ──→ API Server Instance #2
                                ↓
-                          message_channels["abc123"] = MessageChannel
+                          message_channels[(org, session, "abc123")] = MessageChannel
 ```
 
 **Deployment Requirement**: Load balancer must use sticky sessions (e.g., cookie-based
@@ -194,7 +197,7 @@ User Pastes (Ctrl+V detected in VNC channel)
     ▼
 ┌───────────────────────────────────────────────────────────┐
 │  VncChannel: ask_for_clipboard()                          │
-│  Finds MessageChannel via registry[client_id]             │
+│  Finds MessageChannel via registry[channel_key]           │
 └────────┬──────────────────────────────────────────────────┘
          │
          ▼
@@ -214,7 +217,7 @@ User Pastes (Ctrl+V detected in VNC channel)
 ┌───────────────────────────────────────────────────────────┐
 │  MessageChannel: handle_data()                            │
 │  Receives clipboard text                                  │
-│  Finds VncChannel via registry[client_id]                 │
+│  Finds VncChannel via registry[channel_key]               │
 └────────┬──────────────────────────────────────────────────┘
          │
          ▼
@@ -325,7 +328,7 @@ Organization
                                │
                                ▼
                     VncChannel + MessageChannel
-                    (in-memory, paired by client_id)
+                    (in-memory, paired by ChannelKey)
 ```
 
 ### Key Design Patterns

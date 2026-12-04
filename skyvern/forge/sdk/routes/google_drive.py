@@ -13,9 +13,8 @@ from skyvern.forge.sdk.schemas.google_drive import GoogleDriveFile, GoogleDriveI
 from skyvern.forge.sdk.schemas.organizations import Organization
 from skyvern.forge.sdk.services import google_drive_service, org_auth_service
 from skyvern.forge.sdk.services.request_principal import (
-    INTERACTIVE_HUMAN_AUTH_KINDS,
     get_request_principal,
-    human_user_id,
+    interactive_human_user_id,
 )
 
 google_drive_router = APIRouter()
@@ -57,14 +56,7 @@ def _picker_refusal(code: str, message: str) -> HTTPException:
 def _current_picker_user_id(
     current_org: Annotated[Organization, Depends(org_auth_service.get_current_org_for_credential_routes)],
 ) -> str | None:
-    principal = get_request_principal()
-    if (
-        principal is None
-        or principal.impersonator_user_id is not None
-        or principal.auth_kind not in INTERACTIVE_HUMAN_AUTH_KINDS
-    ):
-        return None
-    return human_user_id(principal, current_org.organization_id)
+    return interactive_human_user_id(get_request_principal(), current_org.organization_id)
 
 
 def _http_error(exc: google_drive_service.GoogleDriveAPIError) -> HTTPException:

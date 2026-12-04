@@ -13,8 +13,10 @@ Channel data:
 """
 
 import asyncio
+import collections
 import dataclasses
 import enum
+import json
 import math
 import typing as t
 import uuid
@@ -26,7 +28,7 @@ from starlette.websockets import WebSocketState
 from websockets.exceptions import ConnectionClosedError
 
 from skyvern.forge.sdk.routes.streaming.channels.execution import execution_for_message_channel
-from skyvern.forge.sdk.routes.streaming.payload_limits import MAX_CLIPBOARD_PASTE_BYTES
+from skyvern.forge.sdk.routes.streaming.payload_limits import MAX_CLIPBOARD_PASTE_BYTES, MAX_OUTBOUND_QUEUE_BYTES
 from skyvern.forge.sdk.routes.streaming.verify import (
     loop_verify_browser_session,
     loop_verify_workflow_run,
@@ -35,15 +37,19 @@ from skyvern.forge.sdk.routes.streaming.verify import (
 )
 from skyvern.forge.sdk.schemas.persistent_browser_sessions import AddressablePersistentBrowserSession
 from skyvern.forge.sdk.streaming.registries import (
+    ChannelKey,
     add_message_channel,
     del_message_channel,
     get_vnc_channel,
+    run_or_session_id,
 )
 from skyvern.forge.sdk.streaming.user_control import mark_user_control, release_user_control
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRun
+from skyvern.forge.ws_flow_control import WRITE_FLOW_CONTROL_SCOPE_KEY
 
 LOG = structlog.get_logger()
 _MAX_IN_FLIGHT_CLIPBOARD_TASKS = 2
+OUTBOUND_SEND_TIMEOUT_SECONDS = 60.0
 
 Loops = list[asyncio.Task]  # aka "queue-less actors"; or "programs"
 
@@ -304,6 +310,55 @@ def _replace_non_finite(obj: t.Any) -> t.Any:
 
 
 @dataclasses.dataclass
+class _PendingFrame:
+    data: dict
+    size: int
+
+
+class OutboundQueue:
+    """Outgoing frames held to a byte budget; a newer screenshot replaces one still waiting to be sent."""
+
+    def __init__(self) -> None:
+        self._frames: collections.deque[_PendingFrame] = collections.deque()
+        self._pending_bytes = 0
+        self._ready = asyncio.Event()
+        self.overflowed = asyncio.Event()
+
+    def put(self, message: MessageOut | dict) -> None:
+        if self.overflowed.is_set():
+            return
+
+        data = message if isinstance(message, dict) else message_to_dict(message)
+        # ensure_ascii keeps the length an upper bound on the UTF-8 frame size.
+        size = len(json.dumps(data, separators=(",", ":")))
+
+        if data.get("kind") == MessageKind.SCREENSHOT:
+            stale = [frame for frame in self._frames if frame.data.get("kind") == MessageKind.SCREENSHOT]
+            for frame in stale:
+                self._frames.remove(frame)
+                self._pending_bytes -= frame.size
+
+        if self._pending_bytes + size > MAX_OUTBOUND_QUEUE_BYTES:
+            self._frames.clear()
+            self._pending_bytes = 0
+            self.overflowed.set()
+            return
+
+        self._frames.append(_PendingFrame(data=data, size=size))
+        self._pending_bytes += size
+        self._ready.set()
+
+    async def get(self) -> dict:
+        while not self._frames:
+            self._ready.clear()
+            await self._ready.wait()
+
+        frame = self._frames.popleft()
+        self._pending_bytes -= frame.size
+        return frame.data
+
+
+@dataclasses.dataclass
 class MessageChannel:
     """
     A message channel for streaming JSON messages between our frontend and our API server.
@@ -314,16 +369,19 @@ class MessageChannel:
     websocket: WebSocket
     # --
     # Every outbound frame goes through here so backend_to_frontend is the single
-    # websocket writer. Carries MessageOut (serialized by the pump) or a pre-built
-    # dict for out-of-band frames (clipboard) that aren't modeled as MessageOut.
-    out_queue: asyncio.Queue[MessageOut | dict] = dataclasses.field(default_factory=asyncio.Queue)  # warn: unbounded
+    # websocket writer. Takes MessageOut or a pre-built dict for out-of-band frames
+    # (clipboard) that aren't modeled as MessageOut.
+    out_queue: OutboundQueue = dataclasses.field(default_factory=OutboundQueue)
     browser_session: AddressablePersistentBrowserSession | None = None
     workflow_run: WorkflowRun | None = None
     control_holder: str = dataclasses.field(default_factory=lambda: uuid.uuid4().hex)
     # Kept apart from browser_session, which the verify loops clear when a run ends or a lookup fails.
     controlled_browser_session_id: str | None = None
+    channel_key: ChannelKey = dataclasses.field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
+        scope_id = run_or_session_id(self.workflow_run, self.browser_session)
+        self.channel_key = (self.organization_id, scope_id, self.client_id)
         add_message_channel(self)
 
     @property
@@ -368,7 +426,7 @@ class MessageChannel:
         except Exception:
             pass
 
-        del_message_channel(self.client_id, expected=self)
+        del_message_channel(self.channel_key, expected=self)
 
         return self
 
@@ -379,16 +437,9 @@ class MessageChannel:
 
         return True
 
-    # async def send(self, *, messages: list[dict]) -> t.Self:
-    async def send(self, *, messages: list[MessageOut]) -> t.Self:
-        for message in messages:
-            await self.out_queue.put(message)
-
-        return self
-
     def send_nowait(self, *, messages: list[MessageOut]) -> t.Self:
         for message in messages:
-            self.out_queue.put_nowait(message)
+            self.out_queue.put(message)
 
         return self
 
@@ -397,11 +448,11 @@ class MessageChannel:
         # Enqueue rather than write directly: backend_to_frontend is the sole
         # websocket writer, so this can't race the pump mid-frame (this method is
         # called from the VNC channel task, a different task than the pump).
-        self.out_queue.put_nowait({"kind": "ask-for-clipboard"})
+        self.out_queue.put({"kind": "ask-for-clipboard"})
 
     async def send_copied_text(self, copied_text: str) -> None:
         LOG.info(f"{self.class_name} Sending copied text to message channel", **self.identity)
-        self.out_queue.put_nowait({"kind": "copied-text", "text": copied_text})
+        self.out_queue.put({"kind": "copied-text", "text": copied_text})
 
 
 async def loop_stream_messages(message_channel: MessageChannel) -> None:
@@ -411,6 +462,7 @@ async def loop_stream_messages(message_channel: MessageChannel) -> None:
     Loops until the websocket is closed.
     """
 
+    message_channel.websocket.scope[WRITE_FLOW_CONTROL_SCOPE_KEY] = True
     class_name = message_channel.class_name
     clipboard_tasks: set[asyncio.Task[None]] = set()
     clipboard_task_count = 0
@@ -495,7 +547,7 @@ async def loop_stream_messages(message_channel: MessageChannel) -> None:
                     await send_error(message.kind, "Clipboard is busy; try again.")
 
             case MessageKind.CEDE_CONTROL:
-                vnc_channel = get_vnc_channel(message_channel.client_id)
+                vnc_channel = get_vnc_channel(message_channel.channel_key)
 
                 if not vnc_channel:
                     LOG.info(
@@ -667,7 +719,7 @@ async def loop_stream_messages(message_channel: MessageChannel) -> None:
 
             case MessageKind.TAKE_CONTROL:
                 LOG.info(f"{class_name} processing take-control message.", **message_channel.identity)
-                vnc_channel = get_vnc_channel(message_channel.client_id)
+                vnc_channel = get_vnc_channel(message_channel.channel_key)
 
                 if not vnc_channel:
                     LOG.warning(
@@ -727,18 +779,24 @@ async def loop_stream_messages(message_channel: MessageChannel) -> None:
         # polling, and keeps sending while frontend_to_backend awaits a slow
         # command handler (no head-of-line blocking).
         while message_channel.is_open:
-            message = await message_channel.out_queue.get()
+            data = await message_channel.out_queue.get()
 
             if message_channel.websocket.client_state != WebSocketState.CONNECTED:
                 return
 
-            # Clipboard frames are enqueued as pre-built dicts; everything else is
-            # a MessageOut that needs serializing (NaN-sanitized) first.
-            data = message if isinstance(message, dict) else message_to_dict(message)
-
             try:
-                await message_channel.websocket.send_json(data)
+                # Not asyncio.wait_for: on Python 3.11 it swallows teardown's cancel
+                # when the send finishes at the same moment.
+                async with asyncio.timeout(OUTBOUND_SEND_TIMEOUT_SECONDS):
+                    await message_channel.websocket.send_json(data)
             except WebSocketDisconnect:
+                return
+            except TimeoutError:
+                LOG.warning(
+                    f"{class_name} send did not complete in time; closing message stream.",
+                    timeout_seconds=OUTBOUND_SEND_TIMEOUT_SECONDS,
+                    **message_channel.identity,
+                )
                 return
             except Exception:
                 # The try only wraps the socket write, so a failure here means the
@@ -747,14 +805,23 @@ async def loop_stream_messages(message_channel: MessageChannel) -> None:
                 LOG.exception("MessageChannel: failed to send data.")
                 return
 
+    async def outbound_overflow() -> None:
+        await message_channel.out_queue.overflowed.wait()
+        LOG.warning(
+            f"{class_name} outbound queue exceeded its byte budget; closing message stream.",
+            max_bytes=MAX_OUTBOUND_QUEUE_BYTES,
+            **message_channel.identity,
+        )
+
     loops = [
         asyncio.create_task(frontend_to_backend()),
         asyncio.create_task(backend_to_frontend()),
+        asyncio.create_task(outbound_overflow()),
     ]
 
     try:
         # FIRST_COMPLETED (not collect's FIRST_EXCEPTION): a clean return from
-        # either side must also tear down its sibling, which otherwise blocks
+        # any loop must also tear down its siblings, which otherwise block
         # forever on receive_json()/out_queue.get().
         done, _ = await asyncio.wait(loops, return_when=asyncio.FIRST_COMPLETED)
         for task in done:
@@ -767,7 +834,7 @@ async def loop_stream_messages(message_channel: MessageChannel) -> None:
     except Exception:
         LOG.exception(f"{class_name} An exception occurred in loop message channel stream.", **message_channel.identity)
     finally:
-        # Cancel both loops on every exit path — including when loop_stream_messages
+        # Cancel every loop on every exit path — including when loop_stream_messages
         # is itself cancelled mid-wait (collect() cancels it when the sibling verify
         # loop raises). asyncio.wait does NOT cancel the tasks it awaits, so without
         # this backend_to_frontend would be stranded on out_queue.get() forever.

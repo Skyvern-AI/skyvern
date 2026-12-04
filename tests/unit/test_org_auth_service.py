@@ -1400,11 +1400,11 @@ async def test_basic_auth_header_does_not_shadow_a_valid_api_key(monkeypatch: py
 
 
 def test_bearer_scheme_is_matched_case_insensitively() -> None:
-    assert org_auth_service._extract_bearer_token("bearer token-canary") == "token-canary"
-    assert org_auth_service._extract_bearer_token("BEARER token-canary") == "token-canary"
-    assert org_auth_service._extract_bearer_token("Basic token-canary") is None
-    assert org_auth_service._extract_bearer_token("token-canary") is None
-    assert org_auth_service._extract_bearer_token("Bearer ") is None
+    assert org_auth_service.extract_bearer_token("bearer token-canary") == "token-canary"
+    assert org_auth_service.extract_bearer_token("BEARER token-canary") == "token-canary"
+    assert org_auth_service.extract_bearer_token("Basic token-canary") is None
+    assert org_auth_service.extract_bearer_token("token-canary") is None
+    assert org_auth_service.extract_bearer_token("Bearer ") is None
 
 
 _PRINCIPAL_FIELDS = ("auth_kind", "user_id", "org_role", "org_role_claim", "token_has_organization_claim")

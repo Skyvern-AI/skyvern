@@ -5,11 +5,11 @@ import { integrationLogo } from "@/components/icons/integrationLogos";
 import { useIntegrationCatalogQuery } from "@/hooks/useIntegrationCatalogQuery";
 import { useWorkflowPermanentId } from "@/routes/workflows/WorkflowPermanentIdContext";
 import type { AppNode } from "@/routes/workflows/editor/nodes";
-import { outputRowsForKey } from "@/routes/workflows/editor/nodes/mappedOutputRows";
 import {
-  isIntegrationActionNode,
-  type IntegrationCatalogEntryWithActions,
-} from "@/routes/workflows/editor/nodes/IntegrationActionNode/types";
+  catalogActionForNode,
+  outputRowsForKey,
+} from "@/routes/workflows/editor/nodes/mappedOutputRows";
+import { type IntegrationCatalogEntryWithActions } from "@/routes/workflows/editor/nodes/IntegrationActionNode/types";
 import { getOutputParameterKey } from "@/routes/workflows/editor/workflowEditorUtils";
 import { usePageSlots, type WorkflowInputFields } from "@/store/PageSlots";
 import { cn } from "@/util/utils";
@@ -88,20 +88,22 @@ function ResolvedChip({
   }
   const node = nodes.find(
     (item) =>
-      isIntegrationActionNode(item) &&
+      item.type !== "start" &&
+      item.type !== "nodeAdder" &&
       getOutputParameterKey(item.data.label) === source,
   );
   const row =
     node &&
     outputRowsForKey(source, node, catalog).find((item) => item.key === path);
-  const entry =
-    node && isIntegrationActionNode(node)
-      ? catalog?.find((item) => item.id === node.data.integrationId)
-      : undefined;
+  const entry = catalogActionForNode(node, catalog)?.entry;
   return (
     <ValueChip
       name={
-        node && row && row.key !== row.label
+        node &&
+        node.type !== "start" &&
+        node.type !== "nodeAdder" &&
+        row &&
+        row.key !== row.label
           ? `${node.data.label} › ${row.label}`
           : displayName(path)
       }
@@ -136,6 +138,7 @@ export function MappedValueField({
   onClear: () => void;
 }) {
   const requiredDescriptionId = useId();
+  const valueDescriptionId = useId();
   const required = fieldProps["aria-required"] ?? fieldProps.required;
   const isRequired = required === true || required === "true";
   const fieldAttributes = Object.fromEntries(
@@ -157,7 +160,11 @@ export function MappedValueField({
       <button
         {...fieldAttributes}
         aria-describedby={
-          [fieldProps["aria-describedby"], isRequired && requiredDescriptionId]
+          [
+            fieldProps["aria-describedby"],
+            valueDescriptionId,
+            isRequired && requiredDescriptionId,
+          ]
             .filter(Boolean)
             .join(" ") || undefined
         }
@@ -167,11 +174,13 @@ export function MappedValueField({
         onClick={onEdit}
         className="min-w-0 text-left"
       >
-        <WithInputFields>
-          {(inputs) => (
-            <ResolvedChip path={path} value={value} inputs={inputs} />
-          )}
-        </WithInputFields>
+        <span id={valueDescriptionId}>
+          <WithInputFields>
+            {(inputs) => (
+              <ResolvedChip path={path} value={value} inputs={inputs} />
+            )}
+          </WithInputFields>
+        </span>
       </button>
       {isRequired && (
         <span id={requiredDescriptionId} className="sr-only">

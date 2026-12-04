@@ -1,4 +1,6 @@
 import { useActiveOrgId } from "@/store/ActiveOrgContext";
+import { useFeatureFlag } from "@/hooks/useFeatureFlag";
+import { WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG } from "@/util/featureFlags";
 import { useReactFlow } from "@xyflow/react";
 import { useCallback } from "react";
 
@@ -18,6 +20,7 @@ import {
 } from "@/store/WorkflowYamlEditorStore";
 import { getWorkflowErrors } from "../workflowEditorUtils";
 import type { AppNode } from "../nodes";
+import { useRequiredAttemptStore } from "../nodes/useRequiredAttemptStore";
 
 export class SaveFailedError extends Error {
   constructor() {
@@ -29,9 +32,12 @@ export class SaveFailedError extends Error {
 export function useSaveWorkflow(): () => Promise<void> {
   const reactFlow = useReactFlow<AppNode>();
   const activeOrgId = useActiveOrgId();
+  const integrationUpdatesEnabled =
+    useFeatureFlag(WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG) === true;
   const saveWorkflow = useWorkflowSave({ status: "published" });
 
   return useCallback(async () => {
+    useRequiredAttemptStore.getState().attempt();
     const changes = useWorkflowHasChangesStore.getState();
     const codeCacheDeletionApproved = changes.saidOkToCodeCacheDeletion;
     changes.setSaidOkToCodeCacheDeletion(false);
@@ -55,7 +61,11 @@ export function useSaveWorkflow(): () => Promise<void> {
     useWorkflowYamlEditorStore.getState().flushDraft?.();
     flushBufferedEditorEdits();
     const nodes = reactFlow.getNodes();
-    const errors = getWorkflowErrors(nodes, activeOrgId);
+    const errors = getWorkflowErrors(
+      nodes,
+      activeOrgId,
+      integrationUpdatesEnabled,
+    );
     if (errors.length > 0) {
       toast({
         title: "Encountered error while trying to save workflow:",
@@ -72,7 +82,7 @@ export function useSaveWorkflow(): () => Promise<void> {
     }
 
     await saveWorkflow.mutateAsync({ codeCacheDeletionApproved });
-  }, [activeOrgId, reactFlow, saveWorkflow]);
+  }, [activeOrgId, integrationUpdatesEnabled, reactFlow, saveWorkflow]);
 }
 
 export async function confirmCodeCacheDeletion(

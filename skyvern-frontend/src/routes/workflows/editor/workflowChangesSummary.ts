@@ -128,8 +128,34 @@ function loopChildren(block: BlockYAML): Array<BlockYAML> {
   return Array.isArray(children) ? children : [];
 }
 
-function blockNoun(blockType: string): string {
-  return blockType.split("_").join(" ");
+function providerNoun(
+  block: BlockYAML,
+  emailProviderBlocks: boolean,
+): string | null {
+  if (
+    emailProviderBlocks &&
+    block.block_type === "email_inbox" &&
+    !block.organize_action &&
+    block.credential_source !== "nango"
+  ) {
+    return `${block.email_client === "outlook" ? "Outlook" : "Gmail"}: Read inbox`;
+  }
+  if (
+    emailProviderBlocks &&
+    block.block_type === "send_email" &&
+    block.transport === "gmail" &&
+    block.credential_source !== "nango"
+  ) {
+    return "Gmail: Send email";
+  }
+  return null;
+}
+
+function blockNoun(block: BlockYAML, emailProviderBlocks: boolean): string {
+  return (
+    providerNoun(block, emailProviderBlocks) ??
+    block.block_type.split("_").join(" ")
+  );
 }
 
 // Diff one nesting level, recursing into matched/renamed loop containers. Labels
@@ -140,6 +166,7 @@ function blockNoun(blockType: string): string {
 export function summarizeBlockChanges(
   baseline: Array<BlockYAML>,
   draft: Array<BlockYAML>,
+  emailProviderBlocks = false,
 ): Array<string> {
   const baseByLabel = new Map(baseline.map((b) => [b.label, b] as const));
   const draftByLabel = new Map(draft.map((b) => [b.label, b] as const));
@@ -155,12 +182,16 @@ export function summarizeBlockChanges(
       continue;
     }
     if (ownFingerprint(baseBlock) !== ownFingerprint(draftBlock)) {
-      edited.push(`Edited block "${draftBlock.label}"`);
+      const provider = providerNoun(draftBlock, emailProviderBlocks);
+      edited.push(
+        `Edited ${provider ? `${provider} block` : "block"} "${draftBlock.label}"`,
+      );
     }
     childChanges.push(
       ...summarizeBlockChanges(
         loopChildren(baseBlock),
         loopChildren(draftBlock),
+        emailProviderBlocks,
       ),
     );
   }
@@ -185,14 +216,22 @@ export function summarizeBlockChanges(
     const match = matchIdx >= 0 ? addedBlocks[matchIdx] : undefined;
     if (match) {
       takenAdded.add(matchIdx);
-      renamed.push(`Renamed block "${rem.label}" to "${match.label}"`);
+      const provider = providerNoun(match, emailProviderBlocks);
+      renamed.push(
+        `Renamed ${provider ? `${provider} block` : "block"} "${rem.label}" to "${match.label}"`,
+      );
     } else {
-      removedLines.push(`Removed block "${rem.label}"`);
+      const provider = providerNoun(rem, emailProviderBlocks);
+      removedLines.push(
+        `Removed ${provider ? `${provider} block` : "block"} "${rem.label}"`,
+      );
     }
   }
   const addedLines = addedBlocks
     .filter((_, idx) => !takenAdded.has(idx))
-    .map((a) => `Added ${blockNoun(a.block_type)} block "${a.label}"`);
+    .map(
+      (a) => `Added ${blockNoun(a, emailProviderBlocks)} block "${a.label}"`,
+    );
 
   return [
     ...addedLines,
@@ -398,6 +437,7 @@ export function isDraftDirty(
 export function summarizeWorkflowChanges(
   saveData: WorkflowSaveData,
   snapshot: WorkflowSnapshot | null,
+  emailProviderBlocks = false,
 ): Array<string> {
   if (!snapshot) {
     return [];
@@ -410,7 +450,13 @@ export function summarizeWorkflowChanges(
   if ((draft.description || null) !== (snapshot.description || null)) {
     changes.push("Description");
   }
-  changes.push(...summarizeBlockChanges(snapshot.blocks, draft.blocks));
+  changes.push(
+    ...summarizeBlockChanges(
+      snapshot.blocks,
+      draft.blocks,
+      emailProviderBlocks,
+    ),
+  );
   changes.push(
     ...summarizeParameterChanges(
       snapshot.parameters as Array<ParameterLike>,

@@ -15,12 +15,21 @@ from pydantic import (
     SerializerFunctionWrapHandler,
     field_serializer,
     field_validator,
+    model_validator,
 )
 
 from skyvern.forge import app
+from skyvern.forge.sdk.ember.connected_accounts import request_user_id
 from skyvern.forge.sdk.ember.human_input_wait import pause_human_input
 from skyvern.forge.sdk.ember.secret_scrub import scrub_secrets_from_text
+from skyvern.forge.sdk.integrations.connected_accounts import (
+    IncompleteConnectionRead,
+    OrgConnection,
+    org_connections,
+)
 from skyvern.forge.sdk.schemas.credentials import CredentialType
+from skyvern.forge.sdk.schemas.ember_turn_outcome import ConnectedAccountChoice
+from skyvern.forge.sdk.schemas.google_oauth import STATE_ACTIVE
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRunStatus
 from skyvern.schemas.workflow_run_groups import WorkflowRunGroupItemOutcome
 from skyvern.utils.contained_effects import contained_effect
@@ -28,6 +37,7 @@ from skyvern.utils.raw_secret_redaction import redact_raw_secrets_for_prompt
 
 if TYPE_CHECKING:
     from skyvern.forge.sdk.ember.context import EmberContext
+    from skyvern.forge.sdk.ember.request_policy import RequestPolicy
 
 LOG = structlog.get_logger()
 
@@ -44,6 +54,14 @@ class QuestionChoiceInput(BaseModel):
         default=None,
         description="Set when this choice cannot be acted on without more detail (e.g. 'Which restaurant?').",
     )
+    connection_id: str | None = Field(
+        default=None,
+        description=(
+            "Set only when picking this choice means using that connected Google account (its id from "
+            "list_integrations); the pick then approves it. Leave it unset on a choice that declines, skips or means "
+            "anything else."
+        ),
+    )
 
     @field_validator("detail_prompt")
     @classmethod
@@ -56,6 +74,19 @@ class QuestionInput(BaseModel):
 
     prompt: str = Field(min_length=1)
     choices: list[QuestionChoiceInput] = Field(default_factory=list)
+    account_provider: Literal["google"] | None = Field(
+        default=None,
+        description=(
+            "Set to ask the user to pick one of the organization's connected accounts of this provider. The server "
+            "lists the accounts, so give no `choices`."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _account_part_has_no_choices(self) -> QuestionInput:
+        if self.account_provider is not None and self.choices:
+            raise ValueError("An account part takes no choices; the server lists the accounts")
+        return self
 
     # Strict tool schemas are not enforced on every LiteLLM provider, so a bare label still parses.
     @field_validator("choices", mode="before")
@@ -77,12 +108,20 @@ class QuestionChoice(BaseModel):
     text: str
     recommended: bool = Field(default=False, exclude_if=lambda recommended: not recommended)
     detail_prompt: str | None = Field(default=None, exclude_if=lambda prompt: prompt is None)
+    # The server-read account a marked choice approves; the tray shows it beside the choice text.
+    account: ConnectedAccountChoice | None = Field(default=None, exclude_if=lambda account: account is None)
 
 
 class QuestionPart(BaseModel):
     part_id: str
     prompt: str
     choices: list[QuestionChoice] = Field(default_factory=list)
+    account_provider: Literal["google"] | None = Field(default=None, exclude_if=lambda provider: provider is None)
+    # Server-read rows; an answer picks one by putting its connection_id in choice_id.
+    account_choices: list[ConnectedAccountChoice] = Field(default_factory=list, exclude_if=lambda choices: not choices)
+
+    def account_choice(self, connection_id: str | None) -> ConnectedAccountChoice | None:
+        return next((choice for choice in self.account_choices if choice.connection_id == connection_id), None)
 
 
 class QuestionAnswer(BaseModel):
@@ -354,6 +393,37 @@ class QuestionInteraction(BaseModel):
             return self.skill_write_review.decision
         return self.account_group_cancel.decision if self.account_group_cancel is not None else None
 
+    def _picked(self) -> list[tuple[QuestionPart, str]]:
+        if self.status != "resolved" or self.response is None or self.response.skipped:
+            return []
+        parts = {part.part_id: part for part in self.parts}
+        return [
+            (parts[answer.part_id], answer.choice_id)
+            for answer in self.response.answers
+            if answer.part_id in parts and answer.choice_id is not None
+        ]
+
+    def account_picks(self) -> list[str]:
+        return [
+            account.connection_id
+            for part, choice_id in self._picked()
+            if (account := part.account_choice(choice_id)) is not None
+        ]
+
+    def picked_choice_connection_ids(self) -> list[str]:
+        return [
+            choice.account.connection_id
+            for part, choice_id in self._picked()
+            for choice in part.choices
+            if choice.choice_id == choice_id and choice.account is not None
+        ]
+
+    def typed_texts(self) -> list[str]:
+        if self.status != "resolved" or self.response is None or self.response.skipped:
+            return []
+        typed = [answer.text for answer in self.response.answers if answer.text]
+        return [*typed, *([self.response.text] if self.response.text else [])]
+
     def tool_result(self) -> dict[str, Any]:
         if self.status != "resolved" or self.response is None:
             raise ValueError("Question has no accepted response")
@@ -443,6 +513,18 @@ class QuestionInteraction(BaseModel):
         parts = []
         for part in self.parts:
             answer = answers.get(part.part_id)
+            if part.account_provider is not None:
+                account = part.account_choice(answer.choice_id) if answer is not None else None
+                parts.append(
+                    {
+                        "part_id": part.part_id,
+                        "prompt": part.prompt,
+                        "status": "answered" if answer is not None else "unanswered",
+                        "choice": account.model_dump(exclude={"state"}) if account is not None else None,
+                        "text": answer.text if answer is not None else None,
+                    }
+                )
+                continue
             choice = next(
                 (choice for choice in part.choices if answer is not None and choice.choice_id == answer.choice_id),
                 None,
@@ -494,6 +576,8 @@ def create_question_interaction(
     turn_id: str,
     tool_call_id: str,
     ctx: EmberContext | None = None,
+    account_choices: list[ConnectedAccountChoice] | None = None,
+    marked_accounts: dict[str, ConnectedAccountChoice] | None = None,
 ) -> QuestionInteraction:
     def safe_text(text: str) -> str:
         if ctx is not None:
@@ -508,6 +592,7 @@ def create_question_interaction(
                 text=safe_text(choice.text),
                 recommended=choice is lead,
                 detail_prompt=safe_text(choice.detail_prompt) if choice.detail_prompt else None,
+                account=(marked_accounts or {}).get(choice.connection_id) if choice.connection_id else None,
             )
             for choice in sorted(part.choices, key=lambda choice: choice is not lead)
         ]
@@ -517,7 +602,13 @@ def create_question_interaction(
         turn_id=turn_id,
         tool_call_id=tool_call_id,
         parts=[
-            QuestionPart(part_id=uuid4().hex, prompt=safe_text(part.prompt), choices=choices(part))
+            QuestionPart(
+                part_id=uuid4().hex,
+                prompt=safe_text(part.prompt),
+                choices=choices(part),
+                account_provider=part.account_provider,
+                account_choices=list(account_choices or []) if part.account_provider is not None else [],
+            )
             for part in arguments.parts
         ],
     )
@@ -598,7 +689,10 @@ def resolve_question_response(
         if answer.part_id in answered:
             raise ValueError("A response contains a duplicate part")
         answered.add(answer.part_id)
-        if answer.choice_id is not None and answer.choice_id not in {choice.choice_id for choice in part.choices}:
+        offered = {choice.choice_id for choice in part.choices} | {
+            choice.connection_id for choice in part.account_choices if choice.state == STATE_ACTIVE
+        }
+        if answer.choice_id is not None and answer.choice_id not in offered:
             raise ValueError("Unknown choice for this part")
         if answer.choice_id is None and answer.text is None:
             raise ValueError("An answer requires a choice or text")
@@ -695,7 +789,7 @@ def fail_unrecorded_credential_deletion(interaction: QuestionInteraction) -> Que
 async def wait_for_interaction(ctx: EmberContext, interaction: QuestionInteraction) -> QuestionInteraction:
     """Show one recorded interaction and return it once the user's response is accepted."""
     if ctx.workflow_copilot_chat_id is None or ctx.stream is None:
-        raise ValueError("A Copilot question requires an active Copilot chat")
+        raise ValueError("An Ember question requires an active Ember chat")
     repo = app.DATABASE.workflow_params
     chat_id = ctx.workflow_copilot_chat_id
     with pause_human_input(ctx, "question"):
@@ -743,12 +837,105 @@ async def wait_for_interaction(ctx: EmberContext, interaction: QuestionInteracti
                     cleanup.cancel()
 
 
+async def _google_account_rows(organization_id: str) -> list[OrgConnection] | None:
+    """The org's Google rows, or None when they could not be read."""
+    try:
+        connections = await org_connections(organization_id, request_user_id(organization_id))
+    except IncompleteConnectionRead as incomplete:
+        if "google" in incomplete.failed:
+            return None
+        connections = incomplete.connections
+    except Exception:
+        LOG.warning("ember_question_account_part_lookup_failed", organization_id=organization_id, exc_info=True)
+        return None
+    return [connection for connection in connections if connection.provider == "google"]
+
+
+async def approve_account_picks(
+    policy: RequestPolicy, organization_id: str, interaction: QuestionInteraction
+) -> list[dict[str, str]]:
+    """Approve each account-part pick and marked choice that is still an active Google row, before any dispatch in this
+    turn reads the approved set, and return the picks left unapproved. Typed text is the user's words for this turn
+    only, like a chat message."""
+    picks = [(connection_id, "account_part") for connection_id in interaction.account_picks()]
+    picks += [(connection_id, "marked_choice") for connection_id in interaction.picked_choice_connection_ids()]
+    if not picks:
+        return []
+    rows = await _google_account_rows(organization_id)
+    active = set() if rows is None else {connection.id for connection in rows if connection.active}
+    unapproved: list[dict[str, str]] = []
+    for connection_id, source in picks:
+        if connection_id not in active:
+            reason = "accounts_unreadable" if rows is None else "account_not_active"
+            unapproved.append({"connection_id": connection_id, "reason": reason})
+            continue
+        policy.approve_connection_pick(connection_id)
+        LOG.info(
+            "ember_question_account_pick_approved",
+            connection_id=connection_id,
+            interaction_id=interaction.interaction_id,
+            source=source,
+        )
+    return unapproved
+
+
 async def ask_user(ctx: EmberContext, arguments: AskUserArguments, tool_call_id: str) -> dict[str, Any]:
     """Display one tool request and deliver its recorded response to this same invocation."""
-    interaction = create_question_interaction(arguments, turn_id=ctx.turn_id, tool_call_id=tool_call_id, ctx=ctx)
+    has_account_part = any(part.account_provider is not None for part in arguments.parts)
+    marked_ids = {
+        choice.connection_id for part in arguments.parts for choice in part.choices if choice.connection_id is not None
+    }
+    rows: list[OrgConnection] = []
+    if has_account_part or marked_ids:
+        if not ctx.client_supports_account_question_part:
+            # An older client shows only the choice text, so the user could not see which account a pick approves.
+            return {"ok": False, "status": "unsupported", "error": "This chat's client cannot display accounts."}
+        # Only org-wide Google rows: the resolved question is shared chat history, and Microsoft and Connected Gmail
+        # rows belong to one user.
+        google_rows = await _google_account_rows(ctx.organization_id)
+        if google_rows is None:
+            return {"ok": False, "status": "lookup_failed", "error": "The connected Google accounts could not be read."}
+        rows = google_rows
+    account_choices: list[ConnectedAccountChoice] = []
+    if has_account_part:
+        if not any(connection.active for connection in rows):
+            return {
+                "ok": False,
+                "status": "no_active_account",
+                "error": (
+                    "The organization has no active connected Google account. request_connection offers to connect one."
+                ),
+            }
+        account_choices = [connection.choice() for connection in rows]
+    marked_accounts = {
+        connection.id: connection.choice() for connection in rows if connection.active and connection.id in marked_ids
+    }
+    if unknown := sorted(marked_ids - marked_accounts.keys()):
+        return {
+            "ok": False,
+            "status": "unknown_account",
+            "error": (
+                f"Not an active connected Google account: {', '.join(unknown)}. A choice can mark only an active "
+                "Google account; a name the user types in the answer counts for this turn only, like a chat "
+                "message."
+            ),
+        }
+    interaction = create_question_interaction(
+        arguments,
+        turn_id=ctx.turn_id,
+        tool_call_id=tool_call_id,
+        ctx=ctx,
+        account_choices=account_choices,
+        marked_accounts=marked_accounts,
+    )
     recorded = await wait_for_interaction(ctx, interaction)
+    unapproved: list[dict[str, str]] = []
     if ctx.request_policy is not None:
-        ctx.request_policy.project_question_response_sites(recorded)
+        ctx.request_policy.project_question_response(recorded)
+        unapproved = await approve_account_picks(ctx.request_policy, ctx.organization_id, recorded)
     if recorded.response is not None and not recorded.response.skipped:
         ctx.credential_recovery_armed = True
-    return recorded.tool_result()
+    result = recorded.tool_result()
+    if unapproved:
+        result["accounts_not_approved"] = unapproved
+    return result
