@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import gc
 import io
 import logging
 import os
@@ -7685,6 +7686,19 @@ def _forced_observed_failure_status(status: int | None) -> Iterator[None]:
         yield
 
 
+@contextlib.contextmanager
+def _no_collection_pauses() -> Iterator[None]:
+    # A full collection late in a CI shard pauses the loop for 0.4-0.6 s, which spends the click's whole 300 ms
+    # deadline before the delayed response can arrive.
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if was_enabled:
+            gc.enable()
+
+
 async def _run_download_click_to_not_triggered(
     tmp_path: Path, *, forced_status: int | None
 ) -> tuple[list, ClickAction]:
@@ -7963,6 +7977,7 @@ async def test_download_503_attribution_flows_from_capture_to_block_orchestratio
         patch("skyvern.webeye.actions.handler.app", handler_app),
         patch("skyvern.webeye.actions.handler.validate_fetch_url", side_effect=lambda href: href),
         patch("skyvern.webeye.utils.dom.validate_fetch_url", side_effect=lambda href: href),
+        _no_collection_pauses(),
     ):
         action_results = await ActionHandler.handle_action(
             scraped_page=scraped_page,
