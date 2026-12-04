@@ -167,17 +167,31 @@ async def test_a_connected_gmail_id_in_credential_id_names_the_field_that_can_us
     assert "connection_id" in (misplaced.failure_reason or "")
     assert "Reconnect the Gmail account" in (unknown.failure_reason or "")
 
-    # A native account must be refused before reading or changing any mail.
     accessed: list[str] = []
 
     async def read(*args: Any, **kwargs: Any) -> None:
         accessed.append("read")
 
     monkeypatch.setattr(app.AGENT_FUNCTION, "get_google_workspace_credentials", read)
+    monkeypatch.setattr(app.AGENT_FUNCTION, "google_gmail_organize_available", AsyncMock(return_value=True))
     result = await _execute_block_for_test(_make_block(organize_action="archive"))
     assert not result.success
-    assert "Connected Gmail account" in (result.failure_reason or "")
-    assert "Nothing was changed" in (result.failure_reason or "")
+    assert result.output_parameter_value["code"] == "integration_unavailable"
+    assert accessed == []
+
+    monkeypatch.setattr(app.AGENT_FUNCTION, "google_gmail_organize_available", AsyncMock(return_value=False))
+    unavailable_oss = await _execute_block_for_test(_make_block(organize_action="archive"))
+    assert not unavailable_oss.success and "not available in this deployment" in (unavailable_oss.failure_reason or "")
+    assert accessed == []
+
+    monkeypatch.setattr(_FakeContextForTest, "get_gmail_hop_refusal", lambda *_: "organize_scope_required")
+    missing_scope = await _execute_block_for_test(_make_block(organize_action="archive"))
+    assert not missing_scope.success and "allow email organization" in (missing_scope.failure_reason or "")
+    assert accessed == []
+
+    monkeypatch.setattr(_FakeContextForTest, "get_gmail_hop_refusal", lambda *_: "organize_unavailable")
+    unavailable = await _execute_block_for_test(_make_block(organize_action="archive"))
+    assert not unavailable.success and "not available in this deployment" in (unavailable.failure_reason or "")
     assert accessed == []
 
     monkeypatch.setattr(_FakeContextForTest, "get_gmail_hop_refusal", lambda *_: "run_not_supported")

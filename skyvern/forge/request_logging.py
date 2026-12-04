@@ -50,6 +50,9 @@ _SENSITIVE_ENDPOINTS = {
     "POST /api/v1/internal/gmail/organize",
     "POST /api/v1/internal/gmail/send",
     "POST /api/v1/internal/gmail/attachment",
+    "POST /api/v1/internal/gmail/native/inbox",
+    "POST /api/v1/internal/gmail/native/organize",
+    "POST /api/v1/internal/gmail/native/attachment",
     "POST /api/v1/internal/gmail/trigger-read",
     "POST /api/v1/internal/gmail/login-code",
     # Agent reports can contain credentials before route redaction.
@@ -88,6 +91,7 @@ _SENSITIVE_ENDPOINTS = {
     "POST /v1/organizations/rbac/invitations",
     "POST /api/v1/organizations/rbac/invitations",
     "POST /api/v1/internal/gmail/capability",
+    "POST /api/v1/internal/gmail/native/capability",
     "POST /api/v1/internal/gmail/trigger-capability",
     "POST /api/v1/internal/drive/get",
     "POST /api/v1/internal/drive/list",
@@ -174,7 +178,9 @@ _RUN_PAYLOAD_ROOT = object()
 _STRIPE_WEBHOOK_ENDPOINT = "POST /api/v1/stripe_webhook"
 _ROUTE_OWNED_REQUEST_BODY_ENDPOINT_PATTERNS = (
     re.compile(r"^POST /(?:api/)?v1/email/(?:inbound/[^/]+|sns-inbound)$"),
-    re.compile(r"^POST /api/v1/internal/gmail/(?:inbox|attachment|send|organize|trigger-read)$"),
+    re.compile(
+        r"^POST /api/v1/internal/gmail/(?:inbox|attachment|send|organize|trigger-read|native/(?:inbox|attachment|organize))$"
+    ),
     re.compile(r"^POST /api/v1/(?:clerk-webhook|email/(?:resend-webhook|unsubscribe))$"),
     re.compile(r"^POST /v1/browser_sessions/[^/]+/action_logs$"),
     re.compile(r"^[^ ]+ /api/v1/skyplane/(?!authority/(?:file-delivery|result-delivery)$).+$"),
@@ -182,7 +188,9 @@ _ROUTE_OWNED_REQUEST_BODY_ENDPOINT_PATTERNS = (
 )
 _MULTIPART_REQUEST_BODY_ENDPOINTS = frozenset({"POST /v1/recipes/seo/backlinks"})
 # Binary bodies streamed on purpose; buffering them for the log would hold a whole file in memory.
-_STREAMING_RESPONSE_ENDPOINTS = frozenset({"POST /api/v1/internal/gmail/attachment"})
+_STREAMING_RESPONSE_ENDPOINTS = frozenset(
+    {"POST /api/v1/internal/gmail/attachment", "POST /api/v1/internal/gmail/native/attachment"}
+)
 _STREAMING_RESPONSE_ENDPOINTS = _STREAMING_RESPONSE_ENDPOINTS.union({"POST /api/v1/internal/drive/download"})
 _MAX_BODY_LENGTH = 1000
 _READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})

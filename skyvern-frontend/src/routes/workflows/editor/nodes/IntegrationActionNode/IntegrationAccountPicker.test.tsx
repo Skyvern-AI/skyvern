@@ -16,6 +16,8 @@ import { ActiveOrgContext } from "@/store/ActiveOrgContext";
 import { useWorkflowYamlEditorStore } from "@/store/WorkflowYamlEditorStore";
 import { useToast } from "@/components/ui/use-toast";
 
+const organizeState = vi.hoisted(() => ({ enabled: true, fit: "no" }));
+
 Element.prototype.scrollIntoView = () => {};
 
 const googleQuery = vi.hoisted(() => ({
@@ -82,7 +84,11 @@ vi.mock("@/hooks/useGoogleOAuthCredentials", async (importOriginal) => ({
         state: "active",
         credential_name: "Work",
         scopes_granted: googleQuery.scopes,
-        action_fit: { "gmail.send_email": "no" },
+        gmail_organize_available: organizeState.enabled,
+        action_fit: {
+          "gmail.send_email": "no",
+          "gmail.archive_email": organizeState.fit,
+        },
       },
     ],
     isLoading: false,
@@ -159,6 +165,82 @@ describe("integration account picker", () => {
       ),
     ).toBeTruthy();
     native.unmount();
+    const organize = render(
+      <IntegrationAccountPicker
+        nodeId="n1"
+        entry={{
+          id: "gmail",
+          name: "Gmail",
+          status: "live",
+          oauthProvider: "google",
+        }}
+        actionKey="gmail.archive_email"
+        value="goc_1"
+        onChange={() => {}}
+      />,
+    );
+    expect(
+      screen.getByText(
+        "Reconnect this Gmail account and allow email organization on Integrations.",
+      ),
+    ).toBeTruthy();
+    organize.unmount();
+    organizeState.enabled = false;
+    organizeState.fit = "yes";
+    const settingOff = render(
+      <IntegrationAccountPicker
+        nodeId="n1"
+        entry={{
+          id: "gmail",
+          name: "Gmail",
+          status: "live",
+          oauthProvider: "google",
+        }}
+        actionKey="gmail.archive_email"
+        value="goc_1"
+        onChange={() => {}}
+      />,
+    );
+    expect(
+      screen.getByText(
+        "Gmail organization is unavailable for Google accounts.",
+      ),
+    ).toBeTruthy();
+    fireEvent.click(screen.getByRole("combobox", { name: "Gmail account" }));
+    expect(
+      screen
+        .getByRole("option", { name: /Work/ })
+        .getAttribute("data-disabled"),
+    ).not.toBeNull();
+    settingOff.unmount();
+    organizeState.enabled = true;
+    const settingOn = render(
+      <IntegrationAccountPicker
+        nodeId="n1"
+        entry={{
+          id: "gmail",
+          name: "Gmail",
+          status: "live",
+          oauthProvider: "google",
+        }}
+        actionKey="gmail.archive_email"
+        value="goc_1"
+        onChange={() => {}}
+      />,
+    );
+    expect(
+      screen.queryByText(
+        "Gmail organization is unavailable for Google accounts.",
+      ),
+    ).toBeNull();
+    fireEvent.click(screen.getByRole("combobox", { name: "Gmail account" }));
+    expect(
+      screen
+        .getByRole("option", { name: /Work/ })
+        .getAttribute("data-disabled"),
+    ).toBeNull();
+    settingOn.unmount();
+    organizeState.fit = "no";
 
     googleQuery.isFetching = true;
     const legacyMissing = render(

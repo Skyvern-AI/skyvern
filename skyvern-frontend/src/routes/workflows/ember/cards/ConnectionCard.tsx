@@ -48,6 +48,7 @@ const GOOGLE_SCOPE_PROFILES: readonly GoogleOAuthScopeProfile[] = [
   "google_drive",
   "gmail_send",
   "gmail_read_send",
+  "gmail_organize",
 ];
 
 const POPUP_POLL_MS = 500;

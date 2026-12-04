@@ -1192,6 +1192,9 @@ class AgentFunction:
     def report_plaintext_totp_write(self) -> None:
         return None
 
+    async def google_gmail_organize_available(self) -> bool:
+        return False
+
     async def nango_gmail_catalog_available(self, organization_id: str) -> bool:
         return False
 
@@ -1310,6 +1313,8 @@ class AgentFunction:
         max_results: int,
         include_body: bool,
         include_attachments: bool = False,
+        native_organize: bool = False,
+        custody_organize: bool = False,
     ) -> list[dict[str, object]]:
         raise GmailAPIError(status=404, code="integration_unavailable", message="Gmail integration unavailable")
 
@@ -1326,6 +1331,8 @@ class AgentFunction:
         download_grant: str,
         max_bytes: int,
         destination: BinaryIO,
+        native_organize: bool = False,
+        custody_organize: bool = False,
     ) -> int:
         """Stream one attachment of a connected account into destination and return the bytes written."""
         raise GmailAPIError(status=404, code="integration_unavailable", message="Gmail integration unavailable")
@@ -1343,6 +1350,8 @@ class AgentFunction:
         folder: str,
         message_ids: list[str],
         grants: list[str],
+        native_organize: bool = False,
+        custody_organize: bool = False,
     ) -> None:
         """Apply the block's saved organize action to emails its own connected-account listing returned."""
         raise GmailAPIError(status=404, code="integration_unavailable", message="Gmail integration unavailable")
@@ -4673,3 +4682,8 @@ class AgentFunction:
     async def powerbi_native_connections_available(self, organization_id: str) -> bool:
         """Whether this org may connect and query Power BI through its own Microsoft OAuth connection."""
         return integration_is_live("powerbi")
+
+    async def powerbi_identity_reconnect_available(
+        self, *, organization_id: str, owner_user_id: str, credential_id: str, state: str
+    ) -> bool:
+        return False

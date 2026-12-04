@@ -2003,7 +2003,7 @@ class EmailInboxBlockYAML(BlockYAML):
     organize_action: EmailOrganizeAction | None = Field(
         default=None,
         description="Change every matched email: add a label, archive, move to a label, or mark read. Needs a "
-        "Connected Gmail account (credential_source nango).",
+        "Gmail account with permission to organize email.",
     )
     organize_label: str | None = Field(
         default=None,
@@ -2020,8 +2020,6 @@ class EmailInboxBlockYAML(BlockYAML):
             return self
         if self.email_client != "gmail":
             raise ValueError("organize_action is only supported with gmail")
-        if self.credential_source != "nango":
-            raise ValueError("organize_action requires a Connected Gmail account")
         if self.message_id:
             raise ValueError("organize_action does not support message_id")
         if (self.organize_action in ORGANIZE_ACTIONS_WITH_LABEL) != bool(

@@ -185,9 +185,18 @@ async def microsoft_oauth_callback(
         )
     scope_profile = microsoft_oauth_service.scope_profile_from_scopes(context.scopes_requested)
     if scope_profile == microsoft_oauth_service.MICROSOFT_OAUTH_SCOPE_PROFILE_POWERBI_DATASET_READ:
-        if not await app.AGENT_FUNCTION.powerbi_native_connections_available(current_org.organization_id):
-            raise HTTPException(status_code=403, detail="Power BI connections are not currently available")
         current_user_id = _require_powerbi_user(current_org.organization_id, current_user_id)
+        if request.state.startswith(oauth_consent.RECONNECT_STATE_PREFIX):
+            available = await app.AGENT_FUNCTION.powerbi_identity_reconnect_available(
+                organization_id=current_org.organization_id,
+                owner_user_id=current_user_id,
+                credential_id=context.credential_id,
+                state=request.state,
+            )
+        else:
+            available = await app.AGENT_FUNCTION.powerbi_native_connections_available(current_org.organization_id)
+        if not available:
+            raise HTTPException(status_code=403, detail="Power BI connections are not currently available")
         if microsoft_oauth_service.has_required_scopes(context.scopes_requested, ["Mail.Read"]):
             raise HTTPException(
                 status_code=400,

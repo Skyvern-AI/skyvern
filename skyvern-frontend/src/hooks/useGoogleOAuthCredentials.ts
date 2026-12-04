@@ -87,6 +87,7 @@ export function credentialsWithActionFit(
     ...credential,
     action_fit: data.action_fit?.[credential.id],
     connected_by_you: data.connected_by_you?.[credential.id],
+    gmail_organize_available: data.gmail_organize_available === true,
   }));
 }
 

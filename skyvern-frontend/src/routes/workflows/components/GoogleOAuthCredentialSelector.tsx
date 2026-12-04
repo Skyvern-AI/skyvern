@@ -26,6 +26,7 @@ import { stripBidiIsolates } from "@/util/bidiText";
 import {
   GOOGLE_GMAIL_REQUIRED_SCOPES,
   GOOGLE_GMAIL_SEND_REQUIRED_SCOPES,
+  GOOGLE_GMAIL_MODIFY_SCOPE,
 } from "@/util/googleScopes";
 
 type Props = {
@@ -84,10 +85,12 @@ function GoogleOAuthCredentialSelector({
   const [clearedReadAccessNode, setClearedReadAccessNode] = useState<
     string | null
   >(null);
+  const requiresOrganize = requiredScopes.includes(GOOGLE_GMAIL_MODIFY_SCOPE);
   const credentials = allCredentials.filter(
     (credential) =>
       isGoogleOAuthCredentialActive(credential) &&
       hasGoogleOAuthCredentialScopes(credential, requiredScopes) &&
+      (!requiresOrganize || credential.gmail_organize_available === true) &&
       (!gmailSendOnly || credential.gmail_send_ready === true),
   );
 
@@ -127,6 +130,26 @@ function GoogleOAuthCredentialSelector({
   const savedAccount = allCredentials.find(
     (credential) => credential.id === value,
   );
+  const organizeUnavailable =
+    requiresOrganize &&
+    !hasAdditionalSelection &&
+    allCredentials.length > 0 &&
+    !allCredentials.some(
+      (credential) => credential.gmail_organize_available === true,
+    );
+  const savedAccountMissingOrganize =
+    requiresOrganize &&
+    !!savedAccount &&
+    isGoogleOAuthCredentialActive(savedAccount) &&
+    !hasGoogleOAuthCredentialScopes(savedAccount, requiredScopes);
+  const showOrganizeAccessHint =
+    !organizeUnavailable &&
+    (savedAccountMissingOrganize ||
+      (requiresOrganize &&
+        !value &&
+        !hasAdditionalSelection &&
+        !hasCredentials &&
+        allCredentials.some(isGoogleOAuthCredentialActive)));
   const requiresReadAccess = GOOGLE_GMAIL_REQUIRED_SCOPES.some((scope) =>
     requiredScopes.includes(scope),
   );
@@ -258,7 +281,24 @@ function GoogleOAuthCredentialSelector({
         </>
       ) : (
         <>
-          {showReadAccessWarning ? (
+          {organizeUnavailable ? (
+            <p role="alert" className="text-xs text-muted-foreground">
+              Gmail organization is unavailable for Google accounts.
+            </p>
+          ) : showOrganizeAccessHint ? (
+            <p role="alert" className="text-xs text-muted-foreground">
+              Reconnect this Gmail account and allow email organization on{" "}
+              <a
+                href="/integrations"
+                target="_blank"
+                rel="noreferrer"
+                className="underline"
+              >
+                Integrations
+              </a>
+              , or pick another account.
+            </p>
+          ) : showReadAccessWarning ? (
             <p
               role="alert"
               className="rounded-md border border-amber-300 bg-amber-100 px-2 py-1 text-[0.7rem] text-amber-700 dark:border-amber-600/40 dark:bg-amber-900/20 dark:text-amber-200"
@@ -398,7 +438,9 @@ function GoogleOAuthCredentialSelector({
               ) : null}
             </SelectContent>
           </Select>
-          {noUsableAccount ? (
+          {noUsableAccount &&
+          !showOrganizeAccessHint &&
+          !organizeUnavailable ? (
             <p className="text-xs text-muted-foreground">
               {allCredentials.some(isGoogleOAuthCredentialActive)
                 ? "None of your Google accounts has the access this block needs."

@@ -197,13 +197,26 @@ async def _request_connection(
             "ok": True,
             "data": {"status": "not_offered", "integration_status": entry.status, "kind": entry.kind, **unavailable},
         }
-    required_scopes = list(entry.required_scopes or [])
+    native_gmail_organize = (
+        entry.id == "gmail"
+        and action_id in {"label_email", "archive_email", "move_email", "mark_email_read"}
+        and "native" in action_backends
+    )
+    required_scopes = (
+        [google_oauth_service.GOOGLE_GMAIL_MODIFY_SCOPE] if native_gmail_organize else list(entry.required_scopes or [])
+    )
     card: ConnectionCardPayload = {
         "integrationId": entry.id,
         "integrationName": entry.name,
         "provider": entry.oauth_provider,
-        "scopeProfile": entry.oauth_scope_profile,
-        "requiredScopes": list(entry.capability_scopes or required_scopes),
+        "scopeProfile": (
+            google_oauth_service.GOOGLE_OAUTH_SCOPE_PROFILE_GMAIL_ORGANIZE
+            if native_gmail_organize
+            else entry.oauth_scope_profile
+        ),
+        "requiredScopes": required_scopes
+        if native_gmail_organize
+        else list(entry.capability_scopes or required_scopes),
         "reconnectConnectionId": connection_id if reconnect_in_place else None,
         "credentialBackends": sorted(action_backends),
     }

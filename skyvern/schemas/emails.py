@@ -1,8 +1,26 @@
+import base64
+import binascii
+import json
 from enum import StrEnum
 
 from pydantic import BaseModel, Field, field_validator
 
 GMAIL_ORGANIZE_UNCERTAIN_ERROR_CODE = "gmail_organize_uncertain"
+
+
+def is_custody_gmail_organize_capability(token: str | None) -> bool:
+    if not isinstance(token, str) or not token or len(token) > 4096:
+        return False
+    payload, separator, signature = token.partition(".")
+    if not separator or not signature or "." in signature:
+        return False
+    try:
+        decoded = base64.b64decode(payload + "=" * (-len(payload) % 4), altchars=b"-_", validate=True)
+        claims = json.loads(decoded)
+    except (ValueError, binascii.Error, UnicodeDecodeError, RecursionError):
+        return False
+    # This is only a routing hint; the destination verifies the signed capability.
+    return isinstance(claims, dict) and claims.get("purpose") == "gmail_custody_organize"
 
 
 class EmailBodyFormat(StrEnum):
@@ -26,6 +44,7 @@ class GmailHopRefusal(StrEnum):
     owner_unconfirmed = "owner_unconfirmed"
     ember_test_run = "copilot_test_run"
     organize_unavailable = "organize_unavailable"
+    organize_scope_required = "organize_scope_required"
 
 
 # Shared by the inbox and send blocks, which word the rest of their refusal differently.

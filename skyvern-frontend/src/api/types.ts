@@ -429,6 +429,8 @@ export interface GoogleOAuthCredential {
   valid?: boolean | null;
   // Decided by the server: active, send permission granted, and a verified account identity on record.
   gmail_send_ready?: boolean;
+  gmail_organize_upgrade_ready?: boolean;
+  gmail_organize_available?: boolean;
   account_recorded?: boolean;
   is_shared?: boolean;
   can_make_personal?: boolean;
@@ -447,6 +449,7 @@ export interface GoogleOAuthCredentialResponse {
 
 export interface GoogleOAuthCredentialListResponse {
   credentials: GoogleOAuthCredential[];
+  gmail_organize_available?: boolean;
   action_fit?: Record<string, Record<string, "yes" | "no" | "unknown">>;
   connected_by_you?: Record<string, boolean>;
 }
@@ -478,7 +481,8 @@ export type GoogleOAuthScopeProfile =
   | "gmail"
   | "google_drive"
   | "gmail_send"
-  | "gmail_read_send";
+  | "gmail_read_send"
+  | "gmail_organize";
 
 export interface CreateGoogleOAuthAuthorizeRequest {
   redirect_uri: string;

@@ -107,7 +107,7 @@ it.each([
 
     await waitFor(() => expect(getMock).toHaveBeenCalledWith(listPath));
     await waitFor(() =>
-      expect(result.current.credentials).toEqual([
+      expect(result.current.credentials).toMatchObject([
         {
           id: "member-visible-credential",
           action_fit: { "outlook.read_inbox": "yes" },

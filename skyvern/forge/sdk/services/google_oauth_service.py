@@ -78,6 +78,7 @@ GOOGLE_SHEETS_SCOPES: tuple[str, ...] = (
     "https://www.googleapis.com/auth/drive.metadata.readonly",
 )
 GOOGLE_GMAIL_READONLY_SCOPE = "https://www.googleapis.com/auth/gmail.readonly"
+GOOGLE_GMAIL_MODIFY_SCOPE = "https://www.googleapis.com/auth/gmail.modify"
 GOOGLE_GMAIL_SCOPES: tuple[str, ...] = (GOOGLE_GMAIL_READONLY_SCOPE,)
 # Drive uploads accept pasted folder IDs/URLs. Full Drive remains the capability
 # required by those actions; the consent profile also asks for drive.file so the
@@ -96,6 +97,7 @@ GOOGLE_OAUTH_SCOPE_PROFILE_GMAIL = "gmail"
 GOOGLE_OAUTH_SCOPE_PROFILE_DRIVE = "google_drive"
 GOOGLE_OAUTH_SCOPE_PROFILE_DRIVE_FILE = "google_drive_file"
 GOOGLE_OAUTH_SCOPE_PROFILE_GMAIL_SEND = "gmail_send"
+GOOGLE_OAUTH_SCOPE_PROFILE_GMAIL_ORGANIZE = "gmail_organize"
 GOOGLE_OAUTH_SCOPE_PROFILE_GMAIL_READ_SEND = "gmail_read_send"
 GOOGLE_OAUTH_SCOPE_PROFILES: dict[str, tuple[str, ...]] = {
     GOOGLE_OAUTH_SCOPE_PROFILE_SHEETS: GOOGLE_SHEETS_SCOPES,
@@ -103,6 +105,7 @@ GOOGLE_OAUTH_SCOPE_PROFILES: dict[str, tuple[str, ...]] = {
     GOOGLE_OAUTH_SCOPE_PROFILE_DRIVE: (*GOOGLE_DRIVE_SCOPES, GOOGLE_DRIVE_FILE_SCOPE),
     GOOGLE_OAUTH_SCOPE_PROFILE_DRIVE_FILE: GOOGLE_DRIVE_FILE_SCOPES,
     GOOGLE_OAUTH_SCOPE_PROFILE_GMAIL_SEND: GOOGLE_GMAIL_SEND_SCOPES,
+    GOOGLE_OAUTH_SCOPE_PROFILE_GMAIL_ORGANIZE: (GOOGLE_GMAIL_MODIFY_SCOPE, "openid", "email"),
     GOOGLE_OAUTH_SCOPE_PROFILE_GMAIL_READ_SEND: (*GOOGLE_GMAIL_SCOPES, *GOOGLE_GMAIL_SEND_SCOPES),
 }
 _SEND_UPGRADE_SCOPE_PROFILES = frozenset(
@@ -138,6 +141,10 @@ def grants_sheets_reads(granted: Iterable[str] | None) -> bool:
     return not scopes.isdisjoint({GOOGLE_SHEETS_READONLY_SCOPE}) or grants_sheets_data(scopes)
 
 
+def grants_gmail_organize(granted_scopes: Iterable[str] | None) -> bool:
+    return not set(granted_scopes or ()).isdisjoint((GOOGLE_GMAIL_MODIFY_SCOPE, "https://mail.google.com/"))
+
+
 # Older Sheets connections hold the narrow Drive scope beside their Sheets scopes, so holding it must not make them
 # Drive accounts: a requirement for a scope listed here is met by its rule, not by membership.
 _REQUIRED_SCOPE_RULES: dict[str, Callable[[Iterable[str] | None], bool]] = {
@@ -149,6 +156,7 @@ _REQUIRED_SCOPE_RULES: dict[str, Callable[[Iterable[str] | None], bool]] = {
             {GOOGLE_GMAIL_READONLY_SCOPE, "https://www.googleapis.com/auth/gmail.modify", "https://mail.google.com/"}
         )
     ),
+    GOOGLE_GMAIL_MODIFY_SCOPE: grants_gmail_organize,
 }
 
 CONSENT_TTL_SECONDS = 600
@@ -776,8 +784,13 @@ async def start_authorization(
         # Re-request the scopes already granted (plus any profile) so the same workflow blocks keep working.
         requested_scopes_override = scopes_for_profile(scope_profile) if scope_profile is not None else None
         is_send_upgrade = scope_profile in _SEND_UPGRADE_SCOPE_PROFILES
+        is_organize_upgrade = scope_profile == GOOGLE_OAUTH_SCOPE_PROFILE_GMAIL_ORGANIZE
 
         def adjust_scopes(row: GoogleOAuthCredentialBase, scopes: list[str]) -> list[str]:
+            if is_organize_upgrade and not row.google_subject:
+                raise GmailSendUpgradeUnavailableError(
+                    "This connection has no verified Google account identity. Create a new Gmail connection instead."
+                )
             # Without a recorded account the callback cannot prove the same account signed in again, so the user
             # must explicitly choose which account the connection uses (set_account); the callback records it.
             if not (row.google_subject or row.email_address or set_account):
@@ -1047,6 +1060,8 @@ def _required_consent_scopes(context: PendingConsentContext, scopes_granted: Seq
     prior_scopes = _normalized_scopes(context.scopes_granted)
     required_scopes = _normalized_scopes(context.scopes_requested) | prior_scopes
     granted_scopes = _normalized_scopes(scopes_granted)
+    if not required_scopes.isdisjoint({GOOGLE_GMAIL_MODIFY_SCOPE}) and grants_gmail_organize(granted_scopes):
+        required_scopes.remove(GOOGLE_GMAIL_MODIFY_SCOPE)
     if (
         GOOGLE_DRIVE_FILE_SCOPE in required_scopes  # nosemgrep: incomplete-url-substring-sanitization
         and GOOGLE_DRIVE_FILE_SCOPE not in prior_scopes

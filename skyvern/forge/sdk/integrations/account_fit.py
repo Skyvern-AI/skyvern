@@ -25,6 +25,7 @@ _GOOGLE_DRIVE_SCOPE = google_oauth_service.GOOGLE_DRIVE_SCOPES[0]
 # Scopes that grant everything a listed scope does.
 _BROADER: dict[str, tuple[str, ...]] = {
     google_oauth_service.GOOGLE_GMAIL_READONLY_SCOPE: (f"{_GOOGLE}gmail.modify", "https://mail.google.com/"),
+    google_oauth_service.GOOGLE_GMAIL_MODIFY_SCOPE: ("https://mail.google.com/",),
     GOOGLE_GMAIL_SEND_SCOPE: (f"{_GOOGLE}gmail.modify", f"{_GOOGLE}gmail.compose", "https://mail.google.com/"),
     google_oauth_service.GOOGLE_SHEETS_DATA_SCOPE: (_GOOGLE_DRIVE_SCOPE,),
     "Mail.Read": ("Mail.ReadWrite",),

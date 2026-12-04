@@ -547,6 +547,39 @@ async def test_powerbi_callback_promotes_only_the_restricted_owner_bound_grant(
         "offline_access",
     ]
     graph.assert_not_awaited()
+    monkeypatch.setattr(
+        microsoft_oauth_routes.app.AGENT_FUNCTION,
+        "powerbi_native_connections_available",
+        AsyncMock(return_value=False),
+    )
+    monkeypatch.setattr(
+        microsoft_oauth_routes.app.AGENT_FUNCTION,
+        "powerbi_identity_reconnect_available",
+        AsyncMock(return_value=True),
+    )
+    monkeypatch.setattr(
+        microsoft_oauth_routes.app.AGENT_FUNCTION,
+        "finish_identity_reconnect",
+        AsyncMock(return_value=True),
+    )
+    reconnected = await microsoft_oauth_routes.microsoft_oauth_callback(
+        CreateMicrosoftOAuthCallbackRequest(code="code", state="reconnect.synthetic"),
+        SimpleNamespace(organization_id="org_1"),
+        "user-owner",
+    )
+    assert reconnected.credential.id == "cred_1"
+    monkeypatch.setattr(
+        microsoft_oauth_routes.app.AGENT_FUNCTION,
+        "powerbi_identity_reconnect_available",
+        AsyncMock(return_value=False),
+    )
+    with pytest.raises(HTTPException) as denied:
+        await microsoft_oauth_routes.microsoft_oauth_callback(
+            CreateMicrosoftOAuthCallbackRequest(code="code", state="reconnect.synthetic"),
+            SimpleNamespace(organization_id="org_1"),
+            "user-owner",
+        )
+    assert denied.value.status_code == 403
 
 
 @pytest.mark.parametrize(

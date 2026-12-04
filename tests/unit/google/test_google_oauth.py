@@ -4281,6 +4281,7 @@ async def test_get_visible_credentials_for_org_delegates_to_repo(monkeypatch: py
 async def test_list_google_oauth_credentials_surfaces_error_state(
     monkeypatch: pytest.MonkeyPatch, principal: RequestPrincipal, connected_by_you: bool
 ) -> None:
+    monkeypatch.setattr(app.AGENT_FUNCTION, "google_gmail_organize_available", AsyncMock(return_value=False))
     monkeypatch.setattr(
         google_oauth_routes.SettingsManager.get_settings(),
         "ENABLE_ORGANIZATION_GOOGLE_OAUTH_CLIENT_CONFIG",
@@ -4308,6 +4309,9 @@ async def test_list_google_oauth_credentials_surfaces_error_state(
     assert response.credentials == [credential]
     assert response.credentials[0].state == "error"
     body = response.model_dump(mode="json")
+    assert response.gmail_organize_available is False
+    assert credential.gmail_organize_upgrade_ready is False
+    assert credential.model_copy(update={"state": "active", "google_subject": "subject-1"}).gmail_organize_upgrade_ready
     # Pickers read each account's fit by credential id, from that credential's own grant.
     fits = body["action_fit"]["goac_error"]
     assert (fits["gmail.read_inbox"], fits["gmail.send_email"]) == ("yes", "no")

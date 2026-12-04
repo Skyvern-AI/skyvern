@@ -56,7 +56,7 @@ export type BrokerCredentialSelectorProps = BrokerCredentialSelectorBase &
           ready: boolean;
         }) => void;
         // send filters the native accounts to those that can send; reply also omits connected accounts.
-        purpose?: "read" | "send" | "reply";
+        purpose?: "read" | "send" | "reply" | "organize";
         // false hides "Use template expression" where a real account is required.
         allowTemplates?: boolean;
       }>

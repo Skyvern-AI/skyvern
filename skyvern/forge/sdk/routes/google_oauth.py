@@ -157,6 +157,11 @@ async def google_oauth_authorize(
     _request_authorization: None = Depends(require_request_actions(frozenset({"google_oauth.authorize"}))),
 ) -> GoogleOAuthAuthorizeResponse:
     """Kick off the Google OAuth 2.0 authorization flow."""
+    if (
+        request.scope_profile == google_oauth_service.GOOGLE_OAUTH_SCOPE_PROFILE_GMAIL_ORGANIZE
+        and not await app.AGENT_FUNCTION.google_gmail_organize_available()
+    ):
+        raise HTTPException(status_code=404, detail="Gmail organization is not available")
     try:
         start = await google_oauth_service.start_authorization(
             organization_id=current_org.organization_id,
@@ -210,6 +215,12 @@ async def google_oauth_callback(
             status_code=400,
             detail="This OAuth consent request is unknown, expired, or was not started by you. Restart the connection.",
         )
+    if (
+        google_oauth_service.GOOGLE_GMAIL_MODIFY_SCOPE in context.scopes_requested
+        and google_oauth_service.GOOGLE_GMAIL_MODIFY_SCOPE not in context.scopes_granted
+        and not await app.AGENT_FUNCTION.google_gmail_organize_available()
+    ):
+        raise HTTPException(status_code=404, detail="Gmail organization is not available")
     if not context.consent_code_verifier:
         raise HTTPException(
             status_code=400,
@@ -264,9 +275,10 @@ async def google_oauth_callback(
         google_oauth_service.GOOGLE_GMAIL_SEND_SCOPE in context.scopes_requested
         and google_oauth_service.GOOGLE_GMAIL_SEND_SCOPE not in context.scopes_granted
     )
+    requested_organize = google_oauth_service.GOOGLE_GMAIL_MODIFY_SCOPE in context.scopes_requested
     requested_drive_file = google_oauth_service.GOOGLE_DRIVE_FILE_SCOPE in context.scopes_requested
     is_reconnect = context.state in {google_oauth_service.STATE_ACTIVE, google_oauth_service.STATE_ERROR}
-    if requested_gmail_send or requested_drive_file or is_reconnect:
+    if requested_gmail_send or requested_organize or requested_drive_file or is_reconnect:
         try:
             identity = await google_oauth_service.verify_gmail_send_consent(
                 context,
@@ -297,7 +309,7 @@ async def google_oauth_callback(
             resolved.config.client_id if resolved.config else "",
         )
         if identity is None:
-            if is_reconnect:
+            if is_reconnect or requested_organize:
                 raise HTTPException(
                     status_code=409,
                     detail="Google did not return a verified account. Try again. The previous connection is unchanged.",
@@ -585,6 +597,7 @@ async def list_google_oauth_credentials(
     current_user_id = interactive_human_user_id(get_request_principal(), current_org.organization_id)
     return GoogleOAuthCredentialListResponse(
         credentials=credentials,
+        gmail_organize_available=(await app.AGENT_FUNCTION.google_gmail_organize_available()) is True,
         action_fit={credential.id: action_fits("google", credential.scopes_granted) for credential in credentials},
         connected_by_you={
             credential.id: current_user_id is not None and credential.initiating_user_id == current_user_id
