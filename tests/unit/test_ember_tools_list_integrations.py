@@ -849,6 +849,13 @@ async def test_request_connection_builds_one_card_from_the_list_entry_without_to
     for name in TOKEN_FIELD_NAMES:
         assert f'"{name}"' not in serialized
     if action_id:
+        with monkeypatch.context() as native_organize:
+            native_organize.setattr(app.AGENT_FUNCTION, "google_gmail_organize_available", AsyncMock(return_value=True))
+            native_ctx = make_ember_ctx(organization_id=ORGANIZATION_ID)
+            native_result = await _request_connection("gmail", "goac_gmail_only", native_ctx, "mark_email_read")
+            assert native_result["data"]["reconnect_in_place"] is True
+            assert native_ctx.connection_cards[0]["scopeProfile"] == "gmail_organize"
+            assert native_ctx.connection_cards[0]["requiredScopes"] == ["https://www.googleapis.com/auth/gmail.modify"]
         assert "required_scopes" not in result["data"]
         assert [account["connection_id"] for account in result["data"]["accounts"]] == ["ngc_connected"]
         plain = await _request_connection(integration_id, None, make_ember_ctx(organization_id=ORGANIZATION_ID))

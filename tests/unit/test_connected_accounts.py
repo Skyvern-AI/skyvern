@@ -21,7 +21,11 @@ from skyvern.forge.sdk.integrations.connected_accounts import (
 )
 from skyvern.forge.sdk.schemas.google_oauth import GoogleOAuthCredentialBase
 from skyvern.forge.sdk.services import google_oauth_service
-from skyvern.forge.sdk.services.google_oauth_service import GOOGLE_GMAIL_READONLY_SCOPE
+from skyvern.forge.sdk.services.google_oauth_service import (
+    GOOGLE_GMAIL_MODIFY_SCOPE,
+    GOOGLE_GMAIL_READONLY_SCOPE,
+    has_required_scopes,
+)
 from skyvern.forge.sdk.settings_manager import SettingsManager
 from skyvern.forge.sdk.workflow.models.google_sheets_blocks import _google_sheets_access
 from skyvern.schemas.workflows import BlockType
@@ -118,6 +122,12 @@ def test_account_fit_and_gmail_placement_respect_scopes_and_nango_is_unknown(mon
 
     assert (account_fit(reader, read), account_fit(reader, send)) == ("yes", "no")
     assert account_fit(full_mail, send) == account_fit(outlook, outlook_read) == "yes"
+    organize = send.model_copy(update={"needs": [GOOGLE_GMAIL_MODIFY_SCOPE]})
+    assert account_fit(reader, organize) == "no"
+    assert account_fit(full_mail, organize) == "yes"
+    assert has_required_scopes(["https://mail.google.com/"], [GOOGLE_GMAIL_MODIFY_SCOPE])
+    assert has_required_scopes([GOOGLE_GMAIL_MODIFY_SCOPE], [GOOGLE_GMAIL_MODIFY_SCOPE])
+    assert not has_required_scopes([GOOGLE_GMAIL_READONLY_SCOPE], [GOOGLE_GMAIL_MODIFY_SCOPE])
     assert account_fit(nango, send) == account_fit(unrecorded, send) == "unknown"
     gmail, _ = entry_action(SKYVERN_INTEGRATIONS, "gmail", "read_inbox")
     now = datetime(2026, 1, 1, tzinfo=UTC)

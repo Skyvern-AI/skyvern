@@ -652,6 +652,9 @@ class TestSanitizeResponseBody:
             "/api/v1/credentials",
             "/v1/integrations/google/drive/picker-token",
             "/api/v1/integrations/google/drive/picker-token",
+            "/api/v1/internal/gmail/native/inbox",
+            "/api/v1/internal/gmail/native/organize",
+            "/api/v1/internal/gmail/native/attachment",
         ],
     )
     def test_sensitive_endpoint_fully_redacted(self, path: str) -> None:
@@ -774,7 +777,9 @@ class TestSanitizeBody:
         assert _sanitize_body(request, body.encode(), "application/json") == body
         assert _sanitize_response_body(request, body, "application/json") == body
 
-    @pytest.mark.parametrize("path", ["/v1/credentials", "/api/v1/internal/gmail/organize"])
+    @pytest.mark.parametrize(
+        "path", ["/v1/credentials", "/api/v1/internal/gmail/organize", "/api/v1/internal/gmail/native/organize"]
+    )
     def test_sensitive_endpoint_request_fully_redacted(self, path: str) -> None:
         request = _make_request("POST", path)
         body = (
@@ -1791,6 +1796,9 @@ class TestClientDisconnectDuringBodyRead:
             ("/api/v1/email/sns-inbound", []),
             ("/api/v1/internal/gmail/inbox", []),
             ("/api/v1/internal/gmail/attachment", []),
+            ("/api/v1/internal/gmail/native/inbox", []),
+            ("/api/v1/internal/gmail/native/attachment", []),
+            ("/api/v1/internal/gmail/native/organize", []),
             ("/api/v1/internal/gmail/send", []),
             ("/api/v1/internal/gmail/organize", []),
             ("/api/v1/internal/gmail/trigger-read", []),
@@ -1810,6 +1818,9 @@ class TestClientDisconnectDuringBodyRead:
             "sns-inbound-email",
             "gmail-inbox",
             "gmail-attachment",
+            "gmail-native-inbox",
+            "gmail-native-attachment",
+            "gmail-native-organize",
             "gmail-send",
             "gmail-organize",
             "gmail-trigger-read",
