@@ -996,6 +996,9 @@ const ACTIVITY_TOOL_DISPLAY_LABELS: Record<string, string> = {
   get_account_group_status: "Checking the group runs",
   get_run_group_results: "Reading the group results",
   cancel_account_group: "Reviewing a cancel with you",
+  hold_account_group: "Holding the group runs",
+  resume_account_group: "Reviewing a resume with you",
+  check_back_on_run_group: "Scheduling a later look at the group runs",
   delete_saved_credentials: "Reviewing a credential deletion with you",
 };
 
@@ -1063,6 +1066,9 @@ const TOOL_CALL_KINDS: Record<string, ToolCallKind> = {
   get_account_group_status: "other",
   get_run_group_results: "other",
   cancel_account_group: "other",
+  hold_account_group: "other",
+  resume_account_group: "other",
+  check_back_on_run_group: "other",
   delete_saved_credentials: "other",
 };
 

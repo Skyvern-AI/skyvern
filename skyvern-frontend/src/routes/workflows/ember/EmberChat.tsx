@@ -222,10 +222,12 @@ import {
 } from "./cards/ConnectedAccountChoiceCard";
 import {
   AccountGroupCancelReceipt,
+  AccountGroupResumeReceipt,
   AccountGroupReceiptCard,
 } from "./cards/AccountGroupReceiptCard";
 import {
   AccountGroupCancelCard,
+  AccountGroupResumeCard,
   AccountGroupReviewCard,
 } from "./cards/AccountGroupReviewCard";
 import {
@@ -246,6 +248,7 @@ import {
 } from "./cards/QuestionTray";
 import { useQuestionStepper } from "./useQuestionStepper";
 import { WorkPlanCard } from "./cards/WorkPlanCard";
+import { chatShowsRunGroup } from "./cards/runGroup";
 import { nextAnsweringMessage, previousAskingMessage } from "./cardAdjacency";
 import { composerPlaceholder } from "./composerPlaceholder";
 import {
@@ -477,6 +480,8 @@ async function settledWithin(
 const RECOVERY_POLL_DELAYS_MS = [2_000, 3_000, 5_000, 8_000, 12_000, 20_000];
 const RECOVERY_POLL_STEADY_MS = 30_000;
 const IN_FLIGHT_DRAFT_POLL_MS = 5_000;
+// Matches the server's check-back sweep, which opens a due turn about once a minute.
+const CHECK_BACK_REREAD_MS = 60_000;
 // The server's RECONCILE_ABANDON_AFTER_SECONDS is 1_320_000ms. The margin holds
 // several 30s reads past it, so a turn whose reply was never persisted reaches
 // both the read that produces its interrupted row and the later one that picks
@@ -3669,6 +3674,14 @@ export function EmberChat({
               message.sender === "user" &&
               message.content === initialHandoff.content,
           );
+        // A reread of the chat on screen keeps each row's id, so rows are not remounted and keep their own state.
+        const priorIds = new Map<string, string>(
+          sameHydratedChat
+            ? prev.flatMap((message) =>
+                message.messageId ? [[message.messageId, message.id]] : [],
+              )
+            : [],
+        );
         const nextMessages: ChatMessage[] = [
           ...(carryForwardLifecycle
             ? prev.filter(
@@ -3680,7 +3693,12 @@ export function EmberChat({
           ...(initialHandoff && !historyIncludesInitialHandoff
             ? [initialHandoff]
             : []),
-          ...historyMessages,
+          ...historyMessages.map((message) => {
+            const priorId = message.messageId
+              ? priorIds.get(message.messageId)
+              : undefined;
+            return priorId ? { ...message, id: priorId } : message;
+          }),
           ...(carryForwardLifecycle
             ? prev.filter((message) => message.kind === "run_lifecycle")
             : []),
@@ -4956,7 +4974,7 @@ export function EmberChat({
   );
 
   const loadChatInPlace = useCallback(
-    async (chatId: string, selected = false) => {
+    async (chatId: string, selected = false, idleRefresh = false) => {
       if (pendingCanonicalRecovery.current?.acceptChatId) return;
       if (!workflowPermanentId) return;
       const isChatSwitch = emberChatIdRef.current !== chatId;
@@ -4967,19 +4985,24 @@ export function EmberChat({
         setIsLoading(false);
       }
       resetRecoveryPresentation();
-      const loadSeq = beginHistoryLoad();
+      const loadSeq = idleRefresh ? null : beginHistoryLoad();
       discardQueuedPrompt();
-      setRejectedTurnIds(new Set());
-      setAcceptReceiptAnchor(null);
+      if (!idleRefresh) {
+        setRejectedTurnIds(new Set());
+        setAcceptReceiptAnchor(null);
+      }
       if (isChatSwitch) {
         acceptedTurnIdsRef.current = new Set();
         setAcceptedTurnIds(new Set());
       }
       setNarrative(EMPTY_NARRATIVE);
-      turnSnapshots.current.clear();
-      pendingSubmitSnapshot.current = null;
-      latestTurnId.current = null;
-      repin();
+      if (!idleRefresh) {
+        // Reject reads these to restore the canvas, so a refresh of the same chat keeps them.
+        turnSnapshots.current.clear();
+        pendingSubmitSnapshot.current = null;
+        latestTurnId.current = null;
+        repin();
+      }
       // This function is the one the identity guards exist to defend against, and it did not
       // guard itself: its response was applied unconditionally, so a user who hit New chat while
       // it was loading got the abandoned chat written back over them. Captured before the fetch
@@ -4987,6 +5010,10 @@ export function EmberChat({
       // load still passes its own check.
       const navEpochAtStart = chatNavEpochRef.current;
       const selectionAtStart = chatSelectionEpochRef.current;
+      const sendEpochAtStart = sendEpoch.current;
+      const autoAcceptWritesAtRead = autoAcceptWrites.current;
+      const acceptAppliesAtRead = acceptApplies.current;
+      const answerEpochAtRead = answerEpochRef.current;
       try {
         const client = await getClient(credentialGetter, "sans-api-v1");
         const response =
@@ -5002,14 +5029,22 @@ export function EmberChat({
           );
         if (
           chatNavEpochRef.current !== navEpochAtStart ||
-          chatSelectionEpochRef.current !== selectionAtStart
+          chatSelectionEpochRef.current !== selectionAtStart ||
+          (idleRefresh &&
+            (sendEpoch.current !== sendEpochAtStart ||
+              acceptApplies.current !== acceptAppliesAtRead ||
+              answerEpochRef.current !== answerEpochAtRead))
         ) {
           return;
         }
         // Hydration bumps only when it replaces a chat that had an id, so a chat getting its first
         // id is not navigation. A user's selection always is, even from a chat with no id.
         if (selected) chatNavEpochRef.current += 1;
-        applyHistoryResponse(response.data, !isChatSwitch);
+        applyHistoryResponse(
+          response.data,
+          !isChatSwitch,
+          idleRefresh ? autoAcceptWritesAtRead : undefined,
+        );
         adoptRecoveredTurns(response.data, response.hadCredentialRecoveryToken);
         // Mark history loaded for this workflow so the mount effect won't reload
         // the latest chat over the one the user just selected.
@@ -5017,9 +5052,11 @@ export function EmberChat({
       } catch (error) {
         console.error("Failed to load chat:", error);
         logEmberRequestFailure("chat_load", error, chatId);
-        toast({ title: "Failed to load chat", variant: "destructive" });
+        if (!idleRefresh) {
+          toast({ title: "Failed to load chat", variant: "destructive" });
+        }
       } finally {
-        endHistoryLoad(loadSeq);
+        if (loadSeq !== null) endHistoryLoad(loadSeq);
       }
     },
     [
@@ -5035,6 +5072,40 @@ export function EmberChat({
       logEmberRequestFailure,
     ],
   );
+
+  // A turn the server opens writes rows while no stream is open, so an idle chat rereads them when shown again.
+  const idleRefreshInFlight = useRef(false);
+  useEffect(() => {
+    const refresh = () => {
+      const chatId = emberChatIdRef.current;
+      if (
+        document.visibilityState !== "visible" ||
+        !chatId ||
+        idleRefreshInFlight.current ||
+        inFlightRef.current ||
+        isLoading ||
+        recoveryPolls.current.size > 0 ||
+        queuedPrompt !== null ||
+        acceptUnresolved
+      )
+        return;
+      idleRefreshInFlight.current = true;
+      void loadChatInPlace(chatId, false, true).finally(() => {
+        idleRefreshInFlight.current = false;
+      });
+    };
+    window.addEventListener("focus", refresh);
+    document.addEventListener("visibilitychange", refresh);
+    // A focused chat gets no focus event, so it also rereads at the server's check-back sweep pace.
+    const poll = window.setInterval(() => {
+      if (chatShowsRunGroup(queryClient)) refresh();
+    }, CHECK_BACK_REREAD_MS);
+    return () => {
+      window.removeEventListener("focus", refresh);
+      document.removeEventListener("visibilitychange", refresh);
+      window.clearInterval(poll);
+    };
+  }, [loadChatInPlace, isLoading, queuedPrompt, acceptUnresolved]);
 
   recoverCredentialTurn.current = (chatId, turnId) =>
     Boolean(startRecoveryPoll(chatId, turnId, undefined, undefined, true));
@@ -7729,6 +7800,7 @@ export function EmberChat({
   const composerQuestion =
     trayQuestion?.account_group_review ||
     trayQuestion?.account_group_cancel ||
+    trayQuestion?.account_group_resume ||
     trayQuestion?.credential_delete_review ||
     trayQuestion?.skill_write_review
       ? undefined
@@ -8257,6 +8329,7 @@ export function EmberChat({
           item.status === "pending" &&
           !item.account_group_review &&
           !item.account_group_cancel &&
+          !item.account_group_resume &&
           !item.credential_delete_review &&
           !item.skill_write_review,
       );
@@ -9245,6 +9318,7 @@ export function EmberChat({
             supports_account_group_card: true,
             supports_single_run_card: true,
             supports_input_group_card: true,
+            supports_run_group_resume_card: true,
             supports_credential_delete_card: true,
             supports_skill_write_card: true,
             supports_connection_card: true,
@@ -11014,6 +11088,12 @@ export function EmberChat({
         interaction={interaction}
         review={interaction.account_group_cancel}
       />
+    ) : interaction.account_group_resume ? (
+      <AccountGroupResumeReceipt
+        key={interaction.interaction_id}
+        interaction={interaction}
+        review={interaction.account_group_resume}
+      />
     ) : interaction.credential_delete_review ? (
       <CredentialDeleteReceipt
         key={interaction.interaction_id}
@@ -12216,6 +12296,21 @@ export function EmberChat({
           <AccountGroupCancelCard
             key={trayQuestion.interaction_id}
             review={trayQuestion.account_group_cancel}
+            disabled={isSubmittingQuestion || acceptUnresolved}
+            lockReason={acceptUnresolved ? acceptHoldReason : null}
+            collapsed={questionTrayCollapsed}
+            onCollapsedChange={setQuestionTrayCollapsed}
+            onDecide={(approved) =>
+              void handleQuestionAnswer(trayQuestion, {
+                account_group_decision: { approved, credential_ids: [] },
+              })
+            }
+            upNext={attentionUpNext}
+          />
+        ) : trayQuestion?.account_group_resume ? (
+          <AccountGroupResumeCard
+            key={trayQuestion.interaction_id}
+            review={trayQuestion.account_group_resume}
             disabled={isSubmittingQuestion || acceptUnresolved}
             lockReason={acceptUnresolved ? acceptHoldReason : null}
             collapsed={questionTrayCollapsed}
