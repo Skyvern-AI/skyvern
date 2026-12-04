@@ -5,11 +5,15 @@ from enum import StrEnum
 from typing import Literal
 
 LegacyCredentialProvider = Literal["gmail", "google_drive", "powerbi"]
+CONNECT_ACCOUNT_DIRECTLY = (
+    "Connect the account directly on the Integrations page, then ensure it is selected again in your workflow."
+)
 
 
 class CredentialResolutionDenial(StrEnum):
     reconnect = "reconnect"
     not_moved = "not_moved"
+    native_connection_required = "native_connection_required"
 
 
 @dataclass(frozen=True)

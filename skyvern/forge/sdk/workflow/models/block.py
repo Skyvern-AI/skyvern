@@ -250,6 +250,7 @@ from skyvern.forge.sdk.experimentation.workflow_block_engine import (
 )
 from skyvern.forge.sdk.forge_log import exception_log_fields
 from skyvern.forge.sdk.integrations.connected_accounts import resolve_account_token
+from skyvern.forge.sdk.integrations.credential_resolution import CONNECT_ACCOUNT_DIRECTLY
 from skyvern.forge.sdk.models import Step, StepStatus
 from skyvern.forge.sdk.schemas.files import FileInfo
 from skyvern.forge.sdk.schemas.task_v2 import TaskV2, TaskV2Status
@@ -14178,10 +14179,7 @@ async def _is_unsupported_connected_account_run(workflow_run_id: str, organizati
     return run is not None and run.trigger_type not in _CONNECTED_ACCOUNT_TRIGGER_TYPES
 
 
-_CONNECTED_ACCOUNT_RECONNECT_MESSAGE = (
-    "The selected Gmail account must be reconnected on the Integrations page and then selected again in this block "
-    "before it can send email. Nothing was sent."
-)
+_CONNECTED_ACCOUNT_RECONNECT_MESSAGE = f"{CONNECT_ACCOUNT_DIRECTLY} Nothing was sent."
 
 _CONNECTED_ACCOUNT_RESAVE_MESSAGE = f"{CONNECTED_ACCOUNT_RESAVE_REASON} Nothing was sent."
 
