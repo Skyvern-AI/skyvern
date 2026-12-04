@@ -279,6 +279,12 @@ class WorkflowParameterType(StrEnum):
         return self.convert_value(json.dumps(value) if self == WorkflowParameterType.JSON else value)
 
 
+class WorkflowParameterSensitivity(StrEnum):
+    PERMISSIVE = "permissive"
+    # The model reads the value; stored run text and logs do not keep it.
+    REDACTED = "redacted"
+
+
 def is_sensitive_workflow_parameter(param: dict[str, Any] | Parameter) -> bool:
     """Return True if a workflow parameter carries credential/secret data.
 
@@ -319,6 +325,7 @@ class WorkflowParameter(Parameter):
     workflow_id: str
     # the type of default_value will be determined by the workflow_parameter_type
     default_value: str | int | float | bool | dict | list | None = None
+    sensitivity: WorkflowParameterSensitivity = WorkflowParameterSensitivity.PERMISSIVE
 
     created_at: datetime
     modified_at: datetime

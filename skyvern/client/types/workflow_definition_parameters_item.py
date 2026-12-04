@@ -9,6 +9,7 @@ import pydantic
 from ..core.pydantic_utilities import IS_PYDANTIC_V2, UniversalBaseModel, update_forward_refs
 from .context_parameter_value import ContextParameterValue
 from .workflow_parameter_default_value import WorkflowParameterDefaultValue
+from .workflow_parameter_sensitivity import WorkflowParameterSensitivity
 from .workflow_parameter_type import WorkflowParameterType
 
 
@@ -249,6 +250,7 @@ class WorkflowDefinitionParametersItem_Workflow(UniversalBaseModel):
     workflow_parameter_type: WorkflowParameterType
     workflow_id: str
     default_value: typing.Optional[WorkflowParameterDefaultValue] = None
+    sensitivity: typing.Optional[WorkflowParameterSensitivity] = None
     created_at: dt.datetime
     modified_at: dt.datetime
     deleted_at: typing.Optional[dt.datetime] = None

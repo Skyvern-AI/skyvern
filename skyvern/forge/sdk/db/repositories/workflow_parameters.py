@@ -429,6 +429,7 @@ class WorkflowParametersRepository(BaseRepository):
                 description=parameter.description,
                 workflow_id=parameter.workflow_id,
                 default_value=default_value,
+                sensitivity=parameter.sensitivity.value,
                 deleted_at=parameter.deleted_at,
             )
         elif isinstance(parameter, OutputParameter):
@@ -596,6 +597,7 @@ class WorkflowParametersRepository(BaseRepository):
             if existing is not None:
                 existing.description = parameter.description
                 existing.default_value = encoded_default
+                existing.sensitivity = parameter.sensitivity.value
                 if existing.deleted_at is not None:
                     existing.deleted_at = None
                 parameter.workflow_parameter_id = existing.workflow_parameter_id
@@ -616,6 +618,7 @@ class WorkflowParametersRepository(BaseRepository):
                 description=parameter.description,
                 workflow_id=workflow_id,
                 default_value=encoded_default,
+                sensitivity=parameter.sensitivity.value,
             )
             session.add(new_row)
 

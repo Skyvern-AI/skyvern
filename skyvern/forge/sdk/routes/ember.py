@@ -195,6 +195,7 @@ from skyvern.forge.sdk.ember.workflow_yaml import (
     dump_workflow_yaml,
     inherited_header_settings,
     merge_private_workflow_settings,
+    omits_input_sensitivity,
     private_workflow_settings_from_yaml,
     submitted_private_workflow_settings,
     with_workflow_yaml_title,
@@ -6222,9 +6223,19 @@ async def ember_convert_yaml_to_blocks(
 
         _repair_next_block_label_chain(workflow_definition_yaml.blocks, list_ordered=runs_in_list_order(parsed_yaml))
 
+        # The editor stores this result as its canvas, so an input the YAML lists without a sensitivity
+        # must come back at the saved level, not as an explicit permissive the next save would keep.
+        previous = (
+            await app.DATABASE.workflows.get_workflow(
+                workflow_id=request.workflow_id, organization_id=organization.organization_id
+            )
+            if omits_input_sensitivity(workflow_definition_yaml)
+            else None
+        )
         workflow_definition = convert_workflow_definition(
             workflow_definition_yaml=workflow_definition_yaml,
             workflow_id=request.workflow_id,
+            previous_definition=previous.workflow_definition if previous is not None else None,
         )
 
         return WorkflowYAMLConversionResponse(workflow_definition=workflow_definition.model_dump(mode="json"))

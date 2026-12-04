@@ -1232,6 +1232,7 @@ class WorkflowParameterModel(Base):
     description = Column(String, nullable=True)
     workflow_id = Column(String, index=True, nullable=False)
     default_value = Column(String, nullable=True)
+    sensitivity = Column(String, nullable=False, default="permissive", server_default="permissive")
     created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
     modified_at = Column(
         DateTime,
