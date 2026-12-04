@@ -1354,6 +1354,7 @@ async def _skill_session(state: _RunState) -> SkillSession | None:
         skills,
         agent="agent_step",
         organization_id=state.organization_id,
+        workflow_permanent_id=state.run_context.workflow_permanent_id,
         workflow_run_id=state.workflow_run_id,
         workflow_run_block_id=state.workflow_run_block_id,
     )

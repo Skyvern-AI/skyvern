@@ -72,6 +72,7 @@ async def test_interactive_turn_lists_skills_with_fences_escaped(monkeypatch: py
             "count": 1,
             "list_chars": len("example-portal-login [organization]: Use ```fenced``` logins."),
             "organization_id": "o_skills",
+            "workflow_permanent_id": "wpid_skills",
             "workflow_copilot_chat_id": "wcc_skills",
         }
     ]
