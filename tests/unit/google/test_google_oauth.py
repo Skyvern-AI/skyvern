@@ -2484,6 +2484,29 @@ async def test_google_drive_list_folder_lists_at_most_the_cap_in_one_call(
     assert {file["id"] for file in nango_recursive["files"]} == {"child"}
     assert nango_recursive["errors"] == []
 
+    with monkeypatch.context() as disconnected:
+        disconnected.setattr(
+            drive_download,
+            "download_selected_items",
+            AsyncMock(return_value={"files": [], "errors": [{"item": "child", "error": "connection_not_restorable"}]}),
+        )
+        with pytest.raises(action_runners.ActionRunFailed) as refusal:
+            await drive_download.run_drive_download(
+                "org",
+                "connected-drive",
+                "download",
+                {"items": ["child"]},
+                action_runners.ActionRunContext("run", "block", "token", True),
+            )
+        assert (
+            refusal.value.reason
+            == "Connect the account directly on the Integrations page, then ensure it is selected again in your workflow."
+        )
+        assert (
+            refusal.value.output is not None
+            and refusal.value.output["errors"][0]["error"] == "connection_not_restorable"
+        )
+
     for recursive, expected in ((False, {"a"}), (True, {"a", "c"})):
         result = await drive_download.download_selected_items(
             organization_id="org",
