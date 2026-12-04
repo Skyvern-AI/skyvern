@@ -140,6 +140,26 @@ describe("Google OAuth credential scope helpers", () => {
         [read],
       ),
     ).toBe(false);
+    for (const scope of [
+      "https://www.googleapis.com/auth/gmail.modify",
+      "https://mail.google.com/",
+    ]) {
+      const account = { ...baseCredential, scopes_granted: [scope] };
+      expect(
+        hasGoogleOAuthCredentialScopes(account, [
+          "https://www.googleapis.com/auth/gmail.modify",
+        ]),
+      ).toBe(true);
+    }
+    expect(
+      hasGoogleOAuthCredentialScopes(
+        {
+          ...baseCredential,
+          scopes_granted: ["https://www.googleapis.com/auth/gmail.readonly"],
+        },
+        ["https://www.googleapis.com/auth/gmail.modify"],
+      ),
+    ).toBe(false);
   });
 });
 
@@ -148,10 +168,13 @@ describe("credentialsWithActionFit", () => {
     const other = { ...baseCredential, id: "credential_2" };
     const [first, second] = credentialsWithActionFit({
       credentials: [baseCredential, other],
+      gmail_organize_available: true,
       action_fit: { credential_1: { "gmail.send_email": "no" } },
     });
     expect(first?.action_fit).toEqual({ "gmail.send_email": "no" });
     expect(second?.action_fit).toBeUndefined();
+    expect(first?.gmail_organize_available).toBe(true);
+    expect(second?.gmail_organize_available).toBe(true);
   });
 });
 

@@ -346,6 +346,7 @@ function EmailInboxEditorBody({
           {data.emailClient === "gmail" ? (
             <CredentialSourceSelector
               provider="gmail"
+              purpose={data.organizeAction ? "organize" : "read"}
               nodeId={blockId}
               credentialId={data.credentialId}
               credentialSource={data.credentialSource ?? "native"}

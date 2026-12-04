@@ -66,9 +66,16 @@ export type PickerAccount = {
   fit: AccountFit;
   providerHint?: string;
   accountRecorded?: boolean;
+  organizeUnavailable?: boolean;
 };
 
 const CONNECT_OPTION = "__connect__";
+const GMAIL_ORGANIZE_ACTIONS = new Set([
+  "gmail.label_email",
+  "gmail.archive_email",
+  "gmail.move_email",
+  "gmail.mark_email_read",
+]);
 const RECONNECT_PREFIX = "__reconnect__:";
 
 // Fit comes from the server's account_fit; the editor never recomputes it.
@@ -98,26 +105,37 @@ function useOAuthAccounts(
       isLoading: google.isLoading,
       isFetching: google.isFetching,
       isError: Boolean(google.error),
-      accounts: google.credentials.map((credential) => ({
-        id: credential.id,
-        label: oauthAccountLabel(credential, appNames),
-        active: isGoogleOAuthCredentialActive(credential),
-        fit:
-          triggerForm &&
-          credential.action_fit?.[actionKey] !== "yes" &&
-          !hasGoogleOAuthCredentialScopes(
-            credential,
-            GOOGLE_GMAIL_REQUIRED_SCOPES,
-          )
-            ? "no"
-            : (credential.action_fit?.[actionKey] ?? "unknown"),
-        accountRecorded: credential.account_recorded,
-        ...(updatesEnabled &&
-        actionKey.startsWith("google_drive.") &&
-        isNarrowDriveGrant(getGoogleOAuthCredentialScopesGranted(credential))
-          ? { providerHint: "Can only see files you choose" }
-          : {}),
-      })),
+      accounts: google.credentials.map((credential) => {
+        const unavailable =
+          GMAIL_ORGANIZE_ACTIONS.has(actionKey) &&
+          credential.gmail_organize_available !== true;
+        return {
+          id: credential.id,
+          label: oauthAccountLabel(credential, appNames),
+          active: isGoogleOAuthCredentialActive(credential),
+          fit:
+            unavailable ||
+            (triggerForm &&
+              credential.action_fit?.[actionKey] !== "yes" &&
+              !hasGoogleOAuthCredentialScopes(
+                credential,
+                GOOGLE_GMAIL_REQUIRED_SCOPES,
+              ))
+              ? "no"
+              : (credential.action_fit?.[actionKey] ?? "unknown"),
+          accountRecorded: credential.account_recorded,
+          organizeUnavailable: unavailable,
+          providerHint: unavailable
+            ? "Gmail organization is unavailable for Google accounts."
+            : updatesEnabled &&
+                actionKey.startsWith("google_drive.") &&
+                isNarrowDriveGrant(
+                  getGoogleOAuthCredentialScopesGranted(credential),
+                )
+              ? "Can only see files you choose"
+              : undefined,
+        };
+      }),
     };
   }
   return {
@@ -149,10 +167,15 @@ function useOAuthAccounts(
   };
 }
 
-function accountHint(account: PickerAccount): string | null {
+function accountHint(account: PickerAccount, actionKey: string): string | null {
   if (!account.active) return "Needs reconnect";
-  if (account.fit === "no")
+  if (account.fit === "no") {
+    if (account.providerHint) return account.providerHint;
+    if (GMAIL_ORGANIZE_ACTIONS.has(actionKey)) {
+      return "Reconnect this Gmail account and allow email organization on Integrations.";
+    }
     return "Missing permission for this action. Reconnect it on Integrations.";
+  }
   if (account.fit === "unknown" && !account.providerHint)
     return "Permissions unknown";
   return null;
@@ -326,21 +349,24 @@ function OAuthAccountPicker({
   if (oauth.isLoading || (!updatesEnabled && additionalLoading))
     return <Skeleton className="h-9 w-full" />;
   const saved = accounts.find((account) => account.id === value);
-  const savedHint = saved ? accountHint(saved) : null;
+  const savedHint = saved ? accountHint(saved, actionKey) : null;
   const actionName = entry.actions
     ?.find((item) => `${entry.id}.${item.id}` === actionKey)
     ?.name.toLowerCase();
   const problem = (account: PickerAccount) =>
-    needsNewAccount.has(account.id)
-      ? "Account identity unavailable"
-      : !account.active
-        ? "Needs reconnect"
-        : account.fit === "no"
-          ? actionName
-            ? `Missing permission to ${actionName}`
-            : "Missing permission for this action"
-          : null;
-  const currentProblem = saved && (problem(saved) ?? accountHint(saved));
+    account.organizeUnavailable
+      ? "Gmail organization is unavailable for Google accounts."
+      : needsNewAccount.has(account.id)
+        ? "Account identity unavailable"
+        : !account.active
+          ? "Needs reconnect"
+          : account.fit === "no"
+            ? actionName
+              ? `Missing permission to ${actionName}`
+              : "Missing permission for this action"
+            : null;
+  const currentProblem =
+    saved && (problem(saved) ?? accountHint(saved, actionKey));
   const connect = (credentialId?: string, setAccount = false) => {
     if (entry.oauthProvider === "microsoft" && entry.id === "outlook") {
       setPendingAccount(null);
@@ -369,9 +395,11 @@ function OAuthAccountPicker({
         entry.id === "google_drive"
           ? "google_drive"
           : entry.id === "gmail"
-            ? actionKey.includes("send")
-              ? "gmail_send"
-              : "gmail"
+            ? GMAIL_ORGANIZE_ACTIONS.has(actionKey)
+              ? "gmail_organize"
+              : actionKey.includes("send")
+                ? "gmail_send"
+                : "gmail"
             : "google_sheets",
       credentialId,
       setAccount,
@@ -461,7 +489,7 @@ function OAuthAccountPicker({
         </SelectTrigger>
         <SelectContent>
           {accounts.map((account) => {
-            const hint = accountHint(account);
+            const hint = accountHint(account, actionKey);
             const accountProblem = problem(account);
             const detail = updatesEnabled
               ? (accountProblem ?? hint ?? account.providerHint)
@@ -476,9 +504,10 @@ function OAuthAccountPicker({
                   key={account.id}
                   value={`${RECONNECT_PREFIX}${account.id}`}
                   disabled={
-                    entry.oauthProvider === "google"
+                    account.organizeUnavailable ||
+                    (entry.oauthProvider === "google"
                       ? !canAuthorize
-                      : entry.id === "outlook" && !canAuthorizeMicrosoft
+                      : entry.id === "outlook" && !canAuthorizeMicrosoft)
                   }
                   textValue={account.label}
                 >
