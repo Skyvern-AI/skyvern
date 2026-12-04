@@ -11,6 +11,7 @@ class GoogleDriveHopRefusal(StrEnum):
     owner_unconfirmed = "owner_unconfirmed"
     unsafe_selection_input_source = "unsafe_selection_input_source"
     resave_required = "resave_required"
+    reconnect = "reconnect"
 
 
 GOOGLE_DRIVE_EMBER_TEST_RUN_REASON = (

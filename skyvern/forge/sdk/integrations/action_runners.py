@@ -69,6 +69,10 @@ def _text(inputs: Mapping[str, Any], name: str) -> str:
 
 def google_drive_hop_refusal(context: ActionRunContext) -> ActionRunFailed | None:
     if context.broker_connection and not context.hop_token:
+        if context.hop_refusal == GoogleDriveHopRefusal.reconnect:
+            from skyvern.forge.sdk.integrations.credential_resolution import CONNECT_ACCOUNT_DIRECTLY
+
+            return ActionRunFailed(CONNECT_ACCOUNT_DIRECTLY, error_code="reconnect_required")
         if context.hop_refusal == GoogleDriveHopRefusal.ember_test_run:
             return ActionRunFailed(
                 GOOGLE_DRIVE_EMBER_TEST_RUN_REASON,

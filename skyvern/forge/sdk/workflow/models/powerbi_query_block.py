@@ -11,6 +11,7 @@ from pydantic import Field, field_validator
 from skyvern.constants import EMBER_TEST_RUN_UNSUPPORTED_CODE
 from skyvern.forge import app
 from skyvern.forge.failure_classifier import FailureCategory
+from skyvern.forge.sdk.integrations.credential_resolution import CONNECT_ACCOUNT_DIRECTLY
 from skyvern.forge.sdk.services.powerbi_query_service import PowerBIQueryError
 from skyvern.forge.sdk.workflow.context_manager import WorkflowRunContext
 from skyvern.forge.sdk.workflow.models.block import Block, get_all_blocks
@@ -26,9 +27,7 @@ HUMAN_RUN_REQUIRED_REASON = (
 INTEGRATION_UNAVAILABLE_REASON = "Power BI queries are not currently available."
 PLAN_REQUIRED_REASON = "Power BI is available on Enterprise plans."
 
-ACCOUNT_DISCONNECTED_REASON = (
-    "This Power BI account was disconnected. Reconnect it, then select it again in this block."
-)
+ACCOUNT_DISCONNECTED_REASON = CONNECT_ACCOUNT_DIRECTLY
 MANUAL_RUN_REQUIRED_REASON = "Power BI blocks run only when you start the workflow manually."
 UNSAFE_QUERY_INPUT_REASON = "Power BI dataset_id and query may use only workflow input parameters or literals."
 INTERNAL_ERROR_REASON = "Power BI query couldn't run because of an internal error. Retry the run."

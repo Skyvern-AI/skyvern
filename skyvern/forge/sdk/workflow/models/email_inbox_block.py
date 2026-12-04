@@ -13,6 +13,7 @@ from skyvern.forge import app
 from skyvern.forge.sdk.api.files import get_path_for_workflow_download_directory, resolve_run_download_id
 from skyvern.forge.sdk.artifact.storage.base import get_download_retry_started_at, is_file_from_retry_attempt
 from skyvern.forge.sdk.core import skyvern_context
+from skyvern.forge.sdk.integrations.credential_resolution import CONNECT_ACCOUNT_DIRECTLY
 from skyvern.forge.sdk.schemas.files import FileInfo
 from skyvern.forge.sdk.services import google_oauth_service
 from skyvern.forge.sdk.workflow.context_manager import WorkflowRunContext
@@ -473,7 +474,7 @@ class EmailInboxBlock(Block):
                         raise email.GmailAPIError(
                             status=403,
                             code="reconnect_required",
-                            message="reconnect it on the Integrations page, then select it again in this block",
+                            message=CONNECT_ACCOUNT_DIRECTLY,
                         )
                     if refusal == GmailHopRefusal.organize_scope_required:
                         raise email.GmailAPIError(
