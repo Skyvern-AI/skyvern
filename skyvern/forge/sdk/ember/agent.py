@@ -2456,6 +2456,8 @@ def _narrative_turn_core(ctx: EmberContext) -> TurnNarrativePayload:
     }
     if narrator_state is not None and narrator_state.work_plan is not None:
         payload["workPlan"] = narrator_state.work_plan
+    if narrator_state is not None and narrator_state.skill_use:
+        payload["skillUse"] = list(narrator_state.skill_use)
     if narrator_state is not None and narrator_state.screenshots:
         payload["screenshots"] = list(narrator_state.screenshots)
     return payload
