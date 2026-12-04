@@ -337,6 +337,26 @@ class NarrativeWorkPlan(TypedDict):
     items: list[str]
 
 
+class NarrativeSkillLoad(TypedDict):
+    kind: Literal["load"]
+    toolCallId: str
+    # None for a Skyvern skill, whose name is never shown.
+    name: str | None
+
+
+class NarrativeSkillSave(TypedDict):
+    kind: Literal["save"]
+    toolCallId: str
+    scope: Literal["organization", "workflow"]
+    name: str
+    version: int
+    previousVersion: int | None
+    workflowPermanentId: str | None
+
+
+NarrativeSkillUse = NarrativeSkillLoad | NarrativeSkillSave
+
+
 class NarrativeScreenshot(TypedDict):
     artifactId: str
     capturedAt: str
@@ -403,6 +423,8 @@ class TurnNarrativePayload(TypedDict):
     # The last plan a successful set_work_plan stored this turn. Kept off designActivity, whose cap
     # can trim the call's row in a long turn.
     workPlan: NotRequired[NarrativeWorkPlan]
+    # Every successful load_skill and save_org_skill this turn, also kept off designActivity's cap.
+    skillUse: NotRequired[list[NarrativeSkillUse]]
     screenshots: NotRequired[list[NarrativeScreenshot]]
     startedAt: str | None
     endedAt: str | None

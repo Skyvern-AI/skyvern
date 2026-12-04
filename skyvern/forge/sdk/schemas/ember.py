@@ -32,6 +32,7 @@ from skyvern.forge.sdk.ember.context import (
     ActivityBucket,
     EmberTestInput,
     LiveTurnNarrative,
+    NarrativeSkillUse,
     ProposalDisposition,
     ResponseType,
     SkippedPrefixBlock,
@@ -1155,6 +1156,10 @@ class EmberToolResultUpdate(BaseModel):
     browser_steps: list[str] | None = Field(
         None,
         description="A successful run_browser_code call's reported operations as display phrases, in order",
+    )
+    skill_use: NarrativeSkillUse | None = Field(
+        None,
+        description="What a successful load_skill or save_org_skill loaded or saved. None for every other tool",
     )
     detail: str | None = Field(
         None,
