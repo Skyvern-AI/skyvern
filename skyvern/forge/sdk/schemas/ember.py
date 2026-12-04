@@ -635,6 +635,9 @@ class EmberChatRequest(BaseModel):
     supports_input_group_card: bool = Field(
         False, description="The client can display the one-run-per-input-row group review, receipt and cancel cards."
     )
+    supports_run_group_resume_card: bool = Field(
+        False, description="The client can display the held run group resume card."
+    )
     supports_credential_delete_card: bool = Field(
         False, description="The client can display the credential deletion card and post its confirmation."
     )
@@ -689,14 +692,25 @@ class EmberChatRequest(BaseModel):
             "a new proposal, so the client can keep rendering an actionable review gate."
         ),
     )
-    product_action: Literal["test_end_to_end", "diagnose_run", "demonstrate"] | None = Field(
+    product_action: Literal["test_end_to_end", "diagnose_run", "demonstrate", "check_back"] | None = Field(
         None,
         description=(
             "Structured product action for this turn, dispatched by the server instead of the agent. "
             "'test_end_to_end' runs every block of the pending proposal in a browser session minted "
             "for that run. 'diagnose_run' opens repair on the finished run named by workflow_run_id. "
-            "'demonstrate' replays a completed browser demonstration before the first model call."
+            "'demonstrate' replays a completed browser demonstration before the first model call. "
+            "'check_back' is server-only: the server opens it when a run group check-back comes due."
         ),
+    )
+    check_back_workflow_run_group_id: str | None = Field(
+        None,
+        description="Server-set with 'check_back': the run group whose status the turn receives.",
+        json_schema_extra={"x-internal": True},
+    )
+    check_back_arm_id: str | None = Field(
+        None,
+        description="Server-set with 'check_back': the run group progress subscription this turn delivers.",
+        json_schema_extra={"x-internal": True},
     )
     demonstration_id: str | None = Field(default=None, max_length=64)
     demonstration_insertion: EmberDemonstrationInsertion | None = Field(

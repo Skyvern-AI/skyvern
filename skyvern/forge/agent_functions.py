@@ -102,6 +102,7 @@ from skyvern.forge.sdk.services.audit_events import AuditEvent
 from skyvern.forge.sdk.services.credentials import AuthenticatorTotpParseResult
 from skyvern.forge.sdk.services.request_principal import (
     APIKeyAuthProfile,
+    AuthKind,
     BearerIdentityResolution,
     BearerIdentityStatus,
     RequestPrincipal,
@@ -2751,6 +2752,13 @@ class AgentFunction:
     ) -> str | None:
         """The key Copilot's tools send to the API on behalf of the chat user; raises HTTPException to refuse."""
         return request_key
+
+    async def ember_check_back_principal(self, organization_id: str, user_id: str | None) -> RequestPrincipal | None:
+        """Who a check-back's turn runs as: the person who set it, re-read now, or the organization key when user_id is
+        None; None when the person can no longer act in the organization."""
+        if user_id is None:
+            return RequestPrincipal(organization_id, AuthKind.api_key, api_key_access_mode="full_org")
+        return RequestPrincipal(organization_id, AuthKind.bearer, user_id)
 
     async def ember_turn_control_allowed(
         self,

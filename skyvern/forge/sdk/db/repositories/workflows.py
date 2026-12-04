@@ -46,9 +46,9 @@ from skyvern.forge.sdk.db.repositories.workflow_parameters import WorkflowParame
 from skyvern.forge.sdk.db.tag_filters import workflow_tag_wpid_subqueries
 from skyvern.forge.sdk.db.utils import convert_to_workflow, nullable_column_equals, serialize_proxy_location
 from skyvern.forge.sdk.services.request_principal import (
-    INTERACTIVE_HUMAN_AUTH_KINDS,
     get_request_principal,
     human_user_id,
+    is_interactive_human,
     key_requester_id,
     requesting_user_id,
 )
@@ -102,7 +102,7 @@ def _save_provenance(organization_id: str | None, requested_by: str | None | obj
             return None
         return cast(str | None, requested_by)
     user_id = human_user_id(principal, organization_id)
-    if principal is not None and principal.auth_kind in INTERACTIVE_HUMAN_AUTH_KINDS and user_id:
+    if is_interactive_human(principal) and user_id:
         return f"{WORKFLOW_HUMAN_SAVE}{user_id}"
     return None
 

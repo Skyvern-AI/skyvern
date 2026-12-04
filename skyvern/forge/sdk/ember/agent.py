@@ -271,6 +271,7 @@ from skyvern.forge.sdk.ember.streaming_adapter import (
 )
 from skyvern.forge.sdk.ember.tools import reply_ends_turn
 from skyvern.forge.sdk.ember.tools._shared import _ember_seconds_remaining
+from skyvern.forge.sdk.ember.tools.account_groups import account_group_status
 from skyvern.forge.sdk.ember.tools.blockers import _goal_value_paths_for_code_block
 from skyvern.forge.sdk.ember.tools.browser_code import close_browser_code_session
 from skyvern.forge.sdk.ember.tools.credentials import (
@@ -308,6 +309,7 @@ from skyvern.forge.sdk.ember.tools.workflow_update import (
 from skyvern.forge.sdk.ember.tracing_setup import _ember_model_name, ensure_tracing_initialized, is_tracing_enabled
 from skyvern.forge.sdk.ember.turn_context import (
     EMBER_TESTS_ENDED_AFTER_THEIR_TURN_KEY,
+    RunGroupCheckBackContext,
     TurnContextAssembler,
     TurnContextInputs,
     TurnContextPacket,
@@ -369,6 +371,7 @@ from skyvern.forge.sdk.schemas.ember_turn_outcome import (
     TurnOutcome,
 )
 from skyvern.forge.sdk.schemas.persistent_browser_sessions import is_final_status
+from skyvern.forge.sdk.services.request_principal import get_request_principal
 from skyvern.forge.sdk.trace import apply_context_attrs, record_span_exception, traced_span
 from skyvern.forge.sdk.workflow.authoring_yaml import workflow_to_authoring_yaml
 from skyvern.forge.sdk.workflow.block_notes import (
@@ -804,6 +807,13 @@ def _format_chat_history(chat_history: list[EmberChatHistoryMessage]) -> str:
                     else {"interaction_id": interaction.interaction_id, "status": interaction.status}
                 )
                 lines.append(f"saved credential delete review: {json.dumps(summary)}")
+            elif interaction.account_group_resume is not None:
+                summary = (
+                    interaction.tool_result()
+                    if interaction.status == "resolved"
+                    else {"interaction_id": interaction.interaction_id, "status": interaction.status}
+                )
+                lines.append(f"account group resume review: {json.dumps(summary)}")
             elif interaction.skill_write_review is not None:
                 summary = (
                     interaction.tool_result()
@@ -1724,6 +1734,7 @@ def _build_user_context(
     runnable_draft_summary: str = "",
     user_goal_summary: str = "",
     attached_files_summary: str = "",
+    run_group_check_back_status: str = "",
     scope_check: str = "",
     skills_catalog: str = "",
 ) -> str:
@@ -1749,6 +1760,7 @@ def _build_user_context(
         runnable_draft_summary=escape_code_fences(runnable_draft_summary or ""),
         user_goal_summary=escape_code_fences(redact_raw_secrets_for_prompt(user_goal_summary or "")),
         attached_files_summary=escape_code_fences(redact_raw_secrets_for_prompt(attached_files_summary or "")),
+        run_group_check_back_status=escape_code_fences(redact_raw_secrets_for_prompt(run_group_check_back_status)),
         video_attachment_formats="/".join(VIDEO_ATTACHMENT_FORMAT_NAMES.values()),
         scope_check=scope_check,
         skills_catalog=escape_code_fences(skills_catalog),
@@ -5697,6 +5709,13 @@ async def _run_ember_turn_impl(
         )
     if request_policy is None:
         raise EmberRequestPolicyMissingError()
+    if chat_request.product_action == "check_back" and chat_request.check_back_workflow_run_group_id:
+        group_id = chat_request.check_back_workflow_run_group_id
+        status = await account_group_status(ctx, group_id)
+        if isinstance(ctx.turn_context_packet, TurnContextPacket):
+            ctx.turn_context_packet.run_group_check_back = RunGroupCheckBackContext(
+                status_json=status.model_dump_json(exclude_none=True)
+            )
     schedule_agent_naming(ctx, request_policy, chat_request.product_action)
 
     agent_user_message, safe_chat_history_text = _request_policy_agent_inputs(
@@ -5967,9 +5986,11 @@ async def _run_ember_turn_impl(
             supports_connection_card=chat_request.supports_connection_card,
             supports_single_run_card=chat_request.supports_single_run_card,
             supports_input_group_card=chat_request.supports_input_group_card,
+            supports_run_group_resume_card=chat_request.supports_run_group_resume_card,
             supports_demonstration_offer=chat_request.supports_demonstration_offer,
             supports_credential_delete_card=chat_request.supports_credential_delete_card,
             supports_skill_write_card=chat_request.supports_skill_write_card,
+            unattended=(principal := get_request_principal()) is not None and principal.unattended,
             browser_code_available=browser_code_mode != EmberBrowserCodeMode.OFF
             and ember_config.authoring_capability.code_blocks,
             browser_pattern_accepting_calls=app.AGENT_FUNCTION.ember_browser_pattern_accepting_calls(),
@@ -6015,7 +6036,10 @@ async def _run_ember_turn_impl(
     runnable_draft_summary = ""
     user_goal_summary = ""
     attached_files_summary = ""
+    run_group_check_back_status = ""
     if isinstance(ctx.turn_context_packet, TurnContextPacket):
+        if ctx.turn_context_packet.run_group_check_back is not None:
+            run_group_check_back_status = ctx.turn_context_packet.run_group_check_back.status_json
         if ctx.turn_context_packet.workflow_change_context is not None:
             user_workflow_change_summary = ctx.turn_context_packet.workflow_change_context.rendered_summary
         if ctx.turn_context_packet.runnable_draft_context is not None:
@@ -6081,6 +6105,7 @@ async def _run_ember_turn_impl(
         runnable_draft_summary=runnable_draft_summary,
         user_goal_summary=user_goal_summary,
         attached_files_summary=attached_files_summary,
+        run_group_check_back_status=run_group_check_back_status,
         scope_check=ember_config.scope_check,
         skills_catalog=(
             render_skills_catalog(ctx.skill_session) if LOAD_SKILL_TOOL_NAME in surface.ordered_native_names else ""

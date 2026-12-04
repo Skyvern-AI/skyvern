@@ -18,9 +18,9 @@ from skyvern.forge.sdk.schemas.google_oauth import GOOGLE_GMAIL_SEND_SCOPE, Goog
 from skyvern.forge.sdk.schemas.microsoft_oauth import MicrosoftOAuthCredentialBase
 from skyvern.forge.sdk.services import google_oauth_service, microsoft_oauth_service
 from skyvern.forge.sdk.services.request_principal import (
-    INTERACTIVE_HUMAN_AUTH_KINDS,
     get_request_principal,
     human_user_id,
+    is_interactive_human,
 )
 from skyvern.forge.sdk.settings_manager import SettingsManager
 from skyvern.schemas.emails import ORGANIZE_ACTIONS_WITH_LABEL, EmailOrganizeAction
@@ -1452,7 +1452,7 @@ async def can_read_migrated_drive(organization_id: str, user_id: str | None) -> 
     principal = get_request_principal()
     if (
         principal is None
-        or principal.auth_kind not in INTERACTIVE_HUMAN_AUTH_KINDS
+        or not is_interactive_human(principal)
         or user_id is None
         or human_user_id(principal, organization_id) != user_id
     ):

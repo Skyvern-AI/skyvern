@@ -1231,6 +1231,9 @@ class Settings(BaseSettings):
     )
     """Offer Copilot's run_workflow_for_accounts, run_workflow_for_inputs and run_saved_workflow tools. Turning it off
     keeps status, cancel and receipts."""
+    EMBER_RUN_GROUP_CHECK_BACKS_ENABLED: bool = True
+    """Offer Ember's check_back_on_run_group and hold_account_group tools and open due check-backs' turns. Turning
+    it off leaves resume and cancel for groups already held, and armed check-backs wait until it is on again."""
     EMBER_CREDENTIAL_DELETE_ENABLED: bool = Field(
         default=True,
         validation_alias=AliasChoices("EMBER_CREDENTIAL_DELETE_ENABLED", "COPILOT_CREDENTIAL_DELETE_ENABLED"),

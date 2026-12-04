@@ -462,6 +462,20 @@ class OrganizationsRepository(BaseRepository):
             ).all()
             return [await convert_to_organization_auth_token(token, token_type) for token in tokens]
 
+    @db_operation("get_org_api_auth_token_by_id")
+    async def get_org_api_auth_token_by_id(self, organization_id: str, token_id: str) -> OrganizationAuthToken | None:
+        """The API key with this id whether or not it is still valid; the caller checks valid and expires_at."""
+        async with self.Session() as session:
+            token = await session.scalar(
+                select(OrganizationAuthTokenModel)
+                .filter_by(organization_id=organization_id)
+                .filter_by(token_type=OrganizationAuthTokenType.api)
+                .filter_by(id=token_id)
+            )
+            if token is None:
+                return None
+            return await convert_to_organization_auth_token(token, OrganizationAuthTokenType.api)
+
     @db_operation("delete_org_auth_tokens")
     async def delete_org_auth_tokens(
         self,

@@ -13,10 +13,13 @@ import structlog
 
 from skyvern.forge.sdk.ember.ask_user import (
     ACCOUNT_GROUP_CANCEL_TOOL_NAME,
+    ACCOUNT_GROUP_HOLD_TOOL_NAME,
+    ACCOUNT_GROUP_RESUME_TOOL_NAME,
     ACCOUNT_GROUP_STATUS_TOOL_NAME,
     ACCOUNT_GROUP_SUBMIT_TOOL_NAME,
     CREDENTIAL_DELETE_TOOL_NAME,
     INPUT_GROUP_TOOL_NAME,
+    RUN_GROUP_CHECK_BACK_TOOL_NAME,
     RUN_GROUP_RESULTS_TOOL_NAME,
     SINGLE_RUN_TOOL_NAME,
 )
@@ -133,6 +136,9 @@ _TOOL_ACTIVITY_DISPLAY_LABELS = {
     ACCOUNT_GROUP_STATUS_TOOL_NAME: "Checking the group runs",
     RUN_GROUP_RESULTS_TOOL_NAME: "Reading the group results",
     ACCOUNT_GROUP_CANCEL_TOOL_NAME: "Reviewing a cancel with you",
+    ACCOUNT_GROUP_HOLD_TOOL_NAME: "Holding the group runs",
+    ACCOUNT_GROUP_RESUME_TOOL_NAME: "Reviewing a resume with you",
+    RUN_GROUP_CHECK_BACK_TOOL_NAME: "Setting a check-back",
     CREDENTIAL_DELETE_TOOL_NAME: "Reviewing a credential deletion with you",
     "set_work_plan": "Updating its plan",
 }

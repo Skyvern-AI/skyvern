@@ -2,7 +2,7 @@ import asyncio
 import hashlib
 from collections.abc import Awaitable, Callable, Mapping
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Literal
 from urllib.parse import quote, unquote
@@ -96,6 +96,8 @@ class RequestPrincipal:
     api_key_scopes: frozenset[str] = frozenset()
     api_key_folder_grants: frozenset[str] = frozenset()
     api_key_reach: Literal["organization", "folders"] | None = None
+    # Rebuilt from stored ids for work nobody is present for, such as a run group check-back's turn.
+    unattended: bool = False
 
 
 _SCOPED_API_KEY_ACTOR_PREFIX = "scoped_api_key:"
@@ -157,6 +159,21 @@ def get_request_principal() -> RequestPrincipal | None:
     return resolved[1] if resolved else None
 
 
+def bind_rebuilt_principal(principal: RequestPrincipal) -> None:
+    """Bind a principal rebuilt from stored ids for work no request carries, marked unattended."""
+    _request_principal.set(
+        (
+            (principal.organization_id, None, None, None),
+            replace(principal, unattended=True),
+            BearerIdentityStatus.verified,
+        )
+    )
+
+
+def is_interactive_human(principal: RequestPrincipal | None) -> bool:
+    return principal is not None and principal.auth_kind in INTERACTIVE_HUMAN_AUTH_KINDS and not principal.unattended
+
+
 def human_user_id(principal: RequestPrincipal | None, organization_id: str) -> str | None:
     """The person behind the request (a bearer user, or the member a member-bound key acts as); None for organization
     API keys, which act for the whole organization."""
@@ -180,11 +197,7 @@ def human_user_id(principal: RequestPrincipal | None, organization_id: str) -> s
 
 # API keys, staff impersonation and non-interactive callers never count as an account's owner.
 def interactive_human_user_id(principal: RequestPrincipal | None, organization_id: str) -> str | None:
-    if (
-        principal is None
-        or principal.impersonator_user_id is not None
-        or principal.auth_kind not in INTERACTIVE_HUMAN_AUTH_KINDS
-    ):
+    if principal is None or principal.impersonator_user_id is not None or not is_interactive_human(principal):
         return None
     return human_user_id(principal, organization_id)
 
