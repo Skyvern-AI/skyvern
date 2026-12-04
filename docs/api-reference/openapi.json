@@ -15703,7 +15703,7 @@
                 "type": "null"
               }
             ],
-            "description": "Change every matched email: add a label, archive, move to a label, or mark read. Needs a Connected Gmail account (credential_source nango)."
+            "description": "Change every matched email: add a label, archive, move to a label, or mark read. Needs a Gmail account with permission to organize email."
           },
           "organize_label": {
             "anyOf": [
