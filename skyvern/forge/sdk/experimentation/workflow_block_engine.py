@@ -93,7 +93,8 @@ class WorkflowBlockEngineArmDecision:
     values the experiment bucketed on rather than reading them again and possibly disagreeing with
     the routing line. A field is None when the resolution never got that far: ``billing_tier`` on an
     ineligible or killed run -- the same meaning it carries on the arm-resolution log, where it never
-    doubles as "nobody looked" -- and every field when no experimentation provider is configured.
+    doubles as "nobody looked" -- and every field when neither an experimentation provider nor the
+    chosen-engine cutoff is configured.
     """
 
     route_reason: WorkflowBlockEngineRouteReason | None = None
@@ -308,6 +309,7 @@ async def resolve_workflow_block_engine_arm(
     script run's uncached blocks and AI fallback.
     ``WORKFLOW_TASK_V3_AB_NEW_WORKFLOWS`` can randomize those unset blocks per run for a listed org or
     workflow: variant ``v1`` leaves the override unset, ``v3`` sets it, and anything else keeps v3.
+    This is the only rule that applies with no flag provider, where the cutoff is what makes v3 the default.
 
     ``workflow_status``, ``trigger_type`` and ``copilot_test_copy`` (the run executes Copilot's test copy of a
     workflow) separate a workflow a customer keeps from the per-call throwaways several endpoints run while still
@@ -325,8 +327,9 @@ async def resolve_workflow_block_engine_arm(
     if context.workflow_block_engine_resolved_run_id == workflow_run_id:
         return
     provider = app.EXPERIMENTATION_PROVIDER
-    if isinstance(provider, NoOpExperimentationProvider):
-        # No experimentation configured (OSS default) -> control, and never query the provider.
+    no_flag_provider = isinstance(provider, NoOpExperimentationProvider)
+    if no_flag_provider and settings.TASK_V3_CHOSEN_ENGINE_CUTOFF is None:
+        # Neither a flag provider nor the chosen-engine cutoff (OSS default) -> control, and never query the provider.
         context.workflow_block_engine_override = None
         context.workflow_block_engine_arm_decision = NO_ARM_DECISION
         context.workflow_block_engine_resolved_run_id = workflow_run_id
@@ -336,7 +339,8 @@ async def resolve_workflow_block_engine_arm(
             return
         override: RunEngine | None = None
         honors_chosen_engine = False
-        run_is_eligible = ineligibility_reason is None
+        # Without a flag provider there is no A/B to be eligible for: only the chosen-engine cutoff can move a run.
+        run_is_eligible = ineligibility_reason is None and not no_flag_provider
         billing_tier: BillingTier | None = None
         route_reason = (
             WorkflowBlockEngineRouteReason.pinned_v1_engine
@@ -517,7 +521,7 @@ async def effective_default_engine(workflow_permanent_id: str, organization_id: 
     a workflow someone opens there.
     """
     cutoff = settings.TASK_V3_CHOSEN_ENGINE_CUTOFF
-    if cutoff is None or isinstance(app.EXPERIMENTATION_PROVIDER, NoOpExperimentationProvider):
+    if cutoff is None:
         return None
     if _born_at_or_after(await _workflow_birth(workflow_permanent_id, organization_id), cutoff):
         return RunEngine.skyvern_v3
@@ -531,7 +535,7 @@ async def unset_engine_routes_as_v1(workflow_permanent_id: str, organization_id:
     toward a caller comparing definitions seeing a change, so a cached script is regenerated, not reused stale.
     """
     cutoff = settings.TASK_V3_CHOSEN_ENGINE_CUTOFF
-    if cutoff is None or isinstance(app.EXPERIMENTATION_PROVIDER, NoOpExperimentationProvider):
+    if cutoff is None:
         return True
     born_at = await _workflow_birth(workflow_permanent_id, organization_id)
     return born_at is not None and not _born_at_or_after(born_at, cutoff)
