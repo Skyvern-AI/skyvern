@@ -46,6 +46,8 @@ The defaults work for most runs. The settings you are most likely to change:
 
 **Advanced Settings** holds browser options: **Browser Type**, **Browser Session ID** (run in an open session), **Reuse browser session**, **Browser Profile** (start with saved cookies and logins), **Browser Address** (connect to your own browser over CDP), **Extra HTTP Headers**, **CDP Connect Headers** and **Max Screenshot Scrolls**. [Browsers](/browsers) explains sessions and profiles.
 
+A saved **Extra HTTP Headers** value reads back as `***`. Leave `***` in place to run with the saved value, or type a new value to replace it for this run. **CDP Connect Headers** starts empty when the agent has saved ones; leave it empty to run with them.
+
 **Copy API Command** copies the same run as a cURL or PowerShell command, with your inputs and settings filled in. Use it to trigger the agent from a script. The [code quickstart](/developers/getting-started/quickstart) covers the SDKs.
 
 <Note>

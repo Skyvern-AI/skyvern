@@ -4,6 +4,7 @@ description: Describe a browser task in plain words on the Skyvern Home page, le
 keywords:
   - quickstart
   - Ember
+  - Copilot
   - Studio
   - first agent
   - Home
@@ -49,7 +50,7 @@ You describe a task in plain words. Ember turns it into an agent, tests it in a 
     - **A login.** The **Ember needs to sign in** card lets you pick a saved login under **Saved logins** or add one. See [Credentials and 2FA](/credentials). **Sign in myself (this test only)** lets you sign in yourself instead; that sign-in covers the current test, and later runs usually start signed out, so connect a credential for an agent you plan to run again.
     - **A Google connection.** When the agent needs Gmail or Google Sheets, Ember shows a card for it in the chat. Click **Connect**, approve access in the Google window, then pick the account on the card. Accounts that already have that access are listed under **Choose a Google account** instead, ready to pick. Gmail and Google Sheets are separate connections, so each one gets its own card. See [Integrations](/cloud/integrations#google-and-microsoft-accounts).
 
-    <img src="/images/cloud/cloud-copilot-building.png" alt="Studio with Copilot showing its plan and working status on the left and the Browser pane on Hacker News on the right" />
+    <img src="/images/cloud/cloud-ember-building.png" alt="Studio with Ember showing its plan and working status on the left and the Browser pane on Hacker News on the right" />
   </Step>
   <Step title="Accept the proposed changes">
     When Ember finishes, it shows a **Proposed changes** card listing the blocks it added, changed or removed. A pill tells you whether the blocks were **Tested**, **Untested**, **Test failed** or **Couldn't test** (the test wasn't allowed to use a connected account, so it says nothing about the blocks).
@@ -60,7 +61,7 @@ You describe a task in plain words. Ember turns it into an agent, tests it in a 
 
     Nothing is saved until you accept. To stop reviewing every change in this chat, open the arrow next to **Accept** and choose **Always accept**. The message area then shows **Auto-accepting** with a **Turn off** link.
 
-    <img src="/images/cloud/cloud-copilot-proposal.png" alt="Copilot reply with the extracted posts and a Proposed changes card marked Tested, with Accept, its Always accept option, Review and Reject" />
+    <img src="/images/cloud/cloud-ember-proposal.png" alt="Ember reply with the extracted posts and a Proposed changes card marked Tested, with Accept, its Always accept option, Review and Reject" />
 
     <Warning>
     **Test end-to-end** (in the card's **⋯** menu, or in the card itself) runs every block together on the real site. It can submit forms, place orders or send messages for real.
