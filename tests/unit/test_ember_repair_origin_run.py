@@ -479,6 +479,7 @@ _SKYVERN_RUN = RunBrowserRecord(family="stealth-chromium", category="skyvern_run
 _NOT_RECORDED = ("This run's browser was not recorded.", "not_recorded")
 _OUTSIDE_TEXT = "This run used a hosted browser from an outside provider."
 _SKYVERN_RUN_TEXT = "This run used a Skyvern-run browser."
+_LOOKUP_FAILED = ("This run's browser could not be looked up.", "unavailable")
 _MIXED_TESTS = " The build tests in this chat used more than one kind of browser."
 _SKYVERN_RUN_AFTER_OUTSIDE_TESTS = (
     _SKYVERN_RUN_TEXT + " The build tests in this chat used a hosted browser from an outside provider.",
@@ -491,7 +492,13 @@ _BOTH_RUNS = {"wr-1": _OUTSIDE, "wr-scheduled": _SKYVERN_RUN}
     ("records", "test_run_ids", "selected", "newer"),
     [
         ({}, [], _NOT_RECORDED, _NOT_RECORDED),
-        (RuntimeError("dimensions store unreachable"), ["wr-t1"], _NOT_RECORDED, _NOT_RECORDED),
+        (RuntimeError("dimensions store unreachable"), ["wr-t1"], _LOOKUP_FAILED, _LOOKUP_FAILED),
+        (
+            {**_BOTH_RUNS, "wr-t1": _OUTSIDE},
+            ["wr-t1", "wr-t2"],
+            (_OUTSIDE_TEXT, "browser-use"),
+            (_SKYVERN_RUN_TEXT, "stealth-chromium"),
+        ),
         (
             {**_BOTH_RUNS, "wr-t1": _OUTSIDE},
             ["wr-t1"],
@@ -512,7 +519,11 @@ _BOTH_RUNS = {"wr-1": _OUTSIDE, "wr-scheduled": _SKYVERN_RUN}
                 "wr-t1": _OUTSIDE,
             },
             ["wr-t1"],
-            ("This run's browser was not recorded.", "new-family"),
+            (
+                "This run's browser was recorded, but whether it was Skyvern-run or from an outside provider is not"
+                " known.",
+                "new-family",
+            ),
             _SKYVERN_RUN_AFTER_OUTSIDE_TESTS,
         ),
     ],
