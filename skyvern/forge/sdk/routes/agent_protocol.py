@@ -3969,7 +3969,10 @@ async def get_artifact_content(
     artifact = None
     is_fallback = artifact_id.startswith((S3_DOWNLOAD_FALLBACK_PREFIX, S3_SESSION_FALLBACK_PREFIX))
 
-    if sig is not None and expiry is not None and kid is not None:
+    if settings.ARTIFACT_AUTH_DISABLED:
+        # Unauthenticated path — skip auth entirely (self-hosted convenience).
+        artifact = await app.DATABASE.artifacts.get_artifact_by_id_no_org(artifact_id=artifact_id)
+    elif sig is not None and expiry is not None and kid is not None:
         # HMAC-signed URL path — no org-level API key required.
         if not settings.ARTIFACT_CONTENT_HMAC_KEYRING:
             raise HTTPException(
