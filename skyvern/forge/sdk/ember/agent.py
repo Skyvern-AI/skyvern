@@ -1709,6 +1709,7 @@ async def _ember_skill_session(ctx: EmberContext) -> SkillSession:
         skills,
         agent=EMBER_SKILLS_AGENT,
         organization_id=ctx.organization_id,
+        workflow_permanent_id=ctx.workflow_permanent_id,
         workflow_copilot_chat_id=ctx.workflow_copilot_chat_id,
     )
 

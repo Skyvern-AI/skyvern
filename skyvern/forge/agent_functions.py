@@ -2401,6 +2401,19 @@ class AgentFunction:
     async def agent_skills_enabled(self, *, organization_id: str) -> bool:
         return False
 
+    async def record_agent_skill_load(
+        self,
+        *,
+        organization_id: str,
+        workflow_permanent_id: str | None,
+        skill_workflow_permanent_id: str | None,
+        name: str,
+        version: int,
+        workflow_run_id: str | None,
+        ember_chat_id: str | None,
+    ) -> None:
+        return None
+
     async def save_ember_skill(
         self,
         *,
