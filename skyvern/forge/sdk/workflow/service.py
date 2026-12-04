@@ -20400,10 +20400,12 @@ class WorkflowService:
         self,
         workflow_id: str,
         workflow_definition_yaml: WorkflowDefinitionYAML,
+        previous_definition: WorkflowDefinition | None = None,
     ) -> WorkflowDefinition:
         workflow_definition = convert_workflow_definition(
             workflow_definition_yaml=workflow_definition_yaml,
             workflow_id=workflow_id,
+            previous_definition=previous_definition,
         )
 
         await app.DATABASE.workflow_params.save_workflow_definition_parameters(workflow_definition.parameters)
@@ -20805,6 +20807,7 @@ class WorkflowService:
                 built_definition = await self.make_workflow_definition(
                     allocated_workflow.workflow_id,
                     request.workflow_definition,
+                    existing_latest_workflow.workflow_definition if existing_latest_workflow is not None else None,
                 )
                 preserve_workflow_definition_secrets(
                     built_definition,

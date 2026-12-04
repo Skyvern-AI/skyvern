@@ -202,6 +202,7 @@ def workflow_context_manager_factory() -> Callable[..., WorkflowContextManager]:
         secrets: dict[str, str] | None = None,
         runtime_otp_values: set[str] | None = None,
         attempt_number: int = 1,
+        redacted_values: frozenset[str] = frozenset(),
     ) -> WorkflowContextManager:
         manager = WorkflowContextManager()
         manager.workflow_run_contexts[workflow_run_id] = SimpleNamespace(
@@ -209,6 +210,7 @@ def workflow_context_manager_factory() -> Callable[..., WorkflowContextManager]:
             secrets=dict(secrets or {}),
             runtime_otp_values=set(runtime_otp_values or set()),
             attempt_number=attempt_number,
+            redacted_values=redacted_values,
         )
         return manager
 

@@ -1097,7 +1097,7 @@ async def run_task_v2_helper(
         if won:
             await send_task_v2_webhook(task_v2)
         return None, None, task_v2
-    await _set_up_workflow_context(workflow, workflow_run_id, organization)
+    await _set_up_workflow_context(workflow, workflow_run_id, organization, workflow_run.parent_workflow_run_id)
     # The startup awaits above give the parent time to end; the child must not reach a browser after that.
     settled = await settle_child_of_ended_parent(task_v2, workflow_run.parent_workflow_run_id, organization_id)
     if settled is not None:
@@ -1954,7 +1954,9 @@ async def _end_task_v2_after_browser_loss(task_v2_id: str, workflow_run_id: str,
     return task_v2
 
 
-async def _set_up_workflow_context(workflow: Workflow, workflow_run_id: str, organization: Organization) -> None:
+async def _set_up_workflow_context(
+    workflow: Workflow, workflow_run_id: str, organization: Organization, parent_workflow_run_id: str | None = None
+) -> None:
     """
     TODO: see if we could remove this function as we can just set an empty workflow context
     """
@@ -1963,7 +1965,7 @@ async def _set_up_workflow_context(workflow: Workflow, workflow_run_id: str, org
     workflow_output_parameters = await app.WORKFLOW_SERVICE.get_workflow_output_parameters(
         workflow_id=workflow.workflow_id
     )
-    await app.WORKFLOW_CONTEXT_MANAGER.initialize_workflow_run_context(
+    context = await app.WORKFLOW_CONTEXT_MANAGER.initialize_workflow_run_context(
         organization,
         workflow_run_id,
         workflow.title,
@@ -1977,6 +1979,8 @@ async def _set_up_workflow_context(workflow: Workflow, workflow_run_id: str, org
         workflow,
         mask_secrets=getattr(workflow, "mask_secrets", False),
     )
+    # The generated workflow has no inputs to mark, so a block's inner run scrubs what its parent run scrubs.
+    context.redacted_values |= app.WORKFLOW_CONTEXT_MANAGER.redacted_values_for_run(parent_workflow_run_id)
 
 
 async def _is_planner_mini_goal_improvements_enabled(organization_id: str) -> bool:

@@ -33806,6 +33806,10 @@
             ],
             "title": "Default Value"
           },
+          "sensitivity": {
+            "$ref": "#/components/schemas/WorkflowParameterSensitivity",
+            "default": "permissive"
+          },
           "created_at": {
             "type": "string",
             "format": "date-time",
@@ -33839,6 +33843,14 @@
           "modified_at"
         ],
         "title": "WorkflowParameter"
+      },
+      "WorkflowParameterSensitivity": {
+        "type": "string",
+        "enum": [
+          "permissive",
+          "redacted"
+        ],
+        "title": "WorkflowParameterSensitivity"
       },
       "WorkflowParameterType": {
         "type": "string",
@@ -33906,6 +33918,16 @@
               }
             ],
             "title": "Default Value"
+          },
+          "sensitivity": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkflowParameterSensitivity"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",

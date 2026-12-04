@@ -86,6 +86,7 @@ from skyvern.forge.sdk.workflow.models.parameter import (
     Parameter,
     ParameterType,
     WorkflowParameter,
+    WorkflowParameterSensitivity,
 )
 from skyvern.forge.sdk.workflow.models.pdf_fill_block import PdfFillBlock
 from skyvern.forge.sdk.workflow.models.powerbi_query_block import PowerBIQueryBlock
@@ -104,17 +105,32 @@ from skyvern.schemas.workflows import (
     SendEmailBlockYAML,
     WhileLoopBlockYAML,
     WorkflowDefinitionYAML,
+    WorkflowParameterYAML,
 )
 
 LOG = structlog.get_logger()
 
 
+def _workflow_parameter_sensitivity(
+    parameter: WorkflowParameterYAML, previous: dict[str, WorkflowParameterSensitivity]
+) -> WorkflowParameterSensitivity:
+    if parameter.workflow_parameter_type.is_credential_type():
+        return WorkflowParameterSensitivity.PERMISSIVE
+    return parameter.sensitivity or previous.get(parameter.key, WorkflowParameterSensitivity.PERMISSIVE)
+
+
 def convert_workflow_definition(
     workflow_definition_yaml: WorkflowDefinitionYAML,
     workflow_id: str,
+    previous_definition: WorkflowDefinition | None = None,
 ) -> WorkflowDefinition:
     # Create parameters from the request
     parameters: dict[str, PARAMETER_TYPE] = {}
+    previous_sensitivity = {
+        parameter.key: parameter.sensitivity
+        for parameter in (previous_definition.parameters if previous_definition else [])
+        if isinstance(parameter, WorkflowParameter)
+    }
     duplicate_parameter_keys = set()
 
     # Check if user's trying to manually create an output parameter
@@ -294,6 +310,7 @@ def convert_workflow_definition(
                 workflow_id=workflow_id,
                 key=parameter.key,
                 default_value=default_value,
+                sensitivity=_workflow_parameter_sensitivity(parameter, previous_sensitivity),
                 description=parameter.description,
                 created_at=now,
                 modified_at=now,

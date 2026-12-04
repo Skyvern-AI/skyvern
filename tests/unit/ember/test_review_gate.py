@@ -24,6 +24,7 @@ from skyvern.forge.sdk.ember.review_gate import (
 from skyvern.forge.sdk.ember.workflow_yaml import _process_workflow_yaml
 from skyvern.forge.sdk.workflow.authoring_yaml import workflow_to_authoring_yaml
 from skyvern.forge.sdk.workflow.code_block_steps import derive_code_block_steps_in_yaml
+from skyvern.forge.sdk.workflow.models.parameter import WorkflowParameter
 from tests.unit.ember_test_helpers import make_ember_ctx
 
 
@@ -1196,14 +1197,33 @@ def test_an_input_change_marks_only_the_blocks_that_read_it(before: str, after: 
     assert _changes(build_review_projection(persisted, staged, {})) == {"reader": "changed", "bystander": "unchanged"}
 
 
-def test_an_input_description_edit_lists_the_input_but_marks_no_block() -> None:
-    persisted = _workflow(_READER_AND_BYSTANDER, parameters=f"[{_ACCOUNT}]")
-    staged = _workflow(_READER_AND_BYSTANDER, parameters=f"[{_ACCOUNT[:-1]}, description: The account to search}}]")
+_REDACTED_ACCOUNT = f"{_ACCOUNT[:-1]}, sensitivity: redacted}}"
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "inputs"),
+    [
+        (
+            f"[{_ACCOUNT}]",
+            f"[{_ACCOUNT[:-1]}, description: The account to search}}]",
+            [{"key": "account", "change": "changed"}],
+        ),
+        (f"[{_ACCOUNT}]", f"[{_REDACTED_ACCOUNT}]", [{"key": "account", "change": "changed"}]),
+        # A save that leaves sensitivity out keeps the stored level, so nothing changed.
+        (f"[{_REDACTED_ACCOUNT}]", f"[{_ACCOUNT}]", []),
+    ],
+    ids=["description", "sensitivity", "sensitivity-left-out"],
+)
+def test_an_input_edit_no_block_reads_lists_the_input_but_marks_no_block(
+    before: str, after: str, inputs: list[dict[str, str]]
+) -> None:
+    persisted = _workflow(_READER_AND_BYSTANDER, parameters=before)
+    staged = _workflow(_READER_AND_BYSTANDER, parameters=after)
 
     projection = build_review_projection(persisted, staged, {})
 
     assert projection is not None
-    assert projection["inputs"] == [{"key": "account", "change": "changed"}]
+    assert projection["inputs"] == inputs
     assert _changes(projection) == {"reader": "unchanged", "bystander": "unchanged"}
 
 
@@ -1529,16 +1549,27 @@ async def test_thirteen_saved_blocks_with_three_edits_and_an_unread_input_mark_e
         label: f"Redo the {label} step for {{{{ account }}}}"
         for label in ("pick_period", "download_pdf", "notify_team")
     }
+    redacted_account = f"{account[:-1]}, sensitivity: redacted}}"
     before = await _process_workflow_yaml(
-        "w_before", "wpid_fixture", "o_fixture", _thirteen_block_yaml({}, f"[{account}]")
+        "w_before", "wpid_fixture", "o_fixture", _thirteen_block_yaml({}, f"[{redacted_account}]")
     )
+    # The edited YAML leaves the account's sensitivity out, which keeps the saved level.
     after = await _process_workflow_yaml(
-        "w_after", "wpid_fixture", "o_fixture", _thirteen_block_yaml(edits, f"[{account}, {unread}]")
+        "w_after",
+        "wpid_fixture",
+        "o_fixture",
+        _thirteen_block_yaml(edits, f"[{account}, {unread}]"),
+        settings_fallback_workflow=before,
     )
 
     projection = build_review_projection(workflow_to_authoring_yaml(before), workflow_to_authoring_yaml(after), {})
 
     changes = _changes(projection)
+    assert {
+        parameter.key: parameter.sensitivity
+        for parameter in after.workflow_definition.parameters
+        if isinstance(parameter, WorkflowParameter)
+    } == {"account": "redacted", "unread_flag": "permissive"}
     assert projection is not None and projection["inputs"] == [{"key": "unread_flag", "change": "added"}]
     assert sorted(label for label, change in changes.items() if change == "changed") == sorted(edits)
     assert list(changes.values()).count("unchanged") == 10

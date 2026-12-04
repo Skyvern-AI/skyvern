@@ -38,6 +38,7 @@ from skyvern.forge.sdk.workflow.models.parameter import (
     BITWARDEN_AWS_KEY_DEFAULTS,
     OutputParameter,
     ParameterType,
+    WorkflowParameterSensitivity,
     WorkflowParameterType,
 )
 from skyvern.forge.sdk.workflow.models.run_limits import (
@@ -867,6 +868,20 @@ class WorkflowParameterYAML(ParameterYAML):
     parameter_type: Literal[ParameterType.WORKFLOW] = ParameterType.WORKFLOW  # type: ignore
     workflow_parameter_type: WorkflowParameterType
     default_value: str | int | float | bool | dict | list | None = None
+    # Left out on a save, the input keeps the level its previous version had.
+    sensitivity: WorkflowParameterSensitivity | None = None
+
+    @model_validator(mode="after")
+    def validate_sensitivity_fits_type(self) -> "WorkflowParameterYAML":
+        if (
+            self.sensitivity == WorkflowParameterSensitivity.REDACTED
+            and self.workflow_parameter_type.is_credential_type()
+        ):
+            raise ValueError(
+                f"Input '{self.key}' is a credential, which is already hidden from the model and from stored "
+                "run data; 'redacted' applies to inputs the model reads."
+            )
+        return self
 
 
 class ContextParameterYAML(ParameterYAML):
