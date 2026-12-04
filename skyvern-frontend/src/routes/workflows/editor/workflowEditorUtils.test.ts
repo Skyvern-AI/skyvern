@@ -4,6 +4,7 @@ import { describe, expect, test } from "vitest";
 import { ProxyLocation, RunEngine } from "@/api/types";
 
 import type { AppNode } from "./nodes";
+import type { IntegrationCatalogEntryWithActions } from "./nodes/IntegrationActionNode/types";
 import type {
   WorkflowApiResponse,
   WorkflowBlock,
@@ -62,6 +63,41 @@ function minimalTaskBlock(
     ...overrides,
   } as unknown as WorkflowBlock;
 }
+
+const EMAIL_CATALOG: IntegrationCatalogEntryWithActions[] = [
+  {
+    id: "gmail",
+    name: "Gmail",
+    status: "live",
+    actions: [
+      {
+        id: "read_inbox",
+        name: "Read inbox",
+        description: "",
+        runsVia: "block:email_inbox",
+        inputs: {
+          properties: {
+            email_client: { const: "gmail" },
+            message_id: { type: "string" },
+          },
+        },
+      },
+      {
+        id: "send_email",
+        name: "Send email",
+        description: "",
+        runsVia: "block:send_email",
+        inputs: {
+          properties: {
+            transport: { const: "gmail" },
+            recipients: { type: "array" },
+            reply_to_message_id: { type: "string" },
+          },
+        },
+      },
+    ],
+  },
+];
 
 const SETTINGS: WorkflowSettings = {
   proxyLocation: ProxyLocation.Residential,
@@ -126,11 +162,13 @@ describe("getWorkflowErrors", () => {
       data: { ...terminateNodeDefaultData, label: "Stop" },
     } as AppNode;
 
-    expect(getWorkflowErrors([node])).toEqual(["Stop: Reason is required."]);
+    expect(getWorkflowErrors([node], undefined, false)).toEqual([
+      "Stop: Reason is required.",
+    ]);
   });
 
   test("refuses to save a code block whose edited Goal has not been rebuilt into code", () => {
-    const errors = getWorkflowErrors([codeBlock(true)]);
+    const errors = getWorkflowErrors([codeBlock(true)], undefined, false);
 
     expect(errors).toHaveLength(1);
     expect(errors[0]).toContain("lookup_invoice");
@@ -142,7 +180,7 @@ describe("getWorkflowErrors", () => {
       data: { ...codeBlock(true).data, userOwnedGoal: null },
     } as AppNode;
 
-    expect(getWorkflowErrors([apiAuthored])).toEqual([]);
+    expect(getWorkflowErrors([apiAuthored], undefined, false)).toEqual([]);
   });
 
   test("a hand code edit holds no save and survives load, save and export", () => {
@@ -169,7 +207,7 @@ describe("getWorkflowErrors", () => {
       workflow_definition: { parameters: [], blocks: [stored] },
     } as unknown as WorkflowApiResponse;
 
-    expect(getWorkflowErrors(nodes)).toEqual([]);
+    expect(getWorkflowErrors(nodes, undefined, false)).toEqual([]);
     expect(getWorkflowBlocks(nodes, edges)[0]).toMatchObject({
       code_edited_by_hand: true,
     });
@@ -179,8 +217,8 @@ describe("getWorkflowErrors", () => {
   });
 
   test("saves once the code has been rebuilt from the Goal", () => {
-    expect(getWorkflowErrors([codeBlock(false)])).toEqual([]);
-    expect(getWorkflowErrors([codeBlock(null)])).toEqual([]);
+    expect(getWorkflowErrors([codeBlock(false)], undefined, false)).toEqual([]);
+    expect(getWorkflowErrors([codeBlock(null)], undefined, false)).toEqual([]);
   });
 });
 
@@ -252,6 +290,153 @@ test("Gmail message ids survive load, save and export", () => {
 
   expect(getWorkflowBlocks(nodes, edges)).toMatchObject(expected);
   expect(convert(source).workflow_definition.blocks).toMatchObject(expected);
+  const shown = getElements(stored, SETTINGS, true, null, {
+    emailProviderCatalog: EMAIL_CATALOG,
+  });
+  expect(
+    shown.nodes.filter((node) => node.type === "integrationAction"),
+  ).toHaveLength(2);
+  expect(getWorkflowBlocks(shown.nodes, shown.edges)).toMatchObject(expected);
+  const renamedCatalog = EMAIL_CATALOG.map((entry) => ({
+    ...entry,
+    actions: entry.actions?.map((action) => ({
+      ...action,
+      id: `renamed_${action.id}`,
+    })),
+  }));
+  const renamed = getElements(stored, SETTINGS, true, null, {
+    emailProviderCatalog: renamedCatalog,
+  });
+  expect(
+    renamed.nodes
+      .filter((node) => node.type === "integrationAction")
+      .map((node) => node.data.actionId),
+  ).toEqual(["renamed_send_email", "renamed_read_inbox"]);
+  expect(getWorkflowBlocks(renamed.nodes, renamed.edges)).toMatchObject(
+    expected,
+  );
+
+  const outlookCatalog: IntegrationCatalogEntryWithActions[] = [
+    {
+      id: "outlook",
+      name: "Outlook",
+      status: "live",
+      actions: [
+        {
+          id: "send_email",
+          name: "Send email",
+          description: "",
+          runsVia: "block:send_email",
+          inputs: {
+            properties: {
+              transport: { const: "outlook" },
+              recipients: { type: "array" },
+              cc: { type: "array" },
+              bcc: { type: "array" },
+              subject: { type: "string" },
+              body: { type: "string" },
+              body_format: { type: "string" },
+              file_attachments: { type: "array" },
+            },
+          },
+        },
+      ],
+    },
+  ];
+  const outlookBlock = {
+    block_type: "send_email",
+    label: "notify",
+    transport: "outlook",
+    credential_id: "moc_1",
+    sender: "",
+    recipients: [],
+    subject: "",
+    body: "",
+    file_attachments: [],
+    continue_on_failure: false,
+    next_loop_on_failure: false,
+    model: null,
+  } as unknown as WorkflowBlock;
+  const opened = getElements([outlookBlock], SETTINGS, true, null, {
+    emailProviderCatalog: outlookCatalog,
+  });
+  const outlookNode = opened.nodes.find(
+    (node) => node.type === "integrationAction",
+  );
+  if (!outlookNode || outlookNode.type !== "integrationAction") {
+    throw new Error("Outlook send action did not open");
+  }
+  const edited = opened.nodes.map((node) =>
+    node.id === outlookNode.id
+      ? {
+          ...outlookNode,
+          data: {
+            ...outlookNode.data,
+            connectionId: "moc_2",
+            inputs: {
+              recipients: ["to@example.test"],
+              cc: ["cc@example.test"],
+              bcc: ["bcc@example.test"],
+              subject: "Status",
+              body: "<p>Ready</p>",
+              body_format: "html",
+              file_attachments: ["report.pdf"],
+            },
+            storedEmailData: {
+              ...outlookNode.data.storedEmailData,
+              replyToMessageId: "stale-reply-id",
+            },
+          },
+        }
+      : node,
+  ) as AppNode[];
+  const saved = getWorkflowBlocks(edited, opened.edges);
+  expect(saved).toHaveLength(1);
+  expect(saved[0]).toMatchObject({
+    block_type: "send_email",
+    transport: "outlook",
+    credential_id: "moc_2",
+    recipients: ["to@example.test"],
+    cc: ["cc@example.test"],
+    bcc: ["bcc@example.test"],
+    subject: "Status",
+    body: "<p>Ready</p>",
+    body_format: "html",
+    file_attachments: ["report.pdf"],
+  });
+  expect(
+    (saved[0] as unknown as { credential_source?: string }).credential_source ??
+      "native",
+  ).toBe("native");
+  expect(saved[0]).not.toHaveProperty("reply_to_message_id");
+  expect(Object.keys(saved[0]!).some((key) => key.includes("smtp"))).toBe(
+    false,
+  );
+  const reloaded = getElements(
+    saved as unknown as WorkflowBlock[],
+    SETTINGS,
+    true,
+    null,
+    {
+      emailProviderCatalog: outlookCatalog,
+    },
+  );
+  const reloadedOutlook = reloaded.nodes.find(
+    (node) => node.type === "integrationAction",
+  );
+  expect(reloadedOutlook?.data).toMatchObject({
+    integrationId: "outlook",
+    actionId: "send_email",
+    connectionId: "moc_2",
+    inputs: {
+      recipients: ["to@example.test"],
+      cc: ["cc@example.test"],
+      bcc: ["bcc@example.test"],
+      body: "<p>Ready</p>",
+      file_attachments: ["report.pdf"],
+    },
+  });
+  expect(getWorkflowBlocks(reloaded.nodes, reloaded.edges)).toEqual(saved);
 });
 
 test("Gmail message ids are written only when set on a native account", () => {
@@ -306,9 +491,25 @@ test("Gmail message ids are written only when set on a native account", () => {
   ] as unknown as Array<WorkflowBlock>;
   const { nodes, edges } = getElements(stored, SETTINGS, true);
 
-  for (const block of getWorkflowBlocks(nodes, edges)) {
-    expect(block).not.toHaveProperty("reply_to_message_id");
-    expect(block).not.toHaveProperty("message_id");
+  const shown = getElements(stored, SETTINGS, true, null, {
+    emailProviderCatalog: EMAIL_CATALOG,
+  });
+  expect(
+    shown.nodes.find(
+      (node) => node.type !== "nodeAdder" && node.data.label === "broker_read",
+    )?.type,
+  ).toBe("emailInbox");
+  for (const blocks of [
+    getWorkflowBlocks(nodes, edges),
+    getWorkflowBlocks(shown.nodes, shown.edges),
+  ]) {
+    for (const block of blocks) {
+      expect(block).not.toHaveProperty("reply_to_message_id");
+      expect(block).not.toHaveProperty("message_id");
+    }
+    expect(blocks.find((block) => block.label === "broker_read")).toMatchObject(
+      { credential_source: "nango", connection_id: "conn_1" },
+    );
   }
 });
 
@@ -362,7 +563,12 @@ describe("blockRunErrors", () => {
   } as AppNode;
 
   test("a pending Goal on another block stops a single-block run", () => {
-    const errors = blockRunErrors([codeBlock(true), otherBlock], "send_report");
+    const errors = blockRunErrors(
+      [codeBlock(true), otherBlock],
+      "send_report",
+      undefined,
+      false,
+    );
 
     expect(errors).toHaveLength(1);
     expect(errors[0]).toContain("lookup_invoice");
@@ -370,7 +576,12 @@ describe("blockRunErrors", () => {
 
   test("with no pending Goal, only the run block's own errors stop it", () => {
     expect(
-      blockRunErrors([codeBlock(false), otherBlock], "send_report"),
+      blockRunErrors(
+        [codeBlock(false), otherBlock],
+        "send_report",
+        undefined,
+        false,
+      ),
     ).toEqual([]);
   });
 });
@@ -424,7 +635,7 @@ describe("terminate block error code round trip", () => {
     ["a comment-templated code", "{# note #}ACCOUNT_LOCKED", null],
   ])("validates %s before save", (_, code, expectedMessage) => {
     const { nodes } = getElements([terminateBlock(code)], SETTINGS, true);
-    const errors = getWorkflowErrors(nodes);
+    const errors = getWorkflowErrors(nodes, undefined, false);
 
     expect(errors.filter((error) => error.includes("Error Code"))).toEqual(
       expectedMessage ? [expect.stringContaining(expectedMessage)] : [],
@@ -526,7 +737,7 @@ describe("agent block load and save", () => {
   test("an existing block saves unchanged from the canvas and from an export", () => {
     const { nodes, edges } = getElements([agentStepBlock], SETTINGS, true);
 
-    expect(getWorkflowErrors(nodes)).toEqual([]);
+    expect(getWorkflowErrors(nodes, undefined, false)).toEqual([]);
     expect(getWorkflowBlocks(nodes, edges)[0]).toMatchObject(savedFields);
     const source = {
       title: "Source",
@@ -550,8 +761,8 @@ describe("agent block load and save", () => {
       true,
     );
 
-    expect(getWorkflowErrors([added])).not.toContain(error);
-    expect(getWorkflowErrors(listless)).toContain(error);
+    expect(getWorkflowErrors([added], undefined, false)).not.toContain(error);
+    expect(getWorkflowErrors(listless, undefined, false)).toContain(error);
   });
 
   test.each([
@@ -573,7 +784,7 @@ describe("agent block load and save", () => {
       ) as Array<AppNode>;
 
       expect(() => getWorkflowBlocks(edited, edges)).not.toThrow();
-      expect(getWorkflowErrors(edited)).toEqual([
+      expect(getWorkflowErrors(edited, undefined, false)).toEqual([
         expect.stringContaining(message),
       ]);
     },

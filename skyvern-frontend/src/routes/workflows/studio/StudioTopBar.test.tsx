@@ -97,6 +97,7 @@ import {
   DOC_SHOW_PROBLEMS_EVENT,
 } from "../editor/doc/docKeys";
 import { publishDocCriticalProblems } from "../editor/doc/docRunCheckStore";
+import { DocEditBar } from "../editor/doc/DocEditing";
 import { RunStopButton, SaveButton, TitleSection } from "./StudioTopBar";
 
 // jsdom lacks ResizeObserver, which Radix's tooltip popper constructs once a
@@ -403,10 +404,11 @@ const saveData = (blocks: Array<BlockYAML>): WorkflowSaveData =>
     },
   }) as unknown as WorkflowSaveData;
 
-function renderSaveButton() {
+function renderSaveButton(withDoc = false) {
   return render(
     <TooltipProvider delayDuration={0}>
       <SaveButton />
+      {withDoc && <DocEditBar />}
     </TooltipProvider>,
   );
 }
@@ -574,6 +576,31 @@ describe("SaveButton confirmation gating", () => {
       expectedConfirm: true,
     },
     {
+      name: "other saver from Doc shortcut",
+      viewerHasSaved: false,
+      savedByAnotherPerson: true,
+      baseVersion: 1,
+      expectedConfirm: true,
+      useShortcut: true,
+    },
+    {
+      name: "other saver from Doc Ctrl+S",
+      viewerHasSaved: false,
+      savedByAnotherPerson: true,
+      baseVersion: 1,
+      expectedConfirm: true,
+      useShortcut: true,
+      useCtrlKey: true,
+    },
+    {
+      name: "Doc shortcut while saving is locked",
+      viewerHasSaved: false,
+      savedByAnotherPerson: true,
+      baseVersion: 1,
+      useShortcut: true,
+      saveLocked: true,
+    },
+    {
       name: "stale base with other saver",
       viewerHasSaved: false,
       savedByAnotherPerson: true,
@@ -597,6 +624,9 @@ describe("SaveButton confirmation gating", () => {
       baseVersion,
       checkThrows = false,
       dirtyCheckThrows = false,
+      useShortcut = false,
+      useCtrlKey = false,
+      saveLocked = false,
       expectedSave = false,
       expectedConfirm = false,
     }) => {
@@ -629,9 +659,22 @@ describe("SaveButton confirmation gating", () => {
         contentDirty: false,
         userHasEdited: false,
       });
+      useWorkflowYamlEditorStore.setState({ authoringInProgress: saveLocked });
 
-      renderSaveButton();
-      fireEvent.click(screen.getByRole("button", { name: "Save workflow" }));
+      renderSaveButton(useShortcut);
+      const requestSave = () => {
+        if (useShortcut)
+          fireEvent.keyDown(document.body, {
+            key: "s",
+            metaKey: !useCtrlKey,
+            ctrlKey: useCtrlKey,
+          });
+        else
+          fireEvent.click(
+            screen.getByRole("button", { name: "Save workflow" }),
+          );
+      };
+      requestSave();
 
       expect(screen.queryByText("Saving Changes")).toBeNull();
       expect(saved).toBe(expectedSave);
@@ -644,9 +687,11 @@ describe("SaveButton confirmation gating", () => {
         ).toBeTruthy();
         fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
         expect(saved).toBe(false);
-        fireEvent.click(screen.getByRole("button", { name: "Save workflow" }));
+        requestSave();
         fireEvent.click(screen.getByRole("button", { name: "Save" }));
         expect(saved).toBe(true);
+      } else {
+        expect(screen.queryByText("Save without changes?")).toBeNull();
       }
       saveWorkflowSpy.mockReset();
     },

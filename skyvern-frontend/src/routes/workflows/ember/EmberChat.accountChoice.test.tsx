@@ -28,39 +28,45 @@ type StreamCall = {
   resolve: () => void;
 };
 
-const { streamCalls, postStreaming, historyResponse, workflowRunQueryMock } =
-  vi.hoisted(() => {
-    const calls: StreamCall[] = [];
-    const streaming = vi.fn(
-      (
-        _path: string,
-        body: StreamBody,
-        onMessage: (payload: unknown) => boolean,
-      ) =>
-        new Promise<void>((resolve) => {
-          calls.push({ body, onMessage, resolve });
-        }),
-    );
-    return {
-      streamCalls: calls,
-      postStreaming: streaming,
-      historyResponse: {
-        data: {
-          workflow_copilot_chat_id: null as string | null,
-          chat_history: [] as unknown[],
-          proposed_workflow: null,
-          auto_accept: false,
-        } as {
-          workflow_copilot_chat_id: string | null;
-          chat_history: unknown[];
-          proposed_workflow: null;
-          auto_accept: boolean;
-          question_interactions?: QuestionInteraction[];
-        },
+const {
+  streamCalls,
+  postStreaming,
+  historyResponse,
+  workflowRunQueryMock,
+  clientPost,
+} = vi.hoisted(() => {
+  const calls: StreamCall[] = [];
+  const streaming = vi.fn(
+    (
+      _path: string,
+      body: StreamBody,
+      onMessage: (payload: unknown) => boolean,
+    ) =>
+      new Promise<void>((resolve) => {
+        calls.push({ body, onMessage, resolve });
+      }),
+  );
+  return {
+    streamCalls: calls,
+    postStreaming: streaming,
+    historyResponse: {
+      data: {
+        workflow_copilot_chat_id: null as string | null,
+        chat_history: [] as unknown[],
+        proposed_workflow: null,
+        auto_accept: false,
+      } as {
+        workflow_copilot_chat_id: string | null;
+        chat_history: unknown[];
+        proposed_workflow: null;
+        auto_accept: boolean;
+        question_interactions?: QuestionInteraction[];
       },
-      workflowRunQueryMock: vi.fn(),
-    };
-  });
+    },
+    workflowRunQueryMock: vi.fn(),
+    clientPost: vi.fn().mockResolvedValue({}),
+  };
+});
 
 vi.mock("posthog-js/react", () => ({ useFeatureFlagEnabled: () => true }));
 vi.mock("@/api/sse", () => ({
@@ -69,7 +75,7 @@ vi.mock("@/api/sse", () => ({
 vi.mock("@/api/AxiosClient", () => ({
   getClient: vi.fn().mockResolvedValue({
     get: vi.fn().mockImplementation(() => Promise.resolve(historyResponse)),
-    post: vi.fn().mockResolvedValue({}),
+    post: clientPost,
   }),
 }));
 vi.mock("@/hooks/useCredentialGetter", () => ({
@@ -273,6 +279,8 @@ beforeEach(() => {
   };
   workflowRunQueryMock.mockReset();
   workflowRunQueryMock.mockReturnValue({ data: undefined });
+  clientPost.mockReset();
+  clientPost.mockResolvedValue({});
 });
 
 afterEach(() => {
@@ -444,6 +452,96 @@ describe("EmberChat connected account choices", () => {
       }
     },
   );
+
+  it("answers an in-turn account part with the picked connection id and shows it after reload", async () => {
+    const interaction: QuestionInteraction = {
+      interaction_id: "sheet-question",
+      turn_id: "turn-choice",
+      tool_call_id: "ask-sheet",
+      status: "pending",
+      response: null,
+      created_at: "2026-08-15T00:00:01Z",
+      resolved_at: null,
+      parts: [
+        { part_id: "sheet", prompt: "Which sheet?", choices: [] },
+        {
+          part_id: "account",
+          prompt: "Which account?",
+          choices: [],
+          account_provider: "google",
+          account_choices: choices,
+        },
+      ],
+    };
+    const answers = [
+      { part_id: "sheet", text: "https://sheets.example.test/d/1" },
+      { part_id: "account", choice_id: "goac_1" },
+    ];
+    const resolved: QuestionInteraction = {
+      ...interaction,
+      status: "resolved",
+      resolved_at: "2026-08-15T00:00:02Z",
+      response: { answers },
+    };
+    clientPost.mockImplementation((path: string) =>
+      Promise.resolve(
+        path === "/ember/question-response" ? { data: resolved } : {},
+      ),
+    );
+    historyResponse.data = {
+      workflow_copilot_chat_id: "chat-1",
+      proposed_workflow: null,
+      auto_accept: false,
+      question_interactions: [interaction],
+      pending_question_cancel_token: "stop",
+      chat_history: [],
+    } as typeof historyResponse.data;
+    const view = await renderChat();
+    const composer = screen.getByRole("textbox", { name: "Your response" });
+    fireEvent.change(composer, {
+      target: { value: "https://sheets.example.test/d/1" },
+    });
+    await act(async () =>
+      fireEvent.click(screen.getByRole("button", { name: "Next" })),
+    );
+    expect(
+      screen.getByRole("group", { name: "Connected Google accounts" }),
+    ).toBeTruthy();
+    const account = () =>
+      screen.getByRole<HTMLButtonElement>("button", {
+        name: /Connection …goac_1/,
+      });
+    await act(async () => fireEvent.click(account()));
+    expect(account().disabled).toBe(false);
+    expect(account().getAttribute("aria-pressed")).toBe("true");
+    await act(async () => fireEvent.click(account()));
+    expect(account().getAttribute("aria-pressed")).toBe("false");
+    await act(async () => fireEvent.click(account()));
+    await act(async () =>
+      fireEvent.click(screen.getByRole("button", { name: "Send" })),
+    );
+    await waitFor(() =>
+      expect(clientPost).toHaveBeenCalledWith(
+        "/ember/question-response",
+        expect.objectContaining({ interaction_id: "sheet-question", answers }),
+      ),
+    );
+    view.unmount();
+
+    historyResponse.data = {
+      ...historyResponse.data,
+      question_interactions: [resolved],
+    } as typeof historyResponse.data;
+    await renderChat();
+    await act(async () =>
+      fireEvent.click(screen.getByRole("button", { name: /You answered/ })),
+    );
+    const record = screen.getByRole("group", { name: "Question record" });
+    expect(
+      record.querySelector('[data-selected="true"]')?.textContent,
+    ).toContain("Selected: Google Sheets · Connection …goac_1");
+    expect(record.querySelector('a[href="/integrations"]')).toBeNull();
+  });
 
   it.each([false, true])(
     "preserves queued picker selection unless the user replaces its text (%s)",

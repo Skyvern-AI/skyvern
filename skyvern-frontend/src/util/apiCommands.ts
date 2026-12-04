@@ -1,12 +1,20 @@
 import { fetchToCurl } from "fetch-to-curl";
 
-import { getRuntimeApiKeyExpiresAt } from "@/util/env";
-
 export interface ApiCommandOptions {
   method: string;
   url: string;
   headers?: Record<string, string>;
   body?: unknown;
+}
+
+const API_KEY_PLACEHOLDER = "<your-api-key>";
+const API_KEY_INSTRUCTION = `# Replace ${API_KEY_PLACEHOLDER} with a durable API key before running.`;
+
+function getCopyableApiCredential(
+  apiCredential: string | null,
+  runtimeCredentialExpiresAt: number | null,
+): string | null {
+  return runtimeCredentialExpiresAt === null ? apiCredential : null;
 }
 
 function toPowershellHashtable(value: unknown, indent = 0): string {
@@ -45,7 +53,10 @@ function generateApiCommands(options: ApiCommandOptions): {
   curl: string;
   powershell: string;
 } {
-  const curl = fetchToCurl(options);
+  const usesApiKeyPlaceholder = Object.values(options.headers ?? {}).includes(
+    API_KEY_PLACEHOLDER,
+  );
+  const curl = `${usesApiKeyPlaceholder ? `${API_KEY_INSTRUCTION}\n` : ""}${fetchToCurl(options)}`;
 
   const headerLines = Object.entries(options.headers ?? {})
     .map(([k, v]) => `    "${k}" = "${v}"`)
@@ -57,24 +68,18 @@ function generateApiCommands(options: ApiCommandOptions): {
     bodySection = `\n  Body    = (ConvertTo-Json @{\n${bodyLines}\n  })`;
   }
 
-  const powershell = `$Params = @{\n  Uri     = "${options.url}"\n  Method  = "${options.method.toUpperCase()}"\n  Headers = @{\n${headerLines}\n  }${bodySection}\n}\nInvoke-RestMethod @Params`;
+  const powershell = `${usesApiKeyPlaceholder ? `${API_KEY_INSTRUCTION}\n` : ""}$Params = @{\n  Uri     = "${options.url}"\n  Method  = "${options.method.toUpperCase()}"\n  Headers = @{\n${headerLines}\n  }${bodySection}\n}\nInvoke-RestMethod @Params`;
 
   return { curl, powershell };
 }
 
-// The browser holds a scoped session token rather than the organization key, so a copied command
-// stops working when that token expires. Say so at copy time — the expiry is otherwise invisible.
 function describeCopiedCommand(kind: string): string {
-  const expiresAt = getRuntimeApiKeyExpiresAt();
-  if (expiresAt === null) {
-    return `The ${kind} command has been copied to your clipboard.`;
-  }
-  const expiry = new Date(expiresAt * 1000).toLocaleTimeString();
-  return (
-    `The ${kind} command has been copied to your clipboard. It embeds a short-lived session ` +
-    `token that expires at ${expiry}. For scheduled or long-lived use, substitute an ` +
-    `organization API key from your server configuration.`
-  );
+  return `The ${kind} command has been copied to your clipboard.`;
 }
 
-export { generateApiCommands, describeCopiedCommand };
+export {
+  API_KEY_PLACEHOLDER,
+  generateApiCommands,
+  describeCopiedCommand,
+  getCopyableApiCredential,
+};

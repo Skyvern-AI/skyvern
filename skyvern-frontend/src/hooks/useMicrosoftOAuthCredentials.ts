@@ -121,7 +121,19 @@ export function getDefaultMicrosoftOAuthCredentialId(
 
 type ApiError = { response?: { data?: { detail?: string } } } & Error;
 
-function extractApiErrorMessage(error: unknown, fallback: string): string {
+export function microsoftCredentialsWithActionFit(
+  data: MicrosoftOAuthCredentialListResponse,
+): MicrosoftOAuthCredential[] {
+  return data.credentials.map((credential) => ({
+    ...credential,
+    ...(data.action_fit && { action_fit: data.action_fit[credential.id] }),
+  }));
+}
+
+export function extractApiErrorMessage(
+  error: unknown,
+  fallback: string,
+): string {
   const err = error as ApiError | undefined;
   return err?.response?.data?.detail || err?.message || fallback;
 }
@@ -129,7 +141,12 @@ function extractApiErrorMessage(error: unknown, fallback: string): string {
 export function useMicrosoftOAuthCredentials({
   enabled = true,
   includeEmail = false,
-}: { enabled?: boolean; includeEmail?: boolean } = {}) {
+  outlookSendOnly = false,
+}: {
+  enabled?: boolean;
+  includeEmail?: boolean;
+  outlookSendOnly?: boolean;
+} = {}) {
   const credentialGetter = useCredentialGetter();
   const queryClient = useQueryClient();
   const { toast } = useToast();
@@ -158,19 +175,24 @@ export function useMicrosoftOAuthCredentials({
     isSuccess,
     error,
   } = useQuery<MicrosoftOAuthCredential[]>({
-    queryKey: includeEmail
-      ? ["microsoftOAuthCredentials", "includeEmail"]
-      : ["microsoftOAuthCredentials"],
+    queryKey: outlookSendOnly
+      ? ["microsoftOAuthCredentials", "includeEmail", "outlookSendOnly"]
+      : includeEmail
+        ? ["microsoftOAuthCredentials", "includeEmail"]
+        : ["microsoftOAuthCredentials"],
     enabled,
     queryFn: async () => {
       const client = await getClient(credentialGetter);
+      const params = new URLSearchParams();
+      if (includeEmail) params.set("include_email", "true");
+      if (outlookSendOnly) params.set("outlook_send_only", "true");
+      const query = params.toString();
       const response = await client.get(
-        includeEmail
-          ? "/microsoft/oauth/credentials?include_email=true"
-          : "/microsoft/oauth/credentials",
+        `/microsoft/oauth/credentials${query ? `?${query}` : ""}`,
       );
-      return (response.data as MicrosoftOAuthCredentialListResponse)
-        .credentials;
+      return microsoftCredentialsWithActionFit(
+        response.data as MicrosoftOAuthCredentialListResponse,
+      );
     },
     staleTime: 30_000,
     refetchOnWindowFocus: true,

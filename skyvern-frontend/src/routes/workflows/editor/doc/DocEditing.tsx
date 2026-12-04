@@ -46,6 +46,7 @@ import type { DocReferenceGroup } from "./docGraphEdits";
 import { docStepChoices } from "./docStepChoices";
 import { docStepFilter } from "./docStepRegistry";
 import {
+  DOC_CONFIRM_SAVE_EVENT,
   DOC_RUN_AGENT_EVENT,
   armNextCaretAtStart,
   docShortcut,
@@ -1103,7 +1104,10 @@ export function DocEditBar({
       const baseVersion = workflow
         ? changes.baseVersions[workflow.workflow_permanent_id]
         : undefined;
-      if (unchangedSaveAction(workflow, baseVersion) === "save") saveNow();
+      const action = unchangedSaveAction(workflow, baseVersion);
+      if (action === "save") saveNow();
+      else if (action === "confirm")
+        window.dispatchEvent(new Event(DOC_CONFIRM_SAVE_EVENT));
     } catch (error) {
       console.error("Failed to check workflow save status", error);
     }

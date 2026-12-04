@@ -1,0 +1,246 @@
+import { useEffect, useRef } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { getClient } from "@/api/AxiosClient";
+import type { MicrosoftOAuthCredentialListResponse } from "@/api/types";
+import { useToast } from "@/components/ui/use-toast";
+import { buildOAuthRedirectUri } from "@/routes/integrations/googleOAuth";
+import { googleOAuthPopupAuthorizeUrl } from "@/routes/integrations/googleOAuthPopup";
+import { useCredentialGetter } from "./useCredentialGetter";
+import {
+  hasMicrosoftOAuthCredentialScopes,
+  isMicrosoftOAuthCredentialActive,
+  microsoftCredentialsWithActionFit,
+  MICROSOFT_MAIL_REQUIRED_SCOPES,
+  useMicrosoftOAuthCredentials,
+} from "./useMicrosoftOAuthCredentials";
+
+const CHANNEL = "skyvern:microsoft-oauth-popup-result";
+const POPUP_KEY = "skyvern:microsoft-oauth-popup";
+
+export function closeMicrosoftOAuthPopupIfMarked(
+  state?: string,
+  credentialId?: string,
+  popupState = false,
+): boolean {
+  try {
+    if (!popupState && sessionStorage.getItem(POPUP_KEY) !== "1") return false;
+    sessionStorage.removeItem(POPUP_KEY);
+    if (state) broadcastMicrosoftPopupResult(state, credentialId);
+    window.close();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function broadcastMicrosoftPopupResult(
+  state: string,
+  credentialId?: string,
+) {
+  try {
+    const channel = new BroadcastChannel(CHANNEL);
+    channel.postMessage({ state, credentialId });
+    channel.close();
+  } catch {
+    // The account remains connected even when cross-tab messaging is unavailable.
+  }
+}
+
+export function useMicrosoftConnectInPlace(
+  onConnected: (id: string) => void,
+  onReconnectUnavailable?: (id: string) => void,
+) {
+  const { startAuthorize } = useMicrosoftOAuthCredentials({ enabled: false });
+  const queryClient = useQueryClient();
+  const credentialGetter = useCredentialGetter();
+  const { toast } = useToast();
+  const pending = useRef<{ state: string; credentialId?: string } | null>(null);
+  const attempt = useRef(0);
+  const channelReady = useRef(false);
+  const callback = useRef(onConnected);
+  const reconnectUnavailable = useRef(onReconnectUnavailable);
+  const closeTimer = useRef<ReturnType<typeof setInterval> | null>(null);
+  const failureTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  callback.current = onConnected;
+  reconnectUnavailable.current = onReconnectUnavailable;
+
+  useEffect(() => {
+    let channel: BroadcastChannel;
+    try {
+      channel = new BroadcastChannel(CHANNEL);
+    } catch {
+      return;
+    }
+    channelReady.current = true;
+    channel.onmessage = (event: MessageEvent<unknown>) => {
+      const result = event.data as {
+        state?: unknown;
+        credentialId?: unknown;
+      } | null;
+      if (
+        pending.current &&
+        result?.state === pending.current.state &&
+        result.credentialId === undefined
+      ) {
+        pending.current = null;
+        toast({
+          title: "Microsoft sign-in was not completed",
+          variant: "destructive",
+        });
+        return;
+      }
+      if (
+        !pending.current ||
+        result?.state !== pending.current.state ||
+        typeof result.credentialId !== "string" ||
+        (pending.current.credentialId &&
+          result.credentialId !== pending.current.credentialId)
+      )
+        return;
+      pending.current = null;
+      const credentialId = result.credentialId;
+      const currentAttempt = attempt.current;
+      void (async () => {
+        try {
+          const client = await getClient(credentialGetter);
+          const response = await client.get(
+            "/microsoft/oauth/credentials?include_email=true",
+          );
+          const data = response.data as MicrosoftOAuthCredentialListResponse;
+          const credential = data.credentials.find(
+            (item) => item.id === credentialId,
+          );
+          if (currentAttempt !== attempt.current) return;
+          if (
+            credential &&
+            isMicrosoftOAuthCredentialActive(credential) &&
+            hasMicrosoftOAuthCredentialScopes(
+              credential,
+              MICROSOFT_MAIL_REQUIRED_SCOPES,
+            )
+          ) {
+            await queryClient.cancelQueries({
+              queryKey: ["microsoftOAuthCredentials"],
+            });
+            if (currentAttempt !== attempt.current) return;
+            queryClient.setQueryData(
+              ["microsoftOAuthCredentials", "includeEmail"],
+              microsoftCredentialsWithActionFit(data),
+            );
+            void queryClient.invalidateQueries({
+              queryKey: [
+                "microsoftOAuthCredentials",
+                "includeEmail",
+                "outlookSendOnly",
+              ],
+            });
+            void queryClient.invalidateQueries({
+              queryKey: ["microsoftOAuthCredentials"],
+              exact: true,
+            });
+            callback.current(credentialId);
+          } else {
+            toast({
+              title: "Could not verify the connected Outlook account",
+              variant: "destructive",
+            });
+          }
+        } catch {
+          toast({
+            title: "Could not verify the connected Outlook account",
+            variant: "destructive",
+          });
+        }
+      })();
+    };
+    return () => {
+      if (closeTimer.current) clearInterval(closeTimer.current);
+      if (failureTimer.current) clearTimeout(failureTimer.current);
+      attempt.current += 1;
+      pending.current = null;
+      channelReady.current = false;
+      channel.close();
+    };
+  }, [credentialGetter, queryClient, toast]);
+
+  const connect = async (credentialId?: string) => {
+    if (!channelReady.current) {
+      toast({
+        title: "Microsoft sign-in is unavailable in this browser",
+        variant: "destructive",
+      });
+      return;
+    }
+    const popup = window.open("", "_blank", "popup,width=600,height=760");
+    if (!popup) {
+      toast({
+        title: "Allow popups to connect your Microsoft account",
+        variant: "destructive",
+      });
+      return;
+    }
+    const currentAttempt = ++attempt.current;
+    if (closeTimer.current) clearInterval(closeTimer.current);
+    if (failureTimer.current) clearTimeout(failureTimer.current);
+    pending.current = null;
+    try {
+      popup.sessionStorage.setItem(POPUP_KEY, "1");
+    } catch {
+      popup.close();
+      toast({
+        title: "Microsoft sign-in is unavailable in this browser",
+        variant: "destructive",
+      });
+      return;
+    }
+    popup.opener = null;
+    try {
+      const response = await startAuthorize({
+        redirect_uri: buildOAuthRedirectUri("/integrations/microsoft/callback"),
+        app_origin: window.location.origin,
+        scope_profile: "outlook_mail",
+        credential_id: credentialId,
+      });
+      if (currentAttempt !== attempt.current) {
+        popup.close();
+        return;
+      }
+      pending.current = { state: response.state, credentialId };
+      const authorizeUrl = googleOAuthPopupAuthorizeUrl(
+        response.authorize_url,
+        response.state,
+      );
+      closeTimer.current = setInterval(() => {
+        if (!popup.closed) return;
+        if (closeTimer.current) clearInterval(closeTimer.current);
+        closeTimer.current = null;
+        failureTimer.current = setTimeout(() => {
+          if (currentAttempt !== attempt.current || !pending.current) return;
+          pending.current = null;
+          toast({
+            title: "Microsoft sign-in was not completed",
+            variant: "destructive",
+          });
+        }, 500);
+      }, 500);
+      popup.location.assign(authorizeUrl);
+    } catch (error) {
+      const response = (
+        error as { response?: { status?: number; data?: { detail?: string } } }
+      )?.response;
+      if (
+        currentAttempt === attempt.current &&
+        credentialId &&
+        response?.status === 409 &&
+        response.data?.detail?.startsWith(
+          "This Microsoft connection has no recorded account identity.",
+        )
+      ) {
+        reconnectUnavailable.current?.(credentialId);
+      }
+      if (currentAttempt === attempt.current) pending.current = null;
+      popup.close();
+    }
+  };
+  return { connect };
+}

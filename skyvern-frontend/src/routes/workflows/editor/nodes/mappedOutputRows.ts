@@ -1,5 +1,6 @@
 import type { AppNode } from ".";
 import {
+  builtInBlockFor,
   fieldLabel,
   fieldSchema,
   findIntegrationAction,
@@ -7,6 +8,39 @@ import {
   schemaType,
   type IntegrationCatalogEntryWithActions,
 } from "./IntegrationActionNode/types";
+
+export function catalogActionForNode(
+  node: AppNode | undefined,
+  catalog: IntegrationCatalogEntryWithActions[] | undefined,
+) {
+  const found =
+    node && isIntegrationActionNode(node)
+      ? findIntegrationAction(
+          catalog,
+          node.data.integrationId,
+          node.data.actionId,
+        )
+      : undefined;
+  const candidates =
+    node &&
+    node.type !== "integrationAction" &&
+    !(node.type === "emailInbox" && node.data.organizeAction)
+      ? (catalog?.flatMap((entry) =>
+          (entry.actions ?? []).flatMap((action) => {
+            const builtIn = builtInBlockFor(action);
+            return builtIn?.nodeType === node.type &&
+              Object.entries(builtIn.data).every(
+                ([key, value]) =>
+                  (node.data as Record<string, unknown>)[key] === value,
+              )
+              ? [{ entry, action }]
+              : [];
+          }),
+        ) ?? [])
+      : [];
+  const builtIn = candidates.length === 1 ? candidates[0] : undefined;
+  return found ?? builtIn;
+}
 
 export function outputRowsForKey(
   key: string,
@@ -18,18 +52,11 @@ export function outputRowsForKey(
   group?: string;
   detail?: string | null;
 }> {
-  const found =
-    node && isIntegrationActionNode(node)
-      ? findIntegrationAction(
-          catalog,
-          node.data.integrationId,
-          node.data.actionId,
-        )
-      : undefined;
-  const schema = found?.action.outputs;
+  const matched = catalogActionForNode(node, catalog);
+  const schema = matched?.action.outputs;
   const group =
-    node && found
-      ? `${node.data.label} · ${found.entry.name}: ${found.action.name}`
+    node && node.type !== "start" && node.type !== "nodeAdder" && matched
+      ? `${node.data.label} · ${matched.entry.name}: ${matched.action.name}`
       : key;
   if (!schema?.properties || !Object.keys(schema.properties).length)
     return schema?.title

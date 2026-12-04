@@ -1,3 +1,6 @@
+import { useFeatureFlag } from "@/hooks/useFeatureFlag";
+import { WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG } from "@/util/featureFlags";
+import { useRequiredAttemptStore } from "../editor/nodes/useRequiredAttemptStore";
 import { WorkflowFindingsButton } from "@/components/WorkflowFindingsSlot";
 import {
   SaveRefusedError,
@@ -92,6 +95,7 @@ import { useStudioPanes } from "./useStudioPanes";
 import { useStudioRunId } from "./useStudioRunId";
 import { useStudioWorkflowDeletedAt } from "./StudioShellContext";
 import {
+  DOC_CONFIRM_SAVE_EVENT,
   DOC_RUN_AGENT_EVENT,
   DOC_SHOW_PROBLEMS_EVENT,
   type DocReturnPoint,
@@ -153,6 +157,15 @@ export function TitleSection({ editable = true }: { editable?: boolean }) {
 }
 
 export function SaveButton() {
+  const emailProviderBlocks =
+    useFeatureFlag(WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG) === true;
+  const saveButtonRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    const confirmFromDoc = () => saveButtonRef.current?.click();
+    window.addEventListener(DOC_CONFIRM_SAVE_EVENT, confirmFromDoc);
+    return () =>
+      window.removeEventListener(DOC_CONFIRM_SAVE_EVENT, confirmFromDoc);
+  }, []);
   const saving = useWorkflowHasChangesStore((s) => s.saveIsPending);
   const saveBlockedReason = useWorkflowHasChangesStore(
     (s) => s.saveBlockedReason,
@@ -236,12 +249,14 @@ export function SaveButton() {
     }
     try {
       const saveData = getSaveData();
-      return saveData ? summarizeWorkflowChanges(saveData, snapshot) : [];
+      return saveData
+        ? summarizeWorkflowChanges(saveData, snapshot, emailProviderBlocks)
+        : [];
     } catch (error) {
       console.error("Failed to summarize workflow changes", error);
       return [];
     }
-  }, [confirmOpen, getSaveData, snapshot]);
+  }, [confirmOpen, getSaveData, snapshot, emailProviderBlocks]);
 
   return (
     <>
@@ -251,11 +266,13 @@ export function SaveButton() {
         blocked={saveUnavailable}
       >
         <Button
+          ref={saveButtonRef}
           variant="ghost"
           size="icon"
           className="relative h-8 w-8 text-muted-foreground disabled:pointer-events-none"
           disabled={saveUnavailable}
           onClick={() => {
+            useRequiredAttemptStore.getState().attempt();
             if (pendingGoalChangeCount > 0) {
               setGoalDialogOpen(true);
               return;
@@ -560,6 +577,7 @@ export function RunStopButton({ stopOnly = false }: { stopOnly?: boolean }) {
   );
   const runButton = useRef<HTMLButtonElement>(null);
   const requestFullRun = () => {
+    useRequiredAttemptStore.getState().attempt();
     if (critical.length > 0) {
       const active = document.activeElement;
       // Asked from the "Start a full run?" question, which closes as this one opens: focus goes back to Run.

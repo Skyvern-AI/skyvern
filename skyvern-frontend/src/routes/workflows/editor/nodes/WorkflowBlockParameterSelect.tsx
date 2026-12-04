@@ -5,16 +5,13 @@ import { useIntegrationCatalogQuery } from "@/hooks/useIntegrationCatalogQuery";
 import { usePageSlots, type WorkflowInputFields } from "@/store/PageSlots";
 import { WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG } from "@/util/featureFlags";
 import { useWorkflowPermanentId } from "../../WorkflowPermanentIdContext";
-import { AppNode } from ".";
+import type { AppNode } from ".";
 import {
   getAvailableOutputParameterKeys,
   getOutputParameterKey,
   isNodeInsideForLoop,
 } from "../workflowEditorUtils";
-import {
-  isIntegrationActionNode,
-  type IntegrationCatalogEntryWithActions,
-} from "./IntegrationActionNode/types";
+import { type IntegrationCatalogEntryWithActions } from "./IntegrationActionNode/types";
 import {
   GLOBAL_RESERVED_PARAMETERS,
   LOOP_RESERVED_PARAMETERS,
@@ -114,7 +111,8 @@ function ParameterList({
     const node = enabled
       ? nodes.find(
           (item) =>
-            isIntegrationActionNode(item) &&
+            item.type !== "start" &&
+            item.type !== "nodeAdder" &&
             getOutputParameterKey(item.data.label) === key,
         )
       : undefined;

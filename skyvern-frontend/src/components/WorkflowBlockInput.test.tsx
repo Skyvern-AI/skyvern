@@ -264,7 +264,7 @@ describe("WorkflowBlockInput in a read-only scope", () => {
     expect(
       screen.getByRole("button", {
         name: "Message ID",
-        description: "Enter a message ID Required",
+        description: "Enter a message ID order › id Required",
       }),
     ).toBe(labeledChip);
     expect(labeledChip.getAttribute("data-testid")).toBe("mapped-message");
@@ -275,8 +275,8 @@ describe("WorkflowBlockInput in a read-only scope", () => {
     cleanup();
     renderInput(false, true, { value: "{{ order_output.id }}" });
     expect(
-      screen.getByTitle("Edit as text").getAttribute("aria-describedby"),
-    ).toBeNull();
+      screen.getByRole("button", { description: "order › id" }),
+    ).toBeTruthy();
     fireEvent.click(screen.getByTitle("Edit as text"));
     const pickerButton = screen.getByRole("button", { name: "Use a value" });
     const mouseDown = createEvent.mouseDown(pickerButton);

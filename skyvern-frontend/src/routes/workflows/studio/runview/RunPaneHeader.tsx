@@ -19,13 +19,16 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
-import { useApiCredential } from "@/hooks/useApiCredential";
+import { useCopyApiCredential } from "@/hooks/useApiCredential";
 import { Status } from "@/api/types";
 
 import { useRunViewStore } from "@/store/RunViewStore";
 import { useRunPaneViewStore } from "@/store/useRunPaneViewStore";
 import { useStudioBrowserStore } from "@/store/useStudioBrowserStore";
-import { type ApiCommandOptions } from "@/util/apiCommands";
+import {
+  API_KEY_PLACEHOLDER,
+  type ApiCommandOptions,
+} from "@/util/apiCommands";
 import { runsApiBaseUrl } from "@/util/env";
 import { cn } from "@/util/utils";
 
@@ -161,7 +164,7 @@ export function RunPaneViewToggles() {
  */
 export function RunPaneActions() {
   const compact = useStudioPaneCompact();
-  const apiCredential = useApiCredential();
+  const copyApiCredential = useCopyApiCredential();
   const { runId } = useStudioInspectedRun();
   const { data: workflowRun, isError: statusUnavailable } =
     useWorkflowRunWithWorkflowQuery({ workflowRunId: runId });
@@ -205,7 +208,7 @@ export function RunPaneActions() {
         getOptions={() => {
           const headers: Record<string, string> = {
             "Content-Type": "application/json",
-            "x-api-key": apiCredential ?? "<your-api-key>",
+            "x-api-key": copyApiCredential ?? API_KEY_PLACEHOLDER,
           };
           const body: Record<string, unknown> = {
             workflow_id: workflowRun.workflow?.workflow_permanent_id,

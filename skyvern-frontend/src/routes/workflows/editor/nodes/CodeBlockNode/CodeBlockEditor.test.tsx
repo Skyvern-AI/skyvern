@@ -204,20 +204,28 @@ describe("save-time error code mapping validation", () => {
 
   test("rejects malformed JSON with the same error as Navigation", () => {
     const malformedMapping = "{not json";
-    const codeErrors = getWorkflowErrors([createCodeBlock(malformedMapping)]);
-    const navigationErrors = getWorkflowErrors([
-      {
-        id: "navigation-1",
-        type: "navigation",
-        position: { x: 0, y: 0 },
-        data: {
-          ...navigationNodeDefaultData,
-          label: "code_block",
-          navigationGoal: "Navigate",
-          errorCodeMapping: malformedMapping,
+    const codeErrors = getWorkflowErrors(
+      [createCodeBlock(malformedMapping)],
+      undefined,
+      false,
+    );
+    const navigationErrors = getWorkflowErrors(
+      [
+        {
+          id: "navigation-1",
+          type: "navigation",
+          position: { x: 0, y: 0 },
+          data: {
+            ...navigationNodeDefaultData,
+            label: "code_block",
+            navigationGoal: "Navigate",
+            errorCodeMapping: malformedMapping,
+          },
         },
-      },
-    ]);
+      ],
+      undefined,
+      false,
+    );
 
     expect(codeErrors).toEqual(navigationErrors);
     expect(codeErrors).toHaveLength(1);
@@ -230,7 +238,7 @@ describe("save-time error code mapping validation", () => {
     (errorCodeMapping) => {
       const codeBlock = createCodeBlock(errorCodeMapping);
 
-      expect(getWorkflowErrors([codeBlock])).toEqual([]);
+      expect(getWorkflowErrors([codeBlock], undefined, false)).toEqual([]);
       expect(getWorkflowBlocks([codeBlock], [])[0]).toMatchObject({
         error_code_mapping: null,
       });
@@ -241,16 +249,18 @@ describe("save-time error code mapping validation", () => {
     const mapping = { FAILED: "the code failed" };
     const codeBlock = createCodeBlock(JSON.stringify(mapping));
 
-    expect(getWorkflowErrors([codeBlock])).toEqual([]);
+    expect(getWorkflowErrors([codeBlock], undefined, false)).toEqual([]);
     expect(getWorkflowBlocks([codeBlock], [])[0]).toMatchObject({
       error_code_mapping: mapping,
     });
   });
 
   test("rejects an undeclared raised error code", () => {
-    const errors = getWorkflowErrors([
-      createCodeBlock("null", "raise ErrorCode('NEW_CODE', 'reason')"),
-    ]);
+    const errors = getWorkflowErrors(
+      [createCodeBlock("null", "raise ErrorCode('NEW_CODE', 'reason')")],
+      undefined,
+      false,
+    );
 
     expect(errors).toHaveLength(1);
     expect(errors[0]).toContain("code_block");
@@ -259,16 +269,20 @@ describe("save-time error code mapping validation", () => {
 
   test("allows a declared but unused error code", () => {
     expect(
-      getWorkflowErrors([
-        createCodeBlock(JSON.stringify({ UNUSED: "draft description" })),
-      ]),
+      getWorkflowErrors(
+        [createCodeBlock(JSON.stringify({ UNUSED: "draft description" }))],
+        undefined,
+        false,
+      ),
     ).toEqual([]);
   });
 
   test("rejects malformed ErrorCode usage", () => {
-    const errors = getWorkflowErrors([
-      createCodeBlock("null", "raise ErrorCode(code, 'reason')"),
-    ]);
+    const errors = getWorkflowErrors(
+      [createCodeBlock("null", "raise ErrorCode(code, 'reason')")],
+      undefined,
+      false,
+    );
 
     expect(errors).toHaveLength(1);
     expect(errors[0]).toContain("code_block");
@@ -277,21 +291,29 @@ describe("save-time error code mapping validation", () => {
 
   test("allows a declared and raised error code", () => {
     expect(
-      getWorkflowErrors([
-        createCodeBlock(
-          JSON.stringify({ DECLARED: "known failure" }),
-          "raise ErrorCode('DECLARED', 'reason')",
-        ),
-      ]),
+      getWorkflowErrors(
+        [
+          createCodeBlock(
+            JSON.stringify({ DECLARED: "known failure" }),
+            "raise ErrorCode('DECLARED', 'reason')",
+          ),
+        ],
+        undefined,
+        false,
+      ),
     ).toEqual([]);
   });
 
   test("allows a raise declared in the workflow-level manifest", () => {
     expect(
-      getWorkflowErrors([
-        createWorkflowStart({ INHERITED: "workflow failure" }),
-        createCodeBlock("null", "raise ErrorCode('INHERITED', 'reason')"),
-      ]),
+      getWorkflowErrors(
+        [
+          createWorkflowStart({ INHERITED: "workflow failure" }),
+          createCodeBlock("null", "raise ErrorCode('INHERITED', 'reason')"),
+        ],
+        undefined,
+        false,
+      ),
     ).toEqual([]);
   });
 });

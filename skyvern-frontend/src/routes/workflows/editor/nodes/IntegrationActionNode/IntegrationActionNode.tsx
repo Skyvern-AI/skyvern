@@ -9,15 +9,26 @@ import {
 import { useState } from "react";
 import { useParams } from "react-router-dom";
 
-import { QuestionMarkCircledIcon } from "@radix-ui/react-icons";
+import {
+  ExclamationTriangleIcon,
+  QuestionMarkCircledIcon,
+} from "@radix-ui/react-icons";
+import { useWorkflowPermanentId } from "@/routes/workflows/WorkflowPermanentIdContext";
+import { useWorkflowQuery } from "@/routes/workflows/hooks/useWorkflowQuery";
+import { findWorkflowBlockByLabel } from "@/routes/workflows/workflowBlockUtils";
+import { RUN_BLOCKING_OUTLINE_CLASSES } from "../../runValidation/runValidationClasses";
+import {
+  RequiredMark,
+  RequiredWhenEmpty,
+  useRequiredFieldAria,
+} from "../RequiredField";
+import { requiredActionState } from "../useRequiredAttemptStore";
 import {
   Tooltip,
   TooltipContent,
   TooltipProvider,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
-import { useFeatureFlag } from "@/hooks/useFeatureFlag";
-import { WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG } from "@/util/featureFlags";
 import { WorkflowBlockInputTextarea } from "@/components/WorkflowBlockInputTextarea";
 import {
   Accordion,
@@ -27,20 +38,33 @@ import {
 } from "@/components/ui/accordion";
 import { Label } from "@/components/ui/label";
 import {
+  CustomSelectItem,
   Select,
   SelectContent,
+  SelectGroup,
   SelectItem,
+  SelectItemText,
+  SelectLabel,
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
+import { useFeatureFlag } from "@/hooks/useFeatureFlag";
 import { useIntegrationCatalogQuery } from "@/hooks/useIntegrationCatalogQuery";
 import { statusIsRunningOrQueued } from "@/routes/tasks/types";
 import {
   DriveFileInput,
   DriveFileListInput,
 } from "@/routes/workflows/components/DriveFileCombobox";
+import { GoogleOAuthCredentialSelector } from "@/routes/workflows/components/GoogleOAuthCredentialSelector";
+import {
+  MicrosoftOAuthCredentialSelector,
+  MICROSOFT_MAIL_REQUIRED_SCOPES,
+} from "@/routes/workflows/components/MicrosoftOAuthCredentialSelector";
+import { useWorkflowScopeReadOnly } from "@/routes/workflows/editor/WorkflowScopeContext";
+import { GOOGLE_GMAIL_REQUIRED_SCOPES } from "@/util/googleScopes";
 import { useWorkflowRunQuery } from "@/routes/workflows/hooks/useWorkflowRunQuery";
+import { WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG } from "@/util/featureFlags";
 import { cn } from "@/util/utils";
 
 import { useCollapseContext } from "../../collapse/CollapseContext";
@@ -56,6 +80,7 @@ import {
   EmailInboxFilterFields,
 } from "../EmailInboxNode/EmailInboxEditor";
 import {
+  emailInboxCredentialUpdate,
   emailInboxNodeDefaultData,
   type EmailInboxNodeData,
 } from "../EmailInboxNode/types";
@@ -80,10 +105,16 @@ import { NodeHeader } from "../components/NodeHeader";
 import { IntegrationAccountPicker } from "./IntegrationAccountPicker";
 import { knownAccountBackends } from "./knownAccounts";
 import {
+  emailInboxDataFromAction,
+  sendEmailDataFromAction,
+  isEmailAction,
+} from "./emailProviderBlocks";
+import {
   actionAcceptsAccount,
   builtInBlockFor,
   editableInputs,
   fieldLabel,
+  hasRichActionFields,
   isGenericActionAvailable,
   isTemplate,
   schemaType,
@@ -93,7 +124,7 @@ import {
   type IntegrationCatalogEntryWithActions,
   type JsonSchema,
 } from "./types";
-import { entryNeedsAccount } from "./validate";
+import { entryNeedsAccount, isBlank, isEmptyRequiredInput } from "./validate";
 
 function FieldHelp({ content }: { content: string }) {
   return (
@@ -165,6 +196,7 @@ function ParsedTextField({
   className,
   placeholder,
 }: TextFieldProps) {
+  const requiredAria = useRequiredFieldAria();
   const [text, setText] = useState(() => toText(value));
   const [seen, setSeen] = useState(value);
   if (seen !== value) {
@@ -175,6 +207,7 @@ function ParsedTextField({
   }
   return (
     <WorkflowBlockInputTextarea
+      {...requiredAria}
       nodeId={nodeId}
       name={name}
       value={text}
@@ -190,6 +223,7 @@ function ParsedTextField({
 }
 
 function InputField(props: FieldProps) {
+  const requiredAria = useRequiredFieldAria();
   const {
     nodeId,
     name,
@@ -207,6 +241,7 @@ function InputField(props: FieldProps) {
     if (!connectionId || isTemplate(value)) {
       return (
         <WorkflowBlockInputTextarea
+          {...requiredAria}
           nodeId={nodeId}
           name={name}
           value={
@@ -229,6 +264,7 @@ function InputField(props: FieldProps) {
     }
     return (
       <DriveFileListInput
+        {...requiredAria}
         nodeId={nodeId}
         name={name}
         credentialId={connectionId}
@@ -254,6 +290,7 @@ function InputField(props: FieldProps) {
     if (isTemplate(value) || !connectionId) {
       return (
         <WorkflowBlockInputTextarea
+          {...requiredAria}
           nodeId={nodeId}
           name={name}
           value={toText(value)}
@@ -268,6 +305,7 @@ function InputField(props: FieldProps) {
     }
     return (
       <DriveFileInput
+        {...requiredAria}
         nodeId={nodeId}
         name={name}
         credentialId={connectionId}
@@ -287,6 +325,7 @@ function InputField(props: FieldProps) {
   ) {
     return (
       <WorkflowBlockInputTextarea
+        {...requiredAria}
         nodeId={nodeId}
         name={name}
         value={toText(value)}
@@ -313,7 +352,11 @@ function InputField(props: FieldProps) {
           )
         }
       >
-        <SelectTrigger className="nopan text-xs" aria-label={name}>
+        <SelectTrigger
+          {...requiredAria}
+          className="nopan text-xs"
+          aria-label={name}
+        >
           <SelectValue
             placeholder={
               schema.default === undefined || schema.default === null
@@ -338,6 +381,7 @@ function InputField(props: FieldProps) {
   if (type === "boolean") {
     return (
       <Switch
+        {...requiredAria}
         aria-label={name}
         // An unset required input saves nothing, so it shows off rather than its default.
         checked={(value ?? (required ? undefined : schema.default)) === true}
@@ -515,6 +559,7 @@ const GMAIL_INBOX_FIELDS: Record<string, string> = {
   maxResults: "max_results",
   includeBody: "include_body",
   downloadAttachments: "download_attachments",
+  messageId: "message_id",
 };
 
 function organizeAction(
@@ -534,34 +579,36 @@ function GmailInboxActionFields({
   update,
 }: RichActionFieldsProps) {
   const isRead = action.id === "read_inbox";
-  const editorData: EmailInboxNodeData = {
-    ...emailInboxNodeDefaultData,
-    label: data.label,
-    editable: data.editable,
-    credentialId: data.connectionId,
-    credentialSource: "native",
-    folder: stringInput(data.inputs.folder, "INBOX"),
-    prompt: stringInput(data.inputs.prompt),
-    sender: stringInput(data.inputs.sender),
-    subject: stringInput(data.inputs.subject),
-    newerThanDays:
-      typeof data.inputs.newer_than_days === "number"
-        ? data.inputs.newer_than_days
-        : null,
-    maxResults:
-      typeof data.inputs.max_results === "number"
-        ? data.inputs.max_results
-        : emailInboxNodeDefaultData.maxResults,
-    includeBody:
-      typeof data.inputs.include_body === "boolean"
-        ? data.inputs.include_body
-        : emailInboxNodeDefaultData.includeBody,
-    downloadAttachments: data.inputs.download_attachments === true,
-    messageId: "",
-    organizeAction: organizeAction(action.id),
-    organizeLabel: stringInput(data.inputs.organize_label),
-    parameterKeys: data.parameterKeys,
-  };
+  const editorData: EmailInboxNodeData = data.storedAsEmailBlock
+    ? emailInboxDataFromAction(data)
+    : {
+        ...emailInboxNodeDefaultData,
+        label: data.label,
+        editable: data.editable,
+        credentialId: data.connectionId,
+        credentialSource: "native",
+        folder: stringInput(data.inputs.folder, "INBOX"),
+        prompt: stringInput(data.inputs.prompt),
+        sender: stringInput(data.inputs.sender),
+        subject: stringInput(data.inputs.subject),
+        newerThanDays:
+          typeof data.inputs.newer_than_days === "number"
+            ? data.inputs.newer_than_days
+            : null,
+        maxResults:
+          typeof data.inputs.max_results === "number"
+            ? data.inputs.max_results
+            : emailInboxNodeDefaultData.maxResults,
+        includeBody:
+          typeof data.inputs.include_body === "boolean"
+            ? data.inputs.include_body
+            : emailInboxNodeDefaultData.includeBody,
+        downloadAttachments: data.inputs.download_attachments === true,
+        messageId: "",
+        organizeAction: organizeAction(action.id),
+        organizeLabel: stringInput(data.inputs.organize_label),
+        parameterKeys: data.parameterKeys,
+      };
   const updateFields = (changes: Partial<EmailInboxNodeData>) =>
     update({
       inputs: updateActionInputs(data.inputs, changes, GMAIL_INBOX_FIELDS),
@@ -579,7 +626,7 @@ function GmailInboxActionFields({
           <EmailInboxDataFields
             blockId={blockId}
             data={editorData}
-            showMessageId={false}
+            showMessageId={Boolean(data.storedAsEmailBlock)}
             update={updateFields}
           />
         </AccordionContent>
@@ -659,28 +706,34 @@ function GmailSendActionFields({
   data,
   update,
 }: RichActionFieldsProps) {
-  const editorData: SendEmailNodeData = {
-    ...sendEmailNodeDefaultData,
-    label: data.label,
-    editable: data.editable,
-    transport: "gmail",
-    credentialId: data.connectionId,
-    credentialSource: "native",
-    recipients: listInput(data.inputs.recipients),
-    subject: stringInput(data.inputs.subject),
-    body: stringInput(data.inputs.body),
-    bodyFormat: data.inputs.body_format === "html" ? "html" : "text",
-    fileAttachments: listInput(data.inputs.file_attachments),
-    cc: listInput(data.inputs.cc),
-    bcc: listInput(data.inputs.bcc),
-    replyToMessageId: stringInput(data.inputs.reply_to_message_id),
-  };
+  const updatesEnabled =
+    useFeatureFlag(WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG) === true;
+  const editorData: SendEmailNodeData = data.storedAsEmailBlock
+    ? sendEmailDataFromAction(data)
+    : {
+        ...sendEmailNodeDefaultData,
+        label: data.label,
+        editable: data.editable,
+        transport: data.integrationId === "outlook" ? "outlook" : "gmail",
+        credentialId: data.connectionId,
+        credentialSource: "native",
+        recipients: listInput(data.inputs.recipients),
+        subject: stringInput(data.inputs.subject),
+        body: stringInput(data.inputs.body),
+        bodyFormat: data.inputs.body_format === "html" ? "html" : "text",
+        fileAttachments: listInput(data.inputs.file_attachments),
+        cc: listInput(data.inputs.cc),
+        bcc: listInput(data.inputs.bcc),
+        replyToMessageId: stringInput(data.inputs.reply_to_message_id),
+      };
   return (
     <SendEmailFields
       blockId={blockId}
       data={editorData}
       showAccount={false}
       showTransport={false}
+      showReply={data.integrationId === "gmail"}
+      sections={Boolean(data.storedAsEmailBlock)}
       update={(changes) => {
         const inputs = updateActionInputs(
           data.inputs,
@@ -688,26 +741,13 @@ function GmailSendActionFields({
           GMAIL_SEND_FIELDS,
           LIST_SERIALIZERS,
         );
+        if (updatesEnabled && inputs.recipients === undefined) {
+          inputs.recipients = [];
+        }
         if (stringInput(inputs.reply_to_message_id).trim()) inputs.subject = "";
         update({ inputs });
       }}
     />
-  );
-}
-
-function hasRichActionFields(integrationId: string, actionId: string) {
-  return (
-    (integrationId === "google_sheets" &&
-      (actionId === "read_rows" || actionId === "write_rows")) ||
-    (integrationId === "gmail" &&
-      [
-        "read_inbox",
-        "send_email",
-        "label_email",
-        "archive_email",
-        "move_email",
-        "mark_email_read",
-      ].includes(actionId))
   );
 }
 
@@ -721,8 +761,12 @@ function RichActionFields(props: RichActionFieldsProps) {
       return <GoogleSheetsWriteActionFields {...props} />;
     }
   }
-  if (data.integrationId === "gmail") {
-    if (action.id === "send_email") {
+  if (data.integrationId === "gmail" || data.integrationId === "outlook") {
+    if (
+      (data.storedAsEmailBlock &&
+        builtInBlockFor(action)?.nodeType === "sendEmail") ||
+      (!data.storedAsEmailBlock && action.id === "send_email")
+    ) {
       return <GmailSendActionFields {...props} />;
     }
     return <GmailInboxActionFields {...props} />;
@@ -730,11 +774,57 @@ function RichActionFields(props: RichActionFieldsProps) {
   return null;
 }
 
+function StoredInboxAccount({
+  blockId,
+  data,
+  update,
+}: {
+  blockId: string;
+  data: IntegrationActionNodeData;
+  update: (changes: Partial<IntegrationActionNodeData>) => void;
+}) {
+  const readOnly = useWorkflowScopeReadOnly();
+  const inbox = emailInboxDataFromAction(data);
+  const onChange = (credentialId: string) => {
+    const changes = emailInboxCredentialUpdate(inbox, credentialId);
+    update({
+      connectionId: credentialId,
+      parameterKeys: changes.parameterKeys,
+      ...(inbox.emailClient === "gmail" && credentialId !== inbox.credentialId
+        ? { inputs: { ...data.inputs, message_id: "" } }
+        : {}),
+    });
+  };
+  return inbox.emailClient === "gmail" ? (
+    <GoogleOAuthCredentialSelector
+      nodeId={blockId}
+      value={inbox.credentialId}
+      onChange={onChange}
+      requiredScopes={GOOGLE_GMAIL_REQUIRED_SCOPES}
+      disabled={!data.editable || readOnly}
+      ariaLabel="Gmail account"
+      showEmail
+    />
+  ) : (
+    <MicrosoftOAuthCredentialSelector
+      nodeId={blockId}
+      value={inbox.credentialId}
+      onChange={onChange}
+      requiredScopes={MICROSOFT_MAIL_REQUIRED_SCOPES}
+      editable={data.editable}
+    />
+  );
+}
+
 function IntegrationActionEditor({ blockId }: { blockId: string }) {
   const nodeSlice = useNodesData<IntegrationActionNodeType>(blockId);
   const updatesEnabled =
     useFeatureFlag(WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG) === true;
   const data = nodeSlice?.data;
+  const workflowPermanentId = useWorkflowPermanentId();
+  const { data: savedWorkflow } = useWorkflowQuery({
+    workflowPermanentId: updatesEnabled ? workflowPermanentId : undefined,
+  });
   const nodes = useNodes<AppNode>();
   const edges = useEdges();
   const { data: catalog, isLoading } =
@@ -754,19 +844,101 @@ function IntegrationActionEditor({ blockId }: { blockId: string }) {
   }
   const action = entry.actions?.find((item) => item.id === data.actionId);
   const required = new Set(action?.inputs.required ?? []);
+  const listedActions = (entry.actions ?? []).filter(
+    (item) =>
+      item.id === data.actionId ||
+      (data.storedAsEmailBlock
+        ? isEmailAction(entry, item)
+        : isGenericActionAvailable(item) && !builtInBlockFor(item)),
+  );
+  const groups =
+    entry.id === "google_drive"
+      ? ([
+          [
+            "Folders",
+            ["create_folder", "list_folder"].flatMap((id) =>
+              listedActions.filter((item) => item.id === id),
+            ),
+          ],
+          [
+            "Files",
+            listedActions.filter(
+              (item) =>
+                !["create_folder", "list_folder", "search"].includes(item.id),
+            ),
+          ],
+          ["Find", listedActions.filter((item) => item.id === "search")],
+        ] as const)
+      : ([["", listedActions]] as const);
+  const parameterBindings = action ? (
+    <div className="space-y-2">
+      <Label className="text-xs text-slate-300">Parameter bindings</Label>
+      <ParametersMultiSelect
+        availableOutputParameters={getAvailableOutputParameterKeys(
+          nodes,
+          edges,
+          blockId,
+        )}
+        parameters={data.parameterKeys}
+        onParametersChange={(parameterKeys) => update({ parameterKeys })}
+        disabled={!data.editable}
+      />
+    </div>
+  ) : null;
+  const requiredMarksEnabled =
+    updatesEnabled && !(action && hasRichActionFields(entry.id, action.id));
+  const requiredState = requiredActionState(blockId, data.actionId);
+  const savedBlocks =
+    requiredMarksEnabled &&
+    workflowPermanentId &&
+    savedWorkflow?.workflow_permanent_id === workflowPermanentId
+      ? savedWorkflow.workflow_definition.blocks
+      : undefined;
+  const saved = savedBlocks
+    ? findWorkflowBlockByLabel(savedBlocks, data.label)
+    : null;
+  const savedAction =
+    saved?.block_type === "integration_action" &&
+    saved.integration_id === data.integrationId &&
+    saved.action_id === data.actionId
+      ? saved
+      : null;
   return (
     <div className="space-y-4">
       {entryNeedsAccount(entry) ? (
         <div className="space-y-2">
-          <Label className="text-xs text-slate-300">Account</Label>
-          <IntegrationAccountPicker
-            nodeId={blockId}
-            entry={entry}
-            actionKey={`${entry.id}.${data.actionId}`}
-            value={data.connectionId}
-            disabled={!data.editable}
-            onChange={(connectionId) => update({ connectionId })}
-          />
+          <Label className="text-xs text-slate-300">
+            Account{requiredMarksEnabled ? <RequiredMark /> : null}
+          </Label>
+          <RequiredWhenEmpty
+            key={`${data.integrationId}:${requiredState.version}:account`}
+            enabled={requiredMarksEnabled}
+            required
+            attemptStart={requiredState.attempts}
+            fieldKey={`${blockId}:${requiredState.version}:account`}
+            empty={isBlank(data.connectionId)}
+            saved={Boolean(savedAction && isBlank(savedAction.connection_id))}
+          >
+            {data.storedAsEmailBlock &&
+            data.storedEmailAction &&
+            builtInBlockFor(data.storedEmailAction)?.nodeType ===
+              "emailInbox" ? (
+              <StoredInboxAccount
+                blockId={blockId}
+                data={data}
+                update={update}
+              />
+            ) : (
+              <IntegrationAccountPicker
+                nodeId={blockId}
+                entry={entry}
+                actionKey={`${entry.id}.${data.actionId}`}
+                value={data.connectionId}
+                disabled={!data.editable}
+                onChange={(connectionId) => update({ connectionId })}
+              />
+            )}
+          </RequiredWhenEmpty>
         </div>
       ) : null}
       <div className="space-y-2">
@@ -785,6 +957,9 @@ function IntegrationActionEditor({ blockId }: { blockId: string }) {
             update({
               actionId,
               inputs,
+              ...(data.storedAsEmailBlock
+                ? { storedEmailAction: next, storedEmailData: undefined }
+                : {}),
               ...(actionAcceptsAccount(
                 next,
                 knownAccountBackends().get(data.connectionId),
@@ -797,18 +972,64 @@ function IntegrationActionEditor({ blockId }: { blockId: string }) {
           <SelectTrigger className="nopan text-xs" aria-label="Action">
             <SelectValue placeholder="Choose an action" />
           </SelectTrigger>
-          <SelectContent>
-            {(entry.actions ?? [])
-              .filter(
-                (item) =>
-                  item.id === data.actionId ||
-                  (isGenericActionAvailable(item) && !builtInBlockFor(item)),
-              )
-              .map((item) => (
-                <SelectItem key={item.id} value={item.id}>
-                  {item.name}
-                </SelectItem>
-              ))}
+          <SelectContent
+            className={updatesEnabled ? "max-w-[27rem]" : undefined}
+          >
+            {updatesEnabled
+              ? groups.map(([group, items]) =>
+                  items.length ? (
+                    <SelectGroup key={group}>
+                      {group ? <SelectLabel>{group}</SelectLabel> : null}
+                      {items.map((item) => (
+                        <CustomSelectItem
+                          key={item.id}
+                          value={item.id}
+                          aria-describedby={`${blockId}-${item.id}-description`}
+                        >
+                          <div className="space-y-0.5">
+                            <p className="text-sm font-medium">
+                              <SelectItemText>{item.name}</SelectItemText>
+                            </p>
+                            <p
+                              id={`${blockId}-${item.id}-description`}
+                              className="text-xs text-muted-foreground"
+                            >
+                              {item.description}
+                            </p>
+                          </div>
+                        </CustomSelectItem>
+                      ))}
+                    </SelectGroup>
+                  ) : null,
+                )
+              : listedActions.map((item) =>
+                  data.storedAsEmailBlock ? (
+                    <CustomSelectItem key={item.id} value={item.id}>
+                      <div className="space-y-0.5">
+                        <SelectItemText>{item.name}</SelectItemText>
+                        <p className="text-xs text-muted-foreground">
+                          {item.description}
+                        </p>
+                      </div>
+                    </CustomSelectItem>
+                  ) : entry.id === "google_drive" && item.id === "search" ? (
+                    <SelectGroup key={item.id}>
+                      <SelectLabel>Find</SelectLabel>
+                      <CustomSelectItem value={item.id}>
+                        <div className="space-y-0.5">
+                          <SelectItemText>{item.name}</SelectItemText>
+                          <p className="whitespace-normal text-xs text-muted-foreground">
+                            {item.description}
+                          </p>
+                        </div>
+                      </CustomSelectItem>
+                    </SelectGroup>
+                  ) : (
+                    <SelectItem key={item.id} value={item.id}>
+                      {item.name}
+                    </SelectItem>
+                  ),
+                )}
           </SelectContent>
         </Select>
       </div>
@@ -817,7 +1038,9 @@ function IntegrationActionEditor({ blockId }: { blockId: string }) {
           This action is not available in your app list.
         </p>
       ) : null}
-      {action && hasRichActionFields(entry.id, action.id) ? (
+      {action &&
+      (hasRichActionFields(entry.id, action.id) ||
+        (data.storedAsEmailBlock && isEmailAction(entry, action))) ? (
         <RichActionFields
           action={action}
           blockId={blockId}
@@ -826,12 +1049,12 @@ function IntegrationActionEditor({ blockId }: { blockId: string }) {
         />
       ) : (
         (action ? editableInputs(action.inputs) : []).map(([key, schema]) => (
-          <div key={`${blockId}:${key}`} className="space-y-2">
+          <div key={`${blockId}:${data.actionId}:${key}`} className="space-y-2">
             {updatesEnabled ? (
               <div className="flex items-center gap-1.5">
                 <Label className="text-xs text-slate-300">
                   {fieldLabel(key, schema)}
-                  {required.has(key) ? " *" : ""}
+                  {required.has(key) ? <RequiredMark /> : null}
                 </Label>
                 {schema.description ? (
                   <FieldHelp content={schema.description} />
@@ -848,42 +1071,63 @@ function IntegrationActionEditor({ blockId }: { blockId: string }) {
                 {schema.description}
               </p>
             ) : null}
-            <InputField
-              nodeId={blockId}
-              name={key}
-              schema={schema}
-              value={
-                data.inputs[key] ??
-                (updatesEnabled && schema.enum ? schema.default : undefined)
-              }
-              disabled={!data.editable}
-              connectionId={data.connectionId}
+            <RequiredWhenEmpty
+              enabled={updatesEnabled}
               required={required.has(key)}
-              onChange={(value) => {
-                const inputs = { ...data.inputs };
-                if (value === undefined) delete inputs[key];
-                else inputs[key] = value;
-                update({ inputs });
-              }}
-            />
+              attemptStart={requiredState.attempts}
+              fieldKey={`${blockId}:${requiredState.version}:${key}`}
+              empty={
+                required.has(key) && isEmptyRequiredInput(data.inputs[key])
+              }
+              saved={Boolean(
+                savedAction && isEmptyRequiredInput(savedAction.inputs[key]),
+              )}
+            >
+              <InputField
+                nodeId={blockId}
+                name={key}
+                schema={schema}
+                value={
+                  data.inputs[key] ??
+                  (updatesEnabled && schema.enum && !required.has(key)
+                    ? schema.default
+                    : undefined)
+                }
+                disabled={!data.editable}
+                connectionId={data.connectionId}
+                required={required.has(key)}
+                onChange={(value) => {
+                  const inputs = { ...data.inputs };
+                  if (value === undefined) delete inputs[key];
+                  else inputs[key] = value;
+                  update({ inputs });
+                }}
+              />
+            </RequiredWhenEmpty>
           </div>
         ))
       )}
-      {action ? (
-        <div className="space-y-2">
-          <Label className="text-xs text-slate-300">Parameter bindings</Label>
-          <ParametersMultiSelect
-            availableOutputParameters={getAvailableOutputParameterKeys(
-              nodes,
-              edges,
-              blockId,
-            )}
-            parameters={data.parameterKeys}
-            onParametersChange={(parameterKeys) => update({ parameterKeys })}
-            disabled={!data.editable}
-          />
-        </div>
-      ) : null}
+      {data.storedAsEmailBlock && action ? (
+        <Accordion type="multiple">
+          <AccordionItem value="advanced" className="border-b-0">
+            <AccordionTrigger className="py-2">Advanced</AccordionTrigger>
+            <AccordionContent className="pl-6 pr-1 pt-4">
+              {parameterBindings}
+            </AccordionContent>
+          </AccordionItem>
+        </Accordion>
+      ) : updatesEnabled && action ? (
+        <Accordion type="single" collapsible>
+          <AccordionItem value="advanced" className="border-b-0">
+            <AccordionTrigger className="py-2">Advanced</AccordionTrigger>
+            <AccordionContent className="pl-6 pr-1 pt-4">
+              {parameterBindings}
+            </AccordionContent>
+          </AccordionItem>
+        </Accordion>
+      ) : (
+        parameterBindings
+      )}
     </div>
   );
 }
@@ -904,6 +1148,25 @@ function IntegrationActionNode({
   const thisBlockIsPlaying =
     workflowRun && statusIsRunningOrQueued(workflowRun) && thisBlockIsTargetted;
   const { open } = useCollapseContext();
+  const updatesEnabled =
+    useFeatureFlag(WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG) === true;
+  requiredActionState(id, data.actionId);
+  const missing = action
+    ? editableInputs(action.inputs)
+        .filter(
+          ([key]) =>
+            (action.inputs.required ?? []).includes(key) &&
+            isEmptyRequiredInput(data.inputs[key]),
+        )
+        .map(([key, schema]) => fieldLabel(key, schema))
+    : [];
+  if (entry && !action) missing.push("Action");
+  if (entry && entryNeedsAccount(entry) && isBlank(data.connectionId))
+    missing.unshift("Account");
+  const notReady =
+    updatesEnabled &&
+    !hasRichActionFields(data.integrationId, data.actionId) &&
+    missing.length > 0;
 
   return (
     <div>
@@ -923,6 +1186,7 @@ function IntegrationActionNode({
         className={cn(
           "transform-origin-center w-[30rem] space-y-4 rounded-lg bg-slate-elevation3 px-6 py-4 transition-shadow motion-reduce:transition-none",
           open ? "shadow-md" : "shadow-sm",
+          notReady && ["relative", RUN_BLOCKING_OUTLINE_CLASSES],
           {
             "pointer-events-none": thisBlockIsPlaying,
             "bg-background outline outline-2 outline-ring":
@@ -930,6 +1194,16 @@ function IntegrationActionNode({
           },
         )}
       >
+        {notReady ? (
+          <span
+            role="img"
+            aria-label={`Not ready: ${missing.join(", ")}`}
+            title={`Not ready: ${missing.join(", ")}`}
+            className="absolute -right-2.5 -top-2.5 z-20 flex size-6 items-center justify-center rounded-full border border-amber-300 bg-amber-500 text-slate-950 shadow-md"
+          >
+            <ExclamationTriangleIcon className="size-3.5" />
+          </span>
+        ) : null}
         <NodeHeader
           blockLabel={label}
           blockTitle={(action?.name ?? data.actionId) || "Choose an action"}
@@ -950,4 +1224,9 @@ function IntegrationActionNode({
   );
 }
 
-export { InputField, IntegrationActionEditor, IntegrationActionNode };
+export {
+  InputField,
+  IntegrationActionEditor,
+  IntegrationActionNode,
+  StoredInboxAccount,
+};

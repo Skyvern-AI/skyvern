@@ -15,6 +15,8 @@ import { WorkflowRunAttemptChip } from "@/components/WorkflowRunAttemptChip";
 import { type WorkflowRunTimelineItem } from "@/routes/workflows/types/workflowRunTypes";
 import { TimelineRunCounts } from "@/routes/workflows/workflowRun/WorkflowRunTimeline";
 import { compactLocalDateTime } from "@/util/timeFormat";
+import { useFeatureFlag } from "@/hooks/useFeatureFlag";
+import { WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG } from "@/util/featureFlags";
 
 import { formatElapsed, formatRunTimesTooltip } from "../runProjections";
 
@@ -42,6 +44,9 @@ export function RunSummaryStrip({
   statusUnavailable = false,
   trailing,
 }: RunSummaryStripProps) {
+  const startedBy = useFeatureFlag(WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG)
+    ? workflowRun.started_by
+    : null;
   const finalized = runIsLogicallyFinal(workflowRun);
   const ranFor =
     finalized && workflowRun.started_at && workflowRun.finished_at
@@ -164,6 +169,13 @@ export function RunSummaryStrip({
         )}
         {timeline ? (
           <TimelineRunCounts workflowRun={workflowRun} timeline={timeline} />
+        ) : null}
+        {startedBy ? (
+          <span className="min-w-0 basis-full truncate text-muted-foreground">
+            Started by{" "}
+            <span className="text-foreground">{startedBy.title}</span>
+            {startedBy.detail ? ` · ${startedBy.detail}` : null}
+          </span>
         ) : null}
       </div>
       {trailing ? (

@@ -133,6 +133,12 @@ describe("ConnectedEmailAccountPicker", () => {
     installHooks({
       google: [
         googleCredential("gmail-active"),
+        googleCredential("gmail-modify", {
+          scopes_granted: ["https://www.googleapis.com/auth/gmail.modify"],
+        }),
+        googleCredential("gmail-full", {
+          scopes_granted: ["https://mail.google.com/"],
+        }),
         googleCredential("gmail-inactive", { state: "error" }),
         googleCredential("gmail-unscoped", {
           scopes_granted: ["https://www.googleapis.com/auth/drive"],
@@ -156,8 +162,10 @@ describe("ConnectedEmailAccountPicker", () => {
     );
 
     expect(screen.getByText("gmail-active@gmail.test")).toBeTruthy();
+    expect(screen.getByText("gmail-modify@gmail.test")).toBeTruthy();
+    expect(screen.getByText("gmail-full@gmail.test")).toBeTruthy();
     expect(screen.getByText("outlook-active@outlook.test")).toBeTruthy();
-    expect(screen.getByText("Gmail")).toBeTruthy();
+    expect(screen.getAllByText("Gmail")).toHaveLength(3);
     expect(screen.getByText("Outlook · Finance")).toBeTruthy();
     expect(screen.queryByText("gmail-inactive@gmail.test")).toBeNull();
     expect(screen.queryByText("gmail-unscoped@gmail.test")).toBeNull();

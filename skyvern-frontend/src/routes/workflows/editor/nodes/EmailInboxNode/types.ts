@@ -1,5 +1,6 @@
 import type { Node } from "@xyflow/react";
 import { NodeBaseData } from "../types";
+import { containsJinjaReference } from "../../jinjaReferences";
 import {
   debuggableWorkflowBlockTypes,
   type EmailOrganizeAction,
@@ -54,4 +55,33 @@ export const emailInboxNodeDefaultData: EmailInboxNodeData = {
 
 export function isEmailInboxNode(node: Node): node is EmailInboxNode {
   return node.type === "emailInbox";
+}
+
+function getTemplateParameterKey(value: string): string | null {
+  const match = /^\s*\{\{\s*([A-Za-z_]\w*)\s*\}\}\s*$/.exec(value);
+  return match?.[1] ?? null;
+}
+
+export function emailInboxCredentialUpdate(
+  data: EmailInboxNodeData,
+  credentialId: string,
+) {
+  const parameterKey = getTemplateParameterKey(credentialId);
+  const previousParameterKey = getTemplateParameterKey(data.credentialId);
+  const previousParameterKeyIsUsedElsewhere = previousParameterKey
+    ? [
+        data.folder,
+        data.prompt,
+        data.sender,
+        data.subject,
+        data.messageId,
+      ].some((value) => containsJinjaReference(value, previousParameterKey))
+    : false;
+  const parameterKeys = previousParameterKeyIsUsedElsewhere
+    ? [...data.parameterKeys]
+    : data.parameterKeys.filter((key) => key !== previousParameterKey);
+  if (parameterKey && !parameterKeys.includes(parameterKey)) {
+    parameterKeys.push(parameterKey);
+  }
+  return { credentialId, parameterKeys };
 }

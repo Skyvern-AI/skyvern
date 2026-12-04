@@ -1,3 +1,5 @@
+import { useFeatureFlag } from "@/hooks/useFeatureFlag";
+import { WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG } from "@/util/featureFlags";
 import { useActiveOrgId } from "@/store/ActiveOrgContext";
 import { useWorkflowDocEditorFlag } from "@/hooks/useWorkflowDocEditorFlag";
 import { useWorkflowPresentationStore } from "@/store/WorkflowPresentationStore";
@@ -111,6 +113,7 @@ import {
   WorkflowBlockNode,
 } from "./nodes";
 import { GlobalCollapseControl } from "./collapse/GlobalCollapseControl";
+import { useRequiredAttemptStore } from "./nodes/useRequiredAttemptStore";
 import {
   isBlockCollapsedAt,
   useNodeCollapseStore,
@@ -580,6 +583,8 @@ function FlowRenderer({
   const { blockLabel: targettedBlockLabel } = useParams();
   const reactFlowInstance = useReactFlow();
   const activeOrgId = useActiveOrgId();
+  const integrationUpdatesEnabled =
+    useFeatureFlag(WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG) === true;
   const postHog = usePostHog();
   const debugStore = useDebugStore();
   const isCanvasLocked = useIsCanvasLocked();
@@ -899,6 +904,8 @@ function FlowRenderer({
     }
   }, [blocker.state]);
 
+  const emailProviderBlocks =
+    useFeatureFlag(WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG) === true;
   const captureUnsavedResolution = (
     choice: "stay" | "discard" | "save" | "apply_goal",
   ) => {
@@ -928,12 +935,14 @@ function FlowRenderer({
     try {
       const saveData = useWorkflowHasChangesStore.getState().getSaveData();
       const snapshot = useWorkflowSnapshotStore.getState().snapshot;
-      return saveData ? summarizeWorkflowChanges(saveData, snapshot) : [];
+      return saveData
+        ? summarizeWorkflowChanges(saveData, snapshot, emailProviderBlocks)
+        : [];
     } catch (error) {
       console.error("Failed to summarize workflow changes", error);
       return [];
     }
-  }, [embedded, isNavBlocked]);
+  }, [embedded, isNavBlocked, emailProviderBlocks]);
 
   const pendingLayoutRef = useRef(false);
   const layoutGuardTimerRef = useRef<number | null>(null);
@@ -1427,6 +1436,7 @@ function FlowRenderer({
   }, [readOnly]);
 
   async function handleSave(): Promise<boolean> {
+    if (integrationUpdatesEnabled) useRequiredAttemptStore.getState().attempt();
     // With the YAML editor open (e.g. the nav-blocker "Save changes" dialog),
     // persist the parsed draft directly instead of the stale pre-edit canvas.
     if (useWorkflowYamlEditorStore.getState().active) {
@@ -1435,7 +1445,11 @@ function FlowRenderer({
     useWorkflowYamlEditorStore.getState().flushDraft?.();
     flushBufferedEditorEdits();
     const currentNodes = reactFlowInstance.getNodes() as Array<AppNode>;
-    const errors = getWorkflowErrors(currentNodes, activeOrgId);
+    const errors = getWorkflowErrors(
+      currentNodes,
+      activeOrgId,
+      integrationUpdatesEnabled,
+    );
     if (errors.length > 0) {
       toast({
         title: "Can not save workflow because of errors:",

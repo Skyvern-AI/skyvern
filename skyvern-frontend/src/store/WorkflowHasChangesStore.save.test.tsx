@@ -2098,7 +2098,7 @@ describe("workflow save reservation", () => {
           target: { value: instruction },
         },
       );
-      expect(getWorkflowErrors(mocks.getNodes())).toEqual([
+      expect(getWorkflowErrors(mocks.getNodes(), undefined, false)).toEqual([
         "action: Action Instruction is required.",
       ]);
       expect(

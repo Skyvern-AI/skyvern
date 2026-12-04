@@ -23,6 +23,7 @@ import {
   integrationActionTitle,
   type IntegrationCatalogEntryWithActions,
 } from "../nodes/IntegrationActionNode/types";
+import { isEmailAction } from "../nodes/IntegrationActionNode/emailProviderBlocks";
 import { workflowBlockTitle } from "../nodes/types";
 import {
   appAccountStatus,
@@ -47,6 +48,7 @@ function AppBadge({ entry }: { entry: IntegrationCatalogEntryWithActions }) {
 type Props = {
   catalog: readonly IntegrationCatalogEntryWithActions[];
   search: string;
+  emailProviderBlocks?: boolean;
   onAdd: (integrationAction: {
     integrationId: string;
     actionId: string;
@@ -54,7 +56,12 @@ type Props = {
 };
 
 // Search shows matching actions across apps; otherwise the Apps group with expandable rows.
-function LibraryApps({ catalog, search, onAdd }: Props) {
+function LibraryApps({
+  catalog,
+  search,
+  onAdd,
+  emailProviderBlocks = false,
+}: Props) {
   const hasActions = (provider: string) =>
     catalog.some(
       (entry) => entry.oauthProvider === provider && entry.actions?.length,
@@ -94,7 +101,10 @@ function LibraryApps({ catalog, search, onAdd }: Props) {
       <>
         {matchingAppActions(apps, search).map(
           ({ entry, action, connected }) => {
-            const builtIn = builtInBlockFor(action);
+            const builtIn =
+              emailProviderBlocks && isEmailAction(entry, action)
+                ? null
+                : builtInBlockFor(action);
             return (
               <button
                 type="button"
@@ -176,7 +186,10 @@ function LibraryApps({ catalog, search, onAdd }: Props) {
             {expanded ? (
               <>
                 {actions.map((action) => {
-                  const builtIn = builtInBlockFor(action);
+                  const builtIn =
+                    emailProviderBlocks && isEmailAction(entry, action)
+                      ? null
+                      : builtInBlockFor(action);
                   return (
                     <button
                       type="button"

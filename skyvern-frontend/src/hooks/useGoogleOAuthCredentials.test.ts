@@ -95,7 +95,7 @@ describe("Google OAuth credential scope helpers", () => {
     ).toBe(false);
   });
 
-  it("separates a partial grant's attempt from its capability", () => {
+  it("separates Sheets attempts from grants and checks Gmail read scopes", () => {
     const partiallyGranted = {
       ...baseCredential,
       scopes_requested: ["sheets", "drive.metadata"],
@@ -113,6 +113,32 @@ describe("Google OAuth credential scope helpers", () => {
         "sheets",
         "drive.metadata",
       ]),
+    ).toBe(false);
+
+    const read = "https://www.googleapis.com/auth/gmail.readonly";
+    const send = "https://www.googleapis.com/auth/gmail.send";
+    for (const scope of [
+      read,
+      "https://www.googleapis.com/auth/gmail.modify",
+      "https://mail.google.com/",
+    ]) {
+      const credential = { ...baseCredential, scopes_granted: [scope] };
+      expect(hasGoogleOAuthCredentialScopes(credential, [read])).toBe(true);
+      expect(hasGoogleOAuthCredentialScopes(credential, [read, send])).toBe(
+        false,
+      );
+      expect(
+        hasGoogleOAuthCredentialScopes(
+          { ...credential, scopes_granted: [scope, send] },
+          [read, send],
+        ),
+      ).toBe(true);
+    }
+    expect(
+      hasGoogleOAuthCredentialScopes(
+        { ...baseCredential, scopes_granted: [send] },
+        [read],
+      ),
     ).toBe(false);
   });
 });

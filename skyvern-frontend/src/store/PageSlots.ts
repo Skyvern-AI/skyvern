@@ -1,3 +1,4 @@
+import type { RowActionItem } from "@/components/RowActions";
 import type { CreatedTrigger } from "@/routes/workflows/ember/narrativeState";
 import type { WorkflowReliability } from "@/routes/workflows/types/reliabilityTypes";
 import { createContext, useContext } from "react";
@@ -50,6 +51,10 @@ export type BrokerCredentialSelectorProps = BrokerCredentialSelectorBase &
         provider: "gmail";
         nodeId: string;
         credentialId: string;
+        onAccountReadinessChange?: (state: {
+          connectionId: string;
+          ready: boolean;
+        }) => void;
         // send filters the native accounts to those that can send; reply also omits connected accounts.
         purpose?: "read" | "send" | "reply";
         // false hides "Use template expression" where a real account is required.
@@ -164,6 +169,10 @@ export type PageSlots = {
   >;
   // How an agent starts (triggers, schedule, manual), on the Agents list.
   agentStartsBadge?: React.ComponentType<AgentStartsBadgeProps>;
+  // A hook (called on every render of an agent row) returning extra items for the agent's ... menu.
+  useAgentRowExtraActions?: (
+    workflowPermanentId: string,
+  ) => ReadonlyArray<RowActionItem>;
   // The Ember trigger card with the trigger's live state and a Turn on switch.
   triggerCreatedCard?: React.ComponentType<TriggerCreatedCardSlotProps>;
   workflowRunsFilterControls?: React.ComponentType;

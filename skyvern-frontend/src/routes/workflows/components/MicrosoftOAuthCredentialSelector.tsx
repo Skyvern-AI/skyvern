@@ -31,6 +31,7 @@ type Props = {
   requiredScopes: readonly string[];
   editable?: boolean;
   integrationName?: string;
+  autoFill?: boolean;
 };
 
 const ADVANCED_OPTION = "__advanced__";
@@ -43,6 +44,7 @@ function MicrosoftOAuthCredentialSelector({
   requiredScopes,
   editable = true,
   integrationName = "Microsoft",
+  autoFill = true,
 }: Readonly<Props>) {
   const {
     credentials: allCredentials,
@@ -83,7 +85,7 @@ function MicrosoftOAuthCredentialSelector({
     field: "credentialId:microsoft",
     value,
     firstValidId,
-    needsAutoFill: !value && canEdit,
+    needsAutoFill: autoFill && !value && canEdit,
     isLoading,
     isFetching,
     onChange,

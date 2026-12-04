@@ -498,7 +498,7 @@ export type FileUploadBlock = WorkflowBlockBase & {
 };
 
 export type EmailBodyFormat = "text" | "html";
-export type EmailTransport = "smtp" | "gmail";
+export type EmailTransport = "smtp" | "gmail" | "outlook";
 
 export type SendEmailBlock = WorkflowBlockBase & {
   block_type: "send_email";
