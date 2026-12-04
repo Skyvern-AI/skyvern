@@ -33,6 +33,21 @@ export type WorkflowRunMilestoneCardProps = Readonly<{
   rerun?: Readonly<{ to: string; state?: unknown }>;
 }>;
 
+export type EmberSkillsPillProps = Readonly<{
+  emberChatId: string | null;
+  // The chat loaded a Skyvern (everyone) skill; those are never named or counted.
+  usedSkyvernSkill: boolean;
+  // Org and agent skills the chat's stream shows loaded; the pill refetches when it changes.
+  usedSkillCount: number;
+}>;
+export type EmberSkillSavedCardProps = Readonly<{
+  name: string;
+  // The version Ember's save replaced; null when the save created the skill.
+  previousVersion: number | null;
+  // The version Ember's save wrote, read from that tool call's own result.
+  savedVersion: number;
+}>;
+
 export type FirstRunWaitCardProps = Readonly<{
   phase: "run_provisioning" | "debug_browser_warming";
 }>;
@@ -71,6 +86,7 @@ export type ConnectedGmailFlow = Readonly<{
   busy: boolean;
   // A message to show for a failed attempt; a cancelled sign-in has none.
   failure: string | null;
+  failureLink?: string;
   // Active connections: the user's name for one, or the Connected Gmail name, beside its masked account.
   connections: ReadonlyArray<
     Readonly<{
@@ -173,6 +189,8 @@ export type PageSlots = {
   useAgentRowExtraActions?: (
     workflowPermanentId: string,
   ) => ReadonlyArray<RowActionItem>;
+  emberSkillsPill?: React.ComponentType<EmberSkillsPillProps>;
+  emberSkillSavedCard?: React.ComponentType<EmberSkillSavedCardProps>;
   // The Ember trigger card with the trigger's live state and a Turn on switch.
   triggerCreatedCard?: React.ComponentType<TriggerCreatedCardSlotProps>;
   workflowRunsFilterControls?: React.ComponentType;

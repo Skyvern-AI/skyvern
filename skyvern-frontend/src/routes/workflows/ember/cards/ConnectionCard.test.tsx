@@ -785,7 +785,9 @@ describe("ConnectionCard", () => {
       status: "unavailable",
       canConnect: false,
       busy: false,
-      failure: null,
+      failure:
+        "This account cannot be reconnected, and a new Connected Gmail account cannot be added.",
+      failureLink: "/integrations",
       connections: [],
       start: vi.fn(),
     };
@@ -814,13 +816,17 @@ describe("ConnectionCard", () => {
     );
 
     expect(screen.queryByRole("button", { name: "Connect" })).toBeNull();
+    expect(screen.getByRole("alert").textContent).toContain(blocked.failure);
     expect(
-      (
-        screen.getByRole("button", {
-          name: "Unavailable",
-        }) as HTMLButtonElement
-      ).disabled,
-    ).toBe(true);
+      screen
+        .getByRole("link", { name: "Open the Integrations page" })
+        .getAttribute("href"),
+    ).toBe("/integrations");
+    const unavailable = screen.getByRole("button", {
+      name: "Unavailable",
+    }) as HTMLButtonElement;
+    expect(unavailable.disabled).toBe(true);
+    expect(unavailable.title).toBe(blocked.failure);
   });
   it("switches to Connected Gmail when native sign-in is refused because Connected Gmail is the way", async () => {
     googleCredentials.current = [];
