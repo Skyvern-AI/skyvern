@@ -621,11 +621,13 @@ function ConnectionCardBody({
           {actionLabel} {card.integrationName}
         </div>
         <div className="mt-1 text-xs text-muted-foreground">
-          {choices.length > 0
-            ? `Choose an account below, or connect another one for ${card.integrationName}.`
-            : targetConnectionId
-              ? `Reconnect this account so it can use ${card.integrationName}.`
-              : `Connect an account to use ${card.integrationName}.`}
+          {failure && gmailFlow?.failureLink && failure === gmailFlow.failure
+            ? "Account connection unavailable."
+            : choices.length > 0
+              ? `Choose an account below, or connect another one for ${card.integrationName}.`
+              : targetConnectionId
+                ? `Reconnect this account so it can use ${card.integrationName}.`
+                : `Connect an account to use ${card.integrationName}.`}
         </div>
         {failure ? (
           <div role="alert" className="mt-2 text-xs text-destructive">

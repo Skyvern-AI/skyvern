@@ -177,6 +177,9 @@ export type PageSlots = {
   >;
   workflowAnalyticsPanel?: React.ComponentType<WorkflowAnalyticsPanelProps>;
   workflowTriggersPanel?: React.ComponentType<WorkflowTriggersPanelProps>;
+  workflowStart?: React.ComponentType<
+    Readonly<{ workflowPermanentId: string }>
+  >;
   workflowInputFields?: React.ComponentType<
     Readonly<{
       workflowPermanentId: string;
