@@ -23,6 +23,8 @@ LLM_ROUTE_FLAG = "TASK_V3_LLM_ROUTE"
 ANSWER_AUDIT_LOG_ONLY_FLAG = "TASK_V3_ANSWER_AUDIT_LOG_ONLY"
 APPLICATION_CONTEXT_FLAG = "TASK_V3_APPLICATION_CONTEXT"
 GPT6_MIGRATION_FLAG = "TASK_V3_GPT6_MIGRATION"
+# The key predates the off-screen-frames wording; renaming it would orphan the live PostHog flag.
+INVISIBLE_CAPTCHA_ABSENT_FLAG = "TASK_V3_INVISIBLE_CAPTCHA_ABSENT"
 
 # Person properties a flag is evaluated with beyond organization_id; resolve_run_arm drops any other key. The
 # PostHog preflight (scripts/check_run_arm_flags.py) reads this mapping to accept release conditions on them.

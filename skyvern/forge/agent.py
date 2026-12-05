@@ -306,6 +306,7 @@ from skyvern.forge.taskv3.run_arms import (
     APPLICATION_CONTEXT_FLAG,
     DATE_SEGMENT_AIM_FLAG,
     GPT6_MIGRATION_FLAG,
+    INVISIBLE_CAPTCHA_ABSENT_FLAG,
     LLM_ROUTE_FLAG,
     LOGIN_PACE_FLAG,
     TURN_DOM_FLAG,
@@ -3554,6 +3555,13 @@ class ForgeAgent:
                 distinct_id=task.workflow_run_id or task.task_id,
                 organization_id=task.organization_id,
                 forced=settings.TASK_V3_GPT6_MIGRATION,
+            )
+            await resolve_run_arm(
+                context,
+                INVISIBLE_CAPTCHA_ABSENT_FLAG,
+                distinct_id=task.workflow_run_id or task.task_id,
+                organization_id=task.organization_id,
+                forced=settings.TASK_V3_INVISIBLE_CAPTCHA_ABSENT,
             )
             await resolve_run_arm(
                 context,
