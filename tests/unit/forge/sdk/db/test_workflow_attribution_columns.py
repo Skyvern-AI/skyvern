@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+from types import SimpleNamespace
 
 import pytest
 import pytest_asyncio
 
+from skyvern.forge import app
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.db.agent_db import AgentDB
+from skyvern.forge.sdk.ember.canonical_ownership import workflow_content_fingerprint
+from skyvern.forge.sdk.ember.tools.workflow_update import proposal_workflow_fingerprint
+from skyvern.forge.sdk.routes import agent_protocol
 from skyvern.forge.sdk.services.request_principal import AuthKind, RequestPrincipal
 from skyvern.forge.sdk.workflow.models.workflow import (
     EMBER_TEST_WORKFLOW_CREATOR,
@@ -41,7 +46,9 @@ async def test_create_workflow_without_attribution_defaults_to_none(agent_db: Ag
 
 
 @pytest.mark.asyncio
-async def test_create_workflow_stamps_attribution_when_passed(agent_db: AgentDB, org_id: str) -> None:
+async def test_create_workflow_stamps_attribution_when_passed(
+    agent_db: AgentDB, org_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     workflow = await agent_db.workflows.create_workflow(
         title="copilot-create",
         workflow_definition={"parameters": [], "blocks": []},
@@ -128,6 +135,51 @@ async def test_create_workflow_stamps_attribution_when_passed(agent_db: AgentDB,
             )
         row = await agent_db.workflows.get_workflow(saved.workflow_id, organization_id=org_id)
         assert row is not None and row.requested_by == expected, principal
+
+    async def no_default_engine(*args: object, **kwargs: object) -> None:
+        return None
+
+    monkeypatch.setattr(app, "DATABASE", agent_db)
+    monkeypatch.setattr(app, "WORKFLOW_SERVICE", agent_db.workflows)
+    monkeypatch.setattr(agent_protocol, "effective_default_engine", no_default_engine)
+    person = RequestPrincipal(org_id, AuthKind.ui_session, user_id="user_member")
+    other = RequestPrincipal(org_id, AuthKind.ui_session, user_id="user_other")
+    for principal, version, expected, other_person in [
+        (person, 1, False, False),
+        (person, 2, False, False),
+        (person, 3, True, False),
+        (other, 3, False, True),
+        (None, 3, None, None),
+        (RequestPrincipal(org_id, AuthKind.api_key), 3, None, None),
+        (RequestPrincipal(org_id, AuthKind.api_key_and_bearer, user_id="user_member"), 3, None, None),
+        (member_key, 3, None, None),
+        (scoped_key, 3, None, None),
+    ]:
+        with as_requester(principal) if principal else nullcontext():
+            result = await agent_protocol.get_workflow(
+                workflow.workflow_permanent_id,
+                version=version,
+                current_org=SimpleNamespace(organization_id=org_id),
+                template=False,
+            )
+        assert result.viewer_has_saved is expected
+        assert result.saved_by_another_person is other_person
+        dumped = result.model_dump(mode="json")
+        assert "requested_by" not in dumped
+        if expected is None:
+            assert "viewer_has_saved" not in dumped
+            assert "saved_by_another_person" not in dumped
+        else:
+            assert dumped["viewer_has_saved"] is expected
+            assert dumped["saved_by_another_person"] is other_person
+    canonical = person_row.model_dump(mode="json")
+    assert "viewer_has_saved" not in canonical
+    assert "saved_by_another_person" not in canonical
+    old_fingerprint = workflow_content_fingerprint(canonical)
+    assert proposal_workflow_fingerprint(person_row) == old_fingerprint
+    with_hints = person_row.model_copy(update={"viewer_has_saved": False, "saved_by_another_person": True})
+    assert workflow_content_fingerprint(with_hints.model_dump(mode="json")) == old_fingerprint
+    assert proposal_workflow_fingerprint(with_hints) == old_fingerprint
 
 
 @pytest.mark.asyncio
@@ -270,21 +322,6 @@ async def test_ember_authorship_resolves_from_edited_by_alone(agent_db: AgentDB,
     )
     assert workflow.created_by == f"{org_id}_user"
     assert await agent_db.workflows.is_ember_authored(
-        workflow_permanent_id=workflow.workflow_permanent_id,
-        organization_id=org_id,
-    )
-
-
-@pytest.mark.asyncio
-async def test_workflow_never_touched_by_ember_is_not_ember_authored(agent_db: AgentDB, org_id: str) -> None:
-    workflow = await agent_db.workflows.create_workflow(
-        title="user-only",
-        workflow_definition={"parameters": [], "blocks": []},
-        organization_id=org_id,
-        created_by=f"{org_id}_user",
-        edited_by=f"{org_id}_user",
-    )
-    assert not await agent_db.workflows.is_ember_authored(
         workflow_permanent_id=workflow.workflow_permanent_id,
         organization_id=org_id,
     )

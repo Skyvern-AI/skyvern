@@ -50,3 +50,6 @@ export const WORKFLOW_DOC_EDITOR_FLAG = "WORKFLOW_DOC_EDITOR";
 
 // Adding screenshots in the Doc. Beyond the pilot it waits for their storage lifecycle and cross-organization copy.
 export const WORKFLOW_DOC_IMAGES_FLAG = "WORKFLOW_DOC_IMAGES";
+
+export const WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG =
+  "WORKFLOW_INTEGRATION_UPDATES_ENABLED";

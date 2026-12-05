@@ -12,6 +12,7 @@ from sqlalchemy import Subquery, exists, func, or_, select, text, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from sqlalchemy.orm import aliased
+from sqlalchemy.sql.elements import ColumnElement
 
 from skyvern.constants import DEFAULT_SCRIPT_RUN_ID, DEFAULT_WORKFLOW_TITLES, EMBER_RUN_CREATOR
 from skyvern.exceptions import WorkflowPinnedByRunGroup
@@ -45,9 +46,9 @@ from skyvern.forge.sdk.db.repositories.workflow_parameters import WorkflowParame
 from skyvern.forge.sdk.db.tag_filters import workflow_tag_wpid_subqueries
 from skyvern.forge.sdk.db.utils import convert_to_workflow, nullable_column_equals, serialize_proxy_location
 from skyvern.forge.sdk.services.request_principal import (
-    INTERACTIVE_HUMAN_AUTH_KINDS,
     get_request_principal,
     human_user_id,
+    is_interactive_human,
     key_requester_id,
     requesting_user_id,
 )
@@ -78,6 +79,10 @@ LOG = structlog.get_logger()
 WORKFLOW_CREATION_LOCK_TIMEOUT_SECONDS = 10
 
 
+def is_saved_workflow_version(model: type[WorkflowModel]) -> ColumnElement[bool]:
+    return or_(model.created_by.is_(None), model.created_by != EMBER_TEST_WORKFLOW_CREATOR)
+
+
 def _ember_edited_for(organization_id: str | None, edited_by: str | None) -> str | None:
     # Copilot saves inside the live request of the person it works for; a background save records nobody.
     return requesting_user_id(organization_id) if organization_id and edited_by == EMBER_RUN_CREATOR else None
@@ -97,7 +102,7 @@ def _save_provenance(organization_id: str | None, requested_by: str | None | obj
             return None
         return cast(str | None, requested_by)
     user_id = human_user_id(principal, organization_id)
-    if principal is not None and principal.auth_kind in INTERACTIVE_HUMAN_AUTH_KINDS and user_id:
+    if is_interactive_human(principal) and user_id:
         return f"{WORKFLOW_HUMAN_SAVE}{user_id}"
     return None
 
@@ -171,9 +176,13 @@ async def _refuse_if_pinned_by_run_group(session: AsyncSession, workflow_id: str
     pinned = await session.scalar(
         select(WorkflowRunGroupModel.workflow_run_group_id)
         .where(WorkflowRunGroupModel.workflow_id == workflow_id)
+        # Two branches, so each stays inside its own partial index on workflow_run_groups.
         .where(
-            WorkflowRunGroupModel.status.in_(
-                [WorkflowRunGroupStatus.active.value, WorkflowRunGroupStatus.cancel_requested.value]
+            or_(
+                WorkflowRunGroupModel.status.in_(
+                    [WorkflowRunGroupStatus.active.value, WorkflowRunGroupStatus.cancel_requested.value]
+                ),
+                WorkflowRunGroupModel.status == WorkflowRunGroupStatus.paused.value,
             )
         )
         .limit(1)
@@ -571,7 +580,7 @@ class WorkflowsRepository(BaseRepository):
             # saved-workflow resolution must not select an in-flight test snapshot.
             get_workflow_query = get_workflow_query.filter(
                 WorkflowModel.deleted_at.is_(None),
-                or_(WorkflowModel.created_by.is_(None), WorkflowModel.created_by != EMBER_TEST_WORKFLOW_CREATOR),
+                is_saved_workflow_version(WorkflowModel),
             )
         if organization_id:
             get_workflow_query = get_workflow_query.filter_by(organization_id=organization_id)

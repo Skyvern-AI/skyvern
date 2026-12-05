@@ -17,6 +17,9 @@ dependencies = [
     "click>=8.4.2,<9",
     "httpx[socks]>=0.27.0",
     "rich>=13.7.0,<14",
+    # `skyvern setup` parses JSON5 and YAML client configs.
+    "json5>=0.15.0,<1",
+    "pyyaml>=6.0.1,<7",
 ]
 
 [project.optional-dependencies]
@@ -59,7 +62,7 @@ local = [
     "beautifulsoup4>=4.14.3,<5",
     "psutil>=7.0.0",
     "tiktoken>=0.13.0",
-    "anthropic>=0.122.0,<0.123",
+    "anthropic>=1.17.0,<1.18",
     "google-cloud-aiplatform>=1.164.0,<2",
     "grpcio>=1.83.0",
     "grpcio-status>=1.83.0",
@@ -138,7 +141,7 @@ server = [
     "fastmcp>=3.4.7,<3.5",
     "psutil>=7.0.0",
     "tiktoken>=0.13.0",
-    "anthropic>=0.122.0,<0.123",
+    "anthropic>=1.17.0,<1.18",
     "google-cloud-aiplatform>=1.164.0,<2",
     "grpcio>=1.83.0",
     "grpcio-status>=1.83.0",

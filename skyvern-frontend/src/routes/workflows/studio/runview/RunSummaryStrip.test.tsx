@@ -16,6 +16,7 @@ import {
 } from "@/api/types";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { compactLocalDateTime } from "@/util/timeFormat";
+import { FeatureFlagContext } from "@/hooks/useFeatureFlag";
 
 import { RunSummaryStrip } from "./RunSummaryStrip";
 
@@ -141,6 +142,57 @@ describe("RunSummaryStrip status badge", () => {
   test("renders no links — ids live in the top bar and the Inputs view", () => {
     renderStrip(makeRun());
     expect(screen.queryByRole("link")).toBeNull();
+    cleanup();
+    const run = makeRun({
+      started_by: { title: "Gmail: New email", detail: "Example subject" },
+    });
+    const view = render(
+      <MemoryRouter>
+        <TooltipProvider>
+          <FeatureFlagContext.Provider value={() => false}>
+            <RunSummaryStrip
+              workflowRun={run}
+              timeline={undefined}
+              liveElapsed={null}
+            />
+          </FeatureFlagContext.Provider>
+        </TooltipProvider>
+      </MemoryRouter>,
+    );
+    expect(screen.queryByText("Gmail: New email")).toBeNull();
+    view.rerender(
+      <MemoryRouter>
+        <TooltipProvider>
+          <FeatureFlagContext.Provider value={() => true}>
+            <RunSummaryStrip
+              workflowRun={run}
+              timeline={undefined}
+              liveElapsed={null}
+            />
+          </FeatureFlagContext.Provider>
+        </TooltipProvider>
+      </MemoryRouter>,
+    );
+    expect(screen.getByText("Gmail: New email")).toBeTruthy();
+    expect(screen.getByText(/Example subject/)).toBeTruthy();
+    view.rerender(
+      <MemoryRouter>
+        <TooltipProvider>
+          <FeatureFlagContext.Provider value={() => true}>
+            <RunSummaryStrip
+              workflowRun={{
+                ...run,
+                started_by: { title: "Gmail: New email", detail: null },
+              }}
+              timeline={undefined}
+              liveElapsed={null}
+            />
+          </FeatureFlagContext.Provider>
+        </TooltipProvider>
+      </MemoryRouter>,
+    );
+    expect(screen.getByText("Gmail: New email")).toBeTruthy();
+    expect(screen.queryByText(/Example subject/)).toBeNull();
   });
 });
 

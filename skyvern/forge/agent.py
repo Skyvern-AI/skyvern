@@ -47,12 +47,15 @@ from skyvern.constants import (
 )
 from skyvern.errors.errors import (
     BROWSER_DOWNLOAD_FAILED_REASON,
+    TARGET_SITE_ERROR_NEXT_STEP,
+    TARGET_SITE_ERROR_TITLE,
     GetTOTPVerificationCodeError,
     MissingTOTPSourceError,
     OTPOutcomeUnconfirmedError,
     ReachMaxRetriesError,
     ReachMaxStepsError,
     SkyvernDefinedError,
+    TargetSiteError,
     TimeoutGetTOTPVerificationCodeError,
     UserDefinedError,
     drop_requested_download_failure_reasons,
@@ -107,6 +110,7 @@ from skyvern.experimentation.wait_utils import get_or_create_wait_config, get_wa
 from skyvern.forge import app
 from skyvern.forge.antibot_evidence import prompt_evidence_str
 from skyvern.forge.async_operations import AgentPhase, AsyncOperationPool
+from skyvern.forge.computer_use_agent import execute_computer_use_agent
 from skyvern.forge.failure_classifier import (
     V3_BLANK_PAGE_REASON_CODE,
     V3_BROWSER_CONNECTION_LOST_REASON_CODE,
@@ -207,6 +211,7 @@ from skyvern.forge.sdk.executor.run_liveness import (
 from skyvern.forge.sdk.experimentation.enrich_tree import resolve_enrich_tree_for_context
 from skyvern.forge.sdk.experimentation.llm_prompt_config import resolve_check_user_goal_handler
 from skyvern.forge.sdk.experimentation.slim_llm_output import get_slim_output_template_value
+from skyvern.forge.sdk.experimentation.task_v1_gpt6_migration import task_v1_gpt6_migration_enabled
 from skyvern.forge.sdk.experimentation.transient_ui_capture import (
     decide_transient_ui_suppression,
     emit_transient_ui_popup_telemetry,
@@ -259,6 +264,7 @@ from skyvern.forge.sdk.workflow.models.block import (
     ActionBlock,
     BaseTaskBlock,
     CodeBlock,
+    ComputerUseBlock,
     FileDownloadBlock,
     ValidationBlock,
     _task_block_supports_v3,
@@ -279,6 +285,7 @@ from skyvern.forge.taskv3.loop import (
     ACTION_BLOCK_TARGET_ACTION_RESERVE,
     COMPLETION_GATE_GUARD,
     DEFAULT_MAX_SETTLE_DEFERRALS,
+    NAVIGATION_DEAD_END_STATUSES,
     DownloadSettle,
     DownloadUntil,
     DownloadWait,
@@ -298,9 +305,12 @@ from skyvern.forge.taskv3.run_arms import (
     ANSWER_AUDIT_LOG_ONLY_FLAG,
     APPLICATION_CONTEXT_FLAG,
     DATE_SEGMENT_AIM_FLAG,
+    GPT6_MIGRATION_FLAG,
+    INVISIBLE_CAPTCHA_ABSENT_FLAG,
     LLM_ROUTE_FLAG,
     LOGIN_PACE_FLAG,
     TURN_DOM_FLAG,
+    UPLOAD_READBACK_FLAG,
     resolve_run_arm,
     run_arm_enabled,
 )
@@ -313,6 +323,7 @@ from skyvern.forge.validation_evidence_router import (
 )
 from skyvern.schemas.runs import CUA_ENGINES, ProxyLocation, RunEngine
 from skyvern.schemas.steps import AgentStepOutput
+from skyvern.schemas.workflows import ComputerUseAgentLoop
 from skyvern.services import run_service, service_utils, uploaded_file_service
 from skyvern.services.action_service import get_action_history
 from skyvern.services.error_detection_service import detect_user_defined_errors_for_task
@@ -458,6 +469,8 @@ from skyvern.webeye.cdp_download_interceptor import (
 from skyvern.webeye.computer_surface import BrowserComputerSurface, ComputerSurfaceEngineRefused, SurfaceBrowserState
 from skyvern.webeye.dom_inspection import read_current_url
 from skyvern.webeye.native_downloads import NativeDownloadAttempt, NativeDownloads
+from skyvern.webeye.navigation import StartUrlSiteError
+from skyvern.webeye.real_browser_state import RealBrowserState
 from skyvern.webeye.scraper.scraped_page import ElementTreeFormat, ScrapedPage, json_to_html
 from skyvern.webeye.scraper.scraper import (
     page_is_dead_blank,
@@ -2611,6 +2624,7 @@ class ForgeAgent:
         randomize_if_missing: bool,
         attempt_started_at: datetime | None = None,
         recorded_into: list[str] | None = None,
+        materialized_sources: dict[str, str] | None = None,
         rejected_into: list[str] | None = None,
         validate_claimed_type: bool = True,
     ) -> list[str]:
@@ -2749,7 +2763,7 @@ class ForgeAgent:
                         recorded_into.append(str(cell_copy))
                     continue
             local_file_name = file
-            if file.startswith(("s3://", "gs://")):
+            if cell_artifact is not None or file.startswith(("s3://", "gs://")):
                 if cell_artifact is None:
                     if file.startswith("s3://"):
                         file_data = await get_aws_client().download_file(file, log_exception=False)
@@ -2891,6 +2905,8 @@ class ForgeAgent:
                     await context.record_configured_download(recorded_path, download_run_id)
                 if recorded_into is not None:
                     recorded_into.append(recorded_path)
+                if materialized_sources is not None and recorded_path != file:
+                    materialized_sources[recorded_path] = file
                 continue
 
             if randomize_if_missing:
@@ -3407,6 +3423,7 @@ class ForgeAgent:
         recovery_enforce_vault_sites: bool = True,
         recovery_code_progress: CodeProgressRecord | None = None,
         start_url_download: StartUrlDownload | None = None,
+        start_url_site_error: StartUrlSiteError | None = None,
     ) -> tuple[Step, Task]:
         """Run a whole task via the native Task V3 tool-loop (one persistent conversation).
 
@@ -3532,6 +3549,27 @@ class ForgeAgent:
                 distinct_id=task.workflow_run_id or task.task_id,
                 organization_id=task.organization_id,
                 forced=settings.TASK_V3_APPLICATION_CONTEXT,
+            )
+            await resolve_run_arm(
+                context,
+                GPT6_MIGRATION_FLAG,
+                distinct_id=task.workflow_run_id or task.task_id,
+                organization_id=task.organization_id,
+                forced=settings.TASK_V3_GPT6_MIGRATION,
+            )
+            await resolve_run_arm(
+                context,
+                INVISIBLE_CAPTCHA_ABSENT_FLAG,
+                distinct_id=task.workflow_run_id or task.task_id,
+                organization_id=task.organization_id,
+                forced=settings.TASK_V3_INVISIBLE_CAPTCHA_ABSENT,
+            )
+            await resolve_run_arm(
+                context,
+                UPLOAD_READBACK_FLAG,
+                distinct_id=task.workflow_run_id or task.task_id,
+                organization_id=task.organization_id,
+                forced=settings.TASK_V3_UPLOAD_READBACK,
             )
             await resolve_run_arm(
                 context,
@@ -3693,11 +3731,10 @@ class ForgeAgent:
         download_baseline_files: list[str] | None = None
         # Staged basenames are joined onto this dir so they match the full paths the finalizer diffs.
         workflow_download_directory: Path | None = None
-        if (
-            task_block is not None
-            and task.workflow_run_id
-            and (task_block.complete_on_download or task_block.download_suffix)
-        ):
+        download_can_complete_blank_page = bool(
+            task_block and (task_block.complete_on_download or task_block.download_suffix)
+        )
+        if task_block is not None and task.workflow_run_id:
             workflow_download_directory = get_path_for_workflow_download_directory(
                 resolve_run_download_id(context, fallback_run_id=task.workflow_run_id)
             )
@@ -3709,11 +3746,32 @@ class ForgeAgent:
                     workflow_download_directory, attempt_started_at=attempt_started_at
                 )
                 if task.browser_session_id:
-                    browser_session_downloaded_files = await app.STORAGE.list_downloaded_files_in_browser_session(
-                        organization_id=organization.organization_id,
-                        browser_session_id=task.browser_session_id,
+                    needs_download_baseline = (
+                        download_can_complete_blank_page or task_block.download_timeout is not None
                     )
-                    download_baseline_files = download_baseline_files + browser_session_downloaded_files
+                    try:
+                        async with asyncio.timeout(None if needs_download_baseline else GET_DOWNLOADED_FILES_TIMEOUT):
+                            for list_session_files in (
+                                app.STORAGE.list_downloading_files_in_browser_session,
+                                app.STORAGE.list_downloaded_files_in_browser_session,
+                            ):
+                                download_baseline_files.extend(
+                                    await list_session_files(
+                                        organization_id=organization.organization_id,
+                                        browser_session_id=task.browser_session_id,
+                                    )
+                                )
+                    except Exception:
+                        if needs_download_baseline:
+                            raise
+                        LOG.warning("Task V3 could not baseline session downloads", task_id=task.task_id, exc_info=True)
+                        download_baseline_files = None
+                if download_baseline_files is not None:
+                    download_baseline_files += [
+                        normalize_download_identity(path)
+                        for path in download_baseline_files
+                        if path.endswith(BROWSER_DOWNLOADING_SUFFIX)
+                    ]
 
         # Passed to the loop below as well, so a download wait caps itself at what's left
         # of the same deadline the loop enforces.
@@ -3828,7 +3886,7 @@ class ForgeAgent:
             def _kept_after_recording(recorded: list[str], outputs: list[str]) -> list[str]:
                 # What still names a recorded file: its run-directory output, and a session id (never removed). A local
                 # name the rename vacated is excluded no longer, so a later download saved under it is still new.
-                return [*outputs, *(name for name in recorded if name.startswith(("s3://", "gs://")))]
+                return [*outputs, *(name for name in recorded if name.startswith(("s3://", "gs://", "azure://")))]
 
             def _download_lines(files: list[str], outputs: list[str], sizes: dict[str, int]) -> list[str]:
                 cell_copies = {Path(file).parent.name: Path(file) for file in outputs if is_cell_download_copy(file)}
@@ -3842,7 +3900,7 @@ class ForgeAgent:
                     line = downloaded_line(
                         copy.name if copy is not None else Path(file).name,
                         sizes.get(file),
-                        file.startswith(("s3://", "gs://")),
+                        file.startswith(("s3://", "gs://", "azure://")),
                     )
                     if copy is not None:
                         with contextlib.suppress(OSError), copy.open("rb") as payload:
@@ -4721,8 +4779,10 @@ class ForgeAgent:
                 ),
                 download_wait=download_wait,
                 download_until=download_until,
-                uses_cell_downloads=lambda: browser_state.browser_artifacts.download_binding
-                is DownloadBinding.CELL_SESSION,
+                download_baseline=download_baseline_files or (),
+                uses_cell_downloads=lambda: (
+                    browser_state.browser_artifacts.download_binding is DownloadBinding.CELL_SESSION
+                ),
                 download_settle=download_settle,
                 unsaved_downloads=unsaved_downloads,
                 native_download_attempt=native_download_attempt,
@@ -4737,13 +4797,16 @@ class ForgeAgent:
                 staged_downloads=staged_downloads,
                 deadline_seconds=loop_deadline_seconds,
                 verification_blocker=verification_state.block_finish,
-                # Only for a bare task, where setup navigated this browser_state to task.url and the
-                # status unambiguously belongs to the starting posting. A workflow block reuses the
-                # browser_state across blocks, so its last status may be a prior block's — skip it there
-                # and let the in-loop `navigate` classifier cover block-driven dead-ends.
                 initial_navigation_status=(
-                    browser_state.last_navigation_status if task_block is None and not workflow_owned_recovery else None
+                    start_url_site_error.status
+                    if start_url_site_error is not None and await start_url_site_error.is_current()
+                    else browser_state.last_navigation_status
+                    if task_block is None
+                    and not workflow_owned_recovery
+                    and browser_state.last_navigation_status in NAVIGATION_DEAD_END_STATUSES
+                    else None
                 ),
+                initial_target_document_check=start_url_site_error.is_current if start_url_site_error else None,
                 initial_navigation_url=initial_navigation_url,
                 initial_navigation_requested_url=task.url,
                 caller_known_urls=verdict_known_urls,
@@ -4859,7 +4922,7 @@ class ForgeAgent:
                             return False
 
                     blank_page = await _v3_page_left_blank(first_sample, _fingerprint_page, _settle_should_stop)
-                    if blank_page is not None and await _unfinalized_file_landed():
+                    if blank_page is not None and download_can_complete_blank_page and await _unfinalized_file_landed():
                         blank_page = None
                 except Exception:
                     blank_page = None
@@ -4993,11 +5056,21 @@ class ForgeAgent:
             )
             for name in outcome.billable_actions
         ]
+        target_site_failure_status = (
+            outcome.target_site_failure_status if get_browser_connection_loss(browser_state) is None else None
+        )
+        if workflow_download_directory is not None and download_baseline_files is None:
+            # Without a session baseline, cleanup cannot tell whether this block delivered a file.
+            target_site_failure_status = None
         step = await self.update_step(
             step,
             status=step_status,
             is_last=True,
-            output=AgentStepOutput(action_results=[], actions_and_results=billable_action_results),
+            output=AgentStepOutput(
+                action_results=[],
+                actions_and_results=billable_action_results,
+                **({"target_site_failure_status": target_site_failure_status} if target_site_failure_status else {}),
+            ),
         )
         # Meter the run through the same hook the step engine uses (the v3 branch returns before
         # execute_step's own post_step_execution call). Contain any billing error: if it propagated,
@@ -5247,7 +5320,7 @@ class ForgeAgent:
                 *download_baseline_files,
                 *(str(workflow_download_directory / name) for name in sorted(staged_downloads)),
             ]
-        await self.clean_up_task(
+        cleaned_task = await self.clean_up_task(
             task=task,
             last_step=step,
             api_key=api_key,
@@ -5258,8 +5331,14 @@ class ForgeAgent:
             list_files_before=cleanup_list_files_before,
             bundle_step_archives=True,
             validate_claimed_type=False,
+            download_completion_files=recorded_files,
+            target_site_download_baseline=(
+                (*(cleanup_list_files_before or download_baseline_files or ()), *outcome.target_site_download_baseline)
+                if target_site_failure_status is not None and outcome.target_site_download_baseline is not None
+                else None
+            ),
         )
-        return step, task
+        return step, cleaned_task if target_site_failure_status is not None else task
 
     # Span name intentionally differs from the method: this is the outer wrapper
     # that handles cancellation checks, status updates, retries, and cleanup around
@@ -5288,6 +5367,7 @@ class ForgeAgent:
         download_baseline_files: list[str] | None = None,
         pre_resolved_browser_state: BrowserState | None = None,
         start_url_download: StartUrlDownload | None = None,
+        start_url_site_error: StartUrlSiteError | None = None,
     ) -> Tuple[Step, DetailedAgentStepOutput | None, Step | None]:
         # set the step_id and task_id in the context
         context = skyvern_context.ensure_context()
@@ -5445,6 +5525,10 @@ class ForgeAgent:
                 pre_resolved_browser_state=pre_resolved_browser_state,
                 engine=engine,
             )
+            if start_url_site_error is None and isinstance(
+                evidence := getattr(detailed_output, "start_url_site_error", None), StartUrlSiteError
+            ):
+                start_url_site_error = evidence
             # Before the engine split, so both engines' reload signals belong to this task's page. Unbound, no
             # page-level request can ask for a reload, so a failure here costs only that.
             with contained_effect("page reload owner bind", task_id=task.task_id):
@@ -5473,6 +5557,19 @@ class ForgeAgent:
                     need_call_webhook=True,
                     # A goto-only workflow block never took a final screenshot; the full-page capture costs seconds.
                     need_final_screenshot=task.workflow_run_id is None,
+                    close_browser_on_completion=close_browser_on_completion,
+                    browser_session_id=browser_session_id,
+                )
+                return step, detailed_output, None
+
+            if isinstance(task_block, ComputerUseBlock) and task_block.agent_loop == ComputerUseAgentLoop.vendor_sdk:
+                # The whole task runs in the vendor's SDK loop; no next step, so neither retry nor recursion re-enters.
+                step, task = await execute_computer_use_agent(
+                    self,
+                    task=task,
+                    step=step,
+                    max_steps=max_steps_per_run,
+                    api_key=api_key,
                     close_browser_on_completion=close_browser_on_completion,
                     browser_session_id=browser_session_id,
                 )
@@ -5530,6 +5627,7 @@ class ForgeAgent:
                         recovery_enforce_vault_sites=recovery_enforce_vault_sites,
                         recovery_code_progress=recovery_code_progress,
                         start_url_download=start_url_download,
+                        start_url_site_error=start_url_site_error,
                     )
                 finally:
                     # The block's turn steps share its ZIP: one storage PUT per block rather than one per turn.
@@ -5637,8 +5735,8 @@ class ForgeAgent:
                     llm_caller=llm_caller,
                     attempt_started_at=attempt_started_at,
                     list_files_before=list_files_before,
+                    start_url_site_error=start_url_site_error if engine not in CUA_ENGINES else None,
                 )
-            # update_step returns a database-reloaded step, which cannot retain this private marker.
             download_failure_status = None
             if isinstance(task_block, FileDownloadBlock) and task_block.complete_on_download and task.workflow_run_id:
                 download_failure_status = self._latest_download_failure_status(
@@ -5764,7 +5862,7 @@ class ForgeAgent:
             ):
                 failure_reason = (
                     f"The site's main or targeted frame returned HTTP {download_failure_status} "
-                    "and no file was received."
+                    "during the download action."
                 )
                 step = await self.update_step(step, is_last=True)
                 is_task_marked_as_failed = await self.fail_task(task, step, failure_reason, browser_state)
@@ -5905,6 +6003,7 @@ class ForgeAgent:
                     cua_response=cua_response_param,
                     llm_caller=llm_caller,
                     download_baseline_files=list_files_before,
+                    start_url_site_error=start_url_site_error,
                 )
             elif settings.execute_all_steps() and next_step:
                 if detailed_output is not None:
@@ -5926,6 +6025,7 @@ class ForgeAgent:
                     cua_response=cua_response_param,
                     llm_caller=llm_caller,
                     download_baseline_files=list_files_before,
+                    start_url_site_error=start_url_site_error,
                 )
             else:
                 LOG.info(
@@ -6350,17 +6450,152 @@ class ForgeAgent:
             LOG.warning("Failed to read steps for captcha evidence", task_id=task.task_id, exc_info=True)
             return None
 
+    @staticmethod
+    def _terminal_target_site_evidence(
+        steps: list[Step], *, revoked_action: tuple[str, int] | None = None
+    ) -> tuple[int, list[str] | None] | None:
+        startup: AgentStepOutput | None = None
+        revoked_actions: set[tuple[str, int] | None] = set()
+        if revoked_action is not None:
+            revoked_actions.add(revoked_action)
+        for step in reversed(steps):
+            if step.created_by == TASK_V3_TURN_STEP_CREATED_BY:
+                continue
+            if step.status not in (StepStatus.completed, StepStatus.failed):
+                continue
+            if (output := step.output) is not None:
+                if output.blocks_target_site_error():
+                    return None
+                if (
+                    "target_site_failure_status" in output.model_fields_set
+                    and output.target_site_failure_status is None
+                ):
+                    revoked_actions.add(output.target_site_action)
+                effect = output.last_browser_action()
+                if (status := output.observed_target_site_failure()) and 500 <= status < 600:
+                    if (output.target_site_action is not None and output.target_site_action in revoked_actions) or (
+                        None in revoked_actions and effect is not None and effect[0].action_type == ActionType.GOTO_URL
+                    ):
+                        return None
+                    return status, output.target_site_download_baseline
+                if effect is not None:
+                    return None
+                # An explicit null revokes older startup evidence while leaving action evidence eligible.
+                if startup is None and "start_url_site_failure_status" in output.model_fields_set:
+                    startup = output
+            elif step.status == StepStatus.failed:
+                return None
+        if startup and (status := startup.start_url_site_failure_status) and 500 <= status < 600:
+            return status, None
+        return None
+
+    async def _record_target_site_error(
+        self,
+        task: Task,
+        *,
+        download_baseline: Collection[str] | None = None,
+        registered_names: set[str] | None = None,
+        materialized_sources: dict[str, str] | None = None,
+        browser_state: BrowserState | None = None,
+    ) -> Task:
+        failed = task.status in (TaskStatus.failed, TaskStatus.terminated)
+        if not failed or not task.organization_id or task.finished_at is None:
+            return task
+        try:
+            steps = await app.DATABASE.tasks.get_task_steps(task_id=task.task_id, organization_id=task.organization_id)
+            revoked_action = None
+            if isinstance(browser_state, RealBrowserState):
+                revoked_action = browser_state.revoked_site_action(task.task_id, task.started_at)
+            terminal_evidence = self._terminal_target_site_evidence(steps, revoked_action=revoked_action)
+            if terminal_evidence is None:
+                return task
+            status, action_baseline = terminal_evidence
+            if task.workflow_run_id is None or download_baseline is not None or action_baseline is not None:
+                run_id = (
+                    resolve_run_download_id(skyvern_context.current(), fallback_run_id=task.workflow_run_id)
+                    if task.workflow_run_id
+                    else task.task_id
+                )
+                if run_id is None:
+                    return task
+                async with asyncio.timeout(GET_DOWNLOADED_FILES_TIMEOUT):
+                    attempt_started_at = await get_download_retry_started_at(task.organization_id, run_id)
+                    if task.workflow_run_id is None and attempt_started_at is None:
+                        attempt_started_at = task.started_at
+                    files = list_files_in_directory(
+                        get_path_for_workflow_download_directory(run_id), attempt_started_at=attempt_started_at
+                    )
+                    session_artifacts: dict[str, Artifact] = {}
+                    if task.browser_session_id:
+                        session_files, session_artifacts = await scope_session_downloads(
+                            organization_id=task.organization_id,
+                            browser_session_id=task.browser_session_id,
+                            run_id=run_id,
+                            attempt_started_at=attempt_started_at,
+                            storage=app.STORAGE,
+                        )
+                        files.extend(session_files)
+                    baseline = {normalize_download_identity(path) for path in download_baseline or ()}
+                    action_identities = set(action_baseline or ())
+                    sources = materialized_sources or {}
+                    new_files = {
+                        path
+                        for path in files
+                        if not path.endswith(BROWSER_DOWNLOADING_SUFFIX)
+                        and normalize_download_identity(source := sources.get(path, path)) not in baseline
+                        and (not action_identities or self._download_identity_digest(source) not in action_identities)
+                    }
+                    if new_files.intersection(session_artifacts):
+                        return task
+                    if new_files:
+                        if registered_names is None:
+                            artifacts = await app.DATABASE.artifacts.list_artifacts_for_run_by_type(
+                                run_id=run_id, organization_id=task.organization_id, artifact_type=ArtifactType.DOWNLOAD
+                            )
+                            registered_names = {
+                                Path(parse_uri_to_path(uri) if uri.startswith("file://") else uri).name
+                                for artifact in artifacts
+                                if (uri := artifact.uri)
+                            }
+                        if registered_names.intersection(Path(path).name for path in new_files):
+                            return task
+            evidence = f"The target page returned HTTP {status} during the action."
+            error = TargetSiteError(reasoning=f"{TARGET_SITE_ERROR_TITLE} {evidence} {TARGET_SITE_ERROR_NEXT_STEP}")
+
+            def compose_reason(stored_reason: str | None) -> str:
+                reason = stored_reason or TARGET_SITE_ERROR_TITLE
+                if not re.search(rf"\bHTTP(?: status(?: code)?)?\s+{status}\b", reason, re.IGNORECASE):
+                    reason = f"{reason} {evidence}"
+                if TARGET_SITE_ERROR_NEXT_STEP not in reason:
+                    reason = f"{reason} {TARGET_SITE_ERROR_NEXT_STEP}"
+                return reason
+
+            updated = await app.DATABASE.tasks.set_final_failure_diagnostic(
+                task.task_id,
+                task.organization_id,
+                task.finished_at,
+                system_errors=[error.model_dump()],
+                compose_failure_reason=compose_reason,
+            )
+            return updated or task
+        except Exception:
+            LOG.warning("Failed to record target site error", task_id=task.task_id, exc_info=True)
+            return task
+
     async def _enrich_failure_reason_with_download_status(self, task: Task, reason: str) -> str:
         """Append terminal download evidence without changing the original reason or its classification."""
         try:
             steps = await app.DATABASE.tasks.get_task_steps(task_id=task.task_id, organization_id=task.organization_id)
             status = self._latest_download_failure_status(steps)
-            if status is not None:
+            if (
+                status is not None
+                and self._terminal_target_site_evidence(steps) is None
+                and not re.search(rf"\bHTTP(?: status(?: code)?)?\s+{status}\b", reason, re.IGNORECASE)
+            ):
                 sentence = (
                     f"An HTTP request made during the download action returned HTTP {status}, and no file was received."
                 )
-                if sentence not in reason:
-                    reason = f"{reason} {sentence}"
+                reason = f"{reason} {sentence}"
             context = skyvern_context.current()
             if (
                 context is None
@@ -6553,6 +6788,7 @@ class ForgeAgent:
         llm_caller: LLMCaller | None = None,
         attempt_started_at: datetime | None = None,
         list_files_before: list[str] | None = None,
+        start_url_site_error: StartUrlSiteError | None = None,
     ) -> tuple[Step, DetailedAgentStepOutput]:
         # task_id, step_id, workflow_run_id, organization_id overlap with auto-
         # attached context attrs from @traced. Kept because the Task/Step objects
@@ -6575,7 +6811,12 @@ class ForgeAgent:
             action_results=None,
             actions_and_results=None,
             cua_response=None,
+            start_url_site_error=start_url_site_error,
+            revoked_site_action=(lambda: browser_state.revoked_site_action(task.task_id, task.started_at))
+            if isinstance(browser_state, RealBrowserState)
+            else None,
         )
+        step._inferring_action_instruction = False
         prefetched_summary_task: asyncio.Task[dict[str, Any]] | None = None
         artifact_tracker = _BackgroundArtifactTaskTracker()
 
@@ -6813,6 +7054,7 @@ class ForgeAgent:
             # and persists this output, so the terminal update_task fold sees same-step evidence. No
             # await here: this branch adds no cancellation point and cannot double-write the step.
             detailed_agent_step_output.step_exception = e.__class__.__name__
+            detailed_agent_step_output.instruction_failure = step._inferring_action_instruction
             handoff_step.output = detailed_agent_step_output.to_agent_step_output()
             handoff_step.last_llm_model = step.last_llm_model
             raise
@@ -6833,6 +7075,7 @@ class ForgeAgent:
                     step_retry=step.retry_index,
                 )
             detailed_agent_step_output.step_exception = e.__class__.__name__
+            detailed_agent_step_output.instruction_failure = step._inferring_action_instruction
             failed_step = await self.update_step(
                 step=step,
                 status=StepStatus.failed,
@@ -6848,6 +7091,10 @@ class ForgeAgent:
                 if current_context is not None:
                     current_context.clear_multi_field_totp_state(task.task_id)
                 raise
+
+    @staticmethod
+    def _download_identity_digest(path: str) -> str:
+        return hashlib.sha256(normalize_download_identity(path).encode()).hexdigest()
 
     async def _execute_step_actions(
         self,
@@ -7151,6 +7398,7 @@ class ForgeAgent:
             effect_token = otp_dispatch_effect.set(None)
             single_token = otp_single_dispatch.set(otp_dispatch is not None)
             otp_results: list[ActionResult] = []
+            files_before_action: list[str] | None = None
             try:
                 if otp_refusal is not None:
                     results = [otp_refusal]
@@ -7165,6 +7413,25 @@ class ForgeAgent:
                     ]
                     results[0].skip_remaining_actions = True
                 else:
+                    if engine not in CUA_ENGINES and action.action_type in (ActionType.CLICK, ActionType.GOTO_URL):
+                        with contained_effect("snapshot target action downloads", task_id=task.task_id):
+                            run_id = resolve_run_download_id(
+                                context, fallback_run_id=task.workflow_run_id or task.task_id
+                            )
+                            files_before_action = list_files_in_directory(
+                                get_path_for_workflow_download_directory(run_id)
+                            )
+                            if task.browser_session_id:
+                                async with asyncio.timeout(2):
+                                    files, _ = await scope_session_downloads(
+                                        organization_id=task.organization_id,
+                                        browser_session_id=task.browser_session_id,
+                                        run_id=run_id,
+                                        attempt_started_at=None,
+                                        include_partials=True,
+                                        storage=app.STORAGE,
+                                    )
+                                files_before_action.extend(files)
                     results = await ActionHandler.handle_action(
                         scraped_page=dispatch_page,
                         task=task,
@@ -7194,6 +7461,12 @@ class ForgeAgent:
                 action,
                 results,
             )
+            if results and results[-1].target_site_failure_status is not None:
+                detailed_agent_step_output.target_site_download_baseline = (
+                    [self._download_identity_digest(path) for path in files_before_action]
+                    if files_before_action is not None
+                    else None
+                )
 
             # Determine wait time between actions
             wait_time = random.uniform(base_delay, base_delay * 2) if base_delay > 0 else 0.0
@@ -8456,6 +8729,9 @@ class ForgeAgent:
         submission_evidence = await app.AGENT_FUNCTION.page_submission_evidence(task=task)
         if submission_evidence:
             actions_and_results_str += "\n" + submission_evidence
+        verification_pending_counts_as_account_created = (
+            template_name == "check-user-goal" and await task_v1_gpt6_migration_enabled(task)
+        )
         verification_prompt = load_prompt_with_elements(
             element_tree_builder=scraped_page_refreshed,
             prompt_engine=prompt_engine,
@@ -8471,6 +8747,7 @@ class ForgeAgent:
             action_history=actions_and_results_str,
             action_history_evidence=bool(actions_and_results_str),
             slim_output=slim_output,
+            verification_pending_counts_as_account_created=verification_pending_counts_as_account_created,
             local_datetime=datetime.now(skyvern_context.ensure_context().tz_info).isoformat(),
             without_screenshots=not llm_screenshots_enabled,
             html_need_skyvern_attrs=False,
@@ -8892,6 +9169,12 @@ class ForgeAgent:
             if engine not in CUA_ENGINES:
                 raise ComputerSurfaceEngineRefused(engine)
             return step, cast(BrowserState, SurfaceBrowserState(surface)), detailed_output
+        navigated_state: BrowserState | None = None
+
+        def before_navigation(state: BrowserState) -> None:
+            nonlocal navigated_state
+            navigated_state = state
+
         if pre_resolved_browser_state is not None:
             browser_state = pre_resolved_browser_state
             # An inherited browser_state was NOT navigated to this task's url here, so its
@@ -8911,7 +9194,10 @@ class ForgeAgent:
             browser_state = await app.BROWSER_MANAGER.get_or_create_for_task(
                 task=task,
                 browser_session_id=browser_session_id,
+                before_navigation=before_navigation if task.url and engine not in CUA_ENGINES else None,
             )
+        if navigated_state is browser_state:
+            detailed_output.start_url_site_error = StartUrlSiteError.from_browser(browser_state)
         # Every way a step can acquire a browser converges here, including a caller-supplied one.
         fail_step_if_browser_already_gone(task=task, step=step, browser_state=browser_state)
         # Initialize video artifact for the task here, afterwards it'll only get updated.
@@ -9030,12 +9316,16 @@ class ForgeAgent:
         browser_session_id: str | None,
         close_browser_on_completion: bool,
         hand_to_agent: bool,
-    ) -> bool | StartUrlDownload:
+    ) -> bool | StartUrlDownload | StartUrlSiteError:
         """Open a task block's start URL. When the URL is a file, returns True once its download completed the
         task, or, with `hand_to_agent`, the started download for the Task V3 agent to wait on and judge."""
-        if not (task_block.complete_on_download and task.workflow_run_id):
+
+        async def navigate() -> Literal[False] | StartUrlSiteError:
             await browser_state.navigate_to_url(page=page, url=url, wait_until=wait_until)
-            return False
+            return StartUrlSiteError.from_browser(browser_state) or False
+
+        if not (task_block.complete_on_download and task.workflow_run_id):
+            return await navigate()
 
         context = skyvern_context.current()
         download_id = resolve_run_download_id(context, fallback_run_id=task.workflow_run_id)
@@ -9058,8 +9348,7 @@ class ForgeAgent:
         tally_before = download_tally_for_context(browser_state.browser_context)
         if hand_to_agent:
             try:
-                await browser_state.navigate_to_url(page=page, url=url, wait_until=wait_until)
-                return False
+                return await navigate()
             except NavigationStartedDownload:
                 # The loop waits for the file, offers a held candidate, and reports a failed save from these baselines.
                 LOG.info("Start URL started a download; the agent waits on it", task_id=task.task_id)
@@ -9080,8 +9369,7 @@ class ForgeAgent:
             return await self._task_run_stopped(task)
 
         try:
-            await browser_state.navigate_to_url(page=page, url=url, wait_until=wait_until)
-            return False
+            return await navigate()
         except NavigationStartedDownload as navigation_error:
             landed = await self._observe_claimed_download_within_grace(
                 task,
@@ -9961,6 +10249,8 @@ class ForgeAgent:
         elif task_type == TaskType.validation:
             template = DECISIVE_CRITERION_VALIDATE_TEMPLATE
         elif task_type == TaskType.action:
+            # Inference uses only the caller's goal. An exception retains this phase on the in-flight step.
+            step._inferring_action_instruction = True
             prompt = prompt_engine.load_prompt(
                 "infer-action-type", navigation_goal=prompt_kwargs["navigation_goal"], prompt_name="infer-action-type"
             )
@@ -9994,6 +10284,7 @@ class ForgeAgent:
                 template = "single-hover-action"
             else:
                 raise UnsupportedActionType(action_type=action_type)
+            step._inferring_action_instruction = False
 
         if not template:
             raise UnsupportedTaskType(task_type=task_type)
@@ -10778,6 +11069,7 @@ class ForgeAgent:
         validate_claimed_type: bool = True,
         download_rejections: list[str] | None = None,
         download_completion_files: list[str] | None = None,
+        target_site_download_baseline: Collection[str] | None = None,
     ) -> Task:
         cleanup_context = skyvern_context.current()
         # The task is over: a page-level handler finishing later must not raise a reload for the next task.
@@ -10803,6 +11095,7 @@ class ForgeAgent:
                 validate_claimed_type=validate_claimed_type,
                 download_rejections=download_rejections,
                 download_completion_files=download_completion_files,
+                target_site_download_baseline=target_site_download_baseline,
             )
         finally:
             if cleanup_context is not None:
@@ -10833,6 +11126,7 @@ class ForgeAgent:
         validate_claimed_type: bool = True,
         download_rejections: list[str] | None = None,
         download_completion_files: list[str] | None = None,
+        target_site_download_baseline: Collection[str] | None = None,
     ) -> Task:
         # Keep the capture window alive through settle/finalize; only durable credit permits closing reservations.
         # The outer finally releases ownership on every terminal exit.
@@ -10841,6 +11135,7 @@ class ForgeAgent:
         rejected_downloads = list(download_rejections or [])
         # Files the caller's complete-on-download seam already finalized; cleanup adds its own below.
         materialized_download_files = list(download_completion_files or [])
+        materialized_sources: dict[str, str] = {}
         registered_download_names: set[str] = set()
 
         def _take_download_popup_state() -> tuple[list[Page], list[Page]]:
@@ -10887,6 +11182,7 @@ class ForgeAgent:
         # Add task completion tag to trace
         if not download_completion_pending:
             otel_trace.get_current_span().set_attribute("task.completion_status", task.status.value)
+        browser_state = None
         if need_final_screenshot:
             # Take one last screenshot and create an artifact before closing the browser to see the final state
             # We don't need the artifacts and send the webhook response directly only when there is an issue with the browser
@@ -10932,6 +11228,7 @@ class ForgeAgent:
         artifact_error: str | None = None
         artifact_failure_details: list[str] = []
         captured_file_count = 0
+        registered_file_count = 0
         if task.organization_id:
             _tracer = otel_trace.get_tracer("skyvern")
             with traced_span(_tracer, "skyvern.agent.cleanup.save_downloaded_files") as _cl_save_span:
@@ -10943,7 +11240,6 @@ class ForgeAgent:
                 finalization_run_id = (
                     resolve_run_download_id(context, fallback_run_id=task.workflow_run_id) or task.task_id
                 )
-                registered_file_count = 0
                 try:
                     # Keep both finalize and save inside a single timeout budget so a hung
                     # finalize call cannot block persistence forever; accept the trade-off
@@ -10966,6 +11262,7 @@ class ForgeAgent:
                                 randomize_if_missing=False,
                                 attempt_started_at=attempt_started_at,
                                 recorded_into=cleanup_recorded_files,
+                                materialized_sources=materialized_sources,
                                 validate_claimed_type=validate_claimed_type and download_completion_pending,
                                 rejected_into=rejected_downloads,
                             )
@@ -11211,6 +11508,16 @@ class ForgeAgent:
         # Terminal-expiry backstop for the org-less path (the credited/finally take above runs only inside the
         # `if task.organization_id:` block): detach the listener and expire any claims/candidates. Idempotent.
         _take_download_popup_state()
+
+        task = await self._record_target_site_error(
+            task,
+            download_baseline=target_site_download_baseline
+            if target_site_download_baseline is not None
+            else list_files_before,
+            registered_names=(registered_download_names or None) if task.workflow_run_id else None,
+            materialized_sources=materialized_sources,
+            browser_state=browser_state,
+        )
 
         # Reaching this line means the download half has had its run: the save is wrapped in its own
         # try that swallows TimeoutError and Exception. Marked here rather than on entry because the
@@ -12811,9 +13118,11 @@ class ForgeAgent:
             # A mapped code means the page told us why the task cannot proceed: that is a termination
             # with the customer's code, not a retry-budget failure.
             task_status = TaskStatus.terminated if user_errors else TaskStatus.failed
+            retry_limit_reason = f"Max retries per step ({max_retries_per_step}) exceeded."
+            retry_advice = "Review the last failed action before retrying."
             # Only pass new errors — update_task() appends to existing errors in the DB
             new_errors: list[dict[str, Any]] = [error.model_dump() for error in user_errors] or [
-                ReachMaxRetriesError().model_dump()
+                ReachMaxRetriesError(reasoning=f"{retry_limit_reason} {retry_advice}").model_dump()
             ]
             if user_errors:
                 LOG.info(
@@ -12824,14 +13133,9 @@ class ForgeAgent:
 
             summary_reasoning = (failure_response.reasoning or "").strip()
             if summary_reasoning:
-                failure_reason = (
-                    f"Max retries per step ({max_retries_per_step}) exceeded."
-                    f" Possible failure reasons: {summary_reasoning}"
-                )
+                failure_reason = f"{retry_limit_reason} Possible failure reasons: {summary_reasoning}"
             else:
-                failure_reason = (
-                    f"Max retries per step ({max_retries_per_step}) exceeded. {ReachMaxRetriesError().reasoning}"
-                )
+                failure_reason = f"{retry_limit_reason} {retry_advice}"
             failure_category = failure_response.failure_categories or app.AGENT_FUNCTION.classify_failure(
                 failure_reason, fallback_to_unknown=True, status=TaskStatus.failed
             )

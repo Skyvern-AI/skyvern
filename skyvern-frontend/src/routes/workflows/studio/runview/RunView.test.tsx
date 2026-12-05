@@ -2391,48 +2391,114 @@ describe("RunView timeline → editor jump", () => {
 });
 
 describe("RunView output signals", () => {
-  test("surfaces run errors, error codes, and rich downloaded files", () => {
-    seedCompletedRun({
-      errors: [
-        {
-          error_code: "E_INVOICE_MISSING",
-          reasoning: "The expected invoice was not available.",
-        },
-        {
-          error_code: "E_PAYMENT_BLOCKED",
-          confidence_float: 0.91,
-        },
-      ],
-      downloaded_files: [
-        {
-          url: "https://example.test/downloads/report.pdf",
-          filename: "report.pdf",
-          checksum: null,
-          file_size: null,
-          modified_at: null,
-          artifact_id: null,
-        },
-      ],
-      downloaded_file_urls: null,
-    });
+  test.each([false, true])(
+    "retries after query replacement with another partial listing=%s",
+    async (partial) => {
+      const initialLocation = window.location.href;
+      const landing = new URL(
+        "/v1/artifacts/s3-download-renewed/content?expiry=4102444800",
+        window.location.origin,
+      ).href;
+      const renewedUrl = landing + "#downloaded";
+      const download = {
+        url: partial
+          ? renewedUrl
+          : "https://fixture.invalid/v1/artifacts/s3-download-fixture/content?expiry=1",
+        filename: "report.pdf",
+        checksum: "fixture-checksum",
+        file_size: 10,
+        modified_at: null,
+        artifact_id: null,
+      };
+      window.history.replaceState(null, "", landing);
+      onTestFinished(() =>
+        window.history.replaceState(null, "", initialLocation),
+      );
+      seedCompletedRun({
+        errors: [
+          {
+            error_code: "E_INVOICE_MISSING",
+            reasoning: "The expected invoice was not available.",
+          },
+          {
+            error_code: "E_PAYMENT_BLOCKED",
+            confidence_float: 0.91,
+          },
+        ],
+        downloaded_files: [download],
+        downloaded_file_urls: null,
+      });
+      const { container, rerenderRunView } = renderRunView();
+      const scope = within(container);
+      mocks.refetchRunStatus
+        .mockImplementationOnce(async () => {
+          seedCompletedRun({
+            downloaded_files: null,
+            downloaded_file_urls: null,
+          });
+          rerenderRunView();
+          return { isError: false, data: mocks.workflowRun };
+        })
+        .mockImplementation(async () => {
+          const listed = partial
+            ? {
+                ...download,
+                url: "https://fixture.invalid/other.pdf",
+                filename: "other.pdf",
+              }
+            : { ...download, url: renewedUrl };
+          seedCompletedRun({
+            downloaded_files: [listed],
+            downloaded_file_urls: [listed.url],
+          });
+          rerenderRunView();
+          return { isError: false, data: mocks.workflowRun };
+        });
 
-    const { container } = renderRunView();
-    const scope = within(container);
+      fireEvent.click(scope.getByRole("button", { name: "Outputs" }));
 
-    fireEvent.click(scope.getByRole("button", { name: "Outputs" }));
-
-    expect(scope.getByText("Errors")).not.toBeNull();
-    // A field, not an alert: no title prose, and each code renders once.
-    expect(scope.queryByText("Run errors")).toBeNull();
-    expect(scope.getAllByText("E_INVOICE_MISSING")).toHaveLength(1);
-    expect(scope.getByText("E_PAYMENT_BLOCKED")).not.toBeNull();
-    expect(
-      scope.getByText("The expected invoice was not available."),
-    ).not.toBeNull();
-    expect(scope.queryByText("confidence_float")).toBeNull();
-    expect(scope.getByText("Downloaded files")).not.toBeNull();
-    expect(scope.getByText("report.pdf")).not.toBeNull();
-  });
+      expect(scope.getByText("Errors")).not.toBeNull();
+      // A field, not an alert: no title prose, and each code renders once.
+      expect(scope.queryByText("Run errors")).toBeNull();
+      expect(scope.getAllByText("E_INVOICE_MISSING")).toHaveLength(1);
+      expect(scope.getByText("E_PAYMENT_BLOCKED")).not.toBeNull();
+      expect(
+        scope.getByText("The expected invoice was not available."),
+      ).not.toBeNull();
+      expect(scope.queryByText("confidence_float")).toBeNull();
+      expect(scope.getByText("Downloaded files")).not.toBeNull();
+      expect(scope.getByText("report.pdf")).not.toBeNull();
+      await act(async () => {
+        fireEvent.click(
+          scope.getByRole("link", { name: "Download report.pdf" }),
+        );
+      });
+      expect(window.location.href).toBe(partial ? renewedUrl : landing);
+      expect(
+        scope.queryByRole("link", { name: "Download report.pdf" }),
+      ).toBeNull();
+      expect(scope.queryByText(/no longer available/)).toBeNull();
+      window.history.replaceState(null, "", landing);
+      fireEvent.click(
+        scope.getByRole("button", { name: "Retry download for report.pdf" }),
+      );
+      await waitFor(() => expect(window.location.href).toBe(renewedUrl));
+      if (partial) {
+        expect(
+          scope.getByRole("link", { name: "Download other.pdf" }),
+        ).not.toBeNull();
+        expect(
+          scope.getByRole("button", { name: "Retry download for report.pdf" }),
+        ).not.toBeNull();
+      } else {
+        expect(
+          scope
+            .getByRole("link", { name: "Download report.pdf" })
+            .getAttribute("href"),
+        ).toBe(renewedUrl);
+      }
+    },
+  );
 
   test("surfaces the full run outputs below extracted information", () => {
     seedCompletedRun({

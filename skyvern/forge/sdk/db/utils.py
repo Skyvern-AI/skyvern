@@ -72,6 +72,7 @@ from skyvern.forge.sdk.workflow.models.parameter import (
     BitwardenSensitiveInformationParameter,
     OutputParameter,
     WorkflowParameter,
+    WorkflowParameterSensitivity,
     WorkflowParameterType,
 )
 from skyvern.forge.sdk.workflow.models.workflow import (
@@ -611,6 +612,9 @@ async def convert_to_organization_auth_token(
             token_type=OrganizationAuthTokenType(org_auth_token.token_type),
             credential=credential,
             valid=org_auth_token.valid,
+            expires_at=org_auth_token.expires_at,
+            last_used_at=org_auth_token.last_used_at,
+            key_lookup_digest=org_auth_token.key_lookup_digest,
             created_at=org_auth_token.created_at,
             modified_at=org_auth_token.modified_at,
         )
@@ -622,6 +626,9 @@ async def convert_to_organization_auth_token(
             token_type=OrganizationAuthTokenType(org_auth_token.token_type),
             credential=credential,
             valid=org_auth_token.valid,
+            expires_at=org_auth_token.expires_at,
+            last_used_at=org_auth_token.last_used_at,
+            key_lookup_digest=org_auth_token.key_lookup_digest,
             created_at=org_auth_token.created_at,
             modified_at=org_auth_token.modified_at,
         )
@@ -633,6 +640,9 @@ async def convert_to_organization_auth_token(
             token_type=OrganizationAuthTokenType(org_auth_token.token_type),
             credential=credential,
             valid=org_auth_token.valid,
+            expires_at=org_auth_token.expires_at,
+            last_used_at=org_auth_token.last_used_at,
+            key_lookup_digest=org_auth_token.key_lookup_digest,
             created_at=org_auth_token.created_at,
             modified_at=org_auth_token.modified_at,
         )
@@ -643,6 +653,9 @@ async def convert_to_organization_auth_token(
             token_type=OrganizationAuthTokenType(org_auth_token.token_type),
             token=token,
             valid=org_auth_token.valid,
+            expires_at=org_auth_token.expires_at,
+            last_used_at=org_auth_token.last_used_at,
+            key_lookup_digest=org_auth_token.key_lookup_digest,
             created_at=org_auth_token.created_at,
             modified_at=org_auth_token.modified_at,
         )
@@ -846,6 +859,7 @@ def convert_to_workflow_parameter(
         workflow_parameter_type=workflow_parameter_type,
         workflow_id=workflow_parameter_model.workflow_id,
         default_value=workflow_parameter_type.convert_value(workflow_parameter_model.default_value),
+        sensitivity=WorkflowParameterSensitivity(workflow_parameter_model.sensitivity),
         key=workflow_parameter_model.key,
         description=workflow_parameter_model.description,
         created_at=workflow_parameter_model.created_at,

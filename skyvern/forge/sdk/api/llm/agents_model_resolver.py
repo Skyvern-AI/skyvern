@@ -26,6 +26,7 @@ from skyvern.forge.sdk.api.llm.api_handler_factory import LLMAPIHandlerFactory
 from skyvern.forge.sdk.api.llm.config_registry import LLMConfigRegistry
 from skyvern.forge.sdk.api.llm.exceptions import InvalidLLMConfigError
 from skyvern.forge.sdk.api.llm.litellm_transport import configure_litellm_transport
+from skyvern.forge.sdk.api.llm.model_input_capture import ModelCallObserver
 from skyvern.forge.sdk.api.llm.prompt_cache_envelope import ROUTER_HOP_FIELDS
 from skyvern.forge.sdk.api.llm.router_fallback import fallback_groups
 from skyvern.schemas.llm import LLMConfig, LLMRouterConfig
@@ -164,6 +165,7 @@ def resolve_agents_model(
     *,
     agent_name: str,
     prefix_anchors: PrefixAnchors | None = None,
+    observer: ModelCallObserver | None = None,
 ) -> ResolvedAgentsModel:
     """Map a Skyvern llm_key (``settings.LLM_KEY`` when None) to an Agents SDK model, provider and settings."""
     configure_litellm_transport()
@@ -269,7 +271,11 @@ def resolve_agents_model(
     )
 
     provider = SkyvernLitellmProvider(
-        base_url=base_url, api_key=api_key, agent_name=agent_name, prefix_anchors=prefix_anchors
+        base_url=base_url,
+        api_key=api_key,
+        agent_name=agent_name,
+        prefix_anchors=prefix_anchors,
+        observer=observer,
     )
     return ResolvedAgentsModel(
         model_name=config.model_name,

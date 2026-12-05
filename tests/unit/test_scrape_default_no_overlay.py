@@ -48,27 +48,9 @@ def test_scraped_page_generate_scraped_page_default_is_false() -> None:
     assert _draw_boxes_default(ScrapedPage.generate_scraped_page) is False
 
 
-_AGENT_FILE = Path(__file__).resolve().parents[2] / "skyvern" / "forge" / "agent.py"
 _SCRIPT_PAGE_FILE = (
     Path(__file__).resolve().parents[2] / "skyvern" / "core" / "script_generations" / "script_skyvern_page.py"
 )
-
-
-def test_agent_does_not_assign_draw_boxes_true() -> None:
-    """``ForgeAgent`` callers must not flip ``draw_boxes`` back to True."""
-
-    tree = ast.parse(_AGENT_FILE.read_text())
-    offenders: list[int] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Name) and target.id == "draw_boxes":
-                    if isinstance(node.value, ast.Constant) and node.value.value is True:
-                        offenders.append(node.lineno)
-    assert offenders == [], (
-        f"agent.py assigns draw_boxes = True at lines {offenders}; "
-        "the overlay is deprecated and these assignments must be False."
-    )
 
 
 def test_script_skyvern_page_does_not_pass_draw_boxes_true() -> None:

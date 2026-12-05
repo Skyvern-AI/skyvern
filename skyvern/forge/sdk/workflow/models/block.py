@@ -250,12 +250,13 @@ from skyvern.forge.sdk.experimentation.workflow_block_engine import (
 )
 from skyvern.forge.sdk.forge_log import exception_log_fields
 from skyvern.forge.sdk.integrations.connected_accounts import resolve_account_token
+from skyvern.forge.sdk.integrations.credential_resolution import CONNECT_ACCOUNT_DIRECTLY
 from skyvern.forge.sdk.models import Step, StepStatus
 from skyvern.forge.sdk.schemas.files import FileInfo
 from skyvern.forge.sdk.schemas.task_v2 import TaskV2, TaskV2Status
 from skyvern.forge.sdk.schemas.tasks import Task, TaskOutput, TaskStatus
 from skyvern.forge.sdk.schemas.totp_codes import OTPType
-from skyvern.forge.sdk.services import google_drive_service, google_oauth_service, sftp_service
+from skyvern.forge.sdk.services import google_drive_service, google_oauth_service, microsoft_oauth_service, sftp_service
 from skyvern.forge.sdk.services.bitwarden import BitwardenConstants
 from skyvern.forge.sdk.services.credentials import AzureVaultConstants, OnePasswordConstants, generate_totp_code
 from skyvern.forge.sdk.settings_manager import SettingsManager
@@ -444,6 +445,7 @@ from skyvern.schemas.workflows import (
     BlockStatus,
     BlockType,
     CodeBlockFailureKind,
+    ComputerUseAgentLoop,
     FileDownloadTarget,
     FileStorageType,
     FileType,
@@ -458,6 +460,7 @@ from skyvern.schemas.workflows import (
 from skyvern.services import otp_email, otp_service, planner_levers
 from skyvern.services.email.gmail import GMAIL_MAX_MESSAGE_BYTES, GmailSendResult, send_raw_message
 from skyvern.services.email.gmail_client import GMAIL_API_BASE, GMAIL_RATE_LIMIT_REASONS, GmailAPIError, get_json
+from skyvern.services.email.outlook import send_raw_message as send_outlook_message
 from skyvern.services.error_detection_service import detect_user_defined_errors_for_task
 from skyvern.utils.contained_effects import contained_effect
 from skyvern.utils.parquet_export import ParquetExportError, export_parquet_records
@@ -510,6 +513,7 @@ from skyvern.webeye.cdp_download_interceptor import (
 )
 from skyvern.webeye.computer_surface import ComputerUseTargetRequired
 from skyvern.webeye.navigation import (
+    StartUrlSiteError,
     default_navigation_settle,
     driver_nav_error_code,
     is_egress_attributable_navigation_failure,
@@ -2218,7 +2222,7 @@ class Block(BaseModel, abc.ABC):
         if self.block_type in {BlockType.CODE, BlockType.FOR_LOOP, BlockType.WHILE_LOOP, BlockType.WEB_SEARCH}:
             return
         # The description prompt carries the block's recipients, subject and body to an LLM and into its logs.
-        if isinstance(self, SendEmailBlock) and self.transport == EmailTransport.GMAIL:
+        if isinstance(self, SendEmailBlock) and self.transport in (EmailTransport.GMAIL, EmailTransport.OUTLOOK):
             return
         description = None
         try:
@@ -2791,6 +2795,9 @@ class BaseTaskBlock(Block):
     _exclude_from_engine_ab: bool = PrivateAttr(default=False)
     _allow_blank_start: bool = PrivateAttr(default=False)
 
+    async def task_output_value(self, task_output: TaskOutput, task: Task) -> dict[str, Any]:
+        return task_output.model_dump()
+
     def resolve_engine(self, workflow_run_id: str | None) -> RunEngine:
         """The engine this block dispatches to, after the per-run A/B.
 
@@ -3224,7 +3231,7 @@ class BaseTaskBlock(Block):
                 raise Exception(f"Organization is missing organization_id={workflow_run.organization_id}")
 
             browser_state: BrowserState | None = None
-            navigation: bool | StartUrlDownload = False
+            navigation: bool | StartUrlDownload | StartUrlSiteError = False
             close_browser_on_completion = browser_session_id is None and not workflow_run.browser_address
             holds_start_url = await self._holds_start_url(task)
             working_page: Page | None = None
@@ -3244,6 +3251,13 @@ class BaseTaskBlock(Block):
                     raise
             elif is_first_task:
                 # the first task block will create the browser state and do the navigation
+                manager_navigations: list[BrowserState] = []
+
+                def before_start_navigation(state: BrowserState) -> None:
+                    manager_navigations[:] = [state]
+                    if holds_start_url:
+                        _hold_for_start_url(state)
+
                 try:
                     # SKY-8818: for file_download blocks, skip the browser factory's built-in
                     # goto (which uses wait_until='load' and stalls on slow subresources) and
@@ -3254,9 +3268,10 @@ class BaseTaskBlock(Block):
                         url=_bm_url,
                         browser_session_id=browser_session_id,
                         browser_profile_id=workflow_run.browser_profile_id,
-                        # Held from just before the manager's own navigation to the start URL, on every context it uses.
-                        before_navigation=_hold_for_start_url if holds_start_url else None,
+                        before_navigation=before_start_navigation if holds_start_url or _bm_url else None,
                     )
+                    if manager_navigations and manager_navigations[0] is browser_state:
+                        navigation = StartUrlSiteError.from_browser(browser_state) or False
                     working_page = await browser_state.must_get_working_page()
                     # SKY-8818: for file_download we passed url=None above so the factory
                     # skipped its built-in goto. We must therefore navigate explicitly to
@@ -3465,6 +3480,7 @@ class BaseTaskBlock(Block):
                         complete_verification=self.complete_verification,
                         engine=self.resolve_engine(workflow_run.workflow_run_id),
                         start_url_download=navigation if isinstance(navigation, StartUrlDownload) else None,
+                        start_url_site_error=navigation if isinstance(navigation, StartUrlSiteError) else None,
                     )
             except Exception as e:
                 # Make sure the task is marked as failed in the database before raising the exception
@@ -3550,7 +3566,7 @@ class BaseTaskBlock(Block):
                 task_output.failure_category = task_block_failure_category(
                     task_output.failure_category, updated_task.status, updated_task.failure_reason
                 )
-                output_parameter_value = task_output.model_dump()
+                output_parameter_value = await self.task_output_value(task_output, updated_task)
                 await self.record_output_parameter_value(workflow_run_context, workflow_run_id, output_parameter_value)
                 return await self.build_block_result(
                     success=success,
@@ -3677,7 +3693,7 @@ class BaseTaskBlock(Block):
                     **llm_response_log_metadata(task_output.model_dump()),
                 )
                 if not will_retry:
-                    output_parameter_value = task_output.model_dump()
+                    output_parameter_value = await self.task_output_value(task_output, updated_task)
                     await self.record_output_parameter_value(
                         workflow_run_context, workflow_run_id, output_parameter_value
                     )
@@ -6543,8 +6559,11 @@ async def _poll_code_block_otp(
     # every delivery east of UTC and widen the window west.
     if expected_otp_type is OTPType.MAGIC_LINK:
         created_after = naive_utc_now() - otp_service.MAGIC_LINK_ANCHOR_GRACE
-    else:
+    elif workflow_run.otp_request_id is None:
         created_after = workflow_run.started_at
+    else:
+        # A strict code is bound to this run's request and may arrive before the reserved run starts.
+        created_after = None
 
     email_context = otp_email.EmailOTPVerificationContext()
     raw_context = otp_service.RawOTPVerificationContext()
@@ -14160,10 +14179,7 @@ async def _is_unsupported_connected_account_run(workflow_run_id: str, organizati
     return run is not None and run.trigger_type not in _CONNECTED_ACCOUNT_TRIGGER_TYPES
 
 
-_CONNECTED_ACCOUNT_RECONNECT_MESSAGE = (
-    "The selected Gmail account must be reconnected on the Integrations page and then selected again in this block "
-    "before it can send email. Nothing was sent."
-)
+_CONNECTED_ACCOUNT_RECONNECT_MESSAGE = f"{CONNECT_ACCOUNT_DIRECTLY} Nothing was sent."
 
 _CONNECTED_ACCOUNT_RESAVE_MESSAGE = f"{CONNECTED_ACCOUNT_RESAVE_REASON} Nothing was sent."
 
@@ -14211,11 +14227,11 @@ async def _gmail_send_state(operation: Awaitable[_GmailSendStateT]) -> _GmailSen
     try:
         return await operation
     except Exception as exc:
-        LOG.warning("SendEmailBlock could not read or write the Gmail send record", error_type=type(exc).__name__)
+        LOG.warning("SendEmailBlock could not read or write the send record", error_type=type(exc).__name__)
         raise _GmailSendStateUnreadable from None
 
 
-def _add_file_attachment(msg: EmailMessage, path: str) -> None:
+def _add_file_attachment(msg: EmailMessage, path: str, *, log_filename: bool = True) -> None:
     kind = filetype.guess(path)
     if kind:
         ctype = kind.mime
@@ -14230,12 +14246,10 @@ def _add_file_attachment(msg: EmailMessage, path: str) -> None:
     if not attachment_path.suffix and extension:
         attachment_filename += f".{extension}"
 
-    LOG.info(
-        "SendEmailBlock Adding attachment",
-        filename=attachment_filename,
-        maintype=maintype,
-        subtype=subtype,
-    )
+    log_fields = {"maintype": maintype, "subtype": subtype}
+    if log_filename:
+        log_fields["filename"] = attachment_filename
+    LOG.info("SendEmailBlock Adding attachment", **log_fields)
     with open(path, "rb") as fp:
         msg.add_attachment(
             fp.read(),
@@ -14273,7 +14287,7 @@ def _build_gmail_message_bytes(
     email.set_body(msg, body, body_format)
     for path in attachment_paths:
         try:
-            _add_file_attachment(msg, path)
+            _add_file_attachment(msg, path, log_filename=False)
         except (OSError, ValueError):
             raise _GmailSendRefused(GmailSendErrorCode.ATTACHMENT_INVALID) from None
     return msg.as_bytes(policy=SMTP_EMAIL_POLICY)
@@ -14376,7 +14390,7 @@ class SendEmailBlock(Block):
         return parameters
 
     def format_potential_template_parameters(self, workflow_run_context: WorkflowRunContext) -> None:
-        if self.transport != EmailTransport.GMAIL:
+        if self.transport not in (EmailTransport.GMAIL, EmailTransport.OUTLOOK):
             self.sender = self.render_templatable_field("sender", self.sender, workflow_run_context)
         if self.reply_to_message_id:
             self.reply_to_message_id = self.render_templatable_field(
@@ -14808,10 +14822,18 @@ class SendEmailBlock(Block):
         references = None
         reply_authorization = None
         if self.reply_to_message_id:
-            row = await app.DATABASE.google_oauth.get_credential(organization_id, credential_id)
+            row = await app.DATABASE.google_oauth.get_credential(
+                organization_id,
+                credential_id,
+                access=await app.AGENT_FUNCTION.google_credential_access(
+                    organization_id, "use", credential_id=credential_id
+                ),
+            )
             if row is None:
                 raise _GmailSendRefused(GmailSendErrorCode.CONFIGURATION)
-            if google_oauth_service.GOOGLE_GMAIL_READONLY_SCOPE not in (row.scopes_granted or []):
+            if not google_oauth_service.has_required_scopes(
+                row.scopes_granted, google_oauth_service.GOOGLE_GMAIL_SCOPES
+            ):
                 raise _GmailSendRefused(
                     GmailSendErrorCode.RECONNECT,
                     "Reconnect the Gmail account to grant read permission before replying.",
@@ -15000,6 +15022,123 @@ class SendEmailBlock(Block):
             )
         return result, False
 
+    async def _send_via_outlook(
+        self,
+        workflow_run_context: WorkflowRunContext,
+        workflow_run_id: str,
+        workflow_run_block_id: str,
+        organization_id: str,
+    ) -> tuple[GmailSendResult, bool]:
+        record_run_id = await _gmail_send_state(self._gmail_root_run_id(workflow_run_id, organization_id))
+        if record_run_id is None:
+            raise _GmailSendRefused(GmailSendErrorCode.INTERNAL_ERROR)
+        execution_key = await _gmail_send_state(self._gmail_execution_key(workflow_run_block_id, organization_id))
+        repository = app.DATABASE.microsoft_oauth
+        existing = await _gmail_send_state(repository.get_outlook_send_dispatch(record_run_id, execution_key))
+        if existing is not None and existing.status != DISPATCH_FAILED:
+            if existing.status == DISPATCH_ACCEPTED:
+                return GmailSendResult(GmailSendOutcome.ACCEPTED), True
+            return GmailSendResult(GmailSendOutcome.UNKNOWN, error_code=GmailSendErrorCode.OUTCOME_UNKNOWN), True
+
+        try:
+            self.format_potential_template_parameters(workflow_run_context)
+        except Exception as exc:
+            raise _gmail_template_refusal(exc, self.secret_redactor(workflow_run_context)) from None
+        credential_id = (self.credential_id or "").strip()
+        if not credential_id or self.credential_source != "native" or self.reply_to_message_id:
+            raise _GmailSendRefused(GmailSendErrorCode.CONFIGURATION)
+        to = self._resolve_recipient_entries(self.recipients, workflow_run_context)
+        cc = self._resolve_recipient_entries(self.cc, workflow_run_context)
+        bcc = self._resolve_recipient_entries(self.bcc, workflow_run_context)
+        if not (to or cc or bcc):
+            raise _GmailSendRefused(GmailSendErrorCode.NO_RECIPIENTS)
+        try:
+            email.validate_recipients([*to, *cc, *bcc])
+            if not all(address.isascii() for address in (*to, *cc, *bcc)):
+                raise ValueError("non-ASCII email address")
+        except ValueError:
+            raise _GmailSendRefused(GmailSendErrorCode.INVALID_RECIPIENT) from None
+        try:
+            access_token = await app.AGENT_FUNCTION.get_microsoft_credentials(
+                organization_id=organization_id,
+                credential_id=credential_id,
+                required_scopes=["Mail.Send"],
+                scope_profile="outlook_mail",
+                force_refresh=True,
+                workflow_run_id=workflow_run_id,
+            )
+        except microsoft_oauth_service.MicrosoftSendRunRefused as exc:
+            raise _GmailSendRefused(GmailSendErrorCode.CONFIGURATION, str(exc)) from None
+        if not access_token:
+            raise _GmailSendRefused(GmailSendErrorCode.RECONNECT)
+        with tempfile.TemporaryDirectory(
+            prefix="outlook_send_", dir=get_run_temp_dir(organization_id, workflow_run_id), ignore_cleanup_errors=True
+        ) as staging_dir:
+            paths = await self._resolve_gmail_attachments(
+                workflow_run_context, workflow_run_id, organization_id, staging_dir
+            )
+            body = self.body
+            if body and workflow_run_context.has_parameter(body) and workflow_run_context.has_value(body):
+                body = str(workflow_run_context.get_value(body))
+            try:
+                mime_bytes = await asyncio.to_thread(
+                    _build_gmail_message_bytes,
+                    from_address=None,
+                    to=to,
+                    cc=cc,
+                    bcc=bcc,
+                    subject=self.subject.strip().replace("\n", "").replace("\r", ""),
+                    body=body,
+                    body_format=self.body_format,
+                    attachment_paths=paths,
+                )
+            except ValueError:
+                raise _GmailSendRefused(GmailSendErrorCode.INVALID_HEADER) from None
+        if len(mime_bytes) > GMAIL_MAX_MESSAGE_BYTES:
+            raise _GmailSendRefused(GmailSendErrorCode.ATTACHMENT_TOO_LARGE)
+
+        if existing is None:
+            claim = await _gmail_send_state(
+                repository.claim_outlook_send_dispatch(
+                    organization_id=organization_id,
+                    workflow_run_id=record_run_id,
+                    redaction_workflow_run_id=workflow_run_id,
+                    execution_key=execution_key,
+                    block_label=self.label,
+                    credential_id=credential_id,
+                )
+            )
+            dispatch_id = claim.id if claim else None
+        else:
+            claimed = await _gmail_send_state(
+                repository.reclaim_failed_outlook_send_dispatch(
+                    dispatch_id=existing.id, observed_modified_at=existing.modified_at, credential_id=credential_id
+                )
+            )
+            dispatch_id = existing.id if claimed else None
+        if dispatch_id is None:
+            winner = await _gmail_send_state(repository.get_outlook_send_dispatch(record_run_id, execution_key))
+            outcome = (
+                GmailSendOutcome.ACCEPTED if winner and winner.status == DISPATCH_ACCEPTED else GmailSendOutcome.UNKNOWN
+            )
+            return GmailSendResult(
+                outcome, error_code=GmailSendErrorCode.OUTCOME_UNKNOWN if outcome == GmailSendOutcome.UNKNOWN else None
+            ), True
+        try:
+            result = await send_outlook_message(access_token, mime_bytes)
+        except Exception:
+            result = GmailSendResult(GmailSendOutcome.UNKNOWN, error_code=GmailSendErrorCode.OUTCOME_UNKNOWN)
+        try:
+            await repository.finalize_outlook_send_dispatch(
+                dispatch_id=dispatch_id,
+                status=result.outcome.value,
+                error_code=result.error_code,
+                provider_status=result.provider_status,
+            )
+        except Exception as exc:
+            LOG.warning("SendEmailBlock failed to record Outlook send outcome", error_type=type(exc).__name__)
+        return result, False
+
     async def _execute_gmail(
         self,
         workflow_run_context: WorkflowRunContext,
@@ -15014,12 +15153,13 @@ class SendEmailBlock(Block):
         try:
             if not organization_id:
                 raise _GmailSendRefused(GmailSendErrorCode.CONFIGURATION)
-            result, replayed = await self._send_via_gmail(
-                workflow_run_context, workflow_run_id, workflow_run_block_id, organization_id
-            )
+            send = self._send_via_outlook if self.transport == EmailTransport.OUTLOOK else self._send_via_gmail
+            result, replayed = await send(workflow_run_context, workflow_run_id, workflow_run_block_id, organization_id)
         except _GmailSendRefused as refusal:
             result = GmailSendResult(GmailSendOutcome.FAILED, error_code=refusal.error_code)
             refusal_reason = refusal.failure_reason
+            if self.transport == EmailTransport.OUTLOOK:
+                refusal_reason = refusal_reason.replace("Gmail", "Outlook").replace("Google", "Microsoft")
             render_failure = refusal.render_failure
             block_error_codes = refusal.block_error_codes
         except _GmailSendStateUnreadable:
@@ -15027,7 +15167,7 @@ class SendEmailBlock(Block):
         except Exception as exc:
             # No exception text or traceback: both can carry recipients, message text or provider responses.
             LOG.warning(
-                "SendEmailBlock Gmail send could not be prepared",
+                "SendEmailBlock connected email send could not be prepared",
                 workflow_run_id=workflow_run_id,
                 block_label=self.label,
                 error_type=type(exc).__name__,
@@ -15039,7 +15179,7 @@ class SendEmailBlock(Block):
         if result.error_code == GmailSendErrorCode.RECONNECT and self.credential_source == "nango":
             refusal_reason = refusal_reason or _CONNECTED_ACCOUNT_RECONNECT_MESSAGE
         LOG.info(
-            "SendEmailBlock Gmail send finished",
+            "SendEmailBlock connected email send finished",
             workflow_run_id=workflow_run_id,
             block_label=self.label,
             outcome=result.outcome.value,
@@ -15050,7 +15190,7 @@ class SendEmailBlock(Block):
         )
         result_dict: dict[str, Any] = {
             "success": accepted,
-            "transport": EmailTransport.GMAIL.value,
+            "transport": self.transport.value if self.transport else EmailTransport.GMAIL.value,
             "outcome": result.outcome.value,
             "provider_message_id": result.provider_message_id,
             "error_code": result.error_code.value if result.error_code else None,
@@ -15063,7 +15203,14 @@ class SendEmailBlock(Block):
             success=accepted,
             failure_reason=None
             if accepted
-            else refusal_reason or GMAIL_SEND_FAILURE_MESSAGES[result.error_code or GmailSendErrorCode.INTERNAL_ERROR],
+            else refusal_reason
+            or (
+                GMAIL_SEND_FAILURE_MESSAGES[result.error_code or GmailSendErrorCode.INTERNAL_ERROR]
+                .replace("Gmail", "Outlook")
+                .replace("Google", "Microsoft")
+                if self.transport == EmailTransport.OUTLOOK
+                else GMAIL_SEND_FAILURE_MESSAGES[result.error_code or GmailSendErrorCode.INTERNAL_ERROR]
+            ),
             output_parameter_value=result_dict,
             status=BlockStatus.completed if accepted else BlockStatus.failed,
             workflow_run_block_id=workflow_run_block_id,
@@ -15080,7 +15227,18 @@ class SendEmailBlock(Block):
         **kwargs: dict,
     ) -> BlockResult:
         workflow_run_context = self.get_workflow_run_context(workflow_run_id)
-        if self.transport == EmailTransport.GMAIL:
+        if (
+            self.transport == EmailTransport.OUTLOOK
+            and not SettingsManager.get_settings().WORKFLOW_INTEGRATION_UPDATES_ENABLED
+        ):
+            return await self.build_block_result(
+                success=False,
+                failure_reason="Outlook sending is not enabled.",
+                status=BlockStatus.failed,
+                workflow_run_block_id=workflow_run_block_id,
+                organization_id=organization_id,
+            )
+        if self.transport in (EmailTransport.GMAIL, EmailTransport.OUTLOOK):
             return await self._execute_gmail(
                 workflow_run_context, workflow_run_id, workflow_run_block_id, organization_id
             )
@@ -17236,16 +17394,27 @@ class WaitBlock(Block):
 
 def _human_interaction_html_footer(app_url: str, instructions: str, browser_session_url: str | None) -> str:
     def link(url: str) -> str:
-        return f'<a href="{html.escape(url)}">{html.escape(url)}</a>'
+        return (
+            f'<a href="{html.escape(url)}" style="color: #1a56a0 !important; '
+            f'background: #fff !important; overflow-wrap: anywhere;">{html.escape(url)}</a>'
+        )
 
     instructions_html = html.escape(instructions).replace("\n", "<br/>")
+    paragraph_style = 'style="color: #555 !important; background: #fff !important;"'
     paragraphs = [
-        f"<p>Kindly visit {link(app_url)}</p>",
-        f"<p>{instructions_html}</p>",
+        f"<p {paragraph_style}>Kindly visit {link(app_url)}</p>",
+        f"<p {paragraph_style}>{instructions_html}</p>",
     ]
     if browser_session_url:
-        paragraphs.append(f"<p>To interact with the browser session directly, visit {link(browser_session_url)}</p>")
-    return "\n".join(paragraphs)
+        paragraphs.append(
+            f"<p {paragraph_style}>To interact with the browser session directly, visit {link(browser_session_url)}</p>"
+        )
+    return (
+        '<div style="max-width: 600px; margin: 24px auto; padding: 16px; '
+        'border-top: 1px solid #ddd; background: #fff !important; color: #555; font-size: 14px; line-height: 1.5;">'
+        + "\n".join(paragraphs)
+        + "</div>"
+    )
 
 
 def _human_interaction_text_body(body: str, app_url: str, instructions: str, browser_session_url: str | None) -> str:
@@ -17625,6 +17794,15 @@ class ComputerUseBlock(BaseTaskBlock):
 
     navigation_goal: str
     engine: RunEngine = RunEngine.anthropic_cua  # type: ignore[assignment]
+    agent_loop: ComputerUseAgentLoop = ComputerUseAgentLoop.task_v1
+
+    async def task_output_value(self, task_output: TaskOutput, task: Task) -> dict[str, Any]:
+        if self.agent_loop != ComputerUseAgentLoop.vendor_sdk:
+            # Today's loop keeps its output: its last step's model is the completion check's, not the one that acted.
+            return await super().task_output_value(task_output, task)
+        last_step = await app.DATABASE.tasks.get_latest_step(task.task_id, organization_id=task.organization_id)
+        model = last_step.last_llm_model if last_step else None
+        return {**task_output.model_dump(), "agent_loop": self.agent_loop.value, "model": model}
 
 
 class NavigationBlock(BaseTaskBlock):
@@ -18079,7 +18257,7 @@ class FileDownloadBlock(BaseTaskBlock, FileDestinationBlock):
                 raise sftp_service.SFTPDownloadError(sftp_service.SFTPDownloadErrorCategory.CONFIGURATION)
 
             category = sftp_service.SFTPDownloadErrorCategory.TRANSFER_FAILED
-            file_path = await sftp_service.download_file(
+            file_path = await app.AGENT_FUNCTION.download_file_from_sftp(
                 output_dir=download_files_path,
                 remote_path=remote_path,
                 host=host,

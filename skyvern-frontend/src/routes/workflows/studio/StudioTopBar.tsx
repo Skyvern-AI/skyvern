@@ -1,3 +1,6 @@
+import { useFeatureFlag } from "@/hooks/useFeatureFlag";
+import { WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG } from "@/util/featureFlags";
+import { useRequiredAttemptStore } from "../editor/nodes/useRequiredAttemptStore";
 import { WorkflowFindingsButton } from "@/components/WorkflowFindingsSlot";
 import {
   SaveRefusedError,
@@ -67,6 +70,7 @@ import { EditorOverflowMenu } from "../editor/header/EditorOverflowMenu";
 import { InputsCountBadge } from "../editor/WorkflowInputs";
 import { MakeACopyButton } from "../editor/MakeACopyButton";
 import { WorkflowChangesList } from "../editor/WorkflowChangesList";
+import { unchangedSaveAction } from "../editor/unchangedSaveAction";
 import {
   isDraftDirty,
   summarizeWorkflowChanges,
@@ -91,6 +95,7 @@ import { useStudioPanes } from "./useStudioPanes";
 import { useStudioRunId } from "./useStudioRunId";
 import { useStudioWorkflowDeletedAt } from "./StudioShellContext";
 import {
+  DOC_CONFIRM_SAVE_EVENT,
   DOC_RUN_AGENT_EVENT,
   DOC_SHOW_PROBLEMS_EVENT,
   type DocReturnPoint,
@@ -152,6 +157,15 @@ export function TitleSection({ editable = true }: { editable?: boolean }) {
 }
 
 export function SaveButton() {
+  const emailProviderBlocks =
+    useFeatureFlag(WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG) === true;
+  const saveButtonRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    const confirmFromDoc = () => saveButtonRef.current?.click();
+    window.addEventListener(DOC_CONFIRM_SAVE_EVENT, confirmFromDoc);
+    return () =>
+      window.removeEventListener(DOC_CONFIRM_SAVE_EVENT, confirmFromDoc);
+  }, []);
   const saving = useWorkflowHasChangesStore((s) => s.saveIsPending);
   const saveBlockedReason = useWorkflowHasChangesStore(
     (s) => s.saveBlockedReason,
@@ -171,6 +185,7 @@ export function SaveButton() {
     : saveLockReason;
   const onSave = useSaveWorkflow();
   const [confirmOpen, setConfirmOpen] = useState(false);
+  const [otherSaverConfirm, setOtherSaverConfirm] = useState(false);
   const pendingGoalChangeCount = useEmberActionStore(
     (state) => state.pendingGoalChanges.length,
   );
@@ -183,22 +198,38 @@ export function SaveButton() {
     // YAML edit or an edit-then-save inside the debounce window.
     // Read the stores, not this render's values: the Goal dialog undoes and saves in one click.
     let dirty = false;
+    let unchangedAction: ReturnType<typeof unchangedSaveAction> = "none";
     try {
       const saveData = useWorkflowHasChangesStore.getState().getSaveData();
+      const workflow = saveData?.workflow;
+      const baseVersion = workflow
+        ? useWorkflowHasChangesStore.getState().baseVersions[
+            workflow.workflow_permanent_id
+          ]
+        : undefined;
+      unchangedAction = unchangedSaveAction(workflow, baseVersion);
       dirty = saveData
         ? isDraftDirty(saveData, useWorkflowSnapshotStore.getState().snapshot)
         : false;
     } catch (error) {
       console.error("Failed to check workflow changes", error);
+      unchangedAction = "none";
     }
     // onSave rejects on a failed save (already toasted by its onError);
     // swallow so it isn't an unhandled rejection.
     // A hold means the baseline itself may be stale, so even a draft that matches it
     // goes through the confirmation rather than saving straight over the newer change.
-    // With no changes at all, a save would only write a new version (fresh branch ids).
+    // An unchanged save can record the current person as the saver.
     if (dirty || saveBlockedReason) {
+      setOtherSaverConfirm(false);
       setConfirmOpen(true);
-    } else if (useWorkflowHasChangesStore.getState().hasChanges) {
+    } else if (unchangedAction === "confirm") {
+      setOtherSaverConfirm(true);
+      setConfirmOpen(true);
+    } else if (
+      useWorkflowHasChangesStore.getState().hasChanges ||
+      unchangedAction === "save"
+    ) {
       void onSave().catch((error: unknown) => {
         if (
           error instanceof SaveRefusedError ||
@@ -218,12 +249,14 @@ export function SaveButton() {
     }
     try {
       const saveData = getSaveData();
-      return saveData ? summarizeWorkflowChanges(saveData, snapshot) : [];
+      return saveData
+        ? summarizeWorkflowChanges(saveData, snapshot, emailProviderBlocks)
+        : [];
     } catch (error) {
       console.error("Failed to summarize workflow changes", error);
       return [];
     }
-  }, [confirmOpen, getSaveData, snapshot]);
+  }, [confirmOpen, getSaveData, snapshot, emailProviderBlocks]);
 
   return (
     <>
@@ -233,11 +266,13 @@ export function SaveButton() {
         blocked={saveUnavailable}
       >
         <Button
+          ref={saveButtonRef}
           variant="ghost"
           size="icon"
           className="relative h-8 w-8 text-muted-foreground disabled:pointer-events-none"
           disabled={saveUnavailable}
           onClick={() => {
+            useRequiredAttemptStore.getState().attempt();
             if (pendingGoalChangeCount > 0) {
               setGoalDialogOpen(true);
               return;
@@ -274,10 +309,17 @@ export function SaveButton() {
         <DialogContent>
           <DialogHeader>
             <DialogTitle>
-              {saveBlockedReason ? "Save is paused" : "Saving Changes"}
+              {saveBlockedReason
+                ? "Save is paused"
+                : otherSaverConfirm
+                  ? "Save without changes?"
+                  : "Saving Changes"}
             </DialogTitle>
             <DialogDescription>
-              {saveBlockedReason || "The changes below are going to be saved:"}
+              {saveBlockedReason ||
+                (otherSaverConfirm
+                  ? "Another person saved this workflow last. If you save it, their scheduled and triggered runs of this workflow will fail at connected-account steps until they save it again. Save only if this workflow should run for you."
+                  : "The changes below are going to be saved:")}
             </DialogDescription>
           </DialogHeader>
           <WorkflowChangesList changes={changes} />
@@ -314,7 +356,7 @@ export function SaveButton() {
                 }}
               >
                 {saving && <ReloadIcon className="mr-2 size-4 animate-spin" />}
-                Save changes
+                {otherSaverConfirm ? "Save" : "Save changes"}
               </Button>
             )}
           </DialogFooter>
@@ -535,6 +577,7 @@ export function RunStopButton({ stopOnly = false }: { stopOnly?: boolean }) {
   );
   const runButton = useRef<HTMLButtonElement>(null);
   const requestFullRun = () => {
+    useRequiredAttemptStore.getState().attempt();
     if (critical.length > 0) {
       const active = document.activeElement;
       // Asked from the "Start a full run?" question, which closes as this one opens: focus goes back to Run.

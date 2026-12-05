@@ -97,6 +97,7 @@ import {
   DOC_SHOW_PROBLEMS_EVENT,
 } from "../editor/doc/docKeys";
 import { publishDocCriticalProblems } from "../editor/doc/docRunCheckStore";
+import { DocEditBar } from "../editor/doc/DocEditing";
 import { RunStopButton, SaveButton, TitleSection } from "./StudioTopBar";
 
 // jsdom lacks ResizeObserver, which Radix's tooltip popper constructs once a
@@ -397,14 +398,17 @@ const saveData = (blocks: Array<BlockYAML>): WorkflowSaveData =>
     settings: { proxyLocation: "RESIDENTIAL" },
     workflow: {
       title: "T",
+      workflow_permanent_id: "wpid_1",
+      version: 1,
       workflow_definition: { version: 2, blocks: [], parameters: [] },
     },
   }) as unknown as WorkflowSaveData;
 
-function renderSaveButton() {
+function renderSaveButton(withDoc = false) {
   return render(
     <TooltipProvider delayDuration={0}>
       <SaveButton />
+      {withDoc && <DocEditBar />}
     </TooltipProvider>,
   );
 }
@@ -421,6 +425,7 @@ describe("SaveButton confirmation gating", () => {
       getSaveData: () => null,
       saveIsPending: false,
       saveBlockedReason: null,
+      baseVersions: {},
     });
     useWorkflowYamlEditorStore.setState({
       active: false,
@@ -535,28 +540,160 @@ describe("SaveButton confirmation gating", () => {
   );
 
   test.each([
-    [true, 1],
-    [false, 0],
+    { name: "existing changes", hasChanges: true, expectedSave: true },
+    {
+      name: "change check fails with existing changes",
+      hasChanges: true,
+      checkThrows: true,
+      expectedSave: true,
+    },
+    {
+      name: "dirty check fails after a save hint",
+      viewerHasSaved: false,
+      savedByAnotherPerson: false,
+      baseVersion: 1,
+      dirtyCheckThrows: true,
+    },
+    {
+      name: "dirty check fails after a confirmation hint",
+      viewerHasSaved: false,
+      savedByAnotherPerson: true,
+      baseVersion: 1,
+      dirtyCheckThrows: true,
+    },
+    {
+      name: "no owner marker",
+      viewerHasSaved: false,
+      savedByAnotherPerson: false,
+      baseVersion: 1,
+      expectedSave: true,
+    },
+    {
+      name: "other saver",
+      viewerHasSaved: false,
+      savedByAnotherPerson: true,
+      baseVersion: 1,
+      expectedConfirm: true,
+    },
+    {
+      name: "other saver from Doc shortcut",
+      viewerHasSaved: false,
+      savedByAnotherPerson: true,
+      baseVersion: 1,
+      expectedConfirm: true,
+      useShortcut: true,
+    },
+    {
+      name: "other saver from Doc Ctrl+S",
+      viewerHasSaved: false,
+      savedByAnotherPerson: true,
+      baseVersion: 1,
+      expectedConfirm: true,
+      useShortcut: true,
+      useCtrlKey: true,
+    },
+    {
+      name: "Doc shortcut while saving is locked",
+      viewerHasSaved: false,
+      savedByAnotherPerson: true,
+      baseVersion: 1,
+      useShortcut: true,
+      saveLocked: true,
+    },
+    {
+      name: "stale base with other saver",
+      viewerHasSaved: false,
+      savedByAnotherPerson: true,
+      baseVersion: 2,
+    },
+    {
+      name: "stale base",
+      viewerHasSaved: false,
+      savedByAnotherPerson: false,
+      baseVersion: 2,
+    },
+    { name: "already saved", viewerHasSaved: true, baseVersion: 1 },
+    { name: "null hint", viewerHasSaved: null, baseVersion: 1 },
+    { name: "missing hint", baseVersion: 1 },
   ])(
-    "a draft matching the baseline saves with no confirmation only when the editor has changes (hasChanges %s)",
-    (hasChanges, saves) => {
+    "Save with $name",
+    ({
+      hasChanges = false,
+      viewerHasSaved,
+      savedByAnotherPerson,
+      baseVersion,
+      checkThrows = false,
+      dirtyCheckThrows = false,
+      useShortcut = false,
+      useCtrlKey = false,
+      saveLocked = false,
+      expectedSave = false,
+      expectedConfirm = false,
+    }) => {
       const clean = saveData([block("a", { url: "x" })]);
+      clean.workflow.viewer_has_saved = viewerHasSaved;
+      clean.workflow.saved_by_another_person = savedByAnotherPerson;
+      const snapshot = snapshotOf(clean);
+      if (dirtyCheckThrows) {
+        Object.defineProperty(clean, "blocks", {
+          get: () => {
+            throw new Error("dirty check failed");
+          },
+        });
+      }
+      let saved = false;
+      saveWorkflowSpy.mockImplementationOnce(async () => {
+        saved = true;
+      });
       useWorkflowHasChangesStore.setState({
-        getSaveData: () => clean,
+        getSaveData: () => {
+          if (checkThrows) throw new Error("change check failed");
+          return clean;
+        },
         saveIsPending: false,
         hasChanges,
+        baseVersions: baseVersion === undefined ? {} : { wpid_1: baseVersion },
       });
       useWorkflowSnapshotStore.setState({
-        snapshot: snapshotOf(clean),
+        snapshot,
         contentDirty: false,
         userHasEdited: false,
       });
+      useWorkflowYamlEditorStore.setState({ authoringInProgress: saveLocked });
 
-      renderSaveButton();
-      fireEvent.click(screen.getByRole("button", { name: "Save workflow" }));
+      renderSaveButton(useShortcut);
+      const requestSave = () => {
+        if (useShortcut)
+          fireEvent.keyDown(document.body, {
+            key: "s",
+            metaKey: !useCtrlKey,
+            ctrlKey: useCtrlKey,
+          });
+        else
+          fireEvent.click(
+            screen.getByRole("button", { name: "Save workflow" }),
+          );
+      };
+      requestSave();
 
       expect(screen.queryByText("Saving Changes")).toBeNull();
-      expect(saveWorkflowSpy).toHaveBeenCalledTimes(saves);
+      expect(saved).toBe(expectedSave);
+      if (expectedConfirm) {
+        expect(screen.getByText("Save without changes?")).toBeTruthy();
+        expect(
+          screen.getByText(
+            "Another person saved this workflow last. If you save it, their scheduled and triggered runs of this workflow will fail at connected-account steps until they save it again. Save only if this workflow should run for you.",
+          ),
+        ).toBeTruthy();
+        fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+        expect(saved).toBe(false);
+        requestSave();
+        fireEvent.click(screen.getByRole("button", { name: "Save" }));
+        expect(saved).toBe(true);
+      } else {
+        expect(screen.queryByText("Save without changes?")).toBeNull();
+      }
+      saveWorkflowSpy.mockReset();
     },
   );
 

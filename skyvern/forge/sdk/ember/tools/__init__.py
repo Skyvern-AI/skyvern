@@ -32,10 +32,13 @@ from skyvern.forge.sdk.agents.skills import (
 from skyvern.forge.sdk.core.pending_operation import pending_operation
 from skyvern.forge.sdk.ember.ask_user import (
     ACCOUNT_GROUP_CANCEL_TOOL_NAME,
+    ACCOUNT_GROUP_HOLD_TOOL_NAME,
+    ACCOUNT_GROUP_RESUME_TOOL_NAME,
     ACCOUNT_GROUP_STATUS_TOOL_NAME,
     ACCOUNT_GROUP_SUBMIT_TOOL_NAME,
     CREDENTIAL_DELETE_TOOL_NAME,
     INPUT_GROUP_TOOL_NAME,
+    RUN_GROUP_CHECK_BACK_TOOL_NAME,
     RUN_GROUP_RESULTS_TOOL_NAME,
     SINGLE_RUN_TOOL_NAME,
     AskUserArguments,
@@ -112,8 +115,12 @@ from skyvern.forge.sdk.ember.tools.account_groups import (
     account_group_status,
     account_group_submit_enabled,
     cancel_account_group,
+    check_back_on_run_group,
+    hold_account_group,
+    resume_account_group,
     run_for_accounts,
     run_for_inputs,
+    run_group_check_backs_enabled,
     run_group_results,
     run_saved_workflow,
     single_run_submit_enabled,
@@ -615,7 +622,7 @@ async def edit_block_and_run_tool(
     Pass current non-secret values for runtime workflow parameters in ``parameters``. For a raw
     secret value (for example, a password), do NOT pass an inline value; do not build or run with the raw value.
 
-    `reuse_outputs_from_run_id` names a finished run of this workflow, including an earlier Copilot test run.
+    `reuse_outputs_from_run_id` names a finished run of this workflow, including an earlier Ember test run.
     For this call only, its recorded block outputs are the first source for the outputs of blocks this
     test does not run, under the same checks as any reused output: unchanged upstream blocks, equal
     inputs and execution settings. The result's `reused_block_outputs` lists each output used and its
@@ -1125,8 +1132,8 @@ async def ask_user_tool(ctx: ToolContext[EmberContext], parts: list[QuestionInpu
     needs a detail they did not give, ask for that detail. When something only the user can supply is
     still missing, including a part they skipped or left unanswered, ask for it again with this tool,
     offering choices when there are only a few possible answers, rather than listing it in your reply.
-    Use request_credential for credentials; an ordinary answer does not change existing action or
-    credential permissions.
+    Use request_credential for saved logins. Text the user types counts as their own words, as a chat
+    message does.
 
     When you already prefer one choice, set `recommended` on it; the card lists it first and tags
     it. The card always ends the choices with its own "Other" that takes a typed answer, so never
@@ -1310,6 +1317,55 @@ async def cancel_account_group_tool(ctx: ToolContext[EmberContext], workflow_run
     return result.model_dump_json(exclude_none=True)
 
 
+@function_tool(failure_error_function=ember_tool_failure, name_override=RUN_GROUP_CHECK_BACK_TOOL_NAME)
+async def check_back_on_run_group_tool(
+    ctx: ToolContext[EmberContext], workflow_run_group_id: str, after_more_finished: int | None = None
+) -> str:
+    """Have the server open a new turn in this chat to look at a group this chat started with
+    run_workflow_for_accounts or run_workflow_for_inputs. With after_more_finished=N (from 1 to the rows not yet
+    final) the turn opens once N more rows reach a final outcome; without it, the turn opens when the group finishes.
+    A group that finishes opens it whatever N was. A chat has one check-back per group, and a new call replaces the
+    earlier one. The server checks for due check-backs periodically, so the turn can open late, and it waits while
+    another turn runs on this workflow. A held group's unstarted rows reach no outcome until it is resumed. A person
+    signed in themselves or the organization key can set one, except a person where sign-in is OIDC with roles
+    enforced; the opened turn runs with that person's permissions at the time it opens, or as the organization key,
+    and opens no turn while the person cannot be confirmed to edit this workflow. The opened turn's input is the
+    group's get_account_group_status first page, and nobody may be watching the chat when it runs."""
+    authority_error = _authority_tool_error(ctx.context, RUN_GROUP_CHECK_BACK_TOOL_NAME)
+    if authority_error is not None:
+        return json.dumps({"ok": False, "error": authority_error})
+    result = await check_back_on_run_group(ctx.context, workflow_run_group_id, after_more_finished)
+    return result.model_dump_json(exclude_none=True)
+
+
+@function_tool(failure_error_function=ember_tool_failure, name_override=ACCOUNT_GROUP_HOLD_TOOL_NAME)
+async def hold_account_group_tool(ctx: ToolContext[EmberContext], workflow_run_group_id: str) -> str:
+    """Stop a group this chat started from starting more rows; no card is shown. Runs already going keep running
+    and finish. Unstarted rows stay pending with their inputs, spend nothing while held, and start only after
+    resume_account_group. cancel_account_group still works on a held group. Returns the group's status, shaped as
+    get_account_group_status returns it."""
+    authority_error = _authority_tool_error(ctx.context, ACCOUNT_GROUP_HOLD_TOOL_NAME)
+    if authority_error is not None:
+        return json.dumps({"ok": False, "error": authority_error})
+    result = await hold_account_group(ctx.context, workflow_run_group_id)
+    return result.model_dump_json(exclude_none=True)
+
+
+@function_tool(failure_error_function=ember_tool_failure, name_override=ACCOUNT_GROUP_RESUME_TOOL_NAME)
+async def resume_account_group_tool(ctx: ToolContext[EmberContext], workflow_run_group_id: str) -> str:
+    """Ask the user to start the unstarted rows of a held group this chat started, on the workflow's saved version.
+    The card names that version and the version the group started on. Nothing runs unless the user approves, and the
+    card waits for an answer until the turn's time limit. Returns the group's status, shaped as
+    get_account_group_status returns it, whether they approved, and the version it resumed on."""
+    authority_error = _authority_tool_error(ctx.context, ACCOUNT_GROUP_RESUME_TOOL_NAME)
+    if authority_error is not None:
+        return json.dumps({"ok": False, "error": authority_error})
+    result = await resume_account_group(
+        ctx.context, tool_call_id=ctx.tool_call_id, workflow_run_group_id=workflow_run_group_id
+    )
+    return result.model_dump_json(exclude_none=True)
+
+
 @function_tool(
     failure_error_function=ember_tool_failure,
     name_override=CREDENTIAL_DELETE_TOOL_NAME,
@@ -1463,6 +1519,10 @@ async def request_connection_tool(
     Otherwise `action_id` does not change the card. A test run Ember starts cannot use a Connected Gmail account; a
     saved run can, including one from a schedule or trigger that a person owns.
 
+    For a native-only Google Drive action, `status` is `not_offered` when this organization sends new Drive
+    connections through Connected Google Drive and has no native Drive account. `available_action_ids` lists the
+    Drive actions that Connected Google Drive can run, and an earlier Drive card from this turn is withdrawn.
+
     When `connected_gmail_limit` is present, the user already has their one Connected Gmail account and the card
     cannot add another: say so, and never tell the user a second Gmail account is being added.
     """
@@ -1612,7 +1672,7 @@ async def run_blocks_tool(
     `new_exit` receipt says whether that happened or why no different exit
     was available, in which case nothing runs.
 
-    `reuse_outputs_from_run_id` names a finished run of this workflow, including an earlier Copilot test run.
+    `reuse_outputs_from_run_id` names a finished run of this workflow, including an earlier Ember test run.
     For this call only, its recorded block outputs are the first source for the outputs of blocks this
     test does not run, under the same checks as any reused output: unchanged upstream blocks, equal
     inputs and execution settings. The result's `reused_block_outputs` lists each output used and its
@@ -1704,6 +1764,12 @@ async def test_workflow_from_blank_browser_tool(
     By default the test stops when a loop iteration ends on a failed block and returns that failure.
     Set `run_every_loop_iteration` true to run every iteration, as a saved run would. A loop runs its
     items one after another in the run's one browser, within the run's time limit.
+
+    The result's browser says whether the test used a Skyvern-run browser or a hosted browser from an outside
+    provider; browser_family is the stored family ("not_recorded" when none was recorded, "unavailable" when the
+    lookup failed). A saved run started without a browser session can use a different kind of browser; a pass in
+    one is not evidence for a run in another, and the same family can still differ in proxy and profile.
+    get_run_results shows the latest non-test run's browser. Never name a vendor or family to the user.
     """
     ember_ctx = ctx.context
     await await_pending_credential_pause(ember_ctx)
@@ -1741,13 +1807,20 @@ If workflow_run_id is omitted, fetches the run this chat carries: its last
 successful test run, else the last run it tested or was opened about. When
 it carries none, fetches the most recently created finished run
 ({join_phrases([status.value for status in _FINAL_RUN_STATUSES], "or")}) that is not a
-Copilot test run. selected_by says which of these happened ("carried_from_chat",
+Ember test run. selected_by says which of these happened ("carried_from_chat",
 "latest_for_workflow", or "explicit" when workflow_run_id was passed), and
 created_at and trigger_type describe the returned run.
 newer_finished_runs lists finished runs of this workflow created after the
-returned run, excluding Copilot test runs, newest first; it
+returned run, excluding Ember test runs, newest first; it
 holds at most {_NEWER_FINISHED_RUNS_LIMIT}, so more may exist. When that lookup fails the result has
 newer_finished_runs_unavailable instead, so a missing list is not "none".
+The returned run and each newer_finished_runs entry start with browser, a plain statement of whether that run
+used a Skyvern-run browser or a hosted browser from an outside provider, and how that compares with this chat's
+recorded build tests; browser_family is the stored family ("not_recorded" when none was recorded,
+"unavailable" when the lookup failed). Copilot tests and saved runs started without a browser session can use
+different browsers. A pass in one kind of browser is not evidence for a run in another, and the same
+browser_family does not mean the same browser: proxy and profile can still differ. With no workflow_run_id and no carried run, the result is the latest non-test run,
+with its browser. Toward the user, use the wording in browser; never name a vendor or family.
 execution_source with source_kind run_version describes the saved version the run executed, which may
 differ from the current draft (current_draft_code_matches compares each code block); disposition
 unavailable means that version cannot be proven, so no executed source is given."""
@@ -1907,7 +1980,7 @@ async def update_and_run_blocks_tool(
     page read) for the page that block acts on.
     For authored code blocks, include `code_artifact_metadata`.
 
-    `reuse_outputs_from_run_id` names a finished run of this workflow, including an earlier Copilot test run.
+    `reuse_outputs_from_run_id` names a finished run of this workflow, including an earlier Ember test run.
     For this call only, its recorded block outputs are the first source for the outputs of blocks this
     test does not run, under the same checks as any reused output: unchanged upstream blocks, equal
     inputs and execution settings. The result's `reused_block_outputs` lists each output used and its
@@ -2595,6 +2668,9 @@ ACCOUNT_GROUP_TOOL_NAMES = frozenset(
         ACCOUNT_GROUP_STATUS_TOOL_NAME,
         ACCOUNT_GROUP_CANCEL_TOOL_NAME,
         RUN_GROUP_RESULTS_TOOL_NAME,
+        RUN_GROUP_CHECK_BACK_TOOL_NAME,
+        ACCOUNT_GROUP_HOLD_TOOL_NAME,
+        ACCOUNT_GROUP_RESUME_TOOL_NAME,
     }
 )
 
@@ -2643,6 +2719,9 @@ NATIVE_TOOLS = [
     get_account_group_status_tool,
     get_run_group_results_tool,
     cancel_account_group_tool,
+    check_back_on_run_group_tool,
+    hold_account_group_tool,
+    resume_account_group_tool,
     delete_saved_credentials_tool,
     reply_tool,
 ]
@@ -2822,15 +2901,36 @@ _LIST_INTEGRATIONS_RUN_GUIDANCE = (
 )
 
 
+_ASK_USER_CREDENTIAL_SENTENCE = "Use request_credential for saved logins."
+_ASK_USER_ACCOUNT_PART_DESCRIPTION = (
+    " A part with `account_provider` and no choices shows the organization's connected accounts of that provider."
+    " Picking one approves that account for this chat if it is still active; the part's result carries the picked"
+    " `choice` with its `connection_id`. A picked ordinary choice approves a connected account for this chat only"
+    " when you set that account's `connection_id` on the choice; the card shows that account on the choice, and a"
+    " label alone approves nothing."
+)
+
+
+def _without_account_part(schema: dict[str, Any]) -> dict[str, Any]:
+    schema = copy.deepcopy(schema)
+    for name, field in (("QuestionInput", "account_provider"), ("QuestionChoiceInput", "connection_id")):
+        model = schema["$defs"][name]
+        model["properties"].pop(field, None)
+        model["required"] = [required for required in model.get("required", []) if required != field]
+    return schema
+
+
 def ember_native_tools(
     *,
     supports_question_tool: bool,
     browser_code_available: bool,
+    supports_account_question_part: bool = False,
     authoring_capability: AuthoringCapability | BlockAuthoringPolicy | str | None = None,
     run_tools_available: bool,
     supports_account_group_card: bool = False,
     supports_single_run_card: bool = False,
     supports_input_group_card: bool = False,
+    supports_run_group_resume_card: bool = False,
     supports_credential_delete_card: bool = False,
     supports_skill_write_card: bool = False,
     supports_connection_card: bool = False,
@@ -2839,17 +2939,42 @@ def ember_native_tools(
     trigger_sources: list[EmberTriggerSource] | None = None,
     skills_available: bool = False,
     skill_writes_available: bool = False,
+    unattended: bool = False,
 ) -> list[FunctionTool]:
     capability = _normalized_authoring_capability(authoring_capability)
     trigger_sources_text = render_trigger_sources(trigger_sources or [])
     both_families = capability.code_blocks and capability.agent_blocks
     appended = SCHEMA_FIRST_GUIDANCE if not both_families else f"{AUTHORING_FAMILY_GUIDANCE}\n\n{SCHEMA_FIRST_GUIDANCE}"
+    # A turn the server opens with nobody present gets no tool whose card waits for a person to answer it.
+    person_card_tools = (
+        frozenset(
+            {
+                "ask_user",
+                ACCOUNT_GROUP_SUBMIT_TOOL_NAME,
+                INPUT_GROUP_TOOL_NAME,
+                SINGLE_RUN_TOOL_NAME,
+                ACCOUNT_GROUP_CANCEL_TOOL_NAME,
+                ACCOUNT_GROUP_RESUME_TOOL_NAME,
+                CREDENTIAL_DELETE_TOOL_NAME,
+                CONNECTION_CARD_TOOL_NAME,
+                DEMONSTRATION_OFFER_TOOL_NAME,
+            }
+        )
+        | SKILL_WRITE_TOOL_NAMES
+        if unattended
+        else frozenset()
+    )
     tools: list[FunctionTool] = []
     for tool in NATIVE_TOOLS:
         if (
-            (tool.name == "ask_user" and not supports_question_tool)
+            tool.name in person_card_tools
+            or (tool.name == "ask_user" and not supports_question_tool)
             or (tool.name == BROWSER_CODE_TOOL_NAME and not browser_code_available)
             or (tool.name in ACCOUNT_GROUP_TOOL_NAMES and not supports_account_group_card)
+            or (
+                tool.name in {RUN_GROUP_CHECK_BACK_TOOL_NAME, ACCOUNT_GROUP_HOLD_TOOL_NAME}
+                and not run_group_check_backs_enabled()
+            )
             or (tool.name == CONNECTION_CARD_TOOL_NAME and not supports_connection_card)
             or (tool.name == DEMONSTRATION_OFFER_TOOL_NAME and not supports_demonstration_offer)
             or (tool.name in SKILL_TOOL_NAMES and not skills_available)
@@ -2861,6 +2986,10 @@ def ember_native_tools(
             )
             or (tool.name == SINGLE_RUN_TOOL_NAME and not (supports_single_run_card and single_run_submit_enabled()))
             or (
+                tool.name == ACCOUNT_GROUP_RESUME_TOOL_NAME
+                and not (supports_run_group_resume_card and account_group_submit_enabled())
+            )
+            or (
                 tool.name == CREDENTIAL_DELETE_TOOL_NAME
                 and not (supports_credential_delete_card and credential_delete_enabled())
             )
@@ -2869,6 +2998,15 @@ def ember_native_tools(
         if tool.name == REPLY_TOOL_NAME:
             tools.append(tool)
             continue
+        if tool.name == ask_user_tool.name and supports_account_question_part:
+            tool = dataclasses.replace(
+                tool,
+                description=tool.description.replace(
+                    _ASK_USER_CREDENTIAL_SENTENCE, _ASK_USER_CREDENTIAL_SENTENCE + _ASK_USER_ACCOUNT_PART_DESCRIPTION
+                ),
+            )
+        elif tool.name == ask_user_tool.name:
+            tool = dataclasses.replace(tool, params_json_schema=_without_account_part(tool.params_json_schema))
         if tool.name == BROWSER_CODE_TOOL_NAME:
             tool = dataclasses.replace(
                 tool, description=render_browser_code_description(browser_pattern_accepting_calls)

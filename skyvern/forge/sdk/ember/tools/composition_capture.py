@@ -261,7 +261,7 @@ def _composition_visual_prompt(evidence: dict[str, Any], requested_targets: tupl
         else ""
     )
     return (
-        "Summarize this screenshot for Workflow Copilot build-time page evidence. "
+        "Summarize this screenshot as build-time page evidence. "
         f"Return JSON only with keys: summary, {requested_values_key}challenge_detected, challenge_kind, "
         "challenge_location, submit_blocked, blocked_submit_controls, empty_page_visible, "
         "loading_state_visible, page_obstruction_detected, obstruction_kind, "
@@ -369,7 +369,7 @@ async def _composition_summarize_screenshot(
 ) -> tuple[dict[str, Any] | None, str | None]:
     handler = await _composition_visual_handler(ctx)
     if handler is None:
-        return None, "workflow copilot LLM handler is not configured"
+        return None, "Ember LLM handler is not configured"
     try:
         screenshot_bytes = base64.b64decode(screenshot_b64, validate=True)
     except Exception:

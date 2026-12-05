@@ -10,6 +10,7 @@ import contextlib
 import dataclasses
 import hashlib
 import json
+import random
 import time
 import typing as t
 import uuid
@@ -36,6 +37,7 @@ from skyvern.forge.sdk.routes.streaming.screencast import (
 from skyvern.forge.sdk.schemas.persistent_browser_sessions import is_final_status
 from skyvern.forge.sdk.services.request_principal import RequestPrincipal, get_request_principal
 from skyvern.forge.sdk.streaming.registries import (
+    ChannelKey,
     add_cdp_input_channel,
     del_cdp_input_channel,
     stream_ref_dec,
@@ -115,18 +117,21 @@ class CdpInputChannel:
     client_id: str
     organization_id: str
     websocket: WebSocket
+    run_or_session_id: str
     interactor: t.Literal["agent", "user"] = "agent"
     console_enabled: bool = False
     console_authorization: t.Callable[[], t.Awaitable[bool]] | None = None
     principal: RequestPrincipal | None = None
     console_busy: bool = False
     console_request_timestamps: collections.deque[float] = dataclasses.field(default_factory=collections.deque)
+    channel_key: ChannelKey = dataclasses.field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
+        self.channel_key = (self.organization_id, self.run_or_session_id, self.client_id)
         add_cdp_input_channel(self)
 
     async def close(self) -> None:
-        del_cdp_input_channel(self.client_id)
+        del_cdp_input_channel(self.channel_key)
 
 
 class ActivePageCdpInputSession:
@@ -389,16 +394,31 @@ async def _close_ws_safely(websocket: WebSocket, code: int, reason: str = "") ->
         pass
 
 
+async def _stream_reauthorization_applies(principal: RequestPrincipal | None, organization_id: str) -> bool:
+    return await app.AGENT_FUNCTION.browser_session_stream_enforcement_monitor_required(
+        principal, organization_id
+    ) or await app.AGENT_FUNCTION.browser_session_stream_reauthorization_required(principal, organization_id)
+
+
 async def _reauthorize_stream_periodically(
     websocket: WebSocket,
     reauthorize: t.Callable[[], t.Awaitable[bool]],
     log_context: dict[str, str],
     should_reauthorize: t.Callable[[], t.Awaitable[bool]] | None = None,
+    interval: float | None = None,
 ) -> None:
     grace = 3 * STREAM_AUTHORIZATION_RECHECK_SECONDS
     failure_started_at: float | None = None
+    period = delay = STREAM_AUTHORIZATION_RECHECK_SECONDS
+    if interval is not None:
+        # The first check is staggered, so streams opened together are not all checked together.
+        period, delay = interval, random.uniform(0, interval)
     while True:
-        await asyncio.sleep(STREAM_AUTHORIZATION_RECHECK_SECONDS)
+        # Python 3.11 wait_for can swallow cancellation in a nested authorization lookup.
+        if (task := asyncio.current_task()) is not None and task.cancelling():
+            raise asyncio.CancelledError
+        await asyncio.sleep(delay)
+        delay = period
         if should_reauthorize is not None:
             try:
                 required = await should_reauthorize()
@@ -414,7 +434,7 @@ async def _reauthorize_stream_periodically(
         attempt_started_at = time.monotonic()
         timeout = grace if failure_started_at is None else max(0.001, grace - (attempt_started_at - failure_started_at))
         try:
-            # Not wait_for: on Python 3.11 it drops a cancel that lands as the check ends, so the loop never stops.
+            # Avoid another wait_for that could swallow cancellation on Python 3.11.
             async with asyncio.timeout(timeout):
                 authorized = await reauthorize()
         except asyncio.CancelledError:
@@ -429,6 +449,8 @@ async def _reauthorize_stream_periodically(
             if time.monotonic() - failure_started_at >= grace:
                 await _close_ws_safely(websocket, 4403, "browser-session-access-denied")
                 return
+            # Failed lookups are never retried more slowly than this, or a longer interval would outrun the grace.
+            delay = min(period, STREAM_AUTHORIZATION_RECHECK_SECONDS)
             continue
         if not authorized:
             await _close_ws_safely(websocket, 4403, "browser-session-access-denied")
@@ -1117,6 +1139,7 @@ async def cdp_input_stream(
         client_id=client_id,
         organization_id=organization_id,
         websocket=websocket,
+        run_or_session_id=workflow_run_id,
         principal=principal,
     )
 
@@ -1336,6 +1359,7 @@ async def cdp_input_browser_session_stream(
         client_id=client_id,
         organization_id=organization_id,
         websocket=websocket,
+        run_or_session_id=browser_session_id,
         principal=principal,
     )
 

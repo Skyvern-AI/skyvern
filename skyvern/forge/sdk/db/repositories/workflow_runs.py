@@ -135,6 +135,7 @@ from skyvern.forge.sdk.workflow.credential_selection import clear_credential_sel
 from skyvern.forge.sdk.workflow.models.parameter import WorkflowParameter
 from skyvern.forge.sdk.workflow.models.workflow import (
     MIXED_RUN_DEFINITION_DIGEST,
+    Workflow,
     WorkflowDefinition,
     WorkflowRun,
     WorkflowRunOutputParameter,
@@ -745,6 +746,8 @@ class WorkflowRunsRepository(BaseRepository):
         failure_category: list[dict[str, Any]] | None = None,
         cascade_children: bool = True,
         pre_execution: bool = False,
+        reserved_otp_request_id: str | None = None,
+        reserved_job_id: str | None = None,
     ) -> WorkflowRunDispatchFinalization:
         denied = WorkflowRunDispatchFinalization(
             "denied", None, attempt_number, dispatch_claim_started_at, pre_execution
@@ -792,8 +795,16 @@ class WorkflowRunsRepository(BaseRepository):
                 .order_by(WorkflowRunAttemptModel.attempt_number.desc())
                 .limit(1)
             )
+            # A strict dispatch reserves its run as running; only that dispatch may fail it before it starts.
+            pre_execution_status_allowed = run.status in (WorkflowRunStatus.created, WorkflowRunStatus.queued) or (
+                reserved_otp_request_id is not None
+                and reserved_job_id is not None
+                and run.status == WorkflowRunStatus.running
+                and run.otp_request_id == reserved_otp_request_id
+                and run.job_id == reserved_job_id
+            )
             if pre_execution and (
-                run.status not in (WorkflowRunStatus.created, WorkflowRunStatus.queued)
+                not pre_execution_status_allowed
                 or run.started_at is not None
                 or (
                     attempt is not None
@@ -1227,6 +1238,7 @@ class WorkflowRunsRepository(BaseRepository):
         requested_by: str | None = None,
         workflow_definition_sha256: str | None = None,
         browser_settings: BrowserSettings | None = None,
+        authority_workflow: Workflow | None = None,
     ) -> WorkflowRun:
         async with self.Session() as session:
             kwargs: dict[str, Any] = {}
@@ -1326,6 +1338,8 @@ class WorkflowRunsRepository(BaseRepository):
             # The flush already holds what a post-commit refresh would reread: Python defaults are set at flush and
             # any server default returns through the INSERT. Only a trigger could differ; add a refresh if one lands.
             await session.flush()
+            if authority_workflow is not None:
+                await app.AGENT_FUNCTION.capture_workflow_run_authority(session, workflow_run, authority_workflow)
             if otp_request_id is not None and parent_workflow_run_id is None:
                 try:
                     session.add(

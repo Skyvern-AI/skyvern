@@ -13,6 +13,7 @@ from skyvern.forge import app
 from skyvern.forge.sdk.api.files import get_path_for_workflow_download_directory, resolve_run_download_id
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.integrations.connected_accounts import UseHop, resolve_account_token
+from skyvern.forge.sdk.integrations.credential_resolution import CONNECT_ACCOUNT_DIRECTLY
 from skyvern.forge.sdk.services import google_drive_service, google_oauth_service
 
 if TYPE_CHECKING:
@@ -274,6 +275,8 @@ async def run_drive_download(
             continue
         output["files"].append({"id": item["id"], "filename": file.filename, "url": file.url})
         output["downloaded_file_urls"].append(file.url)
+    if any(error["error"] == "connection_not_restorable" for error in output["errors"]):
+        raise ActionRunFailed(CONNECT_ACCOUNT_DIRECTLY, output, error_code="reconnect_required")
     if output["errors"]:
         raise ActionRunFailed("Some Google Drive items could not be downloaded.", output)
     return output

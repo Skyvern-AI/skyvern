@@ -4121,16 +4121,18 @@ async def upload_file(
     _raise_if_browser_connection_lost(upload_result)
 
 
-async def _send_email_via_gmail(block_validation_output: BlockValidationOutput, credential_id: str | None) -> None:
+async def _send_email_via_connected_account(
+    block_validation_output: BlockValidationOutput, credential_id: str | None, transport: EmailTransport
+) -> None:
     # The message comes from the workflow definition, never from the generated call, so recipients, subject
     # and body stay out of the cached script and the logs that print it.
     definition = _find_block_definition(
         block_validation_output.workflow.workflow_definition.blocks, block_validation_output.label
     )
-    if not isinstance(definition, SendEmailBlock) or definition.transport != EmailTransport.GMAIL:
-        raise Exception("No Gmail send_email block with this label exists in the workflow")
+    if not isinstance(definition, SendEmailBlock) or definition.transport != transport:
+        raise Exception("No matching connected-account send_email block exists in the workflow")
     if (credential_id or "") != (definition.credential_id or ""):
-        raise Exception("The cached script names a different Gmail connection than the workflow block")
+        raise Exception("The cached script names a different connection than the workflow block")
     context = block_validation_output.context
     loop_metadata = context.loop_metadata or {}
     current_value = loop_metadata.get("current_value")
@@ -4150,7 +4152,7 @@ async def _send_email_via_gmail(block_validation_output: BlockValidationOutput, 
     )
     _raise_if_browser_connection_lost(result)
     if not result.success and not send_email_block.continue_on_failure:
-        raise Exception(result.failure_reason or "Gmail send failed")
+        raise Exception(result.failure_reason or "Connected-account send failed")
 
 
 async def send_email(
@@ -4170,15 +4172,18 @@ async def send_email(
     credential_id: str | None = None,
 ) -> None:
     block_validation_output = await _validate_and_get_output_parameter(label, parameters)
-    if transport == EmailTransport.GMAIL:
-        await _send_email_via_gmail(block_validation_output, credential_id)
+    if transport in (EmailTransport.GMAIL, EmailTransport.OUTLOOK):
+        await _send_email_via_connected_account(block_validation_output, credential_id, transport)
         return
     definition = _find_block_definition(
         block_validation_output.workflow.workflow_definition.blocks, block_validation_output.label
     )
-    if isinstance(definition, SendEmailBlock) and definition.transport == EmailTransport.GMAIL:
-        # A script cached before the block switched to Gmail must not send its old message over SMTP.
-        raise Exception("The cached script predates this block's Gmail transport")
+    if isinstance(definition, SendEmailBlock) and definition.transport in (
+        EmailTransport.GMAIL,
+        EmailTransport.OUTLOOK,
+    ):
+        # A stale script must not send a connected-account message over SMTP.
+        raise Exception("The cached script predates this block's connected email transport")
     sender = _render_template_with_label(sender, label)
     recipients = recipients or []
     if isinstance(recipients, str):

@@ -1486,6 +1486,7 @@ class DefaultPersistentSessionsManager(PersistentSessionsManager):
         browser_session_id: str,
         *,
         reason: BrowserSessionCloseReason = BrowserSessionCloseReason.user_requested,
+        wait_for_close_ack: bool = False,
     ) -> None:
         """Close a session while retaining cleanup ownership if its caller is cancelled."""
         cleanup_key = (organization_id, browser_session_id)

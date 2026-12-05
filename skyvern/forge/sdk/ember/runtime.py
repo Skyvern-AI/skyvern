@@ -159,7 +159,7 @@ class EmberBrowserLivenessUndetermined(RuntimeError):
     def __init__(self) -> None:
         # Distinct wording on purpose: _is_unrecoverable_browser_session_error reads this text, and
         # an undetermined signal must not count toward aborting the turn as session loss.
-        super().__init__("Browser liveness for this copilot session could not be determined")
+        super().__init__("Browser liveness for this Ember session could not be determined")
 
 
 def _playwright_private_impl(browser_context: object) -> object | None:
@@ -936,7 +936,7 @@ async def _mcp_browser_context_impl(
             session_id=browser_session_id,
             organization_id=ctx.organization_id,
         )
-        raise RuntimeError("Copilot agent context missing api_key")
+        raise RuntimeError("Ember agent context missing api_key")
 
     browser_state: BrowserState | None
     working_page: Page | None = None
@@ -1117,7 +1117,7 @@ async def mcp_browser_context(ctx: AgentContext, *, session_id_override: str | N
         if isinstance(operation, BrowserOperationRejected):
             raise EmberBrowserGenerationRetired(browser_session_id, operation.reason)
         if operation_task is None:
-            raise RuntimeError("A Copilot browser context requires an asyncio task")
+            raise RuntimeError("An Ember browser context requires an asyncio task")
         ctx.admitted_browser_operations.setdefault(browser_session_id, set()).add(operation_task)
         scope_token = _ACTIVE_MCP_BROWSER_CONTEXT.set(
             _ActiveMcpBrowserContext(
@@ -1267,7 +1267,15 @@ async def acquire_fresh_exit_browser_session(
         )
     except TooManyStartingBrowserSessions as refusal:
         return _browser_session_acquisition_failure_result(_start_capacity_failure(refusal))
-    except Exception:
+    except Exception as e:
+        if isinstance(e, SkyvernHTTPException) and (
+            requirement := app.AGENT_FUNCTION.unavailable_browser_session_requirement(e)
+        ):
+            return _browser_session_acquisition_failure_result(
+                BuildTestConnectFailure(
+                    state="browser_requirement_unavailable", diagnostic=requirement, retry_action=None
+                )
+            )
         LOG.warning("Failed to create a fresh-exit browser session for a build test", exc_info=True)
         return _browser_session_acquisition_failure_result(BuildTestConnectFailure(state="provisioning_unavailable"))
 
@@ -1277,6 +1285,8 @@ def browser_session_acquisition_failure_sentence(failure: BuildTestConnectFailur
         return failure.diagnostic
     if failure.state == "billing_credit_admission_refusal":
         return "Browser session did not start because credits are exhausted. Upgrade your plan in Billing."
+    if failure.state == "browser_requirement_unavailable":
+        return f"Browser session did not start: no available browser can start a session with {failure.diagnostic}."
     if failure.state == "browser_start_capacity":
         return build_test_connect_failure_sentence(failure)
     return "Failed to create browser session"
@@ -1296,7 +1306,7 @@ def _browser_session_acquisition_failure_result(failure: BuildTestConnectFailure
                 }
             },
         }
-    if failure.state == "browser_start_capacity":
+    if failure.state in ("browser_start_capacity", "browser_requirement_unavailable"):
         return {
             "ok": False,
             "error": sentence,
@@ -1554,6 +1564,14 @@ async def _provision_browser_session(
             and app.AGENT_FUNCTION.is_fixed_ip_browser_session_incompatibility(e)
         ):
             return BuildTestConnectFailure(state="fixed_ip_incompatible", retry_action=None)
+        if (
+            session is None
+            and isinstance(e, SkyvernHTTPException)
+            and (requirement := app.AGENT_FUNCTION.unavailable_browser_session_requirement(e))
+        ):
+            return BuildTestConnectFailure(
+                state="browser_requirement_unavailable", diagnostic=requirement, retry_action=None
+            )
         LOG.warning("Failed to auto-create browser session", error=str(e), exc_info=True)
         # Cleanup keys off the local `session`, not ctx.browser_session_id --
         # if the failure happened between create_session returning and the

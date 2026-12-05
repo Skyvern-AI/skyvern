@@ -297,6 +297,54 @@ async def test_sms_config_create_get_list_and_delete(agent_db: AgentDB) -> None:
     assert await agent_db.sms.get_sms_config(created.sms_config_id, "o_test") == created
     assert await agent_db.sms.list_sms_configs("o_test") == [created]
 
+    assert (
+        await agent_db.sms.rotate_manual_sms_config_secret(
+            sms_config_id=created.sms_config_id, organization_id="o_test", webhook_secret="fresh-token"
+        )
+        == created
+    )
+    # A cutoff older than the last change refuses, so a migration rerun cannot replace a token minted after it.
+    assert (
+        await agent_db.sms.rotate_manual_sms_config_secret(
+            sms_config_id=created.sms_config_id,
+            organization_id="o_test",
+            webhook_secret="late-token",
+            modified_before=created.created_at,
+        )
+        is None
+    )
+    # A provider-signed config's secret is part of the URL its numbers sign, and another org must not reach it.
+    connected, _ = await agent_db.sms.create_sms_config(
+        organization_id="o_provider", mode="connected", webhook_secret="connected-token"
+    )
+    for sms_config_id, organization_id in ((connected.sms_config_id, "o_provider"), (created.sms_config_id, "o_other")):
+        assert (
+            await agent_db.sms.rotate_manual_sms_config_secret(
+                sms_config_id=sms_config_id, organization_id=organization_id, webhook_secret="refused-token"
+            )
+            is None
+        )
+    assert await agent_db.sms.get_sms_config_with_secret_for_inbound(sms_config_id=created.sms_config_id) == (
+        created,
+        "fresh-token",
+    )
+    assert await agent_db.sms.get_sms_config_with_secret(
+        organization_id="o_provider", sms_config_id=connected.sms_config_id
+    ) == (connected, "connected-token")
+    assert (
+        await agent_db.sms.rotate_manual_sms_config_secret(
+            sms_config_id=created.sms_config_id,
+            organization_id="o_test",
+            webhook_secret="migrated-token",
+            modified_before=datetime.now(timezone.utc) + timedelta(minutes=1),
+        )
+        == created
+    )
+    assert await agent_db.sms.get_sms_config_with_secret_for_inbound(sms_config_id=created.sms_config_id) == (
+        created,
+        "migrated-token",
+    )
+
     await agent_db.sms.delete_sms_config(created.sms_config_id, "o_test")
 
     assert (

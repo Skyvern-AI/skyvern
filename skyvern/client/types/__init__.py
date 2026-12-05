@@ -789,6 +789,7 @@ if typing.TYPE_CHECKING:
     )
     from .workflow_parameter import WorkflowParameter
     from .workflow_parameter_default_value import WorkflowParameterDefaultValue
+    from .workflow_parameter_sensitivity import WorkflowParameterSensitivity
     from .workflow_parameter_type import WorkflowParameterType
     from .workflow_parameter_yaml import WorkflowParameterYaml
     from .workflow_parameter_yaml_default_value import WorkflowParameterYamlDefaultValue
@@ -1549,6 +1550,7 @@ _dynamic_imports: typing.Dict[str, str] = {
     "WorkflowDefinitionYamlParametersItem_Workflow": ".workflow_definition_yaml_parameters_item",
     "WorkflowParameter": ".workflow_parameter",
     "WorkflowParameterDefaultValue": ".workflow_parameter_default_value",
+    "WorkflowParameterSensitivity": ".workflow_parameter_sensitivity",
     "WorkflowParameterType": ".workflow_parameter_type",
     "WorkflowParameterYaml": ".workflow_parameter_yaml",
     "WorkflowParameterYamlDefaultValue": ".workflow_parameter_yaml_default_value",
@@ -2331,6 +2333,7 @@ __all__ = [
     "WorkflowDefinitionYamlParametersItem_Workflow",
     "WorkflowParameter",
     "WorkflowParameterDefaultValue",
+    "WorkflowParameterSensitivity",
     "WorkflowParameterType",
     "WorkflowParameterYaml",
     "WorkflowParameterYamlDefaultValue",

@@ -584,8 +584,16 @@ describe("ConnectionCard", () => {
     ).toBeTruthy();
     expect(screen.getByRole("button", { name: "Connect" })).toBeTruthy();
     nativeDrive.unmount();
+    driveFlow = { ...driveFlow, status: "unknown", canConnect: false };
+    const unknownDrive = render(driveCard);
+    expect(
+      screen.getByText(/Could not check Google Drive connection availability/),
+    ).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Connect" })).toBeNull();
+    unknownDrive.unmount();
+    driveFlow = { ...driveFlow, status: "unavailable", canConnect: true };
 
-    const nativeOnlyDrive = render(
+    const nativeOnlyCard = (
       <PageSlotsProvider value={driveSlots}>
         <ConnectionCard
           card={{
@@ -597,30 +605,60 @@ describe("ConnectionCard", () => {
             reconnectConnectionId: null,
             credentialBackends: ["native"],
           }}
+          turnId="t1"
         />
-      </PageSlotsProvider>,
+      </PageSlotsProvider>
     );
+    const nativeOnly = render(nativeOnlyCard);
     expect(screen.getByRole("button", { name: "Connect" })).toBeTruthy();
     expect(
       screen.queryByRole("button", { name: "Connect Connected Google Drive" }),
     ).toBeNull();
     expect(screen.queryByText("Broker Drive")).toBeNull();
-    // The server refuses a new native Drive sign-in unless it is for a native-only action, so this card's opens.
-    stubPopup();
-    startAuthorize.mockImplementation(async (request) =>
-      request.native_only
-        ? {
-            authorize_url: "https://accounts.google.com/oauth",
-            state: "attempt",
-            credential_id: "goac_new",
-          }
-        : Promise.reject({ response: { status: 409 } }),
+    nativeOnly.unmount();
+    // An org with no native Drive cannot add one, so a native-only action explains instead of failing on Connect.
+    driveFlow = { ...driveFlow, status: "default" };
+    const writesUnavailable = render(nativeOnlyCard);
+    expect(
+      screen.getByText(/Google Drive can't do this for new connections yet/),
+    ).toBeTruthy();
+    expect(
+      screen.getByText(/Ask Ember to use a different destination/),
+    ).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Connect" })).toBeNull();
+    writesUnavailable.unmount();
+    // A sign-in this card left unfinished earlier does not bring back a retry that cannot work.
+    sessionStorage.setItem(
+      "skyvern-ember-connection-outcome:t1:google_drive:new",
+      JSON.stringify({ attempt: "not_completed" }),
     );
-    fireEvent.click(screen.getByRole("button", { name: "Connect" }));
-    expect(await screen.findByText("Waiting for sign-in…")).toBeTruthy();
-    expect(screen.queryByText("Could not start the connection.")).toBeNull();
-    nativeOnlyDrive.unmount();
-    open.mockClear();
+    driveFlow = { ...driveFlow, status: "loading" };
+    const savedWhileLoading = render(nativeOnlyCard);
+    expect(
+      (screen.getByRole("button", { name: "Connect" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+    expect(screen.queryByText("The connection was not completed.")).toBeNull();
+    savedWhileLoading.unmount();
+    driveFlow = { ...driveFlow, status: "default" };
+    const savedRetry = render(nativeOnlyCard);
+    expect(
+      screen.getByText(/Google Drive can't do this for new connections yet/),
+    ).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+    expect(screen.queryByText("The connection was not completed.")).toBeNull();
+    savedRetry.unmount();
+    driveFlow = { ...driveFlow, status: "unknown" };
+    const savedWhileUnknown = render(nativeOnlyCard);
+    expect(
+      screen.getByText(/Could not check Google Drive connection availability/),
+    ).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Connect" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+    expect(screen.queryByText("The connection was not completed.")).toBeNull();
+    savedWhileUnknown.unmount();
+    sessionStorage.clear();
 
     googleCredentials.current = [row("goac_gmail", [GMAIL], "error")];
     render(
@@ -747,7 +785,9 @@ describe("ConnectionCard", () => {
       status: "unavailable",
       canConnect: false,
       busy: false,
-      failure: null,
+      failure:
+        "This account cannot be reconnected, and a new Connected Gmail account cannot be added.",
+      failureLink: "/integrations",
       connections: [],
       start: vi.fn(),
     };
@@ -776,13 +816,19 @@ describe("ConnectionCard", () => {
     );
 
     expect(screen.queryByRole("button", { name: "Connect" })).toBeNull();
+    expect(screen.getByText("Account connection unavailable.")).toBeTruthy();
+    expect(screen.queryByText("Connect an account to use Gmail.")).toBeNull();
+    expect(screen.getByRole("alert").textContent).toContain(blocked.failure);
     expect(
-      (
-        screen.getByRole("button", {
-          name: "Unavailable",
-        }) as HTMLButtonElement
-      ).disabled,
-    ).toBe(true);
+      screen
+        .getByRole("link", { name: "Open the Integrations page" })
+        .getAttribute("href"),
+    ).toBe("/integrations");
+    const unavailable = screen.getByRole("button", {
+      name: "Unavailable",
+    }) as HTMLButtonElement;
+    expect(unavailable.disabled).toBe(true);
+    expect(unavailable.title).toBe(blocked.failure);
   });
   it("switches to Connected Gmail when native sign-in is refused because Connected Gmail is the way", async () => {
     googleCredentials.current = [];

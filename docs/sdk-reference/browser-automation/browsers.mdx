@@ -30,6 +30,7 @@ await skyvern.launch_cloud_browser(
     extensions: list[Extensions] | None = None,
     browser_profile_id: str | None = None,
     browser_type: PersistentBrowserType | None = None,
+    generate_browser_profile: bool = False,
 ) -> SkyvernBrowser
 ```
 
@@ -68,6 +69,12 @@ Default: `None` · Python only
 Browser engine for the session (msedge, chrome, or stealth-chromium).
 
 Default: `None` · Python only
+</ParamField>
+
+<ParamField path={"generate_browser_profile"} type={"bool"}>
+Save the session's browser state when it ends, so a browser profile can be created from the session.
+
+Default: `False` · Python only
 </ParamField>
 
 **Returns** `SkyvernBrowser` · TypeScript `Promise<SkyvernBrowser>` — A browser instance connected to the new cloud session.

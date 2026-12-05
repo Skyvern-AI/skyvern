@@ -2019,7 +2019,7 @@ class SkyvernOverlayMCPServer(MCPServer):
         with _reporting_lifecycle_failure("connect"):
             ctx = self._context_provider()
             if not ctx.api_key:
-                raise RuntimeError("Copilot agent context missing api_key")
+                raise RuntimeError("Ember agent context missing api_key")
             stack = AsyncExitStack()
             await stack.__aenter__()
             client = Client(self._transport)
@@ -2231,11 +2231,11 @@ class SkyvernOverlayMCPServer(MCPServer):
             return _ember_to_call_tool_result(ember_result, tool_name)
 
         if self._enforce_allowlist_on_dispatch and tool_name not in self._alias_map:
-            raise ValueError(f"MCP tool is not available on this Copilot surface: {tool_name}")
+            raise ValueError(f"MCP tool is not available on this Ember surface: {tool_name}")
         overlay = self._overlays.get(tool_name, SchemaOverlay())
         mcp_name = self._alias_map.get(tool_name, tool_name)
         if self._enforce_allowlist_on_dispatch and mcp_name not in self._allowlist:
-            raise ValueError(f"MCP tool is not available on this Copilot surface: {tool_name}")
+            raise ValueError(f"MCP tool is not available on this Ember surface: {tool_name}")
         observed_continuity_generation = ember_ctx.browser_session_continuity_generation
         attempt_browser_session_id = current_call_browser_session_override() or getattr(
             ember_ctx, "browser_session_id", None

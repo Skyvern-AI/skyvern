@@ -579,7 +579,7 @@ mcp.tool(tags={"ember"}, annotations=_web_dest("Ember: Send Message"))(size_capp
 mcp.tool(tags={"ember"}, annotations=_ro("Ember: Check Chat"))(size_capped(skyvern_ember_check))
 mcp.tool(tags={"ember"}, annotations=_ro("Ember: List Chats"))(size_capped(skyvern_ember_list))
 mcp.tool(tags={"ember"}, annotations=_dest("Ember: Stop Turn"))(size_capped(skyvern_ember_stop))
-mcp.tool(tags={"ember"}, annotations=_web_mut("Ember: Answer"))(size_capped(skyvern_ember_answer))
+mcp.tool(tags={"ember"}, annotations=_web_dest("Ember: Answer"))(size_capped(skyvern_ember_answer))
 mcp.tool(tags={"ember"}, annotations=_web_dest("Ember: Decide"))(size_capped(skyvern_ember_decide))
 
 # -- Feedback --

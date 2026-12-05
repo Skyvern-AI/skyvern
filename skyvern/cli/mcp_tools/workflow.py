@@ -594,6 +594,8 @@ def _serialize_run_summary(run: Any) -> dict[str, Any]:
         "created_at": _jsonable(_get_value(run, "created_at")),
         "trigger_type": _jsonable(_get_value(run, "trigger_type")),
         "copilot_session_id": _get_value(run, "copilot_session_id"),
+        # An older self-hosted API returns only the old key.
+        "ember_session_id": _get_value(run, "ember_session_id") or _get_value(run, "copilot_session_id"),
         "artifact_summary": artifact_summary or None,
         "output_summary": output_summary,
     }

@@ -429,6 +429,7 @@ class WorkflowParametersRepository(BaseRepository):
                 description=parameter.description,
                 workflow_id=parameter.workflow_id,
                 default_value=default_value,
+                sensitivity=parameter.sensitivity.value,
                 deleted_at=parameter.deleted_at,
             )
         elif isinstance(parameter, OutputParameter):
@@ -596,6 +597,7 @@ class WorkflowParametersRepository(BaseRepository):
             if existing is not None:
                 existing.description = parameter.description
                 existing.default_value = encoded_default
+                existing.sensitivity = parameter.sensitivity.value
                 if existing.deleted_at is not None:
                     existing.deleted_at = None
                 parameter.workflow_parameter_id = existing.workflow_parameter_id
@@ -616,6 +618,7 @@ class WorkflowParametersRepository(BaseRepository):
                 description=parameter.description,
                 workflow_id=workflow_id,
                 default_value=encoded_default,
+                sensitivity=parameter.sensitivity.value,
             )
             session.add(new_row)
 
@@ -1259,8 +1262,10 @@ class WorkflowParametersRepository(BaseRepository):
         attached_files: list[EmberAttachedFile] | None = None,
         sender: EmberChatSender = EmberChatSender.USER,
         cancelled_tokens: Callable[[list[str]], Awaitable[Collection[str]]] | None = None,
+        registered_before: list[EmberPendingTurn] | None = None,
     ) -> EmberChatMessage:
-        """Write the turn's opening row and its pending marker in one transaction.
+        """Write the turn's opening row and its pending marker in one transaction; registered_before receives
+        the chat's other pending turns as the locked row held them.
 
         Two separate commits would leave a crash window in which the user
         message exists with no marker to reconcile it.
@@ -1357,6 +1362,12 @@ class WorkflowParametersRepository(BaseRepository):
             pending[pending_turn.turn_id] = pending_turn.model_copy(
                 update={"user_message_id": new_message.ember_chat_message_id}
             ).model_dump(mode="json")
+            if registered_before is not None:
+                registered_before.extend(
+                    EmberPendingTurn.model_validate(entry)
+                    for turn_id, entry in pending.items()
+                    if turn_id != pending_turn.turn_id
+                )
             chat.pending_turns = pending
             await session.commit()
             await session.refresh(new_message)
@@ -2576,6 +2587,18 @@ class WorkflowParametersRepository(BaseRepository):
             return set()
         async with self.Session() as session:
             return await _ended_ember_turn_ids(session, organization_id, [workflow_copilot_chat_id], turn_ids)
+
+    @db_operation("get_ember_chats_with_pending_turns")
+    async def get_ember_chats_with_pending_turns(
+        self, organization_id: str, workflow_permanent_id: str
+    ) -> list[EmberChat]:
+        async with self.Session() as session:
+            rows = await session.scalars(
+                select(EmberChatModel)
+                .where(EmberChatModel.organization_id == organization_id)
+                .where(EmberChatModel.workflow_permanent_id == workflow_permanent_id)
+            )
+            return [EmberChat.model_validate(row) for row in rows if row.pending_turns]
 
     @db_operation("get_workflow_copilot_chat_by_id")
     async def get_ember_chat_by_id(

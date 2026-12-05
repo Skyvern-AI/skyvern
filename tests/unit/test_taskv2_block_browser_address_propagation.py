@@ -514,6 +514,7 @@ def _nested_rows(
         ),
         WORKFLOW_CONTEXT_MANAGER=SimpleNamespace(
             initialize_workflow_run_context=AsyncMock(),
+            redacted_values_for_run=lambda _run_id: frozenset(),
             remove_workflow_run_context=lambda _run_id: None,
             has_workflow_run_context=lambda _run_id: False,
         ),

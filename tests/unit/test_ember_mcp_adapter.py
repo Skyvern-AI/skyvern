@@ -62,7 +62,7 @@ from skyvern.forge.sdk.ember.config import (
 )
 from skyvern.forge.sdk.ember.context import USER_FACING_REASON_PARAM
 from skyvern.forge.sdk.ember.credential_fill_fields import CREDENTIAL_FILL_FIELD_NAMES
-from skyvern.forge.sdk.ember.enforcement import EmberTotalTimeoutError
+from skyvern.forge.sdk.ember.enforcement import NUDGE_SENTINEL, EmberTotalTimeoutError
 from skyvern.forge.sdk.ember.mcp_adapter import (
     BROWSER_TARGET_PARAM_NAME,
     PageStateReader,
@@ -118,6 +118,7 @@ from skyvern.forge.sdk.ember.tools.mcp_hooks import (
     _build_skyvern_mcp_overlays,
     get_skyvern_mcp_alias_map,
 )
+from skyvern.forge.sdk.ember.tools.workflow_update import _invalidate_test_evidence_on_edit
 from skyvern.forge.sdk.ember.turn_origin import TurnOrigin
 from skyvern.forge.sdk.services.request_principal import AuthKind, RequestPrincipal
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRunStatus
@@ -184,14 +185,17 @@ def test_scrub_tool_result_redacts_encoded_matching_origin_values(monkeypatch: p
 
         return walk(value)
 
-    ctx = make_ember_ctx()
+    ctx = make_ember_ctx(browser_session_id="pbs_debug")
     ctx.last_run_blocks_workflow_run_id = "wr_sensitive"
+    ctx.last_run_blocks_browser_session_id = "pbs_run"
+    ctx.last_run_browser_workflow_run_id = "wr_sensitive"
     ctx.origin_run_redaction_registry = OriginRunRedactionRegistry(
         "wr_sensitive",
         {"magic_link": secret},
         contains_sensitive_values=True,
         contains_all_sensitive_values=True,
     )
+    _invalidate_test_evidence_on_edit(ctx, None, None)
     monkeypatch.setattr(
         mcp_adapter.app,
         "AGENT_FUNCTION",
@@ -1614,6 +1618,7 @@ class TestSharedBrowserCallOutcome:
         ctx = make_ember_ctx(browser_session_id="pbs_debug")
         ctx.last_run_blocks_browser_session_id = "pbs_run"
         ctx.last_run_blocks_workflow_run_id = "wr_1"
+        ctx.last_run_browser_workflow_run_id = "wr_1"
         ctx.browser_session_continuity_generation = 4
         server = _make_server(
             ctx,
@@ -1645,6 +1650,7 @@ class TestSharedBrowserCallOutcome:
         ctx = make_ember_ctx(browser_session_id="pbs_debug")
         ctx.last_run_blocks_browser_session_id = "pbs_run"
         ctx.last_run_blocks_workflow_run_id = "wr_1"
+        ctx.last_run_browser_workflow_run_id = "wr_1"
         server = _make_server(
             ctx,
             {"ok": True},
@@ -1670,6 +1676,7 @@ class TestSharedBrowserCallOutcome:
         ctx = make_ember_ctx(browser_session_id="pbs_debug")
         ctx.last_run_blocks_browser_session_id = "pbs_debug"
         ctx.last_run_blocks_workflow_run_id = "wr_1"
+        ctx.last_run_browser_workflow_run_id = "wr_1"
         server = _make_server(
             ctx,
             {"ok": True},
@@ -1688,6 +1695,7 @@ class TestSharedBrowserCallOutcome:
         ctx = make_ember_ctx(browser_session_id="pbs_debug")
         ctx.last_run_blocks_browser_session_id = "pbs_run"
         ctx.last_run_blocks_workflow_run_id = "wr_1"
+        ctx.last_run_browser_workflow_run_id = "wr_1"
         server = _make_server(
             ctx,
             {"ok": True, "data": {"result": 1}},
@@ -1735,6 +1743,7 @@ class TestSharedBrowserCallOutcome:
         ctx = make_ember_ctx(browser_session_id="pbs_debug")
         ctx.last_run_blocks_browser_session_id = "pbs_run"
         ctx.last_run_blocks_workflow_run_id = "wr_1"
+        ctx.last_run_browser_workflow_run_id = "wr_1"
         cancelled = mcp_adapter._cancelled_browser_call_outcome(
             raw_tool_name="skyvern_evaluate",
             source_browser_session_id="pbs_debug",
@@ -2816,6 +2825,7 @@ def _binding_ctx(
         browser_session_id=debug,
         last_run_blocks_browser_session_id=run,
         last_run_blocks_workflow_run_id=run_id,
+        last_run_browser_workflow_run_id=run_id,
         last_run_binding_unavailable_reason=unavailable_reason,
     )
 
@@ -2888,6 +2898,7 @@ async def test_a_native_page_state_tool_runs_on_the_target_only_when_its_schema_
         browser_session_id="pbs_debug",
         last_run_blocks_browser_session_id="pbs_run",
         last_run_blocks_workflow_run_id="wr_1",
+        last_run_browser_workflow_run_id="wr_1",
     )
     ran_on: list[str | None] = []
 
@@ -3030,6 +3041,7 @@ async def test_a_call_aimed_at_an_unavailable_browser_never_dispatches() -> None
     ctx = make_ember_ctx(browser_session_id="pbs_chat", api_key="sk-test")
     ctx.last_run_blocks_browser_session_id = None
     ctx.last_run_blocks_workflow_run_id = None
+    ctx.last_run_browser_workflow_run_id = None
 
     server = _make_server(
         ctx,
@@ -3801,7 +3813,7 @@ class TestPageStateOnBrowserResults:
                 "arguments": '{"url":"https://example.test"}',
             },
             {"type": "function_call_output", "call_id": "call_demo_turn-1_1", "output": '{"ok":true}'},
-            {"role": "user", "content": "[copilot:nudge] demonstration complete"},
+            {"role": "user", "content": NUDGE_SENTINEL + "demonstration complete"},
         ]
         order: list[str] = []
 

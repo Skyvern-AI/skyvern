@@ -96,7 +96,7 @@ if __name__ == "__main__":
         reload_excludes=reload_excludes,
         factory=True,
         timeout_keep_alive=settings.UVICORN_TIMEOUT_KEEP_ALIVE,
-        ws="websockets-sansio",
+        ws="skyvern.forge.ws_protocol:FlowControlledWebSocketsProtocol",
         ws_max_size=max_file_upload_ws_message_size(settings.MAX_UPLOAD_FILE_SIZE),
         # Let cdp_input emit its 120s setup-time close before Uvicorn's liveness timeout.
         ws_ping_interval=20.0,

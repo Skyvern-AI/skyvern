@@ -320,12 +320,17 @@ async def test_resolve_remote_url_downloads_file(monkeypatch: pytest.MonkeyPatch
 @pytest.mark.asyncio
 async def test_download_file_preserves_url_filename(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _patch_download_session(monkeypatch, b"resume-bytes")
+    monkeypatch.setattr(settings, "TEMP_PATH", str(tmp_path / "temp"))
 
     result = await files.download_file("https://example.com/files/Resume_Final.docx", output_dir=str(tmp_path))
+    with skyvern_context.scoped(SkyvernContext(organization_id="o_1", run_id="wr_1")):
+        in_run = await files.download_file("https://example.com/files/Resume_Final.docx")
 
     assert Path(result).name == "Resume_Final.docx"
     assert Path(result).parent == tmp_path.resolve()
     assert Path(result).read_bytes() == b"resume-bytes"
+    assert Path(in_run).name == "Resume_Final.docx"
+    assert Path(in_run).is_relative_to(Path(files.get_run_temp_dir("o_1", "wr_1")).resolve())
 
 
 @pytest.mark.asyncio
@@ -458,6 +463,15 @@ async def test_managed_storage_download_stages_in_the_directory_it_was_given(
 
     assert Path(path).parent == run_dir
     assert Path(path).read_bytes() == b"stored-bytes"
+
+    with skyvern_context.scoped(SkyvernContext(organization_id="o_1", run_id="wr_1")):
+        in_run = await files.download_file("s3://bucket/org-1/attachment.pdf", organization_id="org-1")
+    outside_run = await files.download_file("s3://bucket/org-1/attachment.pdf", organization_id="org-1")
+
+    assert Path(in_run).is_relative_to(files.get_run_temp_dir("o_1", "wr_1"))
+    assert Path(in_run).read_bytes() == b"stored-bytes"
+    assert Path(outside_run).parent.parent == tmp_path / "shared"
+    assert Path(outside_run).parent.name.startswith("skyvern_downloads_")
 
 
 @pytest.mark.asyncio

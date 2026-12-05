@@ -122,6 +122,8 @@ The body is the run object that `get_run` returns. Agent-run webhooks also carry
 
 Agent runs also carry `failure_category`, described in [Error handling](#error-handling). The full schema is in the [API reference](/api-reference).
 
+Skyvern hides saved header values. `extra_http_headers` and `cdp_connect_headers` read back with each value as `***`, in webhook payloads and in API responses alike. A value left blank reads back blank, and an `extra_http_headers` value that is a single input reference, such as `{{ token }}`, reads back as written. Send `***` for a key to keep its stored value when you update an agent or start one of its runs. An `extra_http_headers` key sent as `***` with nothing stored is rejected with `422`. A `cdp_connect_headers` key sent as `***` with nothing stored is dropped.
+
 ### Verify the signature
 
 <WebhookSignatureVerification />
@@ -200,7 +202,7 @@ curl -X POST "https://api.skyvern.com/v1/runs/tsk_v2_123/retry_webhook" \
 ```
 </CodeGroup>
 
-A replay makes one attempt and waits up to 60 seconds. The response reports `status_code`, `latency_ms`, `response_body`, and `error`. It does not retry, so check `status_code` and call again if needed. A replay is signed with the API key you call it with.
+A replay makes one attempt and waits up to 60 seconds. The response reports `status_code`, `latency_ms`, and `error`. `response_body` stays in the schema but is always null: Skyvern does not return what your endpoint answered. It does not retry, so check `status_code` and call again if needed. A replay is signed with the API key you call it with.
 
 ### Retry an agent run automatically
 
@@ -303,6 +305,7 @@ Skyvern also adds its own codes to `errors`. They need no mapping:
 - `REACH_MAX_STEPS` and `REACH_MAX_RETRIES`: the run used up its steps, or a step used up its retries.
 - `OTP_ERROR`, `OTP_TIMEOUT` and `MISSING_TOTP_SOURCE`: Skyvern couldn't get the one-time code, the code didn't arrive in time, or no code source is set up.
 - `OTP_OUTCOME_UNCONFIRMED`: Skyvern entered the one-time code, but the site didn't confirm it before the page load timed out. Skyvern doesn't enter the same code twice.
+- `TARGET_SITE_ERROR`: For a failed or terminated run, Skyvern can tie a website HTTP 5xx to the starting page, an explicit navigation, or a verified link or POST form click, including download controls. Links and POST forms that open a new tab can qualify when Skyvern observes the navigation begin during the click and verifies the popup. Background requests and destinations Skyvern cannot verify, such as JavaScript-only controls, do not qualify. A recovered page or a successful download can clear the evidence. This code can appear alongside `REACH_MAX_RETRIES` and any customer-defined codes for the block.
 - `ANTI_BOT_ERROR`, on Skyvern Cloud only: the failed attempt hit a bot-protection block or a challenge that wasn't solved. When Skyvern can name the service, it also adds `RECAPTCHA_ERROR`, `HCAPTCHA_ERROR`, `CLOUDFLARE_TURNSTILE_ERROR` or `CLOUDFLARE_ERROR`. Not every blocked run gets one.
 - `browser_connection_lost`, in an agent run: the run lost its browser connection, so it failed at that block.
 - A code that starts with `net::ERR_`, in an agent run: the block couldn't load a page. It is the browser's own error code, except `net::ERR_SKYVERN_UNRESOLVABLE_HOST`, which Skyvern adds when the site's domain has no DNS record.

@@ -1044,7 +1044,12 @@ def _short_value_scrubber(values: frozenset[str], placeholder: str) -> Callable[
 # The fallback below cannot import, because this processor also runs while the interpreter is tearing
 # down and `sys.meta_path` is gone. Mirrors secret_scrub.REDACTED_SECRET_PLACEHOLDER, which a test pins.
 _FALLBACK_REDACTED_SECRET_PLACEHOLDER = "[REDACTED_SECRET]"
-_SecretScrubSymbols = tuple[str, Callable[[str], list[str]], Callable[[], tuple[list[str], frozenset[str]]]]
+_SecretScrubSymbols = tuple[
+    str,
+    Callable[[str], list[str]],
+    Callable[[], tuple[list[str], frozenset[str]]],
+    Callable[[frozenset[str]], Callable[[str], str] | None],
+]
 _secret_scrub_symbols_cache: _SecretScrubSymbols | None = None
 
 
@@ -1057,16 +1062,23 @@ def _secret_scrub_symbols() -> _SecretScrubSymbols:
     """
     global _secret_scrub_symbols_cache  # noqa: PLW0603
     if _secret_scrub_symbols_cache is None:
+        from skyvern.utils.redacted_input_values import redacted_value_text_scrubber
         from skyvern.utils.secret_scrub import REDACTED_SECRET_PLACEHOLDER, encoded_secret_variants, log_scrub_values
 
-        _secret_scrub_symbols_cache = (REDACTED_SECRET_PLACEHOLDER, encoded_secret_variants, log_scrub_values)
+        _secret_scrub_symbols_cache = (
+            REDACTED_SECRET_PLACEHOLDER,
+            encoded_secret_variants,
+            log_scrub_values,
+            redacted_value_text_scrubber,
+        )
     return _secret_scrub_symbols_cache
 
 
 def _registered_secret_scrubber(
     *, logging_envelope: bool = False, protocol_level: str | None = None
 ) -> Callable[[Any, int], Any] | None:
-    placeholder, encoded_secret_variants, log_scrub_values = _secret_scrub_symbols()
+    placeholder, encoded_secret_variants, log_scrub_values, redacted_value_text_scrubber = _secret_scrub_symbols()
+    redacted_scrub: Callable[[str], str] | None = None
     ember_values, short_values = log_scrub_values()
     ember_variants = set(ember_values)
     # The line's own values are already replaced as text by then, so this pass needs no exclusion for them.
@@ -1095,17 +1107,18 @@ def _registered_secret_scrubber(
                     registered.update(
                         value for value in run_context.secrets.values() if isinstance(value, str) and value
                     )
+                    redacted_scrub = redacted_value_text_scrubber(run_context.redacted_values)
     run_variants: set[str] = set()
     for value in registered:
         if isinstance(value, str) and value:
             run_variants.update(encoded_secret_variants(value))
-    if not ember_variants and not run_variants and short_scrub is None:
+    if not ember_variants and not run_variants and short_scrub is None and redacted_scrub is None:
         return None
     secrets = sorted(ember_variants | run_variants, key=len, reverse=True)
     seen: set[int] = set()
     remaining = 10_000
 
-    def scrub(node: Any, depth: int = 0, *, preserve_keys: bool = False) -> Any:
+    def scrub(node: Any, depth: int = 0, *, preserve_keys: bool = False, is_key: bool = False) -> Any:
         nonlocal remaining
         remaining -= 1
         if remaining < 0:
@@ -1115,7 +1128,10 @@ def _registered_secret_scrubber(
         if isinstance(node, str):
             for secret in secrets:
                 node = node.replace(secret, placeholder)
-            return node if short_scrub is None else short_scrub(node)
+            if short_scrub is not None:
+                node = short_scrub(node)
+            # A redacted input matches loosely, so a field name is left alone: a common word would rename it.
+            return node if redacted_scrub is None or is_key else redacted_scrub(node)
         if node is None or isinstance(node, bool):
             return node
         if isinstance(node, (int, float, Decimal)):
@@ -1123,6 +1139,8 @@ def _registered_secret_scrubber(
             # digits is chance. The run's own secrets replace any number that contains them.
             forms = _number_log_forms(node)
             if not forms.isdisjoint(ember_variants) or any(secret in form for form in forms for secret in run_variants):
+                return placeholder
+            if redacted_scrub is not None and any(redacted_scrub(form) == placeholder for form in forms):
                 return placeholder
             return node
 
@@ -1142,7 +1160,9 @@ def _registered_secret_scrubber(
                     and key in ("event", "msg", "level", *INTERNAL_ATTRIBUTION_ENVELOPE_KEYS)
                 )
                 generated_field = depth == 0 and is_generated_log_field(key, item)
-                output_key = key if preserve_keys or protocol_field or generated_field else scrub(key, depth + 1)
+                output_key = (
+                    key if preserve_keys or protocol_field or generated_field else scrub(key, depth + 1, is_key=True)
+                )
                 if generated_field:
                     result[output_key] = (
                         item.scrub_caller_text(lambda text: scrub(text, depth + 1))

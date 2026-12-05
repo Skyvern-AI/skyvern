@@ -56,13 +56,16 @@ def register_secret_scrub_values_from_structure(ctx: AgentContext, obj: Any) -> 
 
 def matching_origin_run_redaction_parameters(ctx: AgentContext, run_id: str | None = None) -> dict[str, Any] | None:
     """Return a mutable copy of the complete, run-bound model-disclosure scrub set."""
-    expected_run_id = run_id or getattr(ctx, "last_run_blocks_workflow_run_id", None)
     registry = getattr(ctx, "origin_run_redaction_registry", None)
+    if registry is None:
+        return None
+    # After an edit only the `last_run` browser's run still names the run whose values that page can show.
+    expected_run_ids: set[str | None] = (
+        {run_id} if run_id else {ctx.last_run_blocks_workflow_run_id, ctx.last_run_browser_workflow_run_id}
+    )
     if (
-        not isinstance(expected_run_id, str)
-        or not expected_run_id
-        or registry is None
-        or registry.workflow_run_id != expected_run_id
+        not registry.workflow_run_id
+        or registry.workflow_run_id not in expected_run_ids
         or not registry.contains_sensitive_values
         or not registry.contains_all_sensitive_values
     ):

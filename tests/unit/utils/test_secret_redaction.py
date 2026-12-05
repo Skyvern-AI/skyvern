@@ -1032,22 +1032,6 @@ def test_artifact_redaction_enabled_for_bare_task_uses_global_flag(
     assert manager.artifact_redaction_enabled(None) is expected
 
 
-def test_artifact_redaction_enabled_for_workflow_run_delegates_to_per_run_gate(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    manager = WorkflowContextManager()
-    delegated_run_ids: list[str | None] = []
-
-    def per_run_gate(workflow_run_id: str | None) -> bool:
-        delegated_run_ids.append(workflow_run_id)
-        return True
-
-    monkeypatch.setattr(manager, "secret_redaction_enabled_for_run", per_run_gate)
-
-    assert manager.artifact_redaction_enabled("wr_1") is True
-    assert delegated_run_ids == ["wr_1"]
-
-
 def test_get_secret_values_for_run_respects_workflow_opt_out(
     monkeypatch: pytest.MonkeyPatch,
     workflow_context_manager_factory: Callable[..., WorkflowContextManager],

@@ -8,6 +8,7 @@ import time
 import typing
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from enum import StrEnum
 from functools import partial
 
 import structlog
@@ -28,6 +29,7 @@ from skyvern.forge.log_redaction import (
 )
 from skyvern.forge.payload_limits import RequestBodyTooLarge, read_request_body_limited
 from skyvern.forge.request_privacy import private_logging_scope, private_request_audit, private_request_path
+from skyvern.forge.sdk.core.security import ApiKeyGeneration
 from skyvern.forge.sdk.forge_log import exception_log_fields
 
 if typing.TYPE_CHECKING:  # pragma: no cover - import only for type hints
@@ -48,6 +50,9 @@ _SENSITIVE_ENDPOINTS = {
     "POST /api/v1/internal/gmail/organize",
     "POST /api/v1/internal/gmail/send",
     "POST /api/v1/internal/gmail/attachment",
+    "POST /api/v1/internal/gmail/native/inbox",
+    "POST /api/v1/internal/gmail/native/organize",
+    "POST /api/v1/internal/gmail/native/attachment",
     "POST /api/v1/internal/gmail/trigger-read",
     "POST /api/v1/internal/gmail/login-code",
     # Agent reports can contain credentials before route redaction.
@@ -82,7 +87,11 @@ _SENSITIVE_ENDPOINTS = {
     "POST /api/v1/stripe_webhook",
     # Identity-provider session events embed the full user record (email, name, linked Google account).
     "POST /api/v1/clerk-webhook",
+    # Invitations carry the invitee's email address.
+    "POST /v1/organizations/rbac/invitations",
+    "POST /api/v1/organizations/rbac/invitations",
     "POST /api/v1/internal/gmail/capability",
+    "POST /api/v1/internal/gmail/native/capability",
     "POST /api/v1/internal/gmail/trigger-capability",
     "POST /api/v1/internal/drive/get",
     "POST /api/v1/internal/drive/list",
@@ -125,6 +134,7 @@ _RUN_PAYLOAD_ENDPOINT_PATTERNS = (
     re.compile(r"^POST /(?:api/)?v1/webhook/trigger/[^/]+$"),
     # Webhook replays return the run's delivered payload, and output summaries take and return run output.
     re.compile(r"^POST /(?:api/)?v1/(?:runs|tasks)/[^/]+/retry_webhook$"),
+    # The removed /internal/test-webhook stays listed: a POST that 404s still logs its body.
     re.compile(r"^POST /(?:api/)?v1/internal/(?:runs/[^/]+/)?test-webhook$"),
     re.compile(r"^POST /(?:api/)?v1/prompts/summarize-output$"),
 )
@@ -168,14 +178,19 @@ _RUN_PAYLOAD_ROOT = object()
 _STRIPE_WEBHOOK_ENDPOINT = "POST /api/v1/stripe_webhook"
 _ROUTE_OWNED_REQUEST_BODY_ENDPOINT_PATTERNS = (
     re.compile(r"^POST /(?:api/)?v1/email/(?:inbound/[^/]+|sns-inbound)$"),
-    re.compile(r"^POST /api/v1/internal/gmail/(?:inbox|attachment|send|organize|trigger-read)$"),
+    re.compile(
+        r"^POST /api/v1/internal/gmail/(?:inbox|attachment|send|organize|trigger-read|native/(?:inbox|attachment|organize))$"
+    ),
     re.compile(r"^POST /api/v1/(?:clerk-webhook|email/(?:resend-webhook|unsubscribe))$"),
     re.compile(r"^POST /v1/browser_sessions/[^/]+/action_logs$"),
     re.compile(r"^[^ ]+ /api/v1/skyplane/(?!authority/(?:file-delivery|result-delivery)$).+$"),
+    re.compile(r"^POST /api/v1/eval/browser-sessions/[^/]+/artifacts$"),
 )
 _MULTIPART_REQUEST_BODY_ENDPOINTS = frozenset({"POST /v1/recipes/seo/backlinks"})
 # Binary bodies streamed on purpose; buffering them for the log would hold a whole file in memory.
-_STREAMING_RESPONSE_ENDPOINTS = frozenset({"POST /api/v1/internal/gmail/attachment"})
+_STREAMING_RESPONSE_ENDPOINTS = frozenset(
+    {"POST /api/v1/internal/gmail/attachment", "POST /api/v1/internal/gmail/native/attachment"}
+)
 _STREAMING_RESPONSE_ENDPOINTS = _STREAMING_RESPONSE_ENDPOINTS.union({"POST /api/v1/internal/drive/download"})
 _MAX_BODY_LENGTH = 1000
 _READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
@@ -195,6 +210,13 @@ _raw_request_stream_success_logger: ContextVar[typing.Callable[[int, str], None]
 )
 
 
+class AuthFailureReason(StrEnum):
+    invalid = "invalid"
+    revoked = "revoked"
+    expired = "expired"
+    not_found = "not_found"
+
+
 @dataclass
 class _RequestIdentity:
     organization_id: str | None = None
@@ -205,6 +227,8 @@ class _RequestIdentity:
     principal_resolution_key: tuple[str, bytes | None] | None = None
     principal_resolution_conflict: bool = False
     bearer_identity_status: str | None = None
+    api_key_generation: ApiKeyGeneration | None = None
+    auth_failure_reason: AuthFailureReason | None = None
     principal_resolution_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     load_shed: bool = False
 
@@ -239,6 +263,25 @@ def set_request_organization(
         identity.organization_name = organization_name
     if org_age is not None:
         identity.org_age = org_age
+
+
+def set_request_api_key_generation(generation: ApiKeyGeneration) -> None:
+    identity = _request_identity.get()
+    if identity is not None:
+        identity.api_key_generation = generation
+
+
+def set_request_auth_failure_reason(reason: AuthFailureReason) -> None:
+    identity = _request_identity.get()
+    if identity is not None:
+        identity.auth_failure_reason = reason
+
+
+def clear_request_api_key_telemetry() -> None:
+    identity = _request_identity.get()
+    if identity is not None:
+        identity.api_key_generation = None
+        identity.auth_failure_reason = None
 
 
 def mark_request_load_shed() -> None:
@@ -282,6 +325,10 @@ def _identity_log_fields() -> dict[str, str | int | bool | None]:
         fields["org_age"] = identity.org_age
     if identity.integration_platform is not None:
         fields["integration_platform"] = identity.integration_platform
+    if identity.api_key_generation is not None:
+        fields["api_key_generation"] = identity.api_key_generation.value
+    if identity.auth_failure_reason is not None:
+        fields["auth_failure_reason"] = identity.auth_failure_reason.value
     if identity.principal is not None:
         # Explicit nulls: "resolved, no user" must stay distinguishable from an unauthenticated request.
         fields["auth_kind"] = identity.principal.auth_kind.value

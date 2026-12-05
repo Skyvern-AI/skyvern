@@ -48,6 +48,7 @@ const GOOGLE_SCOPE_PROFILES: readonly GoogleOAuthScopeProfile[] = [
   "google_drive",
   "gmail_send",
   "gmail_read_send",
+  "gmail_organize",
 ];
 
 const POPUP_POLL_MS = 500;
@@ -140,14 +141,20 @@ export function ConnectionCard(props: ConnectionCardProps) {
   // Cards saved before credentialBackends existed keep their prior Drive choices.
   const offersDriveBroker =
     props.card.credentialBackends?.includes("nango") ?? true;
-  if (
-    props.card.integrationId === "google_drive" &&
-    offersDriveBroker &&
-    DriveFlow
-  ) {
+  if (props.card.integrationId === "google_drive" && DriveFlow) {
+    // A native-only action reads the flow only to learn whether new native Drive connections are still offered.
     return (
       <DriveFlow>
-        {(flow) => <ConnectionCardBody {...props} connectedDrive={flow} />}
+        {(flow) =>
+          offersDriveBroker ? (
+            <ConnectionCardBody {...props} connectedDrive={flow} />
+          ) : (
+            <ConnectionCardBody
+              {...props}
+              nativeOnlyDriveStatus={flow.status}
+            />
+          )
+        }
       </DriveFlow>
     );
   }
@@ -172,9 +179,11 @@ function ConnectionCardBody({
   onSelectionShown,
   connectedGmail,
   connectedDrive,
+  nativeOnlyDriveStatus,
 }: ConnectionCardProps & {
   connectedGmail?: ConnectedGmailFlow;
   connectedDrive?: ConnectedGmailFlow;
+  nativeOnlyDriveStatus?: ConnectedGmailFlow["status"];
 }) {
   // Once the server answers native sign-in with 409, Connected Gmail is the card's flow while it can connect, so its
   // failure and retry show; a flow that can no longer connect falls back to native sign-in like any non-live flow.
@@ -253,7 +262,16 @@ function ConnectionCardBody({
     card.reconnectConnectionId ?? partialConnectionId ?? null;
   // Until the Drive flow knows whether the org has native Drive, a new card offers neither way to connect.
   const driveFlowLoading =
-    !targetConnectionId && connectedDrive?.status === "loading";
+    !targetConnectionId &&
+    (connectedDrive?.status === "loading" ||
+      nativeOnlyDriveStatus === "loading");
+  const driveAvailabilityUnknown =
+    !targetConnectionId &&
+    (connectedDrive?.status === "unknown" ||
+      nativeOnlyDriveStatus === "unknown");
+  // New Drive connections go through Connected Drive, which cannot run this native-only action yet.
+  const driveWritesUnavailable =
+    !targetConnectionId && nativeOnlyDriveStatus === "default";
   const requiredScopesKey = card.requiredScopes.join(" ");
   const postedMs = postedAt ? parseServerStamp(postedAt) : Number.NaN;
   // Connected Gmail rows carry no creation time, so they keep a baseline taken once the flow has loaded; one that
@@ -430,9 +448,6 @@ function ConnectionCardBody({
         ...(targetConnectionId ? { credential_id: targetConnectionId } : {}),
         scope_profile: googleScopeProfile(card.scopeProfile),
         ...(setAccount ? { set_account: true } : {}),
-        ...(card.credentialBackends?.includes("nango") === false
-          ? { native_only: true }
-          : {}),
       });
       attemptRef.current = response.credential_id
         ? {
@@ -503,11 +518,13 @@ function ConnectionCardBody({
   // Google shows an administrator block on its own page and never returns to the callback, so a popup closed
   // with nothing changed carries no cause and the card does not guess one.
   const failure =
-    connectedDrive?.failure ||
-    gmailFlow?.failure ||
-    (attempt === "partial"
-      ? `${targetCredential?.credential_name ?? "The account"} was connected without the ${card.integrationName} permission. Reconnect it and leave every permission checked.`
-      : ATTEMPT_FAILURES[attempt]);
+    driveFlowLoading || driveAvailabilityUnknown || driveWritesUnavailable
+      ? undefined
+      : connectedDrive?.failure ||
+        gmailFlow?.failure ||
+        (attempt === "partial"
+          ? `${targetCredential?.credential_name ?? "The account"} was connected without the ${card.integrationName} permission. Reconnect it and leave every permission checked.`
+          : ATTEMPT_FAILURES[attempt]);
   const actionLabel = targetConnectionId ? "Reconnect" : "Connect";
   // With no native Drive account in the org, a new Drive account connects only through Connected Drive.
   const connectedDriveOnly =
@@ -604,18 +621,37 @@ function ConnectionCardBody({
           {actionLabel} {card.integrationName}
         </div>
         <div className="mt-1 text-xs text-muted-foreground">
-          {choices.length > 0
-            ? `Choose an account below, or connect another one for ${card.integrationName}.`
-            : targetConnectionId
-              ? `Reconnect this account so it can use ${card.integrationName}.`
-              : `Connect an account to use ${card.integrationName}.`}
+          {failure && gmailFlow?.failureLink && failure === gmailFlow.failure
+            ? "Account connection unavailable."
+            : choices.length > 0
+              ? `Choose an account below, or connect another one for ${card.integrationName}.`
+              : targetConnectionId
+                ? `Reconnect this account so it can use ${card.integrationName}.`
+                : `Connect an account to use ${card.integrationName}.`}
         </div>
         {failure ? (
           <div role="alert" className="mt-2 text-xs text-destructive">
             {failure}
+            {gmailFlow?.failureLink && failure === gmailFlow.failure ? (
+              <>
+                {" "}
+                <a
+                  href={gmailFlow.failureLink}
+                  className="underline"
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  Open the Integrations page
+                </a>
+              </>
+            ) : null}
           </div>
         ) : null}
-        {isGoogle && attempt === "not_completed" ? (
+        {isGoogle &&
+        attempt === "not_completed" &&
+        !driveFlowLoading &&
+        !driveAvailabilityUnknown &&
+        !driveWritesUnavailable ? (
           <button
             type="button"
             className="mt-2 text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground disabled:opacity-60"
@@ -624,6 +660,18 @@ function ConnectionCardBody({
           >
             Try again
           </button>
+        ) : isGoogle && driveAvailabilityUnknown ? (
+          <div className="mt-2 text-xs text-muted-foreground">
+            Could not check Google Drive connection availability. Reload the
+            page and try again.
+          </div>
+        ) : isGoogle && driveWritesUnavailable ? (
+          <div className="mt-2 text-xs text-muted-foreground">
+            {card.integrationName} can&apos;t do this for new connections yet.
+            New {card.integrationName} connections can only list folders and
+            download files from Drive. Ask Ember to use a different destination
+            or one of those actions.
+          </div>
         ) : isGoogle && connectedDriveOnly && connectedDrive ? (
           <button
             type="button"
@@ -653,7 +701,8 @@ function ConnectionCardBody({
               canAuthorize
                 ? undefined
                 : connectedGmailUnavailable
-                  ? "Connected Gmail is not available right now. Reload the page and try again."
+                  ? (gmailFlow?.failure ??
+                    "Connected Gmail is not available right now. Reload the page and try again.")
                   : "Organization admin access is required."
             }
             onClick={() =>

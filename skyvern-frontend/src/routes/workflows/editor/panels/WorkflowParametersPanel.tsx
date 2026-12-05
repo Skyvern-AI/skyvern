@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { ParametersState } from "../types";
 import { WorkflowParameterEditPanel } from "./WorkflowParameterEditPanel";
 import { MixerVerticalIcon, PlusIcon } from "@radix-ui/react-icons";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { GarbageIcon } from "@/components/icons/GarbageIcon";
 import { useNodes, useReactFlow } from "@xyflow/react";
@@ -149,9 +150,21 @@ function WorkflowParametersPanel({ onMouseDownCapture }: Props) {
                         </Tooltip>
                       </TooltipProvider>
                       {parameter.parameterType === "workflow" ? (
-                        <span className="shrink-0 text-sm text-muted-foreground">
-                          {getLabelForWorkflowParameterType(parameter.dataType)}
-                        </span>
+                        <>
+                          <span className="shrink-0 text-sm text-muted-foreground">
+                            {getLabelForWorkflowParameterType(
+                              parameter.dataType,
+                            )}
+                          </span>
+                          {parameter.sensitivity === "redacted" && (
+                            <Badge
+                              variant="secondary"
+                              className="shrink-0 px-1.5 py-0"
+                            >
+                              Redacted
+                            </Badge>
+                          )}
+                        </>
                       ) : (
                         <span className="shrink-0 text-sm text-muted-foreground">
                           {parameter.parameterType === "onepassword" ||

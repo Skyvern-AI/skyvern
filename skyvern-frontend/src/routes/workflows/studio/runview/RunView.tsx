@@ -13,7 +13,8 @@ import {
   useSearchParams,
 } from "react-router-dom";
 
-import { Status } from "@/api/types";
+import { Status, type DownloadedFileInfo } from "@/api/types";
+import { useActiveOrgId } from "@/store/ActiveOrgContext";
 import {
   Command,
   CommandEmpty,
@@ -69,7 +70,10 @@ import { WorkflowRunHumanInteraction } from "../../workflowRun/WorkflowRunHumanI
 import { WorkflowRunTimeline } from "../../workflowRun/WorkflowRunTimeline";
 import { WorkflowRunVerificationCodeForm } from "../../workflowRun/WorkflowRunVerificationCodeForm";
 import { findRunCodeBlockFailure } from "../../workflowRun/codeBlockFailure";
-import { pickDownloadedFileFilename } from "../../workflowRun/blockDownloadedFiles";
+import {
+  pickDownloadedFileFilename,
+  runDownloadRefresh,
+} from "../../workflowRun/blockDownloadedFiles";
 import {
   buildBlockOrderIndex,
   collectTimelineSearchTargets,
@@ -271,6 +275,7 @@ export function RunView({
     isLoading,
     isPlaceholderData: runIsPlaceholder,
     isError: statusUnavailable,
+    refetch: refetchRun,
   } = useWorkflowRunWithWorkflowQuery(queryOptions);
   useRefreshOnboardingOnRunCompletion(
     runIsPlaceholder ? undefined : workflowRun,
@@ -320,6 +325,11 @@ export function RunView({
   const setPaneView = useRunPaneViewStore((s) => s.setView);
   const resetPaneView = useRunPaneViewStore((s) => s.reset);
   const [outputSummary, setOutputSummary] = useState<string | null>(null);
+  const activeOrgId = useActiveOrgId();
+  const [retryDownload, setRetryDownload] = useState<{
+    scope: string;
+    file: RunOutputFile;
+  } | null>(null);
   const finalized =
     !statusUnavailable && workflowRun
       ? runIsLogicallyFinal(workflowRun)
@@ -758,32 +768,63 @@ export function RunView({
       : null;
   }, [workflowRun]);
 
+  const downloadScope =
+    workflowRun && !runIsPlaceholder
+      ? JSON.stringify([
+          activeOrgId,
+          workflowRun.workflow_run_id,
+          getRunAttempt(workflowRun),
+        ])
+      : null;
   const downloadedFiles = useMemo<RunOutputFile[]>(() => {
     const filenameByUrl = new Map<string, string>();
     const files: RunOutputFile[] = [];
     const seen = new Set<string>();
-    const pushFile = (url: string, filename?: string | null) => {
+    const pushFile = (url: string, file?: DownloadedFileInfo) => {
       if (seen.has(url)) {
         return;
       }
       seen.add(url);
-      files.push({
+      const output: RunOutputFile = {
         url,
-        filename: filename || pickDownloadedFileFilename(url, filenameByUrl),
-      });
+        filename:
+          file?.filename || pickDownloadedFileFilename(url, filenameByUrl),
+      };
+      const refresh = runDownloadRefresh(url, file, refetchRun);
+      if (refresh && downloadScope) {
+        output.refreshHref = async () => {
+          const selection = { scope: downloadScope, file: output };
+          setRetryDownload(selection);
+          const refreshed = await refresh();
+          if (refreshed && refreshed !== url) {
+            setRetryDownload((current) =>
+              current === selection ? null : current,
+            );
+          }
+          return refreshed;
+        };
+      }
+      files.push(output);
     };
     for (const file of workflowRun?.downloaded_files ?? []) {
       if (file.filename) {
         filenameByUrl.set(file.url, file.filename);
       }
-      pushFile(file.url, file.filename);
+      pushFile(file.url, file);
     }
     // Prefer rich metadata first; URL fallback only fills gaps without duplicating.
     for (const url of workflowRun?.downloaded_file_urls ?? []) {
       pushFile(url);
     }
+    if (
+      retryDownload &&
+      retryDownload.scope === downloadScope &&
+      !seen.has(retryDownload.file.url)
+    ) {
+      files.push({ ...retryDownload.file, retryOnly: true });
+    }
     return files;
-  }, [workflowRun]);
+  }, [workflowRun, refetchRun, downloadScope, retryDownload]);
 
   const runErrors = useMemo<RunOutputError[]>(() => {
     return normalizeRunOutputErrors(workflowRun?.errors);
@@ -856,7 +897,7 @@ export function RunView({
     runInputs.parameters.length > 0 ||
     runInputs.blockPrompts.length > 0 ||
     runInputs.meta.length > 0;
-  const hasOutputs = runHasOutputs(workflowRun);
+  const hasOutputs = runHasOutputs(workflowRun) || downloadedFiles.length > 0;
 
   if (!workflowRun) {
     return (

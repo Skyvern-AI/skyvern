@@ -15,3 +15,10 @@ export function connectedAccountChoiceLabel(
   );
   return duplicate ? `${emailAddress} · ${suffix}` : emailAddress;
 }
+
+// A marked choice names one account with no list to compare against, so the id suffix is always shown.
+export function markedAccountLabel(account: ConnectedAccountChoice) {
+  const emailAddress = account.email_address?.trim();
+  const suffix = `Connection …${account.connection_id.slice(-8)}`;
+  return `Uses ${account.name} · ${emailAddress ? `${emailAddress} · ` : ""}${suffix}`;
+}

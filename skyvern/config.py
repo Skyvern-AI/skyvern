@@ -257,6 +257,8 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("EMBER_EVAL_AUTH_FIXTURE_ENABLED", "COPILOT_EVAL_AUTH_FIXTURE_ENABLED"),
     )
     BROWSER_STREAMING_MODE: str = "vnc"
+    # Access recheck interval for message sockets and screenshot streams; VNC and CDP input keep a fixed interval.
+    MESSAGE_SCREENSHOT_STREAM_RECHECK_SECONDS: float = Field(default=5.0, gt=0, allow_inf_nan=False)
     EXECUTE_ALL_STEPS: bool = True
     JSON_LOGGING: bool = False
     MAX_API_REQUEST_BODY_SIZE: int = Field(default=32 * 1024 * 1024, gt=0)
@@ -462,6 +464,9 @@ class Settings(BaseSettings):
     # Let SSRF-checked requests (webhooks, TOTP, downloads) use HTTP(S)_PROXY. A forward proxy resolves the host
     # itself, so this gives up DNS-rebinding protection; enable only where egress must go through a proxy.
     OUTBOUND_TRUST_ENV_PROXY: bool = False
+    # Refuse AWS STS endpoints (sts.amazonaws.com and its regional, FIPS and dual-stack forms) as the destination or
+    # Host header of server-side requests: HTTP request blocks, webhooks, TOTP fetches and file downloads.
+    BLOCK_AWS_STS_HOSTS: bool = False
 
     # Secret key for JWT. Please generate your own secret key in production
     SECRET_KEY: str = "PLACEHOLDER"
@@ -493,6 +498,9 @@ class Settings(BaseSettings):
     # Cluster-local gRPC endpoint for credential-free FileParserBlock decoding. Empty keeps the OSS/local parser;
     # managed worker charts always set it and therefore fail closed rather than parsing beside worker credentials.
     FILE_PARSER_SERVICE_TARGET: str = ""
+    # Cluster-local gRPC endpoint for the no-secret file-transfer connector. Empty keeps SFTP direct during the
+    # staged rollout; once configured, connector outages fail closed with no direct fallback.
+    FILE_TRANSFER_SERVICE_TARGET: str = ""
     # CSV and Excel parse limits for the local FileParserBlock; the isolated parser service uses the constants.
     FILE_PARSER_MAX_ROWS: int = Field(default=constants.FILE_PARSER_MAX_ROWS, gt=0)
     FILE_PARSER_MAX_CELLS: int = Field(default=constants.FILE_PARSER_MAX_CELLS, gt=0)
@@ -700,6 +708,9 @@ class Settings(BaseSettings):
     # ANTHROPIC
     ANTHROPIC_API_KEY: str | None = None
     ANTHROPIC_CUA_LLM_KEY: str = "ANTHROPIC_CLAUDE4.6_SONNET"
+    # The model of a computer_use block with agent_loop vendor_sdk: a registered direct key (not a router) whose
+    # route is the server's Anthropic client, Bedrock or the Claude API. Empty means Haiku 5.5 on that client's route.
+    COMPUTER_USE_AGENT_LLM_KEY: str = ""
     # Task V3 native engine (skyvern-3.0) model; empty falls back to LLM_KEY. Cloud pins the validated model.
     TASK_V3_LLM_KEY: str = ""
     # Fraction of Task V3 runs (keyed by workflow run, else task) that persist their last pre-submit
@@ -729,6 +740,16 @@ class Settings(BaseSettings):
     # The acting model declares whether a run is a job application, and only a yes delivers the application defaults.
     # Force-on term only: runs are randomized per run by the flag of the same name (APPLICATION_CONTEXT_FLAG).
     TASK_V3_APPLICATION_CONTEXT: bool = False
+    # Tool-result and justify-hold wording aimed at runs that stop when they could continue. Force-on term only:
+    # runs are randomized per run by the flag of the same name (GPT6_MIGRATION_FLAG).
+    TASK_V3_GPT6_MIGRATION: bool = False
+    # A check_incomplete solve_captcha result also says when every measured captcha-vendor frame is off screen.
+    # Force-on term only: runs are randomized per run by the flag of the same name (INVISIBLE_CAPTCHA_ABSENT_FLAG).
+    TASK_V3_INVISIBLE_CAPTCHA_ABSENT: bool = False
+    # file_upload reports a definite result when the input's change handler navigates the page, and names an accept
+    # attribute that excludes the file's type. Force-on term only: runs are randomized per run by the flag of the same
+    # name (UPLOAD_READBACK_FLAG).
+    TASK_V3_UPLOAD_READBACK: bool = False
     # Store the error code v3's model chose on finish instead of the post-run page guess. Off: the guess is stored
     # as before. Force-on term only: where it is off, organizations are gated by the flag of the same name.
     # Retry policies match on stored codes, so turning this on can change which runs retry.
@@ -765,8 +786,9 @@ class Settings(BaseSettings):
     # Workflows whose permanent id was born at or after this instant, in every billing tier, honor each
     # task block's chosen engine and run a block with no engine on Task V3 (or on the per-run split of
     # WORKFLOW_TASK_V3_AB_NEW_WORKFLOWS for a listed org or workflow), outside WORKFLOW_TASK_V3_AB.
-    # Excludes the same per-call platform workflows as the cutoff above. None disables the rule, as does
-    # having no flag provider; DISABLE_TASK_V3 still wins. A naive value is read as UTC.
+    # Excludes the same per-call platform workflows as the cutoff above. None disables the rule (the OSS
+    # default); DISABLE_TASK_V3 still wins. A naive value is read as UTC. The rule also applies with no flag
+    # provider; DISABLE_TASK_V3 is a flag, so there unsetting this is the only way back to skyvern-1.0.
     TASK_V3_CHOSEN_ENGINE_CUTOFF: datetime | None = None
 
     # VOLCENGINE (Doubao)
@@ -999,6 +1021,7 @@ class Settings(BaseSettings):
     TOTP_RAW_CONTENT_MAX_LENGTH: int = 65536
     TOTP_MULTI_FIELD_MIN_REMAINING_SECONDS: int = 20
     TWILIO_SMS_2FA_ENABLED: bool = False
+    WORKFLOW_INTEGRATION_UPDATES_ENABLED: bool = False
     VERIFICATION_CODE_INITIAL_WAIT_TIME_SECS: int = 40
     VERIFICATION_CODE_POLLING_TIMEOUT_MINS: int = 15
 
@@ -1218,6 +1241,9 @@ class Settings(BaseSettings):
     )
     """Offer Copilot's run_workflow_for_accounts, run_workflow_for_inputs and run_saved_workflow tools. Turning it off
     keeps status, cancel and receipts."""
+    EMBER_RUN_GROUP_CHECK_BACKS_ENABLED: bool = True
+    """Offer Ember's check_back_on_run_group and hold_account_group tools and open due check-backs' turns. Turning
+    it off leaves resume and cancel for groups already held, and armed check-backs wait until it is on again."""
     EMBER_CREDENTIAL_DELETE_ENABLED: bool = Field(
         default=True,
         validation_alias=AliasChoices("EMBER_CREDENTIAL_DELETE_ENABLED", "COPILOT_CREDENTIAL_DELETE_ENABLED"),

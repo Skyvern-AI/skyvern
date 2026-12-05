@@ -2001,10 +2001,10 @@ class TestCodeBlockOtpMintAtCallTime:
 
 
 class TestCodeBlockOtpIdentifierFetch:
-    """AC2: a credential with a totp_identifier polls via otp_service with the right anchor."""
+    """AC2: a credential with a totp_identifier polls with the workflow scope."""
 
     @pytest.mark.asyncio
-    async def test_fetches_via_poll_with_run_start_anchor(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test_fetches_credential_identifier_via_poll(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from skyvern.forge.sdk.workflow.models import block as block_module
         from skyvern.forge.sdk.workflow.models.block import _resolve_code_block_otp
         from skyvern.services.otp_service import OTPValue
@@ -2033,7 +2033,7 @@ class TestCodeBlockOtpIdentifierFetch:
 
         assert code == "246810"
         assert captured["totp_identifier"] == "otp@example.com"
-        assert captured["created_after"] == fake_run.started_at
+        assert captured["created_after"] is None
         assert captured["organization_id"] == _ORG_ID
         assert captured["otp_request_id"] == "otpr_code_block"
         # The budget is the in-block setting, never the legacy 15-minute window.
@@ -2385,6 +2385,18 @@ class TestCodeBlockOtpBudget:
         raw_context.store_queried = True
 
     @staticmethod
+    def _extra_source_without_permission(
+        email_context: EmailOTPVerificationContext, raw_context: RawOTPVerificationContext
+    ) -> None:
+        email_context.for_source(GmailOTPSource.name).credential_ids = []
+        email_context.for_source(OutlookOTPSource.name).credential_ids = []
+        extra = email_context.for_source("extra_inbox")
+        extra.label = "Extra"
+        extra.credential_ids = []
+        extra.permission_missing = True
+        raw_context.store_queried = True
+
+    @staticmethod
     def _store_queried_only(email_context: EmailOTPVerificationContext, raw_context: RawOTPVerificationContext) -> None:
         raw_context.store_queried = True
 
@@ -2491,6 +2503,12 @@ class TestCodeBlockOtpBudget:
             ),
             (
                 "otp@example.com",
+                _extra_source_without_permission,
+                ["Extra not available to this Login step"],
+                ["No Gmail, Outlook or Extra inbox is connected", "no Extra inbox connected"],
+            ),
+            (
+                "otp@example.com",
                 _nothing_consulted,
                 ["No delivery source was checked before the wait ended."],
                 ["No Gmail or Outlook inbox is connected", "no code has been stored"],
@@ -2520,6 +2538,7 @@ class TestCodeBlockOtpBudget:
             "one-message-singular",
             "extra-source-only-inbox",
             "extra-source-no-inbox",
+            "extra-source-without-permission",
             "nothing-queried",
             "sms-identifier",
         ],
@@ -2764,8 +2783,7 @@ class TestCodeBlockOtpForIdentifier:
         assert result == "778899"
         assert captured["totp_identifier"] == "signin@example.com"
         assert captured["organization_id"] == _ORG_ID
-        # Same run-start anchoring as the credential-bound path.
-        assert captured["created_after"] == _FakeWorkflowRun().started_at
+        assert captured["created_after"] is None
         # Same secret registration as the credential-bound path.
         assert "778899" in wrc.secrets.values()
 

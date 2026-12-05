@@ -98,7 +98,7 @@ Sent only when you pass it
 | `browser_session_id` | `str` | Unique identifier for the browser session. browser_session_id starts with `pbs_`. |
 | `organization_id` | `str` | ID of the organization that owns this session |
 | `status` | `str \| None` | Current status of the browser session |
-| `runnable_type` | `str \| None` | Type of the current runnable associated with this session (workflow, task etc) |
+| `runnable_type` | `str \| None` | Type of the current runnable associated with this session (workflow, task etc). `copilot_build_test_prestart` marks a browser Ember started before a test run. |
 | `runnable_id` | `str \| None` | ID of the current runnable |
 | `timeout` | `int \| None` | Timeout in minutes for the session. Timeout is applied after the session is started. Defaults to 60 minutes. |
 | `browser_address` | `str \| None` | Url for connecting to the browser |
@@ -179,7 +179,7 @@ TypeScript: `browserSessionId`
 | `browser_session_id` | `str` | Unique identifier for the browser session. browser_session_id starts with `pbs_`. |
 | `organization_id` | `str` | ID of the organization that owns this session |
 | `status` | `str \| None` | Current status of the browser session |
-| `runnable_type` | `str \| None` | Type of the current runnable associated with this session (workflow, task etc) |
+| `runnable_type` | `str \| None` | Type of the current runnable associated with this session (workflow, task etc). `copilot_build_test_prestart` marks a browser Ember started before a test run. |
 | `runnable_id` | `str \| None` | ID of the current runnable |
 | `timeout` | `int \| None` | Timeout in minutes for the session. Timeout is applied after the session is started. Defaults to 60 minutes. |
 | `browser_address` | `str \| None` | Url for connecting to the browser |
@@ -252,7 +252,7 @@ skyvern.getBrowserSessions(): Promise<BrowserSessionResponse[]>
 | `browser_session_id` | `str` | Unique identifier for the browser session. browser_session_id starts with `pbs_`. |
 | `organization_id` | `str` | ID of the organization that owns this session |
 | `status` | `str \| None` | Current status of the browser session |
-| `runnable_type` | `str \| None` | Type of the current runnable associated with this session (workflow, task etc) |
+| `runnable_type` | `str \| None` | Type of the current runnable associated with this session (workflow, task etc). `copilot_build_test_prestart` marks a browser Ember started before a test run. |
 | `runnable_id` | `str \| None` | ID of the current runnable |
 | `timeout` | `int \| None` | Timeout in minutes for the session. Timeout is applied after the session is started. Defaults to 60 minutes. |
 | `browser_address` | `str \| None` | Url for connecting to the browser |
@@ -304,7 +304,7 @@ console.log(result);
 
 ## update_browser_session
 
-Update a live browser session. Currently supports toggling generate_browser_profile, which is read when the session ends to decide whether to save its browser profile.
+Update a live browser session. Currently supports toggling generate_browser_profile, which is read when the session ends to decide whether to save its browser profile. A session hosted by an external browser provider fixes it at creation and returns 409.
 
 <CodeGroup>
 ```python Python
@@ -329,7 +329,7 @@ TypeScript: `browserSessionId`
 </ParamField>
 
 <ParamField path={"generate_browser_profile"} type={"bool"} required>
-Enable or disable saving this session's browser profile when it ends. Can be toggled while the session is still alive; the value is read at session teardown.
+Enable or disable saving this session's browser profile when it ends. Can be toggled while the session is still alive, except on a session hosted by an external browser provider, where it is fixed when the session is created (409); the value is read at session teardown.
 </ParamField>
 
 **Returns** `BrowserSessionResponse` · TypeScript `Promise<BrowserSessionResponse>`
@@ -341,7 +341,7 @@ Enable or disable saving this session's browser profile when it ends. Can be tog
 | `browser_session_id` | `str` | Unique identifier for the browser session. browser_session_id starts with `pbs_`. |
 | `organization_id` | `str` | ID of the organization that owns this session |
 | `status` | `str \| None` | Current status of the browser session |
-| `runnable_type` | `str \| None` | Type of the current runnable associated with this session (workflow, task etc) |
+| `runnable_type` | `str \| None` | Type of the current runnable associated with this session (workflow, task etc). `copilot_build_test_prestart` marks a browser Ember started before a test run. |
 | `runnable_id` | `str \| None` | ID of the current runnable |
 | `timeout` | `int \| None` | Timeout in minutes for the session. Timeout is applied after the session is started. Defaults to 60 minutes. |
 | `browser_address` | `str \| None` | Url for connecting to the browser |
@@ -433,7 +433,7 @@ Minutes to add to the session's current deadline. A session can be extended, one
 | `browser_session_id` | `str` | Unique identifier for the browser session. browser_session_id starts with `pbs_`. |
 | `organization_id` | `str` | ID of the organization that owns this session |
 | `status` | `str \| None` | Current status of the browser session |
-| `runnable_type` | `str \| None` | Type of the current runnable associated with this session (workflow, task etc) |
+| `runnable_type` | `str \| None` | Type of the current runnable associated with this session (workflow, task etc). `copilot_build_test_prestart` marks a browser Ember started before a test run. |
 | `runnable_id` | `str \| None` | ID of the current runnable |
 | `timeout` | `int \| None` | Timeout in minutes for the session. Timeout is applied after the session is started. Defaults to 60 minutes. |
 | `browser_address` | `str \| None` | Url for connecting to the browser |

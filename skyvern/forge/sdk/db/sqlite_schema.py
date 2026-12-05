@@ -2,7 +2,7 @@ from sqlalchemy import inspect, text
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
-from skyvern.forge.sdk.db.models import Base, TOTPCodeModel
+from skyvern.forge.sdk.db.models import Base, OrganizationAuthTokenModel, TOTPCodeModel
 
 # Columns that migrations added to tables an older local SQLite database already has. create_all only
 # creates missing tables, so an upgraded install needs each of these added here.
@@ -20,9 +20,15 @@ _SQLITE_ADDED_COLUMNS: tuple[tuple[str, str, str], ...] = (
     ("artifacts", "download_filename", "VARCHAR"),
     ("totp_codes", "code_digest", "VARCHAR"),
     ("totp_codes", "fields_encrypted", "BOOLEAN"),
+    ("organization_inbound_emails", "fields_encrypted", "BOOLEAN"),
+    ("organization_inbound_emails", "links_ciphertext", "TEXT"),
     ("workflows", "requested_by", "VARCHAR"),
+    ("organization_auth_tokens", "expires_at", "DATETIME"),
+    ("organization_auth_tokens", "last_used_at", "DATETIME"),
+    ("organization_auth_tokens", "key_lookup_digest", "VARCHAR"),
 )
 _SQLITE_ADDED_TOTP_INDEXES = frozenset({"uq_totp_codes_strict_code_digest", "uq_totp_codes_strict_webhook_code_digest"})
+_SQLITE_ADDED_ORGANIZATION_AUTH_TOKEN_INDEXES = frozenset({"uq_organization_auth_tokens_key_lookup_digest"})
 
 
 def upgrade_sqlite_schema(connection: Connection) -> None:
@@ -35,6 +41,10 @@ def upgrade_sqlite_schema(connection: Connection) -> None:
     if "totp_codes" in tables:
         for index in TOTPCodeModel.__table__.indexes:
             if index.name in _SQLITE_ADDED_TOTP_INDEXES:
+                index.create(connection, checkfirst=True)
+    if "organization_auth_tokens" in tables:
+        for index in OrganizationAuthTokenModel.__table__.indexes:
+            if index.name in _SQLITE_ADDED_ORGANIZATION_AUTH_TOKEN_INDEXES:
                 index.create(connection, checkfirst=True)
     if "organizations" in tables:
         connection.execute(

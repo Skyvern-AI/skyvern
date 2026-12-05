@@ -458,9 +458,6 @@ async def test_do_session_create_cloud_enables_browser_profile_export() -> None:
     browser_mock = MagicMock()
     browser_mock.browser_session_id = "pbs_profile"
     skyvern.launch_cloud_browser = AsyncMock(return_value=browser_mock)
-    skyvern._client_wrapper.httpx_client.request = AsyncMock(
-        return_value=MagicMock(status_code=200, text="", json=lambda: {})
-    )
 
     browser, result = await do_session_create(
         skyvern,
@@ -470,59 +467,9 @@ async def test_do_session_create_cloud_enables_browser_profile_export() -> None:
 
     assert browser is browser_mock
     assert result.session_id == "pbs_profile"
-    skyvern._client_wrapper.httpx_client.request.assert_awaited_once_with(
-        "v1/browser_sessions/pbs_profile",
-        method="PATCH",
-        json={"generate_browser_profile": True},
-        headers={"content-type": "application/json"},
+    skyvern.launch_cloud_browser.assert_awaited_once_with(
+        timeout=30, proxy_location=None, generate_browser_profile=True
     )
-
-
-@pytest.mark.asyncio
-async def test_do_session_create_cloud_rolls_back_when_browser_profile_export_patch_fails() -> None:
-    skyvern = MagicMock()
-    browser_mock = MagicMock()
-    browser_mock.browser_session_id = "pbs_profile"
-    browser_mock.close = AsyncMock()
-    skyvern.launch_cloud_browser = AsyncMock(return_value=browser_mock)
-    skyvern.close_browser_session = AsyncMock()
-    skyvern._client_wrapper.httpx_client.request = AsyncMock(
-        return_value=MagicMock(status_code=500, text="patch failed", json=lambda: {"detail": "patch failed"})
-    )
-
-    with pytest.raises(RuntimeError, match="Failed to update browser session pbs_profile"):
-        await do_session_create(
-            skyvern,
-            timeout=30,
-            generate_browser_profile=True,
-        )
-
-    skyvern.close_browser_session.assert_awaited_once_with("pbs_profile")
-    browser_mock.close.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_do_session_create_preserves_patch_failure_when_rollback_fails() -> None:
-    skyvern = MagicMock()
-    browser_mock = MagicMock()
-    browser_mock.browser_session_id = "pbs_profile"
-    browser_mock.close = AsyncMock()
-    skyvern.launch_cloud_browser = AsyncMock(return_value=browser_mock)
-    skyvern.close_browser_session = AsyncMock(side_effect=RuntimeError("close failed"))
-    skyvern._client_wrapper.httpx_client.request = AsyncMock(
-        return_value=MagicMock(status_code=500, text="patch failed", json=lambda: {"detail": "patch failed"})
-    )
-
-    with pytest.raises(RuntimeError) as exc_info:
-        await do_session_create(
-            skyvern,
-            timeout=30,
-            generate_browser_profile=True,
-        )
-
-    assert "Failed to update browser session pbs_profile" in str(exc_info.value)
-    assert "close failed" in str(exc_info.value)
-    skyvern.close_browser_session.assert_awaited_once_with("pbs_profile")
 
 
 @pytest.mark.asyncio

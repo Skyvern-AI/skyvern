@@ -10,6 +10,7 @@ from skyvern.forge import app
 from skyvern.forge.agent_functions import AgentFunction
 from skyvern.forge.sdk.integrations.action_runners import ACTION_RUNNERS, ActionRunContext, ActionRunFailed
 from skyvern.forge.sdk.integrations.connected_accounts import connected_account_fields
+from skyvern.forge.sdk.settings_manager import SettingsManager
 from skyvern.forge.sdk.workflow.models import block as block_module
 from skyvern.forge.sdk.workflow.models.block import Block, FileUploadBlock, SendEmailBlock
 from skyvern.forge.sdk.workflow.models.email_inbox_block import EmailInboxBlock
@@ -122,6 +123,18 @@ def _run_context(monkeypatch: pytest.MonkeyPatch) -> None:
             False,
         ),
         (
+            "outlook",
+            "send_email",
+            {"recipients": ["a@example.invalid"], "subject": "private", "body": "private"},
+            SendEmailBlock,
+            "transport",
+            True,
+            False,
+            False,
+            False,
+            False,
+        ),
+        (
             "google_drive",
             "upload_files",
             {"google_drive_folder_id": "folder"},
@@ -145,6 +158,56 @@ def _run_context(monkeypatch: pytest.MonkeyPatch) -> None:
             True,
             True,
         ),
+        ("gmail", "archive_email", {}, EmailInboxBlock, "email_client", True, False, True, False, False),
+        ("gmail", "archive_email", {}, EmailInboxBlock, "email_client", True, False, True, True, False),
+        (
+            "gmail",
+            "archive_email",
+            {"credential_source": "nango"},
+            EmailInboxBlock,
+            "email_client",
+            True,
+            False,
+            True,
+            True,
+            False,
+        ),
+        (
+            "gmail",
+            "mark_email_read",
+            {"credential_source": "nango"},
+            EmailInboxBlock,
+            "email_client",
+            True,
+            False,
+            True,
+            True,
+            False,
+        ),
+        (
+            "gmail",
+            "label_email",
+            {"credential_source": "nango", "organize_label": "Later"},
+            EmailInboxBlock,
+            "email_client",
+            True,
+            False,
+            True,
+            True,
+            False,
+        ),
+        (
+            "gmail",
+            "move_email",
+            {"credential_source": "nango", "organize_label": "Later"},
+            EmailInboxBlock,
+            "email_client",
+            True,
+            False,
+            True,
+            True,
+            False,
+        ),
         ("outlook", "read_inbox", {}, EmailInboxBlock, "email_client", False, False, True, False, False),
         # The account is among the org's Nango connections: it runs as Nango.
         ("gmail", "read_inbox", {}, EmailInboxBlock, "email_client", False, False, True, True, False),
@@ -155,8 +218,15 @@ def _run_context(monkeypatch: pytest.MonkeyPatch) -> None:
         "sheets-read",
         "sheets-write",
         "gmail-send",
+        "outlook-send",
         "drive-upload",
         "drive-upload-nango-blocked",
+        "gmail-organize-native",
+        "gmail-organize-connected",
+        "gmail-legacy-archive",
+        "gmail-legacy-mark-read",
+        "gmail-legacy-label",
+        "gmail-legacy-move",
         "outlook-read",
         "gmail-read-nango",
         "gmail-read-lookup-failed",
@@ -175,6 +245,8 @@ async def test_an_action_runs_the_block_it_wraps_as_the_connected_account(
     nango: bool | None,
     runtime_blocked: bool,
 ) -> None:
+    if integration_id == "outlook" and action_id == "send_email":
+        monkeypatch.setattr(SettingsManager.get_settings(), "WORKFLOW_INTEGRATION_UPDATES_ENABLED", True)
     context = FakeWorkflowRunContext(values={"account": "goac_acct"})
 
     async def nango_connection_ids(organization_id: str, connection_ids: set[str]) -> set[str]:
@@ -206,6 +278,9 @@ async def test_an_action_runs_the_block_it_wraps_as_the_connected_account(
         inputs=inputs,
         ignore_workflow_system_prompt=True,
     )
+    if integration_id == "gmail" and inputs.get("credential_source") == "nango":
+        assert getattr(block.inner_block(nango=False), "credential_source", None) == "native"
+        assert block.inputs["credential_source"] == "nango"
 
     result = await block.execute("wr_test", "wrb_test", organization_id="o_test")
     if nango is None:
@@ -296,6 +371,8 @@ async def test_an_action_runs_the_block_it_wraps_as_the_connected_account(
     if pinned:
         assert getattr(inner, pinned) == integration_id
     assert (getattr(inner, "credential_source", None) == "nango") is nango
+    if action_id == "archive_email":
+        assert isinstance(inner, EmailInboxBlock) and inner.organize_action == "archive"
     # A failure output the wrapped block recorded must not be cleared by the outer block's wrapper.
     assert block._output_recorded_this_execution
     assert connected_account_fields(block.model_dump(), acting_only=True) == (("connection_id",) if acts else ())
@@ -312,6 +389,14 @@ async def test_an_action_runs_the_block_it_wraps_as_the_connected_account(
     ("values", "reason"),
     [
         ({"action_id": "nope"}, "Unknown integration action google_sheets.nope."),
+        (
+            {"integration_id": "gmail", "action_id": "archive_email", "inputs": {"credential_source": "native"}},
+            "Unknown input 'credential_source'",
+        ),
+        (
+            {"integration_id": "gmail", "action_id": "read_inbox", "inputs": {"credential_source": "nango"}},
+            "Unknown input 'credential_source'",
+        ),
         ({"inputs": {"spreadsheet_url": _SHEET_URL, "has_header_row": "private-value"}}, "Input 'has_header_row'"),
         ({"inputs": {"spreadsheet_url": _SHEET_URL, "tab": "Orders"}}, "Unknown input 'tab'"),
         ({"connection_id": None}, "Google Sheets: Read rows needs a connected account."),
@@ -345,6 +430,8 @@ async def test_an_action_runs_the_block_it_wraps_as_the_connected_account(
     ],
     ids=[
         "unknown-action",
+        "gmail-organize-invalid-legacy-source",
+        "gmail-read-legacy-source",
         "bad-input",
         "unknown-input",
         "no-account",

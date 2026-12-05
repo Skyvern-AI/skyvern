@@ -3,14 +3,41 @@ import hmac
 import json
 import time
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
+from enum import StrEnum
 from typing import Any, Union
 
 import jwt
-from jwt.exceptions import InvalidKeyError
+from jwt.exceptions import InvalidKeyError, PyJWTError
 
 from skyvern.config import settings
+
+API_KEY_LIFETIME = timedelta(days=365 * 2)
+_API_KEY_LOOKUP_DIGEST_CONTEXT = b"skyvern-api-key-lookup-v1\0"
+
+
+class ApiKeyGeneration(StrEnum):
+    legacy = "legacy"
+    v2 = "v2"
+
+
+def api_key_generation(payload: Mapping[str, object]) -> ApiKeyGeneration:
+    return ApiKeyGeneration.v2 if isinstance(payload.get("jti"), str) and payload["jti"] else ApiKeyGeneration.legacy
+
+
+def api_key_generation_from_token(token: str) -> ApiKeyGeneration | None:
+    try:
+        payload = jwt.decode(
+            token,
+            settings.SECRET_KEY,
+            algorithms=[settings.SIGNATURE_ALGORITHM],
+            options={"verify_exp": False},
+        )
+    except PyJWTError:
+        return None
+    return api_key_generation(payload)
 
 
 def _normalize_numbers(x: Any) -> Any:
@@ -57,6 +84,39 @@ def create_access_token(
         algorithm=settings.SIGNATURE_ALGORITHM,
     )
     return encoded_jwt
+
+
+def api_key_lookup_digest(api_key: str) -> str:
+    return hmac.new(
+        settings.SECRET_KEY.encode(),
+        _API_KEY_LOOKUP_DIGEST_CONTEXT + api_key.encode(),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def api_key_lifecycle(api_key: str) -> tuple[datetime, str] | None:
+    """Return persisted lifecycle fields for a signed v2 API key."""
+    try:
+        payload = jwt.decode(
+            api_key,
+            settings.SECRET_KEY,
+            algorithms=[settings.SIGNATURE_ALGORITHM],
+            options={"verify_exp": False},
+        )
+    except PyJWTError:
+        return None
+    expires_at = payload.get("exp")
+    if (
+        api_key_generation(payload) is not ApiKeyGeneration.v2
+        or isinstance(expires_at, bool)
+        or not isinstance(expires_at, (int, float))
+    ):
+        return None
+    try:
+        stored_expiry = datetime.fromtimestamp(expires_at, UTC).replace(tzinfo=None)
+    except (OverflowError, OSError, ValueError):
+        return None
+    return stored_expiry, api_key_lookup_digest(api_key)
 
 
 def generate_skyvern_signature(

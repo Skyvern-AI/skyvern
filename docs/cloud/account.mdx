@@ -148,6 +148,8 @@ Each person in an organization is an **Admin**, a **Member** or a **Billing Admi
 
 **Role-based access control is opt-in and needs the Enterprise plan.** Until an Admin turns it on, a Member can access most organization actions. Managing member roles and SFTP and Concord fax adapter configuration remain Admin-only either way, including configuration reads and writes. A Member can't grant themselves more access or switch role-based access control on.
 
+With it on, the member list and the **Permissions** tab use four roles: **Admin**, **Developer**, **Builder** and **Read-only**. A Member becomes a Builder and an Admin stays an Admin. A Billing Admin keeps billing access only, so the member list still shows **Billing Admin** for them and for a pending Billing Admin invitation. An Admin can change what Developer, Builder and Read-only may do on **Permissions**.
+
 Once an Admin enables it, each person's role decides what they can do and requests outside their role are refused with `403`. That covers event triggers, additional organization API keys, the 1Password connection, the [audit log](#audit-log) export and the rest of the organization's actions. On [Integrations](/cloud/integrations), a role without the grant sees a disabled **Admin required** button in place of the connect and configure buttons, and hovering it shows **Organization admin access is required for this action.** Elsewhere the control itself stays visible but disabled, with the same message on hover. That covers the trash icon and the bulk **Delete** button on Credentials, both cards on **Settings → Models**, and the fields and **Save** button on **Settings → Limits**. An Ember card that would delete credentials reads **Ask an Admin to delete this credential.** for one credential or **Ask an Admin to delete these credentials.** for several, and offers only **Cancel**. A role that may delete only the agents it created keeps the delete item in an agent's row menu, the **...** menu on the agent's page and the bulk **Actions** menu, but on someone else's agent the item is disabled and shows **You can only delete agents you created.** beneath it; select your own agents together with a teammate's and the bulk item adds **Deselect the others to delete the rest.** A role with no agent-delete grant reads **Your role cannot delete agents.** instead. While Skyvern is still checking your role, the control is disabled and the tooltip reads **Checking permissions…**.
 
 These limits also apply whether or not you enable role-based access control:
@@ -290,6 +292,8 @@ New accounts start with a 14-day free trial: 30,000 credits and Hobby plan limit
 
 One exception: if Settings → Billing says that you move to a plan on a date, we charge that plan on that date and it renews monthly. There you can switch plans, start your plan early, or cancel. Cancelling turns off that charge: you keep the trial until day 14 and are not charged. To undo the cancellation, choose Resume trial there any time before day 14.
 
+A prepaid card starts no trial. Your card is saved, and the card step says that prepaid cards can't start the free trial. Add a credit or debit card to start the trial, or choose **Subscribe now without a trial**.
+
 ### Plans
 
 | Plan | Price | Credits | Concurrent agents |
@@ -303,7 +307,7 @@ Trial credits don't reset and end with the trial. Click **Subscribe** on the Hob
 
 ### Extra credits and payment
 
-On a paid plan, **Buy Extra Credits** lets you top up with a one-time purchase (\$10, \$25, \$50, \$100 or a custom amount). Some plans also offer monthly add-on credit packs under **Add more credits**. Click **Manage Payment Methods** to update your card, see invoices and change billing details. During a trial, **Payment Method** shows your saved card and the same **Manage Payment Methods** button. To delete the card during or after a trial, open the **...** menu next to it and choose **Remove card**. The menu appears only when nothing is left to charge: you have no paid plan, Settings → Billing does not say that you move to a plan on a date, and no invoice is unpaid. If it does say that, choose **Cancel trial** there first; you keep the trial until day 14 and are not charged. Resuming a trial needs a card on file.
+On a paid plan, **Buy Extra Credits** lets you top up with a one-time purchase (\$10, \$25, \$50, \$100 or a custom amount). Each one-time purchase also gets its own invoice. Some plans also offer monthly add-on credit packs under **Add more credits**. Click **Manage Payment Methods** to update your card, see invoices and change billing details. During a trial, **Payment Method** shows your saved card and the same **Manage Payment Methods** button. To delete the card during or after a trial, open the **...** menu next to it and choose **Remove card**. The menu appears only when nothing is left to charge: you have no paid plan, Settings → Billing does not say that you move to a plan on a date, and no invoice is unpaid. If it does say that, choose **Cancel trial** there first; you keep the trial until day 14 and are not charged. Resuming a trial needs a card on file.
 
 ### Runs refused for credits
 
@@ -319,7 +323,7 @@ Skyvern checks credits before it starts a run and returns `402` if they don't co
 
 Go to **Settings → Members** to invite teammates by email and manage their roles. **Invite teammates** in the organization menu at the top of the sidebar opens the same page. Members share the organization's agents, runs, credentials, API key and credits.
 
-Pick a role when you invite someone, and change it later from the member list: **Admin**, **Member** or **Billing Admin**. [Roles](#roles) explains what each one can do.
+Pick a role when you invite someone, and change it later from the member list: **Admin**, **Member** or **Billing Admin**. [Roles](#roles) explains what each one can do. With role-based access control on, the invite dialog also offers **Read-only**. That invitee holds Read-only from their first sign-in instead of the Builder access a **Member** invite gives, and their pending row reads **Read-only**.
 
 <img src="/images/cloud/cloud-settings-members.png" alt="Settings, Members page showing No organization yet and the Create organization button" />
 
@@ -382,7 +386,7 @@ Use a signed-in session, a role granted `audit.export`, or your organization API
 - `GET /v1/audit-events/export` exports changes.
 - `GET /v1/audit-events/runs/export` exports runs.
 
-Both return JSON by default, or CSV with `format=csv`, newest first. The default window is the last 90 days. Both endpoints clamp an earlier `since` to the 90-day cutoff; a range entirely before it returns no rows. Change events are purged after 90 days, so export them before they age out. Set timezone-aware `since` and `until` to filter by time; the changes endpoint also accepts `actor_user_id`, `action` and `resource_type`.
+Both return JSON by default, or CSV with `format=csv`, newest first. The default window is the last 90 days. Both endpoints clamp an earlier `since` to the 90-day cutoff; a range entirely before it returns no rows. Change events are purged after 90 days, so export them before they age out. Set timezone-aware `since` and `until` to filter by time; the changes endpoint also accepts `actor_user_id`, `action` and `resource_type`. In the runs export, a run started by Ember reads `Ember` in the CSV `created_by` column; JSON keeps the stored `copilot` value.
 
 Pages default to 100 rows and contain at most 500 (`limit`). For the next page, pass the JSON `next` value or CSV `X-Next-Cursor` header as `cursor`. Keep the same filters and time bounds while paging.
 

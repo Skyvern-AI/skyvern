@@ -313,15 +313,14 @@ async def test_validate_org_auth_token_matches_by_decrypting_each_row(sqlite_eng
     legacy_ciphertext = "Y2DD0pw4mlwHHSyFjNP6GA=="
     async with session_factory() as session:
         session.add(OrganizationModel(organization_id="o_keys", organization_name="Keys Org"))
-        session.add(
-            OrganizationAuthTokenModel(
-                organization_id="o_keys",
-                token_type=OrganizationAuthTokenType.api,
-                token="",
-                encrypted_token=legacy_ciphertext,
-                encrypted_method=EncryptMethod.AES.value,
-            )
+        legacy_key = OrganizationAuthTokenModel(
+            organization_id="o_keys",
+            token_type=OrganizationAuthTokenType.api,
+            token="",
+            encrypted_token=legacy_ciphertext,
+            encrypted_method=EncryptMethod.AES.value,
         )
+        session.add(legacy_key)
         session.add(
             OrganizationAuthTokenModel(
                 organization_id="o_keys",
@@ -348,6 +347,18 @@ async def test_validate_org_auth_token_matches_by_decrypting_each_row(sqlite_eng
         "o_keys", OrganizationAuthTokenType.api, "revoked-plaintext-key", valid=None
     )
     assert revoked is not None and revoked.valid is False
+
+    async with session_factory() as session:
+        stored_legacy_key = await session.get(OrganizationAuthTokenModel, legacy_key.id)
+        stored_gcm_key = await session.get(OrganizationAuthTokenModel, gcm_key.id)
+        assert stored_legacy_key is not None and stored_gcm_key is not None
+        stored_legacy_key.valid = False
+        stored_gcm_key.expires_at = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(seconds=1)
+        await session.commit()
+
+    assert await repo.get_valid_org_auth_token("o_keys", OrganizationAuthTokenType.api) is None
+    signer = await repo.get_webhook_signing_api_key("o_keys")
+    assert signer is not None and (signer.id, signer.token) == (gcm_key.id, "key-on-gcm")
 
 
 @pytest.mark.asyncio

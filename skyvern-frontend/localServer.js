@@ -17,6 +17,9 @@ const UI_SESSION_NOT_CONFIGURED = "not_configured";
 const UI_SESSION_UPSTREAM_UNREACHABLE = "upstream_unreachable";
 const UI_SESSION_UPSTREAM_REJECTED = "upstream_rejected";
 const UI_SESSION_UPSTREAM_INVALID = "upstream_invalid_response";
+const UI_SESSION_SIGN_IN_REQUIRED = "sign_in_required";
+const UI_SESSION_SIGN_IN_UNAVAILABLE = "sign_in_unavailable";
+const UI_SESSION_OIDC_AUTHORIZATION_HEADER = "x-skyvern-oidc-authorization";
 
 // Reaches the browser, so it names the variable to change but never the upstream address.
 const UI_SESSION_FAILURE_DETAIL = {
@@ -28,6 +31,9 @@ const UI_SESSION_FAILURE_DETAIL = {
     "The Skyvern API rejected the UI server's organization API key. Check that SKYVERN_API_KEY on the UI server matches a valid key for this deployment.",
   [UI_SESSION_UPSTREAM_INVALID]:
     "The Skyvern API returned an unexpected response to the session-token request. Check that SKYVERN_API_BASE_URL points at the Skyvern API and not at a proxy or the UI itself.",
+  [UI_SESSION_SIGN_IN_REQUIRED]: "Sign in before starting a UI session.",
+  [UI_SESSION_SIGN_IN_UNAVAILABLE]:
+    "Could not verify your sign-in. Retry shortly.",
 };
 
 function resolveOrganizationApiKey(env = process.env) {
@@ -258,6 +264,14 @@ function isUiSessionResponse(value) {
   );
 }
 
+function getBearerAuthorization(request) {
+  const authorization =
+    request.headers[UI_SESSION_OIDC_AUTHORIZATION_HEADER]?.trim();
+  return authorization && /^bearer\s+\S/i.test(authorization)
+    ? authorization
+    : null;
+}
+
 function mintFailure(reason) {
   const error = new Error(reason);
   error.reason = reason;
@@ -271,6 +285,7 @@ function createUiSessionHandler({
   logger = console,
   requestTimeoutMs = UI_SESSION_REQUEST_TIMEOUT_MS,
   nonceManager = createUiSessionNonceManager(organizationApiKey),
+  requireSignIn = false,
 } = {}) {
   let cachedUiSession = null;
   const loggedMintFailures = new Set();
@@ -290,7 +305,7 @@ function createUiSessionHandler({
     );
   };
 
-  const mintUiSession = async () => {
+  const mintUiSession = async (authorization) => {
     const abortController = new AbortController();
     const timeoutId = setTimeout(
       () => abortController.abort(),
@@ -306,12 +321,19 @@ function createUiSessionHandler({
             headers: {
               accept: "application/json",
               "x-api-key": organizationApiKey,
+              ...(authorization ? { authorization } : {}),
             },
             signal: abortController.signal,
           },
         );
       } catch {
         throw mintFailure(UI_SESSION_UPSTREAM_UNREACHABLE);
+      }
+      if (authorization && upstream.status === 401) {
+        throw mintFailure(UI_SESSION_SIGN_IN_REQUIRED);
+      }
+      if (authorization && upstream.status === 503) {
+        throw mintFailure(UI_SESSION_SIGN_IN_UNAVAILABLE);
       }
       if (!upstream.ok) {
         throw mintFailure(UI_SESSION_UPSTREAM_REJECTED);
@@ -370,6 +392,18 @@ function createUiSessionHandler({
     }
     const bypassCache =
       request.headers["x-skyvern-ui-session-refresh"] === "auth-failure";
+    // The nonce only proves a same-origin page load. With OIDC on, every mint must carry proof
+    // that the API can verify, and the shared cache is never used.
+    const authorization = requireSignIn
+      ? getBearerAuthorization(request)
+      : null;
+    if (requireSignIn && !authorization) {
+      sendJson(response, 401, {
+        detail: UI_SESSION_FAILURE_DETAIL[UI_SESSION_SIGN_IN_REQUIRED],
+        reason: UI_SESSION_SIGN_IN_REQUIRED,
+      });
+      return;
+    }
     if (!organizationApiKey) {
       sendJson(response, 503, {
         detail: UI_SESSION_FAILURE_DETAIL[UI_SESSION_NOT_CONFIGURED],
@@ -379,11 +413,31 @@ function createUiSessionHandler({
     }
 
     try {
-      sendJson(response, 200, await getUiSession(bypassCache));
+      sendJson(
+        response,
+        200,
+        authorization
+          ? await mintUiSession(authorization)
+          : await getUiSession(bypassCache),
+      );
     } catch (error) {
       const reason = UI_SESSION_FAILURE_DETAIL[error?.reason]
         ? error.reason
         : UI_SESSION_UPSTREAM_INVALID;
+      if (reason === UI_SESSION_SIGN_IN_REQUIRED) {
+        sendJson(response, 401, {
+          detail: UI_SESSION_FAILURE_DETAIL[reason],
+          reason,
+        });
+        return;
+      }
+      if (reason === UI_SESSION_SIGN_IN_UNAVAILABLE) {
+        sendJson(response, 503, {
+          detail: UI_SESSION_FAILURE_DETAIL[reason],
+          reason,
+        });
+        return;
+      }
       logMintFailureOnce(reason);
       sendJson(response, 502, {
         detail: UI_SESSION_FAILURE_DETAIL[reason],
@@ -411,6 +465,7 @@ function createLocalServer({
     logger,
     requestTimeoutMs,
     nonceManager,
+    requireSignIn: Boolean(oidcConfig.issuer_url),
   });
   const serveOidcRuntimeConfig = createRuntimeConfigHandler(oidcConfig);
   const servePostHogRuntimeConfig = createRuntimeConfigHandler(postHogConfig);

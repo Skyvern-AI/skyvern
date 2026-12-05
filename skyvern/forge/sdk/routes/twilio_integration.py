@@ -1,6 +1,6 @@
 import asyncio
 import secrets
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Collection
 from contextlib import asynccontextmanager
 from typing import Annotated, Any
 
@@ -13,7 +13,7 @@ from skyvern.forge.agent_functions import record_request_audit_event
 from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType
 from skyvern.forge.sdk.db.repositories.sms import SMSLifecycleLockTimeout
 from skyvern.forge.sdk.encrypt.base import DEFAULT_ENCRYPT_METHOD
-from skyvern.forge.sdk.routes.sms_inbound import SMS_SIGNING_URL_UNAVAILABLE
+from skyvern.forge.sdk.routes.sms_inbound import INBOUND_SMS_TOKEN_HEADER, SMS_SIGNING_URL_UNAVAILABLE
 from skyvern.forge.sdk.schemas.organizations import (
     CreateTwilioCredentialRequest,
     Organization,
@@ -39,6 +39,7 @@ from skyvern.forge.sdk.services.twilio_service import (
     TwilioApiError,
     build_client_from_credential,
     build_inbound_sms_url,
+    build_inbound_sms_urls,
 )
 from skyvern.forge.sdk.settings_manager import SettingsManager
 from skyvern.forge.sdk.workflow.secret_encryption import decrypt_secret_field_value, is_encrypted_secret
@@ -130,10 +131,10 @@ def _routing_is_ours(
     current_sms_url: str | None,
     current_sms_method: str | None,
     current_sms_application_sid: str | None,
-    inbound_url: str,
+    inbound_urls: Collection[str],
 ) -> bool:
     return (
-        current_sms_url == inbound_url
+        current_sms_url in inbound_urls
         and (current_sms_method is None or current_sms_method.upper() == "POST")
         and not current_sms_application_sid
     )
@@ -156,8 +157,21 @@ def _require_sms_base_url() -> None:
         raise HTTPException(status_code=503, detail=SMS_SIGNING_URL_UNAVAILABLE)
 
 
-def _inbound_url(sms_config_id: str, webhook_secret: str) -> str:
-    return build_inbound_sms_url(settings.SKYVERN_BASE_URL, sms_config_id, webhook_secret)
+def _inbound_url(sms_config_id: str) -> str:
+    return build_inbound_sms_url(settings.SKYVERN_BASE_URL, sms_config_id)
+
+
+def _inbound_urls(sms_config_id: str, webhook_secret: str) -> tuple[str, str]:
+    return build_inbound_sms_urls(settings.SKYVERN_BASE_URL, sms_config_id, webhook_secret)
+
+
+def _sms_config_created(config: SMSConfig, webhook_secret: str) -> SMSConfigCreated:
+    return SMSConfigCreated(
+        **config.model_dump(),
+        inbound_url=_inbound_url(config.sms_config_id),
+        inbound_token=webhook_secret,
+        inbound_token_header=INBOUND_SMS_TOKEN_HEADER,
+    )
 
 
 async def _load_sms_capable_provider_number(
@@ -457,7 +471,8 @@ async def _enable_twilio_phone_number_locked(
                 connected_config[0].sms_config_id,
             )
         config, webhook_secret = connected_config
-        inbound_url = _inbound_url(config.sms_config_id, webhook_secret)
+        inbound_url = _inbound_url(config.sms_config_id)
+        inbound_urls = _inbound_urls(config.sms_config_id, webhook_secret)
         current_sms_url = _current_sms_url(provider_number)
         current_sms_method = _current_sms_method(provider_number)
         current_sms_application_sid = _current_sms_application_sid(provider_number)
@@ -465,10 +480,10 @@ async def _enable_twilio_phone_number_locked(
             current_sms_url=current_sms_url,
             current_sms_method=current_sms_method,
             current_sms_application_sid=current_sms_application_sid,
-            inbound_url=inbound_url,
+            inbound_urls=inbound_urls,
         )
         takeover_required = (
-            bool(current_sms_url and current_sms_url != inbound_url)
+            bool(current_sms_url and current_sms_url not in inbound_urls)
             or bool(current_sms_method and current_sms_method.upper() != "POST")
             or bool(current_sms_application_sid)
         )
@@ -788,21 +803,21 @@ async def list_twilio_phone_numbers(
     registry_by_number = {normalize_phone_identifier(number.phone_number): number for number in registry_numbers}
     connected_config = await app.DATABASE.sms.get_connected_sms_config(current_org.organization_id)
     connected_config_id: str | None = None
-    connected_inbound_url: str | None = None
+    connected_inbound_urls: tuple[str, str] | None = None
     if connected_config is not None:
         config, webhook_secret = connected_config
         connected_config_id = config.sms_config_id
-        connected_inbound_url = _inbound_url(config.sms_config_id, webhook_secret)
+        connected_inbound_urls = _inbound_urls(config.sms_config_id, webhook_secret)
     result: list[TwilioPhoneNumberInfo] = []
     for provider_number in provider_numbers:
         phone_number = normalize_phone_identifier(str(provider_number.get("phone_number") or ""))
         registered = registry_by_number.get(phone_number)
         current_sms_url = _current_sms_url(provider_number)
-        routing_is_ours = connected_inbound_url is not None and _routing_is_ours(
+        routing_is_ours = connected_inbound_urls is not None and _routing_is_ours(
             current_sms_url=current_sms_url,
             current_sms_method=_current_sms_method(provider_number),
             current_sms_application_sid=_current_sms_application_sid(provider_number),
-            inbound_url=connected_inbound_url,
+            inbound_urls=connected_inbound_urls,
         )
         result.append(
             TwilioPhoneNumberInfo(
@@ -906,12 +921,11 @@ async def _disable_twilio_phone_number_locked(
                 )
                 if config_with_secret is not None:
                     config, webhook_secret = config_with_secret
-                    inbound_url = _inbound_url(config.sms_config_id, webhook_secret)
                     if _routing_is_ours(
                         current_sms_url=_current_sms_url(provider_number),
                         current_sms_method=_current_sms_method(provider_number),
                         current_sms_application_sid=_current_sms_application_sid(provider_number),
-                        inbound_url=inbound_url,
+                        inbound_urls=_inbound_urls(config.sms_config_id, webhook_secret),
                     ):
                         prior_url = _current_sms_url(provider_number)
                         prior_method = _current_sms_method(provider_number)
@@ -997,10 +1011,45 @@ async def create_sms_config(
             "twilio_sms_config",
             config.sms_config_id,
         )
-        return SMSConfigCreated(
-            **config.model_dump(),
-            inbound_url=_inbound_url(config.sms_config_id, webhook_secret),
+        return _sms_config_created(config, webhook_secret)
+
+
+@twilio_integration_router.post(
+    "/sms-configs/{sms_config_id}/rotate-token",
+    response_model=SMSConfigCreated,
+    include_in_schema=False,
+)
+async def rotate_sms_config_token(
+    sms_config_id: str,
+    current_org: Annotated[Organization, Depends(org_auth_service.get_current_org_for_credential_routes)],
+    _request_authorization: None = Depends(require_request_actions(frozenset({"vault_provider.update"}))),
+) -> SMSConfigCreated:
+    _require_twilio_sms_enabled()
+    _require_sms_base_url()
+    organization_id = current_org.organization_id
+    async with _organization_sms_lifecycle_lock(organization_id):
+        existing = await app.DATABASE.sms.get_sms_config(sms_config_id, organization_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail="SMS config not found")
+        if existing.mode != "manual":
+            # A provider-signed config's secret is still part of the URL its numbers sign.
+            raise HTTPException(status_code=400, detail="SMS config is not manual")
+        webhook_secret = secrets.token_urlsafe(32)
+        config = await app.DATABASE.sms.rotate_manual_sms_config_secret(
+            sms_config_id=sms_config_id,
+            organization_id=organization_id,
+            webhook_secret=webhook_secret,
         )
+        if config is None:
+            raise HTTPException(status_code=404, detail="SMS config not found")
+        await record_request_audit_event(
+            organization_id,
+            "twilio.update",
+            "twilio_sms_config",
+            config.sms_config_id,
+            changed_fields=("webhook_secret",),
+        )
+        return _sms_config_created(config, webhook_secret)
 
 
 @twilio_integration_router.get("/sms-configs", response_model=list[SMSConfig], include_in_schema=False)

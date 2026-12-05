@@ -59,6 +59,16 @@ describe("summarizeBlockChanges", () => {
         [block("a"), block("b", { block_type: "for_loop" })],
       ),
     ).toEqual([`Added for loop block "b"`]);
+    const email = block("mail", {
+      block_type: "send_email",
+      transport: "gmail",
+    });
+    expect(summarizeBlockChanges([], [email])).toEqual([
+      `Added send email block "mail"`,
+    ]);
+    expect(summarizeBlockChanges([], [email], true)).toEqual([
+      `Added Gmail: Send email block "mail"`,
+    ]);
   });
 
   it("detects a removed block", () => {
@@ -74,6 +84,22 @@ describe("summarizeBlockChanges", () => {
         [block("a", { url: "https://y" })],
       ),
     ).toEqual([`Edited block "a"`]);
+    const gmail = block("mail", {
+      block_type: "send_email",
+      transport: "gmail",
+      body: "old",
+    });
+    const edited = block("mail", {
+      block_type: "send_email",
+      transport: "gmail",
+      body: "new",
+    });
+    expect(summarizeBlockChanges([gmail], [edited], true)).toEqual([
+      `Edited Gmail: Send email block "mail"`,
+    ]);
+    expect(summarizeBlockChanges([gmail], [], true)).toEqual([
+      `Removed Gmail: Send email block "mail"`,
+    ]);
   });
 
   it("detects a pure rename (same content, new label)", () => {

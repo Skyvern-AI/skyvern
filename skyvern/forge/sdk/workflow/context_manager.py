@@ -105,6 +105,7 @@ from skyvern.forge.sdk.workflow.models.parameter import (
     Parameter,
     ParameterType,
     WorkflowParameter,
+    WorkflowParameterSensitivity,
     WorkflowParameterType,
 )
 from skyvern.forge.sdk.workflow.page_derived_templates import RootClass, classify_roots
@@ -112,6 +113,7 @@ from skyvern.forge.sdk.workflow.response_value_caps import is_non_completed_enve
 from skyvern.schemas.emails import EmailTransport
 from skyvern.schemas.workflows import BlockStatus, BlockType
 from skyvern.utils.phone_validation import looks_like_phone_identifier, normalize_identifier
+from skyvern.utils.redacted_input_values import MAX_REDACTED_VALUES_PER_RUN, redacted_value_leaves
 from skyvern.utils.secret_redaction import (
     MIN_NUMERIC_SECRET_LENGTH,
     MIN_UNANCHORED_SECRET_LENGTH,
@@ -222,7 +224,7 @@ def _platform_email_parameter_usage(
                 return "denied"
         excluded_fields = {"loop_blocks"}
         if isinstance(block, SendEmailBlock):
-            if block.transport == EmailTransport.GMAIL or block.has_custom_smtp():
+            if block.transport in (EmailTransport.GMAIL, EmailTransport.OUTLOOK) or block.has_custom_smtp():
                 excluded_fields.update(PLATFORM_SMTP_AWS_KEYS)
             else:
                 for field, smtp_parameter in _platform_smtp_bindings(block, definition.parameters).items():
@@ -693,6 +695,7 @@ class WorkflowRunContext:
 
         workflow_run_context.organization_id = organization.organization_id
 
+        redacted_values: set[str] = set()
         for parameter, run_parameter in workflow_parameter_tuples:
             # The read path returns SCRUBBED_VALUE unconverted for display; execution must still reject it by type.
             if run_parameter.value == SCRUBBED_VALUE:
@@ -710,6 +713,20 @@ class WorkflowRunContext:
 
             workflow_run_context.parameters[parameter.key] = parameter
             workflow_run_context.values[parameter.key] = run_parameter.value
+            if parameter.sensitivity == WorkflowParameterSensitivity.REDACTED:
+                redacted_values.update(redacted_value_leaves(run_parameter.value))
+
+        redacted_values.discard(SCRUBBED_VALUE)
+        if len(redacted_values) > MAX_REDACTED_VALUES_PER_RUN:
+            LOG.warning(
+                "Run has more redacted input values than the scrub matches; keeping the longest",
+                workflow_run_id=workflow_run_id,
+                value_count=len(redacted_values),
+                kept=MAX_REDACTED_VALUES_PER_RUN,
+            )
+        workflow_run_context.redacted_values = frozenset(
+            sorted(redacted_values, key=lambda value: (-len(value), value))[:MAX_REDACTED_VALUES_PER_RUN]
+        )
 
         # An at-will credential (credential_id type, no default) that was not provided has
         # no run-parameter row (the value column is NOT NULL), so backfill it as explicit
@@ -838,6 +855,8 @@ class WorkflowRunContext:
         self.parameters: dict[str, PARAMETER_TYPE] = {}
         self.values: dict[str, Any] = {}
         self.secrets: dict[str, Any] = {}
+        # Values of inputs marked redacted. Kept apart from secrets, which are also hidden from the model.
+        self.redacted_values: frozenset[str] = frozenset()
         self._platform_smtp_secret_ids: dict[str, str] = {}
         self._bitwarden_email: str | None = None
         self._bitwarden_resolved_collection_id: str | None = None
@@ -1490,7 +1509,7 @@ class WorkflowRunContext:
 
             if (
                 not isinstance(block, SendEmailBlock)
-                or block.transport == EmailTransport.GMAIL
+                or block.transport in (EmailTransport.GMAIL, EmailTransport.OUTLOOK)
                 or block.has_custom_smtp()
                 or not isinstance(value, str)
                 or self._platform_smtp_secret_ids.get(value) != parameter.aws_key
@@ -2112,7 +2131,7 @@ class WorkflowRunContext:
         for block in blocks:
             data = block.model_dump(mode="json", exclude={"loop_blocks"})
             if isinstance(block, SendEmailBlock):
-                if block.transport == EmailTransport.GMAIL or block.has_custom_smtp():
+                if block.transport in (EmailTransport.GMAIL, EmailTransport.OUTLOOK) or block.has_custom_smtp():
                     for field in PLATFORM_SMTP_AWS_KEYS:
                         data.pop(field, None)
                 else:
@@ -3269,6 +3288,7 @@ class RetiredRedactionInputs:
     mask_secrets: bool
     secrets: dict[str, Any]
     runtime_otp_values: frozenset[str]
+    redacted_values: frozenset[str]
 
 
 # Work the run started can still write artifacts after its context is removed (a background model call is
@@ -3341,6 +3361,7 @@ class WorkflowContextManager:
         if workflow is not None:
             from skyvern.forge.sdk.integrations.catalog import DRIVE_READ_ACTION_IDS
             from skyvern.forge.sdk.workflow.models.block import get_all_blocks
+            from skyvern.forge.sdk.workflow.models.email_inbox_block import EmailInboxBlock
             from skyvern.forge.sdk.workflow.models.integration_action_block import (
                 IntegrationActionBlock,
                 nango_account_ids,
@@ -3355,7 +3376,10 @@ class WorkflowContextManager:
                 block.label
                 for block in all_blocks
                 if block.block_type in (BlockType.EMAIL_INBOX, BlockType.SEND_EMAIL)
-                and block.credential_source == "nango"
+                and (
+                    block.credential_source == "nango"
+                    or (isinstance(block, EmailInboxBlock) and block.organize_action is not None)
+                )
             ]
             powerbi_block_labels += [
                 block.label
@@ -3439,6 +3463,7 @@ class WorkflowContextManager:
             mask_secrets=context.mask_secrets,
             secrets=dict(context.secrets),
             runtime_otp_values=frozenset(context.runtime_otp_values),
+            redacted_values=context.redacted_values,
         )
         store = self._retired_redaction
         with store.lock:
@@ -3521,6 +3546,11 @@ class WorkflowContextManager:
             secret_values -= runtime_otp_values
             secret_values -= set(totp_values)
         return secret_values | task_secret_values
+
+    def redacted_values_for_run(self, workflow_run_id: str | None) -> frozenset[str]:
+        """Values of the run's inputs marked redacted, for the stored-text and log scrubs only."""
+        context = self.redaction_inputs_for_run(workflow_run_id)
+        return context.redacted_values if context is not None else frozenset()
 
     def get_one_time_codes_for_run(self, workflow_run_id: str | None) -> set[str]:
         current_context = skyvern_context.current()

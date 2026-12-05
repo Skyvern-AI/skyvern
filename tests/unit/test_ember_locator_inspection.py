@@ -445,6 +445,7 @@ def _terminal_credential_run_ctx(parameters: dict[str, Any] | None = None) -> Em
     clear_session_scrub_values("pbs_run")
     ctx.last_run_blocks_browser_session_id = "pbs_run"
     ctx.last_run_blocks_workflow_run_id = "wr_credential"
+    ctx.last_run_browser_workflow_run_id = "wr_credential"
     ctx.origin_run_redaction_registry = OriginRunRedactionRegistry(
         workflow_run_id="wr_credential",
         parameters=parameters or {"totp": RUN_OTP},
@@ -506,6 +507,7 @@ async def test_a_locator_read_issued_during_a_secret_run_waits_and_scrubs_what_t
     clear_session_scrub_values("pbs_run")
     ctx.last_run_blocks_browser_session_id = "pbs_run"
     ctx.last_run_blocks_workflow_run_id = "wr_credential"
+    ctx.last_run_browser_workflow_run_id = "wr_credential"
     _bind_authenticator_page(monkeypatch)
     run_lock = browser_session_lock(ctx, session_id="pbs_run")
     await run_lock.acquire()
@@ -534,6 +536,7 @@ async def test_a_locator_read_is_withheld_while_the_run_still_owes_its_secrets(
     clear_session_scrub_values("pbs_run")
     ctx.last_run_blocks_browser_session_id = "pbs_run"
     ctx.last_run_blocks_workflow_run_id = "wr_credential"
+    ctx.last_run_browser_workflow_run_id = "wr_credential"
     _bind_authenticator_page(monkeypatch)
     owed = OriginRunRedactionRegistry(
         "wr_credential",

@@ -260,6 +260,7 @@ def test_workflow_status_summary_shrinks_simple_payload() -> None:
             "order_id": "ord_123",
         },
         "run_with": "code",
+        "copilot_session_id": "wcc_simple",
     }
 
     full_payload = workflow_tools._serialize_run_full(simple_run)
@@ -268,6 +269,8 @@ def test_workflow_status_summary_shrinks_simple_payload() -> None:
     assert len(json.dumps(full_payload)) > 1_500
     assert len(json.dumps(summary_payload)) < 800
     assert summary_payload["output_summary"]["scalar_preview"] == {"result": "success", "order_id": "ord_123"}
+    # The run dict carries only the old key, as an older self-hosted API returns it.
+    assert summary_payload["ember_session_id"] == summary_payload["copilot_session_id"] == "wcc_simple"
 
 
 def _block_error(block_id: str, code: str = "user_code_error") -> dict[str, object]:

@@ -13,10 +13,13 @@ import structlog
 
 from skyvern.forge.sdk.ember.ask_user import (
     ACCOUNT_GROUP_CANCEL_TOOL_NAME,
+    ACCOUNT_GROUP_HOLD_TOOL_NAME,
+    ACCOUNT_GROUP_RESUME_TOOL_NAME,
     ACCOUNT_GROUP_STATUS_TOOL_NAME,
     ACCOUNT_GROUP_SUBMIT_TOOL_NAME,
     CREDENTIAL_DELETE_TOOL_NAME,
     INPUT_GROUP_TOOL_NAME,
+    RUN_GROUP_CHECK_BACK_TOOL_NAME,
     RUN_GROUP_RESULTS_TOOL_NAME,
     SINGLE_RUN_TOOL_NAME,
 )
@@ -38,7 +41,12 @@ from skyvern.forge.sdk.schemas.workflow_runs import WorkflowRunBlock
 
 if TYPE_CHECKING:
     from skyvern.forge.sdk.core.event_source_stream import EventSourceStream
-    from skyvern.forge.sdk.ember.context import NarrativeActivityEntry, NarrativeScreenshot, NarrativeWorkPlan
+    from skyvern.forge.sdk.ember.context import (
+        NarrativeActivityEntry,
+        NarrativeScreenshot,
+        NarrativeSkillUse,
+        NarrativeWorkPlan,
+    )
 
 LOG = structlog.get_logger()
 MIN_BLOCK_STATUS_POLL_GAP_SECONDS = 1.0
@@ -128,6 +136,9 @@ _TOOL_ACTIVITY_DISPLAY_LABELS = {
     ACCOUNT_GROUP_STATUS_TOOL_NAME: "Checking the group runs",
     RUN_GROUP_RESULTS_TOOL_NAME: "Reading the group results",
     ACCOUNT_GROUP_CANCEL_TOOL_NAME: "Reviewing a cancel with you",
+    ACCOUNT_GROUP_HOLD_TOOL_NAME: "Holding the group runs",
+    ACCOUNT_GROUP_RESUME_TOOL_NAME: "Reviewing a resume with you",
+    RUN_GROUP_CHECK_BACK_TOOL_NAME: "Setting a check-back",
     CREDENTIAL_DELETE_TOOL_NAME: "Reviewing a credential deletion with you",
     "set_work_plan": "Updating its plan",
 }
@@ -251,12 +262,22 @@ class NarratorState:
     emitted_progress_texts: set[str] = field(default_factory=set)
     last_tool_call_id: str | None = None
     work_plan: NarrativeWorkPlan | None = None
+    skill_use: list[NarrativeSkillUse] = field(default_factory=list)
     screenshots: list[NarrativeScreenshot] = field(default_factory=list)
 
     def activity_bucket(self) -> ActivityBucket:
         if self.running_block_id is not None:
             return {"kind": "block", "workflow_run_block_id": self.running_block_id}
         return {"kind": "design"}
+
+    def record_skill_use(self, entry: NarrativeSkillUse) -> bool:
+        # A repeat load of the same skill adds nothing, so a model reloading in a loop cannot grow the payload.
+        if entry["kind"] == "load" and any(
+            used["kind"] == "load" and used["name"] == entry["name"] for used in self.skill_use
+        ):
+            return False
+        self.skill_use.append(entry)
+        return True
 
     def record_activity(self, entry: NarrativeActivityEntry | None) -> None:
         if entry is None:

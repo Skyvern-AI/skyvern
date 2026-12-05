@@ -10,7 +10,7 @@ import structlog
 from sqlalchemy import ColumnElement, and_, delete, func, inspect, or_, select, tuple_, update
 from sqlalchemy.exc import IntegrityError
 
-from skyvern.errors.errors import is_anti_bot_system_error
+from skyvern.errors.errors import TARGET_SITE_ERROR_CODE, ErrorType, is_anti_bot_system_error
 from skyvern.forge.failure_classifier import (
     DIAGNOSABLE_FAILURE_STATUSES,
     HAR_ANTI_BOT_DIAGNOSTIC_REASON_CODE,
@@ -675,7 +675,7 @@ class TasksRepository(BaseRepository):
         if status is not None:
             values.update(_step_status_values(status))
         if output is not None:
-            values["output"] = output.model_dump(exclude_none=True)
+            values["output"] = output.to_database_output()
         if is_last is not None:
             values["is_last"] = is_last
         if retry_index is not None:
@@ -720,7 +720,7 @@ class TasksRepository(BaseRepository):
         write_authority_for_run: Callable[[str], RunWriteAuthority | None] | None = None,
     ) -> None:
         """`update_step`'s status and output write without reading the row back, for a caller that has no use for it."""
-        values = {**_step_status_values(status), "output": output.model_dump(exclude_none=True)}
+        values = {**_step_status_values(status), "output": output.to_database_output()}
         if write_authority_for_run is not None:
             await self._write_step_outcome(task_id, step_id, organization_id, values, write_authority_for_run)
         else:
@@ -1122,8 +1122,10 @@ class TasksRepository(BaseRepository):
         task_id: str,
         organization_id: str,
         finished_at: datetime | None,
-        entry: dict[str, Any],
+        entry: dict[str, Any] | None = None,
         system_errors: Sequence[dict[str, Any]] = (),
+        *,
+        compose_failure_reason: Callable[[str | None], str] | None = None,
     ) -> Task | None:
         """Add a reporting-only failure_category entry and the system errors it supports to the failed execution that
         produced them; None when the task has since been reset, rerun or was never a failure, so a late cleanup cannot
@@ -1140,17 +1142,31 @@ class TasksRepository(BaseRepository):
             ).first()
             if task is None or task.status not in DIAGNOSABLE_FAILURE_STATUSES or task.finished_at != finished_at:
                 return None
+            if compose_failure_reason is not None and task.status not in (TaskStatus.failed, TaskStatus.terminated):
+                return None
             present = {(e.get("error_type"), e.get("error_code")) for e in task.errors or [] if isinstance(e, dict)}
             missing = [e for e in system_errors if (e["error_type"], e["error_code"]) not in present]
-            with_entry = has_classifier_primary(task.failure_category)
-            if not with_entry and not missing:
+            if entry is None or not has_classifier_primary(task.failure_category):
+                entry = None
+            if entry is None and not missing:
+                if compose_failure_reason is not None and system_errors:
+                    return convert_to_task(task, debug_enabled=self.debug_enabled)
                 return None
-            if with_entry:
+            if entry is not None:
                 task.failure_category = scrub_failure_category(
                     with_diagnostic_entry(task.failure_category, entry), task.workflow_run_id
                 )
             if missing:
                 task.errors = [*(task.errors or []), *scrub_run_errors(missing, task.workflow_run_id)]
+                if compose_failure_reason is not None:
+                    reason = compose_failure_reason(task.failure_reason)
+                    task.failure_reason = scrub_run_text(reason, task.workflow_run_id)
+            if compose_failure_reason is not None:
+                await session.flush()
+                await session.refresh(task)
+                snapshot = convert_to_task(task, debug_enabled=self.debug_enabled)
+                await session.commit()
+                return snapshot
             await session.commit()
             await session.refresh(task)
             return convert_to_task(task, debug_enabled=self.debug_enabled)
@@ -1257,6 +1273,18 @@ class TasksRepository(BaseRepository):
                 # that execution, not the rerun.
                 if any(is_anti_bot_system_error(error) for error in task.errors or []):
                     task.errors = [error for error in task.errors if not is_anti_bot_system_error(error)]
+                if task.errors:
+                    retained_errors = [
+                        error
+                        for error in task.errors
+                        if not (
+                            isinstance(error, dict)
+                            and error.get("error_type") == ErrorType.SYSTEM_DEFINED_ERROR
+                            and error.get("error_code") == TARGET_SITE_ERROR_CODE
+                        )
+                    ]
+                    if len(retained_errors) != len(task.errors):
+                        task.errors = retained_errors
                 # Only the rows the final match itself inserted; an equal row the task already had stays.
                 inserted = final_har_user_match_inserted(task.failure_category)
                 if inserted:

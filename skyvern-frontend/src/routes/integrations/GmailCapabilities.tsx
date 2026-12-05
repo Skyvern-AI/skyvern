@@ -10,8 +10,11 @@ import { AdminOnlyTooltip } from "@/components/AdminOnlyTooltip";
 import { adminOnlyReason } from "@/components/adminOnlyReason";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
+import { Button } from "@/components/ui/button";
+import { GOOGLE_GMAIL_MODIFY_SCOPE } from "@/util/googleScopes";
 import {
   googleCredentialGmailCapabilities,
+  hasGoogleOAuthCredentialScopes,
   type GmailCapability,
 } from "@/hooks/useGoogleOAuthCredentials";
 import { cn } from "@/util/utils";
@@ -145,6 +148,53 @@ function GmailCapabilityPills({
   );
 }
 
+function GmailOrganizeControl({
+  credential,
+  allowed,
+  busy,
+  pending,
+  onEnable,
+}: {
+  credential: GoogleOAuthCredential;
+  allowed: boolean;
+  busy: boolean;
+  pending: boolean;
+  onEnable: () => void;
+}) {
+  if (!credential.gmail_organize_available) return null;
+  if (hasGoogleOAuthCredentialScopes(credential, [GOOGLE_GMAIL_MODIFY_SCOPE])) {
+    return (
+      <span className="text-xs text-green-700 dark:text-green-400">
+        Email organization enabled
+      </span>
+    );
+  }
+  if (!credential.gmail_organize_upgrade_ready) {
+    return (
+      <span className="text-xs text-muted-foreground">
+        Connect a new Gmail account, then enable email organization.
+      </span>
+    );
+  }
+  return (
+    <AdminOnlyTooltip
+      allowed={allowed}
+      reason={adminOnlyReason("add permissions to an account")}
+    >
+      <Button
+        type="button"
+        variant="outline"
+        size="sm"
+        aria-label={`Enable email organization for ${credential.credential_name}`}
+        disabled={!allowed || busy}
+        onClick={onEnable}
+      >
+        {pending ? "Connecting..." : "Enable email organization"}
+      </Button>
+    </AdminOnlyTooltip>
+  );
+}
+
 type CheckboxesProps = {
   value: Record<GmailCapability, boolean>;
   onChange: (value: Record<GmailCapability, boolean>) => void;
@@ -197,4 +247,8 @@ function GmailCapabilityCheckboxes({
   );
 }
 
-export { GmailCapabilityCheckboxes, GmailCapabilityPills };
+export {
+  GmailCapabilityCheckboxes,
+  GmailCapabilityPills,
+  GmailOrganizeControl,
+};

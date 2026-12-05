@@ -157,8 +157,8 @@ class SkyvernHTTPException(SkyvernException):
 class WorkflowPinnedByRunGroup(SkyvernHTTPException):
     def __init__(self, workflow_id: str) -> None:
         super().__init__(
-            f"Workflow version {workflow_id} is running as a workflow run group, so it cannot be edited in place "
-            "until that group finishes. Save the change as a new version instead.",
+            f"Workflow version {workflow_id} is in use by a workflow run group that has not finished, so it cannot be "
+            "edited in place. Save the change as a new version instead.",
             status_code=HTTPStatus.CONFLICT,
         )
 
@@ -1021,8 +1021,8 @@ class DisabledFeature(SkyvernException):
 
 
 class UnknownBrowserType(SkyvernException):
-    def __init__(self, browser_type: str) -> None:
-        super().__init__(f"Unknown browser type {browser_type}")
+    def __init__(self) -> None:
+        super().__init__("The selected browser type is unavailable.")
 
 
 class CdpConnectionConfigurationError(SkyvernException):
@@ -1200,8 +1200,8 @@ class MissingStarterUrl(SkyvernException):
         self.block_label = block_label
         location = f"block '{block_label}'" if block_label else "the first browser block"
         super().__init__(
-            f"{location} has no starting URL set. The first browser block must have a URL to navigate to. "
-            "Set a URL on the block, or reference a workflow parameter (e.g. '{{ starting_url }}')."
+            f"{location} has no starting URL set, and this run's browser has not opened a page yet, so there is no page "
+            "to start on."
         )
 
 

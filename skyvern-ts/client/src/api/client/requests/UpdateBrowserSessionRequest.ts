@@ -7,6 +7,6 @@
  *     }
  */
 export interface UpdateBrowserSessionRequest {
-    /** Enable or disable saving this session's browser profile when it ends. Can be toggled while the session is still alive; the value is read at session teardown. */
+    /** Enable or disable saving this session's browser profile when it ends. Can be toggled while the session is still alive, except on a session hosted by an external browser provider, where it is fixed when the session is created (409); the value is read at session teardown. */
     generate_browser_profile: boolean;
 }

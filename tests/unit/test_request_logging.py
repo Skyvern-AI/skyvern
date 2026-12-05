@@ -199,6 +199,7 @@ def test_sensitive_post_bodies_are_opaque(path: str, body: str) -> None:
                 "/v1/scripts/s_1/run",
                 "/v1/runs/wr_1/retry_webhook",
                 "/v1/internal/runs/wr_1/test-webhook",
+                "/v1/internal/test-webhook",
                 "/api/v1/prompts/summarize-output",
                 "/v1/otp-bound/run/tasks",
                 "/v1/otp-bound/run/agents/",
@@ -319,6 +320,7 @@ class TestIsSensitiveKey:
             "X-Ember-Credential-Recovery-Token",
             "credential_recovery_token",
             "resume_token",
+            "inbound_token",
             # Whole header dicts, masked wholesale because their inner key names are
             # caller-chosen and therefore unmatchable.
             "extra_http_headers",
@@ -650,6 +652,9 @@ class TestSanitizeResponseBody:
             "/api/v1/credentials",
             "/v1/integrations/google/drive/picker-token",
             "/api/v1/integrations/google/drive/picker-token",
+            "/api/v1/internal/gmail/native/inbox",
+            "/api/v1/internal/gmail/native/organize",
+            "/api/v1/internal/gmail/native/attachment",
         ],
     )
     def test_sensitive_endpoint_fully_redacted(self, path: str) -> None:
@@ -772,7 +777,9 @@ class TestSanitizeBody:
         assert _sanitize_body(request, body.encode(), "application/json") == body
         assert _sanitize_response_body(request, body, "application/json") == body
 
-    @pytest.mark.parametrize("path", ["/v1/credentials", "/api/v1/internal/gmail/organize"])
+    @pytest.mark.parametrize(
+        "path", ["/v1/credentials", "/api/v1/internal/gmail/organize", "/api/v1/internal/gmail/native/organize"]
+    )
     def test_sensitive_endpoint_request_fully_redacted(self, path: str) -> None:
         request = _make_request("POST", path)
         body = (
@@ -1789,6 +1796,9 @@ class TestClientDisconnectDuringBodyRead:
             ("/api/v1/email/sns-inbound", []),
             ("/api/v1/internal/gmail/inbox", []),
             ("/api/v1/internal/gmail/attachment", []),
+            ("/api/v1/internal/gmail/native/inbox", []),
+            ("/api/v1/internal/gmail/native/attachment", []),
+            ("/api/v1/internal/gmail/native/organize", []),
             ("/api/v1/internal/gmail/send", []),
             ("/api/v1/internal/gmail/organize", []),
             ("/api/v1/internal/gmail/trigger-read", []),
@@ -1796,6 +1806,7 @@ class TestClientDisconnectDuringBodyRead:
             ("/api/v1/email/resend-webhook", []),
             ("/api/v1/email/unsubscribe", []),
             ("/v1/browser_sessions/pbs_test/action_logs", []),
+            ("/api/v1/eval/browser-sessions/pbs_test/artifacts", []),
             ("/api/v1/skyplane/authority/session", []),
             ("/v1/recipes/seo/backlinks", [(b"content-type", b"multipart/form-data; boundary=test")]),
         ],
@@ -1807,6 +1818,9 @@ class TestClientDisconnectDuringBodyRead:
             "sns-inbound-email",
             "gmail-inbox",
             "gmail-attachment",
+            "gmail-native-inbox",
+            "gmail-native-attachment",
+            "gmail-native-organize",
             "gmail-send",
             "gmail-organize",
             "gmail-trigger-read",
@@ -1814,6 +1828,7 @@ class TestClientDisconnectDuringBodyRead:
             "resend",
             "unsubscribe",
             "action-logs",
+            "eval-ingest",
             "skyplane",
             "seo-multipart",
         ],

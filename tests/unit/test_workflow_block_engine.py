@@ -93,6 +93,7 @@ from skyvern.schemas.workflows import (
 )
 from skyvern.services import script_service
 from skyvern.webeye.cdp_download_interceptor import CDPDownloadInterceptor, begin_replay_candidate_hold
+from skyvern.webeye.navigation import StartUrlSiteError
 from tests.unit._task_block_fakes import mock_block_execute_deps, output_parameter
 from tests.unit._workflow_block_engine_fakes import (
     WORKFLOW_BLOCK_ENGINE_APP_TARGET,
@@ -2037,17 +2038,30 @@ async def test_both_cutoff_rules_share_one_birth_read(
     ],
 )
 @pytest.mark.asyncio
-async def test_effective_default_engine_follows_the_chosen_engine_cutoff(
-    monkeypatch: pytest.MonkeyPatch, cutoff: datetime | None, born_at: datetime, expected: RunEngine | None
+async def test_default_engine_follows_the_chosen_engine_cutoff_with_or_without_a_provider(
+    scoped_context: SkyvernContext,
+    monkeypatch: pytest.MonkeyPatch,
+    cutoff: datetime | None,
+    born_at: datetime,
+    expected: RunEngine | None,
 ) -> None:
     monkeypatch.setattr(settings, "TASK_V3_CHOSEN_ENGINE_CUTOFF", cutoff)
     with patch(WORKFLOW_BLOCK_ENGINE_APP_TARGET) as mock_app:
-        mock_app.EXPERIMENTATION_PROVIDER = FakeExperimentationProvider()
         mock_app.DATABASE.workflows.get_workflow_permanent_id_created_at = AsyncMock(return_value=born_at)
-        assert await effective_default_engine("wpid_1", "org_1") == expected
-        # With no flag provider the resolver never applies the rule, so the editor must not claim it.
-        mock_app.EXPERIMENTATION_PROVIDER = NoOpExperimentationProvider()
-        assert await effective_default_engine("wpid_1", "org_1") is None
+        for provider in (FakeExperimentationProvider(), NoOpExperimentationProvider()):
+            mock_app.EXPERIMENTATION_PROVIDER = provider
+            assert await effective_default_engine("wpid_1", "org_1") == expected
+    # A deployment with no flag provider sets the cutoff to make v3 its default, so a run there must route an
+    # unset block the way the editor says it will.
+    block = _make_block(TaskBlock, label="unset")
+    await resolve_arm(
+        scoped_context,
+        NoOpExperimentationProvider(),
+        workflow_run_id="wr_no_provider",
+        ineligibility_reason=v3_ab_ineligibility_reason([block]),
+        first_version_created_at=born_at,
+    )
+    assert block.resolve_engine("wr_no_provider") == (expected or RunEngine.skyvern_v1)
 
 
 @pytest.mark.parametrize(
@@ -2589,18 +2603,34 @@ async def test_a_first_block_holds_before_the_browser_navigates_and_ends_only_th
 @pytest.mark.parametrize(
     "overrides", [{"complete_on_download": False}, {"engine": RunEngine.skyvern_v1}], ids=["not-download", "v1"]
 )
+@pytest.mark.parametrize("manager_navigated", [False, True])
 @pytest.mark.asyncio
 async def test_a_block_that_does_not_hold_leaves_browser_creation_unchanged(
-    tmp_path: Path, overrides: dict[str, Any]
+    tmp_path: Path, overrides: dict[str, Any], manager_navigated: bool
 ) -> None:
     block = _v3_download_block(TaskBlock, title="Export", **overrides)
     context = _download_context(tmp_path)
+    navigation_errors: list[StartUrlSiteError | None] = []
     with _v3_block_deps("https://site.example/export", context) as deps:
-        deps.agent.execute_step = AsyncMock(side_effect=_TaskRan)
+        evidence = StartUrlSiteError(503, AsyncMock(return_value=True), lambda: True)
+        deps.browser_state.last_navigation_site_error = evidence
+
+        async def acquire(**kwargs: Any) -> Any:
+            if manager_navigated and (before_navigation := kwargs.get("before_navigation")):
+                before_navigation(deps.browser_state)
+            assert not _holding(context)
+            return deps.browser_state
+
+        async def execute_step(**kwargs: Any) -> None:
+            navigation_errors.append(kwargs.get("start_url_site_error"))
+            raise _TaskRan
+
+        deps.browser_manager.get_or_create_for_workflow_run = acquire
+        deps.agent.execute_step = execute_step
         await _execute_block(block)
 
-        assert deps.browser_manager.get_or_create_for_workflow_run.await_args.kwargs["before_navigation"] is None
         assert _holding(context) is False
+    assert navigation_errors == [evidence if manager_navigated else None]
 
 
 @pytest.mark.asyncio

@@ -205,15 +205,23 @@ def test_is_context_window_error_matches_an_anthropic_overflow() -> None:
     assert _is_context_window_error(error)
 
 
-def test_workflow_edit_clears_recorded_persisted_run_latch() -> None:
+def test_workflow_edit_clears_run_evidence_but_keeps_the_last_run_browser() -> None:
     ctx = _fresh_context()
     ctx.last_run_blocks_workflow_run_id = "wr_1"
     ctx.recorded_persisted_block_run_workflow_run_id = "wr_1"
+    ctx.last_run_blocks_browser_session_id = "pbs_1"
+    ctx.last_run_browser_workflow_run_id = "wr_1"
+    ctx.last_run_binding_unavailable_reason = "closed"
 
     clear_active_run_evidence_on_workflow_edit(ctx)
 
     assert ctx.last_run_blocks_workflow_run_id is None
     assert ctx.recorded_persisted_block_run_workflow_run_id is None
+    assert (
+        ctx.last_run_blocks_browser_session_id,
+        ctx.last_run_browser_workflow_run_id,
+        ctx.last_run_binding_unavailable_reason,
+    ) == ("pbs_1", "wr_1", "closed")
 
 
 @pytest.mark.asyncio

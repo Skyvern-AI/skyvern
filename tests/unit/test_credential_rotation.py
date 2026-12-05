@@ -761,6 +761,7 @@ async def _attempt_setup_rotation_profile_run(
         mock_app.AGENT_FUNCTION.enforce_credential_use = AsyncMock()
         mock_app.AGENT_FUNCTION.enforce_workflow_context_credential_use = AsyncMock()
         mock_app.AGENT_FUNCTION.should_use_flex_llm_routing = AsyncMock(return_value=False)
+        mock_app.AGENT_FUNCTION.read_workflow_authority_epoch = AsyncMock(return_value=None)
         mock_app.AGENT_FUNCTION.is_browser_memory_engine_enabled = AsyncMock(return_value=False)
         mock_app.DATABASE.browser_sessions.get_or_create_managed_browser_profile = AsyncMock(
             return_value=(
@@ -846,6 +847,7 @@ async def _setup_bound_credentials(
         mock_app.AGENT_FUNCTION.enforce_credential_use = AsyncMock()
         mock_app.AGENT_FUNCTION.enforce_workflow_context_credential_use = AsyncMock()
         mock_app.AGENT_FUNCTION.should_use_flex_llm_routing = AsyncMock(return_value=False)
+        mock_app.AGENT_FUNCTION.read_workflow_authority_epoch = AsyncMock(return_value=None)
         mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
         mock_app.DATABASE.workflow_runs.update_workflow_run = AsyncMock(side_effect=update_workflow_run)
         mock_app.DATABASE.credentials.get_credentials_by_ids = AsyncMock(side_effect=get_credentials_by_ids)

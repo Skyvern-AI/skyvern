@@ -22,7 +22,8 @@ from skyvern.forge.sdk.services.request_principal import get_request_principal, 
 async def list_integrations(
     current_org: Annotated[Organization, Depends(org_auth_service.get_current_org_for_credential_routes)],
 ) -> list[dict[str, Any]]:
-    entries = await integration_entries_for_org(current_org.organization_id, include_unavailable=True)
+    user_id = human_user_id(get_request_principal(), current_org.organization_id)
+    entries = await integration_entries_for_org(current_org.organization_id, include_unavailable=True, user_id=user_id)
     # Every entry the gates allow, so a hidden or gated app is never offered again as a request.
     known = [
         *entries,

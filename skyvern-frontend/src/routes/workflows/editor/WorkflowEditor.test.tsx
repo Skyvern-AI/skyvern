@@ -41,7 +41,12 @@ import {
   TitleSection,
 } from "../studio/StudioTopBar";
 import { FeatureFlagContext } from "@/hooks/useFeatureFlag";
-import { WORKFLOW_DOC_EDITOR_FLAG } from "@/util/featureFlags";
+import {
+  WORKFLOW_DOC_EDITOR_FLAG,
+  WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG,
+} from "@/util/featureFlags";
+import { useRequiredAttemptStore } from "./nodes/useRequiredAttemptStore";
+import { RequiredWhenEmpty } from "./nodes/RequiredField";
 import { useWorkflowPresentationStore } from "@/store/WorkflowPresentationStore";
 import { useEmberActionStore } from "@/store/useEmberActionStore";
 import { useWorkflowSnapshotStore } from "@/store/WorkflowSnapshotStore";
@@ -420,20 +425,24 @@ function makeRun(workflow: unknown) {
   } as never;
 }
 
-function renderStudioAt(path: string) {
+function renderStudioAt(path: string, flagReady = true) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
   return render(
     <QueryClientProvider client={queryClient}>
-      <MemoryRouter initialEntries={[path]}>
-        <Routes>
-          <Route
-            path="/agents/:workflowPermanentId/studio"
-            element={<WorkflowEditor />}
-          />
-        </Routes>
-      </MemoryRouter>
+      <FeatureFlagContext.Provider
+        value={() => (flagReady ? false : undefined)}
+      >
+        <MemoryRouter initialEntries={[path]}>
+          <Routes>
+            <Route
+              path="/agents/:workflowPermanentId/studio"
+              element={<WorkflowEditor />}
+            />
+          </Routes>
+        </MemoryRouter>
+      </FeatureFlagContext.Provider>
     </QueryClientProvider>,
   );
 }
@@ -605,6 +614,13 @@ describe("WorkflowEditor deleted-agent run fallback", () => {
       data: makeRun(liveWorkflow),
       isLoading: false,
     });
+
+    const pending = renderStudioAt(
+      "/agents/wpid_live/studio?wr=wr_1&panes=editor,overview",
+      false,
+    );
+    expect(screen.queryByTestId("editor-tab-body")).toBeNull();
+    pending.unmount();
 
     // Editor open alongside the run: the authoring cluster (Save) is up too.
     renderStudioAt("/agents/wpid_live/studio?wr=wr_1&panes=editor,overview");
@@ -2636,7 +2652,7 @@ describe("save failures stop navigation and block runs", () => {
     cleanup();
     client.clear();
   });
-  function renderEmptyPromptNavigationWorkspace() {
+  function renderEmptyPromptNavigationWorkspace(updatesEnabled?: boolean) {
     useWorkflowYamlEditorStore.setState(
       useWorkflowYamlEditorStore.getInitialState(),
     );
@@ -2682,6 +2698,7 @@ describe("save failures stop navigation and block runs", () => {
     workflowQueryMock.mockReturnValue({ data: workflow, isLoading: false });
     put.mockReset().mockResolvedValue({ data: workflow });
     navBlocker.state = "unblocked";
+    navBlocker.proceed.mockClear();
     vi.stubGlobal(
       "ResizeObserver",
       class {
@@ -2709,20 +2726,33 @@ describe("save failures stop navigation and block runs", () => {
               <DebugStoreContext.Provider
                 value={{ isDebugMode: false, blockRunsEnabled: false }}
               >
-                <TooltipProvider>
-                  <Workspace
-                    initialNodes={nodes}
-                    initialEdges={edges}
-                    initialTitle={workflow.title}
-                    workflow={workflow}
-                    embedded
-                  />
-                  <NavigationEditor
-                    blockId={
-                      nodes.find((node) => node.type === "navigation")!.id
-                    }
-                  />
-                </TooltipProvider>
+                <FeatureFlagContext.Provider
+                  value={(flag) =>
+                    flag === WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG
+                      ? updatesEnabled
+                      : undefined
+                  }
+                >
+                  <TooltipProvider>
+                    <Workspace
+                      initialNodes={nodes}
+                      initialEdges={edges}
+                      initialTitle={workflow.title}
+                      workflow={workflow}
+                      embedded
+                    />
+                    <NavigationEditor
+                      blockId={
+                        nodes.find((node) => node.type === "navigation")!.id
+                      }
+                    />
+                    {updatesEnabled !== undefined ? (
+                      <RequiredWhenEmpty empty>
+                        <input aria-label="App field" />
+                      </RequiredWhenEmpty>
+                    ) : null}
+                  </TooltipProvider>
+                </FeatureFlagContext.Provider>
               </DebugStoreContext.Provider>
             </ReactFlowProvider>
           </WorkflowPermanentIdContext.Provider>
@@ -2760,18 +2790,49 @@ describe("save failures stop navigation and block runs", () => {
   });
 
   test("saves a corrected required prompt through the navigation blocker before its debounce fires", async () => {
-    const { view, client } = renderEmptyPromptNavigationWorkspace();
+    const off = renderEmptyPromptNavigationWorkspace(false);
+    try {
+      act(() => {
+        navBlocker.state = "blocked";
+        useWorkflowHasChangesStore.getState().setHasChanges(true);
+      });
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+      });
+      expect(screen.queryByText("Required")).toBeNull();
+      expect(screen.getByRole("button", { name: "Save changes" })).toBeTruthy();
+    } finally {
+      off.view.unmount();
+      off.client.clear();
+      clearDeferredEdits();
+    }
+
+    const { view, client } = renderEmptyPromptNavigationWorkspace(true);
     try {
       const prompt = view.container.querySelector<HTMLTextAreaElement>(
         'textarea[name="navigationGoal"]',
       );
       expect(prompt).not.toBeNull();
       vi.useFakeTimers();
+      act(() => {
+        navBlocker.state = "blocked";
+        useWorkflowHasChangesStore.getState().setHasChanges(true);
+      });
+      expect(screen.queryByText("Required")).toBeNull();
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+      });
+      expect(screen.getByText("Required")).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Save changes" })).toBeTruthy();
       fireEvent.change(prompt!, {
         target: { value: "Open the dashboard" },
       });
       expect(
-        workflowEditorUtilsModule.getWorkflowErrors(canvas.current!.nodes),
+        workflowEditorUtilsModule.getWorkflowErrors(
+          canvas.current!.nodes,
+          undefined,
+          false,
+        ),
       ).toEqual(["navigate: Prompt is required."]);
       act(() => {
         navBlocker.state = "blocked";
@@ -2947,9 +3008,12 @@ describe("save failures stop navigation and block runs", () => {
       useEmberActionStore.setState({ pendingGoalChanges: [] });
     }
   });
-  test.each([new SaveRefusedError(), new SaveStaleError()])(
+  test.each([
+    [new SaveRefusedError(), true],
+    [new SaveStaleError(), false],
+  ] as const)(
     "does not start a block run after %s",
-    async (error) => {
+    async (error, updatesEnabled) => {
       useWorkflowYamlEditorStore.setState(
         useWorkflowYamlEditorStore.getInitialState(),
       );
@@ -2987,14 +3051,22 @@ describe("save failures stop navigation and block runs", () => {
                           transmuteNodeCallback: vi.fn(),
                         }}
                       >
-                        <NodeHeader
-                          blockLabel="block_1"
-                          editable
-                          nodeId="node_1"
-                          totpIdentifier={null}
-                          totpUrl={null}
-                          type="code"
-                        />
+                        <FeatureFlagContext.Provider
+                          value={(flag) =>
+                            flag === WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG
+                              ? updatesEnabled
+                              : undefined
+                          }
+                        >
+                          <NodeHeader
+                            blockLabel="block_1"
+                            editable
+                            nodeId="node_1"
+                            totpIdentifier={null}
+                            totpUrl={null}
+                            type="code"
+                          />
+                        </FeatureFlagContext.Provider>
                       </BlockActionContext.Provider>
                     </DebugStoreContext.Provider>
                   </ReactFlowProvider>
@@ -3004,10 +3076,14 @@ describe("save failures stop navigation and block runs", () => {
           </MemoryRouter>
         </QueryClientProvider>,
       );
+      const attempts = useRequiredAttemptStore.getState().attempts;
       await act(async () =>
         fireEvent.click(screen.getByRole("button", { name: "Run this block" })),
       );
       await waitFor(() => expect(saveSpy).toHaveBeenCalledOnce());
+      expect(useRequiredAttemptStore.getState().attempts).toBe(
+        attempts + (updatesEnabled ? 1 : 0),
+      );
       expect(fetch).not.toHaveBeenCalled();
       cleanup();
       client.clear();
@@ -4181,9 +4257,11 @@ describe("A49 metadata authorship through editor actions", () => {
     );
     const tree = () => (
       <QueryClientProvider client={client}>
-        <TooltipProvider>
-          <RouterProvider router={router} />
-        </TooltipProvider>
+        <FeatureFlagContext.Provider value={() => false}>
+          <TooltipProvider>
+            <RouterProvider router={router} />
+          </TooltipProvider>
+        </FeatureFlagContext.Provider>
       </QueryClientProvider>
     );
     const view = render(tree());
@@ -5286,14 +5364,16 @@ describe("A49 metadata authorship through editor actions", () => {
   test("A51 a workflow refetch retains parameters kept locally", async () => {
     const tree = () => (
       <QueryClientProvider client={client}>
-        <MemoryRouter initialEntries={["/agents/wpid_live/studio"]}>
-          <Routes>
-            <Route
-              path="/agents/:workflowPermanentId/studio"
-              element={<WorkflowEditor />}
-            />
-          </Routes>
-        </MemoryRouter>
+        <FeatureFlagContext.Provider value={() => false}>
+          <MemoryRouter initialEntries={["/agents/wpid_live/studio"]}>
+            <Routes>
+              <Route
+                path="/agents/:workflowPermanentId/studio"
+                element={<WorkflowEditor />}
+              />
+            </Routes>
+          </MemoryRouter>
+        </FeatureFlagContext.Provider>
       </QueryClientProvider>
     );
     const view = render(tree());

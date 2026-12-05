@@ -18,6 +18,7 @@ from skyvern.forge.sdk.db.repositories.microsoft_oauth import (
 )
 from skyvern.forge.sdk.encrypt.base import EncryptMethod
 from skyvern.forge.sdk.services.microsoft_oauth_service import POWERBI_DATASET_READ_SCOPES, is_powerbi_scope_profile
+from skyvern.settings_manager import SettingsManager
 from tests.unit.conftest import SqliteEngineFactory
 
 
@@ -71,7 +72,7 @@ async def _seed_active_connection(
 
 @pytest.mark.asyncio
 async def test_reauthorization_promotes_existing_connection_in_place_and_replaces_nonce(
-    repo: MicrosoftOAuthRepository, engine: AsyncEngine
+    repo: MicrosoftOAuthRepository, engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     await _seed_active_connection(repo, "msoac_reconnect")
     now = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
@@ -134,6 +135,69 @@ async def test_reauthorization_promotes_existing_connection_in_place_and_replace
     payload = await repo.load_active_ciphertext("o_test", "msoac_reconnect")
     assert payload is not None
     assert payload.encrypted_refresh_token == "cipher-new"
+
+    await _seed_active_connection(repo, "msoac_ownerless", initiating_user_id=None)
+    ownerless = await repo.begin_reauthorization(
+        **{**common, "credential_id": "msoac_ownerless"},
+        consent_nonce="nonce-ownerless",
+        consent_code_verifier="verifier-ownerless",
+    )
+    assert ownerless is not None
+    await repo.promote_pending_to_active(
+        organization_id="o_test",
+        nonce="nonce-ownerless",
+        encrypted_refresh_token="cipher-ownerless-reconnected",
+        encrypted_method=EncryptMethod.AES,
+        scopes_granted=["Mail.Read", "User.Read", "offline_access"],
+        initiating_user_id="user-1",
+        tenant_id="tenant-1",
+        object_id="object-1",
+        now=now,
+    )
+    payload = await repo.load_active_ciphertext("o_test", "msoac_ownerless")
+    assert payload is not None and payload.initiating_user_id == "user-1"
+
+    monkeypatch.setattr(SettingsManager.get_settings(), "WORKFLOW_INTEGRATION_UPDATES_ENABLED", False)
+    await _seed_active_connection(repo, "msoac_empty_owner", initiating_user_id="")
+    empty_owner = await repo.begin_reauthorization(
+        **{**common, "credential_id": "msoac_empty_owner"},
+        consent_nonce="nonce-empty-owner",
+        consent_code_verifier="verifier-empty-owner",
+    )
+    assert empty_owner is not None
+    await repo.promote_pending_to_active(
+        organization_id="o_test",
+        nonce="nonce-empty-owner",
+        encrypted_refresh_token="cipher-empty-owner-reconnected",
+        encrypted_method=EncryptMethod.AES,
+        scopes_granted=["Mail.Read", "User.Read", "offline_access"],
+        initiating_user_id="user-1",
+        tenant_id="tenant-1",
+        object_id="object-1",
+        now=now,
+    )
+    payload = await repo.load_active_ciphertext("o_test", "msoac_empty_owner")
+    assert payload is not None and payload.initiating_user_id == ""
+
+    monkeypatch.setattr(SettingsManager.get_settings(), "WORKFLOW_INTEGRATION_UPDATES_ENABLED", True)
+    assert await repo.begin_reauthorization(
+        **{**common, "credential_id": "msoac_empty_owner"},
+        consent_nonce="nonce-empty-owner-enabled",
+        consent_code_verifier="verifier-empty-owner-enabled",
+    )
+    await repo.promote_pending_to_active(
+        organization_id="o_test",
+        nonce="nonce-empty-owner-enabled",
+        encrypted_refresh_token="cipher-empty-owner-enabled",
+        encrypted_method=EncryptMethod.AES,
+        scopes_granted=["Mail.Read", "User.Read", "offline_access"],
+        initiating_user_id="user-1",
+        tenant_id="tenant-1",
+        object_id="object-1",
+        now=now,
+    )
+    payload = await repo.load_active_ciphertext("o_test", "msoac_empty_owner")
+    assert payload is not None and payload.initiating_user_id == "user-1"
 
 
 @pytest.mark.asyncio

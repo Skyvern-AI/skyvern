@@ -226,7 +226,7 @@ Google supports site restrictions. With a single `site:domain` or `site:domain/p
 | **Search Query**    | text     | Required query. Supports input and output parameter references.          |
 | **Search Provider** | selector | Automatic (default), Google, or Exa. Google uses SerpAPI.                |
 | **Maximum Results** | integer  | Between 1 and 100; default 10. The provider may return fewer results.    |
-| **Prompt**          | text     | Optional instructions to summarize, rank, extract, or transform results. |
+| **Prompt (optional)** | text   | Instructions to summarize, rank, extract, or transform results. |
 | **Model**           | selector | Model for Prompt, Data Schema, and error detection.                      |
 | **Data Schema**     | JSON     | Optional output shape. Works with or without a Prompt.                   |
 | **Error Messages**  | mapping  | Error codes and descriptions that the model checks against the outcome.  |
@@ -438,7 +438,7 @@ Additional fields in **Advanced Settings:**
 | Field | Type | Description |
 |-------|------|-------------|
 | **Error Messages** | JSON | Custom error codes for failure reasons |
-| **Input Parameters** | select | Parameters to evaluate |
+| **Inputs** | select | Parameters to evaluate |
 
 <Frame>
 <img width="400" src="/images/cloud/ai_val_block.png" alt="AI Validation block configuration with Complete if and Terminate if fields" />
@@ -516,7 +516,7 @@ The Agent block is available to selected organizations. Contact support to enabl
 | **Max Turns** | number | Turns the model may take, from 1 to 200. Defaults to 25. When the turns run out, the model gets one more turn in which it can only return its answer or end the block as failed; the block fails if that turn does neither |
 | **Tools** | multi-select | The tools the model may call |
 
-The model can always read this run's data (`read_run_data`), return its answer (`finish`), or end the block as failed with a reason (`fail`). Without a Tools list it has no other tools. A new Agent block starts with these checked: **Browser Task**, **Code**, **Download**, **File Download**, **Login**, **Web Search**, **Go to URL**, **Click**, **Input Text** and **Extract Data**. The Tools checklist in the editor lists every optional tool, and checking one offers it to the model, except Login, which also needs a credential in Inputs.
+The model can always read this run's data (`read_run_data`), return its answer (`finish`), or end the block as failed with a reason (`fail`). Without a Tools list it has no other tools. A new Agent block starts with these checked: **Browser Task**, **Code**, **Download**, **File Download**, **Login**, **Web Search**, **Go to URL**, **Click**, **Input Text** and **Extract Data**. The Tools checklist in the editor lists every optional tool, and checking one offers it to the model, except Login, which also needs a credential in Inputs. A tool that reads a connected account, such as **Email Inbox**, is also withheld unless the run may use a connected account that might have the permission it needs, so the model cannot call one that would only fail. The block's instructions name each tool it withheld.
 
 A tool named after a block, such as **Browser Task** or **HTTP Request**, runs that block as an ordinary block and is billed as usual. **Go to URL**, **Click**, **Input Text** and **Extract Data** act on the run's current page. **Browser Task**, **File Download** and **Login** each start a separate browser agent that uses your organization's default step limit.
 
@@ -590,8 +590,8 @@ When **URL** points straight at a file, the browser starts a download instead of
 | **URL** | text | Starting URL (optional). Not needed when the block reads from SFTP. |
 | **Download Goal** | text | Instructions for finding and downloading the file. Hidden when the block reads from SFTP. |
 | **Download Timeout (sec)** | number | Seconds to wait for the download to complete. Defaults to 120 when empty. Hidden when the block reads from SFTP. |
-| **Download Target** | select | **Website** keeps the downloaded files in Skyvern. **AWS S3**, **Azure Blob Storage**, **Google Drive** and **SFTP** send them to that storage, with the same fields as the [Cloud Storage](#cloud-storage) block. |
-| **Files to Send (Optional)** | text | Shown when the target is not **Website**. Describes which downloaded files to send, such as only the PDF files whose names contain "invoice". Leave it empty to send all of them. |
+| **Save files to** | select | **Keep in Skyvern** keeps the downloaded files in Skyvern. **AWS S3**, **Azure Blob Storage**, **Google Drive** and **SFTP** send them to that storage, with the same fields as the [Cloud Storage](#cloud-storage) block. |
+| **Files to Send (Optional)** | text | Shown when **Save files to** is not **Keep in Skyvern**. Describes which downloaded files to send, such as only the PDF files whose names contain "invoice". Leave it empty to send all of them. |
 | **Google Drive Source Account (Optional)** | selector | Shown when the URL is a Google Drive link and the target is AWS S3, Azure Blob Storage or SFTP. For a private Drive link, the file is fetched through this connected account instead of the browser. |
 
 Additional fields in **Advanced Settings:**
@@ -613,10 +613,10 @@ Upload files that earlier blocks downloaded to Amazon S3, Azure Blob Storage, Go
 
 | Field | Type | Description |
 |-------|------|-------------|
-| **Storage Type** | select | `Amazon S3` (default), `Azure Blob Storage`, `Google Drive` or `SFTP` |
+| **Save files to** | select | `Amazon S3` (default), `Azure Blob Storage`, `Google Drive` or `SFTP` |
 | **Prompt** | text | Optional. Describes which downloaded files to upload, such as only the PDF files whose names contain "invoice". Leave it empty to upload every downloaded file. |
 
-The other fields depend on the storage type. For S3 and Azure, **Folder Path** starts as `{{ workflow_run_id }}`, so each run uploads to its own folder.
+The other fields depend on where files are saved. For S3 and Azure, **Folder Path** starts as `{{ workflow_run_id }}`, so each run uploads to its own folder.
 
 <Accordion title="S3 fields">
 
@@ -709,14 +709,14 @@ Send an email notification, optionally with file attachments from previous block
 
 | Field | Type | Description |
 |-------|------|-------------|
-| **Send with** | select | `SMTP` (default) sends through Skyvern's sender or your own SMTP server. `Connected Gmail account` sends from a Gmail account connected on [Integrations](/cloud/integrations) with **Send email** turned on. |
-| **Gmail account** | selector | Only with `Connected Gmail account`. The account the email is sent from. |
+| **Send from** | select | `Skyvern or your SMTP server` (default) sends through Skyvern's sender or your own SMTP server. `Gmail account` sends from a Gmail account connected on [Integrations](/cloud/integrations) with **Send email** turned on. |
+| **Gmail account** | selector | Only when **Send from** is `Gmail account`. The account the email is sent from. |
 | **Recipients** / **To** | text | Comma-separated email addresses. The label reads **To** when sending with Gmail. |
-| **Cc** | text | Only with `Connected Gmail account`. Comma-separated email addresses. |
-| **Bcc** | text | Only with `Connected Gmail account`. Comma-separated email addresses. A Gmail send needs at least one address in To, Cc or Bcc. |
+| **Cc** | text | Only when **Send from** is `Gmail account`. Comma-separated email addresses. |
+| **Bcc** | text | Only when **Send from** is `Gmail account`. Comma-separated email addresses. A Gmail send needs at least one address in To, Cc or Bcc. |
 | **Subject** | text | Email subject line. Supports [parameter references](/cloud/studio#inputs) — add `{{workflow_run_id}}` to tag the subject with the run, e.g. `Your Run is Finished {{workflow_run_id}}`. |
 | **Body** | text | Email body. Supports [parameter references](/cloud/studio#inputs). |
-| **Body format** | select | `Text` (default) sends the body exactly as written. `HTML` renders the body as a formatted email and adds a plain-text version for clients that cannot show HTML; `<script>`, `<iframe>`, `<object>`, `<embed>`, `<svg>`, `<math>`, meta refresh directives, event-handler attributes and links whose scheme is not `http`, `https`, `mailto`, `tel` or `cid` (inline `data:image` sources are kept) are removed before sending. Mail clients strip inline SVG anyway, so use a raster image instead. `{{ }}` and `{% %}` are parameter syntax, so wrap literal braces in `{% raw %}…{% endraw %}`. |
+| **Format** | select | `Text` (default) sends the body exactly as written. `HTML` renders the body as a formatted email and adds a plain-text version for clients that cannot show HTML; `<script>`, `<iframe>`, `<object>`, `<embed>`, `<svg>`, `<math>`, meta refresh directives, event-handler attributes and links whose scheme is not `http`, `https`, `mailto`, `tel` or `cid` (inline `data:image` sources are kept) are removed before sending. Mail clients strip inline SVG anyway, so use a raster image instead. `{{ }}` and `{% %}` are parameter syntax, so wrap literal braces in `{% raw %}…{% endraw %}`. |
 | **File Attachments** | text | With SMTP, fixed to the run's download folder, so files that earlier blocks downloaded are attached. With Gmail, comma-separated file paths from this run, uploaded files or file URLs, up to 25 MB in total. Folders and the download folder are not attached. |
 
 Fields in **Advanced Settings** (SMTP only):
@@ -776,7 +776,7 @@ Pause the agent and request human input. Optionally sends an email notification 
 | **Recipients** | text | Email addresses to notify (comma-separated) |
 | **Subject** | text | Notification email subject |
 | **Body** | text | Notification email body |
-| **Body format** | select | `Text` (default) or `HTML`, as in the Send Email block. In HTML mode the run link, the instructions and the browser-session link are appended as an HTML footer inside `</body>` when the body is a full document. |
+| **Format** | select | `Text` (default) or `HTML`, as in the Send Email block. In HTML mode the run link, the instructions and the browser-session link are appended as an HTML footer inside `</body>` when the body is a full document. |
 
 Additional fields in **Advanced Settings:**
 
@@ -797,8 +797,8 @@ Read messages from a connected Gmail or Outlook account and keep the ones a prom
 
 | Field | Type | Description |
 |-------|------|-------------|
-| **Email Client** | select | `Gmail` or `Outlook` |
-| **Google Account** / **Microsoft Account** | selector | The connected account to read from. The label follows the Email Client. |
+| **Inbox** | select | `Gmail` or `Outlook` |
+| **Gmail account** / **Outlook account** | selector | The connected account to read from. The label follows the **Inbox** choice. |
 | **Folder** | text | Gmail label or Outlook folder to read. Defaults to the inbox. |
 | **Match prompt** | text | Describes which emails to keep. Leave it blank to keep every email the filters return. |
 

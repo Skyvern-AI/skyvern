@@ -3063,6 +3063,7 @@ describe("Doc inputs", () => {
       dataType: WorkflowParameterValueType.String,
       description: "",
       defaultValue: null,
+      sensitivity: "permissive",
     });
     expect(useWorkflowHasChangesStore.getState().hasChanges).toBe(true);
 

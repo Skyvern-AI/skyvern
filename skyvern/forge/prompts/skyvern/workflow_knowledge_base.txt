@@ -218,15 +218,15 @@ blocks:
     navigation_goal: "Check the terms checkbox"
     max_retries: 1
 
-** TASK BLOCK (task) — NOT AVAILABLE IN WORKFLOW COPILOT **
+** TASK BLOCK (task) — NOT AVAILABLE IN EMBER **
 
-DO NOT EMIT "task" blocks. They are not available in the workflow copilot and will be rejected at persistence. Use:
+DO NOT EMIT "task" blocks. They are not available in Ember (Skyvern's in-app agent builder) and will be rejected at persistence. Use:
 - "navigation" for page actions (filling forms, clicking, multi-step flows)
 - "extraction" for data extraction (with data_extraction_goal + data_schema)
 - "validation" for completion checks
 - "login" for authentication
 - "goto_url" for pure URL navigation
-Legacy workflows that already contain "task" blocks continue to run outside the copilot; this ban applies only to copilot emission.
+Legacy workflows that already contain "task" blocks continue to run outside Ember; this ban applies only to blocks Ember writes.
 
 ** TASK V2 BLOCK (task_v2) — DEPRECATED **
 
@@ -775,7 +775,7 @@ Purpose: The managed captcha solver is a product capability, enabled by default 
 How a run reaches it:
 - Task-shaped blocks (navigation, login, action) invoke the solver automatically when a challenge is detected.
 - A code block invokes it only when its code calls the builtin `await solve_captcha(page)`; nothing runs the solver for a code block otherwise. A challenge that stays unsolved, or that the solver has no route for, raises inside the code block and the run's action trace records a `solve_captcha` action with status `failed`.
-- A distorted-text image CAPTCHA (characters drawn in an image, typed into a field) is read by the image form, `await solve_captcha(page, image=<selector>, input=<selector>)`. In Workflow Copilot, while scouting, `solve_page_challenge` with `image` and `input` runs the same OCR, so the selectors are proven on the live page before they are saved. `image` selects the observed <img>, <svg> or <canvas> holding the text and `input` the observed answer field; both come from the inspected page. It reads the text and types it, and does not submit. It requires image OCR enabled for the organization; otherwise it raises. It raises with nothing typed when the image yields no text, and the runtime enforces a per-block call limit, raising on every call past it. So the block runs a short bounded loop: solve; if the call raised, click the observed refresh control and retry; otherwise submit, and if the form is still shown, click the refresh control and retry. With no refresh control, raise instead of retrying; raise after the last try. An answer typed while scouting fits only that one image and never belongs in the saved code.
+- A distorted-text image CAPTCHA (characters drawn in an image, typed into a field) is read by the image form, `await solve_captcha(page, image=<selector>, input=<selector>)`. In Ember (Skyvern's in-app agent builder), while scouting, `solve_page_challenge` with `image` and `input` runs the same OCR, so the selectors are proven on the live page before they are saved. `image` selects the observed <img>, <svg> or <canvas> holding the text and `input` the observed answer field; both come from the inspected page. It reads the text and types it, and does not submit. It requires image OCR enabled for the organization; otherwise it raises. It raises with nothing typed when the image yields no text, and the runtime enforces a per-block call limit, raising on every call past it. So the block runs a short bounded loop: solve; if the call raised, click the observed refresh control and retry; otherwise submit, and if the form is still shown, click the refresh control and retry. With no refresh control, raise instead of retrying; raise after the last try. An answer typed while scouting fits only that one image and never belongs in the saved code.
 
 Reading the run: the build-test packet's `challenge` record says whether the solver is available for this organization (`solver_available`), whether this run invoked it (`solver_attempted`, absent when unknown), and what happened (`solver_result`: failed, attempted, not_attempted, or unresolved). "not_attempted" on a code block means the code never called the builtin, not that the product declined. "attempted" means the solve step ran and returned without an error, which is not the same as the challenge clearing: when no solver handles the page the call still reports success. "unresolved" means the run's action history was unavailable or cut short, so whether the solver ran is unknown and should not be stated either way. `solver_available` is resolved per page, and is absent when it was only resolved for a different URL.
 
@@ -786,7 +786,7 @@ A run that did not pass and met no wall can still carry a `challenge` record wit
 Purpose: A workflow's `proxy_location` chooses the network exit the browser uses (for example RESIDENTIAL, or a country-specific residential pool); a browser profile carries a persisted, fingerprint-aligned session. These are the levers for walls that key on network identity rather than a widget: "your IP address is blocked", "unusual traffic" rate limits, or a challenge page whose widget never renders. They do not solve an interactive captcha and do not bypass account security.
 
 Structure:
-proxy_location: <ProxyLocation>          # Top-level workflow field, set at authoring time; the copilot can change it on the draft
+proxy_location: <ProxyLocation>          # Top-level workflow field, set at authoring time; Ember can change it on the draft
 browser_profile_id: <id>                 # Optional: reuse a saved browser profile (session cookies, fingerprint) across runs
 
 Notes:

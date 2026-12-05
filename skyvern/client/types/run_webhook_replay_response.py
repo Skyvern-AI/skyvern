@@ -49,7 +49,7 @@ class RunWebhookReplayResponse(UniversalBaseModel):
 
     response_body: typing.Optional[str] = pydantic.Field(default=None)
     """
-    Body returned by the webhook receiver (truncated to 2KB)
+    Always null; the receiver's response body is not returned
     """
 
     error: typing.Optional[str] = pydantic.Field(default=None)

@@ -1,0 +1,295 @@
+import base64
+import io
+import json
+import math
+from dataclasses import dataclass, field
+from types import SimpleNamespace
+from typing import Any
+
+import httpx2
+import pytest
+from anthropic import AsyncAnthropic
+from PIL import Image
+
+from skyvern.forge.computer_use_agent import (
+    Ending,
+    ToolCall,
+    ToolsetOnSurface,
+    run_agent_loop,
+    task_text,
+    typed_value_for,
+)
+from skyvern.webeye.computer_surface import ComputerSurfaceError
+from tests.unit.conftest import CARD_SECRET_RUN_ID
+
+CARD_NUMBER = "4111111111111111"
+
+
+class RecordingSurface:
+    """A screen of one size that keeps every input it was sent, and refuses the members it is told to."""
+
+    def __init__(self, size: tuple[int, int], refusals: dict[str, ComputerSurfaceError]) -> None:
+        frame = io.BytesIO()
+        Image.new("RGB", size, "white").save(frame, format="PNG")
+        self.png, self.size, self.refusals = frame.getvalue(), size, refusals
+        self.sent: list[tuple[Any, ...]] = []
+
+    async def get_frame(self) -> SimpleNamespace:
+        return SimpleNamespace(screenshots=[self.png], window_dimension={"width": self.size[0], "height": self.size[1]})
+
+    async def send(self, member: str, *args: Any) -> None:
+        if refusal := self.refusals.get(member):
+            raise refusal
+        self.sent.append((member, *args))
+
+    async def click(self, x: int, y: int, button: str, repeat: int) -> None:
+        await self.send("click", x, y, button, repeat)
+
+    async def type_text(self, text: str) -> None:
+        await self.send("type_text", text)
+
+    async def key(self, keys: list[str], hold: bool = False, duration: float = 0, repeat: int = 1) -> None:
+        await self.send("key", keys, repeat)
+
+    async def scroll(self, x: int | None, y: int | None, scroll_x: int, scroll_y: int) -> None:
+        await self.send("scroll", x, y, scroll_x, scroll_y)
+
+    async def drag(self, start_x: int | None, start_y: int | None, path: list[tuple[int, int]]) -> None:
+        await self.send("drag", start_x, start_y, path)
+
+    async def wait(self, seconds: float) -> None:
+        await self.send("wait", seconds)
+
+    async def move(self, x: int, y: int) -> None:
+        await self.send("move", x, y)
+
+    async def left_mouse(self, x: int | None, y: int | None, direction: str) -> None:
+        await self.send("left_mouse", x, y, direction)
+
+
+class TurnRecords:
+    def __init__(self) -> None:
+        self.turns: list[list[tuple[str, bool]]] = []
+
+    async def frame(self, png: bytes) -> str | None:
+        return None
+
+    async def reply(self, request: dict[str, Any], message: Any) -> None:
+        return None
+
+    async def close_turn(self, calls: list[ToolCall]) -> None:
+        self.turns.append([(call.member, call.succeeded) for call in calls])
+
+    async def open_turn(self) -> None:
+        return None
+
+
+def act(member: str, **input: Any) -> dict[str, Any]:
+    return {"type": "tool_use", "name": member, "toolset_name": "computer", "input": input}
+
+
+def end(member: str, **input: str) -> dict[str, Any]:
+    return {"type": "tool_use", "name": member, "input": input}
+
+
+@dataclass
+class Case:
+    replies: list[tuple[list[dict[str, Any]], str]]
+    ending: Ending
+    requests: int
+    turns: list[list[tuple[str, bool]]]
+    sent: list[tuple[Any, ...]] = field(default_factory=list)
+    last_errors: list[bool] | None = None
+    max_steps: int = 5
+    frame: tuple[int, int] = (1280, 720)
+    refusals: dict[str, ComputerSurfaceError] = field(default_factory=dict)
+    cancel_after_turns: int | None = None
+
+
+CASES = [
+    pytest.param(
+        Case(
+            replies=[([act("left_click", coordinate=[10, 20]), end("finish", answer="42")], "tool_use")],
+            ending=Ending("completed", answer="42"),
+            requests=1,
+            turns=[[("left_click", True), ("finish", True)]],
+            sent=[("click", 10, 20, "left", 1)],
+        ),
+        id="finish-completes-with-the-answer",
+    ),
+    pytest.param(
+        Case(
+            replies=[([end("fail", reason="no such field")], "tool_use")],
+            ending=Ending("terminated", reason="no such field"),
+            requests=1,
+            turns=[[("fail", True)]],
+        ),
+        id="fail-terminates-with-the-reason",
+    ),
+    pytest.param(
+        Case(
+            replies=[([{"type": "text", "text": "All done."}], "end_turn")],
+            ending=Ending("failed"),
+            requests=1,
+            turns=[[]],
+        ),
+        id="no-finish-or-fail-is-a-failure",
+    ),
+    pytest.param(
+        Case(
+            replies=[([act("screenshot")], "tool_use"), ([act("screenshot")], "tool_use")],
+            ending=Ending("failed"),
+            requests=2,
+            turns=[[("screenshot", True)], [("screenshot", True)]],
+            max_steps=2,
+        ),
+        id="step-cap-fails-without-another-request",
+    ),
+    pytest.param(
+        Case(
+            replies=[
+                ([act("left_click", coordinate=[1, 1]), end("finish", answer="done")], "tool_use"),
+                ([end("fail", reason="the screen kept changing")], "tool_use"),
+            ],
+            ending=Ending("terminated", reason="the screen kept changing"),
+            requests=2,
+            turns=[[("left_click", False), ("finish", False)], [("fail", True)]],
+            last_errors=[True, True],
+            refusals={"click": ComputerSurfaceError("input_blocked")},
+        ),
+        id="finish-after-a-refused-action-is-not-recorded",
+    ),
+    pytest.param(
+        Case(
+            replies=[([end("finish", answer=""), act("left_click", coordinate=[1, 1])], "tool_use")],
+            ending=Ending("completed", answer=""),
+            requests=1,
+            turns=[[("finish", True)]],
+        ),
+        id="nothing-reaches-the-screen-after-finish",
+    ),
+    pytest.param(
+        Case(
+            replies=[
+                ([act("left_click", coordinate=[1, 1])], "tool_use"),
+                ([end("fail", reason="never asked")], "tool_use"),
+            ],
+            ending=Ending("failed"),
+            requests=1,
+            turns=[[("left_click", False)]],
+            refusals={"click": ComputerSurfaceError("fenced", stops_run=True)},
+        ),
+        id="a-stopping-refusal-ends-the-run",
+    ),
+    pytest.param(
+        Case(
+            replies=[([act("screenshot")], "tool_use"), ([end("finish", answer="late")], "tool_use")],
+            ending=Ending("canceled"),
+            requests=1,
+            turns=[[("screenshot", True)]],
+            cancel_after_turns=1,
+        ),
+        id="cancel-stops-before-the-next-request",
+    ),
+    pytest.param(
+        Case(
+            replies=[
+                ([act("type", text="Springfield"), act("type", text="<card_number>")], "tool_use"),
+                ([end("finish", answer="")], "tool_use"),
+            ],
+            ending=Ending("completed", answer=""),
+            requests=2,
+            turns=[[("type", True), ("type", False)], [("finish", True)]],
+            sent=[("type_text", "Springfield")],
+            last_errors=[False, True],
+        ),
+        id="a-secret-is-never-typed-on-an-unmaskable-screen",
+    ),
+    pytest.param(
+        Case(
+            replies=[([act("left_click", coordinate=[100, 200]), end("finish", answer="")], "tool_use")],
+            ending=Ending("completed", answer=""),
+            requests=1,
+            turns=[[("left_click", True), ("finish", True)]],
+            sent=[("click", 201, 401, "left", 1)],
+            frame=(5152, 2898),
+        ),
+        id="a-large-screen-is-shrunk-and-clicks-map-back",
+    ),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", CASES)
+async def test_vendor_sdk_loop_ends_runs_as_the_model_and_screen_did(
+    card_secret_run: dict[str, str], case: Case
+) -> None:
+    # A wrong ending here is a run that reads completed when the model never finished, or input sent after the run
+    # ended or the screen stopped it; the secret case is a card number typed onto a screen that cannot mask it.
+    script = json.loads(json.dumps(case.replies).replace("<card_number>", card_secret_run["card_number"]))
+    requests: list[dict[str, Any]] = []
+
+    def reply(request: httpx2.Request) -> httpx2.Response:
+        requests.append(json.loads(request.content))
+        content, stop_reason = script[len(requests) - 1]
+        blocks = [{**block, "id": f"toolu_{len(requests)}_{i}"} for i, block in enumerate(content)]
+        message = {"id": f"msg_{len(requests)}", "type": "message", "role": "assistant", "model": "claude-test"}
+        usage = {"input_tokens": 1, "output_tokens": 1}
+        return httpx2.Response(200, json={**message, "content": blocks, "stop_reason": stop_reason, "usage": usage})
+
+    task: Any = SimpleNamespace(
+        workflow_run_id=CARD_SECRET_RUN_ID,
+        navigation_goal="Pay the open invoice with the card.",
+        navigation_payload={"card_number": CARD_NUMBER, "note": f"Card {CARD_NUMBER} is the company card."},
+        complete_criterion=None,
+        terminate_criterion=None,
+    )
+    surface, records = RecordingSurface(case.frame, case.refusals), TurnRecords()
+    checks = 0
+
+    async def should_stop() -> Ending | None:
+        nonlocal checks
+        checks += 1
+        canceled = case.cancel_after_turns is not None and checks > case.cancel_after_turns
+        return Ending("canceled", "The run was canceled.") if canceled else None
+
+    client = AsyncAnthropic(
+        api_key="scripted", max_retries=0, http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(reply))
+    )
+    ending = await run_agent_loop(
+        client=client,
+        model="claude-test",
+        task_text=task_text(task),
+        desk=ToolsetOnSurface(surface, records, typed_value_for(task)),
+        max_steps=case.max_steps,
+        should_stop=should_stop,
+    )
+
+    assert (ending.status, ending.answer) == (case.ending.status, case.ending.answer), ending.reason
+    if case.ending.reason is not None:
+        assert ending.reason == case.ending.reason
+    assert len(requests) == case.requests
+    assert records.turns == case.turns
+    assert surface.sent == case.sent
+    if case.last_errors is not None:
+        results = [block for block in requests[-1]["messages"][-1]["content"] if block["type"] == "tool_result"]
+        assert [bool(block.get("is_error")) for block in results] == case.last_errors
+    sent_text = json.dumps(requests)
+    assert CARD_NUMBER not in sent_text
+    assert card_secret_run["card_number"] in sent_text
+    for request in requests:
+        for message in request["messages"]:
+            for image in image_blocks(message["content"]):
+                width, height = Image.open(io.BytesIO(base64.b64decode(image["source"]["data"]))).size
+                assert max(width, height) <= 2576 and math.ceil(width / 28) * math.ceil(height / 28) <= 4784
+
+
+def image_blocks(content: Any) -> list[dict[str, Any]]:
+    if not isinstance(content, list):
+        return []
+    found = []
+    for block in content:
+        if block.get("type") == "image":
+            found.append(block)
+        found.extend(image_blocks(block.get("content")))
+    return found
