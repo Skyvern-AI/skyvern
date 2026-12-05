@@ -1546,6 +1546,15 @@ def _model_text(text: object, cap: int) -> str:
     return _hidden_from_model(str(text))[:cap]
 
 
+def _click_echo_line(kind: str, option: object, question: object) -> str:
+    """The line a choice click adds naming the option and the question observe bound it to."""
+    width = OBSERVE_DISPLAY_WIDTHS["group"]
+    what = repr(_model_text(option, width)) if option else "this option"
+    return f"{'picked' if kind == 'radio' else 'clicked'} {what} for " + (
+        f"question {_model_text(question, width)!r}" if question else "an unknown question"
+    )
+
+
 # The most of a covering layer's own text a covered refusal quotes.
 _LAYER_TEXT_MAX = 400
 
@@ -25424,12 +25433,10 @@ def build_browser_tools(
                 screenshots=[annotated],
             )
 
-        # Mask payload-minted signed URLs, then truncate for display — in that ORDER. A label taken
-        # from an input's value can carry a resolved presigned URL; masking (as observe and get_html do)
-        # rewrites it to its opaque token so the model can't retype it, and truncating first would sever
-        # the URL past the provenance match and leak a partial signed URL into the transcript.
+        # Mask payload-minted signed URLs, then truncate for display, in that order: truncating first would sever a
+        # presigned URL taken from an input's value past the provenance match and leak part of it.
         def _label(raw: object, width: int = 80) -> str:
-            return _digest_token(_mask_refs(str(raw)), width)
+            return _look_text(_mask_refs(str(raw)), width)
 
         lines = [
             f"[{int(e['n'])}] {_digest_token(e.get('tag', ''), 20)} {_label(e.get('label', ''))!r}"
@@ -26255,11 +26262,7 @@ def build_browser_tools(
             option = entry.get("option") or _mask_refs(
                 str(_look_manifest.get(mark, {}).get("label") or "") if isinstance(mark, int) else ""
             )
-            width = OBSERVE_DISPLAY_WIDTHS["group"]
-            what = repr(str(option)[:width]) if option else "this option"
-            line = f"{'picked' if kind == 'radio' else 'clicked'} {what} for " + (
-                f"question {question[:width]!r}" if question else "an unknown question"
-            )
+            line = _click_echo_line(kind, option, question)
             return dataclasses.replace(result, content=f"{result.content}\n{line}")
 
         return wrapped
@@ -26664,6 +26667,12 @@ def _digest_token(value: object, cap: int) -> str:
     quote -- but they do split a digest line in two.
     """
     return _DOWNLOAD_NOTICE_SANITIZE_RE.sub("", str(value))[:cap]
+
+
+def _look_text(text: str, width: int) -> str:
+    """A `look` legend field, after its signed URLs are masked: hidden values are masked BEFORE the cut too, since the
+    loop masks whole matches only and a cut that split one would leak its start into the transcript."""
+    return _digest_token(_hidden_from_model(text), width)
 
 
 def _observe_kind(e: dict[str, Any]) -> str:
