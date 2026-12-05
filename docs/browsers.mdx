@@ -129,6 +129,8 @@ Use a session when you need a browser right now. Use a profile when you want to 
 
     Wait for each run to finish (`wait_for_completion=True`) before starting the next one in the same session. Always close sessions in a `finally` block: an idle session keeps billing.
 
+    A close can return `504` while the session's cleanup, or the revocation of access to its browser, is still finishing. The session is still closing: send the close again until it returns `200`.
+
     `create_browser_session` takes:
 
     | Parameter | Values |
