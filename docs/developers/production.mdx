@@ -202,7 +202,7 @@ curl -X POST "https://api.skyvern.com/v1/runs/tsk_v2_123/retry_webhook" \
 ```
 </CodeGroup>
 
-A replay makes one attempt and waits up to 60 seconds. The response reports `status_code`, `latency_ms`, `response_body`, and `error`. It does not retry, so check `status_code` and call again if needed. A replay is signed with the API key you call it with.
+A replay makes one attempt and waits up to 60 seconds. The response reports `status_code`, `latency_ms`, and `error`. `response_body` stays in the schema but is always null: Skyvern does not return what your endpoint answered. It does not retry, so check `status_code` and call again if needed. A replay is signed with the API key you call it with.
 
 ### Retry an agent run automatically
 
