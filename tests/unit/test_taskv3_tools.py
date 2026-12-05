@@ -47571,6 +47571,18 @@ def _straddle_renders() -> list[tuple[str, int, Callable[[str], str]]]:
             ),
         ),
         ("observe-url", taskv3_tools.OBSERVE_URL_MAX_CHARS, taskv3_tools._observe_url_field),
+        (
+            "click-echo-option",
+            taskv3_tools.OBSERVE_DISPLAY_WIDTHS["group"],
+            lambda t: taskv3_tools._click_echo_line("checkbox", t, "Q"),
+        ),
+        (
+            "click-echo-question",
+            taskv3_tools.OBSERVE_DISPLAY_WIDTHS["group"],
+            lambda t: taskv3_tools._click_echo_line("radio", "A", t),
+        ),
+        ("look-label", 80, lambda t: taskv3_tools._look_text(t, 80)),
+        ("look-placeholder", 60, lambda t: taskv3_tools._look_text(t, 60)),
     ]
 
 
