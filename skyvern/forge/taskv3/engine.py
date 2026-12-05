@@ -95,6 +95,7 @@ from skyvern.forge.taskv3.run_arms import (
     APPLICATION_CONTEXT_FLAG,
     GPT6_MIGRATION_FLAG,
     INVISIBLE_CAPTCHA_ABSENT_FLAG,
+    UPLOAD_READBACK_FLAG,
     current_run_arm,
     run_arm_enabled,
 )
@@ -1039,6 +1040,7 @@ async def run_task_v3_agent_loop(
         application_context_arm=current_run_arm(APPLICATION_CONTEXT_FLAG),
         gpt6_migration_arm=current_run_arm(GPT6_MIGRATION_FLAG),
         invisible_captcha_absent_arm=current_run_arm(INVISIBLE_CAPTCHA_ABSENT_FLAG),
+        upload_readback_arm=current_run_arm(UPLOAD_READBACK_FLAG),
         application_context=application_context.final_state if application_context else None,
         application_defaults_delivered=application_context.delivered if application_context else None,
         **arm_fields,

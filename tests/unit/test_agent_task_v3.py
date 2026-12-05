@@ -125,6 +125,7 @@ from skyvern.forge.taskv3.run_arms import (
     LLM_ROUTE_FLAG,
     LOGIN_PACE_FLAG,
     TURN_DOM_FLAG,
+    UPLOAD_READBACK_FLAG,
     run_arm_enabled,
 )
 from skyvern.forge.taskv3.tools import NO_ONE_TIME_CODE_SOURCE, PageProvider, _record_frame_work
@@ -503,6 +504,7 @@ async def test_execute_task_v3_buckets_the_date_segment_aim_arm_per_run(monkeypa
         ANSWER_AUDIT_LOG_ONLY_FLAG,
         GPT6_MIGRATION_FLAG,
         INVISIBLE_CAPTCHA_ABSENT_FLAG,
+        UPLOAD_READBACK_FLAG,
     ):
         assert loop_mock.context.run_arms[flag] == (task.workflow_run_id, "treatment")
         provider.assert_any_await(flag, task.workflow_run_id, properties={"organization_id": task.organization_id})

@@ -20,6 +20,7 @@ import functools
 import io
 import json
 import math
+import mimetypes
 import os
 import random
 import re
@@ -147,6 +148,8 @@ from skyvern.forge.taskv3.preflight import PREFLIGHT_TOOL_NAMES, preflight_tool_
 from skyvern.forge.taskv3.run_arms import (
     DATE_SEGMENT_AIM_FLAG,
     GPT6_MIGRATION_FLAG,
+    UPLOAD_READBACK_FLAG,
+    current_run_arm,
     run_arm_enabled,
 )
 from skyvern.forge.taskv3.target_label import TARGET_KIND_TOKENS, TARGET_NAME_CAP
@@ -13626,6 +13629,22 @@ _UPLOAD_ACTIVITY_METHODS = frozenset({"POST", "PUT", "PATCH"})
 _UPLOAD_ACTIVITY_RESOURCE_TYPES = frozenset({"xhr", "fetch"})
 
 
+def _post_body(request: Any) -> bytes | None:
+    """The request body, or None when the driver does not expose it. Playwright's request carries `post_data_buffer`;
+    the raw-CDP engine's carries only the `post_data` string, so the observation is kept either way."""
+    if request.method != "POST":
+        return None
+    try:
+        return request.post_data_buffer
+    except Exception:
+        pass
+    try:
+        text = request.post_data
+    except Exception:
+        return None
+    return text.encode() if isinstance(text, str) else None
+
+
 class _UploadActivityProbe:
     """Counts upload-like network dispatches during a file_upload: set_input_files populating the input
     at the Playwright layer does not prove the site registered the file (post-navigation the change
@@ -13635,8 +13654,18 @@ class _UploadActivityProbe:
     def __init__(self, page: Any) -> None:
         self._page = page
         self._count = 0
+        # (frame, method, url, content type, body) of each document navigation dispatched in the window: a change
+        # handler that posts the form sends the file as a navigation, which the xhr/fetch count above never sees.
+        # Chromium exposes no body for a post that carries a file, so body is None there.
+        self.navigations: list[tuple[Any, str, str, str, bytes | None]] = []
 
     def _on_request(self, request: Any) -> None:
+        try:
+            if request.is_navigation_request():
+                content_type = str(request.headers.get("content-type") or "").lower()
+                self.navigations.append((request.frame, request.method, request.url, content_type, _post_body(request)))
+        except Exception:
+            pass
         try:
             if (
                 request.method in _UPLOAD_ACTIVITY_METHODS
@@ -13969,6 +13998,61 @@ async def _input_holds_file(el: Any) -> bool | None:
     except Exception:
         LOG.info("taskv3 file-input populate readback failed", exc_info=True)
         return None
+
+
+# The input's accept attribute, and the action URL its form posts to when that form sends files (a multipart
+# POST), the input is named and enabled, and no other multipart POST form in the document shares that action, else ''.
+# A submission of that form then carries the input's file by the HTML form submission algorithm.
+# The form properties are read through HTMLFormElement's own getters: a control named "action" or "method"
+# shadows the property of the same name on the form.
+_UPLOAD_TARGET_FACTS_JS = """e => {
+  const P = HTMLFormElement.prototype;
+  const get = (f, k) => String(Object.getOwnPropertyDescriptor(P, k).get.call(f));
+  const sends = f => get(f, 'method').toLowerCase() === 'post'
+    && get(f, 'enctype').toLowerCase() === 'multipart/form-data';
+  const f = e.form;
+  if (!f || !sends(f) || !e.name || e.disabled) return [e.getAttribute('accept') || '', '', ''];
+  const action = get(f, 'action');
+  const shared = Array.from(e.ownerDocument.forms).filter(o => sends(o) && get(o, 'action') === action).length;
+  return [e.getAttribute('accept') || '', shared === 1 ? action : '', e.name];
+}"""
+
+
+class _UploadTargetFacts(NamedTuple):
+    accept: str
+    file_form_action: str
+    input_name: str
+    frame: Any
+
+
+async def _upload_target_facts(el: Any) -> _UploadTargetFacts | None:
+    """Read before the file is set: a change handler that navigates takes the input's document with it."""
+    try:
+        async with asyncio.timeout(2):
+            accept, action, input_name = await el.evaluate(_UPLOAD_TARGET_FACTS_JS)
+            return _UploadTargetFacts(str(accept), str(action), str(input_name), await el.owner_frame())
+    except Exception:
+        LOG.info("taskv3 file_upload target facts unreadable", exc_info=True)
+        return None
+
+
+def _accept_excludes(accept: str, filename: str) -> bool:
+    """Whether a non-empty accept attribute lists neither the file's extension nor its MIME type. A file whose
+    type is unknown is excluded only by an attribute that lists extensions alone."""
+    tokens = [token.strip().lower() for token in accept.split(",") if token.strip()]
+    name = os.path.basename(filename).lower()
+    mime = (mimetypes.guess_type(name)[0] or "").lower()
+    for token in tokens:
+        if token in ("*", "*/*"):
+            return False
+        if token.startswith("."):
+            if name.endswith(token):
+                return False
+        elif not mime:
+            return False
+        elif token == mime or (token.endswith("/*") and mime.startswith(token[:-1])):
+            return False
+    return bool(tokens)
 
 
 # Where a file_upload target's file goes, answered as v1's upload handler does: the target itself when
@@ -24991,6 +25075,7 @@ def build_browser_tools(
         # REJECTED upload is reported as uploaded. The filename can legitimately be echoed in either
         # document, so the answer has to be the union.
         text_before = await _whole_page_text(_current_page())
+        facts: _UploadTargetFacts | None = None
         probe.start()
         try:
             if file_input is None:
@@ -25010,9 +25095,11 @@ def build_browser_tools(
                         {**staged, "page_state_changed": True},
                         error_class="no_file_input",
                     )
+                facts = await _upload_target_facts(chooser.element)
                 await input_dispatch.set_files(chooser, [local_path])
                 file_input = chooser.element
             else:
+                facts = await _upload_target_facts(file_input)
                 await input_dispatch.set_input_files(file_input, [local_path])
             populated = await _input_holds_file(file_input)
             # Settle + a small randomized delay so the upload and a following submit are not dispatched
@@ -25027,6 +25114,53 @@ def build_browser_tools(
             # With no request seen, the readback alone decides the ok, so it must describe the input as it
             # is now: a change handler can clear or reject the file during the settle.
             populated = await _input_holds_file(file_input)
+        readback_on = run_arm_enabled(UPLOAD_READBACK_FLAG, settings.TASK_V3_UPLOAD_READBACK)
+        input_frame = facts.frame if facts is not None else None
+        # The input's own known frame only: an unrelated frame reloading proves nothing about this file.
+        navigated = [
+            (method, url, content_type, body)
+            for frame, method, url, content_type, body in probe.navigations
+            if input_frame is not None and frame == input_frame
+        ]
+        # Only a POST to the action of the input's own multipart form sent the file; any other POST could be a
+        # different form, so it leaves the upload unconfirmed.
+        action = facts.file_form_action if facts is not None else ""
+        action = action.split("#", 1)[0]
+        # A readable body that does not carry this input's file means the handler cleared or disabled it first.
+        file_part = f'name="{facts.input_name if facts is not None else ""}"; filename="{os.path.basename(local_path)}"'
+        form_posted = bool(action) and any(
+            method == "POST"
+            and url.split("#", 1)[0] == action
+            and content_type.startswith("multipart/form-data")
+            and (body is None or file_part.encode() in body)
+            for method, url, content_type, body in navigated
+        )
+        other_post = any(method == "POST" for method, _url, _type, _body in navigated) and not form_posted
+        accept_excluded = facts is not None and _accept_excludes(facts.accept, local_path)
+        if accept_excluded or (populated is None and navigated and not probe.saw_upload()):
+            # On both arms, so the A/B compares the same calls.
+            LOG.info(
+                "taskv3 file_upload readback arm call",
+                upload_readback_arm=current_run_arm(UPLOAD_READBACK_FLAG),
+                upload_readback_enabled=readback_on,
+                readback_unreadable=populated is None,
+                navigated=bool(navigated),
+                form_posted=form_posted,
+                accept_excluded=accept_excluded,
+                accept=facts.accept[:200] if facts is not None else None,
+                file_extension=os.path.splitext(local_path)[1].lower(),
+            )
+
+        def _noted(result: ToolResult) -> ToolResult:
+            if not (readback_on and accept_excluded and facts is not None):
+                return result
+            accept = _model_text(facts.accept, _FILENAME_MENTION_CHARS)
+            return dataclasses.replace(
+                result,
+                content=f"{str(result.content).rstrip(' .')}. Note: the input's accept attribute is {accept!r}, which lists neither "
+                f"this file's extension nor its type",
+            )
+
         if populated is False:
             # A consume-and-clear dropzone reads the file on change, uploads it and resets the input, so
             # an empty control after a genuine upload is normal there. Confirming it needs every signal
@@ -25048,42 +25182,95 @@ def build_browser_tools(
                 said = _model_text(said, _FILENAME_MENTION_CHARS)
                 if probe.saw_upload() and not _UPLOAD_REJECTION_WORDS.search(new_text):
                     LOG.info("taskv3 file_upload input cleared after attach but the page shows the uploaded file")
-                    return ToolResult.ok(
-                        f"uploaded 1 file to {selector} (the site consumed the file and now shows it: {said!r})",
-                        staged,
-                        ok_class="consumed_shown",
+                    return _noted(
+                        ToolResult.ok(
+                            f"uploaded 1 file to {selector} (the site consumed the file and now shows it: {said!r})",
+                            staged,
+                            ok_class="consumed_shown",
+                        )
                     )
                 LOG.info(
                     "taskv3 file_upload input cleared after attach; page names the file without confirming it",
                     upload_activity=probe.saw_upload(),
                 )
-                return ToolResult(
-                    "error",
-                    f"the file input {selector} is empty after the attach and the page now says {said!r} — "
-                    f"re-observe to confirm the file was accepted before submitting",
-                    staged,
+                return _noted(
+                    ToolResult(
+                        "error",
+                        f"the file input {selector} is empty after the attach and the page now says {said!r} — "
+                        f"re-observe to confirm the file was accepted before submitting",
+                        staged,
+                    )
                 )
-            return ToolResult("error", f"file did not attach to {selector} — re-observe the field", staged)
+            return _noted(ToolResult("error", f"file did not attach to {selector} — re-observe the field", staged))
         if probe.saw_upload():
-            return ToolResult.ok(f"uploaded 1 file to {selector}", staged, ok_class="upload_seen")
+            return _noted(ToolResult.ok(f"uploaded 1 file to {selector}", staged, ok_class="upload_seen"))
         if populated is None:
-            return ToolResult(
-                "error",
-                f"set the file on {selector} but could neither read the input back nor see an upload "
-                f"request — re-observe the field to confirm the file is shown before submitting",
-                staged,
-                error_class="attach_unconfirmed",
+            if readback_on and navigated and not other_post:
+                # The readback failed because the input's document navigated away under it. The navigation
+                # itself says what happened to the file: a post of the input's own multipart form sent it.
+                if form_posted:
+                    reloaded = _current_page()
+                    try:
+                        await reloaded.wait_for_load_state("domcontentloaded", timeout=3000)
+                    except Exception:
+                        LOG.info("taskv3 file_upload reloaded page did not reach domcontentloaded", exc_info=True)
+                    text_after = await _whole_page_text(reloaded) or ""
+                    shown = " | ".join(
+                        line.strip() for line in text_after.splitlines() if _mentions_filename(line, local_path)
+                    )
+                    page_says = (
+                        f"the reloaded page shows {_model_text(shown, _FILENAME_MENTION_CHARS)!r}"
+                        if shown
+                        else "the reloaded page does not name the file, so a rejection is not ruled out: re-observe it"
+                    )
+                    return _noted(
+                        dataclasses.replace(
+                            ToolResult.ok(
+                                f"uploaded 1 file to {selector}: setting {os.path.basename(local_path)!r} made the page "
+                                f"post the form this input belongs to, which carries the file, and the page reloaded; "
+                                f"{page_says}. The file input on the reloaded page is a new one, so it is empty",
+                                {**staged, "page_state_changed": True, "upload_navigated": True},
+                                ok_class="form_posted",
+                            ),
+                            entry_unconfirmed=True,
+                        )
+                    )
+                # Observations only: a site can send a file by a route this probe does not watch, so the next
+                # observe decides.
+                return _noted(
+                    dataclasses.replace(
+                        ToolResult.ok(
+                            f"set {os.path.basename(local_path)!r} on {selector}; the page then navigated without "
+                            f"posting the form this input belongs to, this tool saw no upload request, and the input "
+                            f"can no longer be read back. Whether the site took the file is not known from here: "
+                            f"re-observe the new page to see whether it shows the file before submitting",
+                            {**staged, "page_state_changed": True, "upload_navigated": True},
+                            ok_class="navigated_unconfirmed",
+                        ),
+                        entry_unconfirmed=True,
+                    )
+                )
+            return _noted(
+                ToolResult(
+                    "error",
+                    f"set the file on {selector} but could neither read the input back nor see an upload "
+                    f"request — re-observe the field to confirm the file is shown before submitting",
+                    staged,
+                    error_class="attach_unconfirmed",
+                )
             )
         # The tool's postcondition is the file on the input, and the readback confirmed it; whether the
         # page sends it now or with the submit is the form's behaviour. An unwired change handler also
         # lands here: the recoverable error this used to be drew no retry from the model either.
-        return ToolResult.ok(
-            f"uploaded 1 file to {selector}: the input holds it, and the site sent no upload request yet — "
-            f"normal for a form that sends the file when it is submitted. When observe lists this input, it shows "
-            f"value=C:\\fakepath\\<file name> while the input holds the file; listed with no value, it holds none "
-            f"(a form re-rendered after a rejected submit comes back empty)",
-            staged,
-            ok_class="attached_no_activity",
+        return _noted(
+            ToolResult.ok(
+                f"uploaded 1 file to {selector}: the input holds it, and the site sent no upload request yet — "
+                f"normal for a form that sends the file when it is submitted. When observe lists this input, it shows "
+                f"value=C:\\fakepath\\<file name> while the input holds the file; listed with no value, it holds none "
+                f"(a form re-rendered after a rejected submit comes back empty)",
+                staged,
+                ok_class="attached_no_activity",
+            )
         )
 
     async def select_combobox(args: dict[str, Any]) -> ToolResult:

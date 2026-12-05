@@ -310,6 +310,7 @@ from skyvern.forge.taskv3.run_arms import (
     LLM_ROUTE_FLAG,
     LOGIN_PACE_FLAG,
     TURN_DOM_FLAG,
+    UPLOAD_READBACK_FLAG,
     resolve_run_arm,
     run_arm_enabled,
 )
@@ -3562,6 +3563,13 @@ class ForgeAgent:
                 distinct_id=task.workflow_run_id or task.task_id,
                 organization_id=task.organization_id,
                 forced=settings.TASK_V3_INVISIBLE_CAPTCHA_ABSENT,
+            )
+            await resolve_run_arm(
+                context,
+                UPLOAD_READBACK_FLAG,
+                distinct_id=task.workflow_run_id or task.task_id,
+                organization_id=task.organization_id,
+                forced=settings.TASK_V3_UPLOAD_READBACK,
             )
             await resolve_run_arm(
                 context,
