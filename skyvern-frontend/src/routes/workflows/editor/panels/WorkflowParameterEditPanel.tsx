@@ -22,6 +22,7 @@ import { SourceParameterKeySelector } from "../../components/SourceParameterKeyS
 import { useOnePasswordItemsQuery } from "../../hooks/useOnePasswordItemsQuery";
 import {
   WorkflowEditorParameterType,
+  WorkflowParameterSensitivity,
   WorkflowParameterValueType,
 } from "../../types/workflowTypes";
 import { WorkflowParameterInput } from "../../WorkflowParameterInput";
@@ -274,9 +275,10 @@ function WorkflowParameterEditPanel({
         },
   );
 
-  const [redacted, setRedacted] = useState(
-    initialValues?.parameterType === "workflow" &&
-      initialValues.sensitivity === "redacted",
+  const [sensitivity, setSensitivity] = useState<WorkflowParameterSensitivity>(
+    (initialValues?.parameterType === "workflow" &&
+      initialValues.sensitivity) ||
+      "permissive",
   );
 
   // A Skyvern/custom credential can be left without a default so the workflow runs at-will
@@ -615,21 +617,33 @@ function WorkflowParameterEditPanel({
                       value={defaultValueState.defaultValue}
                     />
                   )}
-                  <div className="flex items-center gap-2">
-                    <Checkbox
-                      id="workflow-input-redacted"
-                      checked={redacted}
-                      onCheckedChange={(checked) =>
-                        setRedacted(Boolean(checked))
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-2">
+                      <Label
+                        htmlFor="workflow-input-sensitivity"
+                        className="text-xs"
+                      >
+                        Sensitivity
+                      </Label>
+                      <HelpTooltip content="Permissive: the value is stored and logged as usual. Redacted: for personal data such as names, phone numbers or birth dates. The AI model still sees the value. Skyvern removes it from stored text such as page HTML, prompts, model responses and logs on a best-effort basis. Screenshots and recordings are not covered. For passwords and API keys, use a credential instead." />
+                    </div>
+                    <Select
+                      value={sensitivity}
+                      onValueChange={(value) =>
+                        setSensitivity(value as WorkflowParameterSensitivity)
                       }
-                    />
-                    <Label
-                      htmlFor="workflow-input-redacted"
-                      className="text-xs text-tertiary-foreground"
                     >
-                      Redact from stored data
-                    </Label>
-                    <HelpTooltip content="For personal data such as names, phone numbers or birth dates. The AI model still sees the value. Skyvern removes it from stored text such as page HTML, prompts, model responses and logs on a best-effort basis. Screenshots and recordings are not covered. For passwords and API keys, use a credential instead." />
+                      <SelectTrigger
+                        id="workflow-input-sensitivity"
+                        className="w-full"
+                      >
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="permissive">Permissive</SelectItem>
+                        <SelectItem value="redacted">Redacted</SelectItem>
+                      </SelectContent>
+                    </Select>
                   </div>
                 </div>
               )}
@@ -1198,7 +1212,7 @@ function WorkflowParameterEditPanel({
                     defaultValue: defaultValueState.hasDefaultValue
                       ? defaultValue
                       : null,
-                    sensitivity: redacted ? "redacted" : "permissive",
+                    sensitivity,
                   });
                   return;
                 }
