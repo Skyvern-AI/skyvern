@@ -121,6 +121,7 @@ from skyvern.forge.taskv3.run_arms import (
     APPLICATION_CONTEXT_FLAG,
     DATE_SEGMENT_AIM_FLAG,
     GPT6_MIGRATION_FLAG,
+    INVISIBLE_CAPTCHA_ABSENT_FLAG,
     LLM_ROUTE_FLAG,
     LOGIN_PACE_FLAG,
     TURN_DOM_FLAG,
@@ -496,7 +497,13 @@ async def test_execute_task_v3_buckets_the_date_segment_aim_arm_per_run(monkeypa
     )
 
     assert loop_mock.date_segment_aim_enabled_during_loop is True
-    for flag in (DATE_SEGMENT_AIM_FLAG, APPLICATION_CONTEXT_FLAG, ANSWER_AUDIT_LOG_ONLY_FLAG, GPT6_MIGRATION_FLAG):
+    for flag in (
+        DATE_SEGMENT_AIM_FLAG,
+        APPLICATION_CONTEXT_FLAG,
+        ANSWER_AUDIT_LOG_ONLY_FLAG,
+        GPT6_MIGRATION_FLAG,
+        INVISIBLE_CAPTCHA_ABSENT_FLAG,
+    ):
         assert loop_mock.context.run_arms[flag] == (task.workflow_run_id, "treatment")
         provider.assert_any_await(flag, task.workflow_run_id, properties={"organization_id": task.organization_id})
 
