@@ -232,6 +232,11 @@ ToolOkClass = Literal[
     "upload_seen",
     "consumed_shown",
     "attached_no_activity",
+    # `file_upload`: setting the file made the page post the input's multipart form, which sent the file.
+    "form_posted",
+    # `file_upload`: the input's page navigated while the file was set, without posting the input's form and with no
+    # upload request seen; whether the site took the file is left to the next observe.
+    "navigated_unconfirmed",
     # `navigate`, in descending order of how far the landed document got: `loaded` saw the load event
     # fire, `document_ready` returned on domcontentloaded with load still outstanding, and
     # `committed_not_loaded` got a document that never became ready inside the readiness budget.
@@ -6932,6 +6937,16 @@ async def run_agent_tool_loop(
                     st.messages,
                     tool_calls[idx + 1 :],
                     "the page this batch navigated to had not finished loading — observe it before re-queuing these",
+                )
+                break
+
+            if result.status == "ok" and result_data.get("upload_navigated"):
+                # Setting a file navigated the page, so every call queued after it targets a page the model has not
+                # seen; a second upload or a typed value there can act on a different form or be wiped by a repost.
+                _append_skipped_tool_results(
+                    st.messages,
+                    tool_calls[idx + 1 :],
+                    "the page navigated while a file was being attached — observe it before re-queuing these",
                 )
                 break
 
