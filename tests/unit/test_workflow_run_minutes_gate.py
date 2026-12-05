@@ -67,6 +67,8 @@ def _make_row(*, started: bool) -> MagicMock:
     row.failure_category = None
     row.sequential_key = None
     row.depends_on_workflow_run_id = None
+    row.sequential_credential_id = None
+    row.reuse_bound_key = None
     return row
 
 
@@ -345,6 +347,7 @@ async def test_finally_block_re_finalization_records_only_the_minutes_it_added(
             workflow_schedule_id=None,
             sequential_key=None,
             depends_on_workflow_run_id=None,
+            sequential_credential_id=None,
             task_queue=None,
             browser_session_id=None,
             browser_profile_id=None,
