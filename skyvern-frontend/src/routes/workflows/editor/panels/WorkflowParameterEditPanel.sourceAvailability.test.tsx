@@ -99,17 +99,16 @@ function renderPanel(isCloud: boolean) {
   openSourceSelect();
 }
 
-describe("WorkflowParameterEditPanel redact checkbox", () => {
-  it("is named by its label, and the label toggles it", () => {
+describe("WorkflowParameterEditPanel sensitivity picker", () => {
+  it("is named by its label, starts permissive, and takes a chosen level", () => {
     render(panel(false));
-    const checkbox = screen.getByRole("checkbox", {
-      name: "Redact from stored data",
-    });
-    expect(checkbox.getAttribute("aria-checked")).toBe("false");
+    const picker = screen.getByRole("combobox", { name: "Sensitivity" });
+    expect(picker.textContent).toContain("Permissive");
 
-    fireEvent.click(screen.getByText("Redact from stored data"));
+    fireEvent.click(picker);
+    fireEvent.click(screen.getByRole("option", { name: "Redacted" }));
 
-    expect(checkbox.getAttribute("aria-checked")).toBe("true");
+    expect(picker.textContent).toContain("Redacted");
   });
 });
 
