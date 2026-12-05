@@ -740,6 +740,9 @@ class Settings(BaseSettings):
     # The acting model declares whether a run is a job application, and only a yes delivers the application defaults.
     # Force-on term only: runs are randomized per run by the flag of the same name (APPLICATION_CONTEXT_FLAG).
     TASK_V3_APPLICATION_CONTEXT: bool = False
+    # Tool-result and justify-hold wording aimed at runs that stop when they could continue. Force-on term only:
+    # runs are randomized per run by the flag of the same name (GPT6_MIGRATION_FLAG).
+    TASK_V3_GPT6_MIGRATION: bool = False
     # Store the error code v3's model chose on finish instead of the post-run page guess. Off: the guess is stored
     # as before. Force-on term only: where it is off, organizations are gated by the flag of the same name.
     # Retry policies match on stored codes, so turning this on can change which runs retry.

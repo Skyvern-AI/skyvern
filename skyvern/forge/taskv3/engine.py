@@ -93,6 +93,7 @@ from skyvern.forge.taskv3.opaque_refs import OpaqueUrlRefs, is_signed_url, mask_
 from skyvern.forge.taskv3.run_arms import (
     ANSWER_AUDIT_LOG_ONLY_FLAG,
     APPLICATION_CONTEXT_FLAG,
+    GPT6_MIGRATION_FLAG,
     current_run_arm,
     run_arm_enabled,
 )
@@ -774,6 +775,7 @@ async def run_task_v3_agent_loop(
         error_code_mapping=error_code_mapping,
         intercepted_submissions=block_submissions,
         justify_stops=justify_on,
+        justify_levers=run_arm_enabled(GPT6_MIGRATION_FLAG, settings.TASK_V3_GPT6_MIGRATION),
         file_landed_hold=file_landed_hold,
         unsaved_downloads=unsaved_downloads,
         hold_completed_on_landed_file=hold_completed_on_landed_file,
@@ -1034,6 +1036,7 @@ async def run_task_v3_agent_loop(
         application_defaults_reason=application_defaults_reason,
         application_payload_qualified=application_payload_qualified,
         application_context_arm=current_run_arm(APPLICATION_CONTEXT_FLAG),
+        gpt6_migration_arm=current_run_arm(GPT6_MIGRATION_FLAG),
         application_context=application_context.final_state if application_context else None,
         application_defaults_delivered=application_context.delivered if application_context else None,
         **arm_fields,

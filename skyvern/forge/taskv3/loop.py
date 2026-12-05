@@ -901,11 +901,25 @@ def _candidate_hold_message(held: dict[str, str]) -> str:
 
 
 _CANDIDATE_HOLD_SKIP = "queued before the held download facts above were shown; decide on them, then finish again"
-JUSTIFY_HOLD_MESSAGE = (
+_JUSTIFY_HOLD_RULE = (
     "verdict held once: a terminated verdict needs a rule written in the goal, its criteria or these instructions, "
     "or text on the page, that prevents the task. If you can quote it, finish again with the status the goal's text "
     "gives this outcome (terminated if it gives none) and the verdict will stand. If you cannot, nothing prevents "
-    "the task: continue it. If a field the form requires has no value in the data, finish again and name that field."
+    "the task: continue it."
+)
+_JUSTIFY_HOLD_MISSING_FIELD = (
+    " If a field the form requires has no value in the data, finish again and name that field."
+)
+JUSTIFY_HOLD_MESSAGE = _JUSTIFY_HOLD_RULE + _JUSTIFY_HOLD_MISSING_FIELD
+# The GPT-6 migration arm's first hold: the same rule, naming two stops that are not rules.
+JUSTIFY_HOLD_LEVERS_MESSAGE = (
+    _JUSTIFY_HOLD_RULE + " A field, control, upload or button that would not take a value or would not advance is "
+    "not such a rule: name it, try a way you have not tried on it yet (type instead of select, re-open and pick, "
+    "scroll it into view, read the validation text or HTML near it, a different format), and continue. A page that "
+    "asks you to refresh or reload it is asking for a step, not stating a rule: if you have not reloaded this page "
+    "yet in this task, navigate to this page's URL to reload it, then fill the form again; submit only if the goal "
+    "asks for it, and if you already submitted, only if the reloaded page shows nothing went through. If you already "
+    "reloaded and it asks again, that step is spent." + _JUSTIFY_HOLD_MISSING_FIELD
 )
 _JUSTIFY_HOLD_SKIP = "queued after a finish that was held; read the hold above, then decide"
 FILE_LANDED_HOLD_MESSAGE = (
@@ -3186,6 +3200,7 @@ def make_finish_tool(
     error_code_mapping: dict[str, str] | None = None,
     intercepted_submissions: Callable[[], Sequence[InterceptedSubmission]] | None = None,
     justify_stops: bool = False,
+    justify_levers: bool = False,
     file_landed_hold: bool = False,
     unsaved_downloads: UnsavedDownloads | None = None,
     hold_completed_on_landed_file: bool = False,
@@ -3247,7 +3262,8 @@ def make_finish_tool(
     permits is not left unused; any other record or later submit-shaped action ends that.
 
     `justify_stops` holds once per run, with `activity` and headroom, the first terminated verdict that no hold above
-    already held, asking for the source of the stop or a continuation; a failed verdict is never held.
+    already held, asking for the source of the stop or a continuation; a failed verdict is never held. With
+    `justify_levers` its text names two stops that are not rules.
 
     `file_landed_hold` settles `download_settle` before a failed or terminated verdict and, when a file landed in the
     block, hands that verdict back once per run naming the landed files, ahead of the justification hold. With
@@ -3966,7 +3982,9 @@ def make_finish_tool(
                         reason_refusal_shaped=activity.justify_reason_refusal_shaped,
                     )
                     return ToolResult.error(
-                        JUSTIFY_HOLD_MESSAGE, {"stop_batch": _JUSTIFY_HOLD_SKIP}, error_class="justify_hold"
+                        JUSTIFY_HOLD_LEVERS_MESSAGE if justify_levers else JUSTIFY_HOLD_MESSAGE,
+                        {"stop_batch": _JUSTIFY_HOLD_SKIP},
+                        error_class="justify_hold",
                     )
             elif activity.justify_hold_turn is not None and activity.justify_refinish_status is None:
                 activity.justify_refinish_status = status

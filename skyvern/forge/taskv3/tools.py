@@ -146,6 +146,7 @@ from skyvern.forge.taskv3.loop import (
 from skyvern.forge.taskv3.preflight import PREFLIGHT_TOOL_NAMES, preflight_tool_action
 from skyvern.forge.taskv3.run_arms import (
     DATE_SEGMENT_AIM_FLAG,
+    GPT6_MIGRATION_FLAG,
     run_arm_enabled,
 )
 from skyvern.forge.taskv3.target_label import TARGET_KIND_TOKENS, TARGET_NAME_CAP
@@ -229,6 +230,18 @@ InertTargetDiagnosis = Callable[[str, Exception], Awaitable["ToolResult | None"]
 # must register this prefix too, or the truncated echo survives the scrub.
 OBSERVE_URL_MAX_CHARS = 300
 
+_RELOAD_DISCARDS = (
+    "already on this page and it has filled fields (including any attached file); reloading it would discard them. "
+    "Act on the current page instead"
+)
+_RELOAD_REFUSAL = _RELOAD_DISCARDS + " — or, if you intend to reset the form, navigate here again to confirm."
+# GPT-6 migration arm only.
+_RELOAD_REFUSAL_GPT6_MIGRATION = (
+    _RELOAD_DISCARDS + ". If the page's text asks you to refresh or reload it, that is a step to take, not "
+    "a dead end: navigate here again to reload it, then fill the form again; submit only if the goal asks for it, and "
+    "if you already submitted, only if the reloaded page shows nothing went through. To reset the form for another "
+    "reason, navigate here again as well."
+)
 _OBSERVE_DESCRIPTION_BASE = (
     "Snapshot the page's visible interactive elements (raw DOM) with a handle, label, type, value, and "
     "options for each. Each element line starts with its address, `ref=N`; pass that exact string (e.g. "
@@ -24744,9 +24757,9 @@ def build_browser_tools(
                 _reload_confirm_pending[0] = (target_canonical, filled)
                 LOG.info("taskv3 navigate destructive-reload guard refused", filled_fields=filled)
                 return ToolResult.error(
-                    "already on this page and it has filled fields (including any attached file); reloading "
-                    "it would discard them. Act on the current page instead — or, if you intend to reset the "
-                    "form, navigate here again to confirm."
+                    _RELOAD_REFUSAL_GPT6_MIGRATION
+                    if run_arm_enabled(GPT6_MIGRATION_FLAG, settings.TASK_V3_GPT6_MIGRATION)
+                    else _RELOAD_REFUSAL
                 )
         else:
             _reload_confirm_pending[0] = None
