@@ -137,6 +137,12 @@ class ChallengeOutcome:
         return any(attempt not in _NO_OP_ATTEMPTS for attempt in self.attempts)
 
     @property
+    def page_checkbox_clicked(self) -> bool:
+        return any(
+            attempt.partition(":")[0] == "dom_checkbox" and attempt not in _NO_OP_ATTEMPTS for attempt in self.attempts
+        )
+
+    @property
     def check_incomplete(self) -> bool:
         return self.status is ChallengeStatus.ABSENT and bool(self.unread)
 
