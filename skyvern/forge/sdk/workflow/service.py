@@ -16447,6 +16447,10 @@ class WorkflowService:
                 start_hold=start_hold_reason(
                     sequential_key=workflow_run.sequential_key,
                     depends_on_workflow_run_id=workflow_run.depends_on_workflow_run_id,
+                    sequential_credential_id=workflow_run.sequential_credential_id,
+                    reuse_admitted=bool(
+                        workflow_run.reuse_bound_key and not is_reuse_admission_off(workflow_run.reuse_bound_key)
+                    ),
                 ),
                 backup_queue=app.AGENT_FUNCTION.is_backup_queue_organization(workflow_run.organization_id),
                 run_with=workflow_run.run_with,

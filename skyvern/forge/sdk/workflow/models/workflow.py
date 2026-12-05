@@ -578,9 +578,15 @@ def workflow_definition_sha256(definition: WorkflowDefinition) -> str:
     return hashlib.sha256(json.dumps(definition.model_dump(mode="json"), sort_keys=True).encode("utf-8")).hexdigest()
 
 
-def start_hold_reason(*, sequential_key: str | None, depends_on_workflow_run_id: str | None) -> str:
+def start_hold_reason(
+    *,
+    sequential_key: str | None,
+    depends_on_workflow_run_id: str | None,
+    sequential_credential_id: str | None,
+    reuse_admitted: bool,
+) -> str:
     """Why a run may wait by design before it starts: a sequential lane, a dependency, or neither."""
-    if sequential_key:
+    if sequential_key or sequential_credential_id or reuse_admitted:
         return "sequential"
     if depends_on_workflow_run_id:
         return "dependency"
