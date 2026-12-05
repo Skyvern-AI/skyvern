@@ -108,6 +108,7 @@ from skyvern.forge.taskv3.loop import (
     ActivityRecency,
     DownloadFailureFacts,
     LoopOutcome,
+    RequestAnswers,
     RoundAction,
     SemanticCommitStats,
     SubmitWatch,
@@ -6183,30 +6184,8 @@ async def test_finish_completed_is_held_once_on_page_text_no_result_carried() ->
 
 
 @pytest.mark.asyncio
-async def test_finish_completed_is_held_on_text_a_result_in_its_own_batch_reported() -> None:
-    # Results reach the model on its next turn, so a finish batched behind them was judged without them.
-    async def wait(_args: dict[str, Any]) -> ToolResult:
-        data = {"delta_at": 6, "delta_end": 6 + len(_ROWS_SECTION)}
-        return ToolResult(status="ok", content="waited" + _ROWS_SECTION, data=data)
-
-    wait_spec = ToolSpec(name="wait", description="wait", parameters={"type": "object", "properties": {}}, handler=wait)
-    unseen = _unseen([])
-    finish = make_finish_tool(settle_wait_seconds=0.0, unseen_text=unseen)
-    script = [
-        [
-            ("wait", {}),
-            ("finish", {"status": "completed", "reason": "the list is empty"}),
-            ("finish", {"status": "completed", "reason": "still empty"}),
-            ("finish", {"status": "completed", "reason": "empty, third try"}),
-        ],
-        [("finish", {"status": "completed", "reason": "deleted the listed item"})],
-    ]
-    outcome, _ = await _run(script, [wait_spec, finish], unseen_text=unseen)
-    assert (outcome.status, outcome.reason) == ("completed", "deleted the listed item")
-
-
-@pytest.mark.asyncio
 async def test_unseen_text_never_holds_the_observe_screenshot_line() -> None:
+    # Results reach the model on its next turn, so every finish batched behind them was judged without them.
     failure = "\nRequest failed: POST /api/export returned HTTP 503"
     line = "\nscreenshot: attached (observe) to your next turn, the viewport as rendered now (768x432)"
     content = "observed" + _ROWS_SECTION + failure + line
@@ -6226,11 +6205,17 @@ async def test_unseen_text_never_holds_the_observe_screenshot_line() -> None:
     unseen = _unseen([])
     finish = make_finish_tool(settle_wait_seconds=0.0, unseen_text=unseen)
     script = [
-        [("observe", {}), ("finish", {"status": "completed", "reason": "the list is empty"})],
+        [
+            ("observe", {}),
+            ("finish", {"status": "completed", "reason": "the list is empty"}),
+            ("finish", {"status": "completed", "reason": "still empty"}),
+            ("finish", {"status": "completed", "reason": "empty, third try"}),
+        ],
         [("finish", {"status": "completed", "reason": "deleted the listed item"})],
     ]
     outcome, _ = await _run(script, [observe_spec, finish], unseen_text=unseen)
 
+    assert (outcome.status, outcome.reason) == ("completed", "deleted the listed item")
     finish_contents = [str(m.get("content")) for m in outcome.messages if m.get("name") == "finish"]
     assert any('"Cart A"' in c for c in finish_contents), finish_contents
     assert not any("screenshot:" in c for c in finish_contents), finish_contents
@@ -13954,9 +13939,10 @@ async def test_the_action_loop_verdict_never_lands_before_its_warning_was_delive
     late = {3: "POST answered 422 after 0.4 s", 4: "POST answered 409 after 2.1 s"}
     drains: list[int] = []
 
-    def late_request_lines() -> str | None:
+    def late_request_lines() -> RequestAnswers | None:
         drains.append(len(drains))
-        return late.get(len(drains))
+        text = late.get(len(drains))
+        return RequestAnswers(text, frozenset()) if text else None
 
     outcome, caller = await _run(
         script,
@@ -15666,9 +15652,9 @@ async def test_navigation_guard_refuses_url_changing_tools_but_not_click(url_too
     # An answer that arrives while the loop refuses on its own, with no tool run to report it.
     drains: list[int] = []
 
-    def late_request_lines() -> str | None:
+    def late_request_lines() -> RequestAnswers | None:
         drains.append(len(drains))
-        return "POST answered 422 after 0.4 s" if len(drains) == 2 else None
+        return RequestAnswers("POST answered 422 after 0.4 s", frozenset()) if len(drains) == 2 else None
 
     with capture_logs() as logs:
         outcome, caller = await _run(script, tools, refuse_navigation=refuse, late_request_lines=late_request_lines)
