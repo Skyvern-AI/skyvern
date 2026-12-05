@@ -160,6 +160,7 @@ from skyvern.forge.sdk.experimentation.llm_prompt_config import (
 )
 from skyvern.forge.sdk.experimentation.providers import BaseExperimentationProvider
 from skyvern.forge.sdk.experimentation.slim_llm_output import get_slim_output_template_value
+from skyvern.forge.sdk.experimentation.task_v1_gpt6_migration import task_v1_gpt6_migration_enabled
 from skyvern.forge.sdk.models import Step
 from skyvern.forge.sdk.schemas.tasks import Task
 from skyvern.forge.sdk.services.bitwarden import BitwardenConstants
@@ -6809,6 +6810,7 @@ class ActionHandler:
                         )
                     else:
                         results = await handler(action, page, scraped_page, task, step)
+                    await _add_native_select_click_hint(action, scraped_page, task, results)
                     actions_result.extend(results)
                     await app.AGENT_FUNCTION.wait_for_challenge_solver(page=page)
                     # do the teardown
@@ -15457,6 +15459,31 @@ def _terminal_custom_select_failure(
     action_failure.skip_remaining_actions = True
     action_failure.data = {"_terminal_custom_select_failure": True}
     return action_failure, matched_label
+
+
+NATIVE_SELECT_CLICK_FOLLOWUP_MESSAGE = (
+    "Clicking a native <select> element only focuses it and does not choose an option. "
+    "To set this field, use SELECT_OPTION on this element with the label of the option you want."
+)
+
+
+async def _add_native_select_click_hint(
+    action: Action, scraped_page: ScrapedPage, task: Task, results: list[ActionResult]
+) -> None:
+    # A model that plans "open the dropdown, then pick" re-clicks a native <select> every step: the click never
+    # shows an option list it can act on, and a bare success reads as progress.
+    if (
+        action.action_type != ActionType.CLICK
+        or not results
+        or not results[-1].success
+        or results[-1].followup_message is not None
+    ):
+        return
+    element = scraped_page.id_to_element_dict.get(action.element_id or "")
+    if not element or str(element.get("tagName") or "").lower() != "select":
+        return
+    if await task_v1_gpt6_migration_enabled(task):
+        results[-1].followup_message = NATIVE_SELECT_CLICK_FOLLOWUP_MESSAGE
 
 
 def _verified_custom_select_success(verified_label: str | None) -> ActionSuccess:

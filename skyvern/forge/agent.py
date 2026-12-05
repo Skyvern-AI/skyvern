@@ -211,6 +211,7 @@ from skyvern.forge.sdk.executor.run_liveness import (
 from skyvern.forge.sdk.experimentation.enrich_tree import resolve_enrich_tree_for_context
 from skyvern.forge.sdk.experimentation.llm_prompt_config import resolve_check_user_goal_handler
 from skyvern.forge.sdk.experimentation.slim_llm_output import get_slim_output_template_value
+from skyvern.forge.sdk.experimentation.task_v1_gpt6_migration import task_v1_gpt6_migration_enabled
 from skyvern.forge.sdk.experimentation.transient_ui_capture import (
     decide_transient_ui_suppression,
     emit_transient_ui_popup_telemetry,
@@ -8712,6 +8713,9 @@ class ForgeAgent:
         submission_evidence = await app.AGENT_FUNCTION.page_submission_evidence(task=task)
         if submission_evidence:
             actions_and_results_str += "\n" + submission_evidence
+        verification_pending_counts_as_account_created = (
+            template_name == "check-user-goal" and await task_v1_gpt6_migration_enabled(task)
+        )
         verification_prompt = load_prompt_with_elements(
             element_tree_builder=scraped_page_refreshed,
             prompt_engine=prompt_engine,
@@ -8727,6 +8731,7 @@ class ForgeAgent:
             action_history=actions_and_results_str,
             action_history_evidence=bool(actions_and_results_str),
             slim_output=slim_output,
+            verification_pending_counts_as_account_created=verification_pending_counts_as_account_created,
             local_datetime=datetime.now(skyvern_context.ensure_context().tz_info).isoformat(),
             without_screenshots=not llm_screenshots_enabled,
             html_need_skyvern_attrs=False,
