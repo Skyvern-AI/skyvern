@@ -161,26 +161,23 @@ from skyvern.forge.taskv3.target_label import TARGET_KIND_TOKENS, TARGET_NAME_CA
 from skyvern.utils.contained_effects import contained_effect
 from skyvern.utils.date_values import canonical_iso_date
 from skyvern.webeye.action_deadline import cancellable_driver_call, under_action_deadline
-from skyvern.webeye.actions.handler import (
-    _BLOCKED_INLINE_PDF_RECOVERY_TIMEOUT_SECONDS,
-    ScopedXhrDownloadCapture,
-    _download_target_path,
-    _record_configured_target,
-)
+from skyvern.webeye.actions.handler import ScopedXhrDownloadCapture
 from skyvern.webeye.actions.key_names import normalize_key_chord
 from skyvern.webeye.browser_driver_errors import is_driver_error, is_driver_timeout_error
 from skyvern.webeye.browser_state import BLANK_PAGE_URLS, is_selectable_page_url
 from skyvern.webeye.cdp_download_interceptor import (
-    MAX_FILE_SIZE_BYTES,
     DownloadTally,
     begin_replay_candidate_hold,
     download_tally_for_context,
-    extract_filename,
-    normalize_download_filename,
-    publish_download_bytes_for_context,
     replay_candidates_for_context,
     resolve_replay_candidates_for_context,
     set_replay_candidate_mode_for_context,
+)
+from skyvern.webeye.frame_documents import (
+    FrameDocument,
+    FrameDocumentNotSaved,
+    ensure_frame_document_recorder,
+    save_frame_document,
 )
 from skyvern.webeye.native_downloads import NativeDownloadAttempt
 from skyvern.webeye.navigation import (
@@ -267,8 +264,8 @@ _OBSERVE_DESCRIPTION_FRAME_REACH = (
     "Elements inside the page's child frames are included in the same list and are acted on by ref "
     "exactly like the page's own — you never need to switch frames or mention one. The iframes line "
     "reports the frames present, each with its own ref, and names any whose contents could NOT be read, so a "
-    "frame missing from the element list is stated rather than silent, and any frame whose document the browser "
-    "received and did not show. Call once per page, then act by ref."
+    "frame missing from the element list is stated rather than silent, and any frame holding a document that was "
+    "not saved. Call once per page, then act by ref."
 )
 
 _DOWNLOAD_DESCRIPTION = (
@@ -276,7 +273,7 @@ _DOWNLOAD_DESCRIPTION = (
     "new tab. It makes one click, the same click the click tool makes, so it is the tool for a step that says to "
     "click something to get a file. Name the control by an observe ref, a CSS selector, or mark=N from the last "
     "look(). The result gives the file's name and size. If no file arrives, it says so and what the browser received "
-    "instead. To save a document a frame received and did not show, name that frame's ref from "
+    "instead. To save a document observe names on a frame, name that frame's ref from "
     "observe: the tool does not click, it fetches the document again from the frame's address, which can differ from "
     "what the frame first received."
 )
@@ -13405,7 +13402,7 @@ async (__tv3TextArgs) => {
             const src = f.getAttribute('src') || '';
             let u;
             try { u = new URL(src, location.href); } catch (e) { continue; }
-            if (u.protocol !== 'http:' && u.protocol !== 'https:') continue;
+            if (u.protocol !== 'http:' && u.protocol !== 'https:' && u.protocol !== 'blob:') continue;
             const ttl = (f.getAttribute('title') || '').replace(/\s+/g, ' ').trim().slice(0, 80);
             const isCaptcha = sig.test(src + ' ' + ttl);
             const sameOrigin = u.origin === location.origin;
@@ -15916,9 +15913,14 @@ def build_browser_tools(
         if received is None:
             # The error page also stands for a frame that never loaded, so alone it says nothing about a document.
             return text + (", the browser shows its own error page here" if entry.get("errorPage") else "")
-        _url, media, size = received
-        text += f", the browser received a document here and did not show it: {_digest_token(media, 80)}"
-        return text + (f", {_human_download_size(size)}" if size is not None else "")
+        if received.answered:
+            return (
+                text + f", the browser received a document here and did not show it: {_frame_document_type(received)}"
+            )
+        # No response was seen, so whether the browser showed it is unknown; the type is what reading it again gave.
+        if not received.media:
+            return text + ", a framed blob document that could not be read back, not saved"
+        return text + f", a framed blob document of type {_frame_document_type(received)}, not saved"
 
     async def _download(click: ToolHandler, args: dict[str, Any]) -> ToolResult:
         """A frame ref saves that frame's document; any other target is clicked through click's own handler."""
@@ -15936,32 +15938,45 @@ def build_browser_tools(
         if ref_error is not None:
             return dataclasses.replace(ref_error, data={**(ref_error.data or {}), **data})
         frame = await entry["handle"].content_frame()
-        received = None
-        if download_failures is not None and frame is not None:
-            received = download_failures.frame_document(frame)
+        working_page = _current_page()
+        recorder = None
+        with contextlib.suppress(Exception):
+            recorder = ensure_frame_document_recorder(working_page.context)
+        received = recorder.frame_document(frame) if recorder is not None and frame is not None else None
+        kept = recorder.kept_read(frame) if received and recorder is not None and frame is not None else None
         # What answered the frame's latest navigation is its address; the element's src is where it started.
-        src = received[0] if received else str(await entry["handle"].evaluate("(el) => el.src") or "")
+        src = received.url if received else str(await entry["handle"].evaluate("(el) => el.src") or "")
         shown = _download_url_path(_mask_refs(src, cut=True))
-        if not src.startswith(("http://", "https://")) or not downloads_dir:
+        if not src.startswith(("http://", "https://", "blob:")) or not downloads_dir:
             return ToolResult.error(
                 f"No file saved: frame ref={ref} has no web address to save from.",
                 data=data,
                 error_class="frame_not_saved",
             )
-        failure = await _save_frame_document(_current_page(), src, downloads_dir, received[1] if received else None)
-        if failure is not None:
+        try:
+            await save_frame_document(
+                working_page,
+                src,
+                downloads_dir,
+                received.media if received else None,
+                read=kept,
+                opener=recorder.opener(working_page) if recorder is not None else None,
+            )
+        except FrameDocumentNotSaved as exc:
             return ToolResult.error(
-                f"No file saved from frame ref={ref} ({shown}): {failure}.",
+                f"No file saved from frame ref={ref} ({shown}): {exc}.",
                 data={**data, DOWNLOAD_SAVE_FAILED_DATA_KEY: True},
                 error_class="frame_not_saved",
             )
+        if recorder is not None and frame is not None:
+            recorder.forget(frame)
         return ToolResult.ok(f"Saved the document of frame ref={ref} ({shown}).", data=data)
 
     async def _frame_facts(
         data: dict[str, Any], observation: _Observation, public_ref: Callable[[Any, Any, str], int]
     ) -> None:
-        """Gives each listed frame a ref, and each frame the page cannot read the document the failure watch saw it
-        receive and not show, and whether it shows the browser's error page."""
+        """Gives each listed frame a ref, and each frame the page cannot read the document the recorder holds for it
+        unsaved, and whether it shows the browser's error page."""
         entries = (data.get("iframes") or {}).get("entries") or []
         handles = list(observation.frame_handles)
         owners = list(observation.frame_owners)
@@ -15988,8 +16003,10 @@ def build_browser_tools(
                 "option": "",
                 "choice": "",
             }
+        ends = asyncio.get_running_loop().time() + _FRAME_FACT_TIMEOUT_SECONDS
+        contents: list[tuple[dict[str, Any], Frame]] = []
         try:
-            async with asyncio.timeout(_FRAME_FACT_TIMEOUT_SECONDS):
+            async with asyncio.timeout_at(ends):
                 for entry, handle in zip(entries, handles):
                     # A same-origin frame this realm can read is showing its document.
                     if handle is None or (entry.get("sameOrigin") and not entry.get("unreadable")):
@@ -15998,8 +16015,7 @@ def build_browser_tools(
                     if content is None:
                         continue
                     entry["errorPage"] = _shows_browser_error_page(content)
-                    if download_failures is not None:
-                        entry["received"] = download_failures.frame_document(content)
+                    contents.append((entry, content))
                 main_frame = _current_page().main_frame
                 for frame in dict.fromkeys(owner for owner in owners if owner is not None):
                     parent = frame.parent_frame
@@ -16020,6 +16036,16 @@ def build_browser_tools(
                             entry["inside"] = inside
         except Exception:
             LOG.info("taskv3 observe could not read every frame's state", exc_info=True)
+        if download_failures is None or not contents:
+            return
+        try:
+            # Last, with what is left of the budget: a slow read-back then costs only the types it could not read.
+            recorder = ensure_frame_document_recorder(_current_page().context)
+            await recorder.read_back((content for _entry, content in contents), ends)
+            for entry, content in contents:
+                entry["received"] = recorder.frame_document(content)
+        except Exception:
+            LOG.info("taskv3 observe could not read every frame's document", exc_info=True)
 
     async def observe(_args: dict[str, Any]) -> ToolResult:
         page, error = await _resolve_page()
@@ -27178,24 +27204,34 @@ _DOWNLOAD_FAILURE_URL_MAX = 120
 DOWNLOAD_TARGET_DATA_KEY = "download_target"
 DOWNLOAD_SAVE_FAILED_DATA_KEY = "download_save_failed"
 _DOWNLOAD_NAME_WAIT_SECONDS = 1.0
-_FRAME_DOCUMENTS_KEPT = 32
+
+
+def _frame_document_type(document: FrameDocument) -> str:
+    size = f", {_human_download_size(document.size)}" if document.size is not None else ""
+    return _digest_token(document.media or "no type", 80) + size
 
 
 def _download_no_file_lines(
-    new_hidden: list[tuple[str, str, int | None]],
+    new_hidden: list[FrameDocument],
     masked_path: Callable[[str], str],
     in_session: bool,
     *,
     state_absence: bool = True,
 ) -> list[str]:
-    """What a `download` on a control that got no file tells the model, with each frame that received a document
-    during the wait and did not show it. The wait's length goes to the log only: stated beside the no-file sentence
-    it made a false `completed` more likely. The no-file sentence is left out when absence is not known, and in a
-    session beside a line naming a file an earlier call left there, since it speaks of the whole storage."""
+    """What a `download` on a control that got no file tells the model, with each document a frame got during the wait
+    that was not saved; the wait's length goes only to the log, since stated it made a false `completed` more likely.
+    The no-file sentence is left out when absence is not known, and in a session beside a file an earlier call left."""
     lines = [DOWNLOAD_NO_SESSION_FILE_YET if in_session else DOWNLOAD_NO_FILE_THIS_ACTION] if state_absence else []
-    for url, media, size in new_hidden[:DOWNLOAD_FAILURE_MAX_LINES]:
-        what = f" ({_digest_token(media or 'no type', 80)}" + (f", {_human_download_size(size)})" if size else ")")
-        lines.append(f"A frame received a document and did not show it: {masked_path(url)}{what}.")
+    for document in new_hidden[:DOWNLOAD_FAILURE_MAX_LINES]:
+        where = masked_path(document.url)
+        if document.answered:
+            lines.append(
+                f"A frame received a document and did not show it: {where} ({_frame_document_type(document)})."
+            )
+        elif document.media:
+            lines.append(f"A framed blob document was not saved: {where} ({_frame_document_type(document)}).")
+        else:
+            lines.append(f"A framed blob document was not saved and could not be read back: {where}.")
     if new_hidden:
         # A frame with no size on the page is not listed, so the listing is not promised.
         lines.append("observe gives each frame it lists a ref; download on that ref saves the frame's document.")
@@ -27214,11 +27250,6 @@ def _download_url_path(url: str) -> str:
     return _DOWNLOAD_NOTICE_SANITIZE_RE.sub("", urlparse(url).path or "/")[:_DOWNLOAD_FAILURE_URL_MAX]
 
 
-def _saves_as_document(media: str) -> bool:
-    """`download` on a frame refuses a web page, so one neither ends a download's wait nor is offered for saving."""
-    return media != "text/html"
-
-
 def _shows_browser_error_page(frame: Frame) -> bool:
     """Chromium's own error page stands in both for a document it received and would not display and for one that
     never arrived, so this alone does not say a document was received."""
@@ -27228,51 +27259,6 @@ def _shows_browser_error_page(frame: Frame) -> bool:
         return False
 
 
-async def _save_frame_document(
-    browser_page: Page, url: str, downloads_dir: str, expected_type: str | None
-) -> str | None:
-    """Fetches `url` again from the page and saves it as a download, returning why nothing was saved or None. A
-    re-fetch is not the response the frame got, so a document loaded by a POST, or one served once, can differ."""
-    context = skyvern_context.current()
-    try:
-        async with asyncio.timeout(_BLOCKED_INLINE_PDF_RECOVERY_TIMEOUT_SECONDS):
-            response = await SkyvernFrame.read_http_url_response(
-                browser_page,
-                url,
-                workflow_run_id=context.workflow_run_id if context is not None else None,
-                max_size_bytes=MAX_FILE_SIZE_BYTES,
-                timeout_ms=_BLOCKED_INLINE_PDF_RECOVERY_TIMEOUT_SECONDS * 1000,
-            )
-    except TimeoutError:
-        return f"fetching it again did not finish within {_BLOCKED_INLINE_PDF_RECOVERY_TIMEOUT_SECONDS:g} s"
-    if response is None:
-        return "it could not be fetched again from this page"
-    media = response.content_type.split(";", 1)[0].strip().lower()
-    if not _saves_as_document(media):
-        return "fetching it again returned a web page, not a document"
-    if expected_type and media != expected_type:
-        return (
-            f"fetching it again returned {_digest_token(media or 'no type', 80)}, not the {expected_type} it received"
-        )
-    name = normalize_download_filename(
-        extract_filename({"content-disposition": response.content_disposition}, url), media
-    )
-    handled, published = publish_download_bytes_for_context(
-        browser_page.context, response.body, name or "download", media
-    )
-    if handled:
-        return None if published is not None else "the browser's download store did not accept it"
-    target = _download_target_path(Path(downloads_dir), name or None)
-    try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(response.body)
-        await _record_configured_target(target)
-    except OSError:
-        LOG.warning("taskv3 frame document save failed", exc_info=True)
-        return "it could not be written to the run's downloads"
-    return None
-
-
 def downloaded_line(name: str, size: int | None, in_session: bool = False) -> str:
     display = _DOWNLOAD_NOTICE_SANITIZE_RE.sub("", name)[:_DOWNLOAD_FAILURE_URL_MAX]
     if in_session:
@@ -27280,21 +27266,10 @@ def downloaded_line(name: str, size: int | None, in_session: bool = False) -> st
     return f"Downloaded: {display}" if size is None else f"Downloaded: {display} ({_human_download_size(size)})"
 
 
-@dataclasses.dataclass
-class _FrameLoad:
-    """A child frame's latest navigation while it loads: its request, the document that answered it (2xx), and whether
-    the browser saved the load as a download."""
-
-    request: Request
-    document: tuple[str, str, int | None] | None = None
-    saved: bool = False
-
-
 class DownloadFailureWatch:
     """Records, on a download block, xhr/fetch requests and documents a call started that came back 4xx/5xx or failed,
-    and browser downloads the interceptor could not save, into `facts` for the next tool result to report. It also
-    keeps what each frame received and did not show. With `report_failures` off it keeps only that, for a block that
-    waits on downloads without holding its completion on them."""
+    and browser downloads the interceptor could not save, into `facts` for the next tool result to report. With
+    `report_failures` off it only names downloads."""
 
     def __init__(
         self,
@@ -27335,25 +27310,8 @@ class DownloadFailureWatch:
         self._page_names: dict[str, str] = {}
         self._naming: set[asyncio.Task[None]] = set()
         self._named_pages: weakref.WeakSet[Any] = weakref.WeakSet()
-        # A document a child frame's navigation was answered with (2xx) whose load the browser then gave up without
-        # saving it as a download, which is how a document it will not display ends whatever it shows in its place
-        # (its error page under a restrictive frame policy, its "Open" placeholder otherwise): (url, media type, size
-        # or None). Kept whether or not a call is open, and dropped when that frame starts another navigation.
-        self._frame_documents: dict[Frame, tuple[str, str, int | None]] = {}
-        # Each child frame's latest navigation while it loads. One that finishes was displayed and is forgotten; one a
-        # later navigation of the same frame replaces was given up for that navigation, not left unshown.
-        self._frame_loads: dict[Frame, _FrameLoad] = {}
 
         def on_request(request: Request) -> None:
-            with contextlib.suppress(Exception):
-                if request.resource_type == "document" and request.url.startswith("http"):
-                    self._frame_documents.pop(request.frame, None)
-                    if request.frame.parent_frame:
-                        self._frame_loads.pop(request.frame, None)
-                        self._frame_loads[request.frame] = _FrameLoad(request)
-                        # A load that never reports its end must not be kept for the life of the watch.
-                        while len(self._frame_loads) > _FRAME_DOCUMENTS_KEPT:
-                            self._frame_loads.pop(next(iter(self._frame_loads)))
             try:
                 kind = request.resource_type
                 call = self._call_seq if self._open_calls > 0 else None
@@ -27366,17 +27324,6 @@ class DownloadFailureWatch:
         def on_response(response: Response) -> None:
             try:
                 request = response.request
-                with contextlib.suppress(Exception):
-                    # 204 and 205 are 2xx answers that carry no document.
-                    carries_document = response.ok and response.status not in (204, 205)
-                    if request.resource_type == "document" and carries_document and response.frame.parent_frame:
-                        # A load that began before the watch attached is first seen here.
-                        load = self._frame_loads.setdefault(response.frame, _FrameLoad(request))
-                        if load.request is request:
-                            headers = response.headers
-                            length = headers.get("content-length", "")
-                            media = headers.get("content-type", "").split(";", 1)[0].strip().lower()
-                            load.document = (response.url, media, int(length) if length.isdigit() else None)
                 if request in self._live:
                     self._responded.add(request)
                     if response.status >= 400:
@@ -27385,28 +27332,12 @@ class DownloadFailureWatch:
             except Exception:
                 LOG.debug("taskv3 download failure watch response hook failed", exc_info=True)
 
-        def ended(request: Request) -> tuple[Frame, _FrameLoad] | None:
-            """The frame load `request` was, no longer loading; None unless it was its frame's latest navigation."""
-            with contextlib.suppress(Exception):
-                if request.resource_type == "document":
-                    load = self._frame_loads.get(request.frame)
-                    if load is not None and load.request is request:
-                        return request.frame, self._frame_loads.pop(request.frame)
-            return None
-
         def on_finished(request: Request) -> None:
-            ended(request)
             self._live.pop(request, None)
             self._responded.discard(request)
             self._changed.set()
 
         def on_failed(request: Request) -> None:
-            load = ended(request)
-            if load is not None and load[1].document is not None and not load[1].saved:
-                self._frame_documents.pop(load[0], None)
-                self._frame_documents[load[0]] = load[1].document
-                while len(self._frame_documents) > _FRAME_DOCUMENTS_KEPT:
-                    self._frame_documents.pop(next(iter(self._frame_documents)))
             try:
                 # A navigation the browser turns into a download fails after its response arrived; only a request
                 # that never got one failed to reach the server.
@@ -27427,26 +27358,11 @@ class DownloadFailureWatch:
             "page": self._name_downloads_on,
         }
 
-    def frame_document(self, frame: Frame) -> tuple[str, str, int | None] | None:
-        """The document `frame`'s latest navigation received and the browser neither displayed nor saved: its
-        address, type and size."""
-        document = self._frame_documents.get(frame)
-        if document is None:
-            return None
-        # A body cut off part-way also ends in a failed load, and the frame then shows what arrived at the document's
-        # own address.
-        showing = str(frame.url).split("#", 1)[0] == document[0].split("#", 1)[0]
-        return None if showing else document
-
     def finish_download_target(self) -> None:
         if capture := self.target_capture:
             self.target_capture = None
             with contextlib.suppress(Exception):
                 capture.disable()
-
-    def documents_not_shown(self, frames: Iterable[Frame]) -> dict[Frame, tuple[str, str, int | None]]:
-        """The frames whose latest navigation received a document the browser neither displayed nor saved."""
-        return {frame: document for frame in frames if (document := self.frame_document(frame)) is not None}
 
     def _name_downloads_on(self, tab: Page) -> None:
         if tab not in self._named_pages:
@@ -27454,13 +27370,6 @@ class DownloadFailureWatch:
             self._named_pages.add(tab)
 
     def _on_download(self, download: Download) -> None:
-        with contextlib.suppress(Exception):
-            # The load a download came from is given up like a document left unshown, before or after this event.
-            for load in self._frame_loads.values():
-                if load.request.url == download.url:
-                    load.saved = True
-            for frame in [f for f, document in self._frame_documents.items() if document[0] == download.url]:
-                del self._frame_documents[frame]
         task = asyncio.ensure_future(self._name_download(download))
         self._naming.add(task)
         task.add_done_callback(self._naming.discard)
@@ -27547,6 +27456,7 @@ class DownloadFailureWatch:
                 LOG.info("taskv3 download failure watch cannot attach", context_type=type(context).__name__)
             # After the context attach, whose close() drops every page listener.
             self._name_downloads_on(working_page)
+            ensure_frame_document_recorder(context)
         except Exception:
             LOG.info("taskv3 download failure watch could not attach", exc_info=True)
         # Counted after the await, so a cancel during it leaves no open call behind.
@@ -27613,7 +27523,6 @@ class DownloadFailureWatch:
         self._context = None
         self._live.clear()
         self._responded.clear()
-        self._frame_loads.clear()
 
 
 REQUEST_RECORD_MAX = 8
@@ -27938,7 +27847,7 @@ def _apply_download_signal(
 ) -> None:
     """Wrap every tool so the next wrapped result reports files landing in `downloads_dir` and failures `failure_watch`
     saw. A billable call, or one that leaves a download in flight, first awaits `download_wait` so it names its file.
-    `download` alone first waits through `download_until` for a file, or for a frame that did not show its document."""
+    `download` alone first waits through `download_until` for a file, or for a frame document that was not saved."""
     local_dir = Path(downloads_dir) if downloads_dir else None
     # Exclude only the old partial's final name. A baseline identity is not an observed rename source.
     prior_local_partial_names = {
@@ -28084,35 +27993,34 @@ def _apply_download_signal(
         files = await _session_files(in_progress=True)
         return set(files) if files is not None else None
 
-    def _documents_not_shown(browser_page: Page | None) -> dict[Frame, tuple[str, str, int | None]]:
+    def _frame_document_marker(browser_page: Page | None) -> int | None:
         if browser_page is None or failure_watch is None:
-            return {}
+            return None
         try:
-            return failure_watch.documents_not_shown(browser_page.frames)
+            return ensure_frame_document_recorder(browser_page.context).mark()
         except Exception:
-            return {}
+            return None
 
-    def _new_documents_not_shown(
-        browser_page: Page | None, before: Mapping[Frame, tuple[str, str, int | None]]
-    ) -> list[tuple[str, str, int | None]]:
-        """Each document a frame received and did not show since `before` that `download` on the frame would save; a
-        frame navigated again counts again."""
-        now = _documents_not_shown(browser_page)
-        return [
-            received
-            for frame, received in now.items()
-            if before.get(frame) is not received and _saves_as_document(received[1])
-        ]
+    async def _new_documents_not_shown(browser_page: Page | None, marker: int | None) -> list[FrameDocument]:
+        """Each document a frame of the page, or of a tab it opened, got since `marker` and that was not saved, which
+        `download` on the frame would save; a frame navigated again counts again."""
+        if browser_page is None or marker is None:
+            return []
+        try:
+            recorder = ensure_frame_document_recorder(browser_page.context)
+            return [unshown.document for unshown in await recorder.read_unshown_since(marker, browser_page)]
+        except Exception:
+            return []
 
     async def _download_arrived(
         browser_page: Page | None,
-        not_shown_before: Mapping[Frame, tuple[str, str, int | None]],
+        not_shown_before: int | None,
         partial_before: Collection[str],
         session_downloading_before: Collection[str] | None,
         files_before: Collection[str],
         session_before: Collection[str] | None,
     ) -> bool:
-        """A file landed or started since the call began, or a frame newly did not show its document."""
+        """A file landed or started since the call began, or a frame newly got a document that was not saved."""
         if _landed_a_file_this_call(partial_before, files_before):
             return True
         if _in_browser_session():
@@ -28122,7 +28030,7 @@ def _apply_download_signal(
             if session_downloading_before is not None:
                 if (await _session_downloading() or set()) - set(session_downloading_before):
                     return True
-        return bool(_new_documents_not_shown(browser_page, not_shown_before))
+        return bool(await _new_documents_not_shown(browser_page, not_shown_before))
 
     def _masked_path(url: str) -> str:
         return _download_url_path(opaque_refs.mask(url, cut=True) if opaque_refs is not None else url)
@@ -28236,7 +28144,7 @@ def _apply_download_signal(
                     page_before = await page_provider()
                 except Exception:
                     LOG.info("taskv3 download could not read the page before acting", exc_info=True)
-            not_shown_before = _documents_not_shown(page_before)
+            not_shown_before = _frame_document_marker(page_before)
             partial_before = _partial_files() if downloading else set()
             session_downloading_before = await _session_downloading() if downloading else set()
             # What had landed before the click, reported yet or not, so an earlier file cannot end this wait.
@@ -28318,7 +28226,7 @@ def _apply_download_signal(
                 if landed:
                     page_names = await failure_watch.page_names(landed)
             session_files = await _new_session_files()
-            new_hidden: list[tuple[str, str, int | None]] = []
+            new_hidden: list[FrameDocument] = []
             route = "refetch" if kind == "frame" else "browser"
             # Whether this call got a file, read before the file lines are built (they mark every file they name as
             # seen). None when a session's storage cannot say, which is neither a file nor its absence.
@@ -28329,7 +28237,7 @@ def _apply_download_signal(
                     session_file = _session_file_this_call(session_files, session_before)
                 got_a_file = _landed_a_file_this_call(partial_before, landed_before) or session_file
             if downloading and kind == "control" and clicked and got_a_file is not True:
-                new_hidden = _new_documents_not_shown(page_before, not_shown_before)
+                new_hidden = await _new_documents_not_shown(page_before, not_shown_before)
             reported: bool | None = None
             files_before = len(block_files)
             try:

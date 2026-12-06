@@ -144,7 +144,6 @@ from skyvern.forge.sdk.artifact.storage.unique_pdfs import starts_like_pdf
 from skyvern.forge.sdk.browser_action_preflight import preflight_action, preflight_derived_action
 from skyvern.forge.sdk.cache import extraction_cache, extraction_shadow
 from skyvern.forge.sdk.core import skyvern_context
-from skyvern.forge.sdk.core.hashing import diagnostic_fingerprint
 from skyvern.forge.sdk.core.http_request_authorization import RedirectHopAuthorizer, deny_unenrolled_redirect_hop
 from skyvern.forge.sdk.core.skyvern_context import (
     MultiFieldTotpAttempt,
@@ -247,7 +246,6 @@ from skyvern.webeye.cdp_download_interceptor import (
     DOWNLOAD_MIME_TYPES,
     MAX_FILE_SIZE_BYTES,
     begin_requested_download_for_context,
-    download_filename_from_suffix,
     extract_filename,
     false_click_download_attribution_is_quiescent,
     finish_requested_download_for_context,
@@ -262,6 +260,15 @@ from skyvern.webeye.computer_surface import BrowserComputerSurface, ComputerSurf
 from skyvern.webeye.dom_inspection import (
     is_static_listbox_option_snapshot,
     read_static_listbox_option_snapshot,
+)
+from skyvern.webeye.frame_documents import (
+    FrameDocumentNotSaved,
+    FrameDocumentRecorder,
+    download_target_path,
+    ensure_frame_document_recorder,
+    looks_like_pdf,
+    record_configured_target,
+    save_unshown_document,
 )
 from skyvern.webeye.main_world_eval import evaluate_in_main_world
 from skyvern.webeye.navigation import (
@@ -1355,38 +1362,6 @@ def _log_select_shadow_match(
         LOG.debug("select_shadow_match failed", exc_info=True)
 
 
-async def _record_configured_target(path: Path) -> None:
-    # Completion, not intent: only bytes Skyvern finished writing to a target it named count.
-    context = skyvern_context.current()
-    if context is not None and path.name in context.download_suffix_applied_files:
-        run_id = resolve_run_download_id(context, fallback_run_id=context.workflow_run_id)
-        if run_id is not None:
-            await context.record_configured_download(str(path), run_id)
-
-
-def _download_target_path(download_dir: Path, suggested_filename: str | None) -> Path:
-    filename = Path(suggested_filename or "download").name
-    stem, suffix = os.path.splitext(filename)
-    context = skyvern_context.current()
-    download_suffix = context.download_suffix if context else None
-    if download_suffix:
-        # Name the file by the block-configured download_suffix so the watcher syncs the
-        # request-based name instead of the site's suggested name.
-        existing = {p.name for p in download_dir.iterdir()} if download_dir.exists() else set()
-        target_name = download_filename_from_suffix(download_suffix, suffix, existing, original_filename=filename)
-        if context:
-            context.download_suffix_applied_files[target_name] = (filename, download_suffix)
-        LOG.info(
-            "download_suffix_target_named",
-            context_task_id=context.task_id if context else None,
-            context_download_suffix_fp=diagnostic_fingerprint(download_suffix),
-            suggested_filename_fp=diagnostic_fingerprint(suggested_filename),
-            desired_name_fp=diagnostic_fingerprint(target_name),
-        )
-        return download_dir / target_name
-    return download_dir / f"{uuid.uuid4()}-{stem or 'download'}{suffix}"
-
-
 def _blob_download_candidate_pages(download: Download, page: Page) -> list[Page]:
     """Pages to try when reading a blob: download's bytes, owner-first and deduped.
 
@@ -1608,6 +1583,146 @@ async def _adopted_session_download_binding(
         )
 
 
+# One budget for the whole adopted-session iframe recovery, so a hung server cannot out-wait the download loop.
+_ADOPTED_BLOB_PDF_RECOVERY_TIMEOUT_SECONDS = 30.0
+
+
+_BLOB_IFRAME_SRC_TITLE_JS = (
+    "() => Array.from(document.querySelectorAll('iframe')).map((f) => [f.src || '', f.title || ''])"
+)
+
+
+def _strip_url_fragment(url: str) -> str:
+    return url.split("#", 1)[0]
+
+
+async def _blob_iframe_src_titles(page: Page) -> dict[str, str]:
+    """Map each blob: <iframe> src (fragment-stripped) to its title attribute, across every frame."""
+    mapping: dict[str, str] = {}
+    main_frame = page.main_frame
+    for frame in _all_page_frames(page):
+        target: Page | Frame = page if frame is main_frame else frame
+        try:
+            pairs = await SkyvernFrame.evaluate(frame=target, expression=_BLOB_IFRAME_SRC_TITLE_JS)
+        except Exception:
+            continue
+        if not isinstance(pairs, list):
+            continue
+        for pair in pairs:
+            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                continue
+            src, title = pair
+            if isinstance(src, str) and src.startswith("blob:"):
+                mapping.setdefault(_strip_url_fragment(src), title if isinstance(title, str) else "")
+    return mapping
+
+
+async def _read_blob_pdf_bytes(page: Page, blob_url: str, workflow_run_id: str | None) -> bytes | None:
+    """Read a blob: URL and return its bytes only when they are a non-empty PDF, else None."""
+    data = await SkyvernFrame.read_blob_url_bytes(
+        page=page,
+        blob_url=blob_url,
+        workflow_run_id=workflow_run_id,
+        max_size_bytes=MAX_FILE_SIZE_BYTES,
+        probe=True,
+    )
+    if data and looks_like_pdf(data):
+        return data
+    return None
+
+
+async def _recover_adopted_session_blob_pdf_iframe(
+    page: Page, download: Download, workflow_run_id: str | None
+) -> bytes | None:
+    """Best-effort recovery of a statement PDF from a live same-origin blob: <iframe> when the download's own bytes are lost.
+
+    An adopted/persistent session can fire a client-side blob download whose bytes are unrecoverable
+    (empty ``save_as`` and an unfetchable download URL) while the statement is still displayed in a
+    same-origin ``blob:`` PDF iframe — a different, still-live object readable from the document that
+    minted it. Candidates come from the iframe ``src`` attribute, not ``frame.url``: Chromium's built-in
+    PDF viewer reports the framed document's URL as ``about:blank`` while the element keeps its blob src.
+
+    Matching the download's suggested filename against exactly one iframe title basename is a
+    conservative correlation, not proof that the iframe holds the requested document — a stale iframe
+    left from an earlier same-named document could still match. It is chosen because it is far safer
+    than trusting whatever single PDF happens to be on screen. No suggested filename, no match, or
+    several equally-titled matches all fail closed (return None) — an ambiguous or unmatched viewer is
+    never saved. The matched candidate is scoped to the download's blob origin, capped at
+    ``MAX_FILE_SIZE_BYTES``, and must carry PDF magic. Because this is a best-effort backstop, any
+    page/frame access error during candidate discovery or reading also fails closed.
+    """
+    download_origin = _blob_url_origin(download.url)
+    if download_origin is None:
+        return None
+
+    suggested = os.path.basename(download.suggested_filename or "").strip().lower()
+    if not suggested:
+        # Non-sensitive: reason + booleans/counts only, never filename/title/blob URL/domain.
+        LOG.info(
+            "Adopted-session blob PDF iframe recovery skipped",
+            workflow_run_id=workflow_run_id,
+            reason="missing_suggested_filename",
+        )
+        return None
+
+    try:
+        src_titles = await _blob_iframe_src_titles(page)
+        same_origin_candidates = [src for src in src_titles if _blob_url_origin(src) == download_origin]
+        named = [
+            src for src in same_origin_candidates if os.path.basename(src_titles[src]).strip().lower() == suggested
+        ]
+
+        if len(named) == 1:
+            # Freshness gate: the candidate blob must be a live key in this action window's retention
+            # Map, proving it was minted through the pre-click wrapper. A lingering iframe reusing a
+            # common filename would otherwise pass the title/PDF gates and save the wrong document.
+            freshness = await probe_blob_action_freshness(page, named[0], workflow_run_id=workflow_run_id)
+            if not freshness.retained:
+                LOG.info(
+                    "Adopted-session blob PDF iframe recovery skipped",
+                    workflow_run_id=workflow_run_id,
+                    reason="not_action_fresh" if freshness.state_observed else "retention_state_unobservable",
+                )
+                return None
+            # The single filename match must itself be a real PDF; otherwise fail closed rather than
+            # fall back to any other on-screen blob iframe.
+            return await _read_blob_pdf_bytes(page, named[0], workflow_run_id)
+
+        if len(named) > 1:
+            LOG.warning(
+                "Adopted-session blob PDF iframe recovery skipped",
+                workflow_run_id=workflow_run_id,
+                reason="duplicate_filename_match",
+                candidate_count=len(same_origin_candidates),
+                match_count=len(named),
+            )
+        elif not same_origin_candidates:
+            LOG.info(
+                "Adopted-session blob PDF iframe recovery skipped",
+                workflow_run_id=workflow_run_id,
+                reason="no_same_origin_blob_iframe",
+                candidate_count=0,
+            )
+        else:
+            LOG.info(
+                "Adopted-session blob PDF iframe recovery skipped",
+                workflow_run_id=workflow_run_id,
+                reason="no_filename_title_match",
+                candidate_count=len(same_origin_candidates),
+            )
+        return None
+    except Exception as exc:
+        # Best-effort backstop: a page/frame torn down mid-discovery (e.g. remote session closing)
+        # must fail closed, not raise. CancelledError (BaseException) still propagates.
+        LOG.warning(
+            "Adopted-session blob PDF iframe recovery skipped",
+            workflow_run_id=workflow_run_id,
+            reason="recovery_error",
+            error_type=type(exc).__name__,
+        )
+        return None
+
+
 async def _save_adopted_session_download(
     download: Download,
     page: Page,
@@ -1625,7 +1740,7 @@ async def _save_adopted_session_download(
     A provider-owned remote non-blob event is signal-only and returns None; blob and default behavior
     are unchanged.
     """
-    download_target = _download_target_path(download_dir, download.suggested_filename)
+    download_target = download_target_path(download_dir, download.suggested_filename)
     if download_binding == DownloadBinding.SESSION_DIR and not download.url.startswith("blob:"):
         # Signal-only for a provider-owned remote binding: the run connection holds no bytes to save_as
         # and a URL replay would run through the wrong identity, so defer to the provider destination.
@@ -1640,7 +1755,7 @@ async def _save_adopted_session_download(
     # (matching _persist_captured_download's empty-file handling and the CDP interceptor).
     if download.url.startswith("blob:") and eager_blob_bytes:
         download_target.write_bytes(eager_blob_bytes)
-        await _record_configured_target(download_target)
+        await record_configured_target(download_target)
         return download_target
     if download.url.startswith("blob:") and eager_blob_bytes == b"":
         LOG.warning(
@@ -1676,20 +1791,20 @@ async def _save_adopted_session_download(
         if blob_bytes is None:
             # The download event's own blob is unreadable (owner torn down / remote-CDP), but the
             # statement is often still displayed in a live same-origin blob: PDF iframe whose bytes
-            # are recoverable. Bounded by the same budget as blocked-inline-PDF recovery.
+            # are recoverable.
             recovered_bytes: bytes | None = None
             try:
-                async with asyncio.timeout(_BLOCKED_INLINE_PDF_RECOVERY_TIMEOUT_SECONDS):
+                async with asyncio.timeout(_ADOPTED_BLOB_PDF_RECOVERY_TIMEOUT_SECONDS):
                     recovered_bytes = await _recover_adopted_session_blob_pdf_iframe(page, download, workflow_run_id)
             except asyncio.TimeoutError:
                 LOG.warning(
                     "Adopted-session blob PDF iframe recovery exceeded its budget; treating as no recovery",
                     workflow_run_id=workflow_run_id,
-                    recovery_budget_seconds=_BLOCKED_INLINE_PDF_RECOVERY_TIMEOUT_SECONDS,
+                    recovery_budget_seconds=_ADOPTED_BLOB_PDF_RECOVERY_TIMEOUT_SECONDS,
                 )
             if recovered_bytes is not None:
                 download_target.write_bytes(recovered_bytes)
-                await _record_configured_target(download_target)
+                await record_configured_target(download_target)
                 LOG.info(
                     "Recovered adopted-session statement from a live blob: PDF iframe",
                     download_dir=str(download_dir),
@@ -1706,7 +1821,7 @@ async def _save_adopted_session_download(
             )
             return None
         download_target.write_bytes(blob_bytes)
-        await _record_configured_target(download_target)
+        await record_configured_target(download_target)
         return download_target
 
     try:
@@ -1726,7 +1841,7 @@ async def _save_adopted_session_download(
             )
             return None
         download_target.write_bytes(body)
-        await _record_configured_target(download_target)
+        await record_configured_target(download_target)
         return download_target
     except (SkyvernHTTPException, HttpException) as exc:
         LOG.error(
@@ -2165,7 +2280,7 @@ async def _persist_captured_download(
                 return _CapturedDownloadPersistence(None, "path_unavailable")
             await download.save_as(target)
             if target.is_file() and target.stat().st_size:
-                await _record_configured_target(target)
+                await record_configured_target(target)
                 return _CapturedDownloadPersistence(target, "saved")
             target.unlink(missing_ok=True)
             return _CapturedDownloadPersistence(None, "empty")
@@ -2233,150 +2348,6 @@ _INLINE_IFRAME_SRC_JS = "() => Array.from(document.querySelectorAll('iframe')).m
 # in well under a second; 30s is generous headroom for a slow-but-alive server while a hung one can
 # no longer out-wait the download loop this recovery backstops.
 _BLOCKED_INLINE_PDF_RECOVERY_TIMEOUT_SECONDS = 30.0
-
-
-def _looks_like_pdf(data: bytes) -> bool:
-    # A real PDF starts with %PDF-, optionally after a single exact UTF-8 BOM. Match the whole
-    # 3-byte BOM sequence (not individual BOM bytes) and anchor at the start so HTML/JSON error
-    # pages that merely mention the marker further down are rejected.
-    header = data[3:] if data[:3] == b"\xef\xbb\xbf" else data
-    return header[:5] == b"%PDF-"
-
-
-_BLOB_IFRAME_SRC_TITLE_JS = (
-    "() => Array.from(document.querySelectorAll('iframe')).map((f) => [f.src || '', f.title || ''])"
-)
-
-
-def _strip_url_fragment(url: str) -> str:
-    return url.split("#", 1)[0]
-
-
-async def _blob_iframe_src_titles(page: Page) -> dict[str, str]:
-    """Map each blob: <iframe> src (fragment-stripped) to its title attribute, across every frame."""
-    mapping: dict[str, str] = {}
-    main_frame = page.main_frame
-    for frame in _all_page_frames(page):
-        target: Page | Frame = page if frame is main_frame else frame
-        try:
-            pairs = await SkyvernFrame.evaluate(frame=target, expression=_BLOB_IFRAME_SRC_TITLE_JS)
-        except Exception:
-            continue
-        if not isinstance(pairs, list):
-            continue
-        for pair in pairs:
-            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
-                continue
-            src, title = pair
-            if isinstance(src, str) and src.startswith("blob:"):
-                mapping.setdefault(_strip_url_fragment(src), title if isinstance(title, str) else "")
-    return mapping
-
-
-async def _read_blob_pdf_bytes(page: Page, blob_url: str, workflow_run_id: str | None) -> bytes | None:
-    """Read a blob: URL and return its bytes only when they are a non-empty PDF, else None."""
-    data = await SkyvernFrame.read_blob_url_bytes(
-        page=page,
-        blob_url=blob_url,
-        workflow_run_id=workflow_run_id,
-        max_size_bytes=MAX_FILE_SIZE_BYTES,
-        probe=True,
-    )
-    if data and _looks_like_pdf(data):
-        return data
-    return None
-
-
-async def _recover_adopted_session_blob_pdf_iframe(
-    page: Page, download: Download, workflow_run_id: str | None
-) -> bytes | None:
-    """Best-effort recovery of a statement PDF from a live same-origin blob: <iframe> when the download's own bytes are lost.
-
-    An adopted/persistent session can fire a client-side blob download whose bytes are unrecoverable
-    (empty ``save_as`` and an unfetchable download URL) while the statement is still displayed in a
-    same-origin ``blob:`` PDF iframe — a different, still-live object readable from the document that
-    minted it. Candidates come from the iframe ``src`` attribute, not ``frame.url``: Chromium's built-in
-    PDF viewer reports the framed document's URL as ``about:blank`` while the element keeps its blob src.
-
-    Matching the download's suggested filename against exactly one iframe title basename is a
-    conservative correlation, not proof that the iframe holds the requested document — a stale iframe
-    left from an earlier same-named document could still match. It is chosen because it is far safer
-    than trusting whatever single PDF happens to be on screen. No suggested filename, no match, or
-    several equally-titled matches all fail closed (return None) — an ambiguous or unmatched viewer is
-    never saved. The matched candidate is scoped to the download's blob origin, capped at
-    ``MAX_FILE_SIZE_BYTES``, and must carry PDF magic. Because this is a best-effort backstop, any
-    page/frame access error during candidate discovery or reading also fails closed.
-    """
-    download_origin = _blob_url_origin(download.url)
-    if download_origin is None:
-        return None
-
-    suggested = os.path.basename(download.suggested_filename or "").strip().lower()
-    if not suggested:
-        # Non-sensitive: reason + booleans/counts only, never filename/title/blob URL/domain.
-        LOG.info(
-            "Adopted-session blob PDF iframe recovery skipped",
-            workflow_run_id=workflow_run_id,
-            reason="missing_suggested_filename",
-        )
-        return None
-
-    try:
-        src_titles = await _blob_iframe_src_titles(page)
-        same_origin_candidates = [src for src in src_titles if _blob_url_origin(src) == download_origin]
-        named = [
-            src for src in same_origin_candidates if os.path.basename(src_titles[src]).strip().lower() == suggested
-        ]
-
-        if len(named) == 1:
-            # Freshness gate: the candidate blob must be a live key in this action window's retention
-            # Map, proving it was minted through the pre-click wrapper. A lingering iframe reusing a
-            # common filename would otherwise pass the title/PDF gates and save the wrong document.
-            freshness = await probe_blob_action_freshness(page, named[0], workflow_run_id=workflow_run_id)
-            if not freshness.retained:
-                LOG.info(
-                    "Adopted-session blob PDF iframe recovery skipped",
-                    workflow_run_id=workflow_run_id,
-                    reason="not_action_fresh" if freshness.state_observed else "retention_state_unobservable",
-                )
-                return None
-            # The single filename match must itself be a real PDF; otherwise fail closed rather than
-            # fall back to any other on-screen blob iframe.
-            return await _read_blob_pdf_bytes(page, named[0], workflow_run_id)
-
-        if len(named) > 1:
-            LOG.warning(
-                "Adopted-session blob PDF iframe recovery skipped",
-                workflow_run_id=workflow_run_id,
-                reason="duplicate_filename_match",
-                candidate_count=len(same_origin_candidates),
-                match_count=len(named),
-            )
-        elif not same_origin_candidates:
-            LOG.info(
-                "Adopted-session blob PDF iframe recovery skipped",
-                workflow_run_id=workflow_run_id,
-                reason="no_same_origin_blob_iframe",
-                candidate_count=0,
-            )
-        else:
-            LOG.info(
-                "Adopted-session blob PDF iframe recovery skipped",
-                workflow_run_id=workflow_run_id,
-                reason="no_filename_title_match",
-                candidate_count=len(same_origin_candidates),
-            )
-        return None
-    except Exception as exc:
-        # Best-effort backstop: a page/frame torn down mid-discovery (e.g. remote session closing)
-        # must fail closed, not raise. CancelledError (BaseException) still propagates.
-        LOG.warning(
-            "Adopted-session blob PDF iframe recovery skipped",
-            workflow_run_id=workflow_run_id,
-            reason="recovery_error",
-            error_type=type(exc).__name__,
-        )
-        return None
 
 
 async def _collect_inline_iframe_src_candidates(page: Page) -> list[str]:
@@ -2456,7 +2427,7 @@ async def _recover_blocked_inline_pdf_download(
                 exc_info=True,
             )
             continue
-        if not data or not _looks_like_pdf(data):
+        if not data or not looks_like_pdf(data):
             continue
         if pdf_candidate is not None:
             # A second distinct candidate src is a PDF: the action window is ambiguous, fail closed.
@@ -2484,11 +2455,11 @@ async def _recover_blocked_inline_pdf_download(
     )
     if handled_by_interceptor:
         return intercepted_target
-    target = _download_target_path(download_dir, base_name)
+    target = download_target_path(download_dir, base_name)
     try:
         download_dir.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
-        await _record_configured_target(target)
+        await record_configured_target(target)
     except OSError:
         LOG.warning(
             "Failed to persist recovered blocked-iframe PDF",
@@ -5663,7 +5634,7 @@ class ActionHandler:
                                 download_dir.mkdir(parents=True, exist_ok=True)
                             persisted = await _persist_captured_download(
                                 false_click_download,
-                                target=_download_target_path(download_dir, false_click_download.suggested_filename)
+                                target=download_target_path(download_dir, false_click_download.suggested_filename)
                                 if eager_save
                                 else None,
                                 timeout=task.download_timeout or BROWSER_DOWNLOAD_MAX_WAIT_TIME,
@@ -5970,6 +5941,11 @@ class ActionHandler:
             num_downloaded_files_before=len(list_files_before),
             download_dir=download_dir,
         )
+        frame_documents: FrameDocumentRecorder | None = None
+        with contextlib.suppress(Exception):
+            frame_documents = ensure_frame_document_recorder(page.context)
+        frame_documents_marker = frame_documents.mark() if frame_documents is not None else 0
+        frame_document_not_saved: str | None = None
         # Baseline of inline iframe srcs before the action, so a blocked-inline-PDF recovery can
         # admit only frames that appeared in this action's window (see _recover_blocked_inline_pdf_download).
         inline_iframe_srcs_before = await _collect_inline_iframe_src_candidates(page)
@@ -6272,7 +6248,7 @@ class ActionHandler:
                                 download_event_fallback_attempted = True
                                 persisted = await _persist_captured_download(
                                     captured_download,
-                                    target=_download_target_path(download_dir, captured_download.suggested_filename),
+                                    target=download_target_path(download_dir, captured_download.suggested_filename),
                                     timeout=task.download_timeout or BROWSER_DOWNLOAD_MAX_WAIT_TIME,
                                 )
                                 if persisted.outcome == "empty":
@@ -6369,12 +6345,37 @@ class ActionHandler:
                     working_page_replaced_after_close = True
                     page = recovered_page
 
-            # A download-intent click can render the target PDF inline in a frame the browser refuses
-            # to display, so no download event ever fires. If the bytes are still same-origin
-            # retrievable, recover them and rejoin the normal finalize path. Skipped after page
-            # replacement because the iframe baseline belongs to the destroyed document; candidates in
-            # the reloaded document are not attributable to this action.
-            if not download_triggered and not working_page_replaced_after_close:
+            # The click can leave the PDF in a frame, of this tab or one it opened, that the browser neither shows
+            # nor downloads; skipped after page replacement, which destroyed the click's documents.
+            if not download_triggered and not working_page_replaced_after_close and frame_documents is not None:
+                try:
+                    saved_document = await save_unshown_document(
+                        frame_documents, frame_documents_marker, page, download_dir, accept_bytes=looks_like_pdf
+                    )
+                except FrameDocumentNotSaved as exc:
+                    frame_document_not_saved = str(exc)
+                    LOG.info(
+                        "Unshown frame document was not saved",
+                        workflow_run_id=task.workflow_run_id,
+                        reason=frame_document_not_saved,
+                    )
+                else:
+                    if saved_document is not None:
+                        download_triggered = True
+                        LOG.info(
+                            "Saved a PDF a frame received and did not show",
+                            workflow_run_id=task.workflow_run_id,
+                            media=saved_document.media,
+                            download_target=str(saved_document.path),
+                        )
+
+            # A frame a page policy blocks before any request leaves the recorder nothing, but its src is still in the
+            # DOM and the bytes may still be fetched; a download that reached the click's tabs is the file instead.
+            if (
+                not download_triggered
+                and not working_page_replaced_after_close
+                and not (frame_documents and frame_documents.downloads_since(frame_documents_marker, page))
+            ):
                 recovered_path = None
                 try:
                     # One whole-operation budget over every candidate fetch: a hung same-origin
@@ -6395,6 +6396,7 @@ class ActionHandler:
                     )
                 if recovered_path is not None:
                     download_triggered = True
+                    frame_document_not_saved = None
 
             if not download_triggered:
                 # No file arrived. Any passively observed server 5xx is stamped once in the finally
@@ -6409,7 +6411,9 @@ class ActionHandler:
                     results[-1].download_triggered = False
                     if isinstance(results[-1], ActionSuccess):
                         results[-1].needs_followup = True
-                        results[-1].followup_message = DOWNLOAD_NOT_TRIGGERED_FOLLOWUP_MESSAGE
+                        results[-1].followup_message = DOWNLOAD_NOT_TRIGGERED_FOLLOWUP_MESSAGE + (
+                            f" Also, {frame_document_not_saved}." if frame_document_not_saved else ""
+                        )
                 if working_page_replaced_after_close:
                     results[-1].skip_remaining_actions = True
                 action.download_triggered = False
@@ -7729,18 +7733,79 @@ class NativeSetOutcome(StrEnum):
     UNKNOWN = "unknown"
 
 
+_INPUT_NEEDS_OWN_LABEL_JS = r"""
+(label, [input, shouldCheck]) => {
+    if (input.checked === shouldCheck) return false;
+    const offscreen = (r) => r.top < 0 || r.left < 0 || r.bottom > window.innerHeight || r.right > window.innerWidth;
+    let rect = input.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0 || getComputedStyle(input).visibility !== "visible") return true;
+    if (offscreen(rect)) {
+        input.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+        rect = input.getBoundingClientRect();
+        if (offscreen(rect)) return true;
+    }
+    const hit = input.getRootNode().elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+    return !!hit && hit !== input && !input.contains(hit) && label.contains(hit);
+}
+"""
+
+
+_LABEL_CONTROLS_INPUT_JS = "(label, input) => label.control === input"
+
+
+async def _label_evaluate_is_true(
+    label_locator: Locator, expression: str, arg: ElementHandle | list[ElementHandle | bool]
+) -> bool:
+    return (
+        await bounded_lookup_call(
+            lambda: label_locator.evaluate(expression, arg, timeout=settings.BROWSER_ELEMENT_LOOKUP_TIMEOUT_MS)
+        )
+        is True
+    )
+
+
 async def _set_native_checkbox_state(element: SkyvernElement, should_check: bool) -> NativeSetOutcome:
     """Drive a native checkbox/radio input to ``should_check`` and verify the resulting state.
-    Sets through the input, falling back to a visible associated label when the input is
-    hidden/non-actionable (skipping a label that forwards its click to an interactive descendant)."""
+    Clicks the input's own label first when the input is hidden, off-screen or covered by that label.
+    Otherwise sets through the input and falls back to a visible label that controls the input and does not
+    forward its click to an interactive descendant."""
     locator = element.get_locator()
+    start_state: bool | None = None
     try:
-        if await locator.is_checked(timeout=settings.BROWSER_ACTION_TIMEOUT_MS) == should_check:
+        start_state = await locator.is_checked(timeout=settings.BROWSER_ACTION_TIMEOUT_MS)
+        if start_state == should_check:
             return NativeSetOutcome.VERIFIED
     except Exception:
         # Keep moving: check()/uncheck() are state-setting operations for actionable inputs,
         # and the label fallback below verifies the final state for hidden inputs.
         LOG.warning("Failed to read checkbox state before setting it", element_id=element.get_id(), exc_info=True)
+
+    # A label click toggles, so it may go first only from a known start state.
+    label_tried = False
+    if start_state is not None:
+        covering_label: Locator | None = None
+        try:
+            label_locator = await _get_associated_checkbox_label_locator(element)
+            if label_locator is not None and await _label_evaluate_is_true(
+                label_locator,
+                _INPUT_NEEDS_OWN_LABEL_JS,
+                [await element.get_element_handler(timeout=settings.BROWSER_ELEMENT_LOOKUP_TIMEOUT_MS), should_check],
+            ):
+                covering_label = label_locator
+        except SkyvernPageAnalysisTimeout:
+            raise
+        except Exception:
+            LOG.warning(
+                "Failed to check whether the checkbox needs its own label",
+                element_id=element.get_id(),
+                should_check=should_check,
+                exc_info=True,
+            )
+        if covering_label is not None:
+            outcome = await _set_native_checkbox_via_label(element, locator, covering_label, should_check)
+            if outcome is not NativeSetOutcome.MISMATCH:
+                return outcome
+            label_tried = True
 
     input_set_failed = False
     try:
@@ -7754,6 +7819,7 @@ async def _set_native_checkbox_state(element: SkyvernElement, should_check: bool
             "Failed to set checkbox state through input, trying associated label",
             element_id=element.get_id(),
             should_check=should_check,
+            label_tried=label_tried,
             exc_info=True,
         )
 
@@ -7769,14 +7835,30 @@ async def _set_native_checkbox_state(element: SkyvernElement, should_check: bool
         return NativeSetOutcome.UNKNOWN
     if verified_state == should_check:
         return NativeSetOutcome.VERIFIED
-    if not input_set_failed:
+    if not input_set_failed or label_tried:
         return NativeSetOutcome.MISMATCH
 
     label_locator = await _get_associated_checkbox_label_locator(element)
     if label_locator is None:
         return NativeSetOutcome.MISMATCH
+    return await _set_native_checkbox_via_label(element, locator, label_locator, should_check)
 
+
+async def _set_native_checkbox_via_label(
+    element: SkyvernElement, locator: Locator, label_locator: Locator, should_check: bool
+) -> NativeSetOutcome:
     try:
+        if not await _label_evaluate_is_true(
+            label_locator,
+            _LABEL_CONTROLS_INPUT_JS,
+            await element.get_element_handler(timeout=settings.BROWSER_ELEMENT_LOOKUP_TIMEOUT_MS),
+        ):
+            LOG.warning(
+                "Associated checkbox label controls another element",
+                element_id=element.get_id(),
+                should_check=should_check,
+            )
+            return NativeSetOutcome.MISMATCH
         if not await label_locator.is_visible():
             return NativeSetOutcome.MISMATCH
         if await SkyvernElement._label_click_forwards_to_descendant(label_locator, fail_closed=True):
@@ -7786,6 +7868,8 @@ async def _set_native_checkbox_state(element: SkyvernElement, should_check: bool
                 should_check=should_check,
             )
             return NativeSetOutcome.MISMATCH
+    except SkyvernPageAnalysisTimeout:
+        raise
     except Exception:
         LOG.warning(
             "Failed to inspect associated checkbox label before setting state",
@@ -7903,7 +7987,8 @@ def _unverified_native_set_failure(action: actions.ClickAction) -> ActionFailure
         FailToClick(
             action.element_id,
             msg="Could not verify the control state after setting it; not clicking again because a second click could toggle it back",
-        )
+        ),
+        setup_performed=True,
     )
 
 

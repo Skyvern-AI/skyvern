@@ -503,6 +503,8 @@ from skyvern.webeye.browser_state import (
     raise_if_browser_connection_lost,
 )
 from skyvern.webeye.cdp_download_interceptor import (
+    BROWSER_DOWNLOAD_EVENT_ADMISSION_GRACE_SECONDS,
+    MAX_FILE_SIZE_BYTES,
     ORIGINAL_FILENAME_MARKER,
     ORIGINAL_FILENAME_TEMPLATE_VARIABLE,
     _payload_contradiction_reason,
@@ -514,6 +516,14 @@ from skyvern.webeye.cdp_download_interceptor import (
     unique_download_filename,
 )
 from skyvern.webeye.computer_surface import ComputerUseTargetRequired
+from skyvern.webeye.frame_documents import (
+    FrameDocumentNotSaved,
+    FrameDocumentRecorder,
+    SavedFrameDocument,
+    ensure_frame_document_recorder,
+    looks_like_pdf,
+    save_unshown_document,
+)
 from skyvern.webeye.navigation import (
     StartUrlSiteError,
     default_navigation_settle,
@@ -7031,20 +7041,13 @@ async def _code_block_click_and_claim_download_builtin(
     outcome_recorder: DownloadClaimOutcomeRecorder | None = None,
     on_claimed: Callable[[Download], None] | None = None,
     registered_downloads: RegisteredDownloadSource | None = None,
+    frame_document_dir: str | None = None,
+    on_frame_saved: Callable[[SavedFrameDocument], None] | None = None,
 ) -> str:
-    """Click ``selector`` once and confirm the browser download it fires, returning the sanitized
-    suggested filename as a summary.
-
-    The helper never touches the bytes. Whichever destination this run is bound to already has a
-    writer — the browser writing into the run download directory, or the session watcher on a
-    provider-owned destination — and the execution layer registers from there. Copying or replaying
-    here would add a second writer to a single-writer system (SKY-11371) and double-register the
-    delivered file, so the only thing this operation owns is the trigger and the event. ``action``
-    replaces the click when the trigger runs elsewhere, as for a brokered ``page.expect_download``.
-
-    ``outcome_recorder`` receives which branch resolved the claim so the block-owned settlement can
-    arm its truthful-completion verdict on the branch-5 placeholder alone; the return value and every
-    branch's compatibility behavior are unchanged."""
+    """Clicks ``selector`` (or runs ``action``) once and confirms the download it fires, returning the sanitized
+    suggested filename; bytes the browser delivered are never touched, since the run's destination already has a
+    writer. The frame-document saver is the only writer of a document the click left in a frame the browser neither
+    showed nor saved, and only when ``frame_document_dir`` is set."""
 
     def _record(outcome: DownloadClaimOutcome) -> None:
         if outcome_recorder is not None:
@@ -7085,7 +7088,17 @@ async def _code_block_click_and_claim_download_builtin(
     if observe_seconds <= 0:
         # Playwright reads a non-positive window as "wait forever" and then reaps nothing.
         observe_seconds = _DOWNLOAD_CLAIM_TIMEOUT_SECONDS
-    try:
+    raw_page = _raw_code_block_page(page)
+    # A session watcher with no monitor registers on its own schedule, so its claim keeps the whole window.
+    saves_frame_documents = frame_document_dir is not None and (
+        download_binding is DownloadBinding.RUN_DIR or _download_monitor_owns_binding(page)
+    )
+    recorder = ensure_frame_document_recorder(raw_page.context) if saves_frame_documents else None
+    marker = recorder.mark() if recorder is not None else 0
+    clicked = asyncio.Event()
+
+    async def expected_download() -> Download:
+        nonlocal click_error
         async with page.expect_download(timeout=observe_seconds * 1000) as claim:
             try:
                 if action is None:
@@ -7095,12 +7108,47 @@ async def _code_block_click_and_claim_download_builtin(
             except Exception as exc:
                 click_error = exc
                 raise
-        download = await claim.value
-        if on_claimed is not None:
-            on_claimed(download)
+            finally:
+                clicked.set()
+        return await claim.value
+
+    async def unshown_after_click(frame_documents: FrameDocumentRecorder) -> None:
+        await clicked.wait()
+        await frame_documents.wait_for_unshown(marker, raw_page)
+
+    download: Download | None = None
+    no_download: Exception | None = None
+    abandoned = False
+    observe_ends = asyncio.get_running_loop().time() + observe_seconds
+    try:
+        expecting = asyncio.ensure_future(expected_download())
+        try:
+            if recorder is not None:
+                unshown = asyncio.ensure_future(unshown_after_click(recorder))
+                try:
+                    await asyncio.wait({expecting, unshown}, return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    unshown.cancel()
+                if not expecting.done():
+                    # A frame document or a download in a tab the click opened came first; the clicked tab's own
+                    # download, a sibling frame's document or a revoke can still follow.
+                    await asyncio.wait({expecting}, timeout=BROWSER_DOWNLOAD_EVENT_ADMISSION_GRACE_SECONDS)
+                if not expecting.done():
+                    abandoned = expecting.cancel()
+                    await asyncio.wait({expecting})
+            # A click that was itself cancelled leaves `expecting` cancelled too, and that cancellation propagates.
+            if recorder is not None and abandoned and expecting.cancelled():
+                download = next(iter(recorder.downloads_since(marker, raw_page)), None)
+            else:
+                download = await expecting
+        except BaseException:
+            expecting.cancel()
+            raise
     except CodeBlockDownloadClaimError:
         raise
     except Exception as exc:
+        no_download = exc
+    if download is None:
         # Whether a monitor owned the binding is the first question asked of a claim that saw no
         # event, and it is unanswerable after the fact.
         claim_monitor_owns_binding = _download_monitor_owns_binding(page)
@@ -7113,6 +7161,12 @@ async def _code_block_click_and_claim_download_builtin(
             workflow_run_id=workflow_run_id,
             organization_id=organization_id,
         )
+        if recorder is not None and claim_monitor_owns_binding and recorder.unshown_since(marker, raw_page):
+            # A capture the monitor still has in flight registers below rather than being written twice.
+            with contextlib.suppress(Exception):
+                async with asyncio.timeout(_DOWNLOAD_CLAIM_EVIDENCE_TIMEOUT_SECONDS):
+                    async with settle_browser_downloads_for_context(raw_page.context):
+                        pass
         delivered_name = (
             await _newly_registered_download_name(download_evidence, registered_before_click)
             if DownloadBinding.is_session_owned(download_binding) or claim_monitor_owns_binding
@@ -7128,21 +7182,63 @@ async def _code_block_click_and_claim_download_builtin(
             # failing here would fail a download that arrived.
             _record("returned_proven")
             return delivered_name
-        if DownloadBinding.is_session_owned(download_binding) or claim_monitor_owns_binding:
-            # The click landed, and this binding's delivery belongs to the session watcher or to the
-            # monitor -- which denies browser-native downloads and fetches the bytes itself, so no
-            # Download event need ever reach this page. Failing here would fail a download that
-            # succeeded; the execution layer still reports an unregistered intent when nothing
-            # arrives. A returned placeholder with no registered delta is the only success-shaped
-            # value without proof, so settlement arms its verdict on exactly that.
-            _record("returned_proven" if delivered_name is not None else "returned_unproven")
-            return delivered_name or _DOWNLOAD_CLAIM_FALLBACK_STEM
-        _record("raised")
-        raise CodeBlockDownloadClaimError(
-            "Clicking the affordance did not fire a browser download."
-            if action is None
-            else "The page.expect_download block did not fire a browser download."
-        ) from exc
+        unsaved_reason: str | None = None
+        if recorder is not None and frame_document_dir is not None and delivered_name is None:
+            saved: SavedFrameDocument | None = None
+            try:
+                saved = await save_unshown_document(
+                    recorder, marker, raw_page, frame_document_dir, accept_bytes=looks_like_pdf
+                )
+            except FrameDocumentNotSaved as not_saved:
+                unsaved_reason = str(not_saved)
+                LOG.warning(
+                    "codeblock.download_claim_frame_document_not_saved",
+                    reason=unsaved_reason,
+                    workflow_run_id=workflow_run_id,
+                    organization_id=organization_id,
+                )
+            if saved is not None:
+                LOG.info(
+                    "codeblock.download_claim_frame_document_saved",
+                    binding=download_binding.value,
+                    monitor_owns_binding=claim_monitor_owns_binding,
+                    media=saved.media,
+                    workflow_run_id=workflow_run_id,
+                    organization_id=organization_id,
+                )
+                if on_frame_saved is not None:
+                    on_frame_saved(saved)
+                _record("returned_proven")
+                return saved.path.name
+            if arrived := recorder.downloads_since(marker, raw_page):
+                # It arrived while the frame document was being read, which is why that document was not saved.
+                download = arrived[0]
+            elif abandoned:
+                # The frame document only cut the wait short, so a download can still arrive within the window.
+                with contextlib.suppress(TimeoutError):
+                    async with asyncio.timeout_at(observe_ends):
+                        download = await recorder.wait_for_download(marker, raw_page)
+        if download is None:
+            if DownloadBinding.is_session_owned(download_binding) or claim_monitor_owns_binding:
+                # The click landed, and this binding's delivery belongs to the session watcher or to the
+                # monitor -- which denies browser-native downloads and fetches the bytes itself, so no
+                # Download event need ever reach this page. Failing here would fail a download that
+                # succeeded; the execution layer still reports an unregistered intent when nothing
+                # arrives. A returned placeholder with no registered delta is the only success-shaped
+                # value without proof, so settlement arms its verdict on exactly that.
+                _record("returned_proven" if delivered_name is not None else "returned_unproven")
+                return delivered_name or _DOWNLOAD_CLAIM_FALLBACK_STEM
+            _record("raised")
+            message = (
+                "Clicking the affordance did not fire a browser download."
+                if action is None
+                else "The page.expect_download block did not fire a browser download."
+            )
+            raise CodeBlockDownloadClaimError(
+                f"{message[:-1]}; {unsaved_reason}." if unsaved_reason else message
+            ) from no_download
+    if on_claimed is not None:
+        on_claimed(download)
 
     monitor_owns_binding = _download_monitor_owns_binding(page)
     # An event that fired is not a download that finished: a cancelled or failed transfer would
@@ -7181,6 +7277,24 @@ async def _code_block_click_and_claim_download_builtin(
     return summary
 
 
+async def capture_saved_frame_document(
+    saved: SavedFrameDocument, run_id: str, organization_id: str | None
+) -> MaterializedAuthorizedFile | None:
+    """The run file the frame-document saver wrote, read back only when it still holds the bytes it wrote."""
+    try:
+        materialized = await asyncio.to_thread(
+            capture_authorized_file,
+            saved.path,
+            download_root=settings.DOWNLOAD_PATH,
+            workflow_run_id=run_id,
+            organization_id=organization_id,
+            max_bytes=MAX_FILE_SIZE_BYTES,
+        )
+    except AuthorizedFileAccessError:
+        return None
+    return materialized if materialized.sha256 == saved.sha256 else None
+
+
 def _bind_code_block_download_claim(
     *,
     organization_id: str | None,
@@ -7196,7 +7310,9 @@ def _bind_code_block_download_claim(
 
     async def click_and_claim_download(page: Page | RecordingPage, selector: str) -> str:
         claimed: list[Download] = []
+        saved_documents: list[SavedFrameDocument] = []
         claim_outcome = DownloadClaimOutcomeRecorder()
+        run_id = download_run_id or workflow_run_id
         # Baselined before this click, so a delivery with no Download event resolves only to a row registered after it.
         registered_downloads = (
             await _registered_download_source(
@@ -7204,7 +7320,7 @@ def _bind_code_block_download_claim(
                 page,
                 download_binding=download_binding,
                 organization_id=organization_id,
-                download_run_id=download_run_id or workflow_run_id or "",
+                download_run_id=run_id or "",
             )
             if claimed_documents is not None
             else None
@@ -7220,17 +7336,17 @@ def _bind_code_block_download_claim(
                 outcome_recorder=claim_outcome,
                 on_claimed=claimed.append,
                 registered_downloads=registered_downloads,
+                frame_document_dir=get_download_dir(run_id) if run_id else None,
+                on_frame_saved=saved_documents.append,
             )
         finally:
             if outcome_recorder is not None and claim_outcome.outcome is not None:
                 outcome_recorder.record(claim_outcome.outcome)
         if claimed_documents is not None:
-            claimed_documents.record(
-                name,
-                claimed[0] if claimed else None,
-                outcome=claim_outcome.outcome,
-                registered=registered_downloads,
-            )
+            source: Download | MaterializedAuthorizedFile | None = claimed[0] if claimed else None
+            if saved_documents and run_id:
+                source = await capture_saved_frame_document(saved_documents[0], run_id, organization_id)
+            claimed_documents.record(name, source, outcome=claim_outcome.outcome, registered=registered_downloads)
         return name
 
     return click_and_claim_download

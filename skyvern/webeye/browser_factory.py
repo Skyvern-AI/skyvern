@@ -98,6 +98,7 @@ from skyvern.webeye.display_recorder import (
     release_display_recorder,
     release_started_display_recording,
 )
+from skyvern.webeye.frame_documents import ensure_frame_document_recorder
 from skyvern.webeye.native_downloads import (
     DOWNLOAD_FAILURE_READ_TIMEOUT_SECONDS,
     NativeDownloadAttempt,
@@ -1061,6 +1062,7 @@ class BrowserContextFactory:
             if not attach_only_enforcing() and browser_artifacts._display_recorder is None:
                 set_popup_video_listener(browser_context=browser_context, browser_artifacts=browser_artifacts)
             set_download_file_listener(browser_context=browser_context, browser_artifacts=browser_artifacts, **kwargs)
+            ensure_frame_document_recorder(browser_context)
             set_dialog_handler(browser_context=browser_context)
             route_handlers_allowed = None
             if scoped_headers or route_policy_url is not None:

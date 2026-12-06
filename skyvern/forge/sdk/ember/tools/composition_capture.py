@@ -364,16 +364,12 @@ async def _composition_summarize_screenshot(
     ctx: EmberContext,
     *,
     evidence: dict[str, Any],
-    screenshot_b64: str,
+    screenshot_bytes: bytes,
     requested_targets: tuple[str, ...] = (),
 ) -> tuple[dict[str, Any] | None, str | None]:
     handler = await _composition_visual_handler(ctx)
     if handler is None:
         return None, "Ember LLM handler is not configured"
-    try:
-        screenshot_bytes = base64.b64decode(screenshot_b64, validate=True)
-    except Exception:
-        return None, "screenshot payload was not valid base64"
     try:
         response = await asyncio.wait_for(
             handler(
@@ -418,30 +414,35 @@ async def _composition_capture_visual_summary(
             screenshot_failure=f"screenshot_capture_failed: {screenshot_result.get('error', 'unknown')}"
         )
     screenshot_b64 = _composition_extract_screenshot_b64(screenshot_result)
+    # The MCP scrub blanks an invalid image, or swaps in a note, and still reports ok=true.
+    try:
+        screenshot_bytes = base64.b64decode(screenshot_b64, validate=True)
+    except ValueError:
+        screenshot_bytes = b""
+    if not screenshot_bytes:
+        return VisualSummaryCapture(
+            screenshot_failure="screenshot_capture_failed: screenshot result carried no usable image"
+        )
     producer_url, producer_session_id, session_binding = screenshot_result_facts(
         screenshot_result,
         dispatch_url=str(capture_url) if capture_url else None,
         dispatch_browser_session_id=capture_session_id,
     )
-    captured_frame = (
-        CapturedFrame(
-            b64=screenshot_b64,
-            captured_at=capture_started_at,
-            captured_url=producer_url,
-            browser_session_id=producer_session_id,
-            dispatch_url=str(capture_url) if capture_url else None,
-            dispatch_browser_session_id=capture_session_id,
-            producer_browser_session_id=producer_session_id,
-            session_binding=session_binding,
-            viewport_css_px=screenshot_viewport_css_px(screenshot_result),
-        )
-        if screenshot_b64
-        else None
+    captured_frame = CapturedFrame(
+        b64=screenshot_b64,
+        captured_at=capture_started_at,
+        captured_url=producer_url,
+        browser_session_id=producer_session_id,
+        dispatch_url=str(capture_url) if capture_url else None,
+        dispatch_browser_session_id=capture_session_id,
+        producer_browser_session_id=producer_session_id,
+        session_binding=session_binding,
+        viewport_css_px=screenshot_viewport_css_px(screenshot_result),
     )
     visual_summary, visual_error = await _composition_summarize_screenshot(
         ctx,
         evidence=evidence,
-        screenshot_b64=screenshot_b64,
+        screenshot_bytes=screenshot_bytes,
         requested_targets=requested_targets,
     )
     return VisualSummaryCapture(summary=visual_summary, error=visual_error, frame=captured_frame)

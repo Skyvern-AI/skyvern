@@ -78,6 +78,7 @@ from skyvern.webeye.driver_connection import (
     driver_transport_error_future,
     kill_driver_process,
 )
+from skyvern.webeye.frame_documents import drop_frame_document_recorder
 from skyvern.webeye.main_world_eval import default_evaluate_to_main_world
 from skyvern.webeye.navigation import (
     StartUrlSiteError,
@@ -2572,6 +2573,9 @@ class RealBrowserState(BrowserState):
             if context is not None:
                 self._expected_runtime_ends.pop(context, None)
             raise
+        if context is not None:
+            # Stopping the driver emits no context close, which is what drops the recorder otherwise.
+            drop_frame_document_recorder(context)
         self._remote_driver_detached = True
 
     async def _run_bounded_detachable(
