@@ -208,19 +208,27 @@ A replay makes one attempt and waits up to 60 seconds. The response reports `sta
 
 Add `retry_policy` to an agent definition to re-run it on chosen outcomes. The run keeps its `run_id` and records each try in `attempts`.
 
+`retry_policy` goes inside `workflow_definition`, next to `parameters` and `blocks`. This example leaves those two out:
+
 ```json
 {
-  "retry_policy": {
-    "max_retries": 2,
-    "delay_seconds": 10,
-    "webhook_on_retry": "final_only",
-    "retry_on": [
-      { "status": "terminated", "error_codes": ["portal_timeout"] },
-      { "status": "failed" }
-    ]
+  "workflow_definition": {
+    "retry_policy": {
+      "max_retries": 2,
+      "delay_seconds": 10,
+      "webhook_on_retry": "final_only",
+      "retry_on": [
+        { "status": "terminated", "error_codes": ["portal_timeout"] },
+        { "status": "failed" }
+      ]
+    }
   }
 }
 ```
+
+<Warning>
+A `retry_policy` placed beside `workflow_definition` instead of inside it returns no error, and the run never retries.
+</Warning>
 
 - `max_retries` is 1 to 5. `delay_seconds` is 0 to 3600.
 - `webhook_on_retry` is `final_only` (default, one webhook after the last attempt) or `every_attempt`.
