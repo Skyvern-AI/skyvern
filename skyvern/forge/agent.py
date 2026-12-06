@@ -304,6 +304,7 @@ from skyvern.forge.taskv3.provider_downloads import (
 from skyvern.forge.taskv3.run_arms import (
     ANSWER_AUDIT_LOG_ONLY_FLAG,
     APPLICATION_CONTEXT_FLAG,
+    CHOICE_GROUP_READBACK_FLAG,
     DATE_SEGMENT_AIM_FLAG,
     GPT6_MIGRATION_FLAG,
     INVISIBLE_CAPTCHA_ABSENT_FLAG,
@@ -3570,6 +3571,13 @@ class ForgeAgent:
                 distinct_id=task.workflow_run_id or task.task_id,
                 organization_id=task.organization_id,
                 forced=settings.TASK_V3_UPLOAD_READBACK,
+            )
+            await resolve_run_arm(
+                context,
+                CHOICE_GROUP_READBACK_FLAG,
+                distinct_id=task.workflow_run_id or task.task_id,
+                organization_id=task.organization_id,
+                forced=settings.TASK_V3_CHOICE_GROUP_READBACK,
             )
             await resolve_run_arm(
                 context,

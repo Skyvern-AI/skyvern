@@ -93,6 +93,7 @@ from skyvern.forge.taskv3.opaque_refs import OpaqueUrlRefs, is_signed_url, mask_
 from skyvern.forge.taskv3.run_arms import (
     ANSWER_AUDIT_LOG_ONLY_FLAG,
     APPLICATION_CONTEXT_FLAG,
+    CHOICE_GROUP_READBACK_FLAG,
     GPT6_MIGRATION_FLAG,
     INVISIBLE_CAPTCHA_ABSENT_FLAG,
     UPLOAD_READBACK_FLAG,
@@ -1057,6 +1058,7 @@ async def run_task_v3_agent_loop(
         gpt6_migration_arm=current_run_arm(GPT6_MIGRATION_FLAG),
         invisible_captcha_absent_arm=current_run_arm(INVISIBLE_CAPTCHA_ABSENT_FLAG),
         upload_readback_arm=current_run_arm(UPLOAD_READBACK_FLAG),
+        choice_group_readback_arm=current_run_arm(CHOICE_GROUP_READBACK_FLAG),
         application_context=application_context.final_state if application_context else None,
         application_defaults_delivered=application_context.delivered if application_context else None,
         **arm_fields,

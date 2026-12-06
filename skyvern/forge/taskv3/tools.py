@@ -150,6 +150,7 @@ from skyvern.forge.taskv3.loop import (
 )
 from skyvern.forge.taskv3.preflight import PREFLIGHT_TOOL_NAMES, preflight_tool_action
 from skyvern.forge.taskv3.run_arms import (
+    CHOICE_GROUP_READBACK_FLAG,
     DATE_SEGMENT_AIM_FLAG,
     GPT6_MIGRATION_FLAG,
     UPLOAD_READBACK_FLAG,
@@ -10526,6 +10527,34 @@ _TOGGLE_TARGET_PROBE_JS = (
 }"""
 )
 
+# The options a click's group readback lists in full; a larger group lists only its checked ones.
+_CHOICE_GROUP_LIST_CAP = 12
+_CHOICE_GROUP_LABEL_WIDTH = 60
+_CHOICE_GROUP_TIMEOUT_SECONDS = 2.0
+# A page may set a role control's aria-checked a little after the click; the readback waits this long at most.
+_CHOICE_GROUP_SETTLE_SECONDS = 0.3
+_CHOICE_GROUP_SETTLE_POLL_SECONDS = 0.05
+_CHOICE_STATE_OF_JS = "(h) => (h.isConnected ? ((" + _TOGGLE_STATE_JS + ")(h).checked ?? null) : 'gone')"
+# The choice control a click on `el` acts on (itself, its label's control, the one it wraps, or the control of the
+# label around it), as its index among `hs`, observe's grouped choice handles. Null when it is none of them.
+_CHOICE_PICK_JS = (
+    r"""(el, hs) => {
+  const SEL = 'input[type=checkbox],input[type=radio],[role=checkbox],[role=radio],[role=switch]';
+  const isChoice = (n) => !!n && n.nodeType === 1 && n.matches(SEL);
+  let ctl = isChoice(el) ? el : null;
+  if (!ctl && el.localName === 'label' && isChoice(el.control)) ctl = el.control;
+  if (!ctl) { const inner = el.querySelectorAll(SEL); if (inner.length === 1) ctl = inner[0]; }
+  if (!ctl) { const lab = el.closest('label'); if (lab && isChoice(lab.control)) ctl = lab.control; }
+  const at = ctl ? hs.indexOf(ctl) : -1;
+  return at < 0 ? null : { at, self: ctl === el, checked: ("""
+    + _CHOICE_STATE_OF_JS
+    + r""")(ctl) };
+}"""
+)
+# Each handle's checked state: true, false, null when aria-checked is mixed or absent, 'gone' once detached.
+_CHOICE_STATES_JS = "(_, hs) => hs.map(" + _CHOICE_STATE_OF_JS + ")"
+
+
 # Raw DOM perception: collect visible interactive elements with a stable selector each.
 # Elements without a natural selector get a data-tv3 marker so later actions can target them.
 _OBSERVE_JS_TEMPLATE = (
@@ -12347,6 +12376,8 @@ async (__tv3TextArgs) => {
   let groupTotal = 0;
   let nearTotal = 0;
   let radioGroupsMissing = 0;
+  let choiceGroupSeq = 0;
+  const _namedChecks = _memo(() => ({}));
   const _a11yRemoved = """
     + _A11Y_REMOVED_JS
     + r""";
@@ -12706,6 +12737,14 @@ async (__tv3TextArgs) => {
       const nameLength = slottedName ? Math.min(pageName.length, 140) : pageName.length;
       let g = null;
       if (isChoice) { try { g = _choiceGroup(el); } catch (e) { g = null; } }
+      // The group a click's readback lists. In a box holding several questions only checkboxes sharing a name are one
+      // (a validation message after the options makes a box read that way); a hidden native input behind a styled
+      // proxy is left out, as it would list one option twice.
+      if (g && !_proxiedNative(el, g.radio ? _RADIO_SEL : _CHECK_SEL)) {
+        const key = g.entry && (!g.multi || g.name) ? g.entry
+          : g.multi && !g.radio && _tagNameOf.call(el) === 'INPUT' && el.name ? _namedChecks(g.box, el.name) : null;
+        if (key) rec.choice_group = key.id || (key.id = ++choiceGroupSeq);
+      }
       // A question resolved for the whole group rides on its first listed member only, however short:
       // on a later member it reads as the start of a new group.
       const shared = !!(g && g.entry && g.entry.text) && gtFull === g.entry.text.slice(0, _RETAIN_WIDTH);
@@ -14864,6 +14903,19 @@ async def _observable_child_frames(page: Any) -> tuple[list[Any], int, int]:
 _UNKNOWN_REALM = object()
 # Set by the click echo for one call; the click path records the kind of choice control it found under the target.
 _CLICK_CHOICE_KIND: ContextVar[list[str] | None] = ContextVar("taskv3_click_choice_kind", default=None)
+
+
+@dataclasses.dataclass(frozen=True)
+class _ChoicePick:
+    peers: list[dict[str, Any]]
+    index: int
+    before: bool | None
+    on_control: bool
+
+
+# Set by the click echo for one call when observe grouped choices; the click path records the grouped choice control
+# its target acts on, read before the click.
+_CLICK_CHOICE_PICK: ContextVar[list[_ChoicePick | None] | None] = ContextVar("taskv3_click_choice_pick", default=None)
 # Set by the click echo for one call: the clicked control as the latest observe named it, with the ref used.
 _CLICK_TARGET_NAME: ContextVar[str] = ContextVar("taskv3_click_target_name", default="")
 
@@ -16085,6 +16137,8 @@ def build_browser_tools(
                 "kind": _observe_kind(e),
                 "choice": next((c for c in (e.get("role"), e.get("type")) if c in ("radio", "checkbox")), "")
                 or ("toggle" if e.get("toggle_choice") else ""),
+                # Observe's own grouping of the choice, numbered per realm, for a click's group readback.
+                "choice_group": e.get("choice_group"),
             }
         await _frame_facts(data, observation, _public_ref)
         # Compact rendering keeps the persistent-conversation prefix small (cost is ~linear in it).
@@ -18368,6 +18422,8 @@ def build_browser_tools(
         if not selector:
             return ToolResult.error("click needs a selector, or mark=N from the last look().")
         clicked_name = _CLICK_TARGET_NAME.get() or selector
+        if (picks := _CLICK_CHOICE_PICK.get()) is not None and not picks:
+            picks.append(await _choice_pick(page, selector))
         if _NUMBERED_MENU_SELECTOR_RE.match(selector.strip()) and await _rows_unlisted(page, selector):
             # Not a page change: the menu is still open, its rows were simply never numbered.
             raise ToolRefusal(
@@ -26263,6 +26319,85 @@ def build_browser_tools(
             return "", False
         return str(resolved.get("selector") or ""), bool((result.data or {}).get("menu_row"))
 
+    async def _choice_pick(realm: Any, selector: str) -> _ChoicePick | None:
+        # Membership is observe's own grouping, matched by element identity: a control observe did not group, or
+        # one the page has replaced since, gets no readback.
+        owner = realm if any(entry.get("owner") is realm for entry in _observe_manifest.values()) else None
+        grouped = [
+            entry
+            for entry in _observe_manifest.values()
+            if isinstance(entry.get("choice_group"), int)
+            and entry.get("owner") is owner
+            and entry.get("handle") is not None
+        ]
+        if not grouped:
+            return None
+        try:
+            async with asyncio.timeout(_TOGGLE_PROBE_EVALUATE_TIMEOUT_MS / 1000):
+                target = realm.locator(selector)
+                if await target.count() != 1:
+                    return None
+                hit = await target.evaluate(_CHOICE_PICK_JS, [entry["handle"] for entry in grouped])
+        except Exception:
+            LOG.debug("taskv3 choice group pick failed", exc_info=True)
+            return None
+        if not isinstance(hit, dict) or not isinstance(hit.get("at"), int):
+            return None
+        clicked = grouped[hit["at"]]
+        # The kind is part of the identity: observe can give unnamed radios and checkboxes in one box the same group.
+        peers = [
+            entry
+            for entry in grouped
+            if entry["choice_group"] == clicked["choice_group"] and entry.get("choice") == clicked.get("choice")
+        ]
+        # A group mixing native inputs with other elements is one where observe listed a styled control and the input
+        # behind it as separate options, so it would show each answer twice.
+        if len(peers) < 2 or len({peer.get("tag") == "input" for peer in peers}) > 1:
+            return None
+        before = hit.get("checked")
+        return _ChoicePick(
+            peers, peers.index(clicked), before if isinstance(before, bool) else None, hit.get("self") is True
+        )
+
+    async def _choice_group(pick: _ChoicePick) -> dict[str, Any] | None:
+        handles = [peer["handle"] for peer in pick.peers]
+        deadline = time.monotonic() + _CHOICE_GROUP_SETTLE_SECONDS
+        prior = None
+        # Settled once the clicked control has changed and two reads agree, or at the deadline.
+        while True:
+            states = await handles[0].evaluate(_CHOICE_STATES_JS, handles)
+            if not isinstance(states, list) or len(states) != len(handles) or "gone" in states:
+                return None
+            moved = states[pick.index] != pick.before
+            if (moved and states == prior) or time.monotonic() >= deadline:
+                break
+            prior = states
+            await asyncio.sleep(_CHOICE_GROUP_SETTLE_POLL_SECONDS)
+        # A click that left its control as it was, on something inside the control's label, changed no choice.
+        if not (moved or pick.on_control) or any(not isinstance(state, bool) for state in states):
+            return None
+        options = [
+            (_model_text(peer.get("option") or "", _CHOICE_GROUP_LABEL_WIDTH), state is True)
+            for peer, state in zip(pick.peers, states)
+        ]
+        return {
+            "radio": pick.peers[pick.index].get("choice") == "radio",
+            "size": len(options),
+            "checked": sum(checked for _, checked in options),
+            # Past the cap only the checked options are listed, so each one left out is unchecked.
+            "options": options if len(options) <= _CHOICE_GROUP_LIST_CAP else [o for o in options if o[1]],
+        }
+
+    def _choice_group_line(group: dict[str, Any]) -> str:
+        options = [f"{label!r} [{'checked' if checked else 'unchecked'}]" for label, checked in group["options"]]
+        hidden = int(group["size"]) - len(options)
+        line = (
+            "group now: " + ", ".join(options) + (f", and {hidden} other options, all unchecked" if hidden > 0 else "")
+        )
+        if int(group["checked"]) >= 2:
+            line += f"; {group['checked']} options in this group are checked"
+        return line
+
     def _with_pick_echo(handler: ToolHandler) -> ToolHandler:
         # Names the question observe bound the clicked option to, so a wrong pairing is visible in the result.
         @functools.wraps(handler)
@@ -26271,6 +26406,11 @@ def build_browser_tools(
             entry = (_observe_manifest.get(int(ref.group(1))) if ref else None) or {}
             kinds: list[str] = []
             token = _CLICK_CHOICE_KIND.set(kinds)
+            # Left unset where observe grouped no choices, so such clicks pay no extra read.
+            picks: list[_ChoicePick | None] | None = (
+                [] if any(isinstance(e.get("choice_group"), int) for e in _observe_manifest.values()) else None
+            )
+            pick_token = _CLICK_CHOICE_PICK.set(picks)
             label = _observe_quoted_field(
                 str(entry.get("option") or ""), OBSERVE_DISPLAY_WIDTHS["label"], cut_before=False
             )
@@ -26284,18 +26424,41 @@ def build_browser_tools(
                 result = await handler(args)
             finally:
                 _CLICK_CHOICE_KIND.reset(token)
+                _CLICK_CHOICE_PICK.reset(pick_token)
                 _CLICK_TARGET_NAME.reset(name_token)
+            if result.status != "ok":
+                return result
+            lines: list[str] = []
             kind = entry.get("choice") or (kinds[0] if kinds else "")
             question = None if entry.get("reresolved") else entry.get("question")
             # A lone checkbox is mostly a consent that names itself; an unknown question there says nothing.
-            if result.status != "ok" or result.entry_unconfirmed or not kind or (kind == "checkbox" and not question):
+            if not result.entry_unconfirmed and kind and not (kind == "checkbox" and not question):
+                mark = args.get("mark")
+                option = entry.get("option") or _mask_refs(
+                    str(_look_manifest.get(mark, {}).get("label") or "") if isinstance(mark, int) else ""
+                )
+                lines.append(_click_echo_line(kind, option, question))
+            # Read on both arms, so the arms log the same calls; only treatment shows it to the model.
+            if picks and picks[0] is not None:
+                group = None
+                try:
+                    group = await asyncio.wait_for(_choice_group(picks[0]), _CHOICE_GROUP_TIMEOUT_SECONDS)
+                except Exception:
+                    LOG.debug("taskv3 choice group readback failed", exc_info=True)
+                if group is not None:
+                    if int(group["checked"]) >= 2:
+                        LOG.info(
+                            "taskv3 click left several options of one choice group checked",
+                            checked=group["checked"],
+                            size=group["size"],
+                            radio=group["radio"],
+                            arm=current_run_arm(CHOICE_GROUP_READBACK_FLAG),
+                        )
+                    if run_arm_enabled(CHOICE_GROUP_READBACK_FLAG, settings.TASK_V3_CHOICE_GROUP_READBACK):
+                        lines.append(_choice_group_line(group))
+            if not lines:
                 return result
-            mark = args.get("mark")
-            option = entry.get("option") or _mask_refs(
-                str(_look_manifest.get(mark, {}).get("label") or "") if isinstance(mark, int) else ""
-            )
-            line = _click_echo_line(kind, option, question)
-            return dataclasses.replace(result, content=f"{result.content}\n{line}")
+            return dataclasses.replace(result, content="\n".join([result.content, *lines]))
 
         return wrapped
 
