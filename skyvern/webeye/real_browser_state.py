@@ -86,6 +86,7 @@ from skyvern.webeye.navigation import (
     is_proxy_transport_navigation_error,
     navigate_with_retry,
 )
+from skyvern.webeye.redacted_screen_mask import cover_opened_redacted_values, mask_redacted_values_on_screen
 from skyvern.webeye.scraper import scraper
 from skyvern.webeye.scraper.scraped_page import CleanupElementTreeFunc, ScrapedPage, ScrapeExcludeFunc
 from skyvern.webeye.session_cookies import persist_session_cookies
@@ -969,6 +970,8 @@ class RealBrowserState(BrowserState):
             if url and not _same_page_ignoring_fragment(page.url, url):
                 if before_navigation is not None:
                     before_navigation(self)
+                # The acquiring run covers again once the page is up; this is for what the first page shows.
+                await mask_redacted_values_on_screen(self.browser_context, keep_previous=True)
                 try:
                     await self.navigate_to_url(page=page, url=url)
                 except Exception:
@@ -1146,6 +1149,7 @@ class RealBrowserState(BrowserState):
     ) -> int | None:
         self.last_navigation_site_error = None
         self._refuse_after_connection_loss()
+        cover_opened_redacted_values(page, url)
         landed_url: str | None = None
         site_error: StartUrlSiteError | None = None
 

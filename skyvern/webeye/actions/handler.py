@@ -272,6 +272,7 @@ from skyvern.webeye.navigation import (
     revalidate_redirect_chain,
 )
 from skyvern.webeye.real_browser_state import RealBrowserState, is_external_browser_state
+from skyvern.webeye.redacted_screen_mask import cover_opened_redacted_values, cover_typed_redacted_values
 from skyvern.webeye.scraper.scraped_page import (
     CleanupElementTreeFunc,
     ElementTreeBuilder,
@@ -9974,6 +9975,7 @@ async def _handle_input_text_action(
         if computer_surface is not None:
             await computer_surface.type_text(cua_text)
         else:
+            await cover_typed_redacted_values(page, None, cua_text)
             await EventStrategyFactory.type_text(page, None, cua_text)
         return [ActionSuccess()]
 
@@ -12586,6 +12588,7 @@ async def handle_paste_text_action(
         except Exception as e:
             LOG.info("paste_text: clipboard write unavailable on this page", exc_info=True)
             return [ActionFailure(e)]
+        await cover_typed_redacted_values(page, None, paste_text)
         try:
             await handler_utils.keypress(page, ["ControlOrMeta", "v"])
         finally:
@@ -12699,6 +12702,7 @@ async def handle_goto_url_action(
     step: Step,
 ) -> list[ActionResult]:
     validated_url = await asyncio.to_thread(validate_fetch_url, action.url)
+    cover_opened_redacted_values(page, validated_url)
     try:
         response = await page.goto(validated_url, timeout=settings.BROWSER_LOADING_TIMEOUT_MS)
         await revalidate_redirect_chain(response, validate_fetch_url, page.goto)

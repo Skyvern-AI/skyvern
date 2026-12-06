@@ -52,6 +52,7 @@ from skyvern.webeye.dom_inspection import (
     read_whether_link_or_button,
 )
 from skyvern.webeye.navigation import revalidate_redirect_chain
+from skyvern.webeye.redacted_screen_mask import cover_typed_redacted_values
 from skyvern.webeye.scraper.scraped_page import ScrapedPage, json_to_html
 from skyvern.webeye.scraper.scraper import IncrementalScrapePage, trim_element
 from skyvern.webeye.utils.page import SECRET_VISUAL_MASK_SCRIPT, SkyvernFrame
@@ -1262,6 +1263,7 @@ class SkyvernElement:
     async def press_fill(self, text: str, timeout: float = settings.BROWSER_ACTION_TIMEOUT_MS) -> None:
         await self.refresh_locator_if_stale()
         locator = self.get_locator()
+        await cover_typed_redacted_values(None, locator, text)
         try:
             await EventStrategyFactory.type_text(locator.page, locator, text)
         except Exception as exc:
@@ -1277,8 +1279,10 @@ class SkyvernElement:
         await self.input_sequentially(text=text, default_timeout=timeout)
 
     async def input_fill(self, text: str, timeout: float = settings.BROWSER_ACTION_TIMEOUT_MS) -> None:
+        locator = self.get_locator()
+        await cover_typed_redacted_values(None, locator, text)
         try:
-            await self.get_locator().fill(text, timeout=timeout)
+            await locator.fill(text, timeout=timeout)
         except Exception as exc:
             if not is_engine_error(exc, self._engine_selection):
                 raise
