@@ -108,7 +108,10 @@ from skyvern.forge.taskv3.loop import (
     PAGE_UNAVAILABLE_ERROR,
     PICKED_OPTION_DATA_KEY,
     REF_SELECTOR_RE,
+    REQUEST_RECORD_ANSWERED_KEY,
     REQUEST_RECORD_DATA_KEY,
+    REQUEST_RECORD_PAGE_TEXT_HEADER,
+    REQUEST_RECORD_PAGE_TEXT_KEY,
     TARGET_KIND_DATA_KEY,
     TARGET_LABEL_DATA_KEY,
     TARGET_LABEL_IS_PLACEHOLDER_DATA_KEY,
@@ -120,6 +123,7 @@ from skyvern.forge.taskv3.loop import (
     DownloadUntil,
     GuardEnd,
     LayerCheck,
+    RequestAnswers,
     SemanticCommitStats,
     ToolHandler,
     ToolRefusal,
@@ -146,6 +150,7 @@ from skyvern.forge.taskv3.loop import (
 )
 from skyvern.forge.taskv3.preflight import PREFLIGHT_TOOL_NAMES, preflight_tool_action
 from skyvern.forge.taskv3.run_arms import (
+    CHOICE_GROUP_READBACK_FLAG,
     DATE_SEGMENT_AIM_FLAG,
     GPT6_MIGRATION_FLAG,
     UPLOAD_READBACK_FLAG,
@@ -10522,6 +10527,34 @@ _TOGGLE_TARGET_PROBE_JS = (
 }"""
 )
 
+# The options a click's group readback lists in full; a larger group lists only its checked ones.
+_CHOICE_GROUP_LIST_CAP = 12
+_CHOICE_GROUP_LABEL_WIDTH = 60
+_CHOICE_GROUP_TIMEOUT_SECONDS = 2.0
+# A page may set a role control's aria-checked a little after the click; the readback waits this long at most.
+_CHOICE_GROUP_SETTLE_SECONDS = 0.3
+_CHOICE_GROUP_SETTLE_POLL_SECONDS = 0.05
+_CHOICE_STATE_OF_JS = "(h) => (h.isConnected ? ((" + _TOGGLE_STATE_JS + ")(h).checked ?? null) : 'gone')"
+# The choice control a click on `el` acts on (itself, its label's control, the one it wraps, or the control of the
+# label around it), as its index among `hs`, observe's grouped choice handles. Null when it is none of them.
+_CHOICE_PICK_JS = (
+    r"""(el, hs) => {
+  const SEL = 'input[type=checkbox],input[type=radio],[role=checkbox],[role=radio],[role=switch]';
+  const isChoice = (n) => !!n && n.nodeType === 1 && n.matches(SEL);
+  let ctl = isChoice(el) ? el : null;
+  if (!ctl && el.localName === 'label' && isChoice(el.control)) ctl = el.control;
+  if (!ctl) { const inner = el.querySelectorAll(SEL); if (inner.length === 1) ctl = inner[0]; }
+  if (!ctl) { const lab = el.closest('label'); if (lab && isChoice(lab.control)) ctl = lab.control; }
+  const at = ctl ? hs.indexOf(ctl) : -1;
+  return at < 0 ? null : { at, self: ctl === el, checked: ("""
+    + _CHOICE_STATE_OF_JS
+    + r""")(ctl) };
+}"""
+)
+# Each handle's checked state: true, false, null when aria-checked is mixed or absent, 'gone' once detached.
+_CHOICE_STATES_JS = "(_, hs) => hs.map(" + _CHOICE_STATE_OF_JS + ")"
+
+
 # Raw DOM perception: collect visible interactive elements with a stable selector each.
 # Elements without a natural selector get a data-tv3 marker so later actions can target them.
 _OBSERVE_JS_TEMPLATE = (
@@ -12343,6 +12376,8 @@ async (__tv3TextArgs) => {
   let groupTotal = 0;
   let nearTotal = 0;
   let radioGroupsMissing = 0;
+  let choiceGroupSeq = 0;
+  const _namedChecks = _memo(() => ({}));
   const _a11yRemoved = """
     + _A11Y_REMOVED_JS
     + r""";
@@ -12702,6 +12737,14 @@ async (__tv3TextArgs) => {
       const nameLength = slottedName ? Math.min(pageName.length, 140) : pageName.length;
       let g = null;
       if (isChoice) { try { g = _choiceGroup(el); } catch (e) { g = null; } }
+      // The group a click's readback lists. In a box holding several questions only checkboxes sharing a name are one
+      // (a validation message after the options makes a box read that way); a hidden native input behind a styled
+      // proxy is left out, as it would list one option twice.
+      if (g && !_proxiedNative(el, g.radio ? _RADIO_SEL : _CHECK_SEL)) {
+        const key = g.entry && (!g.multi || g.name) ? g.entry
+          : g.multi && !g.radio && _tagNameOf.call(el) === 'INPUT' && el.name ? _namedChecks(g.box, el.name) : null;
+        if (key) rec.choice_group = key.id || (key.id = ++choiceGroupSeq);
+      }
       // A question resolved for the whole group rides on its first listed member only, however short:
       // on a later member it reads as the start of a new group.
       const shared = !!(g && g.entry && g.entry.text) && gtFull === g.entry.text.slice(0, _RETAIN_WIDTH);
@@ -14860,6 +14903,19 @@ async def _observable_child_frames(page: Any) -> tuple[list[Any], int, int]:
 _UNKNOWN_REALM = object()
 # Set by the click echo for one call; the click path records the kind of choice control it found under the target.
 _CLICK_CHOICE_KIND: ContextVar[list[str] | None] = ContextVar("taskv3_click_choice_kind", default=None)
+
+
+@dataclasses.dataclass(frozen=True)
+class _ChoicePick:
+    peers: list[dict[str, Any]]
+    index: int
+    before: bool | None
+    on_control: bool
+
+
+# Set by the click echo for one call when observe grouped choices; the click path records the grouped choice control
+# its target acts on, read before the click.
+_CLICK_CHOICE_PICK: ContextVar[list[_ChoicePick | None] | None] = ContextVar("taskv3_click_choice_pick", default=None)
 # Set by the click echo for one call: the clicked control as the latest observe named it, with the ref used.
 _CLICK_TARGET_NAME: ContextVar[str] = ContextVar("taskv3_click_target_name", default="")
 
@@ -16081,6 +16137,8 @@ def build_browser_tools(
                 "kind": _observe_kind(e),
                 "choice": next((c for c in (e.get("role"), e.get("type")) if c in ("radio", "checkbox")), "")
                 or ("toggle" if e.get("toggle_choice") else ""),
+                # Observe's own grouping of the choice, numbered per realm, for a click's group readback.
+                "choice_group": e.get("choice_group"),
             }
         await _frame_facts(data, observation, _public_ref)
         # Compact rendering keeps the persistent-conversation prefix small (cost is ~linear in it).
@@ -16665,6 +16723,9 @@ def build_browser_tools(
     perceived: set[int] = set()
     # The page the last call that resolved one acted on, for a finish-time read that must not resolve a tab.
     last_page: list[Any] = []
+    # The tab whose document changed since the previous browser call's result: the last call loaded it, or the page
+    # did before that call ran. Kept until the next browser call.
+    landed_on: list[Any] = []
     # Held lines that can no longer rise on their document, with the call their span starts at; the next ok
     # result reports them, so a held line is shown exactly once either way.
     flushed: list[tuple[Counter[str], int]] = []
@@ -16872,6 +16933,8 @@ def build_browser_tools(
         _read_succeeded(page)
         prior = text_baselines.get(page)
         if prior is None or prior.nonce != read.nonce:
+            if prior is not None:
+                landed_on[:] = [page]
             _remember(page, read, seq - 1)
         return True
 
@@ -17002,6 +17065,7 @@ def build_browser_tools(
                 seq = loop_seq if loop_seq is not None else browser_calls[0]
                 # This call's page only: a call that fails before resolving one must not read the last one.
                 _acted_page.clear()
+                landed_on.clear()
                 observed_text.clear()
                 seeded_seconds = 0.0
                 read_before = False
@@ -17158,6 +17222,8 @@ def build_browser_tools(
                         perceived.add(hash(read.nonce))
                 prior = text_baselines.get(page)
                 risen, since = _remember(page, read, seq)
+                if since is None:
+                    landed_on[:] = [page]
                 # Flushed lines and what the pending read found were on the page before this call ran, so
                 # they go ahead of this call's own effect.
                 section, held = _take_flushed(seq)
@@ -17216,7 +17282,7 @@ def build_browser_tools(
             _defer(page, [risen[i][0] for i in cut], same, since)
         return "\n" + shown
 
-    async def _unreported_text(before_this_call: bool = True) -> str:
+    async def _unreported_text(before_this_call: bool = True, answered_on: Collection[Any] = ()) -> str:
         """The section for the current tab's lines no report carried; "" when there are none or the read fails."""
         loop_seq = current_tool_call_seq()
         seq = loop_seq if loop_seq is not None else browser_calls[0] + 1
@@ -17233,7 +17299,21 @@ def build_browser_tools(
                 survivors = []
             if not survivors:
                 return ""
-        page = await page_provider()
+        return await _unreported_on(await page_provider(), seq, before_this_call, answered_on)
+
+    async def _unseen_answered_text(answered_on: Collection[Any]) -> str:
+        """The whole of the document the last call ended on, when it changed since the previous call's result, no read
+        showed it to the model and a request from its page was answered; "" otherwise. Not resolved again: inside a
+        result, resolving can close or open a tab."""
+        if not last_page or last_page[0] not in answered_on:
+            return ""
+        loop_seq = current_tool_call_seq()
+        seq = loop_seq if loop_seq is not None else browser_calls[0]
+        return await _unreported_on(last_page[0], seq, False, answered_on, unseen_only=True)
+
+    async def _unreported_on(
+        page: Any, seq: int, before_this_call: bool, answered_on: Collection[Any], *, unseen_only: bool = False
+    ) -> str:
         if page is None or _page_is_closed(page) or (page in unread and page not in navigated):
             return ""
         last_page[:] = [page]
@@ -17249,11 +17329,17 @@ def build_browser_tools(
             return ""
         _read_succeeded(page)
         prior = text_baselines.get(page)
-        if browser_calls[0] and (prior is None or prior.nonce != read.nonce or hash(read.nonce) not in perceived):
-            # A page no read showed the model (one an action just landed on) is judged from that action's result,
-            # as before this check: holding there would cost a turn on nearly every submit-then-finish. A finish
-            # before any browser call judged no page at all, so it is held on the whole page.
-            navigated.add(page)  # else the next acting call skips its before-action read and reports nothing
+        new_document = prior is None or prior.nonce != read.nonce
+        unseen = new_document or hash(read.nonce) not in perceived
+        # Loaded since the model's last result: by the page since the last read, or by the last browser call.
+        loaded = new_document or (unseen and bool(landed_on) and landed_on[0] is page)
+        if (browser_calls[0] and unseen and not (loaded and page in answered_on)) or (unseen_only and not unseen):
+            # A page no read showed the model (one an action just landed on) is judged from that action's result:
+            # holding there would cost a turn on nearly every submit-then-finish. It is quoted whole only when it was
+            # just loaded and a request from it was answered, the one case where that result names an outcome without
+            # the page. A finish before any browser call judged no page at all, so it is held on the whole page.
+            if unseen or was_dirty:
+                navigated.add(page)  # else the next acting call skips its before-action read and reports nothing
             return ""
         section = _take_unreported(page, read, seq, before_this_call=before_this_call)
         return _take_flushed(seq)[0] + section
@@ -18336,6 +18422,8 @@ def build_browser_tools(
         if not selector:
             return ToolResult.error("click needs a selector, or mark=N from the last look().")
         clicked_name = _CLICK_TARGET_NAME.get() or selector
+        if (picks := _CLICK_CHOICE_PICK.get()) is not None and not picks:
+            picks.append(await _choice_pick(page, selector))
         if _NUMBERED_MENU_SELECTOR_RE.match(selector.strip()) and await _rows_unlisted(page, selector):
             # Not a page change: the menu is still open, its rows were simply never numbered.
             raise ToolRefusal(
@@ -26231,6 +26319,85 @@ def build_browser_tools(
             return "", False
         return str(resolved.get("selector") or ""), bool((result.data or {}).get("menu_row"))
 
+    async def _choice_pick(realm: Any, selector: str) -> _ChoicePick | None:
+        # Membership is observe's own grouping, matched by element identity: a control observe did not group, or
+        # one the page has replaced since, gets no readback.
+        owner = realm if any(entry.get("owner") is realm for entry in _observe_manifest.values()) else None
+        grouped = [
+            entry
+            for entry in _observe_manifest.values()
+            if isinstance(entry.get("choice_group"), int)
+            and entry.get("owner") is owner
+            and entry.get("handle") is not None
+        ]
+        if not grouped:
+            return None
+        try:
+            async with asyncio.timeout(_TOGGLE_PROBE_EVALUATE_TIMEOUT_MS / 1000):
+                target = realm.locator(selector)
+                if await target.count() != 1:
+                    return None
+                hit = await target.evaluate(_CHOICE_PICK_JS, [entry["handle"] for entry in grouped])
+        except Exception:
+            LOG.debug("taskv3 choice group pick failed", exc_info=True)
+            return None
+        if not isinstance(hit, dict) or not isinstance(hit.get("at"), int):
+            return None
+        clicked = grouped[hit["at"]]
+        # The kind is part of the identity: observe can give unnamed radios and checkboxes in one box the same group.
+        peers = [
+            entry
+            for entry in grouped
+            if entry["choice_group"] == clicked["choice_group"] and entry.get("choice") == clicked.get("choice")
+        ]
+        # A group mixing native inputs with other elements is one where observe listed a styled control and the input
+        # behind it as separate options, so it would show each answer twice.
+        if len(peers) < 2 or len({peer.get("tag") == "input" for peer in peers}) > 1:
+            return None
+        before = hit.get("checked")
+        return _ChoicePick(
+            peers, peers.index(clicked), before if isinstance(before, bool) else None, hit.get("self") is True
+        )
+
+    async def _choice_group(pick: _ChoicePick) -> dict[str, Any] | None:
+        handles = [peer["handle"] for peer in pick.peers]
+        deadline = time.monotonic() + _CHOICE_GROUP_SETTLE_SECONDS
+        prior = None
+        # Settled once the clicked control has changed and two reads agree, or at the deadline.
+        while True:
+            states = await handles[0].evaluate(_CHOICE_STATES_JS, handles)
+            if not isinstance(states, list) or len(states) != len(handles) or "gone" in states:
+                return None
+            moved = states[pick.index] != pick.before
+            if (moved and states == prior) or time.monotonic() >= deadline:
+                break
+            prior = states
+            await asyncio.sleep(_CHOICE_GROUP_SETTLE_POLL_SECONDS)
+        # A click that left its control as it was, on something inside the control's label, changed no choice.
+        if not (moved or pick.on_control) or any(not isinstance(state, bool) for state in states):
+            return None
+        options = [
+            (_model_text(peer.get("option") or "", _CHOICE_GROUP_LABEL_WIDTH), state is True)
+            for peer, state in zip(pick.peers, states)
+        ]
+        return {
+            "radio": pick.peers[pick.index].get("choice") == "radio",
+            "size": len(options),
+            "checked": sum(checked for _, checked in options),
+            # Past the cap only the checked options are listed, so each one left out is unchecked.
+            "options": options if len(options) <= _CHOICE_GROUP_LIST_CAP else [o for o in options if o[1]],
+        }
+
+    def _choice_group_line(group: dict[str, Any]) -> str:
+        options = [f"{label!r} [{'checked' if checked else 'unchecked'}]" for label, checked in group["options"]]
+        hidden = int(group["size"]) - len(options)
+        line = (
+            "group now: " + ", ".join(options) + (f", and {hidden} other options, all unchecked" if hidden > 0 else "")
+        )
+        if int(group["checked"]) >= 2:
+            line += f"; {group['checked']} options in this group are checked"
+        return line
+
     def _with_pick_echo(handler: ToolHandler) -> ToolHandler:
         # Names the question observe bound the clicked option to, so a wrong pairing is visible in the result.
         @functools.wraps(handler)
@@ -26239,6 +26406,11 @@ def build_browser_tools(
             entry = (_observe_manifest.get(int(ref.group(1))) if ref else None) or {}
             kinds: list[str] = []
             token = _CLICK_CHOICE_KIND.set(kinds)
+            # Left unset where observe grouped no choices, so such clicks pay no extra read.
+            picks: list[_ChoicePick | None] | None = (
+                [] if any(isinstance(e.get("choice_group"), int) for e in _observe_manifest.values()) else None
+            )
+            pick_token = _CLICK_CHOICE_PICK.set(picks)
             label = _observe_quoted_field(
                 str(entry.get("option") or ""), OBSERVE_DISPLAY_WIDTHS["label"], cut_before=False
             )
@@ -26252,18 +26424,41 @@ def build_browser_tools(
                 result = await handler(args)
             finally:
                 _CLICK_CHOICE_KIND.reset(token)
+                _CLICK_CHOICE_PICK.reset(pick_token)
                 _CLICK_TARGET_NAME.reset(name_token)
+            if result.status != "ok":
+                return result
+            lines: list[str] = []
             kind = entry.get("choice") or (kinds[0] if kinds else "")
             question = None if entry.get("reresolved") else entry.get("question")
             # A lone checkbox is mostly a consent that names itself; an unknown question there says nothing.
-            if result.status != "ok" or result.entry_unconfirmed or not kind or (kind == "checkbox" and not question):
+            if not result.entry_unconfirmed and kind and not (kind == "checkbox" and not question):
+                mark = args.get("mark")
+                option = entry.get("option") or _mask_refs(
+                    str(_look_manifest.get(mark, {}).get("label") or "") if isinstance(mark, int) else ""
+                )
+                lines.append(_click_echo_line(kind, option, question))
+            # Read on both arms, so the arms log the same calls; only treatment shows it to the model.
+            if picks and picks[0] is not None:
+                group = None
+                try:
+                    group = await asyncio.wait_for(_choice_group(picks[0]), _CHOICE_GROUP_TIMEOUT_SECONDS)
+                except Exception:
+                    LOG.debug("taskv3 choice group readback failed", exc_info=True)
+                if group is not None:
+                    if int(group["checked"]) >= 2:
+                        LOG.info(
+                            "taskv3 click left several options of one choice group checked",
+                            checked=group["checked"],
+                            size=group["size"],
+                            radio=group["radio"],
+                            arm=current_run_arm(CHOICE_GROUP_READBACK_FLAG),
+                        )
+                    if run_arm_enabled(CHOICE_GROUP_READBACK_FLAG, settings.TASK_V3_CHOICE_GROUP_READBACK):
+                        lines.append(_choice_group_line(group))
+            if not lines:
                 return result
-            mark = args.get("mark")
-            option = entry.get("option") or _mask_refs(
-                str(_look_manifest.get(mark, {}).get("label") or "") if isinstance(mark, int) else ""
-            )
-            line = _click_echo_line(kind, option, question)
-            return dataclasses.replace(result, content=f"{result.content}\n{line}")
+            return dataclasses.replace(result, content="\n".join([result.content, *lines]))
 
         return wrapped
 
@@ -26637,7 +26832,8 @@ def build_browser_tools(
                 _tool_spec.handler = _with_observe_screenshot(_tool_spec.handler)
     if unseen_text is not None:
         unseen_text.unreported = _unreported_text
-        unseen_text.since_last_call = lambda: _unreported_text(before_this_call=False)
+        unseen_text.since_last_call = functools.partial(_unreported_text, False)
+        unseen_text.unseen_answered = _unseen_answered_text
     return tools
 
 
@@ -27418,6 +27614,8 @@ class DownloadFailureWatch:
 
 REQUEST_RECORD_MAX = 8
 _REQUEST_RECORD_READS = frozenset({"observe", "get_html", "look"})
+# Calls that do not act on the page, so a request sent while they run is still the last submitting call's.
+_REQUEST_RECORD_PASSIVE = _REQUEST_RECORD_READS | {"wait"}
 # The longest standard method and its space, ahead of the URL cap the download lines use.
 _REQUEST_SHOWN_MAX = len("OPTIONS ") + _DOWNLOAD_FAILURE_URL_MAX
 # The page picks the method, and Chromium accepts any token thousands of characters long.
@@ -27432,6 +27630,9 @@ class _SentRequest:
     call: int
     started: float
     number: int
+    after_return: bool
+    page: Any = None
+    navigation: bool = False
     after: float | None = None
     status: int | None = None
     reported: bool = False
@@ -27439,11 +27640,12 @@ class _SentRequest:
 
 
 class RequestRecord:
-    """The last non-GET requests this run's pages sent while an acting call ran, and how the site answered each.
+    """The last non-GET requests this run's pages sent from the start of an acting call, and how the site answered
+    each.
 
-    It listens on the context only for the length of an acting call, so a tab the call opens is included from its
-    first request and a service worker's request is not; an answer that comes later is read off the request,
-    nothing waits."""
+    It listens on the context from one acting call until the next starts or the run closes, so a tab the call opens is
+    included from its first request, a form the page sends again after the call returned is too, and a service
+    worker's request is not; an answer that comes later is read off the request, nothing waits."""
 
     def __init__(self, page_provider: PageProvider, opaque_refs: OpaqueUrlRefs | None = None) -> None:
         self._page_provider = page_provider
@@ -27454,6 +27656,8 @@ class RequestRecord:
         self._evicted = 0
         self._unlisted = 0
         self._unattached_logged = False
+        self._running: int | None = None
+        self._stop: Callable[[], None] | None = None
 
     # Built with the result, not in the request hook: that hook runs in Playwright's task, where the run's
     # context and its hidden values are not current.
@@ -27470,15 +27674,18 @@ class RequestRecord:
         where = parsed.netloc.rsplit("@", 1)[-1] + (parsed.path or "/")
         return _model_text(_DOWNLOAD_NOTICE_SANITIZE_RE.sub("", f"{method} {where}"), _REQUEST_SHOWN_MAX)
 
-    def _make_room(self, call: int) -> bool:
-        # Older calls' entries go oldest first; a call never drops its own, so a submit sent amid a burst of
-        # beacons or autosaves keeps its answer and a request past the call's 8th is not recorded.
+    def _make_room(self) -> bool:
+        # Reported entries go first, then background requests before page loads, unanswered before answered, each oldest
+        # first. The running call never drops its own, so a submit sent amid a burst of beacons or autosaves keeps its
+        # answer and a request past the call's 8th is not recorded.
         if len(self._sent) < REQUEST_RECORD_MAX:
             return True
-        if self._sent[0].call == call:
+        others = [sent for sent in self._sent if sent.call != self._running]
+        if not others:
             self._unlisted += 1
             return False
-        evicted = self._sent.pop(0)
+        evicted = min(others, key=lambda sent: (not sent.reported, sent.navigation, sent.after is not None))
+        self._sent.remove(evicted)
         if evicted.waiter is not None:
             evicted.waiter.cancel()
         if not evicted.reported:
@@ -27506,8 +27713,9 @@ class RequestRecord:
         first_byte = sent.request.timing.get("responseStart", -1) if response is not None else -1
         sent.after = first_byte / 1000 if first_byte >= 0 else time.monotonic() - sent.started
 
-    async def listen(self, tool: str) -> tuple[int, Callable[[], None]] | None:
-        """Starts recording for one acting call; returns the call's number and the function that stops it."""
+    async def listen(self, tool: str) -> int | None:
+        """Starts recording for one acting call, ending the previous call's recording; returns the call's number."""
+        self.stop()
         try:
             context = (await self._page_provider()).context
         except Exception:
@@ -27522,10 +27730,21 @@ class RequestRecord:
 
         def on_request(request: Request) -> None:
             try:
-                if request.method == "GET" or request.service_worker is not None or not self._make_room(call):
+                if request.method == "GET" or request.service_worker is not None or not self._make_room():
                     return
                 self._numbered += 1
-                sent = _SentRequest(request, tool, turn, call, time.monotonic(), self._numbered)
+                sent = _SentRequest(
+                    request,
+                    tool,
+                    turn,
+                    call,
+                    time.monotonic(),
+                    self._numbered,
+                    after_return=self._running != call,
+                    navigation=request.is_navigation_request(),
+                )
+                with contextlib.suppress(Exception):
+                    sent.page = request.frame.page
                 sent.waiter = asyncio.ensure_future(self._read_answer(sent))
                 self._sent.append(sent)
             except Exception:
@@ -27542,11 +27761,22 @@ class RequestRecord:
         except Exception:
             LOG.info("taskv3 request record could not attach", exc_info=True)
             return None
-        return call, stop
+        self._running, self._stop = call, stop
+        return call
 
-    def lines(self, tool: str, call: int | None) -> tuple[list[str], list[int], bool]:
-        """The result's lines, the status codes of the answers they report, and whether the first line is this call's
-        own."""
+    def returned(self, call: int) -> None:
+        """Requests sent from now on are reported as sent after `call` returned."""
+        if self._running == call:
+            self._running = None
+
+    def stop(self) -> None:
+        stop, self._stop, self._running = self._stop, None, None
+        if stop is not None:
+            stop()
+
+    def lines(self, tool: str, call: int | None) -> tuple[list[str], list[int], bool, frozenset[Any]]:
+        """The result's lines, the status codes of the answers they report, whether the first line is this call's
+        own, and the pages that sent the requests whose status they newly report."""
         now = time.monotonic()
         lines: list[str] = []
         if self._evicted:
@@ -27556,11 +27786,14 @@ class RequestRecord:
             )
             self._evicted = 0
         statuses: list[int] = []
-        own = [sent for sent in self._sent if sent.call == call]
+        answered_on: set[Any] = set()
+        own = [sent for sent in self._sent if sent.call == call and not sent.after_return]
         if own:
             listed: list[str] = []
             for sent in own:
                 answer = self._answer(sent)
+                if sent.status is not None and not sent.reported:
+                    answered_on.add(sent.page)
                 sent.reported = sent.reported or answer is not None
                 if sent.status is not None:
                     statuses.append(sent.status)
@@ -27572,39 +27805,50 @@ class RequestRecord:
                 listed.append(f"{self._unlisted} more not listed")
             lines.append(f"Non-GET requests sent while this {tool} ran: {'; '.join(listed)}.")
         for sent in self._sent:
-            if sent.call == call or sent.reported:
+            if sent in own or sent.reported:
                 continue
-            by = f"sent while your {sent.tool}" + (f" at turn {sent.turn}" if sent.turn is not None else "") + " ran"
+            at_turn = f" at turn {sent.turn}" if sent.turn is not None else ""
+            by = (
+                f"sent after your {sent.tool}{at_turn} returned"
+                if sent.after_return
+                else f"sent while your {sent.tool}{at_turn} ran"
+            )
             answer = self._answer(sent)
             if answer is not None:
                 sent.reported = True
                 if sent.status is not None:
                     statuses.append(sent.status)
+                    answered_on.add(sent.page)
                 lines.append(f"{self._shown(sent)}, {by}, {answer}.")
             elif tool in _REQUEST_RECORD_READS:
                 lines.append(
                     f"{self._shown(sent)}, {by}, not answered when this result was built ({now - sent.started:.1f} s)."
                 )
-        return lines, statuses, bool(own)
+        answered_on.discard(None)
+        return lines, statuses, bool(own), frozenset(answered_on)
 
-    def late_lines(self) -> str | None:
+    def late_lines(self) -> RequestAnswers | None:
         """Answers no result has reported yet, for the end of a batch whose last result the loop built itself."""
-        lines, statuses, _ = self.lines("", None)
+        lines, statuses, _, answered_on = self.lines("", None)
         if not lines:
             return None
         LOG.info("taskv3 request record lines", tool=None, lines=len(lines), own=0, statuses=statuses)
-        return "\n".join(lines)
+        return RequestAnswers("\n".join(lines), answered_on)
 
     def close(self) -> None:
+        self.stop()
         for sent in self._sent:
             if sent.waiter is not None:
                 sent.waiter.cancel()
         self._sent.clear()
 
 
-def apply_request_record(tools: list[ToolSpec], record: RequestRecord | None) -> None:
-    """Every call that may submit records the non-GET requests the run's pages send while it runs; every result
-    reports the record's answers it has not reported yet, and a read also the requests still unanswered."""
+def apply_request_record(
+    tools: list[ToolSpec], record: RequestRecord | None, unseen_text: UnseenPageText | None = None
+) -> None:
+    """Every call that may submit starts recording the non-GET requests the run's pages send; every result reports the
+    record's answers it has not reported yet, and a read also the requests still unanswered. A result that reports an
+    answer from the page the call ended on also quotes that page when no read showed it to the model."""
     if record is None:
         return
     for tool_spec in tools:
@@ -27616,16 +27860,20 @@ def apply_request_record(tools: list[ToolSpec], record: RequestRecord | None) ->
             _handler: Callable[[dict[str, Any]], Awaitable[ToolResult]] = tool_spec.handler,
             _tool_name: str = tool_spec.name,
         ) -> ToolResult:
-            listening = await record.listen(_tool_name) if _may_submit(_tool_name, args) else None
+            call = None
+            if _may_submit(_tool_name, args):
+                call = await record.listen(_tool_name)
+            elif _tool_name not in _REQUEST_RECORD_PASSIVE:
+                record.stop()
 
-            def stop() -> None:
-                if listening is not None:
-                    listening[1]()
+            answered = False
 
-            def report() -> str | None:
-                lines, statuses, own = record.lines(_tool_name, listening[0] if listening is not None else None)
+            def report() -> RequestAnswers | None:
+                nonlocal answered
+                lines, statuses, own, answered_on = record.lines(_tool_name, call)
                 if not lines:
                     return None
+                answered = bool(statuses)
                 LOG.info(
                     "taskv3 request record lines",
                     tool=_tool_name,
@@ -27634,23 +27882,39 @@ def apply_request_record(tools: list[ToolSpec], record: RequestRecord | None) ->
                     statuses=statuses,
                     tool_call_seq=current_tool_call_seq(),
                 )
-                return "\n".join(lines)
+                return RequestAnswers("\n".join(lines), answered_on)
 
             try:
                 result = await _handler(args)
             except BaseException:
-                stop()
                 # The loop makes this call's result from the error or the deadline, in this task.
-                set_request_record_on_error(report())
+                answers = report()
+                set_request_record_on_error(answers.text if answers is not None else None)
                 raise
             finally:
-                stop()
-            shown = report()
-            # A deadline can still fire after the handler returns, when the result here is discarded.
-            set_request_record_on_error(shown)
-            if shown is None:
+                if call is not None:
+                    record.returned(call)
+            answers = report()
+            if answers is None:
+                # A deadline can still fire after the handler returns, when the result here is discarded.
+                set_request_record_on_error(None)
                 return result
-            return dataclasses.replace(result, data={**(result.data or {}), REQUEST_RECORD_DATA_KEY: shown})
+            # Set before the page read: a deadline there must not lose lines this report already marked reported.
+            set_request_record_on_error(answers.text)
+            data = {**(result.data or {}), REQUEST_RECORD_DATA_KEY: answers.text}
+            if answered:
+                data[REQUEST_RECORD_ANSWERED_KEY] = True
+            page_text = ""
+            if answers.answered_on and unseen_text is not None and unseen_text.unseen_answered is not None:
+                try:
+                    page_text = await unseen_text.unseen_answered(answers.answered_on)
+                except Exception:
+                    LOG.debug("taskv3 answered page text could not be read", exc_info=True)
+            if page_text:
+                data[REQUEST_RECORD_DATA_KEY] = answers.text + REQUEST_RECORD_PAGE_TEXT_HEADER + page_text
+                data[REQUEST_RECORD_PAGE_TEXT_KEY] = page_text
+            set_request_record_on_error(data[REQUEST_RECORD_DATA_KEY])
+            return dataclasses.replace(result, data=data)
 
         tool_spec.handler = wrapped
 
