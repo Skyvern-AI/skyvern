@@ -49,7 +49,16 @@ class Workflow(UniversalBaseModel):
     import_error: typing.Optional[str] = None
     created_by: typing.Optional[str] = None
     edited_by: typing.Optional[str] = None
-    copilot_authored: typing.Optional[bool] = None
+    copilot_authored: typing.Optional[bool] = pydantic.Field(default=None)
+    """
+    Deprecated: same value as `ember_authored`.
+    """
+
+    ember_authored: typing.Optional[bool] = pydantic.Field(default=None)
+    """
+    True when Ember wrote any version of this agent. Populated by the detail endpoint only.
+    """
+
     created_at: dt.datetime
     modified_at: dt.datetime
     deleted_at: typing.Optional[dt.datetime] = None
