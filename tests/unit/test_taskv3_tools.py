@@ -10682,7 +10682,7 @@ async def test_a_click_reports_how_the_site_answered_the_request_it_sent() -> No
         click = _request_record_lines(clicked)
         await page.evaluate("void fetch('/late', {method: 'POST', body: '{}'})")
         unanswered = _request_record_lines(await _tool(tools, "observe").handler({}))
-        # Full, so this click's one request pushes out the oldest earlier one: the beacon, not the submit.
+        # Full, so /late pushed out the beacon and this click's one request pushes out the oldest unanswered: the submit.
         second = _request_record_lines(await _tool(tools, "click").handler({"selector": "#one"}))
         answer.set()
         # Every later read raises: a raising call's lines reach the result the loop makes from the error.
@@ -10699,13 +10699,14 @@ async def test_a_click_reports_how_the_site_answered_the_request_it_sent() -> No
         record.close()
 
     assert "POST site.test/apply not answered" in click and "; 2 more not listed." in click, click
-    assert "sent while your click" in unanswered and "not answered" in unanswered, unanswered
+    assert "sent while your click" in unanswered and "dropped from the record" in unanswered, unanswered
+    assert "POST site.test/late, sent after your click returned, not answered" in unanswered, unanswered
     assert "POST site.test/one not answered" in second and "more not listed" not in second, second
     assert "dropped from the record before an answer was reported: 1." in second, second
-    assert sum("answered 422" in text for text in later) == 1, later
+    assert sum("POST site.test/late, sent after your click returned, answered 204" in text for text in later) == 1
     assert not later[-1], later
     assert "id=7" not in "".join([click, unanswered, *later])
-    assert "/late" not in "".join([unanswered, *later]) and "/beacon" not in "".join(later), later
+    assert "/apply" not in "".join(later) and "/beacon" not in "".join([unanswered, *later]), later
     assert "/apply" not in clicked.content, clicked.content
     assert "POST site.test/apply" in again and "dropped" not in again, again
 
@@ -10810,8 +10811,9 @@ async def test_a_clicks_answer_is_reported_once_beside_the_page_text_it_drew(ans
     assert "not answered" in clicks[0] and "Authenticator token" not in clicks[0], clicks
     assert len(late) == 1, outcome.messages
     if answered == "navigated_after_the_click":
-        # A new document adds nothing to the late message, and the next action still reports what it drew.
-        assert "Quoted from the page" not in late[0], late
+        # The new document is quoted once, with the answer, and the next action still reports what it drew.
+        assert 'page newly shows (since your previous tool call): "Enter code"' in late[0], late
+        assert sum("Enter code" in text for text in [*clicks, *late]) == 1, (clicks, late)
         assert "Code sent again" in clicks[1], clicks
         return
     if answered == "rejected_after_the_click":
@@ -10820,6 +10822,104 @@ async def test_a_clicks_answer_is_reported_once_beside_the_page_text_it_drew(ans
         return
     assert 'page newly shows (since your previous tool call): "Two-factor authentication"' in late[0], late
     assert '"Authenticator token"' in late[0] and "Sign in" not in late[0], late
+
+
+class _ThinkingCaller(_ScriptedCaller):
+    def __init__(self, script: list[list[tuple[str, dict[str, Any]]]], thinking: Callable[[], Awaitable[None]]) -> None:
+        super().__init__(script)
+        self._thinking = thinking
+
+    async def call(self, **kwargs: Any) -> dict[str, Any]:
+        if self.calls == 1:
+            await self._thinking()
+        return await super().call(**kwargs)
+
+
+@_skip_no_browser
+@pytest.mark.asyncio
+@pytest.mark.parametrize("site", ["sends_the_form_again", "sends_it_again_and_a_wait_reports_it", "refuses"])
+async def test_a_submit_answered_on_a_new_page_reports_that_page_and_the_answers_sent_after_it(site: str) -> None:
+    secret = "Tr0ub4dor-3-horse"
+    # Past the 120-character line cut, so a cut made before masking would show the secret's first characters.
+    echo = f"<p>Request reference {'0' * 90} {secret}</p>"
+    checking = (
+        f"<h1>Checking your browser</h1>{echo}<form id='again' method='post' action='/submit?resend=1'>"
+        "<input type='hidden' name='resend' value='1'></form>"
+        "<script>fetch('/ready').then(() => document.getElementById('again').submit())</script>"
+    )
+    refused = f"<h1>We could not submit your request.</h1>{echo}"
+    form = (
+        "<form method='post' action='/submit'><input name='email' value='a@example.com'><button id='go'>Send</button>"
+    )
+    resend = asyncio.Event()
+    async with _page_context() as context:
+        page = await context.new_page()
+
+        async def _serve(route: Route) -> None:
+            if route.request.method == "POST" and "resend=1" in (route.request.post_data or ""):
+                await route.fulfill(content_type="text/html", body="<h1>Thank you. Your request was submitted.</h1>")
+            elif route.request.method == "POST":
+                body = refused if site == "refuses" else checking
+                await route.fulfill(status=403, content_type="text/html", body=body)
+            elif route.request.url.endswith("/ready"):
+                await resend.wait()
+                await route.fulfill(body="")
+            else:
+                await route.fulfill(content_type="text/html", body=form)
+
+        await page.route("**/*", _serve)
+        await page.goto("http://site.test/form")
+        record = RequestRecord(_fixed_page_provider(page))
+        unseen = UnseenPageText()
+        finish = taskv3_loop.make_finish_tool(unseen_text=unseen, late_request_lines=record.late_lines)
+        tools = [*build_browser_tools(_fixed_page_provider(page), unseen_text=unseen), finish]
+        apply_request_record(tools, record, unseen)
+
+        # The site resends the form while the model thinks about the click's result.
+        async def thinking() -> None:
+            resend.set()
+            await page.wait_for_selector("text=Thank you", timeout=5000)
+            await asyncio.sleep(0.2)
+
+        script = [[("click", {"selector": "#go"}), ("finish", {"status": "completed"})]]
+        # Two stops in one batch: the second was queued before the first one's hold could be read. A wait queued ahead
+        # of them reports the answer first, in a result the stops were judged without.
+        stops = [("finish", {"status": "terminated"}), ("finish", {"status": "terminated"})]
+        script += [[("wait", {"time_ms": 1}), *stops] if site == "sends_it_again_and_a_wait_reports_it" else stops]
+        if site != "refuses":
+            script += [[("finish", {"status": "completed"})]]
+        with skyvern_context.scoped(SkyvernContext(task_id="tsk_v3")) as ctx:
+            ctx.hide_from_model_in_any_escape(secret)
+            outcome = await taskv3_loop.run_agent_tool_loop(
+                llm_caller=_ThinkingCaller(script, thinking if site != "refuses" else lambda: asyncio.sleep(0)),
+                system_prompt="sys",
+                user_prompt="goal",
+                tools=tools,
+                max_turns=6,
+                max_tool_calls=10,
+                late_request_lines=record.late_lines,
+                unseen_text=unseen,
+            )
+        record.close()
+
+    contents = [str(m["content"]) for m in outcome.messages]
+    click = next(m["content"] for m in outcome.messages if m.get("role") == "tool" and m.get("name") == "click")
+    finishes = [m["content"] for m in outcome.messages if m.get("role") == "tool" and m.get("name") == "finish"]
+    assert click.count("answered 403") == 1, click
+    assert secret[:6] not in "".join(contents) and "[withheld" in click, click
+    # A finish batched behind the click had not received the page the click landed on: it is held on that page's text.
+    landed = "We could not submit your request." if site == "refuses" else "Checking your browser"
+    assert click.count(landed) == 1 and landed in finishes[0], (click, finishes)
+    if site == "refuses":
+        assert not [text for text in contents if "returned, answered" in text], contents
+        assert outcome.status == "terminated", outcome
+        return
+    # The stop was judged before the form was sent again: it is held on that answer and the page it drew.
+    resent = [text for text in contents if "sent after your click at turn 1 returned, answered 200" in text]
+    waited = [m["content"] for m in outcome.messages if m.get("role") == "tool" and m.get("name") == "wait"]
+    assert resent == [*waited, finishes[1]], contents
+    assert [text for text in contents if "Thank you. Your request was submitted." in text] == resent, contents
+    assert outcome.status == "completed", outcome
 
 
 @_skip_no_browser

@@ -764,6 +764,9 @@ class Settings(BaseSettings):
     # and of its completed verdict when no file landed and the browser recorded an unsaved download.
     # On: such verdicts stand, the failed or terminated ones without settling the block's downloads.
     DISABLE_TASK_V3_FILE_LANDED_HOLD: bool = False
+    # Kill switch for the hand-back of a failed or terminated Task V3 verdict made before the model was shown a
+    # request's answer. On: such verdicts stand.
+    DISABLE_TASK_V3_UNSEEN_ANSWERS_HOLD: bool = False
     # Which browser surface the v3 loop offers: today's action tools ("off"), those plus a code
     # tool ("add"), or the code tool instead of them ("replace"). Three states rather than a boolean
     # because the benchmark separated add from replace on speed alone, not on success. The code tool
