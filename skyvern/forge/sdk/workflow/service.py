@@ -384,6 +384,7 @@ from skyvern.forge.sdk.workflow.private_settings import (
 )
 from skyvern.forge.sdk.workflow.reached_download_target import (
     REGISTERED_DOWNLOAD_OUTPUT_KEYS,
+    WITHDRAWN_FILE_ARTIFACT_IDS_KEY,
     generated_file_artifact_ids,
 )
 from skyvern.forge.sdk.workflow.response_value_caps import (
@@ -16787,12 +16788,16 @@ class WorkflowService:
                 attempt_rows=attempt_rows,
                 attempt_number=attempt_number,
             )
-            # A file the run's own code generated is left out of the download count only.
+            # A file the run's own code generated, or an AI fallback capture that could not be withdrawn, is left out
+            # of the download count only.
             run_blocks = await app.DATABASE.observer.get_workflow_run_blocks(
                 workflow_run_id=workflow_run.workflow_run_id,
                 organization_id=workflow_run.organization_id,
             )
-            generated = generated_file_artifact_ids(block.output for block in run_blocks)
+            generated = generated_file_artifact_ids(block.output for block in run_blocks) | generated_file_artifact_ids(
+                (block.output for block in run_blocks if block.block_type == BlockType.CODE),
+                WITHDRAWN_FILE_ARTIFACT_IDS_KEY,
+            )
             registered = [file for file in files or [] if file.artifact_id not in generated]
             session_download_ids -= generated
             # The sources overlap on the same resolved run key once rows carry ids, so subtracting
@@ -16833,8 +16838,8 @@ class WorkflowService:
                 unbound_ids=session_only,
             )
             download_count = len(unique) + len(session_only) - len(session_files)
-            # A CODE row carries this key only from the secure worker: the in-process executor and the AI
-            # fallback drop it. On any other block type it is authored data.
+            # A CODE row carries this key only from the secure worker or a completed AI fallback's own publisher; the
+            # in-process executor drops it. On any other block type it is authored data.
             worker_generated = generated_file_artifact_ids(
                 block.output for block in run_blocks if block.block_type == BlockType.CODE
             )
