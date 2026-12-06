@@ -181,6 +181,7 @@ if TYPE_CHECKING:
     from skyvern.forge.taskv3.answer_basis_audit import AnswerBasisAudit
     from skyvern.forge.taskv3.intercepted_submission import InterceptedSubmission
     from skyvern.forge.taskv3.loop import ToolSpec
+    from skyvern.forge.taskv3.recovery_capture_tools import CaptureFormat, RecoveryCapturePublisher
     from skyvern.forge.taskv3.tools import PageProvider
     from skyvern.schemas.workflows import WorkflowStatus
     from skyvern.services.otp_service import OTPValue
@@ -3306,6 +3307,20 @@ class AgentFunction:
     async def run_vendor_challenge_handler(self, page: Page | RecordingPage, vendor: ChallengeVendor) -> None:
         """Run the deployment's handler for ``vendor``'s challenge page, keeping its own failures; the caller
         re-detects afterward rather than trusting it."""
+        return None
+
+    def build_recovery_capture_publisher(
+        self,
+        *,
+        organization_id: str,
+        download_run_id: str,
+        browser_state: BrowserState | None,
+        workflow_run_context: WorkflowRunContext,
+        download_claim_outcome: DownloadClaimOutcome | None,
+        formats: tuple[CaptureFormat, ...],
+        full_page: bool,
+    ) -> RecoveryCapturePublisher | None:
+        """Where the Code block AI fallback publishes a page capture in ``formats``; None withholds the tool."""
         return None
 
     def supports_image_captcha_ocr(self) -> bool:

@@ -25,7 +25,10 @@ from skyvern.forge import app
 from skyvern.forge.sdk.artifact.models import ArtifactType
 from skyvern.forge.sdk.artifact.storage.base import FILE_EXTENTSION_MAP
 from skyvern.forge.sdk.core import skyvern_context
-from skyvern.forge.sdk.workflow.reached_download_target import GENERATED_FILE_ARTIFACT_IDS_KEY
+from skyvern.forge.sdk.workflow.reached_download_target import (
+    GENERATED_FILE_ARTIFACT_IDS_KEY,
+    WITHDRAWN_FILE_ARTIFACT_IDS_KEY,
+)
 from skyvern.utils.redacted_input_values import scrub_redacted_values_from_bytes
 from skyvern.utils.secret_redaction import (
     MIN_UNANCHORED_SECRET_LENGTH,
@@ -432,8 +435,10 @@ _ERROR_ROW_MACHINE_KEYS: tuple[str, ...] = ("error_type", "error_code")
 _FAILURE_CATEGORY_MACHINE_KEYS: tuple[str, ...] = ("category", "confidence_float", "reason_code")
 
 # Block output keys read back by the engine: the terminal outcome copies failure_category onto the run, and the
-# download count subtracts the generated file ids. A withheld output keeps them, less their free text.
-_BLOCK_OUTPUT_WITHHELD_KEPT_KEYS: frozenset[str] = frozenset({"failure_category", GENERATED_FILE_ARTIFACT_IDS_KEY})
+# download count subtracts the generated and withdrawn file ids. A withheld output keeps them, less their free text.
+_BLOCK_OUTPUT_WITHHELD_KEPT_KEYS: frozenset[str] = frozenset(
+    {"failure_category", GENERATED_FILE_ARTIFACT_IDS_KEY, WITHDRAWN_FILE_ARTIFACT_IDS_KEY}
+)
 
 
 # Free text inside a kept subtree: classifier and user-error reasoning.

@@ -301,6 +301,7 @@ from skyvern.forge.taskv3.provider_downloads import (
     PROVIDER_DOWNLOAD_WAIT_SECONDS,
     ProviderDownloadRecovery,
 )
+from skyvern.forge.taskv3.recovery_capture_tools import RecoveryCapturePublisher, build_recovery_capture_tools
 from skyvern.forge.taskv3.run_arms import (
     ANSWER_AUDIT_LOG_ONLY_FLAG,
     APPLICATION_CONTEXT_FLAG,
@@ -3423,6 +3424,7 @@ class ForgeAgent:
         recovery_release_parameter_keys: list[str] | None = None,
         recovery_enforce_vault_sites: bool = True,
         recovery_code_progress: CodeProgressRecord | None = None,
+        recovery_capture_publisher: RecoveryCapturePublisher | None = None,
         start_url_download: StartUrlDownload | None = None,
         start_url_site_error: StartUrlSiteError | None = None,
     ) -> tuple[Step, Task]:
@@ -4643,6 +4645,11 @@ class ForgeAgent:
                 captcha_tools, captcha_guidance = build_captcha_tools(
                     task, _page_provider, organization_id=organization.organization_id
                 )
+            capture_tools = (
+                build_recovery_capture_tools(recovery_capture_publisher, _page_provider)
+                if workflow_owned_recovery and recovery_capture_publisher is not None and not page_free_validation
+                else []
+            )
             workflow_system_guidance = task.workflow_system_prompt
             block_type = str(task_block.block_type) if task_block is not None else None
             extraction_requested = bool(task.data_extraction_goal or task.extracted_information_schema)
@@ -4781,7 +4788,7 @@ class ForgeAgent:
                 on_look_screenshots=functools.partial(_store_look_screenshots, step),
                 # A code status the model has moved past is no longer what the run ends on.
                 on_page_action=verification_state.page_engaged,
-                extra_tools=auth_tools + captcha_tools,
+                extra_tools=auth_tools + captcha_tools + capture_tools,
                 extra_system_guidance="\n\n".join(
                     part for part in (auth_guidance, captcha_guidance, workflow_system_guidance) if part
                 ),
@@ -5370,6 +5377,7 @@ class ForgeAgent:
         recovery_release_parameter_keys: list[str] | None = None,
         recovery_enforce_vault_sites: bool = True,
         recovery_code_progress: CodeProgressRecord | None = None,
+        recovery_capture_publisher: RecoveryCapturePublisher | None = None,
         cua_response: OpenAIResponse | None = None,
         llm_caller: LLMCaller | None = None,
         download_baseline_files: list[str] | None = None,
@@ -5634,6 +5642,7 @@ class ForgeAgent:
                         recovery_release_parameter_keys=recovery_release_parameter_keys,
                         recovery_enforce_vault_sites=recovery_enforce_vault_sites,
                         recovery_code_progress=recovery_code_progress,
+                        recovery_capture_publisher=recovery_capture_publisher,
                         start_url_download=start_url_download,
                         start_url_site_error=start_url_site_error,
                     )
