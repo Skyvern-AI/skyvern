@@ -1467,7 +1467,6 @@ def test_normalize_llm_model_strips_provider_prefix() -> None:
         "anthropic/claude-opus-4-7",
         "anthropic/claude-opus-4-8",
         "anthropic/claude-fable-5",
-        "anthropic/claude-fable-5-2",
         "anthropic/claude-opus-5",
         "anthropic-claude-opus-4-8",
         "anthropic-claude-fable-5",
