@@ -144,9 +144,10 @@ class IntegrationActionBlock(Block):
         """The catalog action and our own runner for a ``runner:`` action, or None for any other action."""
         found = entry_action(all_integration_entries(), self.integration_id, self.action_id)
         kind, _, name = found[1].runs_via.partition(":") if found else ("", "", "")
-        if found is None or kind != "runner" or name not in ACTION_RUNNERS:
+        if found is None or kind != "runner":
             return None
-        return found[0], found[1], ACTION_RUNNERS[name]
+        runner = ACTION_RUNNERS.get(name) or app.AGENT_FUNCTION.get_cloud_integration_action_runners().get(name)
+        return (found[0], found[1], runner) if runner is not None else None
 
     async def _run_with_runner(
         self,

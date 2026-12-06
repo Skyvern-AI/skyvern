@@ -151,6 +151,7 @@ if TYPE_CHECKING:
 
     from skyvern.forge.sdk.db.enums import WorkflowRunTriggerType
     from skyvern.forge.sdk.db.models import FolderModel, WorkflowRunModel
+    from skyvern.forge.sdk.integrations.action_runners import ActionRunner
     from skyvern.forge.sdk.integrations.catalog import (
         AccountsById,
         IntegrationEntry,
@@ -2054,6 +2055,10 @@ class AgentFunction:
 
     def get_cloud_integration_entries(self) -> list[IntegrationEntry]:
         return []
+
+    def get_cloud_integration_action_runners(self) -> Mapping[str, ActionRunner]:
+        """Runners for the ``runner:<name>`` actions of the cloud entries, by name. A built-in runner name wins."""
+        return {}
 
     async def more_integration_entries(self, known: list[IntegrationEntry]) -> list[IntegrationEntry]:
         """Request-only apps the Integrations page lists after the catalog; Ember and pickers never see them."""

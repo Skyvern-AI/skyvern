@@ -95,7 +95,7 @@ class IntegrationAction(BaseModel):
     # Nonempty only when a broker-backed Drive action needs run-scoped access to these internal operations.
     drive_hop_operations: list[DriveHopOperation] | None = None
     # "block:<BlockType value>", the existing block that runs the action, or "runner:<name>", our own code in
-    # action_runners.ACTION_RUNNERS that only the integration_action block calls. There is no "nango:" kind.
+    # action_runners.ACTION_RUNNERS or a runner that cloud code supplies. Only the integration_action block calls one.
     runs_via: str
     agent_step: Literal["tool", "saved_block_only"] = "tool"
     requires_workflow_integration_updates_enabled: bool = Field(default=False, exclude=True)
