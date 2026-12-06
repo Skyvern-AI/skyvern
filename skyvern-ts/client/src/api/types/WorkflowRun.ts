@@ -35,7 +35,10 @@ export interface WorkflowRun {
     trigger_type?: Skyvern.WorkflowRunTriggerType;
     workflow_schedule_id?: string;
     ignore_inherited_workflow_system_prompt?: boolean;
+    /** Deprecated: same value as `ember_session_id`. */
     copilot_session_id?: string;
+    /** ID of the Ember chat that started this run, or null. */
+    ember_session_id?: string;
     credits_used?: number;
     cached_credits_used?: number;
     queued_at?: string;
