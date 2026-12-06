@@ -15367,6 +15367,7 @@ def _log_custom_select_verification_outcome(
     verification_reason: str,
     recovery_attempted: bool,
     recovery_succeeded: bool,
+    readback_scope_remapped: bool = False,
 ) -> None:
     render_settle_source, render_settle_elapsed_ms = _custom_select_settle_summary(settles)
     LOG.info(
@@ -15380,6 +15381,7 @@ def _log_custom_select_verification_outcome(
         verification_reason=verification_reason,
         recovery_attempted=recovery_attempted,
         recovery_succeeded=recovery_succeeded,
+        readback_scope_remapped=readback_scope_remapped,
     )
 
 
@@ -16278,6 +16280,18 @@ async def select_from_emerging_elements(
             target_value=options.target_value or requested_value or "",
             matched_label=requested_value,
         )[0]
+    readback_scope_remapped = False
+    if not verified and (
+        remapped_scope_id := await _custom_select_readback_scope_id(scraped_page_after_open, current_element_id, task)
+    ):
+        readback_scope_remapped = True
+        verified, verification_branch = await _remapped_scope_confirms_committed(
+            dom=dom_after_open,
+            anchor_id=current_element_id,
+            scope_id=remapped_scope_id,
+            matched_label=requested_value,
+            engine_selection=engine_selection,
+        )
     _log_custom_select_verification_outcome(
         "Custom-select commit verification outcome",
         phase="initial_click",
@@ -16287,6 +16301,7 @@ async def select_from_emerging_elements(
         verification_reason="verified" if verified else "not_committed",
         recovery_attempted=not verified,
         recovery_succeeded=False,
+        readback_scope_remapped=readback_scope_remapped,
     )
     if verified:
         return _verified_custom_select_success(requested_value)
@@ -16756,6 +16771,67 @@ async def select_from_dropdown(
 
 def _no_element_matched_failure(value: str, reason: str) -> ActionFailure:
     return ActionFailure(NoElementMatchedForTargetOption(target=value, reason=reason))
+
+
+async def _custom_select_readback_scope_id(scraped_page: ScrapedPage, anchor_id: str, task: Task) -> str | None:
+    if not await task_v1_gpt6_migration_enabled(task):
+        return None
+    return _combobox_sharing_listbox_id(scraped_page, anchor_id)
+
+
+async def _remapped_scope_confirms_committed(
+    *,
+    dom: DomUtil,
+    anchor_id: str,
+    scope_id: str,
+    matched_label: str | None,
+    engine_selection: BrowserEngineSelection | None,
+) -> tuple[bool, str]:
+    # Only a widget that reports closed (aria-expanded="false" on the input, its nearest expandable ancestor,
+    # or the button) and whose input's live value equals the chosen label counts.
+    expected_label = _normalize_select_shadow_text(matched_label)
+    if not expected_label:
+        return False, "none"
+    try:
+        scope_element = await dom.get_skyvern_element_by_id(scope_id)
+        anchor_element = await dom.get_skyvern_element_by_id(anchor_id)
+        input_expanded = await scope_element.get_locator().evaluate(
+            "el => el.closest('[aria-expanded]')?.getAttribute('aria-expanded') ?? null"
+        )
+        anchor_expanded = await anchor_element.get_locator().get_attribute("aria-expanded")
+        if "true" in (input_expanded, anchor_expanded) or "false" not in (input_expanded, anchor_expanded):
+            return False, "none"
+        actual_value = await get_input_value(
+            scope_element.get_tag_name(), scope_element.get_locator(), engine_selection=engine_selection
+        )
+    except Exception:
+        LOG.info("Failed to read remapped custom-select combobox input value", exc_info=True)
+        return False, "none"
+    if _normalize_select_shadow_text(actual_value) == expected_label:
+        return True, "remapped_input_value_exact"
+    return False, "none"
+
+
+def _combobox_sharing_listbox_id(scraped_page: ScrapedPage, anchor_id: str) -> str | None:
+    # A separate open-list button never shows the chosen option; the combobox input that controls the
+    # same listbox holds the committed value, so read-back has to look there. aria-controls ids are scoped
+    # to a document or shadow tree, so only inputs in the anchor's own frame and shadow root count.
+    anchor = scraped_page.id_to_element_dict.get(anchor_id) or {}
+    listbox_id = (anchor.get("attributes") or {}).get("aria-controls")
+    if not listbox_id or str(anchor.get("tagName") or "").lower() == "input":
+        return None
+    anchor_frame = scraped_page.id_to_frame_dict.get(anchor_id)
+    matches = [
+        element_id
+        for element_id, element in scraped_page.id_to_element_dict.items()
+        if element_id != anchor_id
+        and scraped_page.id_to_frame_dict.get(element_id) == anchor_frame
+        and element.get("shadowHost") == anchor.get("shadowHost")
+        and str(element.get("tagName") or "").lower() == "input"
+        and (element.get("attributes") or {}).get("role") == "combobox"
+        and (element.get("attributes") or {}).get("aria-controls") == listbox_id
+    ]
+    return matches[0] if len(matches) == 1 else None
 
 
 @traced(name="skyvern.agent.dropdown.select_by_value")
