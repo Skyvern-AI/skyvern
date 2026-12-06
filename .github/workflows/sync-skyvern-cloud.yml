@@ -1,9 +1,9 @@
 name: Sync to skyvern-cloud
 # Syncs merged OSS PRs (e.g. external contributions) to the cloud repo.
 # Skips sync PRs that originated from cloud to prevent infinite loops.
+# Triggered by push to main because GitHub blocks pull_request_target on public repositories by default.
 on:
-  pull_request_target:
-    types: [closed]
+  push:
     branches:
       - main
   workflow_dispatch:
@@ -13,13 +13,46 @@ on:
         required: true
         type: string
 jobs:
-  sync:
+  resolve:
     runs-on: ubuntu-latest
-    # Only run when:
-    # 1. PR was merged (not just closed) OR manual dispatch
-    # 2. PR is NOT a sync PR from cloud (prevents infinite sync loops)
-    if: >
-      (github.event.pull_request.merged == true || github.event_name == 'workflow_dispatch') && !contains(join(github.event.pull_request.labels.*.name, ','), 'sync') && !startsWith(github.event.pull_request.head.ref, 'repo-sync/')
+    outputs:
+      pr_number: ${{ steps.find.outputs.pr_number }}
+      author: ${{ steps.find.outputs.author }}
+    steps:
+      - name: Find the merged PR
+        id: find
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_PR_NUMBER: ${{ inputs.pr_number }}
+          COMMIT_SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if ! [[ "$INPUT_PR_NUMBER" =~ ^[0-9]+$ ]]; then
+              echo "pr_number must be a number"
+              exit 1
+            fi
+            echo "pr_number=$INPUT_PR_NUMBER" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          PR_JSON=$(gh api "repos/$REPO/commits/$COMMIT_SHA/pulls" --jq '[.[] | select(.merged_at != null and .base.ref == "main")] | first // empty')
+          if [ -z "$PR_JSON" ]; then
+            echo "No merged PR for $COMMIT_SHA; nothing to sync."
+            exit 0
+          fi
+          HEAD_REF=$(jq -r .head.ref <<<"$PR_JSON")
+          LABELS=$(jq -r '[.labels[].name] | join(",")' <<<"$PR_JSON")
+          if [[ "$HEAD_REF" == repo-sync/* || "$LABELS" == *sync* ]]; then
+            echo "Skipping sync PR from cloud ($HEAD_REF)."
+            exit 0
+          fi
+          echo "pr_number=$(jq -r .number <<<"$PR_JSON")" >> "$GITHUB_OUTPUT"
+          echo "author=$(jq -r .user.login <<<"$PR_JSON")" >> "$GITHUB_OUTPUT"
+  sync:
+    needs: resolve
+    if: needs.resolve.outputs.pr_number != ''
+    runs-on: ubuntu-latest
 
     steps:
       - name: Checkout Repository
@@ -29,7 +62,7 @@ jobs:
       - name: Determine Git credentials
         id: git-creds
         run: |
-          case "${{ github.event.pull_request.user.login }}" in
+          case "${{ needs.resolve.outputs.author }}" in
             wintonzheng)
               echo "GH_PAT=${{ secrets.SKYVERN_CLOUD_GH_PAT }}" >> $GITHUB_OUTPUT
               echo "GIT_EMAIL=shu@skyvern.com" >> $GITHUB_OUTPUT
@@ -104,12 +137,7 @@ jobs:
       - name: Fetch PR details
         id: pr_details
         run: |
-          if [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
-            PR_NUMBER=${{ inputs.pr_number }}
-          else
-            PR_NUMBER=${{ github.event.pull_request.number }}
-          fi
-          PR_INFO=$(gh pr view $PR_NUMBER --json number,headRefName,body,title,url,author)
+          PR_INFO=$(gh pr view "$PR_NUMBER" --json number,headRefName,body,title,url,author)
           BRANCH_NAME=$(echo "$PR_INFO" | jq -r .headRefName)
           PR_BODY=$(echo "$PR_INFO" | jq -r .body)
           PR_TITLE=$(echo "$PR_INFO" | jq -r .title)
@@ -124,15 +152,11 @@ jobs:
           echo "PR_AUTHOR=$PR_AUTHOR" >> $GITHUB_OUTPUT
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ needs.resolve.outputs.pr_number }}
       - name: Check for migration changes
         id: check-migrations
         run: |
-          if [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
-            PR_NUMBER=${{ inputs.pr_number }}
-          else
-            PR_NUMBER=${{ github.event.pull_request.number }}
-          fi
-          CHANGED_FILES=$(gh pr diff $PR_NUMBER --name-only || true)
+          CHANGED_FILES=$(gh pr diff "$PR_NUMBER" --name-only || true)
           HAS_MIGRATIONS=false
           for file in $CHANGED_FILES; do
             if [[ "$file" == alembic/versions/* ]]; then
@@ -143,6 +167,7 @@ jobs:
           echo "has_migrations=$HAS_MIGRATIONS" >> $GITHUB_OUTPUT
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ needs.resolve.outputs.pr_number }}
       - name: Run GitHub File Sync
         id: file-sync
         uses: Skyvern-AI/repo-file-sync-action@590c4ddbe1d7b5c4ca1e4b4edc85c7f919b6c26a # main
