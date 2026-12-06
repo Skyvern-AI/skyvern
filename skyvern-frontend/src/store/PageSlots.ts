@@ -44,8 +44,10 @@ export type EmberSkillSavedCardProps = Readonly<{
   name: string;
   // The version Ember's save replaced; null when the save created the skill.
   previousVersion: number | null;
-  // The version Ember's save wrote, read from that tool call's own result.
+  // The version Ember's save wrote.
   savedVersion: number;
+  // The agent a save for one agent was for; null for an organization skill.
+  workflowPermanentId: string | null;
 }>;
 
 export type FirstRunWaitCardProps = Readonly<{

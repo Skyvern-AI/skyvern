@@ -240,7 +240,7 @@ import {
   SkillWriteReviewCard,
 } from "./cards/SkillWriteCard";
 import { UsedSkillsLine } from "./UsedSkillsLine";
-import { savedSkillVersion, usedSkills } from "./usedSkills";
+import { skillSave, skillSaves, usedSkills } from "./usedSkills";
 import {
   QUESTION_DETAIL_ID,
   QUESTION_PROMPT_ID,
@@ -11046,13 +11046,29 @@ export function EmberChat({
     ? "Do something in the browser first"
     : null;
 
+  // Saves for this agent alone ask no approval, so they have no receipt to sit under.
+  const renderAgentSkillCards = (turn: TurnNarrativeState) =>
+    SkillSavedCard
+      ? skillSaves(turn)
+          .filter((save) => save.scope === "workflow")
+          .map((save) => (
+            <SkillSavedCard
+              key={save.toolCallId}
+              name={save.name}
+              previousVersion={save.previousVersion}
+              savedVersion={save.version}
+              workflowPermanentId={save.workflowPermanentId}
+            />
+          ))
+      : null;
+
   const renderSkillWriteReceipt = (
     interaction: QuestionInteraction,
     review: SkillWriteReview,
   ) => {
-    const savedVersion =
+    const save =
       review.action === "save"
-        ? savedSkillVersion(
+        ? skillSave(
             [narrative, ...messages.map((message) => message.narrative)],
             interaction.tool_call_id,
           )
@@ -11060,11 +11076,12 @@ export function EmberChat({
     return (
       <Fragment key={interaction.interaction_id}>
         <SkillWriteReceipt interaction={interaction} review={review} />
-        {SkillSavedCard && savedVersion !== null ? (
+        {SkillSavedCard && save?.scope === "organization" ? (
           <SkillSavedCard
-            name={review.name}
-            previousVersion={review.live_version}
-            savedVersion={savedVersion}
+            name={save.name}
+            previousVersion={save.previousVersion}
+            savedVersion={save.version}
+            workflowPermanentId={save.workflowPermanentId}
           />
         ) : null}
       </Fragment>
@@ -11575,6 +11592,7 @@ export function EmberChat({
                         />
                       </AgentStepCallsLoaderContext.Provider>
                       <UsedSkillsLine turn={message.narrative} />
+                      {renderAgentSkillCards(message.narrative)}
                       {message.narrative.outputFiles.length > 0 ? (
                         <div className="flex flex-wrap gap-2">
                           {message.narrative.outputFiles.map((file) => (
@@ -12011,6 +12029,7 @@ export function EmberChat({
                     anchored={liveAnchored}
                   />
                 </AgentStepCallsLoaderContext.Provider>
+                {renderAgentSkillCards(narrative)}
               </div>
             )}
             {questionInteractions
