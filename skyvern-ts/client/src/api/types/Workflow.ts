@@ -39,7 +39,10 @@ export interface Workflow {
     import_error?: string;
     created_by?: string;
     edited_by?: string;
+    /** Deprecated: same value as `ember_authored`. */
     copilot_authored?: boolean;
+    /** True when Ember wrote any version of this agent. Populated by the detail endpoint only. */
+    ember_authored?: boolean;
     created_at: string;
     modified_at: string;
     deleted_at?: string;
