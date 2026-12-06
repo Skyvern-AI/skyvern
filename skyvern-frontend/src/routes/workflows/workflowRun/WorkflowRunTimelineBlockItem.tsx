@@ -16,7 +16,14 @@ import { Collapsible, CollapsibleContent } from "@/components/ui/collapsible";
 import { InlineMarkdown } from "@/components/AgentMarkdown";
 import { statusIsFinalized } from "@/routes/tasks/types";
 import { formatSeconds } from "@/util/timeFormat";
-import { getWebSearchResultSummary } from "./blockResult";
+import {
+  getAppActionResultSummary,
+  getWebSearchResultSummary,
+} from "./blockResult";
+import { useAppBlockAction } from "./useAppBlockAction";
+import { useFeatureFlag } from "@/hooks/useFeatureFlag";
+import { WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG } from "@/util/featureFlags";
+import { integrationActionTitle } from "../editor/nodes/IntegrationActionNode/types";
 import { StatusDot } from "./StatusDot";
 import { cn } from "@/util/utils";
 import { workflowBlockTitle } from "../editor/nodes/types";
@@ -1131,7 +1138,33 @@ function TimelineSkippedBranchGroup({
   );
 }
 
-function WorkflowRunTimelineBlockItem({
+function AppBlockTimelineItem(props: Props) {
+  const appAction = useAppBlockAction(
+    props.block.workflow_run_id,
+    props.block.label,
+  );
+  return <TimelineBlockItem {...props} appAction={appAction} />;
+}
+
+function WorkflowRunTimelineBlockItem(props: Props) {
+  const enabled = useFeatureFlag(WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG);
+  const appBlock = [
+    "integration_action",
+    "send_email",
+    "email_inbox",
+    "google_sheets_read",
+    "google_sheets_write",
+    "file_upload",
+    "file_download",
+  ].includes(props.block.block_type);
+  return enabled && appBlock ? (
+    <AppBlockTimelineItem {...props} />
+  ) : (
+    <TimelineBlockItem {...props} />
+  );
+}
+
+function TimelineBlockItem({
   activeItem,
   activeIteration = null,
   block,
@@ -1149,7 +1182,8 @@ function WorkflowRunTimelineBlockItem({
   workflowRunIsFinalized = false,
   hideActionIndex = false,
   agentStepCall,
-}: Props) {
+  appAction = null,
+}: Props & { appAction?: ReturnType<typeof useAppBlockAction> }) {
   const isFinallyBlock = finallyBlockLabel && block.label === finallyBlockLabel;
   const isRunning = block.status === Status.Running && !workflowRunIsFinalized;
   const duration =
@@ -1165,14 +1199,24 @@ function WorkflowRunTimelineBlockItem({
     ? (codeStepsByLabel?.get(block.label ?? "") ?? [])
     : [];
   const blockName = agentStepCall?.title ?? block.label ?? blockTypeTitle;
-  const descriptor = getTimelineDescriptor(block);
+  const descriptor = appAction
+    ? integrationActionTitle(
+        appAction.entry,
+        appAction.entry.id === "google_drive" &&
+          appAction.action.id === "create_folder"
+          ? { name: "Create folder" }
+          : appAction.action,
+      )
+    : getTimelineDescriptor(block);
   const gmailSendOutput =
     block.block_type === WorkflowBlockTypes.SendEmail
       ? readGmailSendOutput(block.output)
       : null;
   const resultSummary = gmailSendOutput
     ? gmailSendOutcomeSummary(gmailSendOutput)
-    : getWebSearchResultSummary(block);
+    : appAction && block.status === Status.Completed
+      ? getAppActionResultSummary(block, appAction.action)
+      : getWebSearchResultSummary(block);
   const evaluationError = getConditionalEvaluationError(block);
   const showsActionRows = hasActions;
   // Code blocks without recorded actions fall back to their definition step
@@ -1478,7 +1522,12 @@ function WorkflowRunTimelineBlockItem({
               {TIMELINE_DESCRIPTOR_SEPARATOR} {descriptor}
             </span>
             {resultSummary && (
-              <span className="min-w-0 truncate text-muted-foreground dark:text-slate-500">
+              <span
+                className={cn(
+                  "min-w-0 truncate text-muted-foreground dark:text-slate-500",
+                  appAction && "max-w-[45%]",
+                )}
+              >
                 {TIMELINE_DESCRIPTOR_SEPARATOR} {resultSummary}
               </span>
             )}

@@ -302,6 +302,8 @@ def build_multipart_upload_request(
     file_path: str,
     folder_id: str | None,
     save_as_sheet: bool = False,
+    metadata: dict[str, Any] | None = None,
+    content_type: str | None = None,
 ) -> GoogleDriveMultipartUploadRequest:
     """Build a bounded Google Drive multipart upload request body.
 
@@ -310,8 +312,8 @@ def build_multipart_upload_request(
     before invoking this helper.
     """
     _assert_multipart_upload_size(file_path)
-    content_type = upload_content_type(file_path, save_as_sheet)
-    metadata = _upload_metadata(file_path=file_path, folder_id=folder_id, save_as_sheet=save_as_sheet)
+    content_type = content_type or upload_content_type(file_path, save_as_sheet)
+    metadata = metadata or _upload_metadata(file_path=file_path, folder_id=folder_id, save_as_sheet=save_as_sheet)
     boundary = f"skyvern-{uuid.uuid4().hex}"
     content = _multipart_body(
         metadata=metadata,
@@ -342,11 +344,13 @@ def build_resumable_initiate_request(
     file_path: str,
     folder_id: str | None,
     save_as_sheet: bool = False,
+    metadata: dict[str, Any] | None = None,
+    content_type: str | None = None,
 ) -> GoogleDriveResumableInitiateRequest:
     path = Path(file_path)
     file_size = path.stat().st_size
-    content_type = upload_content_type(file_path, save_as_sheet)
-    metadata = _upload_metadata(file_path=file_path, folder_id=folder_id, save_as_sheet=save_as_sheet)
+    content_type = content_type or upload_content_type(file_path, save_as_sheet)
+    metadata = metadata or _upload_metadata(file_path=file_path, folder_id=folder_id, save_as_sheet=save_as_sheet)
     query = urlencode({"uploadType": "resumable", "fields": "id,name,webViewLink", "supportsAllDrives": "true"})
     return GoogleDriveResumableInitiateRequest(
         target_url=f"{DRIVE_UPLOAD_API_BASE}/files?{query}",
@@ -429,8 +433,9 @@ async def run_chunked_resumable_upload(
     send: Callable[[bytes, dict[str, str]], Awaitable[ResumableChunkResponse]],
     max_attempts: int,
     save_as_sheet: bool = False,
+    content_type: str | None = None,
 ) -> UploadedDriveFile:
-    content_type = upload_content_type(file_path, save_as_sheet)
+    content_type = content_type or upload_content_type(file_path, save_as_sheet)
     offset = 0
     attempts = 0
     probe_first = False  # after a chunk transport failure, learn Drive's committed offset before re-sending
@@ -571,12 +576,16 @@ async def _upload_file_resumable(
     file_path: str,
     folder_id: str | None,
     save_as_sheet: bool = False,
+    metadata: dict[str, Any] | None = None,
+    content_type: str | None = None,
 ) -> UploadedDriveFile:
     initiate_request = build_resumable_initiate_request(
         access_token=access_token,
         file_path=file_path,
         folder_id=folder_id,
         save_as_sheet=save_as_sheet,
+        metadata=metadata,
+        content_type=content_type,
     )
 
     async with httpx.AsyncClient(timeout=settings.GOOGLE_DRIVE_API_TIMEOUT_SECONDS) as client:
@@ -618,6 +627,7 @@ async def _upload_file_resumable(
             send=send,
             max_attempts=max(1, settings.GOOGLE_DRIVE_API_MAX_RETRIES),
             save_as_sheet=save_as_sheet,
+            content_type=content_type,
         )
 
 
@@ -639,7 +649,13 @@ def _extract_drive_reference(
         raise ValueError("A Google Drive link must use https://drive.google.com or https://docs.google.com")
 
     segments = [segment for segment in parsed.path.split("/") if segment]
-    if file_links_only:
+    if file_links_only and parsed.hostname == "drive.google.com" and segments in (["open"], ["uc"]):
+        # Older share links (/open?id=) and direct-download links (/uc?id=) carry the file ID as a query parameter.
+        query_ids = parse_qs(parsed.query).get("id", [])
+        if len(query_ids) != 1 or not is_valid_drive_id(query_ids[0]):
+            raise ValueError("Unsupported Google Drive file URL")
+        item_id = query_ids[0]
+    elif file_links_only:
         expected_prefix = ["file", "d"] if parsed.hostname == "drive.google.com" else ["document", "d"]
         if len(segments) >= 3 and segments[1] == "u" and segments[2].isdigit():
             # Signed into several accounts, Google inserts /u/<account-index>/ after the first segment.
@@ -873,6 +889,8 @@ async def upload_file(
     file_path: str,
     folder_id: str | None,
     save_as_sheet: bool = False,
+    metadata: dict[str, Any] | None = None,
+    content_type: str | None = None,
 ) -> UploadedDriveFile:
     if should_use_resumable_upload(file_path):
         return await _upload_file_resumable(
@@ -880,6 +898,8 @@ async def upload_file(
             file_path=file_path,
             folder_id=folder_id,
             save_as_sheet=save_as_sheet,
+            metadata=metadata,
+            content_type=content_type,
         )
 
     request = build_multipart_upload_request(
@@ -887,6 +907,8 @@ async def upload_file(
         file_path=file_path,
         folder_id=folder_id,
         save_as_sheet=save_as_sheet,
+        metadata=metadata,
+        content_type=content_type,
     )
 
     async with httpx.AsyncClient(timeout=settings.GOOGLE_DRIVE_API_TIMEOUT_SECONDS) as client:
@@ -904,7 +926,7 @@ DRIVE_LIST_FOLDER_MAX_PAGES = 30
 DRIVE_ITEM_FIELDS = "id,name,mimeType,parents,driveId,webViewLink,trashed"
 DRIVE_LIST_FIELDS = "nextPageToken,files(id,name,mimeType,modifiedTime,size,webViewLink)"
 DRIVE_LIST_FIELDS_WITH_RESOURCE_KEYS = "nextPageToken,files(id,name,mimeType,modifiedTime,size,webViewLink,resourceKey)"
-DriveFolderOperation = Literal["list_folder", "create_folder", "move_file"]
+DriveFolderOperation = Literal["list_folder", "create_folder", "create_file", "move_file", "search"]
 
 # Reasons Drive gives for a refused move or create, each with what the person can do about it.
 _FOLDER_ACTION_403_HINTS: dict[str, str] = {
@@ -925,11 +947,16 @@ _FOLDER_ACTION_403_HINTS: dict[str, str] = {
     "teamDriveFileLimitExceeded": "The destination shared drive has reached Google Drive's item limit.",
 }
 _FOLDER_ACTION_PERMISSION_HINTS: dict[DriveFolderOperation, str] = {
+    "search": "The connected Google account cannot search this Drive location.",
     "list_folder": (
         "The connected Google account cannot view this Drive folder. On a shared drive, it must be a member."
     ),
     "create_folder": (
         "The connected Google account cannot add folders to this Drive folder. "
+        "On a shared drive, its role must be Contributor or higher."
+    ),
+    "create_file": (
+        "The connected Google account cannot add files to this Drive folder. "
         "On a shared drive, its role must be Contributor or higher."
     ),
     "move_file": (
@@ -952,7 +979,7 @@ class _FolderActionInputError(GoogleDriveAPIError):
 
 def folder_action_error(exc: GoogleDriveAPIError, operation: DriveFolderOperation) -> GoogleDriveAPIError:
     # Google's own message is never passed on: for notFound it echoes the file or folder ID.
-    if isinstance(exc, _FolderActionInputError) or exc.code == "upstream_unavailable":
+    if isinstance(exc, _FolderActionInputError) or exc.code in {"upstream_unavailable", "ambiguous_upload_status"}:
         return exc
     if exc.code == "reconnect_required" or exc.status == 401:
         hint = "Reconnect this Google account with Google Drive access, then run again."
@@ -1005,6 +1032,19 @@ async def _drive_request(
             retry_after = response.headers.get("Retry-After")
         await _sleep(_compute_backoff(attempt, retry_after))
     raise AssertionError("Drive request retry loop exited without a response")
+
+
+async def get_current_user(client: httpx.AsyncClient, access_token: str) -> dict[str, Any]:
+    result = await _drive_request(
+        client,
+        "GET",
+        f"{DRIVE_API_BASE}/about",
+        headers={"Authorization": f"Bearer {access_token}"},
+        params={"fields": "user(permissionId)"},
+    )
+    if not isinstance(result, dict):
+        raise ValueError("Invalid Drive identity response")
+    return result
 
 
 def _item_url(item_id: str) -> str:
@@ -1076,9 +1116,9 @@ def _folder_id(value: str | None) -> str:
     return "root" if candidate.lower() == "root" else extract_item_id(candidate)
 
 
-async def get_item(*, access_token: str, item: str) -> dict[str, Any]:
+async def get_item(*, access_token: str, item: str, resource_key: str | None = None) -> dict[str, Any]:
     """Read the metadata needed to distinguish a selected file from a folder."""
-    reference = extract_item_reference(item)
+    reference = item_reference(item, resource_key)
     headers = {"Authorization": f"Bearer {access_token}"}
     if reference.resource_key:
         headers["X-Goog-Drive-Resource-Keys"] = f"{reference.file_id}/{reference.resource_key}"
@@ -1090,6 +1130,16 @@ def extract_item_reference(value: str) -> GoogleDriveFileReference:
     if not value.strip():
         raise ValueError("A Google Drive file or folder ID or link is required")
     return _extract_drive_reference(value, file_links_only=False)
+
+
+def item_reference(item: str, resource_key: str | None) -> GoogleDriveFileReference:
+    """An explicit resource key wins over one in the item's link."""
+    reference = extract_item_reference(item)
+    if resource_key is None:
+        return reference
+    if not is_valid_drive_id(resource_key):
+        raise ValueError("Google Drive resource key is invalid")
+    return GoogleDriveFileReference(file_id=reference.file_id, resource_key=resource_key)
 
 
 def folder_reference(folder: str | None, resource_key: str | None) -> GoogleDriveFileReference:
@@ -1243,6 +1293,49 @@ async def create_folder(*, access_token: str, parent_folder: str, name: str) -> 
     return await _run_folder_action("create_folder", access_token, action)
 
 
+async def create_file(
+    *, access_token: str, parent_folder: str, name: str, file_type: str, content: str
+) -> dict[str, Any]:
+    parent_id = _folder_id(parent_folder)
+    file_name = name.strip()
+    mime_types = {"Google Sheet": GOOGLE_SHEET_MIME_TYPE, "Google Doc": GOOGLE_DOC_MIME_TYPE, "Text file": "text/plain"}
+    if not file_name or file_type not in mime_types:
+        raise ValueError("A file name and supported file type are required")
+
+    async def action(client: httpx.AsyncClient, headers: Mapping[str, str]) -> dict[str, Any]:
+        parent = await _get_folder(client, headers, parent_id, "parent folder")
+        metadata = {"name": file_name, "mimeType": mime_types[file_type], "parents": [parent.get("id")]}
+        if not content and file_type != "Text file":
+            created = await _drive_request(
+                client,
+                "POST",
+                f"{DRIVE_API_BASE}/files",
+                headers=headers,
+                params={"fields": DRIVE_ITEM_FIELDS, "supportsAllDrives": "true"},
+                json_body=metadata,
+            )
+            uploaded = uploaded_file_from_payload(created)
+        else:
+            with tempfile.TemporaryDirectory() as directory:
+                temporary = Path(directory) / "content"
+                temporary.write_bytes(content.encode("utf-8"))
+                uploaded = await upload_file(
+                    access_token=access_token,
+                    file_path=str(temporary),
+                    folder_id=parent_id,
+                    metadata=metadata,
+                    content_type="text/csv" if file_type == "Google Sheet" else "text/plain",
+                )
+        return {
+            "id": uploaded.id,
+            "name": file_name,
+            "web_view_link": uploaded.web_view_link,
+            "parent_id": parent.get("id"),
+        }
+
+    return await _run_folder_action("create_file", access_token, action)
+
+
 async def move_file(*, access_token: str, item: str, destination_folder: str) -> dict[str, Any]:
     """Move a file or folder into ``destination_folder``, within or between My Drive and shared drives."""
     item_id = extract_item_id(item)
@@ -1292,6 +1385,76 @@ class DriveFilesPage:
 
 def _escape_drive_query(value: str) -> str:
     return value.replace("\\", "\\\\").replace("'", "\\'")
+
+
+async def find_files(*, access_token: str, name: str, folder: str, kind: str, max_results: int) -> dict[str, Any]:
+    if not name.strip() or kind not in {"Files", "Folders", "Files and folders"} or not 1 <= max_results <= 100:
+        raise ValueError("A name, supported item kind and max results between 1 and 100 are required")
+    reference = folder_reference(folder, None) if folder else None
+
+    async def action(client: httpx.AsyncClient, auth_headers: Mapping[str, str]) -> dict[str, Any]:
+        headers = {**auth_headers, **(_resource_key_headers(reference) if reference else {})}
+        terms = ["trashed = false"]
+        name_fragment = name.strip().casefold()
+        if kind != "Files and folders":
+            operator = "=" if kind == "Folders" else "!="
+            terms.append(f"mimeType {operator} '{GOOGLE_FOLDER_MIME_TYPE}'")
+        params = {
+            "fields": f"incompleteSearch,{DRIVE_LIST_FIELDS}",
+            "orderBy": "modifiedTime desc",
+            "spaces": "drive",
+            "supportsAllDrives": "true",
+            "includeItemsFromAllDrives": "true",
+        }
+        if reference:
+            meta = await _get_folder(client, headers, reference.file_id, "folder to search")
+            terms.append(f"'{reference.file_id}' in parents")
+            params.update(
+                {"corpora": "drive", "driveId": str(meta["driveId"])} if meta.get("driveId") else {"corpora": "user"}
+            )
+        else:
+            params["corpora"] = "allDrives"
+        items: list[dict[str, Any]] = []
+        token: str | None = None
+        for _ in range(DRIVE_LIST_FOLDER_MAX_PAGES):
+            page = await _drive_request(
+                client,
+                "GET",
+                f"{DRIVE_API_BASE}/files",
+                headers=headers,
+                params={
+                    **params,
+                    "q": " and ".join(terms),
+                    "pageSize": str(DRIVE_LIST_FOLDER_MAX_RESULTS),
+                    **({"pageToken": token} if token else {}),
+                },
+            )
+            if page.get("incompleteSearch"):
+                raise _FolderActionInputError(
+                    status=503,
+                    code="incompleteSearch",
+                    message="Google Drive could not complete the search. Try a folder instead.",
+                )
+            items.extend(
+                listed_item(item)
+                for item in page.get("files") or []
+                if isinstance(item, dict)
+                and item.get("id")
+                and isinstance(item.get("name"), str)
+                and name_fragment in item["name"].casefold()
+            )
+            token = page.get("nextPageToken")
+            if not token or len(items) >= max_results:
+                break
+        else:
+            raise _FolderActionInputError(
+                status=502,
+                code="pageLimitExceeded",
+                message="Google Drive returned too many pages. Choose a folder to narrow the search.",
+            )
+        return {"items": items[:max_results], "count": min(len(items), max_results)}
+
+    return await _run_folder_action("search", access_token, action)
 
 
 async def list_files(

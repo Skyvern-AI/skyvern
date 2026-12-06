@@ -15,6 +15,7 @@ from playwright.async_api import (
     FrameLocator,
     Locator,
     Page,
+    Response,
 )
 
 from skyvern.config import settings
@@ -806,7 +807,9 @@ class SkyvernElement:
 
         return resolved
 
-    async def try_navigate_via_href(self, page: Page) -> str | None:
+    async def try_navigate_via_href(
+        self, page: Page, *, on_response: typing.Callable[[Response], None] | None = None
+    ) -> str | None:
         """Follow this anchor's ``href`` directly via its owning frame.
 
         Intended for the ``blocking_element is None and blocked=True`` branch of
@@ -869,6 +872,8 @@ class SkyvernElement:
         # Outside the except above on purpose: that handler swallows every failure into a
         # coordinate-click fallback, which would turn a blocked redirect hop into a click.
         await revalidate_redirect_chain(response, validate_fetch_url, page.goto)
+        if on_response is not None and response is not None:
+            on_response(response)
         return resolved
 
     async def find_blocking_element(
@@ -1523,7 +1528,12 @@ class SkyvernElement:
         )
 
     async def coordinate_click(
-        self, page: Page, timeout: float = settings.BROWSER_ACTION_TIMEOUT_MS, click_count: int = 1
+        self,
+        page: Page,
+        timeout: float = settings.BROWSER_ACTION_TIMEOUT_MS,
+        click_count: int = 1,
+        *,
+        click_at: typing.Callable[[float, float], typing.Awaitable[None]] | None = None,
     ) -> None:
         click_x, click_y = await self.move_mouse_to(page=page, timeout=timeout)
         if click_count == 2:
@@ -1531,7 +1541,7 @@ class SkyvernElement:
         elif click_count >= 3:
             await page.mouse.click(click_x, click_y, click_count=click_count)
         else:
-            await page.mouse.click(click_x, click_y)
+            await (click_at or page.mouse.click)(click_x, click_y)
 
     async def blur(self) -> None:
         if not await self.is_visible():
@@ -1682,7 +1692,9 @@ class SkyvernElement:
 
         return True
 
-    async def navigate_to_a_href(self, page: Page) -> str | None:
+    async def navigate_to_a_href(
+        self, page: Page, *, on_response: typing.Callable[[Response], None] | None = None
+    ) -> str | None:
         if self.get_tag_name() != InteractiveElement.A:
             return None
 
@@ -1715,6 +1727,8 @@ class SkyvernElement:
             raise FailToOpenLink(page_moved=page.url != origin_url) from e
 
         await revalidate_redirect_chain(response, validate_fetch_url, page.goto)
+        if on_response is not None and response is not None:
+            on_response(response)
         return href
 
     async def refresh_select_options(self) -> tuple[list, str] | None:

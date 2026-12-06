@@ -1,6 +1,7 @@
 import { Link } from "react-router-dom";
 
 import { Button } from "@/components/ui/button";
+import { DEMO_FORM_URL } from "@/util/externalLinks";
 
 type Props = {
   title: string;
@@ -21,11 +22,7 @@ function RecipeComingSoonPage({ title, description }: Props) {
             This Agent is currently in private beta, book a demo to learn more.
           </h2>
           <Button size="lg" asChild>
-            <Link
-              to="https://www.skyvern.com/contact"
-              target="_blank"
-              rel="noopener noreferrer"
-            >
+            <Link to={DEMO_FORM_URL} target="_blank" rel="noopener noreferrer">
               Book a Demo
             </Link>
           </Button>

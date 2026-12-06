@@ -18,6 +18,7 @@ import {
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { toast } from "@/components/ui/use-toast";
 import { useWorkflowStudioEnabled } from "@/hooks/useWorkflowStudioEnabled";
+import { usePageSlots } from "@/store/PageSlots";
 import { useUpdateWorkflowFolderMutation } from "../hooks/useFolderMutations";
 import { useApplyWorkflowTagsMutation } from "../hooks/useWorkflowTagMutations";
 import { useWorkflowDeleteAccess } from "../hooks/useWorkflowDeleteAccess";
@@ -47,6 +48,8 @@ type Props = {
   children: (kebab: React.ReactNode) => React.ReactElement;
 };
 
+const noActions = (): ReadonlyArray<RowActionItem> => [];
+
 function WorkflowRowActions({
   workflow,
   tagKeys,
@@ -67,6 +70,8 @@ function WorkflowRowActions({
   // Right-click still targets the single clicked row; until SKY-11504 lets it act
   // on the whole selection, steer multi-select to the bulk Actions bar.
   const isMultiSelect = selectedCount > 1;
+  const useExtraActions = usePageSlots().useAgentRowExtraActions ?? noActions;
+  const extraActions = useExtraActions(workflow.workflow_permanent_id);
   const deleteAccess = useWorkflowDeleteAccess();
   const canDelete = deleteAccess.canDelete(workflow.original_created_by);
 
@@ -169,6 +174,7 @@ function WorkflowRowActions({
         onSelect: () =>
           onNavigate(`/agents/${workflow.workflow_permanent_id}/run`),
       },
+      ...extraActions,
       { kind: "separator" },
     );
   }

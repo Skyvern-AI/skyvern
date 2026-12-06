@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import logging
 from collections.abc import Iterator
 from contextlib import asynccontextmanager
@@ -49,7 +50,11 @@ from skyvern.forge.sdk.schemas.sms import (
 from skyvern.forge.sdk.services import credentials as onepassword_helpers
 from skyvern.forge.sdk.services.bitwarden import BitwardenConstants
 from skyvern.forge.sdk.services.credential.skyvern_credential_vault_service import SkyvernCredentialVaultService
-from skyvern.forge.sdk.services.twilio_service import TwilioApiError, build_inbound_sms_url, compute_twilio_signature
+from skyvern.forge.sdk.services.twilio_service import (
+    TwilioApiError,
+    build_inbound_sms_url,
+    compute_twilio_signature,
+)
 from skyvern.forge.sdk.workflow import context_manager as cm
 from skyvern.forge.sdk.workflow.context_manager import WorkflowRunContext
 from skyvern.forge.sdk.workflow.models.parameter import (
@@ -608,7 +613,7 @@ async def test_enable_requires_takeover_for_method_or_application_sid(
     monkeypatch.setattr(twilio_integration.app, "DATABASE", database)
     client, _ = _patch_client(monkeypatch)
     client.get_incoming_phone_number.return_value = _provider_number(
-        sms_url=twilio_integration._inbound_url(config.sms_config_id, "webhook-secret"),
+        sms_url=twilio_integration._inbound_url(config.sms_config_id),
         sms_method=sms_method,
         sms_application_sid=sms_application_sid,
     )
@@ -620,7 +625,7 @@ async def test_enable_requires_takeover_for_method_or_application_sid(
     assert exc_info.value.status_code == 409
     assert exc_info.value.detail == {
         "current_sms_url": twilio_integration.redact_url_for_display(
-            twilio_integration.redact_url_query(twilio_integration._inbound_url(config.sms_config_id, "webhook-secret"))
+            twilio_integration.redact_url_query(twilio_integration._inbound_url(config.sms_config_id))
         ),
         "current_sms_method": sms_method,
         "current_sms_application_sid": sms_application_sid or None,
@@ -628,10 +633,12 @@ async def test_enable_requires_takeover_for_method_or_application_sid(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("legacy_url", [False, True], ids=["token_free_url", "legacy_url"])
 @pytest.mark.parametrize("operation", ["enable", "disable", "disable_decrypt"])
 async def test_provider_apply_then_raise_reconciles_local_state(
     monkeypatch: pytest.MonkeyPatch,
     operation: str,
+    legacy_url: bool,
 ) -> None:
     database = _database(token=_credential_token())
     config = _config()
@@ -659,11 +666,10 @@ async def test_provider_apply_then_raise_reconciles_local_state(
     if operation == "disable_decrypt":
         decrypt.side_effect = ValueError("decrypt failed")
     monkeypatch.setattr(twilio_integration, "decrypt_secret_field_value", decrypt)
+    monkeypatch.setattr(twilio_integration.settings, "SKYVERN_BASE_URL", _SIGNED_BASE_URL)
     provider = _provider_number(
         phone_number="+14155550123",
-        sms_url=""
-        if operation == "enable"
-        else twilio_integration._inbound_url(config.sms_config_id, "webhook-secret"),
+        sms_url=_LEGACY_URL if legacy_url else ("" if operation == "enable" else _TOKEN_FREE_URL),
     )
     client.get_incoming_phone_number.return_value = provider
     client.update_inbound_sms_config.side_effect = _apply_provider_routing_then_raise(
@@ -729,7 +735,7 @@ async def test_provider_apply_then_cancel_reconciles_before_propagating(
         final = registered.model_copy(update={"status": "disabled"})
         database.sms.get_phone_number.return_value = registered
         database.sms.get_sms_config_with_secret.return_value = (config, "webhook-secret")
-        initial_sms_url = twilio_integration._inbound_url(config.sms_config_id, "webhook-secret")
+        initial_sms_url = twilio_integration._inbound_url(config.sms_config_id)
     database.sms.update_phone_number.side_effect = [staged, final]
     monkeypatch.setattr(twilio_integration.app, "DATABASE", database)
     client, _ = _patch_client(monkeypatch)
@@ -762,7 +768,7 @@ async def test_provider_apply_then_cancel_reconciles_before_propagating(
     with pytest.raises(asyncio.CancelledError):
         await task
     assert provider["sms_url"] == (
-        twilio_integration._inbound_url(config.sms_config_id, "webhook-secret")
+        twilio_integration._inbound_url(config.sms_config_id)
         if operation == "enable"
         else "https://customer.example/sms"
     )
@@ -775,6 +781,13 @@ _PHONE_NUMBER = "+15555550123"
 _MESSAGE_SID = "SM123"
 _TWILIO_AUTH_TOKEN = "twilio-auth-token"
 _TWIML = '<?xml version="1.0" encoding="UTF-8"?><Response></Response>'
+_SIGNED_BASE_URL = "https://api.example.test"
+_TOKEN_FREE_URL = f"{_SIGNED_BASE_URL}/v1/sms/inbound/{_SMS_CONFIG_ID}"
+_LEGACY_URL = f"{_TOKEN_FREE_URL}?token={_WEBHOOK_SECRET}"
+
+
+def _basic_authorization(password: str) -> str:
+    return "Basic " + base64.b64encode(f"sms:{password}".encode()).decode()
 
 
 def _inbound_config(*, daily_ingest_cap: int = 100, mode: str = "connected") -> SimpleNamespace:
@@ -825,14 +838,23 @@ def _post_inbound(
     *,
     body: str = "Your verification code is 123456",
     config_id: str = _SMS_CONFIG_ID,
-    token: str = _WEBHOOK_SECRET,
+    token: str | bytes | None = _WEBHOOK_SECRET,
+    query_token: str | None = None,
+    authorization: str | None = None,
     form: dict[str, str] | None = None,
     signature: str | None = None,
 ) -> object:
     monkeypatch.setattr(sms_inbound.app, "DATABASE", database)
-    headers = {"X-Twilio-Signature": signature} if signature is not None else {}
+    headers = {}
+    if token is not None:
+        headers[sms_inbound.INBOUND_SMS_TOKEN_HEADER] = token
+    if authorization is not None:
+        headers["Authorization"] = authorization
+    if signature is not None:
+        headers["X-Twilio-Signature"] = signature
+    query = f"?token={query_token}" if query_token is not None else ""
     return client.post(
-        f"/v1/sms/inbound/{config_id}?token={token}",
+        f"/v1/sms/inbound/{config_id}{query}",
         data=_inbound_form(body=body) if form is None else form,
         headers=headers,
     )
@@ -866,7 +888,7 @@ def test_connected_inbound_requires_configured_base_url(
     log = Mock()
     verify = Mock(return_value=True)
     monkeypatch.setattr(sms_inbound, "LOG", log)
-    monkeypatch.setattr(sms_inbound, "validate_twilio_signature", verify)
+    monkeypatch.setattr(sms_inbound, "validate_inbound_sms_signature", verify)
     response = _post_inbound(client, monkeypatch, database)
     assert response.status_code == 503
     log.error.assert_called_once()
@@ -948,9 +970,7 @@ def test_phone_number_http_responses_exclude_url_secrets(
         ),
         "enable",
     )
-    provider_number["sms_url"] = build_inbound_sms_url(
-        "https://api.example.test", config.sms_config_id, _WEBHOOK_SECRET
-    )
+    provider_number["sms_url"] = build_inbound_sms_url("https://api.example.test", config.sms_config_id)
     if display_url is not None:
         provider.list_incoming_phone_numbers.return_value = [_provider_number(sms_url=display_url)]
     listed = twilio_client.get("/twilio/phone-numbers")
@@ -970,14 +990,16 @@ def test_phone_number_http_responses_exclude_url_secrets(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("legacy_url", [False, True], ids=["token_free_url", "legacy_url"])
 @pytest.mark.parametrize("phone_status", ["active", "releasing"])
 async def test_valid_ingest_promotes_stored_raw_row_and_returns_xml(
     agent_db: AgentDB,
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
     phone_status: str,
+    legacy_url: bool,
 ) -> None:
-    base_url = "https://api.example.test"
+    base_url = _SIGNED_BASE_URL
     body = "Your verification code is 123456"
     form = _inbound_form(body=body)
     database = _inbound_database(
@@ -1005,12 +1027,10 @@ async def test_valid_ingest_promotes_stored_raw_row_and_returns_xml(
     monkeypatch.setattr(otp_service, "get_org_aware_secondary_llm_api_handler", lambda **_: extract)
     monkeypatch.setattr(otp_service.app, "AGENT_FUNCTION", AgentFunction())
     monkeypatch.setattr(sms_inbound.settings, "SKYVERN_BASE_URL", base_url)
-    signature = compute_twilio_signature(
-        _TWILIO_AUTH_TOKEN,
-        build_inbound_sms_url(base_url, _SMS_CONFIG_ID, _WEBHOOK_SECRET),
-        form,
-    )
-    response = _post_inbound(client, monkeypatch, database, form=form, signature=signature)
+    signature = compute_twilio_signature(_TWILIO_AUTH_TOKEN, _LEGACY_URL if legacy_url else _TOKEN_FREE_URL, form)
+    # A number still registered on the legacy URL calls back with the token in the query string.
+    credentials = {"token": None, "query_token": _WEBHOOK_SECRET} if legacy_url else {}
+    response = _post_inbound(client, monkeypatch, database, form=form, signature=signature, **credentials)
     _assert_empty_twiml(response)
     async with agent_db.Session() as session:
         row = (await session.scalars(select(TOTPCodeModel))).one()
@@ -1505,19 +1525,62 @@ class TestCredentialVaultLegacySeedPreservation:
         assert "totp" not in service._update_db_credential.await_args.kwargs["data"].credential.model_fields_set
 
 
-@pytest.mark.parametrize("valid", [True, False])
-def test_managed_inbound_signing_token(client: TestClient, monkeypatch: pytest.MonkeyPatch, valid: bool) -> None:
-    database = _inbound_database(mode="managed")
+@pytest.mark.parametrize(
+    ("mode", "credentials", "signed_url", "status"),
+    [
+        ("manual", {}, None, 200),
+        ("manual", {"token": None, "query_token": _WEBHOOK_SECRET}, None, 401),
+        ("manual", {"token": None}, None, 401),
+        ("manual", {"token": "wrong-secret"}, None, 403),
+        ("manual", {"token": b"wrong-s\xe9cret"}, None, 403),
+        ("manual", {"token": None, "authorization": _basic_authorization(_WEBHOOK_SECRET)}, None, 200),
+        ("manual", {"token": None, "authorization": _basic_authorization("wrong-secret")}, None, 403),
+        ("manual", {"token": None, "authorization": "Basic not-base64!"}, None, 401),
+        ("manual", {"query_token": _WEBHOOK_SECRET}, None, 400),
+        ("managed", {"token": None}, _TOKEN_FREE_URL, 200),
+        ("managed", {"token": None, "query_token": _WEBHOOK_SECRET}, _LEGACY_URL, 200),
+        (
+            "managed",
+            {"token": None, "query_token": _WEBHOOK_SECRET},
+            f"{_TOKEN_FREE_URL}?token=another-secret",
+            400,
+        ),
+        ("managed", {"token": None}, f"{_SIGNED_BASE_URL}/v1/sms/inbound/smsc_other", 400),
+    ],
+    ids=[
+        "manual-header-token",
+        "manual-query-token-only",
+        "manual-no-token",
+        "manual-wrong-header-token",
+        "manual-non-ascii-header-token",
+        "manual-basic-password",
+        "manual-wrong-basic-password",
+        "manual-malformed-basic",
+        "manual-header-and-query-token",
+        "managed-token-free-url-signature",
+        "managed-legacy-url-signature",
+        "managed-legacy-url-signed-with-another-secret",
+        "managed-signature-for-another-config",
+    ],
+)
+def test_inbound_authentication(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    credentials: dict[str, str | bytes | None],
+    signed_url: str | None,
+    status: int,
+) -> None:
+    database = _inbound_database(mode=mode)
     database.sms.get_sms_config_signing_token.return_value = "managed-secret"
-    base_url = "https://api.example.test"
-    monkeypatch.setattr(sms_inbound.settings, "SKYVERN_BASE_URL", base_url)
+    monkeypatch.setattr(sms_inbound.settings, "SKYVERN_BASE_URL", _SIGNED_BASE_URL)
     form = _inbound_form(body="123456")
-    signature = compute_twilio_signature(
-        "managed-secret", build_inbound_sms_url(base_url, _SMS_CONFIG_ID, _WEBHOOK_SECRET), form
-    )
-    response = _post_inbound(client, monkeypatch, database, form=form, signature=signature if valid else "bad")
-    assert response.status_code == (200 if valid else 400)
-    assert database.otp.create_otp_code_if_new.await_count == int(valid)
+    signature = compute_twilio_signature("managed-secret", signed_url, form) if signed_url else None
+    response = _post_inbound(client, monkeypatch, database, form=form, signature=signature, **credentials)
+    assert response.status_code == status
+    assert response.headers.get("www-authenticate", "").startswith("Basic ") == (status == 401)
+    assert database.otp.create_otp_code_if_new.await_count == int(status == 200)
+    assert sms_inbound.INBOUND_SMS_TOKEN_HEADER.lower() in request_logging.SENSITIVE_HEADERS
 
 
 @pytest.mark.parametrize("invalid_on_read", [False, True])
@@ -1606,6 +1669,7 @@ async def test_postgres_lock_acquisition_deadline_and_cancellation(monkeypatch, 
         ),
         ("DELETE", "/credentials", None),
         ("POST", "/sms-configs", {"mode": "manual"}),
+        ("POST", "/sms-configs/smsc_test/rotate-token", None),
         ("DELETE", "/sms-configs/smsc_test", None),
         ("POST", "/sms-configs/smsc_test/phone-numbers", {"phone_number": "+14155550123"}),
     ],

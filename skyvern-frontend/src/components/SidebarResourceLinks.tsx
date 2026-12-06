@@ -12,12 +12,18 @@ import {
   starCountFormatter,
   useGithubStarCount,
 } from "@/hooks/useGithubStarCount";
-import { DISCORD_INVITE_URL, GITHUB_REPO_URL } from "@/util/externalLinks";
+import {
+  DEMO_FORM_URL,
+  DISCORD_INVITE_URL,
+  GITHUB_REPO_URL,
+} from "@/util/externalLinks";
 import { cn } from "@/util/utils";
 
 type Props = {
   collapsed: boolean;
   billingLink?: { href: string; label: string; icon: ReactNode };
+  // A site that is not the app passes the demo form's address without the app's source tags.
+  demoUrl?: string;
 };
 
 const links = [
@@ -39,13 +45,17 @@ const links = [
   },
   {
     label: "Book a demo",
-    href: "https://www.skyvern.com/contact",
+    href: DEMO_FORM_URL,
     icon: <ExternalLinkIcon className="size-4" />,
     cta: true,
   },
 ];
 
-function SidebarResourceLinks({ collapsed, billingLink }: Props) {
+function SidebarResourceLinks({
+  collapsed,
+  billingLink,
+  demoUrl = DEMO_FORM_URL,
+}: Props) {
   const { data: starCount } = useGithubStarCount();
 
   return (
@@ -89,7 +99,7 @@ function SidebarResourceLinks({ collapsed, billingLink }: Props) {
         {links.map((link) => (
           <a
             key={link.label}
-            href={link.href}
+            href={link.cta ? demoUrl : link.href}
             target="_blank"
             rel="noopener noreferrer"
             title={collapsed ? link.label : undefined}

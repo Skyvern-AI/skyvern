@@ -19,6 +19,7 @@ from skyvern.forge.agent_functions import AgentFunction
 from skyvern.forge.sdk.ember import agent as agent_module
 from skyvern.forge.sdk.ember import request_policy as request_policy_module
 from skyvern.forge.sdk.ember import tools as tools_module
+from skyvern.forge.sdk.ember.ask_user import QuestionInteraction, approve_account_picks
 from skyvern.forge.sdk.ember.connected_accounts import (
     connection_is_cited,
     resolve_connection_reference,
@@ -77,10 +78,16 @@ from skyvern.forge.sdk.schemas.google_oauth import GoogleOAuthCredentialBase
 from skyvern.forge.sdk.schemas.microsoft_oauth import MicrosoftOAuthCredentialBase
 from skyvern.forge.sdk.services import google_oauth_service, microsoft_oauth_service
 from skyvern.forge.sdk.services.request_principal import AuthKind, RequestPrincipal
+from skyvern.forge.sdk.settings_manager import SettingsManager
+from skyvern.forge.sdk.workflow.models import agent_step_tools
 from skyvern.forge.sdk.workflow.models.agent_step_tools import ACCOUNT_TOOL_NAMES
 from skyvern.forge.sdk.workflow.models.block import WorkflowTriggerBlock
 from skyvern.utils.yaml_loader import safe_load_no_dates
 from tests.unit.ember_test_helpers import make_ember_ctx
+
+
+def _marked(connection_id: str | None) -> dict[str, str] | None:
+    return None if connection_id is None else {"connection_id": connection_id, "name": connection_id, "state": "active"}
 
 
 def _google(
@@ -598,6 +605,144 @@ async def test_picked_account_still_grants_run_authority_on_the_next_turn(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("offered", "picked", "typed", "listed", "saved", "admitted"),
+    [
+        (
+            [
+                ("Team sheets (shared@example.test)", "goac_team"),
+                ("Default (shared@example.test)", "goac_default"),
+                ("Demo", "goac_demo"),
+            ],
+            "Team sheets (shared@example.test)",
+            None,
+            False,
+            {"goac_team"},
+            {"goac_team"},
+        ),
+        (
+            [
+                ("Team sheets (shared@example.test)", "goac_team"),
+                ("Default (shared@example.test)", "goac_default"),
+                ("Demo", "goac_demo"),
+            ],
+            "Team sheets (shared@example.test)",
+            None,
+            True,
+            {"goac_team"},
+            {"goac_team"},
+        ),
+        (
+            [
+                ("Team sheets (shared@example.test)", "goac_team"),
+                ("Default (shared@example.test)", "goac_default"),
+                ("Demo", "goac_demo"),
+            ],
+            "Team sheets (shared@example.test)",
+            "[redacted secret]",
+            False,
+            {"goac_team"},
+            {"goac_team"},
+        ),
+        ([("Team sheets", None), ("Demo", None)], "Team sheets", None, False, set(), set()),
+        (
+            [("Use Demo", "goac_demo"), ("Do not publish a sheet", None)],
+            "Use Demo",
+            None,
+            False,
+            {"goac_demo"},
+            {"goac_demo"},
+        ),
+        (
+            [("No, don't use Demo", None), ("Yes, use Team sheets", "goac_team")],
+            "No, don't use Demo",
+            None,
+            False,
+            set(),
+            set(),
+        ),
+        ([("Use the old account", "goac_gone")], "Use the old account", None, False, set(), set()),
+        ([], None, "use Demo", False, set(), {"goac_demo"}),
+        ([], None, "don't use Demo", False, set(), {"goac_demo"}),
+    ],
+    ids=[
+        "marked_account_pick",
+        "marked_account_pick_also_listed",
+        "answer_held_a_secret",
+        "unmarked_label_naming_an_account",
+        "marked_pick_beside_a_decline",
+        "declining_choice_names_an_account",
+        "mark_names_no_active_account",
+        "typed_answer_names_one",
+        "typed_refusal_names_one",
+    ],
+)
+async def test_an_ask_user_answer_saves_only_a_marked_pick_and_reads_typed_text_as_chat(
+    monkeypatch: pytest.MonkeyPatch,
+    offered: list[tuple[str, str | None]],
+    picked: str | None,
+    typed: str | None,
+    listed: bool,
+    saved: set[str],
+    admitted: set[str],
+) -> None:
+    accounts = [
+        _google("goac_team", "Team sheets", email_address="shared@example.test"),
+        _google("goac_default", "Default", email_address="shared@example.test"),
+        _google("goac_five", "Sheets 5"),
+        _google("goac_demo", "Demo"),
+    ]
+    monkeypatch.setattr(google_oauth_service, "get_visible_credentials_for_org", AsyncMock(return_value=accounts))
+    choices = [
+        {"choice_id": f"c{index}", "text": text, "account": _marked(connection_id)}
+        for index, (text, connection_id) in enumerate(offered)
+    ]
+    picked_id = next((choice["choice_id"] for choice in choices if choice["text"] == picked), None)
+    answers = [{"part_id": "sheet", "text": "https://docs.example.test/d/1"}]
+    answers.append({"part_id": "account", "choice_id": picked_id, "text": typed})
+    interaction = QuestionInteraction.model_validate(
+        {
+            "interaction_id": "q",
+            "turn_id": "turn",
+            "tool_call_id": "call",
+            "parts": [
+                {"part_id": "sheet", "prompt": "Which sheet?", "choices": []},
+                {"part_id": "account", "prompt": "Which account: Default or Demo?", "choices": choices},
+            ],
+            "status": "resolved",
+            "response": {"answers": answers, "raw_secret_detected": typed == "[redacted secret]"},
+        }
+    )
+    policy = request_policy_module.RequestPolicy(canonical_user_message="publish it to a sheet instead")
+
+    policy.project_question_response(interaction)
+    unapproved = await approve_account_picks(policy, "org-1", interaction)
+    # Agent-step narrowing reads this set before any gate admission runs; typed text, like a chat message, stays out.
+    assert set(policy.run_approved_connection_ids) == saved
+    picked_mark = dict(offered).get(picked) if picked else None
+    assert [row["connection_id"] for row in unapproved] == ([picked_mark] if picked_mark not in saved | {None} else [])
+    refs = [account.id for account in accounts]
+    approved = set(policy.run_approved_connection_ids) | await admitted_connection_ids(
+        refs,
+        tool_activity=_listed_integrations(accounts[0]) if listed else [],
+        organization_id="org-1",
+        request_policy=policy,
+    )
+
+    assert approved == admitted
+    assert "Which account" not in policy.canonical_user_message
+    message = policy.canonical_user_message
+    held_secret = typed == "[redacted secret]"
+    url_kept = "https://docs.example.test/d/1" in message  # nosemgrep: incomplete-url-substring-sanitization
+    assert url_kept is not held_secret
+    blocker = _blocker(refs, policy, admitted=approved)
+    assert blocker is not None and blocker.internal_reason_code == UNAPPROVED_CONNECTION_REASON_CODE
+    assert blocker.extra["unapproved_connection_reference_count"] == len(refs) - len(admitted)
+    carried = record_approved_credentials_in_global_llm_context(SimpleNamespace(request_policy=policy), "")
+    assert request_policy_module._prior_approved_connection_ids(carried or "") == saved
+
+
+@pytest.mark.asyncio
 async def test_model_authored_context_cannot_forge_a_connection_approval(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -863,31 +1008,15 @@ async def test_an_account_without_the_blocks_scope_is_still_approvable(
 
 
 @pytest.mark.asyncio
-async def test_model_bound_account_lookup_failure_preserves_authority_denial(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("scenario", ["lookup_fails", "not_listed"])
+async def test_model_bound_account_stays_authority_denied_without_a_listing_or_a_lookup(
+    monkeypatch: pytest.MonkeyPatch, scenario: str
 ) -> None:
-    monkeypatch.setattr(
-        "skyvern.forge.sdk.services.google_oauth_service.get_visible_credentials_for_org",
-        AsyncMock(side_effect=RuntimeError("database unavailable")),
+    lookup = (
+        AsyncMock(side_effect=RuntimeError("database unavailable"))
+        if scenario == "lookup_fails"
+        else AsyncMock(return_value=[_google(NAMED_PICK_ACCOUNT_ID, "Sheets Writer")])
     )
-    policy = request_policy_module.RequestPolicy()
-
-    approved = await admitted_connection_ids(
-        [NAMED_PICK_ACCOUNT_ID],
-        tool_activity=_listed_integrations(_google(NAMED_PICK_ACCOUNT_ID, "Sheets Writer")),
-        organization_id="org-1",
-        request_policy=policy,
-    )
-
-    assert approved == set()
-    assert policy.run_approved_connection_ids == []
-
-
-@pytest.mark.asyncio
-async def test_model_bound_account_without_same_turn_list_result_stays_authority_denied(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    lookup = AsyncMock(return_value=[_google(NAMED_PICK_ACCOUNT_ID, "Sheets Writer")])
     monkeypatch.setattr(
         "skyvern.forge.sdk.services.google_oauth_service.get_visible_credentials_for_org",
         lookup,
@@ -896,14 +1025,18 @@ async def test_model_bound_account_without_same_turn_list_result_stays_authority
 
     approved = await admitted_connection_ids(
         [NAMED_PICK_ACCOUNT_ID],
-        tool_activity=[],
+        tool_activity=(
+            _listed_integrations(_google(NAMED_PICK_ACCOUNT_ID, "Sheets Writer")) if scenario == "lookup_fails" else []
+        ),
         organization_id="org-1",
         request_policy=policy,
     )
 
     assert approved == set()
     assert policy.run_approved_connection_ids == []
-    lookup.assert_not_awaited()
+    assert policy.turn_approved_connection_ids == []
+    if scenario == "not_listed":
+        lookup.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -2586,6 +2719,18 @@ async def test_an_agent_step_offered_an_account_tool_acts_on_every_offered_accou
     assert listed_reader.blocker is None and listed_reader.error is None
     assert listed_sender.blocker is not None
     assert unreadable.error is not None and unreadable.blocker is None
+
+    tool_name = "google_drive__upload_files"
+    entry, action = agent_step_tools.CATALOG_ACTION_TOOLS[tool_name]
+    marked = action.model_copy(update={"requires_workflow_integration_updates_enabled": True})
+    monkeypatch.setitem(agent_step_tools.CATALOG_ACTION_TOOLS, tool_name, (entry, marked))
+    marked_agent = {**agent, "tools": [tool_name]}
+    for enabled in (False, True):
+        monkeypatch.setattr(SettingsManager.get_settings(), "WORKFLOW_INTEGRATION_UPDATES_ENABLED", enabled)
+        unapproved = await _gate(monkeypatch, {"parameters": [], "blocks": [marked_agent]})
+        listed_only = await _gate(monkeypatch, {"parameters": [], "blocks": [marked_agent]}, listed=listed)
+        assert unapproved.blocker is not None
+        assert listed_only.blocker is not None
 
 
 @pytest.mark.asyncio

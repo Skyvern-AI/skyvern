@@ -2,7 +2,7 @@ import asyncio
 import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
+import skyvern.forge.sdk.ember.tools.integrations as ember_integrations
 from skyvern.cli.mcp_tools import mcp as skyvern_mcp
 from skyvern.forge import app
 from skyvern.forge.agent_functions import AgentFunction
@@ -29,9 +30,6 @@ from skyvern.forge.sdk.ember.tools import (
     _build_skyvern_mcp_overlays,
     ember_native_tools,
     get_skyvern_mcp_alias_map,
-)
-from skyvern.forge.sdk.ember.tools import integrations as ember_integrations
-from skyvern.forge.sdk.ember.tools import (
     list_integrations_tool,
     offer_demonstration_tool,
 )
@@ -76,8 +74,8 @@ def _google(**overrides: object) -> GoogleOAuthCredentialBase:
         "state": "active",
         "scopes_requested": ["https://www.googleapis.com/auth/spreadsheets"],
         "scopes_granted": ["https://www.googleapis.com/auth/spreadsheets"],
-        "created_at": datetime(2026, 6, 19),
-        "modified_at": datetime(2026, 6, 19),
+        "created_at": datetime(2026, 6, 19, tzinfo=UTC),
+        "modified_at": datetime(2026, 6, 19, tzinfo=UTC),
     }
     return GoogleOAuthCredentialBase(**{**defaults, **overrides})
 
@@ -90,8 +88,8 @@ def _microsoft(**overrides: object) -> MicrosoftOAuthCredentialBase:
         "state": "active",
         "scopes_requested": ["Mail.Send"],
         "scopes_granted": ["Mail.Send"],
-        "created_at": datetime(2026, 6, 19),
-        "modified_at": datetime(2026, 6, 19),
+        "created_at": datetime(2026, 6, 19, tzinfo=UTC),
+        "modified_at": datetime(2026, 6, 19, tzinfo=UTC),
     }
     return MicrosoftOAuthCredentialBase(**{**defaults, **overrides})
 
@@ -187,8 +185,8 @@ async def test_lists_every_entry_with_gmail_and_bitwarden_accounts_and_no_secret
             state="active",
             scopes_requested=[GMAIL_READ_SCOPE],
             scopes_granted=[GMAIL_READ_SCOPE],
-            created_at=datetime(2026, 6, 19),
-            modified_at=datetime(2026, 6, 19),
+            created_at=datetime(2026, 6, 19, tzinfo=UTC),
+            modified_at=datetime(2026, 6, 19, tzinfo=UTC),
             access_token="SENTINEL-gmail-access-token",
             refresh_token="SENTINEL-gmail-refresh-token",
         )
@@ -199,8 +197,8 @@ async def test_lists_every_entry_with_gmail_and_bitwarden_accounts_and_no_secret
             organization_id=ORGANIZATION_ID,
             token_type=OrganizationAuthTokenType.bitwarden_credential,
             valid=True,
-            created_at=datetime(2026, 6, 19),
-            modified_at=datetime(2026, 6, 19),
+            created_at=datetime(2026, 6, 19, tzinfo=UTC),
+            modified_at=datetime(2026, 6, 19, tzinfo=UTC),
             credential=BitwardenCredential(
                 email="vault@example.com", master_password="SENTINEL-bitwarden-master-password"
             ),
@@ -793,20 +791,20 @@ async def test_request_connection_builds_one_card_from_the_list_entry_without_to
     reconnect_id: str | None,
     action_id: str | None,
 ) -> None:
+    monkeypatch.setattr(
+        ember_integrations,
+        "get_request_principal",
+        lambda: RequestPrincipal(ORGANIZATION_ID, AuthKind.bearer, user_id="trusted_user"),
+    )
     monkeypatch.setattr(app.AGENT_FUNCTION, "nango_gmail_catalog_available", AsyncMock(return_value=True))
     monkeypatch.setattr(app.AGENT_FUNCTION, "nango_google_drive_catalog_available", AsyncMock(return_value=True))
-    monkeypatch.setattr(
-        app.AGENT_FUNCTION,
-        "get_cloud_integration_accounts",
-        AsyncMock(
-            return_value={
-                "gmail": [catalog.IntegrationAccount(connection_id="ngc_connected", provider="nango", state="active")],
-                "google_drive": [
-                    catalog.IntegrationAccount(connection_id="ngc_drive", provider="nango", state="active")
-                ],
-            }
-        ),
+    cloud_accounts = AsyncMock(
+        return_value={
+            "gmail": [catalog.IntegrationAccount(connection_id="ngc_connected", provider="nango", state="active")],
+            "google_drive": [catalog.IntegrationAccount(connection_id="ngc_drive", provider="nango", state="active")],
+        }
     )
+    monkeypatch.setattr(app.AGENT_FUNCTION, "get_cloud_integration_accounts", cloud_accounts)
     org.google = [
         _google(
             id="goac_sheets_expired",
@@ -851,6 +849,13 @@ async def test_request_connection_builds_one_card_from_the_list_entry_without_to
     for name in TOKEN_FIELD_NAMES:
         assert f'"{name}"' not in serialized
     if action_id:
+        with monkeypatch.context() as native_organize:
+            native_organize.setattr(app.AGENT_FUNCTION, "google_gmail_organize_available", AsyncMock(return_value=True))
+            native_ctx = make_ember_ctx(organization_id=ORGANIZATION_ID)
+            native_result = await _request_connection("gmail", "goac_gmail_only", native_ctx, "mark_email_read")
+            assert native_result["data"]["reconnect_in_place"] is True
+            assert native_ctx.connection_cards[0]["scopeProfile"] == "gmail_organize"
+            assert native_ctx.connection_cards[0]["requiredScopes"] == ["https://www.googleapis.com/auth/gmail.modify"]
         assert "required_scopes" not in result["data"]
         assert [account["connection_id"] for account in result["data"]["accounts"]] == ["ngc_connected"]
         plain = await _request_connection(integration_id, None, make_ember_ctx(organization_id=ORGANIZATION_ID))
@@ -865,6 +870,46 @@ async def test_request_connection_builds_one_card_from_the_list_entry_without_to
         assert refused["data"]["status"] == "not_offered"
         assert refused["data"]["earlier_card_withdrawn"] is True
         assert ctx.connection_cards == []
+        # New accounts cannot be added; unusable rows need a working in-place sign-in repair to get a card.
+        with monkeypatch.context() as broker_gmail:
+            broker_gmail.setattr(app.AGENT_FUNCTION, "nango_gmail_catalog_available", AsyncMock(return_value=True))
+            accounts = cloud_accounts.return_value
+            cloud_accounts.return_value = {**accounts, "gmail": []}
+            none_ctx = make_ember_ctx(organization_id=ORGANIZATION_ID)
+            no_own = await _request_connection(integration_id, None, none_ctx, action_id)
+            assert no_own["data"]["status"] == "not_offered"
+            assert none_ctx.connection_cards == []
+            for state, sign_in_failed, offered in (
+                ("active", False, True),
+                ("needs_reconnect", True, True),
+                ("needs_reconnect", False, False),
+                ("revoked", False, False),
+                ("error", False, False),
+                ("quarantined", False, False),
+                ("pending_consent", False, False),
+                ("pending_verification", False, False),
+            ):
+                account = catalog.IntegrationAccount(
+                    connection_id="ngc_connected", provider="nango", state=state, sign_in_failed=sign_in_failed
+                )
+                cloud_accounts.return_value = {**accounts, "gmail": [account]}
+                own_ctx = make_ember_ctx(organization_id=ORGANIZATION_ID)
+                own = await _request_connection(integration_id, None, own_ctx, action_id)
+                assert own["data"]["status"] == ("offered" if offered else "not_offered")
+                assert [card.get("connectedGmailOnly") for card in own_ctx.connection_cards] == (
+                    [True] if offered else []
+                )
+            cloud_accounts.return_value = accounts
+            read_failed_ctx = make_ember_ctx(organization_id=ORGANIZATION_ID)
+            await _request_connection(integration_id, None, read_failed_ctx, action_id)
+            earlier_cards = read_failed_ctx.connection_cards.copy()
+            cloud_accounts.return_value = {**accounts, "gmail": "read_failed"}
+            read_failed = await _request_connection(integration_id, None, read_failed_ctx, action_id)
+            assert read_failed["data"]["status"] == "offered"
+            assert read_failed["data"]["accounts_unavailable"] == "read_failed"
+            assert "earlier_card_withdrawn" not in read_failed["data"]
+            assert read_failed_ctx.connection_cards == earlier_cards
+            cloud_accounts.return_value = accounts
         drive_read = await _request_connection(
             "google_drive", None, make_ember_ctx(organization_id=ORGANIZATION_ID), "list_folder"
         )
@@ -879,10 +924,42 @@ async def test_request_connection_builds_one_card_from_the_list_entry_without_to
             ("goac_drive", "google")
         ]
         org.google = [account for account in org.google if account.id != "goac_drive"]
-        broker_only_drive = await _request_connection(
-            "google_drive", None, make_ember_ctx(organization_id=ORGANIZATION_ID), "list_folder"
+        drive_scope_upgrade_ctx = make_ember_ctx(organization_id=ORGANIZATION_ID)
+        drive_scope_upgrade = await _request_connection(
+            "google_drive", "goac_gmail_only", drive_scope_upgrade_ctx, "upload_files"
         )
+        assert drive_scope_upgrade["data"]["status"] == "offered"
+        assert drive_scope_upgrade["data"]["reconnect_in_place"] is True
+        assert drive_scope_upgrade_ctx.connection_cards[0]["reconnectConnectionId"] == "goac_gmail_only"
+        broker_only_ctx = make_ember_ctx(organization_id=ORGANIZATION_ID)
+        broker_only_drive = await _request_connection("google_drive", None, broker_only_ctx, "list_folder")
         assert "connected_gmail_limit" not in broker_only_drive["data"]
+        broker_only_write = await _request_connection("google_drive", None, broker_only_ctx, "upload_files")
+        assert broker_only_write["data"]["status"] == "offered"
+        assert [card["credentialBackends"] for card in broker_only_ctx.connection_cards] == [["native"]]
+        with monkeypatch.context() as api_key:
+            api_key.setattr(
+                ember_integrations,
+                "get_request_principal",
+                lambda: RequestPrincipal(ORGANIZATION_ID, AuthKind.api_key, user_id=f"{ORGANIZATION_ID}_user"),
+            )
+            no_user_ctx = make_ember_ctx(organization_id=ORGANIZATION_ID)
+            no_user_write = await _request_connection("google_drive", None, no_user_ctx, "upload_files")
+            assert no_user_write["data"]["status"] == "offered"
+            assert no_user_ctx.connection_cards[0]["credentialBackends"] == ["native"]
+        cloud_accounts.return_value = {"google_drive": "read_failed"}
+        broker_read_failed_ctx = make_ember_ctx(organization_id=ORGANIZATION_ID)
+        broker_read_failed_write = await _request_connection(
+            "google_drive", None, broker_read_failed_ctx, "upload_files"
+        )
+        assert broker_read_failed_write["data"]["status"] == "offered"
+        assert "native_accounts_unavailable" not in json.dumps(broker_read_failed_write)
+        assert [card["credentialBackends"] for card in broker_read_failed_ctx.connection_cards] == [["native"]]
+        org.failing.add("google")
+        read_failed_ctx = make_ember_ctx(organization_id=ORGANIZATION_ID)
+        read_failed_write = await _request_connection("google_drive", None, read_failed_ctx, "upload_files")
+        assert read_failed_write["data"]["status"] == "offered"
+        assert read_failed_ctx.connection_cards[0]["credentialBackends"] == ["native"]
         # A single-backend entry, such as a credential-form vault, offers every account the catalog lists for it.
         org.configured = {OrganizationAuthTokenType.bitwarden_credential}
         monkeypatch.setattr(app.AGENT_FUNCTION, "integration_setup_path", lambda entry: f"/integrations/{entry.id}")

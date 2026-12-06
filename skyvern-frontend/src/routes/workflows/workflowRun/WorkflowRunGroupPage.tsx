@@ -319,9 +319,17 @@ function WorkflowRunGroupPage() {
               </li>
             ))}
           </ul>
+          {group.status === "paused" ? (
+            <p className="text-sm text-muted-foreground">
+              Runs that had not started are held, and runs already going will
+              finish. Ask Ember in the chat that started them to resume or
+              cancel the group, or stop them here.
+            </p>
+          ) : null}
         </div>
         <div className="flex items-center gap-2">
-          {group.status === "active" && unfinished > 0 ? (
+          {(group.status === "active" || group.status === "paused") &&
+          unfinished > 0 ? (
             <Button
               variant="destructive"
               onClick={() => setConfirmStop(true)}

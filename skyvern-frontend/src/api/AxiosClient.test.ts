@@ -792,20 +792,25 @@ describe("request-scoped authentication", () => {
 
   it("attaches the signed-in Bearer token alongside the ui_session key", async () => {
     const uiSession = "oidc-ui-session-canary";
-    vi.stubGlobal(
-      "fetch",
-      vi.fn().mockResolvedValue(
-        new Response(
-          JSON.stringify({
-            token: uiSession,
-            expires_at: Math.floor(Date.now() / 1000) + 3600,
-          }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        ),
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          token: uiSession,
+          expires_at: Math.floor(Date.now() / 1000) + 3600,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
       ),
     );
+    vi.stubGlobal("fetch", fetchMock);
 
-    const { getClient, initializeUiSession } = await import("./AxiosClient");
+    const {
+      getClient,
+      initializeUiSession,
+      remintUiSession,
+      setUiSessionBearerGetter,
+    } = await import("./AxiosClient");
+    const { whenRuntimeCredentialReady } = await import("@/util/env");
+    setUiSessionBearerGetter(async () => "oidc-access-token-canary");
     await initializeUiSession();
     const adapter = vi.fn<AxiosAdapter>(async (config) => ({
       data: { ok: true },
@@ -815,6 +820,7 @@ describe("request-scoped authentication", () => {
       config,
     }));
     const client = await getClient(async () => "oidc-access-token-canary");
+    await getClient(null);
     await client.get("/auth/capabilities", { adapter });
 
     const headers = adapter.mock.calls[0]?.[0].headers;
@@ -822,6 +828,108 @@ describe("request-scoped authentication", () => {
       "Bearer oidc-access-token-canary",
     );
     expect(headers?.get("X-API-Key")).toBe(uiSession);
+    expect(
+      new Headers(fetchMock.mock.calls[0]?.[1]?.headers).get(
+        "x-skyvern-oidc-authorization",
+      ),
+    ).toBe("Bearer oidc-access-token-canary");
+    expect(
+      new Headers(fetchMock.mock.calls[0]?.[1]?.headers).get("authorization"),
+    ).toBeNull();
+
+    await getClient(async () => null);
+    await client.get("/auth/capabilities", { adapter });
+    expect(
+      adapter.mock.calls[1]?.[0].headers.get("Authorization"),
+    ).toBeUndefined();
+    expect(adapter.mock.calls[1]?.[0].headers.get("X-API-Key")).toBe(uiSession);
+
+    let resolveStaleMint!: (response: Response) => void;
+    fetchMock.mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveStaleMint = resolve;
+        }),
+    );
+    setUiSessionBearerGetter(async () => "stale-access-token-canary");
+    const staleMint = remintUiSession();
+    await vi.waitFor(() => expect(resolveStaleMint).toBeTypeOf("function"));
+    setUiSessionBearerGetter(async () => "renewed-access-token-canary");
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          token: uiSession,
+          expires_at: Math.floor(Date.now() / 1000) + 3600,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+    const renewedMint = remintUiSession();
+    resolveStaleMint(
+      new Response(JSON.stringify({ detail: "Old token" }), {
+        status: 401,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    await expect(staleMint).resolves.toMatchObject({ minted: false });
+    await expect(renewedMint).resolves.toEqual({
+      minted: true,
+      retryable: false,
+    });
+    expect(
+      fetchMock.mock.calls
+        .slice(-2)
+        .map(([, init]) =>
+          new Headers(init?.headers).get("x-skyvern-oidc-authorization"),
+        ),
+    ).toEqual([
+      "Bearer stale-access-token-canary",
+      "Bearer renewed-access-token-canary",
+    ]);
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ detail: "Retry shortly" }), {
+        status: 503,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    await expect(remintUiSession()).resolves.toEqual({
+      minted: false,
+      retryable: true,
+    });
+    await expect(whenRuntimeCredentialReady()).resolves.toEqual({
+      minted: false,
+      retryable: true,
+    });
+
+    for (const response of [
+      new Response("Not found", { status: 404 }),
+      new Response("SPA fallback", {
+        status: 200,
+        headers: { "content-type": "text/html" },
+      }),
+    ]) {
+      fetchMock.mockResolvedValueOnce(response);
+      await expect(remintUiSession()).resolves.toEqual({
+        minted: false,
+        retryable: true,
+      });
+    }
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ detail: "Sign in again" }), {
+        status: 401,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    await expect(remintUiSession()).resolves.toEqual({
+      minted: false,
+      retryable: false,
+    });
+    await expect(whenRuntimeCredentialReady()).resolves.toEqual({
+      minted: false,
+      retryable: false,
+    });
   });
 
   it("waits for the runtime API key before snapshotting request headers", async () => {

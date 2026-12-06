@@ -1,6 +1,10 @@
 import { CheckIcon } from "@radix-ui/react-icons";
 import { cn } from "@/util/utils";
-import type { QuestionInteraction } from "../emberTypes";
+import type { QuestionChoice, QuestionInteraction } from "../emberTypes";
+import {
+  connectedAccountChoiceLabel,
+  markedAccountLabel,
+} from "./connectedAccountChoiceLabel";
 import { hasAnswer } from "./questionAnswers";
 import { MAX_KEYED_CHOICES } from "./keyedChoice";
 
@@ -32,7 +36,14 @@ export function QuestionPartsCard({
     >
       {interaction.parts.map((part, index) => {
         const answer = submitted.get(part.part_id);
-        const keyed = part.choices.length <= MAX_KEYED_CHOICES;
+        const accounts = part.account_choices ?? [];
+        const choices: QuestionChoice[] = accounts.length
+          ? accounts.map((account) => ({
+              choice_id: account.connection_id,
+              text: `${account.name} · ${connectedAccountChoiceLabel(account, accounts)}`,
+            }))
+          : part.choices;
+        const keyed = !accounts.length && choices.length <= MAX_KEYED_CHOICES;
         return (
           <div
             key={part.part_id}
@@ -59,9 +70,9 @@ export function QuestionPartsCard({
                 {part.prompt}
               </p>
             </div>
-            {part.choices.length > 0 ? (
+            {choices.length > 0 ? (
               <div className="flex flex-wrap gap-1.5">
-                {part.choices.map((choice, choiceIndex) => {
+                {choices.map((choice, choiceIndex) => {
                   const selected = answer?.choice_id === choice.choice_id;
                   return (
                     <span
@@ -92,6 +103,11 @@ export function QuestionPartsCard({
                       ) : null}
                       <span className="min-w-0 whitespace-pre-wrap break-words">
                         {choice.text}
+                        {choice.account ? (
+                          <span className="block text-[10px] text-muted-foreground">
+                            {markedAccountLabel(choice.account)}
+                          </span>
+                        ) : null}
                       </span>
                     </span>
                   );

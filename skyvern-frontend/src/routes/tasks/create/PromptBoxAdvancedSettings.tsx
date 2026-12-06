@@ -1,6 +1,5 @@
 import { KeyValueInput } from "@/components/KeyValueInput";
 import { ProxySelector } from "@/components/ProxySelector";
-import { TestWebhookDialog } from "@/components/TestWebhookDialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -158,26 +157,10 @@ function SettingControl({
       );
     case "webhookCallbackUrl":
       return (
-        <div className="flex gap-2">
-          <Input
-            value={settings.webhookCallbackUrl ?? ""}
-            onChange={(event) => set("webhookCallbackUrl", event.target.value)}
-          />
-          <TestWebhookDialog
-            runType="task"
-            runId={null}
-            initialWebhookUrl={settings.webhookCallbackUrl ?? undefined}
-            trigger={
-              <Button
-                type="button"
-                variant="secondary"
-                disabled={!settings.webhookCallbackUrl}
-              >
-                Test
-              </Button>
-            }
-          />
-        </div>
+        <Input
+          value={settings.webhookCallbackUrl ?? ""}
+          onChange={(event) => set("webhookCallbackUrl", event.target.value)}
+        />
       );
     case "dataSchema":
       return (

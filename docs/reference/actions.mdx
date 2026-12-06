@@ -32,7 +32,7 @@ If you're building automations visually instead, see [blocks reference](/referen
 
 | Action | Purpose | Returns |
 |--------|---------|---------|
-| [`act`](#act) | Perform any action from a natural-language prompt | `None` |
+| [`act`](#act) | Click, type, select, upload or hover from a natural-language prompt | `None` |
 | [`extract`](#extract) | Pull structured data from the page | `dict`, `list`, `str`, or `None` |
 | [`validate`](#validate) | Assert a condition about the page | `bool` |
 | [`prompt`](#prompt) | Send a prompt to the LLM (it does not see the page) | `dict`, `list`, `str`, or `None` |
@@ -79,17 +79,17 @@ If you're building automations visually instead, see [blocks reference](/referen
 
 ### act
 
-Perform any action described in natural language.
+Perform one action described in natural language: a click, text input, dropdown selection, file upload or hover.
 
 <CodeGroup>
 ```python Python
 await page.act("Click the login button")
-await page.act("Scroll down to the pricing section")
+await page.act("Select 'Annual' in the billing period dropdown")
 ```
 
 ```typescript TypeScript
 await page.act("Click the login button")
-await page.act("Scroll down to the pricing section")
+await page.act("Select 'Annual' in the billing period dropdown")
 ```
 </CodeGroup>
 
@@ -98,6 +98,8 @@ await page.act("Scroll down to the pricing section")
 | `prompt` | `str` | Yes | What action to perform |
 | `skip_refresh` | `bool` | No | Skip page refresh before acting. Not forwarded by the SDK, so it has no effect here |
 | `use_economy_tree` | `bool` | No | Use a smaller DOM tree for faster processing. Not forwarded by the SDK, so it has no effect here |
+
+`act` doesn't support other actions, such as scrolling. If it can't match your prompt to a supported action, it returns without acting and raises no error.
 
 **Returns:** `None`
 
@@ -206,7 +208,7 @@ const result = await page.prompt(
 | `schema` | `dict` | No | JSON Schema for structured response |
 | `model` | `dict \| str` | No | Override LLM model config, or a model name as a string |
 
-**Returns:** `dict`, `list`, `str`, or `None`. Without a `schema`, returns a `dict` of the form `{"llm_response": "..."}` (TypeScript: `{ llmResponse: "..." }`). With a `schema`, returns data shaped to your schema.
+**Returns:** `dict`, `list`, `str`, or `None`. Without a `schema`, returns a `dict` of the form `{"llm_response": "..."}`, with the same key in TypeScript. With a `schema`, returns data shaped to your schema.
 
 **SDK reference:** [prompt](/sdk-reference/browser-automation/page#page-prompt)
 
@@ -237,7 +239,7 @@ await page.click("#submit-button", { prompt: "Click the 'Submit' button" })  // 
 | `ai` | `str` | No | AI mode: `"fallback"` (default) tries the selector first, then AI; `"proactive"` uses AI first; `None` uses the selector only. Python only |
 | `mode` | `str` | No | `"direct"` performs a plain Playwright click, with no AI fallback. Python only |
 
-**Returns:** `str | None` (resolved selector)
+**Returns:** `str | None` (resolved selector). In TypeScript, nothing.
 
 **SDK reference:** [click](/sdk-reference/browser-automation/page#page-click)
 
@@ -268,10 +270,10 @@ await page.fill("#email", "user@example.com", { prompt: "Fill email" })      // 
 | `prompt` | `str` | No | AI prompt (fallback or primary) |
 | `ai` | `str` | No | AI mode: `"fallback"` (default) tries the selector first, then AI; `"proactive"` uses AI first; `None` uses the selector only. Python only |
 | `mode` | `str` | No | `"direct"` performs a plain Playwright fill, with no AI fallback. Python only |
-| `totp_identifier` | `str` | No | Identifier of the 2FA code to enter, when `value` is a TOTP placeholder. See [Two-factor authentication](/credentials#two-factor-authentication). Python only |
-| `totp_url` | `str` | No | Endpoint Skyvern calls to fetch the 2FA code, when `value` is a TOTP placeholder. Python only |
+| `totp_identifier` | `str` | No | Identifier of the 2FA code to enter. Used only when AI fills the field, as with a `prompt` and no `selector`. See [Two-factor authentication](/credentials#two-factor-authentication). Python only |
+| `totp_url` | `str` | No | Endpoint Skyvern calls to fetch the 2FA code. Used only when AI fills the field. Python only |
 
-**Returns:** `str` (the value entered)
+**Returns:** `str` (the value entered). In TypeScript, nothing.
 
 **SDK reference:** [fill](/sdk-reference/browser-automation/page#page-fill)
 
@@ -302,7 +304,7 @@ await page.selectOption("#country", "us", { prompt: "Select United States" })   
 | `prompt` | `str` | No | AI prompt (fallback or primary) |
 | `ai` | `str` | No | AI mode: `"fallback"` (default) tries the selector first, then AI; `"proactive"` uses AI first; `None` uses the selector only. Python only |
 
-**Returns:** `str | None` (the value selected)
+**Returns:** `str | None` (the value selected). In TypeScript, nothing.
 
 **SDK reference:** [select_option](/sdk-reference/browser-automation/page#page-select_option)
 
@@ -329,8 +331,8 @@ await page.type("#search", value="query text", prompt="Type into the search fiel
 | `value` | `str` | No | Text to enter |
 | `prompt` | `str` | No | Natural-language description of the target field |
 | `ai` | `str` | No | AI mode: `"fallback"` (default) tries the selector first, then AI; `"proactive"` uses AI first; `None` uses the selector only |
-| `totp_identifier` | `str` | No | Identifier of the 2FA code to enter, when `value` is a TOTP placeholder. See [Two-factor authentication](/credentials#two-factor-authentication). |
-| `totp_url` | `str` | No | Endpoint Skyvern calls to fetch the 2FA code, when `value` is a TOTP placeholder |
+| `totp_identifier` | `str` | No | Identifier of the 2FA code to enter. Used only when AI fills the field, as with a `prompt` and no `selector`. See [Two-factor authentication](/credentials#two-factor-authentication). |
+| `totp_url` | `str` | No | Endpoint Skyvern calls to fetch the 2FA code. Used only when AI fills the field |
 
 **Returns:** `str` (the value entered)
 
@@ -493,7 +495,7 @@ await page.agent.login("skyvern", {
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `credential_type` | `CredentialType` | No | `skyvern` (default), `bitwarden`, `1password`, or `azure_vault` |
+| `credential_type` | `CredentialType` | No | `skyvern` (default), `bitwarden`, `1password`, or `azure_vault`. Required in TypeScript |
 | `credential_id` | `str` | No | Credential ID (required for `skyvern` type) |
 | `bitwarden_collection_id`, `bitwarden_item_id` | `str` | No | Bitwarden item to use (for `bitwarden` type) |
 | `onepassword_vault_id`, `onepassword_item_id` | `str` | No | 1Password item to use (for `1password` type) |
@@ -561,7 +563,7 @@ console.log(result.output)
 | `totp_url` | `str` / `string` | No | Endpoint Skyvern calls to pull TOTP codes. See [Two-factor authentication](/credentials#two-factor-authentication). |
 | `title` | `str` / `string` | No | Display name for this run |
 | `error_code_mapping` | `dict` / `Record<string, string>` | No | Map custom error codes to conditions. Keys are your error codes, values describe when to trigger them. If matched, the run's `errors` list contains an entry with `error_code` set to your code. |
-| `user_agent` | `str` / `string` | No | Custom User-Agent header for the browser |
+| `user_agent` | `str` / `string` | No | Custom User-Agent header for the browser. Python only |
 | `timeout` | `float` | No | Max wait in seconds (default: 1800) |
 
 **Returns:** [`TaskRunResponse`](/sdk-reference/runs#run_task)
@@ -642,8 +644,8 @@ const result = await page.agent.runWorkflow(
 | `webhook_url` | `str` / `string` | No | Callback URL for run completion. See [Webhooks](/developers/production#webhooks). |
 | `totp_url` | `str` / `string` | No | Endpoint for pulling TOTP codes |
 | `totp_identifier` | `str` / `string` | No | Identifier for push-based TOTP |
-| `max_elapsed_time_minutes` | `int` | No | Time out the workflow run after this many minutes |
-| `run_metadata` | `dict[str, str]` | No | String key/value metadata to attach to the run |
+| `max_elapsed_time_minutes` | `int` | No | Time out the workflow run after this many minutes. Python only |
+| `run_metadata` | `dict[str, str]` | No | String key/value metadata to attach to the run. Python only |
 | `timeout` | `float` | No | Max wait in seconds (default: 1800) |
 
 **Returns:** [`WorkflowRunResponse`](/sdk-reference/agents#run_workflow)

@@ -18,6 +18,7 @@ from skyvern.services.email.gmail_client import (
     get_json,
     payload_text,
 )
+from skyvern.services.email.response_limits import EMAIL_MAX_RETAINED_BODY_BYTES, body_bytes
 from skyvern.services.email.types import EmailAttachment, EmailMessage
 
 GMAIL_SEND_URL = "https://gmail.googleapis.com/upload/gmail/v1/users/me/messages/send"
@@ -245,18 +246,34 @@ async def list_folder_messages(
             params=params,
         )
         messages: list[EmailMessage] = []
+        retained_body_bytes = 0
         for ref in (payload.get("messages") or [])[:max_results_clamped]:
             message_id = ref.get("id") if isinstance(ref, dict) else None
             if not isinstance(message_id, str):
                 continue
-            message = await get_json(
-                client_,
-                f"{GMAIL_API_BASE}/users/me/messages/{quote(message_id, safe='')}",
-                access_token=access_token,
-                params={"format": "full" if include_body or include_attachments else "metadata"},
-            )
+            try:
+                message = await get_json(
+                    client_,
+                    f"{GMAIL_API_BASE}/users/me/messages/{quote(message_id, safe='')}",
+                    access_token=access_token,
+                    params={"format": "full" if include_body or include_attachments else "metadata"},
+                )
+            except GmailAPIError as exc:
+                if exc.code != "message_too_large":
+                    raise
+                # Same marker the connected-account read uses, so the block lists it as skipped.
+                messages.append(EmailMessage(id=message_id, attachment_list_error="message_too_large"))
+                continue
             normalized = _message_from_gmail(message, include_body, include_attachments=include_attachments)
             if normalized:
+                retained_body_bytes += body_bytes(normalized)
+                if retained_body_bytes > EMAIL_MAX_RETAINED_BODY_BYTES:
+                    raise GmailAPIError(
+                        status=413,
+                        code="inbox_too_large",
+                        message="The matching emails are too large to read together; lower max_results or "
+                        "narrow the sender, subject or date filters",
+                    )
                 messages.append(normalized)
         return messages
 
@@ -289,8 +306,16 @@ async def download_attachment(
                 client_,
                 f"{GMAIL_API_BASE}/users/me/messages/{quote(message_id, safe='')}/attachments/{quote(attachment_id, safe='')}",
                 access_token=access_token,
+                # base64 of the largest allowed file, plus room for the JSON envelope around it.
+                max_response_bytes=(
+                    4 * ((max_size_bytes + 2) // 3) + 64 * 1024 if max_size_bytes is not None else None
+                ),
             )
         except GmailAPIError as exc:
+            if exc.code == "message_too_large":
+                raise GmailAPIError(
+                    status=413, code="file_size_limit", message="Gmail attachment exceeds the download limit"
+                ) from None
             if exc.status == 401 and exc.code != "reconnect_required":
                 raise GmailAPIError(
                     status=exc.status,

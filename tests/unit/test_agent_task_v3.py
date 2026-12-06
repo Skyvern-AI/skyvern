@@ -95,7 +95,11 @@ from skyvern.forge.taskv3.engine import DEFAULT_MAX_SETTLE_DEFERRALS, MIN_ACTION
 from skyvern.forge.taskv3.goal_check import (
     BLOCK_COMPLETION_CHECK_PROMPT_NAME,
 )
-from skyvern.forge.taskv3.goal_composition import DOWNLOAD_BLOCK_FACT, CodeProgressRecord, CodeTypedValue
+from skyvern.forge.taskv3.goal_composition import (
+    DOWNLOAD_BLOCK_FACT,
+    CodeProgressRecord,
+    CodeTypedValue,
+)
 from skyvern.forge.taskv3.handoff_redaction import pin_caller_authored_block_urls
 from skyvern.forge.taskv3.loop import (
     ACTION_BLOCK_TARGET_ACTION_RESERVE,
@@ -116,9 +120,12 @@ from skyvern.forge.taskv3.run_arms import (
     ANSWER_AUDIT_LOG_ONLY_FLAG,
     APPLICATION_CONTEXT_FLAG,
     DATE_SEGMENT_AIM_FLAG,
+    GPT6_MIGRATION_FLAG,
+    INVISIBLE_CAPTCHA_ABSENT_FLAG,
     LLM_ROUTE_FLAG,
     LOGIN_PACE_FLAG,
     TURN_DOM_FLAG,
+    UPLOAD_READBACK_FLAG,
     run_arm_enabled,
 )
 from skyvern.forge.taskv3.tools import NO_ONE_TIME_CODE_SOURCE, PageProvider, _record_frame_work
@@ -142,6 +149,7 @@ from skyvern.webeye.actions.actions import (
 from skyvern.webeye.browser_artifacts import DownloadBinding
 from skyvern.webeye.cdp_download_interceptor import DownloadTally
 from skyvern.webeye.native_downloads import NativeDownloads
+from skyvern.webeye.navigation import StartUrlSiteError
 from tests.unit._download_provider_fakes import (
     _ActionDownloadSource,
     _FakeActionDownloadObservation,
@@ -198,6 +206,7 @@ async def _run_execute_task_v3(
     recovery_code_progress: CodeProgressRecord | None = None,
     landed_url: str | None = None,
     navigation_status: int | None = None,
+    start_url_site_error: StartUrlSiteError | None = None,
     page_url_after_settle: str | None = None,
     # Where the page is once the loop returns -- the loop itself can leave the tab somewhere else.
     page_url_after_loop: str | None = None,
@@ -214,8 +223,12 @@ async def _run_execute_task_v3(
     block_end_dom: bool = False,
     clean_up_task: AsyncMock | None = None,
     turn_dom_rate: float = 0.0,
+    # Off by default: the start-page capture reads the page and screenshots before the loop starts.
+    start_screenshot: bool = False,
     **task_overrides: Any,
 ) -> tuple[Step, Any, AsyncMock, AsyncMock]:
+    if not start_screenshot:
+        monkeypatch.setattr("skyvern.forge.agent._save_v3_start_screenshot", AsyncMock())
     monkeypatch.setattr(settings, "TASK_V3_BLOCK_END_DOM", block_end_dom)
     monkeypatch.setattr(settings, "TASK_V3_TURN_DOM_SAMPLE_RATE", turn_dom_rate)
     agent = ForgeAgent()
@@ -375,6 +388,7 @@ async def _run_execute_task_v3(
             workflow_owned_recovery=workflow_owned_recovery,
             recovery_credential_parameter_keys=recovery_credential_parameter_keys,
             recovery_code_progress=recovery_code_progress,
+            start_url_site_error=start_url_site_error,
         )
     finally:
         skyvern_context.reset()
@@ -484,7 +498,14 @@ async def test_execute_task_v3_buckets_the_date_segment_aim_arm_per_run(monkeypa
     )
 
     assert loop_mock.date_segment_aim_enabled_during_loop is True
-    for flag in (DATE_SEGMENT_AIM_FLAG, APPLICATION_CONTEXT_FLAG, ANSWER_AUDIT_LOG_ONLY_FLAG):
+    for flag in (
+        DATE_SEGMENT_AIM_FLAG,
+        APPLICATION_CONTEXT_FLAG,
+        ANSWER_AUDIT_LOG_ONLY_FLAG,
+        GPT6_MIGRATION_FLAG,
+        INVISIBLE_CAPTCHA_ABSENT_FLAG,
+        UPLOAD_READBACK_FLAG,
+    ):
         assert loop_mock.context.run_arms[flag] == (task.workflow_run_id, "treatment")
         provider.assert_any_await(flag, task.workflow_run_id, properties={"organization_id": task.organization_id})
 
@@ -737,6 +758,7 @@ async def test_execute_task_v3_passes_the_workflow_system_prompt_to_a_page_free_
         (None, {}, "https://portal.example.test/rec", None, False),
     ],
 )
+@pytest.mark.parametrize("own_start_error", [None, True, False])
 async def test_execute_task_v3_says_the_start_url_is_already_open_only_when_a_block_is_on_it(
     monkeypatch: pytest.MonkeyPatch,
     block_cls: type[BaseTaskBlock] | None,
@@ -744,18 +766,26 @@ async def test_execute_task_v3_says_the_start_url_is_already_open_only_when_a_bl
     task_url: str,
     page_url: str | None,
     expected: bool,
+    own_start_error: bool | None,
 ) -> None:
+    evidence = None
+    if own_start_error is not None:
+        evidence = StartUrlSiteError(504, AsyncMock(return_value=own_start_error), lambda: bool(own_start_error))
     _step, _task, loop_mock, _post = await _run_execute_task_v3(
         monkeypatch,
         LoopOutcome(status="completed", reason="ok", billable_actions=[]),
         task_block=_make_block(block_cls, **block_fields) if block_cls is not None else None,
         url=task_url,
         page_url_after_settle=page_url,
+        navigation_status=503,
+        start_url_site_error=evidence,
         data_extraction_goal=None,
         extracted_information_schema=None,
     )
 
-    assert loop_mock.await_args.kwargs["starting_url_is_current"] is expected
+    loop_options = loop_mock.await_args.kwargs
+    assert loop_options["starting_url_is_current"] is expected
+    assert loop_options["initial_navigation_status"] == (504 if own_start_error else None)
 
 
 @pytest.mark.asyncio
@@ -1637,12 +1667,14 @@ async def test_execute_task_v3_persists_per_action_screenshots_and_rows(monkeypa
         workflow_run_id="wr_v3test",
         data_extraction_goal=None,
         extracted_information_schema=None,
+        start_screenshot=True,
     )
     assert step.status == StepStatus.completed
-    # One SCREENSHOT_ACTION artifact per ACTION plus one for the terminal decision row: rows publish
-    # as each action is dispatched, so each one is shot on the page it left behind rather than
-    # sharing the frame the batch ended on. One actions-table row per action plus the decision row.
-    assert agent_mod.app.ARTIFACT_MANAGER.create_artifact.await_count == 4
+    # One SCREENSHOT_ACTION artifact of the start page before any action, one per ACTION, and one for
+    # the terminal decision row: rows publish as each action is dispatched, so each one is shot on the
+    # page it left behind rather than sharing the frame the batch ended on. One actions-table row per
+    # action plus the decision row; the start-page capture has none.
+    assert agent_mod.app.ARTIFACT_MANAGER.create_artifact.await_count == 5
     assert agent_mod.app.DATABASE.workflow_params.create_action.await_count == 4
     persisted = [c.kwargs["action"] for c in agent_mod.app.DATABASE.workflow_params.create_action.await_args_list[:-1]]
     # organization_id/task_id/step_id must be set, or GET /tasks/{id}/actions filters the rows out;
@@ -3373,6 +3405,7 @@ async def test_execute_task_v3_download_block_waits_after_actions_and_settles_at
 @pytest.mark.asyncio
 async def test_execute_task_v3_download_timeout_only_gets_a_download_wait_and_no_settle(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     # download_timeout alone carries no completion semantics; it must not go inert on v3 -- v1
     # bounds a post-action download-settle wait with it, so v3 gets an equivalent download wait
@@ -3382,11 +3415,22 @@ async def test_execute_task_v3_download_timeout_only_gets_a_download_wait_and_no
     assert block.complete_on_download is False
     wait_mock = AsyncMock()
     monkeypatch.setattr(ForgeAgent, "_wait_for_in_flight_downloads", wait_mock)
+    run_file = tmp_path / "completed.pdf"
+    run_file.write_bytes(b"old block file")
+    monkeypatch.setattr("skyvern.forge.agent.get_path_for_workflow_download_directory", lambda _run_id: tmp_path)
+    monkeypatch.setattr(
+        "skyvern.forge.agent.app.STORAGE.list_downloaded_files_in_browser_session", AsyncMock(return_value=[])
+    )
+    monkeypatch.setattr(
+        "skyvern.forge.agent.app.STORAGE.list_downloading_files_in_browser_session",
+        AsyncMock(return_value=["s3://downloads/old.csv.crdownload"]),
+    )
     _step, _task, loop_mock, _post = await _run_execute_task_v3(
         monkeypatch,
         outcome,
         task_block=block,
         workflow_run_id="wr_wait_only",
+        browser_session_id="pbs_wait_only",
         data_extraction_goal=None,
         extracted_information_schema=None,
     )
@@ -3394,6 +3438,11 @@ async def test_execute_task_v3_download_timeout_only_gets_a_download_wait_and_no
     assert wait is not None
     assert loop_mock.await_args.kwargs["download_settle"] is None
     assert DOWNLOAD_BLOCK_FACT not in loop_mock.await_args.kwargs["goal"]
+    assert set(loop_mock.clean_up_kwargs["list_files_before"]) == {
+        str(run_file),
+        "s3://downloads/old.csv.crdownload",
+        "s3://downloads/old.csv",
+    }
 
     await wait()
     wait_mock.assert_awaited_once()
@@ -5304,22 +5353,36 @@ async def test_execute_task_v3_gives_a_block_without_a_completion_criterion_its_
 
 
 @pytest.mark.asyncio
-async def test_execute_task_v3_completed_on_a_blank_page_fails_the_task(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("download_timeout", [None, 2])
+async def test_execute_task_v3_completed_on_a_blank_page_fails_the_task(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, download_timeout: int | None
+) -> None:
     # A block whose page went blank during the loop has nothing a page-bound goal could have produced;
     # reporting it completed hands the failure to the next block (SKY-16924).
     monkeypatch.setattr(agent_module, "asyncio", ScopedAsyncio(sleep=AsyncMock()))
     outcome = LoopOutcome(status="completed", reason="search submitted", billable_actions=["click"])
-    block = _make_block(NavigationBlock, navigation_goal="Search for the record")
+    block = _make_block(NavigationBlock, navigation_goal="Search for the record", download_timeout=download_timeout)
+    prior = tmp_path / "prior.csv"
+    prior.write_text("old file")
+    landed = tmp_path / "new.csv"
+    monkeypatch.setattr(agent_module, "get_path_for_workflow_download_directory", lambda _run_id: tmp_path)
+
+    def land_during_loop(_kwargs: dict[str, Any]) -> None:
+        landed.write_text("new file")
+
     _step, task, loop_mock, _post = await _run_execute_task_v3(
         monkeypatch,
         outcome,
         task_block=block,
+        workflow_run_id="wr_blank",
         page_url_after_loop="about:blank",
+        on_loop=land_during_loop,
         data_extraction_goal=None,
         extracted_information_schema=None,
     )
     assert task.status == TaskStatus.failed
     assert "blank" in (task.failure_reason or "")
+    assert loop_mock.clean_up_kwargs["list_files_before"] == [str(prior)]
     category = loop_mock.update_task_kwargs.get("failure_category")
     assert category and category[0]["category"] == "WRONG_PAGE_STATE"
 

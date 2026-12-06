@@ -746,6 +746,7 @@ async def parse_anthropic_actions(
                         y=y,
                         button=button,
                         repeat=repeat,
+                        held_keys=tool_call_input.get("text") or None,
                         reasoning=reasoning,
                         intention=reasoning,
                         response=response,
@@ -838,7 +839,7 @@ async def parse_anthropic_actions(
                 coordinate = tool_call_input.get("coordinate")
                 if coordinate:
                     x, y = validate_and_get_coordinates(
-                        coordinate, browser_window_dimension, screenshot_resize_target_dimension
+                        coordinate, screenshot_resize_target_dimension, browser_window_dimension
                     )
                 scroll_direction = tool_call_input.get("scroll_direction")
                 scroll_amount = tool_call_input.get("scroll_amount")
@@ -888,7 +889,7 @@ async def parse_anthropic_actions(
                 x, y = None, None
                 if coordinate:
                     x, y = validate_and_get_coordinates(
-                        coordinate, browser_window_dimension, screenshot_resize_target_dimension
+                        coordinate, screenshot_resize_target_dimension, browser_window_dimension
                     )
                 direction = "down" if action == "left_mouse_down" else "up"
                 response = f"Left mouse {direction} at: ({x}, {y})"
@@ -931,10 +932,10 @@ async def parse_anthropic_actions(
                     idx += 1
                     continue
                 x, y = validate_and_get_coordinates(
-                    coordinate, browser_window_dimension, screenshot_resize_target_dimension
+                    coordinate, screenshot_resize_target_dimension, browser_window_dimension
                 )
                 start_x, start_y = validate_and_get_coordinates(
-                    start_coordinate, browser_window_dimension, screenshot_resize_target_dimension
+                    start_coordinate, screenshot_resize_target_dimension, browser_window_dimension
                 )
                 response = f"Drag from ({start_x}, {start_y}) to ({x}, {y})"
                 reasoning = reasoning or response

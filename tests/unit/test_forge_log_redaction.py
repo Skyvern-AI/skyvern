@@ -622,6 +622,7 @@ def test_registered_secrets_protect_output_and_log_artifacts_after_teardown(
         workflow_run_id="wr_diagnostic",
         mask_secrets=workflow_mask,
         secrets={"long": workflow_value, "short": "q7", "pin": "587", "number": "483920", "empty": ""},
+        redacted_values=frozenset({"Jordan Avery", "5550100123"}),
     )
     monkeypatch.setattr(app, "WORKFLOW_CONTEXT_MANAGER", manager)
     context = SkyvernContext(workflow_run_id="wr_diagnostic")
@@ -645,6 +646,7 @@ def test_registered_secrets_protect_output_and_log_artifacts_after_teardown(
         "details": opaque,
         "reason": ValueError(runtime_value),
         "url": f"https://example.invalid/verify?value={variants[-1]}",
+        "customer": "call JORDAN at (555) 010-0123",
     }
     with skyvern_context.scoped(context):
         # Diagnostic protection must not change the existing artifact opt-out.
@@ -674,6 +676,7 @@ def test_registered_secrets_protect_output_and_log_artifacts_after_teardown(
         assert "synthetic-workflow-credential" not in output
         assert runtime_value not in output
         assert _FAKE_CREDENTIAL not in output
+        assert "JORDAN" not in output and "010-0123" not in output
         assert "changed after capture" not in output
         assert "rejected codes" in output
         assert "Malformed response:" in output

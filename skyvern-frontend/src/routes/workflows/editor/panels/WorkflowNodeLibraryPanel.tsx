@@ -5,7 +5,10 @@ import { MagnifyingGlassIcon, PlusIcon } from "@radix-ui/react-icons";
 import { AddNodeProps } from "../Workspace";
 import { Input } from "@/components/ui/input";
 import { useFeatureFlag } from "@/hooks/useFeatureFlag";
-import { AGENT_BLOCK_FLAG } from "@/util/featureFlags";
+import {
+  AGENT_BLOCK_FLAG,
+  WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG,
+} from "@/util/featureFlags";
 import { availableNodeLibraryItems } from "./nodeLibraryItems";
 import { useIntegrationCatalogQuery } from "@/hooks/useIntegrationCatalogQuery";
 import {
@@ -13,6 +16,7 @@ import {
   findIntegrationAction,
   type IntegrationCatalogEntryWithActions,
 } from "../nodes/IntegrationActionNode/types";
+import { isEmailAction } from "../nodes/IntegrationActionNode/emailProviderBlocks";
 import { appRows, matchingAppActions } from "./appLibrary";
 import { LibraryApps } from "./LibraryApps";
 
@@ -30,6 +34,8 @@ function WorkflowNodeLibraryPanel({ onNodeClick }: Props) {
   const closeWorkflowPanel = useWorkflowPanelStore(
     (state) => state.closeWorkflowPanel,
   );
+  const emailProviderBlocks =
+    useFeatureFlag(WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG) === true;
   const enableAgentBlock = useFeatureFlag(AGENT_BLOCK_FLAG) === true;
   const { data: integrationCatalog } =
     useIntegrationCatalogQuery<IntegrationCatalogEntryWithActions>();
@@ -120,9 +126,19 @@ function WorkflowNodeLibraryPanel({ onNodeClick }: Props) {
       integrationAction.integrationId,
       integrationAction.actionId,
     );
-    const builtIn = found ? builtInBlockFor(found.action) : null;
+    const providerBlock =
+      emailProviderBlocks && found && isEmailAction(found.entry, found.action);
+    const builtIn =
+      found && !providerBlock ? builtInBlockFor(found.action) : null;
     if (builtIn) addNode(builtIn.nodeType, undefined, builtIn.data);
-    else addNode("integrationAction", integrationAction);
+    else
+      addNode(
+        "integrationAction",
+        integrationAction,
+        providerBlock && found
+          ? { storedAsEmailBlock: true, storedEmailAction: found.action }
+          : undefined,
+      );
   };
 
   return (
@@ -152,6 +168,7 @@ function WorkflowNodeLibraryPanel({ onNodeClick }: Props) {
             {appSearch && hasApps ? (
               <LibraryApps
                 catalog={integrationCatalog ?? []}
+                emailProviderBlocks={emailProviderBlocks}
                 search={appSearch}
                 onAdd={addAppAction}
               />
@@ -188,6 +205,7 @@ function WorkflowNodeLibraryPanel({ onNodeClick }: Props) {
             {!appSearch && hasApps ? (
               <LibraryApps
                 catalog={integrationCatalog ?? []}
+                emailProviderBlocks={emailProviderBlocks}
                 search=""
                 onAdd={addAppAction}
               />

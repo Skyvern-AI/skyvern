@@ -8,7 +8,7 @@ import re
 import string
 import threading
 from collections import Counter
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -105,6 +105,7 @@ from skyvern.forge.sdk.workflow.models.parameter import (
     Parameter,
     ParameterType,
     WorkflowParameter,
+    WorkflowParameterSensitivity,
     WorkflowParameterType,
 )
 from skyvern.forge.sdk.workflow.page_derived_templates import RootClass, classify_roots
@@ -112,6 +113,7 @@ from skyvern.forge.sdk.workflow.response_value_caps import is_non_completed_enve
 from skyvern.schemas.emails import EmailTransport
 from skyvern.schemas.workflows import BlockStatus, BlockType
 from skyvern.utils.phone_validation import looks_like_phone_identifier, normalize_identifier
+from skyvern.utils.redacted_input_values import MAX_REDACTED_VALUES_PER_RUN, redacted_value_leaves
 from skyvern.utils.secret_redaction import (
     MIN_NUMERIC_SECRET_LENGTH,
     MIN_UNANCHORED_SECRET_LENGTH,
@@ -222,7 +224,7 @@ def _platform_email_parameter_usage(
                 return "denied"
         excluded_fields = {"loop_blocks"}
         if isinstance(block, SendEmailBlock):
-            if block.transport == EmailTransport.GMAIL or block.has_custom_smtp():
+            if block.transport in (EmailTransport.GMAIL, EmailTransport.OUTLOOK) or block.has_custom_smtp():
                 excluded_fields.update(PLATFORM_SMTP_AWS_KEYS)
             else:
                 for field, smtp_parameter in _platform_smtp_bindings(block, definition.parameters).items():
@@ -393,6 +395,16 @@ def _swap_secret(value: Any, secret: str, canary: str, ancestors: frozenset[int]
     return value
 
 
+def _held_only_by_login_identifiers(
+    secrets: dict[str, Any], value: str, login_identifier_secret_ids: Collection[str]
+) -> bool:
+    if not login_identifier_secret_ids:
+        return False
+    login = {key: secret for key, secret in secrets.items() if key in login_identifier_secret_ids}
+    other = {key: secret for key, secret in secrets.items() if key not in login_identifier_secret_ids}
+    return value in collect_redactable_secret_values(login) and value not in collect_redactable_secret_values(other)
+
+
 def register_secret_derived_output(
     secrets: dict[str, Any],
     template: Template,
@@ -401,6 +413,7 @@ def register_secret_derived_output(
     rendered: str,
     *,
     excluded_secret_ids: set[str] | None = None,
+    login_identifier_secret_ids: Collection[str] = (),
 ) -> None:
     """Register the span of `rendered` that changes when each secret is swapped for a canary, so redactors
     fed from the `secrets` registry also match a secret a Jinja filter transformed (`{{ token|reverse }}`)."""
@@ -476,18 +489,27 @@ def register_secret_derived_output(
         if not coverings:
             continue
         start, end = min(span[0] for span in coverings), max(span[1] for span in coverings)
-        if canary_render_failed or end - start > _BROAD_DERIVED_SPAN_CHARS:
-            # Every redactor re-encodes registered values per call, so a broad span costs the rest of the run.
-            LOG.warning(
-                "Registering a broad secret-derived template span",
-                span_length=end - start,
-                canary_render_failed=canary_render_failed,
-                canary_error=canary_error,
-            )
         # Each changed segment protects the pieces a consumer may split out (a decoded `| json` list). The covering
         # span is registered too when failing closed or a segment is too short to register (`token|list|join('-')`).
         protected = [_register_derived_span(secrets, rendered, *segment) for segment in set(segments)]
-        if canary_render_failed or not segments or not all(protected):
+        # A slice of a login username can be too short to register, and its covering span would hide the unrelated
+        # text between slices. For a value only login usernames hold, the changed segments are registered without it.
+        if (
+            canary_render_failed
+            or not segments
+            or (
+                not all(protected)
+                and not _held_only_by_login_identifiers(source_secrets, secret, login_identifier_secret_ids)
+            )
+        ):
+            if canary_render_failed or end - start > _BROAD_DERIVED_SPAN_CHARS:
+                # Every redactor re-encodes registered values per call, so a broad span costs the rest of the run.
+                LOG.warning(
+                    "Registering a broad secret-derived template span",
+                    span_length=end - start,
+                    canary_render_failed=canary_render_failed,
+                    canary_error=canary_error,
+                )
             _register_derived_span(secrets, rendered, start, end)
 
 
@@ -673,6 +695,7 @@ class WorkflowRunContext:
 
         workflow_run_context.organization_id = organization.organization_id
 
+        redacted_values: set[str] = set()
         for parameter, run_parameter in workflow_parameter_tuples:
             # The read path returns SCRUBBED_VALUE unconverted for display; execution must still reject it by type.
             if run_parameter.value == SCRUBBED_VALUE:
@@ -690,6 +713,20 @@ class WorkflowRunContext:
 
             workflow_run_context.parameters[parameter.key] = parameter
             workflow_run_context.values[parameter.key] = run_parameter.value
+            if parameter.sensitivity == WorkflowParameterSensitivity.REDACTED:
+                redacted_values.update(redacted_value_leaves(run_parameter.value))
+
+        redacted_values.discard(SCRUBBED_VALUE)
+        if len(redacted_values) > MAX_REDACTED_VALUES_PER_RUN:
+            LOG.warning(
+                "Run has more redacted input values than the scrub matches; keeping the longest",
+                workflow_run_id=workflow_run_id,
+                value_count=len(redacted_values),
+                kept=MAX_REDACTED_VALUES_PER_RUN,
+            )
+        workflow_run_context.redacted_values = frozenset(
+            sorted(redacted_values, key=lambda value: (-len(value), value))[:MAX_REDACTED_VALUES_PER_RUN]
+        )
 
         # An at-will credential (credential_id type, no default) that was not provided has
         # no run-parameter row (the value column is NOT NULL), so backfill it as explicit
@@ -818,6 +855,8 @@ class WorkflowRunContext:
         self.parameters: dict[str, PARAMETER_TYPE] = {}
         self.values: dict[str, Any] = {}
         self.secrets: dict[str, Any] = {}
+        # Values of inputs marked redacted. Kept apart from secrets, which are also hidden from the model.
+        self.redacted_values: frozenset[str] = frozenset()
         self._platform_smtp_secret_ids: dict[str, str] = {}
         self._bitwarden_email: str | None = None
         self._bitwarden_resolved_collection_id: str | None = None
@@ -1240,6 +1279,7 @@ class WorkflowRunContext:
                 template_data,
                 rendered,
                 excluded_secret_ids=self.agent_unmasked_platform_secret_ids(),
+                login_identifier_secret_ids=self.login_identifier_secret_ids,
             )
             return rendered.strip() or raw
         except Exception:
@@ -1361,6 +1401,7 @@ class WorkflowRunContext:
             template_data,
             rendered,
             excluded_secret_ids=self.agent_unmasked_platform_secret_ids(),
+            login_identifier_secret_ids=self.login_identifier_secret_ids,
         )
         return rendered
 
@@ -1468,7 +1509,7 @@ class WorkflowRunContext:
 
             if (
                 not isinstance(block, SendEmailBlock)
-                or block.transport == EmailTransport.GMAIL
+                or block.transport in (EmailTransport.GMAIL, EmailTransport.OUTLOOK)
                 or block.has_custom_smtp()
                 or not isinstance(value, str)
                 or self._platform_smtp_secret_ids.get(value) != parameter.aws_key
@@ -2090,7 +2131,7 @@ class WorkflowRunContext:
         for block in blocks:
             data = block.model_dump(mode="json", exclude={"loop_blocks"})
             if isinstance(block, SendEmailBlock):
-                if block.transport == EmailTransport.GMAIL or block.has_custom_smtp():
+                if block.transport in (EmailTransport.GMAIL, EmailTransport.OUTLOOK) or block.has_custom_smtp():
                     for field in PLATFORM_SMTP_AWS_KEYS:
                         data.pop(field, None)
                 else:
@@ -3247,6 +3288,7 @@ class RetiredRedactionInputs:
     mask_secrets: bool
     secrets: dict[str, Any]
     runtime_otp_values: frozenset[str]
+    redacted_values: frozenset[str]
 
 
 # Work the run started can still write artifacts after its context is removed (a background model call is
@@ -3319,6 +3361,7 @@ class WorkflowContextManager:
         if workflow is not None:
             from skyvern.forge.sdk.integrations.catalog import DRIVE_READ_ACTION_IDS
             from skyvern.forge.sdk.workflow.models.block import get_all_blocks
+            from skyvern.forge.sdk.workflow.models.email_inbox_block import EmailInboxBlock
             from skyvern.forge.sdk.workflow.models.integration_action_block import (
                 IntegrationActionBlock,
                 nango_account_ids,
@@ -3333,7 +3376,10 @@ class WorkflowContextManager:
                 block.label
                 for block in all_blocks
                 if block.block_type in (BlockType.EMAIL_INBOX, BlockType.SEND_EMAIL)
-                and block.credential_source == "nango"
+                and (
+                    block.credential_source == "nango"
+                    or (isinstance(block, EmailInboxBlock) and block.organize_action is not None)
+                )
             ]
             powerbi_block_labels += [
                 block.label
@@ -3417,6 +3463,7 @@ class WorkflowContextManager:
             mask_secrets=context.mask_secrets,
             secrets=dict(context.secrets),
             runtime_otp_values=frozenset(context.runtime_otp_values),
+            redacted_values=context.redacted_values,
         )
         store = self._retired_redaction
         with store.lock:
@@ -3499,6 +3546,11 @@ class WorkflowContextManager:
             secret_values -= runtime_otp_values
             secret_values -= set(totp_values)
         return secret_values | task_secret_values
+
+    def redacted_values_for_run(self, workflow_run_id: str | None) -> frozenset[str]:
+        """Values of the run's inputs marked redacted, for the stored-text and log scrubs only."""
+        context = self.redaction_inputs_for_run(workflow_run_id)
+        return context.redacted_values if context is not None else frozenset()
 
     def get_one_time_codes_for_run(self, workflow_run_id: str | None) -> set[str]:
         current_context = skyvern_context.current()

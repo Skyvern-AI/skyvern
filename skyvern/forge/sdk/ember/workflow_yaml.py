@@ -56,6 +56,8 @@ from skyvern.schemas.workflows import (
     LoginBlockYAML,
     WhileLoopBlockYAML,
     WorkflowCreateYAMLRequest,
+    WorkflowDefinitionYAML,
+    WorkflowParameterYAML,
 )
 from skyvern.utils.secret_headers import SECRET_HEADER_MASK, merge_masked_headers
 from skyvern.utils.yaml_loader import _YAML_NO_FOLD_WIDTH, NoDatesSafeLoader, dump_workflow_yaml, safe_load_no_dates
@@ -718,9 +720,7 @@ def redact_credentials_in_workflow_yaml(
     return workflow_yaml
 
 
-def _ember_definition_from_yaml(
-    workflow_yaml: str, workflow_id: str, *, bind_parameters: bool = True
-) -> tuple[WorkflowCreateYAMLRequest, WorkflowDefinition]:
+def _ember_yaml_request(workflow_yaml: str, *, bind_parameters: bool = True) -> WorkflowCreateYAMLRequest:
     # Single seam every copilot YAML->Workflow conversion passes through, so code
     # blocks get their plain-view steps regardless of which path produced the YAML
     # (the update_workflow tool derives them upstream; the inline REPLACE_WORKFLOW
@@ -730,10 +730,29 @@ def _ember_definition_from_yaml(
     # from parameter_keys gets no value at runtime and dies on NameError mid-login.
     if bind_parameters:
         workflow_yaml = bind_referenced_parameters_in_yaml(workflow_yaml)
-    workflow_yaml_request = _normalize_ember_yaml(workflow_yaml)
+    return _normalize_ember_yaml(workflow_yaml)
+
+
+def _ember_definition_from_yaml(
+    workflow_yaml: str,
+    workflow_id: str,
+    *,
+    bind_parameters: bool = True,
+    previous_definition: WorkflowDefinition | None = None,
+) -> tuple[WorkflowCreateYAMLRequest, WorkflowDefinition]:
+    """``previous_definition`` supplies the sensitivity of every input the YAML lists without one."""
+    workflow_yaml_request = _ember_yaml_request(workflow_yaml, bind_parameters=bind_parameters)
     return workflow_yaml_request, convert_workflow_definition(
         workflow_definition_yaml=workflow_yaml_request.workflow_definition,
         workflow_id=workflow_id,
+        previous_definition=previous_definition,
+    )
+
+
+def omits_input_sensitivity(definition: WorkflowDefinitionYAML) -> bool:
+    return any(
+        isinstance(parameter, WorkflowParameterYAML) and parameter.sensitivity is None
+        for parameter in definition.parameters
     )
 
 
@@ -744,7 +763,7 @@ def ember_round_trip_definition(definition: WorkflowDefinition, *, workflow_id: 
     # letting validation derive the version again round-trips them.
     workflow_definition.pop("version", None)
     workflow_yaml = yaml.safe_dump({"title": "", "workflow_definition": workflow_definition}, sort_keys=False)
-    return _ember_definition_from_yaml(workflow_yaml, workflow_id)[1]
+    return _ember_definition_from_yaml(workflow_yaml, workflow_id, previous_definition=definition)[1]
 
 
 # The editor writes '' for every unset optional text field, and the upload block reads each one by truthiness or
@@ -787,7 +806,7 @@ async def _process_workflow_yaml(
     private_workflow_settings: dict[str, Any] | None = None,
     prefer_live_title: bool = False,
 ) -> Workflow:
-    workflow_yaml_request, updated_workflow_definition = _ember_definition_from_yaml(workflow_yaml, workflow_id)
+    workflow_yaml_request = _ember_yaml_request(workflow_yaml)
 
     enable_self_healing = workflow_yaml_request.enable_self_healing
     if enable_self_healing is None:
@@ -830,6 +849,15 @@ async def _process_workflow_yaml(
             except WorkflowNotFound:
                 saved_rows.append(None)
         return saved_rows[0]
+
+    previous_workflow = settings_fallback_workflow
+    if previous_workflow is None and omits_input_sensitivity(workflow_yaml_request.workflow_definition):
+        previous_workflow = await saved_workflow()
+    updated_workflow_definition = convert_workflow_definition(
+        workflow_definition_yaml=workflow_yaml_request.workflow_definition,
+        workflow_id=workflow_id,
+        previous_definition=previous_workflow.workflow_definition if previous_workflow is not None else None,
+    )
 
     current_workflow = settings_fallback_workflow
     if definition_has_inline_secret_fields(workflow_yaml_request.workflow_definition):

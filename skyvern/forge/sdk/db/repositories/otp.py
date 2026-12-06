@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from hashlib import sha256
 
+import structlog
 from sqlalchemy import and_, asc, case, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -18,7 +19,8 @@ from skyvern.forge.sdk.db.models import (
     TOTPCodeModel,
     WorkflowRunModel,
 )
-from skyvern.forge.sdk.encrypt.totp_fields import encrypt_totp_field, totp_code_digest
+from skyvern.forge.sdk.encrypt.base import TokenDecryptionError
+from skyvern.forge.sdk.encrypt.totp_fields import encrypt_totp_field, stored_totp_fields, totp_code_digest
 from skyvern.forge.sdk.schemas.totp_codes import (
     OTPType,
     RawTOTPCode,
@@ -29,6 +31,7 @@ from skyvern.forge.sdk.schemas.totp_codes import (
 from skyvern.utils.email_validation import SAFE_EMAIL_ADDRESS_PATTERN, normalize_email_address
 from skyvern.utils.phone_validation import looks_like_phone_identifier, phone_identifier_candidates
 
+LOG = structlog.get_logger()
 _EXTERNAL_MESSAGE_DEDUPE_INDEX = "uq_totp_codes_org_external_message_id"
 _STRICT_CODE_DEDUPE_INDEX = "uq_totp_codes_strict_code"
 _STRICT_WEBHOOK_CODE_DEDUPE_INDEX = "uq_totp_codes_strict_webhook_code"
@@ -291,8 +294,7 @@ class OTPRepository(BaseRepository):
             row = TOTPCodeModel(
                 organization_id=organization_id,
                 totp_identifier=None,
-                content=content,
-                code=code,
+                **await stored_totp_fields(code, content),
                 code_digest=totp_code_digest(organization_id, code),
                 task_id=task_id,
                 workflow_run_id=workflow_run_id,
@@ -478,11 +480,8 @@ class OTPRepository(BaseRepository):
         otp_type: OTPType | None = None,
         workflow_run_id: str | None = None,
         totp_identifier: str | None = None,
-    ) -> list[TOTPCode]:
-        """
-        Return recent otp codes for an organization ordered by newest first with optional
-        workflow_run_id filtering.
-        """
+    ) -> tuple[list[TOTPCode], int]:
+        """Newest codes first, with the number of rows read; a marked row that does not decrypt is logged and left out."""
         async with self.Session() as session:
             query = (
                 select(TOTPCodeModel)
@@ -504,8 +503,18 @@ class OTPRepository(BaseRepository):
                 query = query.filter(_identifier_filter(totp_identifier))
             query = query.order_by(TOTPCodeModel.created_at.desc(), TOTPCodeModel.totp_code_id.desc())
             query = query.offset(offset).limit(limit)
-            totp_codes = (await session.scalars(query)).all()
-            return [await totp_code_from_row(totp_code) for totp_code in totp_codes]
+            rows = (await session.scalars(query)).all()
+        codes: list[TOTPCode] = []
+        for row in rows:
+            try:
+                codes.append(await totp_code_from_row(row))
+            except TokenDecryptionError:
+                LOG.warning(
+                    "Skipping a one-time code that does not decrypt",
+                    totp_code_id=row.totp_code_id,
+                    organization_id=organization_id,
+                )
+        return codes, len(rows)
 
     @db_operation("count_otp_codes_since")
     async def count_otp_codes_since(
@@ -551,8 +560,7 @@ class OTPRepository(BaseRepository):
             new_totp_code = TOTPCodeModel(
                 organization_id=organization_id,
                 totp_identifier=stored_identifier,
-                content=content,
-                code=code,
+                **await stored_totp_fields(code, content),
                 code_digest=totp_code_digest(organization_id, code),
                 # These columns are FKs: a blank string from an API caller is "not set",
                 # but only NULL satisfies the constraint.
@@ -607,8 +615,7 @@ class OTPRepository(BaseRepository):
             row = TOTPCodeModel(
                 organization_id=organization_id,
                 totp_identifier=stored_identifier,
-                content=content,
-                code=code,
+                **await stored_totp_fields(code, content),
                 code_digest=totp_code_digest(organization_id, code),
                 task_id=task_id or None,
                 workflow_id=workflow_id or None,
@@ -655,8 +662,7 @@ class OTPRepository(BaseRepository):
             row = TOTPCodeModel(
                 organization_id=organization_id,
                 totp_identifier=stored_identifier,
-                content=content,
-                code=None,
+                **await stored_totp_fields(None, content),
                 otp_type=None,
                 parse_status=_STRICT_RAW_STATUS if otp_request_id is not None else "raw",
                 task_id=task_id or None,
@@ -704,8 +710,7 @@ class OTPRepository(BaseRepository):
             row = TOTPCodeModel(
                 organization_id=organization_id,
                 totp_identifier=stored_identifier,
-                content=content,
-                code=None,
+                **await stored_totp_fields(None, content),
                 otp_type=None,
                 parse_status=_STRICT_RAW_STATUS if otp_request_id is not None else "raw",
                 task_id=task_id or None,

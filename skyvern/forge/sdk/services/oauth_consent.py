@@ -18,6 +18,7 @@ from skyvern.config import settings
 # Callers with no resolvable user (raw API key, no UI session) share this binding; they
 # already hold org-wide credentials, so there is no narrower identity to bind them to.
 _UNIDENTIFIED_INITIATOR = "\x00unidentified"
+RECONNECT_STATE_PREFIX = "reconnect."
 
 
 def generate_consent_state() -> str:

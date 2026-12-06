@@ -3879,6 +3879,7 @@ def render_template(template: str, data: dict[str, Any] | None = None) -> str:
     context = skyvern_context.current()
     run_secrets: dict[str, Any] | None = None
     excluded_secret_ids: set[str] | None = None
+    login_identifier_secret_ids: set[str] = set()
     if context:
         template_data.update(context.script_run_parameters)
         if context.workflow_run_id:
@@ -3889,6 +3890,7 @@ def render_template(template: str, data: dict[str, Any] | None = None) -> str:
                 return template_data[template]
             run_secrets = workflow_run_context.secrets
             excluded_secret_ids = workflow_run_context.agent_unmasked_platform_secret_ids()
+            login_identifier_secret_ids = workflow_run_context.login_identifier_secret_ids
         # Inject for_loop / while_loop metadata (current_value, current_index, current_item) so
         # that cached function bodies inside script loops can resolve {{ current_value }}
         # in page.goto() and other template-rendered calls. while_loop only sets current_index.
@@ -3899,7 +3901,13 @@ def render_template(template: str, data: dict[str, Any] | None = None) -> str:
     rendered = jinja_template.render(template_data)
     if run_secrets is not None:
         register_secret_derived_output(
-            run_secrets, jinja_template, template, template_data, rendered, excluded_secret_ids=excluded_secret_ids
+            run_secrets,
+            jinja_template,
+            template,
+            template_data,
+            rendered,
+            excluded_secret_ids=excluded_secret_ids,
+            login_identifier_secret_ids=login_identifier_secret_ids,
         )
     return rendered
 
@@ -4113,16 +4121,18 @@ async def upload_file(
     _raise_if_browser_connection_lost(upload_result)
 
 
-async def _send_email_via_gmail(block_validation_output: BlockValidationOutput, credential_id: str | None) -> None:
+async def _send_email_via_connected_account(
+    block_validation_output: BlockValidationOutput, credential_id: str | None, transport: EmailTransport
+) -> None:
     # The message comes from the workflow definition, never from the generated call, so recipients, subject
     # and body stay out of the cached script and the logs that print it.
     definition = _find_block_definition(
         block_validation_output.workflow.workflow_definition.blocks, block_validation_output.label
     )
-    if not isinstance(definition, SendEmailBlock) or definition.transport != EmailTransport.GMAIL:
-        raise Exception("No Gmail send_email block with this label exists in the workflow")
+    if not isinstance(definition, SendEmailBlock) or definition.transport != transport:
+        raise Exception("No matching connected-account send_email block exists in the workflow")
     if (credential_id or "") != (definition.credential_id or ""):
-        raise Exception("The cached script names a different Gmail connection than the workflow block")
+        raise Exception("The cached script names a different connection than the workflow block")
     context = block_validation_output.context
     loop_metadata = context.loop_metadata or {}
     current_value = loop_metadata.get("current_value")
@@ -4142,7 +4152,7 @@ async def _send_email_via_gmail(block_validation_output: BlockValidationOutput, 
     )
     _raise_if_browser_connection_lost(result)
     if not result.success and not send_email_block.continue_on_failure:
-        raise Exception(result.failure_reason or "Gmail send failed")
+        raise Exception(result.failure_reason or "Connected-account send failed")
 
 
 async def send_email(
@@ -4162,15 +4172,18 @@ async def send_email(
     credential_id: str | None = None,
 ) -> None:
     block_validation_output = await _validate_and_get_output_parameter(label, parameters)
-    if transport == EmailTransport.GMAIL:
-        await _send_email_via_gmail(block_validation_output, credential_id)
+    if transport in (EmailTransport.GMAIL, EmailTransport.OUTLOOK):
+        await _send_email_via_connected_account(block_validation_output, credential_id, transport)
         return
     definition = _find_block_definition(
         block_validation_output.workflow.workflow_definition.blocks, block_validation_output.label
     )
-    if isinstance(definition, SendEmailBlock) and definition.transport == EmailTransport.GMAIL:
-        # A script cached before the block switched to Gmail must not send its old message over SMTP.
-        raise Exception("The cached script predates this block's Gmail transport")
+    if isinstance(definition, SendEmailBlock) and definition.transport in (
+        EmailTransport.GMAIL,
+        EmailTransport.OUTLOOK,
+    ):
+        # A stale script must not send a connected-account message over SMTP.
+        raise Exception("The cached script predates this block's connected email transport")
     sender = _render_template_with_label(sender, label)
     recipients = recipients or []
     if isinstance(recipients, str):

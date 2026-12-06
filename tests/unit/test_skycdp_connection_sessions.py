@@ -12,9 +12,10 @@ import asyncio
 import base64
 import signal
 import sys
-from collections.abc import Iterator
+from collections.abc import Awaitable, Iterable, Iterator
 from contextlib import contextmanager
 from types import FrameType, SimpleNamespace
+from typing import TypeVar
 
 import pytest
 
@@ -24,9 +25,35 @@ from skyvern.webeye.skycdp.facade.browser import Browser, BrowserContext, CdpSes
 from skyvern.webeye.skycdp.facade.page import Page
 from skyvern.webeye.skycdp.transport import CdpTransport
 from tests.unit.scoped_asyncio import ScopedAsyncio
-from tests.unit.test_skycdp_transport import FakeSocket
+from tests.unit.test_skycdp_transport import SETTLE_TURNS, FakeSocket
 
 pytestmark = pytest.mark.asyncio
+
+T = TypeVar("T")
+
+
+async def _wait(
+    awaitables: Iterable[Awaitable[object]],
+) -> tuple[set[asyncio.Future[object]], set[asyncio.Future[object]]]:
+    tasks: set[asyncio.Future[object]] = {asyncio.ensure_future(awaitable) for awaitable in awaitables}
+    waiting = asyncio.ensure_future(asyncio.wait(tasks))
+    for _ in range(SETTLE_TURNS):
+        if waiting.done():
+            return waiting.result()
+        await asyncio.sleep(0)
+    waiting.cancel()
+    done = {task for task in tasks if task.done()}
+    return done, tasks - done
+
+
+async def _settled(awaitable: Awaitable[T]) -> T:
+    task = asyncio.ensure_future(awaitable)
+    done, _ = await _wait([task])
+    if not done:
+        task.cancel()
+        await _wait([task])
+        raise AssertionError(f"{task!r} did not settle within {SETTLE_TURNS} event-loop turns")
+    return task.result()
 
 
 def eager_completed_gather(*tasks, return_exceptions=False):
@@ -218,30 +245,30 @@ async def _case_public_unroute_drains_only_its_own_cohort(
     waiting = asyncio.create_task(disabled.wait())
     try:
         pause("first", "api")
-        await asyncio.wait_for(entered.wait(), 1)
+        await _settled(entered.wait())
         if handler_origin:
             release_handler.set()
-            await asyncio.wait_for(removed.wait(), 1)
+            await _settled(removed.wait())
         else:
             await routes.unroute("**/api")
         if replace:
             await routes.route("**/api", replacement)
             pause("replacement", "api")
-            await asyncio.wait_for(new_entered.wait(), 1)
+            await _settled(new_entered.wait())
             await routes.unroute("**/api")
         pause("late", "unmatched")
-        await asyncio.wait_for(late_entered.wait(), 1)
+        await _settled(late_entered.wait())
         release_handler.set()
-        await asyncio.wait_for(first_sending.wait(), 1)
+        await _settled(first_sending.wait())
         assert not disabled.is_set(), "Fetch.disable preceded the original handler's terminal ACK"
         release_ack.set()
-        await asyncio.wait_for(first_ack.wait(), 1)
+        await _settled(first_ack.wait())
         if replace:
-            done, _ = await asyncio.wait([waiting], timeout=0.02)
+            done, _ = await _wait([waiting])
             assert not done, "Obsolete retirement disabled the replacement's active handler"
             release_new.set()
         asyncio.get_running_loop().call_soon(heartbeat.set)
-        done, _ = await asyncio.wait([waiting], timeout=1)
+        done, _ = await _wait([waiting])
         assert done, "Later default continuations extended the completed removal cohort"
         assert heartbeat.is_set() and not owner._tasks["late"].done()
         assert commands.index(("Fetch.fulfillRequest", "first")) < commands.index(("Fetch.disable", None))
@@ -318,9 +345,9 @@ async def _case_concurrent_handlers_can_close_the_same_page(
                     "params": {"requestId": request_id, "request": {"url": "https://fixture.test/blocked"}},
                 }
             )
-        await asyncio.wait_for(closed.wait(), 1)
+        await _settled(closed.wait())
         if owner._tasks:
-            _, unfinished = await asyncio.wait(list(owner._tasks.values()), timeout=1)
+            _, unfinished = await _wait(list(owner._tasks.values()))
             assert not unfinished
         assert entered == 2 and page.is_closed()
         assert sum(frame["method"] == "Target.closeTarget" for frame in socket.sent) == (signal != "disconnect")
@@ -346,7 +373,7 @@ async def _case_concurrent_handlers_can_close_the_same_page(
         for task in pending:
             task.cancel()
         if pending:
-            _, unfinished = await asyncio.wait(pending, timeout=1)
+            _, unfinished = await _wait(pending)
             assert not unfinished
         stop.cancel()
         responder.cancel()
@@ -395,11 +422,11 @@ async def _case_external_close_drains_a_handler_rejoining_the_same_close(
                 "params": {"requestId": "guarded", "request": {"url": "https://fixture.invalid/guarded"}},
             }
         )
-        await asyncio.wait_for(entered.wait(), 1)
+        await _settled(entered.wait())
         dispatcher = owner._tasks["guarded"]
         closing = asyncio.create_task(close())
         if registration is not None:
-            await asyncio.wait_for(draining.wait(), 1)
+            await _settled(draining.wait())
             if registration == "locked":
                 installer = asyncio.create_task(context.route("**/independent", handler))
                 for _ in range(100):
@@ -408,11 +435,11 @@ async def _case_external_close_drains_a_handler_rejoining_the_same_close(
                     await asyncio.sleep(0)
                 assert context._route_lock.locked()
             release_registration.set()
-        _, unfinished = await asyncio.wait({closing}, timeout=1)
+        _, unfinished = await _wait({closing})
         assert not unfinished, "External close is waiting for the handler rejoining that same close"
         await closing
         if installer is not None:
-            await asyncio.wait_for(installer, 1)
+            await _settled(installer)
         assert dispatcher.cancelled() and dispatcher.cancelling() == 1
         assert page not in context.pages and page.is_closed()
         assert sum(frame["method"] == "Target.closeTarget" for frame in socket.sent) == 1
@@ -431,7 +458,7 @@ async def _case_external_close_drains_a_handler_rejoining_the_same_close(
                 task.cancel()
         await connection.close()
         if pending:
-            _, unfinished = await asyncio.wait(pending, timeout=1)
+            _, unfinished = await _wait(pending)
             assert not unfinished
         stop.cancel()
         responder.cancel()
@@ -481,7 +508,7 @@ async def _case_rejected_context_close_preserves_routing_and_can_be_retried(monk
         joining = await join_close()
         assert not joining.done(), "A concurrent caller returned before the close attempt completed"
         socket.push({"id": frame["id"], "error": {"code": -32602, "message": "Invalid parameters"}})
-        results = await asyncio.wait_for(asyncio.gather(closing, joining, return_exceptions=True), 1)
+        results = await _settled(asyncio.gather(closing, joining, return_exceptions=True))
         assert all(isinstance(result, CdpProtocolError) for result in results)
         assert results[0] is results[1]
         assert page in context.pages
@@ -510,7 +537,7 @@ async def _case_rejected_context_close_preserves_routing_and_can_be_retried(monk
             assert socket.sent[-1]["method"] == "Target.disposeBrowserContext"
             assert not retry.done() and not joining_retry.done()
             socket.push({"id": socket.sent[-1]["id"], "result": {}})
-        await asyncio.wait_for(asyncio.gather(retry, joining_retry), 1)
+        await _settled(asyncio.gather(retry, joining_retry))
         assert page not in context.pages
         assert page.is_closed()
         assert context._closed
@@ -518,7 +545,7 @@ async def _case_rejected_context_close_preserves_routing_and_can_be_retried(monk
     finally:
         await connection.close()
         if callers:
-            _, unfinished = await asyncio.wait(callers, timeout=1)
+            _, unfinished = await _wait(callers)
             for task in unfinished:
                 task.cancel()
             await asyncio.gather(*callers, return_exceptions=True)
@@ -558,7 +585,7 @@ async def _case_old_page_close_waiter_cannot_clear_an_in_progress_retry(
         await socket.wait_for_sent(before + 2)
         retry_command = socket.sent[-1]
         assert retry_command["method"] == "Target.closeTarget"
-        old_result = (await asyncio.wait_for(asyncio.gather(old_waiter, return_exceptions=True), 1))[0]
+        old_result = (await _settled(asyncio.gather(old_waiter, return_exceptions=True)))[0]
         assert isinstance(old_result, asyncio.CancelledError if cancel_old_waiter else CdpProtocolError)
 
         joining_retry = asyncio.create_task(page.close())
@@ -573,7 +600,7 @@ async def _case_old_page_close_waiter_cannot_clear_an_in_progress_retry(
             else {"result": {"success": True}}
         )
         socket.push({"id": retry_command["id"], **reply})
-        results = await asyncio.wait_for(asyncio.gather(retrying, joining_retry, return_exceptions=True), 1)
+        results = await _settled(asyncio.gather(retrying, joining_retry, return_exceptions=True))
         if retry_rejected:
             assert all(isinstance(result, CdpProtocolError) for result in results)
             assert results[0] is results[1]
@@ -589,7 +616,7 @@ async def _case_old_page_close_waiter_cannot_clear_an_in_progress_retry(
             if not caller.done():
                 caller.cancel()
         if callers:
-            _, unfinished = await asyncio.wait(callers, timeout=1)
+            _, unfinished = await _wait(callers)
             await asyncio.gather(*callers, return_exceptions=True)
             assert not unfinished
 
@@ -608,8 +635,8 @@ async def _case_cancelling_a_context_close_waiter_preserves_the_shared_cleanup(m
         joining = asyncio.create_task(context.close())
         socket.push({"id": frame["id"], "result": {"success": True}})
         with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(closing, 1)
-        await asyncio.wait_for(joining, 1)
+            await _settled(closing)
+        await _settled(joining)
         assert page.is_closed() and not context.pages and context._closed
         assert sum(frame["method"] == "Target.closeTarget" for frame in socket.sent) == 1
     finally:
@@ -684,7 +711,7 @@ async def _case_context_route_failure_rolls_back_and_retry_guards_all_live_pages
     try:
         if concurrent:
             installers.append(asyncio.create_task(context.route("**/guarded", handler)))
-            await asyncio.wait_for(enabling.wait(), 1)
+            await _settled(enabling.wait())
             installers.append(asyncio.create_task(context.route("**/guarded", newer)))
             await asyncio.sleep(0)
             frame = held[0]
@@ -700,7 +727,7 @@ async def _case_context_route_failure_rolls_back_and_retry_guards_all_live_pages
                 }
             )
             if recovery is not None:
-                await asyncio.wait_for(retrying.wait(), 1)
+                await _settled(retrying.wait())
                 assert failed.is_closed() and close_held
                 closing = failed._close_task
                 frame = close_held[0]
@@ -716,7 +743,7 @@ async def _case_context_route_failure_rolls_back_and_retry_guards_all_live_pages
                 )
                 closed = await asyncio.gather(closing, return_exceptions=True)
                 assert isinstance(closed[0], CdpProtocolError) if recovery == "rejected" else closed == [None]
-            outcomes = await asyncio.wait_for(asyncio.gather(*installers, return_exceptions=True), 1)
+            outcomes = await _settled(asyncio.gather(*installers, return_exceptions=True))
             if recovery is not None:
                 await context.route("**/guarded", newer)
                 assert (failed in context.pages) == (recovery == "rejected")
@@ -803,21 +830,21 @@ async def _case_owned_context_teardown_joins_a_page_close_from_inherited_dispatc
                 "params": {"requestId": "guarded", "request": {"url": "https://fixture.invalid/guarded"}},
             }
         )
-        await asyncio.wait_for(first_close.wait(), 1)
+        await _settled(first_close.wait())
         dispatcher = owner._tasks["guarded"]
         joining = asyncio.create_task(context.close())
         callers.append(joining)
         if interference:
             callers.append(asyncio.create_task(guarded.close()))
-            await asyncio.wait_for(abort.wait(), 1)
+            await _settled(abort.wait())
         socket.push({"id": held["first"]["id"], "result": {"success": True}})
         if interference:
-            done, _ = await asyncio.wait([joining], timeout=0.02)
+            done, _ = await _wait([joining])
             assert not done, "An uncancelled context joiner inherited the draining dispatch rejection"
             socket.push({"id": held["abort"]["id"], "result": {}})
-        await asyncio.wait_for(asyncio.gather(*callers), 1)
+        await _settled(asyncio.gather(*callers))
         if not interference:
-            await asyncio.wait_for(abort.wait(), 1)
+            await _settled(abort.wait())
             socket.push({"id": held["abort"]["id"], "result": {}})
         await asyncio.gather(dispatcher, return_exceptions=True)
         assert context._closed and not context.pages
@@ -836,7 +863,9 @@ async def _case_owned_context_teardown_joins_a_page_close_from_inherited_dispatc
         for task in pending:
             if not task.done():
                 task.cancel()
-        await asyncio.gather(*pending, return_exceptions=True)
+        _, unfinished = await _wait(pending)
+        await asyncio.gather(*(pending - unfinished), return_exceptions=True)
+        assert not unfinished
         stop.cancel()
         responder.cancel()
         await asyncio.gather(responder, return_exceptions=True)
@@ -881,7 +910,7 @@ async def _case_rejected_target_close_retains_failed_drain_and_target_only_retry
                 "params": {"requestId": "guarded", "request": {"url": "https://fixture.invalid/guarded"}},
             }
         )
-        await asyncio.wait_for(entered.wait(), 1)
+        await _settled(entered.wait())
         with pytest.raises(CdpProtocolError):
             await page.close()
         if settlement == "accepted":
@@ -958,7 +987,14 @@ async def _connection_with_primary_page() -> tuple[CdpConnection, FakeSocket, Cd
     connection = CdpConnection(transport)
 
     announced: list[CdpSession] = []
-    connection.on_page_session(announced.append)
+    prepared = asyncio.get_running_loop().create_future()
+
+    def announce(session: CdpSession) -> None:
+        announced.append(session)
+        if not prepared.done():
+            prepared.set_result(None)
+
+    connection.on_page_session(announce)
 
     started = asyncio.ensure_future(connection.start())
     responder = ChromeLikeResponder(socket, next_session_id="unused")
@@ -974,9 +1010,8 @@ async def _connection_with_primary_page() -> tuple[CdpConnection, FakeSocket, Cd
             },
         }
     )
-    settle = asyncio.ensure_future(asyncio.sleep(0.05))
-    await ChromeLikeResponder(socket, next_session_id="unused").run_until(settle)
-    await settle
+    # A page is announced only after its domain setup is answered.
+    await _settled(ChromeLikeResponder(socket, next_session_id="unused").run_until(prepared))
 
     primary = connection.sessions["S-primary"]
     return connection, socket, primary, announced

@@ -61,6 +61,7 @@ from skyvern.forge.sdk.ember.tools import run_execution as run_execution_module
 from skyvern.forge.sdk.ember.tools import (
     update_and_run_blocks_tool,
 )
+from skyvern.forge.sdk.ember.tools.workflow_update import _invalidate_test_evidence_on_edit
 from skyvern.forge.sdk.ember.workflow_yaml import stored_block_code
 from skyvern.utils.secret_scrub import clear_session_scrub_values
 from skyvern.webeye.browser_errors import BrowserCdpConnectionError
@@ -286,6 +287,8 @@ async def test_a_debug_cell_that_cannot_reach_its_browser_states_the_last_run_br
     ctx.browser_session_id = "pbs_debug"
     ctx.last_run_blocks_browser_session_id = "pbs_run"
     ctx.last_run_blocks_workflow_run_id = "wr_1"
+    ctx.last_run_browser_workflow_run_id = "wr_1"
+    _invalidate_test_evidence_on_edit(ctx, None, None)
 
     result = await browser_code_module.run_browser_code(ctx, "1")
 
@@ -317,6 +320,7 @@ async def test_a_cell_whose_browser_cannot_be_entered_returns_the_acquisition_fa
     ctx.browser_session_id = "pbs_debug"
     ctx.last_run_blocks_browser_session_id = run_session_id
     ctx.last_run_blocks_workflow_run_id = "wr_1"
+    ctx.last_run_browser_workflow_run_id = "wr_1"
 
     result = await browser_code_module.run_browser_code(ctx, "1")
 
@@ -738,13 +742,17 @@ async def test_a_cell_targeted_at_the_last_run_acts_in_that_runs_browser(monkeyp
     unavailable = await browser_code_module.run_browser_code(ctx, "1", target="last_run")
 
     ctx.last_run_blocks_workflow_run_id = "wr_1"
+    ctx.last_run_browser_workflow_run_id = "wr_1"
     ctx.last_run_blocks_browser_session_id = "pbs_run"
+    _invalidate_test_evidence_on_edit(ctx, None, None)
     on_run = await browser_code_module.run_browser_code(ctx, "1", target="last_run")
     on_chat = await browser_code_module.run_browser_code(ctx, "1")
 
     assert unavailable["ok"] is False
     assert "No test run has recorded a browser session" in unavailable["error"]
     assert on_run["ok"] is True and on_run["browser_target"] == "last_run"
+    source = browser_code_module.resolve_executed_browser_code_source(ctx, on_run["executed_source_reference"])
+    assert source.status == "valid"
     assert on_chat["ok"] is True and on_chat["browser_target"] == "debug"
     assert looked_up == ["pbs_run", "pbs_chat"]
     assert opened_for == ["pbs_run", "pbs_chat"]
@@ -786,6 +794,7 @@ async def test_a_debug_reestablishment_does_not_rebind_a_cell_pinned_to_the_last
     ctx = make_ember_context()
     ctx.browser_session_id = "pbs_chat"
     ctx.last_run_blocks_workflow_run_id = "wr_1"
+    ctx.last_run_browser_workflow_run_id = "wr_1"
     ctx.last_run_blocks_browser_session_id = "pbs_run"
 
     await browser_code_module.run_browser_code(ctx, "1", target="last_run")
@@ -1700,6 +1709,7 @@ def test_a_last_run_cell_reference_follows_that_run_not_the_chat_browser() -> No
     ctx.browser_session_id = "pbs_debug"
     ctx.browser_session_continuity_generation = 2
     ctx.last_run_blocks_workflow_run_id = "wr_failed"
+    ctx.last_run_browser_workflow_run_id = "wr_failed"
     ctx.last_run_blocks_browser_session_id = "pbs_run"
     reference = browser_code_module.retain_executed_browser_code_source(
         ctx,
@@ -1711,8 +1721,11 @@ def test_a_last_run_cell_reference_follows_that_run_not_the_chat_browser() -> No
     )
 
     assert browser_code_module.resolve_executed_browser_code_source(ctx, reference).status == "valid"
+    _invalidate_test_evidence_on_edit(ctx, None, None)
+    assert browser_code_module.resolve_executed_browser_code_source(ctx, reference).status == "valid"
 
     ctx.last_run_blocks_workflow_run_id = "wr_newer"
+    ctx.last_run_browser_workflow_run_id = "wr_newer"
     ctx.last_run_blocks_browser_session_id = "pbs_newer"
     assert browser_code_module.resolve_executed_browser_code_source(ctx, reference).status == "wrong_session"
 
@@ -1882,6 +1895,7 @@ async def test_a_last_run_browser_code_call_reads_the_run_browser(monkeypatch: p
     ctx = make_ember_context()
     ctx.browser_session_id = "pbs_chat"
     ctx.last_run_blocks_workflow_run_id = "wr_1"
+    ctx.last_run_browser_workflow_run_id = "wr_1"
     ctx.last_run_blocks_browser_session_id = "pbs_run"
     resolved = patch_browser_tabs(monkeypatch, FakeTabbedBrowserState(_titled_page("Orders")))
 

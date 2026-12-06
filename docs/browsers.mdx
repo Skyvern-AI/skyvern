@@ -129,6 +129,8 @@ Use a session when you need a browser right now. Use a profile when you want to 
 
     Wait for each run to finish (`wait_for_completion=True`) before starting the next one in the same session. Always close sessions in a `finally` block: an idle session keeps billing.
 
+    A close can return `504` while the session's cleanup, or the revocation of access to its browser, is still finishing. The session is still closing: send the close again until it returns `200`.
+
     `create_browser_session` takes:
 
     | Parameter | Values |
@@ -264,7 +266,7 @@ A profile is a snapshot of a browser's state. Start a session or a run from it a
     ```
     </CodeGroup>
 
-    The session uploads its state after it closes. Until the upload finishes, `create_browser_profile` returns `400` with "does not have a persisted profile archive"; retry for a few seconds. Any other `400` is final: the session wasn't set to save its state, or its state was already saved once. You can turn saving on for a live session with `update_browser_session(browser_session_id, generate_browser_profile=True)`.
+    The session uploads its state after it closes. Until the upload finishes, `create_browser_profile` returns `400` with "does not have a persisted profile archive"; retry for a few seconds. Any other `400` is final: the session wasn't set to save its state, or its state was already saved once. Set `generate_browser_profile=True` when you create the session. Sessions on an external browser provider fix it at creation, and `update_browser_session` returns `409` if you try to change it on a live one.
 
     A session used by runs of more than one agent can't be saved as one profile: `create_browser_profile` returns `409`. Several runs of the same agent are fine. Save the profile from one of those runs instead, with `workflow_run_id`.
 

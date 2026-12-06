@@ -10,6 +10,7 @@ import contextlib
 import dataclasses
 import hashlib
 import json
+import random
 import time
 import typing as t
 import uuid
@@ -27,6 +28,7 @@ from skyvern.forge import app
 from skyvern.forge.sdk.routes.routers import base_router, legacy_base_router
 from skyvern.forge.sdk.routes.streaming.auth import auth, require_client_id
 from skyvern.forge.sdk.routes.streaming.channels.vnc import STREAM_AUTHORIZATION_RECHECK_SECONDS
+from skyvern.forge.sdk.routes.streaming.payload_limits import MAX_CLIPBOARD_PASTE_BYTES
 from skyvern.forge.sdk.routes.streaming.screencast import (
     _resolve_working_page,
     release_browser_state,
@@ -35,6 +37,7 @@ from skyvern.forge.sdk.routes.streaming.screencast import (
 from skyvern.forge.sdk.schemas.persistent_browser_sessions import is_final_status
 from skyvern.forge.sdk.services.request_principal import RequestPrincipal, get_request_principal
 from skyvern.forge.sdk.streaming.registries import (
+    ChannelKey,
     add_cdp_input_channel,
     del_cdp_input_channel,
     stream_ref_dec,
@@ -60,6 +63,7 @@ _INPUT_KIND_LABELS = frozenset(
         "goBackEvent",
         "goForwardEvent",
         "reloadEvent",
+        "insertText",
     }
 )
 _LATENCY_BUCKETS_SECONDS = [0.001, 0.002, 0.005, 0.01, 0.02, 0.03, 0.045, 0.06, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0]
@@ -91,7 +95,7 @@ _MAX_URL_LEN = 2083
 ACTIVE_PAGE_INPUT_REFRESH_INTERVAL = 0.5
 _NAVIGATION_RESET_TIMEOUT_MS = 5_000
 _TARGET_CLOSED_ERROR_TYPES = frozenset({"TargetClosedError", "CdpTargetClosedError"})
-_PIPELINED_INPUT_KINDS = frozenset({"mouseEvent", "wheelEvent", "keyEvent"})
+_PIPELINED_INPUT_KINDS = frozenset({"mouseEvent", "wheelEvent", "keyEvent", "insertText"})
 _MAX_IN_FLIGHT_INPUT_DISPATCHES = 32
 _MAX_FILE_UPLOAD_BYTES = 30 * 1024 * 1024
 _MAX_CONSOLE_EXPRESSION_CHARS = 100_000
@@ -99,6 +103,7 @@ _MAX_CONSOLE_REQUEST_ID_CHARS = 64
 _MAX_CONSOLE_RESULT_CHARS = 64_000
 _CONSOLE_EVALUATE_TIMEOUT_MS = 30_000
 _CONSOLE_OBJECT_GROUP = "skyvern-console"
+_COPY_SELECTION_TIMEOUT_SECONDS = 5.0
 _CONSOLE_RATE_LIMIT_WINDOW_SECONDS = 10.0
 _CONSOLE_RATE_LIMIT_MAX_REQUESTS = 20
 
@@ -112,18 +117,21 @@ class CdpInputChannel:
     client_id: str
     organization_id: str
     websocket: WebSocket
+    run_or_session_id: str
     interactor: t.Literal["agent", "user"] = "agent"
     console_enabled: bool = False
     console_authorization: t.Callable[[], t.Awaitable[bool]] | None = None
     principal: RequestPrincipal | None = None
     console_busy: bool = False
     console_request_timestamps: collections.deque[float] = dataclasses.field(default_factory=collections.deque)
+    channel_key: ChannelKey = dataclasses.field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
+        self.channel_key = (self.organization_id, self.run_or_session_id, self.client_id)
         add_cdp_input_channel(self)
 
     async def close(self) -> None:
-        del_cdp_input_channel(self.client_id)
+        del_cdp_input_channel(self.channel_key)
 
 
 class ActivePageCdpInputSession:
@@ -326,6 +334,59 @@ def _validate_wheel_event(msg: dict) -> dict | None:
     }
 
 
+def _validate_insert_text(msg: dict) -> dict | None:
+    text = msg.get("text")
+    if not isinstance(text, str) or not text:
+        return None
+    try:
+        size = len(text.encode("utf-8"))
+    except UnicodeEncodeError:
+        # A lone surrogate (half of a split emoji) survives json.loads but not UTF-8.
+        return None
+    return {"text": text} if size <= MAX_CLIPBOARD_PASTE_BYTES else None
+
+
+async def _dispatch_copy_selection(
+    cdp_session: CDPSession, log_id_key: str, log_id_value: str, websocket: WebSocket
+) -> None:
+    reply: dict[str, object] = {"kind": "copied-text", "failed": True}
+    try:
+        result = await asyncio.wait_for(
+            cdp_session.send(
+                "Runtime.evaluate",
+                {"expression": "window.getSelection()?.toString() ?? ''", "returnByValue": True},
+            ),
+            timeout=_COPY_SELECTION_TIMEOUT_SECONDS,
+        )
+        text = result.get("result", {}).get("value")
+        if isinstance(text, str):
+            reply = {"kind": "copied-text", "text": text}
+        else:
+            LOG.warning(
+                "CDP input: selection read returned no text",
+                **{log_id_key: log_id_value},
+                has_exception=bool(result.get("exceptionDetails")),
+            )
+    except Exception:
+        LOG.warning("CDP input: failed to read selected text", **{log_id_key: log_id_value}, exc_info=True)
+    with contextlib.suppress(Exception):
+        await websocket.send_json(reply)
+
+
+_CLIPBOARD_FAILURE_REPLIES = {
+    "insertText": {"kind": "paste-failed"},
+    "copySelection": {"kind": "copied-text", "failed": True},
+}
+
+
+async def _reply_clipboard_dropped(websocket: WebSocket, kind: object) -> None:
+    # The client already showed the paste as sent, or is waiting on the copy.
+    reply = _CLIPBOARD_FAILURE_REPLIES.get(kind) if isinstance(kind, str) else None
+    if reply is not None:
+        with contextlib.suppress(Exception):
+            await websocket.send_json(reply)
+
+
 async def _close_ws_safely(websocket: WebSocket, code: int, reason: str = "") -> None:
     try:
         await websocket.close(code=code, reason=reason)
@@ -333,16 +394,31 @@ async def _close_ws_safely(websocket: WebSocket, code: int, reason: str = "") ->
         pass
 
 
+async def _stream_reauthorization_applies(principal: RequestPrincipal | None, organization_id: str) -> bool:
+    return await app.AGENT_FUNCTION.browser_session_stream_enforcement_monitor_required(
+        principal, organization_id
+    ) or await app.AGENT_FUNCTION.browser_session_stream_reauthorization_required(principal, organization_id)
+
+
 async def _reauthorize_stream_periodically(
     websocket: WebSocket,
     reauthorize: t.Callable[[], t.Awaitable[bool]],
     log_context: dict[str, str],
     should_reauthorize: t.Callable[[], t.Awaitable[bool]] | None = None,
+    interval: float | None = None,
 ) -> None:
     grace = 3 * STREAM_AUTHORIZATION_RECHECK_SECONDS
     failure_started_at: float | None = None
+    period = delay = STREAM_AUTHORIZATION_RECHECK_SECONDS
+    if interval is not None:
+        # The first check is staggered, so streams opened together are not all checked together.
+        period, delay = interval, random.uniform(0, interval)
     while True:
-        await asyncio.sleep(STREAM_AUTHORIZATION_RECHECK_SECONDS)
+        # Python 3.11 wait_for can swallow cancellation in a nested authorization lookup.
+        if (task := asyncio.current_task()) is not None and task.cancelling():
+            raise asyncio.CancelledError
+        await asyncio.sleep(delay)
+        delay = period
         if should_reauthorize is not None:
             try:
                 required = await should_reauthorize()
@@ -358,7 +434,7 @@ async def _reauthorize_stream_periodically(
         attempt_started_at = time.monotonic()
         timeout = grace if failure_started_at is None else max(0.001, grace - (attempt_started_at - failure_started_at))
         try:
-            # Not wait_for: on Python 3.11 it drops a cancel that lands as the check ends, so the loop never stops.
+            # Avoid another wait_for that could swallow cancellation on Python 3.11.
             async with asyncio.timeout(timeout):
                 authorized = await reauthorize()
         except asyncio.CancelledError:
@@ -373,6 +449,8 @@ async def _reauthorize_stream_periodically(
             if time.monotonic() - failure_started_at >= grace:
                 await _close_ws_safely(websocket, 4403, "browser-session-access-denied")
                 return
+            # Failed lookups are never retried more slowly than this, or a longer interval would outrun the grace.
+            delay = min(period, STREAM_AUTHORIZATION_RECHECK_SECONDS)
             continue
         if not authorized:
             await _close_ws_safely(websocket, 4403, "browser-session-access-denied")
@@ -384,6 +462,7 @@ _EVENT_DISPATCH_MAP: dict[str, tuple[t.Callable[[dict], dict | None], str]] = {
     "mouseEvent": (_validate_mouse_event, "Input.dispatchMouseEvent"),
     "keyEvent": (_validate_key_event, "Input.dispatchKeyEvent"),
     "wheelEvent": (_validate_wheel_event, "Input.dispatchMouseEvent"),
+    "insertText": (_validate_insert_text, "Input.insertText"),
 }
 
 
@@ -786,6 +865,7 @@ async def _run_input_loop(
     no_active_page_log_count = 0
     dispatch_semaphore = asyncio.Semaphore(_MAX_IN_FLIGHT_INPUT_DISPATCHES)
     dispatch_tasks: set[asyncio.Task[None]] = set()
+    copy_task: asyncio.Task[None] | None = None
     dispatch_failure_close_started = False
     control_holder = uuid.uuid4().hex
 
@@ -813,6 +893,12 @@ async def _run_input_loop(
                     kind=kind,
                     error_type=type(error).__name__,
                 )
+                await _reply_clipboard_dropped(websocket, kind)
+                return
+            if kind == "insertText":
+                # One bad paste must not end the user's control session.
+                LOG.warning("CDP input: failed to paste text", **{log_id_key: log_id_value}, exc_info=True)
+                await _reply_clipboard_dropped(websocket, kind)
                 return
             LOG.warning(
                 "CDP input: failed to dispatch event; closing input channel",
@@ -926,6 +1012,7 @@ async def _run_input_loop(
                         kind=kind,
                     )
                     dropped_log_count += 1
+                await _reply_clipboard_dropped(websocket, kind)
                 continue
 
             try:
@@ -944,11 +1031,24 @@ async def _run_input_loop(
                 if no_active_page_log_count < 5:
                     LOG.info("CDP input: no active page; event skipped", **{log_id_key: log_id_value}, kind=kind)
                     no_active_page_log_count += 1
+                await _reply_clipboard_dropped(websocket, kind)
+                continue
+
+            # Off the receive loop: a page with a busy main thread must not stall the input that follows.
+            if kind == "copySelection":
+                # One read at a time; the pending one still answers.
+                if copy_task is None or copy_task.done():
+                    copy_task = asyncio.create_task(
+                        _dispatch_copy_selection(cdp_session, log_id_key, log_id_value, websocket)
+                    )
+                    dispatch_tasks.add(copy_task)
+                    copy_task.add_done_callback(dispatch_tasks.discard)
                 continue
 
             if kind in _PIPELINED_INPUT_KINDS:
                 dispatch = _validate_cdp_dispatch(kind, msg, log_id_key, log_id_value)
                 if dispatch is None:
+                    await _reply_clipboard_dropped(websocket, kind)
                     continue
                 cdp_method, validated = dispatch
                 await dispatch_semaphore.acquire()
@@ -1039,6 +1139,7 @@ async def cdp_input_stream(
         client_id=client_id,
         organization_id=organization_id,
         websocket=websocket,
+        run_or_session_id=workflow_run_id,
         principal=principal,
     )
 
@@ -1165,7 +1266,7 @@ async def cdp_input_stream(
             await websocket.close(code=4410, reason="no_working_page")
             return
         LOG.info("CDP input channel ready", workflow_run_id=workflow_run_id, client_id=client_id)
-        await websocket.send_json({"kind": "ready"})
+        await websocket.send_json({"kind": "ready", "clipboard": True})
 
         await _configure_console_channel(
             channel,
@@ -1258,6 +1359,7 @@ async def cdp_input_browser_session_stream(
         client_id=client_id,
         organization_id=organization_id,
         websocket=websocket,
+        run_or_session_id=browser_session_id,
         principal=principal,
     )
 
@@ -1318,7 +1420,7 @@ async def cdp_input_browser_session_stream(
             return
 
         LOG.info("CDP input channel ready", browser_session_id=browser_session_id, client_id=client_id)
-        await websocket.send_json({"kind": "ready"})
+        await websocket.send_json({"kind": "ready", "clipboard": True})
 
         await _configure_console_channel(
             channel,

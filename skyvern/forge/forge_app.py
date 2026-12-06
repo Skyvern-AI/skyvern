@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import os
 from typing import Awaitable, Callable, Protocol
 
+import boto3
 import structlog
 from anthropic import AsyncAnthropic, AsyncAnthropicBedrock
 from fastapi import FastAPI
@@ -183,7 +185,9 @@ def create_forge_app() -> ForgeApp:
 
     app.ANTHROPIC_CLIENT = AsyncAnthropic(api_key=settings.ANTHROPIC_API_KEY or "dummy")
     if settings.ENABLE_BEDROCK_ANTHROPIC:
-        app.ANTHROPIC_CLIENT = AsyncAnthropicBedrock()
+        # anthropic 1.x raises when it finds no region; 0.x looked in the same places and then used us-east-1.
+        region = os.environ.get("AWS_REGION") or boto3.Session().region_name or "us-east-1"
+        app.ANTHROPIC_CLIENT = AsyncAnthropicBedrock(aws_region=region)
 
     app.UI_TARS_CLIENT = None
     if settings.ENABLE_VOLCENGINE:

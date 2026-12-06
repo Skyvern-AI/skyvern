@@ -285,7 +285,7 @@ export const placeholders = {
   navigation: {
     ...basePlaceholderContent,
     navigationGoal:
-      "Navigate to the product page for product with id {{ product_id }}",
+      "e.g. Download the invoice this email is about. Complete when the PDF is downloaded; terminate if the portal asks for a code.",
   },
   extraction: {
     ...basePlaceholderContent,

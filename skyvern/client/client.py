@@ -2359,7 +2359,7 @@ class Skyvern:
         request_options: typing.Optional[RequestOptions] = None,
     ) -> BrowserSessionResponse:
         """
-        Update a live browser session. Currently supports toggling generate_browser_profile, which is read when the session ends to decide whether to save its browser profile.
+        Update a live browser session. Currently supports toggling generate_browser_profile, which is read when the session ends to decide whether to save its browser profile. A session hosted by an external browser provider fixes it at creation and returns 409.
 
         Parameters
         ----------
@@ -2367,7 +2367,7 @@ class Skyvern:
             The ID of the browser session. browser_session_id starts with `pbs_`
 
         generate_browser_profile : bool
-            Enable or disable saving this session's browser profile when it ends. Can be toggled while the session is still alive; the value is read at session teardown.
+            Enable or disable saving this session's browser profile when it ends. Can be toggled while the session is still alive, except on a session hosted by an external browser provider, where it is fixed when the session is created (409); the value is read at session teardown.
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
@@ -6613,7 +6613,7 @@ class AsyncSkyvern:
         request_options: typing.Optional[RequestOptions] = None,
     ) -> BrowserSessionResponse:
         """
-        Update a live browser session. Currently supports toggling generate_browser_profile, which is read when the session ends to decide whether to save its browser profile.
+        Update a live browser session. Currently supports toggling generate_browser_profile, which is read when the session ends to decide whether to save its browser profile. A session hosted by an external browser provider fixes it at creation and returns 409.
 
         Parameters
         ----------
@@ -6621,7 +6621,7 @@ class AsyncSkyvern:
             The ID of the browser session. browser_session_id starts with `pbs_`
 
         generate_browser_profile : bool
-            Enable or disable saving this session's browser profile when it ends. Can be toggled while the session is still alive; the value is read at session teardown.
+            Enable or disable saving this session's browser profile when it ends. Can be toggled while the session is still alive, except on a session hosted by an external browser provider, where it is fixed when the session is created (409); the value is read at session teardown.
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.

@@ -47,6 +47,8 @@ from skyvern.forge.sdk.core import aiohttp_helper, skyvern_context
 from skyvern.forge.sdk.core.http_request_authorization import GuardedHTTPHopResponse, GuardedHTTPHopStream
 from skyvern.forge.sdk.credential_site_policy import LoginSite
 from skyvern.forge.sdk.db.agent_db import AgentDB
+from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType
+from skyvern.forge.sdk.db.repositories.google_oauth import GoogleCredentialAccess
 from skyvern.forge.sdk.ember.browser_ablation import EmberBrowserCodeMode
 from skyvern.forge.sdk.ember.browser_code_contract import (
     BrowserCodeSession,
@@ -57,9 +59,16 @@ from skyvern.forge.sdk.ember.config import (
     EmberConfig,
     authoring_capability_for_request,
 )
+from skyvern.forge.sdk.encrypt.base import DEFAULT_ENCRYPT_METHOD
 from skyvern.forge.sdk.experimentation.billing_tier import BillingTier
 from skyvern.forge.sdk.experimentation.drive_shared_drive_search import drive_shared_drive_search_enabled
 from skyvern.forge.sdk.integrations.catalog import integration_is_live
+from skyvern.forge.sdk.integrations.credential_resolution import (
+    CredentialResolutionDenial,
+    LegacyCredentialProvider,
+    ResolvedCredential,
+)
+from skyvern.forge.sdk.integrations.google import tokens as google_tokens
 from skyvern.forge.sdk.models import Step, StepStatus
 from skyvern.forge.sdk.schemas.credentials import (
     CreateCredentialRequest,
@@ -74,8 +83,13 @@ from skyvern.forge.sdk.schemas.credentials import (
 )
 from skyvern.forge.sdk.schemas.feedback import AgentFeedback, FeedbackEvent
 from skyvern.forge.sdk.schemas.files import FileInfo
+from skyvern.forge.sdk.schemas.google_credential_authorization import (
+    GoogleCredentialAccessDecision,
+    GoogleCredentialAuthorization,
+    GoogleCredentialAuthorizationContext,
+)
 from skyvern.forge.sdk.schemas.har_evidence import HarEvidence, HarEvidenceAvailability
-from skyvern.forge.sdk.schemas.organizations import Organization
+from skyvern.forge.sdk.schemas.organizations import Organization, OrganizationAuthToken
 from skyvern.forge.sdk.schemas.tasks import Task, TaskRequest, TaskStatus
 from skyvern.forge.sdk.services import (
     google_drive_service,
@@ -88,6 +102,7 @@ from skyvern.forge.sdk.services.audit_events import AuditEvent
 from skyvern.forge.sdk.services.credentials import AuthenticatorTotpParseResult
 from skyvern.forge.sdk.services.request_principal import (
     APIKeyAuthProfile,
+    AuthKind,
     BearerIdentityResolution,
     BearerIdentityStatus,
     RequestPrincipal,
@@ -135,7 +150,7 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
     from skyvern.forge.sdk.db.enums import WorkflowRunTriggerType
-    from skyvern.forge.sdk.db.models import FolderModel
+    from skyvern.forge.sdk.db.models import FolderModel, WorkflowRunModel
     from skyvern.forge.sdk.integrations.catalog import (
         AccountsById,
         IntegrationEntry,
@@ -144,6 +159,7 @@ if TYPE_CHECKING:
     )
     from skyvern.forge.sdk.integrations.connected_accounts import OrgConnection
     from skyvern.forge.sdk.schemas.ember import EmberTurnControl
+    from skyvern.forge.sdk.schemas.persistent_browser_sessions import PersistentBrowserSession
     from skyvern.forge.sdk.schemas.totp_codes import OTPType
     from skyvern.forge.sdk.services.credential.credential_vault_service import CredentialVaultService
     from skyvern.forge.sdk.workflow.code_block_authorized_files import (
@@ -154,7 +170,13 @@ if TYPE_CHECKING:
     from skyvern.forge.sdk.workflow.models.block import DownloadEvidenceProbe
     from skyvern.forge.sdk.workflow.models.code_block_recorder import DocumentFailureReceipt, RecordingPage
     from skyvern.forge.sdk.workflow.models.tags import CallerType
-    from skyvern.forge.sdk.workflow.models.workflow import Workflow, WorkflowRun, WorkflowRunStatus
+    from skyvern.forge.sdk.workflow.models.workflow import (
+        Workflow,
+        WorkflowDefinition,
+        WorkflowRun,
+        WorkflowRunStartedBy,
+        WorkflowRunStatus,
+    )
     from skyvern.forge.taskv3.answer_basis_audit import AnswerBasisAudit
     from skyvern.forge.taskv3.intercepted_submission import InterceptedSubmission
     from skyvern.forge.taskv3.loop import ToolSpec
@@ -339,6 +361,16 @@ class EmberOrganizationUsage:
     overage_enabled: bool | None = None
     credits_note: str | None = None
     billing_page_path: str | None = None
+
+
+RunBrowserCategory = Literal["skyvern_run", "outside_provider"]
+
+
+@dataclass(frozen=True)
+class RunBrowserRecord:
+    family: str
+    # None when this build cannot place the recorded family in either category.
+    category: RunBrowserCategory | None
 
 
 EMBER_TRIGGERS_UNAVAILABLE = "Triggers are not available in this deployment."
@@ -1152,11 +1184,26 @@ OnePasswordTelemetryErrorClass = Literal["invalid_token", "rate_limited", "timeo
 
 
 class AgentFunction:
+    async def workflow_run_started_by(self, organization_id: str, workflow_run_id: str) -> WorkflowRunStartedBy | None:
+        return None
+
     def strict_otp_execution_available(self) -> bool:
+        return False
+
+    def report_plaintext_totp_write(self) -> None:
+        return None
+
+    async def google_gmail_organize_available(self) -> bool:
         return False
 
     async def nango_gmail_catalog_available(self, organization_id: str) -> bool:
         return False
+
+    async def nango_unmoved_catalog_available(self, organization_id: str, provider: LegacyCredentialProvider) -> bool:
+        return False
+
+    async def get_run_browser_records(self, organization_id: str, run_ids: list[str]) -> dict[str, RunBrowserRecord]:
+        return {}
 
     async def nango_google_drive_catalog_available(self, organization_id: str) -> bool:
         return False
@@ -1181,7 +1228,7 @@ class AgentFunction:
         )
 
     async def get_nango_google_drive_item(
-        self, *, principal: RequestPrincipal, connection_id: str, item: str
+        self, *, principal: RequestPrincipal, connection_id: str, item: str, resource_key: str | None = None
     ) -> dict[str, Any]:
         raise google_drive_service.GoogleDriveAPIError(
             status=404, code="integration_unavailable", message="Google Drive integration unavailable"
@@ -1267,6 +1314,8 @@ class AgentFunction:
         max_results: int,
         include_body: bool,
         include_attachments: bool = False,
+        native_organize: bool = False,
+        custody_organize: bool = False,
     ) -> list[dict[str, object]]:
         raise GmailAPIError(status=404, code="integration_unavailable", message="Gmail integration unavailable")
 
@@ -1283,6 +1332,8 @@ class AgentFunction:
         download_grant: str,
         max_bytes: int,
         destination: BinaryIO,
+        native_organize: bool = False,
+        custody_organize: bool = False,
     ) -> int:
         """Stream one attachment of a connected account into destination and return the bytes written."""
         raise GmailAPIError(status=404, code="integration_unavailable", message="Gmail integration unavailable")
@@ -1300,6 +1351,8 @@ class AgentFunction:
         folder: str,
         message_ids: list[str],
         grants: list[str],
+        native_organize: bool = False,
+        custody_organize: bool = False,
     ) -> None:
         """Apply the block's saved organize action to emails its own connected-account listing returned."""
         raise GmailAPIError(status=404, code="integration_unavailable", message="Gmail integration unavailable")
@@ -1323,6 +1376,32 @@ class AgentFunction:
     async def nango_connection_ids(self, organization_id: str, connection_ids: Collection[str]) -> set[str]:
         """The ids among ``connection_ids`` that name a Nango connection of the organization."""
         return set()
+
+    async def resolve_legacy_credential(
+        self,
+        *,
+        legacy_connection_id: str,
+        organization_id: str,
+        owner_user_id: str,
+        provider: LegacyCredentialProvider,
+        required_scopes: tuple[str, ...],
+        expected_generation: int | None = None,
+    ) -> ResolvedCredential:
+        return CredentialResolutionDenial.reconnect
+
+    async def finish_identity_reconnect(
+        self,
+        *,
+        organization_id: str,
+        owner_user_id: str | None,
+        credential_id: str,
+        credential_version: datetime,
+        state: str,
+        provider: Literal["google", "microsoft"],
+        access_token: str | None,
+        id_token: str | None,
+    ) -> bool | None:
+        return None
 
     async def hidden_integration_ids(self, organization_id: str) -> frozenset[str]:
         """Catalog entries this organization must not see at all, not even as coming soon."""
@@ -1709,6 +1788,10 @@ class AgentFunction:
     ) -> None:
         return None
 
+    async def authorize_ui_session_mint(self, organization_id: str, bearer_token: str | None) -> None:
+        """Raising refuses the mint; OSS has no user identity provider, so the organization key alone suffices."""
+        return None
+
     async def enforce_request_role(
         self,
         principal: RequestPrincipal,
@@ -1765,6 +1848,7 @@ class AgentFunction:
         *,
         action: str = "browser_session.connect",
         folder_action: str = "workflow_run.run",
+        check_membership: bool = False,
     ) -> bool:
         """Recheck a stream when its session state changes; OSS retains its allow-by-default behavior."""
         return await self.authorize_browser_session_stream(principal, organization_id, browser_session_id)
@@ -1777,6 +1861,8 @@ class AgentFunction:
         action: str,
         *,
         folder_action: str | None = None,
+        check_membership: bool = False,
+        browser_session_id: str | None = None,
     ) -> bool:
         return True
 
@@ -1814,11 +1900,6 @@ class AgentFunction:
     # Whether a v3 run holds its first terminated verdict once for what prevents the task. Read once per run.
     async def task_v3_justify_hold_enabled(self, *, task_id: str | None, organization_id: str | None) -> bool:
         return not settings.DISABLE_TASK_V3_JUSTIFY_HOLD
-
-    # Text appended to the task message of every page-aware v3 run except extraction and validation blocks, or None.
-    # OSS supplies none.
-    def task_v3_authorized_agent_default(self) -> str | None:
-        return None
 
     # (text appended to a page-aware v3 run's task message or None, reason logged on the loop-finished line), given
     # the run's payload. OSS supplies no default.
@@ -1921,6 +2002,19 @@ class AgentFunction:
     ) -> ProxyProviderRefusal | None:
         """The refusal, with the reason it stated, the proxy provider gave this browser's connection to ``host`` at
         or after ``since_wall`` (``time.time()``)."""
+        return None
+
+    async def read_workflow_authority_epoch(self, organization_id: str, workflow_permanent_id: str) -> int | None:
+        return None
+
+    async def read_template_workflow_authority_epoch(
+        self, workflow_permanent_id: str, workflow_id: str | None, version: int | None
+    ) -> tuple[str, str, int | None] | None:
+        return None
+
+    async def capture_workflow_run_authority(
+        self, session: AsyncSession, run: WorkflowRunModel, workflow: Workflow | None
+    ) -> None:
         return None
 
     async def capture_workflow_run_created(
@@ -2111,9 +2205,6 @@ class AgentFunction:
         OSS default keeps the historical always-publish behavior."""
         return True
 
-    async def html_content_bounded_transport_enabled(self) -> bool:
-        return False
-
     async def resolve_recording_video_size(
         self,
         current_size: dict[str, int] | None,
@@ -2204,6 +2295,9 @@ class AgentFunction:
     ) -> Any:
         """Cloud overrides this with the runner's canonical parameter scrubber."""
         return value
+
+    def can_redact_codeblock_parameter_values(self) -> bool:
+        return False
 
     def prepare_codeblock_control_flow_exception(self, exception: BaseException) -> bool:
         if type(exception) not in {asyncio.CancelledError, GeneratorExit, KeyboardInterrupt, SystemExit}:
@@ -2307,6 +2401,19 @@ class AgentFunction:
 
     async def agent_skills_enabled(self, *, organization_id: str) -> bool:
         return False
+
+    async def record_agent_skill_load(
+        self,
+        *,
+        organization_id: str,
+        workflow_permanent_id: str | None,
+        skill_workflow_permanent_id: str | None,
+        name: str,
+        version: int,
+        workflow_run_id: str | None,
+        ember_chat_id: str | None,
+    ) -> None:
+        return None
 
     async def save_ember_skill(
         self,
@@ -2626,6 +2733,16 @@ class AgentFunction:
     async def resolve_api_key_profile(self, organization_id: str, token_id: str) -> APIKeyAuthProfile | None:
         return APIKeyAuthProfile("full_org", None, True)
 
+    async def resolve_api_key_by_lookup_digest(
+        self, db: AgentDB, organization_id: str, lookup_digest: str
+    ) -> OrganizationAuthToken | None:
+        return None
+
+    async def resolve_api_key_state(
+        self, db: AgentDB, organization_id: str, token_id: str
+    ) -> tuple[bool, datetime | None] | None:
+        return None
+
     async def resolve_org_api_key(self, organization_id: str) -> str | None:
         """Return an org-scoped API key; returns None in the base implementation."""
         return None
@@ -2635,6 +2752,13 @@ class AgentFunction:
     ) -> str | None:
         """The key Copilot's tools send to the API on behalf of the chat user; raises HTTPException to refuse."""
         return request_key
+
+    async def ember_check_back_principal(self, organization_id: str, user_id: str | None) -> RequestPrincipal | None:
+        """Who a check-back's turn runs as: the person who set it, re-read now, or the organization key when user_id is
+        None; None when the person can no longer act in the organization."""
+        if user_id is None:
+            return RequestPrincipal(organization_id, AuthKind.api_key, api_key_access_mode="full_org")
+        return RequestPrincipal(organization_id, AuthKind.bearer, user_id)
 
     async def ember_turn_control_allowed(
         self,
@@ -2826,6 +2950,14 @@ class AgentFunction:
         return False
 
     def is_fixed_ip_browser_session_incompatibility(self, error: Exception) -> bool:
+        return False
+
+    def unavailable_browser_session_requirement(self, error: Exception) -> str | None:
+        """What no available browser infrastructure can start a session with, when that refused the session."""
+        return None
+
+    def browser_session_profile_capture_fixed(self, browser_session: PersistentBrowserSession) -> bool:
+        """Whether the session's infrastructure was chosen for its profile-capture setting, which then cannot change."""
         return False
 
     async def parse_enterprise_totp_secret(
@@ -3228,6 +3360,67 @@ class AgentFunction:
         is not yet a real completion) so the solver scope is not disarmed early."""
         return default_result
 
+    async def google_credential_access(
+        self,
+        organization_id: str,
+        action: Literal["list", "use", "manage", "claim"],
+        *,
+        credential_id: str | None = None,
+        authorization_context: GoogleCredentialAuthorizationContext | None = None,
+    ) -> GoogleCredentialAccess | None:
+        return None
+
+    async def authorize_google_credential(
+        self,
+        organization_id: str,
+        credential_id: str,
+        action: Literal["list", "use", "manage", "revoke_departed_owner"],
+        context: GoogleCredentialAuthorizationContext,
+    ) -> GoogleCredentialAuthorization:
+        return GoogleCredentialAuthorization(GoogleCredentialAccessDecision.SHARED, credential_id)
+
+    async def invalidate_google_client_config(
+        self, organization_id: str, context: GoogleCredentialAuthorizationContext
+    ) -> int:
+        raise NotImplementedError
+
+    async def make_google_credential_personal(self, organization_id: str, credential_id: str) -> bool:
+        return False
+
+    async def revoke_departed_google_credential(self, organization_id: str, credential_id: str) -> bool:
+        return False
+
+    async def count_google_client_config_impact(self, organization_id: str, client_id: str | None) -> int:
+        return await app.DATABASE.google_oauth.count_active_mismatched_client(organization_id, client_id)
+
+    async def google_client_config_affected_ids(self, organization_id: str, client_id: str | None) -> list[str]:
+        return await app.DATABASE.google_oauth.list_active_mismatched_client_ids(organization_id, client_id)
+
+    def google_client_config_requires_shared_lock(self) -> bool:
+        return False
+
+    async def apply_google_client_config(
+        self, organization_id: str, client_id: str | None, config_payload: str | None
+    ) -> tuple[int, list[str]]:
+        if config_payload is None:
+            changed = await app.DATABASE.organizations.invalidate_org_auth_tokens(
+                organization_id=organization_id, token_type=OrganizationAuthTokenType.google_oauth_client_config
+            )
+        else:
+            await app.DATABASE.organizations.replace_org_auth_token(
+                organization_id=organization_id,
+                token_type=OrganizationAuthTokenType.google_oauth_client_config,
+                token=config_payload,
+                encrypted_method=DEFAULT_ENCRYPT_METHOD,
+            )
+            changed = 1
+        flipped = await app.DATABASE.google_oauth.mark_active_mismatched_client_as_error(
+            organization_id=organization_id,
+            new_client_id=client_id,
+            now=datetime.now(timezone.utc).replace(tzinfo=None),
+        )
+        return changed, flipped
+
     async def resolve_google_credential_id(self, organization_id: str, credential_id: str) -> str:
         """Accept a Google connection name or account email wherever a credential id is expected.
 
@@ -3253,50 +3446,53 @@ class AgentFunction:
         *,
         lock_wait_seconds: int = google_oauth_service.GOOGLE_ACCESS_TOKEN_CACHE_LOCK_BLOCKING_TIMEOUT_SECONDS,
         rejected_token: str | None = None,
+        authorization_context: GoogleCredentialAuthorizationContext | None = None,
+        required_scopes: list[str] | tuple[str, ...] | None = None,
     ) -> str:
         """Read-through access-token cache keyed on a stored credential id; ``mint`` errors propagate.
         A cached ``rejected_token`` is a miss, and a miss waits at most ``lock_wait_seconds`` for another minter."""
         return await mint()
+
+    async def refresh_google_credential(
+        self,
+        organization_id: str,
+        credential_id: str,
+        operation: Callable[[], Awaitable[google_oauth_service.GoogleRefreshResult]],
+        *,
+        required_scopes: Sequence[str],
+    ) -> google_oauth_service.GoogleRefreshResult:
+        return await operation()
 
     async def get_google_sheets_credentials(
         self,
         organization_id: str,
         credential_id: str,
     ) -> str | None:
-        """Mint a Google Sheets access token from the stored refresh token.
-
-        Returns None on any failure so callers can surface a reconnect prompt
-        instead of crashing. Cloud overrides this with an access-token cache
-        on top of the same backend.
-        """
-        credential_id = await self.resolve_google_credential_id(organization_id, credential_id)
-        try:
-            secrets = await google_oauth_service.load_credential_secrets(
-                organization_id=organization_id,
-                credential_id=credential_id,
-            )
-            return await google_oauth_service.access_token_from_secrets(secrets, organization_id=organization_id)
-        except google_oauth_service.EncryptionNotConfiguredError:
+        result = await google_tokens.resolve_google_access_token(
+            organization_id,
+            credential_id,
+            cache_hook=self.get_or_mint_google_access_token,
+            resolve_reference=self.resolve_google_credential_id,
+        )
+        if result.status == google_tokens.GoogleTokenStatus.ENCRYPTION_NOT_CONFIGURED:
             LOG.error(
                 "Google credential encryption is not configured; operators must enable ENABLE_ENCRYPTION",
                 organization_id=organization_id,
-                credential_id=credential_id,
+                credential_id=result.credential_id,
             )
-            return None
-        except google_oauth_service.ExpiredRefreshTokenError:
-            await google_oauth_service.mark_credential_expired(
-                organization_id,
-                credential_id,
-                expected_version=secrets.credential_version,
-            )
-            return None
-        except Exception:
-            LOG.exception(
+        elif result.status not in (
+            google_tokens.GoogleTokenStatus.READY,
+            google_tokens.GoogleTokenStatus.RECONNECT_REQUIRED,
+        ):
+            LOG.error(
                 "Failed to get Google Sheets credentials",
                 organization_id=organization_id,
-                credential_id=credential_id,
+                credential_id=result.credential_id,
             )
-            return None
+        return result.access_token
+
+    async def outlook_send_visible_owners(self, organization_id: str, user_id: str | None) -> dict[str, bool] | None:
+        return None
 
     async def get_microsoft_credentials(
         self,
@@ -3310,8 +3506,9 @@ class AgentFunction:
         scope_profile: str | None = None,
         principal: RequestPrincipal | None = None,
         force_refresh: bool = False,
+        workflow_run_id: str | None = None,
     ) -> str | None:
-        del force_refresh  # The SDK implementation has no access-token cache.
+        del force_refresh, workflow_run_id  # The SDK has no token cache or run-owner lookup.
         powerbi_profile = microsoft_oauth_service.MICROSOFT_OAUTH_SCOPE_PROFILE_POWERBI_DATASET_READ
         if scope_profile not in (
             None,
@@ -3378,9 +3575,16 @@ class AgentFunction:
         raise NotImplementedError("Power BI workflow queries are only supported in Skyvern Cloud")
 
     async def ensure_powerbi_queries_available(
-        self, organization_id: str, *, credential_sources: frozenset[str] = frozenset({"nango"})
+        self,
+        organization_id: str,
+        *,
+        credential_sources: frozenset[str] = frozenset({"nango"}),
+        connection_ids: tuple[str, ...] = (),
     ) -> None:
         raise NotImplementedError("Power BI workflow queries are only supported in Skyvern Cloud")
+
+    async def migrated_powerbi_workflow_available(self, organization_id: str) -> bool:
+        return False
 
     async def get_google_workspace_credentials(
         self,
@@ -3388,47 +3592,35 @@ class AgentFunction:
         credential_id: str,
         required_scopes: list[str] | None = None,
     ) -> Credentials | None:
-        """Return a refreshed ``google.oauth2.credentials.Credentials``, or None on failure.
-
-        ``required_scopes`` gates use of a credential whose grant does not cover
-        the API the caller is about to use.
-        """
-        credential_id = await self.resolve_google_credential_id(organization_id, credential_id)
-        try:
-            secrets = await google_oauth_service.load_credential_secrets(
+        result = await google_tokens.resolve_google_credentials(
+            organization_id,
+            credential_id,
+            required_scopes=required_scopes,
+            resolve_reference=self.resolve_google_credential_id,
+        )
+        if result.status == google_tokens.GoogleTokenStatus.MISSING_SCOPE:
+            LOG.info(
+                "Google OAuth credential missing required scopes",
                 organization_id=organization_id,
-                credential_id=credential_id,
+                credential_id=result.credential_id,
+                required_scopes=required_scopes,
             )
-            if required_scopes and not google_oauth_service.has_required_scopes(secrets.scopes, required_scopes):
-                LOG.info(
-                    "Google OAuth credential missing required scopes",
-                    organization_id=organization_id,
-                    credential_id=credential_id,
-                    required_scopes=required_scopes,
-                )
-                return None
-            return await google_oauth_service.credentials_from_secrets(secrets, organization_id=organization_id)
-        except google_oauth_service.EncryptionNotConfiguredError:
+        elif result.status == google_tokens.GoogleTokenStatus.ENCRYPTION_NOT_CONFIGURED:
             LOG.error(
                 "Google credential encryption is not configured; operators must enable ENABLE_ENCRYPTION",
                 organization_id=organization_id,
-                credential_id=credential_id,
+                credential_id=result.credential_id,
             )
-            return None
-        except google_oauth_service.ExpiredRefreshTokenError:
-            await google_oauth_service.mark_credential_expired(
-                organization_id,
-                credential_id,
-                expected_version=secrets.credential_version,
-            )
-            return None
-        except Exception:
-            LOG.exception(
+        elif result.status not in (
+            google_tokens.GoogleTokenStatus.READY,
+            google_tokens.GoogleTokenStatus.RECONNECT_REQUIRED,
+        ):
+            LOG.error(
                 "Failed to get Google Workspace credentials",
                 organization_id=organization_id,
-                credential_id=credential_id,
+                credential_id=result.credential_id,
             )
-            return None
+        return result.credentials
 
     def get_extra_email_otp_sources(self) -> list[EmailOTPSource]:
         """Email code sources a deployment adds after the built-in inbox sources."""
@@ -4033,6 +4225,33 @@ class AgentFunction:
 
         raise ValueError(f"Unsupported storage type: {destination.storage_type}")
 
+    async def download_file_from_sftp(
+        self,
+        *,
+        output_dir: str,
+        remote_path: str,
+        host: str,
+        port: int,
+        username: str,
+        password: str | None = None,
+        private_key: str | None = None,
+        private_key_passphrase: str | None = None,
+        host_key: str | None = None,
+        connect_timeout: int = 30,
+    ) -> str:
+        return await sftp_service.download_file(
+            output_dir=output_dir,
+            remote_path=remote_path,
+            host=host,
+            port=port,
+            username=username,
+            password=password,
+            private_key=private_key,
+            private_key_passphrase=private_key_passphrase,
+            host_key=host_key,
+            connect_timeout=connect_timeout,
+        )
+
     @staticmethod
     async def _enforce_upload_size_cap(file_path: str) -> None:
         """Reject files larger than CUSTOMER_STORAGE_UPLOAD_MAX_BYTES.
@@ -4064,7 +4283,7 @@ class AgentFunction:
         expected_origin: str,
     ) -> AsyncIterator[list[EmberCandidateNetworkHop]]:
         del browser_context, expected_origin
-        raise RuntimeError("Copilot candidate pre-connect enforcement is unavailable")
+        raise RuntimeError("Ember candidate pre-connect enforcement is unavailable")
         yield []  # pragma: no cover
 
     def get_ember_config(self, code_block_mode: bool | None = None) -> EmberConfig | None:
@@ -4341,6 +4560,8 @@ class AgentFunction:
         status: WorkflowStatus | None = None,
         actor_user_id: str | None = None,
         created_via: str | None = None,
+        previous_definition: WorkflowDefinition | None = None,
+        previous_definition_known: bool = False,
     ) -> None:
         """Fired after a workflow is saved. Overrides must be best-effort and never raise."""
         return
@@ -4482,3 +4703,8 @@ class AgentFunction:
     async def powerbi_native_connections_available(self, organization_id: str) -> bool:
         """Whether this org may connect and query Power BI through its own Microsoft OAuth connection."""
         return integration_is_live("powerbi")
+
+    async def powerbi_identity_reconnect_available(
+        self, *, organization_id: str, owner_user_id: str, credential_id: str, state: str
+    ) -> bool:
+        return False

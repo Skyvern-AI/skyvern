@@ -3695,7 +3695,7 @@
           "Browser Sessions"
         ],
         "summary": "Update a session",
-        "description": "Update a live browser session. Currently supports toggling generate_browser_profile, which is read when the session ends to decide whether to save its browser profile.",
+        "description": "Update a live browser session. Currently supports toggling generate_browser_profile, which is read when the session ends to decide whether to save its browser profile. A session hosted by an external browser provider fixes it at creation and returns 409.",
         "operationId": "update_browser_session_v1_browser_sessions__browser_session_id__patch",
         "parameters": [
           {
@@ -3741,7 +3741,7 @@
             "description": "Unauthorized - Invalid or missing authentication"
           },
           "409": {
-            "description": "Conflict - browser session has already ended and can no longer be updated"
+            "description": "Conflict - browser session has already ended, or its generate_browser_profile was fixed when it was created"
           },
           "422": {
             "description": "Validation Error",
@@ -11511,7 +11511,7 @@
               }
             ],
             "title": "Runnable Type",
-            "description": "Type of the current runnable associated with this session (workflow, task etc)",
+            "description": "Type of the current runnable associated with this session (workflow, task etc). `copilot_build_test_prestart` marks a browser Ember started before a test run.",
             "examples": [
               "task",
               "workflow_run"
@@ -11752,7 +11752,7 @@
               }
             ],
             "title": "Created By",
-            "description": "ID of the user who created the session"
+            "description": "ID of the user who created the session, or `copilot`. `copilot` means Ember."
           },
           "created_at": {
             "type": "string",
@@ -12531,7 +12531,7 @@
               }
             ],
             "title": "User Owned Goal",
-            "description": "True when a person wrote this block's Goal, so copilot regenerations keep their text. Set by the editor or the workflow API; a value the copilot submits is ignored in favour of the stored one"
+            "description": "True when a person wrote this block's Goal, so Ember regenerations keep their text. Set by the editor or the workflow API; a value Ember submits is ignored in favour of the stored one"
           },
           "goal_needs_regeneration": {
             "anyOf": [
@@ -12543,7 +12543,7 @@
               }
             ],
             "title": "Goal Needs Regeneration",
-            "description": "True when a person edited the Goal and the code has not been rebuilt from it yet. Set by the editor or the workflow API; a value the copilot submits is ignored in favour of the stored one"
+            "description": "True when a person edited the Goal and the code has not been rebuilt from it yet. Set by the editor or the workflow API; a value Ember submits is ignored in favour of the stored one"
           },
           "code_edited_by_hand": {
             "anyOf": [
@@ -12555,7 +12555,7 @@
               }
             ],
             "title": "Code Edited By Hand",
-            "description": "True when a person edited this block's code in the editor's code field since the Goal was last confirmed, so the Goal may no longer describe the code. Set by the editor; a value the copilot submits is ignored in favour of the stored one"
+            "description": "True when a person edited this block's code in the editor's code field since the Goal was last confirmed, so the Goal may no longer describe the code. Set by the editor; a value Ember submits is ignored in favour of the stored one"
           }
         },
         "type": "object",
@@ -12564,6 +12564,15 @@
           "code"
         ],
         "title": "CodeBlockYAML"
+      },
+      "ComputerUseAgentLoop": {
+        "type": "string",
+        "enum": [
+          "task_v1",
+          "vendor_sdk"
+        ],
+        "title": "ComputerUseAgentLoop",
+        "description": "Which loop a computer_use block runs: today's step loop, or the computer-use vendor's own SDK loop."
       },
       "ComputerUseBlock": {
         "properties": {
@@ -12867,6 +12876,10 @@
             "type": "boolean",
             "title": "Include Extracted Text",
             "default": true
+          },
+          "agent_loop": {
+            "$ref": "#/components/schemas/ComputerUseAgentLoop",
+            "default": "task_v1"
           }
         },
         "type": "object",
@@ -12937,6 +12950,10 @@
           "engine": {
             "$ref": "#/components/schemas/RunEngine",
             "default": "anthropic-cua"
+          },
+          "agent_loop": {
+            "$ref": "#/components/schemas/ComputerUseAgentLoop",
+            "default": "task_v1"
           },
           "max_retries": {
             "type": "integer",
@@ -15686,7 +15703,7 @@
                 "type": "null"
               }
             ],
-            "description": "Change every matched email: add a label, archive, move to a label, or mark read. Needs a Connected Gmail account (credential_source nango)."
+            "description": "Change every matched email: add a label, archive, move to a label, or mark read. Needs a Gmail account with permission to organize email."
           },
           "organize_label": {
             "anyOf": [
@@ -15738,7 +15755,8 @@
         "type": "string",
         "enum": [
           "smtp",
-          "gmail"
+          "gmail",
+          "outlook"
         ],
         "title": "EmailTransport"
       },
@@ -17769,7 +17787,8 @@
                 "type": "null"
               }
             ],
-            "title": "Json Schema"
+            "title": "Json Schema",
+            "description": "With json_schema, a separate model reads the parsed content (cut at 256,000 tokens) and the block's output is that model's answer, checked against the schema, instead of the content. A ZIP archive ignores json_schema and returns its file list."
           },
           "worksheet": {
             "anyOf": [
@@ -25176,7 +25195,7 @@
               }
             ],
             "title": "Response Body",
-            "description": "Body returned by the webhook receiver (truncated to 2KB)"
+            "description": "Always null; the receiver's response body is not returned"
           },
           "error": {
             "anyOf": [
@@ -25879,7 +25898,7 @@
           "sender": {
             "type": "string",
             "title": "Sender",
-            "description": "From address. Required unless transport is 'gmail'.",
+            "description": "From address. Required for SMTP.",
             "default": ""
           },
           "recipients": {
@@ -25924,7 +25943,7 @@
                 "type": "null"
               }
             ],
-            "description": "How the email is sent. Omit for SMTP. 'gmail' sends from the connected Google account named by credential_id; sender and the SMTP settings are then unused."
+            "description": "How the email is sent. Omit for SMTP. Connected email transports use credential_id and do not use sender or SMTP settings."
           },
           "credential_id": {
             "anyOf": [
@@ -25936,12 +25955,15 @@
               }
             ],
             "title": "Credential Id",
-            "description": "ID of a connected Google account that has send permission. Used only with transport 'gmail'.",
+            "description": "ID of a connected account with send permission.",
             "x-skyvern-connected-account": true,
             "x-skyvern-connected-account-acts": true,
             "x-skyvern-connected-account-when": {
               "credential_source": "native",
-              "transport": "gmail"
+              "transport": [
+                "gmail",
+                "outlook"
+              ]
             }
           },
           "credential_source": {
@@ -30060,7 +30082,7 @@
           "generate_browser_profile": {
             "type": "boolean",
             "title": "Generate Browser Profile",
-            "description": "Enable or disable saving this session's browser profile when it ends. Can be toggled while the session is still alive; the value is read at session teardown."
+            "description": "Enable or disable saving this session's browser profile when it ends. Can be toggled while the session is still alive, except on a session hosted by an external browser provider, where it is fixed when the session is created (409); the value is read at session teardown."
           }
         },
         "type": "object",
@@ -32677,7 +32699,8 @@
                 "type": "null"
               }
             ],
-            "title": "Created By"
+            "title": "Created By",
+            "description": "Who created this version: a user ID, or `copilot` when Ember did. `copilot` means Ember; `copilot_test` marks a draft Ember saved to test a build."
           },
           "edited_by": {
             "anyOf": [
@@ -32688,7 +32711,8 @@
                 "type": "null"
               }
             ],
-            "title": "Edited By"
+            "title": "Edited By",
+            "description": "Who last edited this version: a user ID, or `copilot`. `copilot` means Ember."
           },
           "build_source": {
             "anyOf": [
@@ -32704,7 +32728,9 @@
           "copilot_authored": {
             "type": "boolean",
             "title": "Copilot Authored",
-            "default": false
+            "description": "Deprecated: same value as `ember_authored`.",
+            "default": false,
+            "deprecated": true
           },
           "effective_default_engine": {
             "anyOf": [
@@ -32727,7 +32753,7 @@
               }
             ],
             "title": "Original Created By",
-            "description": "Who created the agent's first version. Populated by the list and detail endpoints only."
+            "description": "Who created the agent's first version. `copilot` means Ember. Populated by the list and detail endpoints only."
           },
           "original_created_at": {
             "anyOf": [
@@ -32769,6 +32795,12 @@
             "title": "Agent Id",
             "description": "Alias of `workflow_permanent_id` — the stable agent identifier (starts with `wpid_`).",
             "readOnly": true
+          },
+          "ember_authored": {
+            "type": "boolean",
+            "title": "Ember Authored",
+            "description": "True when Ember wrote any version of this agent. Populated by the detail endpoint only.",
+            "readOnly": true
           }
         },
         "type": "object",
@@ -32782,7 +32814,8 @@
           "workflow_definition",
           "created_at",
           "modified_at",
-          "agent_id"
+          "agent_id",
+          "ember_authored"
         ],
         "title": "Workflow"
       },
@@ -33384,7 +33417,7 @@
               }
             ],
             "title": "Completion Contract",
-            "description": "Copilot-managed: what a run of this workflow must produce, graded at run finalization. Derived from the request when a workflow is accepted; not intended to be authored by hand."
+            "description": "Ember-managed: what a run of this workflow must produce, graded at run finalization. Derived from the request when a workflow is accepted; not intended to be authored by hand."
           },
           "browser_settings": {
             "anyOf": [
@@ -33690,7 +33723,7 @@
               }
             ],
             "title": "Completion Contract",
-            "description": "Copilot-managed: what a run of this workflow must produce, graded at run finalization. Derived from the request when a workflow is accepted; not intended to be authored by hand."
+            "description": "Ember-managed: what a run of this workflow must produce, graded at run finalization. Derived from the request when a workflow is accepted; not intended to be authored by hand."
           },
           "browser_settings": {
             "anyOf": [
@@ -33773,6 +33806,10 @@
             ],
             "title": "Default Value"
           },
+          "sensitivity": {
+            "$ref": "#/components/schemas/WorkflowParameterSensitivity",
+            "default": "permissive"
+          },
           "created_at": {
             "type": "string",
             "format": "date-time",
@@ -33806,6 +33843,14 @@
           "modified_at"
         ],
         "title": "WorkflowParameter"
+      },
+      "WorkflowParameterSensitivity": {
+        "type": "string",
+        "enum": [
+          "permissive",
+          "redacted"
+        ],
+        "title": "WorkflowParameterSensitivity"
       },
       "WorkflowParameterType": {
         "type": "string",
@@ -33873,6 +33918,16 @@
               }
             ],
             "title": "Default Value"
+          },
+          "sensitivity": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkflowParameterSensitivity"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -34469,7 +34524,9 @@
                 "type": "null"
               }
             ],
-            "title": "Copilot Session Id"
+            "title": "Copilot Session Id",
+            "description": "Deprecated: same value as `ember_session_id`.",
+            "deprecated": true
           },
           "created_by": {
             "anyOf": [
@@ -34481,7 +34538,7 @@
               }
             ],
             "title": "Created By",
-            "description": "ID of the user who started the run"
+            "description": "ID of the user who started the run, or `copilot`. `copilot` means Ember."
           },
           "credits_used": {
             "type": "integer",
@@ -34538,6 +34595,19 @@
             "type": "string",
             "format": "date-time",
             "title": "Modified At"
+          },
+          "ember_session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ember Session Id",
+            "description": "ID of the Ember chat that started this run, or null.",
+            "readOnly": true
           }
         },
         "type": "object",
@@ -34548,7 +34618,8 @@
           "organization_id",
           "status",
           "created_at",
-          "modified_at"
+          "modified_at",
+          "ember_session_id"
         ],
         "title": "WorkflowRun"
       },

@@ -108,6 +108,7 @@ from skyvern.forge.taskv3.loop import (
     ActivityRecency,
     DownloadFailureFacts,
     LoopOutcome,
+    RequestAnswers,
     RoundAction,
     SemanticCommitStats,
     SubmitWatch,
@@ -141,10 +142,13 @@ from skyvern.forge.taskv3.loop import (
 )
 from skyvern.forge.taskv3.opaque_refs import mask_opaque_urls
 from skyvern.forge.taskv3.tools import build_browser_tools
+from skyvern.services.otp_service import OTPValue
 from skyvern.utils.url_validators import validate_fetch_url
 from tests.unit.helpers import held_finish_restated
 from tests.unit.scoped_asyncio import ScopedAsyncio
 from tests.unit.scoped_time import ScopedTime, SkewedTime
+from tests.unit.test_taskv3_auth_tools import _FakePage as VerificationPage
+from tests.unit.test_taskv3_auth_tools import _task as verification_task
 
 
 class _ScriptedCaller:
@@ -848,7 +852,12 @@ def _navigate_tool(dead_end_status: int | None = None, *, landed_url: str | None
 
 
 @pytest.mark.asyncio
-async def test_navigate_without_dead_end_does_not_terminate() -> None:
+@pytest.mark.parametrize(
+    "next_action", [None, "stale_ref", "stale_selector", "dispatched", "verification_rejected", "same_url_reload"]
+)
+async def test_navigate_without_dead_end_does_not_terminate(
+    next_action: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # Anti-over-route: an ordinary navigation (no dead-end signal) must NOT be reclassified — the run
     # proceeds and finishes on the model's own verdict.
     tools = [_navigate_tool(dead_end_status=None), make_finish_tool()]
@@ -856,10 +865,46 @@ async def test_navigate_without_dead_end_does_not_terminate() -> None:
         [("navigate", {"url": "https://jobs.example.test/acme/123"})],
         [("finish", {"status": "completed", "reason": "applied"})],
     ]
-    outcome, _ = await _run(script, tools)
+    if next_action is not None:
 
-    assert outcome.status == "completed"
-    assert outcome.reason == "applied"
+        async def action(_args: dict[str, Any]) -> ToolResult:
+            changed = {"page_state_changed": True}
+            if next_action == "stale_ref":
+                return ToolRefusal("stale ref", data=changed, error_class="stale_ref").as_result()
+            if next_action == "stale_selector":
+                return ToolResult.error("stale selector", data=changed, error_class="stale_selector")
+            if next_action == "same_url_reload":
+                return ToolResult.ok("page reloaded", data={"same_url_reload": True, "page_state_changed": True})
+            return ToolResult.ok("clicked", data={loop_module.CLICK_DISPATCHED_DATA_KEY: True})
+
+        name = {
+            "verification_rejected": "open_verification_link",
+            "same_url_reload": "navigate",
+        }.get(next_action, "click")
+        if next_action == "verification_rejected":
+            url = "https://example.test/magic?token=synthetictoken0123"
+            page = VerificationPage(status=403)
+            monkeypatch.setattr(auth_tools_module, "validate_fetch_url", lambda value: value)
+            monkeypatch.setattr(
+                auth_tools_module, "resolve_otp_value", AsyncMock(return_value=OTPValue(value=url, type=None))
+            )
+            tools, _ = auth_tools_module.build_auth_tools(
+                verification_task(totp_verification_url="https://totp.example"), AsyncMock(return_value=page)
+            )
+        else:
+            tools = [ToolSpec(name=name, description=name, parameters={}, handler=action, billable=True)]
+        tools.append(make_finish_tool())
+        args = {} if next_action == "verification_rejected" else {"selector": "ref=7"}
+        script = [[(name, args)], [("finish", {"status": "failed", "reason": "Could not proceed"})]]
+    outcome, _ = await _run(script, tools, initial_navigation_status=503 if next_action else None)
+
+    assert outcome.status == ("failed" if next_action else "completed")
+    if next_action is None:
+        assert outcome.reason == "applied"
+    if next_action == "verification_rejected":
+        assert page.goto_calls == [url]
+        assert any("HTTP 403" in content for content in _tool_contents(outcome, "open_verification_link"))
+    assert outcome.target_site_failure_status == (503 if next_action in ("stale_ref", "stale_selector") else None)
 
 
 _DEAD = "https://jobs.example.test/acme/closed"
@@ -1035,19 +1080,24 @@ async def test_initial_navigation_dead_end_terminates_before_loop(status: int) -
     assert outcome.turns == 0
 
 
-@pytest.mark.parametrize("status", [None, 200, 302, 401, 403, 429, 500, 503])
+@pytest.mark.parametrize("status", [None, 200, 302, 401, 403, 429, 500, 503, 504])
+@pytest.mark.parametrize("verdict", ["completed", "failed"])
 @pytest.mark.asyncio
-async def test_initial_navigation_non_dead_end_runs_normally(status: int | None) -> None:
+async def test_initial_navigation_non_dead_end_runs_normally(status: int | None, verdict: str) -> None:
     # Anti-over-route: a reachable/soft/recoverable starting status must NOT short-circuit — the run
     # proceeds and finishes on the model's own verdict.
+    reason = "applied" if verdict == "completed" else "The requested operation was attempted."
     outcome, caller = await _run(
-        [[("finish", {"status": "completed", "reason": "applied"})]],
+        [[("finish", {"status": verdict, "reason": reason})]],
         [make_finish_tool()],
         initial_navigation_status=status,
     )
 
-    assert outcome.status == "completed"
-    assert outcome.reason == "applied"
+    assert outcome.status == verdict
+    assert outcome.reason == reason
+    assert outcome.target_site_failure_status == (
+        status if verdict == "failed" and status is not None and 500 <= status < 600 else None
+    )
     assert caller.calls == 1
 
 
@@ -2801,25 +2851,44 @@ async def test_failure_skipped_finish_on_the_granted_turn_still_carries_its_extr
 
 
 @pytest.mark.asyncio
-async def test_guard_terminal_on_the_granted_turn_carries_the_cap_and_staged_extraction() -> None:
-    # A terminal the loop itself creates on the granted turn (the action-loop terminator here,
-    # skipping the finish batched behind the repeated click) still happened under the cap grant:
-    # it must carry cap_trip and the staged extraction, or the consumer never sees the data.
-    clicks: list[tuple[str, dict[str, Any]]] = []
-    tools = [_billable_tool("click", clicks), make_finish_tool()]
-    script = [
-        [("click", {"selector": "#submit"})],
+@pytest.mark.parametrize(
+    ("tool_name", "expected_guard"), [("click", ACTION_LOOP_GUARD), ("observe", PERCEPTION_STALL_GUARD)]
+)
+@pytest.mark.parametrize("document_is_current", [True, False], ids=["current_document", "replaced_document"])
+async def test_guard_terminal_on_the_granted_turn_carries_the_cap_and_staged_extraction(
+    tool_name: str, expected_guard: str, document_is_current: bool
+) -> None:
+    # The guard skips the finish batched behind the repeated call on the granted turn.
+    # The terminal outcome must still carry cap_trip and the staged extraction.
+    if tool_name == "click":
+        tool = _billable_tool(tool_name, [])
+        args = {"selector": "#submit"}
+    else:
+        tool = _perception_tool(tool_name, "url=x (0 elements)")
+        args = {}
+    script: list[list[tuple[str, dict[str, Any]]]] = [
+        [(tool_name, args)],
         [
-            ("click", {"selector": "#submit"}),
+            (tool_name, args),
             ("finish", {"status": "completed", "reason": "done", "extracted_output": {"rows": [3]}}),
         ],
     ]
-    outcome, _ = await _run(script, tools, max_turns=1, action_nudge_after=None, action_terminate_after=2)
+    outcome, _ = await _run(
+        script,
+        [tool, make_finish_tool()],
+        max_turns=1,
+        action_nudge_after=None,
+        action_terminate_after=2,
+        stall_terminate_after=2,
+        initial_navigation_status=504,
+        initial_target_document_check=AsyncMock(return_value=document_is_current),
+    )
 
     assert outcome.status == "terminated"
-    assert outcome.guard == ACTION_LOOP_GUARD
+    assert outcome.guard == expected_guard
     assert outcome.cap_trip == "max_turns (1) reached"
     assert outcome.extracted_output == {"rows": [3]}
+    assert outcome.target_site_failure_status == (504 if document_is_current else None)
 
 
 @pytest.mark.asyncio
@@ -6115,30 +6184,8 @@ async def test_finish_completed_is_held_once_on_page_text_no_result_carried() ->
 
 
 @pytest.mark.asyncio
-async def test_finish_completed_is_held_on_text_a_result_in_its_own_batch_reported() -> None:
-    # Results reach the model on its next turn, so a finish batched behind them was judged without them.
-    async def wait(_args: dict[str, Any]) -> ToolResult:
-        data = {"delta_at": 6, "delta_end": 6 + len(_ROWS_SECTION)}
-        return ToolResult(status="ok", content="waited" + _ROWS_SECTION, data=data)
-
-    wait_spec = ToolSpec(name="wait", description="wait", parameters={"type": "object", "properties": {}}, handler=wait)
-    unseen = _unseen([])
-    finish = make_finish_tool(settle_wait_seconds=0.0, unseen_text=unseen)
-    script = [
-        [
-            ("wait", {}),
-            ("finish", {"status": "completed", "reason": "the list is empty"}),
-            ("finish", {"status": "completed", "reason": "still empty"}),
-            ("finish", {"status": "completed", "reason": "empty, third try"}),
-        ],
-        [("finish", {"status": "completed", "reason": "deleted the listed item"})],
-    ]
-    outcome, _ = await _run(script, [wait_spec, finish], unseen_text=unseen)
-    assert (outcome.status, outcome.reason) == ("completed", "deleted the listed item")
-
-
-@pytest.mark.asyncio
 async def test_unseen_text_never_holds_the_observe_screenshot_line() -> None:
+    # Results reach the model on its next turn, so every finish batched behind them was judged without them.
     failure = "\nRequest failed: POST /api/export returned HTTP 503"
     line = "\nscreenshot: attached (observe) to your next turn, the viewport as rendered now (768x432)"
     content = "observed" + _ROWS_SECTION + failure + line
@@ -6158,11 +6205,17 @@ async def test_unseen_text_never_holds_the_observe_screenshot_line() -> None:
     unseen = _unseen([])
     finish = make_finish_tool(settle_wait_seconds=0.0, unseen_text=unseen)
     script = [
-        [("observe", {}), ("finish", {"status": "completed", "reason": "the list is empty"})],
+        [
+            ("observe", {}),
+            ("finish", {"status": "completed", "reason": "the list is empty"}),
+            ("finish", {"status": "completed", "reason": "still empty"}),
+            ("finish", {"status": "completed", "reason": "empty, third try"}),
+        ],
         [("finish", {"status": "completed", "reason": "deleted the listed item"})],
     ]
     outcome, _ = await _run(script, [observe_spec, finish], unseen_text=unseen)
 
+    assert (outcome.status, outcome.reason) == ("completed", "deleted the listed item")
     finish_contents = [str(m.get("content")) for m in outcome.messages if m.get("name") == "finish"]
     assert any('"Cart A"' in c for c in finish_contents), finish_contents
     assert not any("screenshot:" in c for c in finish_contents), finish_contents
@@ -12117,7 +12170,8 @@ def _refresh_signaling_click(sink: list[tuple[str, dict[str, Any]]]) -> ToolSpec
 
 
 @pytest.mark.asyncio
-async def test_refresh_signal_reloads_once_clears_flag_and_skips_rest_of_batch() -> None:
+@pytest.mark.parametrize("final_status", ["completed", "failed"])
+async def test_refresh_signal_reloads_once_clears_flag_and_skips_rest_of_batch(final_status: str) -> None:
     reload_calls: list[None] = []
 
     async def reload_page() -> None:
@@ -12128,18 +12182,19 @@ async def test_refresh_signal_reloads_once_clears_flag_and_skips_rest_of_batch()
     tools = [_refresh_signaling_click(click_calls), _recording_tool("type", type_calls), make_finish_tool()]
     script: list[list[tuple[str, dict[str, Any]]]] = [
         [("click", {"selector": "#submit"}), ("type", {"selector": "#name", "text": "x"})],
-        [("finish", {"status": "completed", "reason": "done"})],
+        [("finish", {"status": final_status, "reason": "done"})],
     ]
 
     ctx = SkyvernContext(task_id="tsk_refresh")
     skyvern_context.set(ctx)
     try:
         with capture_logs() as logs:
-            outcome, caller = await _run(script, tools, reload_page=reload_page)
+            outcome, caller = await _run(script, tools, reload_page=reload_page, initial_navigation_status=503)
     finally:
         skyvern_context.reset()
 
-    assert outcome.status == "completed"
+    assert outcome.status == final_status
+    assert outcome.target_site_failure_status is None
     assert len(click_calls) == 1
     assert type_calls == []
     assert len(reload_calls) == 1
@@ -13884,9 +13939,10 @@ async def test_the_action_loop_verdict_never_lands_before_its_warning_was_delive
     late = {3: "POST answered 422 after 0.4 s", 4: "POST answered 409 after 2.1 s"}
     drains: list[int] = []
 
-    def late_request_lines() -> str | None:
+    def late_request_lines() -> RequestAnswers | None:
         drains.append(len(drains))
-        return late.get(len(drains))
+        text = late.get(len(drains))
+        return RequestAnswers(text, frozenset()) if text else None
 
     outcome, caller = await _run(
         script,
@@ -14282,7 +14338,10 @@ async def test_a_handler_that_raises_still_reports_the_time_it_spent_resolving_t
 
 
 @pytest.mark.asyncio
-async def test_a_lost_browser_ends_the_run_where_any_other_raise_comes_back_as_a_tool_error() -> None:
+@pytest.mark.parametrize("observe_after_503", [False, True])
+async def test_a_lost_browser_ends_the_run_where_any_other_raise_comes_back_as_a_tool_error(
+    observe_after_503: bool,
+) -> None:
     # SKY-18903: the page accessor behind every tool raises MissingBrowserStatePage only after its own
     # reopen attempt failed, so handing that back as a tool error bought 7-9 identical errors and four
     # more model turns per task on a browser that cannot come back. The arms are in ONE script because
@@ -14294,32 +14353,40 @@ async def test_a_lost_browser_ends_the_run_where_any_other_raise_comes_back_as_a
     async def browser_is_gone(args: dict[str, Any]) -> ToolResult:
         raise MissingBrowserStatePage(task_id="tsk_lost")
 
+    lost_tool, skipped_tool = ("observe", "click") if observe_after_503 else ("click", "observe")
     tools = [
         _recording_tool("type", type_calls, raises=True, billable=True),
-        ToolSpec(name="click", description="c", parameters={}, handler=browser_is_gone, billable=True),
-        _recording_tool("observe", observe_calls),
+        ToolSpec(
+            name=lost_tool,
+            description="browser action",
+            parameters={},
+            handler=browser_is_gone,
+            billable=not observe_after_503,
+        ),
+        _recording_tool(skipped_tool, observe_calls),
         make_finish_tool(),
     ]
     script = [
         [("type", {"selector": "#a", "text": "x"})],
-        [("click", {"selector": "#b"}), ("observe", {})],
+        [(lost_tool, {"selector": "#b"} if lost_tool == "click" else {}), (skipped_tool, {})],
         [("finish", {"status": "completed", "reason": "never reached"})],
     ]
     with capture_logs() as logs:
-        outcome, caller = await _run(script, tools)
+        outcome, caller = await _run(script, tools, initial_navigation_status=503 if observe_after_503 else None)
 
     assert (outcome.status, outcome.guard) == ("failed", BROWSER_LOST_GUARD)
     # Verbatim: this leaves the system as the task's customer-visible failure_reason.
     assert outcome.reason == BROWSER_LOST_REASON
+    assert outcome.target_site_failure_status is None
     # Two turns, not three: the model was never asked to act on the dead browser again.
     assert caller.calls == 2
     # The sibling queued behind it never ran, and its tool_call id is still answered.
     assert observe_calls == []
-    assert [content.startswith("skipped:") for content in _tool_contents(outcome, "observe")] == [True]
+    assert [content.startswith("skipped:") for content in _tool_contents(outcome, skipped_tool)] == [True]
     # The control arm: the generic raise was answered as an error the model could read and retry past.
     assert any("tool_error: RuntimeError" in content for content in _tool_contents(outcome, "type"))
     (lost,) = (entry for entry in logs if entry["event"] == BROWSER_LOST_EVENT)
-    assert (lost["guard"], lost["tool"]) == (BROWSER_LOST_GUARD, "click")
+    assert (lost["guard"], lost["tool"]) == (BROWSER_LOST_GUARD, lost_tool)
 
 
 @pytest.mark.asyncio
@@ -15585,9 +15652,9 @@ async def test_navigation_guard_refuses_url_changing_tools_but_not_click(url_too
     # An answer that arrives while the loop refuses on its own, with no tool run to report it.
     drains: list[int] = []
 
-    def late_request_lines() -> str | None:
+    def late_request_lines() -> RequestAnswers | None:
         drains.append(len(drains))
-        return "POST answered 422 after 0.4 s" if len(drains) == 2 else None
+        return RequestAnswers("POST answered 422 after 0.4 s", frozenset()) if len(drains) == 2 else None
 
     with capture_logs() as logs:
         outcome, caller = await _run(script, tools, refuse_navigation=refuse, late_request_lines=late_request_lines)

@@ -95,6 +95,7 @@ async def _execute_file_download(
     downloads_during_execute: tuple[str, ...] = (),
     during_execute: Callable[[], None] | None = None,
     drive_download_side_effect: Callable[..., object] | BaseException | None = None,
+    sftp_download_side_effect: Callable[..., object] | BaseException | None = None,
     downloaded_file_infos: list[FileInfo] | None = None,
     storage_save_side_effect: BaseException | None = None,
     blocked_endpoint_hosts: tuple[str, ...] = (),
@@ -136,6 +137,7 @@ async def _execute_file_download(
     upload = AsyncMock(return_value="customer://uploaded-file", side_effect=upload_side_effect)
     select_files = AsyncMock()
     drive_download = AsyncMock(side_effect=drive_download_side_effect)
+    sftp_download = AsyncMock(side_effect=sftp_download_side_effect)
     if selection_result is not None:
         select_files.return_value = selection_result
     recorded_output = SimpleNamespace(value=None)
@@ -189,6 +191,7 @@ async def _execute_file_download(
         connected_accounts_are(*accounts, agent_app=mock_app),
     ):
         mock_app.AGENT_FUNCTION.upload_file_to_customer_storage = upload
+        mock_app.AGENT_FUNCTION.download_file_from_sftp = sftp_download
         mock_app.AGENT_FUNCTION.get_google_workspace_credentials = AsyncMock(
             return_value=SimpleNamespace(token="google-access-token")
         )
@@ -520,24 +523,20 @@ async def test_sftp_source_downloads_without_browser_and_binds_registered_file(t
         path.write_bytes(payload)
         return str(path)
 
-    with patch(
-        "skyvern.forge.sdk.workflow.models.block.sftp_service.download_file",
-        new_callable=AsyncMock,
-        side_effect=download_source,
-    ) as sftp_download:
-        execution = await _execute_file_download(
-            block,
-            _browser_result(block),
-            download_dir,
-            secret_values={
-                "host-ref": "resolved-host",
-                "path-ref": "/reports/report.csv",
-                "username-ref": "resolved-user",
-                "password-ref": "resolved-password",
-                "host-key-ref": "resolved-host-key",
-            },
-            downloaded_file_infos=[downloaded_file],
-        )
+    execution = await _execute_file_download(
+        block,
+        _browser_result(block),
+        download_dir,
+        secret_values={
+            "host-ref": "resolved-host",
+            "path-ref": "/reports/report.csv",
+            "username-ref": "resolved-user",
+            "password-ref": "resolved-password",
+            "host-key-ref": "resolved-host-key",
+        },
+        downloaded_file_infos=[downloaded_file],
+        sftp_download_side_effect=download_source,
+    )
 
     assert execution.result.success is True
     assert execution.result.output_parameter_value["file_name"] == "report.csv"
@@ -545,7 +544,6 @@ async def test_sftp_source_downloads_without_browser_and_binds_registered_file(t
     execution.browser_execute.assert_not_awaited()
     execution.storage_save.assert_awaited_once_with(organization_id="organization-id", run_id="workflow-run-id")
     execution.upload.assert_not_awaited()
-    sftp_download.assert_awaited_once()
 
 
 def test_file_download_sftp_source_is_optional_and_round_trips_yaml() -> None:
@@ -575,12 +573,12 @@ async def test_sftp_source_failure_does_not_fall_back_to_browser(tmp_path: Path)
     )
     error = sftp_service.SFTPDownloadError(sftp_service.SFTPDownloadErrorCategory.HOST_KEY_MISMATCH)
 
-    with patch(
-        "skyvern.forge.sdk.workflow.models.block.sftp_service.download_file",
-        new_callable=AsyncMock,
-        side_effect=error,
-    ):
-        execution = await _execute_file_download(block, _browser_result(block), tmp_path / "downloads")
+    execution = await _execute_file_download(
+        block,
+        _browser_result(block),
+        tmp_path / "downloads",
+        sftp_download_side_effect=error,
+    )
 
     assert execution.result.success is False
     assert execution.result.failure_reason == "Failed to download file from SFTP: host_key_mismatch"

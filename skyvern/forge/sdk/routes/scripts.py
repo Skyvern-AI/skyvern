@@ -1095,6 +1095,7 @@ async def get_script_runs(
         created_before=created_before,
     )
 
+    run_read = await app.AGENT_FUNCTION.role_allows(get_request_principal(), "workflow_run.read")
     summaries = [
         ScriptRunSummary(
             workflow_run_id=r.workflow_run_id,
@@ -1102,7 +1103,7 @@ async def get_script_runs(
             started_at=r.started_at,
             finished_at=r.finished_at,
             created_at=r.created_at,
-            failure_reason=r.failure_reason,
+            failure_reason=r.failure_reason if run_read else None,
         )
         for r in runs
     ]

@@ -34,7 +34,6 @@ from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.aiohttp_helper import DEFAULT_REQUEST_TIMEOUT
 from skyvern.forge.sdk.core.security import generate_skyvern_webhook_signature
 from skyvern.forge.sdk.db.datetime_utils import to_naive_utc
-from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType
 from skyvern.forge.sdk.schemas.organizations import OrganizationAuthToken
 from skyvern.forge.sdk.schemas.totp_codes import OTPType, RawTOTPCode, TOTPCode
 from skyvern.forge.sdk.services.credentials import (
@@ -100,6 +99,8 @@ def otp_sources_checked(
     """Counts only: addresses, credential ids, identifiers and codes must never reach this text."""
     # Leading facts come first because every downstream cap slices a prefix.
     lead_facts = ["verification webhook returned no code"] if webhook_checked else []
+    if email_context.gmail_restriction_reason:
+        lead_facts.insert(0, email_context.gmail_restriction_reason)
     inbox_facts: list[str] = []
     # An identifier without an "@" never reaches the inbox search, so no mailbox fact holds for it.
     inboxes_apply = "@" in totp_identifier
@@ -139,6 +140,10 @@ def otp_sources_checked(
             source = email_context.per_source.get(source_name)
             if source is None:
                 inbox_facts.append(f"{label} inboxes not checked")
+                connected_everywhere_empty = False
+            elif source.permission_missing:
+                # Not an absent inbox: the step may have one connected that it was never permitted to read.
+                inbox_facts.append(f"{label} not available to this Login step")
                 connected_everywhere_empty = False
             elif source.credential_ids is None:
                 inbox_facts.append(f"{label} inbox list never loaded")
@@ -1127,14 +1132,16 @@ async def resolve_otp_value(
         workflow_permanent_id: str | None = None
         # Codes forwarded into the DB share a single totp_identifier across runs with no
         # run_id, so a stale code from a prior run can be handed to this one. Anchoring to
-        # the run's start time disqualifies any code that predates this run.
+        # the run's start time disqualifies any code that predates this run. A strict code is
+        # bound to this run's request instead, and may arrive while the reserved run has not started.
         run_started_at: datetime | None = None
         if task.workflow_run_id:
             workflow_run = await app.DATABASE.workflow_runs.get_workflow_run(task.workflow_run_id)
             if workflow_run:
                 workflow_id = workflow_run.workflow_id
                 workflow_permanent_id = workflow_run.workflow_permanent_id
-                run_started_at = workflow_run.started_at
+                if task.otp_request_id is None:
+                    run_started_at = workflow_run.started_at
         return await poll_otp_value(
             organization_id=task.organization_id,
             task_id=task.task_id,
@@ -1296,9 +1303,7 @@ async def poll_otp_value(
                 if org_token is None:
                     # The org token is only needed for webhook polling. Email
                     # and DB-only polling should not fail on missing webhook auth.
-                    org_token = await app.DATABASE.organizations.get_valid_org_auth_token(
-                        organization_id, OrganizationAuthTokenType.api.value
-                    )
+                    org_token = await app.DATABASE.organizations.get_webhook_signing_api_key(organization_id)
                 if not org_token:
                     LOG.error("Failed to get organization token when trying to get otp value")
                     return None

@@ -37,6 +37,7 @@ import { useWorkflowHistoryAccessStore } from "@/store/WorkflowHistoryAccessStor
 import { cn } from "@/util/utils";
 import { DocKeyLabel, DocKeyTooltip } from "./DocKeyLabel";
 import { useSaveWorkflow } from "../hooks/useSaveWorkflow";
+import { unchangedSaveAction } from "../unchangedSaveAction";
 import { PendingGoalChangesDialog } from "../PendingGoalChangesDialog";
 import { useUndoRedoShortcutLabels } from "../controls/useUndoRedoShortcutLabels";
 import { WorkflowBlockIcon } from "../nodes/WorkflowBlockIcon";
@@ -45,6 +46,7 @@ import type { DocReferenceGroup } from "./docGraphEdits";
 import { docStepChoices } from "./docStepChoices";
 import { docStepFilter } from "./docStepRegistry";
 import {
+  DOC_CONFIRM_SAVE_EVENT,
   DOC_RUN_AGENT_EVENT,
   armNextCaretAtStart,
   docShortcut,
@@ -1090,7 +1092,25 @@ export function DocEditBar({
   };
   const saveShortcut = useRef<() => void>(() => {});
   saveShortcut.current = () => {
-    if (!proposalPending && hasChanges && !saving) saveNow();
+    if (proposalPending || saving) return;
+    if (hasChanges) {
+      saveNow();
+      return;
+    }
+    const changes = useWorkflowHasChangesStore.getState();
+    try {
+      const saveData = changes.getSaveData();
+      const workflow = saveData?.workflow;
+      const baseVersion = workflow
+        ? changes.baseVersions[workflow.workflow_permanent_id]
+        : undefined;
+      const action = unchangedSaveAction(workflow, baseVersion);
+      if (action === "save") saveNow();
+      else if (action === "confirm")
+        window.dispatchEvent(new Event(DOC_CONFIRM_SAVE_EVENT));
+    } catch (error) {
+      console.error("Failed to check workflow save status", error);
+    }
   };
   useEffect(() => {
     const onKey = (event: globalThis.KeyboardEvent) => {

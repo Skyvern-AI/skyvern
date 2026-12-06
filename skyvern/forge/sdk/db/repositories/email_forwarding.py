@@ -18,6 +18,7 @@ from skyvern.forge.sdk.db.models import (
     OrganizationInboundEmailModel,
     TOTPCodeModel,
 )
+from skyvern.forge.sdk.encrypt.totp_fields import stored_totp_fields
 from skyvern.forge.sdk.schemas.email_forwarding import (
     EmailConfig,
     EmailConfigInternal,
@@ -26,6 +27,7 @@ from skyvern.forge.sdk.schemas.email_forwarding import (
     ForwardingMatchMode,
     InboundEmail,
     InboundEmailCategory,
+    inbound_email_from_row,
 )
 from skyvern.forge.sdk.schemas.totp_codes import RawTOTPCode, raw_totp_code_from_row
 from skyvern.forge.sdk.utils.sanitization import sanitize_postgres_text
@@ -586,6 +588,20 @@ class EmailForwardingRepository(BaseRepository):
             ).first()
             return ForwardingAddress.model_validate(row) if row else None
 
+    @db_operation("find_registered_forwarding_emails")
+    async def find_registered_emails(self, organization_id: str, email_addresses: list[str]) -> set[str]:
+        normalized = {normalize_email_address(email_address) for email_address in email_addresses}
+        if not normalized:
+            return set()
+        async with self.Session() as session:
+            rows = await session.scalars(
+                select(func.lower(OrganizationForwardingAddressModel.email_address)).where(
+                    OrganizationForwardingAddressModel.organization_id == organization_id,
+                    func.lower(OrganizationForwardingAddressModel.email_address).in_(normalized),
+                )
+            )
+            return set(rows)
+
     @db_operation("record_inbound_email")
     async def record_inbound(
         self,
@@ -705,8 +721,7 @@ class EmailForwardingRepository(BaseRepository):
                     raw_row = TOTPCodeModel(
                         organization_id=organization_id,
                         totp_identifier=totp_identifier,
-                        content=parser_content,
-                        code=None,
+                        **await stored_totp_fields(None, parser_content),
                         otp_type=None,
                         parse_status="raw",
                         source="email_forwarding",
@@ -756,7 +771,7 @@ class EmailForwardingRepository(BaseRepository):
                 )
                 await session.commit()
                 await session.refresh(inbound)
-                return "recorded", InboundEmail.model_validate(inbound), raw_result
+                return "recorded", await inbound_email_from_row(inbound), raw_result
             except IntegrityError:
                 await session.rollback()
                 if external_message_id is None:
@@ -794,4 +809,4 @@ class EmailForwardingRepository(BaseRepository):
                     .offset(offset)
                 )
             ).all()
-            return [InboundEmail.model_validate(row) for row in rows]
+        return [await inbound_email_from_row(row) for row in rows]

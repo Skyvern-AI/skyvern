@@ -34,6 +34,10 @@ const mocks = vi.hoisted(() => ({
   useGoogleOAuthCredentials: vi.fn(),
 }));
 
+vi.mock("@/hooks/useIntegrationCatalogQuery", async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  useIntegrationAppNames: () => [],
+}));
 vi.mock("@/hooks/useGoogleOAuthCredentials", async (importActual) => {
   const actual =
     await importActual<typeof import("@/hooks/useGoogleOAuthCredentials")>();

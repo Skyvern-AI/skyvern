@@ -19,6 +19,7 @@ import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
 import { WorkflowBlockInput } from "@/components/WorkflowBlockInput";
 import { WorkflowBlockInputTextarea } from "@/components/WorkflowBlockInputTextarea";
+import { Badge } from "@/components/ui/badge";
 
 import { CredentialSourceSelector } from "@/routes/workflows/components/CredentialSourceSelector";
 import { type EmailTransport } from "@/routes/workflows/types/workflowTypes";
@@ -75,6 +76,10 @@ type SendEmailFieldsProps = {
   update: (updates: Partial<SendEmailNodeData>) => unknown;
   showTransport?: boolean;
   showAccount?: boolean;
+  // Replying in a thread is Gmail's; another app's send action hides it.
+  showReply?: boolean;
+  // The provider block's layout: what a send needs, then the optional fields, as Read inbox lays its fields out.
+  sections?: boolean;
 };
 
 function SendEmailFields({
@@ -83,6 +88,8 @@ function SendEmailFields({
   update,
   showTransport = true,
   showAccount = true,
+  showReply = true,
+  sections = false,
 }: SendEmailFieldsProps) {
   const {
     editable,
@@ -101,6 +108,7 @@ function SendEmailFields({
   } = data;
   const isFirstWorkflowBlock = useIsFirstBlockInWorkflow({ id: blockId });
   const isGmail = transport === "gmail";
+  const isConnectedEmail = isGmail || transport === "outlook";
   const isReply = isGmail && Boolean(replyToMessageId?.trim());
   const hasCustomReply = isReply && replyToMessageId !== TRIGGER_EMAIL_ID;
 
@@ -129,6 +137,222 @@ function SendEmailFields({
       ),
     });
   };
+
+  const replyField =
+    showReply && isGmail && credentialSource !== "nango" ? (
+      <div className="space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          <Label
+            htmlFor={`${blockId}-reply`}
+            className="text-xs text-tertiary-foreground"
+          >
+            Reply to the email that started this agent
+          </Label>
+          <Switch
+            id={`${blockId}-reply`}
+            checked={isReply}
+            disabled={!editable}
+            onCheckedChange={(checked) =>
+              update({ replyToMessageId: checked ? TRIGGER_EMAIL_ID : "" })
+            }
+          />
+        </div>
+        {hasCustomReply ? (
+          <div className="space-y-2">
+            <Label
+              htmlFor={`${blockId}-reply-to-message-id`}
+              className="text-xs text-tertiary-foreground"
+            >
+              Message to reply to
+            </Label>
+            <WorkflowBlockInput
+              id={`${blockId}-reply-to-message-id`}
+              name="replyToMessageId"
+              nodeId={blockId}
+              value={replyToMessageId}
+              onChange={(value) => update({ replyToMessageId: value })}
+              disabled={!editable}
+              className="nopan text-xs"
+            />
+          </div>
+        ) : null}
+      </div>
+    ) : null;
+  const toField = (
+    <div className="space-y-2">
+      <div className="flex justify-between">
+        <Label className="text-xs text-tertiary-foreground">
+          {isConnectedEmail ? "To" : "Recipients"}
+        </Label>
+        {isFirstWorkflowBlock ? (
+          <div className="flex justify-end text-xs text-muted-foreground">
+            Tip: Use the {"+"} button to add inputs!
+          </div>
+        ) : null}
+      </div>
+      <WorkflowBlockInput
+        name="recipients"
+        nodeId={blockId}
+        onChange={(value) => update({ recipients: value })}
+        value={recipients}
+        placeholder={
+          isReply
+            ? "Sender of the original email (leave empty)"
+            : "example@gmail.com, example2@gmail.com..."
+        }
+        className="nopan text-xs"
+      />
+    </div>
+  );
+  const ccBccFields = isConnectedEmail ? (
+    <>
+      <div className="space-y-2">
+        <Label className="text-xs text-tertiary-foreground">Cc</Label>
+        <WorkflowBlockInput
+          name="cc"
+          nodeId={blockId}
+          onChange={(value) => update({ cc: value })}
+          value={cc}
+          className="nopan text-xs"
+        />
+      </div>
+      <div className="space-y-2">
+        <Label className="text-xs text-tertiary-foreground">Bcc</Label>
+        <WorkflowBlockInput
+          name="bcc"
+          nodeId={blockId}
+          onChange={(value) => update({ bcc: value })}
+          value={bcc}
+          className="nopan text-xs"
+        />
+      </div>
+    </>
+  ) : null;
+  const subjectField = (
+    <div className="space-y-2">
+      <Label className="text-xs text-tertiary-foreground">Subject</Label>
+      <WorkflowBlockInput
+        name="subject"
+        nodeId={blockId}
+        onChange={(value) => update({ subject: value })}
+        value={isReply ? "" : subject}
+        disabled={!editable || isReply}
+        hideParameterSelect={isReply}
+        placeholder={
+          isReply
+            ? "Re: <original subject>"
+            : "Your Run is Finished {{workflow_run_id}}"
+        }
+        className="nopan text-xs"
+      />
+    </div>
+  );
+  const bodyField = (
+    <div className="space-y-2">
+      <div className="flex items-center justify-between">
+        <Label className="text-xs text-tertiary-foreground">Body</Label>
+        {sections ? null : (
+          <EmailBodyFormatSelect
+            value={bodyFormat}
+            onChange={(next) => update({ bodyFormat: next })}
+            disabled={!editable}
+          />
+        )}
+      </div>
+      <WorkflowBlockInputTextarea
+        name="body"
+        aiImprove={AI_IMPROVE_CONFIGS.sendEmail.body}
+        nodeId={blockId}
+        onChange={(value) => update({ body: value })}
+        value={body}
+        placeholder="What would you like to say?"
+        className="nopan text-xs"
+      />
+    </div>
+  );
+  const attachmentsField = (
+    <div className="space-y-2">
+      <div className="flex gap-2">
+        <Label className="text-xs text-tertiary-foreground">
+          File Attachments
+        </Label>
+        <HelpTooltip
+          content={
+            isConnectedEmail
+              ? "Comma-separated files to attach: file paths from this run, uploaded files or file URLs. Folders and the download directory are not attached."
+              : helpTooltips["sendEmail"]["fileAttachments"]
+          }
+        />
+      </div>
+      {isConnectedEmail ? (
+        <WorkflowBlockInput
+          name="fileAttachments"
+          nodeId={blockId}
+          value={
+            fileAttachments === SKYVERN_DOWNLOAD_DIRECTORY
+              ? ""
+              : fileAttachments
+          }
+          onChange={(value) => update({ fileAttachments: value })}
+          className="nopan text-xs"
+        />
+      ) : (
+        <WorkflowBlockInput
+          name="fileAttachments"
+          nodeId={blockId}
+          value={fileAttachments}
+          onChange={(value) => update({ fileAttachments: value })}
+          disabled
+          hideParameterSelect
+          className="nopan text-xs"
+        />
+      )}
+    </div>
+  );
+
+  if (sections) {
+    const optionalCount = [
+      cc.trim(),
+      bcc.trim(),
+      bodyFormat === "html",
+      fileAttachments !== SKYVERN_DOWNLOAD_DIRECTORY && fileAttachments.trim(),
+      isReply,
+    ].filter(Boolean).length;
+    return (
+      <Accordion type="multiple" defaultValue={["data"]}>
+        <AccordionItem value="data" className="border-b-0">
+          <AccordionTrigger className="py-2">Data</AccordionTrigger>
+          <AccordionContent className="space-y-4 pl-6 pr-1 pt-4">
+            {toField}
+            {subjectField}
+            {bodyField}
+          </AccordionContent>
+        </AccordionItem>
+        <AccordionItem value="optional" className="border-b-0">
+          <AccordionTrigger className="py-2">
+            <span className="flex items-center gap-2">
+              Optional
+              {optionalCount ? (
+                <Badge variant="secondary" data-testid="send-optional-count">
+                  {optionalCount}
+                </Badge>
+              ) : null}
+            </span>
+          </AccordionTrigger>
+          <AccordionContent className="space-y-4 pl-6 pr-1 pt-4">
+            {ccBccFields}
+            <EmailBodyFormatSelect
+              value={bodyFormat}
+              onChange={(next) => update({ bodyFormat: next })}
+              disabled={!editable}
+            />
+            {attachmentsField}
+            {replyField}
+          </AccordionContent>
+        </AccordionItem>
+      </Accordion>
+    );
+  }
 
   return (
     <div data-testid="send-email-block-form" className="space-y-4 px-4 py-4">
@@ -192,170 +416,18 @@ function SendEmailFields({
           />
         </div>
       ) : null}
-      {isGmail && credentialSource !== "nango" ? (
-        <div className="space-y-2">
-          <div className="flex items-center justify-between gap-2">
-            <Label
-              htmlFor={`${blockId}-reply`}
-              className="text-xs text-tertiary-foreground"
-            >
-              Reply to the email that started this agent
-            </Label>
-            <Switch
-              id={`${blockId}-reply`}
-              checked={isReply}
-              disabled={!editable}
-              onCheckedChange={(checked) =>
-                update({ replyToMessageId: checked ? TRIGGER_EMAIL_ID : "" })
-              }
-            />
-          </div>
-          {hasCustomReply ? (
-            <div className="space-y-2">
-              <Label
-                htmlFor={`${blockId}-reply-to-message-id`}
-                className="text-xs text-tertiary-foreground"
-              >
-                Message to reply to
-              </Label>
-              <WorkflowBlockInput
-                id={`${blockId}-reply-to-message-id`}
-                name="replyToMessageId"
-                nodeId={blockId}
-                value={replyToMessageId}
-                onChange={(value) => update({ replyToMessageId: value })}
-                disabled={!editable}
-                className="nopan text-xs"
-              />
-            </div>
-          ) : null}
-        </div>
-      ) : null}
+      {replyField}
       <Separator />
-      <div className="space-y-2">
-        <div className="flex justify-between">
-          <Label className="text-xs text-tertiary-foreground">
-            {isGmail ? "To" : "Recipients"}
-          </Label>
-          {isFirstWorkflowBlock ? (
-            <div className="flex justify-end text-xs text-muted-foreground">
-              Tip: Use the {"+"} button to add inputs!
-            </div>
-          ) : null}
-        </div>
-        <WorkflowBlockInput
-          name="recipients"
-          nodeId={blockId}
-          onChange={(value) => update({ recipients: value })}
-          value={recipients}
-          placeholder={
-            isReply
-              ? "Sender of the original email (leave empty)"
-              : "example@gmail.com, example2@gmail.com..."
-          }
-          className="nopan text-xs"
-        />
-      </div>
-      {isGmail ? (
-        <>
-          <div className="space-y-2">
-            <Label className="text-xs text-tertiary-foreground">Cc</Label>
-            <WorkflowBlockInput
-              name="cc"
-              nodeId={blockId}
-              onChange={(value) => update({ cc: value })}
-              value={cc}
-              className="nopan text-xs"
-            />
-          </div>
-          <div className="space-y-2">
-            <Label className="text-xs text-tertiary-foreground">Bcc</Label>
-            <WorkflowBlockInput
-              name="bcc"
-              nodeId={blockId}
-              onChange={(value) => update({ bcc: value })}
-              value={bcc}
-              className="nopan text-xs"
-            />
-          </div>
-        </>
-      ) : null}
+      {toField}
+      {ccBccFields}
       <Separator />
-      <div className="space-y-2">
-        <Label className="text-xs text-tertiary-foreground">Subject</Label>
-        <WorkflowBlockInput
-          name="subject"
-          nodeId={blockId}
-          onChange={(value) => update({ subject: value })}
-          value={isReply ? "" : subject}
-          disabled={!editable || isReply}
-          hideParameterSelect={isReply}
-          placeholder={
-            isReply
-              ? "Re: <original subject>"
-              : "Your Run is Finished {{workflow_run_id}}"
-          }
-          className="nopan text-xs"
-        />
-      </div>
-      <div className="space-y-2">
-        <div className="flex items-center justify-between">
-          <Label className="text-xs text-tertiary-foreground">Body</Label>
-          <EmailBodyFormatSelect
-            value={bodyFormat}
-            onChange={(next) => update({ bodyFormat: next })}
-            disabled={!editable}
-          />
-        </div>
-        <WorkflowBlockInputTextarea
-          name="body"
-          aiImprove={AI_IMPROVE_CONFIGS.sendEmail.body}
-          nodeId={blockId}
-          onChange={(value) => update({ body: value })}
-          value={body}
-          placeholder="What would you like to say?"
-          className="nopan text-xs"
-        />
-      </div>
+      {subjectField}
+      {bodyField}
       <Separator />
-      <div className="space-y-2">
-        <div className="flex gap-2">
-          <Label className="text-xs text-tertiary-foreground">
-            File Attachments
-          </Label>
-          <HelpTooltip
-            content={
-              isGmail
-                ? "Comma-separated files to attach: file paths from this run, uploaded files or file URLs. Folders and the download directory are not attached."
-                : helpTooltips["sendEmail"]["fileAttachments"]
-            }
-          />
-        </div>
-        {isGmail ? (
-          <WorkflowBlockInput
-            name="fileAttachments"
-            nodeId={blockId}
-            value={
-              fileAttachments === SKYVERN_DOWNLOAD_DIRECTORY
-                ? ""
-                : fileAttachments
-            }
-            onChange={(value) => update({ fileAttachments: value })}
-            className="nopan text-xs"
-          />
-        ) : (
-          <WorkflowBlockInput
-            name="fileAttachments"
-            nodeId={blockId}
-            value={fileAttachments}
-            onChange={(value) => update({ fileAttachments: value })}
-            disabled
-            hideParameterSelect
-            className="nopan text-xs"
-          />
-        )}
-      </div>
-      {isGmail ? null : <SmtpAdvancedSettings blockId={blockId} data={data} />}
+      {attachmentsField}
+      {isConnectedEmail ? null : (
+        <SmtpAdvancedSettings blockId={blockId} data={data} />
+      )}
     </div>
   );
 }

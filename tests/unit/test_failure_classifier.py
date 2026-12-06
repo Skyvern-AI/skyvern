@@ -460,9 +460,27 @@ def test_llm_provider_throttle_is_neither_bot_protection_nor_a_website_error() -
             True,
             id="child-workflow-captcha",
         ),
+        pytest.param(
+            "The loading overlay never cleared and solve_captcha reported no captcha challenge was detected.",
+            False,
+            id="no-captcha-detected",
+        ),
+        pytest.param("solve_captcha timed out twice on the login page.", True, id="solve-captcha-failed"),
+        pytest.param("The form failed because no captcha solution was returned.", True, id="no-captcha-solution"),
+        pytest.param(
+            "The submit failed because no captcha challenge could be completed.", True, id="no-captcha-completed"
+        ),
+        pytest.param(
+            "The form could not be submitted because no captcha could be solved.", True, id="no-captcha-solved"
+        ),
+        pytest.param(
+            "The form was rejected again after solving the reCAPTCHA and retrying once.",
+            True,
+            id="solved-then-rejected",
+        ),
     ],
 )
-def test_antibot_keywords_skip_only_pageless_failures(reason: str, is_antibot: bool) -> None:
+def test_failure_reason_reads_as_antibot(reason: str, is_antibot: bool) -> None:
     names = _categories_for(reason, fallback_to_unknown=True)
 
     assert ("ANTI_BOT_DETECTION" in names) is is_antibot

@@ -17,7 +17,11 @@ from skyvern.forge.sdk.ember.workflow_yaml import canonical_ember_workflow
 from skyvern.forge.sdk.integrations.connected_accounts import as_run_block
 from skyvern.forge.sdk.services import google_drive_service
 from skyvern.forge.sdk.workflow.block_notes import annotate_notes_read, definition_step_notes, strip_inert_block_fields
-from skyvern.forge.sdk.workflow.models.parameter import ParameterType, WorkflowParameterType
+from skyvern.forge.sdk.workflow.models.parameter import (
+    ParameterType,
+    WorkflowParameterSensitivity,
+    WorkflowParameterType,
+)
 from skyvern.schemas.google_sheets import extract_a1_sheet_prefix, extract_spreadsheet_id
 from skyvern.schemas.workflows import PARAMETER_YAML_SUBCLASSES, BlockType, FileStorageType
 
@@ -35,8 +39,9 @@ _PARAMETER_IDENTITY_PREFIX = "\0workflow-parameter\0"
 _IGNORED_FINGERPRINT_KEYS = frozenset({"label"})
 _IGNORED_COMPARISON_KEYS = frozenset({"label", "next_block_label"})
 _PARAMETER_FIELDS_NOT_BINDINGS = frozenset(
-    {"key", "parameter_type", "workflow_parameter_type", "default_value", "description"}
+    {"key", "parameter_type", "workflow_parameter_type", "default_value", "description", "sensitivity"}
 )
+_INPUT_FIELDS_BLOCKS_IGNORE = frozenset({"description", "sensitivity"})
 
 
 class NarrativeReviewBlock(TypedDict):
@@ -262,7 +267,7 @@ def _workflow_execution_inputs(parsed: Mapping[str, Any]) -> dict[str, Any]:
     parameters = definition.get("parameters")
     normalized_parameters = (
         [
-            {key: value for key, value in parameter.items() if key != "description"}
+            {key: value for key, value in parameter.items() if key not in _INPUT_FIELDS_BLOCKS_IGNORE}
             for parameter in parameters
             if isinstance(parameter, dict)
         ]
@@ -327,15 +332,34 @@ def _parameters_by_key(parsed: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
     }
 
 
-def _parameter_signature(parameter: Mapping[str, Any], ignored_field: str | None = None) -> str:
+def _input_parameters(
+    persisted: Mapping[str, Any], staged: Mapping[str, Any], candidate: Mapping[str, Any] | None
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Both sides' inputs with an omitted sensitivity read as the save resolved it: the saved candidate's level,
+    else the persisted one's."""
+    before = _parameters_by_key(persisted)
+    after = _parameters_by_key(staged)
+    resolved = _parameters_by_key(candidate) if candidate is not None else before
+    for side, source in ((before, before), (after, resolved)):
+        for key, parameter in side.items():
+            if parameter.get("parameter_type") == ParameterType.WORKFLOW:
+                parameter.setdefault(
+                    "sensitivity", source.get(key, {}).get("sensitivity", WorkflowParameterSensitivity.PERMISSIVE.value)
+                )
+    return before, after
+
+
+def _parameter_signature(parameter: Mapping[str, Any], ignored_fields: Collection[str] = ()) -> str:
     return json.dumps(
-        {field: value for field, value in parameter.items() if field != ignored_field}, sort_keys=True, default=str
+        {field: value for field, value in parameter.items() if field not in ignored_fields},
+        sort_keys=True,
+        default=str,
     )
 
 
-def _input_changes(persisted: Mapping[str, Any], staged: Mapping[str, Any]) -> list[NarrativeReviewInput]:
-    before = _parameters_by_key(persisted)
-    after = _parameters_by_key(staged)
+def _input_changes(
+    before: Mapping[str, dict[str, Any]], after: Mapping[str, dict[str, Any]]
+) -> list[NarrativeReviewInput]:
     rows: list[NarrativeReviewInput] = []
     for key, parameter in after.items():
         if key not in before:
@@ -347,18 +371,17 @@ def _input_changes(persisted: Mapping[str, Any], staged: Mapping[str, Any]) -> l
 
 
 def _changed_input_keys(
-    persisted: Mapping[str, Any], staged: Mapping[str, Any], input_rows: list[NarrativeReviewInput]
+    before: Mapping[str, dict[str, Any]], after: Mapping[str, dict[str, Any]], input_rows: list[NarrativeReviewInput]
 ) -> set[str]:
     """The changed inputs, plus every parameter bound to one of them, transitively."""
-    before = _parameters_by_key(persisted)
-    after = _parameters_by_key(staged)
-    # Nothing at run time reads a description, so editing one leaves the blocks that read the input unchanged.
+    # No block reads a description, and sensitivity changes only what stored run data keeps, so editing
+    # either leaves the blocks that read the input unchanged.
     changed = {
         row["key"]
         for row in input_rows
         if row["change"] != "changed"
-        or _parameter_signature(before[row["key"]], "description")
-        != _parameter_signature(after[row["key"]], "description")
+        or _parameter_signature(before[row["key"]], _INPUT_FIELDS_BLOCKS_IGNORE)
+        != _parameter_signature(after[row["key"]], _INPUT_FIELDS_BLOCKS_IGNORE)
     }
     bindings = [
         (key, {field: value for field, value in parameter.items() if field not in _PARAMETER_FIELDS_NOT_BINDINGS})
@@ -576,8 +599,11 @@ def build_review_projection(
     staged_execution_inputs = _workflow_execution_inputs(staged)
     persisted_notes = _workflow_step_notes(persisted_compared)
     staged_notes = _workflow_step_notes(staged_compared)
-    input_rows = _input_changes(persisted, staged)
-    changed_inputs = _changed_input_keys(persisted, staged, input_rows)
+    before_inputs, after_inputs = _input_parameters(
+        persisted, staged, candidate if isinstance(candidate, dict) else None
+    )
+    input_rows = _input_changes(before_inputs, after_inputs)
+    changed_inputs = _changed_input_keys(before_inputs, after_inputs, input_rows)
     persisted_settings = _workflow_settings(persisted_compared)
     staged_settings = _workflow_settings(staged_compared)
     settings_unchanged = persisted_settings == staged_settings and not (

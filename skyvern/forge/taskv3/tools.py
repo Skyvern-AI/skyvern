@@ -20,6 +20,7 @@ import functools
 import io
 import json
 import math
+import mimetypes
 import os
 import random
 import re
@@ -44,7 +45,7 @@ from skyvern.config import settings
 from skyvern.constants import BROWSER_DOWNLOADING_SUFFIX
 from skyvern.exceptions import ActionDeadlineExceeded
 from skyvern.forge import app
-from skyvern.forge.sdk.api.files import resolve_run_download_id
+from skyvern.forge.sdk.api.files import normalize_download_identity, resolve_run_download_id
 from skyvern.forge.sdk.artifact.storage.base import (
     get_download_retry_started_at,
     is_cell_download_session,
@@ -107,7 +108,10 @@ from skyvern.forge.taskv3.loop import (
     PAGE_UNAVAILABLE_ERROR,
     PICKED_OPTION_DATA_KEY,
     REF_SELECTOR_RE,
+    REQUEST_RECORD_ANSWERED_KEY,
     REQUEST_RECORD_DATA_KEY,
+    REQUEST_RECORD_PAGE_TEXT_HEADER,
+    REQUEST_RECORD_PAGE_TEXT_KEY,
     TARGET_KIND_DATA_KEY,
     TARGET_LABEL_DATA_KEY,
     TARGET_LABEL_IS_PLACEHOLDER_DATA_KEY,
@@ -119,6 +123,7 @@ from skyvern.forge.taskv3.loop import (
     DownloadUntil,
     GuardEnd,
     LayerCheck,
+    RequestAnswers,
     SemanticCommitStats,
     ToolHandler,
     ToolRefusal,
@@ -146,6 +151,9 @@ from skyvern.forge.taskv3.loop import (
 from skyvern.forge.taskv3.preflight import PREFLIGHT_TOOL_NAMES, preflight_tool_action
 from skyvern.forge.taskv3.run_arms import (
     DATE_SEGMENT_AIM_FLAG,
+    GPT6_MIGRATION_FLAG,
+    UPLOAD_READBACK_FLAG,
+    current_run_arm,
     run_arm_enabled,
 )
 from skyvern.forge.taskv3.target_label import TARGET_KIND_TOKENS, TARGET_NAME_CAP
@@ -154,6 +162,7 @@ from skyvern.utils.date_values import canonical_iso_date
 from skyvern.webeye.action_deadline import cancellable_driver_call, under_action_deadline
 from skyvern.webeye.actions.handler import (
     _BLOCKED_INLINE_PDF_RECOVERY_TIMEOUT_SECONDS,
+    ScopedXhrDownloadCapture,
     _download_target_path,
     _record_configured_target,
 )
@@ -173,7 +182,13 @@ from skyvern.webeye.cdp_download_interceptor import (
     set_replay_candidate_mode_for_context,
 )
 from skyvern.webeye.native_downloads import NativeDownloadAttempt
-from skyvern.webeye.navigation import driver_nav_error_code, record_task_nav_error_code, redact_url_secrets
+from skyvern.webeye.navigation import (
+    StartUrlSiteError,
+    driver_nav_error_code,
+    read_download_navigation_target,
+    record_task_nav_error_code,
+    redact_url_secrets,
+)
 from skyvern.webeye.utils.challenge_signature import (
     CHALLENGE_VENDOR_FRAME_URL,
     CHALLENGE_VENDOR_SIGNATURE,
@@ -222,6 +237,18 @@ InertTargetDiagnosis = Callable[[str, Exception], Awaitable["ToolResult | None"]
 # must register this prefix too, or the truncated echo survives the scrub.
 OBSERVE_URL_MAX_CHARS = 300
 
+_RELOAD_DISCARDS = (
+    "already on this page and it has filled fields (including any attached file); reloading it would discard them. "
+    "Act on the current page instead"
+)
+_RELOAD_REFUSAL = _RELOAD_DISCARDS + " — or, if you intend to reset the form, navigate here again to confirm."
+# GPT-6 migration arm only.
+_RELOAD_REFUSAL_GPT6_MIGRATION = (
+    _RELOAD_DISCARDS + ". If the page's text asks you to refresh or reload it, that is a step to take, not "
+    "a dead end: navigate here again to reload it, then fill the form again; submit only if the goal asks for it, and "
+    "if you already submitted, only if the reloaded page shows nothing went through. To reset the form for another "
+    "reason, navigate here again as well."
+)
 _OBSERVE_DESCRIPTION_BASE = (
     "Snapshot the page's visible interactive elements (raw DOM) with a handle, label, type, value, and "
     "options for each. Each element line starts with its address, `ref=N`; pass that exact string (e.g. "
@@ -1521,6 +1548,15 @@ def _model_text(text: object, cap: int) -> str:
     """`text` as the model may see it, at most `cap` chars. Masks hidden values BEFORE the cut, as `_window`
     does: the loop's whole-substring mask cannot match a value the cut split, so its prefix would leak."""
     return _hidden_from_model(str(text))[:cap]
+
+
+def _click_echo_line(kind: str, option: object, question: object) -> str:
+    """The line a choice click adds naming the option and the question observe bound it to."""
+    width = OBSERVE_DISPLAY_WIDTHS["group"]
+    what = repr(_model_text(option, width)) if option else "this option"
+    return f"{'picked' if kind == 'radio' else 'clicked'} {what} for " + (
+        f"question {_model_text(question, width)!r}" if question else "an unknown question"
+    )
 
 
 # The most of a covering layer's own text a covered refusal quotes.
@@ -3662,10 +3698,21 @@ _ROW_SEMANTICS_JS = (
   // that it is an option, so it has to clear every hazard the promotion path clears for a real one.
   // (isNavRow is already applied to every candidate in the loop above, so it is not repeated here.)
   const safeToTag = (el) => !wrapsDeparture(el) && !wrapsReset(el) && !stacksRows(el);
+  // Typeahead libraries render each option as <a role="option" href="#">, which stays on the page.
+  // A bare href="#" link (log out, a toggle) still departs, and so does one a <base href> points elsewhere.
+  const staysOnPage = (n) => {
+    try {
+      return n.href.split('#')[0] === n.ownerDocument.URL.split('#')[0];
+    } catch (_) {
+      // Fail closed: an href that cannot be resolved (an SVG <a>) counts as departing.
+      return false;
+    }
+  };
+  const departs = (n) => isShown(n) && !(n.matches('a[href="#"][role="option"]') && staysOnPage(n));
   const wrapsDeparture = (el) => {
     try {
-      if (el.matches(DEPARTURE_SEL) && isShown(el)) return true;
-      for (const n of el.querySelectorAll(DEPARTURE_SEL)) if (isShown(n)) return true;
+      if (el.matches(DEPARTURE_SEL) && departs(el)) return true;
+      for (const n of el.querySelectorAll(DEPARTURE_SEL)) if (departs(n)) return true;
       return false;
     } catch (e) { return true; }
   };
@@ -8395,6 +8442,29 @@ _CARET_TO_END_JS = """el => {
     return true;
   } catch (e) {
     return el.getRootNode().activeElement === el ? "end_key" : false;
+  }
+}"""
+
+# Puts the caret right after the written text as the field now shows it, matched character by character from the
+# start, and leaves a selection the page made at or after that point for the key to replace.
+_CARET_AFTER_WRITTEN_JS = """(el, prefix) => {
+  if (el.getRootNode().activeElement !== el || !prefix) return false;
+  const v = el.value;
+  const same = (a, b) => a.toLowerCase() === b.toLowerCase();
+  let i = 0;
+  let end = -1;
+  for (let k = 0; k < prefix.length; k++) {
+    let j = i;
+    while (j < v.length && !same(v[j], prefix[k])) j++;
+    if (j < v.length) end = i = j + 1;
+  }
+  if (end < 0) return false;
+  if (el.selectionStart >= end && el.selectionStart < el.selectionEnd) return true;
+  try {
+    el.setSelectionRange(end, end);
+    return true;
+  } catch (e) {
+    return false;
   }
 }"""
 
@@ -13572,6 +13642,22 @@ _UPLOAD_ACTIVITY_METHODS = frozenset({"POST", "PUT", "PATCH"})
 _UPLOAD_ACTIVITY_RESOURCE_TYPES = frozenset({"xhr", "fetch"})
 
 
+def _post_body(request: Any) -> bytes | None:
+    """The request body, or None when the driver does not expose it. Playwright's request carries `post_data_buffer`;
+    the raw-CDP engine's carries only the `post_data` string, so the observation is kept either way."""
+    if request.method != "POST":
+        return None
+    try:
+        return request.post_data_buffer
+    except Exception:
+        pass
+    try:
+        text = request.post_data
+    except Exception:
+        return None
+    return text.encode() if isinstance(text, str) else None
+
+
 class _UploadActivityProbe:
     """Counts upload-like network dispatches during a file_upload: set_input_files populating the input
     at the Playwright layer does not prove the site registered the file (post-navigation the change
@@ -13581,8 +13667,18 @@ class _UploadActivityProbe:
     def __init__(self, page: Any) -> None:
         self._page = page
         self._count = 0
+        # (frame, method, url, content type, body) of each document navigation dispatched in the window: a change
+        # handler that posts the form sends the file as a navigation, which the xhr/fetch count above never sees.
+        # Chromium exposes no body for a post that carries a file, so body is None there.
+        self.navigations: list[tuple[Any, str, str, str, bytes | None]] = []
 
     def _on_request(self, request: Any) -> None:
+        try:
+            if request.is_navigation_request():
+                content_type = str(request.headers.get("content-type") or "").lower()
+                self.navigations.append((request.frame, request.method, request.url, content_type, _post_body(request)))
+        except Exception:
+            pass
         try:
             if (
                 request.method in _UPLOAD_ACTIVITY_METHODS
@@ -13915,6 +14011,61 @@ async def _input_holds_file(el: Any) -> bool | None:
     except Exception:
         LOG.info("taskv3 file-input populate readback failed", exc_info=True)
         return None
+
+
+# The input's accept attribute, and the action URL its form posts to when that form sends files (a multipart
+# POST), the input is named and enabled, and no other multipart POST form in the document shares that action, else ''.
+# A submission of that form then carries the input's file by the HTML form submission algorithm.
+# The form properties are read through HTMLFormElement's own getters: a control named "action" or "method"
+# shadows the property of the same name on the form.
+_UPLOAD_TARGET_FACTS_JS = """e => {
+  const P = HTMLFormElement.prototype;
+  const get = (f, k) => String(Object.getOwnPropertyDescriptor(P, k).get.call(f));
+  const sends = f => get(f, 'method').toLowerCase() === 'post'
+    && get(f, 'enctype').toLowerCase() === 'multipart/form-data';
+  const f = e.form;
+  if (!f || !sends(f) || !e.name || e.disabled) return [e.getAttribute('accept') || '', '', ''];
+  const action = get(f, 'action');
+  const shared = Array.from(e.ownerDocument.forms).filter(o => sends(o) && get(o, 'action') === action).length;
+  return [e.getAttribute('accept') || '', shared === 1 ? action : '', e.name];
+}"""
+
+
+class _UploadTargetFacts(NamedTuple):
+    accept: str
+    file_form_action: str
+    input_name: str
+    frame: Any
+
+
+async def _upload_target_facts(el: Any) -> _UploadTargetFacts | None:
+    """Read before the file is set: a change handler that navigates takes the input's document with it."""
+    try:
+        async with asyncio.timeout(2):
+            accept, action, input_name = await el.evaluate(_UPLOAD_TARGET_FACTS_JS)
+            return _UploadTargetFacts(str(accept), str(action), str(input_name), await el.owner_frame())
+    except Exception:
+        LOG.info("taskv3 file_upload target facts unreadable", exc_info=True)
+        return None
+
+
+def _accept_excludes(accept: str, filename: str) -> bool:
+    """Whether a non-empty accept attribute lists neither the file's extension nor its MIME type. A file whose
+    type is unknown is excluded only by an attribute that lists extensions alone."""
+    tokens = [token.strip().lower() for token in accept.split(",") if token.strip()]
+    name = os.path.basename(filename).lower()
+    mime = (mimetypes.guess_type(name)[0] or "").lower()
+    for token in tokens:
+        if token in ("*", "*/*"):
+            return False
+        if token.startswith("."):
+            if name.endswith(token):
+                return False
+        elif not mime:
+            return False
+        elif token == mime or (token.endswith("/*") and mime.startswith(token[:-1])):
+            return False
+    return bool(tokens)
 
 
 # Where a file_upload target's file goes, answered as v1's upload handler does: the target itself when
@@ -14600,6 +14751,26 @@ async def _realm_document_id(target: Any) -> str:
     return f"{url}|{loader}"
 
 
+async def _target_document_check(realm: Any) -> Callable[[], Awaitable[bool]]:
+    is_detached = getattr(realm, "is_detached", lambda: False)
+
+    async def sample() -> str | None:
+        with contextlib.suppress(Exception):
+            async with asyncio.timeout(0.5):
+                identity = await _realm_document_id(realm)
+                # The loader distinguishes same-URL reloads and survives same-document URL changes.
+                return None if _document_unidentifiable(identity) else identity.rsplit("|", 1)[-1]
+        return None
+
+    before = await sample()
+
+    async def still_current() -> bool:
+        after = None if is_detached() is True else await sample()
+        return is_detached() is not True and (before is None or after is None or before == after)
+
+    return still_current
+
+
 async def _observable_child_frames(page: Any) -> tuple[list[Any], int, int]:
     """The child frames observe reads, in Playwright frame order, plus how many the caps left out and
     how many could not be judged.
@@ -15072,6 +15243,7 @@ def build_browser_tools(
     download_failures: DownloadFailureWatch | None = None,
     download_wait: Callable[[], Awaitable[None]] | None = None,
     download_until: DownloadUntil | None = None,
+    download_baseline: Collection[str] = (),
     uses_cell_downloads: Callable[[], bool] | None = None,
     recover_page: Callable[[Any], Awaitable[bool | None]] | None = None,
 ) -> list[ToolSpec]:
@@ -15318,6 +15490,8 @@ def build_browser_tools(
     # both wrappers clear it in a finally. Relies on the loop dispatching tool calls sequentially — a concurrent
     # dispatcher or a twice-resolving handler must replace this handoff, not reuse it.
     _prefetched_page: list[Any] = []
+    # Non-empty only while a handler runs after the live-row release cleared another field in this same call.
+    _live_row_released: list[bool] = []
 
     # Per-run set-of-marks from the most recent look(): mark index -> {handle, tag, label}. A
     # fresh look replaces it (marks renumber), and act-by-mark resolves mark=N against it at act time.
@@ -15384,6 +15558,7 @@ def build_browser_tools(
     # For a ref, the selector observe recorded for it, the tag the model was shown and the document it was read in, for
     # the same single call.
     _acted_rebind: list[tuple[str, str, str, dict[str, Any]]] = []
+    navigation_watch = download_failures or DownloadFailureWatch(page_provider, report_failures=False)
 
     async def _resolve_page() -> tuple[Any, ToolResult | None]:
         # Single-use handoff from the preflight wrapper so a preflighted call resolves the page
@@ -16494,6 +16669,9 @@ def build_browser_tools(
     perceived: set[int] = set()
     # The page the last call that resolved one acted on, for a finish-time read that must not resolve a tab.
     last_page: list[Any] = []
+    # The tab whose document changed since the previous browser call's result: the last call loaded it, or the page
+    # did before that call ran. Kept until the next browser call.
+    landed_on: list[Any] = []
     # Held lines that can no longer rise on their document, with the call their span starts at; the next ok
     # result reports them, so a held line is shown exactly once either way.
     flushed: list[tuple[Counter[str], int]] = []
@@ -16701,6 +16879,8 @@ def build_browser_tools(
         _read_succeeded(page)
         prior = text_baselines.get(page)
         if prior is None or prior.nonce != read.nonce:
+            if prior is not None:
+                landed_on[:] = [page]
             _remember(page, read, seq - 1)
         return True
 
@@ -16831,6 +17011,7 @@ def build_browser_tools(
                 seq = loop_seq if loop_seq is not None else browser_calls[0]
                 # This call's page only: a call that fails before resolving one must not read the last one.
                 _acted_page.clear()
+                landed_on.clear()
                 observed_text.clear()
                 seeded_seconds = 0.0
                 read_before = False
@@ -16987,6 +17168,8 @@ def build_browser_tools(
                         perceived.add(hash(read.nonce))
                 prior = text_baselines.get(page)
                 risen, since = _remember(page, read, seq)
+                if since is None:
+                    landed_on[:] = [page]
                 # Flushed lines and what the pending read found were on the page before this call ran, so
                 # they go ahead of this call's own effect.
                 section, held = _take_flushed(seq)
@@ -17045,7 +17228,7 @@ def build_browser_tools(
             _defer(page, [risen[i][0] for i in cut], same, since)
         return "\n" + shown
 
-    async def _unreported_text(before_this_call: bool = True) -> str:
+    async def _unreported_text(before_this_call: bool = True, answered_on: Collection[Any] = ()) -> str:
         """The section for the current tab's lines no report carried; "" when there are none or the read fails."""
         loop_seq = current_tool_call_seq()
         seq = loop_seq if loop_seq is not None else browser_calls[0] + 1
@@ -17062,7 +17245,21 @@ def build_browser_tools(
                 survivors = []
             if not survivors:
                 return ""
-        page = await page_provider()
+        return await _unreported_on(await page_provider(), seq, before_this_call, answered_on)
+
+    async def _unseen_answered_text(answered_on: Collection[Any]) -> str:
+        """The whole of the document the last call ended on, when it changed since the previous call's result, no read
+        showed it to the model and a request from its page was answered; "" otherwise. Not resolved again: inside a
+        result, resolving can close or open a tab."""
+        if not last_page or last_page[0] not in answered_on:
+            return ""
+        loop_seq = current_tool_call_seq()
+        seq = loop_seq if loop_seq is not None else browser_calls[0]
+        return await _unreported_on(last_page[0], seq, False, answered_on, unseen_only=True)
+
+    async def _unreported_on(
+        page: Any, seq: int, before_this_call: bool, answered_on: Collection[Any], *, unseen_only: bool = False
+    ) -> str:
         if page is None or _page_is_closed(page) or (page in unread and page not in navigated):
             return ""
         last_page[:] = [page]
@@ -17078,11 +17275,17 @@ def build_browser_tools(
             return ""
         _read_succeeded(page)
         prior = text_baselines.get(page)
-        if browser_calls[0] and (prior is None or prior.nonce != read.nonce or hash(read.nonce) not in perceived):
-            # A page no read showed the model (one an action just landed on) is judged from that action's result,
-            # as before this check: holding there would cost a turn on nearly every submit-then-finish. A finish
-            # before any browser call judged no page at all, so it is held on the whole page.
-            navigated.add(page)  # else the next acting call skips its before-action read and reports nothing
+        new_document = prior is None or prior.nonce != read.nonce
+        unseen = new_document or hash(read.nonce) not in perceived
+        # Loaded since the model's last result: by the page since the last read, or by the last browser call.
+        loaded = new_document or (unseen and bool(landed_on) and landed_on[0] is page)
+        if (browser_calls[0] and unseen and not (loaded and page in answered_on)) or (unseen_only and not unseen):
+            # A page no read showed the model (one an action just landed on) is judged from that action's result:
+            # holding there would cost a turn on nearly every submit-then-finish. It is quoted whole only when it was
+            # just loaded and a request from it was answered, the one case where that result names an outcome without
+            # the page. A finish before any browser call judged no page at all, so it is held on the whole page.
+            if unseen or was_dirty:
+                navigated.add(page)  # else the next acting call skips its before-action read and reports nothing
             return ""
         section = _take_unreported(page, read, seq, before_this_call=before_this_call)
         return _take_flushed(seq)[0] + section
@@ -17740,7 +17943,9 @@ def build_browser_tools(
         except Exception:
             return 1
 
-    async def _rendered_target(target: Any, selector: str, *, mirrored: bool = False) -> str:
+    async def _rendered_target(
+        target: Page | Frame, selector: str, *, mirrored: bool = False, refuse_empty: bool = False
+    ) -> str:
         """For a model-written selector naming several elements, the single one the page renders.
 
         `_require_single_target` counts only what observe minted, so a selector the model wrote reaches a
@@ -17750,13 +17955,27 @@ def build_browser_tools(
         choice is not forced: nothing rendered, several rendered, the rendered one already first, or a hidden
         match a visible label of its own still reaches, which click's label path acts on.
         """
-        if _TV3_MARKER_ANYWHERE_RE.search(selector) or (
-            _is_host_anchored_selector(selector) and not _ENGINE_SELECTOR_RE.match(selector.strip())
-        ):
+        stripped = selector.strip()
+        engine = bool(_ENGINE_SELECTOR_RE.match(stripped))
+        if _TV3_MARKER_ANYWHERE_RE.search(selector) or (_is_host_anchored_selector(selector) and not engine):
             return selector
         handles: list[Any] = []
+        read_at = time.gmtime()
         try:
             handles = await target.locator(selector).element_handles()
+            if refuse_empty and not handles and engine:
+                at = time.strftime("%H:%M:%S", read_at)
+                found = (
+                    f": when they were read at {at} UTC, no element had exactly that text"
+                    if stripped.startswith("text=") and _TV3_QUOTED_VALUE_RE.fullmatch(stripped[5:])
+                    else f", read at {at} UTC"
+                )
+                # Releasing another field's typeahead text before this call already changed the page.
+                done = "" if _live_row_released else " Nothing was done."
+                raise ToolRefusal(
+                    f"{selector} matches nothing on the page or in any visible frame on it{found}.{done}",
+                    error_class="stale_selector",
+                )
             if not 2 <= len(handles) <= _RENDERED_TARGET_MATCH_CAP:
                 return selector
             rendered: Any = None
@@ -17781,6 +18000,8 @@ def build_browser_tools(
             if mirrored and await _resolve_mirrored_host_control(target, selector) != selector:
                 return selector
             act_selector = await _resolve_handle_selector(target, rendered)
+        except ToolRefusal:
+            raise
         except Exception:
             return selector
         finally:
@@ -17805,7 +18026,10 @@ def build_browser_tools(
             if not isinstance(selector, str) or not selector or not _prefetched_page:
                 return await handler(args)
             realm = _acted_realm[0] if _acted_realm else _prefetched_page[0]
-            narrowed = await _rendered_target(realm, selector, mirrored=mirrored)
+            try:
+                narrowed = await _rendered_target(realm, selector, mirrored=mirrored, refuse_empty=True)
+            except ToolRefusal as refusal:
+                return refusal.as_result()
             if narrowed == selector:
                 return await handler(args)
             try:
@@ -18092,9 +18316,24 @@ def build_browser_tools(
             # Unreadable: the click proceeds as it did before this check, through the marker path's own errors.
             return False
 
-    async def _click_marker(realm: Any, selector: str, *, force: bool) -> str:
+    async def _click_marker(realm: Any, selector: str, *, force: bool, retry: bool = False) -> str:
         """Click through the driver's locator; for an act marker it never resolved, click the resolver's live handle,
         as v1's click chain degrades to the element itself."""
+        with contextlib.suppress(Exception):
+            capture = navigation_watch.target_capture
+            if capture is not None:
+                capture.reset_navigation_target()
+            opener = _current_page()
+            if target := await read_download_navigation_target(
+                realm.locator(selector), opener, realm, allow_new_tab=True
+            ):
+                if capture is None:
+                    navigation_watch.target_capture = capture = ScopedXhrDownloadCapture(opener, None)
+                    capture.enable()
+                capture.track_navigation_target(*target)
+        if retry:
+            await input_dispatch.click(realm, selector, timeout=5000, force=True)
+            return "locator"
         try:
             await input_dispatch.click(realm, selector, timeout=_ACTION_TIMEOUT_MS, force=True if force else None)
             return "locator"
@@ -18407,6 +18646,11 @@ def build_browser_tools(
                 picked = await _driver_own_label(target) if target is not None else None
                 if picked is not None:
                     label, position = picked
+                    if position is None and skin_probe.get("drawnLabel"):
+                        # The probe found this label clear at its centre, but the driver's own point is the centre of
+                        # the label's first content quad, which for an inline label can be the control's clipped box.
+                        with contextlib.suppress(Exception):
+                            position = await _off_control_position(label, target)
                     try:
                         await input_dispatch.click_handle(
                             page, label, timeout=_LABEL_CLICK_TIMEOUT_MS, position=position
@@ -18455,7 +18699,11 @@ def build_browser_tools(
                     # With label_over_control the probe already answered: the only thing "over" this control is
                     # its own label (slotted, or a sibling for=id), which the driver's containment check would
                     # wait 15s to reject.
-                    click_path = await _click_marker(page, selector, force=bool(label_over_control))
+                    try:
+                        click_path = await _click_marker(page, selector, force=bool(label_over_control))
+                    finally:
+                        if active_capture := navigation_watch.target_capture:
+                            active_capture.seal_navigation_target()
                 except Exception as wait_exc:
                     # A press whose navigation (a slow form POST) outlasts the driver's wait landed if the document
                     # was replaced, as v1's click chain reports it. The call log quotes page text, so only the
@@ -18573,7 +18821,11 @@ def build_browser_tools(
                             return ToolResult.ok(f"{selector} is already selected — no change needed")
                     try:
                         await page.locator(selector).first.wait_for(state="visible", timeout=3000)
-                        await input_dispatch.click(page, selector, timeout=5000, force=True)
+                        try:
+                            await _click_marker(page, selector, force=True, retry=True)
+                        finally:
+                            if active_capture := navigation_watch.target_capture:
+                                active_capture.seal_navigation_target()
                     except Exception:
                         await _note_click_dispatch(page, marker_armed=marker_armed)
                         raise e from None
@@ -20166,10 +20418,13 @@ def build_browser_tools(
                 finally:
                     await _discard_live_row_offer(field)
             _prefetched_page.append(_current_page())
+            if released_input:
+                _live_row_released.append(True)
             try:
                 result = await handler(args)
             finally:
                 _prefetched_page.clear()
+                _live_row_released.clear()
             if released_input and result.refused:
                 # Releasing the previous field already acted on the page, so this call is charged.
                 result = dataclasses.replace(result, touched_page=True)
@@ -21928,15 +22183,8 @@ def build_browser_tools(
                     with contextlib.suppress(Exception):
                         caret = await page.evaluate(_FOCUSED_HOLDING_CARET_TO_END_JS, written[:cut])
                 elif await _read_field_value(page, selector) is not None:
-                    # The key goes where the page put the caret, such as a mask's next slot, unless the text after the
-                    # caret is the end of what was just written: then the caret sits inside the tool's own text.
                     with contextlib.suppress(Exception):
-                        caret = await page.eval_on_selector(
-                            selector,
-                            "(el, prefix) => el.getRootNode().activeElement === el && el.selectionStart > 0"
-                            " && !prefix.endsWith(el.value.slice(el.selectionStart))",
-                            written[:cut],
-                        )
+                        caret = await page.eval_on_selector(selector, _CARET_AFTER_WRITTEN_JS, written[:cut])
                     if not caret:
                         with contextlib.suppress(Exception):
                             caret = await page.eval_on_selector(selector, _CARET_TO_END_JS)
@@ -24634,9 +24882,9 @@ def build_browser_tools(
                 _reload_confirm_pending[0] = (target_canonical, filled)
                 LOG.info("taskv3 navigate destructive-reload guard refused", filled_fields=filled)
                 return ToolResult.error(
-                    "already on this page and it has filled fields (including any attached file); reloading "
-                    "it would discard them. Act on the current page instead — or, if you intend to reset the "
-                    "form, navigate here again to confirm."
+                    _RELOAD_REFUSAL_GPT6_MIGRATION
+                    if run_arm_enabled(GPT6_MIGRATION_FLAG, settings.TASK_V3_GPT6_MIGRATION)
+                    else _RELOAD_REFUSAL
                 )
         else:
             _reload_confirm_pending[0] = None
@@ -24770,10 +25018,21 @@ def build_browser_tools(
         # Spelled literally per branch, not looked up: `ok_class` is only type-checked inside loop.py,
         # so a computed value here would be checked by nothing.
         if reached == "load":
-            return ToolResult.ok(f"navigated to {landed}{status}", data=data, ok_class="loaded")
-        if reached == "domcontentloaded":
-            return ToolResult.ok(f"navigated to {landed}{status}{readiness}", data=data, ok_class="document_ready")
-        return ToolResult.ok(f"navigated to {landed}{status}{readiness}", data=data, ok_class="committed_not_loaded")
+            result = ToolResult.ok(f"navigated to {landed}{status}", data=data, ok_class="loaded")
+        elif reached == "domcontentloaded":
+            result = ToolResult.ok(f"navigated to {landed}{status}{readiness}", data=data, ok_class="document_ready")
+        else:
+            result = ToolResult.ok(
+                f"navigated to {landed}{status}{readiness}", data=data, ok_class="committed_not_loaded"
+            )
+        owner = getattr(page, "_skyvern_site_error", None)
+        site_error: Callable[[Page, Response | None], StartUrlSiteError | None] | None
+        if isinstance(owner, weakref.WeakMethod) and (site_error := owner()) is not None:
+            evidence = site_error(page, response)
+            if evidence is not None and evidence.document_is_current():
+                result.attributed_download_failure_status = evidence.status
+                result.target_site_document_check = evidence.is_current
+        return result
 
     async def file_upload(args: dict[str, Any]) -> ToolResult:
         # Lazy import: keeps this module importable for unit tests without the full forge/storage graph.
@@ -24857,6 +25116,7 @@ def build_browser_tools(
         # REJECTED upload is reported as uploaded. The filename can legitimately be echoed in either
         # document, so the answer has to be the union.
         text_before = await _whole_page_text(_current_page())
+        facts: _UploadTargetFacts | None = None
         probe.start()
         try:
             if file_input is None:
@@ -24876,9 +25136,11 @@ def build_browser_tools(
                         {**staged, "page_state_changed": True},
                         error_class="no_file_input",
                     )
+                facts = await _upload_target_facts(chooser.element)
                 await input_dispatch.set_files(chooser, [local_path])
                 file_input = chooser.element
             else:
+                facts = await _upload_target_facts(file_input)
                 await input_dispatch.set_input_files(file_input, [local_path])
             populated = await _input_holds_file(file_input)
             # Settle + a small randomized delay so the upload and a following submit are not dispatched
@@ -24893,6 +25155,53 @@ def build_browser_tools(
             # With no request seen, the readback alone decides the ok, so it must describe the input as it
             # is now: a change handler can clear or reject the file during the settle.
             populated = await _input_holds_file(file_input)
+        readback_on = run_arm_enabled(UPLOAD_READBACK_FLAG, settings.TASK_V3_UPLOAD_READBACK)
+        input_frame = facts.frame if facts is not None else None
+        # The input's own known frame only: an unrelated frame reloading proves nothing about this file.
+        navigated = [
+            (method, url, content_type, body)
+            for frame, method, url, content_type, body in probe.navigations
+            if input_frame is not None and frame == input_frame
+        ]
+        # Only a POST to the action of the input's own multipart form sent the file; any other POST could be a
+        # different form, so it leaves the upload unconfirmed.
+        action = facts.file_form_action if facts is not None else ""
+        action = action.split("#", 1)[0]
+        # A readable body that does not carry this input's file means the handler cleared or disabled it first.
+        file_part = f'name="{facts.input_name if facts is not None else ""}"; filename="{os.path.basename(local_path)}"'
+        form_posted = bool(action) and any(
+            method == "POST"
+            and url.split("#", 1)[0] == action
+            and content_type.startswith("multipart/form-data")
+            and (body is None or file_part.encode() in body)
+            for method, url, content_type, body in navigated
+        )
+        other_post = any(method == "POST" for method, _url, _type, _body in navigated) and not form_posted
+        accept_excluded = facts is not None and _accept_excludes(facts.accept, local_path)
+        if accept_excluded or (populated is None and navigated and not probe.saw_upload()):
+            # On both arms, so the A/B compares the same calls.
+            LOG.info(
+                "taskv3 file_upload readback arm call",
+                upload_readback_arm=current_run_arm(UPLOAD_READBACK_FLAG),
+                upload_readback_enabled=readback_on,
+                readback_unreadable=populated is None,
+                navigated=bool(navigated),
+                form_posted=form_posted,
+                accept_excluded=accept_excluded,
+                accept=facts.accept[:200] if facts is not None else None,
+                file_extension=os.path.splitext(local_path)[1].lower(),
+            )
+
+        def _noted(result: ToolResult) -> ToolResult:
+            if not (readback_on and accept_excluded and facts is not None):
+                return result
+            accept = _model_text(facts.accept, _FILENAME_MENTION_CHARS)
+            return dataclasses.replace(
+                result,
+                content=f"{str(result.content).rstrip(' .')}. Note: the input's accept attribute is {accept!r}, which lists neither "
+                f"this file's extension nor its type",
+            )
+
         if populated is False:
             # A consume-and-clear dropzone reads the file on change, uploads it and resets the input, so
             # an empty control after a genuine upload is normal there. Confirming it needs every signal
@@ -24914,42 +25223,95 @@ def build_browser_tools(
                 said = _model_text(said, _FILENAME_MENTION_CHARS)
                 if probe.saw_upload() and not _UPLOAD_REJECTION_WORDS.search(new_text):
                     LOG.info("taskv3 file_upload input cleared after attach but the page shows the uploaded file")
-                    return ToolResult.ok(
-                        f"uploaded 1 file to {selector} (the site consumed the file and now shows it: {said!r})",
-                        staged,
-                        ok_class="consumed_shown",
+                    return _noted(
+                        ToolResult.ok(
+                            f"uploaded 1 file to {selector} (the site consumed the file and now shows it: {said!r})",
+                            staged,
+                            ok_class="consumed_shown",
+                        )
                     )
                 LOG.info(
                     "taskv3 file_upload input cleared after attach; page names the file without confirming it",
                     upload_activity=probe.saw_upload(),
                 )
-                return ToolResult(
-                    "error",
-                    f"the file input {selector} is empty after the attach and the page now says {said!r} — "
-                    f"re-observe to confirm the file was accepted before submitting",
-                    staged,
+                return _noted(
+                    ToolResult(
+                        "error",
+                        f"the file input {selector} is empty after the attach and the page now says {said!r} — "
+                        f"re-observe to confirm the file was accepted before submitting",
+                        staged,
+                    )
                 )
-            return ToolResult("error", f"file did not attach to {selector} — re-observe the field", staged)
+            return _noted(ToolResult("error", f"file did not attach to {selector} — re-observe the field", staged))
         if probe.saw_upload():
-            return ToolResult.ok(f"uploaded 1 file to {selector}", staged, ok_class="upload_seen")
+            return _noted(ToolResult.ok(f"uploaded 1 file to {selector}", staged, ok_class="upload_seen"))
         if populated is None:
-            return ToolResult(
-                "error",
-                f"set the file on {selector} but could neither read the input back nor see an upload "
-                f"request — re-observe the field to confirm the file is shown before submitting",
-                staged,
-                error_class="attach_unconfirmed",
+            if readback_on and navigated and not other_post:
+                # The readback failed because the input's document navigated away under it. The navigation
+                # itself says what happened to the file: a post of the input's own multipart form sent it.
+                if form_posted:
+                    reloaded = _current_page()
+                    try:
+                        await reloaded.wait_for_load_state("domcontentloaded", timeout=3000)
+                    except Exception:
+                        LOG.info("taskv3 file_upload reloaded page did not reach domcontentloaded", exc_info=True)
+                    text_after = await _whole_page_text(reloaded) or ""
+                    shown = " | ".join(
+                        line.strip() for line in text_after.splitlines() if _mentions_filename(line, local_path)
+                    )
+                    page_says = (
+                        f"the reloaded page shows {_model_text(shown, _FILENAME_MENTION_CHARS)!r}"
+                        if shown
+                        else "the reloaded page does not name the file, so a rejection is not ruled out: re-observe it"
+                    )
+                    return _noted(
+                        dataclasses.replace(
+                            ToolResult.ok(
+                                f"uploaded 1 file to {selector}: setting {os.path.basename(local_path)!r} made the page "
+                                f"post the form this input belongs to, which carries the file, and the page reloaded; "
+                                f"{page_says}. The file input on the reloaded page is a new one, so it is empty",
+                                {**staged, "page_state_changed": True, "upload_navigated": True},
+                                ok_class="form_posted",
+                            ),
+                            entry_unconfirmed=True,
+                        )
+                    )
+                # Observations only: a site can send a file by a route this probe does not watch, so the next
+                # observe decides.
+                return _noted(
+                    dataclasses.replace(
+                        ToolResult.ok(
+                            f"set {os.path.basename(local_path)!r} on {selector}; the page then navigated without "
+                            f"posting the form this input belongs to, this tool saw no upload request, and the input "
+                            f"can no longer be read back. Whether the site took the file is not known from here: "
+                            f"re-observe the new page to see whether it shows the file before submitting",
+                            {**staged, "page_state_changed": True, "upload_navigated": True},
+                            ok_class="navigated_unconfirmed",
+                        ),
+                        entry_unconfirmed=True,
+                    )
+                )
+            return _noted(
+                ToolResult(
+                    "error",
+                    f"set the file on {selector} but could neither read the input back nor see an upload "
+                    f"request — re-observe the field to confirm the file is shown before submitting",
+                    staged,
+                    error_class="attach_unconfirmed",
+                )
             )
         # The tool's postcondition is the file on the input, and the readback confirmed it; whether the
         # page sends it now or with the submit is the form's behaviour. An unwired change handler also
         # lands here: the recoverable error this used to be drew no retry from the model either.
-        return ToolResult.ok(
-            f"uploaded 1 file to {selector}: the input holds it, and the site sent no upload request yet — "
-            f"normal for a form that sends the file when it is submitted. When observe lists this input, it shows "
-            f"value=C:\\fakepath\\<file name> while the input holds the file; listed with no value, it holds none "
-            f"(a form re-rendered after a rejected submit comes back empty)",
-            staged,
-            ok_class="attached_no_activity",
+        return _noted(
+            ToolResult.ok(
+                f"uploaded 1 file to {selector}: the input holds it, and the site sent no upload request yet — "
+                f"normal for a form that sends the file when it is submitted. When observe lists this input, it shows "
+                f"value=C:\\fakepath\\<file name> while the input holds the file; listed with no value, it holds none "
+                f"(a form re-rendered after a rejected submit comes back empty)",
+                staged,
+                ok_class="attached_no_activity",
+            )
         )
 
     async def select_combobox(args: dict[str, Any]) -> ToolResult:
@@ -25103,12 +25465,10 @@ def build_browser_tools(
                 screenshots=[annotated],
             )
 
-        # Mask payload-minted signed URLs, then truncate for display — in that ORDER. A label taken
-        # from an input's value can carry a resolved presigned URL; masking (as observe and get_html do)
-        # rewrites it to its opaque token so the model can't retype it, and truncating first would sever
-        # the URL past the provenance match and leak a partial signed URL into the transcript.
+        # Mask payload-minted signed URLs, then truncate for display, in that order: truncating first would sever a
+        # presigned URL taken from an input's value past the provenance match and leak part of it.
         def _label(raw: object, width: int = 80) -> str:
-            return _digest_token(_mask_refs(str(raw)), width)
+            return _look_text(_mask_refs(str(raw)), width)
 
         lines = [
             f"[{int(e['n'])}] {_digest_token(e.get('tag', ''), 20)} {_label(e.get('label', ''))!r}"
@@ -25934,11 +26294,7 @@ def build_browser_tools(
             option = entry.get("option") or _mask_refs(
                 str(_look_manifest.get(mark, {}).get("label") or "") if isinstance(mark, int) else ""
             )
-            width = OBSERVE_DISPLAY_WIDTHS["group"]
-            what = repr(str(option)[:width]) if option else "this option"
-            line = f"{'picked' if kind == 'radio' else 'clicked'} {what} for " + (
-                f"question {question[:width]!r}" if question else "an unknown question"
-            )
+            line = _click_echo_line(kind, option, question)
             return dataclasses.replace(result, content=f"{result.content}\n{line}")
 
         return wrapped
@@ -26302,6 +26658,8 @@ def build_browser_tools(
         page_provider,
         download_until,
         opaque_refs,
+        download_baseline=download_baseline,
+        navigation_watch=navigation_watch,
         uses_cell_downloads=uses_cell_downloads,
     )
     if observe_screenshot_width:
@@ -26311,7 +26669,8 @@ def build_browser_tools(
                 _tool_spec.handler = _with_observe_screenshot(_tool_spec.handler)
     if unseen_text is not None:
         unseen_text.unreported = _unreported_text
-        unseen_text.since_last_call = lambda: _unreported_text(before_this_call=False)
+        unseen_text.since_last_call = functools.partial(_unreported_text, False)
+        unseen_text.unseen_answered = _unseen_answered_text
     return tools
 
 
@@ -26341,6 +26700,12 @@ def _digest_token(value: object, cap: int) -> str:
     quote -- but they do split a digest line in two.
     """
     return _DOWNLOAD_NOTICE_SANITIZE_RE.sub("", str(value))[:cap]
+
+
+def _look_text(text: str, width: int) -> str:
+    """A `look` legend field, after its signed URLs are masked: hidden values are masked BEFORE the cut too, since the
+    loop masks whole matches only and a cut that split one would leak its start into the transcript."""
+    return _digest_token(_hidden_from_model(text), width)
 
 
 def _observe_kind(e: dict[str, Any]) -> str:
@@ -26789,6 +27154,7 @@ class DownloadFailureWatch:
         self._owns_candidate_mode = False
         self._open_calls = 0
         self._call_seq = 0
+        self.target_capture: ScopedXhrDownloadCapture | None = None
         self._unattached_logged = False
         # Tracked requests not yet finished: the call that started each, None for one started between calls.
         self._live: dict[Request, int | None] = {}
@@ -26904,6 +27270,12 @@ class DownloadFailureWatch:
         # own address.
         showing = str(frame.url).split("#", 1)[0] == document[0].split("#", 1)[0]
         return None if showing else document
+
+    def finish_download_target(self) -> None:
+        if capture := self.target_capture:
+            self.target_capture = None
+            with contextlib.suppress(Exception):
+                capture.disable()
 
     def documents_not_shown(self, frames: Iterable[Frame]) -> dict[Frame, tuple[str, str, int | None]]:
         """The frames whose latest navigation received a document the browser neither displayed nor saved."""
@@ -27055,6 +27427,7 @@ class DownloadFailureWatch:
         return (self.facts.deliver() if deliver else []) + pending
 
     def close(self) -> None:
+        self.finish_download_target()
         for working_page in list(self._named_pages):
             with contextlib.suppress(Exception):
                 working_page.remove_listener("download", self._on_download)
@@ -27078,6 +27451,8 @@ class DownloadFailureWatch:
 
 REQUEST_RECORD_MAX = 8
 _REQUEST_RECORD_READS = frozenset({"observe", "get_html", "look"})
+# Calls that do not act on the page, so a request sent while they run is still the last submitting call's.
+_REQUEST_RECORD_PASSIVE = _REQUEST_RECORD_READS | {"wait"}
 # The longest standard method and its space, ahead of the URL cap the download lines use.
 _REQUEST_SHOWN_MAX = len("OPTIONS ") + _DOWNLOAD_FAILURE_URL_MAX
 # The page picks the method, and Chromium accepts any token thousands of characters long.
@@ -27092,6 +27467,9 @@ class _SentRequest:
     call: int
     started: float
     number: int
+    after_return: bool
+    page: Any = None
+    navigation: bool = False
     after: float | None = None
     status: int | None = None
     reported: bool = False
@@ -27099,11 +27477,12 @@ class _SentRequest:
 
 
 class RequestRecord:
-    """The last non-GET requests this run's pages sent while an acting call ran, and how the site answered each.
+    """The last non-GET requests this run's pages sent from the start of an acting call, and how the site answered
+    each.
 
-    It listens on the context only for the length of an acting call, so a tab the call opens is included from its
-    first request and a service worker's request is not; an answer that comes later is read off the request,
-    nothing waits."""
+    It listens on the context from one acting call until the next starts or the run closes, so a tab the call opens is
+    included from its first request, a form the page sends again after the call returned is too, and a service
+    worker's request is not; an answer that comes later is read off the request, nothing waits."""
 
     def __init__(self, page_provider: PageProvider, opaque_refs: OpaqueUrlRefs | None = None) -> None:
         self._page_provider = page_provider
@@ -27114,6 +27493,8 @@ class RequestRecord:
         self._evicted = 0
         self._unlisted = 0
         self._unattached_logged = False
+        self._running: int | None = None
+        self._stop: Callable[[], None] | None = None
 
     # Built with the result, not in the request hook: that hook runs in Playwright's task, where the run's
     # context and its hidden values are not current.
@@ -27130,15 +27511,18 @@ class RequestRecord:
         where = parsed.netloc.rsplit("@", 1)[-1] + (parsed.path or "/")
         return _model_text(_DOWNLOAD_NOTICE_SANITIZE_RE.sub("", f"{method} {where}"), _REQUEST_SHOWN_MAX)
 
-    def _make_room(self, call: int) -> bool:
-        # Older calls' entries go oldest first; a call never drops its own, so a submit sent amid a burst of
-        # beacons or autosaves keeps its answer and a request past the call's 8th is not recorded.
+    def _make_room(self) -> bool:
+        # Reported entries go first, then background requests before page loads, unanswered before answered, each oldest
+        # first. The running call never drops its own, so a submit sent amid a burst of beacons or autosaves keeps its
+        # answer and a request past the call's 8th is not recorded.
         if len(self._sent) < REQUEST_RECORD_MAX:
             return True
-        if self._sent[0].call == call:
+        others = [sent for sent in self._sent if sent.call != self._running]
+        if not others:
             self._unlisted += 1
             return False
-        evicted = self._sent.pop(0)
+        evicted = min(others, key=lambda sent: (not sent.reported, sent.navigation, sent.after is not None))
+        self._sent.remove(evicted)
         if evicted.waiter is not None:
             evicted.waiter.cancel()
         if not evicted.reported:
@@ -27166,8 +27550,9 @@ class RequestRecord:
         first_byte = sent.request.timing.get("responseStart", -1) if response is not None else -1
         sent.after = first_byte / 1000 if first_byte >= 0 else time.monotonic() - sent.started
 
-    async def listen(self, tool: str) -> tuple[int, Callable[[], None]] | None:
-        """Starts recording for one acting call; returns the call's number and the function that stops it."""
+    async def listen(self, tool: str) -> int | None:
+        """Starts recording for one acting call, ending the previous call's recording; returns the call's number."""
+        self.stop()
         try:
             context = (await self._page_provider()).context
         except Exception:
@@ -27182,10 +27567,21 @@ class RequestRecord:
 
         def on_request(request: Request) -> None:
             try:
-                if request.method == "GET" or request.service_worker is not None or not self._make_room(call):
+                if request.method == "GET" or request.service_worker is not None or not self._make_room():
                     return
                 self._numbered += 1
-                sent = _SentRequest(request, tool, turn, call, time.monotonic(), self._numbered)
+                sent = _SentRequest(
+                    request,
+                    tool,
+                    turn,
+                    call,
+                    time.monotonic(),
+                    self._numbered,
+                    after_return=self._running != call,
+                    navigation=request.is_navigation_request(),
+                )
+                with contextlib.suppress(Exception):
+                    sent.page = request.frame.page
                 sent.waiter = asyncio.ensure_future(self._read_answer(sent))
                 self._sent.append(sent)
             except Exception:
@@ -27202,11 +27598,22 @@ class RequestRecord:
         except Exception:
             LOG.info("taskv3 request record could not attach", exc_info=True)
             return None
-        return call, stop
+        self._running, self._stop = call, stop
+        return call
 
-    def lines(self, tool: str, call: int | None) -> tuple[list[str], list[int], bool]:
-        """The result's lines, the status codes of the answers they report, and whether the first line is this call's
-        own."""
+    def returned(self, call: int) -> None:
+        """Requests sent from now on are reported as sent after `call` returned."""
+        if self._running == call:
+            self._running = None
+
+    def stop(self) -> None:
+        stop, self._stop, self._running = self._stop, None, None
+        if stop is not None:
+            stop()
+
+    def lines(self, tool: str, call: int | None) -> tuple[list[str], list[int], bool, frozenset[Any]]:
+        """The result's lines, the status codes of the answers they report, whether the first line is this call's
+        own, and the pages that sent the requests whose status they newly report."""
         now = time.monotonic()
         lines: list[str] = []
         if self._evicted:
@@ -27216,11 +27623,14 @@ class RequestRecord:
             )
             self._evicted = 0
         statuses: list[int] = []
-        own = [sent for sent in self._sent if sent.call == call]
+        answered_on: set[Any] = set()
+        own = [sent for sent in self._sent if sent.call == call and not sent.after_return]
         if own:
             listed: list[str] = []
             for sent in own:
                 answer = self._answer(sent)
+                if sent.status is not None and not sent.reported:
+                    answered_on.add(sent.page)
                 sent.reported = sent.reported or answer is not None
                 if sent.status is not None:
                     statuses.append(sent.status)
@@ -27232,39 +27642,50 @@ class RequestRecord:
                 listed.append(f"{self._unlisted} more not listed")
             lines.append(f"Non-GET requests sent while this {tool} ran: {'; '.join(listed)}.")
         for sent in self._sent:
-            if sent.call == call or sent.reported:
+            if sent in own or sent.reported:
                 continue
-            by = f"sent while your {sent.tool}" + (f" at turn {sent.turn}" if sent.turn is not None else "") + " ran"
+            at_turn = f" at turn {sent.turn}" if sent.turn is not None else ""
+            by = (
+                f"sent after your {sent.tool}{at_turn} returned"
+                if sent.after_return
+                else f"sent while your {sent.tool}{at_turn} ran"
+            )
             answer = self._answer(sent)
             if answer is not None:
                 sent.reported = True
                 if sent.status is not None:
                     statuses.append(sent.status)
+                    answered_on.add(sent.page)
                 lines.append(f"{self._shown(sent)}, {by}, {answer}.")
             elif tool in _REQUEST_RECORD_READS:
                 lines.append(
                     f"{self._shown(sent)}, {by}, not answered when this result was built ({now - sent.started:.1f} s)."
                 )
-        return lines, statuses, bool(own)
+        answered_on.discard(None)
+        return lines, statuses, bool(own), frozenset(answered_on)
 
-    def late_lines(self) -> str | None:
+    def late_lines(self) -> RequestAnswers | None:
         """Answers no result has reported yet, for the end of a batch whose last result the loop built itself."""
-        lines, statuses, _ = self.lines("", None)
+        lines, statuses, _, answered_on = self.lines("", None)
         if not lines:
             return None
         LOG.info("taskv3 request record lines", tool=None, lines=len(lines), own=0, statuses=statuses)
-        return "\n".join(lines)
+        return RequestAnswers("\n".join(lines), answered_on)
 
     def close(self) -> None:
+        self.stop()
         for sent in self._sent:
             if sent.waiter is not None:
                 sent.waiter.cancel()
         self._sent.clear()
 
 
-def apply_request_record(tools: list[ToolSpec], record: RequestRecord | None) -> None:
-    """Every call that may submit records the non-GET requests the run's pages send while it runs; every result
-    reports the record's answers it has not reported yet, and a read also the requests still unanswered."""
+def apply_request_record(
+    tools: list[ToolSpec], record: RequestRecord | None, unseen_text: UnseenPageText | None = None
+) -> None:
+    """Every call that may submit starts recording the non-GET requests the run's pages send; every result reports the
+    record's answers it has not reported yet, and a read also the requests still unanswered. A result that reports an
+    answer from the page the call ended on also quotes that page when no read showed it to the model."""
     if record is None:
         return
     for tool_spec in tools:
@@ -27276,16 +27697,20 @@ def apply_request_record(tools: list[ToolSpec], record: RequestRecord | None) ->
             _handler: Callable[[dict[str, Any]], Awaitable[ToolResult]] = tool_spec.handler,
             _tool_name: str = tool_spec.name,
         ) -> ToolResult:
-            listening = await record.listen(_tool_name) if _may_submit(_tool_name, args) else None
+            call = None
+            if _may_submit(_tool_name, args):
+                call = await record.listen(_tool_name)
+            elif _tool_name not in _REQUEST_RECORD_PASSIVE:
+                record.stop()
 
-            def stop() -> None:
-                if listening is not None:
-                    listening[1]()
+            answered = False
 
-            def report() -> str | None:
-                lines, statuses, own = record.lines(_tool_name, listening[0] if listening is not None else None)
+            def report() -> RequestAnswers | None:
+                nonlocal answered
+                lines, statuses, own, answered_on = record.lines(_tool_name, call)
                 if not lines:
                     return None
+                answered = bool(statuses)
                 LOG.info(
                     "taskv3 request record lines",
                     tool=_tool_name,
@@ -27294,23 +27719,39 @@ def apply_request_record(tools: list[ToolSpec], record: RequestRecord | None) ->
                     statuses=statuses,
                     tool_call_seq=current_tool_call_seq(),
                 )
-                return "\n".join(lines)
+                return RequestAnswers("\n".join(lines), answered_on)
 
             try:
                 result = await _handler(args)
             except BaseException:
-                stop()
                 # The loop makes this call's result from the error or the deadline, in this task.
-                set_request_record_on_error(report())
+                answers = report()
+                set_request_record_on_error(answers.text if answers is not None else None)
                 raise
             finally:
-                stop()
-            shown = report()
-            # A deadline can still fire after the handler returns, when the result here is discarded.
-            set_request_record_on_error(shown)
-            if shown is None:
+                if call is not None:
+                    record.returned(call)
+            answers = report()
+            if answers is None:
+                # A deadline can still fire after the handler returns, when the result here is discarded.
+                set_request_record_on_error(None)
                 return result
-            return dataclasses.replace(result, data={**(result.data or {}), REQUEST_RECORD_DATA_KEY: shown})
+            # Set before the page read: a deadline there must not lose lines this report already marked reported.
+            set_request_record_on_error(answers.text)
+            data = {**(result.data or {}), REQUEST_RECORD_DATA_KEY: answers.text}
+            if answered:
+                data[REQUEST_RECORD_ANSWERED_KEY] = True
+            page_text = ""
+            if answers.answered_on and unseen_text is not None and unseen_text.unseen_answered is not None:
+                try:
+                    page_text = await unseen_text.unseen_answered(answers.answered_on)
+                except Exception:
+                    LOG.debug("taskv3 answered page text could not be read", exc_info=True)
+            if page_text:
+                data[REQUEST_RECORD_DATA_KEY] = answers.text + REQUEST_RECORD_PAGE_TEXT_HEADER + page_text
+                data[REQUEST_RECORD_PAGE_TEXT_KEY] = page_text
+            set_request_record_on_error(data[REQUEST_RECORD_DATA_KEY])
+            return dataclasses.replace(result, data=data)
 
         tool_spec.handler = wrapped
 
@@ -27324,17 +27765,26 @@ def _apply_download_signal(
     download_until: DownloadUntil | None = None,
     opaque_refs: OpaqueUrlRefs | None = None,
     *,
+    download_baseline: Collection[str] = (),
+    navigation_watch: DownloadFailureWatch | None = None,
     uses_cell_downloads: Callable[[], bool] | None = None,
 ) -> None:
     """Wrap every tool so the next wrapped result reports files landing in `downloads_dir` and failures `failure_watch`
     saw. A billable call, or one that leaves a download in flight, first awaits `download_wait` so it names its file.
     `download` alone first waits through `download_until` for a file, or for a frame that did not show its document."""
-    if not downloads_dir and failure_watch is None:
-        return
-
+    local_dir = Path(downloads_dir) if downloads_dir else None
+    # Exclude only the old partial's final name. A baseline identity is not an observed rename source.
+    prior_local_partial_names = {
+        Path(normalize_download_identity(path)).name
+        for path in download_baseline
+        if path.endswith(BROWSER_DOWNLOADING_SUFFIX) and Path(path).parent == local_dir
+    }
     seen_completed: set[str] = set()
     seen_started: set[str] = set()
-    seen_session: set[str] = set()
+    # A session partial already present at block start remains an older file once it settles.
+    seen_session = {
+        normalize_download_identity(path) for path in download_baseline if path.endswith(BROWSER_DOWNLOADING_SUFFIX)
+    }
     session_baselined = False
     session_baseline_late = False
     block_files: list[str] = []
@@ -27358,7 +27808,11 @@ def _apply_download_signal(
             )
         except OSError:
             return [], []
-        completed = [n for n in names if not n.endswith(BROWSER_DOWNLOADING_SUFFIX)]
+        # An observed old completion can be the source of a later extension rename.
+        seen_completed.update(prior_local_partial_names.intersection(names))
+        completed = [
+            n for n in names if not n.endswith(BROWSER_DOWNLOADING_SUFFIX) and n not in prior_local_partial_names
+        ]
         in_progress = [n for n in names if n.endswith(BROWSER_DOWNLOADING_SUFFIX)]
         # The browser saves a download with no extension and its handler adds one a moment later. A listing between
         # the two has seen the file, so the renamed file is that download, not a new one.
@@ -27372,10 +27826,10 @@ def _apply_download_signal(
         context = skyvern_context.current()
         return bool(context and context.browser_session_id and context.organization_id)
 
-    async def _session_files(*, in_progress: bool = False) -> list[str] | None:
+    async def _session_files(*, in_progress: bool = False, for_attribution: bool = False) -> list[str] | None:
         """Read a persistent session's downloads; None when the snapshot is unknown."""
         context = skyvern_context.current()
-        if not in_progress and failure_watch is None and download_wait is None:
+        if not (in_progress or for_attribution) and failure_watch is None and download_wait is None:
             return []
         if context is None or not context.browser_session_id or not context.organization_id:
             return []
@@ -27515,6 +27969,7 @@ def _apply_download_signal(
         # completing during the same call still gets reported.
         staged_name = (result.data or {}).get("staged_download")
         completed, in_progress = _list_split()
+        landed_files: list[str] = []
         new_lines: list[str] = []
         for name in completed:
             if name in seen_completed:
@@ -27530,6 +27985,7 @@ def _apply_download_signal(
             display = _DOWNLOAD_NOTICE_SANITIZE_RE.sub("", page_names.get(name, name))[:_DOWNLOAD_FAILURE_URL_MAX]
             new_lines.append(downloaded_line(display, size))
             block_files.append(f"{display}, {_human_download_size(size)}")
+            landed_files.append(os.path.join(downloads_dir or "", name))
         for uri in session_files:
             if uri in seen_session:
                 continue
@@ -27541,6 +27997,7 @@ def _apply_download_signal(
             display = _DOWNLOAD_NOTICE_SANITIZE_RE.sub("", name)[:_DOWNLOAD_FAILURE_URL_MAX]
             new_lines.append(downloaded_line(display, None, in_session=True))
             block_files.append(f"{display}, in the browser session's storage")
+            landed_files.append(uri)
         for name in in_progress:
             identity = _download_signal_identity(name)
             if identity in seen_started or identity in seen_completed:
@@ -27562,12 +28019,22 @@ def _apply_download_signal(
         return dataclasses.replace(
             result,
             content=result.content + "\n" + "\n".join(capped),
+            download_files_landed=tuple(landed_files),
             # download_new marks a download detected on THIS call; a compactable tool
             # replaying retained pending lines carries only download_notice.
             data={**(result.data or {}), "download_notice": True, "download_new": bool(new_lines)},
         ), bool(new_lines)
 
+    async def with_target_capture(handler: ToolHandler, args: dict[str, Any]) -> ToolResult:
+        try:
+            return await handler(args)
+        finally:
+            if navigation_watch is not None:
+                navigation_watch.finish_download_target()
+
     for tool_spec in tools:
+        if not downloads_dir and failure_watch is None and tool_spec.name != "click":
+            continue
 
         async def wrapped(
             args: dict[str, Any],
@@ -27607,13 +28074,32 @@ def _apply_download_signal(
             session_downloading_before = await _session_downloading() if downloading else set()
             # What had landed before the click, reported yet or not, so an earlier file cannot end this wait.
             landed_before = set(_list_split()[0]) if downloading else set()
-            session_before = await _session_files() if downloading else []
+            site_action = _tool_name in ("click", "download", "navigate")
+            session_before = (
+                await _session_files(for_attribution=True)
+                if downloading or (site_action and failure_watch is None and download_wait is None)
+                else []
+            )
             if downloading and session_before is not None and not session_baselined:
                 # The first reading that succeeds is the baseline. Taken after the click it would absorb this call's file.
                 seen_session.update(session_before)
                 session_baselined = True
                 # On the block's first call that reading precedes every action, so it is not a late baseline.
                 session_baseline_late = session_baseline_late and not first_call
+            action_files_before: frozenset[str] | None = None
+            if site_action:
+                # This extra snapshot is for the diagnostic and must leave dispatch alone if it fails.
+                with contextlib.suppress(Exception):
+                    completed, partials = _list_split()
+                    action_files_before = frozenset(
+                        normalize_download_identity(path)
+                        for path in (
+                            *(os.path.join(downloads_dir or "", name) for name in (*completed, *partials)),
+                            *seen_session,
+                            *(session_before or ()),
+                            *(session_downloading_before or ()),
+                        )
+                    )
             call = await failure_watch.begin() if failure_watch is not None else 0
             try:
                 result = await _handler(args)
@@ -27670,10 +28156,11 @@ def _apply_download_signal(
             # Whether this call got a file, read before the file lines are built (they mark every file they name as
             # seen). None when a session's storage cannot say, which is neither a file nor its absence.
             got_a_file: bool | None = False
+            session_file: bool | None = False
             if downloading and kind == "control":
-                got_a_file = _landed_a_file_this_call(partial_before, landed_before) or (
-                    _session_file_this_call(session_files, session_before) if _in_browser_session() else False
-                )
+                if _in_browser_session():
+                    session_file = _session_file_this_call(session_files, session_before)
+                got_a_file = _landed_a_file_this_call(partial_before, landed_before) or session_file
             if downloading and kind == "control" and clicked and got_a_file is not True:
                 new_hidden = _new_documents_not_shown(page_before, not_shown_before)
             reported: bool | None = None
@@ -27695,6 +28182,25 @@ def _apply_download_signal(
                 result = dataclasses.replace(
                     result, content=result.content + "\n" + _block_files_line(block_files, len(_list_split()[1]))
                 )
+            if navigation_watch is not None and (capture := navigation_watch.target_capture) is not None:
+                await capture.settle_popup()
+                if (
+                    (evidence := capture.target_failure()) is not None
+                    and clicked
+                    and reported is not None
+                    and not set(result.download_files_landed).difference(action_files_before or ())
+                    and (_tool_name == "click" or (downloading and kind == "control" and session_file is False))
+                ):
+                    request, status = evidence
+                    with contextlib.suppress(Exception):
+                        frame = request.frame
+                        owner = frame.page
+                        realm = owner if frame is owner.main_frame else frame
+                        result.target_site_document_check = await _target_document_check(realm)
+                    if capture.target_failure() == evidence:
+                        result.attributed_download_failure_status = status
+            if result.attributed_download_failure_status is not None or result.target_site_document_check is not None:
+                result.target_site_download_baseline = action_files_before
             if downloading:
                 in_session = _in_browser_session()
                 # Absence is stated only when it is known, and in a session not beside a line naming a file an earlier
@@ -27727,7 +28233,9 @@ def _apply_download_signal(
                 data={**(result.data or {}), "download_failure_at": len(result.content)},
             )
 
-        tool_spec.handler = wrapped
+        tool_spec.handler = (
+            functools.partial(with_target_capture, wrapped) if tool_spec.name in ("click", "download") else wrapped
+        )
 
 
 def _with_preflight(

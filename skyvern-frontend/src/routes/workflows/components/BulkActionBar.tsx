@@ -422,10 +422,10 @@ function BulkActionBar({
           <DropdownMenuSeparator />
           {canDeleteAll ? (
             <DropdownMenuItem
-              className="text-destructive focus:text-destructive"
+              className="text-destructive-text focus:text-destructive-text"
               onSelect={() => onDeleteRequest()}
             >
-              <GarbageIcon className="mr-2 h-4 w-4 text-destructive" />
+              <GarbageIcon className="mr-2 h-4 w-4" />
               Delete {count}
             </DropdownMenuItem>
           ) : (

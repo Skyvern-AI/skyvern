@@ -260,6 +260,38 @@ class SMSRepository(BaseRepository):
             await session.refresh(row)
             return SMSConfig.model_validate(row), webhook_secret
 
+    @db_operation("rotate_manual_sms_config_secret")
+    async def rotate_manual_sms_config_secret(
+        self,
+        sms_config_id: str,
+        organization_id: str,
+        webhook_secret: str,
+        modified_before: datetime | None = None,
+    ) -> SMSConfig | None:
+        """Rotate a manual config's webhook token. Provider-signed modes are excluded in SQL: their secret is
+        still part of the inbound URL their numbers sign, so rotating one would reject its inbound messages."""
+        encrypted_webhook_secret = await encryptor.encrypt(webhook_secret, DEFAULT_ENCRYPT_METHOD)
+        async with self.Session() as session:
+            statement = select(OrganizationSMSConfigModel).where(
+                OrganizationSMSConfigModel.sms_config_id == sms_config_id,
+                OrganizationSMSConfigModel.organization_id == organization_id,
+                OrganizationSMSConfigModel.mode == "manual",
+                OrganizationSMSConfigModel.deleted_at.is_(None),
+            )
+            if modified_before is not None:
+                # A manual config row changes only when it is created, rotated or deleted, so a later modified_at
+                # is a token minted after the cutoff. Checked under the row lock, an owner's rotation cannot slip in.
+                statement = statement.where(OrganizationSMSConfigModel.modified_at < to_naive_utc(modified_before))
+            row = await session.scalar(statement.with_for_update())
+            if row is None:
+                return None
+            row.encrypted_webhook_secret = encrypted_webhook_secret
+            row.webhook_secret_encrypted_method = DEFAULT_ENCRYPT_METHOD.value
+            row.modified_at = naive_utc_now()
+            await session.commit()
+            await session.refresh(row)
+            return SMSConfig.model_validate(row)
+
     @db_operation("get_sms_config_with_secret")
     async def get_sms_config_with_secret(
         self,

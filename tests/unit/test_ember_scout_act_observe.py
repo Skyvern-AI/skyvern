@@ -2541,7 +2541,7 @@ def _recording_network_guard(
     @contextlib.asynccontextmanager
     async def _guard(_browser_context: object, *, expected_origin: str) -> AsyncIterator[list[str]]:
         if not available:
-            raise RuntimeError("Copilot candidate pre-connect enforcement is unavailable")
+            raise RuntimeError("Ember candidate pre-connect enforcement is unavailable")
         activated.append(expected_origin)
         yield []
 

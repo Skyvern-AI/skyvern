@@ -777,6 +777,17 @@ if settings.ENABLE_ANTHROPIC:
         ),
     )
     _register_builtin_config(
+        "ANTHROPIC_CLAUDE5_2_FABLE",
+        LLMConfig(
+            "anthropic/claude-fable-5-2",
+            ["ANTHROPIC_API_KEY"],
+            supports_vision=True,
+            add_assistant_prefix=False,
+            max_completion_tokens=128000,
+            temperature=1,
+        ),
+    )
+    _register_builtin_config(
         "ANTHROPIC_CLAUDE5_OPUS",
         LLMConfig(
             "anthropic/claude-opus-5",

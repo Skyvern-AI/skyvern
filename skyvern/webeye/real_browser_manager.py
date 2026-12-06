@@ -1414,6 +1414,8 @@ class RealBrowserManager(BrowserManager):
         self,
         task: Task,
         browser_session_id: str | None = None,
+        *,
+        before_navigation: Callable[[BrowserState], None] | None = None,
     ) -> BrowserState:
         if task.workflow_run_id:
             await app.AGENT_FUNCTION.enforce_workflow_run_credential_use(
@@ -1548,6 +1550,8 @@ class RealBrowserManager(BrowserManager):
                     _bind_browser_run(
                         browser_state, task.workflow_run_id, task_id=task.task_id, browser_session_id=browser_session_id
                     )
+                    if task.url and before_navigation is not None:
+                        before_navigation(browser_state)
                     await browser_state.navigate_to_url(page=page, url=task.url)
                 else:
                     LOG.warning("Browser state has no page", workflow_run_id=task.workflow_run_id)
@@ -1623,6 +1627,7 @@ class RealBrowserManager(BrowserManager):
             # Keep quarantine deduplication on the workflow run without changing browser-context scoping.
             navigation_run_id=task.workflow_run_id or task.task_id,
             browser_session_id=browser_session_id,
+            before_navigation=before_navigation,
         )
         await self._start_frame_publisher(
             browser_state=browser_state,
@@ -1902,7 +1907,7 @@ class RealBrowserManager(BrowserManager):
                             )
                             # The evicted state's CDP is dead, so it must not stay registered for
                             # the run once the reconnect below replaces or fails to replace it.
-                            if self.pages.get(workflow_run_id) is browser_state:
+                            if browser_state is not None and self.pages.get(workflow_run_id) is browser_state:
                                 self.pages.pop(workflow_run_id, None)
                                 self._forget_run_publication(workflow_run_id, browser_state)
                             browser_state = await app.PERSISTENT_SESSIONS_MANAGER.get_browser_state(

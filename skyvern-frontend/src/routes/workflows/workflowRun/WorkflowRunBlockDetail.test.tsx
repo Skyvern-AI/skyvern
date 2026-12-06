@@ -1,8 +1,11 @@
 // @vitest-environment jsdom
 
-const { getSpy, runQuerySpy, mockedRun } = vi.hoisted(() => ({
+import CloudContext from "@/store/CloudContext";
+
+const { getSpy, runQuerySpy, refetchRun, mockedRun } = vi.hoisted(() => ({
   getSpy: vi.fn(),
   runQuerySpy: vi.fn(),
+  refetchRun: vi.fn(),
   mockedRun: { current: null as unknown },
 }));
 
@@ -15,7 +18,7 @@ vi.mock("@/hooks/useCredentialGetter", () => ({
 vi.mock("../hooks/useWorkflowRunWithWorkflowQuery", () => ({
   useWorkflowRunWithWorkflowQuery: (options?: { workflowRunId?: string }) => {
     runQuerySpy(options);
-    return { data: mockedRun.current };
+    return { data: mockedRun.current, refetch: refetchRun };
   },
 }));
 vi.mock("@/routes/workflows/components/CodeEditor", () => ({
@@ -163,6 +166,7 @@ afterEach(() => {
   cleanup();
   getSpy.mockReset();
   runQuerySpy.mockReset();
+  refetchRun.mockReset();
   mockedRun.current = null;
 });
 
@@ -923,40 +927,340 @@ describe("WorkflowRunBlockDetail cold-start skeleton", () => {
 });
 
 describe("WorkflowRunBlockDetail run resolution", () => {
-  function renderWithRunId(workflowRunId: string | undefined) {
+  function renderWithRunId(
+    workflowRunId: string | undefined,
+    block = buildBlock(),
+  ) {
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
 
     render(
       <QueryClientProvider client={queryClient}>
-        <WorkflowRunBlockDetail
-          workflowRunId={workflowRunId}
-          activeItem={buildBlock()}
-          timeline={[]}
-          showDownloadedFiles
-        />
+        <CloudContext.Provider value={true}>
+          <WorkflowRunBlockDetail
+            workflowRunId={workflowRunId}
+            activeItem={block}
+            timeline={[]}
+            showDownloadedFiles
+          />
+        </CloudContext.Provider>
       </QueryClientProvider>,
     );
   }
 
-  it("states the caller's run to every run query", () => {
-    renderWithRunId("wr_stated");
+  const oldUrl = new URL(
+    "/v1/artifacts/s3-download-old/content?expiry=1",
+    window.location.origin,
+  ).href;
+  const legacyUrl =
+    "https://fixture.s3.amazonaws.com/downloads/report.pdf?X-Amz-Signature=fixture";
+  const freshLegacy = legacyUrl.replace("Signature=fixture", "Signature=fresh");
+  const mappedUrl =
+    "https://api.test/v1/artifacts/a_1/content?expiry=4102444800&kid=k&sig=fixture";
+  const expiredRegisteredUrl = mappedUrl.replace(
+    "expiry=4102444800",
+    "expiry=1",
+  );
+  const landingUrl = new URL(
+    "/v1/artifacts/s3-download-new/content?expiry=4102444800",
+    window.location.origin,
+  ).href;
+  const currentUrl = landingUrl + "#current";
+  const refreshedUrl = landingUrl + "#refreshed";
+  const fileIdentity = {
+    filename: "report.pdf",
+    checksum: "fixture-hash",
+    file_size: 10,
+  };
+  const currentFile = { ...fileIdentity, url: currentUrl };
+  const refreshedFile = { ...fileIdentity, url: refreshedUrl };
+  const expiredMatch = {
+    ...fileIdentity,
+    url: new URL(
+      "/v1/artifacts/s3-download-cached/content?expiry=1&kid=cached-key&sig=fixture",
+      window.location.origin,
+    ).href,
+  };
+  const cachedToken = { id: "s3-download-cached", kid: "cached-key" };
+  const legacyWithExpiredMatch = {
+    saved: legacyUrl,
+    initial: [expiredMatch],
+    href: legacyUrl,
+    click: {},
+    native: false,
+    destination: refreshedUrl,
+  };
+  const current = [currentFile];
+  const refreshed = [refreshedFile];
+  const empty: typeof current = [];
 
-    expect(runQuerySpy).toHaveBeenCalled();
-    for (const [options] of runQuerySpy.mock.calls) {
-      expect(options).toEqual({ workflowRunId: "wr_stated" });
-    }
-  });
+  it.each([
+    {
+      name: "mixed-version legacy path with a fresh signature",
+      saved: legacyUrl,
+      initial: [{ ...fileIdentity, url: freshLegacy }],
+      href: freshLegacy,
+      urlOnly: true,
+    },
+    {
+      name: "server-resolved historical URL-only output",
+      saved: mappedUrl,
+      initial: empty,
+      href: mappedUrl,
+      urlOnly: true,
+    },
+    {
+      name: "mixed-version legacy URL with a unique API identity",
+      saved: legacyUrl,
+      initial: [{ ...fileIdentity, url: mappedUrl }],
+      href: mappedUrl,
+    },
+    {
+      name: "legacy URL remints its expired registered API match on click",
+      saved: legacyUrl,
+      initial: [{ ...fileIdentity, url: expiredRegisteredUrl }],
+      href: expiredRegisteredUrl,
+      click: {},
+      native: false,
+      destination: refreshedUrl,
+      mintArtifactId: "a_1",
+    },
+    {
+      ...legacyWithExpiredMatch,
+      name: "legacy URL refetches a fresh link for its expired API match",
+      next: refreshed,
+    },
+    {
+      ...legacyWithExpiredMatch,
+      name: "legacy URL renews its expired API match after a null listing",
+      next: null,
+      renewFromToken: cachedToken,
+    },
+    {
+      ...legacyWithExpiredMatch,
+      name: "legacy URL renews its expired API match after a partial listing",
+      next: [{ ...currentFile, checksum: "other-hash" }],
+      renewFromToken: cachedToken,
+    },
+    {
+      name: "legacy URL with ambiguous API matches keeps native navigation",
+      saved: legacyUrl,
+      initial: [expiredMatch, currentFile],
+      href: legacyUrl,
+      click: {},
+      native: true,
+    },
+    {
+      name: "withheld block URL stays unlinked despite cached API metadata",
+      saved: null,
+      initial: [expiredMatch],
+      href: null,
+    },
+    {
+      name: "expired URL-only fallback resolved through its exact token",
+      saved: oldUrl + "&kid=k",
+      initial: empty,
+      href: null,
+      urlOnly: true,
+      click: {},
+      native: true,
+      refreshButton: true,
+      destination: refreshedUrl,
+      renewFromToken: { id: "s3-download-old", kid: "k" },
+    },
+    {
+      name: "new nonce refresh",
+      saved: oldUrl,
+      initial: current,
+      next: refreshed,
+      href: currentUrl,
+      click: {},
+      native: false,
+      destination: refreshedUrl,
+    },
+    {
+      name: "expired cached URL refresh",
+      saved: oldUrl,
+      initial: [{ ...currentFile, url: currentUrl.replace("4102444800", "1") }],
+      next: refreshed,
+      href: null,
+      click: {},
+      native: true,
+      destination: refreshedUrl,
+      refreshButton: true,
+    },
+    {
+      name: "new nonce with Cmd-click",
+      saved: oldUrl,
+      initial: current,
+      next: refreshed,
+      href: currentUrl,
+      click: { metaKey: true },
+      native: true,
+    },
+    {
+      name: "new nonce with Ctrl-click",
+      saved: oldUrl,
+      initial: current,
+      next: refreshed,
+      href: currentUrl,
+      click: { ctrlKey: true },
+      native: true,
+    },
+    {
+      name: "unmatched valid legacy URL during a partial listing",
+      saved: legacyUrl,
+      initial: [{ ...fileIdentity, url: currentUrl }],
+      href: legacyUrl,
+      urlOnly: true,
+    },
+    {
+      name: "mismatched identity",
+      saved: oldUrl,
+      initial: [{ ...currentFile, checksum: "other-hash" }],
+      next: empty,
+      href: null,
+      refreshButton: true,
+    },
+    {
+      name: "ambiguous identity",
+      saved: oldUrl,
+      initial: [currentFile, refreshedFile],
+      next: empty,
+      href: null,
+      refreshButton: true,
+    },
+    {
+      name: "preserves a usable URL on an empty refresh",
+      saved: oldUrl,
+      initial: current,
+      next: empty,
+      href: currentUrl,
+      click: {},
+      native: false,
+      destination: currentUrl,
+    },
+    {
+      name: "preserves a usable URL on a null refresh",
+      saved: oldUrl,
+      initial: current,
+      next: null,
+      href: currentUrl,
+      click: {},
+      native: false,
+      destination: currentUrl,
+    },
+  ])(
+    "handles $name in step downloads",
+    async ({
+      saved,
+      initial,
+      next = empty,
+      href,
+      click,
+      native,
+      destination,
+      refreshButton,
+      urlOnly,
+      renewFromToken,
+      mintArtifactId,
+    }) => {
+      mockedRun.current = {
+        workflow_run_id: "wr_stated",
+        status: Status.Completed,
+        downloaded_file_urls: initial.map((file) => file.url),
+        downloaded_files: initial,
+      };
+      refetchRun.mockResolvedValue({
+        isError: false,
+        data: { downloaded_files: next },
+      });
 
-  it("states no run rather than deferring to the route when the prop is undefined", () => {
-    renderWithRunId(undefined);
+      const initialUrl = window.location.href;
+      if (mintArtifactId) {
+        getSpy.mockImplementation(async (path: string) =>
+          path === `/artifacts/${mintArtifactId}/signed-url`
+            ? { data: { signed_url: refreshedUrl } }
+            : { data: [] },
+        );
+      }
+      if (renewFromToken) {
+        getSpy.mockImplementation(
+          async (
+            path: string,
+            options?: { params?: Record<string, string> },
+          ) => {
+            if (
+              path === `/artifacts/${renewFromToken.id}/signed-url` &&
+              options?.params?.kid === renewFromToken.kid &&
+              options.params.workflow_run_block_id ===
+                buildBlock().workflow_run_block_id
+            ) {
+              return { data: { signed_url: refreshedUrl } };
+            }
+            return { data: [] };
+          },
+        );
+      }
+      // jsdom supports fragment navigation, so stage the fresh path to observe which URL is used.
+      window.history.replaceState(null, "", landingUrl);
+      try {
+        renderWithRunId(
+          "wr_stated",
+          buildBlock({
+            output: {
+              downloaded_file_urls: [saved],
+              ...(urlOnly
+                ? { files: [{ filename: "report.pdf", url: saved }] }
+                : { downloaded_files: [{ ...fileIdentity, url: saved }] }),
+            },
+          }),
+        );
+        const link = screen.queryByRole("link", { name: "report.pdf" });
+        if (saved === null) {
+          expect(
+            screen.queryByRole("button", {
+              name: "Refresh download for report.pdf",
+            }),
+          ).toBeNull();
+        }
+        const control = refreshButton
+          ? screen.getByRole("button", {
+              name: "Refresh download for report.pdf",
+            })
+          : link;
+        if (control && click) {
+          expect(fireEvent.click(control, click)).toBe(native);
+        }
+        if (destination) {
+          await waitFor(() => expect(window.location.href).toBe(destination));
+        }
+        expect(link?.getAttribute("href") ?? null).toBe(href);
+        if (mintArtifactId) {
+          expect(getSpy).toHaveBeenCalledWith(
+            `/artifacts/${mintArtifactId}/signed-url`,
+          );
+          expect(refetchRun).not.toHaveBeenCalled();
+        }
+        expect(screen.queryByText(/no longer available/)).toBeNull();
+      } finally {
+        window.history.replaceState(null, "", initialUrl);
+      }
+    },
+  );
 
-    expect(runQuerySpy).toHaveBeenCalled();
-    for (const [options] of runQuerySpy.mock.calls) {
-      expect(options).toEqual({ workflowRunId: undefined });
-    }
-  });
+  it.each(["wr_stated", undefined])(
+    "uses only the caller's run scope %s",
+    (workflowRunId) => {
+      renderWithRunId(workflowRunId);
+
+      expect(runQuerySpy).toHaveBeenCalled();
+      for (const [options] of runQuerySpy.mock.calls) {
+        expect(options).toEqual({ workflowRunId });
+      }
+    },
+  );
 });
 
 describe("WorkflowRunBlockDetail code block", () => {

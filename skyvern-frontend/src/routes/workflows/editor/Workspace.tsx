@@ -1,3 +1,7 @@
+import { useIntegrationCatalogQuery } from "@/hooks/useIntegrationCatalogQuery";
+import type { IntegrationCatalogEntryWithActions } from "./nodes/IntegrationActionNode/types";
+import { useFeatureFlag } from "@/hooks/useFeatureFlag";
+import { WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG } from "@/util/featureFlags";
 import { useActiveOrgId } from "@/store/ActiveOrgContext";
 import {
   TEMPLATE_VIA,
@@ -434,6 +438,8 @@ function Workspace({
   embedded = false,
   workflow: loadedWorkflow,
 }: Props) {
+  const integrationUpdatesEnabled =
+    useFeatureFlag(WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG) === true;
   const [acceptedWorkflow, setAcceptedWorkflow] =
     useState<WorkflowVersion | null>(null);
   const [parameterBaselines, setParameterBaselines] = useState<
@@ -446,6 +452,10 @@ function Workspace({
       ? acceptedWorkflow
       : loadedWorkflow;
   const logging = useLogging();
+  const emailProviderBlocks =
+    useFeatureFlag(WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG) === true;
+  const { data: emailCatalog } =
+    useIntegrationCatalogQuery<IntegrationCatalogEntryWithActions>();
   const { blockLabel } = useParams();
   const workflowPermanentId = useWorkflowPermanentId();
   const { emberPortalEl: studioEmberPortalEl } = useStudioShellContext();
@@ -1009,6 +1019,11 @@ function Workspace({
           settings,
           true,
           workflowEffectiveDefaultEngine(savedWorkflow, queryClient),
+          {
+            emailProviderCatalog: emailProviderBlocks
+              ? emailCatalog
+              : undefined,
+          },
         );
         updateNodes(
           replayPersistedCollapseVisibility(
@@ -1053,7 +1068,13 @@ function Workspace({
       )
         useWorkflowHasChangesStore.setState({ hydrateSavedSettings: null });
     };
-  }, [updateNodes, updateEdges, queryClient]);
+  }, [
+    updateNodes,
+    updateEdges,
+    queryClient,
+    emailProviderBlocks,
+    emailCatalog,
+  ]);
 
   usePendingWorkflowSaveRecovery(workflow);
 
@@ -1896,6 +1917,7 @@ function Workspace({
       settings,
       true,
       workflowEffectiveDefaultEngine(workflowData, queryClient),
+      { emailProviderCatalog: emailProviderBlocks ? emailCatalog : undefined },
     );
 
     const collapsedSet = useNodeCollapseStore.getState().collapsed;
@@ -2107,7 +2129,11 @@ function Workspace({
       if (!isWorkflowYamlDirty(yamlStore)) {
         let savedWorkflow: WorkflowVersion | undefined;
         if (persist) {
-          const errors = getWorkflowErrors(nodes, activeOrgId);
+          const errors = getWorkflowErrors(
+            nodes,
+            activeOrgId,
+            integrationUpdatesEnabled,
+          );
           if (errors.length > 0) {
             toast({
               title: "Can not save workflow because of errors:",
@@ -2208,6 +2234,9 @@ function Workspace({
         settings,
         true,
         workflowEffectiveDefaultEngine(saveData.workflow, queryClient),
+        {
+          emailProviderCatalog: emailProviderBlocks ? emailCatalog : undefined,
+        },
       );
       const repairedBlocks = keepUneditedBlockFields(
         getWorkflowBlocks(repairedNodes, repairedEdges),
@@ -2236,7 +2265,11 @@ function Workspace({
       // carries live metadata explicitly so a hydrate cannot replay stale values.
       version.description = mergedSaveData.description;
       if (persist) {
-        const repairedErrors = getWorkflowErrors(repairedNodes, activeOrgId);
+        const repairedErrors = getWorkflowErrors(
+          repairedNodes,
+          activeOrgId,
+          integrationUpdatesEnabled,
+        );
         if (repairedErrors.length > 0) {
           toast({
             title: "Can not save workflow because of errors:",
@@ -2402,6 +2435,7 @@ function Workspace({
       settings,
       true, // editable
       workflowEffectiveDefaultEngine(selectedVersion, queryClient),
+      { emailProviderCatalog: emailProviderBlocks ? emailCatalog : undefined },
     );
 
     // Studio Save ignores a clean editor, so mark the restore as an edit; the

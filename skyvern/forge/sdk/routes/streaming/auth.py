@@ -63,21 +63,20 @@ class Constants:
 
 
 async def get_x_api_key(organization_id: str) -> str:
-    token = await app.DATABASE.organizations.get_valid_org_auth_token(
-        organization_id,
-        OrganizationAuthTokenType.api.value,
-    )
+    x_api_key = await app.AGENT_FUNCTION.resolve_org_api_key(organization_id)
+    if x_api_key is not None:
+        return x_api_key
 
+    token = await app.DATABASE.organizations.get_valid_org_auth_token(
+        organization_id, OrganizationAuthTokenType.api.value
+    )
     if not token:
         LOG.warning(
             "No valid API key found for organization when streaming.",
             organization_id=organization_id,
         )
-        x_api_key = Constants.MISSING_API_KEY
-    else:
-        x_api_key = token.token
-
-    return x_api_key
+        return Constants.MISSING_API_KEY
+    return token.token
 
 
 async def _close_unauthenticated(websocket: WebSocket, **log_kwargs: t.Any) -> None:

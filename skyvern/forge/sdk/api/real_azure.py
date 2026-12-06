@@ -8,7 +8,7 @@ from typing import IO, Self
 
 import structlog
 from azure.core import MatchConditions
-from azure.core.exceptions import ResourceNotFoundError
+from azure.core.exceptions import ResourceExistsError, ResourceNotFoundError
 from azure.identity.aio import ClientSecretCredential, DefaultAzureCredential
 from azure.keyvault.secrets.aio import SecretClient
 from azure.storage.blob import BlobSasPermissions, ContentSettings, StandardBlobTier, generate_blob_sas
@@ -185,6 +185,30 @@ class RealAsyncAzureStorageClient(AsyncAzureStorageClient):
             standard_blob_tier=tier,
             tags=tags,
         )
+
+    async def put_file_if_absent(
+        self,
+        uri: str,
+        data: bytes,
+        checksum: str,
+        tier: StandardBlobTier = StandardBlobTier.HOT,
+    ) -> None:
+        """Write a blob only if none exists. An existing blob with the same size and checksum is left alone; a different one raises."""
+        parsed = AzureUri(uri)
+        await self._ensure_container_exists(parsed.container)
+        container_client = self._get_blob_service_client().get_container_client(parsed.container)
+        try:
+            await container_client.upload_blob(
+                name=parsed.blob_path,
+                data=data,
+                overwrite=False,
+                standard_blob_tier=tier,
+                metadata={"sha256_checksum": checksum},
+            )
+        except ResourceExistsError:
+            existing = await container_client.get_blob_client(parsed.blob_path).get_blob_properties()
+            if existing.size != len(data) or (existing.metadata or {}).get("sha256_checksum") != checksum:
+                raise ValueError("existing object differs from the confirmed download") from None
 
     async def upload_file_from_path(
         self,

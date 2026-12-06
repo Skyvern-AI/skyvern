@@ -29,7 +29,7 @@ from pydantic import (
 from pydantic_core import to_jsonable_python
 
 from skyvern.config import settings
-from skyvern.constants import ERROR_CODE_REASONING_MAX_LENGTH, MAX_PDF_OCR_PAGES
+from skyvern.constants import ERROR_CODE_REASONING_MAX_LENGTH, MAX_FILE_PARSE_INPUT_TOKENS, MAX_PDF_OCR_PAGES
 from skyvern.forge.sdk.api.llm.custom_llm_registry import is_custom_llm_key
 from skyvern.forge.sdk.db.id import is_uploaded_file_id
 from skyvern.forge.sdk.settings_manager import SettingsManager
@@ -38,6 +38,7 @@ from skyvern.forge.sdk.workflow.models.parameter import (
     BITWARDEN_AWS_KEY_DEFAULTS,
     OutputParameter,
     ParameterType,
+    WorkflowParameterSensitivity,
     WorkflowParameterType,
 )
 from skyvern.forge.sdk.workflow.models.run_limits import (
@@ -50,7 +51,6 @@ from skyvern.schemas.agent_step_tool_names import (
     AGENT_STEP_TOOL_NAMES,
     CATALOG_TOOL_NAMES,
     current_tool_names,
-    is_known_tool_name,
 )
 from skyvern.schemas.browser_settings import BrowserSettings, require_known_timezone
 from skyvern.schemas.emails import (
@@ -114,7 +114,7 @@ CONNECTED_ACCOUNT_CONDITION_MARK = "x-skyvern-connected-account-when"
 CONNECTED_ACCOUNT_ACTS_MARK = "x-skyvern-connected-account-acts"
 
 
-def _connected_account_field(*, acts: bool = False, **condition: str) -> dict[str, Any]:
+def _connected_account_field(*, acts: bool = False, **condition: str | tuple[str, ...]) -> dict[str, Any]:
     extra: dict[str, Any] = {CONNECTED_ACCOUNT_SCHEMA_MARK: True}
     if condition:
         extra[CONNECTED_ACCOUNT_CONDITION_MARK] = condition
@@ -591,6 +591,13 @@ class BlockType(StrEnum):
     COMPUTER_USE = "computer_use"
 
 
+class ComputerUseAgentLoop(StrEnum):
+    """Which loop a computer_use block runs: today's step loop, or the computer-use vendor's own SDK loop."""
+
+    task_v1 = "task_v1"
+    vendor_sdk = "vendor_sdk"
+
+
 class AIFallbackMode(StrEnum):
     """Controls how an action block uses a CSS/XPath selector relative to AI.
 
@@ -861,6 +868,20 @@ class WorkflowParameterYAML(ParameterYAML):
     parameter_type: Literal[ParameterType.WORKFLOW] = ParameterType.WORKFLOW  # type: ignore
     workflow_parameter_type: WorkflowParameterType
     default_value: str | int | float | bool | dict | list | None = None
+    # Left out on a save, the input keeps the level its previous version had.
+    sensitivity: WorkflowParameterSensitivity | None = None
+
+    @model_validator(mode="after")
+    def validate_sensitivity_fits_type(self) -> "WorkflowParameterYAML":
+        if (
+            self.sensitivity == WorkflowParameterSensitivity.REDACTED
+            and self.workflow_parameter_type.is_credential_type()
+        ):
+            raise ValueError(
+                f"Input '{self.key}' is a credential, which is already hidden from the model and from stored "
+                "run data; 'redacted' applies to inputs the model reads."
+            )
+        return self
 
 
 class ContextParameterYAML(ParameterYAML):
@@ -1269,15 +1290,15 @@ class CodeBlockYAML(BlockYAML):
     )
     user_owned_goal: bool | None = Field(
         default=None,
-        description="True when a person wrote this block's Goal, so copilot regenerations keep their text. Set by the editor or the workflow API; a value the copilot submits is ignored in favour of the stored one",
+        description="True when a person wrote this block's Goal, so Ember regenerations keep their text. Set by the editor or the workflow API; a value Ember submits is ignored in favour of the stored one",
     )
     goal_needs_regeneration: bool | None = Field(
         default=None,
-        description="True when a person edited the Goal and the code has not been rebuilt from it yet. Set by the editor or the workflow API; a value the copilot submits is ignored in favour of the stored one",
+        description="True when a person edited the Goal and the code has not been rebuilt from it yet. Set by the editor or the workflow API; a value Ember submits is ignored in favour of the stored one",
     )
     code_edited_by_hand: bool | None = Field(
         default=None,
-        description="True when a person edited this block's code in the editor's code field since the Goal was last confirmed, so the Goal may no longer describe the code. Set by the editor; a value the copilot submits is ignored in favour of the stored one",
+        description="True when a person edited this block's code in the editor's code field since the Goal was last confirmed, so the Goal may no longer describe the code. Set by the editor; a value Ember submits is ignored in favour of the stored one",
     )
 
     @model_validator(mode="before")
@@ -1397,7 +1418,7 @@ class SendEmailBlockYAML(BlockYAML):
     custom_smtp_port: int | None = Field(default=None, ge=1, le=65535)
     custom_smtp_username: str | None = None
     custom_smtp_password: str | None = None
-    sender: str = Field(default="", description="From address. Required unless transport is 'gmail'.")
+    sender: str = Field(default="", description="From address. Required for SMTP.")
     recipients: list[str]
     subject: str
     body: str
@@ -1405,14 +1426,14 @@ class SendEmailBlockYAML(BlockYAML):
     file_attachments: list[str] | None = None
     transport: EmailTransport | None = Field(
         default=None,
-        description="How the email is sent. Omit for SMTP. 'gmail' sends from the connected Google account named "
-        "by credential_id; sender and the SMTP settings are then unused.",
+        description="How the email is sent. Omit for SMTP. Connected email transports use credential_id "
+        "and do not use sender or SMTP settings.",
     )
     credential_id: str | None = Field(
         default=None,
-        description="ID of a connected Google account that has send permission. Used only with transport 'gmail'.",
+        description="ID of a connected account with send permission.",
         json_schema_extra=_connected_account_field(
-            acts=True, transport=EmailTransport.GMAIL.value, credential_source="native"
+            acts=True, transport=(EmailTransport.GMAIL.value, EmailTransport.OUTLOOK.value), credential_source="native"
         ),
     )
     credential_source: Literal["native", "nango"] = Field(
@@ -1437,14 +1458,14 @@ class SendEmailBlockYAML(BlockYAML):
             raise ValueError("credential_source 'nango' is only supported with the gmail transport")
         if self.credential_source == "nango" and self.reply_to_message_id is not None:
             raise ValueError("reply_to_message_id is not supported with credential_source 'nango'")
-        if self.transport == EmailTransport.GMAIL:
+        if self.transport in (EmailTransport.GMAIL, EmailTransport.OUTLOOK):
             custom_smtp_text = (self.custom_smtp_host, self.custom_smtp_username, self.custom_smtp_password)
             if self.custom_smtp_port is not None or any(value and value.strip() for value in custom_smtp_text):
-                raise ValueError("custom SMTP settings cannot be combined with the gmail transport")
+                raise ValueError(f"custom SMTP settings cannot be combined with the {self.transport} transport")
         elif "sender" not in self.model_fields_set:
             raise ValueError("sender is required unless the transport is gmail")
         elif any(entry.strip() for entry in (*self.cc, *self.bcc)):
-            raise ValueError("cc and bcc are only supported with the gmail transport")
+            raise ValueError("cc and bcc are only supported with connected email transports")
         return self
 
 
@@ -1453,7 +1474,12 @@ class FileParserBlockYAML(BlockYAML):
 
     file_url: str
     file_type: FileType = FileType.AUTO_DETECT
-    json_schema: dict[str, Any] | None = None
+    json_schema: dict[str, Any] | None = Field(
+        default=None,
+        description=f"With json_schema, a separate model reads the parsed content (cut at "
+        f"{MAX_FILE_PARSE_INPUT_TOKENS:,} tokens) and the block's output is that model's answer, checked against the "
+        "schema, instead of the content. A ZIP archive ignores json_schema and returns its file list.",
+    )
     worksheet: str | None = None
     force_ocr: bool = Field(default=False, description=FORCE_OCR_DESCRIPTION)
 
@@ -1533,6 +1559,7 @@ class ComputerUseBlockYAML(BlockYAML):
 
     navigation_goal: str
     engine: RunEngine = RunEngine.anthropic_cua
+    agent_loop: ComputerUseAgentLoop = ComputerUseAgentLoop.task_v1
     max_retries: int = 0
     max_steps_per_run: int | None = Field(default=None, description=MAX_STEPS_PER_RUN_DESCRIPTION)
     parameter_keys: list[str] | None = None
@@ -1545,6 +1572,14 @@ class ComputerUseBlockYAML(BlockYAML):
         if engine not in CUA_ENGINES:
             raise ValueError(f"A computer_use block needs a computer-use engine, not {engine}")
         return engine
+
+    @model_validator(mode="after")
+    def _vendor_sdk_engine(self) -> "ComputerUseBlockYAML":
+        if self.agent_loop == ComputerUseAgentLoop.vendor_sdk and self.engine != RunEngine.anthropic_cua:
+            raise ValueError(
+                f"agent_loop vendor_sdk has no adapter for engine {self.engine} yet; use engine anthropic-cua"
+            )
+        return self
 
 
 class ExtractionBlockYAML(BlockYAML):
@@ -1707,8 +1742,9 @@ class AgentStepBlockYAML(BlockYAML):
         if value is None:
             return None
         value = current_tool_names(value)
-        if unknown := sorted(name for name in set(value) if not is_known_tool_name(name)):
-            valid = sorted(AGENT_STEP_TOOL_NAMES | CATALOG_TOOL_NAMES)
+        valid_names = AGENT_STEP_TOOL_NAMES | CATALOG_TOOL_NAMES
+        if unknown := sorted(name for name in set(value) if name not in valid_names):
+            valid = sorted(valid_names)
             raise ValueError(f"Unknown tools {unknown}. Valid tools: {', '.join(valid)}.")
         return value
 
@@ -1982,7 +2018,7 @@ class EmailInboxBlockYAML(BlockYAML):
     organize_action: EmailOrganizeAction | None = Field(
         default=None,
         description="Change every matched email: add a label, archive, move to a label, or mark read. Needs a "
-        "Connected Gmail account (credential_source nango).",
+        "Gmail account with permission to organize email.",
     )
     organize_label: str | None = Field(
         default=None,
@@ -1999,8 +2035,6 @@ class EmailInboxBlockYAML(BlockYAML):
             return self
         if self.email_client != "gmail":
             raise ValueError("organize_action is only supported with gmail")
-        if self.credential_source != "nango":
-            raise ValueError("organize_action requires a Connected Gmail account")
         if self.message_id:
             raise ValueError("organize_action does not support message_id")
         if (self.organize_action in ORGANIZE_ACTIONS_WITH_LABEL) != bool(
@@ -2211,7 +2245,7 @@ class WorkflowDefinitionYAML(BaseModel):
     workflow_system_prompt: str | None = None
     completion_contract: dict[str, Any] | None = Field(
         default=None,
-        description="Copilot-managed: what a run of this workflow must produce, graded at run finalization. Derived from the request when a workflow is accepted; not intended to be authored by hand.",
+        description="Ember-managed: what a run of this workflow must produce, graded at run finalization. Derived from the request when a workflow is accepted; not intended to be authored by hand.",
     )
     browser_settings: BrowserSettings | None = Field(
         default=None,

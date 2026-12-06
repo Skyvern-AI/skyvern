@@ -32,6 +32,7 @@ from skyvern.forge.sdk.ember.ask_user import (
     ROW_GROUP_PAGE_SIZE,
     SINGLE_RUN_TOOL_NAME,
     AccountGroupCancelReview,
+    AccountGroupResumeReview,
     AccountGroupReview,
     AccountGroupRow,
     AccountGroupRunRow,
@@ -82,6 +83,9 @@ from skyvern.forge.sdk.services.request_principal import (
     RequestPrincipal,
     enforce_principal_role,
     get_request_principal,
+    human_user_id,
+    key_requester_id,
+    synthetic_user_id,
     trigger_owner_id,
 )
 from skyvern.forge.sdk.workflow.authoring_yaml import workflow_to_authoring_yaml
@@ -108,10 +112,12 @@ from skyvern.forge.sdk.workflow.response_value_caps import (
 )
 from skyvern.schemas.run_enums import RunType
 from skyvern.schemas.workflow_run_groups import (
+    WorkflowRunGroup,
     WorkflowRunGroupCreateRequest,
     WorkflowRunGroupItemOutcome,
     WorkflowRunGroupItemRequest,
     WorkflowRunGroupItemResponse,
+    WorkflowRunGroupItemState,
     WorkflowRunGroupResponse,
     WorkflowRunGroupStatus,
 )
@@ -247,6 +253,8 @@ _STATUS_NOTE = (
     "get_account_group_status reads outcomes and get_run_group_results reads final outputs."
 )
 
+CHECK_BACK_CONSUMER_PREFIX = "ember_chat:"
+_RESUME_OFF_REFUSAL = "Running workflows as a group is turned off, so nothing was resumed."
 _INPUT_GROUP_OFF_REFUSAL = (
     "Running the saved workflow once per input row is turned off, so nothing was started. run_saved_workflow, "
     "when offered, starts one run per card."
@@ -306,6 +314,16 @@ class AccountGroupState(BaseModel):
     counts: dict[WorkflowRunGroupItemOutcome, int] | None = None
     next_offset: int | None = None
     cancel_approved: bool | None = None
+    resume_approved: bool | None = None
+    version: int | None = None
+
+
+class RunGroupCheckBackSet(BaseModel):
+    ok: Literal[True] = True
+    workflow_run_group_id: str
+    after_more_finished: int | None
+    rows_not_final: int
+    replaced_earlier: bool
 
 
 RunGroupOutputState = Literal["recorded", "pending", "unavailable", "redacted", "truncated", "too_large"]
@@ -366,12 +384,29 @@ async def _require_save_permission(chat_id: str) -> None:
         ) from e
 
 
+async def _require_stop_role() -> None:
+    try:
+        await enforce_principal_role(get_request_principal(), "workflow_run.cancel")
+    except HTTPException as e:
+        if e.status_code != 403:
+            raise AccountGroupRefused(
+                "Nothing was held: the permission to stop runs could not be checked just now."
+            ) from e
+        raise AccountGroupRefused(
+            "Nothing was held: the person in this chat does not have permission to stop workflow runs."
+        ) from e
+
+
 def single_run_submit_enabled() -> bool:
     return settings.EMBER_ACCOUNT_GROUP_SUBMIT_ENABLED
 
 
 def account_group_submit_enabled() -> bool:
     return settings.EMBER_ACCOUNT_GROUP_SUBMIT_ENABLED and settings.WORKFLOW_RUN_GROUPS_SUBMIT_ENABLED
+
+
+def run_group_check_backs_enabled() -> bool:
+    return settings.EMBER_RUN_GROUP_CHECK_BACKS_ENABLED
 
 
 def workflow_definition_hash(workflow: Workflow) -> str:
@@ -938,6 +973,33 @@ async def build_row_review(
     )
 
 
+async def _check_approved_inputs(
+    ctx: EmberContext, workflow: Workflow, review: AccountGroupReview, approved_ids: list[str]
+) -> None:
+    if review.row_group:
+        await _check_rows(
+            ctx,
+            workflow,
+            await _parameters_by_key(workflow),
+            [
+                (position, row.inputs or {})
+                for position, row in enumerate(review.rows)
+                if row.credential_id in approved_ids
+            ],
+        )
+        return
+    _check_common_inputs(ctx, review.common_inputs)
+    await _check_connected_accounts(ctx, workflow, review.common_inputs)
+    await _require_credential_parameter(workflow, review.credential_parameter_key)
+    credentials = await _resolve_credentials(ctx, approved_ids)
+    shown = {row.credential_id: row.identity for row in review.rows}
+    if renamed := sorted(i for i in approved_ids if _identity_digest(credentials[i]) != shown.get(i)):
+        raise AccountGroupRefused(
+            f"Nothing was dispatched: the saved account behind {renamed} changed after the review. "
+            "Propose the group again so the user can review the current accounts."
+        )
+
+
 async def _recheck_approval(ctx: EmberContext, review: AccountGroupReview, approved_ids: list[str]) -> dict[str, str]:
     if not account_group_submit_enabled():
         raise AccountGroupRefused(
@@ -956,28 +1018,7 @@ async def _recheck_approval(ctx: EmberContext, review: AccountGroupReview, appro
             "The saved workflow was updated after the review, so nothing was dispatched. "
             "Propose the group again so the user can review the current version."
         )
-    if review.row_group:
-        await _check_rows(
-            ctx,
-            workflow,
-            await _parameters_by_key(workflow),
-            [
-                (position, row.inputs or {})
-                for position, row in enumerate(review.rows)
-                if row.credential_id in approved_ids
-            ],
-        )
-    else:
-        _check_common_inputs(ctx, review.common_inputs)
-        await _check_connected_accounts(ctx, workflow, review.common_inputs)
-        await _require_credential_parameter(workflow, review.credential_parameter_key)
-        credentials = await _resolve_credentials(ctx, approved_ids)
-        shown = {row.credential_id: row.identity for row in review.rows}
-        if renamed := sorted(i for i in approved_ids if _identity_digest(credentials[i]) != shown.get(i)):
-            raise AccountGroupRefused(
-                f"Nothing was dispatched: the saved account behind {renamed} changed after the review. "
-                "Propose the group again so the user can review the current accounts."
-            )
+    await _check_approved_inputs(ctx, workflow, review, approved_ids)
     reviewed = {row.credential_id: row.last_group_id for row in review.rows if row.credential_id in approved_ids}
     latest_groups = await app.DATABASE.workflow_run_groups.get_latest_group_ids_by_item_key(
         ctx.organization_id, workflow.workflow_permanent_id, EMBER_ACCOUNT_GROUP_KEY_ROOT, approved_ids
@@ -1626,6 +1667,7 @@ async def _start_saved_draft_run(
             saved_workflow_id=saved.workflow_id,
             saved_version=saved.version,
             rollback_workflow=saved.model_dump(mode="json"),
+            rollback_requested_by=saved.requested_by,
         )
         current = await app.DATABASE.workflows.get_workflow_by_permanent_id(
             workflow_permanent_id=saved.workflow_permanent_id, organization_id=organization.organization_id
@@ -1847,7 +1889,7 @@ async def _group_for_this_workflow(ctx: EmberContext, workflow_run_group_id: str
     return group
 
 
-async def _row_group_review(ctx: EmberContext, group: WorkflowRunGroupResponse) -> AccountGroupReview | None:
+async def _group_review(ctx: EmberContext, group: WorkflowRunGroupResponse) -> AccountGroupReview | None:
     parts = group.submission_key.split(":")
     if len(parts) != 4 or f"{parts[0]}:" != EMBER_ACCOUNT_GROUP_KEY_ROOT:
         return None
@@ -1869,6 +1911,11 @@ async def _row_group_review(ctx: EmberContext, group: WorkflowRunGroupResponse) 
     except Exception:
         LOG.warning("Could not read the review of a group", interaction_id=interaction_id, exc_info=True)
         return None
+    return review
+
+
+async def _row_group_review(ctx: EmberContext, group: WorkflowRunGroupResponse) -> AccountGroupReview | None:
+    review = await _group_review(ctx, group)
     return review if review is not None and review.row_group else None
 
 
@@ -1921,15 +1968,11 @@ async def account_group_status(
 async def cancel_account_group(
     ctx: EmberContext, *, tool_call_id: str, workflow_run_group_id: str
 ) -> AccountGroupState | AccountGroupRefusal:
-    chat_id = ctx.workflow_copilot_chat_id
     try:
         group = await _group_for_this_workflow(ctx, workflow_run_group_id)
-        if chat_id is None or not group.submission_key.startswith(account_group_key_prefix(chat_id)):
-            raise AccountGroupRefused(
-                f"Group {workflow_run_group_id} was not started from this chat, so it cannot be canceled here."
-            )
+        await _started_here(ctx, group, "canceled")
         unfinished = [item for item in group.items if item.outcome in _UNFINISHED_OUTCOMES]
-        if group.status != WorkflowRunGroupStatus.active or not unfinished:
+        if group.status not in (WorkflowRunGroupStatus.active, WorkflowRunGroupStatus.paused) or not unfinished:
             raise AccountGroupRefused(f"Group {workflow_run_group_id} has no runs left to cancel.")
         recorded = await wait_for_interaction(
             ctx,
@@ -1957,6 +2000,171 @@ async def cancel_account_group(
     return await _group_state(ctx, group, cancel_approved=True)
 
 
+async def _started_here(ctx: EmberContext, group: WorkflowRunGroupResponse, verb: str) -> str:
+    chat_id = ctx.workflow_copilot_chat_id
+    if chat_id is None or not group.submission_key.startswith(account_group_key_prefix(chat_id)):
+        raise AccountGroupRefused(
+            f"Group {group.workflow_run_group_id} was not started from this chat, so it cannot be {verb} here."
+        )
+    # The submission key is chosen by whoever created the group, so it counts only with a readable review behind it.
+    if await _group_review(ctx, group) is None:
+        raise AccountGroupRefused(
+            f"This chat's approval of group {group.workflow_run_group_id} could not be read, so it cannot be {verb} "
+            "here. Its results page can still stop it."
+        )
+    return chat_id
+
+
+def check_back_consumer_key(workflow_copilot_chat_id: str) -> str:
+    return f"{CHECK_BACK_CONSUMER_PREFIX}{workflow_copilot_chat_id}"
+
+
+async def check_back_on_run_group(
+    ctx: EmberContext, workflow_run_group_id: str, after_more_finished: int | None
+) -> RunGroupCheckBackSet | AccountGroupRefusal:
+    try:
+        group = await _group_for_this_workflow(ctx, workflow_run_group_id)
+        chat_id = await _started_here(ctx, group, "checked back on")
+        principal = get_request_principal()
+        key_actor = key_requester_id(principal, ctx.organization_id)
+        user_id = human_user_id(principal, ctx.organization_id) if key_actor is None else None
+        api_key_id = principal.api_key_token_id if principal is not None and user_id is None else None
+        # The opened turn runs as this person's current role or as this same organization key, so a narrower key, a
+        # key with no id to recheck, or an impersonated session must not set one.
+        if (
+            principal is None
+            or principal.impersonator_user_id is not None
+            or (user_id is None and (key_actor != synthetic_user_id(ctx.organization_id) or api_key_id is None))
+            or await app.AGENT_FUNCTION.ember_check_back_principal(ctx.organization_id, user_id) is None
+        ):
+            raise AccountGroupRefused(
+                "No check-back was set: its turn runs as the person signed in themselves or as the organization key, "
+                "and this request is neither."
+            )
+        armed = await workflow_run_group_service.arm_workflow_run_group_progress(
+            ctx.organization_id,
+            check_back_consumer_key(chat_id),
+            workflow_run_group_id,
+            after_more_finished,
+            user_id,
+            api_key_id,
+        )
+    except AccountGroupRefused as e:
+        return AccountGroupRefusal(error=str(e))
+    except SkyvernHTTPException as e:
+        return AccountGroupRefusal(status_code=e.status_code, error=str(e))
+    if armed.outcome == "already_finished":
+        return AccountGroupRefusal(
+            error=f"No check-back was set: every row of group {workflow_run_group_id} already has a final outcome."
+        )
+    return RunGroupCheckBackSet(
+        workflow_run_group_id=workflow_run_group_id,
+        after_more_finished=after_more_finished,
+        rows_not_final=armed.total_count - armed.final_count,
+        replaced_earlier=armed.outcome == "replaced",
+    )
+
+
+async def hold_account_group(ctx: EmberContext, workflow_run_group_id: str) -> AccountGroupState | AccountGroupRefusal:
+    try:
+        group = await _group_for_this_workflow(ctx, workflow_run_group_id)
+        await _started_here(ctx, group, "held")
+        await _require_stop_role()
+        group = await workflow_run_group_service.hold_workflow_run_group(workflow_run_group_id, ctx.organization_id)
+    except AccountGroupRefused as e:
+        return AccountGroupRefusal(error=str(e))
+    except SkyvernHTTPException as e:
+        return AccountGroupRefusal(status_code=e.status_code, error=str(e))
+    return await _group_state(ctx, group)
+
+
+def _require_group_submitter(ctx: EmberContext, group: WorkflowRunGroup) -> None:
+    # Rows run as created_by with that owner's credentials and connected accounts, which only submit checked.
+    actor = trigger_owner_id(get_request_principal(), ctx.organization_id)
+    if actor is None or actor != group.created_by:
+        raise AccountGroupRefused(
+            f"Nothing was resumed: only whoever started group {group.workflow_run_group_id} can resume it."
+        )
+
+
+async def resume_account_group(
+    ctx: EmberContext, *, tool_call_id: str, workflow_run_group_id: str
+) -> AccountGroupState | AccountGroupRefusal:
+    try:
+        if not account_group_submit_enabled():
+            raise AccountGroupRefused(_RESUME_OFF_REFUSAL)
+        group = await _group_for_this_workflow(ctx, workflow_run_group_id)
+        await _started_here(ctx, group, "resumed")
+        if group.status != WorkflowRunGroupStatus.paused:
+            raise AccountGroupRefused(f"Group {workflow_run_group_id} is {group.status.value}, not held.")
+        if await _chat_has_pending_proposal(ctx):
+            raise AccountGroupRefused(f"Nothing was resumed: {PENDING_PROPOSAL_FACT}")
+        stored = await app.DATABASE.workflow_run_groups.get_group(workflow_run_group_id, ctx.organization_id)
+        if stored is None:
+            raise AccountGroupRefused(f"Group {workflow_run_group_id} was not found.")
+        _require_group_submitter(ctx, stored)
+        pending = [item for item in group.items if item.state == WorkflowRunGroupItemState.pending]
+        if not pending:
+            raise AccountGroupRefused(f"Group {workflow_run_group_id} has no unstarted rows to resume.")
+        saved = await _saved_workflow(ctx)
+        recorded = await wait_for_interaction(
+            ctx,
+            QuestionInteraction(
+                interaction_id=uuid4().hex,
+                turn_id=ctx.turn_id,
+                tool_call_id=tool_call_id,
+                parts=[],
+                account_group_resume=AccountGroupResumeReview(
+                    workflow_run_group_id=workflow_run_group_id,
+                    version=saved.version,
+                    start_version=stored.requested_version,
+                    pending_count=len(pending),
+                    workflow_id=saved.workflow_id,
+                    workflow_modified_at=saved.modified_at,
+                ),
+            ),
+        )
+        review = recorded.account_group_resume
+        decision = recorded.account_group_decision
+        if review is None or decision is None or not decision.approved:
+            group = await _group_for_this_workflow(ctx, workflow_run_group_id)
+            return (await _group_state(ctx, group)).model_copy(update={"resume_approved": False})
+        if not account_group_submit_enabled():
+            raise AccountGroupRefused(_RESUME_OFF_REFUSAL)
+        await _require_run_role()
+        _require_group_submitter(ctx, stored)
+        current = await _saved_workflow(ctx)
+        if (current.workflow_id, current.modified_at) != (review.workflow_id, review.workflow_modified_at):
+            raise AccountGroupRefused(
+                "Nothing was resumed: the saved workflow changed after the card was shown. "
+                "Offer the resume again so the user can review the current version."
+            )
+        approved = await _group_review(ctx, group)
+        if approved is None:
+            raise AccountGroupRefused(
+                f"Nothing was resumed: the card that approved group {workflow_run_group_id} cannot be read, so its "
+                "rows cannot be checked against the saved version."
+            )
+        group = await _group_for_this_workflow(ctx, workflow_run_group_id)
+        pending_keys = [item.key for item in group.items if item.state == WorkflowRunGroupItemState.pending]
+        await _check_approved_inputs(ctx, current, approved, pending_keys)
+        organization = await _organization(ctx)
+        await PermissionCheckerFactory.get_instance().check(organization)
+        group = await workflow_run_group_service.resume_workflow_run_group(
+            organization,
+            workflow_run_group_id,
+            version=review.version,
+            expected_workflow_modified_at=review.workflow_modified_at,
+        )
+    except AccountGroupRefused as e:
+        return AccountGroupRefusal(error=str(e))
+    except SkyvernHTTPException as e:
+        return AccountGroupRefusal(status_code=e.status_code, error=str(e))
+    except HTTPException as e:
+        return AccountGroupRefusal(status_code=e.status_code, error=str(e.detail))
+    return (await _group_state(ctx, group)).model_copy(update={"resume_approved": True, "version": review.version})
+
+
 async def _require_group_read(group: WorkflowRunGroupResponse) -> RequestPrincipal:
     try:
         principal = await enforce_principal_role(get_request_principal(), "workflow_run.read")
@@ -1976,16 +2184,22 @@ async def _require_group_read(group: WorkflowRunGroupResponse) -> RequestPrincip
     return principal
 
 
-async def _declared_input_keys(group: WorkflowRunGroupResponse) -> frozenset[str]:
-    parameters = await app.WORKFLOW_SERVICE.get_workflow_parameters(workflow_id=group.workflow_id)
-    return frozenset(parameter.key for parameter in parameters if not is_sensitive_workflow_parameter(parameter))
+async def _declared_input_keys(workflow_id: str, declared: dict[str, frozenset[str]]) -> frozenset[str]:
+    if workflow_id not in declared:
+        parameters = await app.WORKFLOW_SERVICE.get_workflow_parameters(workflow_id=workflow_id)
+        declared[workflow_id] = frozenset(
+            parameter.key for parameter in parameters if not is_sensitive_workflow_parameter(parameter)
+        )
+    return declared[workflow_id]
 
 
 # A run's stored inputs keep the parameter types they ran with, so a key an in-place edit removed or retyped is
-# shown only while the current definition still declares it as a non-credential input.
+# shown only while the version that run ran still declares it as a non-credential input.
 async def _result_row(
-    ctx: EmberContext, item: WorkflowRunGroupItemResponse, declared: frozenset[str]
+    ctx: EmberContext, item: WorkflowRunGroupItemResponse, declared: dict[str, frozenset[str]]
 ) -> RunGroupResultRow:
+    run = await app.DATABASE.workflow_runs.get_workflow_run(item.workflow_run_id, organization_id=ctx.organization_id)
+    keys = await _declared_input_keys(run.workflow_id, declared) if run is not None else frozenset()
     run_parameters = await app.DATABASE.workflow_runs.get_workflow_run_parameters(item.workflow_run_id)
     return RunGroupResultRow(
         row_key=item.key,
@@ -1995,7 +2209,7 @@ async def _result_row(
         inputs={
             key: truncate_oversized_response_value(value, workflow_run_id=item.workflow_run_id, output_key=key)
             for key, value in _shown_run_inputs(ctx, run_parameters).items()
-            if key in declared
+            if key in keys
         },
     )
 
@@ -2064,7 +2278,7 @@ def _unread_row(item: WorkflowRunGroupItemResponse) -> RunGroupResultRow:
 
 
 async def _index_row(
-    ctx: EmberContext, item: WorkflowRunGroupItemResponse, declared: frozenset[str]
+    ctx: EmberContext, item: WorkflowRunGroupItemResponse, declared: dict[str, frozenset[str]]
 ) -> RunGroupResultRow:
     try:
         return await _result_row(ctx, item, declared)
@@ -2074,7 +2288,10 @@ async def _index_row(
 
 
 async def _detail_row(
-    ctx: EmberContext, principal: RequestPrincipal, item: WorkflowRunGroupItemResponse, declared: frozenset[str]
+    ctx: EmberContext,
+    principal: RequestPrincipal,
+    item: WorkflowRunGroupItemResponse,
+    declared: dict[str, frozenset[str]],
 ) -> RunGroupResultRow:
     try:
         return await _final_output(ctx, principal, await _result_row(ctx, item, declared))
@@ -2124,7 +2341,7 @@ async def run_group_results(
     except AccountGroupRefused as e:
         return AccountGroupRefusal(error=str(e))
 
-    declared = await _declared_input_keys(group)
+    declared: dict[str, frozenset[str]] = {}
     page_path = f"/run-groups/{group.workflow_run_group_id}"
     result = RunGroupResults(
         workflow_run_group_id=group.workflow_run_group_id,

@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     from skyvern.forge.sdk.artifact.models import Artifact
 
 _CELL_DOWNLOAD_URI = re.compile(
-    rf"s3://[^/]+/v1/[^/]+/[^/]+/browser_sessions/[^/]+{BROWSER_CELL_DOWNLOAD_URI_SEGMENT}"
+    rf"(?:s3|azure)://[^/]+/v1/[^/]+/[^/]+/browser_sessions/[^/]+{BROWSER_CELL_DOWNLOAD_URI_SEGMENT}"
     r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/[^/]+"
 )
 _CELL_DOWNLOAD_ID = re.compile(rf"{BROWSER_CELL_DOWNLOAD_ARTIFACT_ID_PREFIX}[0-9]+")

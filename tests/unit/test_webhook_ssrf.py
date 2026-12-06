@@ -8,14 +8,12 @@ was validated, or a rebinding host answers again with a private address at conne
 from __future__ import annotations
 
 import asyncio
-import gzip
 import json
 import socket
 import time
-import zlib
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
@@ -27,14 +25,12 @@ from skyvern.exceptions import BlockedHost, FailedToGetTOTPVerificationCode, Sky
 from skyvern.forge import agent_functions as agent_functions_module
 from skyvern.forge.agent_functions import AgentFunction
 from skyvern.forge.sdk.db.models import WorkflowRunAttemptModel
-from skyvern.forge.sdk.routes import webhooks as webhook_routes
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRun, WorkflowRunStatus
 from skyvern.forge.sdk.workflow.retry_policy import compute_attempt_view
 from skyvern.schemas.run_enums import WebhookDeliveryStatus
-from skyvern.schemas.webhooks import TestWebhookRequest as WebhookTestPayload
 from skyvern.services import otp_service, webhook_delivery, webhook_service
 from skyvern.services.webhook_delivery import WebhookDeliveryAttempts
-from skyvern.utils.url_validators import pinned_ip_client, resolve_fetch_host_ips
+from skyvern.utils.url_validators import pinned_ip_client
 from tests.unit.scoped_asyncio import ScopedAsyncio
 
 PRIVATE_HOST_URL = "http://169.254.169.254.example.test/computeMetadata/v1/"
@@ -47,30 +43,11 @@ pytestmark = pytest.mark.usefixtures("no_env_proxy")
 
 
 class _OverflowThenPoison(httpx.AsyncByteStream):
-    def __init__(self, limit: int, wire_encoding: str | None = None) -> None:
+    def __init__(self, limit: int) -> None:
         self.limit = limit
-        self.wire_encoding = wire_encoding
         self.closed = False
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
-        if self.wire_encoding == "empty-gzip":
-            return
-        if self.wire_encoding == "gzip-members":
-            member_size = 64 * 1024 + 1
-            wire_body = gzip.compress(b"a" * member_size) + gzip.compress(b"b" * member_size)
-            for offset in range(0, len(wire_body), 100):
-                yield wire_body[offset : offset + 100]
-            return
-        if self.wire_encoding == "gzip":
-            yield gzip.compress(b"a" * self.limit + b"b")
-            raise AssertionError("response reader continued after detecting overflow")
-        if self.wire_encoding == "truncated-gzip":
-            yield gzip.compress(b"a")[:-8]
-            return
-        if self.wire_encoding == "raw-deflate":
-            compressor = zlib.compressobj(wbits=-zlib.MAX_WBITS)
-            yield compressor.compress(b"a" * self.limit + b"b") + compressor.flush()
-            raise AssertionError("response reader continued after detecting overflow")
         yield b"a" * self.limit
         yield b"b"
         raise AssertionError("response reader continued after detecting overflow")
@@ -111,7 +88,7 @@ async def test_replay_of_a_running_run_without_attempt_rows_is_not_blocked(monke
             run_id="wr_replay", run_type="workflow_run", payload={}, default_webhook_url=REBINDING_HOST_URL
         )
     )
-    deliver = AsyncMock(return_value=(200, 1, "ok", None))
+    deliver = AsyncMock(return_value=(200, 1, None))
     monkeypatch.setattr(webhook_service, "_build_webhook_payload", build_payload)
     monkeypatch.setattr(webhook_service, "_deliver_webhook", deliver)
     monkeypatch.setattr(
@@ -161,7 +138,7 @@ async def test_replay_waits_for_logical_run_finality(
             run_id="wr_replay", run_type="workflow_run", payload={}, default_webhook_url=REBINDING_HOST_URL
         )
     )
-    deliver = AsyncMock(return_value=(200, 1, "ok", None))
+    deliver = AsyncMock(return_value=(200, 1, None))
     monkeypatch.setattr(webhook_service, "_build_webhook_payload", build_payload)
     monkeypatch.setattr(webhook_service, "_deliver_webhook", deliver)
     monkeypatch.setattr(
@@ -218,24 +195,6 @@ def resolves_to_metadata_ip(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_test_webhook_blocks_hostname_resolving_to_private_ip(
-    resolves_to_metadata_ip: None, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    def _no_requests(*args: object, **kwargs: object) -> None:
-        raise AssertionError("test_webhook issued an HTTP request to a blocked host")
-
-    monkeypatch.setattr(webhook_routes.httpx, "AsyncClient", _no_requests)
-
-    response = await webhook_routes.test_webhook(
-        request=WebhookTestPayload(webhook_url=PRIVATE_HOST_URL, run_type="task"),
-        current_org=MagicMock(organization_id="o_1"),
-    )
-
-    assert response.status_code is None
-    assert "SSRF protection" in (response.error or "")
-
-
-@pytest.mark.asyncio
 async def test_replay_target_url_blocks_hostname_resolving_to_private_ip(resolves_to_metadata_ip: None) -> None:
     with pytest.raises(SkyvernHTTPException) as exc_info:
         await webhook_service._validate_target_url(PRIVATE_HOST_URL)
@@ -286,64 +245,6 @@ async def test_pinned_client_keeps_sni_and_host_on_the_original_hostname(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("wire_encoding", "status_code", "expect_error"),
-    [
-        (None, 200, False),
-        ("gzip", 200, False),
-        ("gzip-members", 200, False),
-        ("raw-deflate", 200, False),
-        ("empty-gzip", 200, False),
-        ("empty-gzip", 204, False),
-        ("empty-gzip", 304, False),
-        ("truncated-gzip", 200, True),
-    ],
-)
-async def test_test_webhook_connects_to_validated_ip_after_dns_rebind(
-    rebinding_dns: None,
-    capture_connect_target: dict[str, object],
-    monkeypatch: pytest.MonkeyPatch,
-    wire_encoding: str | None,
-    status_code: int,
-    expect_error: bool,
-) -> None:
-    member_size = 64 * 1024 + 1
-    limit = 2 * member_size if wire_encoding == "gzip-members" else 8
-    stream = _OverflowThenPoison(limit, wire_encoding)
-    content_encoding = "deflate" if wire_encoding == "raw-deflate" else "gzip" if wire_encoding else None
-    response_headers = {"Content-Encoding": content_encoding} if content_encoding else None
-    if response_headers is not None and wire_encoding == "empty-gzip":
-        response_headers["Content-Length"] = "0"
-    capture_connect_target["response"] = httpx.Response(status_code, headers=response_headers, stream=stream)
-    monkeypatch.setattr(webhook_routes, "WEBHOOK_TEST_RESPONSE_LIMIT_BYTES", limit, raising=False)
-
-    with patch("skyvern.forge.sdk.routes.webhooks.app.DATABASE.organizations.get_valid_org_auth_token") as get_token:
-        get_token.return_value = None
-        response = await webhook_routes.test_webhook(
-            request=WebhookTestPayload(webhook_url=REBINDING_HOST_URL, run_type="task"),
-            current_org=MagicMock(organization_id="o_1"),
-        )
-
-    assert response.status_code == status_code
-    if wire_encoding == "gzip-members":
-        assert response.response_body == "a" * member_size + "b" * member_size
-    else:
-        assert response.response_body == (
-            "" if wire_encoding in {"empty-gzip", "truncated-gzip"} else f"{'a' * limit}\n... (truncated)"
-        )
-    if expect_error:
-        assert response.error == "Unexpected error: Incomplete compressed response"
-    else:
-        assert response.error is None
-    assert stream.closed
-    assert capture_connect_target["connect_host"] == PUBLIC_IP
-
-    # The host has since rebound to the metadata address, so an unpinned connect would land there.
-    with pytest.raises(BlockedHost):
-        resolve_fetch_host_ips("rebinding.example.test")
-
-
-@pytest.mark.asyncio
 async def test_replay_delivery_pins_the_validated_ips(rebinding_dns: None) -> None:
     validated_url, resolved_ips = await webhook_service._validate_target_url(REBINDING_HOST_URL)
     assert resolved_ips == (PUBLIC_IP,)
@@ -375,9 +276,7 @@ async def test_replay_reports_a_refused_target_without_an_unexpected_error() -> 
         patch("skyvern.services.webhook_service.app.AGENT_FUNCTION.deliver_webhook", _deliver),
         capture_logs() as logs,
     ):
-        status_code, _latency, _body, error = await webhook_service._deliver_webhook(
-            url=target_url, payload="{}", headers={}
-        )
+        status_code, _latency, error = await webhook_service._deliver_webhook(url=target_url, payload="{}", headers={})
 
     assert status_code is None
     assert error == "The target host was refused by SSRF protection."

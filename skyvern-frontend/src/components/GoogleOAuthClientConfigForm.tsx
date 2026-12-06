@@ -11,7 +11,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { useToast } from "@/components/ui/use-toast";
-import { ClearCredentialDialog } from "@/components/ClearCredentialDialog";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import { buildGoogleOAuthRedirectUri } from "@/routes/integrations/googleOAuth";
 
@@ -53,6 +53,16 @@ export function GoogleOAuthClientConfigForm({ onSuccess }: Props = {}) {
   const [clientSecret, setClientSecret] = useState("");
   const [redirectUris, setRedirectUris] = useState(callbackUrl);
   const [appOrigins, setAppOrigins] = useState(defaultAppOrigin);
+  const [checkingImpact, setCheckingImpact] = useState(false);
+  const [pendingChange, setPendingChange] = useState<
+    | {
+        kind: "save";
+        request: UpdateGoogleOAuthClientConfigRequest;
+        count: number;
+      }
+    | { kind: "clear"; count: number }
+    | null
+  >(null);
 
   const { data, isLoading } = useQuery({
     queryKey,
@@ -88,6 +98,7 @@ export function GoogleOAuthClientConfigForm({ onSuccess }: Props = {}) {
         .then((response) => response.data as GoogleOAuthClientConfigResponse);
     },
     onSuccess: () => {
+      setPendingChange(null);
       setClientSecret("");
       queryClient.invalidateQueries({ queryKey });
       toast({
@@ -97,6 +108,7 @@ export function GoogleOAuthClientConfigForm({ onSuccess }: Props = {}) {
       onSuccess?.();
     },
     onError: (error) => {
+      setPendingChange(null);
       toast({
         title: "Error",
         description: apiErrorMessage(
@@ -109,11 +121,14 @@ export function GoogleOAuthClientConfigForm({ onSuccess }: Props = {}) {
   });
 
   const clearMutation = useMutation({
-    mutationFn: async () => {
+    mutationFn: async (confirmedAffectedCount: number) => {
       const client = await getClient(credentialGetter);
-      return client.delete("/google/oauth/config");
+      return client.delete("/google/oauth/config", {
+        params: { confirmed_affected_count: confirmedAffectedCount },
+      });
     },
     onSuccess: () => {
+      setPendingChange(null);
       queryClient.invalidateQueries({ queryKey });
       toast({
         title: "Success",
@@ -121,6 +136,7 @@ export function GoogleOAuthClientConfigForm({ onSuccess }: Props = {}) {
       });
     },
     onError: (error) => {
+      setPendingChange(null);
       toast({
         title: "Error",
         description: apiErrorMessage(
@@ -132,18 +148,66 @@ export function GoogleOAuthClientConfigForm({ onSuccess }: Props = {}) {
     },
   });
 
-  const isMutating = saveMutation.isPending || clearMutation.isPending;
+  const isMutating =
+    checkingImpact || saveMutation.isPending || clearMutation.isPending;
   const encryptionEnabled = config?.encryption_enabled ?? false;
   const canClear = config?.source === "organization";
 
-  const onSubmit = (event: FormEvent) => {
+  const onSubmit = async (event: FormEvent) => {
     event.preventDefault();
-    saveMutation.mutate({
+    const request = {
       client_id: clientId,
       client_secret: clientSecret || undefined,
       redirect_uris: splitList(redirectUris),
       app_origins: splitList(appOrigins),
-    });
+    };
+    setCheckingImpact(true);
+    try {
+      const client = await getClient(credentialGetter);
+      const response = await client.get<{ affected_count: number }>(
+        "/google/oauth/config/impact",
+        { params: { client_id: clientId } },
+      );
+      setPendingChange({
+        kind: "save",
+        request,
+        count: response.data.affected_count,
+      });
+    } catch (error) {
+      toast({
+        title: "Error",
+        description: apiErrorMessage(
+          error,
+          "Failed to check affected accounts",
+        ),
+        variant: "destructive",
+      });
+    } finally {
+      setCheckingImpact(false);
+    }
+  };
+
+  const prepareClear = async () => {
+    setCheckingImpact(true);
+    try {
+      const client = await getClient(credentialGetter);
+      const response = await client.get<{ affected_count: number }>(
+        "/google/oauth/config/impact",
+        { params: { clear: true } },
+      );
+      setPendingChange({ kind: "clear", count: response.data.affected_count });
+    } catch (error) {
+      toast({
+        title: "Error",
+        description: apiErrorMessage(
+          error,
+          "Failed to check affected accounts",
+        ),
+        variant: "destructive",
+      });
+    } finally {
+      setCheckingImpact(false);
+    }
   };
 
   return (
@@ -238,14 +302,14 @@ export function GoogleOAuthClientConfigForm({ onSuccess }: Props = {}) {
           {saveMutation.isPending ? "Saving..." : "Save Configuration"}
         </Button>
         {canClear && (
-          <ClearCredentialDialog
-            label="Clear Configuration"
-            title="Clear Google OAuth configuration?"
-            description="Google OAuth will fall back to environment configuration if it is available."
+          <Button
+            type="button"
+            variant="destructive"
             disabled={isLoading || isMutating}
-            isPending={clearMutation.isPending}
-            onConfirm={() => clearMutation.mutate()}
-          />
+            onClick={() => void prepareClear()}
+          >
+            Clear Configuration
+          </Button>
         )}
         <span className="text-sm text-muted-foreground">
           Status:{" "}
@@ -254,6 +318,35 @@ export function GoogleOAuthClientConfigForm({ onSuccess }: Props = {}) {
             : "Not configured"}
         </span>
       </div>
+      <ConfirmDialog
+        open={pendingChange !== null}
+        onOpenChange={(open) => {
+          if (!open) setPendingChange(null);
+        }}
+        title={
+          pendingChange?.kind === "clear"
+            ? "Clear Google OAuth configuration?"
+            : "Save Google OAuth configuration?"
+        }
+        description={`${pendingChange?.count ?? 0} connected account(s) will need to reconnect. ${pendingChange?.kind === "clear" ? "Google OAuth will fall back to environment configuration if available." : ""}`}
+        reversible
+        confirmLabel={
+          pendingChange?.kind === "clear"
+            ? "Clear configuration"
+            : "Save configuration"
+        }
+        confirmVariant="default"
+        isPending={saveMutation.isPending || clearMutation.isPending}
+        onConfirm={() => {
+          if (pendingChange?.kind === "save")
+            saveMutation.mutate({
+              ...pendingChange.request,
+              confirmed_affected_count: pendingChange.count,
+            });
+          if (pendingChange?.kind === "clear")
+            clearMutation.mutate(pendingChange.count);
+        }}
+      />
     </form>
   );
 }

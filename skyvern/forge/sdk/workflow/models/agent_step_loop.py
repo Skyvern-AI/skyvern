@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import json
 import re
@@ -34,6 +35,8 @@ from agents import (
 from agents._tool_identity import build_function_tool_lookup_map, get_function_tool_lookup_key_for_call
 from agents.models.interface import Model
 from agents.tool_context import ToolContext
+from jinja2 import TemplateSyntaxError
+from jinja2 import meta as jinja2_meta
 from jsonschema import Draft202012Validator
 from openai.types.responses import ResponseFunctionToolCall, ResponseOutputMessage, ResponseOutputRefusal
 from openai.types.shared import Reasoning
@@ -62,7 +65,7 @@ from skyvern.forge.sdk.artifact.models import ArtifactType
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.executor.run_liveness import run_write_authority
 from skyvern.forge.sdk.integrations.account_fit import block_fit, block_needs, connection_fit
-from skyvern.forge.sdk.integrations.catalog import IntegrationAction, IntegrationEntry
+from skyvern.forge.sdk.integrations.catalog import IntegrationAction, IntegrationEntry, action_released
 from skyvern.forge.sdk.integrations.connected_accounts import (
     OrgConnection,
     org_connections_by_id,
@@ -73,8 +76,16 @@ from skyvern.forge.sdk.models import Step, StepStatus
 from skyvern.forge.sdk.schemas.files import FileInfo
 from skyvern.forge.sdk.schemas.tasks import Task, TaskStatus
 from skyvern.forge.sdk.schemas.workflow_runs import AgentStepToolCall, WorkflowRunBlock
+from skyvern.forge.sdk.workflow.block_notes import definition_step_notes
 from skyvern.forge.sdk.workflow.context_manager import WorkflowRunContext, _is_platform_smtp_aws_key
 from skyvern.forge.sdk.workflow.exceptions import InvalidWorkflowDefinition
+from skyvern.forge.sdk.workflow.models.agent_step_data_flow import (
+    DATA_FLOW_FLAG,
+    OUTPUT_NAMESPACES,
+    TOOL_DATA_FLOW,
+    observe_call,
+    observe_prompt,
+)
 from skyvern.forge.sdk.workflow.models.agent_step_tools import (
     CATALOG_ACTION_TOOLS,
     DEDICATED_BLOCK_TOOLS,
@@ -90,7 +101,12 @@ from skyvern.forge.sdk.workflow.models.agent_step_tools import (
     block_description,
     run_block_description,
 )
-from skyvern.forge.sdk.workflow.models.block import Block, WorkflowTriggerBlock, _validate_response_against_json_schema
+from skyvern.forge.sdk.workflow.models.block import (
+    Block,
+    WorkflowTriggerBlock,
+    _globals_free_jinja_env,
+    _validate_response_against_json_schema,
+)
 from skyvern.forge.sdk.workflow.models.parameter import (
     PARAMETER_TYPE,
     AWSSecretParameter,
@@ -115,6 +131,7 @@ from skyvern.utils.contained_effects import contained_effect
 from skyvern.utils.secret_redaction import redact_secrets_from_text
 from skyvern.webeye.actions.action_types import ActionType
 from skyvern.webeye.actions.actions import Action, GotoUrlAction, UploadFileAction, reasoning_is_turn_scoped
+from skyvern.webeye.actions.handler import single_target_click
 
 if TYPE_CHECKING:
     from skyvern.core.script_generations.script_skyvern_page import ScriptSkyvernPage
@@ -216,6 +233,10 @@ class _RunState:
     skills: SkillSession | None = None
     # The exact text appended to the instructions, so stored model requests can swap it for the public list.
     skill_list: str | None = None
+    # ADR 0040 in shadow mode: calls are observed and logged, never refused.
+    data_flow_shadow: bool = False
+    # What first put private data in the model's context, or None while the step is clean.
+    private_read: str | None = None
 
     @property
     def ending(self) -> Literal["finish", "fail"] | None:
@@ -339,6 +360,17 @@ def _in_turn(
                 if state.drained and ctx.tool_name not in _ENDING_TOOLS:
                     status = BlockStatus.skipped
                     return _ENDING_ONLY
+                if state.data_flow_shadow:
+                    with contained_effect("agent step data flow", workflow_run_block_id=state.workflow_run_block_id):
+                        state.private_read = observe_call(
+                            ctx.tool_name,
+                            arguments,
+                            state.private_read,
+                            state.results,
+                            workflow_run_id=state.workflow_run_id,
+                            workflow_run_block_id=state.workflow_run_block_id,
+                            organization_id=state.organization_id,
+                        )
                 return await invoke(arguments)
             except (asyncio.CancelledError, _RunEnded):
                 status = BlockStatus.canceled
@@ -1066,7 +1098,11 @@ async def _page_goto(state: _RunState, url: str) -> None:
 
 async def _page_click(state: _RunState, prompt: str) -> None:
     async with _run_page(state) as page:
-        await page.click(prompt=prompt, ai="proactive")
+        token = single_target_click.set(True)
+        try:
+            await page.click(prompt=prompt, ai="proactive")
+        finally:
+            single_target_click.reset(token)
 
 
 async def _page_fill(state: _RunState, prompt: str, value: str) -> None:
@@ -1098,6 +1134,12 @@ _RUN_TOOLS: tuple[tuple[str, dict[str, Any], list[str], Callable[..., Awaitable[
 _PAGE_COMMANDS = frozenset(name for name, *_ in _RUN_TOOLS) - {"read_run_data"}
 if {name for name, *_ in _RUN_TOOLS} != set(RUN_TOOL_DESCRIPTIONS) - {LOAD_SKILL_TOOL_NAME}:
     raise RuntimeError("_RUN_TOOLS and RUN_TOOL_DESCRIPTIONS must name the same tools.")
+if _unlabelled := [
+    name
+    for name, properties, *_ in _RUN_TOOLS
+    if set(properties) != {*TOOL_DATA_FLOW[name].destinations, *TOOL_DATA_FLOW[name].other}
+]:
+    raise RuntimeError(f"TOOL_DATA_FLOW must put each argument of these in destinations or other: {_unlabelled}")
 
 
 def _offers(state: _RunState, name: str) -> bool:
@@ -1133,35 +1175,32 @@ _INTEGRATION_ACTION_TOOL = BlockTool(IntegrationActionBlockYAML, ("integration_i
 
 
 def _withheld_note(withheld: list[str], saved_block_gmail: bool = False) -> str:
-    """Tells the model why listed catalog tools are missing, so it can say so instead of guessing."""
+    """Tells the model which listed tools this run does not offer, and why."""
+    catalog = {**CATALOG_ACTION_TOOLS, **SAVED_BLOCK_ONLY_TOOLS}
+    withheld = [name for name in withheld if name not in catalog or action_released(catalog[name][1])]
     saved_only = [name for name in withheld if name in SAVED_BLOCK_ONLY_TOOLS]
     nango_gmail = [
         name
         for name in withheld
         if saved_block_gmail and name in CATALOG_ACTION_TOOLS and CATALOG_ACTION_TOOLS[name][0].id == "gmail"
     ]
-    # A listed name the step cannot offer at all, such as a saved block only one, is not told as an account problem.
-    others = [name for name in withheld if name in CATALOG_ACTION_TOOLS and name not in nango_gmail]
+    others = [name for name in withheld if name not in saved_only and name not in nango_gmail]
     note = "".join(
-        f"\n\n{name} runs only as a saved block, not from this step; if the task needs it, say that a saved "
-        f"{entry.name}: {action.name} block must be placed before or after this step."
+        f"\n\n{name} runs only as a saved {entry.name}: {action.name} block placed before or after this step, not "
+        "from this step."
         for name in saved_only
         for entry, action in [SAVED_BLOCK_ONLY_TOOLS[name]]
     )
     note += "".join(
-        f"\n\n{name} is not available in this run: the run owner's connected Gmail is a Nango account, which "
-        "only a saved block can use, and no other account has the permission it needs. If the task needs it, say "
-        f"that a saved "
-        f"{entry.name}: {action.name} block must be placed before or after this step, or that a Google account "
-        "with that permission must be connected."
+        f"\n\n{name} is not available in this run: the run owner's connected Gmail is a Nango account, which only a "
+        f"saved {entry.name}: {action.name} block can use, and no other account has the permission it needs."
         for name in nango_gmail
         for entry, action in [CATALOG_ACTION_TOOLS[name]]
     )
     if others:
         note += (
             "\n\nThese tools this step lists are not available in this run, usually because no connected account "
-            "this run may use has the permission they need; if the task needs one, say so in your answer: "
-            f"{', '.join(others)}."
+            "this run may use has the permission they need: " + ", ".join(others) + "."
         )
     return note
 
@@ -1171,7 +1210,7 @@ def _catalog_actions(state: _RunState) -> dict[str, tuple[IntegrationEntry, Inte
     An action no account can run is not offered."""
     actions = {}
     for name, (entry, action) in CATALOG_ACTION_TOOLS.items():
-        if entry.status != "live" or not _offers(state, name):
+        if entry.status != "live" or not action_released(action) or not _offers(state, name):
             continue
         accounts = [
             account
@@ -1315,6 +1354,7 @@ async def _skill_session(state: _RunState) -> SkillSession | None:
         skills,
         agent="agent_step",
         organization_id=state.organization_id,
+        workflow_permanent_id=state.run_context.workflow_permanent_id,
         workflow_run_id=state.workflow_run_id,
         workflow_run_block_id=state.workflow_run_block_id,
     )
@@ -1648,6 +1688,44 @@ async def run_agent_step(
         workflow_system_prompt=block.workflow_system_prompt,
         tools=block.tools,
     )
+    with contained_effect("agent step data flow", workflow_run_block_id=workflow_run_block_id):
+        state.data_flow_shadow = await app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached(
+            DATA_FLOW_FLAG, workflow_run_id, properties={"organization_id": organization_id}
+        )
+        if state.data_flow_shadow:
+            definition = run_context.workflow.workflow_definition if run_context.workflow else None
+            # The workflow system prompt, own and inherited, and the step's notes are rendered into the instructions too.
+            templates = [block.prompt]
+            if not block.ignore_workflow_system_prompt:
+                templates += [
+                    template
+                    for template in (
+                        run_context.inherited_workflow_system_prompt,
+                        definition.workflow_system_prompt if definition else None,
+                    )
+                    if isinstance(template, str)
+                ]
+            if definition and (notes := definition_step_notes(definition).get(block.label)):
+                templates.append(notes)
+            roots: set[str] = set()
+            for template in templates:
+                # A template that is not valid Jinja reads nothing, and must not hide what the others read.
+                with contextlib.suppress(TemplateSyntaxError):
+                    roots |= jinja2_meta.find_undeclared_variables(_globals_free_jinja_env.parse(template))
+            state.private_read = observe_prompt(
+                roots,
+                set(run_context.parameters),
+                {key for key, value in run_context.parameters.items() if is_sensitive_workflow_parameter(value)},
+                {
+                    *OUTPUT_NAMESPACES,
+                    *run_context.blocks_metadata,
+                    *_block_labels(run_context),
+                    *(key for key, value in run_context.parameters.items() if isinstance(value, OutputParameter)),
+                },
+                workflow_run_id=workflow_run_id,
+                workflow_run_block_id=workflow_run_block_id,
+                organization_id=organization_id,
+            )
     listed = [name for name in block.tools or () if name in CATALOG_TOOL_NAMES]
     withheld: list[str] = []
     # Saving refuses unknown names, but a stored step keeps a name the catalog later dropped without a legacy entry.
@@ -1662,11 +1740,21 @@ async def run_agent_step(
         state.connected_accounts = [account for account in accounts if account.agent_step_usable]
         # The owner's Nango accounts are their connected Gmail (own_connected_gmail_connections).
         state.saved_block_gmail = any(account.provider == "nango" for account in accounts)
+        # A listed block type that reads an account with its other fields at their defaults cannot run without one.
+        withheld = [
+            name
+            for name, (_, tool) in RUN_BLOCK_TYPES.items()
+            if _offers(state, name)
+            and settable_connected_account_fields(tool.yaml_class, ())
+            and not _tool_accounts(tool, state)
+        ]
+        state.tools = [name for name in state.tools or () if name not in withheld]
     if listed:
         state.actions = _catalog_actions(state)
-        if withheld := sorted(set(listed) - set(state.actions)):
-            # No account of the run can run it, or it runs only as a saved block.
-            LOG.warning("agent_step_catalog_tools_not_offered", tools=withheld, workflow_run_id=workflow_run_id)
+        # No account of the run can run it, or it runs only as a saved block.
+        withheld = sorted([*withheld, *(set(listed) - set(state.actions))])
+    if withheld:
+        LOG.warning("agent_step_catalog_tools_not_offered", tools=withheld, workflow_run_id=workflow_run_id)
     effort = LLMConfigRegistry.get_config(llm_key).reasoning_effort
     model, run_config = resolve_agent_model(llm_key)
     state.skills = await _skill_session(state)
@@ -1752,6 +1840,7 @@ async def run_agent_step(
             model_calls=value["usage"]["requests"],
             llm_key=value["model"]["llm_key"],
             tool_call_counts={tool: dict(by_status) for tool, by_status in counts.items()},
+            **({"data_flow_private_read": state.private_read or "none"} if state.data_flow_shadow else {}),
         )
 
     async def save(value: dict[str, Any], block_status: BlockStatus | None) -> None:

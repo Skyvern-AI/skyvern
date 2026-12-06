@@ -540,6 +540,7 @@ def _make_setup_service(workflow: SimpleNamespace) -> tuple[WorkflowService, Sim
 
 
 def _configure_setup_app_mocks(mock_app: Any) -> None:
+    mock_app.AGENT_FUNCTION.read_workflow_authority_epoch = AsyncMock(return_value=None)
     mock_app.DATABASE.workflows.get_browser_action_policy = AsyncMock(return_value=None)
     mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(return_value=False)
     mock_app.AGENT_FUNCTION.should_use_flex_llm_routing = AsyncMock(return_value=False)

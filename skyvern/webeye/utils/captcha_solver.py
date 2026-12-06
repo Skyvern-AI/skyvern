@@ -137,6 +137,12 @@ class ChallengeOutcome:
         return any(attempt not in _NO_OP_ATTEMPTS for attempt in self.attempts)
 
     @property
+    def page_checkbox_clicked(self) -> bool:
+        return any(
+            attempt.partition(":")[0] == "dom_checkbox" and attempt not in _NO_OP_ATTEMPTS for attempt in self.attempts
+        )
+
+    @property
     def check_incomplete(self) -> bool:
         return self.status is ChallengeStatus.ABSENT and bool(self.unread)
 
@@ -290,10 +296,11 @@ _CAPTCHA_MARKER_SELECTOR = ", ".join(
         ".cf-turnstile[data-sitekey]",
         ".h-captcha",
         ".h-captcha[data-sitekey]",
-        'iframe[src*="recaptcha" i]',
+        # The passive badge of invisible reCAPTCHA and v3 offers nothing to solve; a challenge it raises is a bframe.
+        'iframe[src*="recaptcha" i]:not([src*="size=invisible" i])',
         'iframe[src*="turnstile" i]',
         'iframe[src*="hcaptcha" i]',
-        'iframe[title*="recaptcha" i]',
+        'iframe[title*="recaptcha" i]:not([src*="size=invisible" i])',
         'iframe[title*="challenge" i]',
     )
 )

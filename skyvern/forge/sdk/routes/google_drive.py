@@ -1,6 +1,6 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response
 from pydantic import BaseModel
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -13,9 +13,8 @@ from skyvern.forge.sdk.schemas.google_drive import GoogleDriveFile, GoogleDriveI
 from skyvern.forge.sdk.schemas.organizations import Organization
 from skyvern.forge.sdk.services import google_drive_service, org_auth_service
 from skyvern.forge.sdk.services.request_principal import (
-    INTERACTIVE_HUMAN_AUTH_KINDS,
     get_request_principal,
-    human_user_id,
+    interactive_human_user_id,
 )
 
 google_drive_router = APIRouter()
@@ -57,14 +56,7 @@ def _picker_refusal(code: str, message: str) -> HTTPException:
 def _current_picker_user_id(
     current_org: Annotated[Organization, Depends(org_auth_service.get_current_org_for_credential_routes)],
 ) -> str | None:
-    principal = get_request_principal()
-    if (
-        principal is None
-        or principal.impersonator_user_id is not None
-        or principal.auth_kind not in INTERACTIVE_HUMAN_AUTH_KINDS
-    ):
-        return None
-    return human_user_id(principal, current_org.organization_id)
+    return interactive_human_user_id(get_request_principal(), current_org.organization_id)
 
 
 def _http_error(exc: google_drive_service.GoogleDriveAPIError) -> HTTPException:
@@ -133,6 +125,8 @@ async def get_item(
     item_id: str,
     credential_id: Annotated[str, Query(description="Stored Google OAuth credential id")],
     current_org: Annotated[Organization, Depends(org_auth_service.get_current_org)],
+    # A link-shared item's resource key travels in a header because access logs record request URLs.
+    resource_key: Annotated[str | None, Header(alias="X-Drive-Resource-Key")] = None,
 ) -> GoogleDriveItem:
     try:
         if credential_id in await app.AGENT_FUNCTION.nango_connection_ids(current_org.organization_id, {credential_id}):
@@ -140,11 +134,13 @@ async def get_item(
             if principal is None or principal.organization_id != current_org.organization_id:
                 raise HTTPException(status_code=403, detail="Organization access required")
             item = await app.AGENT_FUNCTION.get_nango_google_drive_item(
-                principal=principal, connection_id=credential_id, item=item_id
+                principal=principal, connection_id=credential_id, item=item_id, resource_key=resource_key
             )
         else:
             access_token = await _mint_access_token(current_org.organization_id, credential_id)
-            item = await google_drive_service.get_item(access_token=access_token, item=item_id)
+            item = await google_drive_service.get_item(
+                access_token=access_token, item=item_id, resource_key=resource_key
+            )
     except SQLAlchemyError as exc:
         raise _picker_error(503, "Database unavailable") from exc
     except ValueError as exc:

@@ -210,6 +210,7 @@ def _fake_message_channel(browser_session_id: str, client_id: str) -> SimpleName
         client_id=client_id,
         organization_id="org_exec",
         browser_session=SimpleNamespace(persistent_browser_session_id=browser_session_id),
+        channel_key=("org_exec", browser_session_id, client_id),
     )
 
 
@@ -230,7 +231,7 @@ async def test_execution_for_message_channel_releases_adopted_browser_state_on_e
     browser_state = SimpleNamespace(get_working_page=AsyncMock(return_value=MagicMock()))
     message_channel = _fake_message_channel(browser_session_id, "client_exec_leak_check")
 
-    monkeypatch.setattr(execution_module, "get_vnc_channel", lambda client_id: None)
+    monkeypatch.setattr(execution_module, "get_vnc_channel", lambda _channel_key: None)
     monkeypatch.setattr(
         forge_app,
         "PERSISTENT_SESSIONS_MANAGER",
@@ -261,7 +262,7 @@ async def test_execution_for_message_channel_releases_on_no_working_page_error(
     browser_state = SimpleNamespace(get_working_page=AsyncMock(return_value=None))
     message_channel = _fake_message_channel(browser_session_id, "client_exec_leak_check_exc")
 
-    monkeypatch.setattr(execution_module, "get_vnc_channel", lambda client_id: None)
+    monkeypatch.setattr(execution_module, "get_vnc_channel", lambda _channel_key: None)
     monkeypatch.setattr(
         forge_app,
         "PERSISTENT_SESSIONS_MANAGER",

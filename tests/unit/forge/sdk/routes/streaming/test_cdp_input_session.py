@@ -853,6 +853,8 @@ async def test_dispatched_input_event_records_wait_and_dispatch_latency(monkeypa
     dispatch_hist, wait_hist = Mock(), Mock()
     monkeypatch.setattr(cdp_input, "_input_dispatch_seconds", dispatch_hist)
     monkeypatch.setattr(cdp_input, "_input_wait_seconds", wait_hist)
+    dispatch_recorded = asyncio.Event()
+    dispatch_hist.record.side_effect = lambda *_: dispatch_recorded.set()
     incoming = [
         json.dumps(
             {
@@ -883,9 +885,11 @@ async def test_dispatched_input_event_records_wait_and_dispatch_latency(monkeypa
     loop_task = asyncio.create_task(
         cdp_input._run_input_loop(websocket, channel, input_session, "browser_session_id", "pbs_1")
     )
-    async with asyncio.timeout(0.5):
-        while not fake_session.sent:
-            await asyncio.sleep(0)
+    # The record or an early loop exit ends the wait, so a slow runner only delays it. The 30 s bound is far
+    # above any runner stall; it only keeps an event the loop drops from hanging runs with no per-test timeout.
+    loop_task.add_done_callback(lambda _: dispatch_recorded.set())
+    async with asyncio.timeout(30):
+        await dispatch_recorded.wait()
     websocket.disconnected.set()
     await loop_task
 

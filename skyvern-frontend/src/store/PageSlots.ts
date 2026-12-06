@@ -1,3 +1,4 @@
+import type { RowActionItem } from "@/components/RowActions";
 import type { CreatedTrigger } from "@/routes/workflows/ember/narrativeState";
 import type { WorkflowReliability } from "@/routes/workflows/types/reliabilityTypes";
 import { createContext, useContext } from "react";
@@ -15,6 +16,13 @@ export type WorkflowTriggersPanelProps = Readonly<{
   // Changes on every request to focus, so asking again for the same trigger reopens it.
   focusRequest?: number;
 }>;
+export type WorkflowInputFields = Readonly<{
+  inputKey: string;
+  logo?: string;
+  fields: ReadonlyArray<
+    Readonly<{ label: string; path: string; example: string | null }>
+  >;
+}>;
 export type AgentStartsBadgeProps = Readonly<{ workflowPermanentId: string }>;
 export type TriggerCreatedCardSlotProps = Readonly<{
   trigger: CreatedTrigger;
@@ -23,6 +31,21 @@ export type TriggerCreatedCardSlotProps = Readonly<{
 export type WorkflowRunMilestoneCardProps = Readonly<{
   workflowRunId: string;
   rerun?: Readonly<{ to: string; state?: unknown }>;
+}>;
+
+export type EmberSkillsPillProps = Readonly<{
+  emberChatId: string | null;
+  // The chat loaded a Skyvern (everyone) skill; those are never named or counted.
+  usedSkyvernSkill: boolean;
+  // Org and agent skills the chat's stream shows loaded; the pill refetches when it changes.
+  usedSkillCount: number;
+}>;
+export type EmberSkillSavedCardProps = Readonly<{
+  name: string;
+  // The version Ember's save replaced; null when the save created the skill.
+  previousVersion: number | null;
+  // The version Ember's save wrote, read from that tool call's own result.
+  savedVersion: number;
 }>;
 
 export type FirstRunWaitCardProps = Readonly<{
@@ -43,8 +66,12 @@ export type BrokerCredentialSelectorProps = BrokerCredentialSelectorBase &
         provider: "gmail";
         nodeId: string;
         credentialId: string;
+        onAccountReadinessChange?: (state: {
+          connectionId: string;
+          ready: boolean;
+        }) => void;
         // send filters the native accounts to those that can send; reply also omits connected accounts.
-        purpose?: "read" | "send" | "reply";
+        purpose?: "read" | "send" | "reply" | "organize";
         // false hides "Use template expression" where a real account is required.
         allowTemplates?: boolean;
       }>
@@ -53,11 +80,13 @@ export type BrokerCredentialSelectorProps = BrokerCredentialSelectorBase &
 // The Integrations page's Connected Gmail flow, for a surface that starts a new Gmail connection.
 export type ConnectedGmailFlow = Readonly<{
   // "default": no visible native Gmail credential, so a new Gmail connection starts Connected Gmail.
-  status: "loading" | "default" | "unavailable";
+  // "unknown": the page could not determine whether a native credential exists.
+  status: "loading" | "default" | "unavailable" | "unknown";
   canConnect: boolean;
   busy: boolean;
   // A message to show for a failed attempt; a cancelled sign-in has none.
   failure: string | null;
+  failureLink?: string;
   // Active connections: the user's name for one, or the Connected Gmail name, beside its masked account.
   connections: ReadonlyArray<
     Readonly<{
@@ -148,8 +177,23 @@ export type PageSlots = {
   >;
   workflowAnalyticsPanel?: React.ComponentType<WorkflowAnalyticsPanelProps>;
   workflowTriggersPanel?: React.ComponentType<WorkflowTriggersPanelProps>;
+  workflowStart?: React.ComponentType<
+    Readonly<{ workflowPermanentId: string }>
+  >;
+  workflowInputFields?: React.ComponentType<
+    Readonly<{
+      workflowPermanentId: string;
+      children: (inputs: ReadonlyArray<WorkflowInputFields>) => React.ReactNode;
+    }>
+  >;
   // How an agent starts (triggers, schedule, manual), on the Agents list.
   agentStartsBadge?: React.ComponentType<AgentStartsBadgeProps>;
+  // A hook (called on every render of an agent row) returning extra items for the agent's ... menu.
+  useAgentRowExtraActions?: (
+    workflowPermanentId: string,
+  ) => ReadonlyArray<RowActionItem>;
+  emberSkillsPill?: React.ComponentType<EmberSkillsPillProps>;
+  emberSkillSavedCard?: React.ComponentType<EmberSkillSavedCardProps>;
   // The Ember trigger card with the trigger's live state and a Turn on switch.
   triggerCreatedCard?: React.ComponentType<TriggerCreatedCardSlotProps>;
   workflowRunsFilterControls?: React.ComponentType;

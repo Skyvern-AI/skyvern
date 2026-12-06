@@ -4,10 +4,10 @@ import {
   PlayIcon,
   ReloadIcon,
 } from "@radix-ui/react-icons";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { type FieldErrors, useForm } from "react-hook-form";
 import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { z } from "zod";
 
 import { getClient } from "@/api/AxiosClient";
@@ -41,7 +41,7 @@ import { CopyApiCommandDropdown } from "@/components/CopyApiCommandDropdown";
 import { Input } from "@/components/ui/input";
 import { KeyValueInput } from "@/components/KeyValueInput";
 import { toast } from "@/components/ui/use-toast";
-import { useApiCredential } from "@/hooks/useApiCredential";
+import { useCopyApiCredential } from "@/hooks/useApiCredential";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import { useWorkflowQuery } from "@/routes/workflows/hooks/useWorkflowQuery";
 import { useWorkflowStudioEnabled } from "@/hooks/useWorkflowStudioEnabled";
@@ -50,11 +50,26 @@ import { CredentialSetupPrompt } from "@/components/onboarding/CredentialSetupPr
 import { usePostHog } from "posthog-js/react";
 import { useFeatureFlag } from "@/hooks/useFeatureFlag";
 import { usePostHogFeatureFlagVariantKey as useFeatureFlagVariantKey } from "@/hooks/usePostHogFeatureFlag";
-import { CREDENTIAL_FALLBACK_RETRY_FLAG } from "@/util/featureFlags";
+import {
+  CREDENTIAL_FALLBACK_RETRY_FLAG,
+  WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG,
+} from "@/util/featureFlags";
+import { integrationCatalogQueryOptions } from "@/hooks/useIntegrationCatalogQuery";
+import { useActiveOrgId } from "@/store/ActiveOrgContext";
+import { apiWorkflowToSettings } from "./editor/apiWorkflowToSettings";
+import {
+  isIntegrationActionNode,
+  type IntegrationCatalogEntryWithActions,
+} from "./editor/nodes/IntegrationActionNode/types";
+import { knownAccountBackends } from "./editor/nodes/IntegrationActionNode/knownAccounts";
+import { validateIntegrationActionNode } from "./editor/nodes/IntegrationActionNode/validate";
 import { EXPERIMENT } from "@/util/onboarding/experimentConfig";
 import { isActivationRun } from "@/util/onboarding/rolloutGating";
 import { useOnboardingStateOptional } from "@/store/onboarding/useOnboardingState";
-import { type ApiCommandOptions } from "@/util/apiCommands";
+import {
+  API_KEY_PLACEHOLDER,
+  type ApiCommandOptions,
+} from "@/util/apiCommands";
 import { runsApiBaseUrl } from "@/util/env";
 import { parseHeaderJson } from "@/util/secretHeaders";
 import {
@@ -66,7 +81,10 @@ import {
 } from "@/util/onboarding/recoveryGuidanceTelemetry";
 
 import { MAX_SCREENSHOT_SCROLLS_DEFAULT } from "./editor/nodes/Taskv2Node/types";
-import { getLabelForWorkflowParameterType } from "./editor/workflowEditorUtils";
+import {
+  getElements,
+  getLabelForWorkflowParameterType,
+} from "./editor/workflowEditorUtils";
 import {
   CredentialFallbackTrigger,
   CredentialParameter,
@@ -84,7 +102,6 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { RotatingCredentialField } from "./components/RotatingCredentialField";
-import { TestWebhookDialog } from "@/components/TestWebhookDialog";
 import {
   browserTypeSelectionDisabled,
   extractBrowserTypeSetting,
@@ -117,6 +134,8 @@ function validateWorkflowForRun(
 }
 
 type Props = {
+  integrationUpdatesEnabled?: boolean;
+  initialWorkflow?: WorkflowApiResponse;
   workflowParameters: Array<WorkflowParameter>;
   initialValues: Record<string, unknown>;
   initialSettings: {
@@ -503,6 +522,8 @@ function handleRunWorkflowSuccess(
 }
 
 function RunWorkflowForm({
+  integrationUpdatesEnabled: resolvedIntegrationUpdatesEnabled,
+  initialWorkflow,
   workflowParameters,
   initialValues,
   initialSettings,
@@ -514,11 +535,77 @@ function RunWorkflowForm({
   const studioEnabled = useWorkflowStudioEnabled();
   const queryClient = useQueryClient();
   const postHog = usePostHog();
-  const apiCredential = useApiCredential();
+  const copyApiCredential = useCopyApiCredential();
   const recoveryGuidanceRetryContext = getRecoveryGuidanceRetryContext(
     location.state,
   );
-  const { data: workflow } = useWorkflowQuery({ workflowPermanentId });
+  const {
+    data: workflow,
+    isFetching: workflowFetching,
+    isError: workflowError,
+    refetch: refetchWorkflow,
+  } = useWorkflowQuery({ workflowPermanentId });
+  const integrationUpdatesFlag = useFeatureFlag(
+    WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG,
+  );
+  const integrationUpdatesEnabled =
+    resolvedIntegrationUpdatesEnabled ?? integrationUpdatesFlag === true;
+  const activeOrgId = useActiveOrgId();
+  const savedActions = useMemo(() => {
+    if (!integrationUpdatesEnabled || !workflow) return [];
+    return getElements(
+      workflow.workflow_definition.blocks,
+      apiWorkflowToSettings(workflow),
+      false,
+      workflow.effective_default_engine,
+    ).nodes.filter(isIntegrationActionNode);
+  }, [integrationUpdatesEnabled, workflow]);
+  const catalogEnabled =
+    integrationUpdatesEnabled && !workflowFetching && savedActions.length > 0;
+  const catalog = useQuery({
+    ...integrationCatalogQueryOptions<IntegrationCatalogEntryWithActions>(
+      credentialGetter,
+      activeOrgId,
+    ),
+    enabled: catalogEnabled,
+    retry: false,
+  });
+  useEffect(() => {
+    if (catalogEnabled && catalog.isError) {
+      const error = catalog.error;
+      console.error(
+        "Failed to load the integration catalog for run validation",
+        {
+          status:
+            error instanceof AxiosError ? error.response?.status : undefined,
+          code: error instanceof AxiosError ? error.code : undefined,
+        },
+      );
+    }
+  }, [catalogEnabled, catalog.isError, catalog.error]);
+  const actionErrors =
+    integrationUpdatesEnabled && (catalog.data !== undefined || catalog.isError)
+      ? savedActions.flatMap((node) =>
+          validateIntegrationActionNode(
+            node,
+            catalog.isError ? undefined : catalog.data,
+            knownAccountBackends(),
+            true,
+          ),
+        )
+      : [];
+  const actionValidationUnavailable =
+    integrationUpdatesEnabled && workflowError && savedActions.length > 0;
+  const actionValidationPending =
+    integrationUpdatesEnabled &&
+    (workflowFetching ||
+      (savedActions.length > 0 &&
+        catalog.data === undefined &&
+        !catalog.isError));
+  const actionRunBlocked =
+    actionValidationUnavailable ||
+    actionValidationPending ||
+    actionErrors.length > 0;
   const { data: browserTypeOptions } = useBrowserTypeOptionsQuery();
   const loginCredentialInputs = useMemo(
     () => getLoginCredentialInputs({ workflow, workflowParameters }),
@@ -577,32 +664,38 @@ function RunWorkflowForm({
     "json",
   ]);
 
+  const defaultValues = {
+    ...initialValues,
+    webhookCallbackUrl: initialSettings.webhookCallbackUrl,
+    proxyLocation: initialSettings.proxyLocation ?? ProxyLocation.Residential,
+    browserSessionId: null,
+    reuseBrowserSession: null,
+    browserProfileId: initialSettings.browserProfileId ?? null,
+    startFreshBrowser: false,
+    cdpAddress: initialSettings.cdpAddress,
+    maxScreenshotScrolls: initialSettings.maxScreenshotScrolls,
+    extraHttpHeaders: initialSettings.extraHttpHeaders
+      ? JSON.stringify(initialSettings.extraHttpHeaders)
+      : null,
+    cdpConnectHeaders: initialSettings.cdpConnectHeaders
+      ? JSON.stringify(initialSettings.cdpConnectHeaders)
+      : null,
+    runWith: deriveRunWith(
+      initialWorkflow ?? workflow,
+      initialSettings.runWith,
+    ),
+    [RESERVED_BROWSER_TYPE_FIELD]: initialSettings.browserType ?? null,
+    aiFallback: (initialWorkflow ?? workflow)?.ai_fallback ?? true,
+  };
   const form = useForm<RunWorkflowFormType>({
     mode: "onTouched",
     reValidateMode: "onChange",
-    defaultValues: {
-      ...initialValues,
-      webhookCallbackUrl: initialSettings.webhookCallbackUrl,
-      proxyLocation: initialSettings.proxyLocation ?? ProxyLocation.Residential,
-      browserSessionId: null,
-      reuseBrowserSession: null,
-      browserProfileId: initialSettings.browserProfileId ?? null,
-      startFreshBrowser: false,
-      cdpAddress: initialSettings.cdpAddress,
-      maxScreenshotScrolls: initialSettings.maxScreenshotScrolls,
-      extraHttpHeaders: initialSettings.extraHttpHeaders
-        ? JSON.stringify(initialSettings.extraHttpHeaders)
-        : null,
-      cdpConnectHeaders: initialSettings.cdpConnectHeaders
-        ? JSON.stringify(initialSettings.cdpConnectHeaders)
-        : null,
-      runWith: deriveRunWith(workflow, initialSettings.runWith),
-      [RESERVED_BROWSER_TYPE_FIELD]: initialSettings.browserType ?? null,
-      aiFallback: workflow?.ai_fallback ?? true,
-    },
+    defaultValues,
   });
 
   const formErrors = form.formState.errors;
+  const dirtyFields = form.formState.dirtyFields;
+  const previousInitialWorkflow = useRef(initialWorkflow);
   // start_fresh and a picked profile override are contradictory (the backend
   // rejects the pair), so keep them mutually exclusive in the form.
   const overrideProfilePicked = isOverrideProfilePicked(
@@ -683,43 +776,39 @@ function RunWorkflowForm({
     },
   });
 
-  const [isFormReset, setIsFormReset] = useState(false);
+  const [formResetVersion, setFormResetVersion] = useState(0);
 
   // Reset form with initial values after all fields are registered
   useEffect(() => {
-    form.reset({
-      ...initialValues,
-      webhookCallbackUrl: initialSettings.webhookCallbackUrl,
-      proxyLocation: initialSettings.proxyLocation ?? ProxyLocation.Residential,
-      browserSessionId: null,
-      reuseBrowserSession: null,
-      browserProfileId: initialSettings.browserProfileId ?? null,
-      startFreshBrowser: false,
-      cdpAddress: initialSettings.cdpAddress,
-      maxScreenshotScrolls: initialSettings.maxScreenshotScrolls,
-      extraHttpHeaders: initialSettings.extraHttpHeaders
-        ? JSON.stringify(initialSettings.extraHttpHeaders)
-        : null,
-      cdpConnectHeaders: initialSettings.cdpConnectHeaders
-        ? JSON.stringify(initialSettings.cdpConnectHeaders)
-        : null,
-      runWith: deriveRunWith(workflow, initialSettings.runWith),
-      [RESERVED_BROWSER_TYPE_FIELD]: initialSettings.browserType ?? null,
-      aiFallback: workflow?.ai_fallback ?? true,
-    });
-    setIsFormReset(true);
+    form.reset(defaultValues);
+    setFormResetVersion((version) => version + 1);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  useEffect(() => {
+    if (
+      !integrationUpdatesEnabled ||
+      initialWorkflow === previousInitialWorkflow.current
+    )
+      return;
+    previousInitialWorkflow.current = initialWorkflow;
+    form.reset(defaultValues, {
+      keepDirtyValues: Object.keys(dirtyFields).length > 0,
+    });
+    setFormResetVersion((version) => version + 1);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialWorkflow, integrationUpdatesEnabled]);
+
   // Trigger validation after form is reset and re-rendered
   useEffect(() => {
-    if (isFormReset) {
-      form.trigger();
+    if (formResetVersion > 0) {
+      void form.trigger();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isFormReset]);
+  }, [formResetVersion]);
 
   function onSubmit(values: RunWorkflowFormType) {
+    if (actionRunBlocked) return;
     const {
       webhookCallbackUrl,
       proxyLocation,
@@ -812,7 +901,7 @@ function RunWorkflowForm({
                 // Build headers - x-max-steps-override is optional and can be added manually if needed
                 const headers: Record<string, string> = {
                   "Content-Type": "application/json",
-                  "x-api-key": apiCredential ?? "<your-api-key>",
+                  "x-api-key": copyApiCredential ?? API_KEY_PLACEHOLDER,
                 };
 
                 return {
@@ -827,6 +916,7 @@ function RunWorkflowForm({
               type="submit"
               disabled={
                 runWorkflowMutation.isPending ||
+                actionRunBlocked ||
                 hasLoginBlockValidationError ||
                 hasBlockingParameterError ||
                 hasNoBlocks
@@ -842,6 +932,42 @@ function RunWorkflowForm({
             </Button>
           </div>
         </header>
+
+        {integrationUpdatesEnabled && workflowFetching && (
+          <p role="status" className="text-sm text-muted-foreground">
+            Refreshing agent…
+          </p>
+        )}
+
+        {(actionValidationUnavailable || actionErrors.length > 0) && (
+          <Alert variant="destructive">
+            <ExclamationTriangleIcon className="h-4 w-4" />
+            <AlertTitle>Cannot run agent</AlertTitle>
+            <AlertDescription>
+              {actionValidationUnavailable ? (
+                <p>
+                  Unable to validate app actions. Please try again.{" "}
+                  <button
+                    type="button"
+                    className="underline hover:no-underline disabled:cursor-not-allowed disabled:opacity-50"
+                    disabled={workflowFetching}
+                    onClick={() => void refetchWorkflow()}
+                  >
+                    {workflowFetching ? "Retrying…" : "Retry"}
+                  </button>
+                </p>
+              ) : (
+                actionErrors.map((error) => <p key={error}>{error}</p>)
+              )}
+              <Link
+                to={workflowEditorPath(workflowPermanentId, studioEnabled)}
+                className="underline hover:no-underline"
+              >
+                Return to editor
+              </Link>
+            </AlertDescription>
+          </Alert>
+        )}
 
         {hasNoBlocks && (
           <Alert>
@@ -1233,37 +1359,14 @@ function RunWorkflowForm({
                     </FormLabel>
                     <div className="w-full space-y-2">
                       <FormControl>
-                        <div className="flex flex-col gap-2">
-                          <Input
-                            className="w-full"
-                            {...field}
-                            placeholder="https://"
-                            value={
-                              field.value === null
-                                ? ""
-                                : (field.value as string)
-                            }
-                          />
-                          <TestWebhookDialog
-                            runType="workflow_run"
-                            runId={null}
-                            initialWebhookUrl={
-                              field.value === null
-                                ? undefined
-                                : (field.value as string)
-                            }
-                            trigger={
-                              <Button
-                                type="button"
-                                variant="secondary"
-                                className="self-start"
-                                disabled={!field.value}
-                              >
-                                Test Webhook
-                              </Button>
-                            }
-                          />
-                        </div>
+                        <Input
+                          className="w-full"
+                          {...field}
+                          placeholder="https://"
+                          value={
+                            field.value === null ? "" : (field.value as string)
+                          }
+                        />
                       </FormControl>
                       <FormMessage />
                     </div>

@@ -1,4 +1,4 @@
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, type QueryClient } from "@tanstack/react-query";
 import { isAxiosError } from "axios";
 import { getClient } from "@/api/AxiosClient";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
@@ -11,7 +11,7 @@ import type { AccountGroupOutcome } from "../emberTypes";
 
 const POLL_MS = 5000;
 
-type GroupStatus = "active" | "cancel_requested" | "finished";
+type GroupStatus = "active" | "cancel_requested" | "paused" | "finished";
 
 interface GroupItem {
   key: string;
@@ -62,6 +62,7 @@ const OUTCOME_CLASS: Partial<Record<AccountGroupOutcome, string>> = {
 const STATUS_LABEL: Record<GroupStatus, string> = {
   active: "running",
   cancel_requested: "stopping",
+  paused: "held",
   finished: "finished",
 };
 
@@ -92,7 +93,20 @@ function useGroup(groupId: string | null) {
   });
 }
 
+// Only a chat that started a run group can have a check-back, and its turn can open any time after, so a chat that
+// shows a started group keeps rereading history whatever the group's status.
+function chatShowsRunGroup(client: QueryClient): boolean {
+  return client
+    .getQueryCache()
+    .findAll({ queryKey: ["workflowRunGroup"] })
+    .some(
+      (query) =>
+        query.getObserversCount() > 0 && query.state.data !== undefined,
+    );
+}
+
 export {
+  chatShowsRunGroup,
   OUTCOME_CLASS,
   OUTCOME_LABEL,
   OUTCOME_ORDER,

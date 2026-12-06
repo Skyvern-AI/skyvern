@@ -1,8 +1,26 @@
+import base64
+import binascii
+import json
 from enum import StrEnum
 
 from pydantic import BaseModel, Field, field_validator
 
 GMAIL_ORGANIZE_UNCERTAIN_ERROR_CODE = "gmail_organize_uncertain"
+
+
+def is_custody_gmail_organize_capability(token: str | None) -> bool:
+    if not isinstance(token, str) or not token or len(token) > 4096:
+        return False
+    payload, separator, signature = token.partition(".")
+    if not separator or not signature or "." in signature:
+        return False
+    try:
+        decoded = base64.b64decode(payload + "=" * (-len(payload) % 4), altchars=b"-_", validate=True)
+        claims = json.loads(decoded)
+    except (ValueError, binascii.Error, UnicodeDecodeError, RecursionError):
+        return False
+    # This is only a routing hint; the destination verifies the signed capability.
+    return isinstance(claims, dict) and claims.get("purpose") == "gmail_custody_organize"
 
 
 class EmailBodyFormat(StrEnum):
@@ -13,6 +31,7 @@ class EmailBodyFormat(StrEnum):
 class EmailTransport(StrEnum):
     SMTP = "smtp"
     GMAIL = "gmail"
+    OUTLOOK = "outlook"
 
 
 class GmailHopRefusal(StrEnum):
@@ -24,13 +43,15 @@ class GmailHopRefusal(StrEnum):
     resave_required = "resave_required"
     owner_unconfirmed = "owner_unconfirmed"
     ember_test_run = "copilot_test_run"
+    organize_unavailable = "organize_unavailable"
+    organize_scope_required = "organize_scope_required"
 
 
 # Shared by the inbox and send blocks, which word the rest of their refusal differently.
 CONNECTED_ACCOUNT_RESAVE_REASON = (
-    "This Gmail account can be used only by whoever last saved this workflow. Have the person this run belongs to "
-    "open and save it — for a schedule, whoever last created or changed the schedule; for an event trigger, whoever "
-    "last changed its mapping or secret."
+    "This Gmail account can be used only by whoever last saved this workflow and every workflow that triggered it. "
+    "Have the person this run belongs to open and save each of them — for a schedule, whoever last created or changed "
+    "the schedule; for an event trigger, whoever last changed its mapping or secret."
 )
 CONNECTED_ACCOUNT_OWNER_UNCONFIRMED_REASON = (
     "This Gmail account was not used because Skyvern could not confirm the person this run acts for. That person "
@@ -51,8 +72,8 @@ def is_connected_gmail_id(value: str | None) -> bool:
 
 
 CONNECTED_ACCOUNT_EMBER_TEST_RUN_REASON = (
-    "Ember test runs can't use a Connected Gmail account, except the run Test end-to-end starts in the editor (not"
-    " workflows it triggers). Otherwise, save the workflow and run it to use this account."
+    "Ember test runs can't use a Connected Gmail account, including runs started with Test end-to-end; save the"
+    " workflow and run it to use this account."
 )
 
 

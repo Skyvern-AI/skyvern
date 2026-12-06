@@ -32,6 +32,7 @@ from skyvern.forge.sdk.ember.context import (
     ActivityBucket,
     EmberTestInput,
     LiveTurnNarrative,
+    NarrativeSkillUse,
     ProposalDisposition,
     ResponseType,
     SkippedPrefixBlock,
@@ -216,6 +217,8 @@ class EmberPendingTurn(BaseModel):
     turn_id: str
     started_at: datetime
     pre_turn_workflow: dict[str, Any] | None = None
+    # Workflow.requested_by of the snapshot above, which its JSON dump omits; never sent to clients.
+    pre_turn_requested_by: str | None = None
     pre_turn_proposed_workflow: dict[str, Any] | None = None
     keep_pending_proposal: bool = False
     idempotency_digest: str | None = None
@@ -313,6 +316,7 @@ class EmberChat(BaseModel):
     def _client_visible_pending_turns(self, turns: dict[str, EmberPendingTurn]) -> dict[str, Any]:
         serialized = {turn_id: turn.model_dump(mode="json") for turn_id, turn in turns.items()}
         for turn in serialized.values():
+            turn.pop("pre_turn_requested_by", None)
             proposal = turn.get("pre_turn_proposed_workflow")
             if proposal is not None:
                 turn["pre_turn_proposed_workflow"] = client_visible_proposed_workflow(proposal)
@@ -631,6 +635,9 @@ class EmberChatRequest(BaseModel):
     supports_input_group_card: bool = Field(
         False, description="The client can display the one-run-per-input-row group review, receipt and cancel cards."
     )
+    supports_run_group_resume_card: bool = Field(
+        False, description="The client can display the held run group resume card."
+    )
     supports_credential_delete_card: bool = Field(
         False, description="The client can display the credential deletion card and post its confirmation."
     )
@@ -639,6 +646,9 @@ class EmberChatRequest(BaseModel):
     )
     supports_connection_card: bool = Field(
         False, description="The client can display the account connection card for an integration list entry."
+    )
+    supports_account_question_part: bool = Field(
+        False, description="The client can display and answer an ask_user part that picks a connected account."
     )
     supports_demonstration_offer: bool = Field(
         False, description="The client can display the demonstration offer card and start a demonstration from it."
@@ -682,14 +692,25 @@ class EmberChatRequest(BaseModel):
             "a new proposal, so the client can keep rendering an actionable review gate."
         ),
     )
-    product_action: Literal["test_end_to_end", "diagnose_run", "demonstrate"] | None = Field(
+    product_action: Literal["test_end_to_end", "diagnose_run", "demonstrate", "check_back"] | None = Field(
         None,
         description=(
             "Structured product action for this turn, dispatched by the server instead of the agent. "
             "'test_end_to_end' runs every block of the pending proposal in a browser session minted "
             "for that run. 'diagnose_run' opens repair on the finished run named by workflow_run_id. "
-            "'demonstrate' replays a completed browser demonstration before the first model call."
+            "'demonstrate' replays a completed browser demonstration before the first model call. "
+            "'check_back' is server-only: the server opens it when a run group check-back comes due."
         ),
+    )
+    check_back_workflow_run_group_id: str | None = Field(
+        None,
+        description="Server-set with 'check_back': the run group whose status the turn receives.",
+        json_schema_extra={"x-internal": True},
+    )
+    check_back_arm_id: str | None = Field(
+        None,
+        description="Server-set with 'check_back': the run group progress subscription this turn delivers.",
+        json_schema_extra={"x-internal": True},
     )
     demonstration_id: str | None = Field(default=None, max_length=64)
     demonstration_insertion: EmberDemonstrationInsertion | None = Field(
@@ -1149,6 +1170,10 @@ class EmberToolResultUpdate(BaseModel):
     browser_steps: list[str] | None = Field(
         None,
         description="A successful run_browser_code call's reported operations as display phrases, in order",
+    )
+    skill_use: NarrativeSkillUse | None = Field(
+        None,
+        description="What a successful load_skill or save_org_skill loaded or saved. None for every other tool",
     )
     detail: str | None = Field(
         None,

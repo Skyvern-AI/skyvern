@@ -21,7 +21,6 @@ from skyvern.forge.sdk.models import StepStatus
 from skyvern.forge.sdk.schemas.task_v2 import TaskV2, TaskV2Status
 from skyvern.forge.sdk.schemas.tasks import Task, TaskStatus
 from skyvern.forge.sdk.services.browser_session_artifacts import browser_session_artifact_system_read
-from skyvern.forge.sdk.services.org_auth_token_service import get_valid_org_api_token
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRun, WorkflowRunStatus
 from skyvern.forge.sdk.workflow.retry_policy import get_recorded_decision, on_terminal_transition
 from skyvern.services import task_v2_service, uploaded_file_service
@@ -40,7 +39,7 @@ _scan_after: tuple[datetime, str] | None = None
 
 
 async def _api_key(organization_id: str) -> str | None:
-    token = await get_valid_org_api_token(app.DATABASE.organizations, organization_id)
+    token = await app.DATABASE.organizations.get_webhook_signing_api_key(organization_id)
     if token is None:
         LOG.warning("Orphaned run webhook skipped: no API key", organization_id=organization_id)
         return None

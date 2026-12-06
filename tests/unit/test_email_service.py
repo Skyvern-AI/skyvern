@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import gzip
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from unittest.mock import AsyncMock
@@ -187,6 +188,27 @@ async def test_gmail_list_folder_messages_uses_escaped_query(monkeypatch: pytest
     assert messages[0].has_attachments is False
     assert messages[0].web_link == "https://mail.google.com/mail/u/0/#all/thread_1"
 
+    async def embedded_attachments(
+        client: httpx.AsyncClient,
+        url: str,
+        *,
+        access_token: str,
+        params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        if url.endswith("/users/me/messages"):
+            return {"messages": [{"id": "one"}, {"id": "two"}]}
+        return {
+            "id": url.rsplit("/", 1)[-1],
+            "payload": {"parts": [{"filename": "file", "body": {"data": "QUFBQUFB"}}]},
+        }
+
+    monkeypatch.setattr(email.gmail, "get_json", embedded_attachments)
+    monkeypatch.setattr(email.gmail, "EMAIL_MAX_RETAINED_BODY_BYTES", 10)
+    assert len(await email.gmail.list_folder_messages(access_token="AT", max_results=1)) == 1
+    with pytest.raises(email.GmailAPIError) as exc_info:
+        await email.gmail.list_folder_messages(access_token="AT", max_results=2)
+    assert exc_info.value.code == "inbox_too_large"
+
 
 @pytest.mark.asyncio
 async def test_gmail_list_fetches_attachments_without_email_body(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -365,6 +387,18 @@ async def test_gmail_get_json_retries_429_then_succeeds(monkeypatch: pytest.Monk
     assert payload == {"ok": True}
     assert calls == 2
     assert sleeps == [0.0]
+
+    compressed = gzip.compress(b'{"data":"' + b"a" * 100 + b'"}')
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _: httpx.Response(200, content=compressed, headers={"Content-Encoding": "gzip"})
+        )
+    ) as client:
+        with pytest.raises(email.GmailAPIError) as exc_info:
+            await gmail_client.get_json(
+                client, "https://gmail.example/messages", access_token="AT", max_response_bytes=40
+            )
+    assert exc_info.value.code == "message_too_large"
 
 
 @pytest.mark.asyncio

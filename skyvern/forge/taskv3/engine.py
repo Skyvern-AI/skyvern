@@ -93,6 +93,9 @@ from skyvern.forge.taskv3.opaque_refs import OpaqueUrlRefs, is_signed_url, mask_
 from skyvern.forge.taskv3.run_arms import (
     ANSWER_AUDIT_LOG_ONLY_FLAG,
     APPLICATION_CONTEXT_FLAG,
+    GPT6_MIGRATION_FLAG,
+    INVISIBLE_CAPTCHA_ABSENT_FLAG,
+    UPLOAD_READBACK_FLAG,
     current_run_arm,
     run_arm_enabled,
 )
@@ -125,6 +128,7 @@ DEFAULT_DEADLINE_SECONDS = 1800  # wall-clock runaway guard
 DEFAULT_MAX_TOKENS = 1_500_000
 DEFAULT_MAX_CALL_RETRIES = 2
 FILE_LANDED_HOLD_KILL_SWITCH = "DISABLE_TASK_V3_FILE_LANDED_HOLD"
+UNSEEN_ANSWERS_HOLD_KILL_SWITCH = "DISABLE_TASK_V3_UNSEEN_ANSWERS_HOLD"
 # A productive action round is at most a few perception turns plus one (possibly heavily batched)
 # action turn. Size the turn/tool-call runaway guards off the action-step budget with generous
 # per-round headroom so a real run is bounded by max_action_steps, not by these guards; only a run
@@ -209,8 +213,10 @@ def taskv3_runaway_backstops(max_action_steps: int | None) -> tuple[int, int, in
     )
 
 
-async def _file_landed_hold_enabled(task_id: str | None, organization_id: str | None) -> bool:
-    if settings.DISABLE_TASK_V3_FILE_LANDED_HOLD:
+async def _hold_enabled(
+    kill_switch: str, *, forced_off: bool, disabled_event: str, task_id: str | None, organization_id: str | None
+) -> bool:
+    if forced_off:
         return False
     provider = app.EXPERIMENTATION_PROVIDER
     distinct_id = task_id or organization_id
@@ -218,13 +224,13 @@ async def _file_landed_hold_enabled(task_id: str | None, organization_id: str | 
         return True
     try:
         disabled = await provider.is_feature_enabled_cached(
-            FILE_LANDED_HOLD_KILL_SWITCH, distinct_id, {"organization_id": organization_id}
+            kill_switch, distinct_id, {"organization_id": organization_id}
         )
     except Exception:
-        LOG.warning("taskv3 file landed hold kill switch lookup failed; hold on", exc_info=True)
+        LOG.warning("taskv3 hold kill switch lookup failed; hold on", kill_switch=kill_switch, exc_info=True)
         return True
     if disabled:
-        LOG.info("taskv3 file landed hold disabled", organization_id=organization_id, task_id=task_id)
+        LOG.info(disabled_event, organization_id=organization_id, task_id=task_id)
     return not disabled
 
 
@@ -343,6 +349,7 @@ async def run_task_v3_agent_loop(
     pending_marker: Callable[[str], Awaitable[str | None]] | None = None,
     download_wait: DownloadWait | None = None,
     download_until: DownloadUntil | None = None,
+    download_baseline: Collection[str] = (),
     uses_cell_downloads: Callable[[], bool] | None = None,
     download_settle: DownloadSettle | None = None,
     unsaved_downloads: UnsavedDownloads | None = None,
@@ -353,6 +360,7 @@ async def run_task_v3_agent_loop(
     staged_downloads: set[str] | None = None,
     verification_blocker: VerificationBlocker | None = None,
     initial_navigation_status: int | None = None,
+    initial_target_document_check: Callable[[], Awaitable[bool]] | None = None,
     initial_navigation_url: str | None = None,
     initial_navigation_requested_url: str | None = None,
     caller_known_urls: frozenset[str] = frozenset(),
@@ -535,6 +543,7 @@ async def run_task_v3_agent_loop(
             download_failures=failure_watch,
             download_wait=download_wait,
             download_until=download_until,
+            download_baseline=download_baseline,
             uses_cell_downloads=uses_cell_downloads,
             recover_page=_recover if recover_page is not None else None,
         )
@@ -601,8 +610,13 @@ async def run_task_v3_agent_loop(
             task_id=ctx.task_id if ctx is not None else None, organization_id=organization_id
         )
     )
-    file_landed_hold = download_settle is not None and await _file_landed_hold_enabled(
-        ctx.task_id if ctx is not None else None, organization_id
+    task_id = ctx.task_id if ctx is not None else None
+    file_landed_hold = download_settle is not None and await _hold_enabled(
+        FILE_LANDED_HOLD_KILL_SWITCH,
+        forced_off=settings.DISABLE_TASK_V3_FILE_LANDED_HOLD,
+        disabled_event="taskv3 file landed hold disabled",
+        task_id=task_id,
+        organization_id=organization_id,
     )
     block_check_on = single_action_block and block_completion_judge is not None and judge_eligible
     tool_trail = ToolTrail() if reask_on or premise_on or block_check_on else None
@@ -750,8 +764,17 @@ async def run_task_v3_agent_loop(
                 LOG.warning("taskv3 terminate premise archive flush failed", exc_info=True)
 
     loop_ended = False
+    request_record = None if page_free else RequestRecord(page_provider, refs)
+    answers_hold = request_record is not None and await _hold_enabled(
+        UNSEEN_ANSWERS_HOLD_KILL_SWITCH,
+        forced_off=settings.DISABLE_TASK_V3_UNSEEN_ANSWERS_HOLD,
+        disabled_event="taskv3 unseen answers hold disabled",
+        task_id=task_id,
+        organization_id=organization_id,
+    )
     finish_tool = make_finish_tool(
         unseen_text=unseen_text,
+        late_request_lines=request_record.late_lines if request_record is not None and answers_hold else None,
         page_fingerprint=None if page_free else (settle_fingerprint or page_fingerprint),
         max_settle_deferrals=max_settle_deferrals,
         pending_marker=None if page_free else pending_marker,
@@ -771,6 +794,7 @@ async def run_task_v3_agent_loop(
         error_code_mapping=error_code_mapping,
         intercepted_submissions=block_submissions,
         justify_stops=justify_on,
+        justify_levers=run_arm_enabled(GPT6_MIGRATION_FLAG, settings.TASK_V3_GPT6_MIGRATION),
         file_landed_hold=file_landed_hold,
         unsaved_downloads=unsaved_downloads,
         hold_completed_on_landed_file=hold_completed_on_landed_file,
@@ -800,8 +824,7 @@ async def run_task_v3_agent_loop(
     )
     # Inside the guards and the answer audit, so listening starts only once a call runs: the audit's judge can take
     # 20 s, and requests sent meanwhile are not this call's. Answers behind a refusal reach the model at the next turn.
-    request_record = None if page_free else RequestRecord(page_provider, refs)
-    apply_request_record(tools, request_record)
+    apply_request_record(tools, request_record, unseen_text)
     # The COMPLETE dispatch list, not just the browser tools: auth / captcha / code tools and finish
     # are appended here and would otherwise be able to inspect and act on a blank page.
     apply_blank_page_guard(tools, blank_page_guard)
@@ -827,12 +850,6 @@ async def run_task_v3_agent_loop(
             application_payload_qualified, age_text_withheld=context_age_text is None
         )
         defaults_text = context_task_text or ""
-    authorized_agent_text = (
-        None
-        if page_free or refuse_input_entry or refuse_navigation
-        else app.AGENT_FUNCTION.task_v3_authorized_agent_default()
-    )
-    defaults_text = "\n\n".join(text for text in (authorized_agent_text, defaults_text) if text)
     declaring = application_context is not None
     # Read before each wrapped call: a declaring run's audit stays out of the way until this turns true.
     armed = application_context.audit_armed if application_context else None
@@ -925,6 +942,7 @@ async def run_task_v3_agent_loop(
             verification_blocker=verification_blocker,
             staged_downloads=staged_downloads,
             initial_navigation_status=initial_navigation_status,
+            initial_target_document_check=initial_target_document_check,
             initial_navigation_url=initial_navigation_url,
             initial_navigation_requested_url=initial_navigation_requested_url,
             caller_known_urls=caller_known_urls,
@@ -1030,13 +1048,15 @@ async def run_task_v3_agent_loop(
             else application_context.delivered and bool(context_age_text)
         ),
         age_default_reason=age_default_reason,
-        authorized_agent_default_rendered=bool(authorized_agent_text),
         application_defaults_rendered=(
             bool(application_defaults_text) if application_context is None else application_context.delivered
         ),
         application_defaults_reason=application_defaults_reason,
         application_payload_qualified=application_payload_qualified,
         application_context_arm=current_run_arm(APPLICATION_CONTEXT_FLAG),
+        gpt6_migration_arm=current_run_arm(GPT6_MIGRATION_FLAG),
+        invisible_captcha_absent_arm=current_run_arm(INVISIBLE_CAPTCHA_ABSENT_FLAG),
+        upload_readback_arm=current_run_arm(UPLOAD_READBACK_FLAG),
         application_context=application_context.final_state if application_context else None,
         application_defaults_delivered=application_context.delivered if application_context else None,
         **arm_fields,

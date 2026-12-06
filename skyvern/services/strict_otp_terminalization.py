@@ -6,7 +6,6 @@ from dataclasses import dataclass
 import structlog
 
 from skyvern.forge import app
-from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType
 from skyvern.forge.sdk.schemas.task_v2 import TaskV2Status
 from skyvern.forge.sdk.schemas.tasks import TaskStatus
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRunStatus
@@ -52,10 +51,7 @@ async def fail_strict_task_dispatch(
             finished_at=task.finished_at,
         )
         try:
-            api_key = await app.DATABASE.organizations.get_valid_org_auth_token(
-                organization_id,
-                OrganizationAuthTokenType.api.value,
-            )
+            api_key = await app.DATABASE.organizations.get_webhook_signing_api_key(organization_id)
             if api_key is not None:
                 await app.agent.execute_task_webhook(task=task, api_key=api_key.token)
         except Exception:
@@ -84,10 +80,7 @@ async def fail_strict_workflow_dispatch(
     if workflow_run is None:
         return False
     try:
-        api_key = await app.DATABASE.organizations.get_valid_org_auth_token(
-            workflow_run.organization_id,
-            OrganizationAuthTokenType.api.value,
-        )
+        api_key = await app.DATABASE.organizations.get_webhook_signing_api_key(workflow_run.organization_id)
         await app.WORKFLOW_SERVICE.execute_workflow_webhook(
             workflow_run,
             api_key.token if api_key is not None else None,

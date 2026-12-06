@@ -429,9 +429,15 @@ export interface GoogleOAuthCredential {
   valid?: boolean | null;
   // Decided by the server: active, send permission granted, and a verified account identity on record.
   gmail_send_ready?: boolean;
+  gmail_organize_upgrade_ready?: boolean;
+  gmail_organize_available?: boolean;
   account_recorded?: boolean;
+  is_shared?: boolean;
+  can_make_personal?: boolean;
   // The server's fit for each catalog action, keyed "<integration id>.<action id>". Labels only.
   action_fit?: Record<string, "yes" | "no" | "unknown">;
+  // True only when the signed-in person connected this account; only they can open the Drive picker.
+  connected_by_you?: boolean;
   created_at: string;
   modified_at: string;
 }
@@ -443,7 +449,9 @@ export interface GoogleOAuthCredentialResponse {
 
 export interface GoogleOAuthCredentialListResponse {
   credentials: GoogleOAuthCredential[];
+  gmail_organize_available?: boolean;
   action_fit?: Record<string, Record<string, "yes" | "no" | "unknown">>;
+  connected_by_you?: Record<string, boolean>;
 }
 
 export interface GoogleOAuthClientConfigSafe {
@@ -462,6 +470,7 @@ export interface GoogleOAuthClientConfigResponse {
 
 export interface UpdateGoogleOAuthClientConfigRequest {
   client_id: string;
+  confirmed_affected_count?: number;
   client_secret?: string | null;
   redirect_uris: string[];
   app_origins: string[];
@@ -472,7 +481,8 @@ export type GoogleOAuthScopeProfile =
   | "gmail"
   | "google_drive"
   | "gmail_send"
-  | "gmail_read_send";
+  | "gmail_read_send"
+  | "gmail_organize";
 
 export interface CreateGoogleOAuthAuthorizeRequest {
   redirect_uri: string;
@@ -483,8 +493,6 @@ export interface CreateGoogleOAuthAuthorizeRequest {
   // workflows referencing it keep working without edits.
   credential_id?: string;
   set_account?: boolean;
-  // For an action that runs only on a native account; skips the Connected-account default for new connections.
-  native_only?: boolean;
 }
 
 export interface GoogleOAuthAuthorizeResponse {
@@ -510,6 +518,7 @@ export interface MicrosoftOAuthCredential {
   scopes_granted?: string[] | string | null;
   scopes?: string[] | string | null;
   valid?: boolean | null;
+  action_fit?: Record<string, "yes" | "no" | "unknown">;
   created_at: string;
   modified_at: string;
 }
@@ -521,6 +530,7 @@ export interface MicrosoftOAuthCredentialResponse {
 
 export interface MicrosoftOAuthCredentialListResponse {
   credentials: MicrosoftOAuthCredential[];
+  action_fit?: Record<string, Record<string, "yes" | "no" | "unknown">>;
 }
 
 export type MicrosoftOAuthScopeProfile =
@@ -1093,6 +1103,7 @@ export type WorkflowRunStatusApiResponse = {
 } & WorkflowRunRetryFields;
 
 export type WorkflowRunStatusApiResponseWithWorkflow = {
+  started_by?: { title: string; detail: string | null } | null;
   workflow_id: string;
   workflow_run_id: string;
   status: Status;

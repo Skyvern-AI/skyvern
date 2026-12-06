@@ -25,7 +25,6 @@ from skyvern.cli.core.session_manager import (
 )
 from skyvern.cli.core.session_ops import (
     coerce_proxy_location,
-    do_session_arm_generate_browser_profile,
     do_session_close,
     do_session_create,
     do_session_list,
@@ -477,9 +476,9 @@ async def skyvern_browser_session_create(
                     create_kwargs["browser_profile_id"] = browser_profile_id
                 if browser_type is not None:
                     create_kwargs["browser_type"] = browser_type
-                session = await skyvern.create_browser_session(**create_kwargs)
                 if generate_browser_profile:
-                    await do_session_arm_generate_browser_profile(skyvern, session.browser_session_id)
+                    create_kwargs["generate_browser_profile"] = True
+                session = await skyvern.create_browser_session(**create_kwargs)
                 timer.mark("sdk")
                 ctx = BrowserContext(
                     mode="cloud_session",

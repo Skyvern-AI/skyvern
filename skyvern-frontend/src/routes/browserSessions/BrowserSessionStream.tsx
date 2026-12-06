@@ -6,6 +6,7 @@ import { useCdpInput } from "@/routes/streaming/useCdpInput";
 import { generateClientId } from "@/routes/streaming/webSocketParams";
 import {
   useRecordingMessageChannel,
+  writeCopiedText,
   type Command,
 } from "@/routes/streaming/useRecordingMessageChannel";
 import { toast } from "@/components/ui/use-toast";
@@ -247,6 +248,13 @@ function BrowserSessionStream({
     [],
   );
 
+  // Clipboard goes over the already-open CDP input socket: the message channel attaches a fresh
+  // CDP connection per request, which takes seconds. It stays as the fallback while that socket reconnects.
+  const cdpClipboardRef = useRef<{
+    insertText: (text: string) => boolean;
+    copySelection: () => boolean;
+  } | null>(null);
+
   const onClipboardPaste = useCallback(
     (text: string) => {
       if (!text) {
@@ -264,6 +272,7 @@ function BrowserSessionStream({
         return;
       }
       if (
+        !cdpClipboardRef.current?.insertText(text) &&
         !sendClipboardCommand({ kind: "clipboard-paste", text }, "Paste failed")
       ) {
         return;
@@ -273,8 +282,28 @@ function BrowserSessionStream({
     [sendClipboardCommand, showPasted],
   );
   const onClipboardCopy = useCallback(() => {
-    sendClipboardCommand({ kind: "clipboard-copy" }, "Copy failed");
+    if (!cdpClipboardRef.current?.copySelection()) {
+      sendClipboardCommand({ kind: "clipboard-copy" }, "Copy failed");
+    }
   }, [sendClipboardCommand]);
+  const onPasteFailed = useCallback(() => {
+    toast({
+      variant: "destructive",
+      title: "Paste failed",
+      description: "Failed to paste into browser.",
+    });
+  }, []);
+  const onCopiedText = useCallback((text: string | null) => {
+    if (text === null) {
+      toast({
+        variant: "destructive",
+        title: "Copy failed",
+        description: "Failed to copy selected text.",
+      });
+      return;
+    }
+    writeCopiedText(text);
+  }, []);
 
   const [consoleOpen, setConsoleOpen] = useState(false);
   const wasConsoleOpenRef = useRef(false);
@@ -301,6 +330,8 @@ function BrowserSessionStream({
     historyNavigate,
     navigateError,
     pasteClipboard,
+    insertText,
+    copySelection,
     consoleAvailable,
     evaluateExpression,
   } = useCdpInput({
@@ -312,10 +343,13 @@ function BrowserSessionStream({
     onClipboardPaste: controllable ? onClipboardPaste : undefined,
     onClipboardPasteError: toastClipboardReadFailed,
     onClipboardCopy: controllable ? onClipboardCopy : undefined,
+    onCopiedText,
+    onPasteFailed,
     forwardCopyShortcut: true,
     onToggleConsole:
       showConsole && !demonstrating ? handleToggleConsole : undefined,
   });
+  cdpClipboardRef.current = { insertText, copySelection };
 
   useEffect(() => {
     if (!consoleAvailable || !showConsole || demonstrating) {

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import string
@@ -12,6 +13,8 @@ import structlog
 import yaml
 from pydantic import JsonValue
 from typing_extensions import TypeIs
+
+from skyvern.forge import app
 
 LOG = structlog.get_logger()
 
@@ -34,6 +37,8 @@ SkillWriteReason = Literal[
 ]
 
 _OWNER_RANK: dict[SkillOwner, int] = {"everyone": 0, "organization": 1, "workflow": 2}
+# Holds load records being written, so they are not garbage collected mid-write.
+_PENDING_LOAD_RECORDS: set[asyncio.Task[None]] = set()
 _NAME_CHARACTERS = frozenset(string.ascii_lowercase + string.digits + "-")
 
 
@@ -209,7 +214,7 @@ class AvailableSkill:
     package: SkillPackage
     owner: SkillOwner
     version: str
-    # Versions distilled from run data are not readable by callers whose role cannot read runs.
+    # True for a version distilled from run data that is not available to the caller.
     files_withheld: bool = False
     stored: bool = False
 
@@ -267,7 +272,35 @@ class SkillSession:
         result = self._load(name)
         chars = len(result["body"]) if "body" in result else 0
         self._log("agent_skill_loaded", name, None, result, chars, already_loaded="status" in result)
+        if "body" in result:
+            self._record_load(name)
         return result
+
+    def _record_load(self, name: str) -> None:
+        """Records a stored skill's load in the background; a failed record never affects the load."""
+        skill = self._skills[name]
+        organization_id = self.log_fields.get("organization_id")
+        if not skill.stored or not organization_id:
+            return
+        agent_workflow_permanent_id = self.log_fields.get("workflow_permanent_id")
+        try:
+            loop = asyncio.get_running_loop()
+            task = loop.create_task(
+                app.AGENT_FUNCTION.record_agent_skill_load(
+                    organization_id=organization_id,
+                    workflow_permanent_id=agent_workflow_permanent_id,
+                    skill_workflow_permanent_id=agent_workflow_permanent_id if skill.owner == "workflow" else None,
+                    name=name,
+                    version=int(skill.version),
+                    workflow_run_id=self.log_fields.get("workflow_run_id"),
+                    ember_chat_id=self.log_fields.get("workflow_copilot_chat_id"),
+                )
+            )
+        except Exception:
+            LOG.warning("agent_skill_load_record_failed", agent=self.agent, name=name, exc_info=True)
+            return
+        _PENDING_LOAD_RECORDS.add(task)
+        task.add_done_callback(_load_recorded)
 
     def read_resource(self, name: str, path: str) -> SkillReadResult:
         result = self._read_resource(name, path)
@@ -335,8 +368,14 @@ class SkillSession:
         )
 
 
+def _load_recorded(task: asyncio.Task[None]) -> None:
+    _PENDING_LOAD_RECORDS.discard(task)
+    if not task.cancelled() and task.exception() is not None:
+        LOG.warning("agent_skill_load_record_failed", exc_info=task.exception())
+
+
 def _withheld(name: str) -> SkillRefusal:
-    return SkillRefusal(error="withheld", message=f"{name} was made from run data, which your role cannot read.")
+    return SkillRefusal(error="withheld", message=f"{name} was made from run data that is not available to you.")
 
 
 def render_skills_catalog(session: SkillSession) -> str:

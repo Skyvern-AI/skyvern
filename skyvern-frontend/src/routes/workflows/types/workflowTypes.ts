@@ -109,10 +109,13 @@ export type WorkflowParameter = WorkflowParameterBase & {
   workflow_parameter_id: string;
   workflow_parameter_type: WorkflowParameterValueType;
   default_value: unknown;
+  sensitivity?: WorkflowParameterSensitivity;
   created_at: string;
   modified_at: string;
   deleted_at: string | null;
 };
+
+export type WorkflowParameterSensitivity = "permissive" | "redacted";
 
 export type ContextParameter = WorkflowParameterBase & {
   parameter_type: "context";
@@ -498,7 +501,7 @@ export type FileUploadBlock = WorkflowBlockBase & {
 };
 
 export type EmailBodyFormat = "text" | "html";
-export type EmailTransport = "smtp" | "gmail";
+export type EmailTransport = "smtp" | "gmail" | "outlook";
 
 export type SendEmailBlock = WorkflowBlockBase & {
   block_type: "send_email";
@@ -922,6 +925,8 @@ export type WorkflowApiResponse = {
   import_error: string | null;
   created_by?: string | null;
   edited_by?: string | null;
+  viewer_has_saved?: boolean | null;
+  saved_by_another_person?: boolean | null;
   original_created_by?: string | null;
   original_created_at?: string | null;
   copilot_authored?: boolean | null;

@@ -110,10 +110,6 @@ vi.mock("@/components/KeyValueInput", () => ({
   KeyValueInput: () => <div data-testid="key-value-input" />,
 }));
 
-vi.mock("@/components/TestWebhookDialog", () => ({
-  TestWebhookDialog: () => <div data-testid="test-webhook-dialog" />,
-}));
-
 vi.mock("@/components/HelpTooltip", () => ({
   HelpTooltip: ({ content }: { content: string }) => <span>{content}</span>,
 }));

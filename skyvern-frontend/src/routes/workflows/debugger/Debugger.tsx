@@ -1,3 +1,7 @@
+import { useIntegrationCatalogQuery } from "@/hooks/useIntegrationCatalogQuery";
+import type { IntegrationCatalogEntryWithActions } from "@/routes/workflows/editor/nodes/IntegrationActionNode/types";
+import { useFeatureFlag } from "@/hooks/useFeatureFlag";
+import { WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG } from "@/util/featureFlags";
 import { apiWorkflowToSettings } from "@/routes/workflows/editor/apiWorkflowToSettings";
 import { useEffect } from "react";
 import { useParams } from "react-router-dom";
@@ -13,6 +17,10 @@ import { useDebugSessionBlockOutputsQuery } from "../hooks/useDebugSessionBlockO
 import { useBlockOutputStore } from "@/store/BlockOutputStore";
 
 function Debugger() {
+  const emailProviderBlocks =
+    useFeatureFlag(WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG) === true;
+  const { data: emailCatalog, isLoading: catalogLoading } =
+    useIntegrationCatalogQuery<IntegrationCatalogEntryWithActions>();
   const { workflowPermanentId } = useParams();
   useViaEntryPointCapture();
   const { data: workflow, isLoading } = useWorkflowQuery({
@@ -41,7 +49,7 @@ function Debugger() {
     setBlockOutputs(blockOutputs);
   }, [outputParameters, setBlockOutputs]);
 
-  if (isLoading) {
+  if (isLoading || (emailProviderBlocks && catalogLoading)) {
     return (
       <div className="flex h-screen w-full items-center justify-center">
         <div className="animate-pulse">
@@ -65,6 +73,7 @@ function Debugger() {
     settings,
     true,
     workflow.effective_default_engine,
+    { emailProviderCatalog: emailProviderBlocks ? emailCatalog : undefined },
   );
 
   return (

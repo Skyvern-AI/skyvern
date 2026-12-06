@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, computed_field
 
 from skyvern.forge.sdk.schemas.persistent_browser_sessions import PersistentBrowserSessionStatus
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRunStatus
@@ -12,7 +12,15 @@ class BrowserSessionWorkflowMetadata(BaseModel):
     browser_session_id: str | None
     association_browser_session_id: str
     workflow_permanent_id: str
-    copilot_session_id: str | None
+    copilot_session_id: str | None = Field(
+        description="Deprecated: same value as `ember_session_id`.", json_schema_extra={"deprecated": True}
+    )
+
+    @computed_field(description="ID of the Ember chat that started this run, or null.")  # type: ignore[prop-decorator]
+    @property
+    def ember_session_id(self) -> str | None:
+        return self.copilot_session_id
+
     status: WorkflowRunStatus
     created_at: datetime
     finished_at: datetime | None

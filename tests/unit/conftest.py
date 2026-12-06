@@ -13,7 +13,7 @@ import sys
 import threading
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Coroutine, Iterator
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from io import BytesIO
@@ -69,12 +69,13 @@ from skyvern.forge.sdk.executor.factory import AsyncExecutorFactory
 from skyvern.forge.sdk.schemas.credentials import BitwardenItemOverview, CredentialType, CredentialVaultType
 from skyvern.forge.sdk.schemas.files import FileInfo
 from skyvern.forge.sdk.schemas.organizations import BitwardenCredential, BitwardenOrganizationAuthToken, Organization
+from skyvern.forge.sdk.services import request_principal
 from skyvern.forge.sdk.services.bitwarden import BitwardenConstants, BitwardenLoginSecret, BitwardenService
 from skyvern.forge.sdk.services.credential import credential_creation_service
 from skyvern.forge.sdk.services.credential.connected_bitwarden_credential_vault_service import (
     ConnectedBitwardenCredentialVaultService,
 )
-from skyvern.forge.sdk.services.request_principal import AuthKind, RequestPrincipal
+from skyvern.forge.sdk.services.request_principal import AuthKind, BearerIdentityStatus, RequestPrincipal
 from skyvern.forge.sdk.settings_manager import SettingsManager
 from skyvern.forge.sdk.workflow import web_search, web_search_client
 from skyvern.forge.sdk.workflow.context_manager import WorkflowContextManager, WorkflowRunContext
@@ -201,6 +202,7 @@ def workflow_context_manager_factory() -> Callable[..., WorkflowContextManager]:
         secrets: dict[str, str] | None = None,
         runtime_otp_values: set[str] | None = None,
         attempt_number: int = 1,
+        redacted_values: frozenset[str] = frozenset(),
     ) -> WorkflowContextManager:
         manager = WorkflowContextManager()
         manager.workflow_run_contexts[workflow_run_id] = SimpleNamespace(
@@ -208,6 +210,7 @@ def workflow_context_manager_factory() -> Callable[..., WorkflowContextManager]:
             secrets=dict(secrets or {}),
             runtime_otp_values=set(runtime_otp_values or set()),
             attempt_number=attempt_number,
+            redacted_values=redacted_values,
         )
         return manager
 
@@ -1408,6 +1411,7 @@ async def run_group_env(monkeypatch: pytest.MonkeyPatch, sqlite_engine: AsyncEng
         app.AGENT_FUNCTION, "get_organization_usage_quota", AgentFunction().get_organization_usage_quota
     )
     monkeypatch.setattr(app.AGENT_FUNCTION, "ember_run_stop_rule", AgentFunction().ember_run_stop_rule)
+    monkeypatch.setattr(app.AGENT_FUNCTION, "ember_check_back_principal", AgentFunction().ember_check_back_principal)
     monkeypatch.setattr(AsyncExecutorFactory, "get_executor", lambda: executor)
     monkeypatch.setattr(group_service, "_spawn", spawned.append)
     monkeypatch.setattr(service, "_schedule_workflow_run_terminal_hooks", lambda **_: None)
@@ -1627,3 +1631,14 @@ def isolated_user_config_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setenv("XDG_CONFIG_HOME", str(root))
     monkeypatch.delenv("APPDATA", raising=False)
     return root
+
+
+@contextmanager
+def as_requester(principal: RequestPrincipal) -> Iterator[None]:
+    token = request_principal._request_principal.set(
+        (("fixture", None, None, None), principal, BearerIdentityStatus.no_bearer)
+    )
+    try:
+        yield
+    finally:
+        request_principal._request_principal.reset(token)

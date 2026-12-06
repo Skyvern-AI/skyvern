@@ -4,6 +4,7 @@ import os
 import time
 import weakref
 import zipfile
+import zlib
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -11,11 +12,13 @@ from typing import TYPE_CHECKING
 from urllib.parse import urlencode
 
 import structlog
+import zstandard as zstd
 from cachetools import TTLCache
 
 from skyvern.config import settings
 from skyvern.forge import app
 from skyvern.forge.sdk.api.files import create_named_temporary_file
+from skyvern.forge.sdk.artifact.har_encryption import open_retrieved_artifact, seal_har
 from skyvern.forge.sdk.artifact.models import Artifact, ArtifactType, LogEntityType
 from skyvern.forge.sdk.artifact.signing import (
     ARTIFACT_URL_EXPIRY_SECONDS,
@@ -31,6 +34,8 @@ from skyvern.forge.sdk.artifact.utils import replace_file_extension
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.db.id import generate_artifact_id
 from skyvern.forge.sdk.db.models import ArtifactModel
+from skyvern.forge.sdk.encrypt.files import ArtifactDecryptionError
+from skyvern.forge.sdk.experimentation.har_file_encryption import har_file_encryption_enabled
 from skyvern.forge.sdk.models import Step
 from skyvern.forge.sdk.schemas.ai_suggestions import AISuggestion
 from skyvern.forge.sdk.schemas.task_v2 import TaskV2, Thought
@@ -39,9 +44,10 @@ from skyvern.forge.sdk.services.artifact_reference_access import check_run_artif
 from skyvern.forge.sdk.services.request_reads import note_shared_artifact_links
 from skyvern.utils.run_data_scrub import (
     credential_shape_scrub_inputs,
-    scrub_credential_shapes_of_entries,
+    redacted_value_scrub_inputs,
     scrub_run_bytes,
     scrub_run_bytes_sync,
+    scrub_stored_copies_of_entries,
 )
 
 if TYPE_CHECKING:
@@ -180,7 +186,9 @@ class StepArchiveAccumulator:
     pending_action_screenshot_updates: list[tuple[str, str, str]] = field(default_factory=list)
     # (organization_id, action_id, artifact_id)
     # filename -> (artifact_type, placeholder ids) of entries whose credential shape scrub runs at flush, off the loop.
-    pending_credential_shape_scrubs: dict[str, tuple[ArtifactType, frozenset[str]]] = field(default_factory=dict)
+    pending_stored_copy_scrubs: dict[str, tuple[ArtifactType, frozenset[str], frozenset[str] | None]] = field(
+        default_factory=dict
+    )
 
 
 def _configured_name(organization_id: str, run_id: str, checksum: str | None, source_path: str | None) -> str | None:
@@ -1412,7 +1420,14 @@ class ArtifactManager:
         return aio_task_key
 
     async def retrieve_artifact(self, artifact: Artifact) -> bytes | None:
-        return await app.STORAGE.retrieve_artifact(artifact)
+        data = await app.STORAGE.retrieve_artifact(artifact)
+        if data and artifact.artifact_type in (ArtifactType.HAR, ArtifactType.TASK_ARCHIVE):
+            try:
+                return await asyncio.to_thread(open_retrieved_artifact, artifact, data)
+            except (ArtifactDecryptionError, zstd.ZstdError, zipfile.BadZipFile, zlib.error):
+                LOG.error("Failed to decrypt sealed HAR", artifact_id=artifact.artifact_id, exc_info=True)
+                return None
+        return data
 
     def build_signed_content_url(
         self,
@@ -1739,13 +1754,14 @@ class ArtifactManager:
         in DB foreign keys (e.g. action.screenshot_artifact_id) before flush.
         """
         acc.entries[filename] = scrub_run_bytes_sync(
-            artifact_type, data, workflow_run_id=acc.workflow_run_id, scrub_credential_shapes=False
+            artifact_type, data, workflow_run_id=acc.workflow_run_id, defer_stored_copy_scrubs=True
         )
+        redacted_values = redacted_value_scrub_inputs(artifact_type, acc.workflow_run_id)
         placeholder_ids = credential_shape_scrub_inputs(artifact_type, acc.workflow_run_id)
-        if placeholder_ids is None:
-            acc.pending_credential_shape_scrubs.pop(filename, None)
+        if placeholder_ids is None and not redacted_values:
+            acc.pending_stored_copy_scrubs.pop(filename, None)
         else:
-            acc.pending_credential_shape_scrubs[filename] = (artifact_type, placeholder_ids)
+            acc.pending_stored_copy_scrubs[filename] = (artifact_type, redacted_values, placeholder_ids)
         # Deduplicate by filename — update in place if it already exists
         for i, (_, fn, existing_id) in enumerate(acc.member_types):
             if fn == filename:
@@ -1886,13 +1902,13 @@ class ArtifactManager:
         acc.pending_action_screenshot_updates.append((organization_id, action_id, artifact_id))
 
     @staticmethod
-    async def _scrub_pending_credential_shapes(accumulator: StepArchiveAccumulator) -> None:
-        # Every storage write of an archive entry goes through this, so no entry is stored before its shape scan.
+    async def _scrub_pending_stored_copies(accumulator: StepArchiveAccumulator) -> None:
+        # Every storage write of an archive entry goes through this, so no entry is stored before its deferred scans.
         # An entry re-added while the thread runs keeps its newer bytes and is scanned on the next pass.
-        pending = accumulator.pending_credential_shape_scrubs
+        pending = accumulator.pending_stored_copy_scrubs
         while pending:
             originals = {filename: accumulator.entries[filename] for filename in pending}
-            scrubbed = await asyncio.to_thread(scrub_credential_shapes_of_entries, originals, dict(pending))
+            scrubbed = await asyncio.to_thread(scrub_stored_copies_of_entries, originals, dict(pending))
             for filename, data in scrubbed.items():
                 if accumulator.entries.get(filename) is originals[filename]:
                     accumulator.entries[filename] = data
@@ -2029,7 +2045,7 @@ class ArtifactManager:
         entries: dict[str, bytes] = {}
         members: list[tuple[StepArchiveAccumulator, ArtifactType, str, str]] = []
         for accumulator in accumulators:
-            await self._scrub_pending_credential_shapes(accumulator)
+            await self._scrub_pending_stored_copies(accumulator)
             # Every step numbers its files from 0, so another step's files get its step id as a prefix in the ZIP.
             prefix = "" if accumulator.step.step_id == owner.step_id else f"{accumulator.step.step_id}_"
             for artifact_type, filename, artifact_id in accumulator.member_types:
@@ -2077,7 +2093,7 @@ class ArtifactManager:
         No STEP_ARCHIVE parent — the ZIP doesn't exist in this mode. Storage
         PUTs are sequenced; the member count per step is small (typically < 20).
         """
-        await self._scrub_pending_credential_shapes(accumulator)
+        await self._scrub_pending_stored_copies(accumulator)
         step = accumulator.step
         now = datetime.now(UTC)
         member_models: list[ArtifactModel] = []
@@ -2195,6 +2211,23 @@ class ArtifactManager:
             filename: await scrub_run_bytes(artifact_type, data, workflow_run_id=archive_artifact.workflow_run_id)
             for filename, (artifact_type, data) in entries.items()
         }
+        has_har = any(artifact_type == ArtifactType.HAR for artifact_type, _ in entries.values())
+        sealing = has_har and settings.SKYVERN_ENCRYPT_HAR_FILES and await har_file_encryption_enabled()
+        if has_har and settings.SKYVERN_ENCRYPT_HAR_FILES and not sealing:
+            LOG.warning(
+                "HAR stored unsealed: HAR_FILE_ENCRYPTION did not resolve on", archive_artifact_id=archive_artifact_id
+            )
+        if sealing:
+            for filename, (artifact_type, _) in entries.items():
+                if artifact_type == ArtifactType.HAR:
+                    try:
+                        zip_entries[filename] = await asyncio.to_thread(
+                            seal_har, zip_entries[filename], organization_id=step.organization_id, uri=archive_uri
+                        )
+                    except Exception:
+                        # Never store a HAR in the clear once sealing is on; keep the rest of the archive.
+                        LOG.error("Failed to seal HAR; dropping it from the task archive", exc_info=True)
+                        del zip_entries[filename]
         zip_bytes = await asyncio.to_thread(self._build_zip, zip_entries)
         await app.STORAGE.store_artifact(archive_artifact, zip_bytes)
 
@@ -2225,6 +2258,7 @@ class ArtifactManager:
                 run_id=archive_artifact.run_id,
             )
             for filename, (artifact_type, _) in entries.items()
+            if filename in zip_entries
         ]
         await app.DATABASE.artifacts.bulk_create_artifacts([parent_model, *member_models])
 

@@ -11,9 +11,11 @@ function WorkflowCreatorLabel({ createdBy }: Props) {
   const name =
     createdBy === "copilot"
       ? "Ember"
-      : createdBy
-        ? resolveMemberName(createdBy)
-        : null;
+      : createdBy === "curator"
+        ? "Skyvern"
+        : createdBy
+          ? resolveMemberName(createdBy)
+          : null;
 
   if (!name) {
     // An id the directory has not finished loading is unknown, not unattributed.

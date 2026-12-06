@@ -39,7 +39,7 @@ class TurnHalt:
 class EmberTurnHalt(Exception):
     def __init__(self, halt: TurnHalt) -> None:
         self.halt = halt
-        super().__init__(f"Copilot turn halted: {halt.kind.value}")
+        super().__init__(f"Ember turn halted: {halt.kind.value}")
 
 
 def turn_halt_from_blocker_signal(signal: object, *, source: str) -> TurnHalt | None:

@@ -7,7 +7,6 @@ import json
 import threading
 from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass
-from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from typing import Any, Literal, Self, cast
@@ -27,9 +26,8 @@ from litellm.llms.vertex_ai.gemini.transformation import _gemini_convert_message
 from litellm.types.llms.openai import GenericEvent
 from litellm.types.llms.openai import ResponseCompletedEvent as LiteLLMResponseCompletedEvent
 from litellm.types.llms.openai import ResponsesAPIResponse
-from litellm.types.utils import Delta
 from litellm.types.utils import ModelResponse as LiteLLMModelResponse
-from litellm.types.utils import ModelResponseStream, StreamingChoices, Usage
+from litellm.types.utils import ModelResponseStream, Usage
 from mcp.types import Tool as MCPTool
 from openai import AsyncStream
 from openai.types.chat import ChatCompletionChunk
@@ -40,7 +38,6 @@ from skyvern.cli.mcp_tools.blocks import skyvern_block_schema
 from skyvern.forge.sdk.api.llm import agents_model as model_telemetry_module
 from skyvern.forge.sdk.api.llm import prompt_cache_envelope as cache_envelope_module
 from skyvern.forge.sdk.api.llm.agents_model import (
-    SkyvernLitellmModel,
     _model_call_telemetry_scope,
     current_model_attempt_telemetry,
     current_model_call_telemetry,
@@ -66,7 +63,6 @@ from skyvern.forge.sdk.ember.enforcement import (
     EmberTotalTimeoutError,
     _prune_input_list,
     estimate_tokens,
-    stable_prefix_anchors,
 )
 from skyvern.forge.sdk.ember.llm_errors import is_retriable_llm_error
 from skyvern.forge.sdk.ember.mcp_adapter import _ember_to_call_tool_result
@@ -78,12 +74,27 @@ from skyvern.forge.sdk.ember.session_factory import (
 )
 from skyvern.forge.sdk.schemas.ember import EmberChatRequest
 from skyvern.schemas.llm import LLMConfig
+from tests.unit._agents_model_fakes import (
+    _AZURE_BASE,
+    _CACHED_PROMPT,
+    _GPT_REASONING,
+    _GPT_TOOL_HISTORY,
+    _RESPONSE_ITERATOR,
+    _USER_BUILD,
+    _ChunkStream,
+    _completion,
+    _drained_then_chunks,
+    _ember_model,
+    _gpt_route_settings,
+    _lookup_number,
+    _responses_completion,
+    _router_hop,
+    _stream_chunks,
+    _tool_round,
+)
 from tests.unit.ember_test_helpers import make_model_input_data
 
 pytestmark = pytest.mark.usefixtures("gpt56_litellm_models")
-
-# Most cases here replay Copilot inputs, so they build the model the way Copilot's resolver does.
-_ember_model = partial(SkyvernLitellmModel, prefix_anchors=stable_prefix_anchors)
 
 
 @pytest.fixture(autouse=True)
@@ -93,112 +104,6 @@ def _clear_pending_operation_slot() -> Iterator[None]:
     token = _turn_operations.set(None)
     yield
     _turn_operations.reset(token)
-
-
-@function_tool
-def _lookup_number(name: str) -> int:
-    return len(name)
-
-
-_GPT_REASONING = {"reasoning_effort": "medium"}
-
-
-class _ChunkStream:
-    def __init__(self, chunks: list[ChatCompletionChunk]) -> None:
-        self._chunks = iter(chunks)
-        self.closed = False
-
-    def __aiter__(self) -> _ChunkStream:
-        return self
-
-    async def __anext__(self) -> ChatCompletionChunk:
-        try:
-            return next(self._chunks)
-        except StopIteration as exc:
-            raise StopAsyncIteration from exc
-
-    async def close(self) -> None:
-        self.closed = True
-
-
-def _completion() -> LiteLLMModelResponse:
-    return LiteLLMModelResponse(
-        id="chatcmpl-test",
-        created=1,
-        model="openai/gpt-5.6",
-        choices=[
-            {
-                "index": 0,
-                "message": {"role": "assistant", "content": "42"},
-                "finish_reason": "stop",
-            }
-        ],
-        usage=Usage(
-            prompt_tokens=100,
-            completion_tokens=7,
-            total_tokens=107,
-            prompt_tokens_details={"cached_tokens": 31, "cache_write_tokens": 47},
-        ),
-    )
-
-
-def _responses_completion(*output: dict[str, Any]) -> ResponsesAPIResponse:
-    return ResponsesAPIResponse(
-        id="resp-test",
-        created_at=1,
-        model="gpt-5.6-sol",
-        object="response",
-        output=list(output)
-        or [
-            {
-                "id": "msg-test",
-                "type": "message",
-                "role": "assistant",
-                "status": "completed",
-                "content": [{"type": "output_text", "text": "42", "annotations": []}],
-            }
-        ],
-        usage={
-            "input_tokens": 100,
-            "output_tokens": 7,
-            "total_tokens": 107,
-            "input_tokens_details": {"cached_tokens": 31, "cache_write_tokens": 47},
-        },
-    )
-
-
-def _stream_chunks() -> list[ChatCompletionChunk]:
-    content = ModelResponseStream(
-        id="chatcmpl-test",
-        created=1,
-        model="openai/gpt-5.6",
-        choices=[],
-    )
-    content.choices = [
-        StreamingChoices(
-            index=0,
-            delta=Delta(role="assistant", content="42"),
-            finish_reason=None,
-            logprobs=None,
-        )
-    ]
-    final = ModelResponseStream(
-        id="chatcmpl-test",
-        created=1,
-        model="openai/gpt-5.6",
-        choices=[],
-        usage=Usage(
-            prompt_tokens=100,
-            completion_tokens=7,
-            total_tokens=107,
-            prompt_tokens_details={"cached_tokens": 31, "cache_write_tokens": 47},
-        ),
-    )
-    return cast(list[ChatCompletionChunk], [content, final])
-
-
-def _request_bytes(kwargs: dict[str, Any]) -> bytes:
-    return json.dumps(kwargs, sort_keys=True, separators=(",", ":"), default=str).encode()
 
 
 async def _get_response(
@@ -216,25 +121,6 @@ async def _get_response(
         handoffs=[],
         tracing=ModelTracing.DISABLED,
     )
-
-
-async def _stream_response(model: LitellmModel) -> tuple[list[Any], list[tuple[int, int | None]]]:
-    events: list[Any] = []
-    telemetry_seen: list[tuple[int, int | None]] = []
-    async for event in model.stream_response(
-        system_instructions="You are concise.",
-        input=[{"role": "user", "content": "Return 42"}],
-        model_settings=ModelSettings(temperature=0, include_usage=True),
-        tools=[],
-        output_schema=None,
-        handoffs=[],
-        tracing=ModelTracing.DISABLED,
-    ):
-        events.append(event)
-        telemetry = current_model_call_telemetry()
-        if telemetry is not None:
-            telemetry_seen.append((telemetry.model_call_index, telemetry.cache_write_tokens))
-    return events, telemetry_seen
 
 
 @pytest.mark.asyncio
@@ -276,23 +162,6 @@ async def test_model_adapter_attaches_exact_tools_for_nonstream_and_stream_reque
 
     assert attached == [[_lookup_number], [_lookup_number]]
     assert streamed
-
-
-@pytest.mark.asyncio
-async def test_nonstream_capture_preserves_request_and_result(monkeypatch: pytest.MonkeyPatch) -> None:
-    requests: list[bytes] = []
-
-    async def fake_acompletion(**kwargs: Any) -> LiteLLMModelResponse:
-        requests.append(_request_bytes(kwargs))
-        return _completion()
-
-    monkeypatch.setattr("litellm.acompletion", fake_acompletion)
-    base_result = await _get_response(LitellmModel(model="openai/gpt-5.6"))
-    adapter_result = await _get_response(_ember_model(model="openai/gpt-5.6", next_model_call_index=lambda: 4))
-
-    assert requests[0] == requests[1]
-    assert adapter_result == base_result
-    assert current_model_call_telemetry() is None
 
 
 @function_tool(strict_mode=False)
@@ -479,32 +348,6 @@ async def test_cacheable_system_instructions_survive_provider_message_copy(
 
 
 @pytest.mark.asyncio
-async def test_stream_capture_preserves_events_order_and_backpressure(monkeypatch: pytest.MonkeyPatch) -> None:
-    requests: list[bytes] = []
-    streams: list[_ChunkStream] = []
-
-    async def fake_acompletion(**kwargs: Any) -> AsyncStream[ChatCompletionChunk]:
-        requests.append(_request_bytes(kwargs))
-        stream = _ChunkStream(_stream_chunks())
-        streams.append(stream)
-        return cast(AsyncStream[ChatCompletionChunk], stream)
-
-    monkeypatch.setattr("litellm.acompletion", fake_acompletion)
-    monkeypatch.setattr("agents.extensions.models.litellm_model.time.time", lambda: 1.0)
-    base_events, _ = await _stream_response(LitellmModel(model="openai/gpt-5.6"))
-    adapter_events, telemetry_seen = await _stream_response(
-        _ember_model(model="openai/gpt-5.6", next_model_call_index=lambda: 9)
-    )
-
-    assert requests[0] == requests[1]
-    assert adapter_events == base_events
-    assert [event.type for event in adapter_events] == [event.type for event in base_events]
-    assert telemetry_seen[-1] == (9, 47)
-    assert streams[1].closed is streams[0].closed is True
-    assert current_model_call_telemetry() is None
-
-
-@pytest.mark.asyncio
 async def test_explicit_responses_stream_captures_raw_cache_write_before_conversion(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -662,22 +505,6 @@ async def test_a_streamed_gpt_turn_keeps_the_providers_encrypted_reasoning(monke
 
 
 @pytest.mark.asyncio
-async def test_missing_usage_is_nonfatal_and_context_resets(monkeypatch: pytest.MonkeyPatch) -> None:
-    response = _completion()
-    response.usage = None
-
-    async def fake_acompletion(**kwargs: Any) -> LiteLLMModelResponse:
-        return response
-
-    monkeypatch.setattr("litellm.acompletion", fake_acompletion)
-
-    result = await _get_response(_ember_model(model="openai/gpt-5.6", next_model_call_index=lambda: 1))
-
-    assert result.output
-    assert current_model_call_telemetry() is None
-
-
-@pytest.mark.asyncio
 async def test_attempt_telemetry_captures_stop_metadata_and_missing_usage(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -764,29 +591,6 @@ async def test_concurrent_attempt_stop_metadata_is_isolated() -> None:
     release.set()
 
     assert sorted(await asyncio.gather(first, second)) == [(11, "stop"), (22, "length")]
-
-
-@pytest.mark.asyncio
-async def test_model_error_resets_context(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def fake_acompletion(**kwargs: Any) -> LiteLLMModelResponse:
-        raise RuntimeError("provider failed")
-
-    monkeypatch.setattr("litellm.acompletion", fake_acompletion)
-
-    with pytest.raises(RuntimeError, match="provider failed"):
-        await _get_response(_ember_model(model="openai/gpt-5.6", next_model_call_index=lambda: 1))
-
-    assert current_model_call_telemetry() is None
-
-
-def test_nested_model_call_scopes_restore_outer_call() -> None:
-    with _model_call_telemetry_scope(1) as outer:
-        assert current_model_call_telemetry() is outer
-        with _model_call_telemetry_scope(2) as inner:
-            assert current_model_call_telemetry() is inner
-        assert current_model_call_telemetry() is outer
-
-    assert current_model_call_telemetry() is None
 
 
 def test_model_call_cost_uses_runtime_litellm_pricing(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1231,36 +1035,6 @@ async def test_concurrent_calls_keep_usage_and_indices_isolated(monkeypatch: pyt
 
     assert sorted(await asyncio.gather(first, second)) == [(11, 100), (22, 100)]
     assert observed == {11: (1, 1), 22: (2, 2)}
-
-
-@pytest.mark.asyncio
-async def test_stream_cancellation_resets_context_without_changing_stream_ownership(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    stream = _ChunkStream([_stream_chunks()[0], _stream_chunks()[0]])
-
-    async def fake_acompletion(**kwargs: Any) -> AsyncStream[ChatCompletionChunk]:
-        return cast(AsyncStream[ChatCompletionChunk], stream)
-
-    monkeypatch.setattr("litellm.acompletion", fake_acompletion)
-    events = _ember_model(
-        model="openai/gpt-5.6",
-        next_model_call_index=lambda: 3,
-    ).stream_response(
-        system_instructions=None,
-        input="hello",
-        model_settings=ModelSettings(include_usage=True),
-        tools=[],
-        output_schema=None,
-        handoffs=[],
-        tracing=ModelTracing.DISABLED,
-    )
-
-    await anext(events)
-    await events.aclose()
-
-    assert current_model_call_telemetry() is None
-    assert stream.closed is True
 
 
 @pytest.mark.parametrize(
@@ -1792,7 +1566,6 @@ async def _sent_messages(
 
 
 _SONNET_ROUTES = ["anthropic/claude-sonnet-5-5", "bedrock/global.anthropic.claude-sonnet-5-5"]
-_CACHED_PROMPT = CacheableSystemInstructions("stable instructions", "\ndynamic timestamp", cache_namespace="wcc_test")
 _FRAME: TResponseInputItem = {
     "role": "user",
     "content": [
@@ -1826,13 +1599,6 @@ def _cache_usage(logs: list[dict[str, Any]]) -> tuple[str, int, int | None]:
         usage["llm.cache.breakpoint_count"],
         usage.get("llm.cache.stable_prefix_chars"),
     )
-
-
-def _tool_round(call_id: str) -> list[TResponseInputItem]:
-    return [
-        {"type": "function_call", "call_id": call_id, "name": "evaluate", "arguments": json.dumps({"code": "x" * 400})},
-        {"type": "function_call_output", "call_id": call_id, "output": json.dumps({"ok": True, "text": "y" * 400})},
-    ]
 
 
 @pytest.mark.asyncio
@@ -2140,33 +1906,6 @@ async def test_gemini_route_leaves_an_unresolved_media_reference_for_the_provide
     assert [set(part) for part in function_response["parts"]] == [{"inline_data"}]
 
 
-_AZURE_BASE = "https://example.openai.azure.com"
-
-
-def _router_hop(model: str, base_url: str | None = None) -> dict[str, Any]:
-    return {
-        "api_key": "sk-hop",
-        "api_version": None,
-        "model_info": {},
-        "vertex_credentials": None,
-        "vertex_location": None,
-        "thinking": None,
-        "service_tier": None,
-        "model": model,
-        "base_url": base_url,
-        "timeout": 30,
-    }
-
-
-def _gpt_route_settings(model_name: str, fallbacks: list[str | dict[str, Any]]) -> ModelSettings:
-    extra_args: dict[str, Any] = {**_GPT_REASONING, "api_version": "2025-04-01-preview"}
-    if "/responses/" in model_name:
-        extra_args["allowed_openai_params"] = ["reasoning_effort", "service_tier"]
-    if fallbacks:
-        extra_args["fallbacks"] = fallbacks
-    return ModelSettings(include_usage=True, extra_args=extra_args)
-
-
 def _keyed_parts(items: list[dict[str, Any]]) -> list[tuple[int, int]]:
     return [
         (item_index, part_index)
@@ -2174,21 +1913,6 @@ def _keyed_parts(items: list[dict[str, Any]]) -> list[tuple[int, int]]:
         for part_index, part in enumerate(item.get(cache_envelope_module.item_parts_key(item)) or [])
         if "prompt_cache_breakpoint" in part
     ]
-
-
-_LIST_OUTPUT_ROUND: list[TResponseInputItem] = [
-    {"type": "function_call", "call_id": "call_1", "name": "evaluate", "arguments": "{}"},
-    {"type": "function_call_output", "call_id": "call_1", "output": [{"type": "input_text", "text": "listed"}]},
-]
-_USER_BUILD: TResponseInputItem = {"role": "user", "content": "Build the workflow"}
-_GPT_TOOL_HISTORY: list[TResponseInputItem] = [
-    _USER_BUILD,
-    *_tool_round("call_0"),
-    *_tool_round("call_2"),
-    *_tool_round("call_3"),
-    *_LIST_OUTPUT_ROUND,
-    *_tool_round("call_4"),
-]
 
 
 @pytest.mark.asyncio
@@ -2448,23 +2172,6 @@ async def test_a_failed_azure_primary_reaches_the_openai_hop_with_its_credential
     assert azure_body["input"] == hop_body["input"]
     (usage,) = (entry for entry in logs if entry.get("log_code") == "model_usage")
     assert usage["gen_ai.provider.name"] == "openai"
-
-
-_RESPONSE_ITERATOR = (
-    "skyvern.forge.sdk.api.llm.agents_model.responses_api_bridge.transformation_handler.get_model_response_iterator"
-)
-
-
-def _drained_then_chunks(
-    streaming_response: AsyncIterator[SimpleNamespace], sync_stream: bool
-) -> AsyncIterator[ChatCompletionChunk]:
-    async def converted_stream() -> AsyncIterator[ChatCompletionChunk]:
-        async for _ in streaming_response:
-            pass
-        for chunk in _stream_chunks():
-            yield chunk
-
-    return converted_stream()
 
 
 @pytest.mark.asyncio

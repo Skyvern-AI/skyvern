@@ -1,3 +1,7 @@
+import { useFeatureFlag } from "@/hooks/useFeatureFlag";
+import { WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG } from "@/util/featureFlags";
+import { usePageSlots } from "@/store/PageSlots";
+import { useWorkflowPermanentId } from "../../../WorkflowPermanentIdContext";
 import { Handle, NodeProps, Position, useReactFlow } from "@xyflow/react";
 import { GearIcon } from "@radix-ui/react-icons";
 import { OPEN_WORKFLOW_SETTINGS_EVENT, type StartNode } from "./types";
@@ -40,6 +44,10 @@ interface StartSettings {
 
 function StartNode({ id, data, parentId }: NodeProps<StartNode>) {
   const workflowSettingsStore = useWorkflowSettingsStore();
+  const updated =
+    useFeatureFlag(WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG) === true;
+  const workflowPermanentId = useWorkflowPermanentId();
+  const { workflowStart: WorkflowStart } = usePageSlots();
   const reactFlowInstance = useReactFlow();
   const [settingsAccordionValue, setSettingsAccordionValue] = useState("");
   const rerender = useRerender({ prefix: "accordion" });
@@ -142,6 +150,9 @@ function StartNode({ id, data, parentId }: NodeProps<StartNode>) {
             <Separator />
             {startReview ? <ReviewStartChanges review={startReview} /> : null}
             <BuildModeOnly renderInReadOnlyComparison={false}>
+              {updated && WorkflowStart && workflowPermanentId ? (
+                <WorkflowStart workflowPermanentId={workflowPermanentId} />
+              ) : null}
               <WorkflowInputsSection editable={data.editable} />
               <Accordion
                 type="single"

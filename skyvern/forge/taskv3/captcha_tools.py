@@ -36,6 +36,7 @@ from skyvern.forge.antibot_evidence import prompt_evidence_str
 from skyvern.forge.sdk.schemas.tasks import Task
 from skyvern.forge.taskv3 import input_dispatch
 from skyvern.forge.taskv3.loop import REF_SELECTOR_RE, ToolResult, ToolSpec, current_tool_call_seq
+from skyvern.forge.taskv3.run_arms import GPT6_MIGRATION_FLAG, INVISIBLE_CAPTCHA_ABSENT_FLAG, run_arm_enabled
 from skyvern.forge.taskv3.tools import PageProvider, _invalid_selector_result, _normalize_selector
 from skyvern.webeye.utils.captcha_solver import (
     _HCAPTCHA_MARKER_SELECTOR,
@@ -46,7 +47,7 @@ from skyvern.webeye.utils.captcha_solver import (
     resolve_captcha_image,
     solve_challenge,
 )
-from skyvern.webeye.utils.challenge_signature import CHALLENGE_VENDOR_FRAME_URL
+from skyvern.webeye.utils.challenge_signature import CHALLENGE_VENDOR_FRAME_URL, is_passive_recaptcha_badge
 from skyvern.webeye.utils.challenge_solve_record import ChallengeSolveRecord
 
 LOG = structlog.get_logger()
@@ -111,6 +112,25 @@ _RECAPTCHA_RESPONSE_LIFETIME = (
     "freshness, consumption, or site acceptance."
 )
 _RECAPTCHA_RESPONSE_PROBE_TIMEOUT_SECONDS = 1.0
+# GPT-6 migration arm only.
+_UNSOLVED_SUBMIT_HINT = (
+    " If no submit on this page has been blocked by a challenge yet, an invisible or idle captcha frame often passes "
+    "on its own: continue the task, and submit only if the goal asks for it; if a submit is then blocked by a visible "
+    "challenge, solve again."
+)
+
+
+def _measured_vendor_frame_on_page(page: Any) -> bool:
+    """Read after the solve, like the solver's frame reading, which leaves passive reCAPTCHA badges out."""
+    try:
+        return any(
+            frame.parent_frame is not None
+            and CHALLENGE_VENDOR_FRAME_URL.search(frame.url or "")
+            and not is_passive_recaptcha_badge(frame.url)
+            for frame in page.frames
+        )
+    except Exception:
+        return False
 
 
 async def _recaptcha_response_present(page: Any) -> bool | None:
@@ -319,6 +339,9 @@ def build_captcha_tools(
                 error_class="solve_raised",
             )
 
+    def _levers_on() -> bool:
+        return run_arm_enabled(GPT6_MIGRATION_FLAG, settings.TASK_V3_GPT6_MIGRATION)
+
     async def _solve_captcha(args: dict[str, Any]) -> ToolResult:
         nonlocal failed_attempts
         image_selector = args.get("image_selector") if reads_images else None
@@ -399,6 +422,17 @@ def build_captcha_tools(
             if outcome.acted:
                 failed_attempts += 1
             unsolved = outcome.facts("solve_captcha") + recorded
+            # Not after a solver acted on a vendor's frame, clicked a checkbox in the page or ran a vendor handler: a
+            # visible challenge that failed is not passed by submitting.
+            if _levers_on() and (
+                not outcome.acted
+                or (
+                    vendor_frame_present is False
+                    and not outcome.page_checkbox_clicked
+                    and outcome.handler_vendor is None
+                )
+            ):
+                unsolved += _UNSOLVED_SUBMIT_HINT
             # Three literal returns rather than one with a computed class: the error-class census reads literals.
             if outcome.status is ChallengeStatus.UNSUPPORTED:
                 return ToolResult.error(unsolved, error_class="challenge_unsupported")
@@ -422,8 +456,31 @@ def build_captcha_tools(
         )
         # No solver arm ran, so neither of these cheap structural no-ops counts toward the failure cap.
         if outcome.check_incomplete:
+            # The solver read no rendered vendor frame and measured them all, so it can say none is on screen. That is
+            # a measurement next to the unfinished look, not a verdict that no challenge exists.
+            offscreen = ""
+            if (
+                _measured_vendor_frame_on_page(page)
+                and outcome.frames is not None
+                and not outcome.frames.rendered
+                and not outcome.frames.unmeasured
+            ):
+                # Logged on both arms so the A/B compares the same calls.
+                reported = run_arm_enabled(INVISIBLE_CAPTCHA_ABSENT_FLAG, settings.TASK_V3_INVISIBLE_CAPTCHA_ABSENT)
+                LOG.info(
+                    "taskv3 captcha vendor frames off screen", reported=reported, tool_call_seq=current_tool_call_seq()
+                )
+                if reported:
+                    offscreen = (
+                        " The page has frames whose address names a captcha vendor; none of them is shown on screen "
+                        "larger than a placeholder."
+                    )
             return ToolResult.ok(
-                outcome.facts("solve_captcha") + " Re-observe before calling solve_captcha again." + image_hint,
+                outcome.facts("solve_captcha")
+                + offscreen
+                + " Re-observe before calling solve_captcha again."
+                + image_hint
+                + (_UNSOLVED_SUBMIT_HINT if _levers_on() else ""),
                 ok_class="check_incomplete",
             )
         # Absent: no challenge is presented, including a widget the page loaded but never showed.

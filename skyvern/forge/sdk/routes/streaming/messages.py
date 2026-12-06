@@ -7,16 +7,21 @@ import asyncio
 import structlog
 from fastapi import WebSocket
 
+from skyvern.config import settings
 from skyvern.forge import app
 from skyvern.forge.sdk.routes.routers import base_router, legacy_base_router
 from skyvern.forge.sdk.routes.streaming.auth import auth
-from skyvern.forge.sdk.routes.streaming.cdp_input import _reauthorize_stream_periodically
+from skyvern.forge.sdk.routes.streaming.cdp_input import (
+    _reauthorize_stream_periodically,
+    _stream_reauthorization_applies,
+)
 from skyvern.forge.sdk.routes.streaming.channels.message import (
     Loops,
     MessageChannel,
     get_message_channel_for_browser_session,
     get_message_channel_for_workflow_run,
 )
+from skyvern.forge.sdk.routes.streaming.screenshot import _run_screencast_with_reauthorization
 from skyvern.forge.sdk.services.request_principal import get_request_principal
 from skyvern.forge.sdk.utils.aio import collect
 
@@ -121,24 +126,32 @@ async def messages(
     reauthorization_task: asyncio.Task[None] | None = None
 
     try:
-        if scoped and await app.AGENT_FUNCTION.browser_session_stream_reauthorization_required(
-            principal, organization_id
-        ):
+        if await _stream_reauthorization_applies(principal, organization_id):
+            last_session = message_channel.browser_session
 
             async def reauthorize() -> bool:
+                nonlocal last_session
                 if workflow_run_id and not await app.AGENT_FUNCTION.reauthorize_workflow_run_stream(
-                    principal, organization_id, workflow_run_id, "stream.connect", folder_action="workflow_run.execute"
+                    principal,
+                    organization_id,
+                    workflow_run_id,
+                    "browser_session.connect",
+                    folder_action="workflow_run.execute",
+                    check_membership=True,
                 ):
                     return False
-                session = message_channel.browser_session
-                if session is None:
+                # A verify loop can clear the channel's session; members stay checked against the last one it held.
+                if scoped or message_channel.browser_session is not None:
+                    last_session = message_channel.browser_session
+                if last_session is None:
                     return False
                 return await app.AGENT_FUNCTION.reauthorize_browser_session_stream(
                     principal,
                     organization_id,
-                    session.persistent_browser_session_id,
-                    action="stream.connect",
+                    last_session.persistent_browser_session_id,
+                    action="browser_session.connect",
                     folder_action="workflow_run.execute",
+                    check_membership=True,
                 )
 
             reauthorization_task = asyncio.create_task(
@@ -146,6 +159,7 @@ async def messages(
                     websocket,
                     reauthorize,
                     {"browser_session_id": browser_session_id or "", "workflow_run_id": workflow_run_id or ""},
+                    interval=settings.MESSAGE_SCREENSHOT_STREAM_RECHECK_SECONDS,
                 )
             )
         LOG.debug(
@@ -156,10 +170,12 @@ async def messages(
         )
         if reauthorization_task is None:
             await collect(loops)
-        else:
+        elif scoped:
             done, _ = await asyncio.wait([*loops, reauthorization_task], return_when=asyncio.FIRST_COMPLETED)
             for task in done:
                 task.result()
+        else:
+            await _run_screencast_with_reauthorization(collect(loops), reauthorization_task)
     except Exception:
         LOG.exception(
             "An exception occurred in the message loop function(s).",
@@ -168,7 +184,7 @@ async def messages(
             organization_id=organization_id,
         )
     finally:
-        if scoped:
+        if scoped or reauthorization_task is not None:
             if reauthorization_task is not None:
                 reauthorization_task.cancel()
             for loop in loops:

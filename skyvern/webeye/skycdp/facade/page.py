@@ -67,6 +67,7 @@ class Frame:
     def __init__(self, page: Page, frame_id: str, *, parent: Frame | None = None, url: str = "") -> None:
         self.page = page
         self.frame_id = frame_id
+        self.loader_id: str | None = None
         self._parent = parent
         self._parent_frame_id = parent.frame_id if parent is not None else None
         self._url = url
@@ -513,6 +514,7 @@ class Page:
             self._frames[frame_id] = frame
         self._link_frame_parent(frame, parent_id)
         frame._url = raw.get("url", "")
+        frame.loader_id = raw.get("loaderId")
         frame._name = raw.get("name", "")
         if parent_id is None:
             self._main_frame_id = frame_id

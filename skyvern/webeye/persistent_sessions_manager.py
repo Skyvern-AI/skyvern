@@ -390,8 +390,9 @@ class PersistentSessionsManager(Protocol):
         browser_session_id: str,
         *,
         reason: BrowserSessionCloseReason = BrowserSessionCloseReason.user_requested,
+        wait_for_close_ack: bool = False,
     ) -> None:
-        """Close a specific browser session; ``reason`` is recorded on its row, and an abort lands it on failed."""
+        """Close a session; optionally wait until its public close acknowledgment is safe."""
         ...
 
     async def close_all_sessions(self, organization_id: str) -> None:

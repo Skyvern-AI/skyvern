@@ -266,12 +266,17 @@ async def search_recent_otp_messages(
                 continue
             if message_id in excluded_ids:
                 continue
-            message = await _get_json(
-                client_,
-                f"{GMAIL_API_BASE}/users/me/messages/{quote(message_id, safe='')}",
-                access_token=access_token,
-                params={"format": "full"},
-            )
+            try:
+                message = await _get_json(
+                    client_,
+                    f"{GMAIL_API_BASE}/users/me/messages/{quote(message_id, safe='')}",
+                    access_token=access_token,
+                    params={"format": "full"},
+                )
+            except GmailAPIError as exc:
+                if exc.code != "message_too_large":
+                    raise
+                continue
             internal_date = _internal_date(message)
             if not internal_date:
                 LOG.debug("Skipping Gmail OTP candidate without internalDate", message_id=message_id)

@@ -420,6 +420,7 @@ async def test_create_workflow_run_non_force_path_single_create_no_update(monkey
         created_by=None,
         requested_by=None,
         workflow_definition_sha256=workflow_definition_sha256(workflow.workflow_definition),
+        authority_workflow=workflow,
         browser_settings=None,
     )
     update_workflow_run.assert_not_awaited()

@@ -9,7 +9,6 @@ from weakref import ReferenceType, ref
 import structlog
 from playwright.async_api import CDPSession, Frame, Page
 
-from skyvern.forge import app
 from skyvern.webeye.action_deadline import cancellable_driver_call, raise_if_cancelled
 from skyvern.webeye.browser_engine import BrowserEngineSelection
 from skyvern.webeye.browser_object_predicates import is_page_like
@@ -183,10 +182,8 @@ async def read_html(target: Page | Frame, selection: BrowserEngineSelection | No
     browser = context.browser
     if browser is None or browser.browser_type.name != "chromium":
         return await page.content()
-    enabled = await app.AGENT_FUNCTION.html_content_bounded_transport_enabled()
-    require_current()
     raise_if_cancelled()
-    source = await _read_sized_content(page) if enabled else await page.content()
+    source = await _read_sized_content(page)
     require_current()
     raise_if_cancelled()
     return source

@@ -10,9 +10,12 @@ export const GOOGLE_SHEETS_REQUIRED_SCOPES = [
   "https://www.googleapis.com/auth/drive.metadata.readonly",
 ] as const;
 
-export const GOOGLE_GMAIL_REQUIRED_SCOPES = [
-  "https://www.googleapis.com/auth/gmail.readonly",
-] as const;
+export const GOOGLE_GMAIL_READ_SCOPE =
+  "https://www.googleapis.com/auth/gmail.readonly";
+export const GOOGLE_GMAIL_MODIFY_SCOPE =
+  "https://www.googleapis.com/auth/gmail.modify";
+export const GOOGLE_GMAIL_FULL_SCOPE = "https://mail.google.com/";
+export const GOOGLE_GMAIL_REQUIRED_SCOPES = [GOOGLE_GMAIL_READ_SCOPE] as const;
 
 export const GOOGLE_GMAIL_SEND_REQUIRED_SCOPES = [
   "https://www.googleapis.com/auth/gmail.send",
@@ -61,7 +64,25 @@ export function grantsDriveSteps(scopes: readonly string[]): boolean {
 export const GOOGLE_REQUIRED_SCOPE_RULES: ReadonlyMap<
   string,
   (scopes: readonly string[]) => boolean
-> = new Map([[GOOGLE_DRIVE_FILE_SCOPE, grantsDriveSteps]]);
+> = new Map([
+  [GOOGLE_DRIVE_FILE_SCOPE, grantsDriveSteps],
+  [
+    GOOGLE_GMAIL_READ_SCOPE,
+    (scopes) =>
+      [
+        GOOGLE_GMAIL_READ_SCOPE,
+        GOOGLE_GMAIL_MODIFY_SCOPE,
+        GOOGLE_GMAIL_FULL_SCOPE,
+      ].some((scope) => scopes.includes(scope)),
+  ],
+  [
+    GOOGLE_GMAIL_MODIFY_SCOPE,
+    (scopes) =>
+      [GOOGLE_GMAIL_MODIFY_SCOPE, GOOGLE_GMAIL_FULL_SCOPE].some((scope) =>
+        scopes.includes(scope),
+      ),
+  ],
+]);
 
 export type GmailScopeProfile = "gmail" | "gmail_send" | "gmail_read_send";
 

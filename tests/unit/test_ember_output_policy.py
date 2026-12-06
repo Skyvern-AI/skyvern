@@ -1603,7 +1603,7 @@ def test_output_schema_ask_with_secret_leak_keeps_only_the_safety_block() -> Non
 _FINDING = "finding"
 
 # Enumerated by hand on purpose: deriving it from the enum would auto-classify a new refusal
-# source and defeat the ratchet. See architecture/output-policy-disposition.md.
+# source and defeat the ratchet.
 _AUTHORING_SEAM_REFUSAL_SOURCES: dict[str, str] = {
     "code_safety": CODE_SAFETY_BLOCK_ID,
     "credential_scout": CREDENTIAL_SCOUT_BLOCK_ID,

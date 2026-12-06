@@ -117,6 +117,7 @@ class TurnOutcome(BaseModel):
     # interrupted row this way; False only reaches a client from a backend that still replaced rows.
     interrupted_row_final: bool = False
     idempotency_digest: str | None = None
+    check_back_arm_id: str | None = None
     connected_account_choices: list[ConnectedAccountChoice] | None = None
     # The stored proposal a Test end-to-end turn left when it offered these choices. A pick refuses if this token
     # changed and becomes a plain turn if a run was bound since.

@@ -35,7 +35,6 @@ type WebhookReplayResult = {
   headers: Record<string, string>;
   status_code: number | null;
   latency_ms: number | null;
-  response_body: string | null;
   error: string | null;
 };
 
@@ -285,18 +284,6 @@ export function WebhookReplayDialog({
               {replayResult.error && (
                 <div className="rounded-md border border-destructive/40 bg-destructive/10 p-2 text-sm text-destructive">
                   {replayResult.error}
-                </div>
-              )}
-              {replayResult.response_body && (
-                <div className="space-y-2 rounded-md border border-slate-200/80 p-2">
-                  <Label>Response Body</Label>
-                  <CodeEditor
-                    language="json"
-                    value={replayResult.response_body}
-                    readOnly
-                    minHeight="140px"
-                    maxHeight="220px"
-                  />
                 </div>
               )}
             </div>

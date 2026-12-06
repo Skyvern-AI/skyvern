@@ -355,7 +355,7 @@ WORKFLOW_KNOWLEDGE_TOPIC_HEADERS: dict[str, str] = {
     "navigation_block": "** NAVIGATION BLOCK (navigation) **",
     "url_block": "** URL BLOCK (goto_url) **",
     "action_block": "** ACTION BLOCK (action) **",
-    "task_block_task_not_available_in_ember": "** TASK BLOCK (task) — NOT AVAILABLE IN WORKFLOW COPILOT **",
+    "task_block_task_not_available_in_ember": "** TASK BLOCK (task) — NOT AVAILABLE IN EMBER **",
     "task_v2_block_task_v2_deprecated": "** TASK V2 BLOCK (task_v2) — DEPRECATED **",
     "for_loop_block": "** FOR LOOP BLOCK (for_loop) **",
     "while_loop_block": "** WHILE LOOP BLOCK (while_loop) **",

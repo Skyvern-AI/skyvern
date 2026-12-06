@@ -37,9 +37,23 @@ class ComputerSurface(Protocol):
     async def left_mouse(self, x: int | None, y: int | None, direction: Literal["down", "up"]) -> None: ...
 
 
+class ComputerSurfaceError(Exception):
+    """A surface refused one call. `code` says why; `stops_run` means the run must send the surface nothing more."""
+
+    def __init__(self, code: str, *, stops_run: bool = False) -> None:
+        self.code = code
+        self.stops_run = stops_run
+        super().__init__(code)
+
+
 class ComputerSurfaceEngineRefused(SkyvernException):
     def __init__(self, engine: str) -> None:
         super().__init__(f"A run bound to a computer surface needs a computer-use engine, not {engine}.")
+
+
+class HeldKeysNotSupported(SkyvernException):
+    def __init__(self, keys: str) -> None:
+        super().__init__(f"Holding {keys} during a click is not supported on this screen. Nothing was clicked.")
 
 
 class ComputerUseTargetRequired(SkyvernException):

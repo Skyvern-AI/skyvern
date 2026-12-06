@@ -132,7 +132,16 @@ class ReachMaxStepsError(SkyvernDefinedError):
 
 class ReachMaxRetriesError(SkyvernDefinedError):
     error_code: str = "REACH_MAX_RETRIES"
-    reasoning: str = "The agent has reached the maximum number of retries. It might be an issue with the agent. Please reach out to the Skyvern team for support."
+    reasoning: str = "Skyvern stopped after reaching the retry limit. Review the last failed action before retrying."
+
+
+TARGET_SITE_ERROR_CODE = "TARGET_SITE_ERROR"
+TARGET_SITE_ERROR_TITLE = "The website encountered an error."
+TARGET_SITE_ERROR_NEXT_STEP = "Check whether the website is responding before retrying."
+
+
+class TargetSiteError(SkyvernDefinedError):
+    error_code: str = TARGET_SITE_ERROR_CODE
 
 
 class GetTOTPVerificationCodeError(SkyvernDefinedError):

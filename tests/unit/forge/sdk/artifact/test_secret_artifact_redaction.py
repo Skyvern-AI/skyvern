@@ -2,12 +2,15 @@ import base64
 import gc
 import io
 import json
+import multiprocessing
 import random
 import time
 import tracemalloc
 import zipfile
 from collections.abc import Callable
+from concurrent.futures import ProcessPoolExecutor
 from datetime import UTC, datetime
+from itertools import repeat
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -449,6 +452,153 @@ _CREDENTIAL_SHAPE_ROWS = (
     ("password_with_parentheses", "password: x(Y)z12345", "password: <R>"),
     ("cli_password_with_a_comma", "--password=P@s,sw0rdXY", "--password=<R>"),
     ("password_with_an_ampersand_inside", "password: Tr0ub4dor&3xyz", "password: <R>"),
+    # Only a tag's `>` or `/>` stops an unquoted value; a field separator does not, so a second copy of the password
+    # under another name is masked with the first.
+    ("form_body_password_masks_the_next_fields", "password=Secret123&remember=1&csrf=abc", "password=<R>"),
+    *(
+        (f"repeated_or_second_password_masked_{index}", text, text[: text.index("=", text.index("ass")) + 1] + "<R>")
+        for index, text in enumerate(
+            f"{key}={value}{separator}{name}={second}"
+            for key, value, second in (
+                ("password", "Secret12", "Secret12"),
+                ("password1", "Password1", "Password1"),
+                ("password", "OldPass12", "NewPass34"),
+            )
+            for separator in ("&", ";", ",", "&amp;")
+            for name in ("cpassword", "passconf", "confirm", "repassword", "newpass", "pw2", "verify", "remember")
+        )
+    ),
+    ("reset_line_masks_the_confirmation", "POST /reset password=Secret12&confirm=Secret12", "POST /reset password=<R>"),
+    (
+        "json_post_data_masks_the_confirmation",
+        '{"postData":"password=Secret12&repassword=Secret12"}',
+        '{"postData":"password=<R>"}',
+    ),
+    ("password_equal_to_its_field_name_is_masked", "form: password1=Password1&remember=1", "form: password1=<R>"),
+    ("short_key_password_equal_to_its_field_name", "pwd123=Pwd123&x=1", "pwd123=<R>"),
+    (
+        "html_attribute_password_keeps_the_tag_end",
+        "<td data-password=Secret12>Account</td>",
+        "<td data-password=<R>>Account</td>",
+    ),
+    (
+        "self_closing_tag_password_keeps_the_slash",
+        "<input data-password=Secret12/>",
+        "<input data-password=<R>/>",
+    ),
+    # A cut value that would read as a call or an index, or fall under 6 characters once a trailing `;` or `,` is
+    # dropped, is masked to the end of the run; so is a value after a `<` that is not a tag.
+    *(
+        (f"cut_value_masked_whole_{index}", text, text[: text.index("=") + 1] + "<R>")
+        for index, text in enumerate(
+            (
+                "password=Summer(2024)&remember=1",
+                "password=Winter(24);path=/;HttpOnly",
+                "password=Qw3rt;&remember=1",
+                "DB_PASSWORD=Pa55w0rd[1]&next=/",
+                "a<b DB_PASSWORD=Secret1>Tail99",
+                "psql <seed.sql DB_PASSWORD=Secret1>Tail99",
+            )
+        )
+    ),
+    (
+        "html_call_shaped_password_is_masked_whole",
+        "<td data-password=Summer(2024)>Account</td>",
+        "<td data-password=<R></td>",
+    ),
+    ("cookie_line_password_masks_the_attributes", "password=Secret123;path=/;HttpOnly", "password=<R>"),
+    (
+        "tag_password_equal_to_its_field_name_keeps_the_tag_end",
+        "<input password1=Password1>Next",
+        "<input password1=<R>>Next",
+    ),
+    (
+        "tag_password_repeated_after_the_tag_is_masked_whole",
+        "<input data-password=Secret12>Secret12",
+        "<input data-password=<R>",
+    ),
+    (
+        "tag_after_an_escaped_newline_keeps_the_tag_end",
+        '{"html": "<form>\\n<input data-password=Secret12>Account\\n</form>"}',
+        '{"html": "<form>\\n<input data-password=<R>>Account\\n</form>"}',
+    ),
+    ("short_password_before_a_field_is_masked_whole", "DB_PASSWORD=Qz9&k=7xPw", "DB_PASSWORD=<R>"),
+    ("encoded_separators_inside_a_value_are_not_stops", "password=Secret123%26api_key%3Dabc123abc123", "password=<R>"),
+    ("encoded_bearer_query_value", "?authorization=Bearer%20Zx9Qw8Er7Ty6Ab12Cd34%3D%3D&v=1", "?authorization=<R>&v=1"),
+    (
+        "encoded_digest_value",
+        "Authorization=Digest%20username%3D%22bob%22%2C%20response%3D" + "6629fae4" * 4,
+        "Authorization=<R>",
+    ),
+    ("encoded_bearer_token_value", "access_token=Bearer%20Zx9Qw8Er7Ty6Ab12Cd34%3D", "access_token=<R>"),
+    ("encoded_sas_token_value", "?sasToken=sv%3D2022-11-02%26ss%3Db%26sig%3DZx9Qw8Er7Ty6Ab12Cd34", "?sasToken=<R>"),
+    (
+        "encoded_session_token_value",
+        "session_token=st%3D1700000000%2Cexp%3D1700003600%2Chmac%3D" + "6629fae4" * 4,
+        "session_token=<R>",
+    ),
+    ("digit_password_before_a_field_is_masked_to_the_end", "password=12345678&city=Springfield", "password=<R>"),
+    ("letter_password_before_a_field_is_masked_to_the_end", "password=abcdefgh&zip=12345", "password=<R>"),
+    # A value holding `\/` is decoded and read whole.
+    ("password_with_an_escaped_slash", '{"cmd": "DB_PASSWORD=ab12\\/cd34xy run"}', '{"cmd": "DB_PASSWORD=<R> run"}'),
+    ("encoded_separator_value_with_an_escaped_slash", "password%3Dab12\\/cd34xy", "password%3D<R>"),
+    ("entity_arrow_value_with_an_escaped_slash", "password =&gt; ab12\\/cd34xy", "password =&gt; <R>"),
+    (
+        "value_starting_with_an_escaped_slash_after_a_colon",
+        '{"log":"api_key:\\/Qw8Er7Ty6Ab12"}',
+        '{"log":"api_key:<R>"}',
+    ),
+    (
+        "bearer_token_with_an_escaped_slash",
+        '{"log": "Authorization: Bearer abc\\/def123456"}',
+        '{"log": "Authorization: Bearer <R>"}',
+    ),
+    # Text whose only escape is `\/` is decoded and read again, whatever detector the value needs.
+    *(
+        (
+            f"{scheme.lower()}_header_with_an_escaped_slash",
+            f'{{"h":"Authorization: {scheme} {token}"}}',
+            f'{{"h":"Authorization: {scheme} <R>"}}',
+        )
+        for scheme, token in (
+            ("SSWS", "Qm4Lp7Ra2Tn8Vb3Kd\\/Hs6Wc1Jf5Gy0Ue9Zx"),
+            ("ApiKey", "Qm4Lp7Ra2Tn8Vb3Kd\\/Hs6Wc1Jf5Gy0Ue9Zx"),
+            ("Negotiate", "Qm4\\/Hs6Wc1Jf5Gy0Ue9Zx"),
+        )
+    ),
+    (
+        "sigv4_header_with_escaped_slashes",
+        '{"h":"Authorization: AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE\\/20261130\\/us-east-1\\/s3\\/aws4_request, '
+        "SignedHeaders=host;x-amz-date, Signature=" + "6629fae4" * 8 + '"}',
+        '{"h":"Authorization: <R> <R>"}',
+    ),
+    (
+        "postgres_url_with_escaped_slashes",
+        '{"dsn":"postgres:\\/\\/app:Pw#9xk2Lq@db.invalid"}',
+        '{"dsn":"postgres://app:<R>@db.invalid"}',
+    ),
+    (
+        "redis_url_with_escaped_slashes",
+        '{"dsn":"redis:\\/\\/:Pw?9xk2Lq@cache.invalid"}',
+        '{"dsn":"redis://:<R>@cache.invalid"}',
+    ),
+    ("tab_separated_password_with_an_escaped_slash", '{"log":"password:\tab12\\/cd34xy"}', '{"log":"password:\t<R>"}'),
+    (
+        "password_with_a_bracket_and_an_escaped_slash",
+        '{"log":"DB_PASSWORD=ab>cd\\/ef1234"}',
+        '{"log":"DB_PASSWORD=<R>"}',
+    ),
+    (
+        "password_with_a_colon_before_an_escaped_slash",
+        '{"log":"password=scheme:\\/HighlySecret123"}',
+        '{"log":"password=<R>"}',
+    ),
+    (
+        "truncated_private_key_with_an_escaped_slash",
+        '{"k":"-----BEGIN '
+        + 'PRIVATE KEY-----\\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\\/KcwggSjAgEAAoIBAQC7Qm4Lp7Ra2Tn8Vb\\n"}',
+        '{"k":"<R>\\n"}',
+    ),
     (
         "userinfo_url_with_escaped_slashes",
         'INFO body={"u": "https:\\/\\/bob:Zq9xWv7Lm@db.example\\/x"}',
@@ -602,6 +752,7 @@ def artifact_redaction_setup(
             workflow_run_id="wr_redact",
             mask_secrets=True,
             secrets={"password": "secret-value", PLACEHOLDER_ID: "placeholder-value"},
+            redacted_values=frozenset({"Jordan Avery", "5550100123", "1984-06-09", "Ruby Muted Tooltip"}),
         ),
     )
     skyvern_context.reset()
@@ -821,6 +972,25 @@ def artifact_redaction_setup(
             None,
             id="deep_text_beside_duplicate_key",
         ),
+        # Values of inputs marked redacted match loosely, with Mask Secrets on or off. A known element's name and
+        # its attribute names are kept, so the stored page still parses; a word after "<" elsewhere is not.
+        pytest.param(
+            ArtifactType.HTML_SCRAPE,
+            b"<p>Avery, JORDAN</p><a href='tel:+15550100123'>(555) 010-0123</a><i>June 9, 1984</i><b>Averyville</b>"
+            b'<ruby muted="1" muted title="Muted">x</ruby><!-- <li Ruby muted="Ruby" --><jordan muted>'
+            b'<x-tip muted role="tooltip" title="tooltip">555&nbsp;010&nbsp;0123</x-tip>',
+            f"<p>{_R}, {_R}</p><a href='tel:+{_R}'>{_R}</a><i>{_R}</i><b>Averyville</b>"
+            f'<ruby muted="1" muted title="{_R}">x</ruby><!-- <li {_R} muted="{_R}" --><{_R} {_R}>'
+            f'<x-tip muted role="tooltip" title="{_R}">{_R}</x-tip>'.encode(),
+            id="redacted_input_values_in_html",
+        ),
+        # A key that holds a value is replaced too, and a number is replaced only when it is the whole value.
+        pytest.param(
+            ArtifactType.LLM_REQUEST,
+            json.dumps({"Jordan Avery": "born 6/9/84", "phone": 5550100123, "count": 55501001234}).encode(),
+            json.dumps({_R: f"born {_R}", "phone": _R, "count": 55501001234}).encode(),
+            id="redacted_input_values_in_json",
+        ),
         # On Python 3.11 only a depth near 800 reaches the token-pass guard; the 2,000-level row covers 3.12 and later.
         pytest.param(
             ArtifactType.LLM_REQUEST,
@@ -970,8 +1140,8 @@ _MEMORY_SHAPES = (
     "&quot;" + "&amp;" * 64,
     '\\"' + "\\u0041" * 64,
 )
-_MEMORY_GROUPS = 4
-_MEMORY_CHECKS = [f"memory_{mode}_{group}" for mode in ("text", "json") for group in range(_MEMORY_GROUPS)]
+_MEMORY_GROUPS = {"text": 4, "json": 8}
+_MEMORY_CHECKS = [f"memory_{mode}_{group}" for mode, groups in _MEMORY_GROUPS.items() for group in range(groups)]
 # The slowest shapes to scan in JSON mode, each with its slowest line end.
 _SLOWEST_JSON_SHAPES = (('Cookie: a="', "\r"), ('api_key="', "\n"), (':Cookie: a=b; \\\\\\"', "\n"))
 # Escapes that decode layer after layer: backslashes with one escaped quote, and escape kinds in turn.
@@ -1008,6 +1178,21 @@ def _assert_scan_grows_linearly(unit: str, small_size: int, *, json_document: bo
         large = _scan_seconds(large_data, json_document=json_document, repeats=3)
     # Four times the input takes about four times as long; a quadratic scan takes sixteen.
     assert large < max(8 * small, 0.02), (unit, json_document)
+
+
+def _traced_scan_peak(unit: str, mode: str) -> tuple[int, int, int]:
+    # Runs only in a spawned pool process, so the raised budget reaches no other test; tracing allocations slows the
+    # scan several times over.
+    raw_secret_redaction.SCAN_BUDGET_SECONDS_PER_MB = 120.0
+    body = unit * ((1 << 20) // len(unit))
+    data = (json.dumps({"v": body}) if mode == "json" else body).encode()
+    tracemalloc.start()
+    try:
+        stored = redact_credential_shapes_from_bytes(data, json_document=mode == "json")
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    return peak, len(data), len(stored)
 
 
 @pytest.mark.parametrize("check", [*_LINEAR_CHECKS, "budget_256kb", *_MEMORY_CHECKS, "json_structure", "canary_recall"])
@@ -1047,21 +1232,14 @@ def test_credential_shape_scan_is_linear_reads_every_canary_and_keeps_json_strin
     if check.startswith("memory"):
         _, mode, group = check.split("_")
         shapes = (*[_shape_unit(shape, "\n") for shape in _SCAN_TRIGGER_SHAPES], *_MEMORY_SHAPES)
-        with monkeypatch.context() as patch:
-            # Tracing allocations slows the scan several times over.
-            patch.setattr(raw_secret_redaction, "SCAN_BUDGET_SECONDS_PER_MB", 120.0)
-            for unit in shapes[int(group) :: _MEMORY_GROUPS]:
-                body = unit * ((1 << 20) // len(unit))
-                data = (json.dumps({"v": body}) if mode == "json" else body).encode()
-                tracemalloc.start()
-                try:
-                    stored = redact_credential_shapes_from_bytes(data, json_document=mode == "json")
-                    peak = tracemalloc.get_traced_memory()[1]
-                finally:
-                    tracemalloc.stop()
+        units = shapes[int(group) :: _MEMORY_GROUPS[mode]]
+        # Two processes trace one unit each at a time, so a 2-vCPU CI shard keeps both CPUs busy; spawned, not forked,
+        # because the pytest process runs threads.
+        with ProcessPoolExecutor(2, mp_context=multiprocessing.get_context("spawn")) as pool:
+            for unit, (peak, data_size, stored_size) in zip(units, pool.map(_traced_scan_peak, units, repeat(mode))):
                 # The text, its decoded copy and the stored copy, never an entry per escape, line or span; a placeholder
                 # may be longer than the value it replaces, so the bound follows the larger text.
-                assert peak < 4.5 * max(len(data), len(stored)), (unit, mode, peak / len(data))
+                assert peak < 4.5 * max(data_size, stored_size), (unit, mode, peak / data_size)
         return
     if check == "canary_recall":
         for snippet in _CANARY_SNIPPETS:
@@ -1254,6 +1432,7 @@ async def test_create_artifact_redacts_using_artifact_workflow_run_id_without_co
         ),
         (ArtifactType.HTML_SCRAPE, _CREDENTIALS_PAGE.encode(), "ENABLE_ARTIFACT_CREDENTIAL_SHAPE_SCRUB"),
     ],
+    ids=["binary_screenshot", "script_file", "secret_redaction_switched_off", "credential_shape_scrub_switched_off"],
 )
 async def test_create_artifact_leaves_data_unchanged_for_binary_types_and_disabled_switches(
     artifact_redaction_setup: _FakeStorage,

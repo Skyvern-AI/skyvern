@@ -44,7 +44,13 @@ class BrowserCleanupResult:
 class BrowserManager(Protocol):
     pages: dict[str, BrowserState]
 
-    async def get_or_create_for_task(self, task: Task, browser_session_id: str | None = None) -> BrowserState: ...
+    async def get_or_create_for_task(
+        self,
+        task: Task,
+        browser_session_id: str | None = None,
+        *,
+        before_navigation: Callable[[BrowserState], None] | None = None,
+    ) -> BrowserState: ...
 
     async def get_or_create_for_workflow_run(
         self,

@@ -1,8 +1,8 @@
 import asyncio
 import hashlib
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Literal
 from urllib.parse import quote, unquote
@@ -11,7 +11,12 @@ import structlog
 from fastapi import HTTPException
 
 from skyvern.forge import app
-from skyvern.forge.request_logging import get_request_principal_state, set_request_principal
+from skyvern.forge.request_logging import (
+    AuthFailureReason,
+    get_request_principal_state,
+    set_request_auth_failure_reason,
+    set_request_principal,
+)
 from skyvern.forge.sdk.schemas.organizations import OrganizationAuthTokenType
 
 LOG = structlog.get_logger()
@@ -91,6 +96,8 @@ class RequestPrincipal:
     api_key_scopes: frozenset[str] = frozenset()
     api_key_folder_grants: frozenset[str] = frozenset()
     api_key_reach: Literal["organization", "folders"] | None = None
+    # Rebuilt from stored ids for work nobody is present for, such as a run group check-back's turn.
+    unattended: bool = False
 
 
 _SCOPED_API_KEY_ACTOR_PREFIX = "scoped_api_key:"
@@ -152,6 +159,21 @@ def get_request_principal() -> RequestPrincipal | None:
     return resolved[1] if resolved else None
 
 
+def bind_rebuilt_principal(principal: RequestPrincipal) -> None:
+    """Bind a principal rebuilt from stored ids for work no request carries, marked unattended."""
+    _request_principal.set(
+        (
+            (principal.organization_id, None, None, None),
+            replace(principal, unattended=True),
+            BearerIdentityStatus.verified,
+        )
+    )
+
+
+def is_interactive_human(principal: RequestPrincipal | None) -> bool:
+    return principal is not None and principal.auth_kind in INTERACTIVE_HUMAN_AUTH_KINDS and not principal.unattended
+
+
 def human_user_id(principal: RequestPrincipal | None, organization_id: str) -> str | None:
     """The person behind the request (a bearer user, or the member a member-bound key acts as); None for organization
     API keys, which act for the whole organization."""
@@ -171,6 +193,13 @@ def human_user_id(principal: RequestPrincipal | None, organization_id: str) -> s
     ):
         return None
     return principal.user_id
+
+
+# API keys, staff impersonation and non-interactive callers never count as an account's owner.
+def interactive_human_user_id(principal: RequestPrincipal | None, organization_id: str) -> str | None:
+    if principal is None or principal.impersonator_user_id is not None or not is_interactive_human(principal):
+        return None
+    return human_user_id(principal, organization_id)
 
 
 def reject_non_admin_api_key_secret_access(principal: RequestPrincipal | None) -> None:
@@ -195,40 +224,59 @@ async def resolve_api_key_profile_identity(organization_id: str, token_id: str) 
         profile = await app.AGENT_FUNCTION.resolve_api_key_profile(organization_id, token_id)
     except Exception:
         LOG.warning("Failed to resolve API key profile", exc_info=True)
+        set_request_auth_failure_reason(AuthFailureReason.invalid)
         raise HTTPException(status_code=401, detail="Invalid credentials") from None
+    if profile is None:
+        set_request_auth_failure_reason(AuthFailureReason.not_found)
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+    if not profile.valid:
+        set_request_auth_failure_reason(AuthFailureReason.invalid)
+        raise HTTPException(status_code=401, detail="Invalid credentials")
     if (
-        profile is None
-        or not profile.valid
-        or profile.access_mode not in {"full_org", "member", "scoped"}
+        profile.access_mode not in {"full_org", "member", "scoped"}
         or (profile.access_mode == "member" and not profile.bound_user_id)
         or (profile.access_mode == "scoped" and profile.reach not in {"organization", "folders"})
         or (profile.access_mode == "scoped" and profile.reach == "folders" and not profile.workflow_folder_grants)
     ):
+        set_request_auth_failure_reason(AuthFailureReason.invalid)
         raise HTTPException(status_code=401, detail="Invalid credentials")
     return profile
 
 
-async def _resolve_bearer_identity(
-    bearer_token: str, organization_id: str, *, bearer_authenticated: bool
+async def resolve_bearer_identity_with_timeout(
+    resolver: Callable[..., Awaitable[BearerIdentityResolution]],
+    bearer_token: str,
+    organization_id: str,
+    *,
+    bearer_authenticated: bool,
 ) -> BearerIdentityResolution:
     try:
         resolution = await asyncio.wait_for(
-            app.AGENT_FUNCTION.resolve_bearer_identity(
-                bearer_token, organization_id, bearer_authenticated=bearer_authenticated
-            ),
+            resolver(bearer_token, organization_id, bearer_authenticated=bearer_authenticated),
             timeout=BEARER_IDENTITY_TIMEOUT_SECONDS,
         )
     except TimeoutError:
         return BearerIdentityResolution(None, BearerIdentityStatus.lookup_timed_out)
     except HTTPException:
         return BearerIdentityResolution(None, BearerIdentityStatus.invalid_bearer)
-    except Exception:  # noqa: BLE001 - identity attribution must never reject an authenticated request.
+    except Exception:
         LOG.warning("Failed to resolve the bearer identity for the request principal", exc_info=True)
         return BearerIdentityResolution(None, BearerIdentityStatus.lookup_failed)
     return (
         resolution
         if isinstance(resolution, BearerIdentityResolution)
         else BearerIdentityResolution(None, BearerIdentityStatus.lookup_failed)
+    )
+
+
+async def _resolve_bearer_identity(
+    bearer_token: str, organization_id: str, *, bearer_authenticated: bool
+) -> BearerIdentityResolution:
+    return await resolve_bearer_identity_with_timeout(
+        app.AGENT_FUNCTION.resolve_bearer_identity,
+        bearer_token,
+        organization_id,
+        bearer_authenticated=bearer_authenticated,
     )
 
 

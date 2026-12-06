@@ -13,6 +13,7 @@ from skyvern.forge import app
 from skyvern.forge.sdk.api.files import get_path_for_workflow_download_directory, resolve_run_download_id
 from skyvern.forge.sdk.artifact.storage.base import get_download_retry_started_at, is_file_from_retry_attempt
 from skyvern.forge.sdk.core import skyvern_context
+from skyvern.forge.sdk.integrations.credential_resolution import CONNECT_ACCOUNT_DIRECTLY
 from skyvern.forge.sdk.schemas.files import FileInfo
 from skyvern.forge.sdk.services import google_oauth_service
 from skyvern.forge.sdk.workflow.context_manager import WorkflowRunContext
@@ -29,10 +30,10 @@ from skyvern.schemas.emails import (
     CONNECTED_ACCOUNT_OWNER_UNCONFIRMED_REASON,
     CONNECTED_ACCOUNT_RESAVE_REASON,
     GMAIL_ORGANIZE_UNCERTAIN_ERROR_CODE,
-    ORGANIZE_NEEDS_CONNECTED_GMAIL_REASON,
     EmailOrganizeAction,
     GmailHopRefusal,
     is_connected_gmail_id,
+    is_custody_gmail_organize_capability,
 )
 from skyvern.schemas.workflows import BlockResult, BlockStatus, BlockType
 from skyvern.services import email
@@ -223,7 +224,7 @@ class EmailInboxBlock(Block):
                             content = email.gmail.decode_attachment_data(
                                 attachment.embedded_data, max_size_bytes=file_limit
                             )
-                        elif self.credential_source == "nango":
+                        elif self.credential_source == "nango" or self.organize_action is not None:
                             if not attachment.download_grant:
                                 attachment_output["download_error"] = "missing_attachment_id"
                                 continue
@@ -284,13 +285,28 @@ class EmailInboxBlock(Block):
                                         organization_id=organization_id,
                                         workflow_run_id=workflow_run_id,
                                         workflow_run_block_id=workflow_run_block_id,
-                                        connection_id=self.connection_id or "",
+                                        connection_id=(
+                                            self.connection_id
+                                            if self.credential_source == "nango"
+                                            else self.credential_id
+                                        )
+                                        or "",
                                         hop_token=workflow_run_context.get_gmail_hop_token(self.label),
                                         message_id=message.id,
                                         attachment_id=attachment.attachment_id or "",
                                         download_grant=attachment.download_grant or "",
                                         max_bytes=max_bytes,
                                         destination=file,
+                                        **({"native_organize": True} if self.credential_source == "native" else {}),
+                                        **(
+                                            {"custody_organize": True}
+                                            if self.credential_source == "nango"
+                                            and self.organize_action is not None
+                                            and is_custody_gmail_organize_capability(
+                                                workflow_run_context.get_gmail_hop_token(self.label)
+                                            )
+                                            else {}
+                                        ),
                                     )
                                     if attachment.size is not None and written != attachment.size:
                                         raise email.GmailAPIError(
@@ -405,9 +421,9 @@ class EmailInboxBlock(Block):
                 workflow_run_block_id=workflow_run_block_id,
                 organization_id=organization_id,
             )
-        if self.organize_action is not None and self.credential_source != "nango":
+        if self.organize_action is not None and (self.email_client != "gmail" or self.message_id):
             return await self._failure(
-                failure_reason=ORGANIZE_NEEDS_CONNECTED_GMAIL_REASON,
+                failure_reason="Organizing requires a Gmail folder search without a message ID",
                 workflow_run_block_id=workflow_run_block_id,
                 organization_id=organization_id,
             )
@@ -427,13 +443,20 @@ class EmailInboxBlock(Block):
             )
 
         access_token: str | None = None
+        native_organize = self.credential_source == "native" and self.organize_action is not None
+        custody_organize = (
+            self.credential_source == "nango"
+            and self.organize_action is not None
+            and is_custody_gmail_organize_capability(workflow_run_context.get_gmail_hop_token(self.label))
+        )
         folder_used = None if self.message_id else self.folder or ("INBOX" if self.email_client == "gmail" else "inbox")
         try:
-            if self.credential_source == "nango":
+            if self.credential_source == "nango" or native_organize:
+                hop_connection_id = self.credential_id if native_organize else self.connection_id
                 if (
                     self.email_client != "gmail"
-                    or not self.connection_id
-                    or any(marker in self.connection_id for marker in ("{{", "{%", "{#"))
+                    or not hop_connection_id
+                    or any(marker in hop_connection_id for marker in ("{{", "{%", "{#"))
                 ):
                     raise email.GmailAPIError(
                         status=404, code="integration_unavailable", message="Gmail integration unavailable"
@@ -441,11 +464,30 @@ class EmailInboxBlock(Block):
                 assert folder_used is not None
                 if not workflow_run_context.get_gmail_hop_token(self.label):
                     refusal = workflow_run_context.get_gmail_hop_refusal(self.label)
+                    if (
+                        refusal is None
+                        and native_organize
+                        and not await app.AGENT_FUNCTION.google_gmail_organize_available()
+                    ):
+                        refusal = GmailHopRefusal.organize_unavailable
                     if refusal == GmailHopRefusal.reconnect:
                         raise email.GmailAPIError(
                             status=403,
                             code="reconnect_required",
-                            message="reconnect it on the Integrations page, then select it again in this block",
+                            message=CONNECT_ACCOUNT_DIRECTLY,
+                        )
+                    if refusal == GmailHopRefusal.organize_scope_required:
+                        raise email.GmailAPIError(
+                            status=403,
+                            code="organize_failed",
+                            message="Reconnect this Gmail account and allow email organization on Integrations. "
+                            "Nothing was changed.",
+                        )
+                    if refusal == GmailHopRefusal.organize_unavailable:
+                        raise email.GmailAPIError(
+                            status=403,
+                            code="organize_failed",
+                            message="Gmail organize is not available in this deployment. Nothing was changed.",
                         )
                     if refusal == GmailHopRefusal.resave_required:
                         raise email.GmailAPIError(
@@ -476,11 +518,14 @@ class EmailInboxBlock(Block):
                         raise email.GmailAPIError(
                             status=403, code="account_unavailable", message=_CONNECTED_ACCOUNT_UNAVAILABLE_REASON
                         )
+                    raise email.GmailAPIError(
+                        status=404, code="integration_unavailable", message="Gmail integration unavailable"
+                    )
                 data = await app.AGENT_FUNCTION.execute_gmail_inbox_for_run(
                     organization_id=effective_org_id,
                     workflow_run_id=workflow_run_id,
                     workflow_run_block_id=workflow_run_block_id,
-                    connection_id=self.connection_id,
+                    connection_id=hop_connection_id,
                     hop_token=workflow_run_context.get_gmail_hop_token(self.label),
                     folder=folder_used,
                     sender=self.sender,
@@ -489,6 +534,8 @@ class EmailInboxBlock(Block):
                     max_results=max(1, min(self.max_results, 100)),
                     include_body=self.include_body,
                     include_attachments=self.download_attachments,
+                    **({"native_organize": True} if native_organize else {}),
+                    **({"custody_organize": True} if custody_organize else {}),
                 )
                 try:
                     candidates = [email.EmailMessage.model_validate(item) for item in data]
@@ -569,13 +616,13 @@ class EmailInboxBlock(Block):
                 organization_id=organization_id,
             )
 
-        # A connected-account message too large to read in full is left out, but named in the output so the skip
-        # is visible; the id stays out of logs.
+        # A Gmail message too large to read in full is left out, but named in the output so the skip is visible;
+        # the id stays out of logs.
         candidate_count = len(candidates)
         skipped = [c for c in candidates if c.attachment_list_error == "message_too_large"]
         if skipped:
             LOG.warning(
-                "Skipped Gmail messages over the connected-account read limit",
+                "Skipped Gmail messages over the read size limit",
                 workflow_run_block_id=workflow_run_block_id,
                 skipped_count=len(skipped),
             )
@@ -589,7 +636,7 @@ class EmailInboxBlock(Block):
         emails = [message.model_dump(mode="json") for message in matched]
         downloaded_files: list[FileInfo] = []
         if self.download_attachments:
-            assert access_token is not None or self.credential_source == "nango"
+            assert access_token is not None or self.credential_source == "nango" or native_organize
             try:
                 emails, downloaded_files = await self._download_matched_attachments(
                     matched,
@@ -618,19 +665,22 @@ class EmailInboxBlock(Block):
                     organization_id=organization_id,
                 )
         if self.organize_action is not None and matched:
-            assert folder_used is not None and self.connection_id is not None
+            hop_connection_id = self.credential_id if native_organize else self.connection_id
+            assert folder_used is not None and hop_connection_id is not None
             try:
                 await app.AGENT_FUNCTION.organize_gmail_for_run(
                     organization_id=effective_org_id,
                     workflow_run_id=workflow_run_id,
                     workflow_run_block_id=workflow_run_block_id,
-                    connection_id=self.connection_id,
+                    connection_id=hop_connection_id,
                     hop_token=workflow_run_context.get_gmail_hop_token(self.label),
                     action=self.organize_action,
                     label=self.organize_label,
                     folder=folder_used,
                     message_ids=[message.id for message in matched],
                     grants=[message.organize_grant or "" for message in matched],
+                    **({"native_organize": True} if native_organize else {}),
+                    **({"custody_organize": True} if custody_organize else {}),
                 )
             except email.GmailAPIError as e:
                 return await self._api_failure(

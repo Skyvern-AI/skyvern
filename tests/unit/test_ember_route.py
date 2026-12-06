@@ -336,17 +336,27 @@ async def test_the_client_can_only_disable_server_doc_editor_notes(
 
 
 @pytest.mark.asyncio
-async def test_demonstration_done_requires_demonstration_id(
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"product_action": "demonstrate"},
+        {"product_action": "check_back"},
+        {"check_back_workflow_run_group_id": "wrg_1"},
+        {"check_back_arm_id": "arm_1"},
+    ],
+)
+async def test_a_product_action_the_client_cannot_ask_for_is_refused(
     monkeypatch: pytest.MonkeyPatch,
     api_key_request: MagicMock,
     organization: SimpleNamespace,
+    fields: dict[str, str],
 ) -> None:
     monkeypatch.setattr(app, "CACHE", _FakeCache())
 
     with pytest.raises(HTTPException) as exc_info:
         await ember_chat_post(
             api_key_request,
-            _make_chat_request(product_action="demonstrate"),
+            _make_chat_request().model_copy(update=fields),
             organization,
         )
 
@@ -6109,7 +6119,9 @@ def test_proposal_response_serialization_preserves_private_recovery_state(yaml_c
         + dump_workflow_yaml(document)
         + ("\nbroken: [" if yaml_case == "malformed" else ""),
     }
-    pending = _make_pending_turn("turn-private", 0, pre_turn_proposed_workflow=proposal)
+    pending = _make_pending_turn(
+        "turn-private", 0, pre_turn_proposed_workflow=proposal, pre_turn_requested_by="member_api_key:tok_private"
+    )
     chat = _make_persisted_chat([pending], proposed_workflow=proposal)
     response = EmberStreamResponseUpdate(
         workflow_copilot_chat_id="chat-1", message="done", response_time=_NOW, updated_workflow=proposal
@@ -6131,6 +6143,7 @@ def test_proposal_response_serialization_preserves_private_recovery_state(yaml_c
     draft = EmberWorkflowDraftUpdate(block_count=0, timestamp=_NOW, workflow=proposal)
     history = EmberChatHistoryResponse(proposed_workflow=proposal)
 
+    assert b"tok_private" not in chat.model_dump_json().encode()
     for model in (chat, response, response.model_copy(update={"cancelled": True}), ablation, draft, history):
         assert b"synthetic-secret" not in model.model_dump_json().encode()
         assert b"***" in model.model_dump_json().encode()
@@ -6149,6 +6162,7 @@ def test_proposal_response_serialization_preserves_private_recovery_state(yaml_c
             assert "code: |\n" in visible["_copilot_yaml"]
             assert "Vérifiez le résultat 日本語" in visible["_copilot_yaml"]
     assert pending.model_dump(mode="json")["pre_turn_proposed_workflow"] == proposal
+    assert pending.model_dump(mode="json")["pre_turn_requested_by"] == "member_api_key:tok_private"
     assert chat.proposed_workflow == proposal
     assert chat.pending_turns["turn-private"].pre_turn_proposed_workflow == proposal
 
@@ -8989,7 +9003,11 @@ async def test_diagnose_run_opens_the_turn_as_a_product_row_naming_the_posted_ru
     )
     await captured["handler"](ember_stream)
 
-    assert workflow_params.start_ember_turn.await_args.kwargs["sender"] == EmberChatSender.PRODUCT
+    started = workflow_params.start_ember_turn.await_args.kwargs
+    assert (started["sender"], started["user_message"]) == (
+        EmberChatSender.PRODUCT,
+        "Diagnose run wr_42 and repair the workflow.",
+    )
     assert agent_mock.await_args.kwargs["chat_request"].message == "Diagnose run wr_42 and repair the workflow."
     assert not [
         call
@@ -9474,6 +9492,7 @@ async def test_rolling_back_an_interrupted_turn_keeps_a_rename_that_landed_durin
         turn_id="turn-a",
         started_at=_NOW,
         pre_turn_workflow=pre_turn.model_dump(mode="json"),
+        pre_turn_requested_by="member_api_key:tok_1",
         canonical_write_fingerprint=_fingerprint_of(current),
     )
 
@@ -9481,6 +9500,8 @@ async def test_rolling_back_an_interrupted_turn_keeps_a_rename_that_landed_durin
 
     assert restored["title"] == "Download Vendor Invoices"
     assert restored["extra_http_headers"] == headers
+    # The Workflow dump omits requested_by, so the restore takes it from the turn's own field.
+    assert restored["requested_by"] == "member_api_key:tok_1"
 
 
 @pytest.mark.asyncio
@@ -9948,6 +9969,7 @@ async def test_restore_records_only_a_rollback_that_landed(
         created_by=None,
         edited_by=None,
         edited_for=None,
+        requested_by=None,
         build_source=None,
     )
     update = AsyncMock(side_effect=RuntimeError("canonical write failed") if update_fails else None)
@@ -10603,11 +10625,16 @@ async def test_a_ember_turn_records_the_person_who_started_it(
     )
     result = AgentResult(user_response="done", updated_workflow=None, global_llm_context=None)
     setup_new_ember_mocks(monkeypatch, chat, original_workflow, result)
-    monkeypatch.setattr(ember_route, "run_ember_agent", AsyncMock(return_value=result))
+
+    async def run_agent(*args: Any, **kwargs: Any) -> AgentResult:
+        return result
+
+    monkeypatch.setattr(ember_route, "run_ember_agent", run_agent)
     # An organization key sent with a bearer acts for the organization, so it records no person.
     starter = RequestPrincipal("org-1", auth_kind, "user_starter", "org:member")
     monkeypatch.setattr(ember_route, "get_request_principal", lambda: starter)
 
+    api_key_request.headers["authorization"] = "Bearer ember-user-token-canary"
     await ember_chat_post(api_key_request, _make_chat_request(), organization)
     await captured["handler"](ember_stream)
 

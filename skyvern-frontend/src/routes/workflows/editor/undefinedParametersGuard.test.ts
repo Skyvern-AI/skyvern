@@ -190,12 +190,12 @@ test("search Error Messages serialize and use standard mapping validation", () =
         no_match_error_code: null,
       }),
     ]);
-    expect(getWorkflowErrors([node])).toEqual([]);
+    expect(getWorkflowErrors([node], undefined, false)).toEqual([]);
   }
 
   for (const mapping of ["{", "[]", '{" CODE ":"No match"}']) {
     node.data.errorCodeMapping = mapping;
-    expect(getWorkflowErrors([node])).toEqual([
+    expect(getWorkflowErrors([node], undefined, false)).toEqual([
       expect.stringContaining("search: Error messages"),
     ]);
   }
@@ -303,9 +303,9 @@ test("search without a prompt folds legacy codes and validates its Data Schema",
       json_schema: { type: "object" },
     }),
   ]);
-  expect(getWorkflowErrors([node])).toEqual([]);
+  expect(getWorkflowErrors([node], undefined, false)).toEqual([]);
   node.data.jsonSchema = "{";
-  expect(getWorkflowErrors([node])).toEqual([
+  expect(getWorkflowErrors([node], undefined, false)).toEqual([
     expect.stringContaining("search: Data schema -"),
   ]);
 });

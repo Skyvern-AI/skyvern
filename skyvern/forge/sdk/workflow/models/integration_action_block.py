@@ -263,12 +263,19 @@ class IntegrationActionBlock(Block):
             raise IntegrationActionError(
                 f"{entry.name}: {action.name} cannot run: every action must run through a block."
             )
-        validate_action_inputs(action, self.inputs)
+        inputs = self.inputs
+        if (
+            self.integration_id == "gmail"
+            and self.action_id in {"label_email", "archive_email", "move_email", "mark_email_read"}
+            and inputs.get("credential_source") == "nango"
+        ):
+            inputs = {name: value for name, value in inputs.items() if name != "credential_source"}
+        validate_action_inputs(action, inputs)
 
         # The block's own settings first, so an action input or pin of the same name is never shadowed by them.
         fields: dict[str, Any] = self.model_dump(include=_INHERITED_FIELDS, exclude_none=True)
         fields |= {name: schema["const"] for name, schema in action.inputs["properties"].items() if "const" in schema}
-        fields |= self.inputs
+        fields |= inputs
         yaml_class = BLOCK_TYPE_MAP[block_type]
         account_fields = connected_account_fields({"block_type": block_type, **fields})
         if self.connection_id:

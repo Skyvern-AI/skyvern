@@ -648,6 +648,7 @@ _REPLACE_WORKFLOW_TEXT = json.dumps(
 _DRAIN_KEPT_NATIVE_TOOLS = {
     "ask_user",
     "cancel_account_group",
+    "check_back_on_run_group",
     "delete_saved_credentials",
     "discover_workflow_entrypoint",
     "extend_browser_session",
@@ -656,6 +657,7 @@ _DRAIN_KEPT_NATIVE_TOOLS = {
     "get_run_group_results",
     "get_organization_usage_quota",
     "get_run_results",
+    "hold_account_group",
     "inspect_locator_matches",
     "inspect_page_for_composition",
     "list_credentials",

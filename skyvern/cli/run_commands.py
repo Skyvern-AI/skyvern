@@ -355,6 +355,7 @@ def run_server() -> None:
     prepare_cli_runtime(intent=EnvIntent.SERVER)
     from skyvern.config import settings  # noqa: PLC0415
     from skyvern.forge.payload_limits import max_file_upload_ws_message_size  # noqa: PLC0415
+    from skyvern.forge.ws_protocol import FlowControlledWebSocketsProtocol  # noqa: PLC0415
 
     port = settings.PORT
     console.print(Panel(f"[bold green]Starting Skyvern API Server on port {port}...", border_style="green"))
@@ -369,7 +370,7 @@ def run_server() -> None:
         # uvloop can double-close a recycled fd after create_connection cancellation (MagicStack/uvloop#740).
         loop="asyncio",
         timeout_keep_alive=settings.UVICORN_TIMEOUT_KEEP_ALIVE,
-        ws="websockets-sansio",
+        ws=FlowControlledWebSocketsProtocol,
         ws_max_size=max_file_upload_ws_message_size(settings.MAX_UPLOAD_FILE_SIZE),
         # Let cdp_input emit its 120s setup-time close before Uvicorn's liveness timeout.
         ws_ping_interval=20.0,
@@ -603,7 +604,7 @@ def run_dev() -> None:
             "--loop",
             "asyncio",
             "--ws",
-            "websockets-sansio",
+            "skyvern.forge.ws_protocol:FlowControlledWebSocketsProtocol",
             "--ws-max-size",
             str(max_file_upload_ws_message_size(skyvern_settings.MAX_UPLOAD_FILE_SIZE)),
         ],

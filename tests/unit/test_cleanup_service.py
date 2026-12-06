@@ -146,9 +146,9 @@ def test_sweep_spares_download_path_on_local_backend(tmp_path, monkeypatch):
     assert stale_download.exists()
 
 
-def test_sweep_never_touches_temp_path(tmp_path, monkeypatch):
+def test_sweep_never_touches_other_temp_path_entries(tmp_path, monkeypatch):
     # TEMP_PATH mixes reused script caches and browser-session profile dirs whose mtime is
-    # frozen while in use, so the age-gated sweep must leave TEMP_PATH alone entirely.
+    # frozen while in use, so the age-gated sweep must leave them alone.
     temp_dir, _, _ = _patch_paths(monkeypatch, tmp_path)
 
     script_cache = _make_entry(temp_dir, "s_abc123", age_hours=720)
@@ -171,10 +171,9 @@ def _make_aged_run_dir(runs_org: Path, run_id: str, *, age_hours: float) -> Path
     return run_dir
 
 
-def test_sweep_reaps_aged_run_scoped_temp_dirs_only(tmp_path, monkeypatch):
-    # TEMP_PATH stays excluded from the sweep EXCEPT runs/<org>/<run>: that namespace is
-    # single-tenant and keyed by run identity, so an aged entry is a crash-path orphan whose
-    # teardown never ran (SKY-14159). Everything else under TEMP_PATH keeps the mtime exemption.
+def test_sweep_reaps_aged_run_and_download_temp_dirs_only(tmp_path, monkeypatch):
+    # TEMP_PATH stays excluded from the sweep EXCEPT runs/<org>/<run> (single-tenant and keyed by run
+    # identity, SKY-14159) and the top-level download folders. Everything else keeps the mtime exemption.
     temp_dir, log_dir, _ = _patch_paths(monkeypatch, tmp_path)
     _set_backend(monkeypatch, _RemoteStorage())
 
@@ -182,13 +181,21 @@ def test_sweep_reaps_aged_run_scoped_temp_dirs_only(tmp_path, monkeypatch):
     runs_org.mkdir(parents=True)
     stale_run = _make_aged_run_dir(runs_org, "wr_dead", age_hours=72)
     fresh_run = _make_entry(runs_org, "wr_live", age_hours=1)
+    stale_download = _make_aged_run_dir(temp_dir, "skyvern_downloads_dead", age_hours=72)
+    # An old folder holding a freshly written file is still in use.
+    active_download = _make_entry(temp_dir, "skyvern_downloads_live", age_hours=72)
+    outside = _make_aged_run_dir(tmp_path, "outside", age_hours=72)
+    (temp_dir / "skyvern_downloads_link").symlink_to(outside, target_is_directory=True)
     untouched_cache = _make_entry(temp_dir, "s_script_cache", age_hours=720)
 
     removed = sweep_stale_temp_artifacts(max_age_hours=48)
 
-    assert removed == 1
+    assert removed == 2
     assert not stale_run.exists()
+    assert not stale_download.exists()
     assert fresh_run.exists()
+    assert active_download.exists()
+    assert (outside / "payload.bin").exists()
     assert untouched_cache.exists()
 
 
