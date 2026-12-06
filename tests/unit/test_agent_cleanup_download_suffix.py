@@ -31,10 +31,10 @@ from skyvern.schemas.runs import RunEngine
 from skyvern.schemas.steps import AgentStepOutput
 from skyvern.webeye.actions.action_types import ActionType
 from skyvern.webeye.actions.actions import Action
-from skyvern.webeye.actions.handler import _download_target_path
 from skyvern.webeye.actions.models import DetailedAgentStepOutput
 from skyvern.webeye.actions.responses import ActionSuccess
 from skyvern.webeye.cdp_download_interceptor import ORIGINAL_FILENAME_MARKER, CDPDownloadInterceptor
+from skyvern.webeye.frame_documents import download_target_path
 from skyvern.webeye.navigation import StartUrlSiteError
 from tests.unit import helpers as unit_helpers
 from tests.unit._fingerprint_expectations import expected_fingerprint
@@ -1443,7 +1443,7 @@ async def test_execute_step_reuses_initial_download_baseline_across_recursive_st
         assert kwargs["start_url_site_error"] is startup
         current_step = args[1]
         if current_step.step_id == "step-1":
-            _download_target_path(download_dir, "report.pdf").write_bytes(_VALID_TEST_PDF)
+            download_target_path(download_dir, "report.pdf").write_bytes(_VALID_TEST_PDF)
             step1.status = "completed"
             return step1, DetailedAgentStepOutput(
                 scraped_page=None,

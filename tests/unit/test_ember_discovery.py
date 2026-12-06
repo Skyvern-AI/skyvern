@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+from collections.abc import Awaitable, Callable
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -21,6 +22,7 @@ from skyvern.forge.sdk.ember.composition_browser_expressions import (
     COMPOSITION_VISUAL_OBSTRUCTION_CANDIDATES_EXPRESSION,
 )
 from skyvern.forge.sdk.ember.enforcement import _RECENT_TOOL_OUTPUT_CHAR_CAP, _cap_tool_outputs
+from skyvern.forge.sdk.ember.mcp_adapter import scrub_model_facing_tool_result
 from skyvern.forge.sdk.ember.request_policy import RequestPolicy, _ground_user_provided_sites
 from skyvern.forge.sdk.ember.runtime import (
     _browser_session_acquisition_failure_result,
@@ -41,6 +43,7 @@ from skyvern.schemas.runs import ProxyLocation
 _VALID_PNG_B64 = (
     "iVBORw0KGgoAAAANSUhEUgAAAAoAAAAKCAIAAAACUFjqAAAAE0lEQVR4nGP8z4APMOGVZRip0gBBLAETee26JgAAAABJRU5ErkJggg=="
 )
+_INVALID_PNG_B64 = base64.b64encode(b"not a png").decode()
 
 
 class _Ctx:
@@ -359,8 +362,9 @@ class _ProxyRejectedNavigationServer:
 
 
 class _GenericBarrierServer:
-    def __init__(self) -> None:
+    def __init__(self, screenshot_data: dict[str, Any] | None = None) -> None:
         self.calls: list[str] = []
+        self.screenshot_data = screenshot_data or {"screenshot_base64": _VALID_PNG_B64}
 
     async def call_internal_tool(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         self.calls.append(tool_name)
@@ -397,11 +401,15 @@ class _GenericBarrierServer:
         if tool_name == "skyvern_screenshot":
             expected_session = arguments.get("session_id")
             assert arguments == {"inline": True, **({"session_id": expected_session} if expected_session else {})}
-            return {
-                "ok": True,
-                "browser_context": {"session_id": expected_session},
-                "data": {"screenshot_base64": _VALID_PNG_B64},
-            }
+            return scrub_model_facing_tool_result(
+                SimpleNamespace(),
+                {
+                    "ok": True,
+                    "browser_context": {"session_id": expected_session},
+                    "data": dict(self.screenshot_data),
+                },
+                tool_name="skyvern_screenshot",
+            )
         raise AssertionError(f"unexpected tool: {tool_name}")
 
 
@@ -755,10 +763,10 @@ async def test_target_url_inspection_uses_visual_summary_for_generic_obstruction
         _ctx: object,
         *,
         evidence: dict[str, Any],
-        screenshot_b64: str,
+        screenshot_bytes: bytes,
         requested_targets: tuple[str, ...] = (),
     ) -> tuple[dict[str, Any], None]:
-        assert screenshot_b64 == _VALID_PNG_B64
+        assert screenshot_bytes == base64.b64decode(_VALID_PNG_B64)
         assert evidence["visual_obstruction_candidates"][0]["coverage"] == "viewport"
         return {
             "summary": "A checkpoint panel blocks the search form.",
@@ -810,28 +818,38 @@ async def test_target_url_inspection_uses_visual_summary_for_generic_obstruction
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("screenshot_data", "expected_handler_calls"),
+    [
+        pytest.param(
+            {"data": _VALID_PNG_B64, "inline": True, "mime": "image/png"},
+            [[base64.b64decode(_VALID_PNG_B64)]],
+            id="valid_inline",
+        ),
+        pytest.param({"data": _INVALID_PNG_B64, "inline": True, "mime": "image/png"}, [], id="invalid_inline"),
+        pytest.param({"data": "", "inline": True, "mime": "image/png"}, [], id="empty_inline"),
+        pytest.param({"screenshot_base64": _INVALID_PNG_B64}, [], id="invalid_screenshot_base64"),
+    ],
+)
 async def test_post_run_visual_fallback_binds_the_observed_run_session(
     monkeypatch: pytest.MonkeyPatch,
+    screenshot_data: dict[str, Any],
+    expected_handler_calls: list[list[bytes]],
 ) -> None:
-    server = _GenericBarrierServer()
+    server = _GenericBarrierServer(screenshot_data)
     ctx = _Ctx(server)
     ctx.browser_session_id = "pbs_scout"
     ctx.last_run_blocks_browser_session_id = "pbs_run"
     ctx.last_run_blocks_workflow_run_id = "wr_123"  # type: ignore[attr-defined]
+    handler_calls: list[list[bytes]] = []
 
     async def fake_page_info(_ctx: object, session_id: str | None = None) -> tuple[str, str]:
         assert session_id is None
         assert current_call_browser_session_override() == "pbs_run"
         return "https://www.example.com/search", "Search"
 
-    async def fake_visual_summary(
-        _ctx: object,
-        *,
-        evidence: dict[str, Any],
-        screenshot_b64: str,
-        requested_targets: tuple[str, ...] = (),
-    ) -> tuple[dict[str, Any], None]:
-        assert screenshot_b64 == _VALID_PNG_B64
+    async def fake_handler(*, screenshots: list[bytes], **_kwargs: object) -> dict[str, Any]:
+        handler_calls.append(screenshots)
         return {
             "summary": "A checkpoint panel blocks the search form.",
             "challenge_detected": False,
@@ -847,16 +865,28 @@ async def test_post_run_visual_fallback_binds_the_observed_run_session(
             "underlying_page_blocked": True,
             "visible_dismiss_controls": ["Continue"],
             "omissions": [],
-        }, None
+        }
+
+    async def fake_visual_handler(_ctx: _Ctx) -> Callable[..., Awaitable[dict[str, Any]]]:
+        return fake_handler
 
     monkeypatch.setattr(tools_module.composition_capture, "_fallback_page_info", fake_page_info)
-    monkeypatch.setattr(tools_module.composition_capture, "_composition_summarize_screenshot", fake_visual_summary)
+    monkeypatch.setattr(tools_module.composition_capture, "_composition_visual_handler", fake_visual_handler)
 
     with bound_call_browser_session("pbs_run"):
         result = await _inspect_page_for_composition_impl(ctx, "current_page")
 
+    assert handler_calls == expected_handler_calls
     assert result["data"]["source_browser_session_id"] == "pbs_run"
     assert result["data"]["workflow_run_id"] == "wr_123"
+    assert result["data"]["forms"]
+    if not expected_handler_calls:
+        assert result["data"]["visual_capture_omissions"] == ["screenshot_capture_failed"]
+        assert result["data"]["screenshot_used"] is False
+        assert ctx.pending_screenshots == []
+        return
+    assert result["data"]["visual_evidence_summary"] == "A checkpoint panel blocks the search form."
+    assert [item["source"] for item in result["data"]["page_obstructions"]] == ["vision_summary"]
     frame = ctx.pending_screenshots[0]
     assert frame.provenance.captured_url is None
     assert frame.provenance.dispatch_url == "https://www.example.com/search"
