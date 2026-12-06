@@ -65,7 +65,7 @@
     "country-state-city": "^3.2.1",
     "cron-parser": "^5.5.0",
     "cronstrue": "^3.13.0",
-    "cross-spawn": "^7.0.6",
+    "cross-spawn": "^7.1.2",
     "driver.js": "^1.4.0",
     "embla-carousel-react": "^8.0.0",
     "express": "^4.21.2",
@@ -81,7 +81,7 @@
     "react-github-btn": "^1.4.0",
     "react-hook-form": "^7.51.1",
     "react-markdown": "^10.1.0",
-    "react-router-dom": "^7.18.2",
+    "react-router-dom": "^7.18.6",
     "remark-gfm": "^4.0.1",
     "serve-handler": "^6.1.7",
     "tailwind-merge": "^2.2.2",
@@ -137,13 +137,13 @@
     "protobufjs": "^8.6.0",
     "qs": "^6.16.1",
     "undici": "^7.30.1",
-    "dompurify": "^3.4.11",
+    "dompurify": "^3.5.0",
     "js-yaml": "^4.2.0",
     "@opentelemetry/core": "^2.8.0",
     "postcss-selector-parser": "^7.1.6",
     "body-parser": "^1.20.9",
     "@typescript-eslint/typescript-estree": {
-      "minimatch": "^11.0.3"
+      "minimatch": "^11.0.8"
     }
   }
 }
