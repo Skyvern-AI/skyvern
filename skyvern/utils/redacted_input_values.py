@@ -1,6 +1,6 @@
 """Loose matching for the values of workflow inputs marked ``redacted``.
 
-The model reads these values; only stored copies and logs are scrubbed, so this errs toward replacing too much.
+The model reads these values; only stored copies, logs and the screen are covered, so this errs toward too much.
 """
 
 import calendar
@@ -150,7 +150,7 @@ def _value_patterns(value: str) -> set[str]:
     return patterns
 
 
-@functools.lru_cache(maxsize=64)
+@functools.lru_cache(maxsize=256)
 def _compiled_pattern(values: frozenset[str]) -> re.Pattern[str] | None:
     patterns: set[str] = set()
     for value in values:
@@ -161,6 +161,27 @@ def _compiled_pattern(values: frozenset[str]) -> re.Pattern[str] | None:
         return None
     alternatives = "|".join(sorted(patterns, key=len, reverse=True))
     return re.compile(f"{_START}(?:{alternatives}){_END}", re.IGNORECASE)
+
+
+def redacted_value_pattern_source(values: Collection[str]) -> str | None:
+    """The matcher as regex source a browser also runs, as ``RegExp(source, "gi")``: keep it valid there.
+    There ``\\w`` and ``\\d`` are ASCII-only, so next to a non-ASCII letter the browser can match more than Python.
+    """
+    pattern = _compiled_pattern(frozenset(values))
+    return pattern.pattern if pattern is not None else None
+
+
+def redacted_values_sent(text: str, values: Collection[str]) -> set[tuple[str, str]]:
+    """Each value the matcher finds in ``text``, paired with the stretch of ``text`` that matched it."""
+    pattern = _compiled_pattern(frozenset(values))
+    if pattern is None or not pattern.search(text):
+        return set()
+    return {
+        (value, match.group())
+        for value in values
+        if (single := _compiled_pattern(frozenset({value})))
+        for match in single.finditer(text)
+    }
 
 
 def redacted_value_text_scrubber(values: Collection[str]) -> Callable[[str], str] | None:

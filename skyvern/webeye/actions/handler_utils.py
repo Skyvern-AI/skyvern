@@ -15,6 +15,7 @@ from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.event.factory import EventStrategyFactory
 from skyvern.webeye.actions.actions import Action, KeypressAction
 from skyvern.webeye.actions.key_names import ENTER_KEY_ALIASES, normalize_key_name
+from skyvern.webeye.redacted_screen_mask import cover_typed_redacted_values
 
 LOG = structlog.get_logger()
 
@@ -135,6 +136,7 @@ async def strategy_aware_input(
     dispatch_change_and_blur: bool = False,
     allow_batched_playwright: bool = True,
 ) -> None:
+    await cover_typed_redacted_values(None, locator, text)
     length = len(text)
     prefix = text[: length - TEXT_PRESS_MAX_LENGTH] if length > TEXT_PRESS_MAX_LENGTH else None
     strategy_text = text[length - TEXT_PRESS_MAX_LENGTH :] if prefix is not None and clear is not False else text

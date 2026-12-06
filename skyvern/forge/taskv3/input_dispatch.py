@@ -21,6 +21,7 @@ from skyvern.config import settings
 from skyvern.exceptions import GestureNotSent
 from skyvern.forge.taskv3.run_arms import LOGIN_PACE_FLAG, run_arm_enabled
 from skyvern.webeye.browser_object_predicates import is_page_like
+from skyvern.webeye.redacted_screen_mask import cover_typed_redacted_values
 
 LOG = structlog.get_logger()
 
@@ -256,6 +257,7 @@ async def focus(realm: Realm, target: str | Locator, *, timeout: float | None = 
 
 
 async def fill(realm: Realm, target: Target, value: str, *, timeout: float | None = None) -> None:
+    await cover_typed_redacted_values(realm, target, value)
     if isinstance(target, str):
         await realm.fill(target, value, **_opts(timeout=timeout))
     else:
@@ -277,6 +279,7 @@ async def type_keys(
     """Key events for ``text``. ``target`` None types into whatever holds focus, with no focus of its own;
     ``realm`` is then the page."""
     options = _opts(delay=delay, timeout=timeout)
+    await cover_typed_redacted_values(realm, target, text)
     if target is None:
         await cast(Page, realm).keyboard.type(text, **options)
     elif isinstance(target, str):

@@ -11,6 +11,7 @@ from skyvern.exceptions import SkyvernException
 from skyvern.forge.sdk.event.factory import EventStrategyFactory
 from skyvern.webeye.actions import handler_utils
 from skyvern.webeye.browser_artifacts import BrowserArtifacts
+from skyvern.webeye.redacted_screen_mask import cover_typed_redacted_values
 from skyvern.webeye.scraper.scraped_page import ScrapedPage
 from skyvern.webeye.utils.dom import DomUtil
 
@@ -160,6 +161,7 @@ class BrowserComputerSurface:
             raise ValueError(f"Invalid repeat value: {repeat}")
 
     async def type_text(self, text: str) -> None:
+        await cover_typed_redacted_values(self.page, None, text)
         await EventStrategyFactory.type_text(self.page, None, text)
 
     async def key(self, keys: list[str], hold: bool = False, duration: float = 0, repeat: int = 1) -> None:

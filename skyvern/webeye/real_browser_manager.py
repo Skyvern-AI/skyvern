@@ -97,6 +97,7 @@ from skyvern.webeye.display_recorder import (
 )
 from skyvern.webeye.persistent_sessions_manager import PBS_TASK_RUNNABLE_TYPE
 from skyvern.webeye.real_browser_state import RealBrowserState, is_external_browser_state
+from skyvern.webeye.redacted_screen_mask import mask_redacted_values_on_screen
 from skyvern.webeye.session_cookies import persist_session_cookies
 from skyvern.webeye.video_utils import prepare_recording_for_upload
 
@@ -359,6 +360,7 @@ async def _on_browser_state_acquired(
     if browser_context is not None:
         _retain_run_dialog_answers(browser_state, workflow_run_id, parent_workflow_run_id, live_run_ids)
         await app.AGENT_FUNCTION.on_browser_context_acquired(browser_context, workflow_run_id)
+        await mask_redacted_values_on_screen(browser_context, (workflow_run_id, parent_workflow_run_id, *live_run_ids))
     if handoff:
         # The run still bound to this browser owns any loss latched up to here; rebinding would hide it.
         raise_if_browser_connection_lost(browser_state, workflow_run_id=workflow_run_id)
