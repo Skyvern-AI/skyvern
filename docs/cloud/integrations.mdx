@@ -59,7 +59,7 @@ Google Sheets, Google Drive, Gmail and Outlook connect through Google or Microso
   </Step>
 </Steps>
 
-Google Drive has a second account type, **Connected Google Drive**, and Gmail has **Connected Gmail**. New accounts of these types can't be added: **Connect** on the Gmail and Google Drive rows always uses the steps above. Accounts of these types that your organization connected earlier still work, under the rules in [Who may use a connected account in a run](#who-may-use-a-connected-account-in-a-run). A Connected Google Drive account covers the **List folder** and **Download from Google Drive** actions. **Upload files**, **Save website downloads to Drive**, **Create subfolder** and **Move file** take only an account connected by the steps above, so an action's account picker lists the accounts that action accepts.
+Google Drive has a second account type, **Connected Google Drive**, and Gmail has **Connected Gmail**. New accounts of these types can't be added: **Connect** on the Gmail and Google Drive rows always uses the steps above. Accounts of these types that your organization connected earlier no longer work. To replace one, click **Connect** on the Gmail or Google Drive row and follow the steps above. Then open each agent that used the old account, pick the new account in its blocks, and save the agent.
 
 Ember offers these connections in the Studio chat too. When an agent needs Gmail or Google Sheets, it shows a card with a **Connect** button that opens Google's consent window, then lets you pick the account on the card. Each of the two gets its own card, the Gmail card asks for read-only mail access, and with role-based access control on, a role without the grant sees **Admin required** on the card's button. [Your first agent with Ember](/cloud/quickstart) shows where the card appears.
 
@@ -84,7 +84,6 @@ Open an integration's row under **Connected** to see its accounts. The badge on 
 - **Rename** or **Disconnect**: open the **...** menu on the account row. The name you set is what agent blocks show in their account picker. An account you left unnamed, or named after its integration, shows its address there instead. Renaming still needs a name.
 - **Turn on reading or sending** (Gmail): the account row shows **Read inbox** and **Send email**. Click the one that isn't on yet and approve the extra permission. Sending needs the account's address, so a connection with no Google account on record asks you to confirm the account in **Set Google account?** first.
 - **Reconnect** (Google only): if the row shows **Needs reconnect**, the authorization expired or you didn't approve every permission. Click **Reconnect** and sign in with the same account. Skyvern asks Google for the permissions the connection already has, plus any it is missing, and keeps the connection itself, so agents that use the account resume without edits. Sign in with a different account, or leave a permission unapproved, and the previous connection is left unchanged. A connection with no Google account on record asks **Set Google account?** first, and records the account you then sign in with as the one agents use.
-- **Reconnect a failed sign-in** (**Connected Gmail** and **Connected Google Drive** accounts): Skyvern rechecks these accounts every five minutes. One whose sign-in has stopped working, such as after you revoke Skyvern's access to it, reads **Needs reconnect before any action can use it.** Click **Reconnect** and sign in again; Skyvern keeps the account itself, so agents that use it need no edits. The warning clears on its own if the sign-in starts working again. An account connected under an older Skyvern setup has no **Reconnect** and reads **Disconnect it and connect again before any action can use it.** instead: disconnect it, then connect the account again.
 
 Each account also lists what it may do: **Can:** names the actions its permissions cover, **Missing permission for:** names the ones they don't, and **Show scopes** lists the scopes the account granted. An account whose permissions Skyvern never recorded reads **Permissions not recorded. Reconnect to see them.** The opened row ends with an **Actions and triggers →** link to the integration's own page.
 
@@ -93,16 +92,6 @@ With role-based access control on, these controls follow the same grants. Withou
 <Warning>
 Disconnecting cannot be undone. Agents that use the account fail on their next run until you reconnect it or pick another account in their blocks.
 </Warning>
-
-### Who may use a connected account in a run
-
-A run uses a **Connected Gmail** or **Connected Google Drive** account only when the agent version it runs was saved in the app by the person the run belongs to, and every agent that reached it through an **Agent Trigger** block was saved by that person too. A version saved with an API key records the key, not a person, and a version saved before Skyvern started recording this carries no record at all, so neither one can use the account.
-
-Who starts the run matters too. A run you start directly can use a **Connected Gmail** account only when you are signed in to the app. A **Connected Google Drive** account also works in a run started with the key bound to you, the key an MCP client gets when you sign in. A run started with any other API key, including the organization API key, can use neither account. Neither account works in a schedule or event trigger last created or changed with an API key, or in an agent reached through **Agent Trigger** from a run an API key started.
-
-When the saved-version record doesn't match, the block fails and says the account can be used only by whoever last saved the agent and every agent that triggered it. Open each one in Studio and save it. **Save** records you even when you changed nothing. When another person saved the current version, Skyvern asks **Save without changes?** first and warns that their scheduled and triggered runs of that agent will fail at connected-account steps until they save it again. For a schedule, the person the run belongs to is whoever last created or changed the schedule; for an event trigger, whoever last changed its mapping or secret.
-
-When Skyvern can't confirm who the run acts for, the block fails with a different message, and saving the agents again won't fix it by itself. Check that the person who started the run, or last changed its schedule or trigger, is still a member of your organization. Also check that each **Agent Trigger** block passes only values from its own agent's inputs, not another block's output. Then run it again.
 
 ## Password vaults
 
