@@ -28,7 +28,7 @@ from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.workflow.models.block import FileDownloadBlock
 from skyvern.forge.sdk.workflow.models.parameter import OutputParameter
-from skyvern.webeye.actions.handler import _download_target_path
+from skyvern.webeye.frame_documents import download_target_path
 from tests.unit._fingerprint_expectations import (
     FINGERPRINT_TEST_SECRET_KEY,
     bare_sha256_fingerprint,
@@ -311,7 +311,7 @@ async def test_original_filename_prefix_distinguishes_identically_named_site_fil
         before = sorted(str(p) for p in download_dir.iterdir())
         download_context = SkyvernContext(download_suffix=copy.download_suffix)
         with skyvern_context.scoped(download_context):
-            target = _download_target_path(download_dir, SITE_FILENAME)
+            target = download_target_path(download_dir, SITE_FILENAME)
         target.write_text(f"bytes-{account}")  # every account exports this name
         with patch("skyvern.forge.agent.get_path_for_workflow_download_directory", return_value=download_dir):
             with skyvern_context.scoped(download_context):
@@ -342,7 +342,7 @@ async def test_harness_case2_frozen_contextvar_reproduces_freeze_on_atsave_path(
 
     for account in ACCOUNTS:  # later iterations, but context never advanced
         with skyvern_context.scoped(frozen), capture_logs() as cap:
-            target = _download_target_path(download_dir, SITE_FILENAME)
+            target = download_target_path(download_dir, SITE_FILENAME)
         target.write_text(f"bytes-{account}")
         produced.append(target.name)
         records.extend(_events(cap, "download_suffix_target_named"))
@@ -365,7 +365,7 @@ async def test_harness_case3_shared_page_callback_captures_stale_context(tmp_pat
     # Loop is on iteration 2 (task-2), but the late download names under the captured iteration-0 context.
     current_iteration_task_id = "task-2"
     with skyvern_context.scoped(captured_iter0_ctx), capture_logs() as cap:
-        target = _download_target_path(download_dir, SITE_FILENAME)
+        target = download_target_path(download_dir, SITE_FILENAME)
     target.write_text("late-bytes")
     records.extend(_events(cap, "download_suffix_target_named"))
 
@@ -411,7 +411,7 @@ async def test_harness_case4_finalize_taskblock_path_diverges_from_contextvar_pa
         skyvern_context.scoped(SkyvernContext(task_id="task-0", download_suffix=_rendered_suffix(stale_account))),
         capture_logs() as cap_atsave,
     ):
-        atsave_target = _download_target_path(atsave_dir, SITE_FILENAME)
+        atsave_target = download_target_path(atsave_dir, SITE_FILENAME)
     atsave_events = _events(cap_atsave, "download_suffix_target_named")
 
     _emit_artifact("case4_finalize", finalize_events)
@@ -453,7 +453,7 @@ async def test_harness_case5_async_delayed_callback_reads_context_at_fire_time(t
     async def deferred_download() -> None:
         await gate.wait()  # the download event lands only after the loop advanced to iteration 1
         with skyvern_context.scoped(shared), capture_logs() as cap:
-            target = _download_target_path(download_dir, SITE_FILENAME)
+            target = download_target_path(download_dir, SITE_FILENAME)
         target.write_text("late-bytes")
         produced.append(target.name)
         records.extend(_events(cap, "download_suffix_target_named"))

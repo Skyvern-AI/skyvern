@@ -92,12 +92,16 @@ async def test_cdp_connect_creator_trusts_configured_browser_address(monkeypatch
     assert connect.await_args.kwargs["validate_browser_address"] is False
 
 
+class _Context:
+    """A created context with nothing on it; unlike object(), it can be weakly referenced, as a real one can."""
+
+
 @pytest.mark.asyncio
 async def test_ordinary_local_creator_leaves_marker_false(monkeypatch: pytest.MonkeyPatch) -> None:
     """The factory does not auto-stamp; a local creator's marker stays False."""
 
     async def _local_creator(playwright: Any, **kwargs: Any) -> tuple[Any, BrowserArtifacts, None]:
-        return object(), BrowserArtifacts(), None
+        return _Context(), BrowserArtifacts(), None
 
     monkeypatch.setattr(factory_module, "restore_session_cookies", AsyncMock())
     monkeypatch.setattr(factory_module, "restore_banked_cookies", AsyncMock())
@@ -274,7 +278,7 @@ async def test_factory_preserves_context_strictness_for_recorder_omitted_strict(
 async def test_factory_warns_when_requested_profile_not_applied(monkeypatch: pytest.MonkeyPatch) -> None:
     async def _profile_blind_creator(playwright: Any, **kwargs: Any) -> tuple[Any, BrowserArtifacts, None]:
         # Mirrors remote/vendor creators: accepts browser_profile_id but never applies it.
-        return object(), BrowserArtifacts(), None
+        return _Context(), BrowserArtifacts(), None
 
     _factory_harness(monkeypatch)
     log = MagicMock()
@@ -293,7 +297,7 @@ async def test_factory_warns_when_requested_profile_not_applied(monkeypatch: pyt
 @pytest.mark.asyncio
 async def test_factory_stays_quiet_when_requested_profile_applied(monkeypatch: pytest.MonkeyPatch) -> None:
     async def _profile_applying_creator(playwright: Any, **kwargs: Any) -> tuple[Any, BrowserArtifacts, None]:
-        return object(), BrowserArtifacts(applied_browser_profile_id=str(kwargs.get("browser_profile_id"))), None
+        return _Context(), BrowserArtifacts(applied_browser_profile_id=str(kwargs.get("browser_profile_id"))), None
 
     _factory_harness(monkeypatch)
     log = MagicMock()
