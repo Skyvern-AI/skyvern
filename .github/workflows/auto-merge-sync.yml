@@ -84,6 +84,10 @@ jobs:
           # The author's token shares its hourly API quota with everything else that account runs.
           case "$out" in
             *"rate limit"*)
+              if [ "$GH_TOKEN" = "$FALLBACK_GH_TOKEN" ]; then
+                echo "The shared sync token is rate limited; there is no other token to try."
+                exit 1
+              fi
               echo "The author's token is rate limited; merging with the shared sync token instead."
               GH_TOKEN="$FALLBACK_GH_TOKEN" gh pr merge "$PR_NUMBER" --squash --admin --repo "$REPO"
               ;;
