@@ -1767,7 +1767,6 @@ class LLMAPIHandlerFactory:
             "anthropic/claude-opus-4-8",
             "anthropic/claude-fable-5",
             "anthropic/claude-fable-5-1",
-            "anthropic/claude-fable-5-2",
             "anthropic/claude-opus-5",
             "anthropic/claude-opus-5-5",
             "bedrock/us.anthropic.claude-opus-5-5",
