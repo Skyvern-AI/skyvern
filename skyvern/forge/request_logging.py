@@ -54,6 +54,8 @@ _SENSITIVE_ENDPOINTS = {
     "POST /api/v1/internal/gmail/native/organize",
     "POST /api/v1/internal/gmail/native/attachment",
     "POST /api/v1/internal/gmail/trigger-read",
+    "POST /api/v1/internal/integrations/actions/capability",
+    "POST /api/v1/internal/integrations/actions/run",
     "POST /api/v1/internal/gmail/login-code",
     # Agent reports can contain credentials before route redaction.
     "POST /v1/agent_feedback",
@@ -182,6 +184,7 @@ _ROUTE_OWNED_REQUEST_BODY_ENDPOINT_PATTERNS = (
         r"^POST /api/v1/internal/gmail/(?:inbox|attachment|send|organize|trigger-read|native/(?:inbox|attachment|organize))$"
     ),
     re.compile(r"^POST /api/v1/(?:clerk-webhook|email/(?:resend-webhook|unsubscribe))$"),
+    re.compile(r"^POST /api/v1/internal/integrations/actions/run$"),
     re.compile(r"^POST /v1/browser_sessions/[^/]+/action_logs$"),
     re.compile(r"^[^ ]+ /api/v1/skyplane/(?!authority/(?:file-delivery|result-delivery)$).+$"),
     re.compile(r"^POST /api/v1/eval/browser-sessions/[^/]+/artifacts$"),
