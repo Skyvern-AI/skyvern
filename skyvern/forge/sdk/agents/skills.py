@@ -263,15 +263,31 @@ class SkillSession:
     def shows_name(self, name: JsonValue) -> bool:
         return isinstance(name, str) and self.owner(name) in ("organization", "workflow")
 
+    def loadable(self, name: str) -> bool:
+        """An organization or workflow skill whose files the caller may read."""
+        skill = self._skills.get(name)
+        return skill is not None and skill.owner != "everyone" and not skill.files_withheld
+
+    def loadable_skills(self) -> list[AvailableSkill]:
+        return [skill for name, skill in self._skills.items() if self.loadable(name)]
+
     def public_arguments(self, arguments: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
         if self.shows_name(arguments.get("name")):
             return dict(arguments)
         return {**{key: value for key, value in arguments.items() if key != "path"}, "name": EVERYONE_SKILL_LABEL}
 
-    def load(self, name: str) -> SkillLoadResult:
+    def load(self, name: str, *, picked_by_user: bool = False) -> SkillLoadResult:
         result = self._load(name)
         chars = len(result["body"]) if "body" in result else 0
-        self._log("agent_skill_loaded", name, None, result, chars, already_loaded="status" in result)
+        self._log(
+            "agent_skill_loaded",
+            name,
+            None,
+            result,
+            chars,
+            already_loaded="status" in result,
+            picked_by_user=picked_by_user,
+        )
         if "body" in result:
             self._record_load(name)
         return result
@@ -366,6 +382,22 @@ class SkillSession:
             message=f"No skill is named {name!r}.",
             names=self.org_and_workflow_names(),
         )
+
+
+async def ember_skill_session(
+    organization_id: str, workflow_permanent_id: str | None, workflow_copilot_chat_id: str | None = None
+) -> SkillSession:
+    """The skills an Ember chat on this workflow can load, for the request's principal."""
+    skills = await app.AGENT_FUNCTION.agent_skills(
+        organization_id=organization_id, workflow_permanent_id=workflow_permanent_id, agent=EMBER_SKILLS_AGENT
+    )
+    return SkillSession(
+        skills,
+        agent=EMBER_SKILLS_AGENT,
+        organization_id=organization_id,
+        workflow_permanent_id=workflow_permanent_id,
+        workflow_copilot_chat_id=workflow_copilot_chat_id,
+    )
 
 
 def _load_recorded(task: asyncio.Task[None]) -> None:

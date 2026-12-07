@@ -544,6 +544,15 @@ class EmberChatRequest(BaseModel):
             "connection card; validated against this organization."
         ),
     )
+    selected_skill_name: str | None = Field(
+        None,
+        max_length=64,
+        pattern=r"^[a-z0-9-]+$",
+        description=(
+            "Organization or agent skill the user picked with / in the composer. The server loads it for this turn "
+            "through load_skill, or refuses the turn when this organization has no such skill."
+        ),
+    )
     selected_connected_account_from_pending_proposal: bool = Field(
         False,
         description=(

@@ -17,6 +17,9 @@ from skyvern.webeye.utils.dom import DomUtil
 
 LOG = structlog.get_logger()
 
+# The most presses one key call sends, so a single call cannot hold the screen for long.
+MAX_KEY_REPEAT = 100
+
 
 class ComputerSurface(Protocol):
     async def get_frame(self) -> ScrapedPage: ...

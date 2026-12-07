@@ -48,7 +48,12 @@ from skyvern.webeye.actions.action_types import ActionType
 from skyvern.webeye.actions.actions import Action, ActionStatus
 from skyvern.webeye.actions.handler import get_actual_value_of_parameter_if_secret_with_task, secret_derived_input
 from skyvern.webeye.actions.responses import ActionFailure, ActionResult, ActionSuccess
-from skyvern.webeye.computer_surface import ComputerSurface, ComputerSurfaceError, ComputerUseTargetRequired
+from skyvern.webeye.computer_surface import (
+    MAX_KEY_REPEAT,
+    ComputerSurface,
+    ComputerSurfaceError,
+    ComputerUseTargetRequired,
+)
 
 if TYPE_CHECKING:
     from skyvern.forge.agent import ForgeAgent
@@ -58,6 +63,7 @@ LOG = structlog.get_logger()
 MAX_TOKENS = 16000
 MAX_WAIT_SECONDS = 30
 MAX_TYPED_CHARACTERS = 500
+MAX_SCROLL_AMOUNT = 30
 DRAG_STEPS = 5
 # The model's image limit: 2576 px on the long edge and 4784 patches of 28 px.
 MAX_EDGE, MAX_PATCHES, PATCH = 2576, 4784, 28
@@ -293,6 +299,8 @@ class ToolsetOnSurface(BetaAsyncAbstractComputerToolset20260801):
     @recorded
     async def scroll(self, context: BetaToolsetCallContext, input: Any) -> None:
         self.held(input.text)
+        if abs(input.scroll_amount) > MAX_SCROLL_AMOUNT:
+            raise ToolError(f"Scroll at most {MAX_SCROLL_AMOUNT} clicks at a time.")
         delta = SCROLL_AMOUNT_MULTIPLIER * input.scroll_amount * (-1 if input.scroll_direction in ("left", "up") else 1)
         across, down = (delta, 0) if input.scroll_direction in ("left", "right") else (0, delta)
         x, y = self.point(input.coordinate) if input.coordinate is not None else (None, None)
@@ -309,6 +317,8 @@ class ToolsetOnSurface(BetaAsyncAbstractComputerToolset20260801):
     @recorded
     async def key(self, context: BetaToolsetCallContext, input: Any) -> None:
         repeat = 1 if input.repeat is None else input.repeat
+        if repeat > MAX_KEY_REPEAT:
+            raise ToolError(f"Repeat a key at most {MAX_KEY_REPEAT} times at a time.")
         await self.surface.key(input.text.split("+"), False, 0, repeat)
 
     @recorded
