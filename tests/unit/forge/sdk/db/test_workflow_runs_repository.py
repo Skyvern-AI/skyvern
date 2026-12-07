@@ -3520,6 +3520,11 @@ async def test_get_all_runs_v2_lists_ember_session_workflow_runs(sqlite_db: Agen
     member_run.requested_by = "member_api_key:oat_test"
 
     async with sqlite_db.Session() as session:
+        session.add(
+            WorkflowModel(
+                workflow_id="wf_test", workflow_permanent_id="wpid_test", title="test", workflow_definition={}
+            )
+        )
         session.add_all([*ember_runs, member_run])
         session.add_all(
             [
@@ -3545,6 +3550,21 @@ async def test_get_all_runs_v2_lists_ember_session_workflow_runs(sqlite_db: Agen
         ("wr_ember_no_task_run", EMBER_RUN_CREATOR, None),
         ("wr_member", "user_member", None),
     }
+
+    agent_runs_tab = await sqlite_db.workflow_runs.get_workflow_runs_for_workflow_permanent_id(
+        workflow_permanent_id="wpid_test", organization_id="org_test", include_ember_runs=True
+    )
+    agent_runs_api = await sqlite_db.workflow_runs.get_workflow_runs_for_workflow_permanent_id(
+        workflow_permanent_id="wpid_test", organization_id="org_test"
+    )
+
+    assert {run.workflow_run_id for run in agent_runs_tab} == {
+        "wr_ember",
+        "wr_ember_unattributed",
+        "wr_ember_no_task_run",
+        "wr_member",
+    }
+    assert [run.workflow_run_id for run in agent_runs_api] == ["wr_member"]
 
 
 @pytest.mark.asyncio

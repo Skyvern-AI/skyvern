@@ -15484,7 +15484,13 @@ class SendEmailBlock(Block):
         except microsoft_oauth_service.MicrosoftSendRunRefused as exc:
             raise _GmailSendRefused(GmailSendErrorCode.CONFIGURATION, str(exc)) from None
         if not access_token:
-            raise _GmailSendRefused(GmailSendErrorCode.RECONNECT)
+            raise _GmailSendRefused(
+                GmailSendErrorCode.RECONNECT,
+                "The selected Outlook account could not be used to send email. Nothing was sent. A run sends only from "
+                "an Outlook account connected by the person it runs for; if someone else connected this one, choose "
+                "another account in this block. If it lacks send permission, an admin can choose Enable sending on the "
+                "Integrations page, or Reconnect if it needs reconnecting. Otherwise, run the workflow again.",
+            )
         with tempfile.TemporaryDirectory(
             prefix="outlook_send_", dir=get_run_temp_dir(organization_id, workflow_run_id), ignore_cleanup_errors=True
         ) as staging_dir:

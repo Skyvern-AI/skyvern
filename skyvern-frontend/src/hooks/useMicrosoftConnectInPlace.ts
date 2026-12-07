@@ -1,7 +1,11 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { getClient } from "@/api/AxiosClient";
-import type { MicrosoftOAuthCredentialListResponse } from "@/api/types";
+import type {
+  MicrosoftOAuthCredential,
+  MicrosoftOAuthCredentialListResponse,
+  MicrosoftOAuthScopeProfile,
+} from "@/api/types";
 import { useToast } from "@/components/ui/use-toast";
 import { buildOAuthRedirectUri } from "@/routes/integrations/googleOAuth";
 import { googleOAuthPopupAuthorizeUrl } from "@/routes/integrations/googleOAuthPopup";
@@ -47,7 +51,7 @@ export function broadcastMicrosoftPopupResult(
 }
 
 export function useMicrosoftConnectInPlace(
-  onConnected: (id: string) => void,
+  onConnected: (id: string, credential: MicrosoftOAuthCredential) => void,
   onReconnectUnavailable?: (id: string) => void,
 ) {
   const { startAuthorize } = useMicrosoftOAuthCredentials({ enabled: false });
@@ -61,6 +65,7 @@ export function useMicrosoftConnectInPlace(
   const reconnectUnavailable = useRef(onReconnectUnavailable);
   const closeTimer = useRef<ReturnType<typeof setInterval> | null>(null);
   const failureTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [waiting, setWaiting] = useState(false);
   callback.current = onConnected;
   reconnectUnavailable.current = onReconnectUnavailable;
 
@@ -83,6 +88,7 @@ export function useMicrosoftConnectInPlace(
         result.credentialId === undefined
       ) {
         pending.current = null;
+        setWaiting(false);
         toast({
           title: "Microsoft sign-in was not completed",
           variant: "destructive",
@@ -138,7 +144,7 @@ export function useMicrosoftConnectInPlace(
               queryKey: ["microsoftOAuthCredentials"],
               exact: true,
             });
-            callback.current(credentialId);
+            callback.current(credentialId, credential);
           } else {
             toast({
               title: "Could not verify the connected Outlook account",
@@ -163,7 +169,10 @@ export function useMicrosoftConnectInPlace(
     };
   }, [credentialGetter, queryClient, toast]);
 
-  const connect = async (credentialId?: string) => {
+  const connect = async (
+    credentialId?: string,
+    scopeProfile: MicrosoftOAuthScopeProfile = "outlook_mail",
+  ) => {
     if (!channelReady.current) {
       toast({
         title: "Microsoft sign-in is unavailable in this browser",
@@ -194,15 +203,17 @@ export function useMicrosoftConnectInPlace(
       return;
     }
     popup.opener = null;
+    setWaiting(true);
     try {
       const response = await startAuthorize({
         redirect_uri: buildOAuthRedirectUri("/integrations/microsoft/callback"),
         app_origin: window.location.origin,
-        scope_profile: "outlook_mail",
+        scope_profile: scopeProfile,
         credential_id: credentialId,
       });
       if (currentAttempt !== attempt.current) {
         popup.close();
+        setWaiting(false);
         return;
       }
       pending.current = { state: response.state, credentialId };
@@ -214,6 +225,7 @@ export function useMicrosoftConnectInPlace(
         if (!popup.closed) return;
         if (closeTimer.current) clearInterval(closeTimer.current);
         closeTimer.current = null;
+        setWaiting(false);
         failureTimer.current = setTimeout(() => {
           if (currentAttempt !== attempt.current || !pending.current) return;
           pending.current = null;
@@ -238,9 +250,12 @@ export function useMicrosoftConnectInPlace(
       ) {
         reconnectUnavailable.current?.(credentialId);
       }
-      if (currentAttempt === attempt.current) pending.current = null;
+      if (currentAttempt === attempt.current) {
+        pending.current = null;
+        setWaiting(false);
+      }
       popup.close();
     }
   };
-  return { connect };
+  return { connect, waiting };
 }

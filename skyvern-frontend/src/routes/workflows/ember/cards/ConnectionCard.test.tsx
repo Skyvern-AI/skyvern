@@ -1,8 +1,16 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { type ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { GoogleOAuthCredential } from "@/api/types";
+import { broadcastMicrosoftPopupResult } from "@/hooks/useMicrosoftConnectInPlace";
 import { type ConnectedGmailFlow, PageSlotsProvider } from "@/store/PageSlots";
 
 import type { ConnectionCard as ConnectionCardData } from "../narrativeState";
@@ -10,13 +18,24 @@ import type { ConnectionCard as ConnectionCardData } from "../narrativeState";
 import { ConnectionCard } from "./ConnectionCard";
 import { googleConnectionOutcome } from "./googleConnectionOutcome";
 
-const { googleCredentials, microsoftCredentials, startAuthorize } = vi.hoisted(
-  () => ({
-    googleCredentials: { current: [] as Partial<GoogleOAuthCredential>[] },
-    microsoftCredentials: { current: [] as Record<string, unknown>[] },
-    startAuthorize: vi.fn(),
-  }),
-);
+const {
+  googleCredentials,
+  microsoftCredentials,
+  microsoftSendCredentials,
+  microsoftListResponse,
+  startAuthorize,
+} = vi.hoisted(() => ({
+  googleCredentials: { current: [] as Partial<GoogleOAuthCredential>[] },
+  microsoftCredentials: { current: [] as Record<string, unknown>[] },
+  microsoftSendCredentials: { current: [] as Record<string, unknown>[] },
+  microsoftListResponse: { current: new Promise<unknown>(() => {}) },
+  startAuthorize: vi.fn(),
+}));
+
+vi.mock("@/api/AxiosClient", async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  getClient: async () => ({ get: () => microsoftListResponse.current }),
+}));
 
 vi.mock("@/hooks/useGoogleOAuthCredentials", async (importOriginal) => ({
   ...(await importOriginal()),
@@ -33,9 +52,12 @@ vi.mock("@/hooks/useCurrentOrgId", () => ({ useCurrentOrgId: () => "o_1" }));
 
 vi.mock("@/hooks/useMicrosoftOAuthCredentials", async (importOriginal) => ({
   ...(await importOriginal()),
-  useMicrosoftOAuthCredentials: () => ({
-    credentials: microsoftCredentials.current,
+  useMicrosoftOAuthCredentials: (options?: { outlookSendOnly?: boolean }) => ({
+    credentials: options?.outlookSendOnly
+      ? microsoftSendCredentials.current
+      : microsoftCredentials.current,
     isLoading: false,
+    startAuthorize,
   }),
 }));
 
@@ -105,9 +127,11 @@ function stubPopup(credentialId = "goac_new") {
 afterEach(() => {
   googleCredentials.current = [];
   microsoftCredentials.current = [];
+  microsoftSendCredentials.current = [];
   startAuthorize.mockReset();
   sessionStorage.clear();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 describe("googleConnectionOutcome", () => {
@@ -448,32 +472,174 @@ describe("ConnectionCard", () => {
     expect(onSelect).toHaveBeenCalledWith("goac_new");
   });
 
-  it("names Outlook, not Google, in an Outlook card's account choices", () => {
+  it("names Outlook, not Google, in an Outlook card's account choices, and connects with send access for sending", async () => {
+    const mine = {
+      id: "moac_mail",
+      organization_id: "o_1",
+      credential_name: "Mail",
+      email_address: "mail@example.com",
+      state: "active",
+      scopes_granted: ["Mail.Read"],
+    };
     microsoftCredentials.current = [
+      mine,
       {
-        id: "moac_mail",
-        organization_id: "o_1",
-        credential_name: "Mail",
-        state: "active",
-        scopes_granted: ["Mail.Read"],
+        ...mine,
+        id: "moac_teammate",
+        credential_name: "Teammate",
+        email_address: "teammate@example.com",
       },
     ];
-    render(
-      <ConnectionCard
-        card={{
-          integrationId: "outlook",
-          integrationName: "Outlook",
-          provider: "microsoft",
-          scopeProfile: null,
-          requiredScopes: ["Mail.Read"],
-          reconnectConnectionId: null,
-        }}
-      />,
+    microsoftSendCredentials.current = [mine];
+    const outlookCard: ConnectionCardData = {
+      integrationId: "outlook",
+      integrationName: "Outlook",
+      provider: "microsoft",
+      scopeProfile: null,
+      requiredScopes: ["Mail.Read"],
+      reconnectConnectionId: null,
+    };
+    const queryClient = new QueryClient();
+    const { rerender } = render(
+      <QueryClientProvider client={queryClient}>
+        <ConnectionCard card={outlookCard} />
+      </QueryClientProvider>,
     );
 
     expect(screen.getByText("Choose an Outlook account")).toBeTruthy();
+    expect(screen.getByRole("button", { name: /Teammate/ })).toBeTruthy();
     expect(screen.queryByText(/Google/)).toBeNull();
-    microsoftCredentials.current = [];
+
+    // A read-only account cannot serve a sending step: the card adds sending to it in place, or connects a new account
+    // with send access.
+    const { popup } = stubPopup();
+    const sent: Record<string, unknown>[] = [];
+    startAuthorize.mockImplementation(async (request) => {
+      sent.push(request);
+      return {
+        authorize_url: "https://login.example/oauth?state=s",
+        state: "s",
+      };
+    });
+    const channels = new Set<{
+      onmessage: ((event: MessageEvent) => void) | null;
+    }>();
+    vi.stubGlobal(
+      "BroadcastChannel",
+      class {
+        onmessage: ((event: MessageEvent) => void) | null = null;
+        constructor() {
+          channels.add(this);
+        }
+        postMessage(data: unknown) {
+          for (const channel of channels) {
+            if (channel !== this) channel.onmessage?.({ data } as MessageEvent);
+          }
+        }
+        close() {
+          channels.delete(this);
+        }
+      },
+    );
+    const picks: string[] = [];
+    const sendCard = () => (
+      <QueryClientProvider client={queryClient}>
+        <ConnectionCard
+          card={{
+            ...outlookCard,
+            scopeProfile: "outlook_mail_send",
+            requiredScopes: ["Mail.Read", "Mail.Send"],
+          }}
+          postedAt={POSTED_AT}
+          onSelect={(connectionId) => picks.push(connectionId)}
+        />
+      </QueryClientProvider>
+    );
+    rerender(sendCard());
+    expect(screen.queryByText("Choose an Outlook account")).toBeNull();
+    // A send run uses only accounts its owner connected, so a teammate's read-only account is not offered.
+    expect(screen.queryByText(/Teammate/)).toBeNull();
+    expect(
+      screen.getByText(
+        (_, node) => node?.textContent === "Read only: Mail (mail@example.com)",
+      ),
+    ).toBeTruthy();
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Enable sending for Mail (mail@example.com)",
+      }),
+    );
+    await waitFor(() =>
+      expect(sent).toEqual([
+        expect.objectContaining({
+          credential_id: "moac_mail",
+          scope_profile: "outlook_mail_send",
+        }),
+      ]),
+    );
+    const waiting = screen.getByRole("button", {
+      name: "Waiting for sign-in…",
+    }) as HTMLButtonElement;
+    expect(waiting.disabled).toBe(true);
+    popup.closed = true;
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Connect" }, { timeout: 2000 }),
+    );
+    await waitFor(() => expect(sent).toHaveLength(2));
+    expect(sent[1]).toMatchObject({
+      credential_id: undefined,
+      scope_profile: "outlook_mail_send",
+    });
+    // An account with no recorded Microsoft identity cannot be widened in place, so the card stops offering it.
+    startAuthorize.mockRejectedValue({
+      response: {
+        status: 409,
+        data: {
+          detail:
+            "This Microsoft connection has no recorded account identity. Create a new connection instead.",
+        },
+      },
+    });
+    await screen.findByRole("button", { name: "Connect" }, { timeout: 2000 });
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Enable sending for Mail (mail@example.com)",
+      }),
+    );
+    await waitFor(() => expect(screen.queryByText(/Read only/)).toBeNull());
+    expect(
+      (screen.getByRole("button", { name: "Connect" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(false);
+
+    // The new account can reach the card's list, turning it to Connected, before the sign-in has verified it; it is
+    // still sent as the pick, once.
+    startAuthorize.mockResolvedValue({
+      authorize_url: "https://login.example/oauth?state=n",
+      state: "n",
+    });
+    const created = {
+      ...mine,
+      id: "moac_new",
+      credential_name: "New",
+      email_address: "new@example.com",
+      scopes_granted: ["Mail.Read", "Mail.Send"],
+      created_at: "2026-01-02T00:05:00",
+    };
+    let finishVerification!: () => void;
+    microsoftListResponse.current = new Promise((resolve) => {
+      finishVerification = () => resolve({ data: { credentials: [created] } });
+    });
+    popup.closed = false;
+    fireEvent.click(screen.getByRole("button", { name: "Connect" }));
+    await screen.findByRole("button", { name: "Waiting for sign-in…" });
+    broadcastMicrosoftPopupResult("n", "moac_new");
+    microsoftSendCredentials.current = [mine, created];
+    rerender(sendCard());
+    expect(screen.getByText("Connected")).toBeTruthy();
+    expect(picks).toEqual([]);
+    await act(async () => finishVerification());
+    await waitFor(() => expect(picks).toEqual(["moac_new"]));
   });
   it("lists a Connected Drive account while Drive availability settles, and keeps a reconnect on the native sign-in", async () => {
     startAuthorize.mockClear();

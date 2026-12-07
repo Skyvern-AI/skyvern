@@ -166,6 +166,7 @@ function WorkflowPage() {
       workflowPermanentId,
       page: 1,
       pageSize: 1,
+      includeEmberRuns: true,
       enabled: workflowNotFound,
     });
 
@@ -179,6 +180,7 @@ function WorkflowPage() {
       createdAtStart: runWindow.createdAtStart,
       createdAtEnd: runWindow.createdAtEnd,
       tags: urlTags || undefined,
+      includeEmberRuns: true,
       enabled: !holdForTaggingFlag,
       refetchOnMount: "always",
     });
@@ -533,6 +535,11 @@ function WorkflowPage() {
                               <span className="min-w-0 truncate">
                                 {workflowRunId}
                               </span>
+                              {workflowRun.ember_session_id ? (
+                                <span className="shrink-0 font-sans">
+                                  via Ember
+                                </span>
+                              ) : null}
                               {taggingEnabled && runTags?.length ? (
                                 <TagChipList
                                   tags={runTags}

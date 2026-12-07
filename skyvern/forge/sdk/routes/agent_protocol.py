@@ -6314,6 +6314,7 @@ async def _get_workflow_runs_by_id(
     created_at_start: datetime | None = None,
     created_at_end: datetime | None = None,
     run_tags: Sequence[tuple[str | None, str | None]] | None = None,
+    include_ember_runs: bool = False,
 ) -> list[WorkflowRun]:
     analytics.capture("skyvern-oss-agent-workflow-runs-get")
     if (
@@ -6342,6 +6343,7 @@ async def _get_workflow_runs_by_id(
                 created_at_end=created_at_end,
                 run_tags=run_tags,
                 project_status_for_reads=True,
+                include_ember_runs=include_ember_runs,
             )
         workflow_runs = await _redact_workflow_run_list(workflow_runs, organization_id)
         await _redact_browser_session_addresses(workflow_runs, organization_id)
@@ -6526,6 +6528,8 @@ async def get_workflow_runs_by_id_legacy(
             examples=["env:prod", "production", "env:*", "customer:acme,env:prod"],
         ),
     ] = None,
+    # The agent's Runs tab lists Ember's test runs; API callers keep the existing results.
+    include_ember_runs: Annotated[bool, Query(include_in_schema=False)] = False,
     current_org: Organization = Depends(org_auth_service.get_current_org),
 ) -> list[WorkflowRun]:
     """
@@ -6548,6 +6552,7 @@ async def get_workflow_runs_by_id_legacy(
         created_at_end=created_at_end,
         exclude_child_runs=False,
         run_tags=run_tags or None,
+        include_ember_runs=include_ember_runs,
     )
 
 
