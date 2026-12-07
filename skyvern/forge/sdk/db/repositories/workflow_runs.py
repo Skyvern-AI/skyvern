@@ -2387,6 +2387,7 @@ class WorkflowRunsRepository(BaseRepository):
         workflow_permanent_ids: list[str] | None = None,
         run_tags: Sequence[tuple[str | None, str | None]] | None = None,
         failure_category: str | None = None,
+        exclude_ember_runs: bool = False,
     ) -> list[dict[str, Any]]:
         await _hidden_workflow_ids(organization_id)  # before checking out a connection
         async with self.Session() as session:
@@ -2535,6 +2536,10 @@ class WorkflowRunsRepository(BaseRepository):
             if run_type:
                 query = query.filter(TaskRunModel.task_run_type.in_(run_type))
 
+            if exclude_ember_runs:
+                # Task and task v2 rows join no workflow run here and always pass; they are never listed as Ember.
+                query = query.filter(WorkflowRunModel.ember_session_id.is_(None))
+
             if workflow_permanent_ids:
                 query = query.filter(effective_wpid.in_(workflow_permanent_ids))
 
@@ -2628,6 +2633,8 @@ class WorkflowRunsRepository(BaseRepository):
                         fallback_query = fallback_query.filter(
                             WorkflowRunModel.workflow_permanent_id.in_(workflow_permanent_ids)
                         )
+                    if exclude_ember_runs:
+                        fallback_query = fallback_query.filter(WorkflowRunModel.ember_session_id.is_(None))
                     for subquery in run_tag_subqueries:
                         fallback_query = fallback_query.filter(WorkflowRunModel.workflow_run_id.in_(subquery))
                     fallback_query = fallback_query.order_by(WorkflowRunModel.created_at.desc()).limit(query_limit)
