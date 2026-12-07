@@ -271,7 +271,7 @@ import { type AttentionTrayPresentation } from "./cards/AttentionTray";
 import { TestRunOutputCard } from "./cards/TestRunOutputCard";
 import { ConnectionCard } from "./cards/ConnectionCard";
 import { TriggerCreatedCard } from "./cards/TriggerCreatedCard";
-import { usePageSlots } from "@/store/PageSlots";
+import { type EmberSkillPicker, usePageSlots } from "@/store/PageSlots";
 import {
   CredentialAskMarker,
   CredentialCard,
@@ -1085,6 +1085,7 @@ type QueuedPromptOrigin = "typed" | "programmatic" | "product";
 type QueuedPrompt = {
   origin: QueuedPromptOrigin;
   selectedConnectedAccountId?: string;
+  selectedSkillName?: string;
   id: string;
   content: string;
   reason: QueuedPromptReason;
@@ -1099,9 +1100,19 @@ function canSendQueuedPromptNow(prompt: QueuedPrompt): boolean {
     prompt.origin === "typed" &&
     prompt.reason === "working" &&
     !prompt.audioBlob &&
-    !prompt.attachments?.length
+    !prompt.attachments?.length &&
+    !prompt.selectedSkillName
   );
 }
+
+const NO_SKILL_PICKER: EmberSkillPicker = {
+  available: false,
+  onKeyDown: () => false,
+  list: null,
+  chip: null,
+  inputProps: {},
+};
+const noSkillPicker = () => NO_SKILL_PICKER;
 
 // A message sent into the running turn that its loop has not handed to the model yet.
 type PendingSteer = {
@@ -1113,6 +1124,7 @@ type PendingSteer = {
 
 type SendOptions = {
   selectedConnectedAccountId?: string;
+  selectedSkillName?: string;
   queuedMessageId?: string;
   optimisticMessageId?: string;
   skipQueue?: boolean;
@@ -1744,6 +1756,7 @@ export function EmberChat({
     triggerCreatedCard: LiveTriggerCreatedCard = TriggerCreatedCard,
     emberSkillsPill: SkillsPill,
     emberSkillSavedCard: SkillSavedCard,
+    useEmberSkillPicker: useSkillPicker = noSkillPicker,
   } = usePageSlots();
   const triggers = useOpenTriggers();
   const hasTriggersPanel = triggers.available;
@@ -1961,6 +1974,25 @@ export function EmberChat({
     setAutoAccept(value);
   };
   const [inputValue, setInputValue] = useState("");
+  const [pickedSkill, setPickedSkill] = useState<string | null>(null);
+  // An agent's own skill may not exist for the next agent, so a pick never carries over.
+  const [pickedFor, setPickedFor] = useState(workflowPermanentId);
+  if (pickedFor !== workflowPermanentId) {
+    setPickedFor(workflowPermanentId);
+    setPickedSkill(null);
+  }
+  const pickedSkillRef = useRef<string | null>(null);
+  const skillPicker = useSkillPicker({
+    workflowPermanentId: workflowPermanentId ?? null,
+    inputValue,
+    picked: pickedSkill,
+    onPick: (name) => {
+      setPickedSkill(name);
+      if (name) setInputValue("");
+    },
+  });
+  // A pick the user can no longer see (the flag or their role changed) is not sent.
+  pickedSkillRef.current = skillPicker.available ? pickedSkill : null;
   const lastDictatedTextRef = useRef("");
   const takenNoteTextRef = useRef<string | null>(null);
   const addDemonstrationNoteRef = useRef<() => Promise<void>>(async () => {});
@@ -2159,6 +2191,7 @@ export function EmberChat({
     hadBlockTarget: boolean;
     browserSessionId: string | null;
     attachmentIds: string[];
+    skillName: string | null;
     completedNormally: boolean;
   } | null>(null);
   const pendingMessageId = useRef<string | null>(null);
@@ -7305,6 +7338,11 @@ export function EmberChat({
       // The files belong to the queued message, so they return to the tray whether it is edited
       // or removed. Without this the resubmitted message silently goes out with no attachment.
       returnFilesToTray(queued.attachments ?? []);
+      // A pick made after queueing is the newer choice, so it stays.
+      if (queued.selectedSkillName)
+        setPickedSkill(
+          (current) => current ?? queued.selectedSkillName ?? null,
+        );
       window.requestAnimationFrame(() => {
         textareaRef.current?.focus();
         adjustTextareaHeight();
@@ -8379,8 +8417,12 @@ export function EmberChat({
         messageOverride === undefined && options.attachments === undefined;
       let sentAttachments =
         options.attachments ?? (composerSend ? attachments : []);
+      const sentSkill =
+        options.selectedSkillName ??
+        (composerSend ? (pickedSkillRef.current ?? undefined) : undefined);
       // Only failed chips go: an upload can start while dictation finalizes, and that file is for the next message.
       const clearSentTray = () => {
+        setPickedSkill(null);
         setAttachments([]);
         setPendingAttachments((prev) =>
           prev.filter((item) => item.status !== "error"),
@@ -8418,6 +8460,11 @@ export function EmberChat({
           toast({
             title: "Add a message",
             description: "Tell Ember what to do with the attached file.",
+          });
+        } else if (composerSend && pickedSkillRef.current) {
+          toast({
+            title: "Add a message",
+            description: "Tell Ember what to do with the skill you picked.",
           });
         }
         return false;
@@ -8548,6 +8595,9 @@ export function EmberChat({
             : messageAudioBlob,
           idempotencyKey: options.idempotencyKey,
           selectedConnectedAccountId: options.selectedConnectedAccountId,
+          selectedSkillName: composerSend
+            ? (sentSkill ?? queued.selectedSkillName)
+            : sentSkill,
           attachments: combinedAttachments,
         });
         if (composerSend) {
@@ -8591,6 +8641,7 @@ export function EmberChat({
           audioBlob: messageAudioBlob,
           idempotencyKey: options.idempotencyKey,
           selectedConnectedAccountId: options.selectedConnectedAccountId,
+          selectedSkillName: sentSkill,
           attachments: sentAttachments,
         });
         if (composerSend) {
@@ -8693,6 +8744,7 @@ export function EmberChat({
         hadBlockTarget: blockBuildTargetLabelRef.current !== null,
         browserSessionId: liveBrowserSessionId ?? null,
         attachmentIds: sentAttachments.map((attached) => attached.file_id),
+        skillName: sentSkill ?? null,
         completedNormally: false,
       };
       // Clear the prior turn's lingering narrative so the instant-ack placeholder's
@@ -9294,6 +9346,7 @@ export function EmberChat({
             message: messageContent,
             selected_connected_account_id:
               options.selectedConnectedAccountId ?? null,
+            ...(sentSkill ? { selected_skill_name: sentSkill } : {}),
             audio_artifact_id: audioArtifactId,
             attached_file_ids: sentAttachments.map(
               (attached) => attached.file_id,
@@ -10097,6 +10150,7 @@ export function EmberChat({
     if (e.nativeEvent.isComposing) {
       return;
     }
+    if (skillPicker.onKeyDown(e)) return;
     if (e.key === "Escape" && queuedPrompt) {
       e.preventDefault();
       e.stopPropagation();
@@ -10146,6 +10200,7 @@ export function EmberChat({
           (queuedPrompt.attachments ?? []).map((attached) => attached.file_id),
         ) &&
         queuedPrompt.selectedConnectedAccountId === undefined &&
+        lastTurn?.skillName === (queuedPrompt.selectedSkillName ?? null) &&
         blockBuildTargetLabelRef.current === null,
     });
     if (drainAction === "wait") {
@@ -10174,6 +10229,7 @@ export function EmberChat({
       audioBlob: promptToSend.audioBlob,
       idempotencyKey: promptToSend.idempotencyKey,
       selectedConnectedAccountId: promptToSend.selectedConnectedAccountId,
+      selectedSkillName: promptToSend.selectedSkillName,
       attachments: promptToSend.attachments,
     }).catch((error) => {
       console.error("Queued send failed:", error);
@@ -12255,6 +12311,7 @@ export function EmberChat({
             ))}
           </div>
         ) : null}
+        {skillPicker.chip}
         <span className="sr-only" aria-live="polite">
           {queuedPrompt && composerStatus !== "working" ? "Message queued" : ""}
         </span>
@@ -12436,6 +12493,7 @@ export function EmberChat({
             }
           />
         ) : null}
+        {skillPicker.list}
         <div
           role="group"
           aria-label="Ember message composer"
@@ -12609,11 +12667,13 @@ export function EmberChat({
                     ? "unpicked"
                     : "picked",
                 detailPrompt: questionStepper.detailPrompt,
+                skillsAvailable: skillPicker.available,
               })}
               value={inputValue}
               onChange={(e) => setInputValue(e.target.value)}
               onFocus={() => setQuestionTrayCollapsed(false)}
               onKeyDown={handleKeyPress}
+              {...skillPicker.inputProps}
               aria-label={composerQuestion ? "Your response" : undefined}
               aria-describedby={
                 composerQuestion && !questionTrayCollapsed

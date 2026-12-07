@@ -45,6 +45,24 @@ export type EmberSkillsPillProps = Readonly<{
   // Org and agent skills the chat's stream shows loaded; the pill refetches when it changes.
   usedSkillCount: number;
 }>;
+export type EmberSkillPickerArgs = Readonly<{
+  workflowPermanentId: string | null;
+  inputValue: string;
+  // The skill the user picked for the next message, or null.
+  picked: string | null;
+  // null removes the pick; a name also clears the "/" text from the composer.
+  onPick: (name: string | null) => void;
+}>;
+export type EmberSkillPicker = Readonly<{
+  // The composer may invite "/" for skills.
+  available: boolean;
+  // True when the open list took the key.
+  onKeyDown: (event: React.KeyboardEvent<HTMLTextAreaElement>) => boolean;
+  list: React.ReactNode;
+  chip: React.ReactNode;
+  // ARIA wiring for the composer textarea while the list belongs to it.
+  inputProps: React.TextareaHTMLAttributes<HTMLTextAreaElement>;
+}>;
 export type EmberSkillSavedCardProps = Readonly<{
   name: string;
   // The version Ember's save replaced; null when the save created the skill.
@@ -201,6 +219,8 @@ export type PageSlots = {
   ) => ReadonlyArray<RowActionItem>;
   emberSkillsPill?: React.ComponentType<EmberSkillsPillProps>;
   emberSkillSavedCard?: React.ComponentType<EmberSkillSavedCardProps>;
+  // A hook (called on every render of the Ember composer) for the "/" skill picker.
+  useEmberSkillPicker?: (args: EmberSkillPickerArgs) => EmberSkillPicker;
   // The Ember trigger card with the trigger's live state and a Turn on switch.
   triggerCreatedCard?: React.ComponentType<TriggerCreatedCardSlotProps>;
   workflowRunsFilterControls?: React.ComponentType;

@@ -8,6 +8,7 @@ export function composerPlaceholder({
   latestTurnIsAsk,
   askPartChoices = "none",
   detailPrompt = null,
+  skillsAvailable = false,
 }: {
   // Whether a send adds to the queued message or replaces it (a programmatic one).
   queuedPrompt: "add" | "replace" | null;
@@ -20,6 +21,7 @@ export function composerPlaceholder({
   askPartChoices?: "none" | "unpicked" | "picked";
   // What the picked choice still needs typed, which outranks the generic invitations.
   detailPrompt?: string | null;
+  skillsAvailable?: boolean;
 }): string {
   if (isDemonstrating) return "Add context Ember can't see…";
   if (queuedPrompt === "add") return "Add to the queued message…";
@@ -35,5 +37,7 @@ export function composerPlaceholder({
       : askPartChoices === "unpicked"
         ? "Or type your own…"
         : "Type your answer…";
-  return "Ask Ember to build or change your workflow…";
+  return skillsAvailable
+    ? "Ask Ember to build or change your workflow, or type / for skills…"
+    : "Ask Ember to build or change your workflow…";
 }
