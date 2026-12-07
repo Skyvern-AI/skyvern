@@ -21,7 +21,7 @@ from yarl import URL
 
 from skyvern.exceptions import HttpException, InvalidUrl
 from skyvern.forge import app
-from skyvern.forge.sdk.core.http_request_authorization import GuardedHTTPHopResponse
+from skyvern.forge.sdk.core.http_request_authorization import GuardedHTTPHopResponse, with_call_redirect_policy
 from skyvern.utils.url_validators import (
     MAX_SAFE_REDIRECTS,
     SAFE_REDIRECT_STATUS_CODES,
@@ -364,6 +364,7 @@ async def aiohttp_request(
         Tuple of (status_code, response_headers, response_body)
         where response_body can be dict (for JSON) or str (for text)
     """
+    authorize_redirect = with_call_redirect_policy(authorize_redirect)
     validate_fetch_host_header(headers)
     resolver = SSRFGuardedResolver()
     if proxy:

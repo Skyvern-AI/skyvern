@@ -52,6 +52,7 @@ from skyvern.forge.sdk.core.http_request_authorization import (
     RedirectHopAuthorization,
     RedirectHopAuthorizer,
     authorize_request_hop_once,
+    with_call_redirect_policy,
 )
 from skyvern.forge.sdk.db.id import is_uploaded_file_id
 from skyvern.forge.sdk.services.artifact_reference_access import check_managed_file_reference
@@ -693,6 +694,7 @@ async def download_file(
     limit_managed_file_size: bool = False,
     require_managed_file_size: bool = False,
 ) -> str:
+    authorize_redirect = with_call_redirect_policy(authorize_redirect)
     if not url or not url.strip():
         raise ValueError("Download URL is empty — no file download was triggered by the browser")
 
