@@ -44,20 +44,17 @@ export function providerActionForNode(
   catalog: IntegrationCatalogEntryWithActions[] | undefined,
 ) {
   if (node.type !== "emailInbox" && node.type !== "sendEmail") return null;
-  if (
-    node.data.credentialSource === "nango" ||
-    (node.type === "emailInbox" && node.data.organizeAction != null)
-  )
-    return null;
+  if (node.data.credentialSource === "nango") return null;
   const matches =
     catalog?.flatMap((entry) =>
       (entry.actions ?? []).flatMap((action) => {
         const block = builtInBlockFor(action);
+        // "Read inbox" pins no organize action, so it must not match a step that organizes.
         return isEmailAction(entry, action) &&
           block?.nodeType === node.type &&
-          Object.entries(block.data).every(
+          Object.entries({ organizeAction: null, ...block.data }).every(
             ([key, value]) =>
-              (node.data as Record<string, unknown>)[key] === value,
+              ((node.data as Record<string, unknown>)[key] ?? null) === value,
           )
           ? [{ entry, action }]
           : [];

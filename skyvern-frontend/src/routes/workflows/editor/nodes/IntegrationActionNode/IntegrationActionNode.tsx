@@ -62,7 +62,10 @@ import {
   MICROSOFT_MAIL_REQUIRED_SCOPES,
 } from "@/routes/workflows/components/MicrosoftOAuthCredentialSelector";
 import { useWorkflowScopeReadOnly } from "@/routes/workflows/editor/WorkflowScopeContext";
-import { GOOGLE_GMAIL_REQUIRED_SCOPES } from "@/util/googleScopes";
+import {
+  GOOGLE_GMAIL_MODIFY_SCOPE,
+  GOOGLE_GMAIL_REQUIRED_SCOPES,
+} from "@/util/googleScopes";
 import { useWorkflowRunQuery } from "@/routes/workflows/hooks/useWorkflowRunQuery";
 import { WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG } from "@/util/featureFlags";
 import { cn } from "@/util/utils";
@@ -744,7 +747,12 @@ function GmailSendActionFields({
         if (updatesEnabled && inputs.recipients === undefined) {
           inputs.recipients = [];
         }
-        if (stringInput(inputs.reply_to_message_id).trim()) inputs.subject = "";
+        if (
+          stringInput(inputs.reply_to_message_id).trim() &&
+          inputs.subject === undefined
+        ) {
+          inputs.subject = "";
+        }
         update({ inputs });
       }}
     />
@@ -800,7 +808,11 @@ function StoredInboxAccount({
       nodeId={blockId}
       value={inbox.credentialId}
       onChange={onChange}
-      requiredScopes={GOOGLE_GMAIL_REQUIRED_SCOPES}
+      requiredScopes={
+        inbox.organizeAction
+          ? [GOOGLE_GMAIL_MODIFY_SCOPE]
+          : GOOGLE_GMAIL_REQUIRED_SCOPES
+      }
       disabled={!data.editable || readOnly}
       ariaLabel="Gmail account"
       showEmail
@@ -935,7 +947,20 @@ function IntegrationActionEditor({ blockId }: { blockId: string }) {
                 actionKey={`${entry.id}.${data.actionId}`}
                 value={data.connectionId}
                 disabled={!data.editable}
-                onChange={(connectionId) => update({ connectionId })}
+                onChange={(connectionId) =>
+                  update({
+                    connectionId,
+                    // A reply target is a message ID from the previous mailbox.
+                    ...(data.integrationId === "gmail" &&
+                    data.connectionId &&
+                    connectionId !== data.connectionId &&
+                    stringInput(data.inputs.reply_to_message_id)
+                      ? {
+                          inputs: { ...data.inputs, reply_to_message_id: "" },
+                        }
+                      : {}),
+                  })
+                }
               />
             )}
           </RequiredWhenEmpty>
