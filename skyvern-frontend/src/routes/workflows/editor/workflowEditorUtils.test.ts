@@ -722,6 +722,8 @@ describe("agent block load and save", () => {
     data_schema: dataSchema,
     max_turns: 40,
     tools: ["http_request", "web_search"],
+    approved_destinations: { http_request: { url_hosts: ["api.example.com"] } },
+    allow_open_destinations_after_private_read: true,
     parameters: [{ key: "account_number" }],
   } as unknown as WorkflowBlock;
   const savedFields = {
@@ -731,6 +733,8 @@ describe("agent block load and save", () => {
     data_schema: dataSchema,
     max_turns: 40,
     tools: ["http_request", "web_search"],
+    approved_destinations: { http_request: { url_hosts: ["api.example.com"] } },
+    allow_open_destinations_after_private_read: true,
     parameter_keys: ["account_number"],
   };
 

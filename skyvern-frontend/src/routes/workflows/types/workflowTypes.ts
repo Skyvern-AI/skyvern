@@ -664,12 +664,22 @@ export type TerminateBlock = WorkflowBlockBase & {
   error_code?: string | null;
 };
 
+export type AgentStepApprovedDestinations = {
+  url_hosts?: Array<string> | null;
+  recipient_domains?: Array<string> | null;
+  recipient_addresses?: Array<string> | null;
+  attachment_url_hosts?: Array<string> | null;
+  spreadsheet_ids?: Array<string> | null;
+};
+
 export type AgentStepBlock = WorkflowBlockBase & {
   block_type: "agent_step";
   prompt: string;
   data_schema: Record<string, unknown>;
   max_turns: number;
   tools?: Array<string> | null;
+  approved_destinations?: Record<string, AgentStepApprovedDestinations> | null;
+  allow_open_destinations_after_private_read?: boolean;
   parameters: Array<WorkflowParameter>;
 };
 

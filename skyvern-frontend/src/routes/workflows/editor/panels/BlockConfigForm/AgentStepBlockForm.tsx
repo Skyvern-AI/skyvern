@@ -30,12 +30,17 @@ function AgentStepBlockFormBody({
       dataSchema: node.data.dataSchema,
       maxTurns: node.data.maxTurns,
       tools: node.data.tools,
+      approvedDestinations: node.data.approvedDestinations,
+      allowOpenDestinationsAfterPrivateRead:
+        node.data.allowOpenDestinationsAfterPrivateRead,
     }),
     [
       node.data.prompt,
       node.data.dataSchema,
       node.data.maxTurns,
       node.data.tools,
+      node.data.approvedDestinations,
+      node.data.allowOpenDestinationsAfterPrivateRead,
     ],
   );
   const { commit } = useDebouncedSidebarSave({ blockId, value });
