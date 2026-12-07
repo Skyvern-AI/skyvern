@@ -2907,7 +2907,14 @@ export class SkyvernClient {
         request: Skyvern.GetRunsV2Request = {},
         requestOptions?: SkyvernClient.RequestOptions,
     ): Promise<core.WithRawResponse<Skyvern.TaskRunListItem[]>> {
-        const { page, page_size: pageSize, status, search_key: searchKey, run_type: runType } = request;
+        const {
+            page,
+            page_size: pageSize,
+            status,
+            search_key: searchKey,
+            run_type: runType,
+            exclude_ember_runs: excludeEmberRuns,
+        } = request;
         const _queryParams: Record<string, string | string[] | object | object[] | null> = {};
         if (page != null) {
             _queryParams.page = page.toString();
@@ -2935,6 +2942,10 @@ export class SkyvernClient {
             } else {
                 _queryParams.run_type = runType;
             }
+        }
+
+        if (excludeEmberRuns != null) {
+            _queryParams.exclude_ember_runs = excludeEmberRuns.toString();
         }
 
         const _headers: core.Fetcher.Args["headers"] = mergeHeaders(

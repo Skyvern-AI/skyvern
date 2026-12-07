@@ -17,4 +17,6 @@ export interface GetRunsV2Request {
     /** Case-insensitive substring search (min 3 chars for trigram index). */
     search_key?: string;
     run_type?: Skyvern.RunType | Skyvern.RunType[];
+    /** Leave out the test runs that Ember starts while it builds an agent. They are listed by default. */
+    exclude_ember_runs?: boolean;
 }
