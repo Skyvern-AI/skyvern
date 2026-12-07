@@ -310,6 +310,7 @@ from skyvern.forge.taskv3.recovery_capture_tools import RecoveryCapturePublisher
 from skyvern.forge.taskv3.run_arms import (
     ANSWER_AUDIT_LOG_ONLY_FLAG,
     APPLICATION_CONTEXT_FLAG,
+    CAPTCHA_NO_TARGET_FLAG,
     CHOICE_GROUP_READBACK_FLAG,
     DATE_SEGMENT_AIM_FLAG,
     GPT6_MIGRATION_FLAG,
@@ -3454,7 +3455,7 @@ class ForgeAgent:
         """
         from skyvern.forge.sdk.api.files import get_download_dir, resolve_run_download_id
         from skyvern.forge.taskv3.auth_tools import VerificationState, build_auth_tools
-        from skyvern.forge.taskv3.captcha_tools import build_captcha_tools
+        from skyvern.forge.taskv3.captcha_tools import CaptchaToolCounts, build_captcha_tools
         from skyvern.forge.taskv3.engine import (
             DEFAULT_DEADLINE_SECONDS,
             MAX_TOKENS_CEILING,
@@ -3594,6 +3595,13 @@ class ForgeAgent:
                 distinct_id=task.workflow_run_id or task.task_id,
                 organization_id=task.organization_id,
                 forced=settings.TASK_V3_CHOICE_GROUP_READBACK,
+            )
+            await resolve_run_arm(
+                context,
+                CAPTCHA_NO_TARGET_FLAG,
+                distinct_id=task.workflow_run_id or task.task_id,
+                organization_id=task.organization_id,
+                forced=settings.TASK_V3_CAPTCHA_NO_TARGET,
             )
             await resolve_run_arm(
                 context,
@@ -4675,9 +4683,10 @@ class ForgeAgent:
             # when the run structurally never touches the live DOM.
             captcha_tools: list[Any] = []
             captcha_guidance = ""
+            captcha_counts = CaptchaToolCounts()
             if not page_free_validation:
                 captcha_tools, captcha_guidance = build_captcha_tools(
-                    task, _page_provider, organization_id=organization.organization_id
+                    task, _page_provider, organization_id=organization.organization_id, counts=captcha_counts
                 )
             capture_tools = (
                 build_recovery_capture_tools(recovery_capture_publisher, _page_provider)
@@ -4770,6 +4779,7 @@ class ForgeAgent:
                 reload_page=_reload_page,
                 restore_page_url=_restore_page_url,
                 download_attempts=_download_attempts,
+                captcha_no_target_calls=lambda: captcha_counts.no_target,
                 block_type=block_type,
                 has_navigation_goal=bool(task.navigation_goal),
                 error_code_mapping=task.error_code_mapping,

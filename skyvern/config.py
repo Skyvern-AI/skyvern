@@ -753,6 +753,10 @@ class Settings(BaseSettings):
     # A click on a checkbox, radio or switch also reads back every option of its group. Force-on term only: runs are
     # randomized per run by the flag of the same name (CHOICE_GROUP_READBACK_FLAG).
     TASK_V3_CHOICE_GROUP_READBACK: bool = False
+    # solve_captcha records a solver-extension check that found a challenge with nothing on screen to act on as not
+    # an act, and says so. Force-on term only: runs are randomized per run by the flag of the same name
+    # (CAPTCHA_NO_TARGET_FLAG).
+    TASK_V3_CAPTCHA_NO_TARGET: bool = False
     # Store the error code v3's model chose on finish instead of the post-run page guess. Off: the guess is stored
     # as before. Force-on term only: where it is off, organizations are gated by the flag of the same name.
     # Retry policies match on stored codes, so turning this on can change which runs retry.

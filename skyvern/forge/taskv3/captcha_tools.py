@@ -25,6 +25,7 @@ import functools
 import re
 from collections.abc import Callable
 from contextlib import AbstractContextManager
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -36,7 +37,12 @@ from skyvern.forge.antibot_evidence import prompt_evidence_str
 from skyvern.forge.sdk.schemas.tasks import Task
 from skyvern.forge.taskv3 import input_dispatch
 from skyvern.forge.taskv3.loop import REF_SELECTOR_RE, ToolResult, ToolSpec, current_tool_call_seq
-from skyvern.forge.taskv3.run_arms import GPT6_MIGRATION_FLAG, INVISIBLE_CAPTCHA_ABSENT_FLAG, run_arm_enabled
+from skyvern.forge.taskv3.run_arms import (
+    CAPTCHA_NO_TARGET_FLAG,
+    GPT6_MIGRATION_FLAG,
+    INVISIBLE_CAPTCHA_ABSENT_FLAG,
+    run_arm_enabled,
+)
 from skyvern.forge.taskv3.tools import PageProvider, _invalid_selector_result, _normalize_selector
 from skyvern.webeye.utils.captcha_solver import (
     _HCAPTCHA_MARKER_SELECTOR,
@@ -65,6 +71,15 @@ _SOLVE_CAPTCHA_CEILING_SECONDS = 120
 # solve attempts per task, reset by any successful solve — so a task with several real captchas is not
 # disabled by earlier failures. Mirrors v1's consecutive-timeout circuit breaker intent.
 _MAX_SOLVE_ATTEMPTS = 3
+# An extension check with nothing on screen to act on spends no cap, so a detector that misses a real widget could
+# loop; past this many per task the check is recorded as no_target_spent, which spends the cap but keeps the text.
+_MAX_NO_TARGET_REPORTS = 2
+
+
+@dataclass
+class CaptchaToolCounts:
+    no_target: int = 0
+
 
 _PAGE_UNAVAILABLE = "browser page unavailable; cannot attempt a captcha solve right now"
 
@@ -158,9 +173,11 @@ def build_captcha_tools(
     page_provider: PageProvider,
     *,
     organization_id: str | None,
+    counts: CaptchaToolCounts | None = None,
 ) -> tuple[list[ToolSpec], str]:
     """Return (tools, system-prompt guidance) for captcha handling. Always offered: a captcha can appear
     mid-run on any page, so there is no build-time source to gate on (unlike verification codes)."""
+    counts = counts if counts is not None else CaptchaToolCounts()
     failed_attempts = 0
     # Image reads keep their own failure streak: nothing that stops an image read (a switched-off or down solver, a
     # timeout, an unreadable image) may spend the widget ladder's cap, and widget failures must not block image reads.
@@ -381,6 +398,7 @@ def build_captcha_tools(
                 tool_call_seq=current_tool_call_seq(),
             )
 
+        no_target_arm = run_arm_enabled(CAPTCHA_NO_TARGET_FLAG, settings.TASK_V3_CAPTCHA_NO_TARGET)
         try:
             with app.AGENT_FUNCTION.challenge_solve_recording(
                 "v3", page=page, task=task, organization_id=organization_id
@@ -394,6 +412,8 @@ def build_captcha_tools(
                         probe_child_frames=True,
                         click=functools.partial(input_dispatch.click, page),
                         click_handle=functools.partial(input_dispatch.click_handle, page),
+                        report_no_target=no_target_arm and counts.no_target < _MAX_NO_TARGET_REPORTS,
+                        describe_no_target=no_target_arm,
                     )
                 solve_record.challenge = outcome
         except TimeoutError:
@@ -421,15 +441,23 @@ def build_captcha_tools(
             # A call where no solver acted on a challenge is a no-op, like absent, and does not spend the cap.
             if outcome.acted:
                 failed_attempts += 1
+            no_target = "extension:no_target" in outcome.attempts
+            nothing_on_screen = no_target or "extension:no_target_spent" in outcome.attempts
+            counts.no_target += no_target
             unsolved = outcome.facts("solve_captcha") + recorded
             # Not after a solver acted on a vendor's frame, clicked a checkbox in the page or ran a vendor handler: a
-            # visible challenge that failed is not passed by submitting.
-            if _levers_on() and (
-                not outcome.acted
-                or (
-                    vendor_frame_present is False
-                    and not outcome.page_checkbox_clicked
-                    and outcome.handler_vendor is None
+            # visible challenge that failed is not passed by submitting. Not after a challenge found with nothing on
+            # screen either: the page may still need verification before its first submit.
+            if (
+                _levers_on()
+                and not nothing_on_screen
+                and (
+                    not outcome.acted
+                    or (
+                        vendor_frame_present is False
+                        and not outcome.page_checkbox_clicked
+                        and outcome.handler_vendor is None
+                    )
                 )
             ):
                 unsolved += _UNSOLVED_SUBMIT_HINT

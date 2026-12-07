@@ -125,12 +125,15 @@ async def _measure_challenge_frame_size(frame: Frame) -> tuple[float, float] | N
 @dataclass(frozen=True)
 class SolverExtensionCheck:
     """What a deployment's solver extension found on the page. ``label`` names what it found, or what it looked for
-    when it found nothing; ``unfinished`` means it found nothing but one of its looks did not finish."""
+    when it found nothing; ``unfinished`` means it found nothing but one of its looks did not finish.
+    ``target_on_screen`` is whether its detectors saw the challenge's widget or page on screen or found a point to
+    click on one; None when the deployment does not record it."""
 
     found: bool
     solved: bool
     label: str | None = None
     unfinished: bool = False
+    target_on_screen: bool | None = None
 
 
 @dataclass(frozen=True)
