@@ -436,6 +436,53 @@ class _NoCdpContext:
         raise RuntimeError("no CDP session on this engine")
 
 
+class _CommittedDocumentSession:
+    """The CDP view of a page whose documents are each committed by a navigation with the history `transition`."""
+
+    def __init__(self, page: Any, transition: str) -> None:
+        self._page = page
+        self._transition = transition
+        self._loads = 1
+        self._handlers: dict[str, list[Any]] = {}
+
+    def on(self, event: str, handler: Any) -> None:
+        self._handlers.setdefault(event, []).append(handler)
+
+    def remove_listener(self, event: str, handler: Any) -> None:
+        self._handlers.get(event, []).remove(handler)
+
+    def commit(self) -> None:
+        self._loads += 1
+        loader = f"ordinary-loader-{self._loads}"
+        for handler in list(self._handlers.get("Page.frameStartedNavigating", ())):
+            handler({"frameId": "main", "loaderId": loader, "navigationType": "differentDocument"})
+        for handler in list(self._handlers.get("Page.frameNavigated", ())):
+            handler({"frame": {"id": "main", "loaderId": loader, "url": self._page.url}, "type": "Navigation"})
+
+    async def send(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        if method == "Page.getFrameTree":
+            loader = f"ordinary-loader-{self._loads}"
+            return {"frameTree": {"frame": {"id": "main", "loaderId": loader, "url": self._page.url}}}
+        if method == "Page.getNavigationHistory":
+            entry = {"id": self._loads, "url": self._page.url, "transitionType": self._transition}
+            return {"currentIndex": 0, "entries": [entry]}
+        return {}
+
+
+class _CommittedDocumentContext:
+    def __init__(self, transition: str = "typed") -> None:
+        self.transition = transition
+        self.sessions: list[_CommittedDocumentSession] = []
+
+    async def new_cdp_session(self, page: Any) -> Any:
+        self.sessions.append(_CommittedDocumentSession(page, self.transition))
+        return self.sessions[-1]
+
+    def commit(self) -> None:
+        for session in self.sessions:
+            session.commit()
+
+
 class _FakePage:
     # document.readyState, which is what navigate's readiness read asks the document. Default
     # "complete": a page that finished loading, so the readiness note stays empty as it does live.
@@ -9112,6 +9159,7 @@ async def test_navigate_is_recordable_and_reports_the_outcome_of_the_navigation(
         "http_status": 404,
         "page_transitioned": True,
         "navigation_dead_end": 404,
+        "redirected": True,
     }
 
     # A navigation that landed back where it started reports no transition, and a page that answered
@@ -9123,6 +9171,7 @@ async def test_navigate_is_recordable_and_reports_the_outcome_of_the_navigation(
         "requested_url": page.url,
         "url": page.url,
         "page_transitioned": False,
+        "redirected": False,
     }
 
 
@@ -12045,6 +12094,7 @@ async def test_navigate_dead_end_reaches_the_model_through_real_handler(
         "http_status": 404,
         "page_transitioned": True,
         "navigation_dead_end": 404,
+        "redirected": False,
     }
 
 
@@ -12445,6 +12495,8 @@ async def test_click_option_url_move_before_the_read_defers_to_the_page(
         found_menu=None,
         doc_same=doc_same,
     )
+    # The page owns its frames; without CDP the sampled document stays unverified.
+    page.context = _NoCdpContext()
     orig_click = page.click
 
     async def _click(selector: str, timeout: int | None = None) -> None:
@@ -32740,9 +32792,14 @@ async def test_navigate_derives_a_ref_only_for_a_redirect_reached_through_a_payl
     landing = "https://cdn.example.test/blob/resume.pdf?X-Amz-Signature=0123456789abcdef0123456789abcdef"
 
     class _RedirectingPage(_FakePage):
+        def __init__(self) -> None:
+            super().__init__()
+            self.context = _CommittedDocumentContext()
+
         async def goto(self, url: str, timeout: int | None = None, wait_until: str | None = None) -> None:
             await super().goto(url, timeout, wait_until)
             self.url = landing
+            self.context.commit()
 
     refs = _refs_for(_SIGNED_REF_URL)
     token = next(iter(refs.refs))
@@ -32825,14 +32882,38 @@ async def test_observe_masks_payload_ref_page_url() -> None:
 
 
 @pytest.mark.asyncio
-async def test_observe_leaves_signing_shaped_benign_page_url_unmasked() -> None:
+async def test_observe_leaves_signing_shaped_benign_page_url_unmasked(monkeypatch: pytest.MonkeyPatch) -> None:
+    import skyvern.utils.url_validators as urlv
+
+    monkeypatch.setattr(urlv, "validate_fetch_url", lambda url: url)
     page = _FakePage()
     page.url = _FP_SIGNED_SHAPED_URL
+    page.context = _CommittedDocumentContext()
     # refs are minted from a DIFFERENT signed URL, so the benign page URL is not among them.
     tools = build_browser_tools(_fixed_page_provider(page), opaque_refs=_refs_for(_SIGNED_REF_URL))
     result = await _tool(tools, "observe").handler({})
     assert _FP_SIGNED_SHAPED_URL in result.content
-    assert "opaque_url_" not in result.content
+    assert "opaque_url_" not in result.content and "withheld" not in result.content
+    # The same address on a submitted or unidentified document shows only that it had a query, labeled incomplete
+    # where it is shown. The label belongs to that one display: an address spelled like it, typed before or after it
+    # or copied into another run, is still the model's own to open, and showing it then carries no label.
+    query = urlparse(_FP_SIGNED_SHAPED_URL).query
+    masked = _FP_SIGNED_SHAPED_URL.replace(query, "…")
+    for context in (_CommittedDocumentContext("form_submit"), _NoCdpContext()):
+        hidden = _FakePage()
+        hidden.url = _FP_SIGNED_SHAPED_URL
+        hidden.context = context
+        tools = build_browser_tools(_fixed_page_provider(hidden), opaque_refs=_refs_for(_SIGNED_REF_URL))
+        shown = (await _tool(tools, "observe").handler({})).content
+        assert f"url={masked} " in shown and "query is withheld" in shown
+        assert query not in shown and "opaque_url_" not in shown
+        for run_tools in (
+            tools,
+            build_browser_tools(_fixed_page_provider(hidden), opaque_refs=_refs_for(_SIGNED_REF_URL)),
+        ):
+            opened = await _tool(run_tools, "navigate").handler({"url": masked})
+            assert opened.status == "ok" and hidden.url == masked and "withheld" not in opened.content
+            hidden.url = _FP_SIGNED_SHAPED_URL
 
 
 class _FakePageWithHtml(_FakePage):
@@ -32874,6 +32955,7 @@ async def test_emit_surfaces_are_noop_without_refs() -> None:
     # Page-free / no payload refs → the surfaces never mask, even a signed live-page URL.
     page = _FakePage()
     page.url = _SIGNED_REF_URL
+    page.context = _CommittedDocumentContext()
     tools = build_browser_tools(_fixed_page_provider(page))
     result = await _tool(tools, "observe").handler({})
     assert _SIGNED_REF_ARTIFACT in result.content
