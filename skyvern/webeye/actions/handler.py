@@ -273,6 +273,8 @@ from skyvern.webeye.frame_documents import (
 from skyvern.webeye.main_world_eval import evaluate_in_main_world
 from skyvern.webeye.navigation import (
     ClickedPopupNavigation,
+    SelfGetNavigation,
+    SelfGetNavigationTarget,
     clear_task_nav_error_code,
     read_download_navigation_target,
     record_task_nav_error_code,
@@ -4756,12 +4758,14 @@ class ScopedXhrDownloadCapture:
         self._attributed_download_failure_status: int | None = None
         self.download_navigation_target: tuple[Frame | None, str, str] | None = None
         self._clicked_popup: ClickedPopupNavigation | None = None
+        self._self_get_navigation: SelfGetNavigation | None = None
         self._latest_target_request: Request | None = None
         self._latest_main_document_request: Request | None = None
         self.target_site_failure_status: int | None = None
         self._target_started = asyncio.Event()
         self._target_admit_until = float("inf")
         self._target_response = asyncio.Event()
+        self._target_commit_wake: asyncio.Event | None = None
         # Response-body drain count is separate from request-lifecycle tracking for the bounded wait extension.
         self._in_flight = 0
         self._response_tasks: set[asyncio.Task[None]] = set()
@@ -4812,6 +4816,56 @@ class ScopedXhrDownloadCapture:
         else:
             self.download_navigation_target = (frame, url, method)
 
+    @contextlib.asynccontextmanager
+    async def watch_self_get(
+        self,
+        target: SelfGetNavigationTarget,
+        deadline: float | None = None,
+        *,
+        dispatched: Callable[[Exception], bool] | None = None,
+    ) -> AsyncIterator[None]:
+        """`dispatched` names the dispatch errors raised after the click landed, such as a navigation wait that timed
+        out. The witness still settles for those before the error propagates, and keeps only a response that arrived."""
+        observer = SelfGetNavigation(target)
+        confirmed = False
+
+        async def confirm() -> bool:
+            if self._self_get_navigation is not observer:
+                return False
+            now = asyncio.get_running_loop().time()
+            settled = now + BROWSER_DOWNLOAD_EVENT_ADMISSION_GRACE_SECONDS
+            if deadline is not None:
+                settled = min(deadline, settled)
+            if not await observer.confirmed(settled):
+                return False
+            if self._latest_target_request is None:
+                return True
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout_at(settled):
+                    await self._target_response.wait()
+            return await observer.confirmed(settled)
+
+        try:
+            with contextlib.suppress(Exception):
+                await observer.arm(self._page)
+                self._self_get_navigation = observer
+            try:
+                yield
+            except Exception as error:
+                if dispatched is not None and dispatched(error):
+                    confirmed = await confirm() and self._target_response.is_set()
+                raise
+            confirmed = await confirm()
+        finally:
+            if self._self_get_navigation is observer:
+                self._self_get_navigation = None
+                if not confirmed:
+                    self._latest_target_request = self.target_site_failure_status = None
+            await observer.close()
+
+    def self_get_quiet(self) -> bool:
+        return self._self_get_navigation is not None and self._self_get_navigation.quiet()
+
     def seal_navigation_target(self) -> None:
         self.download_navigation_target = None
         if self._clicked_popup is not None:
@@ -4853,6 +4907,32 @@ class ScopedXhrDownloadCapture:
                 async with asyncio.timeout_at(deadline):
                     await self._target_response.wait()
 
+    async def settle_child_action_commit(self, frame: Frame, deadline: float) -> None:
+        evidence = self.target_failure()
+        if evidence is None or evidence[0].frame is not frame or not 500 <= evidence[1] < 600:
+            return
+        request, status = evidence
+        generation = self._target_response
+        wake = self._target_commit_wake = asyncio.Event()
+        try:
+            await RealBrowserState.wait_for_child_action_commit(
+                self._page,
+                frame,
+                request,
+                deadline=min(
+                    deadline, asyncio.get_running_loop().time() + BROWSER_DOWNLOAD_EVENT_ADMISSION_GRACE_SECONDS
+                ),
+                wake=wake,
+                still_retained=lambda: (
+                    self._active
+                    and self._target_response is generation
+                    and self._latest_target_request is request
+                    and self.target_site_failure_status == status
+                ),
+            )
+        finally:
+            self._target_commit_wake = None
+
     def reset_navigation_target(self) -> None:
         self.finish_navigation_target(keep_popup=False)
         self._latest_target_request = self.target_site_failure_status = None
@@ -4861,7 +4941,12 @@ class ScopedXhrDownloadCapture:
         self._target_response = asyncio.Event()
 
     def finish_navigation_target(self, *, keep_popup: bool = True) -> None:
+        if self._target_commit_wake is not None:
+            self._target_commit_wake.set()
         self.download_navigation_target = None
+        if self._self_get_navigation is not None:
+            self._self_get_navigation = None
+            self._latest_target_request = self.target_site_failure_status = None
         if popup := self._clicked_popup:
             if keep_popup and (evidence := popup.failure()) is not None:
                 self._latest_target_request, self.target_site_failure_status = evidence
@@ -4897,6 +4982,14 @@ class ScopedXhrDownloadCapture:
                 if previous is not None and previous is self._latest_target_request:
                     self._latest_target_request = request
                     self.target_site_failure_status = None
+                elif (
+                    previous is None
+                    and self._self_get_navigation is not None
+                    and self._self_get_navigation.observe_root(request)
+                ):
+                    self._latest_target_request = request
+                    self.target_site_failure_status = None
+                    self._target_started.set()
                 elif previous is None and self.download_navigation_target is not None:
                     if self.download_navigation_target == (request.frame, request.url, request.method) and (
                         asyncio.get_running_loop().time() < self._target_admit_until
@@ -13254,22 +13347,50 @@ async def chain_click(
         input_ack_only: bool = False,
         **kwargs: Any,
     ) -> None:
+        self_get = None
+        named_link_frame = None
         if target_capture is not None:
             target_capture.reset_navigation_target()
             with contextlib.suppress(Exception):
+                source = element.get_frame()
                 if target := await read_download_navigation_target(
                     target_locator if target_locator is not None else element.locator,
                     page,
-                    element.get_frame(),
+                    source,
                     allow_new_tab=True,
                 ):
-                    if target[0] is not None:
-                        RealBrowserState.observe_action_frame(page, target[0])
-                    target_capture.track_navigation_target(*target)
+                    if isinstance(target, SelfGetNavigationTarget):
+                        RealBrowserState.observe_action_frame(page, target.destination or target.frame)
+                        self_get = target
+                    else:
+                        if target[0] is not None:
+                            RealBrowserState.observe_action_frame(page, target[0])
+                        target_capture.track_navigation_target(*target)
+                        frame, _, method = target
+                        source_frame = page.main_frame if source is page else source
+                        if (
+                            click_capture is target_capture
+                            and not input_ack_only
+                            and method == "GET"
+                            and isinstance(frame, Frame)
+                            and frame not in (page.main_frame, source_frame, source_frame.parent_frame)
+                            and frame.name
+                        ):
+                            named_link_frame = frame
         try:
-            await click(*args, **kwargs)
+            if self_get is not None and target_capture is not None:
+                async with target_capture.watch_self_get(
+                    self_get,
+                    deadline,
+                    dispatched=lambda error: is_post_dispatch_click_timeout(error, engine_selection),
+                ):
+                    await click(*args, **kwargs)
+            else:
+                await click(*args, **kwargs)
             if target_capture is not None:
                 await target_capture.settle_navigation_target(input_ack_only=input_ack_only, deadline=deadline)
+                if named_link_frame is not None:
+                    await target_capture.settle_child_action_commit(named_link_frame, deadline)
         finally:
             if target_capture is not None:
                 target_capture.seal_navigation_target()

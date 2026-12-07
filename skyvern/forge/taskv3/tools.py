@@ -17,6 +17,8 @@ import calendar
 import contextlib
 import dataclasses
 import functools
+import hashlib
+import hmac
 import io
 import json
 import math
@@ -94,6 +96,7 @@ from skyvern.forge.taskv3.field_commit import (
     unconfirmed_ok,
     with_tier_note,
 )
+from skyvern.forge.taskv3.goal_check import REPORTED_URL_KEY_DATA_KEY, URL_COMPARE_MAX_CHARS
 from skyvern.forge.taskv3.loop import (
     ACTION_OUTCOME_DATA_KEY,
     BLOCKING_LAYER_DATA_KEY,
@@ -148,6 +151,7 @@ from skyvern.forge.taskv3.loop import (
     set_request_record_on_error,
     telemetry_hash,
 )
+from skyvern.forge.taskv3.pre_submit_capture import UrlDisplay, hide_url_query
 from skyvern.forge.taskv3.preflight import PREFLIGHT_TOOL_NAMES, preflight_tool_action
 from skyvern.forge.taskv3.run_arms import (
     CHOICE_GROUP_READBACK_FLAG,
@@ -160,6 +164,7 @@ from skyvern.forge.taskv3.run_arms import (
 from skyvern.forge.taskv3.target_label import TARGET_KIND_TOKENS, TARGET_NAME_CAP
 from skyvern.utils.contained_effects import contained_effect
 from skyvern.utils.date_values import canonical_iso_date
+from skyvern.utils.url_validators import redact_url_query
 from skyvern.webeye.action_deadline import cancellable_driver_call, under_action_deadline
 from skyvern.webeye.actions.handler import ScopedXhrDownloadCapture
 from skyvern.webeye.actions.key_names import normalize_key_chord
@@ -184,6 +189,7 @@ from skyvern.webeye.frame_documents import (
 )
 from skyvern.webeye.native_downloads import NativeDownloadAttempt
 from skyvern.webeye.navigation import (
+    SelfGetNavigationTarget,
     StartUrlSiteError,
     driver_nav_error_code,
     read_download_navigation_target,
@@ -6342,6 +6348,243 @@ _LAYER_CHECK_TIMEOUT_SECONDS = 2.0
 
 # How long a click/focus/hover/fill/type/select waits for Playwright actionability before it raises.
 _ACTION_TIMEOUT_MS = 15000
+# The browser identity reads a URL's display depends on. A stalled read falls back without waiting out a capture.
+_DISPLAY_IDENTITY_SECONDS = 1.0
+# How long a page whose provenance listening failed to start waits before the next attempt.
+_PROVENANCE_RETRY_SECONDS = 30.0
+# Chromium's history transitions that say an entry was created by an ordinary top-level navigation. The others are
+# a form submission, a reload (which replaces the transition of what it reloaded), "other", and subframe moves.
+_ORDINARY_TRANSITIONS = frozenset(
+    ("link", "typed", "address_bar", "auto_bookmark", "generated", "auto_toplevel", "keyword", "keyword_generated")
+)
+# Navigations that started and never committed (a canceled or superseded load) are forgotten past this many.
+_PROVENANCE_STARTS_KEPT = 32
+
+
+# A display sample's document identity when the URL was read but no document could be bound to it: its query is not
+# shown. Distinct from None, which means no sample was taken yet and the display may take one.
+_UNVERIFIED = "unverified"
+
+
+@dataclasses.dataclass
+class _FrameNavigation:
+    """One frame's committed document as the provenance events last reported it. `url` is the frame's current address,
+    query included: replaced on every move, dropped with the frame, never written anywhere, and kept only to bind a URL
+    read from the frame to the document it belongs to."""
+
+    loader: str | None = None
+    url: str | None = None
+    name: str = ""
+    parent: str | None = None
+    # The reason of the navigation the page requested and the browser has not started yet.
+    requested: str | None = None
+    # Commits and same-document moves, so a history read can tell it still describes the document it was asked for.
+    moves: int = 0
+
+
+async def _join_canceled(tasks: Collection[asyncio.Task[Any]]) -> None:
+    """Waits for already-canceled tasks to finish; canceled meanwhile, still waits for them before re-raising."""
+    if not tasks:
+        return
+    try:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    except asyncio.CancelledError:
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+
+
+class _DocumentProvenance:
+    """Where each document on one page came from, from Chromium's own navigation events on the page's CDP session.
+
+    Display only, never attribution. A document a GET form submission committed is "submitted", whichever action or
+    script submitted it; a new document any other navigation committed is "ordinary", a browser-initiated one
+    included. A reload is what the document it reloads was; a back/forward cache restore is the document itself; any
+    other history restore is what its main-frame history entry was. A document with no such provenance is unknown.
+    Holds only the listeners it registered and its one history read; the session and its domains belong to others.
+    """
+
+    _EVENTS = (
+        "Page.frameRequestedNavigation",
+        "Page.frameStartedNavigating",
+        "Page.frameNavigated",
+        "Page.navigatedWithinDocument",
+        "Page.frameDetached",
+    )
+
+    def __init__(self, session: Any) -> None:
+        self._session = session
+        self.frames: dict[str, _FrameNavigation] = {}
+        self.main_frame: str | None = None
+        self.documents: dict[str, str] = {}
+        self.entries: dict[int, str] = {}
+        self._starting: dict[str, str] = {}
+        # The main frame's history read in flight, and whether the frame moved again since it started.
+        self._reading: asyncio.Task[None] | None = None
+        self._moved_since_read = False
+        handlers = (self._requested, self._started, self._navigated, self._moved, self._detached)
+        self._handlers: list[tuple[str, Callable[[dict[str, Any]], None]]] = []
+        try:
+            for event, handler in zip(self._EVENTS, handlers):
+                session.on(event, handler)
+                self._handlers.append((event, handler))
+        except BaseException:
+            self.detach()
+            raise
+
+    def _frame(self, frame_id: str) -> _FrameNavigation:
+        return self.frames.setdefault(frame_id, _FrameNavigation())
+
+    async def adopt(self, scope: Literal["late", "gap"]) -> None:
+        """Records the frames already loaded when listening began, which no event described, and classifies only what
+        their state proves. "late" is a page first met: its main document is ordinary only when every entry in its
+        history was created by an ordinary top-level navigation, since a reload rewrites a form submission's entry and
+        nothing then says what it reloaded; its children stay unclassified. "gap" is a page whose events were missed:
+        nothing. The main document is classified only from a tree read identical on both sides of the history."""
+        first = await self._session.send("Page.getFrameTree")
+        history = await self._session.send("Page.getNavigationHistory")
+        tree = await self._session.send("Page.getFrameTree")
+        stable = (first["frameTree"]["frame"].get("loaderId") or None) == tree["frameTree"]["frame"].get("loaderId")
+        entries = history["entries"]
+        entry = entries[history["currentIndex"]]
+        unproved_history = any(item.get("transitionType") not in _ORDINARY_TRANSITIONS for item in entries)
+        nodes: list[tuple[dict[str, Any], str | None]] = [(tree["frameTree"], None)]
+        while nodes:
+            node, parent = nodes.pop()
+            record = node.get("frame") or {}
+            frame_id = str(record.get("id"))
+            frame = self._frame(frame_id)
+            if frame.loader is None:
+                frame.loader = str(record.get("loaderId") or "")
+                frame.url = str(record.get("url") or "") + str(record.get("urlFragment") or "")
+                frame.name = str(record.get("name") or "")
+                frame.parent = parent
+            kind: str | None = None
+            if parent is None:
+                self.main_frame = self.main_frame or frame_id
+                if stable and scope != "gap":
+                    if entry.get("transitionType") == "form_submit":
+                        kind = "submitted"
+                    elif not unproved_history:
+                        kind = "ordinary"
+                if kind is not None:
+                    self.entries.setdefault(int(entry["id"]), kind)
+            if kind is not None:
+                self.documents.setdefault(frame.loader, kind)
+            nodes.extend((child, frame_id) for child in node.get("childFrames") or ())
+
+    def _requested(self, event: dict[str, Any]) -> None:
+        self._frame(str(event.get("frameId"))).requested = event.get("reason")
+
+    def _started(self, event: dict[str, Any]) -> None:
+        frame = self._frame(str(event.get("frameId")))
+        navigation = event.get("navigationType")
+        if navigation == "differentDocument":
+            kind = "submitted" if frame.requested == "formSubmissionGet" else "ordinary"
+        elif navigation in ("reload", "reloadBypassingCache"):
+            kind = self.documents.get(frame.loader or "", "unknown")
+        elif navigation in ("historyDifferentDocument", "restore", "restoreWithPost"):
+            kind = "restored"
+        else:
+            return
+        frame.requested = None
+        self._starting[str(event.get("loaderId"))] = kind
+        while len(self._starting) > _PROVENANCE_STARTS_KEPT:
+            self._starting.pop(next(iter(self._starting)))
+
+    def _navigated(self, event: dict[str, Any]) -> None:
+        record = event.get("frame") or {}
+        frame = self._frame(str(record.get("id")))
+        loader = str(record.get("loaderId") or "")
+        frame.loader = loader
+        frame.url = str(record.get("url") or "") + str(record.get("urlFragment") or "")
+        frame.name = str(record.get("name") or "")
+        frame.parent = record.get("parentId") or None
+        requested, frame.requested = frame.requested, None
+        frame.moves += 1
+        if event.get("type") == "BackForwardCacheRestore":
+            self.documents.setdefault(loader, "restored")
+        elif (kind := self._starting.pop(loader, None)) is not None:
+            self.documents[loader] = kind
+        elif requested is not None:
+            # A navigation that replaces one still loading can commit without a start event of its own; the
+            # page's request for it is then what says where it came from.
+            self.documents[loader] = "submitted" if requested == "formSubmissionGet" else "ordinary"
+        else:
+            self.documents[loader] = "unknown"
+        if frame.parent is None:
+            self.main_frame = str(record.get("id"))
+            self._read_entry()
+
+    def _moved(self, event: dict[str, Any]) -> None:
+        frame = self._frame(str(event.get("frameId")))
+        frame.url = str(event.get("url") or "")
+        frame.moves += 1
+        if event.get("frameId") == self.main_frame:
+            self._read_entry()
+
+    def _detached(self, event: dict[str, Any]) -> None:
+        self.frames.pop(str(event.get("frameId")), None)
+
+    def _read_entry(self) -> None:
+        """Pairs the main frame's history entry with its document: one read at a time, and one more for the latest move
+        when it moved meanwhile. An entry passed between reads stays unpaired, so a restore of it is unknown."""
+        if self._reading is not None and not self._reading.done():
+            self._moved_since_read = True
+            return
+        self._reading = asyncio.get_running_loop().create_task(self._entries())
+
+    async def _entries(self) -> None:
+        while True:
+            self._moved_since_read = False
+            frame = self.frames.get(self.main_frame or "")
+            if frame is None:
+                return
+            moves, loader = frame.moves, frame.loader
+            history = None
+            with contextlib.suppress(Exception):
+                async with asyncio.timeout(_DISPLAY_IDENTITY_SECONDS):
+                    history = await self._session.send("Page.getNavigationHistory")
+            if history is not None and frame.moves == moves and frame.loader == loader:
+                entry = int(history["entries"][history["currentIndex"]]["id"])
+                kind = self.documents.get(loader or "")
+                if kind in ("submitted", "ordinary"):
+                    self.entries[entry] = kind
+                elif kind == "restored" and (known := self.entries.get(entry)) is not None:
+                    self.documents[loader or ""] = known
+            if not self._moved_since_read:
+                return
+
+    async def kind(self, loader: str | None) -> str | None:
+        """The provenance of the document `loader` names; a restored main-frame document is resolved by its entry."""
+        kind = self.documents.get(loader or "")
+        main = self.frames.get(self.main_frame or "")
+        if kind == "restored" and main is not None and loader == main.loader:
+            moves = main.moves
+            history = await self._session.send("Page.getNavigationHistory")
+            known = self.entries.get(int(history["entries"][history["currentIndex"]]["id"]))
+            if known is not None and main.moves == moves:
+                self.documents[loader or ""] = kind = known
+        return kind
+
+    def listens_on(self, session: Any) -> bool:
+        return self._session is session
+
+    def detach(self) -> asyncio.Task[None] | None:
+        """Removes exactly the listeners this registered and cancels its history read, which the caller joins."""
+        for event, handler in self._handlers:
+            with contextlib.suppress(Exception):
+                self._session.remove_listener(event, handler)
+        self._handlers.clear()
+        reading, self._reading = self._reading, None
+        if reading is not None and not reading.done():
+            reading.cancel()
+        self.frames.clear()
+        self.documents.clear()
+        self.entries.clear()
+        self._starting.clear()
+        return reading
+
+
 # How long a ref or mark may take to resolve before it is reported stale. Successful resolutions stay well under it;
 # it ends an address read that never settles instead of letting it hold the tool call.
 _ADDRESS_RESOLVE_TIMEOUT_MS = 300_000
@@ -14333,6 +14576,9 @@ class _PageState:
     # frame and never detaches any: the frame goes away, its worlds entry is collected, and the session is
     # left orphaned but still attached.
     cdp_session: Any = None
+    # Whether any run's browser tools already tried to follow this page's documents. Set before the attempt, so a later
+    # run on the same page treats the events it missed in between as a gap rather than starting fresh.
+    provenance_attempted: bool = False
     frame_work: dict[str, Any] = dataclasses.field(
         default_factory=lambda: {"filled": {}, "submitted": {}, "documents": {}}
     )
@@ -14745,6 +14991,13 @@ _UNIDENTIFIABLE_DOCUMENT = "unidentifiable"
 
 def _document_unidentifiable(document_id: str) -> bool:
     return document_id.endswith(f"|{_UNIDENTIFIABLE_DOCUMENT}")
+
+
+def _document_loader(document_id: str | None) -> str | None:
+    """The browser loader a `_realm_document_id` names, or None for the url-only and unidentifiable forms."""
+    if not document_id or "|" not in document_id or _document_unidentifiable(document_id):
+        return None
+    return document_id.rsplit("|", 1)[1] or None
 
 
 async def _realm_document_id(target: Any) -> str:
@@ -15299,6 +15552,7 @@ def build_browser_tools(
     download_baseline: Collection[str] = (),
     uses_cell_downloads: Callable[[], bool] | None = None,
     recover_page: Callable[[Any], Awaitable[bool | None]] | None = None,
+    url_display: UrlDisplay | None = None,
 ) -> list[ToolSpec]:
     """Raw-browser tools that resolve their page from `page_provider` on every call.
 
@@ -15620,6 +15874,8 @@ def build_browser_tools(
         if page is None:
             return None, ToolResult.error(PAGE_UNAVAILABLE_ERROR)
         _acted_page[:] = [page]
+        # Before any action on the page, so the provenance of every document it then loads is seen as it commits.
+        await _provenance_of(page)
         # Per call, not per rewrite: only some handlers rewrite their selector, so clearing this where
         # a rewrite succeeds leaves the previous call's mapping in place for one that does not. A later
         # hover on the same `#id` would then be diagnosed against an inner control it never touched.
@@ -15653,8 +15909,134 @@ def build_browser_tools(
         except Exception:
             return ""
 
+    # Display only, never attribution. Per page, where each document came from (see _DocumentProvenance), and when
+    # listening last failed to start there, so a stalled session costs one bounded attempt per interval. Whether a page
+    # was attempted before lives on the page itself (`_PageState.provenance_attempted`), so a page whose events were
+    # missed is never adopted as if they had been seen. Run-owned and released by `_close_provenance`.
+    _provenance: weakref.WeakKeyDictionary[Any, _DocumentProvenance] = weakref.WeakKeyDictionary()
+    _provenance_failed: weakref.WeakKeyDictionary[Any, float] = weakref.WeakKeyDictionary()
+    # Keys URL comparisons for this run only, so the trail compares submitted URLs without holding them.
+    _url_key_secret = secrets.token_bytes(32)
+
+    def _url_key(url: str | None) -> str | None:
+        if not url:
+            return None
+        digest = hmac.new(_url_key_secret, url[:URL_COMPARE_MAX_CHARS].encode("utf-8", "replace"), hashlib.sha256)
+        return f"urlkey:{digest.hexdigest()[:32]}"
+
+    def _live_tap(page: Any) -> _DocumentProvenance | None:
+        """The page's listening, unless the shared session it listens on was replaced: then it heard nothing since."""
+        tap = _provenance.get(page)
+        return tap if tap is not None and tap.listens_on(_page_state(page).cdp_session) else None
+
+    async def _provenance_of(page: Any) -> _DocumentProvenance | None:
+        state = _page_state(page)
+        if (tap := _provenance.get(page)) is not None:
+            if tap.listens_on(state.cdp_session):
+                return tap
+            _provenance.pop(page, None)
+            reading = tap.detach()
+            await _join_canceled([reading] if reading is not None else [])
+        now = time.monotonic()
+        if now - _provenance_failed.get(page, -_PROVENANCE_RETRY_SECONDS) < _PROVENANCE_RETRY_SECONDS:
+            return None
+        _provenance_failed[page] = now
+        scope: Literal["late", "gap"] = "gap" if state.provenance_attempted else "late"
+        state.provenance_attempted = True
+        with contextlib.suppress(Exception):
+            async with asyncio.timeout(_DISPLAY_IDENTITY_SECONDS):
+                session = await _page_cdp_session(page)
+                # Listening before enabling, so no navigation between the two goes unseen.
+                tap = _DocumentProvenance(session)
+                try:
+                    await session.send("Page.enable")
+                    await tap.adopt(scope)
+                except BaseException:
+                    reading = tap.detach()
+                    await _join_canceled([reading] if reading is not None else [])
+                    raise
+                _provenance[page] = tap
+                _provenance_failed.pop(page, None)
+        return _provenance.get(page)
+
+    async def _close_provenance() -> None:
+        """Detaches every page's listening, then waits for the history reads it canceled."""
+        taps = list(_provenance.values())
+        _provenance.clear()
+        reads = [reading for tap in taps if (reading := tap.detach()) is not None]
+        await _join_canceled(reads)
+
+    def _bound_sample(realm: Any) -> tuple[str, str]:
+        """`realm`'s URL with the loader of the document it belongs to, read together: `_UNVERIFIED` unless the
+        provenance events describe exactly one frame at that address for this realm right now."""
+        try:
+            url = realm.url
+        except Exception:
+            return "", _UNVERIFIED
+        owner = _realm_page(realm)
+        tap = _live_tap(owner)
+        if tap is None:
+            return url, _UNVERIFIED
+        if realm is owner or realm is owner.main_frame:
+            frame = tap.frames.get(tap.main_frame or "")
+        else:
+            name = realm.name
+            matches = [
+                record
+                for record in tap.frames.values()
+                if record.parent is not None and record.url == url and record.name == name
+            ]
+            frame = matches[0] if len(matches) == 1 else None
+        if frame is None or frame.url != url or not frame.loader:
+            return url, _UNVERIFIED
+        return url, frame.loader
+
+    def _withheld_note(url: str, shown: str) -> str:
+        """Labels this one rendering of `url`: a display that withheld its query is incomplete. Read off this render,
+        never off earlier ones, so an ordinary URL spelled the same as a withheld display stays usable."""
+        withheld = shown != url and shown == hide_url_query(url)
+        return " (query withheld: incomplete, not an address to navigate to or return as a link)" if withheld else ""
+
+    async def _display_url(realm: Any, url: str, document: str | None = None, *, hidden: bool = False) -> str:
+        """`url`, read from `realm`, as a tool may show it: only a document the provenance events show an ordinary
+        navigation committed keeps its query; any other shows only that it had one. `hidden` hides it regardless.
+
+        `document` is the loader sampled with `url`, `_UNVERIFIED` when it was sampled but could not be bound, or None
+        when the caller took no sample, in which case the URL is bound to the realm's current document here, before
+        anything can move it. A document never seen commit, a page whose listening is unavailable, and an unbound
+        sample all lose the query. A URL that is exactly an already-minted payload ref shows as that ref's token.
+        """
+        if opaque_refs is not None:
+            token = next((token for token, known in opaque_refs.refs.items() if known == url), None)
+            if token is not None:
+                return token
+        if hidden:
+            return hide_url_query(url)
+        try:
+            if not urlparse(url).query:
+                return url
+        except ValueError:
+            return hide_url_query(url)
+        if document is None:
+            sampled, document = _bound_sample(realm)
+            if sampled != url:
+                document = _UNVERIFIED
+        tap = _live_tap(_realm_page(realm))
+        if document == _UNVERIFIED or tap is None:
+            return hide_url_query(url)
+        kind: str | None = None
+        with contextlib.suppress(Exception):
+            async with asyncio.timeout(_DISPLAY_IDENTITY_SECONDS):
+                kind = await tap.kind(document)
+        return url if kind == "ordinary" else hide_url_query(url)
+
+    if url_display is not None:
+        url_display.rule = _display_url
+        url_display.sampler = _bound_sample
+        url_display.closer = _close_provenance
+
     async def _other_tab_url(page: Any, read: list[Any]) -> str | None:
-        return None if not read or read[0] is page else _mask_refs(await _url(page))
+        return None if not read or read[0] is page else _mask_refs(await _display_url(page, await _url(page)))
 
     async def _realm_url(page: Any, realm: Any) -> str:
         """The URL of the document a realm is currently showing; `None` means the page's main frame."""
@@ -16172,8 +16554,18 @@ def build_browser_tools(
             }
         await _frame_facts(data, observation, _public_ref)
         # Compact rendering keeps the persistent-conversation prefix small (cost is ~linear in it).
-        shown_url = _observe_url_field(_mask_refs(str(data.get("url") or "")))
+        observed_url = str(data.get("url") or "")
+        # The read's own document identity, sampled on both sides of it, is what the URL is shown by.
+        displayed = await _display_url(
+            page, observed_url, _document_loader(observation.documents.get(None)) or _UNVERIFIED
+        )
+        shown_url = _observe_url_field(_mask_refs(displayed))
         lines = [f"url={shown_url} title={data.get('title')!r} ({len(elements)} interactive elements)"]
+        if _withheld_note(observed_url, displayed):
+            lines.append(
+                "note: this url's query is withheld (`?…`), so the url is incomplete: not an address to navigate to or "
+                "return as a link"
+            )
         # Said either way: observe clicked the page to get this reading, and when that did not work the model would
         # otherwise read the framework's placeholder as the page.
         if observation.semantics is SemanticsActivation.ACTIVATED:
@@ -16650,7 +17042,15 @@ def build_browser_tools(
         # is untouched. url= is already masked before truncation above; re-masking a token is a no-op.
         # Rendered after masking, so each reported span indexes the content exactly as returned.
         content, clip_spans = _observe_render_clip_spans(_mask_refs("\n".join(lines)))
-        return ToolResult.ok(content, data={"count": len(elements), "summary": summary, "clip_spans": clip_spans})
+        return ToolResult.ok(
+            content,
+            data={
+                "count": len(elements),
+                "summary": summary,
+                "clip_spans": clip_spans,
+                REPORTED_URL_KEY_DATA_KEY: _url_key(observed_url),
+            },
+        )
 
     async def _rendered_text_result(page: Any, selector: str | None, offset: int) -> ToolResult:
         # rendered_text marks this result as prose rather than markup, which is what tells a reader
@@ -18400,52 +18800,94 @@ def build_browser_tools(
             # Unreadable: the click proceeds as it did before this check, through the marker path's own errors.
             return False
 
-    async def _click_marker(realm: Any, selector: str, *, force: bool, retry: bool = False) -> str:
+    async def _click_marker(
+        realm: Any,
+        selector: str,
+        *,
+        force: bool,
+        get_form_route: list[bool],
+        retry: bool = False,
+    ) -> tuple[str, tuple[str, str, str | None, bool] | None]:
         """Click through the driver's locator; for an act marker it never resolved, click the resolver's live handle,
         as v1's click chain degrades to the element itself."""
-        with contextlib.suppress(Exception):
+        watching_self_get = False
+        before: tuple[str, str] | None = None
+
+        async def result(path: str) -> tuple[str, tuple[str, str, str | None, bool] | None]:
+            # Sample at dispatch return, before the GET observer's confirmation/cleanup can yield, the realm's URL with
+            # the document it belongs to, and whether both are still the verified ones sampled before the click.
+            if not watching_self_get:
+                return path, None
+            realm_url, document = _bound_sample(realm)
             capture = navigation_watch.target_capture
-            if capture is not None:
-                capture.reset_navigation_target()
-            opener = _current_page()
-            if target := await read_download_navigation_target(
-                realm.locator(selector), opener, realm, allow_new_tab=True
-            ):
-                if capture is None:
-                    navigation_watch.target_capture = capture = ScopedXhrDownloadCapture(opener, None)
-                    capture.enable()
-                capture.track_navigation_target(*target)
-        if retry:
-            await input_dispatch.click(realm, selector, timeout=5000, force=True)
-            return "locator"
-        try:
-            await input_dispatch.click(realm, selector, timeout=_ACTION_TIMEOUT_MS, force=True if force else None)
-            return "locator"
-        except Exception as exc:
-            if not (selector.startswith(_ACT_SELECTOR_PREFIX) and _acted_handle and _locator_never_resolved(exc)):
-                raise
-        # Page.click(selector) only clicks the node that still carries the token; a handle has no such check, so
-        # a node that lost the token since the pre-check (a markup morph onto kept nodes) is stale, not clicked.
-        try:
-            held = await _act_token(_acted_handle[0])
-        except Exception:
-            held = None
-        if held is None or selector != f'{_ACT_SELECTOR_PREFIX}{held}"]':
-            return "stale"
-        try:
-            await input_dispatch.click_handle(
-                realm, _acted_handle[0], timeout=_ACTION_TIMEOUT_MS, force=True if force else None
+            unchanged = (
+                before is not None
+                and document != _UNVERIFIED
+                and before == (realm_url, document)
+                and capture is not None
+                and capture.self_get_quiet()
             )
-        except Exception as exc:
-            # The summary line only: the call log quotes the covering element's text, which can say anything.
-            if "not attached" in str(exc).split("\n", 1)[0]:
-                return "stale"
-            record_click_path("handle_failed")
-            raise
-        return "handle"
+            return path, (realm_url, await _url(_current_page()), document, unchanged)
+
+        async with contextlib.AsyncExitStack() as observers:
+            with contextlib.suppress(Exception):
+                capture = navigation_watch.target_capture
+                if capture is not None:
+                    capture.reset_navigation_target()
+                opener = _current_page()
+                if target := await read_download_navigation_target(
+                    realm.locator(selector), opener, realm, allow_new_tab=True
+                ):
+                    if capture is None:
+                        navigation_watch.target_capture = capture = ScopedXhrDownloadCapture(opener, None)
+                        capture.enable()
+                    if isinstance(target, SelfGetNavigationTarget):
+                        # Marked before the observer is entered, so a failure entering it cannot skip the marking.
+                        if target.destination is None:
+                            get_form_route.append(True)
+                            before = _bound_sample(realm)
+                        await observers.enter_async_context(
+                            capture.watch_self_get(target, dispatched=is_post_dispatch_click_timeout)
+                        )
+                        watching_self_get = True
+                    else:
+                        capture.track_navigation_target(*target)
+            if retry:
+                await input_dispatch.click(realm, selector, timeout=5000, force=True)
+                return await result("locator")
+            try:
+                await input_dispatch.click(realm, selector, timeout=_ACTION_TIMEOUT_MS, force=True if force else None)
+                return await result("locator")
+            except Exception as exc:
+                if not (selector.startswith(_ACT_SELECTOR_PREFIX) and _acted_handle and _locator_never_resolved(exc)):
+                    raise
+            # Page.click(selector) only clicks the node that still carries the token; a handle has no such check, so
+            # a node that lost the token since the pre-check (a markup morph onto kept nodes) is stale, not clicked.
+            try:
+                held = await _act_token(_acted_handle[0])
+            except Exception:
+                held = None
+            if held is None or selector != f'{_ACT_SELECTOR_PREFIX}{held}"]':
+                return await result("stale")
+            try:
+                await input_dispatch.click_handle(
+                    realm, _acted_handle[0], timeout=_ACTION_TIMEOUT_MS, force=True if force else None
+                )
+            except Exception as exc:
+                # The summary line only: the call log quotes the covering element's text, which can say anything.
+                if "not attached" in str(exc).split("\n", 1)[0]:
+                    return await result("stale")
+                record_click_path("handle_failed")
+                raise
+            return await result("handle")
 
     async def click(args: dict[str, Any]) -> ToolResult:
         page, error = await _resolve_page()
+        click_urls: tuple[str, str, str | None, bool] | None = None
+        # Set once a dispatch classifies the click as a GET form submission, even if that dispatch then raises.
+        get_form_route: list[bool] = []
+        # The address the result reports, for the trail's private comparison key; never shown as such.
+        reported_url: str | None = None
         if error is not None:
             return error
         selector = args.get("selector")
@@ -18747,7 +19189,9 @@ def build_browser_tools(
                         with contextlib.suppress(Exception):
                             await label.dispose()
                     label_clicked = True
-                    base = f"clicked {clicked_name} via its label — now at {await _url(page)}"
+                    reported_url = await _url(page)
+                    shown = await _display_url(page, reported_url)
+                    base = f"clicked {clicked_name} via its label — now at {shown}"
                 elif skin_isolated is not True:
                     # What a script toggle finds and reads back in a realm the page can patch is the page's to forge.
                     connected = None
@@ -18767,7 +19211,8 @@ def build_browser_tools(
                     if not fired:
                         return _left_page_error(selector)
                     base = (
-                        f"clicked {clicked_name} (hidden native control, toggled directly) — now at {await _url(page)}"
+                        f"clicked {clicked_name} (hidden native control, toggled directly) — now at "
+                        f"{await _display_url(page, (reported_url := await _url(page)))}"
                     )
             finally:
                 if target is not None:
@@ -18786,7 +19231,12 @@ def build_browser_tools(
                     # its own label (slotted, or a sibling for=id), which the driver's containment check would
                     # wait 15s to reject.
                     try:
-                        click_path = await _click_marker(page, selector, force=bool(label_over_control))
+                        click_path, click_urls = await _click_marker(
+                            page,
+                            selector,
+                            force=bool(label_over_control),
+                            get_form_route=get_form_route,
+                        )
                     finally:
                         if active_capture := navigation_watch.target_capture:
                             active_capture.seal_navigation_target()
@@ -18908,7 +19358,13 @@ def build_browser_tools(
                     try:
                         await page.locator(selector).first.wait_for(state="visible", timeout=3000)
                         try:
-                            await _click_marker(page, selector, force=True, retry=True)
+                            _, click_urls = await _click_marker(
+                                page,
+                                selector,
+                                force=True,
+                                get_form_route=get_form_route,
+                                retry=True,
+                            )
                         finally:
                             if active_capture := navigation_watch.target_capture:
                                 active_capture.seal_navigation_target()
@@ -18925,7 +19381,16 @@ def build_browser_tools(
                     data={"page_state_changed": True},
                     error_class="stale_selector",
                 )
-            base = f"clicked {clicked_name} — now at {await _url(page)}"
+            reported_url = click_urls[0] if click_urls is not None else await _url(page)
+            # A GET form's query is the values it submitted; the result is copied into model history and artifacts.
+            landed_url = await _display_url(
+                page,
+                reported_url,
+                click_urls[2] if click_urls is not None else None,
+                # The same verified document still at the same address submitted nothing that could be shown.
+                hidden=bool(get_form_route) and not (click_urls is not None and click_urls[3]),
+            )
+            base = f"clicked {clicked_name} — now at {landed_url}{_withheld_note(reported_url, landed_url)}"
             if document_replaced:
                 base += f" — {_navigated_phrase()}"
 
@@ -18940,11 +19405,13 @@ def build_browser_tools(
         # the stall and revisit guards exist to refuse -- while a real page navigation that detaches the
         # acted frame leaves _url(frame) throwing, which _url turns into "", reporting no transition for
         # the clearest transition there is.
-        page_url_after = await _url(_current_page())
+        page_url_after = click_urls[1] if click_urls is not None else await _url(_current_page())
         transition_data: dict[str, Any] = {
             "page_transitioned": bool(page_url_before and page_url_after and page_url_after != page_url_before),
-            # The re-ask's URL rule reads where this click started: its result reports only where it landed.
-            "url_before": page_url_before,
+            # The re-ask's URL rule reads where this click started: its result reports only where it landed. Both are
+            # run-local keys, so a query the result does not show still tells two addresses apart.
+            "url_before": _url_key(page_url_before),
+            REPORTED_URL_KEY_DATA_KEY: _url_key(reported_url),
             CLICK_DISPATCHED_DATA_KEY: True,
         }
         if document_replaced:
@@ -20786,9 +21253,10 @@ def build_browser_tools(
 
             found = await _await_suggestion_rows(page, selector, typed, rounds, match=value, stop=_left_the_search)
             if page.url != url:
+                shown = await _display_url(page, page.url)
                 return _settled(
                     ToolResult.error(
-                        f"pressing Enter in {selector} navigated the page to {page.url} — the field is NOT "
+                        f"pressing Enter in {selector} navigated the page to {shown} — the field is NOT "
                         "filled; re-observe before continuing",
                         data={"navigated": True, "page_state_changed": True},
                         error_class="enter_navigated",
@@ -22058,7 +22526,8 @@ def build_browser_tools(
             await _mask_typed_secret_field(page.locator(selector).first)
         press_enter = args.get("press_enter")
         # The tab's URL, like click's: the re-ask's URL rule reads where an Enter submission started.
-        url_before = await _url(_current_page()) if press_enter else None
+        # A run-local key, compared with the keys tool results carry: see click's url_before.
+        url_before = _url_key(await _url(_current_page())) if press_enter else None
         clear = args.get("clear", True)
         if clear and not press_enter:
             cell_result = await _type_into_grid_cell(page, selector, text, echo=not typed_secret)
@@ -24877,7 +25346,7 @@ def build_browser_tools(
         key = normalize_key_chord(args["key"])
         selector = args.get("selector")
         # The tab's URL, like click's: the re-ask's URL rule reads where a key press that may submit started.
-        url_before = await _url(_current_page())
+        url_before = _url_key(await _url(_current_page()))
         if selector:
             await _require_single_target(page, selector)
             await input_dispatch.press(page, selector, key)
@@ -25042,6 +25511,8 @@ def build_browser_tools(
         # Surface the HTTP status: an error page otherwise reads as a successful navigation, hiding
         # dead URLs and blank shells from the model.
         status = f" (HTTP {response.status})" if response is not None else ""
+        shown_landed = await _display_url(page, landed)
+        note = _withheld_note(landed, shown_landed)
         # Reported, never adjudicated: the tool says which lifecycle level the document reached and how
         # long it waited, and the model decides whether to observe, wait, or move on.
         readiness = _readiness_note(reached, readiness_seconds)
@@ -25052,7 +25523,8 @@ def build_browser_tools(
         # reading, carried for the record alone — nothing here branches on it.
         data: dict[str, Any] = {
             "page_state_changed": True,
-            "landed_url": redact_url_secrets(landed),
+            "landed_url": redact_url_secrets(shown_landed),
+            REPORTED_URL_KEY_DATA_KEY: _url_key(landed),
             "same_page": same_page,
         }
         if reached not in ("load", "domcontentloaded"):
@@ -25093,26 +25565,31 @@ def build_browser_tools(
             # the verdict would name a page no response was received for. The page URL remains the
             # fallback for an engine whose response object does not carry one.
             response_url = getattr(response, "url", None)
-            data["navigation_dead_end_url"] = response_url if isinstance(response_url, str) and response_url else landed
+            dead_end_url = response_url if isinstance(response_url, str) and response_url else landed
+            data["navigation_dead_end_url"] = redact_url_query(dead_end_url) if shown_landed != landed else dead_end_url
         # What the persisted action row says happened. The requested URL is the model's own argument
         # (a placeholder or payload ref must not be unwrapped into a row), and the dead-end status is
         # repeated from the loop's signal above because the row never sees that one.
-        outcome: dict[str, Any] = {"requested_url": requested, "url": landed}
+        outcome: dict[str, Any] = {"requested_url": requested, "url": shown_landed}
         if response is not None:
             outcome["http_status"] = response.status
         outcome["page_transitioned"] = landed_canonical != pre_nav_canonical
+        # Decided on the actual addresses: the row's `url` may hide a query, and comparing it would read as a move.
+        outcome["redirected"] = landed_canonical != canonical_url(url)
         if "navigation_dead_end" in data:
             outcome["navigation_dead_end"] = data["navigation_dead_end"]
         data[ACTION_OUTCOME_DATA_KEY] = outcome
         # Spelled literally per branch, not looked up: `ok_class` is only type-checked inside loop.py,
         # so a computed value here would be checked by nothing.
         if reached == "load":
-            result = ToolResult.ok(f"navigated to {landed}{status}", data=data, ok_class="loaded")
+            result = ToolResult.ok(f"navigated to {shown_landed}{status}{note}", data=data, ok_class="loaded")
         elif reached == "domcontentloaded":
-            result = ToolResult.ok(f"navigated to {landed}{status}{readiness}", data=data, ok_class="document_ready")
+            result = ToolResult.ok(
+                f"navigated to {shown_landed}{status}{note}{readiness}", data=data, ok_class="document_ready"
+            )
         else:
             result = ToolResult.ok(
-                f"navigated to {landed}{status}{readiness}", data=data, ok_class="committed_not_loaded"
+                f"navigated to {shown_landed}{status}{note}{readiness}", data=data, ok_class="committed_not_loaded"
             )
         owner = getattr(page, "_skyvern_site_error", None)
         site_error: Callable[[Page, Response | None], StartUrlSiteError | None] | None

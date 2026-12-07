@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import re
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 import structlog
 
@@ -40,7 +42,7 @@ from skyvern.utils.url_validators import (
 from skyvern.webeye.proxy_refusal_receipts import BROWSER_PROXY_REFUSALS
 
 if TYPE_CHECKING:
-    from playwright.async_api import BrowserContext, Frame, Locator, Page, Request, Response
+    from playwright.async_api import BrowserContext, CDPSession, Frame, JSHandle, Locator, Page, Request, Response
 
     from skyvern.webeye.browser_state import BrowserState
 
@@ -92,23 +94,30 @@ _DOWNLOAD_NAVIGATION_TARGET_JS = """el => {
         const submitter = el.closest('button, input') ?? el.closest('label')?.control;
         const form = submitter?.form;
         if (!form || !['submit', 'image'].includes(submitter.type)) return null;
-        // A GET form's final URL contains form values. Leave that request diagnostic.
-        if ((submitter.getAttribute('formmethod') ?? form.getAttribute('method') ?? '').toLowerCase() !== 'post')
-            return null;
+        const effectiveMethod = (submitter.getAttribute('formmethod') ?? form.getAttribute('method') ?? '').toLowerCase();
+        if (effectiveMethod === 'dialog') return null;
         address = (submitter.getAttribute('formaction') ?? form.getAttribute('action')) || doc.URL;
-        method = 'POST';
+        method = effectiveMethod === 'post' ? 'POST' : 'GET_FORM';
         target = submitter.getAttribute('formtarget') ?? form.getAttribute('target') ?? baseTarget;
     }
     const url = new URL(address, el.baseURI);
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return null;
     url.hash = '';
-    return [url.href, method, target];
+    return [method === 'GET_FORM' ? null : url.href, method, target];
 }"""
+
+
+@dataclass(frozen=True)
+class SelfGetNavigationTarget:
+    frame: Frame
+    locator: Locator
+    destination: Frame | None = None
+    name: str | None = None
 
 
 async def read_download_navigation_target(
     locator: Locator, page: Page, realm: Page | Frame, *, allow_new_tab: bool = False
-) -> tuple[Frame | None, str, str] | None:
+) -> tuple[Frame | None, str, str] | SelfGetNavigationTarget | None:
     """Read a resolved control's native navigation target. Keep the address only in the action's browser observer."""
     try:
         target = await locator.evaluate(_DOWNLOAD_NAVIGATION_TARGET_JS, timeout=1000)
@@ -116,6 +125,15 @@ async def read_download_navigation_target(
             return None
         url, method, name = target
         frame = page.main_frame if realm is page else realm
+        if method == "GET_FORM":
+            if name.lower() in ("", "_self"):
+                return SelfGetNavigationTarget(frame, locator)
+            if frame is not page.main_frame or name.startswith("_"):
+                return None
+            matches = [candidate for candidate in page.frames if candidate.name == name]
+            if len(matches) == 1 and matches[0].parent_frame is frame:
+                return SelfGetNavigationTarget(frame, locator, matches[0], name)
+            return None
         if name.lower() == "_blank":
             return (None, url, method) if allow_new_tab else None
         if name.lower() == "_top":
@@ -131,6 +149,354 @@ async def read_download_navigation_target(
     except Exception as exc:
         LOG.debug("Could not read the control's native navigation target", error_type=type(exc).__name__)
         return None
+
+
+_WATCH_SELF_GET_JS = """(el, options) => {
+    const named = typeof options !== 'string';
+    const {binding, iframe, name} = named ? options : {binding: options};
+    const submitter = el.closest('button, input') ?? el.closest('label')?.control;
+    const form = submitter?.form;
+    const doc = el.ownerDocument;
+    const win = doc.defaultView;
+    let destination = win;
+    let targetDocument = doc;
+    if (named) {
+        try {
+            destination = iframe.contentWindow;
+            targetDocument = iframe.contentDocument;
+            if (!targetDocument || iframe.ownerDocument !== doc || !iframe.isConnected ||
+                destination.name !== name) return () => {};
+            // Read effective origins through the same browser getter. A child may inherit
+            // its origin even though its document URL serializes a different origin.
+            const origin = Object.getOwnPropertyDescriptor(win, 'origin')?.get;
+            const sourceOrigin = origin?.call(win);
+            if (!sourceOrigin || sourceOrigin === 'null' || origin.call(destination) !== sourceOrigin) return () => {};
+        } catch {
+            return () => {};
+        }
+    }
+    // Both listeners are owned by the source realm, including its abort signal and CDP binding.
+    const nav = destination?.navigation;
+    const emit = win?.[binding];
+    if (!form || !nav || typeof emit !== 'function') return () => {};
+    const lifetime = new AbortController();
+    const {signal} = lifetime;
+    let activation, submission, witnessed, timer, submitPhase;
+    const stop = () => {
+        lifetime.abort();
+        win.clearTimeout(timer);
+        if (win[binding] === emit) delete win[binding];
+    };
+    emit.stop = stop;
+    const send = (kind, address) => emit(JSON.stringify({kind, address}));
+    const confirm = () => {
+        if (witnessed) send(
+            witnessed.defaultPrevented || submission?.defaultPrevented || activation?.defaultPrevented ?
+                'revoke' : 'confirm'
+        );
+    };
+    doc.addEventListener('click', event => {
+        if (!event.composedPath().includes(submitter)) return;
+        if (activation || !event.isTrusted) send('revoke');
+        else activation = event;
+    }, {capture: true, signal});
+    doc.addEventListener('submit', event => {
+        if (!activation || activation.defaultPrevented || submission || !event.isTrusted ||
+            event.target !== form || event.submitter !== submitter) {
+            send('revoke');
+        } else {
+            submission = event;
+            if (named) win.queueMicrotask(() => { submitPhase = event.eventPhase; });
+        }
+    }, {capture: true, signal});
+    nav.addEventListener('navigate', event => {
+        const method = (submitter.getAttribute('formmethod') ?? form.getAttribute('method') ?? '').toLowerCase();
+        const target = submitter.getAttribute('formtarget') ?? form.getAttribute('target') ??
+            doc.querySelector('base[target]')?.getAttribute('target') ?? '';
+        if (witnessed || !submission || submission.defaultPrevented || !event.isTrusted ||
+            !event.userInitiated || event.sourceElement !== submitter || event.destination.sameDocument ||
+            event.defaultPrevented || method === 'post' || method === 'dialog' ||
+            (named
+                ? submitPhase !== Event.CAPTURING_PHASE || target !== name ||
+                  !submitter.isConnected || submitter.form !== form ||
+                  !iframe.isConnected || iframe.contentDocument !== targetDocument
+                : !['', '_self'].includes(target.toLowerCase()))) {
+            send('revoke');
+            return;
+        }
+        const address = new URL(event.destination.url);
+        if (!['http:', 'https:'].includes(address.protocol) || address.username || address.password) {
+            send('revoke');
+            return;
+        }
+        address.hash = '';
+        witnessed = event;
+        send('start', address.href);
+        timer = win.setTimeout(confirm, 0);
+    }, {capture: true, signal});
+    destination.addEventListener('pagehide', () => {
+        if (named && !witnessed) send('revoke');
+        else confirm();
+    }, {signal});
+    if (named) win.addEventListener('pagehide', () => send('revoke'), {signal});
+    return stop;
+}"""
+
+
+class SelfGetNavigation:
+    """One dispatch's native navigation witness, private to the browser capture."""
+
+    # Driver calls still awaiting a reply after their observer let go: acquisitions, which dispose their own late reply,
+    # and teardown calls past their budget. Each leaves this set when it settles, including when the browser context
+    # closes under it.
+    _released: ClassVar[set[asyncio.Task[Any]]] = set()
+
+    def __init__(self, target: SelfGetNavigationTarget) -> None:
+        self.target = target
+        self._binding = f"__skyvern_native_get_{uuid4().hex}"
+        self._session: CDPSession | None = None
+        self._acquisition: asyncio.Task[None] | None = None
+        self._context_id: int | None = None
+        self._unique_context_id: str | None = None
+        self._stop: JSHandle | None = None
+        self._iframe: JSHandle | None = None
+        self._address: str | None = None
+        self._request: Request | None = None
+        self._confirmed = False
+        self._revoked = False
+        self._changed = asyncio.Event()
+
+    async def _acquire_session(self, context: BrowserContext, target: Page | Frame) -> CDPSession | None:
+        owner = asyncio.current_task()
+        cancellations = owner.cancelling() if owner is not None else 0
+
+        async def acquire() -> None:
+            if self._revoked or (owner is not None and owner.cancelling() > cancellations):
+                return
+            session = await context.new_cdp_session(target)
+            if self._revoked:
+                with contextlib.suppress(Exception):
+                    await session.detach()
+                return
+            self._session = session
+
+        await self._own_acquisition(acquire)
+        return self._session
+
+    async def _own_acquisition(self, acquire: Callable[[], Coroutine[Any, Any, None]]) -> None:
+        acquisition = self._acquisition = asyncio.create_task(acquire())
+        try:
+            await asyncio.shield(acquisition)
+        except asyncio.CancelledError:
+            # The driver may already hold the request; the acquisition disposes its own late reply, so the caller
+            # does not wait for a reply that may never come.
+            self._revoked = True
+            self._release_acquisition()
+            raise
+        except Exception:
+            self._acquisition = None
+            raise
+        self._acquisition = None
+
+    def _release_acquisition(self) -> None:
+        acquisition, self._acquisition = self._acquisition, None
+        if acquisition is None:
+            return
+        if acquisition.done():
+            SelfGetNavigation._settled(acquisition)
+            return
+        SelfGetNavigation._released.add(acquisition)
+        acquisition.add_done_callback(SelfGetNavigation._settled)
+
+    @staticmethod
+    def _settled(acquisition: asyncio.Task[Any]) -> None:
+        SelfGetNavigation._released.discard(acquisition)
+        if not acquisition.cancelled():
+            acquisition.exception()
+
+    @staticmethod
+    async def _within_teardown_budget(call: Coroutine[Any, Any, Any]) -> None:
+        """Gives a teardown driver call 0.25 s. asyncio.wait, unlike wait_for, never waits for a cancelled call to
+        acknowledge, so a driver that stops replying cannot hold the caller; an unfinished call is released instead."""
+        teardown = asyncio.create_task(call)
+        try:
+            await asyncio.wait((teardown,), timeout=0.25)
+        finally:
+            if teardown.done():
+                SelfGetNavigation._settled(teardown)
+            else:
+                SelfGetNavigation._released.add(teardown)
+                teardown.add_done_callback(SelfGetNavigation._settled)
+
+    async def arm(self, page: Page) -> None:
+        # Imported here: the Task V3 loop imports this module where no browser driver is installed.
+        from playwright.async_api import Error as PlaywrightError
+
+        async with asyncio.timeout(1):
+            frame = self.target.frame
+            root_session = frame is page.main_frame
+            if root_session:
+                session = await self._acquire_session(page.context, page)
+            else:
+                try:
+                    session = await self._acquire_session(page.context, frame)
+                    root_session = True
+                except PlaywrightError:
+                    session = await self._acquire_session(page.context, page)
+            if session is None:
+                return
+            source_url = frame.url
+            tree = (await session.send("Page.getFrameTree"))["frameTree"]
+            if root_session:
+                frame_id = tree["frame"]["id"]
+            else:
+                frames = []
+                pending = [tree]
+                while pending:
+                    node = pending.pop()
+                    record = node["frame"]
+                    if record["url"] + record.get("urlFragment", "") == source_url:
+                        frames.append(record["id"])
+                    pending.extend(node.get("childFrames", ()))
+                if len(frames) != 1:
+                    return
+                frame_id = frames[0]
+
+            def context_created(event: dict) -> None:
+                context = event["context"]
+                aux = context.get("auxData", {})
+                if aux.get("frameId") == frame_id and aux.get("isDefault"):
+                    self._context_id = context["id"]
+                    self._unique_context_id = context.get("uniqueId")
+
+            session.on("Runtime.executionContextCreated", context_created)
+            try:
+                await session.send("Runtime.enable")
+            finally:
+                session.remove_listener("Runtime.executionContextCreated", context_created)
+            if self._context_id is None or not self._unique_context_id or frame.url != source_url:
+                return
+            session.on("Runtime.bindingCalled", self._receive)
+            await session.send("Runtime.addBinding", {"name": self._binding, "executionContextId": self._context_id})
+            if destination := self.target.destination:
+                owner = asyncio.current_task()
+                cancellations = owner.cancelling() if owner is not None else 0
+
+                async def acquire_iframe() -> None:
+                    if self._revoked or (owner is not None and owner.cancelling() != cancellations):
+                        return
+                    iframe = await destination.frame_element()
+                    if self._revoked:
+                        with contextlib.suppress(Exception):
+                            await iframe.dispose()
+                        return
+                    self._iframe = iframe
+
+                await self._own_acquisition(acquire_iframe)
+                if self._iframe is None:
+                    return
+                self._stop = await self.target.locator.evaluate_handle(
+                    _WATCH_SELF_GET_JS,
+                    {"binding": self._binding, "iframe": self._iframe, "name": self.target.name},
+                    timeout=500,
+                )
+            else:
+                self._stop = await self.target.locator.evaluate_handle(_WATCH_SELF_GET_JS, self._binding, timeout=500)
+
+    def quiet(self) -> bool:
+        """Watching, and has seen neither the submission's navigation start nor anything revoking the watch."""
+        return self._stop is not None and self._address is None and not self._revoked
+
+    def _receive(self, params: dict) -> None:
+        if params.get("name") != self._binding or params.get("executionContextId") != self._context_id or self._revoked:
+            return
+        try:
+            message = json.loads(params["payload"])
+            kind = message.get("kind")
+            if kind == "start" and self._address is None and isinstance(message.get("address"), str):
+                self._address = message["address"]
+            elif kind == "confirm" and self._address is not None:
+                self._confirmed = True
+            else:
+                self._revoked = True
+        except (KeyError, ValueError, TypeError, AttributeError):
+            self._revoked = True
+        self._changed.set()
+
+    def observe_root(self, request: Request) -> bool:
+        if self._revoked or request.frame is not (self.target.destination or self.target.frame):
+            return False
+        if (
+            self._request is None
+            and request.is_navigation_request()
+            and request.method == "GET"
+            and request.url == self._address
+        ):
+            self._request = request
+            self._changed.set()
+            return True
+        self._revoked = True
+        self._changed.set()
+        return False
+
+    async def confirmed(self, deadline: float) -> bool:
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout_at(deadline):
+                while not self._revoked and not (self._confirmed and self._request is not None):
+                    self._changed.clear()
+                    await self._changed.wait()
+        return self._confirmed and self._request is not None and not self._revoked
+
+    async def close(self) -> None:
+        self._revoked = True
+        self._address = None
+        self._request = None
+        if self._acquisition is None and self._session is None:
+            return
+        cleanup = asyncio.create_task(self._dispose())
+        interrupted = False
+        while not cleanup.done():
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                interrupted = True
+        cleanup.result()
+        if interrupted:
+            raise asyncio.CancelledError
+
+    async def _dispose(self) -> None:
+        self._release_acquisition()
+        bounded = SelfGetNavigation._within_teardown_budget
+        try:
+            stop, self._stop = self._stop, None
+            if stop is not None:
+                try:
+                    await bounded(stop.evaluate("stop => stop()"))
+                finally:
+                    await bounded(stop.dispose())
+        finally:
+            iframe, self._iframe = self._iframe, None
+            if iframe is not None:
+                await bounded(iframe.dispose())
+            session, self._session = self._session, None
+            if session is not None:
+                try:
+                    if self._unique_context_id:
+                        # The browser may have installed the listeners before it returned the handle.
+                        # Use the original realm even if arm or handle cleanup was interrupted.
+                        binding = json.dumps(self._binding)
+                        await bounded(
+                            session.send(
+                                "Runtime.evaluate",
+                                {
+                                    "uniqueContextId": self._unique_context_id,
+                                    "expression": f"globalThis[{binding}]?.stop?.(); delete globalThis[{binding}]",
+                                },
+                            )
+                        )
+                    await bounded(session.send("Runtime.removeBinding", {"name": self._binding}))
+                finally:
+                    await bounded(session.detach())
 
 
 class ClickedPopupNavigation:

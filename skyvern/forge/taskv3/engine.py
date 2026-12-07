@@ -90,6 +90,7 @@ from skyvern.forge.taskv3.loop import (
     submissions_since,
 )
 from skyvern.forge.taskv3.opaque_refs import OpaqueUrlRefs, is_signed_url, mask_opaque_urls
+from skyvern.forge.taskv3.pre_submit_capture import UrlDisplay, hide_url_query
 from skyvern.forge.taskv3.run_arms import (
     ANSWER_AUDIT_LOG_ONLY_FLAG,
     APPLICATION_CONTEXT_FLAG,
@@ -320,6 +321,9 @@ async def run_task_v3_agent_loop(
     starting_url: str | None = None,
     # The browser is already on `starting_url`, so the prompt must not present it as somewhere to go.
     starting_url_is_current: bool = False,
+    # `starting_url` was read off the page an earlier block left rather than asked for, so its query may hold values a
+    # form submitted there.
+    starting_url_from_page: bool = False,
     downloads_dir: str | None = None,
     organization_id: str | None = None,
     max_turns: int = DEFAULT_MAX_TURNS,
@@ -334,6 +338,7 @@ async def run_task_v3_agent_loop(
     on_turn_end: TurnEnd | None = None,
     turn_dom: TurnDomCapture | None = None,
     on_pre_action: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None,
+    url_display: UrlDisplay | None = None,
     on_look_screenshots: Callable[[list[bytes]], None] | None = None,
     on_page_action: Callable[[], None] | None = None,
     extra_tools: list[ToolSpec] | None = None,
@@ -446,6 +451,11 @@ async def run_task_v3_agent_loop(
         # One whole URL, not prose: the text scan would stop at a legal path character such as "'".
         if starting_url and is_signed_url(starting_url):
             model_starting_url = refs.derive(starting_url)
+    starting_url_withheld = False
+    if starting_url_from_page and starting_url and model_starting_url == starting_url:
+        # Nothing has seen how that page was reached yet; observe shows its query once it proves an ordinary navigation.
+        model_starting_url = hide_url_query(starting_url)
+        starting_url_withheld = model_starting_url != starting_url
     # The single model-facing masking boundary reads these off the task context (the chokepoint
     # hide_from_model already runs on every tool result), so a resolved ref echoed by any tool —
     # success or error — is rewritten to its token by membership, without each tool opting in. Set
@@ -514,6 +524,8 @@ async def run_task_v3_agent_loop(
             return await recover_page(page)
 
     unseen_text = None if page_free else UnseenPageText()
+    # The run's URL display: the sampled pre-submit capture's when it has one, else this run's own; closed below.
+    display = url_display if url_display is not None else UrlDisplay()
     # A block that only waits on downloads still gets what each frame received, without the failure facts and holds.
     failure_watch = (
         None
@@ -551,6 +563,7 @@ async def run_task_v3_agent_loop(
             download_baseline=download_baseline,
             uses_cell_downloads=uses_cell_downloads,
             recover_page=_recover if recover_page is not None else None,
+            url_display=display,
         )
     )
     last_submission_evidence: str | None = None
@@ -891,7 +904,11 @@ async def run_task_v3_agent_loop(
         # and the page-read characters the loop retains (at approx_count_tokens' 4 characters per token).
         rest = (
             build_user_prompt(
-                model_goal, refs.masked, model_starting_url, starting_url_is_current=starting_url_is_current
+                model_goal,
+                refs.masked,
+                model_starting_url,
+                starting_url_is_current=starting_url_is_current,
+                starting_url_withheld=starting_url_withheld,
             )
             + f"\n\n{defaults_text}"
             # The later user messages count too: they join a transcript that already holds the typed rows.
@@ -906,7 +923,11 @@ async def run_task_v3_agent_loop(
         )
         prompt_goal = "\n".join([model_goal, *typed_value_rows(code_typed_values, budget)])
     user_prompt = build_user_prompt(
-        prompt_goal, refs.masked, model_starting_url, starting_url_is_current=starting_url_is_current
+        prompt_goal,
+        refs.masked,
+        model_starting_url,
+        starting_url_is_current=starting_url_is_current,
+        starting_url_withheld=starting_url_withheld,
     )
     # After the data, never in the system prompt: the data and the task's own instructions outrank the default.
     if defaults_text:
@@ -976,32 +997,36 @@ async def run_task_v3_agent_loop(
         )
     finally:
         loop_ended = True
-        if failure_watch is not None:
-            failure_watch.close()
-        if request_record is not None:
-            request_record.close()
-        # The context outlives this run; a signal raised as the loop was cancelled must not fire
-        # on the next block's first action.
-        _exit_ctx = skyvern_context.current()
-        if _exit_ctx is not None:
-            _exit_ctx.refresh_working_page = False
-            _exit_ctx.page_reload_request = None
-        # Backstop for the handoff the ticket rides on: the loop can end without a further tool call
-        # (budget, cancellation, a raise), leaving the page blank for the next url-less block. In the
-        # `finally` because a raising block can still be followed by another one
-        # (continue-on-failure); `ensure_live` swallows everything, so it cannot turn a success into
-        # a failure or mask the exception on its way out. Bounded by what is left of the run's
-        # deadline, and skipped outright once cancelled -- finalization must not outlive either.
-        if blank_page_guard is not None:
-            _cancelled = False
-            if should_cancel is not None:
-                try:
-                    _cancelled = await should_cancel()
-                except Exception:
-                    _cancelled = False
-            if not _cancelled:
-                # The guard bounds itself by `_deadline_remaining`; no second computation here.
-                await blank_page_guard.ensure_live()
+        try:
+            if failure_watch is not None:
+                failure_watch.close()
+            if request_record is not None:
+                request_record.close()
+            # The context outlives this run; a signal raised as the loop was cancelled must not fire
+            # on the next block's first action.
+            _exit_ctx = skyvern_context.current()
+            if _exit_ctx is not None:
+                _exit_ctx.refresh_working_page = False
+                _exit_ctx.page_reload_request = None
+            # Backstop for the handoff the ticket rides on: the loop can end without a further tool call
+            # (budget, cancellation, a raise), leaving the page blank for the next url-less block. In the
+            # `finally` because a raising block can still be followed by another one
+            # (continue-on-failure); `ensure_live` swallows everything, so it cannot turn a success into
+            # a failure or mask the exception on its way out. Bounded by what is left of the run's
+            # deadline, and skipped outright once cancelled -- finalization must not outlive either.
+            if blank_page_guard is not None:
+                _cancelled = False
+                if should_cancel is not None:
+                    try:
+                        _cancelled = await should_cancel()
+                    except Exception:
+                        _cancelled = False
+                if not _cancelled:
+                    # The guard bounds itself by `_deadline_remaining`; no second computation here.
+                    await blank_page_guard.ensure_live()
+        finally:
+            # Last and unconditionally, so neither its failure nor an interrupted cleanup above skips the other.
+            await display.close()
     if reask_on:
         # Present on every eligible block, so exposure is the share of loops carrying it, asked or not.
         last_reask = reasks[-1] if reasks else None

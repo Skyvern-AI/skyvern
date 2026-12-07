@@ -787,6 +787,8 @@ async def test_execute_task_v3_says_the_start_url_is_already_open_only_when_a_bl
 
     loop_options = loop_mock.await_args.kwargs
     assert loop_options["starting_url_is_current"] is expected
+    # Only the backfilled start was read off the page; an authored url is the caller's own.
+    assert loop_options["starting_url_from_page"] is (expected and "url" not in block_fields)
     assert loop_options["initial_navigation_status"] == (504 if own_start_error else None)
 
 
@@ -1936,6 +1938,18 @@ def test_a_navigation_row_calls_a_move_a_move_by_the_same_identity_the_page_was_
     moved = dict(same_page, url="https://forms.example.test/thanks", page_transitioned=True)
     assert agent_module._taskv3_row_response(moved) == (
         "https://forms.example.test -> https://forms.example.test/thanks (HTTP 200, page changed)"
+    )
+    # A landing shown with its query withheld is the requested page when the tool says it was not redirected.
+    masked = {
+        "requested_url": "https://forms.example.test/find?q=1",
+        "url": "https://forms.example.test/find?…",
+        "http_status": 200,
+        "page_transitioned": True,
+        "redirected": False,
+    }
+    assert agent_module._taskv3_row_response(masked) == "https://forms.example.test/find?q=1 (HTTP 200, page changed)"
+    assert agent_module._taskv3_row_response(dict(masked, redirected=True)) == (
+        "https://forms.example.test/find?q=1 -> https://forms.example.test/find?… (HTTP 200, page changed)"
     )
 
 
