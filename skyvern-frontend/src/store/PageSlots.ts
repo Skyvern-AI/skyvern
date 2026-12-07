@@ -16,6 +16,11 @@ export type WorkflowTriggersPanelProps = Readonly<{
   // Changes on every request to focus, so asking again for the same trigger reopens it.
   focusRequest?: number;
 }>;
+export type WorkflowDocStartsWhenProps = Readonly<{
+  workflowPermanentId: string;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+}>;
 export type WorkflowInputFields = Readonly<{
   inputKey: string;
   logo?: string;
@@ -180,6 +185,8 @@ export type PageSlots = {
   workflowStart?: React.ComponentType<
     Readonly<{ workflowPermanentId: string }>
   >;
+  // The Doc's "Starts when" section: an agent's triggers, schedules and the API.
+  workflowDocStartsWhen?: React.ComponentType<WorkflowDocStartsWhenProps>;
   workflowInputFields?: React.ComponentType<
     Readonly<{
       workflowPermanentId: string;

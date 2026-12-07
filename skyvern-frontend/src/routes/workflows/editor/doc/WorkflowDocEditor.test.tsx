@@ -770,7 +770,7 @@ describe("WorkflowDocEditor navigation", () => {
         ],
         editsWithAdd(),
       );
-      fireEvent.click(screen.getByRole("button", { name: /^Collapse/ }));
+      fireEvent.click(screen.getByRole("button", { name: "Collapse books" }));
       const box = openLine("Note", "Open each book page", 19);
       fireEvent.keyDown(box, { key: "Tab" });
       await act(() => new Promise((r) => requestAnimationFrame(r)));
@@ -1407,10 +1407,7 @@ describe("WorkflowDocEditor navigation", () => {
       document.querySelector(`[data-doc-node-id="${inner.id}"]`),
     ).not.toBeNull();
 
-    const toggle = screen
-      .getAllByRole("button")
-      .find((b) => b.getAttribute("aria-expanded") === "true")!;
-    fireEvent.click(toggle);
+    fireEvent.click(screen.getByRole("button", { name: "Collapse each_row" }));
     expect(
       document.querySelector(`[data-doc-node-id="${inner.id}"]`),
     ).toBeNull();
@@ -1793,9 +1790,7 @@ describe("WorkflowDocEditor navigation", () => {
       </QueryClientProvider>
     );
     const rendered = render(view(graph));
-    const toggle = screen
-      .getAllByRole("button")
-      .find((button) => button.getAttribute("aria-expanded") === "true")!;
+    const toggle = screen.getByRole("button", { name: "Collapse each" });
     fireEvent.click(toggle);
     fireEvent.click(screen.getByText("Write a summary"));
     const prompt = screen.getByRole("textbox", { name: "after prompt" });
@@ -3893,9 +3888,9 @@ describe("naming a step from its title", () => {
     expect(screen.queryByText("Name this step")).toBeNull();
     expect(document.querySelector("[data-doc-step-name]")).toBeNull();
     expect(screen.getByRole("heading", { name: "Second" })).toBeTruthy();
-    expect(screen.getAllByRole("heading").map((h) => h.textContent)).toEqual([
-      "Second",
-    ]);
+    expect(
+      screen.getAllByRole("heading", { level: 3 }).map((h) => h.textContent),
+    ).toEqual(["Second"]);
   });
 
   const typeName = (name: string) => {
