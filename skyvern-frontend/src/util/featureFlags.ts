@@ -21,6 +21,7 @@ export const WORKFLOW_TAGGING_FLAG = "WORKFLOW_TAGGING";
 
 // Server-evaluated per org; the variant is the agent block's model, so any variant reads as on.
 export const AGENT_BLOCK_FLAG = "AGENT_BLOCK_LLM_NAME";
+export const AGENT_STEP_DATA_FLOW_FLAG = "AGENT_STEP_DATA_FLOW_EDITOR";
 
 // Opt-in (0% base rollout) preview gating the workflows directory-tree view.
 // Not enrolled reads as disabled, so the default stays the flat folders/list.

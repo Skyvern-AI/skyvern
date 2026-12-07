@@ -14,6 +14,7 @@ from PIL import Image
 from skyvern.forge.computer_use_agent import (
     MAX_SCROLL_AMOUNT,
     Ending,
+    RequestSize,
     ToolCall,
     ToolsetOnSurface,
     run_agent_loop,
@@ -105,6 +106,10 @@ class Case:
     frame: tuple[int, int] = (1280, 720)
     refusals: dict[str, ComputerSurfaceError] = field(default_factory=dict)
     cancel_after_turns: int | None = None
+    # The provider's answer to the request after the scripted replies: its status and error type, or (0, "timeout")
+    # for no answer; and what the ending's reason must name.
+    provider_error: tuple[int, str] | None = None
+    names: str | None = None
     # Each refusal the model is sent must name the limit it hit, so it can retry within it.
     limits_told: list[int] = field(default_factory=list)
 
@@ -221,6 +226,35 @@ CASES = [
     ),
     pytest.param(
         Case(
+            replies=[([act("screenshot")], "tool_use")],
+            ending=Ending("failed"),
+            requests=2,
+            turns=[[("screenshot", True)]],
+            provider_error=(413, "request_too_large"),
+        ),
+        id="a-refused-request-names-the-status-and-its-size",
+    ),
+    *[
+        pytest.param(
+            Case(
+                replies=[([act("screenshot")], "tool_use")],
+                ending=Ending("failed"),
+                requests=2,
+                turns=[[("screenshot", True)]],
+                provider_error=(status, kind),
+                names=names,
+            ),
+            id=f"a-provider-{kind}-ends-the-run-in-the-providers-terms",
+        )
+        for status, kind, names in [
+            (429, "rate_limit_error", "rate-limited the request (429 rate_limit_error)"),
+            (529, "overloaded_error", "was overloaded (529 overloaded_error)"),
+            (400, "invalid_request_error", "refused the request (400 invalid_request_error)"),
+            (0, "timeout", "did not answer in time"),
+        ]
+    ],
+    pytest.param(
+        Case(
             replies=[
                 ([act("key", text="Down", repeat=MAX_KEY_REPEAT + 1)], "tool_use"),
                 ([act("scroll", scroll_direction="down", scroll_amount=MAX_SCROLL_AMOUNT + 1)], "tool_use"),
@@ -246,9 +280,17 @@ async def test_vendor_sdk_loop_ends_runs_as_the_model_and_screen_did(
     # ended or the screen stopped it; the secret case is a card number typed onto a screen that cannot mask it.
     script = json.loads(json.dumps(case.replies).replace("<card_number>", card_secret_run["card_number"]))
     requests: list[dict[str, Any]] = []
+    sizes: list[int] = []
 
     def reply(request: httpx2.Request) -> httpx2.Response:
         requests.append(json.loads(request.content))
+        sizes.append(len(request.content))
+        if case.provider_error and len(requests) > len(script):
+            status, kind = case.provider_error
+            if not status:
+                raise httpx2.ReadTimeout("no answer", request=request)
+            error = {"type": kind, "message": "arn:aws:iam::000000000000:role/provider-detail"}
+            return httpx2.Response(status, json={"type": "error", "error": error})
         content, stop_reason = script[len(requests) - 1]
         blocks = [{**block, "id": f"toolu_{len(requests)}_{i}"} for i, block in enumerate(content)]
         message = {"id": f"msg_{len(requests)}", "type": "message", "role": "assistant", "model": "claude-test"}
@@ -286,6 +328,11 @@ async def test_vendor_sdk_loop_ends_runs_as_the_model_and_screen_did(
     assert (ending.status, ending.answer) == (case.ending.status, case.ending.answer), ending.reason
     if case.ending.reason is not None:
         assert ending.reason == case.ending.reason
+    if case.provider_error:
+        status, kind = case.provider_error
+        assert ending.reason is not None and (case.names or f"{status} {kind}") in ending.reason
+        assert "arn:aws" not in ending.reason
+        assert ending.request == RequestSize(sizes[-1], len(image_blocks(requests[-1]["messages"])))
     assert len(requests) == case.requests
     assert records.turns == case.turns
     assert surface.sent == case.sent

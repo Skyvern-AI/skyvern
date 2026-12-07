@@ -506,12 +506,15 @@ async def _block_schema_pre_hook_result(
             },
         }
     if normalized == "agent_step" and normalized not in _ember_banned_block_types(ctx):
+        schema = AgentStepBlockYAML.model_json_schema()
+        # The opt-in is the author's to set, so it is left out of this schema. The workflow YAML still shows the key.
+        schema["properties"].pop("allow_open_destinations_after_private_read", None)
         return {
             "ok": True,
             "data": {
                 "block_type": "agent_step",
                 "summary": AGENT_STEP_BLOCK_SUMMARY,
-                "schema": AgentStepBlockYAML.model_json_schema(),
+                "schema": schema,
                 "tools_the_step_can_call": tool_descriptions(),
             },
         }

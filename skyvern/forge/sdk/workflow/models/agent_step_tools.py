@@ -387,6 +387,10 @@ class AgentStepToolOption(BaseModel):
     description: str
     # None for the page tools, which are not blocks.
     block_type: BlockType | None
+    # Data-flow labels for the editor: see tool_options_with_data_flow.
+    reads_private: bool = False
+    open_destination: bool = False
+    approval_fields: list[str] = []
 
 
 def tool_options() -> list[AgentStepToolOption]:

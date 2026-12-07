@@ -170,6 +170,8 @@ import {
 } from "./nodes/TerminateNode/types";
 import {
   agentStepNodeDefaultData,
+  approvedDestinationsFromText,
+  approvedDestinationsToText,
   isAgentStepNode,
 } from "./nodes/AgentStepNode/types";
 import { isWaitNode, waitNodeDefaultData } from "./nodes/WaitNode/types";
@@ -1146,6 +1148,11 @@ function convertToNode(
           dataSchema: JSON.stringify(block.data_schema, null, 2),
           maxTurns: block.max_turns,
           tools: block.tools ?? [],
+          approvedDestinations: approvedDestinationsToText(
+            block.approved_destinations,
+          ),
+          allowOpenDestinationsAfterPrivateRead:
+            block.allow_open_destinations_after_private_read ?? false,
           parameterKeys: (block.parameters ?? []).map((p) => p.key),
         },
       };
@@ -3898,6 +3905,10 @@ function getWorkflowBlock(
       };
     }
     case "agentStep": {
+      const approvedDestinations = approvedDestinationsFromText(
+        node.data.approvedDestinations,
+        node.data.tools,
+      );
       return {
         ...base,
         block_type: "agent_step",
@@ -3905,6 +3916,12 @@ function getWorkflowBlock(
         data_schema: JSONSafeOrString(node.data.dataSchema),
         max_turns: node.data.maxTurns,
         tools: node.data.tools,
+        ...(approvedDestinations && {
+          approved_destinations: approvedDestinations,
+        }),
+        ...(node.data.allowOpenDestinationsAfterPrivateRead && {
+          allow_open_destinations_after_private_read: true,
+        }),
         parameter_keys: node.data.parameterKeys,
       };
     }
@@ -5723,6 +5740,12 @@ function convertBlocksToBlockYAML(
           max_turns: block.max_turns,
           model: blockModelOverride(block.model),
           tools: block.tools ?? null,
+          ...(block.approved_destinations && {
+            approved_destinations: block.approved_destinations,
+          }),
+          ...(block.allow_open_destinations_after_private_read && {
+            allow_open_destinations_after_private_read: true,
+          }),
           parameter_keys: (block.parameters ?? []).map((p) => p.key),
         };
         return blockYaml;

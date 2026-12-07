@@ -240,6 +240,10 @@ export const helpTooltips = {
       "The most model turns the agent may take before the block fails. Between 1 and 200.",
     tools:
       "The tools the agent may call. It can always read this run's data and return its answer, and Login works only when a credential parameter is added to this block's Inputs.",
+    approvedDestinations:
+      "Where each tool may send data after this step has read private data, such as an inbox or a sheet. Separate entries with commas. Each tool needs its own.",
+    allowOpenDestinations:
+      "Lets this step send data anywhere after it has read private data. Turn it on only if you trust everything the step reads.",
   },
   wait: {
     ...baseHelpTooltipContent,

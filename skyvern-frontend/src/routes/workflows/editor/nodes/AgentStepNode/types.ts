@@ -1,7 +1,10 @@
 import type { Node } from "@xyflow/react";
 
 import { ReadableActionTypes } from "@/api/types";
-import { debuggableWorkflowBlockTypes } from "@/routes/workflows/types/workflowTypes";
+import {
+  type AgentStepApprovedDestinations,
+  debuggableWorkflowBlockTypes,
+} from "@/routes/workflows/types/workflowTypes";
 
 import { NodeBaseData, workflowBlockTitle } from "../types";
 
@@ -20,11 +23,76 @@ export const agentStepToolTitles: Record<string, string> = {
   fail: "Fail",
 };
 
+export type ApprovalField = keyof AgentStepApprovedDestinations;
+
+export const approvalFieldInputs: Record<
+  ApprovalField,
+  { label: string; placeholder: string }
+> = {
+  url_hosts: { label: "Hosts", placeholder: "api.example.com, *.example.com" },
+  recipient_domains: { label: "Recipient domains", placeholder: "example.com" },
+  recipient_addresses: {
+    label: "Recipient addresses",
+    placeholder: "name@example.com",
+  },
+  attachment_url_hosts: {
+    label: "Attachment hosts",
+    placeholder: "files.example.com",
+  },
+  spreadsheet_ids: {
+    label: "Spreadsheet IDs",
+    placeholder: "The ID in the sheet's URL",
+  },
+};
+
+// Each field is kept as the comma-separated text the author typed, so a half-typed entry survives a render.
+export type ApprovedDestinationsText = Record<
+  string,
+  Partial<Record<ApprovalField, string>>
+>;
+
+export function approvedDestinationsToText(
+  saved: Record<string, AgentStepApprovedDestinations> | null | undefined,
+): ApprovedDestinationsText {
+  return Object.fromEntries(
+    Object.entries(saved ?? {}).map(([tool, fields]) => [
+      tool,
+      Object.fromEntries(
+        Object.entries(fields).flatMap(([field, entries]) =>
+          entries?.length ? [[field, entries.join(", ")]] : [],
+        ),
+      ),
+    ]),
+  );
+}
+
+// Only a listed tool is saved: the server refuses an approval for a tool the step does not list.
+export function approvedDestinationsFromText(
+  text: ApprovedDestinationsText,
+  tools: Array<string>,
+): Record<string, AgentStepApprovedDestinations> | null {
+  const saved = Object.entries(text).flatMap(([tool, fields]) => {
+    const lists = Object.entries(fields).flatMap(([field, value]) => {
+      const entries = value
+        .split(",")
+        .map((entry) => entry.trim())
+        .filter(Boolean);
+      return entries.length > 0 ? [[field, entries] as const] : [];
+    });
+    return tools.includes(tool) && lists.length > 0
+      ? [[tool, Object.fromEntries(lists)] as const]
+      : [];
+  });
+  return saved.length > 0 ? Object.fromEntries(saved) : null;
+}
+
 export type AgentStepNodeData = NodeBaseData & {
   prompt: string;
   dataSchema: string;
   maxTurns: number;
   tools: Array<string>;
+  approvedDestinations: ApprovedDestinationsText;
+  allowOpenDestinationsAfterPrivateRead: boolean;
   parameterKeys: Array<string>;
 };
 
@@ -55,6 +123,8 @@ export const agentStepNodeDefaultData: AgentStepNodeData = {
     "web_search",
     "page_extract",
   ],
+  approvedDestinations: {},
+  allowOpenDestinationsAfterPrivateRead: false,
   parameterKeys: [],
   continueOnFailure: false,
   model: null,

@@ -14,7 +14,16 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import structlog
-from anthropic import AsyncAnthropic, AsyncAnthropicBedrock, BaseModel, beta_async_tool
+from anthropic import (
+    APIConnectionError,
+    APIStatusError,
+    APITimeoutError,
+    AsyncAnthropic,
+    AsyncAnthropicBedrock,
+    BaseModel,
+    beta_async_tool,
+)
+from anthropic._utils._json import openapi_dumps
 from anthropic.tools import ToolError
 from anthropic.tools.computer import (
     BetaAsyncAbstractComputerToolset20260801,
@@ -34,7 +43,7 @@ from skyvern.exceptions import (
     TaskAlreadyTimeout,
 )
 from skyvern.forge import app
-from skyvern.forge.sdk.api.llm.api_handler_factory import LLMCaller
+from skyvern.forge.sdk.api.llm.api_handler_factory import LLMCaller, emit_llm_retry_chain_exhausted
 from skyvern.forge.sdk.api.llm.config_registry import LLMConfigRegistry
 from skyvern.forge.sdk.artifact.models import ArtifactType
 from skyvern.forge.sdk.models import Step, StepStatus
@@ -91,8 +100,22 @@ REFUSALS = {
     "frame_too_large": "The machine's screenshot was too large to send. Take a new screenshot.",
 }
 SECRET_REFUSAL = "This surface cannot mask a secret value, so it was not typed."
+# What the model provider did, by HTTP status, when a model request failed.
+PROVIDER_STATUSES = {
+    413: "refused the request as too large",
+    429: "rate-limited the request",
+    529: "was overloaded",
+}
 
 EndingStatus = Literal["completed", "terminated", "failed", "canceled", "timed_out"]
+
+
+@dataclass(frozen=True)
+class RequestSize:
+    """A model request as sent: its serialized body's length in bytes and the images in it."""
+
+    bytes: int
+    images: int
 
 
 @dataclass(frozen=True)
@@ -100,6 +123,8 @@ class Ending:
     status: EndingStatus
     reason: str | None = None
     answer: str | None = None
+    # The model request that failed, when a provider error ended the run.
+    request: RequestSize | None = None
 
 
 @dataclass
@@ -140,6 +165,42 @@ def fit_to_model(png: bytes) -> tuple[bytes, tuple[int, int], tuple[int, int]]:
     shrunk = io.BytesIO()
     image.resize(size, Image.Resampling.LANCZOS).save(shrunk, format="PNG")
     return shrunk.getvalue(), size, (width, height)
+
+
+def image_count(value: object) -> int:
+    if isinstance(value, dict):
+        return int(value.get("type") == "image") + sum(image_count(item) for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return sum(image_count(item) for item in value)
+    return 0
+
+
+def request_size(request: dict[str, Any]) -> RequestSize:
+    # The SDK's own body encoder, so the size matches the bytes it sends.
+    return RequestSize(len(openapi_dumps(request)), image_count(request))
+
+
+def provider_failure(error: APIStatusError | APIConnectionError) -> Ending:
+    """The run's ending when a model request failed, in the provider's terms and without its message."""
+    try:
+        body = error.request.content
+        size: RequestSize | None = RequestSize(len(body), image_count(json.loads(body)))
+    except (ValueError, RuntimeError):
+        size = None
+    if isinstance(error, APITimeoutError):
+        said = "The model provider did not answer in time"
+    elif isinstance(error, APIStatusError):
+        status = error.status_code
+        what = PROVIDER_STATUSES.get(status, "failed with a server error" if status >= 500 else "refused the request")
+        said = f"The model provider {what} ({status} {error.type or type(error).__name__})"
+    else:
+        said = "The model provider could not be reached"
+    # The SDK stamps each attempt with how many retries came before it.
+    retries = error.request.headers.get("x-stainless-retry-count", "0")
+    said += f" after {retries} retries." if retries.isdigit() and int(retries) > 0 else "."
+    if size is not None:
+        said += f" The request was {size.bytes} bytes with {size.images} images."
+    return Ending("failed", said, request=size)
 
 
 def result_text(content: object) -> str:
@@ -358,6 +419,7 @@ async def run_agent_loop(
     desk: ToolsetOnSurface,
     max_steps: int,
     should_stop: Callable[[], Awaitable[Ending | None]],
+    llm_key: str | None = None,
 ) -> Ending:
     """Run the task until the model calls finish or fail, or until the surface, the step limit or the run stops it."""
     records = desk.records
@@ -380,7 +442,13 @@ async def run_agent_loop(
         tools=tools,
         messages=conversation,
     )
-    request = {"model": model, "system": SYSTEM_PROMPT, "tools": [tool.to_dict() for tool in tools]}
+    request = {
+        "model": model,
+        "max_tokens": MAX_TOKENS,
+        "cache_control": {"type": "ephemeral"},
+        "system": SYSTEM_PROMPT,
+        "tools": [tool.to_dict() for tool in tools],
+    }
     message: BetaMessage | None = None
     turns = 0
     try:
@@ -401,6 +469,12 @@ async def run_agent_loop(
                 return ending
             if response is not None and turns < max_steps and (ending := await records.open_turn()):
                 return ending
+    except (APIStatusError, APIConnectionError) as error:
+        LOG.warning("Computer use agent's model request failed", model=model, turns=turns, exc_info=True)
+        emit_llm_retry_chain_exhausted(
+            llm_key=llm_key or model, error=error, model=model, prompt_name="computer-use-agent"
+        )
+        return provider_failure(error)
     finally:
         await runner.close()
     if desk.ending:
@@ -506,6 +580,7 @@ class StepRecords:
         self.agent, self.task, self.step = agent, task, step
         self.llm_caller: LLMCaller | None = None
         self.step_open = True
+        self.request: RequestSize | None = None
 
     def redact(self, text: str) -> str:
         return redact_for_run(self.task, text)
@@ -518,6 +593,7 @@ class StepRecords:
         return None
 
     async def reply(self, request: dict[str, Any], message: BetaMessage) -> None:
+        self.request = request_size(request)
         if self.llm_caller is not None:
             stats = await self.llm_caller.get_call_stats(message)
             await app.DATABASE.tasks.update_step(
@@ -571,9 +647,13 @@ class StepRecords:
             self.step,
             status=StepStatus.completed,
             output=AgentStepOutput(
-                action_results=[result for _, results in rows for result in results], actions_and_results=rows
+                action_results=[result for _, results in rows for result in results],
+                actions_and_results=rows,
+                llm_request_bytes=self.request.bytes if self.request else None,
+                llm_request_images=self.request.images if self.request else None,
             ),
         )
+        self.request = None
         self.step_open = False
         # Billing runs only through post_step_execution, which execute_step's early return for this loop skips.
         with contained_effect("computer use agent billing", task_id=self.task.task_id, step_id=self.step.step_id):
@@ -605,7 +685,12 @@ class StepRecords:
         return await self.agent.update_step(
             self.step,
             status=StepStatus.failed,
-            output=AgentStepOutput(action_results=[], actions_and_results=[]),
+            output=AgentStepOutput(
+                action_results=[],
+                actions_and_results=[],
+                llm_request_bytes=ending.request.bytes if ending.request else None,
+                llm_request_images=ending.request.images if ending.request else None,
+            ),
             is_last=True,
         )
 
@@ -680,6 +765,7 @@ async def execute_computer_use_agent(
             desk=desk,
             max_steps=max_steps,
             should_stop=functools.partial(run_stop, task),
+            llm_key=llm_key,
         )
     except asyncio.CancelledError:
         # As in today's loop: a timeout or cancel that stops the worker leaves the open step failed, then goes on.

@@ -29,6 +29,19 @@ AGENT_STEP_TOOL_NAMES = frozenset(
         "web_search",
     }
 )
+# Tools that drive the browser, whose destinations no per-argument approval can bound yet.
+BROWSER_TOOL_NAMES = frozenset(
+    {
+        "browser_task",
+        "file_download",
+        "login",
+        "page_click",
+        "page_extract",
+        "page_fill",
+        "page_goto",
+        "print_page",
+    }
+)
 # Offered whatever the step's list says: none runs a block or acts on the page.
 ALWAYS_OFFERED_TOOLS = frozenset({"fail", "finish", "read_run_data"})
 LEGACY_AGENT_STEP_TOOL_NAMES = {

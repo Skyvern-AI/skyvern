@@ -864,6 +864,11 @@ class WorkflowRunContext:
         self.carried_block_labels: set[str] = set()
         # In memory only, so a retried or resumed attempt starts empty.
         self.succeeded_code_block_labels: set[str] = set()
+        # Agent steps one of whose calls read private data. In memory only, so a resumed attempt starts empty.
+        self.private_read_agent_steps: set[str] = set()
+        # The run's parameters, each saved block's fields and what it reads, worked out by an agent step that needs
+        # them and again when the parameters change.
+        self.agent_step_block_reads: tuple[frozenset[str], dict[str, dict[str, Any]], dict[str, set[str]]] | None = None
         # Blocks whose loop iterates page-derived values: their current_value/current_item came from a page.
         self.page_derived_loop_labels: set[str] = set()
         # ContextParameter keys a page-derived loop wrote. Never cleared: the value outlives the loop.
