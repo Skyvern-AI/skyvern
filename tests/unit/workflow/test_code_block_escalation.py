@@ -2970,7 +2970,7 @@ _CAPTURE_FILE = FileInfo(url="https://files.example/capture.pdf", filename="capt
             None,
             TaskStatus.completed,
             None,
-            None,
+            ["a_capture"],
             [],
         ),
         (
@@ -2979,7 +2979,45 @@ _CAPTURE_FILE = FileInfo(url="https://files.example/capture.pdf", filename="capt
             None,
             TaskStatus.completed,
             None,
+            ["a_capture"],
+            [],
+        ),
+        (
+            True,
+            "FULL = False\nawait publish_file('shot.png', data=await page.screenshot(full_page=FULL))",
             None,
+            TaskStatus.completed,
+            None,
+            ["a_capture"],
+            [],
+        ),
+        (
+            True,
+            "await publish_file('shot.png', data=await page.screenshot(full_page=True) if attempt < 3 "
+            "else await page.screenshot())",
+            None,
+            TaskStatus.completed,
+            None,
+            ["a_capture"],
+            [],
+        ),
+        (
+            True,
+            "await publish_file('shot.png', data=await page.screenshot() if attempt < 3 "
+            "else await page.locator('#a').screenshot())",
+            None,
+            TaskStatus.completed,
+            None,
+            None,
+            [],
+        ),
+        (
+            True,
+            "shot: bytes = await page.screenshot(full_page=True)\nawait publish_file('shot.png', data=shot)",
+            None,
+            TaskStatus.completed,
+            None,
+            ["a_capture"],
             [],
         ),
         (
@@ -3091,6 +3129,10 @@ _CAPTURE_FILE = FileInfo(url="https://files.example/capture.pdf", filename="capt
         "full_page_screenshot_publish",
         "mixed_full_page_and_visible_screenshots",
         "full_page_not_a_literal",
+        "full_page_bound_to_false",
+        "full_page_retry_ladder",
+        "ternary_with_an_element_screenshot",
+        "screenshot_bound_by_an_annotated_assignment",
         "masked_screenshot_publish",
         "screenshot_name_reassigned",
         "page_rebound_to_an_element",
@@ -3258,13 +3300,13 @@ async def test_completed_heal_drops_the_published_file_key_from_extracted_inform
     assert final_withdrawn == ({"a_capture"} if scenario == "withdraw_fails" else set())
     assert still_registered == final_stamp | final_withdrawn
     offered_formats = (
-        _published_capture_formats(code)[0]
+        _published_capture_formats(code, ())[0]
         if scenario in (None, "unproven_claim", "withdraw_fails", "no_contract")
         else ()
     )
     assert [kwargs["formats"] for kwargs in built] == ([offered_formats] if offered_formats else [])
     assert all(kwargs["download_run_id"] == "wr_test" for kwargs in built)
-    assert all(kwargs["full_page"] is ("full_page=True" in code) for kwargs in built)
+    assert all(kwargs["full_page"] is ("full_page=" in code and "= False" not in code) for kwargs in built)
     if publisher is not None:
         assert publisher.withdrawn == expected_withdrawn
         assert publisher.closed is bool(offered_formats)
