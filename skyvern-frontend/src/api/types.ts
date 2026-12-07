@@ -1051,6 +1051,7 @@ export type TaskRunListItem = {
   script_run: boolean;
   trigger_type?: TriggerType | null;
   created_by?: string | null;
+  requested_by?: string | null;
   searchable_text: string | null;
 } & Pick<
   WorkflowRunRetryFields,

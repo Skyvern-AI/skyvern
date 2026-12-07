@@ -27863,6 +27863,18 @@
             ],
             "title": "Created By",
             "description": "ID of the user who started the run"
+          },
+          "requested_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Requested By",
+            "description": "ID of the user who asked Ember to start the run, when Ember started it"
           }
         },
         "type": "object",

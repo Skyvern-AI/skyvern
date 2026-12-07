@@ -19,7 +19,6 @@ import {
   WorkflowRunStatusApiResponse,
 } from "@/api/types";
 import { StatusBadge } from "@/components/StatusBadge";
-import { Badge } from "@/components/ui/badge";
 import { WorkflowRunAttemptChip } from "@/components/WorkflowRunAttemptChip";
 import { StatusFilterDropdown } from "@/components/StatusFilterDropdown";
 import { AgentFilterDropdown } from "@/components/AgentFilterDropdown";
@@ -412,18 +411,17 @@ function RunHistory() {
       const selectableIndex = selectableIndexById.get(run.run_id) ?? -1;
       const isRowSelected = isSelected(run.run_id);
       const taggable = taggingEnabled && isWorkflowRun;
-      const isEmberTest = run.created_by === EMBER_RUN_CREATOR;
+
+      // Without a Created by column (no member directory), the row itself marks an Ember run.
+      const showEmberMarker =
+        !showCreator && run.created_by === EMBER_RUN_CREATOR;
 
       const titleContent =
-        triggerType || run.workflow_deleted || isEmberTest ? (
+        triggerType || run.workflow_deleted || showEmberMarker ? (
           <div className="flex items-center gap-2">
-            {triggerType && !isEmberTest && (
-              <TriggerTypeBadge triggerType={triggerType} />
-            )}
-            {isEmberTest && (
-              <Badge variant="secondary" className="shrink-0 px-1.5 py-0">
-                Ember test
-              </Badge>
+            {triggerType && <TriggerTypeBadge triggerType={triggerType} />}
+            {showEmberMarker && (
+              <span className="shrink-0 text-muted-foreground">via Ember</span>
             )}
             {run.workflow_deleted && (
               <Tip content="Source agent deleted">
@@ -508,7 +506,10 @@ function RunHistory() {
           </TableCell>
           {showCreator && (
             <TableCell className="max-w-0">
-              <WorkflowCreatorLabel createdBy={run.created_by} />
+              <WorkflowCreatorLabel
+                createdBy={run.created_by}
+                requestedBy={run.requested_by}
+              />
             </TableCell>
           )}
           <TableCell

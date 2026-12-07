@@ -66,8 +66,8 @@ def _tool_result(result: SkillLoadResult | SkillReadResult, owner: SkillOwner | 
     return SkillToolSuccess(ok=True, data=data)
 
 
-def load_skill(session: SkillSession, name: str) -> SkillToolResult:
-    return _tool_result(session.load(name), session.owner(name))
+def load_skill(session: SkillSession, name: str, *, picked_by_user: bool = False) -> SkillToolResult:
+    return _tool_result(session.load(name, picked_by_user=picked_by_user), session.owner(name))
 
 
 def read_skill_resource(session: SkillSession, name: str, path: str) -> SkillToolResult:

@@ -241,6 +241,7 @@ async def test_get_runs_v2_serializes_mapping_rows_from_database(
         {
             **row,
             "created_by": None,
+            "requested_by": None,
             "attempt": 1,
             "retry_pending": False,
             "next_attempt_at": None,
@@ -334,6 +335,7 @@ async def test_get_runs_v2_applies_retry_decision_grace_window(
             "script_run": False,
             "trigger_type": "mcp",
             "created_by": None,
+            "requested_by": None,
             "attempt": 2,
             "retry_pending": pending,
             "next_attempt_at": next_attempt_at.isoformat() if pending and next_attempt_at else None,

@@ -84,7 +84,10 @@ function EmailInboxDataFields({
   const isNango = data.credentialSource === "nango";
   return (
     <div className="space-y-3">
-      {showMessageId && data.emailClient === "gmail" && !isNango ? (
+      {showMessageId &&
+      data.emailClient === "gmail" &&
+      !isNango &&
+      !data.organizeAction ? (
         <div className="space-y-2">
           <Label
             htmlFor={`${blockId}-message-id`}

@@ -4255,9 +4255,7 @@ function getWorkflowBlock(
     }
     case "emailInbox": {
       const keepOrganize =
-        node.data.organizeAction == null ||
-        (node.data.emailClient === "gmail" &&
-          node.data.credentialSource === "nango");
+        node.data.organizeAction == null || node.data.emailClient === "gmail";
       return {
         ...base,
         block_type: "email_inbox",
