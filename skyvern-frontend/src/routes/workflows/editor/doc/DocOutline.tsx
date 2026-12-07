@@ -34,7 +34,12 @@ export function DocOutline({
         const el = scroller.querySelector(
           `[data-doc-node-id="${CSS.escape(entry.id)}"]`,
         );
-        if (el && el.getBoundingClientRect().top < top) current = entry.id;
+        if (
+          el &&
+          !el.closest("[hidden]") &&
+          el.getBoundingClientRect().top < top
+        )
+          current = entry.id;
       }
       setActive(current);
     };
