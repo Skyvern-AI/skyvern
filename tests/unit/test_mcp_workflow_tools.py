@@ -17,6 +17,10 @@ from skyvern.cli.mcp_tools import mcp
 from skyvern.cli.mcp_tools.response import MCP_MAX_RESPONSE_CHARS, size_capped
 from skyvern.client.core.client_wrapper import AsyncClientWrapper
 from skyvern.forge.sdk.db.enums import WorkflowRunTriggerType
+from skyvern.forge.sdk.workflow.exceptions import InvalidWorkflowDefinition
+from skyvern.forge.sdk.workflow.models.parameter import WorkflowParameter, WorkflowParameterType
+from skyvern.forge.sdk.workflow.models.workflow import WorkflowDefinition
+from skyvern.forge.sdk.workflow.service import WorkflowService
 from skyvern.schemas.workflows import (
     WorkflowCreateYAMLRequest,
     WorkflowRequest,
@@ -4237,14 +4241,10 @@ async def test_wrapped_large_workflow_get_preserves_code_block_pointer(monkeypat
 
     result = await wrapped_get(workflow_id="wpid_test")
 
-    assert result["ok"] is False
+    assert result["ok"] is True
     pointer = result["data"]["code_block_pointer"]
     assert pointer["code_block_count"] == 88
     assert pointer["block_labels"] == [f"portal_step_{index:03d}" for index in range(20)]
-    # The overflow branch drops the definition, so the hint must route to the CLI and must NOT tell the
-    # caller to read a workflow_definition that is not in this response.
-    assert "skyvern workflow get --id wpid_test --definition-file wf.json" in pointer["hint"]
-    assert "workflow_definition" not in pointer["hint"]
 
 
 @pytest.mark.asyncio
@@ -4323,10 +4323,9 @@ async def test_code_bearing_workflow_inside_the_pointer_shifted_band_fails_close
     wrapped_get = size_capped(workflow_tools.guard_definition_size(workflow_tools.skyvern_workflow_get))
     result = await wrapped_get(workflow_id="wpid_test")
 
-    assert result["ok"] is False
-    assert "workflow_definition" not in result["data"]
+    assert result["ok"] is True
+    assert result["data"]["workflow_definition"]["blocks"][0]["code"]["truncated"] is True
     assert result["data"]["code_block_pointer"]["code_block_count"] == 1
-    assert "--definition-file" in result["data"]["code_block_pointer"]["hint"]
     assert workflow_tools._response_size(result) <= MCP_MAX_RESPONSE_CHARS
 
 
@@ -4700,12 +4699,12 @@ async def test_large_workflow_surgical_edit_preserves_every_other_field(monkeypa
     assert sent_definition == expected_definition
 
 
-@pytest.mark.parametrize(("version", "expected_version_hint"), [(7, "--version 7"), (None, None)])
+@pytest.mark.parametrize(("version", "expected_version_query"), [(7, "?version=7"), (None, "")])
 @pytest.mark.asyncio
-async def test_registered_large_workflow_get_returns_structured_cli_fallback(
+async def test_registered_large_workflow_get_returns_trimmed_definition_that_cannot_be_saved_back(
     monkeypatch: pytest.MonkeyPatch,
     version: int | None,
-    expected_version_hint: str | None,
+    expected_version_query: str,
 ) -> None:
     runtime_definition = _large_runtime_workflow_definition()
 
@@ -4726,20 +4725,45 @@ async def test_registered_large_workflow_get_returns_structured_cli_fallback(
 
     assert result.is_error is False
     assert isinstance(result.data, dict)
-    assert result.data["ok"] is False
+    assert result.data["ok"] is True
     assert "_truncated" not in result.data
-    assert str(MCP_MAX_RESPONSE_CHARS) in result.data["error"]["message"]
-    get_hint = result.data["error"]["hint"].split(", edit wf.json", 1)[0]
-    assert (expected_version_hint in get_hint) if expected_version_hint is not None else "--version" not in get_hint
-    assert "skyvern workflow update --id wpid_test --definition @wf.json" in result.data["error"]["hint"]
+    assert workflow_tools._response_size(result.data) <= MCP_MAX_RESPONSE_CHARS
+    assert f"/v1/workflows/wpid_test{expected_version_query}." in result.data["warnings"][0]
     data = result.data["data"]
     assert (data["workflow_permanent_id"], data["title"], data["version"]) == (
         "wpid_test",
         "Example Workflow",
         version or 1,
     )
-    assert (data["block_count"], data["parameter_count"]) == (100, 30)
-    assert data["definition_chars"] >= 150_000
+    definition = data["workflow_definition"]
+    assert len(workflow_tools._iter_blocks_flat(definition["blocks"])) == 100
+    assert len(definition["parameters"]) == 30
+    marker = definition["blocks"][0]["code"]
+    assert marker["truncated"] is True
+    # The pointer must not send the agent to `code` fields that are now markers.
+    assert f"/v1/workflows/wpid_test{expected_version_query}." in data["code_block_pointer"]["hint"]
+
+    # A marker pasted into a field the schema accepts as-is must still be refused on save.
+    now = datetime.now(UTC)
+    with pytest.raises(InvalidWorkflowDefinition):
+        await WorkflowService().update_workflow_definition(
+            workflow_id="wf_test",
+            organization_id="o_test",
+            workflow_definition=WorkflowDefinition(
+                parameters=[
+                    WorkflowParameter(
+                        workflow_parameter_id="wp_payload",
+                        workflow_parameter_type=WorkflowParameterType.JSON,
+                        key="payload",
+                        workflow_id="wf_test",
+                        default_value=marker,
+                        created_at=now,
+                        modified_at=now,
+                    )
+                ],
+                blocks=[],
+            ),
+        )
 
 
 @pytest.mark.asyncio
@@ -4937,8 +4961,12 @@ async def test_registered_large_workflow_get_reports_skills_with_overflow_hint(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     prompt = " \n# Large workflow skill\n\nPreserve every character. 🧭\n"
-    runtime_definition = _large_runtime_workflow_definition()
-    runtime_definition["workflow_system_prompt"] = prompt
+    # Too many short values to trim one by one, so trimming would have to drop all of `blocks`.
+    runtime_definition: dict[str, object] = {
+        "parameters": [],
+        "blocks": [{"block_type": "code", "label": f"s{index:04d}", "code": "return 1"} for index in range(3000)],
+        "workflow_system_prompt": prompt,
+    }
     _patch_workflow_get_definition(monkeypatch, runtime_definition)
     async with Client(mcp) as client:
         result = await client.call_tool("skyvern_workflow_get", {"workflow_id": "wpid_test", "version": 7})
@@ -4948,6 +4976,7 @@ async def test_registered_large_workflow_get_reports_skills_with_overflow_hint(
     assert result.data["ok"] is False
     data = result.data["data"]
     assert "workflow_definition" not in data
+    assert data["block_count"] == 3000
     skills = data["skills"]
     assert set(skills) == {"prompt_chars", "hint"}
     assert skills["prompt_chars"] == len(prompt)
