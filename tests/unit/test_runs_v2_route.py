@@ -236,6 +236,7 @@ async def test_get_runs_v2_serializes_mapping_rows_from_database(
         workflow_permanent_ids=None,
         run_tags=None,
         failure_category=None,
+        exclude_ember_runs=False,
     )
     assert orjson.loads(response.body) == [
         {
@@ -371,6 +372,7 @@ async def test_get_runs_v2_forwards_workflow_permanent_id_filter(monkeypatch: py
         workflow_permanent_ids=["wpid_a", "wpid_b"],
         run_tags=None,
         failure_category=None,
+        exclude_ember_runs=False,
     )
 
 
