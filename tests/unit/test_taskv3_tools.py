@@ -1578,54 +1578,20 @@ async def test_navigate_does_not_flag_dead_end_for_non_dead_statuses(
     assert "navigation_dead_end_url" not in (r.data or {})
 
 
-def _reload_guard_tools(monkeypatch: pytest.MonkeyPatch, filled: int) -> tuple[Any, list[Any]]:
-    import skyvern.forge.taskv3.tools as tools_module
+def _navigate_tools(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, list[Any]]:
     import skyvern.utils.url_validators as urlv
 
     monkeypatch.setattr(urlv, "validate_fetch_url", lambda url: url)
-
-    async def _filled(_page: Any) -> int:
-        return filled
-
-    monkeypatch.setattr(tools_module, "_count_filled_fields", _filled)
     page = _FakePage()  # page.url == https://example.test/apply
     return page, build_browser_tools(_fixed_page_provider(page))
 
 
 @pytest.mark.asyncio
-async def test_navigate_refuses_destructive_same_url_reload_with_filled_state(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # SKY-15092(A): navigating to the URL we are already on is a full reload that discards in-progress
-    # form state (filled fields, an attached file). It must be refused, not silently reload and wipe
-    # verified-good progress. RED against pre-guard code, which reloaded unconditionally.
-    page, tools = _reload_guard_tools(monkeypatch, filled=2)
-    r = await _tool(tools, "navigate").handler({"url": page.url})
-    assert r.status == "error", r.content
-    assert "discard" in r.content
-    assert "navigate here again to confirm" in r.content
-    assert not any(c[0] == "goto" for c in page.calls)  # never reloaded
-
-
-@pytest.mark.asyncio
-async def test_navigate_same_url_reload_allowed_on_confirming_repeat(monkeypatch: pytest.MonkeyPatch) -> None:
-    # The guard is recoverable: an intentional reset is honored — a second navigate to the same URL
-    # confirms intent and proceeds.
-    page, tools = _reload_guard_tools(monkeypatch, filled=2)
-    r1 = await _tool(tools, "navigate").handler({"url": page.url})
-    assert r1.status == "error"
-    r2 = await _tool(tools, "navigate").handler({"url": page.url})
-    assert r2.status == "ok", r2.content
-    assert any(c[0] == "goto" for c in page.calls)
-
-
-@pytest.mark.asyncio
 async def test_navigate_same_url_reload_is_flagged_in_result_data(monkeypatch: pytest.MonkeyPatch) -> None:
-    # A confirmed same-URL reload is a state RESET, not progress: the result flags it so the loop
-    # clears (rather than stamps) budget-extension evidence, while a real navigation stays unflagged.
-    page, tools = _reload_guard_tools(monkeypatch, filled=2)
-    await _tool(tools, "navigate").handler({"url": page.url})  # refused; pending set
-    r2 = await _tool(tools, "navigate").handler({"url": page.url})  # confirmed reload
+    # A same-URL reload is a state RESET, not progress: the result flags it so the loop clears (rather
+    # than stamps) budget-extension evidence, while a real navigation stays unflagged.
+    page, tools = _navigate_tools(monkeypatch)
+    r2 = await _tool(tools, "navigate").handler({"url": page.url})
     assert r2.status == "ok"
     assert r2.data is not None and r2.data.get("page_state_changed") is True
     assert r2.data.get("same_url_reload") is True
@@ -1638,7 +1604,7 @@ async def test_navigate_same_url_reload_is_flagged_in_result_data(monkeypatch: p
 async def test_navigate_redirect_back_to_current_url_is_flagged_as_reload(monkeypatch: pytest.MonkeyPatch) -> None:
     # A different requested URL (an alias or redirect) that LANDS back on the current canonical URL
     # is a reload in effect — flagged so the loop treats it as a reset, not fresh-page progress.
-    page, tools = _reload_guard_tools(monkeypatch, filled=0)
+    page, tools = _navigate_tools(monkeypatch)
 
     async def bounce(url: str, timeout: int | None = None, wait_until: str | None = None) -> None:
         page.calls.append(("goto", {"url": url}))  # redirects back: page.url never changes
@@ -1653,7 +1619,7 @@ async def test_navigate_redirect_back_to_current_url_is_flagged_as_reload(monkey
 async def test_navigate_same_url_request_redirecting_away_is_not_a_reload(monkeypatch: pytest.MonkeyPatch) -> None:
     # Requesting the current URL but LANDING somewhere new (a login page redirecting into the app)
     # is a real transition — classification depends on the landed URL, not the requested one.
-    page, tools = _reload_guard_tools(monkeypatch, filled=0)
+    page, tools = _navigate_tools(monkeypatch)
     requested = page.url
 
     async def redirect_away(url: str, timeout: int | None = None, wait_until: str | None = None) -> None:
@@ -1670,7 +1636,7 @@ async def test_navigate_same_url_request_redirecting_away_is_not_a_reload(monkey
 async def test_navigate_hop_back_to_a_recent_url_is_flagged_as_revisit(monkeypatch: pytest.MonkeyPatch) -> None:
     # An A->B->A hop lands on a page this run recently navigated through: flagged nav_revisit so
     # the loop does not read known territory as fresh-page progress, while first visits stay clean.
-    page, tools = _reload_guard_tools(monkeypatch, filled=0)
+    page, tools = _navigate_tools(monkeypatch)
     a = page.url
     r1 = await _tool(tools, "navigate").handler({"url": "https://example.test/results"})
     assert r1.status == "ok" and r1.data is not None
@@ -1687,7 +1653,7 @@ async def test_navigate_hop_back_to_a_recent_url_is_flagged_as_revisit(monkeypat
 async def test_navigate_back_to_a_click_reached_page_is_flagged_as_revisit(monkeypatch: pytest.MonkeyPatch) -> None:
     # The first hop away need not use navigate: a click-driven transition feeds the same visited-URL
     # ring, so a later navigate back to the click-departed page is a revisit, not fresh territory.
-    page, tools = _reload_guard_tools(monkeypatch, filled=0)
+    page, tools = _navigate_tools(monkeypatch)
     a = page.url
 
     async def click_to_results(selector: str, timeout: int | None = None) -> None:
@@ -1703,81 +1669,14 @@ async def test_navigate_back_to_a_click_reached_page_is_flagged_as_revisit(monke
 
 
 @pytest.mark.asyncio
-async def test_navigate_to_a_different_url_is_never_guarded(monkeypatch: pytest.MonkeyPatch) -> None:
-    # NEGATIVE: the guard must not touch normal multi-page navigation — a DIFFERENT url proceeds even
-    # with filled fields on the current page.
-    page, tools = _reload_guard_tools(monkeypatch, filled=5)
-    r = await _tool(tools, "navigate").handler({"url": "https://example.test/apply/step-2"})
-    assert r.status == "ok", r.content
-    assert any(c[0] == "goto" for c in page.calls)
-
-
-@pytest.mark.asyncio
-async def test_navigate_same_url_reload_with_no_filled_state_proceeds(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Nothing to protect: a same-URL reload of a page with no filled fields proceeds normally — one
-    # goto, and the record's `same_page` says the model sent the browser back where it already was.
-    page, tools = _reload_guard_tools(monkeypatch, filled=0)
+async def test_navigate_same_url_reloads(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A navigate to the URL already shown reloads it with one goto, and the record's `same_page` says the
+    # model sent the browser back where it already was.
+    page, tools = _navigate_tools(monkeypatch)
     r = await _tool(tools, "navigate").handler({"url": page.url})
     assert r.status == "ok", r.content
     assert len([c for c in page.calls if c[0] == "goto"]) == 1
     assert (r.data or {}).get("same_page") is True
-
-
-@pytest.mark.asyncio
-async def test_navigate_intervening_navigation_resets_the_confirm(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Leaving the page and returning clears the pending confirm, so a fresh same-URL reload is refused
-    # again rather than silently auto-confirmed by a stale pending from an earlier refusal.
-    page, tools = _reload_guard_tools(monkeypatch, filled=3)
-    same = page.url
-
-    async def nav(url: str) -> Any:
-        return await _tool(tools, "navigate").handler({"url": url})
-
-    assert (await nav(same)).status == "error"  # refuse; pending set
-    assert (await nav("https://example.test/other")).status == "ok"  # leave; pending cleared
-    assert (await nav(same)).status == "ok"  # return (fresh load, different from /other)
-    assert (await nav(same)).status == "error"  # reload again → refused fresh, not auto-confirmed
-
-
-@pytest.mark.asyncio
-async def test_navigate_rerefuses_when_at_risk_state_grew_after_refusal(monkeypatch: pytest.MonkeyPatch) -> None:
-    # A stale confirm must NOT wipe state that GREW after the refusal (e.g. a file attached in between):
-    # the repeat is re-refused because more is now at risk than when the model was first warned.
-    import skyvern.forge.taskv3.tools as tools_module
-    import skyvern.utils.url_validators as urlv
-
-    monkeypatch.setattr(urlv, "validate_fetch_url", lambda url: url)
-    seq = [2, 3]  # refusal sees 2 filled fields; the repeat sees 3 (a file was attached in between)
-
-    async def _filled(_page: Any) -> int:
-        return seq.pop(0) if seq else 3
-
-    monkeypatch.setattr(tools_module, "_count_filled_fields", _filled)
-    page = _FakePage()
-    tools = build_browser_tools(_fixed_page_provider(page))
-    nav_args = {"url": page.url}
-    assert (await _tool(tools, "navigate").handler(nav_args)).status == "error"  # filled=2, refuse
-    r2 = await _tool(tools, "navigate").handler(nav_args)  # filled=3 > 2 → re-refuse
-    assert r2.status == "error", r2.content
-    assert not any(c[0] == "goto" for c in page.calls)  # never reloaded — the grown state is protected
-
-
-@_skip_no_browser
-@pytest.mark.asyncio
-async def test_filled_state_probe_counts_an_attached_file_input(tmp_path: Any) -> None:
-    # The guard's filled-state oracle MUST count a file input holding a file — the pre-submit form
-    # serializer deliberately does not, and an attached resume is exactly the progress the guard
-    # protects. Real Chromium so files.length reflects a genuine attach.
-    from skyvern.forge.taskv3.tools import _count_filled_fields  # noqa: PLC0415
-
-    cv = tmp_path / "cv.pdf"
-    cv.write_bytes(b"%PDF-1.4 cv")
-    async with _content_page('<form><input type="file" id="cv"><input type="text" id="name"></form>') as page:
-        assert await _count_filled_fields(page) == 0
-        await page.set_input_files("#cv", str(cv))
-        assert await _count_filled_fields(page) >= 1
-        await page.fill("#name", "John Doe")
-        assert await _count_filled_fields(page) >= 2
 
 
 @_skip_no_browser
@@ -9165,7 +9064,7 @@ async def test_navigate_is_recordable_and_reports_the_outcome_of_the_navigation(
 
     # A navigation that landed back where it started reports no transition, and a page that answered
     # no response carries no status at all rather than a fabricated one.
-    page, same_page_tools = _reload_guard_tools(monkeypatch, filled=0)
+    page, same_page_tools = _navigate_tools(monkeypatch)
     r2 = await _tool(same_page_tools, "navigate").handler({"url": page.url})
     assert r2.status == "ok", r2.content
     assert (r2.data or {}).get(ACTION_OUTCOME_DATA_KEY) == {
