@@ -1,12 +1,13 @@
-"""Data-flow labels for agent step tools and the log-only check that reads them (ADR 0040, shadow mode)."""
+"""Data-flow labels for agent step tools and the check that reads them (ADR 0040), log-only unless enforcing."""
 
 from __future__ import annotations
 
 import json
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from email.utils import getaddresses
+from functools import partial
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qsl, urlsplit
 
@@ -40,6 +41,9 @@ LOG = structlog.get_logger()
 DATA_FLOW_FLAG = "AGENT_STEP_DATA_FLOW_RULE"
 # Shows the approvals, the opt-in and the warning in the editor, so logging can be on where the editor is unchanged.
 DATA_FLOW_EDITOR_FLAG = "AGENT_STEP_DATA_FLOW_EDITOR"
+# Read only where DATA_FLOW_FLAG is on. Off is shadow mode: every call is logged and none is refused.
+DATA_FLOW_ENFORCE_FLAG = "AGENT_STEP_DATA_FLOW_ENFORCE"
+REFUSED = "destination_not_approved_after_private_read"
 PROMPT = "prompt"
 # Template names that hold earlier blocks' outputs, besides each block's own label and output key.
 OUTPUT_NAMESPACES = frozenset({"workflow_run_outputs", "workflow_run_summary", "current_item", "current_value"})
@@ -239,6 +243,8 @@ _CREDENTIAL_QUERY = frozenset(
     )
 )
 _FILE_WRITING_ARGUMENTS = ("download_attachments", "save_response_as_file", "complete_on_download")
+# With no file selector these upload the run's whole download directory.
+_UPLOAD_TOOLS = frozenset({"file_upload", "google_drive__upload_files"})
 # The tool whose label a saved block of each type takes. A code block is left out: see label_outputs.
 _BLOCK_TOOLS: dict[BlockType, str] = {
     **{action_block_type(action): name for name, (_, action) in CATALOG_ACTION_TOOLS.items()},
@@ -300,6 +306,30 @@ def _private_source(
         ):
             return "credential_url"
     return None
+
+
+def _entries(value: object) -> object:
+    return [value] if isinstance(value, str) else list(value.values()) if isinstance(value, dict) else value
+
+
+def _sends_file(tool: str, flow: DataFlow, call: dict[str, Any], private_files: bool) -> bool:
+    """Whether this call reads a file and sends it before it returns, so taint set after it is too late."""
+    # A browser task handed a run file can upload it to any page.
+    if tool in _UPLOAD_TOOLS or (tool in _BROWSER_TOOLS and call.get("files")):
+        return private_files
+    for name in ("file_attachments", "files"):
+        entries = _entries(call.get(name)) if name in flow.destinations else None
+        if not entries:
+            continue
+        # Anything but a web URL names a run file, and a web URL that carries credentials is a private fetch.
+        if not isinstance(entries, list) or any(
+            not isinstance(entry, str)
+            or (url := _web_url(entry)) is None
+            or _private_source("http_request", DataFlow(), {"url": url})
+            for entry in entries
+        ):
+            return True
+    return False
 
 
 def block_reads(
@@ -469,6 +499,10 @@ def _host_approved(host: str | None, approved: Sequence[str] | None) -> bool:
     )
 
 
+def _url_approved(hosts: Sequence[str] | None, url: str) -> bool:
+    return _host_approved(_url_host(url), hosts)
+
+
 def _inside_approval(approval: AgentStepApprovedDestinations, call: dict[str, Any], named: Sequence[str]) -> bool:
     """Whether every destination argument this call names is inside the approval; one it cannot judge is outside."""
     for name in named:
@@ -477,8 +511,7 @@ def _inside_approval(approval: AgentStepApprovedDestinations, call: dict[str, An
             if not call.get("recipients"):
                 return False
             continue
-        value, fields = call[name], _APPROVAL_FIELDS.get(name)
-        values = [value] if isinstance(value, str) else list(value.values()) if isinstance(value, dict) else value
+        values, fields = _entries(call[name]), _APPROVAL_FIELDS.get(name)
         if not fields or not isinstance(values, list) or not all(isinstance(entry, str) for entry in values):
             return False
         if fields == _RECIPIENT_FIELDS:
@@ -507,9 +540,21 @@ def _inside_approval(approval: AgentStepApprovedDestinations, call: dict[str, An
             for entry in values:
                 # Anything but a web URL in a file argument names a run file, which is fetched from nowhere.
                 url = entry.strip() if name == "url" else _web_url(entry, fetches_bare=name == "file_url")
-                if url is not None and not _host_approved(_url_host(url), hosts):
+                if url is not None and not _url_approved(hosts, url):
                     return False
     return True
+
+
+def _refusal(tool: str, named: Sequence[str]) -> str:
+    return json.dumps({"status": "skipped", "error": REFUSED, "tool": tool, "destination_arguments": list(named)})
+
+
+def unchecked_refusal(tool: str) -> str | None:
+    """The refusal for a call the check failed to judge, or None for a tool that names no destination."""
+    flow = TOOL_DATA_FLOW.get(tool)
+    if tool != "run_block" and not (flow and (flow.open or flow.destinations)):
+        return None
+    return _refusal(tool, flow.destinations if flow else ())
 
 
 def observe_call(
@@ -521,50 +566,66 @@ def observe_call(
     private_files: bool = False,
     approved: Mapping[str, AgentStepApprovedDestinations] | None = None,
     opted_in: bool = False,
+    enforce: bool = False,
     **context: object,
-) -> str | None:
-    """Log what the rule would refuse for this call, and return what first read private data, if anything.
+) -> tuple[str | None, str | None, tuple[str, Callable[[str], bool]] | None]:
+    """Judge one call before it runs, and log the verdict with tool and argument names, never values.
 
-    Logs carry tool and argument names, never values.
+    Returns what first read private data, if anything, the refusal to give back instead of running the call when
+    enforcing, and for an approved call its tool and the test for each URL it downloads or is redirected to.
     """
     try:
         call = json.loads(arguments or "{}")
     except json.JSONDecodeError:
-        return private_read
+        return private_read, None, None
     if not isinstance(call, dict):
-        return private_read
+        return private_read, None, None
     if tool == "run_block":
         tool, call = str(call.get("block_type")), call.get("arguments")
         if not isinstance(call, dict):
-            return private_read
+            return private_read, None, None
     flow = TOOL_DATA_FLOW.get(tool)
     if flow is None:
-        return private_read
-    # A tool that reads and can send within one call is counted even on a clean step.
+        return private_read, None, None
+    hop_allowed: tuple[str, Callable[[str], bool]] | None = None
+    # A tool that reads and can send within one call is judged even on a clean step.
     source = _private_source(tool, flow, call, own_results, signed_in, private_files)
-    if private_read or (source and flow.open):
+    sends_file = _sends_file(tool, flow, call, private_files)
+    if private_read or (source and flow.open) or sends_file:
         named = [name for name in flow.destinations if call.get(name)]
-        if flow.open or named:
+        # An upload that names no destination still sends, to the default account or store.
+        if flow.open or named or tool in _UPLOAD_TOOLS:
             approval = None if flow.open or tool in BROWSER_TOOL_NAMES else (approved or {}).get(tool)
             if opted_in:
                 event = "opted_in"
-            elif approval and _inside_approval(approval, call, named):
+            elif approval and named and _inside_approval(approval, call, named):
                 event = "approved"
+                fields = _approval_fields(tool, flow)
+                hosts = approval.attachment_url_hosts if "attachment_url_hosts" in fields else approval.url_hosts
+                if {"attachment_url_hosts", "url_hosts"} & set(fields):
+                    hop_allowed = tool, partial(_url_approved, hosts)
             else:
                 event = "would_refuse" if private_read else "gated_up_front"
+            refused = enforce and event in ("would_refuse", "gated_up_front")
             LOG.info(
-                f"agent_step.data_flow.{event}",
+                f"agent_step.data_flow.{'refused' if refused else event}",
                 tool=tool,
                 destination_arguments=named,
                 open=flow.open,
                 private_read=private_read,
+                **({"up_front": not private_read} if refused else {}),
                 **context,
             )
+            # A refused call does not run, so it reads nothing.
+            if refused:
+                return private_read, _refusal(tool, named), None
     # The first tool read is logged on a step its prompt already tainted, so a narrower start rule can be scored.
+    # A file sender that ran can hand back what it read from the file, so it taints like any other read.
+    source = source or ("sent_file" if sends_file else None)
     if source and private_read in (None, PROMPT):
         LOG.info("agent_step.data_flow.tainted", cause="tool", tool=tool, source=source, **context)
-        return tool if private_read is None else f"{PROMPT}+{tool}"
-    return private_read
+        return tool if private_read is None else f"{PROMPT}+{tool}", None, hop_allowed
+    return private_read, None, hop_allowed
 
 
 def observe_prompt(
