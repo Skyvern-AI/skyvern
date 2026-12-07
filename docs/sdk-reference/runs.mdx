@@ -318,6 +318,7 @@ await skyvern.get_runs_v2(
     status: RunStatus | Sequence[RunStatus] | None = None,
     search_key: str | None = None,
     run_type: RunType | Sequence[RunType] | None = None,
+    exclude_ember_runs: bool | None = None,
 ) -> list[TaskRunListItem]
 ```
 
@@ -347,6 +348,12 @@ Default: `None`
 </ParamField>
 
 <ParamField path={"run_type"} type={"RunType | Sequence[RunType] | None"}>
+Default: `None`
+</ParamField>
+
+<ParamField path={"exclude_ember_runs"} type={"bool | None"}>
+Leave out the test runs that Ember starts while it builds an agent. They are listed by default.
+
 Default: `None`
 </ParamField>
 
