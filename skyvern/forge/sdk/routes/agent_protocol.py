@@ -5698,6 +5698,12 @@ async def get_runs_v2(
         ),
         examples=["ANTI_BOT_DETECTION", "AUTH_FAILURE"],
     ),
+    exclude_ember_runs: Annotated[
+        bool,
+        Query(
+            description="Leave out the test runs that Ember starts while it builds an agent. They are listed by default.",
+        ),
+    ] = False,
 ) -> Response:
     analytics.capture("skyvern-oss-agent-runs-v2-get")
     if (search_key or workflow_permanent_id) and (page - 1) * page_size >= MAX_SEARCH_FETCH_LIMIT:
@@ -5720,6 +5726,7 @@ async def get_runs_v2(
                 workflow_permanent_ids=workflow_permanent_id,
                 run_tags=run_tags or None,
                 failure_category=failure_category,
+                exclude_ember_runs=exclude_ember_runs,
             )
     except SQLAlchemyError as exc:
         if not is_statement_timeout(exc) or not search_key:
@@ -5736,6 +5743,7 @@ async def get_runs_v2(
                 workflow_permanent_id=workflow_permanent_id,
                 tags=tags,
                 failure_category=failure_category,
+                exclude_ember_runs=exclude_ember_runs,
             ),
             page=page,
             page_size=page_size,
