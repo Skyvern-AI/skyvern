@@ -28,6 +28,7 @@ from skyvern.forge.sdk.artifact.signing import (
 )
 from skyvern.forge.sdk.artifact.storage.local import LocalStorage
 from skyvern.forge.sdk.core import skyvern_context
+from skyvern.forge.sdk.core.http_request_authorization import CALL_REDIRECT_POLICY
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 
 pytestmark = pytest.mark.usefixtures("public_dns")
@@ -725,8 +726,9 @@ async def test_download_google_drive_non_html_downloads_directly(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("scoped_to_the_call", [False, True])
 async def test_download_authorizes_the_first_dispatch_url_not_only_redirect_hops(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scoped_to_the_call: bool
 ) -> None:
     """A Drive rewrite moves the first request to Google before any redirect; the caller's policy
     has to see that URL, and a Drive link is recognised by host, not by substring."""
@@ -737,19 +739,24 @@ async def test_download_authorizes_the_first_dispatch_url_not_only_redirect_hops
     def same_site_only(next_url: str) -> bool:
         return urlparse(next_url).hostname == "files.example.com"
 
-    with pytest.raises(HttpException, match="blocked by policy"):
-        await files.download_file(
-            "https://drive.google.com/file/d/SECRET123/view",
-            output_dir=str(tmp_path),
-            authorize_redirect=same_site_only,
-        )
-    assert session.requested_urls == []
+    passed = None if scoped_to_the_call else same_site_only
+    scoped = CALL_REDIRECT_POLICY.set(same_site_only if scoped_to_the_call else None)
+    try:
+        with pytest.raises(HttpException, match="blocked by policy"):
+            await files.download_file(
+                "https://drive.google.com/file/d/SECRET123/view",
+                output_dir=str(tmp_path),
+                authorize_redirect=passed,
+            )
+        assert session.requested_urls == []
 
-    result = await files.download_file(
-        "https://files.example.com/export?note=drive.google.com&path=/file/d/SECRET123",
-        output_dir=str(tmp_path),
-        authorize_redirect=same_site_only,
-    )
+        result = await files.download_file(
+            "https://files.example.com/export?note=drive.google.com&path=/file/d/SECRET123",
+            output_dir=str(tmp_path),
+            authorize_redirect=passed,
+        )
+    finally:
+        CALL_REDIRECT_POLICY.reset(scoped)
 
     assert Path(result).read_bytes() == b"x"
     assert session.requested_urls == ["https://files.example.com/export?note=drive.google.com&path=/file/d/SECRET123"]

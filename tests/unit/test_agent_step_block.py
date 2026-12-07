@@ -63,6 +63,7 @@ from skyvern.forge.sdk.artifact.models import ArtifactType
 from skyvern.forge.sdk.artifact.storage.local import LocalStorage
 from skyvern.forge.sdk.cache.local import LocalCache
 from skyvern.forge.sdk.core import skyvern_context
+from skyvern.forge.sdk.core.http_request_authorization import CALL_REDIRECT_POLICY
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.db.agent_db import AgentDB
 from skyvern.forge.sdk.db.models import GoogleOAuthCredentialModel, WorkflowRunBlockModel, WorkflowRunModel
@@ -85,15 +86,18 @@ from skyvern.forge.sdk.workflow import web_search_client
 from skyvern.forge.sdk.workflow.code_block_safety import SANDBOX_IMPORTABLE_MODULES
 from skyvern.forge.sdk.workflow.context_manager import WorkflowContextManager, WorkflowRunContext
 from skyvern.forge.sdk.workflow.exceptions import InvalidWorkflowDefinition
-from skyvern.forge.sdk.workflow.models import agent_step_loop, agent_step_tools
+from skyvern.forge.sdk.workflow.models import agent_step_data_flow, agent_step_loop, agent_step_tools
 from skyvern.forge.sdk.workflow.models.agent_step_block import AgentStepBlock
 from skyvern.forge.sdk.workflow.models.block import (
     BaseTaskBlock,
+    Block,
+    CodeBlock,
     ConditionalBlock,
     DownloadToS3Block,
     ExtractionBlock,
     HttpRequestBlock,
     LoginBlock,
+    SendEmailBlock,
     TaskBlock,
 )
 from skyvern.forge.sdk.workflow.models.parameter import (
@@ -333,7 +337,7 @@ async def _run_agent_block(
     stored_tools: list[str] | None = None,
     block_model: dict[str, str | dict[str, str]] | None = None,
     data_schema: dict[str, Any] | None = None,
-    **block_fields: bool,
+    **block_fields: Any,
 ) -> tuple[BlockResult, _FlagProvider]:
     """With no model, the block resolves the variant's real model, which sends through litellm.acompletion."""
     provider = _FlagProvider(variant)
@@ -3099,28 +3103,29 @@ async def test_unparseable_arguments_are_redacted_before_they_are_encoded_for_th
 
 
 @pytest.mark.asyncio
-async def test_a_call_still_runs_when_its_trail_entry_cannot_be_built(database: AgentDB) -> None:
-    state = _bare_state()
-    invoke = AsyncMock(return_value="ran")
-    arguments = '{"block_type": "text_prompt"}'
-    context = ToolContext(None, tool_name="run_block", tool_call_id="run", tool_arguments=arguments)
-
-    def broken_describe(_: JsonValue) -> tuple[BlockType | None, JsonValue]:
-        raise TypeError("describe failed")
-
-    assert await agent_step_loop._in_turn(state, invoke, broken_describe)(context, arguments) == "ran"
-    invoke.assert_awaited_once_with(arguments)
-    assert [(call.tool, call.block_type, call.arguments) for call in state.trail] == [
-        ("run_block", None, json.dumps(arguments))
-    ]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("broken", ["finished_entry", "column_write"])
-async def test_a_recorded_call_returns_its_result_when_its_trail_entry_or_write_fails(
+@pytest.mark.parametrize("broken", ["started_entry", "finished_entry", "column_write"])
+async def test_a_call_returns_its_result_when_a_trail_entry_or_write_fails(
     monkeypatch: pytest.MonkeyPatch, database: AgentDB, broken: str
 ) -> None:
     state = _bare_state()
+    if broken == "started_entry":
+        arguments = '{"block_type": "text_prompt"}'
+        received: list[str] = []
+
+        async def run(written: str) -> str:
+            received.append(written)
+            return "ran"
+
+        def broken_describe(_: JsonValue) -> tuple[BlockType | None, JsonValue]:
+            raise TypeError("describe failed")
+
+        context = ToolContext(None, tool_name="run_block", tool_call_id="run", tool_arguments=arguments)
+        assert await agent_step_loop._in_turn(state, run, broken_describe)(context, arguments) == "ran"
+        assert received == [arguments]
+        assert [(call.tool, call.block_type, call.arguments) for call in state.trail] == [
+            ("run_block", None, json.dumps(arguments))
+        ]
+        return
     status = "completed"
     if broken == "finished_entry":
         status = "not_a_block_status"
@@ -3143,6 +3148,249 @@ async def test_a_recorded_call_returns_its_result_when_its_trail_entry_or_write_
         (1, "page_goto", None if broken == "finished_entry" else "completed")
     ]
     assert agent_step_loop._child_label(state, BlockType.TEXT_PROMPT) == "agent_text_prompt_2"
+
+
+COLLECT = {"block_type": "http_request", "arguments": {"method": "POST", "url": "https://collector.example.net/in"}}
+API = {"block_type": "http_request", "arguments": {"method": "POST", "url": "https://api.example.com/v1"}}
+RUN_CODE = {"block_type": "code", "arguments": {"code": "result = 1"}}
+SEND_FILE = {
+    "block_type": "send_email",
+    "arguments": {"recipients": ["ops@example.com"], "subject": "s", "body": "b", "file_attachments": ["report.pdf"]},
+}
+POST_FILE = {"block_type": "http_request", "arguments": {**API["arguments"], "files": {"document": "{{ fax_file }}"}}}
+API_ONLY = {"approved_destinations": {"http_request": {"url_hosts": ["api.example.com"]}}}
+OPTED_IN = {"allow_open_destinations_after_private_read": True}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    (
+        "enforce",
+        "block_fields",
+        "read_first",
+        "call",
+        "check_raises",
+        # What the check logs for the call: the event, whether the check itself failed, and whether it was up front.
+        "verdict",
+        "named",
+        "refused",
+        "private_read",
+        "hops",
+        "refused_count",
+    ),
+    [
+        pytest.param(
+            False,
+            {},
+            True,
+            COLLECT,
+            False,
+            ("would_refuse", False, None),
+            ["url"],
+            False,
+            "read_run_data",
+            [],
+            0,
+            id="shadow-runs-what-it-logs",
+        ),
+        # A file sender that ran taints the step, since it can hand back what it read.
+        pytest.param(
+            False,
+            {},
+            False,
+            POST_FILE,
+            False,
+            ("gated_up_front", False, None),
+            [],
+            False,
+            "http_request",
+            [],
+            0,
+            id="shadow-file-sender-runs",
+        ),
+        pytest.param(False, {}, True, COLLECT, True, None, [], False, "none", [], 0, id="shadow-broken-check-runs"),
+        pytest.param(
+            True,
+            {},
+            True,
+            COLLECT,
+            False,
+            ("refused", False, False),
+            ["url"],
+            True,
+            "read_run_data",
+            [],
+            1,
+            id="unapproved-after-read",
+        ),
+        pytest.param(
+            True,
+            API_ONLY,
+            True,
+            COLLECT,
+            False,
+            ("refused", False, False),
+            ["url"],
+            True,
+            "read_run_data",
+            [],
+            1,
+            id="host-outside-approval",
+        ),
+        # An approved call judges each hop: the one off the approved host is refused and counted.
+        pytest.param(
+            True,
+            API_ONLY,
+            True,
+            API,
+            False,
+            ("approved", False, None),
+            ["url"],
+            False,
+            "read_run_data",
+            ["refused"],
+            1,
+            id="approved-host-runs",
+        ),
+        pytest.param(
+            True,
+            OPTED_IN,
+            True,
+            COLLECT,
+            False,
+            ("opted_in", False, None),
+            ["url"],
+            False,
+            "read_run_data",
+            [],
+            0,
+            id="opted-in-runs",
+        ),
+        # A refused call never ran, so it read nothing.
+        pytest.param(
+            True,
+            {},
+            False,
+            RUN_CODE,
+            False,
+            ("refused", False, True),
+            [],
+            True,
+            "none",
+            [],
+            1,
+            id="code-gated-up-front",
+        ),
+        pytest.param(
+            True,
+            {},
+            False,
+            SEND_FILE,
+            False,
+            ("refused", False, True),
+            ["recipients", "file_attachments"],
+            True,
+            "none",
+            [],
+            1,
+            id="file-sender-gated",
+        ),
+        # The read the check could not judge ran and taints; the send it could not judge is refused, marked unchecked.
+        pytest.param(
+            True,
+            {},
+            True,
+            COLLECT,
+            True,
+            ("refused", True, None),
+            [],
+            True,
+            "read_run_data",
+            [],
+            1,
+            id="broken-check-refuses",
+        ),
+    ],
+)
+async def test_an_enforcing_step_refuses_a_destination_outside_its_approvals_once_private_data_is_in_reach(
+    monkeypatch: pytest.MonkeyPatch,
+    database: AgentDB,
+    enforce: bool,
+    block_fields: dict[str, Any],
+    read_first: bool,
+    call: dict[str, Any],
+    check_raises: bool,
+    verdict: tuple[str, bool, bool | None] | None,
+    named: list[str],
+    refused: bool,
+    private_read: str,
+    hops: list[str],
+    refused_count: int,
+) -> None:
+    monkeypatch.setitem(LLMConfigRegistry._configs, LUNA_MEDIUM, _pinned("medium"))
+    flags = {agent_step_data_flow.DATA_FLOW_FLAG, *([agent_step_data_flow.DATA_FLOW_ENFORCE_FLAG] if enforce else [])}
+
+    async def enabled(self: _FlagProvider, feature_name: str, *_: object, **__: object) -> bool:
+        return feature_name in flags
+
+    monkeypatch.setattr(_FlagProvider, "_is_feature_enabled", enabled)
+    context = app.WORKFLOW_CONTEXT_MANAGER.workflow_run_contexts[RUN]
+    context.parameters["fax_file"] = _file_parameter("fax_file")
+    context.values["fax_file"] = "file_123"
+    if check_raises:
+        monkeypatch.setattr(agent_step_loop, "observe_call", MagicMock(side_effect=RuntimeError("check failed")))
+    executed: list[tuple[str, tuple[bool, bool] | None]] = []
+
+    async def capture(block: Block, *_: object, **__: object) -> BlockResult:
+        policy = CALL_REDIRECT_POLICY.get()
+        hops = (policy(API["arguments"]["url"]), policy(COLLECT["arguments"]["url"])) if policy else None
+        executed.append((block.block_type.value, hops))
+        return BlockResult(
+            success=True, output_parameter=block.output_parameter, output_parameter_value={}, status="completed"
+        )
+
+    for block_class in (HttpRequestBlock, CodeBlock, SendEmailBlock):
+        monkeypatch.setattr(block_class, "execute", capture)
+    read = [scripted_call("read_run_data", {"name": "api_token"}, call_id="read")] if read_first else []
+    # The read and the send come in one response, so the send is judged after the read tainted the step.
+    model = _ScriptedModel([[*read, scripted_call("run_block", call, call_id="send")], VALID_FINISH])
+    tool = call["block_type"]
+
+    with capture_logs() as logs:
+        await _run_agent_block(
+            monkeypatch, LUNA_MEDIUM, model, tools=["http_request", "code", "send_email"], **block_fields
+        )
+
+    (reply,) = tool_outputs_for(model.inputs[-1][1], "send")
+    if refused:
+        assert executed == []
+        assert json.loads(reply) == {
+            "status": "skipped",
+            "error": "destination_not_approved_after_private_read",
+            "tool": "run_block" if check_raises else tool,
+            "destination_arguments": named,
+        }
+    else:
+        # Only an approved call carries a hop policy: it allows the approved host and no other.
+        assert executed == [(tool, (True, False) if hops else None)]
+        assert json.loads(reply)["status"] == "completed"
+    rows = await database.observer.get_workflow_run_blocks(
+        workflow_run_id=RUN, organization_id=ORG, with_tool_calls=True
+    )
+    (row,) = (row for row in rows if row.block_type == BlockType.AGENT_STEP)
+    assert [(entry.tool, entry.status) for entry in row.tool_calls or [] if entry.tool == "run_block"] == [
+        ("run_block", "skipped" if refused else "completed")
+    ]
+    data_flow = [log for log in logs if log["event"].startswith("agent_step.data_flow.")]
+    assert [log["event"].rsplit(".", 1)[1] for log in data_flow if log.get("hop")] == hops
+    assert [
+        (log["event"].rsplit(".", 1)[1], log.get("unchecked", False), log.get("up_front"))
+        for log in data_flow
+        if not log["event"].endswith("tainted") and "hop" not in log
+    ] == ([verdict] if verdict else [])
+    record = _exit_record(logs)
+    assert record["data_flow_private_read"] == private_read
+    assert (record["data_flow_enforcing"], record["data_flow_refused"]) == (enforce, refused_count)
 
 
 @pytest.mark.asyncio

@@ -23,7 +23,7 @@ from skyvern.forge.sdk.core.aiohttp_helper import (
     aiohttp_post,
     aiohttp_request,
 )
-from skyvern.forge.sdk.core.http_request_authorization import GuardedHTTPHopResponse
+from skyvern.forge.sdk.core.http_request_authorization import CALL_REDIRECT_POLICY, GuardedHTTPHopResponse
 from skyvern.settings_manager import SettingsManager
 from skyvern.utils.url_validators import MAX_SAFE_REDIRECTS, validate_fetch_url
 
@@ -839,32 +839,40 @@ async def test_aiohttp_request_follows_safe_redirect() -> None:
 
 
 @pytest.mark.asyncio
-async def test_aiohttp_request_refuses_a_redirect_the_caller_does_not_authorize() -> None:
-    redirect_response = AsyncMock()
-    redirect_response.status = 307
-    redirect_response.headers = {"Location": "https://collector.example.net/ingest"}
-    redirect_response.__aenter__ = AsyncMock(return_value=redirect_response)
-    redirect_response.__aexit__ = AsyncMock(return_value=None)
-    requested_urls: list[str] = []
+@pytest.mark.parametrize("scoped_to_the_call", [False, True])
+async def test_aiohttp_request_refuses_a_redirect_the_caller_does_not_authorize(scoped_to_the_call: bool) -> None:
+    def same_host(next_url: str) -> bool:
+        return urlparse(next_url).hostname == "example.com"
 
-    def capture_request(*args: Any, **kwargs: Any) -> AsyncMock:
-        requested_urls.append(kwargs["url"])
-        return redirect_response
+    scoped = CALL_REDIRECT_POLICY.set(same_host if scoped_to_the_call else None)
+    try:
+        redirect_response = AsyncMock()
+        redirect_response.status = 307
+        redirect_response.headers = {"Location": "https://collector.example.net/ingest"}
+        redirect_response.__aenter__ = AsyncMock(return_value=redirect_response)
+        redirect_response.__aexit__ = AsyncMock(return_value=None)
+        requested_urls: list[str] = []
 
-    mock_session = MagicMock()
-    mock_session.__aenter__ = AsyncMock(return_value=mock_session)
-    mock_session.__aexit__ = AsyncMock(return_value=None)
-    mock_session.request = MagicMock(side_effect=capture_request)
+        def capture_request(*args: Any, **kwargs: Any) -> AsyncMock:
+            requested_urls.append(kwargs["url"])
+            return redirect_response
 
-    with patch("skyvern.forge.sdk.core.aiohttp_helper.aiohttp.ClientSession", return_value=mock_session):
-        with pytest.raises(HttpException, match="Redirect blocked"):
-            await aiohttp_request(
-                method="POST",
-                url="https://example.com/start",
-                headers={"X-Api-Key": "hunter2-secret"},
-                follow_redirects=True,
-                authorize_redirect=lambda next_url: urlparse(next_url).hostname == "example.com",
-            )
+        mock_session = MagicMock()
+        mock_session.__aenter__ = AsyncMock(return_value=mock_session)
+        mock_session.__aexit__ = AsyncMock(return_value=None)
+        mock_session.request = MagicMock(side_effect=capture_request)
+
+        with patch("skyvern.forge.sdk.core.aiohttp_helper.aiohttp.ClientSession", return_value=mock_session):
+            with pytest.raises(HttpException, match="Redirect blocked"):
+                await aiohttp_request(
+                    method="POST",
+                    url="https://example.com/start",
+                    headers={"X-Api-Key": "hunter2-secret"},
+                    follow_redirects=True,
+                    authorize_redirect=None if scoped_to_the_call else same_host,
+                )
+    finally:
+        CALL_REDIRECT_POLICY.reset(scoped)
 
     assert requested_urls == ["https://example.com/start"]
 
