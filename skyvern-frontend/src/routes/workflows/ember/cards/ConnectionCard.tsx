@@ -137,7 +137,7 @@ type ConnectionCardProps = {
 export function ConnectionCard(props: ConnectionCardProps) {
   const { connectedGmailFlow: GmailFlow, connectedGoogleDriveFlow: DriveFlow } =
     usePageSlots();
-  // A reconnect keeps its native credential; only a new Gmail connection follows the Connected Gmail default.
+  // A reconnect keeps its native credential; only a new Gmail connection reads the Connected Gmail flow.
   // Cards saved before credentialBackends existed keep their prior Drive choices.
   const offersDriveBroker =
     props.card.credentialBackends?.includes("nango") ?? true;
@@ -185,23 +185,10 @@ function ConnectionCardBody({
   connectedDrive?: ConnectedGmailFlow;
   nativeOnlyDriveStatus?: ConnectedGmailFlow["status"];
 }) {
-  // Once the server answers native sign-in with 409, Connected Gmail is the card's flow while it can connect, so its
-  // failure and retry show; a flow that can no longer connect falls back to native sign-in like any non-live flow.
-  const [switchedToConnectedGmail, setSwitchedToConnectedGmail] =
-    useState(false);
-  const [switchedToConnectedDrive, setSwitchedToConnectedDrive] =
-    useState(false);
-  // An existing Connected Gmail account stays a choice even when a native credential makes it no longer the default.
   // A step that runs only on Connected Gmail always takes that flow, even one that cannot connect: native sign-in would
   // add an account the step cannot use.
-  const gmailFlow =
-    connectedGmail?.status === "default" ||
-    (switchedToConnectedGmail && connectedGmail?.canConnect) ||
-    card.connectedGmailOnly
-      ? connectedGmail
-      : undefined;
+  const gmailFlow = card.connectedGmailOnly ? connectedGmail : undefined;
   const gmailFlowLoading = connectedGmail?.status === "loading";
-  // A Connected Gmail sign-in can run after a 409 switch even when native is the card's default, so its progress shows either way.
   const postHog = usePostHog();
   const orgId = useCurrentOrgId();
   const isGoogle = card.provider === "google";
@@ -269,9 +256,6 @@ function ConnectionCardBody({
     !targetConnectionId &&
     (connectedDrive?.status === "unknown" ||
       nativeOnlyDriveStatus === "unknown");
-  // New Drive connections go through Connected Drive, which cannot run this native-only action yet.
-  const driveWritesUnavailable =
-    !targetConnectionId && nativeOnlyDriveStatus === "default";
   const requiredScopesKey = card.requiredScopes.join(" ");
   const postedMs = postedAt ? parseServerStamp(postedAt) : Number.NaN;
   // Connected Gmail rows carry no creation time, so they keep a baseline taken once the flow has loaded; one that
@@ -287,18 +271,6 @@ function ConnectionCardBody({
       setInitialGmailIds(new Set(gmailIdsKey.split(" ").filter(Boolean)));
     }
   }, [initialGmailIds, gmailFlowLoading, gmailIdsKey]);
-  // Only the flow's own finished sign-in counts, never an account that appears in the list some other way.
-  const completedGmailId = connectedGmail?.completedConnectionId ?? null;
-  useEffect(() => {
-    if (!completedGmailId) return;
-    // Out of the effect, since the send flushes editor state synchronously.
-    queueMicrotask(() => pickRef.current(completedGmailId));
-  }, [completedGmailId]);
-  const completedDriveId = connectedDrive?.completedConnectionId ?? null;
-  useEffect(() => {
-    if (completedDriveId)
-      queueMicrotask(() => pickRef.current(completedDriveId));
-  }, [completedDriveId]);
   const newIds = new Set([
     ...(isGoogle ? google.credentials : microsoft.credentials)
       .filter(
@@ -466,19 +438,6 @@ function ConnectionCardBody({
       settle({ attempt: "open", partialConnectionId });
     } catch (startError) {
       authTab.close();
-      // The server found Connected Gmail is the way for this org after this card fell back to native (409).
-      if (responseStatus(startError) === 409 && connectedGmail?.canConnect) {
-        settle({ attempt: "idle", partialConnectionId });
-        setSwitchedToConnectedGmail(true);
-        connectedGmail.start();
-        return;
-      }
-      if (responseStatus(startError) === 409 && connectedDrive?.canConnect) {
-        settle({ attempt: "idle", partialConnectionId });
-        setSwitchedToConnectedDrive(true);
-        connectedDrive.start();
-        return;
-      }
       // The partly granted account was deleted or can no longer be reauthorized, so the card offers a fresh connect.
       if (
         responseStatus(startError) === 404 &&
@@ -518,7 +477,7 @@ function ConnectionCardBody({
   // Google shows an administrator block on its own page and never returns to the callback, so a popup closed
   // with nothing changed carries no cause and the card does not guess one.
   const failure =
-    driveFlowLoading || driveAvailabilityUnknown || driveWritesUnavailable
+    driveFlowLoading || driveAvailabilityUnknown
       ? undefined
       : connectedDrive?.failure ||
         gmailFlow?.failure ||
@@ -526,11 +485,6 @@ function ConnectionCardBody({
           ? `${targetCredential?.credential_name ?? "The account"} was connected without the ${card.integrationName} permission. Reconnect it and leave every permission checked.`
           : ATTEMPT_FAILURES[attempt]);
   const actionLabel = targetConnectionId ? "Reconnect" : "Connect";
-  // With no native Drive account in the org, a new Drive account connects only through Connected Drive.
-  const connectedDriveOnly =
-    !targetConnectionId &&
-    (connectedDrive?.status === "default" || switchedToConnectedDrive) &&
-    Boolean(connectedDrive?.canConnect);
   // The account a new Gmail card cannot add to: the user's one Connected Gmail, there before this card.
   const onlyConnectedGmail =
     !card.reconnectConnectionId &&
@@ -650,8 +604,7 @@ function ConnectionCardBody({
         {isGoogle &&
         attempt === "not_completed" &&
         !driveFlowLoading &&
-        !driveAvailabilityUnknown &&
-        !driveWritesUnavailable ? (
+        !driveAvailabilityUnknown ? (
           <button
             type="button"
             className="mt-2 text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground disabled:opacity-60"
@@ -665,25 +618,6 @@ function ConnectionCardBody({
             Could not check Google Drive connection availability. Reload the
             page and try again.
           </div>
-        ) : isGoogle && driveWritesUnavailable ? (
-          <div className="mt-2 text-xs text-muted-foreground">
-            {card.integrationName} can&apos;t do this for new connections yet.
-            New {card.integrationName} connections can only list folders and
-            download files from Drive. Ask Ember to use a different destination
-            or one of those actions.
-          </div>
-        ) : isGoogle && connectedDriveOnly && connectedDrive ? (
-          <button
-            type="button"
-            className="mt-3 rounded bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground disabled:opacity-60"
-            disabled={connectedDrive.busy || disabled}
-            onClick={() => {
-              captureConnectStarted();
-              connectedDrive.start();
-            }}
-          >
-            {connectedDrive.busy ? "Waiting for sign-in…" : actionLabel}
-          </button>
         ) : isGoogle ? (
           <button
             type="button"
@@ -715,7 +649,7 @@ function ConnectionCardBody({
                 ? connectedGmailUnavailable
                   ? "Unavailable"
                   : "Admin required"
-                : attempt === "open" || connectedGmail?.busy
+                : attempt === "open"
                   ? "Waiting for sign-in…"
                   : failure && attempt !== "partial"
                     ? `${actionLabel} again`
@@ -732,24 +666,6 @@ function ConnectionCardBody({
             page
           </a>
         )}
-        {isGoogle &&
-        connectedDrive?.canConnect &&
-        !connectedDriveOnly &&
-        !driveFlowLoading ? (
-          <button
-            type="button"
-            className="ml-2 mt-3 rounded border border-input px-3 py-1.5 text-xs font-medium disabled:opacity-60"
-            disabled={isStarting || connectedDrive.busy || disabled}
-            onClick={() => {
-              captureConnectStarted();
-              connectedDrive.start();
-            }}
-          >
-            {connectedDrive.busy
-              ? "Waiting for sign-in…"
-              : "Connect Connected Google Drive"}
-          </button>
-        ) : null}
       </div>
       <ConfirmDialog
         open={confirmSetAccount}
