@@ -47,7 +47,9 @@ const microsoftFixture = vi.hoisted(() => ({
     scopes_granted: string[];
     action_fit?: Record<string, "yes" | "no" | "unknown">;
   }>,
-  request: undefined as { credential_id?: string } | undefined,
+  request: undefined as
+    | { credential_id?: string; scope_profile?: string }
+    | undefined,
   identityUnavailable: undefined as string | undefined,
 }));
 vi.mock("@/api/AxiosClient", async (importOriginal) => ({
@@ -109,7 +111,10 @@ vi.mock("@/hooks/useMicrosoftOAuthCredentials", async (importOriginal) => ({
       : microsoftFixture.credentials,
     isLoading: false,
     error: null,
-    startAuthorize: async (request: { credential_id?: string }) => {
+    startAuthorize: async (request: {
+      credential_id?: string;
+      scope_profile?: string;
+    }) => {
       microsoftFixture.request = request;
       if (
         request.credential_id &&
@@ -701,6 +706,7 @@ describe("integration account picker", () => {
     await waitFor(() =>
       expect(microsoftFixture.request?.credential_id).toBe("moc_1"),
     );
+    expect(microsoftFixture.request?.scope_profile).toBe("outlook_mail");
     expect(new URL(popupUrl).searchParams.get("state")).toBe(
       "microsoft-state.skyvern-popup",
     );
@@ -723,6 +729,7 @@ describe("integration account picker", () => {
     await waitFor(() =>
       expect(microsoftFixture.request?.credential_id).toBeUndefined(),
     );
+    expect(microsoftFixture.request?.scope_profile).toBe("outlook_mail");
     microsoftFixture.credentials = [
       {
         id: "moc_2",
@@ -900,6 +907,7 @@ describe("integration account picker", () => {
     await waitFor(() =>
       expect(microsoftFixture.request?.credential_id).toBe("legacy"),
     );
+    expect(microsoftFixture.request?.scope_profile).toBe("outlook_mail_send");
     fireEvent.click(screen.getByRole("combobox", { name: "Outlook account" }));
     expect(
       await screen.findByText("Account identity unavailable"),
@@ -908,6 +916,7 @@ describe("integration account picker", () => {
     await waitFor(() =>
       expect(microsoftFixture.request?.credential_id).toBeUndefined(),
     );
+    expect(microsoftFixture.request?.scope_profile).toBe("outlook_mail_send");
     fireEvent.click(screen.getByRole("combobox", { name: "Outlook account" }));
     fireEvent.click(screen.getByText("My account"));
     expect(screen.getByTestId("outlook-fit-value").textContent).toBe("own");

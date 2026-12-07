@@ -373,7 +373,12 @@ function OAuthAccountPicker({
       valueAtConnect.current = value;
       orgAtConnect.current = activeOrgId;
       nodeAtConnect.current = nodeId;
-      void microsoftConnect.connect(credentialId);
+      void microsoftConnect.connect(
+        credentialId,
+        actionKey === "outlook.send_email"
+          ? "outlook_mail_send"
+          : "outlook_mail",
+      );
       return;
     }
     if (entry.oauthProvider !== "google") {

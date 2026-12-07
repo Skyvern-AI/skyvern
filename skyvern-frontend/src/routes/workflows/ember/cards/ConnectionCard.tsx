@@ -4,8 +4,10 @@ import { usePostHog } from "posthog-js/react";
 import type {
   GoogleOAuthCredential,
   GoogleOAuthScopeProfile,
+  MicrosoftOAuthCredential,
 } from "@/api/types";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
+import { useMicrosoftConnectInPlace } from "@/hooks/useMicrosoftConnectInPlace";
 import {
   hasGoogleOAuthCredentialScopes,
   isGoogleOAuthCredentialActive,
@@ -14,6 +16,7 @@ import {
 import {
   hasMicrosoftOAuthCredentialScopes,
   isMicrosoftOAuthCredentialActive,
+  MICROSOFT_MAIL_REQUIRED_SCOPES,
   useMicrosoftOAuthCredentials,
 } from "@/hooks/useMicrosoftOAuthCredentials";
 import {
@@ -121,11 +124,74 @@ function googleScopeProfile(
   return GOOGLE_SCOPE_PROFILES.find((profile) => profile === value);
 }
 
+// The Integrations page connects Outlook read-only, so a card for a sending step signs in from the chat. A read-only
+// account gets sending added in place, as on the Integrations page, rather than a second connection to its mailbox.
+function OutlookSendConnect({
+  label,
+  readOnly,
+  canAuthorize,
+  signIn: { connect, waiting },
+  onStart,
+}: {
+  label: string;
+  readOnly: MicrosoftOAuthCredential[];
+  canAuthorize: boolean;
+  signIn: ReturnType<typeof useMicrosoftConnectInPlace>;
+  onStart: () => void;
+}) {
+  const start = (credentialId?: string) => {
+    onStart();
+    void connect(credentialId, "outlook_mail_send");
+  };
+  const title = canAuthorize
+    ? undefined
+    : "Organization admin access is required.";
+  return (
+    <>
+      {readOnly.map((credential) => (
+        <div
+          key={credential.id}
+          className="mt-2 flex items-center justify-between gap-2 text-xs text-muted-foreground"
+        >
+          <span className="min-w-0 truncate">
+            Read only:{" "}
+            <bdi>{stripBidiIsolates(credential.credential_name)}</bdi>
+            {credential.email_address ? ` (${credential.email_address})` : ""}
+          </span>
+          <button
+            type="button"
+            className="shrink-0 underline underline-offset-2 hover:text-foreground disabled:opacity-60"
+            aria-label={`Enable sending for ${credential.credential_name}${credential.email_address ? ` (${credential.email_address})` : ""}`}
+            disabled={!canAuthorize || waiting}
+            title={title}
+            onClick={() => start(credential.id)}
+          >
+            Enable sending
+          </button>
+        </div>
+      ))}
+      <button
+        type="button"
+        className="mt-3 rounded bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground disabled:opacity-60"
+        disabled={!canAuthorize || waiting}
+        title={title}
+        onClick={() => start()}
+      >
+        {!canAuthorize
+          ? "Admin required"
+          : waiting
+            ? "Waiting for sign-in…"
+            : label}
+      </button>
+    </>
+  );
+}
+
 type ConnectionCardProps = {
   card: ConnectionCardData;
   turnId?: string | null;
-  // Server time the card's turn was posted. An account created after it shows as Connected, whoever made it, but is
-  // sent as the pick only when it is this card's own attempt.
+  // Server time the card's turn was posted. An account created after it shows as Connected, whoever made it (a send
+  // card lists only the user's own), but is sent as the pick only when it is this card's own attempt.
   postedAt?: string | null;
   selectedConnectionId?: string | null;
   disabled?: boolean;
@@ -134,9 +200,40 @@ type ConnectionCardProps = {
   onSelectionShown?: (choice: ConnectedAccountChoice) => void;
 };
 
+type OutlookSendSignIn = ReturnType<typeof useMicrosoftConnectInPlace> & {
+  noIdentity: ReadonlySet<string>;
+  pickRef: { current: (connectionId: string) => void };
+};
+
+// The sign-in listener sits above ConnectionCardBody because the new account can reach the card's list, turning it to
+// Connected and removing the Connect button, before the listener has verified the account and sent it as the pick.
+function OutlookSendCard(props: ConnectionCardProps) {
+  const pickRef = useRef<(connectionId: string) => void>(() => {});
+  const [noIdentity, setNoIdentity] = useState<ReadonlySet<string>>(new Set());
+  const signIn = useMicrosoftConnectInPlace(
+    (connectionId, credential) => {
+      if (
+        hasMicrosoftOAuthCredentialScopes(credential, props.card.requiredScopes)
+      ) {
+        pickRef.current(connectionId);
+      }
+    },
+    (id) => setNoIdentity((previous) => new Set(previous).add(id)),
+  );
+  return (
+    <ConnectionCardBody
+      {...props}
+      outlookSendSignIn={{ ...signIn, noIdentity, pickRef }}
+    />
+  );
+}
+
 export function ConnectionCard(props: ConnectionCardProps) {
   const { connectedGmailFlow: GmailFlow, connectedGoogleDriveFlow: DriveFlow } =
     usePageSlots();
+  if (props.card.scopeProfile === "outlook_mail_send") {
+    return <OutlookSendCard {...props} />;
+  }
   // A reconnect keeps its native credential; only a new Gmail connection reads the Connected Gmail flow.
   // Cards saved before credentialBackends existed keep their prior Drive choices.
   const offersDriveBroker =
@@ -180,10 +277,12 @@ function ConnectionCardBody({
   connectedGmail,
   connectedDrive,
   nativeOnlyDriveStatus,
+  outlookSendSignIn,
 }: ConnectionCardProps & {
   connectedGmail?: ConnectedGmailFlow;
   connectedDrive?: ConnectedGmailFlow;
   nativeOnlyDriveStatus?: ConnectedGmailFlow["status"];
+  outlookSendSignIn?: OutlookSendSignIn;
 }) {
   // A step that runs only on Connected Gmail always takes that flow, even one that cannot connect: native sign-in would
   // add an account the step cannot use.
@@ -197,9 +296,11 @@ function ConnectionCardBody({
     enabled: isGoogle,
     refetchOnMount: "always",
   });
+  const outlookSend = card.scopeProfile === "outlook_mail_send";
   const microsoft = useMicrosoftOAuthCredentials({
     enabled: !isGoogle,
     includeEmail: true,
+    outlookSendOnly: outlookSend,
   });
   const canGoogleAuthorize = useHasCapability("google_oauth.authorize");
   const canMicrosoftAuthorize = useHasCapability("microsoft_oauth.authorize");
@@ -234,11 +335,16 @@ function ConnectionCardBody({
   // A pick that arrives while the card is disabled is dropped and the picker asks instead; an account is sent at
   // most once per card.
   const pickedIdRef = useRef<string | null>(null);
-  const pickRef = useRef<(connectionId: string) => void>(() => {});
+  const ownPickRef = useRef<(connectionId: string) => void>(() => {});
+  const pickRef = outlookSendSignIn?.pickRef ?? ownPickRef;
   pickRef.current = (connectionId: string) => {
     if (disabled || !onSelect || pickedIdRef.current === connectionId) return;
     pickedIdRef.current = connectionId;
     onSelect(connectionId);
+  };
+  const selectManually = (connectionId: string) => {
+    pickedIdRef.current = connectionId;
+    onSelect?.(connectionId);
   };
   const { attempt, partialConnectionId } = outcome;
   const popupRef = useRef<Window | null>(null);
@@ -320,7 +426,7 @@ function ConnectionCardBody({
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [attempt, refetchGoogle, partialConnectionId, requiredScopesKey]);
+  }, [attempt, refetchGoogle, partialConnectionId, requiredScopesKey, pickRef]);
 
   const nativeChoices: ConnectedAccountChoice[] = isGoogle
     ? google.credentials
@@ -347,6 +453,18 @@ function ConnectionCardBody({
           state: "active",
           email_address: credential.email_address ?? null,
         }));
+  const readOnlyOutlook = outlookSendSignIn
+    ? microsoft.credentials.filter(
+        (credential) =>
+          !outlookSendSignIn.noIdentity.has(credential.id) &&
+          isMicrosoftOAuthCredentialActive(credential) &&
+          hasMicrosoftOAuthCredentialScopes(
+            credential,
+            MICROSOFT_MAIL_REQUIRED_SCOPES,
+          ) &&
+          !hasMicrosoftOAuthCredentialScopes(credential, card.requiredScopes),
+      )
+    : [];
   const choices: ConnectedAccountChoice[] = [
     ...(card.connectedGmailOnly ? [] : nativeChoices),
     ...(connectedGmail?.connections ?? []).map((connection) => ({
@@ -561,7 +679,7 @@ function ConnectionCardBody({
             accountKind={accountKind}
             selectedConnectionId={selectedConnectionId}
             disabled={disabled || !onSelect}
-            onSelect={(connectionId) => onSelect?.(connectionId)}
+            onSelect={selectManually}
           />
         )}
       </div>
@@ -579,9 +697,11 @@ function ConnectionCardBody({
             ? "Account connection unavailable."
             : choices.length > 0
               ? `Choose an account below, or connect another one for ${card.integrationName}.`
-              : targetConnectionId
-                ? `Reconnect this account so it can use ${card.integrationName}.`
-                : `Connect an account to use ${card.integrationName}.`}
+              : readOnlyOutlook.length > 0
+                ? `Enable sending on an account below, or connect another one for ${card.integrationName}.`
+                : targetConnectionId
+                  ? `Reconnect this account so it can use ${card.integrationName}.`
+                  : `Connect an account to use ${card.integrationName}.`}
         </div>
         {failure ? (
           <div role="alert" className="mt-2 text-xs text-destructive">
@@ -655,6 +775,14 @@ function ConnectionCardBody({
                     ? `${actionLabel} again`
                     : actionLabel}
           </button>
+        ) : outlookSendSignIn ? (
+          <OutlookSendConnect
+            label={actionLabel}
+            readOnly={readOnlyOutlook}
+            canAuthorize={canAuthorize}
+            signIn={outlookSendSignIn}
+            onStart={captureConnectStarted}
+          />
         ) : (
           <a
             className="mt-3 inline-block rounded bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground"
@@ -686,7 +814,7 @@ function ConnectionCardBody({
           accountKind={accountKind}
           selectedConnectionId={selectedConnectionId}
           disabled={disabled || !onSelect}
-          onSelect={(connectionId) => onSelect?.(connectionId)}
+          onSelect={selectManually}
         />
       ) : null}
     </div>

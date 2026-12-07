@@ -343,6 +343,7 @@ import { useLogging } from "@/hooks/useLogging";
 import { getEmberFailureLogFields } from "./emberFailureLogFields";
 import { captureChatScope, type ChatScopeRefs } from "./chatReadScope";
 import { useEmberProposalStore } from "@/store/EmberProposalStore";
+import { useEmberCreatedTriggersStore } from "@/store/EmberCreatedTriggersStore";
 import { safeHttpUrl } from "@/util/httpUrl";
 import { useDemonstrationRecorder } from "./useDemonstrationRecorder";
 import {
@@ -1795,6 +1796,21 @@ export function EmberChat({
         ]
       : []),
   ]);
+  useEffect(() => {
+    const ids = messages.flatMap(
+      (message) =>
+        message.narrative?.createdTriggers.map(
+          (trigger) => trigger.eventTriggerId,
+        ) ?? [],
+    );
+    const current = useEmberCreatedTriggersStore.getState().ids;
+    if (
+      ids.length !== current.length ||
+      ids.some((id, index) => id !== current[index])
+    )
+      useEmberCreatedTriggersStore.setState({ ids });
+  }, [messages]);
+  useEffect(() => () => useEmberCreatedTriggersStore.setState({ ids: [] }), []);
   const templateGuidanceShownRef = useRef(onTemplateGuidanceShown);
   templateGuidanceShownRef.current = onTemplateGuidanceShown;
   useMountEffect(() => {

@@ -535,6 +535,7 @@ export interface MicrosoftOAuthCredentialListResponse {
 
 export type MicrosoftOAuthScopeProfile =
   | "outlook_mail"
+  | "outlook_mail_send"
   | "powerbi_dataset_read";
 
 export interface CreateMicrosoftOAuthAuthorizeRequest {
@@ -1021,6 +1022,7 @@ export type WorkflowRunApiResponse = {
   retried_from_workflow_run_id?: string | null;
   // Set when the run was started from the editor's per-block Run.
   debug_session_id?: string | null;
+  ember_session_id?: string | null;
 } & Pick<
   WorkflowRunRetryFields,
   "attempt" | "retry_pending" | "next_attempt_at"

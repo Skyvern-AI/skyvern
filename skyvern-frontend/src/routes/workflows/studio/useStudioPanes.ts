@@ -179,7 +179,8 @@ export function useStudioPanes() {
       options?: ApplyPanesOptions & { byUser?: boolean; layout?: boolean },
     ) => {
       restoreExpandedPane?.();
-      updatePanes((current, slots) => {
+      updatePanes((stored, slots) => {
+        const current = withRetiredTriggersInEditor(stored, inDoc);
         const next = compute(current, slots);
         if (
           !workflowDeleted &&
@@ -222,6 +223,7 @@ export function useStudioPanes() {
     [
       restoreExpandedPane,
       updatePanes,
+      inDoc,
       workflowDeleted,
       organizationId,
       workflowPermanentId,
