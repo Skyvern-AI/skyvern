@@ -97,8 +97,6 @@ export type ConnectedGmailFlow = Readonly<{
       email_address?: string | null;
     }>
   >;
-  // The connection this flow's own sign-in finished with; one added anywhere else never appears here.
-  completedConnectionId?: string | null;
   start: () => void;
 }>;
 
