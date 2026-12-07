@@ -46,7 +46,6 @@ from skyvern.constants import (
     ScrapeType,
 )
 from skyvern.errors.errors import (
-    BROWSER_DOWNLOAD_FAILED_REASON,
     TARGET_SITE_ERROR_NEXT_STEP,
     TARGET_SITE_ERROR_TITLE,
     GetTOTPVerificationCodeError,
@@ -60,6 +59,7 @@ from skyvern.errors.errors import (
     UserDefinedError,
     drop_requested_download_failure_reasons,
     filter_to_user_defined_codes,
+    rejected_download_reason,
     resolve_error_code_mapping_key,
 )
 from skyvern.exceptions import (
@@ -2667,7 +2667,6 @@ class ForgeAgent:
         ]
         if not files_to_rename:
             return []
-        requested_download_failure_reason = BROWSER_DOWNLOAD_FAILED_REASON
         if validate_claimed_type:
             valid_files_to_rename = []
             for file in files_to_rename:
@@ -2718,7 +2717,10 @@ class ForgeAgent:
                     sniffed_type=sniffed_type,
                 )
                 if context is not None:
-                    context.record_download_failure(task.task_id, requested_download_failure_reason)
+                    context.record_download_failure(
+                        task.task_id,
+                        rejected_download_reason(sniffed_type, original_filename),
+                    )
                 if rejected_into is not None:
                     rejected_into.append(file)
                 file_path.unlink(missing_ok=True)
@@ -2796,16 +2798,20 @@ class ForgeAgent:
                         file_data, "", original_filename, allow_typed_extensionless_html=True
                     )
                     if rejection_reason is not None:
+                        sniffed_type = _sniff_payload_type(file_data)
                         LOG.warning(
                             "Rejected downloaded file whose content contradicts its claimed type",
                             task_id=task.task_id,
                             workflow_run_id=task.workflow_run_id,
                             reason=rejection_reason,
                             size=len(file_data),
-                            sniffed_type=_sniff_payload_type(file_data),
+                            sniffed_type=sniffed_type,
                         )
                         if context is not None:
-                            context.record_download_failure(task.task_id, requested_download_failure_reason)
+                            context.record_download_failure(
+                                task.task_id,
+                                rejected_download_reason(sniffed_type, original_filename),
+                            )
                         if rejected_into is not None:
                             rejected_into.append(file)
                         rejected_session_downloads.add(file)

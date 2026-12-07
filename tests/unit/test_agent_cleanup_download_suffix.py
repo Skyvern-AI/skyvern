@@ -14,10 +14,15 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from structlog.testing import capture_logs
 
-from skyvern.errors.errors import BROWSER_DOWNLOAD_FAILED_REASON
+from skyvern.errors.errors import (
+    BROWSER_DOWNLOAD_FAILED_REASON,
+    REJECTED_DOWNLOAD_REASON_PREFIX,
+    rejected_download_reason,
+)
 from skyvern.exceptions import DownloadFileMaxWaitingTime, DownloadSaveIncompleteError, TaskNotFound
 from skyvern.forge import agent as agent_module
 from skyvern.forge.agent import ForgeAgent
+from skyvern.forge.failure_classifier import classify_from_failure_reason
 from skyvern.forge.sdk.api.files import check_downloading_files_and_wait_for_download_to_complete
 from skyvern.forge.sdk.artifact.storage.base import get_download_retry_started_at
 from skyvern.forge.sdk.artifact.storage.local import managed_file_uri
@@ -25,6 +30,7 @@ from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.db.agent_db import AgentDB
 from skyvern.forge.sdk.models import StepStatus
 from skyvern.forge.sdk.schemas.tasks import TaskStatus
+from skyvern.forge.sdk.workflow.credential_fallback import CREDENTIAL_FAILURE_CATEGORIES
 from skyvern.forge.sdk.workflow.models.block import FileDownloadBlock
 from skyvern.forge.sdk.workflow.models.parameter import OutputParameter
 from skyvern.schemas.runs import RunEngine
@@ -186,7 +192,9 @@ async def test_finalize_validates_suffix_renamed_file_against_original_filename(
 
     assert recorded == []
     assert not (download_dir / target_name).exists()
-    assert context.consume_download_failures(task.task_id) == ["The requested browser download could not be saved."]
+    assert context.consume_download_failures(task.task_id) == [
+        "The requested browser download could not be saved because the site sent an HTML page instead of the expected PDF file."
+    ]
 
 
 @pytest.mark.asyncio
@@ -715,12 +723,22 @@ async def test_task_v3_cleanup_compares_artifacts_to_task_baseline_and_tally_gen
 
 
 @pytest.mark.asyncio
-async def test_complete_on_download_fails_when_requested_download_failed() -> None:
+@pytest.mark.parametrize(
+    "reason",
+    [
+        BROWSER_DOWNLOAD_FAILED_REASON,
+        rejected_download_reason("html", "statement.pdf"),
+        rejected_download_reason("html", "statement.mfa"),
+    ],
+    ids=["capture-failure", "content-refusal", "content-refusal-unlisted-extension"],
+)
+async def test_complete_on_download_fails_when_requested_download_failed(reason: str) -> None:
+    # A refused download must never classify as a credential failure, which retries with the fallback credential.
+    assert not {c["category"] for c in classify_from_failure_reason(reason) or []} & CREDENTIAL_FAILURE_CATEGORIES
     agent = ForgeAgent()
     task = _make_task()
     task.status = TaskStatus.running
     context = SkyvernContext(task_id=task.task_id)
-    reason = "The requested browser download could not be saved."
     context.record_download_failure(task.task_id, reason)
     update_task = AsyncMock(return_value=task)
 
@@ -756,8 +774,13 @@ async def test_complete_on_download_fails_when_requested_download_failed() -> No
     ],
     ids=["deliverable-registered", "deliverable-lost-before-save", "only-another-blocks-artifact"],
 )
+@pytest.mark.parametrize(
+    "recorded_reason",
+    [BROWSER_DOWNLOAD_FAILED_REASON, rejected_download_reason("text", "statement.pdf")],
+    ids=["capture-failure", "content-refusal"],
+)
 async def test_complete_on_download_waives_capture_failure_only_for_a_registered_deliverable(
-    registered_uris: list[str], expected_status: TaskStatus
+    registered_uris: list[str], expected_status: TaskStatus, recorded_reason: str
 ) -> None:
     # The same recorded capture failure next to a file this seam finalized: only that file's registered
     # artifact may waive it. A file lost before storage leaves zero artifacts and must keep the failure.
@@ -765,7 +788,7 @@ async def test_complete_on_download_waives_capture_failure_only_for_a_registered
     task = _make_task()
     task.status = TaskStatus.running
     context = SkyvernContext(task_id=task.task_id)
-    context.record_download_failure(task.task_id, BROWSER_DOWNLOAD_FAILED_REASON)
+    context.record_download_failure(task.task_id, recorded_reason)
     interceptor = CDPDownloadInterceptor(network_egress_monitor=MagicMock(), redirect_hop_authorizer=MagicMock())
     browser_context = MagicMock()
     browser_context._skyvern_cdp_download_interceptor = interceptor
@@ -795,7 +818,7 @@ async def test_complete_on_download_waives_capture_failure_only_for_a_registered
 
     assert update_task.await_args.kwargs["status"] == expected_status
     if expected_status == TaskStatus.failed:
-        assert update_task.await_args.kwargs["failure_reason"] == BROWSER_DOWNLOAD_FAILED_REASON
+        assert update_task.await_args.kwargs["failure_reason"] == recorded_reason
     else:
         assert "failure_reason" not in update_task.await_args.kwargs
 
@@ -1255,7 +1278,7 @@ async def test_execute_step_complete_on_download_does_not_double_finalize(tmp_pa
         assert clean_up_task.await_args.kwargs["download_rejections"] == [str(download_dir / "invoice.pdf")]
         assert any(
             call.kwargs.get("status") == TaskStatus.failed
-            and "The requested browser download could not be saved." in call.kwargs.get("failure_reason", "")
+            and REJECTED_DOWNLOAD_REASON_PREFIX in call.kwargs.get("failure_reason", "")
             for call in update_task.await_args_list
         )
     elif download_case in ("cleanup_only_rejected", "cleanup_only_rejected_no_suffix"):
@@ -1263,7 +1286,7 @@ async def test_execute_step_complete_on_download_does_not_double_finalize(tmp_pa
         assert not any(call.kwargs.get("status") == TaskStatus.completed for call in update_task.await_args_list)
         assert any(
             call.kwargs.get("status") == TaskStatus.failed
-            and "The requested browser download could not be saved." in call.kwargs.get("failure_reason", "")
+            and REJECTED_DOWNLOAD_REASON_PREFIX in call.kwargs.get("failure_reason", "")
             for call in update_task.await_args_list
         )
     elif download_case == "terminal_download_block":
@@ -2057,7 +2080,9 @@ async def test_finalize_rejects_contradictory_persistent_session_download(tmp_pa
     assert finalized == []
     assert rejected == [session_uri]
     assert list(download_dir.iterdir()) == []
-    assert context.consume_download_failures(task.task_id) == ["The requested browser download could not be saved."]
+    assert context.consume_download_failures(task.task_id) == [
+        "The requested browser download could not be saved because the site sent an HTML page instead of the expected PDF file."
+    ]
 
 
 @pytest.mark.asyncio
@@ -2112,7 +2137,11 @@ async def test_finalize_does_not_credit_unreadable_session_download(
     assert list(download_dir.iterdir()) == []
     assert rejected == ([session_uri] if expected_rejection else [])
     assert context.consume_download_failures(task.task_id) == (
-        ["The requested browser download could not be saved."] if expected_rejection else []
+        [
+            "The requested browser download could not be saved because the site sent an empty file instead of the expected PDF file."
+        ]
+        if expected_rejection
+        else []
     )
 
 
@@ -3480,7 +3509,9 @@ async def test_finalize_does_not_record_html_error_page_saved_as_pdf(tmp_path) -
     assert any(name.endswith("workbook.xlsx") for name in recorded)
     assert not any(name.endswith("invoice.pdf") for name in recorded)
     assert not (download_dir / "invoice.pdf").exists()
-    assert context.consume_download_failures(task.task_id) == ["The requested browser download could not be saved."]
+    assert context.consume_download_failures(task.task_id) == [
+        "The requested browser download could not be saved because the site sent an HTML page instead of the expected PDF file."
+    ]
     rejected = [
         event
         for event in logs
@@ -3541,4 +3572,6 @@ async def test_finalize_continues_when_download_moves_during_validation(tmp_path
     assert [Path(name).name for name in rejected] == ["rejected.pdf"]
     assert not vanished_before_read.exists()
     assert not vanished_before_unlink.exists()
-    assert context.consume_download_failures(task.task_id) == ["The requested browser download could not be saved."]
+    assert context.consume_download_failures(task.task_id) == [
+        "The requested browser download could not be saved because the site sent an HTML page instead of the expected PDF file."
+    ]
