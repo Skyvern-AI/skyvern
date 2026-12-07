@@ -1516,8 +1516,13 @@ async def request_connection_tool(
     organization. Such a result has no `required_scopes`, since Connected Gmail grants its own mailbox access. A
     later call for the same entry with no `action_id` in this turn replaces the card but keeps it Connected Gmail
     only, and a `not_offered` result that removed an earlier card for the entry says `earlier_card_withdrawn`.
-    Otherwise `action_id` does not change the card. A test run Ember starts cannot use a Connected Gmail account; a
-    saved run can, including one from a schedule or trigger that a person owns.
+    Otherwise `action_id` changes the card's scopes in two cases. Outlook `send_email` asks for `Mail.Read` and
+    `Mail.Send`, and a later Outlook call in this turn keeps that access; the card can also add sending to a read-only
+    Outlook account the user connected, which keeps its id. A Gmail organize action (`label_email`, `archive_email`,
+    `move_email`, `mark_email_read`) asks for Gmail modify access on an account connected through Skyvern's own Google
+    sign-in. Any other action, Gmail `send_email` included, gets the entry's own `required_scopes`. A test run Ember
+    starts cannot use a Connected Gmail account; a saved run can, including one from a schedule or trigger that a
+    person owns.
 
     For a native-only Google Drive action, `status` is `not_offered` when this organization sends new Drive
     connections through Connected Google Drive and has no native Drive account. `available_action_ids` lists the

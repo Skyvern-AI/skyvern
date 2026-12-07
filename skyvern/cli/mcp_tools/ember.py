@@ -96,7 +96,9 @@ _DRAFT_UNREVIEWED_REASON = (
     "Approving this run first saves Ember's draft, whose full review isn't shown here, so the user approves it in "
     "the Studio at links.studio; it can only be declined through MCP."
 )
-_TRIGGER_REASON = "This trigger was created turned off; turn it on in the Studio's Triggers panel."
+_TRIGGER_REASON = (
+    "This trigger was created turned off; turn it on in the Studio, from the agent's triggers in the editor."
+)
 _TOO_LARGE_REASON = "Too large to show whole here, so it allows no decision through MCP."
 
 _TOO_LARGE_NEXT = (
@@ -1814,8 +1816,8 @@ class EmberQuestionAnswer(BaseModel):
 def _item_refusal(item_id: str) -> str | None:
     if item_id.startswith(TRIGGER_ITEM_PREFIX):
         return (
-            "No MCP call can turn on a trigger Ember created. Tell the user to turn it on in the Studio's Triggers "
-            "panel at links.studio."
+            "No MCP call can turn on a trigger Ember created. Tell the user to turn it on in the Studio at "
+            "links.studio, from the agent's triggers in the editor."
         )
     if item_id.startswith(_SEND_ITEM_PREFIXES):
         return "Account choices go through skyvern_ember_send with connected_account_id, not this tool."

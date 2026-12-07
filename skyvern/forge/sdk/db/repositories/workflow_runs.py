@@ -4041,6 +4041,7 @@ class WorkflowRunsRepository(BaseRepository):
         created_at_end: datetime | None = None,
         run_tags: Sequence[tuple[str | None, str | None]] | None = None,
         project_status_for_reads: bool = False,
+        include_ember_runs: bool = False,
     ) -> list[WorkflowRun]:
         """
         Get runs for a workflow, optionally searching its title, run ID, inputs, webhook URL,
@@ -4060,8 +4061,9 @@ class WorkflowRunsRepository(BaseRepository):
                 .join(WorkflowModel, WorkflowModel.workflow_id == WorkflowRunModel.workflow_id)
                 .filter(WorkflowRunModel.workflow_permanent_id == workflow_permanent_id)
                 .filter(WorkflowRunModel.organization_id == organization_id)
-                .filter(WorkflowRunModel.ember_session_id.is_(None))
             )
+            if not include_ember_runs:
+                query = query.filter(WorkflowRunModel.ember_session_id.is_(None))
             folder_access_filter = await _folder_access_filter(organization_id, WorkflowRunModel.workflow_permanent_id)
             if folder_access_filter is not None:
                 query = query.filter(folder_access_filter)

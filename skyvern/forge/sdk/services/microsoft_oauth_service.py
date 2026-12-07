@@ -33,7 +33,6 @@ from skyvern.forge.sdk.encrypt import encryptor
 from skyvern.forge.sdk.encrypt.base import DEFAULT_ENCRYPT_METHOD, EncryptMethod
 from skyvern.forge.sdk.schemas.microsoft_oauth import MicrosoftOAuthCredentialBase
 from skyvern.forge.sdk.services import oauth_consent, oauth_redirect_uri
-from skyvern.forge.sdk.settings_manager import SettingsManager
 from skyvern.forge.sdk.workflow import secret_encryption
 from skyvern.utils.email_validation import SAFE_EMAIL_ADDRESS_PATTERN
 
@@ -44,11 +43,14 @@ MICROSOFT_TOKEN_ENDPOINT_TEMPLATE = "https://login.microsoftonline.com/{tenant}/
 
 MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL = "outlook_mail"
 OUTLOOK_MAIL_SCOPES = ("Mail.Read", "offline_access", "openid", "profile", "User.Read")
+MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL_SEND = "outlook_mail_send"
 MICROSOFT_OAUTH_SCOPE_PROFILE_POWERBI_DATASET_READ = "powerbi_dataset_read"
 POWERBI_DATASET_READ_SCOPE = "https://analysis.windows.net/powerbi/api/Dataset.Read.All"
 POWERBI_DATASET_READ_SCOPES = (POWERBI_DATASET_READ_SCOPE, "offline_access", "openid", "profile")
 MICROSOFT_OAUTH_SCOPE_PROFILES: dict[str, tuple[str, ...]] = {
     MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL: OUTLOOK_MAIL_SCOPES,
+    # Unlike gmail_send it keeps Mail.Read, because the callback refuses any Outlook connection without it.
+    MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL_SEND: (*OUTLOOK_MAIL_SCOPES, "Mail.Send"),
     MICROSOFT_OAUTH_SCOPE_PROFILE_POWERBI_DATASET_READ: POWERBI_DATASET_READ_SCOPES,
 }
 
@@ -174,13 +176,7 @@ def scopes_for_profile(scope_profile: str | None) -> list[str]:
         scope_profile = MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL
     if scope_profile not in MICROSOFT_OAUTH_SCOPE_PROFILES:
         raise UnsupportedScopeProfileError(f"Unsupported Microsoft OAuth scope profile: {scope_profile}")
-    scopes = list(MICROSOFT_OAUTH_SCOPE_PROFILES[scope_profile])
-    if (
-        scope_profile == MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL
-        and SettingsManager.get_settings().WORKFLOW_INTEGRATION_UPDATES_ENABLED
-    ):
-        scopes.append("Mail.Send")
-    return scopes
+    return list(MICROSOFT_OAUTH_SCOPE_PROFILES[scope_profile])
 
 
 def _scope_segment(scope: str) -> str:

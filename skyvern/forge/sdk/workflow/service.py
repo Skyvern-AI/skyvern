@@ -14813,6 +14813,7 @@ class WorkflowService:
         created_at_end: datetime | None = None,
         run_tags: Sequence[tuple[str | None, str | None]] | None = None,
         project_status_for_reads: bool = False,
+        include_ember_runs: bool = False,
     ) -> list[WorkflowRun]:
         workflow_runs = await app.DATABASE.workflow_runs.get_workflow_runs_for_workflow_permanent_id(
             workflow_permanent_id=workflow_permanent_id,
@@ -14827,6 +14828,7 @@ class WorkflowService:
             created_at_end=created_at_end,
             run_tags=run_tags,
             project_status_for_reads=project_status_for_reads,
+            include_ember_runs=include_ember_runs,
         )
         return await self._attach_latest_attempt_views(workflow_runs)
 

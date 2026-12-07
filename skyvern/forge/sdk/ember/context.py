@@ -1469,7 +1469,7 @@ class EmberContext(AgentContext):
     demonstration_insertion: dict[str, str | None] | None = None
     demonstration_items: list[str] = field(default_factory=list)
     demonstration_offered: bool = False
-    # Each trigger created this turn gets a card that opens it, switched off, in the Studio Triggers panel.
+    # Each trigger created this turn gets a card that opens it, switched off, among the agent's triggers.
     created_triggers: list[NarrativeCreatedTrigger] = field(default_factory=list)
     # Set while a ``request_credential`` ask is open, so tool calls issued alongside it in the same
     # model response wait for the user's answer instead of racing it.
