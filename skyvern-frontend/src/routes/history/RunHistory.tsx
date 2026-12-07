@@ -19,6 +19,7 @@ import {
   WorkflowRunStatusApiResponse,
 } from "@/api/types";
 import { StatusBadge } from "@/components/StatusBadge";
+import { Badge } from "@/components/ui/badge";
 import { WorkflowRunAttemptChip } from "@/components/WorkflowRunAttemptChip";
 import { StatusFilterDropdown } from "@/components/StatusFilterDropdown";
 import { AgentFilterDropdown } from "@/components/AgentFilterDropdown";
@@ -70,7 +71,10 @@ import { useParameterExpansion } from "@/routes/workflows/hooks/useParameterExpa
 import { ParameterDisplayInline } from "@/routes/workflows/components/ParameterDisplayInline";
 import { HighlightText } from "@/routes/workflows/components/HighlightText";
 import { WorkflowCreatorLabel } from "@/routes/workflows/components/WorkflowCreatorLabel";
-import { useCreatorColumnEnabled } from "@/store/WorkflowCreatorContext";
+import {
+  EMBER_RUN_CREATOR,
+  useCreatorColumnEnabled,
+} from "@/store/WorkflowCreatorContext";
 import { useOnboardingStateOptional } from "@/store/onboarding/useOnboardingState";
 import { OnboardingEmptyState } from "@/components/onboarding/OnboardingEmptyState";
 import { usePostHogFeatureFlagVariantKey as useFeatureFlagVariantKey } from "@/hooks/usePostHogFeatureFlag";
@@ -408,11 +412,19 @@ function RunHistory() {
       const selectableIndex = selectableIndexById.get(run.run_id) ?? -1;
       const isRowSelected = isSelected(run.run_id);
       const taggable = taggingEnabled && isWorkflowRun;
+      const isEmberTest = run.created_by === EMBER_RUN_CREATOR;
 
       const titleContent =
-        triggerType || run.workflow_deleted ? (
+        triggerType || run.workflow_deleted || isEmberTest ? (
           <div className="flex items-center gap-2">
-            {triggerType && <TriggerTypeBadge triggerType={triggerType} />}
+            {triggerType && !isEmberTest && (
+              <TriggerTypeBadge triggerType={triggerType} />
+            )}
+            {isEmberTest && (
+              <Badge variant="secondary" className="shrink-0 px-1.5 py-0">
+                Ember test
+              </Badge>
+            )}
             {run.workflow_deleted && (
               <Tip content="Source agent deleted">
                 <ExclamationTriangleIcon className="text-amber-400" />
