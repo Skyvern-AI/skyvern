@@ -17162,9 +17162,19 @@
             ],
             "title": "Google Credential Id",
             "x-skyvern-connected-account": true,
-            "x-skyvern-connected-account-acts": true,
-            "x-skyvern-connected-account-when": {
+            "x-skyvern-connected-account-acts": {
               "download_target": "google_drive"
+            },
+            "x-skyvern-connected-account-when": {
+              "download_target": [
+                "s3",
+                "azure",
+                "sftp"
+              ],
+              "sftp_source_path": [
+                null,
+                ""
+              ]
             }
           },
           "google_drive_folder_id": {
