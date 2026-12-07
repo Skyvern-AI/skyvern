@@ -753,7 +753,7 @@ async def rebind_download_dir(browser: Browser | None, run_id: str | None, *, pa
         LOG.info("setDownloadBehavior skipped: registered external browser", run_id=run_id)
         return
     if monitor_owns_binding:
-        # The download monitor holds {behavior:deny, eventsEnabled:True} and saves files over HTTP
+        # The download monitor holds a downloadPath-free {eventsEnabled:True} policy and saves files over HTTP
         # (remote CDP has no valid downloadPath). Re-sending allow/downloadPath would disable it, so
         # only its run-scoped dir is rebound above.
         LOG.info(

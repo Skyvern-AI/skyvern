@@ -21,7 +21,7 @@ class _FakeActionDownloadObservation:
         self.poll_deadlines: list[float] = []
         self.poll_started_at: list[float] = []
 
-    async def poll_and_materialize(self, *, destination_dir: Path, deadline: float) -> None:
+    async def poll_and_materialize(self, *, destination_dir: Path, deadline: float, **_options: object) -> None:
         self.poll_deadlines.append(deadline)
         self.poll_started_at.append(time.monotonic())
         if len(self.poll_deadlines) <= self._empty_polls:
@@ -42,7 +42,7 @@ class _RaisingActionDownloadObservation:
         self._materialize_first = materialize_first
         self.calls = 0
 
-    async def poll_and_materialize(self, *, destination_dir: Path, deadline: float) -> None:
+    async def poll_and_materialize(self, *, destination_dir: Path, deadline: float, **_options: object) -> None:
         self.calls += 1
         if self._materialize_first is not None and self.calls == 1:
             destination_dir.mkdir(parents=True, exist_ok=True)
@@ -61,7 +61,7 @@ class _StallingActionDownloadObservation:
         self.poll_calls = 0
         self.poll_deadlines: list[float] = []
 
-    async def poll_and_materialize(self, *, destination_dir: Path, deadline: float) -> None:
+    async def poll_and_materialize(self, *, destination_dir: Path, deadline: float, **_options: object) -> None:
         self.poll_calls += 1
         self.poll_deadlines.append(deadline)
         await asyncio.Event().wait()
@@ -83,7 +83,7 @@ class _ActionDownloadSource:
         self.begin_calls = 0
         self.begin_deadline: float | None = None
 
-    async def begin_observation(self, *, deadline: float) -> object:
+    async def begin_observation(self, *, deadline: float, destination_dir: Path | None = None) -> object:
         self.begin_calls += 1
         self.begin_deadline = deadline
         if self._on_begin is not None:
@@ -135,7 +135,7 @@ class _GatedCleanupObservation:
         self.cleanup_finished = False
         self.poll_finished = False
 
-    async def poll_and_materialize(self, *, destination_dir: Path, deadline: float) -> None:
+    async def poll_and_materialize(self, *, destination_dir: Path, deadline: float, **_options: object) -> None:
         self.started.set()
         try:
             try:

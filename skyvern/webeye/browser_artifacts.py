@@ -23,26 +23,63 @@ async def _append_line(path: str, msg: str) -> int:
         return await f.write(msg)
 
 
+class HeldDownloadCopy(Protocol):
+    """A provider copy whose bytes contradict its requested name, staged privately until its holder decides."""
+
+    @property
+    def name(self) -> str: ...
+
+    @property
+    def size(self) -> int: ...
+
+    @property
+    def path(self) -> Path: ...
+
+    def is_active(self) -> bool:
+        """False once the run scope it was read under is rebound or revoked; such a copy must be discarded."""
+
+    def publish(self) -> bool:
+        """Whether the copy's bytes are now in its destination, promoted here or already published under the same
+        identity; False leaves it held so the publication can be retried."""
+
+    def discard(self) -> None: ...
+
+
 class ActionDownloadObservation(Protocol):
     """One action's view of a provider-owned remote download destination.
 
     ``deadline`` is a ``time.monotonic()`` value: the same monotonic budget the ActionHandler uses
     for its own download wait bounds every provider list and file transfer, so no single call gets a
     fresh full timeout. Materialization lands only baseline-new completed files into ``destination_dir``.
+    A caller that tracks its own downloads may pass ``is_new_output`` (which local file names it still counts as
+    new output) and ``after_event`` (the monitor event count it has already settled); both default to no limit.
+    Adapters that detect a payload/name mismatch may offer a staged copy to ``hold_mismatched``. Anchor discards it
+    when no owner accepts it.
     """
 
-    async def poll_and_materialize(self, *, destination_dir: Path, deadline: float) -> None: ...
+    async def poll_and_materialize(
+        self,
+        *,
+        destination_dir: Path,
+        deadline: float,
+        is_new_output: Callable[[str], bool] | None = None,
+        after_event: int = 0,
+        hold_mismatched: Callable[[HeldDownloadCopy], bool] | None = None,
+    ) -> None: ...
 
 
 class ActionDownloadSource(Protocol):
     """A provider-neutral factory for one browser's action-scoped download observation.
 
-    ``begin_observation`` freezes a pre-action baseline (metadata only) and returns the observation,
+    ``begin_observation`` freezes a pre-action baseline (metadata only, plus ``destination_dir``'s completed files
+    when given) and returns the observation,
     or ``None`` when the baseline is unavailable/incomplete so the ActionHandler disables provider
     attribution for that action and preserves its existing event/local/PBS download paths.
     """
 
-    async def begin_observation(self, *, deadline: float) -> ActionDownloadObservation | None: ...
+    async def begin_observation(
+        self, *, deadline: float, destination_dir: Path | None = None
+    ) -> ActionDownloadObservation | None: ...
 
 
 class DownloadBinding(str, Enum):
