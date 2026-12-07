@@ -31,7 +31,7 @@ import {
   appRows,
   matchingAppActions,
 } from "./appLibrary";
-import { useStudioPaneIds, useStudioPanes } from "../../studio/useStudioPanes";
+import { useOpenTriggers } from "../../studio/useStudioPanes";
 
 function AppBadge({ entry }: { entry: IntegrationCatalogEntryWithActions }) {
   const Logo = integrationLogo(entry.logo);
@@ -71,10 +71,10 @@ function LibraryApps({
     enabled: hasActions("microsoft"),
   });
   const [expandedApp, setExpandedApp] = useState<string | null>(null);
-  // Triggers are not blocks: a trigger row opens the agent's Triggers pane, which only Cloud provides for a changeable agent.
-  const canOpenTriggers = useStudioPaneIds().includes("triggers");
-  const { openPane } = useStudioPanes();
-  const openTriggers = () => openPane("triggers");
+  // Triggers are not blocks: a trigger row opens the agent's add-trigger menu, which only Cloud provides for a changeable agent.
+  const openTriggerMenu = useOpenTriggers();
+  const canOpenTriggers = openTriggerMenu.available;
+  const openTriggers = () => openTriggerMenu.open(null);
   const apps = appRows(catalog, (entry) => {
     const scopes = entry.capabilityScopes ?? entry.requiredScopes ?? [];
     if (entry.oauthProvider === "google") {

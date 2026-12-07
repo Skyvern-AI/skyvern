@@ -29,7 +29,7 @@ describe("TriggerCreatedCard", () => {
     expect(screen.getByText("Off")).toBeTruthy();
     expect(screen.getByText("From contains")).toBeTruthy();
     expect(screen.getByText("billing@example.com")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Open in Triggers" }));
+    fireEvent.click(screen.getByRole("button", { name: "Open trigger" }));
     expect(onOpen).toHaveBeenCalledOnce();
     expect(screen.queryByRole("button", { name: "Turn on" })).toBeNull();
   });

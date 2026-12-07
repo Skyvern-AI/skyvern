@@ -272,7 +272,6 @@ import { TestRunOutputCard } from "./cards/TestRunOutputCard";
 import { ConnectionCard } from "./cards/ConnectionCard";
 import { TriggerCreatedCard } from "./cards/TriggerCreatedCard";
 import { usePageSlots } from "@/store/PageSlots";
-import { useTriggerFocusStore } from "@/store/TriggerFocusStore";
 import {
   CredentialAskMarker,
   CredentialCard,
@@ -320,7 +319,10 @@ import {
   STUDIO_CHAT_PARAM,
   toReadableSearch,
 } from "@/routes/workflows/studio/panes";
-import { useStudioPanes } from "@/routes/workflows/studio/useStudioPanes";
+import {
+  useOpenTriggers,
+  useStudioPanes,
+} from "@/routes/workflows/studio/useStudioPanes";
 import { useStudioPaneDefaults } from "@/routes/workflows/studio/StudioPaneDefaultsContext";
 import {
   sopAttachmentDraft,
@@ -1738,20 +1740,16 @@ export function EmberChat({
 }: EmberChatProps = {}) {
   const workflowPermanentId = useWorkflowPermanentId();
   const {
-    workflowTriggersPanel,
     triggerCreatedCard: LiveTriggerCreatedCard = TriggerCreatedCard,
     emberSkillsPill: SkillsPill,
     emberSkillSavedCard: SkillSavedCard,
   } = usePageSlots();
-  const hasTriggersPanel = Boolean(workflowTriggersPanel);
+  const triggers = useOpenTriggers();
+  const hasTriggersPanel = triggers.available;
   const openTriggerInPanel = (eventTriggerId: string) => {
-    // The pane's trigger list may be cached from before Ember created this one.
+    // The trigger list may be cached from before Ember created this one.
     void queryClient.invalidateQueries({ queryKey: ["eventTriggers"] });
-    useTriggerFocusStore.setState({
-      triggerId: eventTriggerId,
-      request: Date.now(),
-    });
-    openPane("triggers");
+    triggers.open(eventTriggerId);
   };
   const docEditorEnabled = useWorkflowDocEditorFlag();
   const logging = useLogging();
