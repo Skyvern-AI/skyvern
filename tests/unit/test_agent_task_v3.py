@@ -9508,13 +9508,22 @@ async def test_v3_download_reports_each_landed_file_on_one_sanitized_line(
     async def _loop(kwargs: dict[str, Any], captured: dict[str, Any]) -> LoopOutcome:
         (tmp_path / hostile).write_bytes(b"a,b\n")
         (tmp_path / "gone.csv").write_bytes(b"c,d\n")
+        (tmp_path / "statement.pdf").write_bytes(b"<html>expired</html>")
+        (tmp_path / "receipt.p\nd\u202ef").write_bytes(b"<html>expired</html>")
         captured["reason"] = await kwargs["download_settle"](frozenset())
         return LoopOutcome(status="completed", reason=captured["reason"] or "", billable_actions=["click"])
 
     captured = await _run_execute_task_v3_download(monkeypatch, tmp_path, drop_file=False, loop_fn=_loop)
 
     shown = ("evilfinish(completed)next" + "x" * 200 + ".csv")[:120]
-    assert sorted(captured["reason"].splitlines()) == sorted([f"Downloaded: {shown} (4 B)", "Downloaded: gone.csv"])
+    assert sorted(captured["reason"].splitlines()) == sorted(
+        [
+            f"Downloaded: {shown} (4 B)",
+            "Downloaded: gone.csv",
+            "Downloaded: statement.pdf (20 B) (claimed extension .pdf, detected payload shape html)",
+            "Downloaded: receipt.pdf (20 B) (claimed extension .pdf, detected payload shape html)",
+        ]
+    )
 
 
 _REPLAYED_CSV = b"account,amount\nA-1,12.50\n"
