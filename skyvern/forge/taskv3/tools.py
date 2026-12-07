@@ -97,6 +97,7 @@ from skyvern.forge.taskv3.field_commit import (
     with_tier_note,
 )
 from skyvern.forge.taskv3.goal_check import REPORTED_URL_KEY_DATA_KEY, URL_COMPARE_MAX_CHARS
+from skyvern.forge.taskv3.goal_composition import WITHHELD_QUERY_LABEL
 from skyvern.forge.taskv3.loop import (
     ACTION_OUTCOME_DATA_KEY,
     BLOCKING_LAYER_DATA_KEY,
@@ -15995,7 +15996,7 @@ def build_browser_tools(
         """Labels this one rendering of `url`: a display that withheld its query is incomplete. Read off this render,
         never off earlier ones, so an ordinary URL spelled the same as a withheld display stays usable."""
         withheld = shown != url and shown == hide_url_query(url)
-        return " (query withheld: incomplete, not an address to navigate to or return as a link)" if withheld else ""
+        return f" {WITHHELD_QUERY_LABEL}" if withheld else ""
 
     async def _display_url(realm: Any, url: str, document: str | None = None, *, hidden: bool = False) -> str:
         """`url`, read from `realm`, as a tool may show it: only a document the provenance events show an ordinary
@@ -16036,7 +16037,11 @@ def build_browser_tools(
         url_display.closer = _close_provenance
 
     async def _other_tab_url(page: Any, read: list[Any]) -> str | None:
-        return None if not read or read[0] is page else _mask_refs(await _display_url(page, await _url(page)))
+        if not read or read[0] is page:
+            return None
+        url = await _url(page)
+        shown = await _display_url(page, url)
+        return f"{_mask_refs(shown)}{_withheld_note(url, shown)}"
 
     async def _realm_url(page: Any, realm: Any) -> str:
         """The URL of the document a realm is currently showing; `None` means the page's main frame."""
@@ -16561,11 +16566,8 @@ def build_browser_tools(
         )
         shown_url = _observe_url_field(_mask_refs(displayed))
         lines = [f"url={shown_url} title={data.get('title')!r} ({len(elements)} interactive elements)"]
-        if _withheld_note(observed_url, displayed):
-            lines.append(
-                "note: this url's query is withheld (`?…`), so the url is incomplete: not an address to navigate to or "
-                "return as a link"
-            )
+        if withheld := _withheld_note(observed_url, displayed):
+            lines.append(f"note: url{withheld}")
         # Said either way: observe clicked the page to get this reading, and when that did not work the model would
         # otherwise read the framework's placeholder as the page.
         if observation.semantics is SemanticsActivation.ACTIVATED:
@@ -19191,7 +19193,7 @@ def build_browser_tools(
                     label_clicked = True
                     reported_url = await _url(page)
                     shown = await _display_url(page, reported_url)
-                    base = f"clicked {clicked_name} via its label — now at {shown}"
+                    base = f"clicked {clicked_name} via its label — now at {shown}{_withheld_note(reported_url, shown)}"
                 elif skin_isolated is not True:
                     # What a script toggle finds and reads back in a realm the page can patch is the page's to forge.
                     connected = None
@@ -19210,9 +19212,11 @@ def build_browser_tools(
                     fired = await input_dispatch.js_click(page, _ROOT_QUERY_JS, {"sel": selector, "el": target})
                     if not fired:
                         return _left_page_error(selector)
+                    reported_url = await _url(page)
+                    shown = await _display_url(page, reported_url)
                     base = (
                         f"clicked {clicked_name} (hidden native control, toggled directly) — now at "
-                        f"{await _display_url(page, (reported_url := await _url(page)))}"
+                        f"{shown}{_withheld_note(reported_url, shown)}"
                     )
             finally:
                 if target is not None:
@@ -21252,12 +21256,12 @@ def build_browser_tools(
                 return bool(await _added_selections())
 
             found = await _await_suggestion_rows(page, selector, typed, rounds, match=value, stop=_left_the_search)
-            if page.url != url:
-                shown = await _display_url(page, page.url)
+            if (landed := page.url) != url:
+                shown = await _display_url(page, landed)
                 return _settled(
                     ToolResult.error(
-                        f"pressing Enter in {selector} navigated the page to {shown} — the field is NOT "
-                        "filled; re-observe before continuing",
+                        f"pressing Enter in {selector} navigated the page to {shown}{_withheld_note(landed, shown)} — "
+                        "the field is NOT filled; re-observe before continuing",
                         data={"navigated": True, "page_state_changed": True},
                         error_class="enter_navigated",
                     )

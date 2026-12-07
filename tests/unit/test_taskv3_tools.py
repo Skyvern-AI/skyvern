@@ -83,6 +83,7 @@ from skyvern.forge.taskv3.code_surface import (
 )
 from skyvern.forge.taskv3.field_commit import Tier
 from skyvern.forge.taskv3.goal_check import _REPORTED_URL_RES, ToolTrail, TrailEntry
+from skyvern.forge.taskv3.goal_composition import WITHHELD_QUERY_LABEL
 from skyvern.forge.taskv3.loop import (
     ACTION_OUTCOME_DATA_KEY,
     CODE_TOOL_NAME,
@@ -32905,7 +32906,7 @@ async def test_observe_leaves_signing_shaped_benign_page_url_unmasked(monkeypatc
         hidden.context = context
         tools = build_browser_tools(_fixed_page_provider(hidden), opaque_refs=_refs_for(_SIGNED_REF_URL))
         shown = (await _tool(tools, "observe").handler({})).content
-        assert f"url={masked} " in shown and "query is withheld" in shown
+        assert f"url={masked} " in shown and shown.count(WITHHELD_QUERY_LABEL) == 1
         assert query not in shown and "opaque_url_" not in shown
         for run_tools in (
             tools,
