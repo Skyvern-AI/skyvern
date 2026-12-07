@@ -9,6 +9,7 @@ import os
 import re
 import stat
 import time
+from contextlib import suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Any, Callable, Literal
@@ -97,7 +98,7 @@ from skyvern.forge.sdk.core import skyvern_context
 from skyvern.schemas.action_log import ActionLogOutcome, project_action_event
 from skyvern.schemas.run_blocks import CredentialType
 from skyvern.utils.typed_value_policy import typed_text_looks_secret
-from skyvern.utils.url_validators import validate_fetch_url
+from skyvern.utils.url_validators import redacted_url_origin, validate_fetch_url
 from skyvern.webeye.actions.handler_utils import strategy_aware_input
 from skyvern.webeye.actions.key_names import normalize_key_chord
 from skyvern.webeye.browser_health import BrowserOperation, frame_kind_of
@@ -3770,18 +3771,65 @@ async def skyvern_find(
     )
 
 
-async def _ensure_clipboard_permissions(page: Any, deadline: float) -> None:
+async def _inherited_clipboard_origin(page: Any, url: str, deadline: float) -> str | None:
+    about_blank = url.partition("#")[0] == "about:blank"
+    if not (url.startswith("blob:") or about_blank):
+        return None
+
+    raw_page = getattr(page, "page", page)
+    session = await raw_page.context.new_cdp_session(raw_page)
+    try:
+        tree = await session.send("Page.getFrameTree")
+        frame = tree["frameTree"]["frame"]
+        if about_blank:
+            # The initial empty document can have an inherited origin even when Page.getFrameTree
+            # reports no tuple. Chromium refuses to serialize an opaque frame's storage key.
+            storage = await session.send("Storage.getStorageKeyForFrame", {"frameId": frame["id"]})
+            key = storage.get("storageKey")
+            security_origin = redacted_url_origin(key) if isinstance(key, str) else None
+            if key != f"{security_origin}/":
+                return None
+        else:
+            security_origin = frame.get("securityOrigin")
+    finally:
+        with suppress(Exception):
+            detach_deadline = min(deadline, asyncio.get_running_loop().time() + 2)
+            async with asyncio.timeout_at(detach_deadline):
+                await session.detach()
+
+    if isinstance(security_origin, str) and page.url == url:
+        origin = redacted_url_origin(security_origin)
+        if origin != "<redacted>":
+            return origin
+    return None
+
+
+async def _ensure_clipboard_permissions(page: Any, deadline: float, *, read: bool = True) -> bool:
     """Grant clipboard permissions on the browser context (lazy, idempotent).
 
     Shares the caller's action deadline so a browser that stops answering the grant cannot outlast
-    the bound its tool promises; a grant that times out is skipped like any other failed grant."""
+    the bound its tool promises. Return whether the browser accepted the grant."""
     try:
         async with asyncio.timeout_at(deadline):
-            await page.context.grant_permissions(["clipboard-read", "clipboard-write"])
+            if read:
+                url = page.url
+                origin = redacted_url_origin(url)
+                if origin == "<redacted>":
+                    inherited_origin = await _inherited_clipboard_origin(page, url, deadline)
+                    if inherited_origin is None:
+                        return False
+                    origin = inherited_origin
+                # Playwright caches grants before CDP responds. Keep a refused origin grant
+                # out of the context-wide cache used by sanitized clipboard writes.
+                await page.context.grant_permissions(["clipboard-read", "clipboard-write"], origin=origin)
+            else:
+                await page.context.grant_permissions(["clipboard-write"])
+        return True
     except Exception as exc:
         if cancellation_pending():
             raise asyncio.CancelledError from exc
         LOG.debug("clipboard_permission_grant_skipped", exc_info=True)
+        return False
 
 
 async def skyvern_clipboard_read(
@@ -3803,9 +3851,10 @@ async def skyvern_clipboard_read(
 
     deadline = asyncio.get_running_loop().time() + DEFAULT_ACTION_TIMEOUT_MS / 1000
 
+    permission_granted = False
     with Timer() as timer:
         try:
-            await _ensure_clipboard_permissions(page, deadline)
+            permission_granted = await _ensure_clipboard_permissions(page, deadline)
             if deadline_reached(deadline):
                 # Dispatching now would start a call the expired deadline cancels mid-flight,
                 # leaving its effect unknown; nothing has been sent yet, so report that instead.
@@ -3839,14 +3888,15 @@ async def skyvern_clipboard_read(
                         exc=e,
                     ),
                 )
+            hint = "Ensure the page is a secure context (HTTPS or localhost)"
+            if not permission_granted and "NotAllowedError" in str(e):
+                hint = "This browser did not grant clipboard read permission. Read the text from the page instead."
             return action_result(
                 "skyvern_clipboard_read",
                 ok=False,
                 browser_context=ctx,
                 timing_ms=timer.timing_ms,
-                error=make_error(
-                    ErrorCode.ACTION_FAILED, str(e), "Ensure the page is a secure context (HTTPS or localhost)", exc=e
-                ),
+                error=make_error(ErrorCode.ACTION_FAILED, str(e), hint, exc=e),
             )
 
     return action_result(
@@ -3880,7 +3930,7 @@ async def skyvern_clipboard_write(
 
     with Timer() as timer:
         try:
-            await _ensure_clipboard_permissions(page, deadline)
+            await _ensure_clipboard_permissions(page, deadline, read=False)
             if deadline_reached(deadline):
                 # Dispatching now would start a write the expired deadline cancels mid-flight,
                 # leaving the clipboard in an unknown state; nothing has been sent yet.
