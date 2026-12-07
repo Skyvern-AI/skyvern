@@ -7662,8 +7662,7 @@ async def test_a_navigation_that_answered_an_http_error_is_recorded_as_a_failed_
 
 @pytest.mark.asyncio
 async def test_a_recorded_call_that_failed_carries_its_error_text_to_the_round() -> None:
-    # A navigation that reached no page -- a load timeout, or the destructive-reload guard's deliberate
-    # refusal -- has no outcome to report, so the tool's own error is the only thing its persisted row
+    # A navigation that reached no page -- a load timeout -- has no outcome to report, so the tool's own error is the only thing its persisted row
     # can say about it. The caller has no other view of the call, and a failed row that explains
     # nothing reads as a navigation that broke for no reason.
     rounds: list[list[RoundAction]] = []

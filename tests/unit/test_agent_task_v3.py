@@ -2039,8 +2039,7 @@ async def test_execute_task_v3_persists_a_dead_end_navigation_as_a_failed_row(
 async def test_execute_task_v3_persists_a_failed_navigation_with_the_reason_it_failed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # A navigate whose tool call errored (a load timeout, the destructive-reload refusal the engine
-    # issues on purpose) reached no page, so it reports no outcome -- but a failed row with an empty
+    # A navigate whose tool call errored (a load timeout) reached no page, so it reports no outcome -- but a failed row with an empty
     # response reads as a navigation that broke for no reason, which is worse than not showing it. The
     # tool's own error is what the row has to say, and it is scrubbed like every other persisted text.
     from skyvern.forge import agent as agent_mod
