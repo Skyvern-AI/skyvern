@@ -203,7 +203,7 @@ export type PageSlots = {
   workflowStart?: React.ComponentType<
     Readonly<{ workflowPermanentId: string }>
   >;
-  // The Doc's "Starts when" section: an agent's triggers, schedules and the API.
+  // The Doc's "Starts when" section: an agent's triggers and schedules.
   workflowDocStartsWhen?: React.ComponentType<WorkflowDocStartsWhenProps>;
   workflowInputFields?: React.ComponentType<
     Readonly<{
