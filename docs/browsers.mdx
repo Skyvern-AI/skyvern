@@ -27,7 +27,7 @@ Use a session when you need a browser right now. Use a profile when you want to 
 
 <Tabs>
   <Tab title="In the app">
-    Click **Browsers → Sessions** in the sidebar. The table lists every session in your organization with its **ID** (`pbs_...`), whether it is **Open** and **Occupied** by a run, who created it, when it started, its **Timeout** and its **CDP URL**.
+    Click **Browsers → Sessions** in the sidebar. The table lists every session in your organization with its **ID** (`pbs_...`), whether it is **Open** and **Occupied** by a run, who created it, when it started, its **Timeout** and its **CDP Url**.
 
     <img src="/images/cloud/browsers-page-overview.png" alt="Browsers page with the Create button and the sessions table" />
 
@@ -142,7 +142,7 @@ Use a session when you need a browser right now. Use a profile when you want to 
     | `browser_profile_id` | Start from a saved [profile](#browser-profiles) |
     | `generate_browser_profile` | Save this session's state when it closes, so you can turn it into a profile |
 
-    A session's `status` is `running` while it is usable, then `completed` (closed), `timeout` (ran out) or `failed`.
+    A session's `status` is `created` while it starts, `running` while it is usable, then `completed` (closed), `timeout` (ran out) or `failed`.
 
     **Creating many sessions at once.** Each organization has a limit on how many of its sessions can be starting at the same time. A create past that limit returns `429` at once, with `error_code` `too_many_starting_browser_sessions` and a `Retry-After` header giving the number of seconds to wait. Honor `Retry-After`: wait that long, then send the create again. The Python SDK waits and retries for you when you pass `request_options={"max_retries": 3}` to `create_browser_session`.
 
@@ -156,7 +156,7 @@ Use a session when you need a browser right now. Use a profile when you want to 
 
     If you pin a session id in a recurring job, treat all three codes as terminal for that session id: create a new session or omit `browser_session_id`, rather than retrying the same id on the next tick.
 
-    **Extend a running session.** Each call adds minutes, up to 6 hours in total since the session started. Read the new `timeout` from the response; a retried call adds again. The call returns `409` if the session has ended, has under two minutes left, or is already at its maximum lifetime. A session that starts from a saved browser profile can have a lower maximum than 6 hours: the infrastructure it starts on caps its timeout and its extensions together, and the `409` message gives that cap in minutes.
+    **Extend a running session.** Each call adds minutes, up to 6 hours in total since the session started. A call that asks for more than is left gets the rest, with a `warning` in the response. Read the new `timeout` from the response; a retried call adds again. A `202` means the extension was requested but not yet confirmed: the body still shows the old `timeout` and a `warning`, so read `timeout` back with a GET instead of retrying. The call returns `409` if the session has ended, has under two minutes left, or is already at its maximum lifetime. A session that starts from a saved browser profile can have a lower maximum than 6 hours: the infrastructure it starts on caps its timeout and its extensions together, and the `409` message gives that cap in minutes.
 
     <CodeGroup>
     ```python Python
@@ -301,7 +301,7 @@ A profile is a snapshot of a browser's state. Start a session or a run from it a
 
     Manage profiles with `list_browser_profiles`, `get_browser_profile`, `update_browser_profile` and `delete_browser_profile`.
 
-    **Pin an IP.** Create a profile with `proxy_location="RESIDENTIAL_ISP"` and every run that uses it browses from the same residential IP. If that IP gets flagged, call `update_browser_profile(profile_id, rotate_proxy_session_id=True)` for a new one, or send `"proxy_location": null` in a `PATCH /v1/browser_profiles/{id}` to remove the pin. `proxy_session_id` is only accepted with `RESIDENTIAL_ISP`.
+    **Pin an IP.** Create a profile with `proxy_location="RESIDENTIAL_ISP"` and every run that uses it browses from the same residential IP. If that IP gets flagged, call `update_browser_profile(profile_id, rotate_proxy_session_id=True)` for a new one, or send `"proxy_location": null` in a `PATCH /v1/browser_profiles/{id}` to remove the pin. `proxy_session_id` goes with `RESIDENTIAL_ISP`: sent without a `proxy_location`, it sets `RESIDENTIAL_ISP`. Creating a session with `proxy_session_id` and any other location returns `400`, and changing a profile's `proxy_location` to anything else clears its `proxy_session_id`.
   </Tab>
 </Tabs>
 
