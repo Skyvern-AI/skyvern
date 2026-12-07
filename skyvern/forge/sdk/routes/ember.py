@@ -40,6 +40,7 @@ from skyvern.exceptions import HttpException as VaultHttpException
 from skyvern.exceptions import SkyvernHTTPException, WorkflowPinnedByRunGroup
 from skyvern.forge import app
 from skyvern.forge.agent_functions import AuditEvent, record_request_audit_event
+from skyvern.forge.sdk.agents.skills import ember_skill_session
 from skyvern.forge.sdk.api.files import is_uploaded_file_id
 from skyvern.forge.sdk.api.llm.api_handler import LLMAPIHandler
 from skyvern.forge.sdk.api.llm.exceptions import LLMProviderError
@@ -2631,6 +2632,24 @@ def _stamp_test_click_approval(
     )
 
 
+async def _require_picked_skill(chat_request: EmberChatRequest, organization_id: str) -> None:
+    """Refuses a / pick Ember could not load in this chat, a Skyvern skill included."""
+    name = chat_request.selected_skill_name
+    if name is None:
+        return
+    # Before any skill is resolved, so the answer never says what a workflow the caller cannot read holds.
+    await app.AGENT_FUNCTION.enforce_folder_access(
+        get_request_principal(), "workflow.read", {"workflow_permanent_id": chat_request.workflow_permanent_id}
+    )
+    session = await ember_skill_session(organization_id, chat_request.workflow_permanent_id)
+    if not session.loadable(name):
+        LOG.info("ember_picked_skill_refused", organization_id=organization_id, name=name)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"The skill {name!r} is not available to Ember in this chat. Type / to pick a skill again.",
+        )
+
+
 def _account_pick_test_promotion(
     prior_turn_outcome: TurnOutcome | None,
     chat_request: EmberChatRequest,
@@ -4244,6 +4263,7 @@ async def ember_chat_post(
         or chat_request.check_back_arm_id is not None
     ):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="check_back is opened only by the server")
+    await _require_picked_skill(chat_request, organization.organization_id)
     if demonstration_cache() is None:
         # Copilot must not offer a demonstration this backend cannot start.
         chat_request.supports_demonstration_offer = False

@@ -12,6 +12,7 @@ from anthropic import AsyncAnthropic
 from PIL import Image
 
 from skyvern.forge.computer_use_agent import (
+    MAX_SCROLL_AMOUNT,
     Ending,
     ToolCall,
     ToolsetOnSurface,
@@ -19,7 +20,7 @@ from skyvern.forge.computer_use_agent import (
     task_text,
     typed_value_for,
 )
-from skyvern.webeye.computer_surface import ComputerSurfaceError
+from skyvern.webeye.computer_surface import MAX_KEY_REPEAT, ComputerSurfaceError
 from tests.unit.conftest import CARD_SECRET_RUN_ID
 
 CARD_NUMBER = "4111111111111111"
@@ -104,6 +105,8 @@ class Case:
     frame: tuple[int, int] = (1280, 720)
     refusals: dict[str, ComputerSurfaceError] = field(default_factory=dict)
     cancel_after_turns: int | None = None
+    # Each refusal the model is sent must name the limit it hit, so it can retry within it.
+    limits_told: list[int] = field(default_factory=list)
 
 
 CASES = [
@@ -216,6 +219,21 @@ CASES = [
         ),
         id="a-large-screen-is-shrunk-and-clicks-map-back",
     ),
+    pytest.param(
+        Case(
+            replies=[
+                ([act("key", text="Down", repeat=MAX_KEY_REPEAT + 1)], "tool_use"),
+                ([act("scroll", scroll_direction="down", scroll_amount=MAX_SCROLL_AMOUNT + 1)], "tool_use"),
+                ([act("key", text="Down", repeat=MAX_KEY_REPEAT), end("finish", answer="")], "tool_use"),
+            ],
+            ending=Ending("completed", answer=""),
+            requests=3,
+            turns=[[("key", False)], [("scroll", False)], [("key", True), ("finish", True)]],
+            sent=[("key", ["Down"], MAX_KEY_REPEAT)],
+            limits_told=[MAX_KEY_REPEAT, MAX_SCROLL_AMOUNT],
+        ),
+        id="input-over-a-limit-is-refused-with-the-limit",
+    ),
 ]
 
 
@@ -274,6 +292,15 @@ async def test_vendor_sdk_loop_ends_runs_as_the_model_and_screen_did(
     if case.last_errors is not None:
         results = [block for block in requests[-1]["messages"][-1]["content"] if block["type"] == "tool_result"]
         assert [bool(block.get("is_error")) for block in results] == case.last_errors
+    if case.limits_told:
+        told = [
+            json.dumps(block["content"])
+            for request in requests
+            for block in request["messages"][-1]["content"]
+            if block["type"] == "tool_result" and block.get("is_error")
+        ]
+        assert len(told) == len(case.limits_told)
+        assert all(str(limit) in text for limit, text in zip(case.limits_told, told))
     sent_text = json.dumps(requests)
     assert CARD_NUMBER not in sent_text
     assert card_secret_run["card_number"] in sent_text

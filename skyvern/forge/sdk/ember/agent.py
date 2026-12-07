@@ -44,6 +44,7 @@ from skyvern.forge.sdk.agents.skills import (
     EMBER_SKILLS_AGENT,
     LOAD_SKILL_TOOL_NAME,
     SkillSession,
+    ember_skill_session,
     render_skills_catalog,
 )
 from skyvern.forge.sdk.api.llm.agents_model import (
@@ -264,6 +265,7 @@ from skyvern.forge.sdk.ember.secret_scrub import (
 from skyvern.forge.sdk.ember.streaming_adapter import (
     emit_test_end_to_end_activity,
     emit_turn_start,
+    emit_unstreamed_tool_activity,
     emit_workflow_draft,
     flush_goal_satisfied_tool_result,
     maybe_emit_design_end,
@@ -294,6 +296,7 @@ from skyvern.forge.sdk.ember.tools.scouting import (
     hydrate_prior_carried_trajectory,
     read_page_state_on_page,
 )
+from skyvern.forge.sdk.ember.tools.skills import load_skill
 from skyvern.forge.sdk.ember.tools.workflow_update import (
     CANONICAL_WORKFLOW_UNAVAILABLE_ERROR,
     EmberCanonicalWorkflowUnavailableError,
@@ -1706,22 +1709,48 @@ def _reusable_origin_inputs_text(workflow_run_id: str | None, keys: list[str]) -
 
 
 async def _ember_skill_session(ctx: EmberContext) -> SkillSession:
-    skills = (
-        []
-        if ctx.turn_origin == TurnOrigin.code_block_ai_fallback
-        else await app.AGENT_FUNCTION.agent_skills(
+    if ctx.turn_origin == TurnOrigin.code_block_ai_fallback:
+        return SkillSession(
+            [],
+            agent=EMBER_SKILLS_AGENT,
             organization_id=ctx.organization_id,
             workflow_permanent_id=ctx.workflow_permanent_id,
-            agent=EMBER_SKILLS_AGENT,
+            workflow_copilot_chat_id=ctx.workflow_copilot_chat_id,
         )
-    )
-    return SkillSession(
-        skills,
-        agent=EMBER_SKILLS_AGENT,
-        organization_id=ctx.organization_id,
-        workflow_permanent_id=ctx.workflow_permanent_id,
-        workflow_copilot_chat_id=ctx.workflow_copilot_chat_id,
-    )
+    return await ember_skill_session(ctx.organization_id, ctx.workflow_permanent_id, ctx.workflow_copilot_chat_id)
+
+
+async def _picked_skill_items(
+    ctx: EmberContext, name: str, *, skills_tool_available: bool
+) -> tuple[list[dict[str, str]], bool]:
+    """The user's / pick as the load_skill call and result the model's own call would add, and whether it loaded."""
+    # A skill deleted since the route's check still goes through load_skill, whose unknown_skill result shows the
+    # pick did not load; a same-name Skyvern skill would load its body, so that case is only logged.
+    if not skills_tool_available or ctx.skill_session.owner(name) == "everyone":
+        LOG.warning("ember_picked_skill_not_loaded", name=name, skills_tool_available=skills_tool_available)
+        return [], False
+    result = load_skill(ctx.skill_session, name, picked_by_user=True)
+    call_id = f"call_picked_skill_{ctx.turn_id}"
+    if ctx.stream is not None:
+        await emit_unstreamed_tool_activity(
+            ctx.stream,
+            ctx,
+            tool_name=LOAD_SKILL_TOOL_NAME,
+            tool_input={"name": name},
+            call_id=call_id,
+            started_at=datetime.now(UTC),
+            result=dict(result),
+        )
+    items = [
+        {
+            "type": "function_call",
+            "call_id": call_id,
+            "name": LOAD_SKILL_TOOL_NAME,
+            "arguments": json.dumps({"name": name}),
+        },
+        {"type": "function_call_output", "call_id": call_id, "output": json.dumps(result, ensure_ascii=False)},
+    ]
+    return items, result["ok"]
 
 
 def _build_user_context(
@@ -6051,6 +6080,22 @@ async def _run_ember_turn_impl(
             attached_files_summary = ctx.turn_context_packet.attached_file_context.render_prompt_block()
 
     scoped_global_llm_context = safe_global_llm_context
+    picked_skill_items: list[dict[str, str]] = []
+    if chat_request.selected_skill_name:
+        picked_skill_items, picked_skill_loaded = await _picked_skill_items(
+            ctx,
+            chat_request.selected_skill_name,
+            skills_tool_available=LOAD_SKILL_TOOL_NAME in surface.ordered_native_names,
+        )
+        scoped_global_llm_context = (
+            f"{scoped_global_llm_context}\n\nSKILL PICK FACT:\n"
+            f'The user picked the skill "{chat_request.selected_skill_name}" with / for this message. '
+            + (
+                "Its load_skill result is in this turn."
+                if picked_skill_loaded
+                else "It could not be loaded, so its instructions are not in this turn."
+            )
+        ).strip()
     prior_choice_context = connected_account_choice_context(
         prior_turn_outcome,
         explicit_selected_connection_id=request_policy.selected_connected_account_id,
@@ -6113,7 +6158,12 @@ async def _run_ember_turn_impl(
         ),
     )
     initial_input: str | list[dict[str, Any]] = user_message
-    if video_attachment_message is not None or image_attachment_message is not None or direct_test_handoff is not None:
+    if (
+        video_attachment_message is not None
+        or image_attachment_message is not None
+        or direct_test_handoff is not None
+        or picked_skill_items
+    ):
         initial_input = [{"role": "user", "content": user_message}]
         if video_attachment_message is not None:
             initial_input.append(video_attachment_message)
@@ -6121,6 +6171,7 @@ async def _run_ember_turn_impl(
             initial_input.append(image_attachment_message)
         if direct_test_handoff is not None:
             initial_input.extend(direct_test_handoff)
+        initial_input.extend(picked_skill_items)
 
     LOG.info(
         "Starting ember agent loop",

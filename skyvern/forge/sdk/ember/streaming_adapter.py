@@ -790,12 +790,33 @@ async def emit_test_end_to_end_activity(
     result: dict[str, Any],
 ) -> None:
     """Record and send the Test button's run as one call/result row; that call never streams from the model."""
+    await emit_unstreamed_tool_activity(
+        stream,
+        ctx,
+        tool_name="run_blocks_and_collect_debug",
+        tool_input={},
+        call_id=call_id,
+        started_at=started_at,
+        result=result,
+    )
+
+
+async def emit_unstreamed_tool_activity(
+    stream: EventSourceStream,
+    ctx: EmberContext,
+    *,
+    tool_name: str,
+    tool_input: dict[str, Any],
+    call_id: str,
+    started_at: datetime,
+    result: dict[str, Any],
+) -> None:
+    """Record and send a call our code made for the model as one call/result row, as if the model had made it."""
     narrator_state = ctx.narrator_state or NarratorState()
     ctx.narrator_state = narrator_state
     client_gone = await stream.is_disconnected()
     if not client_gone:
         await maybe_emit_design_start(stream, ctx)
-    tool_name = "run_blocks_and_collect_debug"
     presentation = InFlightStreamToolCall(
         call_id=call_id,
         tool_name=tool_name,
@@ -819,7 +840,7 @@ async def emit_test_end_to_end_activity(
                 tool_name=tool_name,
                 display_label=presentation.display_label,
                 activity_bucket=presentation.activity_bucket,
-                tool_input={},
+                tool_input=tool_input,
                 iteration=0,
                 tool_call_id=call_id,
                 timestamp=started_at,
