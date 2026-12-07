@@ -745,7 +745,7 @@ describe("WorkflowRunBlockDetail router", () => {
       block_type: "human_interaction",
       instructions: "Please verify the order total before we ship.",
       subject: "SKY-10066 approval",
-      recipients: ["celal@skyvern.com", "ops@skyvern.com"],
+      recipients: ["oncall@skyvern.com", "ops@skyvern.com"],
     });
     render(
       <WorkflowRunBlockDetail
@@ -758,7 +758,7 @@ describe("WorkflowRunBlockDetail router", () => {
       screen.getByText("Please verify the order total before we ship."),
     ).toBeDefined();
     expect(screen.getByText("SKY-10066 approval")).toBeDefined();
-    expect(screen.getByText("celal@skyvern.com")).toBeDefined();
+    expect(screen.getByText("oncall@skyvern.com")).toBeDefined();
     expect(screen.getByText("ops@skyvern.com")).toBeDefined();
   });
 
