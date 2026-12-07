@@ -45,6 +45,7 @@ from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.workflow.context_manager import RANDOM_SECRET_ID_PREFIX
 from skyvern.forge.taskv3.goal_check import (
+    REPORTED_URL_KEY_DATA_KEY,
     GoalVerdict,
     NonCompletedStatus,
     ToolTrail,
@@ -6728,6 +6729,7 @@ async def run_agent_tool_loop(
                         entered=entered_values(tool_name, args),
                         # Masked like the content, so an unchanged URL compares equal to the one observe prints.
                         url_before=_trail_url_before(result, skyvern_ctx),
+                        reported_url_key=(result.data or {}).get(REPORTED_URL_KEY_DATA_KEY),
                     )
                 )
             # Tool images ride the next call only, never the transcript. Each tool keeps only its latest images

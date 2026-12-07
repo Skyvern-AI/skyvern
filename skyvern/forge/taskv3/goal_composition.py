@@ -366,14 +366,24 @@ def render_block_context(
     return "\n\n".join(pieces)
 
 
+# Follows, outside the URL, every model-facing display whose query was withheld as `?…`.
+WITHHELD_QUERY_LABEL = "(query withheld: incomplete, not an address to navigate to or return as a link)"
+
+
 def build_user_prompt(
-    goal: str, parameters: dict[str, Any] | None, starting_url: str | None, *, starting_url_is_current: bool = False
+    goal: str,
+    parameters: dict[str, Any] | None,
+    starting_url: str | None,
+    *,
+    starting_url_is_current: bool = False,
+    starting_url_withheld: bool = False,
 ) -> str:
     parts = [goal.strip()]
     if starting_url_is_current and starting_url:
         # "You start on: <opaque handle>" reads as a destination, and re-opening a URL that carries a
         # session ticket can serve a different page than the one already open.
-        parts.append(f"\nYou are already on this page ({starting_url})")
+        withheld = f" {WITHHELD_QUERY_LABEL}" if starting_url_withheld else ""
+        parts.append(f"\nYou are already on this page ({starting_url}){withheld}")
     elif starting_url:
         parts.append(f"\nYou start on: {starting_url}")
     if parameters:

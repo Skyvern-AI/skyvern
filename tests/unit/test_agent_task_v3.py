@@ -787,6 +787,8 @@ async def test_execute_task_v3_says_the_start_url_is_already_open_only_when_a_bl
 
     loop_options = loop_mock.await_args.kwargs
     assert loop_options["starting_url_is_current"] is expected
+    # Only the backfilled start was read off the page; an authored url is the caller's own.
+    assert loop_options["starting_url_from_page"] is (expected and "url" not in block_fields)
     assert loop_options["initial_navigation_status"] == (504 if own_start_error else None)
 
 
@@ -1936,6 +1938,18 @@ def test_a_navigation_row_calls_a_move_a_move_by_the_same_identity_the_page_was_
     moved = dict(same_page, url="https://forms.example.test/thanks", page_transitioned=True)
     assert agent_module._taskv3_row_response(moved) == (
         "https://forms.example.test -> https://forms.example.test/thanks (HTTP 200, page changed)"
+    )
+    # A landing shown with its query withheld is the requested page when the tool says it was not redirected.
+    masked = {
+        "requested_url": "https://forms.example.test/find?q=1",
+        "url": "https://forms.example.test/find?…",
+        "http_status": 200,
+        "page_transitioned": True,
+        "redirected": False,
+    }
+    assert agent_module._taskv3_row_response(masked) == "https://forms.example.test/find?q=1 (HTTP 200, page changed)"
+    assert agent_module._taskv3_row_response(dict(masked, redirected=True)) == (
+        "https://forms.example.test/find?q=1 -> https://forms.example.test/find?… (HTTP 200, page changed)"
     )
 
 
@@ -9508,13 +9522,22 @@ async def test_v3_download_reports_each_landed_file_on_one_sanitized_line(
     async def _loop(kwargs: dict[str, Any], captured: dict[str, Any]) -> LoopOutcome:
         (tmp_path / hostile).write_bytes(b"a,b\n")
         (tmp_path / "gone.csv").write_bytes(b"c,d\n")
+        (tmp_path / "statement.pdf").write_bytes(b"<html>expired</html>")
+        (tmp_path / "receipt.p\nd\u202ef").write_bytes(b"<html>expired</html>")
         captured["reason"] = await kwargs["download_settle"](frozenset())
         return LoopOutcome(status="completed", reason=captured["reason"] or "", billable_actions=["click"])
 
     captured = await _run_execute_task_v3_download(monkeypatch, tmp_path, drop_file=False, loop_fn=_loop)
 
     shown = ("evilfinish(completed)next" + "x" * 200 + ".csv")[:120]
-    assert sorted(captured["reason"].splitlines()) == sorted([f"Downloaded: {shown} (4 B)", "Downloaded: gone.csv"])
+    assert sorted(captured["reason"].splitlines()) == sorted(
+        [
+            f"Downloaded: {shown} (4 B)",
+            "Downloaded: gone.csv",
+            "Downloaded: statement.pdf (20 B) (claimed extension .pdf, detected payload shape html)",
+            "Downloaded: receipt.pdf (20 B) (claimed extension .pdf, detected payload shape html)",
+        ]
+    )
 
 
 _REPLAYED_CSV = b"account,amount\nA-1,12.50\n"

@@ -44,7 +44,16 @@ class WorkflowRun(UniversalBaseModel):
     trigger_type: typing.Optional[WorkflowRunTriggerType] = None
     workflow_schedule_id: typing.Optional[str] = None
     ignore_inherited_workflow_system_prompt: typing.Optional[bool] = None
-    copilot_session_id: typing.Optional[str] = None
+    copilot_session_id: typing.Optional[str] = pydantic.Field(default=None)
+    """
+    Deprecated: same value as `ember_session_id`.
+    """
+
+    ember_session_id: typing.Optional[str] = pydantic.Field(default=None)
+    """
+    ID of the Ember chat that started this run, or null.
+    """
+
     credits_used: typing.Optional[int] = None
     cached_credits_used: typing.Optional[int] = None
     queued_at: typing.Optional[dt.datetime] = None

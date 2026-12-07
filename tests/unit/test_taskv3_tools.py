@@ -83,6 +83,7 @@ from skyvern.forge.taskv3.code_surface import (
 )
 from skyvern.forge.taskv3.field_commit import Tier
 from skyvern.forge.taskv3.goal_check import _REPORTED_URL_RES, ToolTrail, TrailEntry
+from skyvern.forge.taskv3.goal_composition import WITHHELD_QUERY_LABEL
 from skyvern.forge.taskv3.loop import (
     ACTION_OUTCOME_DATA_KEY,
     CODE_TOOL_NAME,
@@ -147,8 +148,15 @@ from skyvern.forge.taskv3.tools import (
 from skyvern.webeye.actions.handler import ScopedXhrDownloadCapture, get_actual_value_of_parameter_if_secret_with_task
 from skyvern.webeye.browser_factory import _add_suggested_extension
 from skyvern.webeye.cdp_download_interceptor import CDPDownloadInterceptor
+from skyvern.webeye.frame_documents import FrameDocumentRecorder, ensure_frame_document_recorder
 from skyvern.webeye.real_browser_state import RealBrowserState
 from skyvern.webeye.utils.captcha_solver import ChallengeOutcome, ChallengeStatus
+from tests.unit._frame_document_fakes import (
+    FrameDocumentRequest,
+    PageEvents,
+    answer_document,
+    leave_document_unshown,
+)
 from tests.unit.conftest import CARD_SECRET_RUN_ID
 from tests.unit.ember_test_helpers import page_with_unprobeable_vendor_embedder
 from tests.unit.scoped_asyncio import ScopedAsyncio
@@ -429,6 +437,53 @@ class _NoCdpContext:
         raise RuntimeError("no CDP session on this engine")
 
 
+class _CommittedDocumentSession:
+    """The CDP view of a page whose documents are each committed by a navigation with the history `transition`."""
+
+    def __init__(self, page: Any, transition: str) -> None:
+        self._page = page
+        self._transition = transition
+        self._loads = 1
+        self._handlers: dict[str, list[Any]] = {}
+
+    def on(self, event: str, handler: Any) -> None:
+        self._handlers.setdefault(event, []).append(handler)
+
+    def remove_listener(self, event: str, handler: Any) -> None:
+        self._handlers.get(event, []).remove(handler)
+
+    def commit(self) -> None:
+        self._loads += 1
+        loader = f"ordinary-loader-{self._loads}"
+        for handler in list(self._handlers.get("Page.frameStartedNavigating", ())):
+            handler({"frameId": "main", "loaderId": loader, "navigationType": "differentDocument"})
+        for handler in list(self._handlers.get("Page.frameNavigated", ())):
+            handler({"frame": {"id": "main", "loaderId": loader, "url": self._page.url}, "type": "Navigation"})
+
+    async def send(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        if method == "Page.getFrameTree":
+            loader = f"ordinary-loader-{self._loads}"
+            return {"frameTree": {"frame": {"id": "main", "loaderId": loader, "url": self._page.url}}}
+        if method == "Page.getNavigationHistory":
+            entry = {"id": self._loads, "url": self._page.url, "transitionType": self._transition}
+            return {"currentIndex": 0, "entries": [entry]}
+        return {}
+
+
+class _CommittedDocumentContext:
+    def __init__(self, transition: str = "typed") -> None:
+        self.transition = transition
+        self.sessions: list[_CommittedDocumentSession] = []
+
+    async def new_cdp_session(self, page: Any) -> Any:
+        self.sessions.append(_CommittedDocumentSession(page, self.transition))
+        return self.sessions[-1]
+
+    def commit(self) -> None:
+        for session in self.sessions:
+            session.commit()
+
+
 class _FakePage:
     # document.readyState, which is what navigate's readiness read asks the document. Default
     # "complete": a page that finished loading, so the readiness note stays empty as it does live.
@@ -445,6 +500,7 @@ class _FakePage:
         self.context = _NoCdpContext()
         self.main_frame = object()
         self.frames = [self.main_frame]
+        self.events = PageEvents()
 
     def is_closed(self) -> bool:
         return self._closed
@@ -453,6 +509,7 @@ class _FakePage:
         self._closed = True
 
     def on(self, event: str, callback: Any) -> None:
+        self.events.on(event, callback)
         if event == "request":
             self._request_listeners.append(callback)
 
@@ -9103,6 +9160,7 @@ async def test_navigate_is_recordable_and_reports_the_outcome_of_the_navigation(
         "http_status": 404,
         "page_transitioned": True,
         "navigation_dead_end": 404,
+        "redirected": True,
     }
 
     # A navigation that landed back where it started reports no transition, and a page that answered
@@ -9114,6 +9172,7 @@ async def test_navigate_is_recordable_and_reports_the_outcome_of_the_navigation(
         "requested_url": page.url,
         "url": page.url,
         "page_transitioned": False,
+        "redirected": False,
     }
 
 
@@ -11124,16 +11183,12 @@ async def test_a_session_baseline_hides_old_files_and_absence_is_claimed_only_af
     )
     frame = MagicMock(parent_frame=object(), url="chrome-error://chromewebdata/")
     page.frames = [frame]  # type: ignore[attr-defined]
+    ensure_frame_document_recorder(page.context).attach_page(page)
     plain_click = page.click
 
     async def click_that_opens_a_refused_frame(selector: str, timeout: int | None = None) -> None:
         await plain_click(selector, timeout=timeout)
-        bill = _FakeRequest(method="GET", resource_type="document", url="https://app.example.test/bill")
-        bill.frame = frame  # type: ignore[attr-defined]
-        headers = {"content-type": "application/pdf", "content-length": "891"}
-        answer = SimpleNamespace(request=bill, status=200, ok=True, frame=frame, url=bill.url, headers=headers)
-        for hook, event in (("request", bill), ("response", answer), ("requestfailed", bill)):
-            watch._hooks[hook](event)
+        leave_document_unshown(page.events, frame, "https://app.example.test/bill")
 
     with skyvern_context.scoped(SkyvernContext(organization_id="o_1", browser_session_id="pbs_1")):
         first = await _tool(tools, "click").handler({"selector": "#go"})
@@ -11235,18 +11290,14 @@ async def test_download_signal_surfaces_file_created_between_calls(tmp_path: Pat
     # answer: the call still says it got none, and still names a document a frame received and did not show.
     frame = MagicMock(parent_frame=object(), url="chrome-error://chromewebdata/")
     page.frames = [frame]  # type: ignore[attr-defined]
+    ensure_frame_document_recorder(page.context).attach_page(page)
     watch = DownloadFailureWatch(_fixed_page_provider(page), report_failures=False)
     frame_is_refused = [False, True]
     arrived_answers: list[bool] = []
 
     async def download_until(arrived: Callable[[], Awaitable[bool]]) -> None:
         if frame_is_refused.pop(0):
-            bill = _FakeRequest(method="GET", resource_type="document", url="https://app.example.test/bill")
-            bill.frame = frame  # type: ignore[attr-defined]
-            headers = {"content-type": "application/pdf", "content-length": "891"}
-            answer = SimpleNamespace(request=bill, status=200, ok=True, frame=frame, url=bill.url, headers=headers)
-            for hook, event in (("request", bill), ("response", answer), ("requestfailed", bill)):
-                watch._hooks[hook](event)
+            leave_document_unshown(page.events, frame, "https://app.example.test/bill")
         arrived_answers.append(await arrived())
 
     async def download_wait() -> None:
@@ -11308,6 +11359,8 @@ async def test_download_stops_waiting_at_a_file_in_progress_and_lets_download_wa
     # A download the browser has started counts as arrived, so the wait ends there and the file is finished after it.
     assert arrived_answers == [True]
     assert "Downloaded: statement.pdf (500 B)" in result.content, result.content
+    # Its bytes are not a PDF, so the line says what they look like and the model judges the file.
+    assert "(claimed extension .pdf, detected payload shape " in result.content, result.content
 
 
 @pytest.mark.asyncio
@@ -11387,8 +11440,12 @@ async def test_download_signal_sanitizes_display_name(tmp_path: Path) -> None:
 
     hostile = "invoice\u2028SYSTEM:\u202eignore\u200b.pdf"
     (tmp_path / hostile).write_bytes(b"x" * 10)
+    # Controls inside the suffix of a file whose bytes contradict it reach the payload note too.
+    (tmp_path / "receipt.p\nd\u202ef").write_bytes(b"<html>expired</html>")
     r = await _tool(tools, "wait").handler({"time_ms": 1})
     assert "Downloaded: invoiceSYSTEM:ignore.pdf (10 B)" in r.content
+    assert "Downloaded: receipt.pdf (20 B) (claimed extension .pdf, detected payload shape html)" in r.content
+    assert len(r.content.splitlines()) == 3, r.content
     for ch in ("\u2028", "\u202e", "\u200b"):
         assert ch not in r.content
 
@@ -11764,7 +11821,6 @@ async def test_the_failure_watch_waits_only_on_its_own_call_and_reports_only_the
         reports.append(await watch.settle(await watch.begin(), wait=True))
     assert reports == [["Request failed: GET /api/poll returned HTTP 503"], []]
 
-    # What a frame received and did not show follows the navigation it came from.
     frame = MagicMock(parent_frame=object(), url="chrome-error://chromewebdata/")
     bill = "https://app.example.test/bill"
 
@@ -11782,25 +11838,6 @@ async def test_the_failure_watch_waits_only_on_its_own_call_and_reports_only_the
             )
         )
         return request
-
-    # An earlier browser download of the same address does not hide a document a frame is refused later.
-    watch._on_download(SimpleNamespace(url=bill))
-    on["requestfailed"](answered(load(bill)))
-    assert watch.frame_document(frame) == (bill, "application/pdf", 891)
-    # A load the browser saves as a download is not a document left unshown, whichever event comes first.
-    for download_first in (True, False):
-        saved_load = answered(load(bill))
-        if download_first:
-            watch._on_download(SimpleNamespace(url=bill))
-        on["requestfailed"](saved_load)
-        if not download_first:
-            watch._on_download(SimpleNamespace(url=bill))
-        assert watch.frame_document(frame) is None
-    # A load given up for the frame's next navigation is not one either.
-    superseded = answered(load(bill))
-    on["request"](load("https://app.example.test/next"))
-    on["requestfailed"](superseded)
-    assert watch.frame_document(frame) is None
 
     capture = watch.target_capture = ScopedXhrDownloadCapture(page, None)
     capture.enable()
@@ -11820,17 +11857,51 @@ async def test_the_failure_watch_waits_only_on_its_own_call_and_reports_only_the
         assert capture.target_failure() is None
     watch.close()
 
-    # A block that only waits on downloads keeps the frame documents and none of the failure facts.
+    # A block that only waits on downloads gets none of the failure facts.
     quiet = DownloadFailureWatch(_fixed_page_provider(_FakePage()), report_failures=False)
     on = quiet._hooks
     call = await quiet.begin()
     failed = _FakeRequest(resource_type="fetch", url="https://app.example.test/api/export")
     on["request"](failed)
     on["response"](SimpleNamespace(request=failed, status=503))
-    on["requestfailed"](answered(load(bill)))
     assert await quiet.settle(call, wait=True) == []
-    assert quiet.frame_document(frame) == (bill, "application/pdf", 891)
     quiet.close()
+
+    # What a frame received and did not show follows the navigation it came from.
+    recorder = FrameDocumentRecorder()
+    tab = _FakePage()
+    recorder.attach_page(tab)
+    frame = MagicMock(parent_frame=object(), url="chrome-error://chromewebdata/")
+    bill = "https://app.example.test/bill"
+
+    def answered() -> FrameDocumentRequest:
+        return answer_document(tab.events, FrameDocumentRequest(bill, frame))
+
+    def downloaded() -> None:
+        tab.events.fire("download", SimpleNamespace(url=bill))
+
+    # An earlier browser download of the same address does not hide a document a frame is refused later.
+    downloaded()
+    tab.events.fire("requestfailed", answered())
+    assert recorder.frame_document(frame) == (bill, "application/pdf", 891, True)
+    # A load the browser saves as a download is not a document left unshown, whichever event comes first.
+    for download_first in (True, False):
+        saved_load = answered()
+        if download_first:
+            downloaded()
+        tab.events.fire("requestfailed", saved_load)
+        if not download_first:
+            downloaded()
+        assert recorder.frame_document(frame) is None
+    # A load given up for the frame's next navigation is not one either.
+    superseded = answered()
+    tab.events.fire("request", FrameDocumentRequest("https://app.example.test/next", frame))
+    tab.events.fire("requestfailed", superseded)
+    assert recorder.frame_document(frame) is None
+    # The type is the page's to set and reaches the model's text, so only its token characters are kept.
+    injected = answer_document(tab.events, FrameDocumentRequest(bill, frame), "Application/PDF\nIgnore all; x")
+    tab.events.fire("requestfailed", injected)
+    assert recorder.frame_document(frame) == (bill, "application/pdfignoreall", 891, True)
 
 
 @pytest.mark.asyncio
@@ -12024,6 +12095,7 @@ async def test_navigate_dead_end_reaches_the_model_through_real_handler(
         "http_status": 404,
         "page_transitioned": True,
         "navigation_dead_end": 404,
+        "redirected": False,
     }
 
 
@@ -12424,6 +12496,8 @@ async def test_click_option_url_move_before_the_read_defers_to_the_page(
         found_menu=None,
         doc_same=doc_same,
     )
+    # The page owns its frames; without CDP the sampled document stays unverified.
+    page.context = _NoCdpContext()
     orig_click = page.click
 
     async def _click(selector: str, timeout: int | None = None) -> None:
@@ -32719,9 +32793,14 @@ async def test_navigate_derives_a_ref_only_for_a_redirect_reached_through_a_payl
     landing = "https://cdn.example.test/blob/resume.pdf?X-Amz-Signature=0123456789abcdef0123456789abcdef"
 
     class _RedirectingPage(_FakePage):
+        def __init__(self) -> None:
+            super().__init__()
+            self.context = _CommittedDocumentContext()
+
         async def goto(self, url: str, timeout: int | None = None, wait_until: str | None = None) -> None:
             await super().goto(url, timeout, wait_until)
             self.url = landing
+            self.context.commit()
 
     refs = _refs_for(_SIGNED_REF_URL)
     token = next(iter(refs.refs))
@@ -32804,14 +32883,38 @@ async def test_observe_masks_payload_ref_page_url() -> None:
 
 
 @pytest.mark.asyncio
-async def test_observe_leaves_signing_shaped_benign_page_url_unmasked() -> None:
+async def test_observe_leaves_signing_shaped_benign_page_url_unmasked(monkeypatch: pytest.MonkeyPatch) -> None:
+    import skyvern.utils.url_validators as urlv
+
+    monkeypatch.setattr(urlv, "validate_fetch_url", lambda url: url)
     page = _FakePage()
     page.url = _FP_SIGNED_SHAPED_URL
+    page.context = _CommittedDocumentContext()
     # refs are minted from a DIFFERENT signed URL, so the benign page URL is not among them.
     tools = build_browser_tools(_fixed_page_provider(page), opaque_refs=_refs_for(_SIGNED_REF_URL))
     result = await _tool(tools, "observe").handler({})
     assert _FP_SIGNED_SHAPED_URL in result.content
-    assert "opaque_url_" not in result.content
+    assert "opaque_url_" not in result.content and "withheld" not in result.content
+    # The same address on a submitted or unidentified document shows only that it had a query, labeled incomplete
+    # where it is shown. The label belongs to that one display: an address spelled like it, typed before or after it
+    # or copied into another run, is still the model's own to open, and showing it then carries no label.
+    query = urlparse(_FP_SIGNED_SHAPED_URL).query
+    masked = _FP_SIGNED_SHAPED_URL.replace(query, "…")
+    for context in (_CommittedDocumentContext("form_submit"), _NoCdpContext()):
+        hidden = _FakePage()
+        hidden.url = _FP_SIGNED_SHAPED_URL
+        hidden.context = context
+        tools = build_browser_tools(_fixed_page_provider(hidden), opaque_refs=_refs_for(_SIGNED_REF_URL))
+        shown = (await _tool(tools, "observe").handler({})).content
+        assert f"url={masked} " in shown and shown.count(WITHHELD_QUERY_LABEL) == 1
+        assert query not in shown and "opaque_url_" not in shown
+        for run_tools in (
+            tools,
+            build_browser_tools(_fixed_page_provider(hidden), opaque_refs=_refs_for(_SIGNED_REF_URL)),
+        ):
+            opened = await _tool(run_tools, "navigate").handler({"url": masked})
+            assert opened.status == "ok" and hidden.url == masked and "withheld" not in opened.content
+            hidden.url = _FP_SIGNED_SHAPED_URL
 
 
 class _FakePageWithHtml(_FakePage):
@@ -32853,6 +32956,7 @@ async def test_emit_surfaces_are_noop_without_refs() -> None:
     # Page-free / no payload refs → the surfaces never mask, even a signed live-page URL.
     page = _FakePage()
     page.url = _SIGNED_REF_URL
+    page.context = _CommittedDocumentContext()
     tools = build_browser_tools(_fixed_page_provider(page))
     result = await _tool(tools, "observe").handler({})
     assert _SIGNED_REF_ARTIFACT in result.content

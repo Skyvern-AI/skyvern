@@ -16,6 +16,11 @@ export type WorkflowTriggersPanelProps = Readonly<{
   // Changes on every request to focus, so asking again for the same trigger reopens it.
   focusRequest?: number;
 }>;
+export type WorkflowDocStartsWhenProps = Readonly<{
+  workflowPermanentId: string;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+}>;
 export type WorkflowInputFields = Readonly<{
   inputKey: string;
   logo?: string;
@@ -44,8 +49,10 @@ export type EmberSkillSavedCardProps = Readonly<{
   name: string;
   // The version Ember's save replaced; null when the save created the skill.
   previousVersion: number | null;
-  // The version Ember's save wrote, read from that tool call's own result.
+  // The version Ember's save wrote.
   savedVersion: number;
+  // The agent a save for one agent was for; null for an organization skill.
+  workflowPermanentId: string | null;
 }>;
 
 export type FirstRunWaitCardProps = Readonly<{
@@ -95,8 +102,6 @@ export type ConnectedGmailFlow = Readonly<{
       email_address?: string | null;
     }>
   >;
-  // The connection this flow's own sign-in finished with; one added anywhere else never appears here.
-  completedConnectionId?: string | null;
   start: () => void;
 }>;
 
@@ -180,6 +185,8 @@ export type PageSlots = {
   workflowStart?: React.ComponentType<
     Readonly<{ workflowPermanentId: string }>
   >;
+  // The Doc's "Starts when" section: an agent's triggers, schedules and the API.
+  workflowDocStartsWhen?: React.ComponentType<WorkflowDocStartsWhenProps>;
   workflowInputFields?: React.ComponentType<
     Readonly<{
       workflowPermanentId: string;

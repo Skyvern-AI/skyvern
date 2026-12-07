@@ -160,7 +160,9 @@ describe("Doc step header", () => {
     const { row } = header("check_status", nodes);
     expect(row.textContent).toMatch(/^1Conditional/);
     expect(
-      row.contains(screen.getByRole("button", { name: /^(Collapse|Expand) / })),
+      row.contains(
+        screen.getByRole("button", { name: /^(Collapse|Expand) (?!all$)/ }),
+      ),
     ).toBe(true);
     expectTitleBelow(row, "Check status");
   });

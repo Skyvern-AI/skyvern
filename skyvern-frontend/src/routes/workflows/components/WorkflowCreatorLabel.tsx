@@ -1,5 +1,8 @@
 import { Skeleton } from "@/components/ui/skeleton";
-import { useWorkflowCreatorDirectory } from "@/store/WorkflowCreatorContext";
+import {
+  EMBER_RUN_CREATOR,
+  useWorkflowCreatorDirectory,
+} from "@/store/WorkflowCreatorContext";
 
 type Props = {
   createdBy: string | null | undefined;
@@ -9,7 +12,7 @@ function WorkflowCreatorLabel({ createdBy }: Props) {
   const { resolveMemberName, isSettled } = useWorkflowCreatorDirectory();
   // Non-member values: null for API-key creates and pre-attribution rows, "{org_id}_user" for the shared UI key.
   const name =
-    createdBy === "copilot"
+    createdBy === EMBER_RUN_CREATOR
       ? "Ember"
       : createdBy === "curator"
         ? "Skyvern"

@@ -91,7 +91,7 @@ export function TriggerCreatedCard({
         <span className="flex items-center gap-2">
           {onOpen ? (
             <Button size="sm" variant="secondary" onClick={onOpen}>
-              Open in Triggers
+              Open trigger
             </Button>
           ) : null}
           {onTurnOn && enabled === false ? (

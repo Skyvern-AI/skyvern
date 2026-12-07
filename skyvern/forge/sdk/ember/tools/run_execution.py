@@ -8076,8 +8076,8 @@ def _stamp_run_side_connect_failure(ember_ctx: EmberContext, result: dict[str, A
 
 
 async def _capture_delivered_output_files(ember_ctx: EmberContext, result: dict[str, Any]) -> None:
-    """Record the files this run published. Only a worker CODE block's row qualifies: the worker replaces
-    whatever that block wrote under generated_file_artifact_ids, while any other output is authored data."""
+    """Record the files this run published. Only a CODE block's row qualifies: the secure worker and the AI fallback's
+    publisher replace whatever that block wrote under generated_file_artifact_ids; any other output is authored data."""
     data = result.get("data")
     run_id = data.get("workflow_run_id") if isinstance(data, dict) else None
     if not isinstance(run_id, str) or not run_id:

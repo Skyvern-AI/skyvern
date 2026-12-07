@@ -97,8 +97,12 @@ def _google(
     email_address: str | None = None,
     scopes_granted: list[str] | None = None,
     organization_id: str = "org-1",
+    owner: str | None = None,
+    shared: bool = False,
 ) -> GoogleOAuthCredentialBase:
     return GoogleOAuthCredentialBase(
+        initiating_user_id=owner,
+        is_shared=shared,
         id=connection_id,
         organization_id=organization_id,
         credential_name=name,
@@ -453,20 +457,49 @@ async def test_exact_clicked_active_account_grants_run_only_authority(monkeypatc
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("owner", "shared", "saved_by", "pick", "approved", "reads_only"),
+    [
+        (None, False, "user-2", None, True, False),
+        ("user-2", True, "user-2", None, True, False),
+        ("user-1", False, "user-1", None, True, False),
+        ("user-1", False, "user-2", None, False, False),
+        ("user-1", False, "user-2", ("user-1", False), True, False),
+        ("user-1", False, "user-2", ("user-2", False), False, False),
+        ("user-1", False, "user-2", ("user-1", True), True, True),
+    ],
+    ids=[
+        "account_with_no_owner",
+        "shared_account",
+        "own_account_in_own_save",
+        "own_account_in_a_teammates_save",
+        "own_account_picked_by_self",
+        "own_account_picked_by_a_teammate",
+        "own_account_picked_by_self_for_reads_only",
+    ],
+)
 async def test_persisted_active_account_grants_run_authority_but_staged_account_does_not(
     monkeypatch: pytest.MonkeyPatch,
+    owner: str | None,
+    shared: bool,
+    saved_by: str,
+    pick: tuple[str, bool] | None,
+    approved: bool,
+    reads_only: bool,
 ) -> None:
-    active = _google("goac_saved", "Google Sheets")
+    # The listing row says whether the account is shared and who connected it; an open-source row names nobody.
+    active = _google("goac_saved", "Google Sheets", owner=owner, shared=shared)
     monkeypatch.setattr(
         google_oauth_service,
         "get_visible_credentials_for_org",
         AsyncMock(return_value=[active]),
     )
+    monkeypatch.setattr(request_policy_module, "request_user_id", lambda organization_id: "user-1")
     saved_yaml = """
 workflow_definition:
   blocks:
-    - label: write
-      block_type: google_sheets_write
+    - label: read
+      block_type: google_sheets_read
       credential_id: goac_saved
 """
     staged_yaml = saved_yaml.replace("goac_saved", "goac_staged")
@@ -475,14 +508,30 @@ workflow_definition:
         user_message="run it",
         workflow_yaml=staged_yaml,
         chat_history=[],
-        global_llm_context="",
+        global_llm_context=StructuredContext(
+            approved_connections=[ApprovedCredential(credential_id="goac_saved", picked_by=pick[0], reads_only=pick[1])]
+            if pick
+            else []
+        ).to_json_str(),
         organization_id="org-1",
         persisted_workflow_yaml=saved_yaml,
+        saved_workflow=SimpleNamespace(
+            requested_by=f"interactive_human:{saved_by}", edited_for=None, edited_by=saved_by
+        ),
     )
 
-    assert policy.run_approved_connection_ids == ["goac_saved"]
+    assert policy.run_approved_connection_ids == (["goac_saved"] if approved else [])
+    assert policy.reads_only_connection_ids == (["goac_saved"] if reads_only else [])
     assert "goac_staged" not in policy.run_approved_connection_ids
     assert policy.resolved_credentials == []
+    # A withheld saved binding is not admitted by a listing either, even though the block only reads.
+    ctx = make_ember_ctx(request_policy=policy)
+    ctx.tool_activity = [
+        {"tool": "list_integrations", "integrations": [{"connection_id": "goac_saved", "state": "active"}]}
+    ]
+    read = safe_load_no_dates(saved_yaml)["workflow_definition"]["blocks"][0]
+    gate = await run_credential_gate(ctx, {"parameters": [], "blocks": [read]}, labels=None, run_parameters=None)
+    assert (gate.blocker is None) is approved
 
 
 @pytest.mark.asyncio
@@ -2344,6 +2393,7 @@ async def test_later_listing_neither_erases_an_opened_connection_nor_admits_one_
 
 OUTLOOK_ACCOUNT_ID = "moac_outlook"
 DRIVE_ACCOUNT_ID = "goac_drive"
+_DRIVE_FILE_URL = "https://drive.google.com/file/d/abc/view"
 
 
 def _outlook(state: str = "active", organization_id: str = "org-1") -> MicrosoftOAuthCredentialBase:
@@ -2444,6 +2494,21 @@ async def test_an_account_id_the_user_wrote_is_admitted_without_a_listing(monkey
         ({"block_type": "file_upload", "storage_type": "google_drive"}, True),
         ({"block_type": "file_download", "download_target": "website"}, False),
         ({"block_type": "file_download", "download_target": "google_drive"}, True),
+        ({"block_type": "file_download", "download_target": "s3", "url": _DRIVE_FILE_URL}, True),
+        ({"block_type": "file_download", "download_target": "sftp", "url": _DRIVE_FILE_URL}, True),
+        ({"block_type": "file_download", "download_target": "s3", "url": "{{ file_url }}"}, True),
+        (
+            {
+                "block_type": "file_download",
+                "download_target": "s3",
+                "url": "https://drive.google.com/file/d/{# c #}abc/view",
+            },
+            True,
+        ),
+        ({"block_type": "file_download", "download_target": "s3", "url": "https://example.com/a.pdf"}, False),
+        ({"block_type": "file_download", "download_target": "s3"}, False),
+        ({"block_type": "file_download", "download_target": "sftp", "sftp_source_path": "/in/a.csv"}, False),
+        ({"block_type": "file_download", "download_target": "google_drive", "sftp_source_path": "/in/a.csv"}, True),
         ({"block_type": "send_email", "credential_id": "goac_stale"}, False),
         ({"block_type": "send_email", "transport": "gmail", "credential_id": "goac_stale"}, True),
         (
@@ -2472,6 +2537,14 @@ async def test_an_account_id_the_user_wrote_is_admitted_without_a_listing(monkey
         "drive_upload",
         "website_download",
         "drive_download",
+        "drive_source_to_s3",
+        "drive_source_to_sftp",
+        "templated_source_to_s3",
+        "commented_drive_source_to_s3",
+        "web_source_to_s3",
+        "no_source_to_s3",
+        "sftp_source_to_sftp",
+        "sftp_source_to_drive",
         "smtp_send",
         "gmail_send",
         "powerbi_native",
@@ -2595,6 +2668,12 @@ _DRIVE_UPLOAD = {
     "google_credential_id": DRIVE_ACCOUNT_ID,
 }
 _GMAIL_INBOX = {**_inbox_block(DRIVE_ACCOUNT_ID), "email_client": "gmail"}
+_DRIVE_SOURCE = {
+    "label": "fetch",
+    "block_type": "file_download",
+    "url": _DRIVE_FILE_URL,
+    "google_credential_id": DRIVE_ACCOUNT_ID,
+}
 _SHEETS_WRITE = {
     "label": "write",
     "block_type": "google_sheets_write",
@@ -2614,6 +2693,8 @@ _SHEETS_WRITE = {
         (_DRIVE_UPLOAD, f"upload it through {DRIVE_ACCOUNT_ID}", True),
         (_SHEETS_WRITE, f"write it with {DRIVE_ACCOUNT_ID}", True),
         (_GMAIL_INBOX, "test it", True),
+        ({**_DRIVE_SOURCE, "download_target": "s3"}, "test it", True),
+        ({**_DRIVE_SOURCE, "download_target": "google_drive"}, "test it", False),
     ],
     ids=[
         "send_listed",
@@ -2623,6 +2704,8 @@ _SHEETS_WRITE = {
         "upload_cited",
         "sheets_write_cited",
         "inbox_listed",
+        "drive_source_to_s3_listed",
+        "drive_source_to_drive_listed",
     ],
 )
 async def test_a_listing_admits_an_account_only_where_the_block_reads_through_it(

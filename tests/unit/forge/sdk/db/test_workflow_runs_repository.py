@@ -20,6 +20,7 @@ from sqlalchemy.sql.sqltypes import NullType
 from structlog.testing import capture_logs
 from structlog.types import EventDict
 
+from skyvern.constants import EMBER_RUN_CREATOR
 from skyvern.forge import app
 from skyvern.forge.agent import _v3_failure_category
 from skyvern.forge.failure_classifier import (
@@ -3499,23 +3500,41 @@ async def test_get_all_runs_v2_workflow_filter_uses_joined_wpid_for_legacy_task_
 
 
 @pytest.mark.asyncio
-async def test_get_all_runs_v2_excludes_ember_session_workflow_runs() -> None:
-    captured: dict[str, Any] = {}
+async def test_get_all_runs_v2_lists_ember_session_workflow_runs(sqlite_db: AgentDB) -> None:
+    created_at = datetime(2026, 7, 20, 12, 0, tzinfo=timezone.utc)
+    ember_runs = [
+        _workflow_run_model(workflow_run_id=run_id, queued_at=created_at, status=WorkflowRunStatus.completed.value)
+        for run_id in ("wr_ember", "wr_ember_unattributed", "wr_ember_no_task_run")
+    ]
+    for run in ember_runs:
+        run.ember_session_id = "wcc_test"
+    # Ember runs created before created_by was recorded have only the session id.
+    ember_runs[0].created_by = EMBER_RUN_CREATOR
 
-    async def _execute(query):
-        captured["query"] = query
-        return _EmptyExecuteResult()
+    async with sqlite_db.Session() as session:
+        session.add_all(ember_runs)
+        session.add_all(
+            [
+                _task_run_model(run_id=run_id, created_at=created_at, workflow_permanent_id=None)
+                for run_id in ("wr_ember", "wr_ember_unattributed")
+            ]
+        )
+        await session.commit()
 
-    session = MagicMock()
-    session.execute = AsyncMock(side_effect=_execute)
+    listed = await sqlite_db.workflow_runs.get_all_runs_v2(organization_id="org_test")
+    agent_filtered = await sqlite_db.workflow_runs.get_all_runs_v2(
+        organization_id="org_test", workflow_permanent_ids=["wpid_test"]
+    )
 
-    repo = WorkflowRunsRepository(session_factory=lambda: _SessionContext(session), debug_enabled=False)
-
-    await repo.get_all_runs_v2(organization_id="o_test")
-
-    where_clause = _where_clause_sql(captured["query"])
-    assert "workflow_runs.copilot_session_id IS NULL" in where_clause
-    _assert_not_filtering_ember_authored_workflows(where_clause)
+    assert {(row["run_id"], row["created_by"]) for row in listed} == {
+        ("wr_ember", EMBER_RUN_CREATOR),
+        ("wr_ember_unattributed", EMBER_RUN_CREATOR),
+    }
+    assert {(row["run_id"], row["created_by"]) for row in agent_filtered} == {
+        ("wr_ember", EMBER_RUN_CREATOR),
+        ("wr_ember_unattributed", EMBER_RUN_CREATOR),
+        ("wr_ember_no_task_run", EMBER_RUN_CREATOR),
+    }
 
 
 @pytest.mark.asyncio

@@ -1,3 +1,4 @@
+import { WorkflowFindingsButton } from "@/components/WorkflowFindingsSlot";
 import { useWorkflowReliabilityQuery } from "../hooks/useWorkflowReliabilityQuery";
 import {
   reliabilityHasActivity,
@@ -18,9 +19,18 @@ function WorkflowReliabilityPanel({ workflowPermanentId }: Props) {
   const { data: reliability } = useWorkflowReliabilityQuery({
     workflowPermanentId,
   });
+  // "list" on purpose: this is the Agents list row's control, which draws the one "Needs a look" pill for both
+  // reliability and open findings.
+  const attention = workflowPermanentId ? (
+    <WorkflowFindingsButton
+      workflowPermanentId={workflowPermanentId}
+      surface="list"
+      reliability={reliability}
+    />
+  ) : null;
 
   if (!reliability || !reliabilityHasActivity(reliability)) {
-    return null;
+    return attention;
   }
 
   const showsState = reliabilityShowsState(reliability);
@@ -42,16 +52,17 @@ function WorkflowReliabilityPanel({ workflowPermanentId }: Props) {
         <p className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
           Reliability
         </p>
-        <p className="mt-1 text-sm text-muted-foreground">
-          {baseStory} - not enough runs to assess yet.
-        </p>
+        <div className="mt-1 flex flex-wrap items-center gap-2">
+          {attention}
+          <p className="text-sm text-muted-foreground">
+            {baseStory} - not enough runs to assess yet.
+          </p>
+        </div>
       </section>
     );
   }
 
-  const isHealthy = reliability.state === "healthy";
-  const tone = reliabilityTone(reliability.state);
-  const isAmber = tone === "amber";
+  const isAmber = reliabilityTone(reliability.state) === "amber";
 
   return (
     <section>
@@ -59,11 +70,12 @@ function WorkflowReliabilityPanel({ workflowPermanentId }: Props) {
         Reliability
       </p>
       <div className="mt-1 flex flex-wrap items-center gap-2">
-        {!isHealthy ? (
+        {reliability.state === "watch" ? (
           <span className="inline-flex items-center rounded border border-border bg-warning/15 px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide text-warning">
             {reliabilityLabel(reliability.state)}
           </span>
         ) : null}
+        {attention}
         <p
           className={
             isAmber ? "text-sm text-warning" : "text-sm text-muted-foreground"

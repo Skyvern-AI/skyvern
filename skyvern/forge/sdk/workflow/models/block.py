@@ -30,7 +30,7 @@ import traceback
 import unicodedata
 import uuid
 import zipfile
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from collections.abc import AsyncIterator, Collection, Coroutine, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Executor
 from contextvars import ContextVar, copy_context
@@ -397,6 +397,8 @@ from skyvern.forge.sdk.workflow.reached_download_target import (
     REGISTERED_DOWNLOAD_OUTPUT_KEYS,
     block_output_has_registered_download,
     code_is_download_intent,
+    registered_download_proof_view,
+    with_withdrawn_file_ids,
     without_generated_file_stamp,
 )
 from skyvern.forge.sdk.workflow.response_value_caps import (
@@ -501,6 +503,8 @@ from skyvern.webeye.browser_state import (
     raise_if_browser_connection_lost,
 )
 from skyvern.webeye.cdp_download_interceptor import (
+    BROWSER_DOWNLOAD_EVENT_ADMISSION_GRACE_SECONDS,
+    MAX_FILE_SIZE_BYTES,
     ORIGINAL_FILENAME_MARKER,
     ORIGINAL_FILENAME_TEMPLATE_VARIABLE,
     _payload_contradiction_reason,
@@ -512,6 +516,14 @@ from skyvern.webeye.cdp_download_interceptor import (
     unique_download_filename,
 )
 from skyvern.webeye.computer_surface import ComputerUseTargetRequired
+from skyvern.webeye.frame_documents import (
+    FrameDocumentNotSaved,
+    FrameDocumentRecorder,
+    SavedFrameDocument,
+    ensure_frame_document_recorder,
+    looks_like_pdf,
+    save_unshown_document,
+)
 from skyvern.webeye.navigation import (
     StartUrlSiteError,
     default_navigation_settle,
@@ -536,6 +548,7 @@ from skyvern.webeye.utils.page import ScreenshotMode, SkyvernFrame
 if TYPE_CHECKING:
     from skyvern.forge.agent_functions import CodeBlockEngineFailure, DownloadClaimOutcome
     from skyvern.forge.sdk.workflow.models.workflow import WorkflowRun
+    from skyvern.forge.taskv3.recovery_capture_tools import CaptureFormat, RecoveryCapturePublisher
     from skyvern.webeye.browser_engine import BrowserEngineSelection
     from skyvern.webeye.cdp_download_interceptor import CDPDownloadInterceptor
 
@@ -6380,6 +6393,136 @@ def _redact_run_secrets(text: str | None) -> str | None:
         return text
 
 
+# Screenshot options that leave the frame whole and unaltered besides a literal ``full_page``; any other option (clip,
+# mask, style, ``**`` unpacking) makes the code's image differ from the capture, so it yields no format.
+_FRAME_PRESERVING_SCREENSHOT_KEYWORDS = frozenset(
+    {"timeout", "type", "quality", "scale", "animations", "caret", "omit_background"}
+)
+
+
+def _screenshot_full_page(node: ast.AST) -> bool | None:
+    """Whether a ``page.screenshot()`` the capture can reproduce takes the full page; None for any other call."""
+    if isinstance(node, ast.Await):
+        node = node.value
+    if not (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "screenshot"
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "page"
+        and not node.args
+    ):
+        return None
+    full_page = False
+    for option in node.keywords:
+        if option.arg == "full_page" and isinstance(option.value, ast.Constant) and type(option.value.value) is bool:
+            full_page = option.value.value
+        elif option.arg not in _FRAME_PRESERVING_SCREENSHOT_KEYWORDS:
+            return None
+    return full_page
+
+
+_NAMED_BINDINGS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.ExceptHandler, ast.MatchAs, ast.MatchStar)
+
+
+def _bound_names(tree: ast.AST) -> Counter[str]:
+    """How many times the code binds or deletes each name, counting every Python binding form."""
+    bound: Counter[str] = Counter()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            bound[node.id] += 1
+        elif isinstance(node, ast.arg):
+            bound[node.arg] += 1
+        elif isinstance(node, ast.alias):
+            bound[node.asname or node.name.partition(".")[0]] += 1
+        elif isinstance(node, _NAMED_BINDINGS) and node.name:
+            bound[node.name] += 1
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            bound[node.rest] += 1
+    return bound
+
+
+def _published_capture_formats(code: str) -> tuple[tuple[CaptureFormat, ...], bool]:
+    """The page-capture formats the code's direct ``publish_file`` calls produce from a screenshot alone, in source
+    order, and whether those screenshots take the full page: a ``report=`` whose every block is a screenshot image is a
+    pdf, and ``data=`` under a literal ``.png`` name is a png. Code that rebinds ``page``, publishes any other file,
+    uses ``publish_file`` other than by a direct call, or mixes full-page and visible screenshots yields none."""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return (), False
+    bindings = _bound_names(tree)
+    if bindings["page"]:
+        return (), False
+    screenshot_assignments: defaultdict[str, list[bool]] = defaultdict(list)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and (full_page := _screenshot_full_page(node.value)) is not None:
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    screenshot_assignments[target.id].append(full_page)
+    # A name holds a screenshot only when every binding of it is one, so a later reassignment cannot slip in.
+    screenshot_names = {
+        name: extents for name, extents in screenshot_assignments.items() if bindings[name] == len(extents)
+    }
+    published_extents: set[bool] = set()
+
+    def is_screenshot(node: ast.AST | None) -> bool:
+        if node is None:
+            return False
+        full_page = _screenshot_full_page(node)
+        if full_page is not None:
+            extents = [full_page]
+        else:
+            extents = screenshot_names.get(node.id, []) if isinstance(node, ast.Name) else []
+        published_extents.update(extents)
+        return bool(extents)
+
+    def literal_fields(node: ast.AST) -> dict[object, ast.expr] | None:
+        if not isinstance(node, ast.Dict) or not all(isinstance(key, ast.Constant) for key in node.keys):
+            return None
+        return {key.value: value for key, value in zip(node.keys, node.values) if isinstance(key, ast.Constant)}
+
+    def is_screenshot_image(block: ast.AST) -> bool:
+        fields = literal_fields(block)
+        return fields is not None and set(fields) <= {"image", "caption"} and is_screenshot(fields.get("image"))
+
+    def is_screenshot_report(report: ast.AST) -> bool:
+        fields = literal_fields(report)
+        blocks = fields.get("blocks") if fields is not None else None
+        return isinstance(blocks, ast.List) and bool(blocks.elts) and all(map(is_screenshot_image, blocks.elts))
+
+    calls = sorted(
+        (
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "publish_file"
+        ),
+        key=lambda node: (node.lineno, node.col_offset),
+    )
+    formats: list[CaptureFormat] = []
+    for call in calls:
+        keywords = {keyword.arg: keyword.value for keyword in call.keywords if keyword.arg is not None}
+        name = call.args[0] if call.args else keywords.get("filename")
+        capture_format: CaptureFormat | None = None
+        if "report" in keywords and is_screenshot_report(keywords["report"]):
+            capture_format = "pdf"
+        elif (
+            is_screenshot(keywords.get("data"))
+            and isinstance(name, ast.Constant)
+            and isinstance(name.value, str)
+            and name.value.lower().endswith(".png")
+        ):
+            capture_format = "png"
+        if capture_format is None:
+            return (), False
+        if capture_format not in formats:
+            formats.append(capture_format)
+    references = sum(1 for node in ast.walk(tree) if isinstance(node, ast.Name) and node.id == "publish_file")
+    if references != len(calls) or len(published_extents) != 1:
+        return (), False
+    return tuple(formats), published_extents.pop()
+
+
 def _redact_codeblock_failure_text(
     value: str | None,
     parameters: dict[str, Any],
@@ -6898,20 +7041,13 @@ async def _code_block_click_and_claim_download_builtin(
     outcome_recorder: DownloadClaimOutcomeRecorder | None = None,
     on_claimed: Callable[[Download], None] | None = None,
     registered_downloads: RegisteredDownloadSource | None = None,
+    frame_document_dir: str | None = None,
+    on_frame_saved: Callable[[SavedFrameDocument], None] | None = None,
 ) -> str:
-    """Click ``selector`` once and confirm the browser download it fires, returning the sanitized
-    suggested filename as a summary.
-
-    The helper never touches the bytes. Whichever destination this run is bound to already has a
-    writer — the browser writing into the run download directory, or the session watcher on a
-    provider-owned destination — and the execution layer registers from there. Copying or replaying
-    here would add a second writer to a single-writer system (SKY-11371) and double-register the
-    delivered file, so the only thing this operation owns is the trigger and the event. ``action``
-    replaces the click when the trigger runs elsewhere, as for a brokered ``page.expect_download``.
-
-    ``outcome_recorder`` receives which branch resolved the claim so the block-owned settlement can
-    arm its truthful-completion verdict on the branch-5 placeholder alone; the return value and every
-    branch's compatibility behavior are unchanged."""
+    """Clicks ``selector`` (or runs ``action``) once and confirms the download it fires, returning the sanitized
+    suggested filename; bytes the browser delivered are never touched, since the run's destination already has a
+    writer. The frame-document saver is the only writer of a document the click left in a frame the browser neither
+    showed nor saved, and only when ``frame_document_dir`` is set."""
 
     def _record(outcome: DownloadClaimOutcome) -> None:
         if outcome_recorder is not None:
@@ -6952,7 +7088,17 @@ async def _code_block_click_and_claim_download_builtin(
     if observe_seconds <= 0:
         # Playwright reads a non-positive window as "wait forever" and then reaps nothing.
         observe_seconds = _DOWNLOAD_CLAIM_TIMEOUT_SECONDS
-    try:
+    raw_page = _raw_code_block_page(page)
+    # A session watcher with no monitor registers on its own schedule, so its claim keeps the whole window.
+    saves_frame_documents = frame_document_dir is not None and (
+        download_binding is DownloadBinding.RUN_DIR or _download_monitor_owns_binding(page)
+    )
+    recorder = ensure_frame_document_recorder(raw_page.context) if saves_frame_documents else None
+    marker = recorder.mark() if recorder is not None else 0
+    clicked = asyncio.Event()
+
+    async def expected_download() -> Download:
+        nonlocal click_error
         async with page.expect_download(timeout=observe_seconds * 1000) as claim:
             try:
                 if action is None:
@@ -6962,12 +7108,47 @@ async def _code_block_click_and_claim_download_builtin(
             except Exception as exc:
                 click_error = exc
                 raise
-        download = await claim.value
-        if on_claimed is not None:
-            on_claimed(download)
+            finally:
+                clicked.set()
+        return await claim.value
+
+    async def unshown_after_click(frame_documents: FrameDocumentRecorder) -> None:
+        await clicked.wait()
+        await frame_documents.wait_for_unshown(marker, raw_page)
+
+    download: Download | None = None
+    no_download: Exception | None = None
+    abandoned = False
+    observe_ends = asyncio.get_running_loop().time() + observe_seconds
+    try:
+        expecting = asyncio.ensure_future(expected_download())
+        try:
+            if recorder is not None:
+                unshown = asyncio.ensure_future(unshown_after_click(recorder))
+                try:
+                    await asyncio.wait({expecting, unshown}, return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    unshown.cancel()
+                if not expecting.done():
+                    # A frame document or a download in a tab the click opened came first; the clicked tab's own
+                    # download, a sibling frame's document or a revoke can still follow.
+                    await asyncio.wait({expecting}, timeout=BROWSER_DOWNLOAD_EVENT_ADMISSION_GRACE_SECONDS)
+                if not expecting.done():
+                    abandoned = expecting.cancel()
+                    await asyncio.wait({expecting})
+            # A click that was itself cancelled leaves `expecting` cancelled too, and that cancellation propagates.
+            if recorder is not None and abandoned and expecting.cancelled():
+                download = next(iter(recorder.downloads_since(marker, raw_page)), None)
+            else:
+                download = await expecting
+        except BaseException:
+            expecting.cancel()
+            raise
     except CodeBlockDownloadClaimError:
         raise
     except Exception as exc:
+        no_download = exc
+    if download is None:
         # Whether a monitor owned the binding is the first question asked of a claim that saw no
         # event, and it is unanswerable after the fact.
         claim_monitor_owns_binding = _download_monitor_owns_binding(page)
@@ -6980,6 +7161,12 @@ async def _code_block_click_and_claim_download_builtin(
             workflow_run_id=workflow_run_id,
             organization_id=organization_id,
         )
+        if recorder is not None and claim_monitor_owns_binding and recorder.unshown_since(marker, raw_page):
+            # A capture the monitor still has in flight registers below rather than being written twice.
+            with contextlib.suppress(Exception):
+                async with asyncio.timeout(_DOWNLOAD_CLAIM_EVIDENCE_TIMEOUT_SECONDS):
+                    async with settle_browser_downloads_for_context(raw_page.context):
+                        pass
         delivered_name = (
             await _newly_registered_download_name(download_evidence, registered_before_click)
             if DownloadBinding.is_session_owned(download_binding) or claim_monitor_owns_binding
@@ -6995,21 +7182,63 @@ async def _code_block_click_and_claim_download_builtin(
             # failing here would fail a download that arrived.
             _record("returned_proven")
             return delivered_name
-        if DownloadBinding.is_session_owned(download_binding) or claim_monitor_owns_binding:
-            # The click landed, and this binding's delivery belongs to the session watcher or to the
-            # monitor -- which denies browser-native downloads and fetches the bytes itself, so no
-            # Download event need ever reach this page. Failing here would fail a download that
-            # succeeded; the execution layer still reports an unregistered intent when nothing
-            # arrives. A returned placeholder with no registered delta is the only success-shaped
-            # value without proof, so settlement arms its verdict on exactly that.
-            _record("returned_proven" if delivered_name is not None else "returned_unproven")
-            return delivered_name or _DOWNLOAD_CLAIM_FALLBACK_STEM
-        _record("raised")
-        raise CodeBlockDownloadClaimError(
-            "Clicking the affordance did not fire a browser download."
-            if action is None
-            else "The page.expect_download block did not fire a browser download."
-        ) from exc
+        unsaved_reason: str | None = None
+        if recorder is not None and frame_document_dir is not None and delivered_name is None:
+            saved: SavedFrameDocument | None = None
+            try:
+                saved = await save_unshown_document(
+                    recorder, marker, raw_page, frame_document_dir, accept_bytes=looks_like_pdf
+                )
+            except FrameDocumentNotSaved as not_saved:
+                unsaved_reason = str(not_saved)
+                LOG.warning(
+                    "codeblock.download_claim_frame_document_not_saved",
+                    reason=unsaved_reason,
+                    workflow_run_id=workflow_run_id,
+                    organization_id=organization_id,
+                )
+            if saved is not None:
+                LOG.info(
+                    "codeblock.download_claim_frame_document_saved",
+                    binding=download_binding.value,
+                    monitor_owns_binding=claim_monitor_owns_binding,
+                    media=saved.media,
+                    workflow_run_id=workflow_run_id,
+                    organization_id=organization_id,
+                )
+                if on_frame_saved is not None:
+                    on_frame_saved(saved)
+                _record("returned_proven")
+                return saved.path.name
+            if arrived := recorder.downloads_since(marker, raw_page):
+                # It arrived while the frame document was being read, which is why that document was not saved.
+                download = arrived[0]
+            elif abandoned:
+                # The frame document only cut the wait short, so a download can still arrive within the window.
+                with contextlib.suppress(TimeoutError):
+                    async with asyncio.timeout_at(observe_ends):
+                        download = await recorder.wait_for_download(marker, raw_page)
+        if download is None:
+            if DownloadBinding.is_session_owned(download_binding) or claim_monitor_owns_binding:
+                # The click landed, and this binding's delivery belongs to the session watcher or to the
+                # monitor -- which denies browser-native downloads and fetches the bytes itself, so no
+                # Download event need ever reach this page. Failing here would fail a download that
+                # succeeded; the execution layer still reports an unregistered intent when nothing
+                # arrives. A returned placeholder with no registered delta is the only success-shaped
+                # value without proof, so settlement arms its verdict on exactly that.
+                _record("returned_proven" if delivered_name is not None else "returned_unproven")
+                return delivered_name or _DOWNLOAD_CLAIM_FALLBACK_STEM
+            _record("raised")
+            message = (
+                "Clicking the affordance did not fire a browser download."
+                if action is None
+                else "The page.expect_download block did not fire a browser download."
+            )
+            raise CodeBlockDownloadClaimError(
+                f"{message[:-1]}; {unsaved_reason}." if unsaved_reason else message
+            ) from no_download
+    if on_claimed is not None:
+        on_claimed(download)
 
     monitor_owns_binding = _download_monitor_owns_binding(page)
     # An event that fired is not a download that finished: a cancelled or failed transfer would
@@ -7048,6 +7277,24 @@ async def _code_block_click_and_claim_download_builtin(
     return summary
 
 
+async def capture_saved_frame_document(
+    saved: SavedFrameDocument, run_id: str, organization_id: str | None
+) -> MaterializedAuthorizedFile | None:
+    """The run file the frame-document saver wrote, read back only when it still holds the bytes it wrote."""
+    try:
+        materialized = await asyncio.to_thread(
+            capture_authorized_file,
+            saved.path,
+            download_root=settings.DOWNLOAD_PATH,
+            workflow_run_id=run_id,
+            organization_id=organization_id,
+            max_bytes=MAX_FILE_SIZE_BYTES,
+        )
+    except AuthorizedFileAccessError:
+        return None
+    return materialized if materialized.sha256 == saved.sha256 else None
+
+
 def _bind_code_block_download_claim(
     *,
     organization_id: str | None,
@@ -7063,7 +7310,9 @@ def _bind_code_block_download_claim(
 
     async def click_and_claim_download(page: Page | RecordingPage, selector: str) -> str:
         claimed: list[Download] = []
+        saved_documents: list[SavedFrameDocument] = []
         claim_outcome = DownloadClaimOutcomeRecorder()
+        run_id = download_run_id or workflow_run_id
         # Baselined before this click, so a delivery with no Download event resolves only to a row registered after it.
         registered_downloads = (
             await _registered_download_source(
@@ -7071,7 +7320,7 @@ def _bind_code_block_download_claim(
                 page,
                 download_binding=download_binding,
                 organization_id=organization_id,
-                download_run_id=download_run_id or workflow_run_id or "",
+                download_run_id=run_id or "",
             )
             if claimed_documents is not None
             else None
@@ -7087,17 +7336,17 @@ def _bind_code_block_download_claim(
                 outcome_recorder=claim_outcome,
                 on_claimed=claimed.append,
                 registered_downloads=registered_downloads,
+                frame_document_dir=get_download_dir(run_id) if run_id else None,
+                on_frame_saved=saved_documents.append,
             )
         finally:
             if outcome_recorder is not None and claim_outcome.outcome is not None:
                 outcome_recorder.record(claim_outcome.outcome)
         if claimed_documents is not None:
-            claimed_documents.record(
-                name,
-                claimed[0] if claimed else None,
-                outcome=claim_outcome.outcome,
-                registered=registered_downloads,
-            )
+            source: Download | MaterializedAuthorizedFile | None = claimed[0] if claimed else None
+            if saved_documents and run_id:
+                source = await capture_saved_frame_document(saved_documents[0], run_id, organization_id)
+            claimed_documents.record(name, source, outcome=claim_outcome.outcome, registered=registered_downloads)
         return name
 
     return click_and_claim_download
@@ -8424,6 +8673,7 @@ async def wrapper({default_args}):
         attempt_started_at: datetime | None = None,
         authored_registration: bool = False,
         download_claim_outcome: DownloadClaimOutcome | None = None,
+        generated_artifact_ids: frozenset[str] = frozenset(),
     ) -> tuple[Any, str | None]:
         """Bind registration evidence into the block output, returning a failure reason if it cannot.
 
@@ -8458,6 +8708,10 @@ async def wrapper({default_args}):
             return result, None
         current_context = skyvern_context.current()
         registered_file_names = {file_info.filename for file_info in downloaded_files}
+        # A file the block generated itself is bound like any other but never proves that a claimed download landed.
+        site_file_names = {
+            file_info.filename for file_info in downloaded_files if file_info.artifact_id not in generated_artifact_ids
+        }
         downloaded_files = filter_downloaded_files_for_current_iteration(
             downloaded_files,
             current_context.loop_internal_state if current_context else None,
@@ -8488,10 +8742,10 @@ async def wrapper({default_args}):
                     organization_id=organization_id,
                 )
 
-        if downloaded_files:
+        if any(file_info.artifact_id not in generated_artifact_ids for file_info in downloaded_files):
             _log_verdict_skipped_for_partial_save()
             return output, None
-        if download_claim_outcome == "returned_unproven" and not registered_file_names and not skipped_file_names:
+        if download_claim_outcome == "returned_unproven" and not site_file_names and not skipped_file_names:
             # A brokered claim returned the branch-5 placeholder and, after the bounded in-flight
             # wait, nothing registered to this run's current attempt. Completing here would report a
             # phantom success on a download that never landed; fail truthfully instead. Keyed on the
@@ -8929,6 +9183,16 @@ async def wrapper({default_args}):
             ai_fallback = workflow.ai_fallback
         return ai_fallback is not False
 
+    async def _is_parentless_run(self, workflow_run_id: str, organization_id: str) -> bool:
+        try:
+            workflow_run = await app.DATABASE.workflow_runs.get_workflow_run(
+                workflow_run_id=workflow_run_id, organization_id=organization_id
+            )
+        except Exception:
+            LOG.warning("AI fallback run lookup failed; not offering a page capture", workflow_run_id=workflow_run_id)
+            return False
+        return workflow_run is not None and workflow_run.parent_workflow_run_id is None
+
     async def _is_authoring_run(self, workflow_run_id: str, organization_id: str) -> bool | None:
         """Whether this run or an ancestor run is a Copilot build test or an editor block run; None when the
         lineage cannot be read."""
@@ -9093,6 +9357,7 @@ async def wrapper({default_args}):
         failed_nav_error_code: str | None = None,
         authored_code: str | None,
         code_failure_reason: str | None,
+        capture_publisher: RecoveryCapturePublisher | None = None,
     ) -> BlockResult | None:
         """Run one bounded agent mini-run on the same workflow-run browser to finish the block's goal
         (narrowed to the failing step when one is confidently matched). Returns a BlockResult when a
@@ -9348,6 +9613,7 @@ async def wrapper({default_args}):
                         recorded_actions=recording_page.recorded_actions(),
                         redaction_parameters=resolved_redaction_parameters,
                     ),
+                    recovery_capture_publisher=capture_publisher,
                 )
             finally:
                 current_context.task_id = previous_task_id
@@ -9807,6 +10073,7 @@ async def wrapper({default_args}):
         attempt_started_at: datetime | None,
         download_binding_kind: str | None = None,
         result: dict[str, Any] | list | str | None = None,
+        withdrawn_artifact_ids: frozenset[str] = frozenset(),
     ) -> dict[str, Any] | None:
         """Registration evidence for a block that failed after a download already landed.
 
@@ -9867,6 +10134,7 @@ async def wrapper({default_args}):
             workflow_run_block_id=workflow_run_block_id,
             organization_id=organization_id,
         )
+        output = registered_download_proof_view(output, withdrawn_artifact_ids)
         if output is not None:
             await self.record_output_parameter_value(workflow_run_context, workflow_run_id, output)
         return output if isinstance(output, dict) else None
@@ -10064,6 +10332,9 @@ async def wrapper({default_args}):
         resolved_redaction_parameters = redaction_parameters or {}
         staged_frame: _StagedFrame | None = None
         staged_failure_url: str | None = None
+        capture_publisher: RecoveryCapturePublisher | None = None
+        capture_bound_outputs: list[dict[str, Any] | list | str | None] = []
+        published_capture_ids: set[str] = set()
 
         def scrub_failure_value(value: str | None, fallback: str = CODE_BLOCK_GENERIC_FAILURE_REASON) -> str | None:
             return _redact_codeblock_failure_text(value, resolved_redaction_parameters, fallback)
@@ -10101,11 +10372,41 @@ async def wrapper({default_args}):
                 output_obligation=OutputObligation.none,
             )
 
+        def withdrawn_capture_ids() -> frozenset[str]:
+            return frozenset(capture_publisher.published_artifact_ids) if capture_publisher is not None else frozenset()
+
+        async def withdraw_captures() -> None:
+            if capture_publisher is not None:
+                published_capture_ids.update(capture_publisher.published_artifact_ids)
+                await capture_publisher.unpublish()
+
+        async def with_withdrawn_captures(result: BlockResult) -> BlockResult:
+            # A capture that could not be withdrawn is still registered to the run; the failed row names it so the run
+            # grades it as neither a download nor a generated file.
+            leftover = withdrawn_capture_ids()
+            if not leftover:
+                return result
+            rewritten = await self.build_block_result(
+                success=False,
+                failure_reason=result.failure_reason,
+                output_parameter_value=with_withdrawn_file_ids(
+                    registered_download_proof_view(result.output_parameter_value, leftover), leftover
+                ),
+                status=result.status,
+                workflow_run_block_id=workflow_run_block_id,
+                organization_id=organization_id,
+                error_codes=result.error_codes or None,
+                can_continue_after_failure=result.can_continue_after_failure,
+                codeblock_failure_kind=result.codeblock_failure_kind,
+            )
+            return replace(result, output_parameter_value=rewritten.output_parameter_value)
+
         async def _finalize_heal_result(result: BlockResult | None) -> BlockResult:
             # A healed block can still come out failed here: a download that landed with nothing
             # registered fails the binding check exactly as it would on the normal success exit.
             if result is not None:
                 result = _redact_codeblock_result(result, resolved_redaction_parameters)
+                stamp_capture = False
                 if result.success:
                     # A healed block is still a block whose download must be accountable: the raise
                     # that triggered the heal fired after the file landed, and this path was the one
@@ -10135,6 +10436,9 @@ async def wrapper({default_args}):
                             workflow_run_block_id=workflow_run_block_id,
                             organization_id=organization_id,
                             download_claim_outcome=download_claim_outcome,
+                            generated_artifact_ids=frozenset(
+                                capture_publisher.published_artifact_ids if capture_publisher is not None else ()
+                            ),
                         )
                     except asyncio.CancelledError:
                         # A cancel inside the storage round-trips must not book the healed block
@@ -10143,6 +10447,10 @@ async def wrapper({default_args}):
                         raise
                     if binding_failure_reason is not None:
                         binding_failure_reason = scrub_failure_value(binding_failure_reason)
+                        if capture_publisher is not None and capture_publisher.published_artifact_ids:
+                            captures = frozenset(capture_publisher.published_artifact_ids)
+                            await withdraw_captures()
+                            bound_output = registered_download_proof_view(bound_output, captures)
                         bound_output = app.AGENT_FUNCTION.redact_codeblock_parameter_values(
                             bound_output, resolved_redaction_parameters
                         )
@@ -10155,6 +10463,11 @@ async def wrapper({default_args}):
                             workflow_run_block_id=workflow_run_block_id,
                             organization_id=organization_id,
                         )
+                    elif capture_publisher is not None and capture_publisher.published_artifact_ids:
+                        # Bound and stamped in the last row write, after the output parameter write, so a failed write
+                        # leaves no row naming a capture that is then withdrawn.
+                        stamp_capture = True
+                        result = replace(result, output_parameter_value=bound_output)
                     elif bound_output is not result.output_parameter_value:
                         result = await self.build_block_result(
                             success=result.success,
@@ -10180,6 +10493,7 @@ async def wrapper({default_args}):
                         session_bound=session_download_lane_active(browser_state),
                         download_binding_kind=download_binding_of(browser_state).value,
                         result=result.output_parameter_value,
+                        withdrawn_artifact_ids=withdrawn_capture_ids(),
                     )
                     # Navigation codes are left to the recovery, which may have replaced or cleared the code's own.
                     own_error_codes = [code for code in code_error_codes or [] if driver_nav_error_code(code) != code]
@@ -10208,17 +10522,27 @@ async def wrapper({default_args}):
                 # Record output before finalizing so a failed write fails closed, never leaving a
                 # completed block without the output downstream consumers require.
                 if output_obligation in {OutputObligation.observed, OutputObligation.vestigial}:
+                    if stamp_capture:
+                        capture_bound_outputs.append(result.output_parameter_value)
                     await self.record_output_parameter_value(
-                        workflow_run_context,
-                        workflow_run_id,
-                        result.output_parameter_value,
+                        workflow_run_context, workflow_run_id, result.output_parameter_value
                     )
                 await recorder.finalize(success=result.success)
+                if stamp_capture and capture_publisher is not None:
+                    return await self.build_block_result(
+                        success=result.success,
+                        failure_reason=result.failure_reason,
+                        output_parameter_value=capture_publisher.stamp(result.output_parameter_value),
+                        status=result.status,
+                        workflow_run_block_id=workflow_run_block_id,
+                        organization_id=organization_id,
+                        error_codes=result.error_codes or None,
+                    )
                 if result.success:
                     return result
 
                 async def return_committed_final_failure() -> BlockResult:
-                    return with_sign_in_fact(result)
+                    return await with_withdrawn_captures(with_sign_in_fact(result))
 
                 return await self._publish_failure_result_with_evidence(
                     build_failure_result=return_committed_final_failure,
@@ -10235,8 +10559,10 @@ async def wrapper({default_args}):
 
             async def persist_unhealed_failure() -> BlockResult:
                 result = await build_failure_result()
-                return with_failure_kind(
-                    with_sign_in_fact(_redact_codeblock_result(result, resolved_redaction_parameters))
+                return await with_withdrawn_captures(
+                    with_failure_kind(
+                        with_sign_in_fact(_redact_codeblock_result(result, resolved_redaction_parameters))
+                    )
                 )
 
             return await self._publish_failure_result_with_evidence(
@@ -10340,7 +10666,11 @@ async def wrapper({default_args}):
                 failed_nav_error_code=failed_nav_error_code,
                 authored_code=authored_code,
                 code_failure_reason=code_failure_reason,
+                capture_publisher=capture_publisher,
             )
+            # Withdrawn before the failure output is bound, or that binding would list the capture as a run download.
+            if not (recovery_result is not None and recovery_result.success):
+                await withdraw_captures()
             recovery_wall_clock_ms = int((monotonic() - recovery_started_at) * 1000)
             await self._write_heal_episode_safe(
                 organization_id=organization_id,
@@ -10417,7 +10747,59 @@ async def wrapper({default_args}):
             )
             return await _finalize_heal_result(None)
 
-        return await _finalize_heal_result(await _run_recovery())
+        # A capture can stand in only for a screenshot file this block's own code publishes, and only on the block's own
+        # run: a child run downloads into its parent.
+        capture_formats, capture_full_page = _published_capture_formats(self.code)
+        if (
+            capture_formats
+            and resolved_download_id in (None, workflow_run_id)
+            and await self._is_parentless_run(workflow_run_id, organization_id)
+        ):
+            capture_publisher = app.AGENT_FUNCTION.build_recovery_capture_publisher(
+                organization_id=organization_id,
+                download_run_id=workflow_run_id,
+                browser_state=live_browser_state,
+                workflow_run_context=workflow_run_context,
+                download_claim_outcome=download_claim_outcome,
+                formats=capture_formats,
+                full_page=capture_full_page,
+            )
+        healed = False
+        returned = False
+        try:
+            result = await _finalize_heal_result(await _run_recovery())
+            healed = result.success
+            returned = True
+            return result
+        finally:
+            if capture_publisher is not None:
+                try:
+                    if not healed:
+                        await withdraw_captures()
+                    if not returned and published_capture_ids:
+                        # A write may have committed before the raise, so the row and the output are both rewritten
+                        # without the withdrawn captures' links.
+                        cleared = registered_download_proof_view(
+                            capture_bound_outputs[-1] if capture_bound_outputs else None,
+                            frozenset(published_capture_ids),
+                        )
+                        if capture_bound_outputs:
+                            with contained_effect(
+                                "AI fallback capture links cleared", workflow_run_block_id=workflow_run_block_id
+                            ):
+                                await self.record_output_parameter_value(workflow_run_context, workflow_run_id, cleared)
+                        with contained_effect(
+                            "AI fallback capture recorded as withdrawn", workflow_run_block_id=workflow_run_block_id
+                        ):
+                            await app.DATABASE.observer.update_workflow_run_block(
+                                workflow_run_block_id=workflow_run_block_id,
+                                organization_id=organization_id,
+                                output=with_withdrawn_file_ids(
+                                    cleared, frozenset(capture_publisher.published_artifact_ids)
+                                ),
+                            )
+                finally:
+                    await capture_publisher.aclose()
 
     async def execute(
         self,

@@ -48,7 +48,7 @@ The right side of the top bar holds the agent's controls. **Schedule**, **More a
 
 To rename the agent, click the pencil next to its title at the top left; the title itself links to the agent's past runs. **Take a tour** (or <kbd>Shift</kbd>+<kbd>?</kbd>) walks you through Studio in the app.
 
-<a id="build-with-copilot"></a>
+<a id="build-with-copilot" style={{ scrollMarginTop: "var(--scroll-mt)" }}></a>
 
 ## Build with Ember
 
@@ -66,8 +66,6 @@ Every change Ember makes arrives as a **Proposed changes** card:
 <Warning>
 **Test end-to-end** performs real actions. It can submit forms, place orders or send messages.
 </Warning>
-
-When a block uses a [Connected Gmail or Connected Google Drive account](/cloud/integrations#who-may-use-a-connected-account-in-a-run), no test uses it. **Test end-to-end**, the tests Ember starts on its own, and tests started through the API or an MCP client all fail that block and tell you to save the agent and run it to use the account. The card's offer to run the test once with your account does not reach these accounts.
 
 Other things you can do in the Ember pane:
 
@@ -195,7 +193,10 @@ Some inputs carry personal data the AI model has to read, such as a name, a phon
 - The model still sees the value and uses it as usual.
 - Skyvern removes the value from stored text: page HTML, prompts, model responses and logs.
 - Matching is best-effort and loose on purpose. It ignores upper and lower case, phone number punctuation and common date layouts, and it matches each word of a short name on its own. It can blank out more than the exact value.
-- Screenshots and recordings are not covered.
+- In screenshots, recordings and the live view, a black bar covers the value where the page shows it as text, on sites where the run typed it or opened it in a URL. A site that shows the value without being given it is not covered. A value inside an image or drawn on a canvas is not covered. The same loose matching applies, so one word of a short name is covered wherever a page shows it.
+- A block that works only from screenshots (the **OpenAI CUA** and **Anthropic CUA** engines) sees the bar instead of the value on the page once it has typed it.
+- A page that shows the value as soon as it loads can appear uncovered for a frame or two of the recording before the bar lands. Screenshots are not affected.
+- A PDF that the workflow prints from a page is not covered.
 - Run inputs and block outputs shown in the app are not changed.
 - It works whether **Mask Secrets** is on or off.
 

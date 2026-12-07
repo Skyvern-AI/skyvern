@@ -373,6 +373,7 @@ def _policy_ctx(
             origin_recovery_kept_named_credential_ids=set(),
             persisted_workflow_credential_ids=set(),
             selected_connected_account_id=selected_connected_account_id,
+            connection_picker_user_id=None,
             turn_approved_connection_ids=[],
         ),
     )

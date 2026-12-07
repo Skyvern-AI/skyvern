@@ -34,6 +34,8 @@ const CAPABILITIES = [
 
 const PILL =
   "inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border px-2 py-0.5 text-xs";
+const PILL_GRANTED =
+  "border-green-500/20 bg-green-500/10 text-green-700 dark:text-green-400";
 const PILL_BUTTON =
   "transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50";
 
@@ -96,13 +98,7 @@ function GmailCapabilityPills({
       {CAPABILITIES.map(({ id, label }) => {
         if (enabled[id]) {
           return (
-            <span
-              key={id}
-              className={cn(
-                PILL,
-                "border-green-500/20 bg-green-500/10 text-green-700 dark:text-green-400",
-              )}
-            >
+            <span key={id} className={cn(PILL, PILL_GRANTED)}>
               <CheckIcon className="size-3" />
               {label}
             </span>
@@ -164,8 +160,9 @@ function GmailOrganizeControl({
   if (!credential.gmail_organize_available) return null;
   if (hasGoogleOAuthCredentialScopes(credential, [GOOGLE_GMAIL_MODIFY_SCOPE])) {
     return (
-      <span className="text-xs text-green-700 dark:text-green-400">
-        Email organization enabled
+      <span className={cn(PILL, PILL_GRANTED)}>
+        <CheckIcon className="size-3" />
+        Organize email
       </span>
     );
   }

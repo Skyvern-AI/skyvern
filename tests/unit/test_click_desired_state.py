@@ -12,22 +12,26 @@ never implies intent — it only chooses which observable to read.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
-from collections.abc import AsyncIterator
+import itertools
+from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from playwright.async_api import Frame, Page, async_playwright
+from playwright.async_api import ElementHandle, Frame, Locator, Page, async_playwright
 
 from skyvern.config import settings
 from skyvern.core.script_generations.real_skyvern_page_ai import RealSkyvernPageAi
 from skyvern.core.script_generations.script_skyvern_page import ScriptSkyvernPage
 from skyvern.exceptions import SkyvernActionFailed, SkyvernPageAnalysisTimeout
+from skyvern.experimentation.wait_config import WaitConfig
 from skyvern.forge.agent_functions import AgentFunction
 from skyvern.forge.sdk.workflow.models import agent_step_loop
+from skyvern.webeye import action_deadline
 from skyvern.webeye.actions import handler
 from skyvern.webeye.actions.actions import ActionStatus, ClickAction, ClickContext
 from skyvern.webeye.actions.responses import ActionAbort, ActionFailure, ActionResult, ActionSuccess, StaleActionAbort
@@ -92,10 +96,20 @@ class FakeLabelLocator:
         self.descendant_inspection_error = descendant_inspection_error
         self.click_error = click_error
         self.click_count = 0
+        self.intercepts_input = False
+        self.controls_input = True
 
     @property
     def first(self) -> FakeLabelLocator:
         return self
+
+    async def evaluate(
+        self, expression: str, arg: ElementHandle | list[ElementHandle | bool], timeout: float | None = None
+    ) -> bool:
+        return {
+            handler._INPUT_NEEDS_OWN_LABEL_JS: self.intercepts_input,
+            handler._LABEL_CONTROLS_INPUT_JS: self.controls_input,
+        }[expression]
 
     async def count(self) -> int:
         return int(self.exists)
@@ -192,6 +206,9 @@ class FakeCheckboxElement:
     def get_frame(self) -> FakeFrame:
         return FakeFrame(self.explicit_label_locator)
 
+    async def get_element_handler(self, timeout: float | None = None) -> MagicMock:
+        return MagicMock()
+
     async def check(self) -> None:
         self.check_count += 1
         if self.input_toggle_fails:
@@ -258,6 +275,9 @@ class ScriptedCheckboxLocator:
 
     async def get_attribute(self, name: str, timeout: int | None = None) -> str | None:
         return None
+
+    async def element_handle(self, timeout: float | None = None) -> MagicMock:
+        return MagicMock()
 
     async def click(self, timeout: int | None = None, position: dict[str, int] | None = None) -> None:
         self.checked = not self.checked
@@ -696,9 +716,10 @@ async def test_apply_native_checkbox_setter_failure_falls_through() -> None:
     set_state.assert_awaited_once()
 
 
+@pytest.mark.parametrize("input_type", ["checkbox", "radio"])
 @pytest.mark.asyncio
-async def test_apply_native_checkbox_unknown_setter_state_fails_without_second_click() -> None:
-    element = FakeToggleElement("input", {"type": "checkbox"}, checked=False)
+async def test_apply_native_checkbox_unknown_setter_state_fails_without_second_click(input_type: str) -> None:
+    element = FakeToggleElement("input", {"type": input_type}, checked=False)
     set_state = AsyncMock(return_value=handler.NativeSetOutcome.UNKNOWN)
     with patch.object(handler, "_set_native_checkbox_state", set_state):
         result = await handler._apply_desired_click_state(_click_action(), element, True, MagicMock())
@@ -706,6 +727,7 @@ async def test_apply_native_checkbox_unknown_setter_state_fails_without_second_c
     assert result is not None and len(result) == 1 and isinstance(result[0], ActionFailure)
     assert result[0].exception_type == "FailToClick"
     assert "not clicking again" in result[0].exception_message
+    assert result[0].setup_performed is True
     set_state.assert_awaited_once()
 
 
@@ -714,30 +736,94 @@ async def test_apply_native_checkbox_unknown_setter_state_fails_without_second_c
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize(
+    ("checked", "intercepts", "controls", "label_toggles", "input_fails", "checks", "label_clicks", "outcome"),
+    [
+        pytest.param(False, False, True, True, False, 1, 0, handler.NativeSetOutcome.VERIFIED, id="actionable_input"),
+        pytest.param(True, False, True, True, False, 0, 0, handler.NativeSetOutcome.VERIFIED, id="already_matching"),
+        pytest.param(False, True, True, True, False, 0, 1, handler.NativeSetOutcome.VERIFIED, id="own_label_covers"),
+        pytest.param(
+            False, True, True, False, True, 1, 1, handler.NativeSetOutcome.MISMATCH, id="own_label_mismatch_no_reclick"
+        ),
+        pytest.param(
+            False, True, False, True, False, 1, 0, handler.NativeSetOutcome.VERIFIED, id="covering_label_not_control"
+        ),
+        pytest.param(
+            False, False, False, True, True, 1, 0, handler.NativeSetOutcome.MISMATCH, id="fallback_label_not_control"
+        ),
+    ],
+)
 @pytest.mark.asyncio
-async def test_native_set_uses_input_when_actionable() -> None:
-    element = FakeCheckboxElement(checked=False)
-    assert await handler._set_native_checkbox_state(element, should_check=True) is handler.NativeSetOutcome.VERIFIED
-    assert element.locator.checked is True
-    assert element.check_count == 1
-    assert element.locator.label_locator.click_count == 0
-
-
-@pytest.mark.asyncio
-async def test_native_set_falls_back_to_visible_label_for_hidden_input() -> None:
-    element = FakeCheckboxElement(checked=False, input_toggle_fails=True)
-    assert await handler._set_native_checkbox_state(element, should_check=True) is handler.NativeSetOutcome.VERIFIED
-    assert element.locator.checked is True
-    assert element.locator.label_locator.click_count == 1
-
-
-@pytest.mark.asyncio
-async def test_native_set_skips_when_already_matching() -> None:
-    element = FakeCheckboxElement(checked=True)
-    assert await handler._set_native_checkbox_state(element, should_check=True) is handler.NativeSetOutcome.VERIFIED
-    assert element.check_count == 0
+async def test_native_set_chooses_label_or_input(
+    checked: bool,
+    intercepts: bool,
+    controls: bool,
+    label_toggles: bool,
+    input_fails: bool,
+    checks: int,
+    label_clicks: int,
+    outcome: handler.NativeSetOutcome,
+) -> None:
+    element = FakeCheckboxElement(checked=checked, input_toggle_fails=input_fails, label_click_toggles=label_toggles)
+    element.locator.label_locator.intercepts_input = intercepts
+    element.locator.label_locator.controls_input = controls
+    assert await handler._set_native_checkbox_state(element, should_check=True) is outcome
+    assert element.locator.checked is (outcome is handler.NativeSetOutcome.VERIFIED)
+    assert element.check_count == checks
     assert element.uncheck_count == 0
-    assert element.locator.label_locator.click_count == 0
+    assert element.locator.label_locator.click_count == label_clicks
+
+
+@pytest.mark.parametrize(
+    ("ancestor_label", "descendants", "inspection_error", "outcome", "ancestor_clicks", "explicit_clicks"),
+    [
+        pytest.param(True, [], None, handler.NativeSetOutcome.VERIFIED, 1, 0, id="ancestor_label"),
+        pytest.param(False, [], None, handler.NativeSetOutcome.VERIFIED, 0, 1, id="explicit_for_label"),
+        pytest.param(True, ["a[href]"], None, handler.NativeSetOutcome.MISMATCH, 0, 0, id="label_with_link"),
+        pytest.param(True, ["button"], None, handler.NativeSetOutcome.MISMATCH, 0, 0, id="label_with_button"),
+        pytest.param(
+            True, [], RuntimeError("inspection failed"), handler.NativeSetOutcome.MISMATCH, 0, 0, id="inspection_raises"
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_native_set_falls_back_to_visible_label_for_hidden_input(
+    ancestor_label: bool,
+    descendants: list[str],
+    inspection_error: Exception | None,
+    outcome: handler.NativeSetOutcome,
+    ancestor_clicks: int,
+    explicit_clicks: int,
+) -> None:
+    element = FakeCheckboxElement(checked=False, input_toggle_fails=True)
+    element.locator.label_locator.exists = ancestor_label
+    element.locator.label_locator.present_descendants = descendants
+    element.locator.label_locator.descendant_inspection_error = inspection_error
+    assert await handler._set_native_checkbox_state(element, should_check=True) is outcome
+    assert element.locator.checked is (outcome is handler.NativeSetOutcome.VERIFIED)
+    assert element.locator.label_locator.click_count == ancestor_clicks
+    assert element.explicit_label_locator.click_count == explicit_clicks
+
+
+@pytest.mark.parametrize("ancestor_label", [True, False])
+@pytest.mark.asyncio
+async def test_native_set_bounds_associated_label_lookup(monkeypatch: pytest.MonkeyPatch, ancestor_label: bool) -> None:
+    monkeypatch.setattr(action_deadline, "ACTION_DEADLINE_HEADROOM_MS", 0)
+    monkeypatch.setattr(settings, "BROWSER_ELEMENT_LOOKUP_TIMEOUT_MS", 50)
+    element = FakeCheckboxElement(checked=False, input_toggle_fails=True)
+    element.locator.label_locator.exists = ancestor_label
+    frozen = asyncio.Event()
+
+    async def never_answers() -> int:
+        await frozen.wait()
+        return 1
+
+    locator = element.locator.label_locator if ancestor_label else element.explicit_label_locator
+    monkeypatch.setattr(locator, "count", never_answers)
+
+    with pytest.raises(SkyvernPageAnalysisTimeout):
+        async with asyncio.timeout(10):
+            await handler._set_native_checkbox_state(element, should_check=True)
 
 
 @pytest.mark.asyncio
@@ -999,6 +1085,7 @@ async def test_handle_click_unknown_native_set_fails_without_physical_click() ->
 
     assert len(results) == 1 and isinstance(results[0], ActionFailure)
     assert results[0].exception_type == "FailToClick"
+    assert results[0].setup_performed is True
     chain.assert_not_awaited()
     set_state.assert_awaited_once()
 
@@ -2525,6 +2612,131 @@ async def test_native_set_read_after_set_fails_without_second_click_when_input_i
         assert result is not None and len(result) == 1 and isinstance(result[0], ActionFailure)
         assert result[0].exception_type == "FailToClick"
         assert await page.evaluate("() => window.__clicks") == 0
+
+
+_COVER = '<span style="position:absolute;inset:0"></span>'
+_WRAP_STYLE = 'style="position:relative;display:inline-block;padding:4px"'
+_OVERLAY = (
+    '<div style="position:relative;width:240px;height:30px"><input type="checkbox" id="cb" checked>'
+    '<div style="position:absolute;inset:0"></div></div>'
+)
+
+
+@pytest.mark.parametrize(
+    ("html", "expected_ops", "expected_outcome"),
+    [
+        pytest.param(
+            f'<label {_WRAP_STYLE}><input type="checkbox" id="cb" checked> Offers{_COVER}</label>',
+            ["click"],
+            handler.NativeSetOutcome.VERIFIED,
+            id="own_wrapping_label_covers_input",
+        ),
+        pytest.param(
+            '<div style="position:relative;width:240px"><input type="checkbox" id="cb" checked style="margin:6px">'
+            '<label for="cb" style="position:absolute;inset:0;padding:4px 4px 4px 28px">Offers</label></div>',
+            ["click"],
+            handler.NativeSetOutcome.VERIFIED,
+            id="own_for_label_covers_input",
+        ),
+        pytest.param(
+            '<input type="checkbox" id="cb" checked><label for="cb">Offers</label>',
+            ["uncheck"],
+            handler.NativeSetOutcome.VERIFIED,
+            id="actionable_input",
+        ),
+        pytest.param(
+            '<input type="checkbox" id="cb"><label for="cb">Offers</label>',
+            [],
+            handler.NativeSetOutcome.VERIFIED,
+            id="already_unchecked",
+        ),
+        pytest.param(_OVERLAY, ["uncheck"], handler.NativeSetOutcome.MISMATCH, id="unrelated_overlay_no_label"),
+        pytest.param(
+            _OVERLAY + '<p><label for="cb">Offers</label></p>',
+            ["uncheck", "click"],
+            handler.NativeSetOutcome.VERIFIED,
+            id="unrelated_overlay_own_label_elsewhere",
+        ),
+        pytest.param(
+            f'<label {_WRAP_STYLE}><input type="checkbox" id="cb" checked> I accept the <a href="#t">terms</a>'
+            f"{_COVER}</label>",
+            ["uncheck"],
+            handler.NativeSetOutcome.MISMATCH,
+            id="own_label_with_link_covers_input",
+        ),
+        pytest.param(
+            f'<label for="other" {_WRAP_STYLE}><input type="checkbox" id="cb" checked> Offers{_COVER}</label>'
+            '<input type="checkbox" id="other">',
+            ["uncheck"],
+            handler.NativeSetOutcome.MISMATCH,
+            id="wrapping_label_controls_another_box",
+        ),
+        pytest.param(
+            f'<label onclick="event.preventDefault()" {_WRAP_STYLE}><input type="checkbox" id="cb" checked> Offers'
+            f"{_COVER}</label>",
+            ["click", "uncheck"],
+            handler.NativeSetOutcome.MISMATCH,
+            id="own_label_cancels_its_click",
+        ),
+        pytest.param(
+            '<label><input type="checkbox" id="cb" checked style="display:none"> Offers</label>',
+            ["click"],
+            handler.NativeSetOutcome.VERIFIED,
+            id="hidden_input_own_wrapping_label",
+        ),
+        pytest.param(
+            '<input type="checkbox" id="cb" checked style="position:absolute;left:-9999px">'
+            '<label for="cb">Offers</label>',
+            ["click"],
+            handler.NativeSetOutcome.VERIFIED,
+            id="offscreen_input_own_for_label",
+        ),
+        pytest.param(
+            '<label for="other"><input type="checkbox" id="cb" checked style="display:none"> Offers</label>'
+            '<input type="checkbox" id="other">',
+            ["uncheck"],
+            handler.NativeSetOutcome.MISMATCH,
+            id="hidden_input_wrapping_label_controls_another_box",
+        ),
+        pytest.param(
+            '<label><input type="checkbox" id="cb" checked style="display:none"> I accept the'
+            ' <a href="#t">terms</a></label>',
+            ["uncheck"],
+            handler.NativeSetOutcome.MISMATCH,
+            id="hidden_input_own_label_with_link",
+        ),
+    ],
+)
+@_skip_no_browser
+@pytest.mark.asyncio
+async def test_native_set_goes_through_own_label_first_when_the_input_cannot_take_the_click(
+    html: str, expected_ops: list[str], expected_outcome: handler.NativeSetOutcome
+) -> None:
+    ops: list[str] = []
+
+    def recording(original: Callable[..., Awaitable[None]]) -> Callable[..., Awaitable[None]]:
+        async def call(self: Locator, *args: object, **kwargs: object) -> None:
+            ops.append(original.__name__)
+            kwargs["timeout"] = 1000
+            await original(self, *args, **kwargs)
+
+        return call
+
+    no_retry_delay = WaitConfig({"overrides": {"checkbox_retry_delay": 0}})
+    async with _grid_fixture_page(html) as page:
+        with (
+            patch.object(Locator, "check", recording(Locator.check)),
+            patch.object(Locator, "uncheck", recording(Locator.uncheck)),
+            patch.object(Locator, "click", recording(Locator.click)),
+            patch("skyvern.webeye.utils.dom.get_or_create_wait_config", new=AsyncMock(return_value=no_retry_delay)),
+        ):
+            outcome = await handler._set_native_checkbox_state(_real_checkbox_element(page, "cb"), should_check=False)
+
+        # SkyvernElement.uncheck retries internally; the contract is the order of label clicks and input sets.
+        assert [op for op, _ in itertools.groupby(ops)] == expected_ops
+        assert outcome is expected_outcome
+        assert await _native_checked(page, "cb") is (expected_outcome is not handler.NativeSetOutcome.VERIFIED)
+        assert await page.locator("input:checked:not(#cb)").count() == 0
 
 
 @_skip_no_browser

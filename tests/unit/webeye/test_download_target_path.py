@@ -6,12 +6,12 @@ from unittest.mock import patch
 from skyvern.forge.sdk.api.files import recover_download_extension
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
-from skyvern.webeye.actions.handler import _download_target_path
 from skyvern.webeye.cdp_download_interceptor import (
     ORIGINAL_FILENAME_MARKER,
     download_filename_from_suffix,
     unique_download_filename,
 )
+from skyvern.webeye.frame_documents import download_target_path
 
 _SITE_UUID = "0faafbe5-fc0e-4cb6-9947-332fe1405073.pdf"
 
@@ -37,7 +37,7 @@ def test_suffix_dedup_normalizes_full_path_existing_names() -> None:
 
 def test_download_target_path_prefers_download_suffix(tmp_path: Path) -> None:
     with skyvern_context.scoped(SkyvernContext(download_suffix="REQ-1")):
-        target = _download_target_path(tmp_path, _SITE_UUID)
+        target = download_target_path(tmp_path, _SITE_UUID)
     # The site's UUID name is replaced by the request-based name.
     assert target.name == "REQ-1.pdf"
     assert target.parent == tmp_path
@@ -45,7 +45,7 @@ def test_download_target_path_prefers_download_suffix(tmp_path: Path) -> None:
 
 def test_download_target_path_without_suffix_keeps_site_stem(tmp_path: Path) -> None:
     with skyvern_context.scoped(SkyvernContext(download_suffix=None)):
-        target = _download_target_path(tmp_path, "invoice.pdf")
+        target = download_target_path(tmp_path, "invoice.pdf")
     assert target.name.endswith("-invoice.pdf")
     assert target.name != "invoice.pdf"
 
@@ -53,7 +53,7 @@ def test_download_target_path_without_suffix_keeps_site_stem(tmp_path: Path) -> 
 def test_download_target_path_dedupes_same_suffix_in_dir(tmp_path: Path) -> None:
     (tmp_path / "REQ-1.pdf").write_bytes(b"x")
     with skyvern_context.scoped(SkyvernContext(download_suffix="REQ-1")):
-        target = _download_target_path(tmp_path, "site-uuid.pdf")
+        target = download_target_path(tmp_path, "site-uuid.pdf")
     assert target.name == "REQ-1_1.pdf"
 
 
@@ -188,7 +188,7 @@ def test_recover_extension_ignores_dotted_template_prefix_before_original_filena
 def test_download_target_path_prefixes_the_site_name(tmp_path: Path) -> None:
     context = SkyvernContext(download_suffix=f"ACME_{ORIGINAL_FILENAME_MARKER}")
     with skyvern_context.scoped(context):
-        target = _download_target_path(tmp_path, "Q4 Report.pdf")
+        target = download_target_path(tmp_path, "Q4 Report.pdf")
     assert target.name == "ACME_Q4 Report.pdf"
     assert target.parent == tmp_path
     assert context.download_suffix_applied_files == {target.name: ("Q4 Report.pdf", f"ACME_{ORIGINAL_FILENAME_MARKER}")}
@@ -197,7 +197,7 @@ def test_download_target_path_prefixes_the_site_name(tmp_path: Path) -> None:
 def test_download_target_path_does_not_infer_prior_naming_from_site_affixes(tmp_path: Path) -> None:
     context = SkyvernContext(download_suffix=f"ACME_{ORIGINAL_FILENAME_MARKER}")
     with skyvern_context.scoped(context):
-        target = _download_target_path(tmp_path, "ACME_report.pdf")
+        target = download_target_path(tmp_path, "ACME_report.pdf")
     assert target.name == "ACME_ACME_report.pdf"
     assert context.download_suffix_applied_files == {
         target.name: ("ACME_report.pdf", f"ACME_{ORIGINAL_FILENAME_MARKER}")

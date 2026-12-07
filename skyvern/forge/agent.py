@@ -295,12 +295,18 @@ from skyvern.forge.taskv3.loop import (
     UnsavedDownloads,
     submissions_across_contexts,
 )
-from skyvern.forge.taskv3.pre_submit_capture import PreSubmitCaptureRing, is_run_sampled, pre_submit_screenshot
+from skyvern.forge.taskv3.pre_submit_capture import (
+    PreSubmitCaptureRing,
+    UrlDisplay,
+    is_run_sampled,
+    pre_submit_screenshot,
+)
 from skyvern.forge.taskv3.provider_downloads import (
     PROVIDER_BASELINE_TIMEOUT_SECONDS,
     PROVIDER_DOWNLOAD_WAIT_SECONDS,
     ProviderDownloadRecovery,
 )
+from skyvern.forge.taskv3.recovery_capture_tools import RecoveryCapturePublisher, build_recovery_capture_tools
 from skyvern.forge.taskv3.run_arms import (
     ANSWER_AUDIT_LOG_ONLY_FLAG,
     APPLICATION_CONTEXT_FLAG,
@@ -796,10 +802,12 @@ def _taskv3_row_response(outcome: dict[str, Any]) -> str | None:
     requested = outcome.get("requested_url") if isinstance(outcome.get("requested_url"), str) else None
     landed = outcome.get("url") if isinstance(outcome.get("url"), str) else None
     where = requested or landed or ""
-    # Canonical comparison, the same identity the handler classified `page_transitioned` on, so a
-    # landing that only re-spells the requested URL (a trailing slash, an escape case) is not
-    # rendered as a move the row then calls "same page".
-    if requested and landed and canonical_url(landed) != canonical_url(requested):
+    # The navigate tool says whether it was redirected, decided on the actual addresses. An older row has only the two
+    # shown addresses, compared canonically so a landing that only re-spells the request is not rendered as a move.
+    redirected = outcome.get("redirected")
+    if not isinstance(redirected, bool):
+        redirected = bool(requested and landed and canonical_url(landed) != canonical_url(requested))
+    if requested and landed and redirected:
         where = f"{requested} -> {landed}"
     notes: list[str] = []
     status = outcome.get("http_status")
@@ -3423,6 +3431,7 @@ class ForgeAgent:
         recovery_release_parameter_keys: list[str] | None = None,
         recovery_enforce_vault_sites: bool = True,
         recovery_code_progress: CodeProgressRecord | None = None,
+        recovery_capture_publisher: RecoveryCapturePublisher | None = None,
         start_url_download: StartUrlDownload | None = None,
         start_url_site_error: StartUrlSiteError | None = None,
     ) -> tuple[Step, Task]:
@@ -3470,6 +3479,7 @@ class ForgeAgent:
             _realm_document_id,
             _recorded_work_frames,
             downloaded_line,
+            payload_mismatch_note,
             pending_marker,
         )
 
@@ -3824,6 +3834,12 @@ class ForgeAgent:
                 download_dir=workflow_download_directory,
                 browser_context=browser_state.browser_context,
                 deadline=time.monotonic() + min(PROVIDER_BASELINE_TIMEOUT_SECONDS, loop_deadline_at - time.monotonic()),
+                # Only the browser state's current context has its source attached to these artifacts.
+                source_for_context=lambda context: (
+                    browser_state.browser_artifacts.get_action_download_source()
+                    if context is browser_state.browser_context
+                    else None
+                ),
             )
             # A file that landed while the provider baseline was awaited predates this block's first action,
             # whether or not the baseline read succeeded; a start URL's own download is this block's.
@@ -3896,7 +3912,9 @@ class ForgeAgent:
                 # name the rename vacated is excluded no longer, so a later download saved under it is still new.
                 return [*outputs, *(name for name in recorded if name.startswith(("s3://", "gs://", "azure://")))]
 
-            def _download_lines(files: list[str], outputs: list[str], sizes: dict[str, int]) -> list[str]:
+            def _download_lines(
+                files: list[str], outputs: list[str], sizes: dict[str, int], notes: dict[str, str]
+            ) -> list[str]:
                 cell_copies = {Path(file).parent.name: Path(file) for file in outputs if is_cell_download_copy(file)}
                 lines = []
                 for file in files:
@@ -3910,6 +3928,7 @@ class ForgeAgent:
                         sizes.get(file),
                         file.startswith(("s3://", "gs://", "azure://")),
                     )
+                    line += notes.get(file, "")
                     if copy is not None:
                         with contextlib.suppress(OSError), copy.open("rb") as payload:
                             shape = _sniff_payload_type(payload.read(4096))
@@ -3961,6 +3980,11 @@ class ForgeAgent:
                         sizes[f] = os.path.getsize(f)
                 return sizes
 
+            def _local_payload_notes() -> dict[str, str]:
+                # Read before finalizing, which can rename a file away from the name its bytes are judged against.
+                assert workflow_download_directory is not None
+                return {f: payload_mismatch_note(f) for f in list_files_in_directory(workflow_download_directory)}
+
             async def _settle_downloads(staged: frozenset[str]) -> str | None:
                 nonlocal download_finalized, download_completion_reason, recorded_files, landed_lines
                 assert workflow_download_directory is not None  # set alongside complete_on_download above
@@ -3974,6 +3998,7 @@ class ForgeAgent:
                     recorded_now: list[str] = []
                     before = [*(download_baseline_files or []), *staged_paths, *recorded_files]
                     sizes = _local_sizes()
+                    notes = _local_payload_notes()
                     later = await self._finalize_downloaded_files_for_task(
                         task,
                         organization_id=organization.organization_id,
@@ -3986,7 +4011,7 @@ class ForgeAgent:
                     )
                     if later:
                         recorded_files = [*recorded_files, *_kept_after_recording(later, recorded_now)]
-                        landed_lines += _download_lines(later, recorded_now, sizes)
+                        landed_lines += _download_lines(later, recorded_now, sizes, notes)
                         download_completion_reason = "\n".join(landed_lines)
                         LOG.info("Task V3 download finalized", task_id=task.task_id, num_new_files=len(later))
                     return download_completion_reason
@@ -4017,6 +4042,7 @@ class ForgeAgent:
                 recorded_now = []
                 before = [*(download_baseline_files or []), *staged_paths]
                 sizes = _local_sizes()
+                notes = _local_payload_notes()
                 new_files = await self._finalize_downloaded_files_for_task(
                     task,
                     organization_id=organization.organization_id,
@@ -4033,7 +4059,7 @@ class ForgeAgent:
                     context.download_completed_task_ids.add(task.task_id)
                 download_finalized = True
                 recorded_files = _kept_after_recording(new_files, recorded_now)
-                landed_lines = _download_lines(new_files, recorded_now, sizes)
+                landed_lines = _download_lines(new_files, recorded_now, sizes, notes)
                 download_completion_reason = "\n".join(landed_lines)
                 LOG.info(
                     "Task V3 download finalized",
@@ -4407,13 +4433,18 @@ class ForgeAgent:
                     LOG.warning("task_v3 failed to persist action row", task_id=task.task_id, exc_info=True)
 
         pre_submit_ring: PreSubmitCaptureRing | None = None
+        pre_submit_url_display: UrlDisplay | None = None
         if not page_free_validation and is_run_sampled(
             task.workflow_run_id or task.task_id, settings.TASK_V3_PRE_SUBMIT_CAPTURE_SAMPLE_RATE
         ):
             # Shot on the page the DOM came from, so the pair is one frame; browser_state's own
             # screenshot path may recover a lost page or hide the cursor overlay, and a capture must
             # never touch the page.
-            pre_submit_ring = PreSubmitCaptureRing(_fingerprint_page, pre_submit_screenshot)
+            # The header shows the page's URL by the browser tools' own rule, bound once the engine builds them.
+            pre_submit_url_display = UrlDisplay()
+            pre_submit_ring = PreSubmitCaptureRing(
+                _fingerprint_page, pre_submit_screenshot, display_url=pre_submit_url_display
+            )
 
         async def _persist_pre_submit_frames() -> None:
             if pre_submit_ring is None:
@@ -4643,6 +4674,11 @@ class ForgeAgent:
                 captcha_tools, captcha_guidance = build_captcha_tools(
                     task, _page_provider, organization_id=organization.organization_id
                 )
+            capture_tools = (
+                build_recovery_capture_tools(recovery_capture_publisher, _page_provider)
+                if workflow_owned_recovery and recovery_capture_publisher is not None and not page_free_validation
+                else []
+            )
             workflow_system_guidance = task.workflow_system_prompt
             block_type = str(task_block.block_type) if task_block is not None else None
             extraction_requested = bool(task.data_extraction_goal or task.extracted_information_schema)
@@ -4764,6 +4800,7 @@ class ForgeAgent:
                 parameters=parameters,
                 starting_url=task.url,
                 starting_url_is_current=starting_url_is_current,
+                starting_url_from_page=starting_url_is_current and task_block is not None and not task_block.url,
                 downloads_dir=get_download_dir(download_id),
                 organization_id=organization.organization_id,
                 max_action_steps=step_cap,
@@ -4778,10 +4815,11 @@ class ForgeAgent:
                 on_turn_end=_on_turn_end,
                 turn_dom=turn_dom,
                 on_pre_action=pre_submit_ring.capture if pre_submit_ring is not None else None,
+                url_display=pre_submit_url_display,
                 on_look_screenshots=functools.partial(_store_look_screenshots, step),
                 # A code status the model has moved past is no longer what the run ends on.
                 on_page_action=verification_state.page_engaged,
-                extra_tools=auth_tools + captcha_tools,
+                extra_tools=auth_tools + captcha_tools + capture_tools,
                 extra_system_guidance="\n\n".join(
                     part for part in (auth_guidance, captcha_guidance, workflow_system_guidance) if part
                 ),
@@ -4792,6 +4830,7 @@ class ForgeAgent:
                     browser_state.browser_artifacts.download_binding is DownloadBinding.CELL_SESSION
                 ),
                 download_settle=download_settle,
+                held_download_copies=provider_recovery,
                 unsaved_downloads=unsaved_downloads,
                 native_download_attempt=native_download_attempt,
                 hold_completed_on_landed_file=start_url_download is not None,
@@ -4831,6 +4870,9 @@ class ForgeAgent:
         finally:
             if native_download_attempt is not None:
                 native_download_attempt.end()
+            if provider_recovery is not None:
+                # A cached browser context outlives the block; a copy its finish did not select is discarded here.
+                provider_recovery.close()
             input_dispatch.end_login_pace()
             if context and credential_parameter_key is not None:
                 context.active_credential_parameter_key = prev_active_credential_parameter_key
@@ -5370,6 +5412,7 @@ class ForgeAgent:
         recovery_release_parameter_keys: list[str] | None = None,
         recovery_enforce_vault_sites: bool = True,
         recovery_code_progress: CodeProgressRecord | None = None,
+        recovery_capture_publisher: RecoveryCapturePublisher | None = None,
         cua_response: OpenAIResponse | None = None,
         llm_caller: LLMCaller | None = None,
         download_baseline_files: list[str] | None = None,
@@ -5634,6 +5677,7 @@ class ForgeAgent:
                         recovery_release_parameter_keys=recovery_release_parameter_keys,
                         recovery_enforce_vault_sites=recovery_enforce_vault_sites,
                         recovery_code_progress=recovery_code_progress,
+                        recovery_capture_publisher=recovery_capture_publisher,
                         start_url_download=start_url_download,
                         start_url_site_error=start_url_site_error,
                     )

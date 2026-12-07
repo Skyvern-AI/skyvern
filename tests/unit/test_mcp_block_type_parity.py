@@ -97,7 +97,7 @@ _KNOWN_DRIFT_ALLOWLIST: tuple[BlockDriftEntry, ...] = (
     BlockDriftEntry(
         block_type="computer_use",
         ticket="SKY-21575",
-        owner="@AronPerez",
+        owner="@wintonzheng",
         added_at=date(2026, 11, 26),
         notes="Dark until a desktop client ships; runs only on a run targeted at an enrolled machine.",
     ),
@@ -132,7 +132,7 @@ _KNOWN_DRIFT_ALLOWLIST: tuple[BlockDriftEntry, ...] = (
     BlockDriftEntry(
         block_type="powerbi_query",
         ticket="SKY-18242",
-        owner="@AronPerez",
+        owner="@wintonzheng",
         added_at=date(2026, 10, 29),
         notes="Offline Power BI block is accepted by raw-HTTP MCP; the typed SDK client does not have it yet.",
     ),

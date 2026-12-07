@@ -18,6 +18,9 @@ const WorkflowCreatorContext = createContext<WorkflowCreatorDirectory>({
   isSettled: true,
 });
 
+// Mirrors EMBER_RUN_CREATOR in skyvern/constants.py.
+export const EMBER_RUN_CREATOR = "copilot";
+
 export const WorkflowCreatorProvider = WorkflowCreatorContext.Provider;
 
 export function useWorkflowCreatorDirectory(): WorkflowCreatorDirectory {

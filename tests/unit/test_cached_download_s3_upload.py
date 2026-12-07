@@ -25,6 +25,7 @@ from skyvern.forge.sdk.api import files as files_module
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.db.agent_db import AgentDB
 from skyvern.services import script_service
+from skyvern.webeye.frame_documents import download_target_path
 from tests.unit._fingerprint_expectations import expected_fingerprint
 from tests.unit.helpers import register_download
 
@@ -672,10 +673,9 @@ async def test_cached_download_applies_suffix_at_download_time_and_preserves_ori
     saved_targets = []
     try:
         from skyvern.services.script_service import download
-        from skyvern.webeye.actions.handler import _download_target_path
 
         async def save_download(_cached_fn):
-            target = _download_target_path(download_dir, "Q4 Report.pdf")
+            target = download_target_path(download_dir, "Q4 Report.pdf")
             saved_targets.append(target)
             target.touch()
 

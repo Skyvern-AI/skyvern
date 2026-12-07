@@ -3548,7 +3548,7 @@ class WorkflowContextManager:
         return secret_values | task_secret_values
 
     def redacted_values_for_run(self, workflow_run_id: str | None) -> frozenset[str]:
-        """Values of the run's inputs marked redacted, for the stored-text and log scrubs only."""
+        """Values of the run's inputs marked redacted, for the stored-text, log and on-screen covers only."""
         context = self.redaction_inputs_for_run(workflow_run_id)
         return context.redacted_values if context is not None else frozenset()
 

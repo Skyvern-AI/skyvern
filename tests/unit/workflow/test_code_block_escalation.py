@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import html
 import json
 import os
@@ -55,6 +56,7 @@ from skyvern.forge.sdk.workflow.models.block import (
     CodeBlock,
     CodeBlockStep,
     ErrorCode,
+    _published_capture_formats,
     code_failure_source_line,
 )
 from skyvern.forge.sdk.workflow.models.parameter import (
@@ -66,10 +68,13 @@ from skyvern.forge.sdk.workflow.models.parameter import (
     WorkflowParameter,
     WorkflowParameterType,
 )
-from skyvern.forge.sdk.workflow.models.workflow import WorkflowRun
+from skyvern.forge.sdk.workflow.models.workflow import WorkflowDefinition, WorkflowRun
 from skyvern.forge.sdk.workflow.reached_download_target import (
     GENERATED_FILE_ARTIFACT_IDS_KEY,
     REGISTERED_DOWNLOAD_OUTPUT_KEYS,
+    WITHDRAWN_FILE_ARTIFACT_IDS_KEY,
+    generated_file_artifact_ids,
+    without_generated_file_stamp,
 )
 from skyvern.forge.sdk.workflow.service import WorkflowService
 from skyvern.forge.taskv3.goal_composition import (
@@ -80,6 +85,7 @@ from skyvern.forge.taskv3.goal_composition import (
     render_code_progress_section,
     typed_value_rows,
 )
+from skyvern.forge.taskv3.recovery_capture_tools import CaptureFormat, RecoveryCaptureError, RecoveryCaptureReceipt
 from skyvern.schemas.runs import RunEngine
 from skyvern.schemas.self_heal import HealClassification, HealSkipReason, HealStatus
 from skyvern.services import otp_service
@@ -2880,22 +2886,306 @@ async def test_completed_heal_records_extracted_information(
     assert "empty object" not in goal
 
 
+class _FakeCapturePublisher:
+    formats: tuple[CaptureFormat, ...] = ("pdf",)
+    full_page: bool = False
+
+    def __init__(self, *, publishes: bool, withdraws: bool = True) -> None:
+        self.publishes = publishes
+        self.withdraws = withdraws
+        self.published_artifact_ids: list[str] = []
+        self.withdrawn: list[str] = []
+        self.closed = False
+
+    def secret_values(self) -> frozenset[str]:
+        return frozenset()
+
+    async def publish_capture(
+        self, filename: str, png: bytes, *, capture_format: CaptureFormat
+    ) -> RecoveryCaptureReceipt:
+        if not self.publishes:
+            raise RecoveryCaptureError("the file could not be registered")
+        self.published_artifact_ids.append("a_capture")
+        return RecoveryCaptureReceipt(filename=filename, size=len(png))
+
+    def stamp(self, output: dict[str, Any] | list | str | None) -> dict[str, Any] | list | str | None:
+        assert isinstance(output, dict)
+        return {**output, GENERATED_FILE_ARTIFACT_IDS_KEY: list(self.published_artifact_ids)}
+
+    async def unpublish(self) -> None:
+        if not self.withdraws:
+            return
+        self.withdrawn += self.published_artifact_ids
+        self.published_artifact_ids = []
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+_PDF_CAPTURE_CODE = (
+    "await page.click('#missing')\nshot = await page.screenshot()\n"
+    "await publish_file('capture.pdf', report={'blocks': [{'image': shot}]})"
+)
+_PNG_CAPTURE_CODE = "await page.click('#missing')\nawait publish_file('shot.png', data=await page.screenshot())"
+_CAPTURE_FILE = FileInfo(url="https://files.example/capture.pdf", filename="capture.pdf", artifact_id="a_capture")
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("publishes", "code", "scenario", "final_status", "failing_write", "expected_stamp", "expected_withdrawn"),
+    [
+        (None, _PDF_CAPTURE_CODE, None, TaskStatus.completed, None, None, []),
+        (True, _PDF_CAPTURE_CODE, None, TaskStatus.completed, None, ["a_capture"], []),
+        (False, _PDF_CAPTURE_CODE, None, TaskStatus.completed, None, None, []),
+        (True, _PDF_CAPTURE_CODE, None, TaskStatus.failed, None, None, ["a_capture"]),
+        (True, _PDF_CAPTURE_CODE, None, TaskStatus.completed, "row", ["a_capture"], ["a_capture"]),
+        (True, _PDF_CAPTURE_CODE, None, TaskStatus.completed, "output", None, ["a_capture"]),
+        (True, _PDF_CAPTURE_CODE, "withdraw_fails", TaskStatus.failed, None, None, []),
+        (True, _PDF_CAPTURE_CODE, "withdraw_fails", TaskStatus.completed, "output", None, []),
+        (True, _PDF_CAPTURE_CODE, "no_contract", TaskStatus.completed, None, ["a_capture"], []),
+        (True, _PNG_CAPTURE_CODE, None, TaskStatus.completed, None, ["a_capture"], []),
+        (True, f"{_PNG_CAPTURE_CODE}\n{_PDF_CAPTURE_CODE}", None, TaskStatus.completed, None, ["a_capture"], []),
+        (True, "await page.click('#missing')", None, TaskStatus.completed, None, None, []),
+        (
+            True,
+            "await publish_file('shot.png', data=await page.locator('#total').screenshot())",
+            None,
+            TaskStatus.completed,
+            None,
+            None,
+            [],
+        ),
+        (
+            True,
+            "await publish_file('shot.png', data=await page.screenshot(full_page=True))",
+            None,
+            TaskStatus.completed,
+            None,
+            ["a_capture"],
+            [],
+        ),
+        (
+            True,
+            f"{_PNG_CAPTURE_CODE}\nawait publish_file('b.png', data=await page.screenshot(full_page=True))",
+            None,
+            TaskStatus.completed,
+            None,
+            None,
+            [],
+        ),
+        (
+            True,
+            "await publish_file('shot.png', data=await page.screenshot(full_page=wide))",
+            None,
+            TaskStatus.completed,
+            None,
+            None,
+            [],
+        ),
+        (
+            True,
+            "await publish_file('shot.png', data=await page.screenshot(mask=[page.locator('#acct')]))",
+            None,
+            TaskStatus.completed,
+            None,
+            None,
+            [],
+        ),
+        (
+            True,
+            "shot = await page.screenshot()\nshot = await page.locator('#a').screenshot()\n"
+            "await publish_file('shot.png', data=shot)",
+            None,
+            TaskStatus.completed,
+            None,
+            None,
+            [],
+        ),
+        (
+            True,
+            "page = page.locator('#a')\nawait publish_file('shot.png', data=await page.screenshot())",
+            None,
+            TaskStatus.completed,
+            None,
+            None,
+            [],
+        ),
+        (
+            True,
+            "shot = await page.screenshot()\ntry:\n    pass\nexcept Exception as shot:\n    pass\n"
+            "await publish_file('shot.png', data=shot)",
+            None,
+            TaskStatus.completed,
+            None,
+            None,
+            [],
+        ),
+        (
+            True,
+            f"{_PNG_CAPTURE_CODE}\npf = publish_file\nawait pf('t.xlsx', sheets={{'a': []}})",
+            None,
+            TaskStatus.completed,
+            None,
+            None,
+            [],
+        ),
+        (
+            True,
+            f"{_PNG_CAPTURE_CODE}\nawait publish_file('t.xlsx', sheets={{'a': []}})",
+            None,
+            TaskStatus.completed,
+            None,
+            None,
+            [],
+        ),
+        (
+            True,
+            "shot = await page.screenshot()\nawait publish_file('r.pdf', report={'blocks': [{'paragraph': len(shot)}]})",
+            None,
+            TaskStatus.completed,
+            None,
+            None,
+            [],
+        ),
+        (
+            True,
+            "shot = await page.screenshot()\n"
+            "await publish_file('r.pdf', report={'blocks': [{'image': shot}, {'table': [['total', '42.50']]}]})",
+            None,
+            TaskStatus.completed,
+            None,
+            None,
+            [],
+        ),
+        (
+            True,
+            "name = 'shot.png'\nawait publish_file(name, data=await page.screenshot())",
+            None,
+            TaskStatus.completed,
+            None,
+            None,
+            [],
+        ),
+        (True, "await publish_file('shot.png', data=b'x')", None, TaskStatus.completed, None, None, []),
+        (True, "await publish_file('t.xlsx', sheets={'a': []})", None, TaskStatus.completed, None, None, []),
+        (True, "await publish_file('t.txt', text='x')", None, TaskStatus.completed, None, None, []),
+        (True, "await publish_file('r.pdf', report=", None, TaskStatus.completed, None, None, []),
+        (True, _PDF_CAPTURE_CODE, "child_run", TaskStatus.completed, None, None, []),
+        (True, _PDF_CAPTURE_CODE, "foreign_download_run", TaskStatus.completed, None, None, []),
+        (True, _PDF_CAPTURE_CODE, "unproven_claim", TaskStatus.completed, None, None, ["a_capture"]),
+    ],
+    ids=[
+        "no_publisher",
+        "same_run_capture",
+        "publish_failed",
+        "failed_heal",
+        "stamp_row_write_raises_after_commit",
+        "output_write_fails_before_stamp",
+        "failed_heal_capture_not_withdrawn",
+        "output_write_fails_and_capture_not_withdrawn",
+        "offered_without_generated_file_contract",
+        "png_publish",
+        "png_then_pdf_publishes",
+        "no_file_published",
+        "element_screenshot_publish",
+        "full_page_screenshot_publish",
+        "mixed_full_page_and_visible_screenshots",
+        "full_page_not_a_literal",
+        "masked_screenshot_publish",
+        "screenshot_name_reassigned",
+        "page_rebound_to_an_element",
+        "screenshot_name_rebound_by_except",
+        "data_file_published_through_an_alias",
+        "screenshot_with_a_data_file",
+        "report_without_the_screenshot_image",
+        "report_mixing_the_screenshot_with_data",
+        "png_name_not_a_literal",
+        "png_data_not_a_screenshot",
+        "xlsx_publish",
+        "text_publish",
+        "unparseable_code",
+        "child_run",
+        "download_run_not_the_blocks_own",
+        "registered_capture_never_proves_an_unproven_claim",
+    ],
+)
 async def test_completed_heal_drops_the_published_file_key_from_extracted_information(
-    monkeypatch: pytest.MonkeyPatch, ai_fallback_flag: Callable[[str | None], None]
+    monkeypatch: pytest.MonkeyPatch,
+    ai_fallback_flag: Callable[[str | None], None],
+    publishes: bool | None,
+    code: str,
+    scenario: str | None,
+    final_status: TaskStatus,
+    failing_write: str | None,
+    expected_stamp: list[str] | None,
+    expected_withdrawn: list[str],
 ) -> None:
-    """The fallback's answer is not the secure worker's, so it cannot carry the worker's published-file list."""
+    """Only ids the recovery's own publisher registered are stamped on the code row; the model's key never is."""
     ai_fallback_flag("o_test")
-    record = AsyncMock(return_value=None)
-    monkeypatch.setattr(CodeBlock, "record_output_parameter_value", record)
+    recorded_outputs: list[object] = []
+
+    async def _record(self: CodeBlock, context: object, run_id: str, value: object = None) -> None:
+        if failing_write == "output":
+            raise RuntimeError("db down")
+        recorded_outputs.append(value)
+
+    monkeypatch.setattr(CodeBlock, "record_output_parameter_value", _record)
+    run_row = _workflow_run_row(parent_workflow_run_id="wr_parent" if scenario == "child_run" else None)
+
+    async def _get_workflow_run(*, workflow_run_id: str, organization_id: str) -> WorkflowRun | None:
+        return run_row if workflow_run_id == "wr_test" else _workflow_run_row()
+
+    monkeypatch.setattr(app.DATABASE.workflow_runs, "get_workflow_run", _get_workflow_run)
+    publisher = (
+        _FakeCapturePublisher(publishes=publishes, withdraws=scenario != "withdraw_fails")
+        if publishes is not None
+        else None
+    )
+    built: list[dict[str, Any]] = []
+
+    def _build_publisher(**kwargs: Any) -> _FakeCapturePublisher | None:
+        built.append(kwargs)
+        if publisher is not None:
+            publisher.formats = kwargs["formats"]
+        return publisher
+
+    monkeypatch.setattr(app.AGENT_FUNCTION, "build_recovery_capture_publisher", _build_publisher)
+    if scenario == "unproven_claim" or failing_write == "row":
+
+        async def _register(self: CodeBlock, **_: object) -> tuple[list[FileInfo], set[str]]:
+            return [_CAPTURE_FILE], set()
+
+        monkeypatch.setattr(CodeBlock, "_register_downloaded_files", _register)
     state = _install_db_fakes(
         monkeypatch,
-        final_status=TaskStatus.completed,
-        extracted_information={"order_total": "42.50", GENERATED_FILE_ARTIFACT_IDS_KEY: ["a_site"]},
+        final_status=final_status,
+        extracted_information={
+            "order_total": "42.50",
+            GENERATED_FILE_ARTIFACT_IDS_KEY: ["a_site"],
+            WITHDRAWN_FILE_ARTIFACT_IDS_KEY: ["a_site"],
+        },
     )
+    fake_update = app.DATABASE.observer.update_workflow_run_block
+
+    async def _update_workflow_run_block(**kwargs: Any) -> None:
+        await fake_update(**kwargs)
+        if failing_write == "row" and GENERATED_FILE_ARTIFACT_IDS_KEY in (kwargs.get("output") or {}):
+            raise RuntimeError("db down")
+
+    monkeypatch.setattr(app.DATABASE.observer, "update_workflow_run_block", _update_workflow_run_block)
+
+    async def _execute_step(*args: object, **kwargs: Any) -> tuple[None, None, None]:
+        offered = kwargs["recovery_capture_publisher"]
+        if offered is not None:
+            with contextlib.suppress(RecoveryCaptureError):
+                await offered.publish_capture("capture", b"png", capture_format=offered.formats[0])
+        return None, None, None
+
+    monkeypatch.setattr(app.agent, "execute_step", _execute_step)
     block = _make_code_block(
         steps=[CodeBlockStep(description="read the order total", line_start=1, line_end=1)],
         prompt="Read the order total",
+        code=code,
         data_schema={
             "type": "object",
             "properties": {
@@ -2904,19 +3194,98 @@ async def test_completed_heal_drops_the_published_file_key_from_extracted_inform
             },
         },
     )
-    exc = RuntimeError("rotted selector")
+    exception = RuntimeError("rotted selector")
+    context = _make_context()
+    context.workflow.workflow_definition = WorkflowDefinition(
+        parameters=[],
+        blocks=[],
+        completion_contract=(
+            None if scenario == "no_contract" else {"criteria": [{"id": "capture", "kind": "generated_file"}]}
+        ),
+    )
 
-    result = await _heal(block, _make_context(), exc, _recording_page(exc))
+    async def _build_failure() -> BlockResult:
+        return await block.build_block_result(
+            success=False,
+            failure_reason="rotted selector",
+            status=BlockStatus.failed,
+            workflow_run_block_id="wrb_test",
+            organization_id="o_test",
+        )
 
-    assert result is not None and result.success is True
+    async def _resolve() -> BlockResult:
+        with skyvern_context.scoped(SkyvernContext(organization_id="o_test", workflow_run_id="wr_test")):
+            return await block._resolve_failure_with_heal(
+                authored_code=None,
+                code_failure_reason=None,
+                exception=exception,
+                failing_line=1,
+                build_failure_result=_build_failure,
+                classification=HealClassification(healable=True, skip_reason=None),
+                recorder=SimpleNamespace(recording_page=_recording_page(exception), finalize=AsyncMock()),
+                workflow_run_context=context,
+                workflow_run_id="wr_test",
+                workflow_run_block_id="wrb_test",
+                organization_id="o_test",
+                browser_session_id=None,
+                resolved_download_id="wr_parent" if scenario == "foreign_download_run" else None,
+                download_claim_outcome="returned_unproven" if scenario == "unproven_claim" else None,
+            )
+
+    if failing_write is not None:
+        with pytest.raises(RuntimeError, match="db down"):
+            await _resolve()
+        result = None
+    else:
+        result = await _resolve()
+
     code_row_outputs = [
         update["output"]
         for update in state["workflow_run_block_updates"]
-        if update["workflow_run_block_id"] == "wrb_test"
+        if update["workflow_run_block_id"] == "wrb_test" and update["output"] is not None
     ]
-    assert code_row_outputs == [{"order_total": "42.50"}]
-    assert result.output_parameter_value == {"order_total": "42.50"}
-    assert record.await_args.args[2] == {"order_total": "42.50"}
+    stamps = [
+        output[GENERATED_FILE_ARTIFACT_IDS_KEY]
+        for output in code_row_outputs
+        if GENERATED_FILE_ARTIFACT_IDS_KEY in output
+    ]
+    assert stamps == ([expected_stamp] if expected_stamp else [])
+    assert all("a_site" not in json.dumps(output) for output in code_row_outputs)
+    still_registered = set(publisher.published_artifact_ids) if publisher is not None else set()
+    final_stamp = generated_file_artifact_ids(code_row_outputs[-1:])
+    final_withdrawn = generated_file_artifact_ids(code_row_outputs[-1:], WITHDRAWN_FILE_ARTIFACT_IDS_KEY)
+    assert len(still_registered & final_stamp) == (1 if expected_stamp and not expected_withdrawn else 0)
+    assert final_withdrawn == ({"a_capture"} if scenario == "withdraw_fails" else set())
+    assert still_registered == final_stamp | final_withdrawn
+    offered_formats = (
+        _published_capture_formats(code)[0]
+        if scenario in (None, "unproven_claim", "withdraw_fails", "no_contract")
+        else ()
+    )
+    assert [kwargs["formats"] for kwargs in built] == ([offered_formats] if offered_formats else [])
+    assert all(kwargs["download_run_id"] == "wr_test" for kwargs in built)
+    assert all(kwargs["full_page"] is ("full_page=True" in code) for kwargs in built)
+    if publisher is not None:
+        assert publisher.withdrawn == expected_withdrawn
+        assert publisher.closed is bool(offered_formats)
+    recovery_completed = final_status == TaskStatus.completed
+    assert bool(recorded_outputs) is (recovery_completed and failing_write != "output")
+    assert all(without_generated_file_stamp(value) == value for value in recorded_outputs)
+    if expected_stamp is None or failing_write is not None:
+        final_outputs = recorded_outputs if failing_write is None else recorded_outputs[-1:]
+        final_rows = code_row_outputs if failing_write is None else code_row_outputs[-1:]
+        unstamped_rows = [without_generated_file_stamp(output) for output in final_rows]
+        assert "a_capture" not in json.dumps([final_outputs, unstamped_rows], default=str)
+    child_completed = any(update.get("status") == BlockStatus.completed for update in state["recovery_block_updates"])
+    fired_completed = any(episode["status"] == HealStatus.fired_completed for episode in state["heal_episodes"])
+    assert child_completed is fired_completed is recovery_completed
+    if result is not None:
+        assert result.success is (recovery_completed and scenario != "unproven_claim")
+        if result.success:
+            assert result.output_parameter_value == {
+                "order_total": "42.50",
+                **({GENERATED_FILE_ARTIFACT_IDS_KEY: expected_stamp} if expected_stamp else {}),
+            }
 
 
 @pytest.mark.parametrize("extracted", [{"total": "1"}, "oops", 3])

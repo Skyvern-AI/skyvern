@@ -151,6 +151,7 @@ if TYPE_CHECKING:
 
     from skyvern.forge.sdk.db.enums import WorkflowRunTriggerType
     from skyvern.forge.sdk.db.models import FolderModel, WorkflowRunModel
+    from skyvern.forge.sdk.integrations.action_runners import ActionRunner
     from skyvern.forge.sdk.integrations.catalog import (
         AccountsById,
         IntegrationEntry,
@@ -180,6 +181,7 @@ if TYPE_CHECKING:
     from skyvern.forge.taskv3.answer_basis_audit import AnswerBasisAudit
     from skyvern.forge.taskv3.intercepted_submission import InterceptedSubmission
     from skyvern.forge.taskv3.loop import ToolSpec
+    from skyvern.forge.taskv3.recovery_capture_tools import CaptureFormat, RecoveryCapturePublisher
     from skyvern.forge.taskv3.tools import PageProvider
     from skyvern.schemas.workflows import WorkflowStatus
     from skyvern.services.otp_service import OTPValue
@@ -2055,6 +2057,10 @@ class AgentFunction:
     def get_cloud_integration_entries(self) -> list[IntegrationEntry]:
         return []
 
+    def get_cloud_integration_action_runners(self) -> Mapping[str, ActionRunner]:
+        """Runners for the ``runner:<name>`` actions of the cloud entries, by name. A built-in runner name wins."""
+        return {}
+
     async def more_integration_entries(self, known: list[IntegrationEntry]) -> list[IntegrationEntry]:
         """Request-only apps the Integrations page lists after the catalog; Ember and pickers never see them."""
         return []
@@ -3303,6 +3309,20 @@ class AgentFunction:
         re-detects afterward rather than trusting it."""
         return None
 
+    def build_recovery_capture_publisher(
+        self,
+        *,
+        organization_id: str,
+        download_run_id: str,
+        browser_state: BrowserState | None,
+        workflow_run_context: WorkflowRunContext,
+        download_claim_outcome: DownloadClaimOutcome | None,
+        formats: tuple[CaptureFormat, ...],
+        full_page: bool,
+    ) -> RecoveryCapturePublisher | None:
+        """Where the Code block AI fallback publishes a page capture in ``formats``; None withholds the tool."""
+        return None
+
     def supports_image_captcha_ocr(self) -> bool:
         """Whether read_image_captcha_text has a solver behind it. OSS has none."""
         return False
@@ -3353,6 +3373,11 @@ class AgentFunction:
         verification while engaged overrides this to widen the window so a slow legitimate solve is not cut off.
         """
         return default_timeout
+
+    async def recaptcha_challenge_solver_active(self, page: Page | RecordingPage) -> bool:
+        """Whether a deployment solver is working reCAPTCHA image challenges on this page, so the direct ladder waits
+        for a challenge its click opened instead of resetting it. OSS has no such solver."""
+        return False
 
     async def is_captcha_solver_completion_confirmed(self, page: Page | RecordingPage, default_result: bool) -> bool:
         """Confirm a direct-ladder arm's own success verdict against a deployment's completion truth; OSS

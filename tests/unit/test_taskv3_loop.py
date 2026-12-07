@@ -13772,7 +13772,7 @@ async def test_canonical_rung_fires_once_even_when_the_window_parks_on_it() -> N
 
 @pytest.mark.asyncio
 async def test_canonical_loop_clears_on_new_low_even_under_a_replayed_notice() -> None:
-    # Blocker 1 (AronPerez round 6/10): a replayed download notice hard-progresses the shadow
+    # Blocker 1 (review round 6/10): a replayed download notice hard-progresses the shadow
     # ledger, nulling invalid_baseline BEFORE the shadow read on the same result — which left the
     # new-low clear dead for the rest of the page. Constant observe content keeps the perception
     # digest from masking the probe. A form ratcheting to a new low on every look is progressing;

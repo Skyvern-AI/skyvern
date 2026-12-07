@@ -625,7 +625,7 @@ function WorkflowParameterEditPanel({
                       >
                         Sensitivity
                       </Label>
-                      <HelpTooltip content="Permissive: the value is stored and logged as usual. Redacted: for personal data such as names, phone numbers or birth dates. The AI model still sees the value. Skyvern removes it from stored text such as page HTML, prompts, model responses and logs on a best-effort basis. Screenshots and recordings are not covered. For passwords and API keys, use a credential instead." />
+                      <HelpTooltip content="Permissive: the value is stored and logged as usual. Redacted: for personal data such as names, phone numbers or birth dates. The AI model still sees the value. Skyvern removes it from stored text such as page HTML, prompts, model responses and logs, and covers it in screenshots and recordings on sites where the run types it. Both are best-effort. For passwords and API keys, use a credential instead." />
                     </div>
                     <Select
                       value={sensitivity}

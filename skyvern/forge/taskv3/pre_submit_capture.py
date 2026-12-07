@@ -13,6 +13,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, Protocol
+from urllib.parse import urlsplit, urlunsplit
 
 import structlog
 
@@ -138,6 +139,41 @@ async def pre_submit_screenshot(page: CapturePage) -> bytes:
     )
 
 
+def hide_url_query(url: str) -> str:
+    """`url` as shown with its query hidden: a nonempty query appears only as `?…`, the same for every query."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return "<redacted>"
+    return urlunsplit(parts._replace(query="…")) if parts.query else url
+
+
+class UrlDisplay:
+    """The run's URL display, bound by the V3 browser tools once they are built, so a frame header shows a URL the way
+    tool results do: `sampler` reads a page's URL with the document it belongs to, `rule` shows it, and `closer`
+    releases what the tools hold for the run. Until a rule is bound, a URL is shown with its query hidden."""
+
+    def __init__(self) -> None:
+        self.rule: Callable[[Any, str, str | None], Awaitable[str]] | None = None
+        self.sampler: Callable[[Any], tuple[str, str]] | None = None
+        self.closer: Callable[[], Awaitable[None]] | None = None
+
+    def sample(self, page: Any) -> tuple[str, str | None]:
+        # Without a sampler no document is bound, and an unbound rule shows the URL without its query anyway.
+        return (page.url, None) if self.sampler is None else self.sampler(page)
+
+    async def __call__(self, page: Any, url: str, document: str | None = None) -> str:
+        return hide_url_query(url) if self.rule is None else await self.rule(page, url, document)
+
+    async def close(self) -> None:
+        """Unbinds the tools first, so a URL shown after close loses its query, then releases what they held; closing
+        again does nothing."""
+        closer = self.closer
+        self.rule = self.sampler = self.closer = None
+        if closer is not None:
+            await closer()
+
+
 class PreSubmitCaptureRing:
     def __init__(
         self,
@@ -147,10 +183,13 @@ class PreSubmitCaptureRing:
         size: int = DEFAULT_RING_SIZE,
         max_html_bytes: int = MAX_HTML_BYTES,
         step_timeout_seconds: float = CAPTURE_STEP_TIMEOUT_SECONDS,
+        display_url: UrlDisplay | None = None,
     ) -> None:
-        """`screenshot(page)` shoots the SAME page object the DOM came from, so the pair is one frame."""
+        """`screenshot(page)` shoots the SAME page object the DOM came from, so the pair is one frame. `display_url`,
+        when given, decides how the header shows the captured page's URL."""
         self._page_provider = page_provider
         self._screenshot = screenshot
+        self._display_url = display_url
         # No in-loop selection: every kept frame persists and the offline query picks the pre-submit
         # one, so the terminal frame survives at most `size - 1` later submit-shaped actions.
         self._frames: deque[PreSubmitFrame] = deque(maxlen=size)
@@ -176,10 +215,21 @@ class PreSubmitCaptureRing:
             return
         started = time.monotonic()
         url = ""
+        document = None
         try:
-            url = page.url
+            # The URL and the document it belongs to, read together, so a later document at the same address cannot
+            # stand in for this one when the header shows it.
+            url, document = self._display_url.sample(page) if self._display_url is not None else (page.url, None)
         except Exception:
             pass
+        if url and self._display_url is not None:
+            try:
+                async with asyncio.timeout(self._step_timeout):
+                    url = await self._display_url(page, url, document)
+            except Exception as exc:
+                # The exception text can quote the URL, so only its type is logged.
+                url = hide_url_query(url)
+                LOG.warning("taskv3 pre-submit URL display failed", tool=tool_name, error_type=type(exc).__name__)
         html: bytes | None = None
         skipped = 0
         filled = 0

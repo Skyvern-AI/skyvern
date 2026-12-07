@@ -33,6 +33,7 @@ from opentelemetry import trace as otel_trace
 from pydantic import BaseModel
 
 from skyvern.config import settings
+from skyvern.constants import MAX_IMAGE_BLOCKS
 from skyvern.exceptions import SkyvernContextWindowExceededError
 from skyvern.forge import app
 from skyvern.forge.forge_openai_client import ForgeAsyncHttpxClientWrapper
@@ -3891,6 +3892,27 @@ def get_org_aware_primary_llm_api_handler(default: LLMAPIHandler | None = None) 
     )
 
 
+# Pruning half the image window at once keeps the cached prefix intact for that many steps between misses.
+ANTHROPIC_HISTORY_IMAGE_PRUNE_BATCH = MAX_IMAGE_BLOCKS // 2
+
+
+def _mark_rolling_cache_breakpoint(messages: list[dict[str, Any]]) -> None:
+    # Each step resends the whole conversation, so a breakpoint on the newest block lets the next step read
+    # everything before it from the cache. Messages that already carry markers are left to their own placement.
+    if not messages or any(
+        isinstance(block, dict) and "cache_control" in block
+        for message in messages
+        if isinstance(message.get("content"), list)
+        for block in message["content"]
+    ):
+        return
+    content = messages[-1].get("content")
+    if isinstance(content, str) and content:
+        messages[-1]["content"] = [{"type": "text", "text": content, "cache_control": {"type": "ephemeral"}}]
+    elif isinstance(content, list) and content and isinstance(content[-1], dict):
+        content[-1]["cache_control"] = {"type": "ephemeral"}
+
+
 class LLMCaller:
     """
     An LLMCaller instance defines the LLM configs and keeps the chat history if needed.
@@ -4197,6 +4219,7 @@ class LLMCaller:
                 message_pattern = "anthropic"
 
             if use_message_history:
+                image_prune_batch = ANTHROPIC_HISTORY_IMAGE_PRUNE_BATCH if message_pattern == "anthropic" else 1
                 redacted_message_history = _redact_message_text_content(
                     self.message_history, secret_values, placeholder_ids
                 )
@@ -4205,13 +4228,17 @@ class LLMCaller:
                     screenshots,
                     redacted_message_history,
                     message_pattern=message_pattern,
+                    image_prune_batch=image_prune_batch,
                 )
                 message_history_after_success = await llm_messages_builder_with_history(
                     original_prompt,
                     screenshots,
                     self.message_history,
                     message_pattern=message_pattern,
+                    image_prune_batch=image_prune_batch,
                 )
+                if message_pattern == "anthropic":
+                    _mark_rolling_cache_breakpoint(messages)
             else:
                 messages = await llm_messages_builder_with_history(
                     prompt,

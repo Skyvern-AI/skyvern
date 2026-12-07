@@ -831,6 +831,23 @@ export interface CodeWriteDiff {
   patchDropped?: boolean;
 }
 
+export type SkillUseEntry =
+  | {
+      kind: "load";
+      toolCallId: string;
+      // Null for a Skyvern skill, whose name is never shown.
+      name: string | null;
+    }
+  | {
+      kind: "save";
+      toolCallId: string;
+      scope: "organization" | "workflow";
+      name: string;
+      version: number;
+      previousVersion: number | null;
+      workflowPermanentId: string | null;
+    };
+
 export interface EmberToolResultUpdate {
   activity_started_at?: string | null;
   reason?: string | null;
@@ -845,6 +862,8 @@ export interface EmberToolResultUpdate {
   code_diffs?: CodeWriteDiff[] | null;
   // The plan a successful set_work_plan stored. Absent on every other tool.
   work_plan?: string[] | null;
+  // What a successful load_skill or save_org_skill loaded or saved. Absent on every other tool.
+  skill_use?: SkillUseEntry | null;
   // A successful run_browser_code call's operations as display phrases.
   browser_steps?: string[] | null;
   detail?: string | null;
