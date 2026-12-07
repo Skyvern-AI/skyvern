@@ -1090,6 +1090,96 @@ class RealBrowserState(BrowserState):
             if not hasattr(frame, "_skyvern_action_navigation"):
                 frame._skyvern_action_navigation = _MainFrameNavigation(page, child=frame)  # type: ignore[attr-defined]
 
+    @staticmethod
+    async def wait_for_child_action_commit(
+        page: Page,
+        frame: Frame,
+        request: Request,
+        *,
+        deadline: float,
+        wake: asyncio.Event,
+        still_retained: Callable[[], bool],
+    ) -> bool:
+        """Wait only for the captured Playwright request to commit in its existing child tracker."""
+        if not isinstance(frame, Frame) or not isinstance(request, Request) or frame is page.main_frame:
+            return False
+        tracker = getattr(frame, "_skyvern_action_navigation", None)
+        emitter = frame._impl_obj._event_emitter
+        if tracker is None or tracker._commit_emitter_ref is None or tracker._commit_emitter_ref() is not emitter:
+            return False
+
+        def live() -> bool:
+            return (
+                not page.is_closed()
+                and frame.page is page
+                and not frame.is_detached()
+                and not tracker.closed
+                and getattr(frame, "_skyvern_action_navigation", None) is tracker
+                and still_retained()
+            )
+
+        if tracker.document_id is not None or not live() or asyncio.get_running_loop().time() >= deadline:
+            return False
+        channel = request._impl_obj._channel
+        matched = False
+
+        def committed(event: dict[str, Any]) -> None:
+            nonlocal matched
+            document = event.get("newDocument")
+            if document is None and "error" not in event:
+                return  # Same-document notification.
+            matched = (
+                not wake.is_set()
+                and live()
+                and "error" not in event
+                and document is not None
+                and document.get("request") is channel
+                and tracker.document_id == request._impl_obj._guid
+            )
+            wake.set()
+
+        def gone(*_: object) -> None:
+            nonlocal matched
+            matched = False
+            wake.set()
+
+        def frame_detached(detached: Frame) -> None:
+            if detached is frame:
+                gone()
+
+        def new_request(other: Request) -> None:
+            if other is not request and other.is_navigation_request() and other.frame is frame:
+                gone()
+
+        def failed(other: Request) -> None:
+            if other is request:
+                gone()
+
+        registrations: tuple[tuple[Any, str, Callable[..., None]], ...] = (
+            (emitter, "navigated", committed),
+            (page, "framedetached", frame_detached),
+            (page, "close", gone),
+            (page, "crash", gone),
+            (page, "request", new_request),
+            (page, "requestfailed", failed),
+        )
+        installed = []
+        try:
+            for sender, name, listener in registrations:
+                sender.on(name, listener)
+                installed.append((sender, name, listener))
+            if not live() or tracker.document_id is not None:
+                return False
+            try:
+                async with asyncio.timeout_at(deadline):
+                    await wake.wait()
+            except TimeoutError:
+                return False
+            return matched and live() and tracker.document_id == request._impl_obj._guid
+        finally:
+            for sender, name, listener in reversed(installed):
+                sender.remove_listener(name, listener)
+
     def site_request_error(
         self, page: Page, request: Request | None, status: int | None, *, frame: Frame | None = None
     ) -> StartUrlSiteError | None:
@@ -1114,7 +1204,8 @@ class RealBrowserState(BrowserState):
         def document_is_current() -> bool:
             current = navigation.document_id if navigation is not None else getattr(frame, "loader_id", None)
             return (
-                not getattr(navigation, "closed", False)
+                not owner.is_closed()
+                and not getattr(navigation, "closed", False)
                 and (frame is None or not frame.is_detached())
                 and (frame is not None and frame is not page.main_frame or self.__page is page)
                 and current == document_id

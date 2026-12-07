@@ -295,7 +295,12 @@ from skyvern.forge.taskv3.loop import (
     UnsavedDownloads,
     submissions_across_contexts,
 )
-from skyvern.forge.taskv3.pre_submit_capture import PreSubmitCaptureRing, is_run_sampled, pre_submit_screenshot
+from skyvern.forge.taskv3.pre_submit_capture import (
+    PreSubmitCaptureRing,
+    UrlDisplay,
+    is_run_sampled,
+    pre_submit_screenshot,
+)
 from skyvern.forge.taskv3.provider_downloads import (
     PROVIDER_BASELINE_TIMEOUT_SECONDS,
     PROVIDER_DOWNLOAD_WAIT_SECONDS,
@@ -797,10 +802,12 @@ def _taskv3_row_response(outcome: dict[str, Any]) -> str | None:
     requested = outcome.get("requested_url") if isinstance(outcome.get("requested_url"), str) else None
     landed = outcome.get("url") if isinstance(outcome.get("url"), str) else None
     where = requested or landed or ""
-    # Canonical comparison, the same identity the handler classified `page_transitioned` on, so a
-    # landing that only re-spells the requested URL (a trailing slash, an escape case) is not
-    # rendered as a move the row then calls "same page".
-    if requested and landed and canonical_url(landed) != canonical_url(requested):
+    # The navigate tool says whether it was redirected, decided on the actual addresses. An older row has only the two
+    # shown addresses, compared canonically so a landing that only re-spells the request is not rendered as a move.
+    redirected = outcome.get("redirected")
+    if not isinstance(redirected, bool):
+        redirected = bool(requested and landed and canonical_url(landed) != canonical_url(requested))
+    if requested and landed and redirected:
         where = f"{requested} -> {landed}"
     notes: list[str] = []
     status = outcome.get("http_status")
@@ -4426,13 +4433,18 @@ class ForgeAgent:
                     LOG.warning("task_v3 failed to persist action row", task_id=task.task_id, exc_info=True)
 
         pre_submit_ring: PreSubmitCaptureRing | None = None
+        pre_submit_url_display: UrlDisplay | None = None
         if not page_free_validation and is_run_sampled(
             task.workflow_run_id or task.task_id, settings.TASK_V3_PRE_SUBMIT_CAPTURE_SAMPLE_RATE
         ):
             # Shot on the page the DOM came from, so the pair is one frame; browser_state's own
             # screenshot path may recover a lost page or hide the cursor overlay, and a capture must
             # never touch the page.
-            pre_submit_ring = PreSubmitCaptureRing(_fingerprint_page, pre_submit_screenshot)
+            # The header shows the page's URL by the browser tools' own rule, bound once the engine builds them.
+            pre_submit_url_display = UrlDisplay()
+            pre_submit_ring = PreSubmitCaptureRing(
+                _fingerprint_page, pre_submit_screenshot, display_url=pre_submit_url_display
+            )
 
         async def _persist_pre_submit_frames() -> None:
             if pre_submit_ring is None:
@@ -4788,6 +4800,7 @@ class ForgeAgent:
                 parameters=parameters,
                 starting_url=task.url,
                 starting_url_is_current=starting_url_is_current,
+                starting_url_from_page=starting_url_is_current and task_block is not None and not task_block.url,
                 downloads_dir=get_download_dir(download_id),
                 organization_id=organization.organization_id,
                 max_action_steps=step_cap,
@@ -4802,6 +4815,7 @@ class ForgeAgent:
                 on_turn_end=_on_turn_end,
                 turn_dom=turn_dom,
                 on_pre_action=pre_submit_ring.capture if pre_submit_ring is not None else None,
+                url_display=pre_submit_url_display,
                 on_look_screenshots=functools.partial(_store_look_screenshots, step),
                 # A code status the model has moved past is no longer what the run ends on.
                 on_page_action=verification_state.page_engaged,
