@@ -4392,10 +4392,9 @@ class ForgeAgent:
                                 row_response, secret_values, boundary_all_lengths=True, placeholder_ids=placeholder_ids
                             )
                     elif name == "navigate" and round_action.error:
-                        # A navigation the engine refused on purpose (the destructive same-URL reload
-                        # guard), or one that never loaded, reached no page and reports no outcome: the
-                        # tool's own error is all the row can say, and without it the customer reads a
-                        # failed navigation with no reason. Free-form prose, so it is matched the way the
+                        # A navigation that never loaded, or whose URL was refused, reached no page and
+                        # reports no outcome: the tool's own error is all the row can say, and without it the
+                        # customer reads a failed navigation with no reason. Free-form prose, so it is matched the way the
                         # turn text is rather than the way the URL line above is.
                         row_response = round_action.error
                         if secret_values:
