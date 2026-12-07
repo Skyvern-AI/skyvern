@@ -212,6 +212,20 @@ def test_exception_category_matrix() -> None:
         ("credential-exception", "vault error", BitwardenVaultError(), ["CREDENTIAL_ERROR"], []),
         ("llm-exception", "provider down", LLMProviderError(), ["LLM_ERROR"], []),
         ("rate-limit-exception", "too many requests", RateLimitExceeded(), ["LLM_ERROR"], []),
+        (
+            "model-provider-rate-limit",
+            "The model provider rate-limited the request (429 rate_limit_error) after 2 retries.",
+            None,
+            ["LLM_ERROR"],
+            ["ANTI_BOT_DETECTION"],
+        ),
+        (
+            "model-provider-overloaded",
+            "The model provider was overloaded (529 overloaded_error).",
+            None,
+            ["LLM_ERROR"],
+            [],
+        ),
         ("scraping-exception", "page error", ScrapingFailedError(), ["DATA_EXTRACTION_FAILURE"], []),
         ("element-exception", "missing", ElementNotFoundError(), ["ELEMENT_NOT_FOUND"], []),
     ]
