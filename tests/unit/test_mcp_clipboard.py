@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -21,20 +22,52 @@ from tests.unit._mcp_browser_fakes import patch_get_page
 
 
 @pytest.mark.asyncio
-async def test_ensure_clipboard_permissions_survives_error(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("url", "security_origin", "storage_key", "grant_fails", "expected"),
+    [
+        ("https://example.com", None, None, True, False),
+        ("blob:https://example.com/id", "https://example.com", None, False, True),
+        ("blob:null/id", "null", None, False, False),
+        ("about:blank", "://", "https://example.com/", False, True),
+        ("about:blank#section", "://", "https://example.com/", False, True),
+        ("about:blank", "://", None, False, False),
+        ("about:blank", "://", "https://example.com/^0https://elsewhere.test", False, False),
+    ],
+)
+async def test_ensure_clipboard_permissions_uses_effective_origin(
+    url: str, security_origin: str | None, storage_key: str | None, grant_fails: bool, expected: bool
+) -> None:
     from skyvern.cli.mcp_tools.browser import _ensure_clipboard_permissions
 
-    page = _make_mock_page()
-    page.context.grant_permissions = AsyncMock(side_effect=Exception("not supported"))
-    # Should not raise
-    await _ensure_clipboard_permissions(page, asyncio.get_running_loop().time() + 30)
+    page = _make_mock_page(url)
+
+    async def send(method: str, params: dict[str, str] | None = None) -> dict[str, Any]:
+        if method == "Page.getFrameTree":
+            return {"frameTree": {"frame": {"id": "main", "securityOrigin": security_origin}}}
+        assert method == "Storage.getStorageKeyForFrame" and params == {"frameId": "main"}
+        if storage_key is None:
+            raise PlaywrightError("Frame corresponds to an opaque origin")
+        return {"storageKey": storage_key}
+
+    session = SimpleNamespace(send=send, detach=AsyncMock())
+    page.context.new_cdp_session = AsyncMock(return_value=session)
+    grants: list[tuple[list[str], str | None]] = []
+
+    async def grant(permissions: list[str], *, origin: str | None = None) -> None:
+        if grant_fails:
+            raise PlaywrightError("not supported")
+        grants.append((permissions, origin))
+
+    page.context.grant_permissions = grant
+    assert await _ensure_clipboard_permissions(page, asyncio.get_running_loop().time() + 30) == expected
+    assert grants == ([(["clipboard-read", "clipboard-write"], "https://example.com")] if expected else [])
 
 
 @pytest.mark.asyncio
 async def test_ensure_clipboard_permissions_stops_at_the_shared_deadline() -> None:
     from skyvern.cli.mcp_tools.browser import _ensure_clipboard_permissions
 
-    async def never_answers(_permissions: list[str]) -> None:
+    async def never_answers(_permissions: list[str], *, origin: str | None = None) -> None:
         await asyncio.sleep(3600)
 
     page = _make_mock_page()
@@ -71,7 +104,7 @@ async def test_clipboard_read_propagates_a_cancellation_the_grant_swallowed(
 
     started = asyncio.Event()
 
-    async def cancel_translating_grant(_permissions: list[str]) -> None:
+    async def cancel_translating_grant(_permissions: list[str], *, origin: str | None = None) -> None:
         started.set()
         try:
             await asyncio.sleep(3600)
@@ -169,7 +202,7 @@ async def test_clipboard_write_is_not_re_sent_when_recovery_rides_through_a_canc
     assert writes == 1, f"the write was re-sent after cancellation ({writes} dispatches)"
 
 
-async def _grant_that_eats_the_deadline(_permissions: list[str]) -> None:
+async def _grant_that_eats_the_deadline(_permissions: list[str], *, origin: str | None = None) -> None:
     await asyncio.sleep(3600)
 
 
@@ -316,18 +349,30 @@ async def test_clipboard_read_no_browser(monkeypatch: pytest.MonkeyPatch) -> Non
 
 
 @pytest.mark.asyncio
-async def test_clipboard_read_evaluate_error(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("grant_error", "evaluate_error", "hint"),
+    [
+        (None, "Clipboard API not available", "secure context"),
+        ("Permission grant refused", "NotAllowedError: Read permission denied.", "did not grant clipboard read"),
+    ],
+)
+async def test_clipboard_read_evaluate_error(
+    monkeypatch: pytest.MonkeyPatch, grant_error: str | None, evaluate_error: str, hint: str
+) -> None:
     from skyvern.cli.mcp_tools.browser import skyvern_clipboard_read
 
     page = _make_mock_page()
-    page.evaluate = AsyncMock(side_effect=Exception("Clipboard API not available"))
+    if grant_error is not None:
+        page.context.grant_permissions = AsyncMock(side_effect=PlaywrightError(grant_error))
+    page.evaluate = AsyncMock(side_effect=PlaywrightError(evaluate_error))
     ctx = BrowserContext(mode="local")
     patch_get_page(monkeypatch, mcp_browser, page, ctx)
 
     result = await skyvern_clipboard_read()
 
     assert result["ok"] is False
-    assert "Clipboard API not available" in result["error"]["message"]
+    assert evaluate_error in result["error"]["message"]
+    assert hint in result["error"]["hint"]
 
 
 # ═══════════════════════════════════════════════════
