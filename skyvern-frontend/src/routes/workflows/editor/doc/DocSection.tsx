@@ -46,7 +46,7 @@ export function DocSection({
         </h2>
         {!open && (
           <span
-            title={summaryNote ? `${summary} · ${summaryNote}` : summary}
+            title={[summary, summaryNote].filter(Boolean).join(" · ")}
             // Room for the whole note plus a few characters of the summary, so the row wraps before they collide.
             style={{
               minWidth: `min(${Math.min(summary.length, 12) + 1 + (summaryNote ? summaryNote.length + 1 : 0)}ch, 100%)`,
@@ -56,7 +56,8 @@ export function DocSection({
             <span className="min-w-0 truncate">{summary}</span>
             {summaryNote ? (
               <span className="shrink-0 whitespace-nowrap">
-                · {summaryNote}
+                {summary ? "· " : ""}
+                {summaryNote}
               </span>
             ) : null}
           </span>
