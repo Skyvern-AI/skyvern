@@ -23,6 +23,7 @@ type Props = {
   tags?: string;
   workflowPermanentIds?: Array<string>;
   failureCategory?: string;
+  excludeEmberRuns?: boolean;
 } & UseQueryOptions;
 
 function useRunsQuery({
@@ -34,6 +35,7 @@ function useRunsQuery({
   tags,
   workflowPermanentIds,
   failureCategory,
+  excludeEmberRuns,
   ...queryOptions
 }: Props) {
   const credentialGetter = useCredentialGetter();
@@ -49,6 +51,7 @@ function useRunsQuery({
           tags,
           workflowPermanentIds,
           failureCategory,
+          excludeEmberRuns,
         },
         page,
         pageSize,
@@ -84,6 +87,9 @@ function useRunsQuery({
       }
       if (failureCategory) {
         params.append("failure_category", failureCategory);
+      }
+      if (excludeEmberRuns) {
+        params.append("exclude_ember_runs", "true");
       }
       return client.get("/runs", { params, signal }).then((res) => res.data);
     },

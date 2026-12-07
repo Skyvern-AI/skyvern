@@ -19,6 +19,8 @@ import {
   WorkflowRunStatusApiResponse,
 } from "@/api/types";
 import { StatusBadge } from "@/components/StatusBadge";
+import { Label } from "@/components/ui/label";
+import { Switch } from "@/components/ui/switch";
 import { WorkflowRunAttemptChip } from "@/components/WorkflowRunAttemptChip";
 import { StatusFilterDropdown } from "@/components/StatusFilterDropdown";
 import { AgentFilterDropdown } from "@/components/AgentFilterDropdown";
@@ -180,6 +182,8 @@ function getRerunPath(run: TaskRunListItem): string | null {
   }
 }
 
+const HIDE_EMBER_TESTS_PARAM = "hide_ember_tests";
+
 function RunHistory() {
   const showCreator = useCreatorColumnEnabled();
   const onboarding = useOnboardingStateOptional();
@@ -209,6 +213,7 @@ function RunHistory() {
   // empty/missing value is simply "no filter", same as every other param here.
   const failureCategory =
     searchParams.get("failure_category")?.trim() || undefined;
+  const hideEmberTests = searchParams.get(HIDE_EMBER_TESTS_PARAM) === "true";
   const runTypeGroups = useMemo(
     () => parseRunTypeParam(searchParams.get("run_type")),
     [searchParams],
@@ -247,6 +252,7 @@ function RunHistory() {
     tags: effectiveTagsParam,
     workflowPermanentIds,
     failureCategory,
+    excludeEmberRuns: hideEmberTests,
     enabled: !holdForTaggingFlag,
   });
   const navigate = useNavigate();
@@ -260,6 +266,7 @@ function RunHistory() {
     tags: effectiveTagsParam,
     workflowPermanentIds,
     failureCategory,
+    excludeEmberRuns: hideEmberTests,
     enabled: !holdForTaggingFlag && runs?.length === itemsPerPage,
   });
 
@@ -333,6 +340,7 @@ function RunHistory() {
       textSearch,
       taggingEnabled,
       failureCategory,
+      hideEmberTests,
     ]),
     anchorResetKey: itemsPerPage,
   });
@@ -605,7 +613,8 @@ function RunHistory() {
     tagTerms.length > 0 ||
     !!textSearch ||
     agentFilters.length > 0 ||
-    !!failureCategory;
+    !!failureCategory ||
+    hideEmberTests;
   const showOnboardingEmpty =
     !isFetching &&
     runs?.length === 0 &&
@@ -704,6 +713,28 @@ function RunHistory() {
                   setSearchParams(params, { replace: true });
                 }}
               />
+              <div className="flex items-center gap-2 pl-1">
+                <Switch
+                  id="hide-ember-tests"
+                  checked={hideEmberTests}
+                  onCheckedChange={(checked) => {
+                    const params = new URLSearchParams(searchParams);
+                    if (checked) {
+                      params.set(HIDE_EMBER_TESTS_PARAM, "true");
+                    } else {
+                      params.delete(HIDE_EMBER_TESTS_PARAM);
+                    }
+                    params.set("page", "1");
+                    setSearchParams(params, { replace: true });
+                  }}
+                />
+                <Label
+                  htmlFor="hide-ember-tests"
+                  className="cursor-pointer whitespace-nowrap text-sm font-normal"
+                >
+                  Hide Ember tests
+                </Label>
+              </div>
             </div>
           </div>
           <div className="overflow-hidden rounded-lg border border-border">
