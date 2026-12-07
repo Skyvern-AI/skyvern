@@ -3472,6 +3472,7 @@ class ForgeAgent:
             _realm_document_id,
             _recorded_work_frames,
             downloaded_line,
+            payload_mismatch_note,
             pending_marker,
         )
 
@@ -3826,6 +3827,12 @@ class ForgeAgent:
                 download_dir=workflow_download_directory,
                 browser_context=browser_state.browser_context,
                 deadline=time.monotonic() + min(PROVIDER_BASELINE_TIMEOUT_SECONDS, loop_deadline_at - time.monotonic()),
+                # Only the browser state's current context has its source attached to these artifacts.
+                source_for_context=lambda context: (
+                    browser_state.browser_artifacts.get_action_download_source()
+                    if context is browser_state.browser_context
+                    else None
+                ),
             )
             # A file that landed while the provider baseline was awaited predates this block's first action,
             # whether or not the baseline read succeeded; a start URL's own download is this block's.
@@ -3898,7 +3905,9 @@ class ForgeAgent:
                 # name the rename vacated is excluded no longer, so a later download saved under it is still new.
                 return [*outputs, *(name for name in recorded if name.startswith(("s3://", "gs://", "azure://")))]
 
-            def _download_lines(files: list[str], outputs: list[str], sizes: dict[str, int]) -> list[str]:
+            def _download_lines(
+                files: list[str], outputs: list[str], sizes: dict[str, int], notes: dict[str, str]
+            ) -> list[str]:
                 cell_copies = {Path(file).parent.name: Path(file) for file in outputs if is_cell_download_copy(file)}
                 lines = []
                 for file in files:
@@ -3912,6 +3921,7 @@ class ForgeAgent:
                         sizes.get(file),
                         file.startswith(("s3://", "gs://", "azure://")),
                     )
+                    line += notes.get(file, "")
                     if copy is not None:
                         with contextlib.suppress(OSError), copy.open("rb") as payload:
                             shape = _sniff_payload_type(payload.read(4096))
@@ -3963,6 +3973,11 @@ class ForgeAgent:
                         sizes[f] = os.path.getsize(f)
                 return sizes
 
+            def _local_payload_notes() -> dict[str, str]:
+                # Read before finalizing, which can rename a file away from the name its bytes are judged against.
+                assert workflow_download_directory is not None
+                return {f: payload_mismatch_note(f) for f in list_files_in_directory(workflow_download_directory)}
+
             async def _settle_downloads(staged: frozenset[str]) -> str | None:
                 nonlocal download_finalized, download_completion_reason, recorded_files, landed_lines
                 assert workflow_download_directory is not None  # set alongside complete_on_download above
@@ -3976,6 +3991,7 @@ class ForgeAgent:
                     recorded_now: list[str] = []
                     before = [*(download_baseline_files or []), *staged_paths, *recorded_files]
                     sizes = _local_sizes()
+                    notes = _local_payload_notes()
                     later = await self._finalize_downloaded_files_for_task(
                         task,
                         organization_id=organization.organization_id,
@@ -3988,7 +4004,7 @@ class ForgeAgent:
                     )
                     if later:
                         recorded_files = [*recorded_files, *_kept_after_recording(later, recorded_now)]
-                        landed_lines += _download_lines(later, recorded_now, sizes)
+                        landed_lines += _download_lines(later, recorded_now, sizes, notes)
                         download_completion_reason = "\n".join(landed_lines)
                         LOG.info("Task V3 download finalized", task_id=task.task_id, num_new_files=len(later))
                     return download_completion_reason
@@ -4019,6 +4035,7 @@ class ForgeAgent:
                 recorded_now = []
                 before = [*(download_baseline_files or []), *staged_paths]
                 sizes = _local_sizes()
+                notes = _local_payload_notes()
                 new_files = await self._finalize_downloaded_files_for_task(
                     task,
                     organization_id=organization.organization_id,
@@ -4035,7 +4052,7 @@ class ForgeAgent:
                     context.download_completed_task_ids.add(task.task_id)
                 download_finalized = True
                 recorded_files = _kept_after_recording(new_files, recorded_now)
-                landed_lines = _download_lines(new_files, recorded_now, sizes)
+                landed_lines = _download_lines(new_files, recorded_now, sizes, notes)
                 download_completion_reason = "\n".join(landed_lines)
                 LOG.info(
                     "Task V3 download finalized",
@@ -4799,6 +4816,7 @@ class ForgeAgent:
                     browser_state.browser_artifacts.download_binding is DownloadBinding.CELL_SESSION
                 ),
                 download_settle=download_settle,
+                held_download_copies=provider_recovery,
                 unsaved_downloads=unsaved_downloads,
                 native_download_attempt=native_download_attempt,
                 hold_completed_on_landed_file=start_url_download is not None,
@@ -4838,6 +4856,9 @@ class ForgeAgent:
         finally:
             if native_download_attempt is not None:
                 native_download_attempt.end()
+            if provider_recovery is not None:
+                # A cached browser context outlives the block; a copy its finish did not select is discarded here.
+                provider_recovery.close()
             input_dispatch.end_login_pace()
             if context and credential_parameter_key is not None:
                 context.active_credential_parameter_key = prev_active_credential_parameter_key

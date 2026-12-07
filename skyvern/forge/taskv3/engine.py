@@ -103,6 +103,7 @@ from skyvern.forge.taskv3.run_arms import (
 from skyvern.forge.taskv3.tools import (
     BlankWorkingPageGuard,
     DownloadFailureWatch,
+    HeldDownloadCopies,
     PageProvider,
     RequestRecord,
     TotpPlaceholderResolver,
@@ -353,6 +354,7 @@ async def run_task_v3_agent_loop(
     download_baseline: Collection[str] = (),
     uses_cell_downloads: Callable[[], bool] | None = None,
     download_settle: DownloadSettle | None = None,
+    held_download_copies: HeldDownloadCopies | None = None,
     unsaved_downloads: UnsavedDownloads | None = None,
     hold_completed_on_landed_file: bool = False,
     download_tally_before: DownloadTally | None = None,
@@ -522,6 +524,8 @@ async def run_task_v3_agent_loop(
             native_download_attempt=native_download_attempt,
             report_failures=download_settle is not None,
             tally_before=download_tally_before,
+            # Only a block whose finish selects downloads can hold a provider copy for that selection.
+            held_copies=held_download_copies if download_settle is not None else None,
         )
     )
     download_facts = failure_watch.facts if failure_watch is not None and download_settle is not None else None

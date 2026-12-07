@@ -34,7 +34,7 @@ from contextvars import ContextVar
 from datetime import datetime
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Literal, NamedTuple, NoReturn, TypedDict, TypeVar
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Literal, NamedTuple, NoReturn, Protocol, TypedDict, TypeVar
 from urllib.parse import unquote, urlparse
 
 import structlog
@@ -163,10 +163,13 @@ from skyvern.utils.date_values import canonical_iso_date
 from skyvern.webeye.action_deadline import cancellable_driver_call, under_action_deadline
 from skyvern.webeye.actions.handler import ScopedXhrDownloadCapture
 from skyvern.webeye.actions.key_names import normalize_key_chord
+from skyvern.webeye.browser_artifacts import HeldDownloadCopy
 from skyvern.webeye.browser_driver_errors import is_driver_error, is_driver_timeout_error
 from skyvern.webeye.browser_state import BLANK_PAGE_URLS, is_selectable_page_url
 from skyvern.webeye.cdp_download_interceptor import (
     DownloadTally,
+    _sniff_payload_type,
+    _streamed_payload_contradiction_reason,
     begin_replay_candidate_hold,
     download_tally_for_context,
     replay_candidates_for_context,
@@ -27266,6 +27269,43 @@ def downloaded_line(name: str, size: int | None, in_session: bool = False) -> st
     return f"Downloaded: {display}" if size is None else f"Downloaded: {display} ({_human_download_size(size)})"
 
 
+def payload_mismatch_note(path: str | os.PathLike[str], claimed_name: str | None = None) -> str:
+    """A file's detected payload shape when its bytes contradict the type its name (``claimed_name``, else its own)
+    claims; the model judges it."""
+    name = os.path.basename(path) if claimed_name is None else claimed_name
+    try:
+        with open(path, "rb") as payload:
+            if _streamed_payload_contradiction_reason(payload, "", name) is None:
+                return ""
+            payload.seek(0)
+            shape = _sniff_payload_type(payload.read(4096))
+    except OSError:
+        return ""
+    claimed = _DOWNLOAD_NOTICE_SANITIZE_RE.sub("", os.path.splitext(name)[1])[:_DOWNLOAD_FAILURE_URL_MAX]
+    return f" (claimed extension {claimed or 'none'}, detected payload shape {shape})"
+
+
+def held_download_copy_fact(handle: str, copy: HeldDownloadCopy) -> str:
+    display = _DOWNLOAD_NOTICE_SANITIZE_RE.sub("", copy.name)[:_DOWNLOAD_FAILURE_URL_MAX]
+    return (
+        f"Download candidate {handle} held, not saved -- the browser vendor's copy of a download this block's capture "
+        f"missed: {display} ({_human_download_size(copy.size)}){payload_mismatch_note(copy.path, copy.name)}. It is "
+        f"saved only if you list {handle} in finish's accept_download_candidates."
+    )
+
+
+class HeldDownloadCopies(Protocol):
+    """A block's provider copies held for its finish selection, by candidate handle."""
+
+    def open_selection(self) -> None: ...
+
+    def held_copies(self) -> Mapping[str, HeldDownloadCopy]: ...
+
+    def resolve_held_copies(self, accepted: frozenset[str]) -> list[str]: ...
+
+    async def rebind_context(self, browser_context: Any) -> None: ...
+
+
 class DownloadFailureWatch:
     """Records, on a download block, xhr/fetch requests and documents a call started that came back 4xx/5xx or failed,
     and browser downloads the interceptor could not save, into `facts` for the next tool result to report. With
@@ -27279,12 +27319,17 @@ class DownloadFailureWatch:
         native_download_attempt: NativeDownloadAttempt | None = None,
         report_failures: bool = True,
         tally_before: DownloadTally | None = None,
+        held_copies: HeldDownloadCopies | None = None,
     ) -> None:
         self._report_failures = report_failures
+        self._held_copies = held_copies
+        self._held_copy_facts: dict[str, str] = {}
+        if held_copies is not None:
+            held_copies.open_selection()
         self.facts = DownloadFailureFacts(
             refresh=self._read_tally,
-            held_candidates=lambda: replay_candidates_for_context(self._context),
-            resolve_candidates=lambda accepted: resolve_replay_candidates_for_context(self._context, accepted),
+            held_candidates=lambda: {**replay_candidates_for_context(self._context), **self._held_copy_lines()},
+            resolve_candidates=self._resolve_candidates,
             attach=self.attach,
         )
         self._native_download_attempt = native_download_attempt
@@ -27429,8 +27474,25 @@ class DownloadFailureWatch:
                     f"Browser download not saved ({_DOWNLOAD_NOTICE_SANITIZE_RE.sub('', reason)[:80]}): {unsaved}",
                     repeat=True,
                 )
-        for fact in replay_candidates_for_context(self._context).values():
+        for fact in [*replay_candidates_for_context(self._context).values(), *self._held_copy_lines().values()]:
             self.facts.add(fact, repeat=False)
+
+    def _held_copy_lines(self) -> dict[str, str]:
+        if self._held_copies is None:
+            return {}
+        held = self._held_copies.held_copies()
+        # Each line is composed once, so a fact the model was shown stays identical when the finish checks it.
+        self._held_copy_facts = {
+            handle: self._held_copy_facts.get(handle) or held_download_copy_fact(handle, copy)
+            for handle, copy in held.items()
+        }
+        return dict(self._held_copy_facts)
+
+    def _resolve_candidates(self, accepted: frozenset[str]) -> list[str]:
+        saved = resolve_replay_candidates_for_context(self._context, accepted)
+        if self._held_copies is not None:
+            saved += self._held_copies.resolve_held_copies(accepted)
+        return saved
 
     async def begin(self) -> int:
         try:
@@ -27438,6 +27500,9 @@ class DownloadFailureWatch:
             context = working_page.context
             if hasattr(context, "on") and hasattr(context, "remove_listener"):
                 if context is not self._context:
+                    if self._context is not None and self._held_copies is not None:
+                        # A read begun in the replaced browser context is not this context's to hold or publish.
+                        await self._held_copies.rebind_context(context)
                     self.close()
                     self._context = context
                     # Inside a run's scope the scope ends this hold, after the task's cleanup rather than at close().
@@ -28058,7 +28123,9 @@ def _apply_download_signal(
             except OSError:
                 size = 0
             display = _DOWNLOAD_NOTICE_SANITIZE_RE.sub("", page_names.get(name, name))[:_DOWNLOAD_FAILURE_URL_MAX]
-            new_lines.append(downloaded_line(display, size))
+            new_lines.append(
+                downloaded_line(display, size) + payload_mismatch_note(os.path.join(downloads_dir or "", name))
+            )
             block_files.append(f"{display}, {_human_download_size(size)}")
             landed_files.append(os.path.join(downloads_dir or "", name))
         for uri in session_files:

@@ -5874,7 +5874,7 @@ class ActionHandler:
             )
             try:
                 action_download_observation = await provider_source.begin_observation(
-                    deadline=time.monotonic() + baseline_budget_seconds
+                    deadline=time.monotonic() + baseline_budget_seconds, destination_dir=download_dir
                 )
             except asyncio.CancelledError:
                 raise
