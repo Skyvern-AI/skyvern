@@ -3374,6 +3374,11 @@ class AgentFunction:
         """
         return default_timeout
 
+    async def recaptcha_challenge_solver_active(self, page: Page | RecordingPage) -> bool:
+        """Whether a deployment solver is working reCAPTCHA image challenges on this page, so the direct ladder waits
+        for a challenge its click opened instead of resetting it. OSS has no such solver."""
+        return False
+
     async def is_captcha_solver_completion_confirmed(self, page: Page | RecordingPage, default_result: bool) -> bool:
         """Confirm a direct-ladder arm's own success verdict against a deployment's completion truth; OSS
         returns it unchanged. A vendor override narrows it (a token seeded while the challenge is still open
