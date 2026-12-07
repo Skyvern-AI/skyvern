@@ -15,7 +15,7 @@ from skyvern.forge.sdk.integrations.catalog import all_integration_entries, entr
 from skyvern.forge.sdk.schemas.ember_turn_outcome import ConnectedAccountChoice
 from skyvern.forge.sdk.schemas.google_oauth import STATE_ACTIVE, GoogleOAuthCredentialBase
 from skyvern.forge.sdk.schemas.microsoft_oauth import MicrosoftOAuthCredentialBase
-from skyvern.forge.sdk.services import google_oauth_service, microsoft_oauth_service
+from skyvern.forge.sdk.services import google_drive_service, google_oauth_service, microsoft_oauth_service
 from skyvern.schemas.workflows import (
     BLOCK_YAML_SUBCLASSES,
     CONNECTED_ACCOUNT_ACTS_MARK,
@@ -33,11 +33,20 @@ ConnectionProvider = Literal["google", "microsoft", "nango"]
 _LISTED_NANGO_BLOCK_TYPES = frozenset({BlockType.SEND_EMAIL, BlockType.EMAIL_INBOX})
 
 
+_Condition = dict[str, tuple[Any, Any]]
+
+
 @dataclass(frozen=True)
 class _MarkedField:
     name: str
-    condition: dict[str, tuple[Any, Any]]
-    acts: bool
+    condition: _Condition
+    # True: every use acts. A condition: the block also uses the field, to act, wherever that condition holds.
+    acts: bool | _Condition
+
+    def used(self, met: Callable[[_Condition], bool], *, acting_only: bool) -> bool:
+        if isinstance(self.acts, dict):
+            return met(self.acts) or (not acting_only and met(self.condition))
+        return (self.acts or not acting_only) and met(self.condition)
 
 
 def _matches_condition(actual: Any, expected: Any) -> bool:
@@ -55,12 +64,17 @@ def _marked_fields(model: type[BaseModel]) -> tuple[_MarkedField, ...]:
         block_type = model.model_fields["block_type"].default
         if condition.get("credential_source") == "nango" and block_type not in _LISTED_NANGO_BLOCK_TYPES:
             continue
-        defaults = {key: model.model_fields[key].default for key in condition if key in model.model_fields}
+
+        def with_defaults(raw: dict[str, Any]) -> _Condition:
+            return {
+                key: (value, model.model_fields[key].default if key in model.model_fields else None)
+                for key, value in raw.items()
+            }
+
+        acts = extra.get(CONNECTED_ACCOUNT_ACTS_MARK)
         marked.append(
             _MarkedField(
-                name,
-                {key: (value, defaults.get(key)) for key, value in condition.items()},
-                extra.get(CONNECTED_ACCOUNT_ACTS_MARK) is True,
+                name, with_defaults(condition), with_defaults(acts) if isinstance(acts, dict) else acts is True
             )
         )
     return tuple(marked)
@@ -80,14 +94,11 @@ def settable_connected_account_fields(
 ) -> tuple[str, ...]:
     """The marked fields of `model` the block can read when a caller sets only the `settable` fields: each mark's
     condition is met by a settable field or by its default. With `acting_only`, only those marked as acting."""
-    return tuple(
-        field.name
-        for field in _marked_fields(model)
-        if (field.acts or not acting_only)
-        and all(
-            key in settable or _matches_condition(default, value) for key, (value, default) in field.condition.items()
-        )
-    )
+
+    def met(condition: _Condition) -> bool:
+        return all(key in settable or _matches_condition(default, value) for key, (value, default) in condition.items())
+
+    return tuple(field.name for field in _marked_fields(model) if field.used(met, acting_only=acting_only))
 
 
 def _integration_action_acts(block: Mapping[str, Any]) -> bool:
@@ -104,11 +115,14 @@ def connected_account_fields(block: Mapping[str, Any], *, acting_only: bool = Fa
     """The marked fields this block reads, given the sibling values each mark's condition names. With
     `acting_only`, only those acting on the outside world: the schema's mark, or an integration action's `acts`."""
     acts = block.get("block_type") == BlockType.INTEGRATION_ACTION.value and _integration_action_acts(block)
+
+    def met(condition: _Condition) -> bool:
+        return all(_matches_condition(block.get(key, default), value) for key, (value, default) in condition.items())
+
     return tuple(
         field.name
         for field in _connected_account_fields().get(str(block.get("block_type")), ())
-        if (field.acts or acts or not acting_only)
-        and all(_matches_condition(block.get(key, default), value) for key, (value, default) in field.condition.items())
+        if field.used(met, acting_only=acting_only and not acts)
     )
 
 
@@ -132,8 +146,27 @@ def as_run_block(block: Mapping[str, Any]) -> Mapping[str, Any]:
     return view
 
 
+def _download_reads_no_drive_file(block: Mapping[str, Any]) -> bool:
+    """A File Download reads its account only for a `url` the run's own Drive parser accepts. A templated `url` is
+    undecided until the run, so it still counts as a read."""
+    if block.get("block_type") != BlockType.FILE_DOWNLOAD.value:
+        return False
+    url = block.get("url")
+    if not isinstance(url, str) or not url.strip():
+        return True
+    # Every Jinja marker the run renders ({{ }}, {% %}, {# #}) opens with a brace.
+    if "{" in url:
+        return False
+    try:
+        google_drive_service.extract_file_reference(url)
+    except ValueError:
+        return True
+    return False
+
+
 def block_connection_refs(block: Mapping[str, Any], *, acting_only: bool = False) -> list[str]:
     """The values of the block fields the block schema marks as connected-account ids, as written."""
+    acting_only = acting_only or _download_reads_no_drive_file(block)
     return [
         value.strip()
         for field in connected_account_fields(block, acting_only=acting_only)
@@ -149,6 +182,8 @@ class OrgConnection:
     email_address: str | None
     state: str
     scopes_granted: tuple[str, ...]
+    # A Google sign-in account that belongs to one person and is not shared with the organization.
+    personal: bool = False
 
     @property
     def active(self) -> bool:
@@ -185,6 +220,9 @@ def _connection(
         email_address=row.email_address,
         state=row.state,
         scopes_granted=tuple(row.scopes_granted),
+        personal=isinstance(row, GoogleOAuthCredentialBase)
+        and not row.is_shared
+        and row.initiating_user_id is not None,
     )
 
 

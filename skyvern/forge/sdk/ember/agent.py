@@ -4919,6 +4919,7 @@ def _build_ember_input_guardrails(
                 selected_connected_account_from_pending_proposal=(
                     policy_inputs.selected_connected_account_from_pending_proposal
                 ),
+                saved_workflow=ctx.saved_workflow if isinstance(ctx, EmberContext) else None,
             )
             if isinstance(ctx, EmberContext):
                 _store_request_policy_on_context(

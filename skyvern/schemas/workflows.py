@@ -110,16 +110,20 @@ def _has_jinja_syntax(value: str) -> bool:
 # under which the block reads it; with none, the field is always read.
 CONNECTED_ACCOUNT_SCHEMA_MARK = "x-skyvern-connected-account"
 CONNECTED_ACCOUNT_CONDITION_MARK = "x-skyvern-connected-account-when"
-# Marks a connected-account field the block uses to act on the outside world (send, upload), not only to read.
+# Marks a connected-account field the block uses to act on the outside world (send, upload), not only to read. True
+# when every use acts; a condition of its own when the block acts only under those sibling values, a use on top of
+# the read condition.
 CONNECTED_ACCOUNT_ACTS_MARK = "x-skyvern-connected-account-acts"
 
 
-def _connected_account_field(*, acts: bool = False, **condition: str | tuple[str, ...]) -> dict[str, Any]:
+def _connected_account_field(
+    *, acts: bool | dict[str, str] = False, **condition: str | tuple[str | None, ...]
+) -> dict[str, Any]:
     extra: dict[str, Any] = {CONNECTED_ACCOUNT_SCHEMA_MARK: True}
     if condition:
         extra[CONNECTED_ACCOUNT_CONDITION_MARK] = condition
     if acts:
-        extra[CONNECTED_ACCOUNT_ACTS_MARK] = True
+        extra[CONNECTED_ACCOUNT_ACTS_MARK] = acts
     return extra
 
 
@@ -1775,7 +1779,17 @@ class FileDownloadBlockYAML(BlockYAML):
     azure_blob_container_name: str | None = None
     google_credential_id: str | None = Field(
         default=None,
-        json_schema_extra=_connected_account_field(acts=True, download_target=FileDownloadTarget.GOOGLE_DRIVE.value),
+        # A Drive target uploads with this account. Any other target except website only reads a Drive source URL
+        # through it, and an SFTP source skips that read.
+        json_schema_extra=_connected_account_field(
+            acts={"download_target": FileDownloadTarget.GOOGLE_DRIVE.value},
+            download_target=tuple(
+                target.value
+                for target in FileDownloadTarget
+                if target not in (FileDownloadTarget.WEBSITE, FileDownloadTarget.GOOGLE_DRIVE)
+            ),
+            sftp_source_path=(None, ""),
+        ),
     )
     google_drive_folder_id: str | None = None
     sftp_host: str | None = None

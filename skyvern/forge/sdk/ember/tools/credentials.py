@@ -923,6 +923,10 @@ async def run_credential_gate(
     acting_refs = workflow_connection_refs(
         parsed, selected_labels=executing_labels, run_parameters=parameters, acting_only=True
     ) + (agent_refs if agent_acts else [])
+    if policy is not None:
+        # A saved binding the policy withheld needs a pick or a citation even where the block only reads.
+        withheld = set(policy.persisted_workflow_connection_ids) - set(policy.run_approved_connection_ids)
+        acting_refs += [ref for ref in executing_refs if ref in withheld]
     admitted = await admitted_connection_ids(
         executing_refs,
         tool_activity=ctx.tool_activity,
