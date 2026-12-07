@@ -148,7 +148,7 @@ def build_recovery_capture_tools(publisher: RecoveryCapturePublisher, page_provi
 
     described = " or ".join(capture_format.upper() for capture_format in formats)
     extent = (
-        "the whole current page, including the parts scrolled out of view"
+        "the whole scrollable current page (a panel that scrolls on its own shows only its visible part)"
         if publisher.full_page
         else "the visible part of the current page"
     )
