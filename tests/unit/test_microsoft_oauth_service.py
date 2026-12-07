@@ -116,12 +116,14 @@ def test_pkce_challenge_derivation(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_scopes_for_profile(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        microsoft_oauth_service.SettingsManager.get_settings(), "WORKFLOW_INTEGRATION_UPDATES_ENABLED", False
-    )
+    monkeypatch.setattr(SettingsManager.get_settings(), "WORKFLOW_INTEGRATION_UPDATES_ENABLED", True)
     assert microsoft_oauth_service.scopes_for_profile(None) == list(microsoft_oauth_service.OUTLOOK_MAIL_SCOPES)
     assert microsoft_oauth_service.scopes_for_profile("outlook_mail") == list(
         microsoft_oauth_service.OUTLOOK_MAIL_SCOPES
+    )
+    assert "Mail.Send" not in microsoft_oauth_service.scopes_for_profile("outlook_mail")
+    assert microsoft_oauth_service.has_required_scopes(
+        microsoft_oauth_service.scopes_for_profile("outlook_mail_send"), ["Mail.Read", "Mail.Send"]
     )
     assert microsoft_oauth_service.scopes_for_profile("powerbi_dataset_read") == list(
         microsoft_oauth_service.POWERBI_DATASET_READ_SCOPES
@@ -132,11 +134,6 @@ def test_scopes_for_profile(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     with pytest.raises(microsoft_oauth_service.UnsupportedScopeProfileError):
         microsoft_oauth_service.scopes_for_profile("calendar")
-    monkeypatch.setattr(
-        microsoft_oauth_service.SettingsManager.get_settings(), "WORKFLOW_INTEGRATION_UPDATES_ENABLED", True
-    )
-    assert "Mail.Send" in microsoft_oauth_service.scopes_for_profile("outlook_mail")
-    assert "Mail.Send" not in microsoft_oauth_service.scopes_for_profile("powerbi_dataset_read")
 
 
 def test_has_required_scopes_matches_trailing_segments() -> None:

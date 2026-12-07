@@ -848,6 +848,49 @@ async def test_request_connection_builds_one_card_from_the_list_entry_without_to
     serialized = json.dumps(result)
     for name in TOKEN_FIELD_NAMES:
         assert f'"{name}"' not in serialized
+    if integration_id == "outlook" and connection_id is None:
+        # A read-only account cannot serve a send step, so its card asks for send access, and a later Outlook call in
+        # the turn keeps that access.
+        monkeypatch.setattr(SettingsManager.get_settings(), "WORKFLOW_INTEGRATION_UPDATES_ENABLED", True)
+        mail_read = {"scopes_requested": ["Mail.Read"], "scopes_granted": ["Mail.Read"]}
+        org.microsoft = [
+            *org.microsoft,
+            _microsoft(id="msoac_ownerless", **mail_read),
+            _microsoft(id="msoac_colleague", **mail_read),
+        ]
+        everyone = [("msoac_1", "active"), ("msoac_ownerless", "active"), ("msoac_colleague", "active")]
+
+        def listed(result: dict[str, Any]) -> list[tuple[str, str]]:
+            return [(account["connection_id"], account["state"]) for account in result["data"]["accounts"]]
+
+        # Without an owner lookup (self-hosted), a send card lists every account, as its route does.
+        self_hosted = await _request_connection(
+            "outlook", None, make_ember_ctx(organization_id=ORGANIZATION_ID), "send_email"
+        )
+        assert listed(self_hosted) == everyone
+        monkeypatch.setattr(
+            app.AGENT_FUNCTION,
+            "outlook_send_visible_owners",
+            AsyncMock(return_value={"msoac_1": True, "msoac_ownerless": False}),
+        )
+        send_ctx = make_ember_ctx(organization_id=ORGANIZATION_ID)
+        send = await _request_connection("outlook", None, send_ctx, "send_email")
+        send_card = send_ctx.connection_cards[0]
+        assert send_card["scopeProfile"] == "outlook_mail_send"
+        assert send["data"]["required_scopes"] == ["Mail.Read", "Mail.Send"]
+        assert send_card["requiredScopes"] == ["Mail.Read", "Mail.Send"]
+        # The send card lists only the user's own accounts and an ownerless one as error; the result says the same.
+        own = [("msoac_1", "active"), ("msoac_ownerless", "error")]
+        assert listed(send) == own
+        for later_action_id in (None, "read_inbox"):
+            later = await _request_connection("outlook", None, send_ctx, later_action_id)
+            assert later["data"]["required_scopes"] == ["Mail.Read", "Mail.Send"]
+            assert send_ctx.connection_cards == [send_card]
+            assert listed(later) == own
+            read = await _request_connection(
+                "outlook", None, make_ember_ctx(organization_id=ORGANIZATION_ID), later_action_id
+            )
+            assert listed(read) == everyone
     if action_id:
         with monkeypatch.context() as native_organize:
             native_organize.setattr(app.AGENT_FUNCTION, "google_gmail_organize_available", AsyncMock(return_value=True))

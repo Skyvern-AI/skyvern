@@ -199,6 +199,16 @@ async def test_reauthorization_promotes_existing_connection_in_place_and_replace
     payload = await repo.load_active_ciphertext("o_test", "msoac_empty_owner")
     assert payload is not None and payload.initiating_user_id == "user-1"
 
+    await _seed_active_connection(
+        repo, "msoac_sender", scopes=["Mail.Read", "Mail.Send", "User.Read", "offline_access", "openid", "profile"]
+    )
+    read_only_reconnect = await repo.begin_reauthorization(
+        **{**common, "credential_id": "msoac_sender"},
+        consent_nonce="nonce-sender",
+        consent_code_verifier="verifier-sender",
+    )
+    assert read_only_reconnect is not None and "Mail.Send" in read_only_reconnect.scopes_requested
+
 
 @pytest.mark.asyncio
 async def test_powerbi_reauthorization_keeps_the_connection_readable_when_email_was_granted(
