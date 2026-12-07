@@ -604,6 +604,20 @@ class GoogleOAuthRepository(BaseRepository):
             rows = (await session.execute(stmt)).scalars().all()
             return [GoogleOAuthCredentialBase.model_validate(r, from_attributes=True) for r in rows]
 
+    @db_operation("list_hidden_for_org")
+    async def list_hidden_for_org(
+        self, organization_id: str, *, access: GoogleCredentialAccess
+    ) -> list[GoogleOAuthCredentialBase]:
+        async with self.Session() as session:
+            stmt = select(GoogleOAuthCredentialModel).where(
+                GoogleOAuthCredentialModel.organization_id == organization_id,
+                GoogleOAuthCredentialModel.state.in_([STATE_ACTIVE, STATE_ERROR]),
+                # A row with no owner makes the filter NULL, and NOT NULL would drop it.
+                self._access_filter(organization_id, access, "list").is_not(True),
+            )
+            rows = (await session.execute(stmt)).scalars().all()
+            return [GoogleOAuthCredentialBase.model_validate(r, from_attributes=True) for r in rows]
+
     @db_operation("load_active_ciphertext")
     async def load_active_ciphertext(
         self,

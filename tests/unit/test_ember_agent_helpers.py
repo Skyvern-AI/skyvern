@@ -2064,6 +2064,7 @@ class TestRequestPolicyInputGuardrail:
             persisted_workflow_yaml=None,
             selected_connected_account_id="goac_selected",
             selected_connected_account_from_pending_proposal=False,
+            saved_workflow=None,
         )
 
     @pytest.mark.asyncio

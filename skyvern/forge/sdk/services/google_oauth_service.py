@@ -1494,7 +1494,6 @@ async def describe_credential_failure(organization_id: str, reference: str) -> s
     except Exception:
         LOG.warning("Failed to list Google connections while describing a credential failure", exc_info=True)
         return reconnect
-
     reference = reference.strip()
     if any(credential.id == reference for credential in credentials):
         return reconnect
@@ -1506,6 +1505,20 @@ async def describe_credential_failure(organization_id: str, reference: str) -> s
         return (
             f"credential_id '{reference}' matches {len(matches)} connected Google accounts. "
             "Rename them on the Integrations page, or pick the account in the block editor."
+        )
+    hidden: list[GoogleOAuthCredentialBase] = []
+    try:
+        access = await app.AGENT_FUNCTION.google_credential_access(organization_id, "list")
+        if access is not None:
+            hidden = await app.DATABASE.google_oauth.list_hidden_for_org(organization_id, access=access)
+    except Exception:
+        LOG.warning("Failed to list hidden Google connections while describing a credential failure", exc_info=True)
+    if hidden and (not credentials or resolve_connection_reference(hidden, reference).matches):
+        return (
+            f"credential_id '{reference}' can't be used by this run: a Google account that isn't shared can be used "
+            "only in runs started by the person who connected it, on a version of the workflow that person saved. "
+            "If you connected it, open and save the workflow, then run it again. Otherwise ask that person to run "
+            "it, or connect your own Google account on the Integrations page and select it in this step."
         )
     if not credentials:
         return (

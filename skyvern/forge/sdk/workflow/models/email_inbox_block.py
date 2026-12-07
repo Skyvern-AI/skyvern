@@ -552,14 +552,12 @@ class EmailInboxBlock(Block):
                         required_scopes=list(google_oauth_service.GOOGLE_GMAIL_SCOPES),
                     )
                     access_token = creds.token if creds else None
-                    reconnect_label = "Gmail"
                 else:
                     access_token = await app.AGENT_FUNCTION.get_microsoft_credentials(
                         organization_id=effective_org_id,
                         credential_id=self.credential_id,
                         required_scopes=["Mail.Read"],
                     )
-                    reconnect_label = "Outlook"
                 if not access_token and self.email_client == "gmail" and is_connected_gmail_id(self.credential_id):
                     return await self._failure(
                         failure_reason=CONNECTED_ACCOUNT_IN_CREDENTIAL_ID_REASON,
@@ -568,7 +566,11 @@ class EmailInboxBlock(Block):
                     )
                 if not access_token:
                     return await self._failure(
-                        failure_reason=f"Reconnect the {reconnect_label} account: no valid access token",
+                        failure_reason=(
+                            await google_oauth_service.describe_credential_failure(effective_org_id, self.credential_id)
+                            if self.email_client == "gmail"
+                            else "Reconnect the Outlook account: no valid access token"
+                        ),
                         workflow_run_block_id=workflow_run_block_id,
                         organization_id=organization_id,
                     )

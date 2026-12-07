@@ -165,7 +165,7 @@ async def test_a_connected_gmail_id_in_credential_id_names_the_field_that_can_us
 
     assert "credential_source to nango" in (misplaced.failure_reason or "")
     assert "connection_id" in (misplaced.failure_reason or "")
-    assert "Reconnect the Gmail account" in (unknown.failure_reason or "")
+    assert "'goac_gone'" in (unknown.failure_reason or "") and "Google account" in (unknown.failure_reason or "")
 
     accessed: list[str] = []
 
