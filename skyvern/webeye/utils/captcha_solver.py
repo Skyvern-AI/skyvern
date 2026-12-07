@@ -95,11 +95,12 @@ _UNREAD_PHRASES = {
     "ladder": "the solve stopped at its time limit",
 }
 _TOKEN_NOT_REQUESTED = "recaptcha_service:skipped"
-# An extension check that found nothing or failed, a token route that sent no request, or a click refused before it
-# reached the page is no evidence a solver acted on a challenge.
+# An extension check that found nothing, found nothing on screen to act on or failed, a token route that sent no
+# request, or a click refused before it reached the page is no evidence a solver acted on a challenge.
 _NO_OP_ATTEMPTS = frozenset(
     {
         "extension:found_none",
+        "extension:no_target",
         "extension:raised",
         _TOKEN_NOT_REQUESTED,
         "dom_checkbox:not_sent",
@@ -175,8 +176,12 @@ class ChallengeOutcome:
                 f"Handed the challenge page to the {self.handler_vendor} handler; afterwards the page "
                 f"{_VENDOR_PAGE_AFTER.get(state, state)}."
             )
-        # A deployment's extension can click a checkbox itself, so only one that found nothing rules a click out.
-        extension_may_have_clicked = any(arm == "extension" and result != "found_none" for arm, _sep, result in ladder)
+        # A deployment's extension can click a checkbox itself, so only one that found nothing, or nothing on screen,
+        # rules a click out.
+        extension_may_have_clicked = any(
+            arm == "extension" and result not in ("found_none", "no_target", "no_target_spent")
+            for arm, _sep, result in ladder
+        )
         if ladder and not {"dom_checkbox", "recaptcha_anchor_frame"} & ladder_arms and not extension_may_have_clicked:
             sentences.append("No checkbox was clicked.")
         for arm, _sep, result in ladder:
@@ -185,6 +190,11 @@ class ChallengeOutcome:
                 sentences.append(f"The solver extension checked{looked_for} and found none.")
             elif arm == "extension" and result == "not_solved":
                 sentences.append("The solver extension found a challenge and did not solve it.")
+            elif arm == "extension" and result in ("no_target", "no_target_spent"):
+                sentences.append(
+                    f"The solver extension found a {self.extension_label or 'challenge'} frame but no checkbox or "
+                    "widget on screen to act on."
+                )
             else:
                 # A route cut off or raising may have stopped before it sent anything.
                 finished = result in ("not_solved", "unconfirmed") or result.endswith("_after_click")
@@ -800,9 +810,14 @@ async def solve_challenge(
     probe_child_frames: bool = False,
     click: ChallengeClick | None = None,
     click_handle: ChallengeHandleClick | None = None,
+    report_no_target: bool = False,
+    describe_no_target: bool = False,
 ) -> ChallengeOutcome:
     """Solve a detected challenge inside one captcha-solver lifecycle scope and report what happened. A vendor page
-    goes only to its handler and counts as cleared only when a fresh probe finds neither the vendor nor a widget."""
+    goes only to its handler and counts as cleared only when a fresh probe finds neither the vendor nor a widget.
+    ``report_no_target`` records an extension check that found a challenge with nothing on screen to act on as
+    ``extension:no_target``, which is not an act, instead of ``extension:not_solved``; ``describe_no_target`` records it
+    as ``extension:no_target_spent``, an act that still says nothing was on screen."""
     async with app.AGENT_FUNCTION.captcha_solver_lifecycle_scope(page):
         start = time.monotonic()
         log = _SolveLog()
@@ -850,6 +865,8 @@ async def solve_challenge(
                     probe_child_frames=probe_child_frames,
                     click=click or _click_directly,
                     click_handle=click_handle or _click_directly,
+                    report_no_target=report_no_target,
+                    describe_no_target=describe_no_target,
                 )
         except TimeoutError:
             LOG.info("CAPTCHA ladder stopped at its budget", arm="ladder")
@@ -943,6 +960,8 @@ async def _solve_challenge_ladder_impl(
     probe_child_frames: bool = False,
     click: ChallengeClick = _click_directly,
     click_handle: ChallengeHandleClick = _click_directly,
+    report_no_target: bool = False,
+    describe_no_target: bool = False,
 ) -> tuple[ChallengeArm, RecaptchaTarget | None] | None:
     """The arm that solved a detected widget and, for the anchor arm, the variant of the widget it clicked; None when
     the cheap probes find none and no solver is called. Raises CaptchaChallengeUnsolvedError when no arm, each
@@ -1168,7 +1187,19 @@ async def _solve_challenge_ladder_impl(
                 log.miss("arm_probe")
             else:
                 log.extension_label = check.label
-                log.end("not_solved" if check.found else "found_none")
+                result = "not_solved" if check.found else "found_none"
+                if check.found and check.target_on_screen is False:
+                    LOG.info(
+                        "CAPTCHA extension found a challenge with nothing on screen to act on",
+                        arm="extension",
+                        label=check.label,
+                        reported=report_no_target,
+                    )
+                    if report_no_target:
+                        result = "no_target"
+                    elif describe_no_target:
+                        result = "no_target_spent"
+                log.end(result)
         except CaptchaSolveError as exc:
             # A deployment's extension raises this when a challenge it found outlived its wait.
             log.end("timed_out")

@@ -9,6 +9,7 @@ from collections.abc import Iterable, Mapping
 from typing import Any, TypeGuard, overload
 
 import structlog
+from pydantic import BaseModel
 
 LOG = structlog.get_logger()
 
@@ -45,6 +46,23 @@ _TRUNCATION_MARKER_RESERVE_BYTES = 512
 
 TRUNCATION_MARKER_KEY = "_truncated"
 TRUNCATION_REASON = "exceeded_max_run_response_value_size"
+MCP_TRUNCATION_REASON = "exceeded_mcp_response_size_limit"
+
+
+def contains_mcp_truncation_marker(value: object) -> bool:
+    """Whether ``value`` holds a marker an MCP tool left where it cut a value to fit its response."""
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, dict):
+            if item.get("truncated") is True and item.get("reason") == MCP_TRUNCATION_REASON:
+                return True
+            stack.extend(item.values())
+        elif isinstance(item, BaseModel):
+            stack.extend(vars(item).values())
+        elif isinstance(item, list):
+            stack.extend(item)
+    return False
 
 
 def _truncation_marker(

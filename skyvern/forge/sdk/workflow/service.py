@@ -391,6 +391,7 @@ from skyvern.forge.sdk.workflow.response_value_caps import (
     capped_loop_values,
     capped_text_list,
     collect_extracted_information,
+    contains_mcp_truncation_marker,
     truncate_oversized_response_text,
     truncate_oversized_response_value,
 )
@@ -2003,6 +2004,15 @@ def _agent_step_count(workflow_definition: WorkflowDefinition | None) -> int:
     if workflow_definition is None:
         return 0
     return sum(block.block_type == BlockType.AGENT_STEP for block in get_all_blocks(workflow_definition.blocks))
+
+
+def _reject_mcp_truncation_markers(workflow_definition: WorkflowDefinition) -> None:
+    if contains_mcp_truncation_marker(workflow_definition):
+        raise InvalidWorkflowDefinition(
+            "The workflow definition contains truncation markers from a size-limited MCP response, so saving it "
+            "would replace the cut values. Fetch the full definition with GET /v1/workflows/{workflow_permanent_id} "
+            "and edit that instead."
+        )
 
 
 def _validate_integration_action_secret_inputs(workflow_definition: WorkflowDefinition) -> None:
@@ -13574,6 +13584,7 @@ class WorkflowService:
         encrypt_secrets: bool = True,
         requested_by: str | None | object = _UNSET,
     ) -> Workflow:
+        _reject_mcp_truncation_markers(workflow_definition)
         await self._validate_aws_secret_parameters(workflow_definition.parameters, organization_id)
         pinned_v1_blocks = self._pinned_v1_blocks_to_check(workflow_definition)
         try:
@@ -14283,6 +14294,7 @@ class WorkflowService:
         prior_definition: WorkflowDefinition | None = None,
     ) -> Workflow:
         if workflow_definition is not None:
+            _reject_mcp_truncation_markers(workflow_definition)
             await self._validate_aws_secret_parameters(workflow_definition.parameters, organization_id)
         pinned_v1_blocks = self._pinned_v1_blocks_to_check(workflow_definition)
         overwritten_workflow = (
