@@ -124,6 +124,8 @@ _NON_SITE_FAILURE_PREFIXES = (
 # Wording only our own LLM failure paths produce: every LLMProviderError message names "LLMProvider" whatever the
 # cause class, and the max-steps summary says "LLM service errors".
 _LLM_ORIGIN_TEXT_MARKERS = ("llm rate limit", "llmprovider", "ratelimiterror", "llm service error")
+# The computer use agent's ending when a model request failed opens with this, whatever the status.
+_LLM_PROVIDER_FAILURE_MARKER = "the model provider "
 
 
 def _non_agent_block_type(reason: str) -> tuple[str | None, str]:
@@ -259,7 +261,8 @@ def classify_from_failure_reason(
         _antibot_keywords.append("access denied")
 
     _is_llm_exception = any(kw in exc_name for kw in ["LLM", "APIError", "RateLimit"])
-    _has_llm_origin_text = any(marker in reason for marker in _LLM_ORIGIN_TEXT_MARKERS)
+    _is_provider_failure = _LLM_PROVIDER_FAILURE_MARKER in reason
+    _has_llm_origin_text = _is_provider_failure or any(marker in reason for marker in _LLM_ORIGIN_TEXT_MARKERS)
     _is_llm_origin = _is_llm_exception or _has_llm_origin_text
     _is_non_site = _is_non_site_failure(reason)
     _has_throttle_wording = bool(_SITE_THROTTLE_RE.search(reason))
@@ -505,7 +508,7 @@ def classify_from_failure_reason(
 
     # LLM error
     # Free text says "rate limit" about a site's page as well, so it counts only with LLM-origin wording.
-    if _is_llm_exception or ("rate limit" in reason and _has_llm_origin_text):
+    if _is_llm_exception or _is_provider_failure or ("rate limit" in reason and _has_llm_origin_text):
         categories.append(
             {
                 "category": FailureCategory.LLM_ERROR.value,

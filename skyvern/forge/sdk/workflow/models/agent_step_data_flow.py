@@ -3,22 +3,43 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Collection
+from collections.abc import Collection, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, replace
+from email.utils import getaddresses
+from typing import TYPE_CHECKING, Any
+from urllib.parse import parse_qsl, urlsplit
 
 import structlog
+from yarl import URL
 
 from skyvern.forge.sdk.agents.skills import READ_SKILL_RESOURCE_TOOL_NAME
+from skyvern.forge.sdk.api.email import normalize_recipients
+from skyvern.forge.sdk.db.id import is_uploaded_file_id
+from skyvern.forge.sdk.ember.input_references import block_read_keys
+from skyvern.forge.sdk.integrations.catalog import SKYVERN_INTEGRATIONS, entry_action
 from skyvern.forge.sdk.workflow.models.agent_step_tools import (
     CATALOG_ACTION_TOOLS,
     DEDICATED_BLOCK_TOOLS,
     RUN_BLOCK_TYPES,
     RUN_TOOL_DESCRIPTIONS,
+    AgentStepToolOption,
+    action_block_type,
+    tool_options,
 )
+from skyvern.schemas.agent_step_tool_names import BROWSER_TOOL_NAMES, catalog_tool_name
+from skyvern.schemas.google_sheets import extract_spreadsheet_id
+from skyvern.schemas.workflows import AgentStepApprovedDestinations, BlockType
+from skyvern.utils.secret_redaction import SENSITIVE_HEADER_NAMES, SENSITIVE_QUERY_PARAM_NAMES
+
+if TYPE_CHECKING:
+    from skyvern.forge.sdk.workflow.models.block import Block
 
 LOG = structlog.get_logger()
 
 DATA_FLOW_FLAG = "AGENT_STEP_DATA_FLOW_RULE"
+# Shows the approvals, the opt-in and the warning in the editor, so logging can be on where the editor is unchanged.
+DATA_FLOW_EDITOR_FLAG = "AGENT_STEP_DATA_FLOW_EDITOR"
 PROMPT = "prompt"
 # Template names that hold earlier blocks' outputs, besides each block's own label and output key.
 OUTPUT_NAMESPACES = frozenset({"workflow_run_outputs", "workflow_run_summary", "current_item", "current_value"})
@@ -52,8 +73,8 @@ _INBOX = DataFlow(
 )
 _FILE_URL = ("file_url",)
 
-# Keyed by the name a step offers the tool under. Not labelled yet: a fetch that sends credentials, a browser that
-# was signed in before the step, and block outputs.
+# Keyed by the name a step offers the tool under. A fetch and a browser tool read private data only on some calls
+# (see _private_source).
 TOOL_DATA_FLOW: dict[str, DataFlow] = {
     "browser_task": DataFlow(
         destinations=("url",), other=("navigation_goal", "data_extraction_goal", "data_schema", "files"), open=True
@@ -158,7 +179,7 @@ TOOL_DATA_FLOW: dict[str, DataFlow] = {
         destinations=("google_drive_folder_id", "connection_id"),
         other=("prompt", "path", "storage_type"),
     ),
-    # Reads private data only when it returns a value (see _reads_private).
+    # Reads private data only when it returns a value (see _private_source).
     "read_run_data": DataFlow(reads_private=True, other=("name", "offset")),
     "page_goto": DataFlow(destinations=("url",)),
     "page_click": DataFlow(other=("prompt",), open=True),
@@ -192,16 +213,315 @@ if _problems := _unclassified():
     )
 
 
-def _reads_private(tool: str, flow: DataFlow, arguments: dict[str, object], own_results: Collection[str]) -> bool:
-    if tool != "read_run_data":
-        return flow.reads_private
-    # Without name it lists names only, and a name of this step's own earlier call pages a result it already has.
-    name = str(arguments.get("name") or "")
-    return bool(name) and name not in own_results and name.removesuffix("_output") not in own_results
+_FETCH_TOOLS = frozenset({"http_request", "file_url_parser", "pdf_fill", "split_pdf"})
+# print_page is here because it saves the signed-in page as a run file. login is private by its label.
+_BROWSER_TOOLS = BROWSER_TOOL_NAMES - {"login"}
+
+
+def _plain_name(name: object) -> str:
+    return str(name).lower().replace("_", "").replace("-", "")
+
+
+# The names the redactor treats as secrets, so the two lists cannot drift, plus signed-URL parameters.
+_CREDENTIAL_HEADERS = frozenset(
+    _plain_name(name) for name in (*SENSITIVE_HEADER_NAMES, "api-key", "x-auth-token", "private-token")
+)
+_CREDENTIAL_QUERY = frozenset(
+    _plain_name(name)
+    for name in (
+        *SENSITIVE_QUERY_PARAM_NAMES,
+        "x-amz-signature",
+        "x-amz-security-token",
+        "x-goog-signature",
+        "sig",
+        "signature",
+        "key",
+    )
+)
+_FILE_WRITING_ARGUMENTS = ("download_attachments", "save_response_as_file", "complete_on_download")
+# The tool whose label a saved block of each type takes. A code block is left out: see label_outputs.
+_BLOCK_TOOLS: dict[BlockType, str] = {
+    **{action_block_type(action): name for name, (_, action) in CATALOG_ACTION_TOOLS.items()},
+    **{
+        block_type: name
+        for name, (block_type, _) in {**DEDICATED_BLOCK_TOOLS, **RUN_BLOCK_TYPES}.items()
+        if block_type != BlockType.CODE
+    },
+    **dict.fromkeys(
+        (
+            BlockType.TaskV2,
+            BlockType.NAVIGATION,
+            BlockType.ACTION,
+            BlockType.EXTRACTION,
+            BlockType.VALIDATION,
+            BlockType.GOTO_URL,
+        ),
+        "browser_task",
+    ),
+    BlockType.PDF_PARSER: "file_url_parser",
+}
+
+
+def _private_source(
+    tool: str,
+    flow: DataFlow,
+    arguments: dict[str, Any],
+    own_results: Collection[str] = (),
+    signed_in: bool = False,
+    private_files: bool = False,
+) -> str | None:
+    """Why this call's result can hold private data, or None."""
+    if tool == "read_run_data":
+        # Without name it lists names only, and a name of this step's own earlier call pages a result it already has.
+        name = str(arguments.get("name") or "")
+        fresh = bool(name) and name not in own_results and name.removesuffix("_output") not in own_results
+        return "run_data" if fresh else None
+    if flow.reads_private:
+        return "label"
+    if tool in _BROWSER_TOOLS:
+        return "signed_in_browser" if signed_in else None
+    if tool not in _FETCH_TOOLS:
+        return None
+    headers = arguments.get("headers")
+    if isinstance(headers, dict) and any(_plain_name(name) in _CREDENTIAL_HEADERS for name in headers):
+        return "credential_header"
+    url = arguments.get("url" if tool == "http_request" else "file_url")
+    if not isinstance(url, str) or not url.strip():
+        return None
+    # Anything but a web URL names a file the run or the owner already holds. A saved block's template is neither.
+    if tool != "http_request" and not url.startswith(("http://", "https://")) and "{{" not in url:
+        return "private_run_file" if private_files else "run_file"
+    with suppress(ValueError):
+        parts = urlsplit(url)
+        if (
+            parts.username
+            or parts.password
+            or any(_plain_name(key) in _CREDENTIAL_QUERY for key, _ in parse_qsl(parts.query))
+        ):
+            return "credential_url"
+    return None
+
+
+def block_reads(
+    blocks: Sequence[Block],
+    parameters: Collection[str],
+    system_prompts: Sequence[str] = (),
+    notes: Mapping[str, str] | None = None,
+) -> tuple[dict[str, dict[str, Any]], dict[str, set[str]]]:
+    """Each block's saved fields, and the parameters, outputs and namespaces it reads.
+
+    The saved definition does not change within a run, and this parses every field of every block, so it is worked
+    out once per run. The workflow system prompts count as read by every block that does not opt out of them.
+    """
+    dumps = {block.label: block.model_dump() for block in blocks}
+    names = {*parameters, *dumps, *(f"{label}_output" for label in dumps), *OUTPUT_NAMESPACES}
+    reads = {
+        block.label: block_read_keys(
+            {
+                **dumps[block.label],
+                "_system_prompts": () if block.ignore_workflow_system_prompt else list(system_prompts),
+                "_notes": (notes or {}).get(block.label),
+            },
+            names,
+        )
+        for block in blocks
+    }
+    return dumps, reads
+
+
+def label_outputs(
+    blocks: Sequence[Block],
+    ran: Collection[str],
+    parameters: Collection[str],
+    tainted_steps: Collection[str],
+    signed_in: bool,
+    dumps: Mapping[str, dict[str, Any]],
+    reads: Mapping[str, Collection[str]],
+) -> tuple[set[str], bool]:
+    """The output names left unlabelled, and whether the run holds a private run file.
+
+    Read from the saved definitions, not from what ran: a templated URL is judged as written, a browser signed in now
+    counts as signed in for every browser block, and which run file a block wrote is not known.
+    """
+    private = set(tainted_steps) & set(dumps)
+    private_files = False
+    for block in blocks:
+        tool, arguments = _BLOCK_TOOLS.get(block.block_type), dumps[block.label]
+        unlabelled_read = block.block_type == BlockType.POWERBI_QUERY
+        if block.block_type == BlockType.INTEGRATION_ACTION:
+            integration_id, action_id = str(arguments.get("integration_id")), str(arguments.get("action_id"))
+            tool, arguments = catalog_tool_name(integration_id, action_id), arguments.get("inputs") or {}
+            # A saved-block-only action has no label, so one that does not change the account counts as a read.
+            found = entry_action(SKYVERN_INTEGRATIONS, integration_id, action_id)
+            unlabelled_read = tool not in TOOL_DATA_FLOW and not (found and found[1].acts)
+        flow = TOOL_DATA_FLOW.get(tool or "")
+        source = _private_source(tool, flow, arguments, signed_in=signed_in) if tool and flow else None
+        if source or unlabelled_read:
+            private.add(block.label)
+        if source and block.label in ran:
+            # A PDF tool writes a private file only when it fetched one, not when it read a run file.
+            private_files |= (
+                tool in ("file_download", "print_page")
+                or (tool in ("pdf_fill", "split_pdf") and source.startswith("credential"))
+                or any(arguments.get(name) for name in _FILE_WRITING_ARGUMENTS)
+            )
+    # A code block reads the page with its cookies and any run file, so those two decide its label.
+    if signed_in or private_files:
+        private |= {block.label for block in blocks if block.block_type == BlockType.CODE}
+    ran = set(ran)
+    unsaved_outputs = bool(ran - set(dumps))
+    # Labels follow the data: a block that reads a parameter or a labelled output is labelled too.
+    while grown := {
+        label
+        for label, read in reads.items()
+        if label not in private
+        and set(read)
+        & {
+            *parameters,
+            *private,
+            *(f"{other}_output" for other in private),
+            # A namespace holds the outputs produced so far, so reading one reads whatever labelled block ran.
+            *(OUTPUT_NAMESPACES if private & ran or unsaved_outputs else ()),
+        }
+    }:
+        private |= grown
+    public = set(dumps) - private
+    # A namespace holds the outputs produced so far, so it is unlabelled while no labelled block ran. An output of no saved
+    # block, such as a child block an earlier agent step ran, is never unlabelled.
+    namespaces = () if private & ran or unsaved_outputs else OUTPUT_NAMESPACES
+    return {*public, *(f"{label}_output" for label in public), *namespaces}, private_files
+
+
+_RECIPIENT_FIELDS = ("recipient_domains", "recipient_addresses")
+# The approval fields that judge each destination argument. A destination argument not listed here has none.
+_APPROVAL_FIELDS: dict[str, tuple[str, ...]] = {
+    "url": ("url_hosts",),
+    "file_url": ("url_hosts",),
+    "files": ("url_hosts",),
+    "file_attachments": ("attachment_url_hosts",),
+    "spreadsheet_url": ("spreadsheet_ids",),
+    **dict.fromkeys(("sender", "recipients", "cc", "bcc"), _RECIPIENT_FIELDS),
+}
+
+
+def _approval_fields(tool: str, flow: DataFlow) -> list[str]:
+    if flow.open or tool in BROWSER_TOOL_NAMES:
+        return []
+    return list(dict.fromkeys(field for name in flow.destinations for field in _APPROVAL_FIELDS.get(name, ())))
+
+
+def tool_options_with_data_flow() -> list[AgentStepToolOption]:
+    """The tools an author chooses from, with the labels the editor's destination warning reads."""
+    return [
+        option.model_copy(
+            update={
+                "reads_private": flow.reads_private,
+                "open_destination": flow.open or bool(flow.destinations),
+                "approval_fields": _approval_fields(option.name, flow),
+            }
+        )
+        for option in tool_options()
+        for flow in [TOOL_DATA_FLOW.get(option.name, DataFlow())]
+    ]
+
+
+def _web_url(value: str, fetches_bare: bool = False) -> str | None:
+    """The URL a file argument is fetched from, or None when it names a run file. A bare www. host is fetched as https.
+
+    Any other scheme, or a URL with none, is returned as it is, so its host is judged and it cannot pass as a run file.
+    The tools that take file_url download any value that is not a local path, a storage URI or an uploaded file id.
+    """
+    value = value.strip()
+    if value.lower().startswith("www."):
+        return f"https://{value}"
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return value
+    if value.startswith("//") or parts.scheme not in ("", "s3", "gs", "azure", "file"):
+        return value
+    if parts.scheme == "file":
+        return value if parts.netloc else None
+    if fetches_bare and not parts.scheme and not value.startswith("/") and not is_uploaded_file_id(value):
+        return f"https://{value}"
+    return None
+
+
+def _url_host(url: str) -> str | None:
+    # A backslash or a space is read differently by different URL parsers, so such a URL is not judged.
+    if any(char in url for char in "\\ \t\r\n"):
+        return None
+    try:
+        # The encoded host is the one the client connects to. Decoding and re-encoding it can name another domain.
+        host = URL(url).raw_host
+    except ValueError:
+        return None
+    return host.lower() if host else None
+
+
+def _host_approved(host: str | None, approved: Sequence[str] | None) -> bool:
+    if not host:
+        return False
+    return any(
+        host == pattern or (pattern.startswith("*.") and host.endswith(pattern[1:]))
+        for pattern in (entry.strip().lower() for entry in approved or ())
+        if pattern
+    )
+
+
+def _inside_approval(approval: AgentStepApprovedDestinations, call: dict[str, Any], named: Sequence[str]) -> bool:
+    """Whether every destination argument this call names is inside the approval; one it cannot judge is outside."""
+    for name in named:
+        if name == "reply_to_message_id":
+            # A reply with no recipients goes to an address the original email names, which nobody approved.
+            if not call.get("recipients"):
+                return False
+            continue
+        value, fields = call[name], _APPROVAL_FIELDS.get(name)
+        values = [value] if isinstance(value, str) else list(value.values()) if isinstance(value, dict) else value
+        if not fields or not isinstance(values, list) or not all(isinstance(entry, str) for entry in values):
+            return False
+        if fields == _RECIPIENT_FIELDS:
+            # Split as the send blocks split them. Only bare addresses are judged: a display name is where two
+            # parsers can read different recipients.
+            written = [entry.lower() for entry in normalize_recipients(values)]
+            addresses = [address.strip().lower() for _, address in getaddresses(written)]
+            domains, exact = approval.recipient_domains or (), approval.recipient_addresses or ()
+            if (
+                not written
+                or written != addresses
+                or not all(
+                    address.count("@") == 1 and (address in exact or address.split("@")[1] in domains)
+                    for address in addresses
+                )
+            ):
+                return False
+        elif name == "spreadsheet_url":
+            try:
+                if any(extract_spreadsheet_id(entry) not in (approval.spreadsheet_ids or ()) for entry in values):
+                    return False
+            except ValueError:
+                return False
+        else:
+            hosts = approval.attachment_url_hosts if name == "file_attachments" else approval.url_hosts
+            for entry in values:
+                # Anything but a web URL in a file argument names a run file, which is fetched from nowhere.
+                url = entry.strip() if name == "url" else _web_url(entry, fetches_bare=name == "file_url")
+                if url is not None and not _host_approved(_url_host(url), hosts):
+                    return False
+    return True
 
 
 def observe_call(
-    tool: str, arguments: str, private_read: str | None, own_results: Collection[str] = (), **context: object
+    tool: str,
+    arguments: str,
+    private_read: str | None,
+    own_results: Collection[str] = (),
+    signed_in: bool = False,
+    private_files: bool = False,
+    approved: Mapping[str, AgentStepApprovedDestinations] | None = None,
+    opted_in: bool = False,
+    **context: object,
 ) -> str | None:
     """Log what the rule would refuse for this call, and return what first read private data, if anything.
 
@@ -221,12 +541,19 @@ def observe_call(
     if flow is None:
         return private_read
     # A tool that reads and can send within one call is counted even on a clean step.
-    reads = _reads_private(tool, flow, call, own_results)
-    if private_read or (reads and flow.open):
+    source = _private_source(tool, flow, call, own_results, signed_in, private_files)
+    if private_read or (source and flow.open):
         named = [name for name in flow.destinations if call.get(name)]
         if flow.open or named:
+            approval = None if flow.open or tool in BROWSER_TOOL_NAMES else (approved or {}).get(tool)
+            if opted_in:
+                event = "opted_in"
+            elif approval and _inside_approval(approval, call, named):
+                event = "approved"
+            else:
+                event = "would_refuse" if private_read else "gated_up_front"
             LOG.info(
-                "agent_step.data_flow.would_refuse" if private_read else "agent_step.data_flow.gated_up_front",
+                f"agent_step.data_flow.{event}",
                 tool=tool,
                 destination_arguments=named,
                 open=flow.open,
@@ -234,18 +561,25 @@ def observe_call(
                 **context,
             )
     # The first tool read is logged on a step its prompt already tainted, so a narrower start rule can be scored.
-    if reads and private_read in (None, PROMPT):
-        LOG.info("agent_step.data_flow.tainted", cause="tool", tool=tool, **context)
+    if source and private_read in (None, PROMPT):
+        LOG.info("agent_step.data_flow.tainted", cause="tool", tool=tool, source=source, **context)
         return tool if private_read is None else f"{PROMPT}+{tool}"
     return private_read
 
 
 def observe_prompt(
-    roots: set[str], parameters: set[str], secrets: set[str], block_outputs: set[str], **context: object
+    roots: set[str],
+    parameters: set[str],
+    secrets: set[str],
+    block_outputs: set[str],
+    unlabelled: Collection[str] = (),
+    unlabelled_narrowed: Collection[str] = (),
+    **context: object,
 ) -> str | None:
     """Log whether the step starts with private input, and return what the prompt read, if anything.
 
-    roots are the names the prompt template reads, found with the environment that renders it.
+    roots are the names the prompt template reads, found with the environment that renders it. unlabelled are the
+    output names label_outputs left unlabelled, and unlabelled_narrowed the same with only secret parameters private.
     """
     named = roots & (parameters - block_outputs)
     outputs, secret, plain = bool(roots & block_outputs), bool(named & secrets), bool(named - secrets)
@@ -255,6 +589,8 @@ def observe_prompt(
         "agent_step.data_flow.tainted",
         cause="prompt",
         block_outputs=outputs,
+        private_block_outputs=bool(roots & (block_outputs - set(unlabelled))),
+        private_block_outputs_narrowed=bool(roots & (block_outputs - set(unlabelled_narrowed))),
         secret_parameters=secret,
         plain_parameters=plain,
         **context,

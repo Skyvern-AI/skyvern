@@ -32,6 +32,7 @@ from skyvern.config import settings
 from skyvern.constants import ERROR_CODE_REASONING_MAX_LENGTH, MAX_FILE_PARSE_INPUT_TOKENS, MAX_PDF_OCR_PAGES
 from skyvern.forge.sdk.api.llm.custom_llm_registry import is_custom_llm_key
 from skyvern.forge.sdk.db.id import is_uploaded_file_id
+from skyvern.forge.sdk.integrations.public_mail_domains import PUBLIC_MAIL_DOMAINS
 from skyvern.forge.sdk.settings_manager import SettingsManager
 from skyvern.forge.sdk.workflow.browser_profile_key import validate_browser_profile_key
 from skyvern.forge.sdk.workflow.models.parameter import (
@@ -49,6 +50,7 @@ from skyvern.forge.sdk.workflow.models.run_limits import (
 from skyvern.forge.sdk.workflow.models.validators import normalize_run_with
 from skyvern.schemas.agent_step_tool_names import (
     AGENT_STEP_TOOL_NAMES,
+    BROWSER_TOOL_NAMES,
     CATALOG_TOOL_NAMES,
     current_tool_names,
 )
@@ -1705,6 +1707,59 @@ AGENT_STEP_BLOCK_SUMMARY = (
 )
 
 
+class AgentStepApprovedDestinations(BaseModel):
+    """Where one agent step tool may still send data after the step has read private data."""
+
+    url_hosts: list[str] | None = Field(
+        default=None, description="Host names, such as api.example.com. A leading *. also allows subdomains."
+    )
+    recipient_domains: list[str] | None = Field(
+        default=None, description="Email domains, such as example.com. A public mail domain is refused."
+    )
+    recipient_addresses: list[str] | None = Field(default=None, description="Exact email addresses.")
+    attachment_url_hosts: list[str] | None = Field(
+        default=None, description="Host names a remote attachment may be fetched from."
+    )
+    spreadsheet_ids: list[str] | None = Field(default=None, description="Spreadsheet ids, as in the sheet's URL.")
+
+    @field_validator("url_hosts", "recipient_domains", "recipient_addresses", "attachment_url_hosts")
+    @classmethod
+    def lowercase(cls, value: list[str] | None) -> list[str] | None:
+        return value and [entry.strip().lower() for entry in value if entry.strip()]
+
+    @field_validator("spreadsheet_ids")
+    @classmethod
+    def strip(cls, value: list[str] | None) -> list[str] | None:
+        return value and [entry.strip() for entry in value if entry.strip()]
+
+
+def _approved_destination_problems(tool: str, approval: AgentStepApprovedDestinations) -> list[str]:
+    problems = []
+    for host in (*(approval.url_hosts or ()), *(approval.attachment_url_hosts or ())):
+        name = host.removeprefix("*.")
+        if "." not in name or any(char in name for char in "/:@* "):
+            problems.append(f"{tool}: {host!r} is not a host name such as api.example.com or *.example.com.")
+        elif not name.isascii():
+            problems.append(f"{tool}: write {host!r} in its encoded form, which starts with xn--.")
+    for domain in approval.recipient_domains or ():
+        if domain in PUBLIC_MAIL_DOMAINS:
+            problems.append(
+                f"{tool}: {domain} is a public mail domain, so anyone can have an address there. "
+                "List exact addresses in recipient_addresses instead."
+            )
+        elif "." not in domain or any(char in domain for char in "/:@* "):
+            problems.append(f"{tool}: {domain!r} is not an email domain such as example.com.")
+        elif not domain.isascii():
+            problems.append(f"{tool}: write {domain!r} in its encoded form, which starts with xn--.")
+    for address in approval.recipient_addresses or ():
+        if address.count("@") != 1 or " " in address or not all(address.split("@")):
+            problems.append(f"{tool}: {address!r} is not an email address.")
+    for spreadsheet_id in approval.spreadsheet_ids or ():
+        if any(char in spreadsheet_id for char in "/:? "):
+            problems.append(f"{tool}: {spreadsheet_id!r} is not a spreadsheet id. Use the id inside the sheet's URL.")
+    return problems
+
+
 class AgentStepBlockYAML(BlockYAML):
     block_type: Literal[BlockType.AGENT_STEP] = BlockType.AGENT_STEP  # type: ignore
 
@@ -1739,6 +1794,31 @@ class AgentStepBlockYAML(BlockYAML):
         "parameter. load_skill also offers read_skill_resource, and both are offered only when the run has skills. "
         "Without a list the step has no other tools.",
     )
+    approved_destinations: dict[str, AgentStepApprovedDestinations] | None = Field(
+        default=None,
+        description="Where each listed tool may still send data after the step has read private data, keyed by tool "
+        "name. Each tool needs its own entry: one for send_email does not cover gmail__send_email. Browser tools "
+        "cannot be listed.",
+        json_schema_extra={"x-internal": True},
+    )
+    allow_open_destinations_after_private_read: bool = Field(
+        default=False,
+        description="Lets the step send data anywhere after it has read private data.",
+        json_schema_extra={"x-internal": True},
+    )
+
+    @model_validator(mode="after")
+    def validate_approved_destinations(self) -> "AgentStepBlockYAML":
+        problems = []
+        for tool, approval in (self.approved_destinations or {}).items():
+            if tool not in (self.tools or ()):
+                problems.append(f"{tool}: not one of this step's tools.")
+            elif tool in BROWSER_TOOL_NAMES:
+                problems.append(f"{tool}: a browser tool cannot have approved destinations yet.")
+            problems += _approved_destination_problems(tool, approval)
+        if problems:
+            raise ValueError("approved_destinations: " + " ".join(problems))
+        return self
 
     @field_validator("tools")
     @classmethod
