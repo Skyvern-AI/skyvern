@@ -47,6 +47,7 @@ from sqlalchemy.sql.functions import FunctionElement
 from sqlalchemy.sql.selectable import CompoundSelect, Join
 from sqlalchemy.types import Boolean
 
+from skyvern.constants import EMBER_RUN_CREATOR
 from skyvern.exceptions import (
     InvalidWorkflowParameter,
     WorkflowAttemptDispatchSuperseded,
@@ -2439,9 +2440,15 @@ class WorkflowRunsRepository(BaseRepository):
                 .where(TaskV2Model.organization_id == TaskRunModel.organization_id)
                 .scalar_subquery()
             )
+            # Ember runs created before created_by was recorded carry only the session id, so the list
+            # resolves both to Ember and its tag covers every Ember run it returns.
+            workflow_run_created_by = case(
+                (WorkflowRunModel.ember_session_id.is_not(None), EMBER_RUN_CREATOR),
+                else_=WorkflowRunModel.created_by,
+            )
             created_by_expr = case(
                 (TaskRunModel.task_run_type == RunType.task_v2, task_v2_created_by),
-                else_=WorkflowRunModel.created_by,
+                else_=workflow_run_created_by,
             )
             query = (
                 select(
@@ -2474,7 +2481,6 @@ class WorkflowRunsRepository(BaseRepository):
                 .filter(effective_status.isnot(None))
                 .filter(TaskRunModel.parent_workflow_run_id.is_(None))
                 .filter(TaskRunModel.debug_session_id.is_(None))
-                .filter(WorkflowRunModel.ember_session_id.is_(None))
             )
             # A task v2 row records no workflow, and the join above skips its run, so it follows its own workflow run.
             task_v2_wpid = (
@@ -2574,7 +2580,7 @@ class WorkflowRunsRepository(BaseRepository):
                             WorkflowRunModel.workflow_permanent_id.label("workflow_permanent_id"),
                             WorkflowRunModel.script_run.label("script_run"),
                             WorkflowRunModel.trigger_type.label("trigger_type"),
-                            WorkflowRunModel.created_by.label("created_by"),
+                            workflow_run_created_by.label("created_by"),
                             self._workflow_deleted_expr(
                                 WorkflowRunModel.workflow_permanent_id,
                                 WorkflowRunModel.organization_id,
@@ -2585,7 +2591,6 @@ class WorkflowRunsRepository(BaseRepository):
                         .filter(WorkflowRunModel.organization_id == organization_id)
                         .filter(WorkflowRunModel.parent_workflow_run_id.is_(None))
                         .filter(WorkflowRunModel.debug_session_id.is_(None))
-                        .filter(WorkflowRunModel.ember_session_id.is_(None))
                         .filter(~task_run_exists)
                     )
                     if folder_access_filter is not None:
