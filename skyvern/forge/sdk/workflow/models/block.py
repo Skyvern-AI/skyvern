@@ -30,7 +30,7 @@ import traceback
 import unicodedata
 import uuid
 import zipfile
-from collections import Counter, defaultdict, deque
+from collections import defaultdict, deque
 from collections.abc import AsyncIterator, Collection, Coroutine, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Executor
 from contextvars import ContextVar, copy_context
@@ -295,6 +295,7 @@ from skyvern.forge.sdk.workflow.code_block_safety import BLOCKED_ATTRS as CODE_B
 from skyvern.forge.sdk.workflow.code_block_safety import (
     SANDBOX_MODULES_GLOBAL,
     BindSandboxModuleImports,
+    _script_bindings,
 )
 from skyvern.forge.sdk.workflow.code_block_safety import is_safe_code as _shared_is_safe_code
 from skyvern.forge.sdk.workflow.code_block_safety import (
@@ -6393,17 +6394,23 @@ def _redact_run_secrets(text: str | None) -> str | None:
         return text
 
 
-# Screenshot options that leave the frame whole and unaltered besides a literal ``full_page``; any other option (clip,
-# mask, style, ``**`` unpacking) makes the code's image differ from the capture, so it yields no format.
+# Screenshot options that leave the frame whole and unaltered besides ``full_page``; any other option (clip, mask,
+# style, ``**`` unpacking) makes the code's image differ from the capture, so it yields no format.
 _FRAME_PRESERVING_SCREENSHOT_KEYWORDS = frozenset(
     {"timeout", "type", "quality", "scale", "animations", "caret", "omit_background"}
 )
 
 
-def _screenshot_full_page(node: ast.AST) -> bool | None:
-    """Whether a ``page.screenshot()`` the capture can reproduce takes the full page; None for any other call."""
+def _screenshot_may_take_full_page(node: ast.AST, false_names: frozenset[str]) -> bool | None:
+    """Whether a ``page.screenshot()`` the capture can reproduce, or a ternary whose branches both are one, may take
+    the full page; None for any other expression. A ``full_page`` that is a falsy literal, or one of ``false_names``,
+    never does."""
     if isinstance(node, ast.Await):
         node = node.value
+    if isinstance(node, ast.IfExp):
+        body = _screenshot_may_take_full_page(node.body, false_names)
+        orelse = _screenshot_may_take_full_page(node.orelse, false_names)
+        return body or orelse if body is not None and orelse is not None else None
     if not (
         isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
@@ -6415,67 +6422,78 @@ def _screenshot_full_page(node: ast.AST) -> bool | None:
         return None
     full_page = False
     for option in node.keywords:
-        if option.arg == "full_page" and isinstance(option.value, ast.Constant) and type(option.value.value) is bool:
-            full_page = option.value.value
+        if option.arg == "full_page":
+            value = option.value
+            full_page = not (
+                (isinstance(value, ast.Constant) and not value.value)
+                or (isinstance(value, ast.Name) and value.id in false_names)
+            )
         elif option.arg not in _FRAME_PRESERVING_SCREENSHOT_KEYWORDS:
             return None
     return full_page
 
 
-_NAMED_BINDINGS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.ExceptHandler, ast.MatchAs, ast.MatchStar)
+class _CaptureOffer(NamedTuple):
+    formats: tuple[CaptureFormat, ...]
+    full_page: bool
+    withheld_because: str | None = None
 
 
-def _bound_names(tree: ast.AST) -> Counter[str]:
-    """How many times the code binds or deletes each name, counting every Python binding form."""
-    bound: Counter[str] = Counter()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
-            bound[node.id] += 1
-        elif isinstance(node, ast.arg):
-            bound[node.arg] += 1
-        elif isinstance(node, ast.alias):
-            bound[node.asname or node.name.partition(".")[0]] += 1
-        elif isinstance(node, _NAMED_BINDINGS) and node.name:
-            bound[node.name] += 1
-        elif isinstance(node, ast.MatchMapping) and node.rest:
-            bound[node.rest] += 1
-    return bound
-
-
-def _published_capture_formats(code: str) -> tuple[tuple[CaptureFormat, ...], bool]:
+def _published_capture_formats(code: str, parameter_keys: Iterable[str]) -> _CaptureOffer:
     """The page-capture formats the code's direct ``publish_file`` calls produce from a screenshot alone, in source
-    order, and whether those screenshots take the full page: a ``report=`` whose every block is a screenshot image is a
-    pdf, and ``data=`` under a literal ``.png`` name is a png. Code that rebinds ``page``, publishes any other file,
-    uses ``publish_file`` other than by a direct call, or mixes full-page and visible screenshots yields none."""
+    order: a ``report=`` whose every block is a screenshot image is a pdf, and ``data=`` under a literal ``.png`` name
+    is a png. The capture takes the full page when any such screenshot may take it, as the main path of a retry ladder
+    that falls back to the visible part does. Code that rebinds ``page``, publishes any other file, or uses
+    ``publish_file`` other than by a direct call yields none."""
     try:
         tree = ast.parse(code)
     except SyntaxError:
-        return (), False
-    bindings = _bound_names(tree)
-    if bindings["page"]:
-        return (), False
-    screenshot_assignments: defaultdict[str, list[bool]] = defaultdict(list)
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Assign) and (full_page := _screenshot_full_page(node.value)) is not None:
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    screenshot_assignments[target.id].append(full_page)
-    # A name holds a screenshot only when every binding of it is one, so a later reassignment cannot slip in.
-    screenshot_names = {
-        name: extents for name, extents in screenshot_assignments.items() if bindings[name] == len(extents)
-    }
-    published_extents: set[bool] = set()
+        return _CaptureOffer((), False, "unparseable")
+    assignment_values, _, binding_counts = _script_bindings(tree)
+    # The block's parameters bind as wrapper arguments the parsed code does not show.
+    binding_counts.update(unicodedata.normalize("NFKC", key) for key in parameter_keys)
+    if binding_counts["page"]:
+        return _CaptureOffer((), False, "page_rebound")
+    # A name holds a value only when every binding of it is one, so a later reassignment cannot slip in.
+    false_names = frozenset(
+        bound_name
+        for bound_name, values in assignment_values.items()
+        if binding_counts[bound_name] == len(values)
+        and all(isinstance(value, ast.Constant) and not value.value for value in values)
+    )
+    screenshot_names: dict[str, bool] = {}
+    for bound_name, values in assignment_values.items():
+        full_pages = [_screenshot_may_take_full_page(value, false_names) for value in values]
+        if binding_counts[bound_name] == len(values) and None not in full_pages:
+            screenshot_names[bound_name] = any(full_pages)
+    published_full_pages: list[bool] = []
 
     def is_screenshot(node: ast.AST | None) -> bool:
         if node is None:
             return False
-        full_page = _screenshot_full_page(node)
-        if full_page is not None:
-            extents = [full_page]
-        else:
-            extents = screenshot_names.get(node.id, []) if isinstance(node, ast.Name) else []
-        published_extents.update(extents)
-        return bool(extents)
+        full_page = _screenshot_may_take_full_page(node, false_names)
+        if full_page is None and isinstance(node, ast.Name):
+            full_page = screenshot_names.get(node.id)
+        if full_page is None:
+            return False
+        published_full_pages.append(full_page)
+        return True
+
+    def data_withheld_because(data: ast.expr, name: ast.expr | None) -> str:
+        if is_screenshot(data):
+            return "file_name_not_a_literal_png"
+        if isinstance(name, ast.Constant) and isinstance(name.value, str) and not name.value.lower().endswith(".png"):
+            return "publishes_another_kind_of_file"
+        if isinstance(data, ast.Name):
+            values = assignment_values.get(data.id, [])
+            if binding_counts[data.id] != 1 or len(values) != 1 or isinstance(values[0], ast.Name):
+                return "name_not_always_a_page_screenshot"
+            data = values[0]
+        call = data.value if isinstance(data, ast.Await) else data
+        if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == "screenshot":
+            on_page = isinstance(call.func.value, ast.Name) and call.func.value.id == "page"
+            return "screenshot_option_changes_the_frame" if on_page else "not_a_page_screenshot"
+        return "data_not_a_screenshot"
 
     def literal_fields(node: ast.AST) -> dict[object, ast.expr] | None:
         if not isinstance(node, ast.Dict) or not all(isinstance(key, ast.Constant) for key in node.keys):
@@ -6514,13 +6532,17 @@ def _published_capture_formats(code: str) -> tuple[tuple[CaptureFormat, ...], bo
         ):
             capture_format = "png"
         if capture_format is None:
-            return (), False
+            if "report" in keywords:
+                return _CaptureOffer((), False, "report_not_only_page_screenshots")
+            if "data" in keywords:
+                return _CaptureOffer((), False, data_withheld_because(keywords["data"], name))
+            return _CaptureOffer((), False, "publishes_another_kind_of_file")
         if capture_format not in formats:
             formats.append(capture_format)
     references = sum(1 for node in ast.walk(tree) if isinstance(node, ast.Name) and node.id == "publish_file")
-    if references != len(calls) or len(published_extents) != 1:
-        return (), False
-    return tuple(formats), published_extents.pop()
+    if references != len(calls):
+        return _CaptureOffer((), False, "publish_file_not_called_directly")
+    return _CaptureOffer(tuple(formats), any(published_full_pages))
 
 
 def _redact_codeblock_failure_text(
@@ -10749,7 +10771,17 @@ async def wrapper({default_args}):
 
         # A capture can stand in only for a screenshot file this block's own code publishes, and only on the block's own
         # run: a child run downloads into its parent.
-        capture_formats, capture_full_page = _published_capture_formats(self.code)
+        capture_formats, capture_full_page, capture_withheld_because = _published_capture_formats(
+            self.code, resolved_redaction_parameters
+        )
+        if capture_withheld_because is not None and ".screenshot(" in self.code:
+            LOG.info(
+                "codeblock.ai_fallback_capture_withheld",
+                workflow_run_id=workflow_run_id,
+                workflow_run_block_id=workflow_run_block_id,
+                block_label=self.label,
+                reason=capture_withheld_because,
+            )
         if (
             capture_formats
             and resolved_download_id in (None, workflow_run_id)
