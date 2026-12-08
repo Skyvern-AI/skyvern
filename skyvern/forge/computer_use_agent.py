@@ -118,6 +118,21 @@ EndingStatus = Literal["completed", "terminated", "failed", "canceled", "timed_o
 
 
 @dataclass(frozen=True)
+class RouteLimits:
+    """What one model route accepts in a request; the sources are in the agent's GOTCHAS, "Provider limits"."""
+
+    route: str
+    request_bytes: int
+    images: int
+    # The long edge of every frame, so a request stays within the many-image limit however many frames it holds.
+    max_edge: int
+
+
+CLAUDE_API_LIMITS = RouteLimits("the Claude API", 128_000_000, 600, MAX_EDGE)
+BEDROCK_LIMITS = RouteLimits("Bedrock", 20_000_000, 600, 2000)
+
+
+@dataclass(frozen=True)
 class RequestSize:
     """A model request as sent: its serialized body's length in bytes and the images in it."""
 
@@ -156,18 +171,22 @@ class AgentRecords(Protocol):
     async def open_turn(self) -> Ending | None: ...
 
 
-def fits(width: int, height: int) -> bool:
-    return max(width, height) <= MAX_EDGE and math.ceil(width / PATCH) * math.ceil(height / PATCH) <= MAX_PATCHES
+def route_limits(client: AsyncAnthropic | AsyncAnthropicBedrock) -> RouteLimits:
+    return BEDROCK_LIMITS if isinstance(client, AsyncAnthropicBedrock) else CLAUDE_API_LIMITS
 
 
-def fit_to_model(png: bytes) -> tuple[bytes, tuple[int, int], tuple[int, int]]:
+def fits(width: int, height: int, max_edge: int = MAX_EDGE) -> bool:
+    return max(width, height) <= max_edge and math.ceil(width / PATCH) * math.ceil(height / PATCH) <= MAX_PATCHES
+
+
+def fit_to_model(png: bytes, max_edge: int = MAX_EDGE) -> tuple[bytes, tuple[int, int], tuple[int, int]]:
     """The frame as the model can take it and its size, then the frame's own size: shrunk only past the image limit."""
     image = Image.open(io.BytesIO(png))
     width, height = image.size
-    if fits(width, height):
+    if fits(width, height, max_edge):
         return png, (width, height), (width, height)
-    scale = min(MAX_EDGE / max(width, height), math.sqrt(MAX_PATCHES * PATCH * PATCH / (width * height)))
-    while not fits(*(size := (max(1, int(width * scale)), max(1, int(height * scale))))):
+    scale = min(max_edge / max(width, height), math.sqrt(MAX_PATCHES * PATCH * PATCH / (width * height)))
+    while not fits(*(size := (max(1, int(width * scale)), max(1, int(height * scale)))), max_edge):
         scale *= 0.99
     shrunk = io.BytesIO()
     image.resize(size, Image.Resampling.LANCZOS).save(shrunk, format="PNG")
@@ -185,6 +204,20 @@ def image_count(value: object) -> int:
 def request_size(request: dict[str, Any]) -> RequestSize:
     # The SDK's own body encoder, so the size matches the bytes it sends.
     return RequestSize(len(openapi_dumps(request)), image_count(request))
+
+
+def over_route_limit(request: dict[str, Any], limits: RouteLimits) -> Ending | None:
+    """The run's ending when the next model request would exceed what the route accepts, so it is not sent."""
+    size = request_size(request)
+    if size.bytes > limits.request_bytes:
+        reason = f"The next model request would be {size.bytes} bytes, over {limits.route}'s limit of "
+        reason += f"{limits.request_bytes} bytes per request, so it was not sent."
+    elif size.images > limits.images:
+        reason = f"The next model request would hold {size.images} images, over {limits.route}'s limit of "
+        reason += f"{limits.images} images per request, so it was not sent."
+    else:
+        return None
+    return Ending("failed", reason, request=size)
 
 
 def provider_failure(error: APIStatusError | APIConnectionError) -> Ending:
@@ -247,10 +280,14 @@ class ToolsetOnSurface(BetaAsyncAbstractComputerToolset20260801):
     """The toolset's actions on the run's surface: each member is one surface call."""
 
     def __init__(
-        self, surface: ComputerSurface, records: AgentRecords, typed_value: Callable[[str], str] | None = None
+        self,
+        surface: ComputerSurface,
+        records: AgentRecords,
+        typed_value: Callable[[str], str] | None = None,
+        limits: RouteLimits = CLAUDE_API_LIMITS,
     ) -> None:
         super().__init__(confirm=self.confirm)
-        self.surface, self.records = surface, records
+        self.surface, self.records, self.limits = surface, records, limits
         self.typed_value = typed_value or (lambda text: text)
         self.frame_size, self.model_size = (0, 0), (0, 0)
         # The product's surface has no pointer query, so the last position this adapter moved the mouse to.
@@ -340,7 +377,7 @@ class ToolsetOnSurface(BetaAsyncAbstractComputerToolset20260801):
     async def screenshot(self, context: BetaToolsetCallContext, input: BaseModel) -> BetaScreenshotResult:
         page = await self.surface.get_frame()
         png = page.screenshots[0]
-        model_png, model_size, png_size = await asyncio.to_thread(fit_to_model, png)
+        model_png, model_size, png_size = await asyncio.to_thread(fit_to_model, png, self.limits.max_edge)
         dimension = page.window_dimension or {}
         self.frame_size = (dimension.get("width") or png_size[0], dimension.get("height") or png_size[1])
         self.model_size = model_size
@@ -459,6 +496,16 @@ async def run_agent_loop(
     tools = [desk, *ending_tools(desk)]
     conversation: list[Any] = [{"role": "user", "content": [{"type": "text", "text": task_text}, *first]}]
     output_config: BetaOutputConfigParam | Omit = {"effort": effort} if effort else omit
+    request = {
+        "model": model,
+        "max_tokens": MAX_TOKENS,
+        "cache_control": {"type": "ephemeral"},
+        "system": SYSTEM_PROMPT,
+        "tools": [tool.to_dict() for tool in tools],
+        **({"output_config": output_config} if effort else {}),
+    }
+    if ending := over_route_limit({**request, "messages": conversation}, desk.limits):
+        return ending
     runner = client.beta.messages.tool_runner(
         model=model,
         max_tokens=MAX_TOKENS,
@@ -469,14 +516,6 @@ async def run_agent_loop(
         messages=conversation,
         output_config=output_config,
     )
-    request = {
-        "model": model,
-        "max_tokens": MAX_TOKENS,
-        "cache_control": {"type": "ephemeral"},
-        "system": SYSTEM_PROMPT,
-        "tools": [tool.to_dict() for tool in tools],
-        **({"output_config": output_config} if effort else {}),
-    }
     message: BetaMessage | None = None
     turns = 0
     try:
@@ -495,7 +534,11 @@ async def run_agent_loop(
                 break
             if ending := await should_stop():
                 return ending
-            if response is not None and turns < max_steps and (ending := await records.open_turn()):
+            if response is None or turns >= max_steps:
+                continue
+            if ending := over_route_limit({**request, "messages": conversation}, desk.limits):
+                return ending
+            if ending := await records.open_turn():
                 return ending
     except (APIStatusError, APIConnectionError) as error:
         LOG.warning("Computer use agent's model request failed", model=model, turns=turns, exc_info=True)
@@ -798,7 +841,7 @@ async def execute_computer_use_agent(
         llm_key = agent_llm_key(app.ANTHROPIC_CLIENT)
         model = agent_model(llm_key, app.ANTHROPIC_CLIENT)
         records.llm_caller = LLMCaller(llm_key=llm_key)
-        desk = ToolsetOnSurface(surface, records, typed_value_for(task))
+        desk = ToolsetOnSurface(surface, records, typed_value_for(task), route_limits(app.ANTHROPIC_CLIENT))
         LOG.info(
             "Computer use agent starts",
             task_id=task.task_id,
