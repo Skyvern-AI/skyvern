@@ -4,7 +4,6 @@ import {
   EMBER_ATTENTION_DOT,
   useEmberHeaderStore,
 } from "@/store/useEmberHeaderStore";
-import { usePageSlots } from "@/store/PageSlots";
 import { cn } from "@/util/utils";
 
 import { EmberHistory } from "../ember/EmberHistory";
@@ -18,19 +17,11 @@ import { ControlTooltip } from "./ControlTooltip";
  */
 export function EmberPaneControls() {
   const controls = useEmberHeaderStore((s) => s.controls);
-  const { emberSkillsPill: SkillsPill } = usePageSlots();
   if (!controls) {
     return null;
   }
   return (
     <>
-      {SkillsPill ? (
-        <SkillsPill
-          emberChatId={controls.currentChatId}
-          usedSkyvernSkill={controls.usedSkyvernSkill}
-          usedSkillCount={controls.usedSkillCount}
-        />
-      ) : null}
       {/* Icon-only bordered squares per the studio button grammar; labels
           live in the tooltips and aria-labels. */}
       <EmberHistory

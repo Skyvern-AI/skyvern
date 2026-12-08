@@ -38,13 +38,6 @@ export type WorkflowRunMilestoneCardProps = Readonly<{
   rerun?: Readonly<{ to: string; state?: unknown }>;
 }>;
 
-export type EmberSkillsPillProps = Readonly<{
-  emberChatId: string | null;
-  // The chat loaded a Skyvern (everyone) skill; those are never named or counted.
-  usedSkyvernSkill: boolean;
-  // Org and agent skills the chat's stream shows loaded; the pill refetches when it changes.
-  usedSkillCount: number;
-}>;
 export type EmberSkillPickerArgs = Readonly<{
   workflowPermanentId: string | null;
   inputValue: string;
@@ -214,7 +207,6 @@ export type PageSlots = {
   useAgentRowExtraActions?: (
     workflowPermanentId: string,
   ) => ReadonlyArray<RowActionItem>;
-  emberSkillsPill?: React.ComponentType<EmberSkillsPillProps>;
   emberSkillSavedCard?: React.ComponentType<EmberSkillSavedCardProps>;
   // A hook (called on every render of the Ember composer) for the "/" skill picker.
   useEmberSkillPicker?: (args: EmberSkillPickerArgs) => EmberSkillPicker;

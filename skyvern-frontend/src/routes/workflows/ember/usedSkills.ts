@@ -3,17 +3,6 @@ import type { TurnNarrativeState } from "./narrativeState";
 
 export type SkillSave = Extract<SkillUseEntry, { kind: "save" }>;
 
-export function usedSkills(turn: TurnNarrativeState) {
-  const names = new Set<string>();
-  let skyvern = false;
-  for (const entry of turn.skillUse ?? []) {
-    if (entry.kind !== "load") continue;
-    if (entry.name) names.add(entry.name);
-    else skyvern = true;
-  }
-  return { names: [...names], skyvern };
-}
-
 // The server gives a "/" pick's load this call id (agent.py _picked_skill_items), so a reloaded
 // chat can still show which skill the user picked for the message.
 const PICKED_SKILL_CALL_ID_PREFIX = "call_picked_skill_";
