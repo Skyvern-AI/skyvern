@@ -2966,6 +2966,10 @@ class AgentFunction:
         """Whether the session's infrastructure was chosen for its profile-capture setting, which then cannot change."""
         return False
 
+    def browser_session_profile_saved_at_teardown(self, browser_session: PersistentBrowserSession) -> bool:
+        """Whether teardown writes the session's new-profile archive, so a retried teardown would write it again."""
+        return False
+
     async def parse_enterprise_totp_secret(
         self,
         totp_secret: str,
