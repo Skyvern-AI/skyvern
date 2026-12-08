@@ -35,6 +35,8 @@ from skyvern.forge.sdk.ember.build_test_outcome import (
     BLOCK_FACT_URL_MAX_CHARS,
     DOWNLOAD_TEXT_OMISSION_NOTICES,
     DOWNLOAD_TEXT_OVER_PACKET_LIMIT,
+    FAILURE_OMITTED_AGENT_STEP_CHILD,
+    FAILURE_OMITTED_NONE_RECORDED,
     OBSERVED_BLOCK_END_URLS_EMPTY,
     OBSERVED_BLOCK_END_URLS_UNREPORTABLE,
     OBSERVED_BLOCK_END_URLS_WITHHELD,
@@ -51,6 +53,7 @@ from skyvern.forge.sdk.ember.build_test_outcome import (
     coerce_block_action_observations,
     coerce_block_end_urls,
     recorded_failure_observation,
+    recovered_agent_step_child_ids,
 )
 from skyvern.forge.sdk.ember.composition_evidence import (
     INTERNAL_VALIDATION_FAILURE_PREFIX,
@@ -1607,7 +1610,11 @@ def project_direct_test_handoff_packet_for_llm(packet: BuildTestEvidencePacket) 
 
     failure = packet.failure
     if failure is None:
-        notices.append("failure omitted: no failed run or failed block was recorded.")
+        notices.append(
+            FAILURE_OMITTED_AGENT_STEP_CHILD
+            if FAILURE_OMITTED_AGENT_STEP_CHILD in packet.omission_notices
+            else FAILURE_OMITTED_NONE_RECORDED
+        )
     else:
         source_page_state = failure.page_state
         page_state = None
@@ -1931,8 +1938,9 @@ def iter_failure_reasons(result: dict[str, Any]) -> Iterator[str]:
         yield run_level
     blocks = data.get("blocks")
     if isinstance(blocks, list):
+        recovered_ids = recovered_agent_step_child_ids([block for block in blocks if isinstance(block, dict)])
         for block in reversed(blocks):
-            if not isinstance(block, dict):
+            if not isinstance(block, dict) or block.get("workflow_run_block_id") in recovered_ids:
                 continue
             reason = block.get("failure_reason")
             if isinstance(reason, str) and reason:

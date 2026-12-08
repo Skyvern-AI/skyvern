@@ -2149,7 +2149,14 @@ class GoogleSheetsWriteBlockYAML(BlockYAML):
     range: str | None = None
     credential_id: str | None = Field(default=None, json_schema_extra=_connected_account_field(acts=True))
     write_mode: Literal["append", "update"] = "append"
-    values: str = ""
+    values: str = Field(
+        default="",
+        description='JSON text of the rows to write: an array of rows, each an array of cell values, e.g. [["30 %"]] '
+        "for one cell. A text cell must be a quoted JSON string; a bare value such as 30 % is rejected. "
+        "Rows may instead all be JSON objects; column_mapping is then required and maps their keys to sheet column "
+        "letters at or after the range's first column.",
+        examples=['[["30 %"]]'],
+    )
     column_mapping: dict[str, str] | None = None
     create_sheet_if_missing: bool = Field(
         default=False,
