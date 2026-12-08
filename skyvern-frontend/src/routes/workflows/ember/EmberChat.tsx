@@ -241,7 +241,13 @@ import {
   SkillWriteReviewCard,
 } from "./cards/SkillWriteCard";
 import { UsedSkillsLine } from "./UsedSkillsLine";
-import { skillSave, skillSaves, usedSkills } from "./usedSkills";
+import { SkillToken } from "./SkillToken";
+import {
+  pickedSkill as pickedSkillOfTurn,
+  skillSave,
+  skillSaves,
+  usedSkills,
+} from "./usedSkills";
 import {
   QUESTION_DETAIL_ID,
   QUESTION_PROMPT_ID,
@@ -838,6 +844,8 @@ export interface ChatMessage {
     | "initial_handoff";
   recoveryTurnId?: string;
   attachedFiles?: EmberAttachedFile[];
+  // The skill the user picked with "/" for this message.
+  skillName?: string;
   demonstrationItems?: string[];
   // Persisted row id, known after a history load or a feedback write; a live turn is rated by turnId.
   messageId?: string;
@@ -1107,11 +1115,11 @@ function canSendQueuedPromptNow(prompt: QueuedPrompt): boolean {
   );
 }
 
+const COMPOSER_SKILL_ID = "ember-composer-skill";
 const NO_SKILL_PICKER: EmberSkillPicker = {
   available: false,
   onKeyDown: () => false,
   list: null,
-  chip: null,
   inputProps: {},
 };
 const noSkillPicker = () => NO_SKILL_PICKER;
@@ -1274,6 +1282,14 @@ function terminalCredentialAskFor(
   return { turnId, frame, localResolution, resolvedOutcome, canContinue };
 }
 
+// A reloaded message keeps its "/" pick only in the reply turn's load record.
+function pickedSkillAnswering(messages: ChatMessage[], index: number) {
+  const reply = nextAnsweringMessage(messages, index);
+  return reply?.sender === "ai" && reply.narrative
+    ? (pickedSkillOfTurn(reply.narrative) ?? undefined)
+    : undefined;
+}
+
 function connectedAccountChoiceStateFor(
   messages: ChatMessage[],
   index: number,
@@ -1332,6 +1348,8 @@ const formatChatTimestamp = (value: string) => {
 
 interface MessageItemProps {
   message: ChatMessage;
+  // The "/" pick shown before a user message's text.
+  skillName?: string;
   footer?: React.ReactNode;
   // Replaces the timestamp with a spinner + cancel affordance while this
   // message is the currently-queued (not yet sent) prompt.
@@ -1339,7 +1357,7 @@ interface MessageItemProps {
 }
 
 const MessageItem = memo(
-  ({ message, footer, queuedStatus }: MessageItemProps) => {
+  ({ message, skillName, footer, queuedStatus }: MessageItemProps) => {
     const queuedFooter = queuedStatus ? (
       <div className="mt-2 flex items-center gap-1.5 border-t border-white/10 pt-2 text-[11.5px] text-muted-foreground">
         <ReloadIcon className="h-3 w-3 shrink-0 animate-spin" />
@@ -1374,6 +1392,11 @@ const MessageItem = memo(
             ) : null}
             <div className="flex items-end gap-2">
               <p className="min-w-0 flex-1 whitespace-pre-wrap [overflow-wrap:anywhere]">
+                {skillName ? (
+                  <>
+                    <SkillToken name={skillName} />{" "}
+                  </>
+                ) : null}
                 {message.content}
               </p>
               {!queuedStatus && message.timestamp ? (
@@ -1988,14 +2011,16 @@ export function EmberChat({
   const skillPicker = useSkillPicker({
     workflowPermanentId: workflowPermanentId ?? null,
     inputValue,
-    picked: pickedSkill,
     onPick: (name) => {
       setPickedSkill(name);
-      if (name) setInputValue("");
+      setInputValue("");
     },
   });
   // A pick the user can no longer see (the flag or their role changed) is not sent.
-  pickedSkillRef.current = skillPicker.available ? pickedSkill : null;
+  const composerSkill = skillPicker.available ? pickedSkill : null;
+  pickedSkillRef.current = composerSkill;
+  const composerSkillTokenRef = useRef<HTMLButtonElement>(null);
+  const [composerSkillIndent, setComposerSkillIndent] = useState(0);
   const lastDictatedTextRef = useRef("");
   const takenNoteTextRef = useRef<string | null>(null);
   const addDemonstrationNoteRef = useRef<() => Promise<void>>(async () => {});
@@ -3540,7 +3565,8 @@ export function EmberChat({
 
   useEffect(() => {
     adjustTextareaHeight();
-  }, [adjustTextareaHeight, inputValue]);
+    // The skill token's indent changes how the text wraps.
+  }, [adjustTextareaHeight, inputValue, composerSkillIndent]);
 
   const resizeObserverRef = useRef<ResizeObserver | null>(null);
   // Bind the observer when the textarea mounts (it can mount late); the width-only guard avoids a resize loop.
@@ -7871,6 +7897,24 @@ export function EmberChat({
     trayQuestion?.skill_write_review
       ? undefined
       : trayQuestion;
+  // A question's answer is sent without the pick, so the token waits until the prompt is back.
+  const shownComposerSkill = composerQuestion ? null : composerSkill;
+  useLayoutEffect(() => {
+    const token = composerSkillTokenRef.current;
+    if (!token) {
+      setComposerSkillIndent(0);
+      return;
+    }
+    // Set on the node, not in state, so a scroll does not re-render the chat.
+    token.style.transform = `translateY(${-(textareaRef.current?.scrollTop ?? 0)}px)`;
+    const measure = () => setComposerSkillIndent(token.offsetWidth + 4);
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    // A font swap, zoom or pane resize after the pick changes the token's width.
+    const observer = new ResizeObserver(measure);
+    observer.observe(token);
+    return () => observer.disconnect();
+  }, [shownComposerSkill]);
   const isDeleting = (item: QuestionInteraction | undefined) =>
     Boolean(
       item?.status === "pending" &&
@@ -8697,6 +8741,7 @@ export function EmberChat({
             ? productActionRef.current.demonstrationItems
             : undefined,
         attachedFiles: sentAttachments.length > 0 ? sentAttachments : undefined,
+        skillName: sentSkill,
       };
       if (sendOwnsTray) {
         clearSentTray();
@@ -10179,6 +10224,17 @@ export function EmberChat({
       return;
     }
     if (skillPicker.onKeyDown(e)) return;
+    // The token sits before the text, so Backspace at the very start takes it out.
+    if (
+      e.key === "Backspace" &&
+      shownComposerSkill &&
+      e.currentTarget.selectionStart === 0 &&
+      e.currentTarget.selectionEnd === 0
+    ) {
+      e.preventDefault();
+      setPickedSkill(null);
+      return;
+    }
     if (e.key === "Escape" && queuedPrompt) {
       e.preventDefault();
       e.stopPropagation();
@@ -11907,6 +11963,11 @@ export function EmberChat({
                   isDemonstrating
                     ? demonstrationItems
                     : undefined);
+                const skillName =
+                  message.sender === "user"
+                    ? (message.skillName ??
+                      pickedSkillAnswering(messages, index))
+                    : undefined;
                 const renderedMessage = (
                   <MessageItem
                     key={message.id}
@@ -11915,6 +11976,7 @@ export function EmberChat({
                         ? { ...message, content: selectionReceipt }
                         : message
                     }
+                    skillName={skillName}
                     queuedStatus={
                       queuedPrompt?.id === message.id
                         ? {
@@ -12339,7 +12401,6 @@ export function EmberChat({
             ))}
           </div>
         ) : null}
-        {skillPicker.chip}
         <span className="sr-only" aria-live="polite">
           {queuedPrompt && composerStatus !== "working" ? "Message queued" : ""}
         </span>
@@ -12676,51 +12737,87 @@ export function EmberChat({
             </div>
           ) : null}
           <div className="flex items-end gap-1.5 py-1.5 pl-3 pr-2">
-            <textarea
-              ref={setTextareaRef}
-              data-testid="ember-composer"
-              placeholder={composerPlaceholder({
-                queuedPrompt: queuedPrompt
-                  ? queuedPrompt.origin === "typed"
-                    ? "add"
-                    : "replace"
-                  : null,
-                isLoading,
-                isWaitingForLiveBrowser,
-                isDemonstrating,
-                latestTurnIsAsk,
-                askPartChoices: !trayPart?.choices.length
-                  ? "none"
-                  : questionStepper.choices[trayPart.part_id] === undefined
-                    ? "unpicked"
-                    : "picked",
-                detailPrompt: questionStepper.detailPrompt,
-                skillsAvailable: skillPicker.available,
-              })}
-              value={inputValue}
-              onChange={(e) => setInputValue(e.target.value)}
-              onFocus={() => setQuestionTrayCollapsed(false)}
-              onKeyDown={handleKeyPress}
-              {...skillPicker.inputProps}
-              aria-label={composerQuestion ? "Your response" : undefined}
-              aria-describedby={
-                composerQuestion && !questionTrayCollapsed
-                  ? questionStepper.detailPrompt
-                    ? `${QUESTION_PROMPT_ID} ${QUESTION_DETAIL_ID}`
-                    : QUESTION_PROMPT_ID
-                  : undefined
-              }
-              disabled={
-                isDemonstrating && demonstrationRecorder.phase !== "recording"
-              }
-              rows={1}
-              className="min-h-10 flex-1 resize-none border-0 bg-transparent py-2 text-sm leading-6 text-foreground placeholder:truncate placeholder:text-muted-foreground focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
-              style={{
-                minHeight: "40px",
-                maxHeight: "150px",
-                overflowY: "hidden",
-              }}
-            />
+            <div className="relative min-w-0 flex-1 overflow-hidden">
+              {shownComposerSkill ? (
+                <button
+                  ref={composerSkillTokenRef}
+                  type="button"
+                  // Backspace at the start removes it from the keyboard; the click is for pointer and touch.
+                  tabIndex={-1}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => {
+                    setPickedSkill(null);
+                    textareaRef.current?.focus();
+                  }}
+                  aria-label={`Remove skill ${shownComposerSkill}`}
+                  className="absolute left-0 top-2 flex h-6 max-w-[min(240px,60%)] items-center text-[13px] hover:line-through"
+                >
+                  <SkillToken
+                    id={COMPOSER_SKILL_ID}
+                    name={shownComposerSkill}
+                    title={`Remove skill ${shownComposerSkill}`}
+                    className="max-w-full"
+                  />
+                </button>
+              ) : null}
+              <textarea
+                ref={setTextareaRef}
+                data-testid="ember-composer"
+                placeholder={composerPlaceholder({
+                  queuedPrompt: queuedPrompt
+                    ? queuedPrompt.origin === "typed"
+                      ? "add"
+                      : "replace"
+                    : null,
+                  isLoading,
+                  isWaitingForLiveBrowser,
+                  isDemonstrating,
+                  latestTurnIsAsk,
+                  askPartChoices: !trayPart?.choices.length
+                    ? "none"
+                    : questionStepper.choices[trayPart.part_id] === undefined
+                      ? "unpicked"
+                      : "picked",
+                  detailPrompt: questionStepper.detailPrompt,
+                  skillsAvailable: skillPicker.available,
+                })}
+                value={inputValue}
+                onChange={(e) => setInputValue(e.target.value)}
+                onFocus={() => setQuestionTrayCollapsed(false)}
+                onKeyDown={handleKeyPress}
+                {...skillPicker.inputProps}
+                aria-label={composerQuestion ? "Your response" : undefined}
+                aria-describedby={
+                  [
+                    composerQuestion && !questionTrayCollapsed
+                      ? questionStepper.detailPrompt
+                        ? `${QUESTION_PROMPT_ID} ${QUESTION_DETAIL_ID}`
+                        : QUESTION_PROMPT_ID
+                      : null,
+                    shownComposerSkill ? COMPOSER_SKILL_ID : null,
+                  ]
+                    .filter(Boolean)
+                    .join(" ") || undefined
+                }
+                onScroll={(event) => {
+                  // The token is drawn over the textarea, so it scrolls with the first line.
+                  const token = composerSkillTokenRef.current;
+                  if (token)
+                    token.style.transform = `translateY(${-event.currentTarget.scrollTop}px)`;
+                }}
+                disabled={
+                  isDemonstrating && demonstrationRecorder.phase !== "recording"
+                }
+                rows={1}
+                className="block min-h-10 w-full resize-none border-0 bg-transparent py-2 text-sm leading-6 text-foreground placeholder:truncate placeholder:text-muted-foreground focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
+                style={{
+                  minHeight: "40px",
+                  maxHeight: "150px",
+                  overflowY: "hidden",
+                  textIndent: composerSkillIndent || undefined,
+                }}
+              />
+            </div>
             <input
               ref={attachmentInputRef}
               type="file"

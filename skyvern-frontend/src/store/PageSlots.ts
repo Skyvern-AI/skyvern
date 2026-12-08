@@ -48,10 +48,8 @@ export type EmberSkillsPillProps = Readonly<{
 export type EmberSkillPickerArgs = Readonly<{
   workflowPermanentId: string | null;
   inputValue: string;
-  // The skill the user picked for the next message, or null.
-  picked: string | null;
-  // null removes the pick; a name also clears the "/" text from the composer.
-  onPick: (name: string | null) => void;
+  // Picks the skill for the next message and clears the "/" text from the composer.
+  onPick: (name: string) => void;
 }>;
 export type EmberSkillPicker = Readonly<{
   // The composer may invite "/" for skills.
@@ -59,7 +57,6 @@ export type EmberSkillPicker = Readonly<{
   // True when the open list took the key.
   onKeyDown: (event: React.KeyboardEvent<HTMLTextAreaElement>) => boolean;
   list: React.ReactNode;
-  chip: React.ReactNode;
   // ARIA wiring for the composer textarea while the list belongs to it.
   inputProps: React.TextareaHTMLAttributes<HTMLTextAreaElement>;
 }>;
