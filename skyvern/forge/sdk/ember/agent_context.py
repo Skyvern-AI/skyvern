@@ -93,6 +93,9 @@ class OriginRunRedactionRegistry:
     contains_all_sensitive_values: bool
     awaiting_runtime_secret_values: bool = False
     artifact_parameters: Mapping[str, Any] = field(default_factory=dict)
+    # The run's recorded secret-field values, registered on the run's browser session as well as the chat's.
+    secret_field_values: tuple[str, ...] = ()
+    browser_session_id: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "parameters", _immutable_redaction_value(self.parameters))
@@ -652,6 +655,8 @@ class AgentContext:
     # call-time-minted OTP codes). Page-readback tool results are exact-string
     # scrubbed against this set before being recorded or returned to the model.
     secret_scrub_values: list[str] = field(default_factory=list)
+    # The subset of those values, with their encoded forms, recorded from a secret credential field.
+    secret_field_values: list[str] = field(default_factory=list)
     codeblock_redaction_parameters: dict[str, Any] = field(default_factory=dict)
     origin_run_redaction_registry: OriginRunRedactionRegistry | None = None
     # Browsers a run carrying secrets executed in this turn. Only run_browser_code reads it, to keep

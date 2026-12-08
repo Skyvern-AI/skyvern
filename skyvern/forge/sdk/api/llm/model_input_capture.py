@@ -357,10 +357,13 @@ class PendingModelCall:
         if isinstance(part.get("file_id"), str) and count:
             self._omit(f"image_reference:{path}", disqualifies=False)
 
-    def _encode(self, value: dict[str, object], path: str, *, count_images: bool = True) -> JsonValue | None:
+    def _encode(
+        self, value: dict[str, object], path: str, *, count_images: bool = True, budget: int | None = None
+    ) -> JsonValue | None:
         if self.oversize:
             return None
-        budget = self.observer.max_record_bytes - self.retained_bytes
+        if budget is None:
+            budget = self.observer.max_record_bytes - self.retained_bytes
         estimate = _estimate_json_bytes(value, budget)
         if estimate > budget:
             self._mark_oversize()
@@ -480,7 +483,9 @@ class PendingModelCall:
                         envelope["extra_body"] = kept
                 else:
                     self._name_unrecorded_hop_key(hop_index, key, value)
-            encoded = self._encode(envelope, f"attempts/{hop_index}", count_images=hop_index == 0)
+            # Only a later hop's differences from hop 0 are retained, so its transient copy gets the whole ceiling.
+            budget = None if hop_index == 0 else self.observer.max_record_bytes
+            encoded = self._encode(envelope, f"attempts/{hop_index}", count_images=hop_index == 0, budget=budget)
             envelope_json: str | None = None
             if isinstance(encoded, dict):
                 if hop_index > 0:

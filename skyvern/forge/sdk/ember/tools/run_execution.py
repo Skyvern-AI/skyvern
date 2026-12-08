@@ -250,9 +250,12 @@ from skyvern.forge.sdk.ember.screenshot_utils import (
 )
 from skyvern.forge.sdk.ember.secret_scrub import (
     is_registered_scrub_value,
+    register_secret_field_value,
     register_secret_scrub_values_from_structure,
+    registered_scrub_values,
     scrub_secrets_from_structure,
     scrub_secrets_from_text,
+    string_leaves,
 )
 from skyvern.forge.sdk.ember.streaming_adapter import emit_progress_narration
 from skyvern.forge.sdk.ember.tracing_setup import ember_span
@@ -272,7 +275,12 @@ from skyvern.forge.sdk.integrations.connected_accounts import (
     org_connections_by_id,
     record_run_connection_ids,
 )
-from skyvern.forge.sdk.schemas.credentials import CredentialVaultType
+from skyvern.forge.sdk.schemas.credentials import (
+    CredentialVaultType,
+    CreditCardCredential,
+    PasswordCredential,
+    SecretCredential,
+)
 from skyvern.forge.sdk.schemas.ember import (
     EmberRunOutcomeUpdate,
     EmberRunStartedUpdate,
@@ -3587,6 +3595,20 @@ def _resolve_run_data_and_unbound_keys(
     return data, unbound, reused, sources
 
 
+def _credential_secret_field_values(
+    credential: PasswordCredential | CreditCardCredential | SecretCredential,
+) -> list[str]:
+    # Username, holder name, brand, expiry, billing fields and secret label stay out: they are not secret fields.
+    if isinstance(credential, SecretCredential):
+        return [credential.secret_value]
+    if isinstance(credential, PasswordCredential):
+        values = [credential.password, credential.totp]
+    else:
+        values = [credential.card_number, credential.card_cvv]
+    values.extend((credential.metadata or {}).values())
+    return [value for value in values if value]
+
+
 async def _bind_origin_run_redaction_registry(
     ctx: EmberContext,
     *,
@@ -3594,15 +3616,17 @@ async def _bind_origin_run_redaction_registry(
     parameter_values: Mapping[str, Any],
     credential_ids: Sequence[str],
     sensitive_parameter_keys: Sequence[str],
+    run_session_id: str | None = None,
 ) -> OriginRunRedactionRegistry:
     # The model-disclosure registry is a sensitive-value scrub set, not a copy of the run request.
     # Persisted worker HTML retains the pre-existing, broader all-parameter redaction set without
-    # registering capability references at the workflow write seam.
+    # registering capability references as hidden values.
     serialized_artifact_parameters = app.AGENT_FUNCTION.serialize_codeblock_parameters(dict(parameter_values))
     sensitive_parameter_values = {
         key: parameter_values[key] for key in sensitive_parameter_keys if key in parameter_values
     }
     serialized = app.AGENT_FUNCTION.serialize_codeblock_parameters(sensitive_parameter_values)
+    secret_field_values = list(string_leaves(sensitive_parameter_values))
     sensitive_values_complete = all(key in parameter_values and key in serialized for key in sensitive_parameter_keys)
     awaiting_runtime_secret_values = False
     credential_parameters: dict[str, Any] = {}
@@ -3636,9 +3660,10 @@ async def _bind_origin_run_redaction_registry(
                 credential_item=credential_item,
             )
             credential = credential_item.credential
+            # Read from the typed credential: the dump below keeps no field names.
+            secret_field_values.extend(_credential_secret_field_values(credential))
             # TOTP routing metadata identifies a retrieval capability; it is not the runtime OTP.
-            # Registering it as a secret value can corrupt ordinary generated code (for example,
-            # an identifier named ``totp_input``) before the workflow write seam sees it.
+            # Registering it as a hidden value would hide ordinary text such as an identifier named ``totp_input``.
             credential_parameters[f"copilot_run_credential_{index}"] = credential.model_dump(
                 exclude_none=True,
                 exclude={"totp_identifier", "totp_type"},
@@ -3674,10 +3699,14 @@ async def _bind_origin_run_redaction_registry(
         contains_all_sensitive_values=not awaiting_runtime_secret_values,
         awaiting_runtime_secret_values=awaiting_runtime_secret_values,
         artifact_parameters=dict(serialized_artifact_parameters),
+        secret_field_values=tuple(dict.fromkeys(secret_field_values)),
+        browser_session_id=run_session_id,
     )
     ctx.origin_run_redaction_registry = registry
     if registry.contains_sensitive_values:
         register_secret_scrub_values_from_structure(ctx, registry.parameters)
+    for value in registry.secret_field_values:
+        register_secret_field_value(ctx, value, session_id=run_session_id)
     return registry
 
 
@@ -3705,6 +3734,15 @@ async def _complete_origin_run_redaction_registry_from_runtime(
     if runtime_secret_values:
         parameters["copilot_run_runtime_secret_values"] = tuple(sorted(runtime_secret_values))
         artifact_parameters["copilot_run_runtime_secret_values"] = tuple(sorted(runtime_secret_values))
+    for value in registry.secret_field_values:
+        register_secret_field_value(ctx, value, session_id=registry.browser_session_id)
+    # The payload names no fields and repeats values already hidden and pieces derived from them, so a string
+    # equal to or inside one already hidden keeps what earlier writers decided.
+    register_secret_scrub_values_from_structure(ctx, registry.parameters)
+    hidden_values = registered_scrub_values(ctx)
+    worker_only_values = [
+        value for value in sorted(runtime_secret_values) if not any(value in hidden for hidden in hidden_values)
+    ]
     completed = OriginRunRedactionRegistry(
         workflow_run_id=registry.workflow_run_id,
         parameters=parameters,
@@ -3712,10 +3750,14 @@ async def _complete_origin_run_redaction_registry_from_runtime(
         contains_all_sensitive_values=True,
         awaiting_runtime_secret_values=False,
         artifact_parameters=artifact_parameters,
+        secret_field_values=tuple(dict.fromkeys((*registry.secret_field_values, *worker_only_values))),
+        browser_session_id=registry.browser_session_id,
     )
     if getattr(ctx, "origin_run_redaction_registry", None) is registry:
         ctx.origin_run_redaction_registry = completed
     register_secret_scrub_values_from_structure(ctx, completed.parameters)
+    for value in worker_only_values:
+        register_secret_field_value(ctx, value, session_id=completed.browser_session_id)
     # The handoff can be consumed once, so a retry bound to an older copy of this registry would never settle.
     for owed in [owed for owed in ctx.awaited_run_secret_handoffs if owed[1] == workflow_run_id]:
         del ctx.awaited_run_secret_handoffs[owed]
@@ -5458,6 +5500,7 @@ async def _run_blocks_with_minted_browser_claim(
             parameter_values=data,
             credential_ids=list(credential_gate.credential_ids),
             sensitive_parameter_keys=_sensitive_parameter_keys_requiring_resolved_values(snapshot.workflow),
+            run_session_id=run_session_id,
         )
         if origin_registry.contains_sensitive_values and run_session_id:
             # A parallel tool call on this browser waits for the run: its one-time codes and
