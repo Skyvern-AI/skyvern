@@ -4,7 +4,7 @@ import json
 import math
 from dataclasses import dataclass, field
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal
 
 import httpx2
 import pytest
@@ -74,12 +74,13 @@ class RecordingSurface:
 class TurnRecords:
     def __init__(self) -> None:
         self.turns: list[list[tuple[str, bool]]] = []
+        self.requests: list[dict[str, Any]] = []
 
     async def frame(self, png: bytes) -> str | None:
         return None
 
     async def reply(self, request: dict[str, Any], message: Any) -> None:
-        return None
+        self.requests.append(request)
 
     async def close_turn(self, calls: list[ToolCall]) -> None:
         self.turns.append([(call.member, call.succeeded) for call in calls])
@@ -116,6 +117,7 @@ class Case:
     names: str | None = None
     # Each refusal the model is sent must name the limit it hit, so it can retry within it.
     limits_told: list[int] = field(default_factory=list)
+    effort: Literal["low", "medium", "high", "xhigh", "max"] | None = None
 
 
 CASES = [
@@ -154,6 +156,7 @@ CASES = [
             requests=2,
             turns=[[("screenshot", True)], [("screenshot", True)]],
             max_steps=2,
+            effort="high",
         ),
         id="step-cap-fails-without-another-request",
     ),
@@ -363,6 +366,7 @@ async def test_vendor_sdk_loop_ends_runs_as_the_model_and_screen_did(
         desk=ToolsetOnSurface(surface, records, typed_value_for(task)),
         max_steps=case.max_steps,
         should_stop=should_stop,
+        effort=case.effort,
     )
 
     assert (ending.status, ending.answer) == (case.ending.status, case.ending.answer), ending.reason
@@ -393,6 +397,10 @@ async def test_vendor_sdk_loop_ends_runs_as_the_model_and_screen_did(
         ]
         assert len(told) == len(case.limits_told)
         assert all(str(limit) in text for limit, text in zip(case.limits_told, told))
+    # Effort is sent only when set, and the stored model request says what was sent.
+    sent_config = [request.get("output_config") for request in requests]
+    assert sent_config == [{"effort": case.effort} if case.effort else None] * len(requests)
+    assert [request.get("output_config") for request in records.requests] == sent_config[: len(records.requests)]
     sent_text = json.dumps(requests)
     assert CARD_NUMBER not in sent_text
     assert card_secret_run["card_number"] in sent_text
