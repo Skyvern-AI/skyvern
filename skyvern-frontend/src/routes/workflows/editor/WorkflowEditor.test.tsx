@@ -6117,8 +6117,13 @@ test.each([false, true])(
           },
         }),
       );
+      // In the Doc the comparison shows as the Doc's version card; in Visual, as two canvases.
       fireEvent.click(
-        screen.getAllByRole("button", { name: "Select this variant" })[0]!,
+        (
+          await screen.findAllByRole("button", {
+            name: doc ? "Restore version 1" : "Select this variant",
+          })
+        )[0]!,
       );
       await waitFor(() => {
         const saveData = useWorkflowHasChangesStore.getState().getSaveData()!;

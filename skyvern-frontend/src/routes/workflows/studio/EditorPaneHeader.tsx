@@ -31,7 +31,10 @@ import {
   useWorkflowYamlEditorStore,
 } from "@/store/WorkflowYamlEditorStore";
 import { useWorkflowBlockSearchStore } from "@/store/WorkflowBlockSearchStore";
-import { useWorkflowPanelStore } from "@/store/WorkflowPanelStore";
+import {
+  selectEmberComparison,
+  useWorkflowPanelStore,
+} from "@/store/WorkflowPanelStore";
 
 import { filterBlockSearchTargets } from "./blockSearch";
 import { PANE_HEADER_ICON_BUTTON_CLASS, studioPanelId } from "./constants";
@@ -52,10 +55,8 @@ export function EditorPaneModeToggle() {
   const storedPresentation = useWorkflowPresentationStore(
     (s) => s.presentation,
   );
-  // Version comparison replaces the canvas, so the Doc can't show there.
-  const comparing = useWorkflowPanelStore((s) =>
-    Boolean(s.workflowPanelState.data?.showComparison),
-  );
+  // An Ember review comparison replaces the canvas, so the Doc can't show there.
+  const comparing = useWorkflowPanelStore(selectEmberComparison);
   const presentation = comparing ? "visual" : storedPresentation;
   useEffect(() => {
     useWorkflowPresentationStore
@@ -149,9 +150,7 @@ export function EditorPaneBlockSearch() {
   const handle = useWorkflowBlockSearchStore((s) => s.handle);
   const yamlModeActive = useWorkflowYamlEditorStore((s) => s.active);
   const presentation = useWorkflowPresentationStore((s) => s.presentation);
-  const comparing = useWorkflowPanelStore((s) =>
-    Boolean(s.workflowPanelState.data?.showComparison),
-  );
+  const comparing = useWorkflowPanelStore(selectEmberComparison);
   const targets = useMemo(
     () => (open && handle ? handle.getTargets() : []),
     [open, handle],

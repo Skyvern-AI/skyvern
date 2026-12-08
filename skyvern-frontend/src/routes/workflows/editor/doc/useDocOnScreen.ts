@@ -1,4 +1,7 @@
-import { useWorkflowPanelStore } from "@/store/WorkflowPanelStore";
+import {
+  selectEmberComparison,
+  useWorkflowPanelStore,
+} from "@/store/WorkflowPanelStore";
 import { useWorkflowPresentationStore } from "@/store/WorkflowPresentationStore";
 import { useWorkflowYamlEditorStore } from "@/store/WorkflowYamlEditorStore";
 
@@ -8,8 +11,6 @@ export function useDocOnScreen(): boolean {
     (s) => s.enabled && s.presentation === "doc" && s.docMounted,
   );
   const yaml = useWorkflowYamlEditorStore((s) => s.active);
-  const comparing = useWorkflowPanelStore((s) =>
-    Boolean(s.workflowPanelState.data?.showComparison),
-  );
+  const comparing = useWorkflowPanelStore(selectEmberComparison);
   return doc && !yaml && !comparing;
 }

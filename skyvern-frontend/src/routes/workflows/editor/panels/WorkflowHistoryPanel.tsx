@@ -136,7 +136,7 @@ function WorkflowHistoryPanelContent({
           onClick={handleCompare}
           disabled={!canCompare || isLoading}
         >
-          Visual Compare
+          Compare
         </Button>
       </div>
 
