@@ -11,8 +11,6 @@ export type EmberHeaderControls = {
   newChatDisabled: boolean;
   // Why chat navigation is locked (an Accept whose outcome is unresolved), or null.
   navigationLockedReason: string | null;
-  usedSkyvernSkill: boolean;
-  usedSkillCount: number;
 };
 
 // What the docked Ember chat is waiting on the user for.

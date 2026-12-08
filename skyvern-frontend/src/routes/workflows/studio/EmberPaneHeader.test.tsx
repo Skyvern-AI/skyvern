@@ -18,8 +18,6 @@ function registerControls(navigationLockedReason: string | null) {
       disabled: navigationLockedReason !== null,
       newChatDisabled: navigationLockedReason !== null,
       navigationLockedReason,
-      usedSkyvernSkill: false,
-      usedSkillCount: 0,
     },
   });
 }

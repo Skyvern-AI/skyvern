@@ -240,13 +240,11 @@ import {
   SkillWriteReceipt,
   SkillWriteReviewCard,
 } from "./cards/SkillWriteCard";
-import { UsedSkillsLine } from "./UsedSkillsLine";
 import { SkillToken } from "./SkillToken";
 import {
   pickedSkill as pickedSkillOfTurn,
   skillSave,
   skillSaves,
-  usedSkills,
 } from "./usedSkills";
 import {
   QUESTION_DETAIL_ID,
@@ -1780,7 +1778,6 @@ export function EmberChat({
   const workflowPermanentId = useWorkflowPermanentId();
   const {
     triggerCreatedCard: LiveTriggerCreatedCard = TriggerCreatedCard,
-    emberSkillsPill: SkillsPill,
     emberSkillSavedCard: SkillSavedCard,
     useEmberSkillPicker: useSkillPicker = noSkillPicker,
   } = usePageSlots();
@@ -5227,17 +5224,6 @@ export function EmberChat({
   const headerControlsDisabled =
     isLoading || isLoadingHistory || acceptHoldReason !== null;
   const newChatDisabled = isLoadingHistory || acceptHoldReason !== null;
-  const { usedSkyvernSkill, usedSkillCount } = useMemo(() => {
-    const names = new Set<string>();
-    let skyvern = false;
-    for (const message of messages) {
-      if (!message.narrative) continue;
-      const used = usedSkills(message.narrative);
-      used.names.forEach((name) => names.add(name));
-      skyvern ||= used.skyvern;
-    }
-    return { usedSkyvernSkill: skyvern, usedSkillCount: names.size };
-  }, [messages]);
   useEffect(() => {
     if (!docked) {
       return;
@@ -5252,8 +5238,6 @@ export function EmberChat({
       disabled: headerControlsDisabled,
       newChatDisabled,
       navigationLockedReason: acceptHoldReason,
-      usedSkyvernSkill,
-      usedSkillCount,
     });
     return () => store.setControls(null);
   }, [
@@ -5263,8 +5247,6 @@ export function EmberChat({
     headerControlsDisabled,
     newChatDisabled,
     acceptHoldReason,
-    usedSkyvernSkill,
-    usedSkillCount,
   ]);
 
   const applyWorkflowUpdate = useCallback(
@@ -11414,13 +11396,6 @@ export function EmberChat({
               className="flex items-center gap-2"
               onMouseDown={(e) => e.stopPropagation()}
             >
-              {SkillsPill ? (
-                <SkillsPill
-                  emberChatId={emberChatId}
-                  usedSkyvernSkill={usedSkyvernSkill}
-                  usedSkillCount={usedSkillCount}
-                />
-              ) : null}
               <EmberHistory
                 workflowPermanentId={workflowPermanentId}
                 currentChatId={emberChatId}
@@ -11745,7 +11720,6 @@ export function EmberChat({
                           anchored={anchored}
                         />
                       </AgentStepCallsLoaderContext.Provider>
-                      <UsedSkillsLine turn={message.narrative} />
                       {renderAgentSkillCards(message.narrative)}
                       {message.narrative.outputFiles.length > 0 ? (
                         <div className="flex flex-wrap gap-2">

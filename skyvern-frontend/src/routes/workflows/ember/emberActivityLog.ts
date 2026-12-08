@@ -570,10 +570,42 @@ function writePhrase(entries: ActivityEntry[], live: boolean): string {
   return parts.join(", ");
 }
 
+// Tool call id to the skill a load_skill call loaded; null for a Skyvern skill.
+export type LoadedSkills = ReadonlyMap<string, string | null>;
+
+function skillPhrase(
+  loads: ActivityEntry[],
+  live: boolean,
+  loaded: LoadedSkills,
+): string {
+  if (live) return "loading a skill";
+  const ids = new Set(loads.map((e) => toolCallIdOf(e)));
+  const names = new Set<string>();
+  let skyvern = false;
+  for (const id of ids) {
+    if (id === undefined || !loaded.has(id)) continue;
+    const name = loaded.get(id);
+    if (name) names.add(name);
+    else skyvern = true;
+  }
+  const parts = [...names, ...(skyvern ? ["a Skyvern skill"] : [])];
+  // The turn records each skill once (a repeat load or a second Skyvern skill has no entry), so an
+  // unmatched load that returned a success still loaded something.
+  if (parts.length === 0) {
+    return loads.some(returnedOk) ? "used a skill" : "tried to load a skill";
+  }
+  const list =
+    parts.length === 1
+      ? parts[0]
+      : `${parts.slice(0, -1).join(", ")} and ${parts[parts.length - 1]}`;
+  return parts.length > 1 ? `used skills ${list}` : `used skill ${list}`;
+}
+
 function kindPhrase(
   kind: ToolCallKind,
   entries: ActivityEntry[],
   live: boolean,
+  loaded: LoadedSkills,
 ): string {
   const uses = (name: string) => entries.some((e) => e.toolName === name);
   switch (kind) {
@@ -642,9 +674,17 @@ function kindPhrase(
     }
     case "other": {
       const asks = entries.filter((e) => e.toolName === "ask_user").length;
-      const rest = entries.length - asks;
+      const loads = entries.filter((e) => e.toolName === "load_skill");
+      const rest = entries.length - asks - loads.length;
       return [
         asks > 0 ? (live ? "asking you" : "asked you a question") : null,
+        loads.length > 0
+          ? skillPhrase(
+              loads,
+              live && loads.some((e) => e.kind === "tool_call"),
+              loaded,
+            )
+          : null,
         rest > 0 ? counted(rest, "other step", "other steps") : null,
       ]
         .filter((part) => part !== null)
@@ -659,6 +699,7 @@ function kindPhrase(
 export function callRollup(
   entries: ActivityEntry[],
   settled = false,
+  loaded: LoadedSkills = new Map(),
 ): string | null {
   const byKind = new Map<ToolCallKind, ActivityEntry[]>();
   for (const entry of entries) {
@@ -673,6 +714,7 @@ export function callRollup(
         kind,
         calls,
         !settled && calls.some((call) => call.kind === "tool_call"),
+        loaded,
       ),
     )
     .join(", ");
