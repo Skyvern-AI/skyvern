@@ -12,9 +12,13 @@ from anthropic import AsyncAnthropic
 from PIL import Image
 
 from skyvern.forge.computer_use_agent import (
+    BEDROCK_LIMITS,
+    CLAUDE_API_LIMITS,
+    MAX_EDGE,
     MAX_SCROLL_AMOUNT,
     Ending,
     RequestSize,
+    RouteLimits,
     ToolCall,
     ToolsetOnSurface,
     run_agent_loop,
@@ -117,6 +121,7 @@ class Case:
     names: str | None = None
     # Each refusal the model is sent must name the limit it hit, so it can retry within it.
     limits_told: list[int] = field(default_factory=list)
+    route: RouteLimits = CLAUDE_API_LIMITS
     effort: Literal["low", "medium", "high", "xhigh", "max"] | None = None
 
 
@@ -236,6 +241,40 @@ CASES = [
             frame=(5152, 2898),
         ),
         id="a-large-screen-is-shrunk-and-clicks-map-back",
+    ),
+    pytest.param(
+        Case(
+            replies=[([act("left_click", coordinate=[100, 200]), end("finish", answer="")], "tool_use")],
+            ending=Ending("completed", answer=""),
+            requests=1,
+            turns=[[("left_click", True), ("finish", True)]],
+            sent=[("click", 128, 256, "left", 1)],
+            frame=(2560, 1440),
+            route=BEDROCK_LIMITS,
+        ),
+        id="bedrock-frames-fit-the-many-image-limit-from-the-first",
+    ),
+    pytest.param(
+        Case(
+            replies=[([act("screenshot")], "tool_use"), ([end("finish", answer="")], "tool_use")],
+            ending=Ending("failed"),
+            requests=1,
+            turns=[[("screenshot", True)]],
+            route=RouteLimits("the test route", CLAUDE_API_LIMITS.request_bytes, 1, MAX_EDGE),
+            names="hold 2 images, over the test route's limit of 1 images",
+        ),
+        id="a-request-over-the-routes-image-limit-is-not-sent",
+    ),
+    pytest.param(
+        Case(
+            replies=[([end("finish", answer="")], "tool_use")],
+            ending=Ending("failed"),
+            requests=0,
+            turns=[],
+            route=RouteLimits("the test route", 1000, CLAUDE_API_LIMITS.images, MAX_EDGE),
+            names="over the test route's limit of 1000 bytes",
+        ),
+        id="a-request-over-the-routes-size-limit-is-not-sent",
     ),
     pytest.param(
         Case(
@@ -367,7 +406,7 @@ async def test_vendor_sdk_loop_ends_runs_as_the_model_and_screen_did(
         client=client,
         model="claude-test",
         task_text=task_text(task),
-        desk=ToolsetOnSurface(surface, records, typed_value_for(task)),
+        desk=ToolsetOnSurface(surface, records, typed_value_for(task), case.route),
         max_steps=case.max_steps,
         should_stop=should_stop,
         effort=case.effort,
@@ -376,10 +415,11 @@ async def test_vendor_sdk_loop_ends_runs_as_the_model_and_screen_did(
     assert (ending.status, ending.answer) == (case.ending.status, case.ending.answer), ending.reason
     if case.ending.reason is not None:
         assert ending.reason == case.ending.reason
+    names = case.names or (" ".join(map(str, case.provider_error)) if case.provider_error else None)
+    if names:
+        assert ending.reason is not None and names in ending.reason
     if case.provider_error:
-        status, kind = case.provider_error
-        assert ending.reason is not None and (case.names or f"{status} {kind}") in ending.reason
-        assert "arn:aws" not in ending.reason
+        assert ending.reason is not None and "arn:aws" not in ending.reason
         assert ending.request == RequestSize(sizes[-1], len(image_blocks(requests[-1]["messages"])))
     assert len(requests) == case.requests
     assert records.turns == case.turns
@@ -407,12 +447,15 @@ async def test_vendor_sdk_loop_ends_runs_as_the_model_and_screen_did(
     assert [request.get("output_config") for request in records.requests] == sent_config[: len(records.requests)]
     sent_text = json.dumps(requests)
     assert CARD_NUMBER not in sent_text
-    assert card_secret_run["card_number"] in sent_text
+    if case.requests:
+        assert card_secret_run["card_number"] in sent_text
     for request in requests:
         for message in request["messages"]:
             for image in image_blocks(message["content"]):
                 width, height = Image.open(io.BytesIO(base64.b64decode(image["source"]["data"]))).size
-                assert max(width, height) <= 2576 and math.ceil(width / 28) * math.ceil(height / 28) <= 4784
+                assert (
+                    max(width, height) <= case.route.max_edge and math.ceil(width / 28) * math.ceil(height / 28) <= 4784
+                )
 
 
 def image_blocks(content: Any) -> list[dict[str, Any]]:
