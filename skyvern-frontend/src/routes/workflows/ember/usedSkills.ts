@@ -14,6 +14,19 @@ export function usedSkills(turn: TurnNarrativeState) {
   return { names: [...names], skyvern };
 }
 
+// The server gives a "/" pick's load this call id (agent.py _picked_skill_items), so a reloaded
+// chat can still show which skill the user picked for the message.
+const PICKED_SKILL_CALL_ID_PREFIX = "call_picked_skill_";
+
+export function pickedSkill(turn: TurnNarrativeState): string | null {
+  const load = (turn.skillUse ?? []).find(
+    (entry) =>
+      entry.kind === "load" &&
+      entry.toolCallId.startsWith(PICKED_SKILL_CALL_ID_PREFIX),
+  );
+  return load?.name ?? null;
+}
+
 export function skillSaves(turn: TurnNarrativeState): SkillSave[] {
   return (turn.skillUse ?? []).filter(
     (entry): entry is SkillSave => entry.kind === "save",

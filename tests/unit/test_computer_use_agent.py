@@ -358,7 +358,7 @@ CASES = [
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", CASES)
-async def test_vendor_sdk_loop_ends_runs_as_the_model_and_screen_did(
+async def test_computer_use_agent_loop_ends_runs_as_the_model_and_screen_did(
     card_secret_run: dict[str, str], case: Case
 ) -> None:
     # A wrong ending here is a run that reads completed when the model never finished, or input sent after the run
