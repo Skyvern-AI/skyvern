@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from typing import TYPE_CHECKING, Any
 
 import structlog
@@ -12,7 +12,9 @@ from skyvern.utils.secret_scrub import (
     REDACTED_SECRET_PLACEHOLDER,
     encoded_secret_variants,
     read_session_scrub_values,
+    read_session_secret_field_values,
     register_session_scrub_values,
+    register_session_secret_field_values,
 )
 
 if TYPE_CHECKING:
@@ -40,18 +42,44 @@ def register_secret_scrub_value(ctx: AgentContext, value: str | None) -> None:
     register_session_scrub_values(_session_id(ctx), variants)
 
 
+def register_secret_field_value(ctx: AgentContext, value: str | None, *, session_id: str | None = None) -> None:
+    """Record a value that came from a secret credential field, so a save that newly writes it is refused."""
+    if not isinstance(value, str) or not value:
+        return
+    variants = encoded_secret_variants(value)
+    values = getattr(ctx, "secret_field_values", None)
+    if isinstance(values, list):
+        values.extend(variant for variant in variants if variant not in values)
+    # Hidden there too, so a refusal or page read in a later chat on that session cannot show the value.
+    for target in dict.fromkeys((_session_id(ctx), session_id)):
+        register_session_secret_field_values(target, variants)
+        register_session_scrub_values(target, variants)
+
+
+def registered_secret_field_values(ctx: AgentContext) -> list[str]:
+    values = getattr(ctx, "secret_field_values", None)
+    merged = set(values) if isinstance(values, list) else set()
+    session_id = _session_id(ctx)
+    if session_id is not None:
+        merged.update(read_session_secret_field_values(session_id))
+    return sorted(merged, key=len, reverse=True)
+
+
+def string_leaves(obj: Any) -> Iterator[str]:
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, Mapping):
+        for value in obj.values():
+            yield from string_leaves(value)
+    elif isinstance(obj, (list, tuple, set, frozenset)):
+        for value in obj:
+            yield from string_leaves(value)
+
+
 def register_secret_scrub_values_from_structure(ctx: AgentContext, obj: Any) -> None:
     """Register string leaves without treating field names as secret values."""
-    if isinstance(obj, str):
-        register_secret_scrub_value(ctx, obj)
-        return
-    if isinstance(obj, Mapping):
-        for value in obj.values():
-            register_secret_scrub_values_from_structure(ctx, value)
-        return
-    if isinstance(obj, (list, tuple, set, frozenset)):
-        for value in obj:
-            register_secret_scrub_values_from_structure(ctx, value)
+    for value in string_leaves(obj):
+        register_secret_scrub_value(ctx, value)
 
 
 def matching_origin_run_redaction_parameters(ctx: AgentContext, run_id: str | None = None) -> dict[str, Any] | None:

@@ -2,7 +2,7 @@
 
 The accepted path is lossless: deterministic code synthesis, selector substitution, metadata
 scaffolding, and output-envelope insertion are not persistence responsibilities. Existing hard
-safety checks may reject a submission, and registered live credential values remain redacted.
+safety checks may reject a submission, including one that newly writes a recorded secret value.
 """
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ from skyvern.forge.sdk.ember.request_policy import (
     CompletionCriterion,
     RequestPolicy,
 )
-from skyvern.forge.sdk.ember.secret_scrub import register_secret_scrub_value
+from skyvern.forge.sdk.ember.secret_scrub import register_secret_field_value, register_secret_scrub_value
 from skyvern.forge.sdk.ember.tools import workflow_update as workflow_update_module
 from skyvern.forge.sdk.ember.tools.guardrails import _authority_tool_error
 from skyvern.forge.sdk.ember.tools.workflow_update import (
@@ -50,14 +50,11 @@ from skyvern.forge.sdk.ember.tools.workflow_update import (
 )
 from skyvern.forge.sdk.ember.workflow_credential_utils import parse_workflow_yaml, workflow_blocks
 from skyvern.forge.sdk.ember.workflow_yaml import (
-    BlockEditError,
     apply_block_edit,
     delete_block_from_workflow,
-    stored_block_code,
-    stored_workflow_yaml,
 )
 from skyvern.forge.sdk.workflow.secret_encryption import WORKFLOW_SECRET_MASK
-from skyvern.utils.secret_scrub import REDACTED_SECRET_PLACEHOLDER
+from skyvern.utils.secret_scrub import REDACTED_SECRET_PLACEHOLDER, encoded_secret_variants
 from skyvern.utils.yaml_loader import dump_workflow_yaml, safe_load_no_dates
 from tests.unit._ember_workflow_fakes import fake_workflow
 
@@ -835,34 +832,52 @@ async def test_a_hand_edited_model_owned_block_clears_its_flag_only_when_the_wri
 
 
 @pytest.mark.asyncio
-async def test_a_scrub_value_inside_a_stored_goal_never_reaches_the_persisted_yaml(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_an_edit_stores_text_that_holds_login_values_byte_for_byte(monkeypatch: pytest.MonkeyPatch) -> None:
     persisted: list[str] = []
     _stub_successful_update(monkeypatch, persisted)
-    secret = "live-portal-password-9182"
-    prior = _user_owned_goal_yaml(
-        prompt=f"Sign in with {secret} and download the invoice",
-        code='return {"output": {"status": "pending"}}',
-        needs_regeneration=True,
+    username = "demo_portal_user"
+    password = "live-portal-password-9182"
+    goal = f"Sign in with {password} and download the invoice"
+    parameters = (
+        "  parameters:\n"
+        "  - key: notify_email\n"
+        "    parameter_type: workflow\n"
+        "    workflow_parameter_type: string\n"
+        f"    default_value: {username}\n"
+        "  - key: token_scope\n"
+        "    parameter_type: workflow\n"
+        "    workflow_parameter_type: string\n"
+        f"    default_value: api://{username}/.default\n"
+    )
+    open_reports = _code_yaml('return {"output": {"status": "pending"}}', label="open_reports").split("  blocks:\n")[1]
+    prior = (
+        _user_owned_goal_yaml(
+            prompt=goal, code='return {"output": {"status": "pending"}}', needs_regeneration=True
+        ).replace("  blocks:\n", parameters + "  blocks:\n")
+        + open_reports
     )
     ctx = _ctx(prior)
-    register_secret_scrub_value(ctx, secret)
-    submitted = _code_yaml(
-        'await page.get_by_role("link", name="Invoice").click()',
-        prompt="Check the order status",
+    ctx.persisted_workflow_yaml = prior
+    register_secret_scrub_value(ctx, username)
+    register_secret_scrub_value(ctx, password)
+    register_secret_field_value(ctx, password)
+    edited_open_reports = _code_yaml('return {"output": {"status": "open"}}', label="open_reports").split(
+        "  blocks:\n"
+    )[1]
+    submitted = (
+        _code_yaml('return {"output": {"status": "pending"}}', prompt="Check the order status").replace(
+            "  blocks:\n", parameters + "  blocks:\n"
+        )
+        + edited_open_reports
     )
 
-    result = await _update_workflow(
-        {"workflow_yaml": submitted, "code_artifact_metadata": []},
-        ctx,
-    )
+    result = await _update_workflow({"workflow_yaml": submitted, "code_artifact_metadata": []}, ctx)
 
     assert result["ok"] is True
-    assert secret not in ctx.staged_workflow_yaml
-    assert persisted and secret not in persisted[0]
-    staged_block = workflow_blocks(parse_workflow_yaml(ctx.staged_workflow_yaml))[0]
-    assert REDACTED_SECRET_PLACEHOLDER in staged_block["prompt"]
+    stored = safe_load_no_dates(persisted[0])["workflow_definition"]
+    defaults = {parameter["key"]: parameter["default_value"] for parameter in stored["parameters"]}
+    assert defaults == {"notify_email": username, "token_scope": f"api://{username}/.default"}
+    assert {block["label"]: block["prompt"] for block in stored["blocks"]}["submit_search"] == goal
 
 
 @pytest.mark.asyncio
@@ -971,102 +986,6 @@ async def test_model_declared_download_contract_is_written_into_proposed_yaml(
 
 
 @pytest.mark.asyncio
-async def test_model_declared_download_contract_keeps_write_seam_secret_redaction_effective(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    persisted: list[str] = []
-    _stub_successful_update(monkeypatch, persisted)
-    ctx = _ctx()
-    # A whole-document YAML dump escapes the tab before the literal redactor can see it. This
-    # pins the security-sensitive order: redact the submitted bytes first, then inject metadata.
-    secret = "päss'word\t秘密-123456"
-    register_secret_scrub_value(ctx, secret)
-    submitted = _code_yaml(
-        f'await page.locator("#password").fill("{secret}")',
-        label="download_statement",
-    )
-    normalized_metadata = {
-        "download_statement": {
-            "block_label": "download_statement",
-            "completion_criteria": [
-                {
-                    "id": "deliver_statement",
-                    "text": "The requested statement is delivered as a registered file.",
-                    "deliverable_kind": "registered_download",
-                }
-            ],
-        }
-    }
-    monkeypatch.setattr(
-        workflow_update_module,
-        "_normalize_code_artifact_metadata_detailed",
-        lambda *args, **kwargs: workflow_update_module.CodeArtifactNormalization(
-            normalized_metadata,
-            None,
-            [],
-            [],
-        ),
-    )
-
-    result = await _update_workflow(
-        {"workflow_yaml": submitted, "code_artifact_metadata": normalized_metadata},
-        ctx,
-    )
-
-    assert result["ok"] is True
-    assert secret not in ctx.workflow_yaml
-    assert REDACTED_SECRET_PLACEHOLDER in ctx.workflow_yaml
-    assert persisted and secret not in persisted[0]
-    assert parse_workflow_yaml(ctx.workflow_yaml)["workflow_definition"]["completion_contract"]
-
-
-@pytest.mark.asyncio
-async def test_a_rewritten_submission_returns_the_stored_bytes_and_names_the_rewrite(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A following anchored edit is matched against what the server stored, so the write result has
-    to say both what that is and that it is not what the model sent."""
-    _stub_successful_update(monkeypatch)
-    ctx = _ctx()
-    secret = "hunter2-correct-horse"
-    register_secret_scrub_value(ctx, secret)
-    submitted = _code_yaml(f'await page.locator("#password").fill("{secret}")')
-
-    result = await _update_workflow({"workflow_yaml": submitted}, ctx)
-
-    stored = result["data"]["stored_code"]["submit_search"]
-    assert result["data"]["stored_code_rewritten"] == ["submit_search"]
-    assert stored == stored_block_code(stored_workflow_yaml(ctx), "submit_search")
-    assert secret not in stored
-    assert REDACTED_SECRET_PLACEHOLDER in stored
-
-    edited = apply_block_edit(
-        stored_workflow_yaml(ctx),
-        "submit_search",
-        expected_code=REDACTED_SECRET_PLACEHOLDER,
-        replacement_code="{password}",
-    )
-    assert "{password}" in edited
-
-    with pytest.raises(BlockEditError):
-        apply_block_edit(
-            stored_workflow_yaml(ctx), "submit_search", expected_code=secret, replacement_code="{password}"
-        )
-
-
-@pytest.mark.asyncio
-async def test_a_submission_the_server_stored_verbatim_names_no_rewrite(monkeypatch: pytest.MonkeyPatch) -> None:
-    _stub_successful_update(monkeypatch)
-    ctx = _ctx()
-    submitted = _code_yaml('await page.locator("#go").click()')
-
-    result = await _update_workflow({"workflow_yaml": submitted}, ctx)
-
-    assert result["data"]["stored_code"]["submit_search"]
-    assert "stored_code_rewritten" not in result["data"]
-
-
-@pytest.mark.asyncio
 async def test_deleting_download_block_removes_its_model_declared_contract(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1157,21 +1076,38 @@ async def test_unsafe_code_is_rejected_without_persisting(monkeypatch: pytest.Mo
 
 
 @pytest.mark.asyncio
-async def test_registered_live_secret_is_redacted_at_hard_safety_boundary(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_a_recorded_password_new_in_a_code_block_is_refused_without_echoing_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     persisted: list[str] = []
     _stub_successful_update(monkeypatch, persisted)
     ctx = _ctx()
     secret = "fake-pa55w0rd-7x9"
     register_secret_scrub_value(ctx, secret)
+    register_secret_field_value(ctx, secret)
     submitted = _code_yaml(f'await page.locator("#password").fill("{secret}")')
 
     result = await _update_workflow({"workflow_yaml": submitted}, ctx)
 
-    assert result["ok"] is True
-    assert secret not in ctx.workflow_yaml
-    assert persisted and secret not in persisted[0]
-    assert REDACTED_SECRET_PLACEHOLDER in ctx.workflow_yaml
-    assert secret not in json.dumps(result["data"])
+    assert result["ok"] is False
+    assert result["block_id"] == "credential_scout"
+    assert persisted == []
+    assert ctx.workflow_yaml == ""
+    assert "`submit_search`" in result["error"]
+    assert not any(form in json.dumps(result) for form in encoded_secret_variants(secret))
+
+    held = _code_yaml(f'await page.locator("#password").fill("{secret}")', label="held_login")
+    ctx.workflow_yaml = held
+    ctx.persisted_workflow_yaml = _code_yaml('await page.locator("#submit").click()', label="held_login")
+    copied = held + held.split("  blocks:\n", 1)[1].replace("label: held_login", "label: copied_login")
+
+    result = await _update_workflow({"workflow_yaml": copied}, ctx)
+
+    assert result["block_id"] == "credential_scout"
+    assert persisted == []
+    assert ctx.workflow_yaml == held
+    assert "`copied_login`" in result["error"]
+    assert "`held_login`" not in result["error"]
 
 
 @pytest.mark.asyncio
@@ -1199,15 +1135,14 @@ async def test_exact_source_promotion_persists_when_the_code_is_unchanged(
 
 
 @pytest.mark.asyncio
-async def test_exact_source_promotion_rejects_a_persistence_scrub_that_would_change_code(
+async def test_exact_source_promotion_rejects_a_source_the_workflow_file_cannot_keep(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     persisted: list[str] = []
     _stub_successful_update(monkeypatch, persisted)
     ctx = _ctx()
-    source = 'await page.locator("#password").click()\n'
-    register_secret_scrub_value(ctx, "password")
-    submitted = _code_yaml(source)
+    source = "label = 'a\u0085b'\nreturn {\"label\": label}\n"
+    submitted = _code_yaml("return {}").replace("    code: |\n      return {}\n", f"    code: {json.dumps(source)}\n")
 
     result = await _update_workflow(
         {
@@ -1219,6 +1154,7 @@ async def test_exact_source_promotion_rejects_a_persistence_scrub_that_would_cha
 
     assert result["ok"] is False
     assert result["error_code"] == "executed_source_changed_before_persistence"
+    assert "credential" not in result["error"]
     assert persisted == []
     assert ctx.workflow_yaml == ""
 
@@ -1276,15 +1212,13 @@ class TestBodyReadinessAdvisoryDelivery:
         return _author_time_findings(
             schema_incompatibility=None,
             metadata_violations=[],
-            code_block_diagnostics=_advisory_labels_by_diagnostic(
-                _changed_code_blocks(prior, accepted, accepted)[0], accepted
-            ),
+            code_block_diagnostics=_advisory_labels_by_diagnostic(_changed_code_blocks(prior, accepted), accepted),
         )
 
     def test_budget_withheld_block_still_carries_the_advisory(self) -> None:
         accepted = _code_yaml(self._oversized_block(), label="read_summary")
 
-        stored_code, withheld = _accepted_code_delta(_changed_code_blocks(None, accepted, accepted)[0])
+        stored_code, withheld = _accepted_code_delta(_changed_code_blocks(None, accepted))
         findings = self._findings(None, accepted)
 
         assert stored_code == {}

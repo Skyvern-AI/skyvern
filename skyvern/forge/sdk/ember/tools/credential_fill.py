@@ -75,7 +75,11 @@ from skyvern.forge.sdk.ember.runtime import (
     ensure_browser_session,
     mcp_browser_context,
 )
-from skyvern.forge.sdk.ember.secret_scrub import register_secret_scrub_value, scrub_secrets_from_text
+from skyvern.forge.sdk.ember.secret_scrub import (
+    register_secret_field_value,
+    register_secret_scrub_value,
+    scrub_secrets_from_text,
+)
 from skyvern.forge.sdk.ember.vault_logins import VAULT_LOGIN_REF_PREFIX, load_vault_logins
 from skyvern.forge.sdk.ember.workflow_credential_utils import (
     workflow_credential_origins,
@@ -1279,6 +1283,7 @@ async def _resolve_credential_fill_value(
     elif field == "password":
         value = credential.password
         register_secret_scrub_value(ember_ctx, value)
+        register_secret_field_value(ember_ctx, value)
     else:
         method = _password_totp_method(credential)
         if method == "out_of_band":
@@ -1300,6 +1305,7 @@ async def _resolve_credential_fill_value(
             )
             return None, "", f"Could not generate a TOTP code for credential `{credential_id}`."
         register_secret_scrub_value(ember_ctx, value)
+        register_secret_field_value(ember_ctx, value)
     if not value:
         return None, "", f"Credential `{credential_id}` has no `{field}` value."
     ember_ctx.scouted_credential_field_inventory_by_credential_id[credential_id] = frozenset(

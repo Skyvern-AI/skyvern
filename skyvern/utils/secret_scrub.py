@@ -16,15 +16,16 @@ from skyvern.forge.sdk.core import skyvern_context
 REDACTED_SECRET_PLACEHOLDER = "[REDACTED_SECRET]"
 
 _SESSION_SCRUB_VALUES: dict[str, list[str]] = {}
+# The subset of a session's values recorded from a secret credential field; only these refuse a save.
+_SESSION_SECRET_FIELD_VALUES: dict[str, list[str]] = {}
 # The chats that registered or read each session's values, so the chat's later log lines own them
 # even after its context is replaced.
 _SESSION_SCRUB_CHAT_IDS: dict[str, set[str]] = {}
 # A session its chat closes is dropped then; one closed by anything else is only FIFO-evicted.
 _MAX_SCRUB_SESSIONS = 1024
 
-# Substring-replacing a short value into stored content corrupts it: a six-digit OTP occurs by
-# chance inside ports, counts, and ids. Rewrites of the stored workflow apply this floor — both the
-# persisted row and the draft an edit anchors against, which have to stay the same string.
+# A short value occurs by chance inside ports, counts, and ids, as a six-digit OTP does. The save-time refusal of a
+# new secret-field value and the persisted-text redaction both ignore registered strings below this floor.
 MIN_PERSISTED_REDACTION_LENGTH = 8
 
 # A log line replaces another session's values inside text only from this length, because shorter ones occur by
@@ -121,9 +122,24 @@ def read_session_scrub_values(session_id: str) -> list[str]:
     return session_values
 
 
+def register_session_secret_field_values(session_id: str | None, variants: list[str]) -> None:
+    if session_id is None:
+        return
+    session_values = _SESSION_SECRET_FIELD_VALUES.setdefault(session_id, [])
+    session_values.extend(variant for variant in variants if variant not in session_values)
+    # Evict from this store only: clearing the whole session would drop a live session's hidden values too.
+    while len(_SESSION_SECRET_FIELD_VALUES) > _MAX_SCRUB_SESSIONS:
+        _SESSION_SECRET_FIELD_VALUES.pop(next(iter(_SESSION_SECRET_FIELD_VALUES)))
+
+
+def read_session_secret_field_values(session_id: str) -> list[str]:
+    return list(_SESSION_SECRET_FIELD_VALUES.get(session_id, ()))
+
+
 def clear_session_scrub_values(session_id: str | None) -> None:
     if isinstance(session_id, str):
         _SESSION_SCRUB_VALUES.pop(session_id, None)
+        _SESSION_SECRET_FIELD_VALUES.pop(session_id, None)
         _SESSION_SCRUB_CHAT_IDS.pop(session_id, None)
 
 

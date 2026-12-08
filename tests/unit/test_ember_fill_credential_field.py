@@ -144,6 +144,7 @@ def _ctx(**overrides: Any) -> SimpleNamespace:
         pending_browser_interaction_observation=None,
         discovery_mcp_server=None,
         secret_scrub_values=[],
+        secret_field_values=[],
         scouted_credential_field_inventory_by_credential_id={},
         org_credentials_for_turn=None,
         vault_login_uris_by_credential_id={},

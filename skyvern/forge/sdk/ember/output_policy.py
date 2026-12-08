@@ -237,8 +237,8 @@ def evaluate_output_policy(
             unvalidated=unvalidated,
         )
     verdict = OutputPolicyVerdict(output_kind=output_kind)
-    # Only the reply is scanned for a raw secret: rebinding and persistence scrubbing own what
-    # reaches storage, and scanning a draft judged the YAML encoding rather than the value.
+    # Only the reply is scanned for a raw secret: the save refuses a newly written recorded secret value,
+    # and scanning a draft judged the YAML encoding rather than the value.
     if raw_secret_label(user_response) is not None:
         verdict.add(OutputPolicyReason.RAW_SECRET_LEAK)
 
