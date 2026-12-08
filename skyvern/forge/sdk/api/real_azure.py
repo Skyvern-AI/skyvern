@@ -8,7 +8,7 @@ from typing import IO, Self
 
 import structlog
 from azure.core import MatchConditions
-from azure.core.exceptions import ResourceExistsError, ResourceNotFoundError
+from azure.core.exceptions import ResourceExistsError, ResourceModifiedError, ResourceNotFoundError
 from azure.identity.aio import ClientSecretCredential, DefaultAzureCredential
 from azure.keyvault.secrets.aio import SecretClient
 from azure.storage.blob import BlobSasPermissions, ContentSettings, StandardBlobTier, generate_blob_sas
@@ -209,6 +209,39 @@ class RealAsyncAzureStorageClient(AsyncAzureStorageClient):
             existing = await container_client.get_blob_client(parsed.blob_path).get_blob_properties()
             if existing.size != len(data) or (existing.metadata or {}).get("sha256_checksum") != checksum:
                 raise ValueError("existing object differs from the confirmed download") from None
+
+    async def put_file_if_match(
+        self,
+        uri: str,
+        data: bytes,
+        etag: str | None,
+        tier: StandardBlobTier = StandardBlobTier.HOT,
+        tags: dict[str, str] | None = None,
+    ) -> bool:
+        """Replace a blob only while it still has ``etag``, or create it only while absent when ``etag`` is None.
+
+        False when the blob changed, appeared or was deleted since it was read."""
+        parsed = AzureUri(uri)
+        await self._ensure_container_exists(parsed.container)
+        container_client = self._get_blob_service_client().get_container_client(parsed.container)
+        try:
+            if etag:
+                await container_client.upload_blob(
+                    name=parsed.blob_path,
+                    data=data,
+                    overwrite=True,
+                    etag=etag,
+                    match_condition=MatchConditions.IfNotModified,
+                    standard_blob_tier=tier,
+                    tags=tags,
+                )
+            else:
+                await container_client.upload_blob(
+                    name=parsed.blob_path, data=data, overwrite=False, standard_blob_tier=tier, tags=tags
+                )
+        except (ResourceExistsError, ResourceModifiedError, ResourceNotFoundError):
+            return False
+        return True
 
     async def upload_file_from_path(
         self,

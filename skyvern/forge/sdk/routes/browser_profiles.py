@@ -1150,13 +1150,13 @@ async def _create_profile_from_session_locked(
     )
     archive_wait_seconds = 0.0
     wait_outcome: Literal["found", "session_ended", "timed_out"] | None = None
-    # A capture on infrastructure that fixed it at creation writes its archive before teardown ends the browser, and
-    # a retried teardown writes it again, so it is read only after teardown, never a copy a retry would recreate.
+    # A capture that teardown saves has its archive before teardown ends the browser, and a retried teardown writes
+    # it again, so it is read only after teardown, never a copy a retry would recreate.
     if (
         browser_session.completed_at is None
         and browser_session.generate_browser_profile
         and browser_session.should_export_profile()
-        and app.AGENT_FUNCTION.browser_session_profile_capture_fixed(browser_session)
+        and app.AGENT_FUNCTION.browser_session_profile_saved_at_teardown(browser_session)
     ):
         wait_started = time.monotonic()
         wait_outcome = await _wait_for_closing_session_archive(
