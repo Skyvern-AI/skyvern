@@ -106,6 +106,7 @@ function EmailForwardingSettingsBody() {
     }
   }, [canList, canCreate, canUpdate, canRevoke, pending]);
   if (!canList) return null;
+  if (!isCloud && addresses.isPending) return null;
   const addressCount =
     addresses.data?.filter((address) => address.status !== "revoked").length ??
     0;
