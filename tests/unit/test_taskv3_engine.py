@@ -2716,8 +2716,8 @@ _PAGE_FREE_SYSTEM_PROMPT_SHA256 = "f2467a7f82ea2db5e08b6da7576a3e58371295af0569c
 
 def test_system_prompts_are_pinned() -> None:
     message = (
-        "{} changed. Any change to the Task V3 system prompt needs a dated operator ruling cited in the PR "
-        "(the Task V3 charter, Governance) and a deliberate update of this pin."
+        "{} changed. If the change is intended, update this pin; the PR is reviewed against the Task V3 charter's "
+        "rule on prompt text."
     )
     assert hashlib.sha256(SYSTEM_PROMPT.encode()).hexdigest() == _SYSTEM_PROMPT_SHA256, message.format("SYSTEM_PROMPT")
     assert hashlib.sha256(PAGE_FREE_SYSTEM_PROMPT.encode()).hexdigest() == _PAGE_FREE_SYSTEM_PROMPT_SHA256, (
@@ -2727,8 +2727,8 @@ def test_system_prompts_are_pinned() -> None:
 
 @pytest.mark.asyncio
 async def test_system_prompt_adds_no_submit_pressure() -> None:
-    # The charter's non-negotiable: while the only thing standing between a model error and an
-    # unauthorized submit is a line of system prompt, no prose may compete with it.
+    # While the only thing standing between a model error and an unauthorized submit is a line of
+    # system prompt, no prose may compete with it.
     # Asserted on the prompt the engine actually sends, not the constant.
     system_prompt = await _system_prompt_for_run()
     bullet = next(line for line in system_prompt.splitlines() if line.startswith("- Fill fields from the task's data"))
