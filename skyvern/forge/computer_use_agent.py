@@ -21,7 +21,9 @@ from anthropic import (
     AsyncAnthropic,
     AsyncAnthropicBedrock,
     BaseModel,
+    Omit,
     beta_async_tool,
+    omit,
 )
 from anthropic._utils._json import openapi_dumps
 from anthropic.tools import ToolError
@@ -30,7 +32,7 @@ from anthropic.tools.computer import (
     BetaScreenshotResult,
     BetaToolsetCallContext,
 )
-from anthropic.types.beta import BetaMessage, BetaToolUseBlock
+from anthropic.types.beta import BetaMessage, BetaOutputConfigParam, BetaToolUseBlock
 from PIL import Image
 
 from skyvern.config import settings
@@ -442,6 +444,7 @@ async def run_agent_loop(
     max_steps: int,
     should_stop: Callable[[], Awaitable[Ending | None]],
     llm_key: str | None = None,
+    effort: Literal["low", "medium", "high", "xhigh", "max"] | None = None,
 ) -> Ending:
     """Run the task until the model calls finish or fail, or until the surface, the step limit or the run stops it."""
     records = desk.records
@@ -455,6 +458,7 @@ async def run_agent_loop(
         return ending
     tools = [desk, *ending_tools(desk)]
     conversation: list[Any] = [{"role": "user", "content": [{"type": "text", "text": task_text}, *first]}]
+    output_config: BetaOutputConfigParam | Omit = {"effort": effort} if effort else omit
     runner = client.beta.messages.tool_runner(
         model=model,
         max_tokens=MAX_TOKENS,
@@ -463,6 +467,7 @@ async def run_agent_loop(
         system=SYSTEM_PROMPT,
         tools=tools,
         messages=conversation,
+        output_config=output_config,
     )
     request = {
         "model": model,
@@ -470,6 +475,7 @@ async def run_agent_loop(
         "cache_control": {"type": "ephemeral"},
         "system": SYSTEM_PROMPT,
         "tools": [tool.to_dict() for tool in tools],
+        **({"output_config": output_config} if effort else {}),
     }
     message: BetaMessage | None = None
     turns = 0
@@ -793,7 +799,13 @@ async def execute_computer_use_agent(
         model = agent_model(llm_key, app.ANTHROPIC_CLIENT)
         records.llm_caller = LLMCaller(llm_key=llm_key)
         desk = ToolsetOnSurface(surface, records, typed_value_for(task))
-        LOG.info("Computer use agent starts", task_id=task.task_id, model=model, max_steps=max_steps)
+        LOG.info(
+            "Computer use agent starts",
+            task_id=task.task_id,
+            model=model,
+            effort=settings.COMPUTER_USE_AGENT_EFFORT,
+            max_steps=max_steps,
+        )
         ending = await run_agent_loop(
             client=app.ANTHROPIC_CLIENT,
             model=model,
@@ -802,6 +814,7 @@ async def execute_computer_use_agent(
             max_steps=max_steps,
             should_stop=functools.partial(run_stop, task),
             llm_key=llm_key,
+            effort=settings.COMPUTER_USE_AGENT_EFFORT,
         )
     except asyncio.CancelledError:
         # As in today's loop: a timeout or cancel that stops the worker leaves the open step failed, then goes on.
