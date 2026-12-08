@@ -18,6 +18,7 @@ import pytest
 import yaml
 
 from skyvern.forge.sdk.routes.ember import _process_workflow_yaml
+from skyvern.forge.sdk.workflow.definition_limits import MAX_WORKFLOW_DEFINITION_YAML_BYTES
 from skyvern.utils.yaml_loader import format_yaml_error, safe_load_no_dates, safe_load_workflow_definition_no_dates
 
 pytestmark = pytest.mark.usefixtures("no_saved_workflow")
@@ -83,8 +84,22 @@ def test_safe_load_no_dates_preserves_other_implicit_types() -> None:
     assert safe_load_workflow_definition_no_dates("seed: &seed {value: 1}\nmerged: {<<: *seed}")["merged"]["value"] == 1
     assert len(safe_load_no_dates("value: " + ("x" * 100_000))["value"]) == 100_000
 
-    with pytest.raises(yaml.YAMLError, match="100000 bytes"):
-        safe_load_workflow_definition_no_dates("value: " + ("x" * 100_000))
+    assert len(safe_load_workflow_definition_no_dates("value: " + ("x" * 180_000))["value"]) == 180_000
+
+    with pytest.raises(yaml.YAMLError, match=f"{MAX_WORKFLOW_DEFINITION_YAML_BYTES} bytes"):
+        safe_load_workflow_definition_no_dates("value: " + ("x" * MAX_WORKFLOW_DEFINITION_YAML_BYTES))
+
+    # Refused while parsing: the loader never reaches the unclosed mapping at the end.
+    with pytest.raises(yaml.YAMLError, match="graph visits"):
+        safe_load_workflow_definition_no_dates("value: [" + ("a, " * 20_000) + "{")
+
+    assert safe_load_workflow_definition_no_dates("value: 1:30:30")["value"] == 5430
+    with pytest.raises(yaml.YAMLError, match="numbers of at most"):
+        safe_load_workflow_definition_no_dates("value: 1" + (":30" * 400))
+    with pytest.raises(yaml.YAMLError, match="characters of text"):
+        safe_load_workflow_definition_no_dates(
+            "seed: &seed " + ("x" * 300_000) + "\nvalue: [" + ("*seed, " * 9) + "*seed]"
+        )
 
     aliases = ["seed: &seed [1]"]
     previous = "seed"

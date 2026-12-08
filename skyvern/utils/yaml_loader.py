@@ -13,13 +13,15 @@ resolver removed so such strings stay as plain ``str`` values.
 from typing import Any
 
 import yaml
-from yaml.nodes import MappingNode, ScalarNode, SequenceNode
+from yaml.nodes import MappingNode, Node, ScalarNode, SequenceNode
 
 from skyvern.forge.sdk.workflow.definition_limits import (
     MAX_WORKFLOW_DEFINITION_GRAPH_VISITS,
+    MAX_WORKFLOW_DEFINITION_NUMBER_CHARS,
     MAX_WORKFLOW_DEFINITION_YAML_BYTES,
 )
 
+_YAML_NUMBER_TAGS = ("tag:yaml.org,2002:int", "tag:yaml.org,2002:float")
 # Wide enough that safe_dump never folds a title onto a second line.
 _YAML_NO_FOLD_WIDTH = 1 << 30
 
@@ -45,6 +47,7 @@ class NoDatesSafeLoader(yaml.SafeLoader):
     """SafeLoader that does not auto-convert ISO 8601 strings to datetime."""
 
     _workflow_merge_visits: int | None = None
+    _workflow_composed_nodes: int | None = None
     _workflow_flattened_mappings: set[int]
 
     def _charge_workflow_merge_visits(self, count: int) -> None:
@@ -57,6 +60,27 @@ class NoDatesSafeLoader(yaml.SafeLoader):
             raise yaml.YAMLError(
                 f"Workflow definition YAML supports at most {MAX_WORKFLOW_DEFINITION_GRAPH_VISITS} graph visits."
             )
+
+    def compose_node(self, parent: Node | None, index: Any) -> Node | None:
+        # The graph-visit check runs on the finished tree, so without this a large input of tiny nodes is built first.
+        if self._workflow_composed_nodes is None:
+            return super().compose_node(parent, index)
+        self._workflow_composed_nodes += 1
+        if self._workflow_composed_nodes > MAX_WORKFLOW_DEFINITION_GRAPH_VISITS:
+            raise yaml.YAMLError(
+                f"Workflow definition YAML supports at most {MAX_WORKFLOW_DEFINITION_GRAPH_VISITS} graph visits."
+            )
+        node = super().compose_node(parent, index)
+        # PyYAML builds a base-60 integer (1:30:30) in time quadratic in its length.
+        if (
+            isinstance(node, ScalarNode)
+            and node.tag in _YAML_NUMBER_TAGS
+            and len(node.value) > MAX_WORKFLOW_DEFINITION_NUMBER_CHARS
+        ):
+            raise yaml.YAMLError(
+                f"Workflow definition YAML supports numbers of at most {MAX_WORKFLOW_DEFINITION_NUMBER_CHARS} characters."
+            )
+        return node
 
     def _flatten_mapping_once(self, node: MappingNode) -> None:
         merge: list[Any] = []
@@ -142,6 +166,7 @@ def _workflow_yaml_size(stream: Any) -> int | None:
 
 def _ensure_bounded_yaml_graph(value: object) -> None:
     visits = 0
+    text_chars = 0
     active_containers: set[int] = set()
     pending: list[tuple[bool, object]] = [(True, value)]
     while pending:
@@ -154,6 +179,13 @@ def _ensure_bounded_yaml_graph(value: object) -> None:
             raise yaml.YAMLError(
                 f"Workflow definition YAML supports at most {MAX_WORKFLOW_DEFINITION_GRAPH_VISITS} graph visits."
             )
+        if isinstance(current, str):
+            # An alias repeats its scalar for free in the source but not when the definition is serialized.
+            text_chars += len(current)
+            if text_chars > MAX_WORKFLOW_DEFINITION_YAML_BYTES:
+                raise yaml.YAMLError(
+                    f"Workflow definition YAML expands to more than {MAX_WORKFLOW_DEFINITION_YAML_BYTES} characters of text."
+                )
         if not isinstance(current, (dict, list)):
             continue
         identity = id(current)
@@ -175,6 +207,7 @@ def _load_no_dates(stream: Any, *, bound_workflow_definition: bool) -> Any:
     loader = NoDatesSafeLoader(stream)
     if bound_workflow_definition:
         loader._workflow_merge_visits = 0
+        loader._workflow_composed_nodes = 0
         loader._workflow_flattened_mappings = set()
     try:
         parsed = loader.get_single_data()

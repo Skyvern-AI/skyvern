@@ -19,8 +19,9 @@ from jinja2.filters import do_center, do_indent, do_replace, make_attrgetter
 from jinja2.runtime import Context
 from jinja2.sandbox import SandboxedEnvironment
 
-MAX_WORKFLOW_DEFINITION_YAML_BYTES = 100_000
+MAX_WORKFLOW_DEFINITION_YAML_BYTES = 2_500_000
 MAX_WORKFLOW_DEFINITION_GRAPH_VISITS = 10_000
+MAX_WORKFLOW_DEFINITION_NUMBER_CHARS = 1_000
 MAX_WORKFLOW_IDENTITY_TEMPLATE_BYTES = 4_096
 MAX_WORKFLOW_IDENTITY_LOOKUP_DEPTH = 64
 
