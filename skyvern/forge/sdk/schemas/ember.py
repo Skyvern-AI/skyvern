@@ -1005,6 +1005,7 @@ class EmberStreamMessageType(StrEnum):
     NARRATION = "narration"
     BLOCK_PROGRESS = "block_progress"
     RUN_STARTED = "run_started"
+    TEST_BROWSER_STARTING = "test_browser_starting"
     RUN_OUTCOME = "run_outcome"
     TURN_START = "turn_start"
     DESIGN_START = "design_start"
@@ -1272,6 +1273,13 @@ class EmberRunStartedUpdate(BaseModel):
         default_factory=list,
         description="Requested blocks before the run's start that it will not execute; shown before its first block",
     )
+    timestamp: datetime = Field(..., description="Server timestamp")
+
+
+class EmberTestBrowserStartingUpdate(BaseModel):
+    """Sent before a test claims or starts a browser of its own, before its run row exists; live-only."""
+
+    type: EmberStreamMessageType = Field(EmberStreamMessageType.TEST_BROWSER_STARTING, description="Message type")
     timestamp: datetime = Field(..., description="Server timestamp")
 
 

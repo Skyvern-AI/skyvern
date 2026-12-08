@@ -64,6 +64,7 @@ class RecordedRunState(BaseModel):
     blocks: list[RecordedBlockState] = []
     earlier_blocks_not_shown: int = 0
     left_running: bool = False
+    verification_code_wait_last_reported: str | None = None
 
 
 class BudgetExpiredReplyObservation(BaseModel):
