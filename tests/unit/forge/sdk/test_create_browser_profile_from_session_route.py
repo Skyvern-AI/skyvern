@@ -139,7 +139,7 @@ def _build_client(
         engine_enabled=AsyncMock(return_value=True),
         observe_session=AsyncMock(),
         release_observed_session=AsyncMock(),
-        capture_fixed=Mock(return_value=False),
+        saved_at_teardown=Mock(return_value=False),
         sleep=AsyncMock(side_effect=_sleep),
         cache=LocalCache(),
         clock=clock,
@@ -160,7 +160,7 @@ def _build_client(
             AGENT_FUNCTION=SimpleNamespace(
                 is_browser_memory_engine_enabled_for_org=mocks.engine_enabled,
                 enforce_folder_access_for_ids=mocks.enforce_folder_access_for_ids,
-                browser_session_profile_capture_fixed=mocks.capture_fixed,
+                browser_session_profile_saved_at_teardown=mocks.saved_at_teardown,
             ),
             RATE_LIMITER=SimpleNamespace(rate_limit_submit_run=mocks.rate_limit_submit_run),
             PERSISTENT_SESSIONS_MANAGER=SimpleNamespace(
@@ -1582,7 +1582,7 @@ def test_save_from_closing_session_400s_when_no_archive_arrives(
     if vendor_capture_archive_written:
         # A vendor capture's archive exists before its teardown ends; a retried teardown would rewrite it after a
         # promote, so it is promoted only once the row is terminal.
-        mocks.capture_fixed.return_value = True
+        mocks.saved_at_teardown.return_value = True
         mocks.profile_exists.return_value = True
         mocks.retrieve_profile.return_value = "/tmp/session_dir"
 
