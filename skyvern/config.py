@@ -708,8 +708,10 @@ class Settings(BaseSettings):
     # ANTHROPIC
     ANTHROPIC_API_KEY: str | None = None
     ANTHROPIC_CUA_LLM_KEY: str = "ANTHROPIC_CLAUDE4.6_SONNET"
-    # The model of a computer_use block with agent_loop vendor_sdk: a registered direct key (not a router) whose
-    # route is the server's Anthropic client, Bedrock or the Claude API. Empty means Haiku 5.5 on that client's route.
+    # True runs every computer_use block on the browser task's step loop instead of the computer use agent.
+    COMPUTER_USE_STEP_LOOP: bool = False
+    # The computer use agent's model: a registered direct key (not a router) whose route is the server's Anthropic
+    # client, Bedrock or the Claude API. Empty means Haiku 5.5 on that client's route.
     COMPUTER_USE_AGENT_LLM_KEY: str = ""
     # The effort that model runs at, sent as output_config.effort on every request.
     COMPUTER_USE_AGENT_EFFORT: Literal["low", "medium", "high", "xhigh", "max"] | None = "high"

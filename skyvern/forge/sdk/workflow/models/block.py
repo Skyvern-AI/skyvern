@@ -449,7 +449,6 @@ from skyvern.schemas.workflows import (
     BlockStatus,
     BlockType,
     CodeBlockFailureKind,
-    ComputerUseAgentLoop,
     FileDownloadTarget,
     FileStorageType,
     FileType,
@@ -18225,15 +18224,19 @@ class ComputerUseBlock(BaseTaskBlock):
 
     navigation_goal: str
     engine: RunEngine = RunEngine.anthropic_cua  # type: ignore[assignment]
-    agent_loop: ComputerUseAgentLoop = ComputerUseAgentLoop.task_v1
+
+    @property
+    def runs_computer_use_agent(self) -> bool:
+        # Only anthropic-cua has an adapter for the computer use agent; other engines run the step loop.
+        return self.engine == RunEngine.anthropic_cua and not settings.COMPUTER_USE_STEP_LOOP
 
     async def task_output_value(self, task_output: TaskOutput, task: Task) -> dict[str, Any]:
-        if self.agent_loop != ComputerUseAgentLoop.vendor_sdk:
-            # Today's loop keeps its output: its last step's model is the completion check's, not the one that acted.
+        if not self.runs_computer_use_agent:
+            # The step loop reports no model: its last step's model is the completion check's, not the one that acted.
             return await super().task_output_value(task_output, task)
         last_step = await app.DATABASE.tasks.get_latest_step(task.task_id, organization_id=task.organization_id)
         model = last_step.last_llm_model if last_step else None
-        return {**task_output.model_dump(), "agent_loop": self.agent_loop.value, "model": model}
+        return {**task_output.model_dump(), "model": model}
 
 
 class NavigationBlock(BaseTaskBlock):

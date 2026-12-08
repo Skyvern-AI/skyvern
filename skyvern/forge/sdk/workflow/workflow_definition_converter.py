@@ -838,7 +838,6 @@ def block_yaml_to_block(
         return ComputerUseBlock(
             **base_kwargs,
             engine=block_yaml.engine,
-            agent_loop=block_yaml.agent_loop,
             parameters=_resolve_block_parameters(block_yaml, parameters),
             navigation_goal=block_yaml.navigation_goal,
             max_steps_per_run=block_yaml.max_steps_per_run,

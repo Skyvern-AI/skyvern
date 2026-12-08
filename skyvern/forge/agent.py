@@ -332,7 +332,6 @@ from skyvern.forge.validation_evidence_router import (
 )
 from skyvern.schemas.runs import CUA_ENGINES, ProxyLocation, RunEngine
 from skyvern.schemas.steps import AgentStepOutput
-from skyvern.schemas.workflows import ComputerUseAgentLoop
 from skyvern.services import run_service, service_utils, uploaded_file_service
 from skyvern.services.action_service import get_action_history
 from skyvern.services.error_detection_service import detect_user_defined_errors_for_task
@@ -5652,8 +5651,9 @@ class ForgeAgent:
                 )
                 return step, detailed_output, None
 
-            if isinstance(task_block, ComputerUseBlock) and task_block.agent_loop == ComputerUseAgentLoop.vendor_sdk:
-                # The whole task runs in the vendor's SDK loop; no next step, so neither retry nor recursion re-enters.
+            if isinstance(task_block, ComputerUseBlock) and task_block.runs_computer_use_agent:
+                # The whole task runs in the computer use agent's loop; no next step, so neither retry nor recursion
+                # re-enters.
                 step, task = await execute_computer_use_agent(
                     self,
                     task=task,

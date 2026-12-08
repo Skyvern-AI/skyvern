@@ -598,13 +598,6 @@ class BlockType(StrEnum):
     COMPUTER_USE = "computer_use"
 
 
-class ComputerUseAgentLoop(StrEnum):
-    """Which loop a computer_use block runs: today's step loop, or the computer-use vendor's own SDK loop."""
-
-    task_v1 = "task_v1"
-    vendor_sdk = "vendor_sdk"
-
-
 class AIFallbackMode(StrEnum):
     """Controls how an action block uses a CSS/XPath selector relative to AI.
 
@@ -1571,7 +1564,6 @@ class ComputerUseBlockYAML(BlockYAML):
 
     navigation_goal: str
     engine: RunEngine = RunEngine.anthropic_cua
-    agent_loop: ComputerUseAgentLoop = ComputerUseAgentLoop.task_v1
     max_retries: int = 0
     max_steps_per_run: int | None = Field(default=None, description=MAX_STEPS_PER_RUN_DESCRIPTION)
     parameter_keys: list[str] | None = None
@@ -1584,14 +1576,6 @@ class ComputerUseBlockYAML(BlockYAML):
         if engine not in CUA_ENGINES:
             raise ValueError(f"A computer_use block needs a computer-use engine, not {engine}")
         return engine
-
-    @model_validator(mode="after")
-    def _vendor_sdk_engine(self) -> "ComputerUseBlockYAML":
-        if self.agent_loop == ComputerUseAgentLoop.vendor_sdk and self.engine != RunEngine.anthropic_cua:
-            raise ValueError(
-                f"agent_loop vendor_sdk has no adapter for engine {self.engine} yet; use engine anthropic-cua"
-            )
-        return self
 
 
 class ExtractionBlockYAML(BlockYAML):
