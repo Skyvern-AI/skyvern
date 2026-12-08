@@ -156,6 +156,7 @@ from skyvern.forge.sdk.ember.result_evidence import COMPOSITION_INSPECTION_TOOL_
 from skyvern.forge.sdk.ember.review_gate import workflow_block_fingerprints
 from skyvern.forge.sdk.ember.run_outcome import RecordedRunOutcome, interim_run_start_outcome
 from skyvern.forge.sdk.ember.runtime_authoring_repair import REPAIR_INSTRUCTION_MAX_CHARS
+from skyvern.forge.sdk.ember.secret_scrub import register_secret_field_value, register_secret_scrub_value
 from skyvern.forge.sdk.ember.tools import _record_run_blocks_result, _run_blocks_and_collect_debug
 from skyvern.forge.sdk.ember.tools import credentials as credentials_module
 from skyvern.forge.sdk.ember.tools import run_execution as run_execution_module
@@ -4166,7 +4167,9 @@ class TestTranslateToAgentResultGating:
         assert "user_owned_goal" not in staged_block
         assert "goal_needs_regeneration" not in staged_block
 
-    def test_inline_replace_workflow_redacts_a_scrub_value_carried_from_a_stored_goal(self, monkeypatch) -> None:
+    def test_inline_replace_workflow_refuses_a_new_secret_and_keeps_login_values_it_already_held(
+        self, monkeypatch
+    ) -> None:
         converted: list[str] = []
 
         async def _process(**kwargs) -> SimpleNamespace:
@@ -4175,63 +4178,115 @@ class TestTranslateToAgentResultGating:
 
         monkeypatch.setattr("skyvern.forge.sdk.ember.tools._process_workflow_yaml", _process)
 
+        username = "demo_portal_user"
         secret = "live-portal-password-9182"
+        goal_block = {
+            "block_type": "code",
+            "label": "get_invoice",
+            "prompt": "Download last month's invoice as a PDF",
+            "user_owned_goal": True,
+            "goal_needs_regeneration": True,
+            "code": "await page.goto(url)\n",
+        }
+        parameters = [
+            {
+                "key": "notify_email",
+                "parameter_type": "workflow",
+                "workflow_parameter_type": "string",
+                "default_value": username,
+            },
+            {
+                "key": "token_scope",
+                "parameter_type": "workflow",
+                "workflow_parameter_type": "string",
+                "default_value": f"api://{username}/.default",
+            },
+        ]
         prior_yaml = yaml.safe_dump(
-            {
-                "workflow_definition": {
-                    "blocks": [
-                        {
-                            "block_type": "code",
-                            "label": "get_invoice",
-                            "prompt": f"Sign in with {secret} and download the invoice",
-                            "user_owned_goal": True,
-                            "goal_needs_regeneration": True,
-                            "code": "await page.goto(url)\n",
-                        }
-                    ]
-                }
-            },
-            sort_keys=False,
-        )
-        submitted_yaml = yaml.safe_dump(
-            {
-                "workflow_definition": {
-                    "blocks": [
-                        {
-                            "block_type": "code",
-                            "label": "get_invoice",
-                            "prompt": "Check the order status",
-                            "code": 'await page.get_by_role("link", name="Invoice").click()\n',
-                        }
-                    ]
-                }
-            },
-            sort_keys=False,
+            {"workflow_definition": {"parameters": parameters, "blocks": [goal_block]}}, sort_keys=False
         )
         ctx = _ctx(
             block_authoring_policy=BlockAuthoringPolicy.CODE_ONLY_BROWSER,
             last_workflow_yaml=prior_yaml,
+            persisted_workflow_yaml=prior_yaml,
             request_policy=RequestPolicy(allow_update_workflow=True, allow_run_blocks=True),
-            secret_scrub_values=[secret],
         )
-        result = _fake_run_result(
+        register_secret_scrub_value(ctx, username)
+        register_secret_scrub_value(ctx, secret)
+        register_secret_field_value(ctx, secret)
+        rebuilt_goal_block = {**goal_block, "prompt": "Check the order status", "code": "await page.reload()\n"}
+        del rebuilt_goal_block["user_owned_goal"], rebuilt_goal_block["goal_needs_regeneration"]
+        refused_yaml = yaml.safe_dump(
             {
-                "type": "REPLACE_WORKFLOW",
-                "user_response": "REPLACE_WORKFLOW\nHere you go.",
-                "workflow_yaml": submitted_yaml,
-            }
+                "workflow_definition": {
+                    "parameters": parameters,
+                    "blocks": [
+                        rebuilt_goal_block,
+                        {"block_type": "code", "label": "sign_in", "code": f'await page.fill("#pw", "{secret}")\n'},
+                    ],
+                }
+            },
+            sort_keys=False,
         )
 
-        asyncio.run(
+        with capture_logs() as logs:
+            refused = asyncio.run(
+                agent_module._translate_to_agent_result(
+                    _fake_run_result(
+                        {"type": "REPLACE_WORKFLOW", "user_response": "Here you go.", "workflow_yaml": refused_yaml}
+                    ),
+                    ctx,
+                    global_llm_context=None,
+                    chat_request=_chat_request(),
+                    organization_id="org-1",
+                )
+            )
+
+        assert converted == []
+        assert ctx.last_workflow_yaml == prior_yaml
+        notes = refused.user_response.split("(Note:")[1:]
+        assert len(notes) == 1
+        assert "block `sign_in` field `code`" in notes[0]
+        assert secret not in refused.user_response
+        assert [log["path"] for log in logs if "location_count" in log] == ["inline"]
+
+        commented = asyncio.run(
             agent_module._translate_to_agent_result(
-                result, ctx, global_llm_context=None, chat_request=_chat_request(), organization_id="org-1"
+                _fake_run_result(
+                    {
+                        "type": "REPLACE_WORKFLOW",
+                        "user_response": "Here you go.",
+                        "workflow_yaml": f"# sign in with {secret}\n{prior_yaml}",
+                    }
+                ),
+                ctx,
+                global_llm_context=None,
+                chat_request=_chat_request(),
+                organization_id="org-1",
             )
         )
 
-        assert secret not in ctx.last_workflow_yaml
-        assert converted and secret not in converted[0]
-        staged_block = yaml.safe_load(ctx.last_workflow_yaml)["workflow_definition"]["blocks"][0]
-        assert "[REDACTED_SECRET]" in staged_block["prompt"]
+        assert converted == []
+        assert "the workflow's text outside any field" in commented.user_response
+        assert secret not in commented.user_response
+
+        asyncio.run(
+            agent_module._translate_to_agent_result(
+                _fake_run_result(
+                    {"type": "REPLACE_WORKFLOW", "user_response": "Here you go.", "workflow_yaml": prior_yaml}
+                ),
+                ctx,
+                global_llm_context=None,
+                chat_request=_chat_request(),
+                organization_id="org-1",
+            )
+        )
+
+        stored = yaml.safe_load(converted[0])["workflow_definition"]
+        assert {parameter["key"]: parameter["default_value"] for parameter in stored["parameters"]} == {
+            "notify_email": username,
+            "token_scope": f"api://{username}/.default",
+        }
 
     def test_interrupted_draft_inline_replace_persists_before_emission(self, monkeypatch) -> None:
         prior = SimpleNamespace(name="prior")

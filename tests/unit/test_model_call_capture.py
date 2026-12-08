@@ -334,7 +334,8 @@ async def test_a_fallback_record_names_the_leg_it_could_not_observe(
 
     monkeypatch.setattr("litellm.aresponses", fake_aresponses)
     monkeypatch.setattr("litellm.acompletion", fake_acompletion)
-    observer, records = _observer()
+    # The first attempt alone fills most of this ceiling, so the fallback fits only as its differences.
+    observer, records = _observer(max_record_bytes=30_000)
     if case == "responses-hop":
         model = _ember_model(
             model="azure/gpt-5.6-terra",
@@ -352,7 +353,7 @@ async def test_a_fallback_record_names_the_leg_it_could_not_observe(
             model,
             stream=False,
             system_instructions=_CACHED_PROMPT,
-            input=_GPT_TOOL_HISTORY,
+            input=[*_GPT_TOOL_HISTORY, {"role": "user", "content": "x" * 20_000}],
             model_settings=_gpt_route_settings("azure/gpt-5.6-terra", [hop]),
         )
     else:

@@ -638,7 +638,6 @@ def test_combined_tool_result_carries_every_submission_rewrite_disclosure() -> N
     update_result: dict[str, Any] = {
         "ok": True,
         "data": {
-            "stored_code_rewritten": ["login"],
             **goal_disclosure,
             "connection_resolution": [{"label": "write_row", "resolved_to": "cred_1"}],
         },

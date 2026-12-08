@@ -1097,6 +1097,8 @@ async def test_track_a_registry_admits_complete_run_bound_static_credential_valu
     assert registry.parameters["copilot_run_credential_0"]["password"] == "private-pass"
     assert "private-user" in ctx.secret_scrub_values
     assert "private-pass" in ctx.secret_scrub_values
+    assert "private-user" not in ctx.secret_field_values
+    assert "private-pass" in ctx.secret_field_values
     process.assert_awaited_once_with(
         workflow_run_id="wr_origin",
         db_credential=db_credential,
