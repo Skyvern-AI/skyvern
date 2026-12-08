@@ -27,6 +27,7 @@ from skyvern.exceptions import (
 )
 from skyvern.forge import app
 from skyvern.forge.sdk.db.enums import BrowserSeedSource
+from skyvern.forge.sdk.executor import run_liveness
 from skyvern.forge.sdk.workflow.context_manager import BlockOutcome, WorkflowRunContext
 from skyvern.forge.sdk.workflow.models import block as block_module
 from skyvern.forge.sdk.workflow.models.block import (
@@ -228,6 +229,56 @@ async def test_dispatch_waits_for_successful_admission_scope_exit(monkeypatch: p
 
 
 @pytest.mark.asyncio
+async def test_a_dispatched_block_acts_for_the_execution_that_awaits_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Owner-gated work in a block (a persistent session's driver grant) must reach its owner through dispatch,
+    # but never a task the block spawns or a dispatch made from outside the owning execution.
+    monkeypatch.setattr(run_liveness, "_enabled", True)
+    service = WorkflowService()
+    seen: dict[str, bool] = {}
+
+    def acts() -> bool:
+        return run_liveness.acts_for_owner(run_liveness.run_owner("wr_test"))
+
+    async def spawned() -> bool:
+        return acts()
+
+    async def nested() -> None:
+        seen["nested dispatch"] = acts()
+
+    async def block() -> None:
+        seen["dispatched block"] = acts()
+        seen["task the block spawns"] = await asyncio.create_task(spawned())
+        await service._dispatch_workflow_run_block("wr_test", nested)
+
+    async def stray() -> None:
+        seen["dispatch from another task"] = acts()
+
+    async def dispatch_stray() -> None:
+        await service._dispatch_workflow_run_block("wr_test", stray)
+
+    failure = RuntimeError("executor failed")
+
+    async def failing_block() -> None:
+        raise failure
+
+    with run_liveness.track_run("wr_test", "workflow", attempt_number=1):
+        await service._dispatch_workflow_run_block("wr_test", block)
+        await asyncio.create_task(dispatch_stray())
+        # An executor error still reaches the dispatcher through the delegation scope, and leaves no delegation behind.
+        with pytest.raises(RuntimeError) as caught:
+            await service._dispatch_workflow_run_block("wr_test", failing_block)
+        assert caught.value is failure
+        assert await asyncio.create_task(spawned()) is False
+
+    assert seen == {
+        "dispatched block": True,
+        "task the block spawns": False,
+        "nested dispatch": True,
+        "dispatch from another task": False,
+    }
+
+
+@pytest.mark.asyncio
 async def test_dispatch_cancellation_cancels_dormant_executor(monkeypatch: pytest.MonkeyPatch) -> None:
     scope_exiting = asyncio.Event()
     release_scope = asyncio.Event()
@@ -247,16 +298,6 @@ async def test_dispatch_cancellation_cancels_dormant_executor(monkeypatch: pytes
     with pytest.raises(asyncio.CancelledError):
         await dispatch_task
     execute.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_dispatch_propagates_executor_exception_once(monkeypatch: pytest.MonkeyPatch) -> None:
-    execute = AsyncMock(side_effect=RuntimeError("executor failed"))
-
-    with pytest.raises(RuntimeError, match="executor failed"):
-        await WorkflowService()._dispatch_workflow_run_block("wr_test", execute)
-
-    execute.assert_awaited_once_with()
 
 
 @pytest.mark.asyncio

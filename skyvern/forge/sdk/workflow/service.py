@@ -185,7 +185,9 @@ from skyvern.forge.sdk.executor.run_liveness import (
     RunExecution,
     RunOwner,
     acquire_run_lease,
+    acts_for_owner,
     current_execution,
+    dispatched_block_scope,
     note_internal_cancel_won,
     note_run_finalized,
     run_lease_lost,
@@ -11832,10 +11834,14 @@ class WorkflowService:
     ) -> _T1 | WorkflowRunDispatchStopped:
         start_gate = asyncio.Event()
         executor_task: asyncio.Task[_T1] | None = None
+        owner = run_owner(workflow_run_id)
+        dispatcher_acts_for = owner if acts_for_owner(owner) else None
 
         async def execute_after_admission() -> _T1:
             await start_gate.wait()
-            return await execute()
+            # This task is awaited below, so the block keeps acting for the execution that dispatched it.
+            with dispatched_block_scope(workflow_run_id, dispatcher_acts_for):
+                return await execute()
 
         try:
             async with app.DATABASE.workflow_runs.admit_workflow_run_block_dispatch(workflow_run_id) as workflow_run:

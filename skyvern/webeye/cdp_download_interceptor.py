@@ -2604,11 +2604,15 @@ class CDPDownloadInterceptor:
             raise
 
     @staticmethod
-    async def _detach_sessions(sessions: tuple[CDPSession, ...], *, phase: str) -> asyncio.CancelledError | None:
+    async def _detach_sessions(
+        sessions: tuple[CDPSession, ...], *, phase: str, join: bool = False
+    ) -> asyncio.CancelledError | None:
         """Detach every session without letting one stalled target block later teardown."""
         tasks = tuple(asyncio.create_task(session.detach()) for session in sessions)
         if not tasks:
             return None
+        if join:
+            return await CDPDownloadInterceptor._join_session_detaches(tasks)
         try:
             done, pending = await asyncio.wait(tasks, timeout=CDP_SESSION_DETACH_TIMEOUT_SECONDS)
         except asyncio.CancelledError as caught_cancellation:
@@ -2646,6 +2650,39 @@ class CDPDownloadInterceptor:
             else:
                 task.exception()  # Detach failures are best-effort, but must be retrieved.
         return detach_cancellation
+
+    @staticmethod
+    async def _join_session_detaches(tasks: tuple[asyncio.Task[None], ...]) -> asyncio.CancelledError | None:
+        cancellation: asyncio.CancelledError | None = None
+        timed_out = False
+        try:
+            _, pending = await asyncio.wait(tasks, timeout=CDP_SESSION_DETACH_TIMEOUT_SECONDS)
+            timed_out = bool(pending)
+        except asyncio.CancelledError as caught:
+            cancellation = caught
+            pending = {task for task in tasks if not task.done()}
+        for task in pending:
+            task.cancel()
+        while pending:
+            try:
+                _, pending = await asyncio.wait(pending)
+            except asyncio.CancelledError as caught:
+                cancellation = cancellation or caught
+        failure: BaseException | None = None
+        for task in tasks:
+            if task.cancelled():
+                if not timed_out:
+                    cancellation = cancellation or asyncio.CancelledError()
+            else:
+                error = task.exception()
+                failure = failure or error
+        if timed_out:
+            raise TimeoutError("Browser interceptor detach did not acknowledge")
+        if cancellation is not None:
+            return cancellation
+        if failure is not None:
+            raise failure
+        return None
 
     async def _handle_browser_download(self, event: dict[str, Any]) -> None:
         artifact_scope_generation = event.get(_ARTIFACT_SCOPE_GENERATION_EVENT_KEY)
@@ -3565,7 +3602,7 @@ class CDPDownloadInterceptor:
         )
         self._record_download_saved(attempt)
 
-    async def disable(self) -> None:
+    async def disable(self, *, join_detaches: bool = False) -> None:
         """Disable Fetch interception on all CDP sessions and clean up browser monitor."""
         capture = self._browser_response_capture
         if capture is not None:
@@ -3599,6 +3636,18 @@ class CDPDownloadInterceptor:
             self._browser_download_listener = None
 
         detach_cancellation: asyncio.CancelledError | None = None
+        # A joined detach failure is raised only after every phase below has torn down, so a retry finds no
+        # half-detached interceptor.
+        join_failure: Exception | None = None
+
+        async def detach(sessions: tuple[CDPSession, ...], phase: str) -> asyncio.CancelledError | None:
+            nonlocal join_failure
+            try:
+                return await self._detach_sessions(sessions, phase=phase, join=join_detaches)
+            except Exception as error:
+                join_failure = join_failure or error
+                return None
+
         try:
             await self._drain_tasks(self._page_enable_tasks)
         except asyncio.CancelledError as cancellation:
@@ -3609,9 +3658,7 @@ class CDPDownloadInterceptor:
             detach_cancellation = detach_cancellation or cancellation
 
         if browser_session is not None:
-            browser_detach_cancellation = await self._detach_sessions(
-                (browser_session,), phase="browser CDP session detach"
-            )
+            browser_detach_cancellation = await detach((browser_session,), "browser CDP session detach")
             if detach_cancellation is None:
                 detach_cancellation = browser_detach_cancellation
         self._browser_session = None
@@ -3626,7 +3673,9 @@ class CDPDownloadInterceptor:
                     await asyncio.wait_for(capture.session.send("Fetch.disable"), CDP_SESSION_DETACH_TIMEOUT_SECONDS)
                 except Exception:
                     pass
-                await self._detach_sessions((capture.session,), phase="browser response session detach")
+                capture_cancellation = await detach((capture.session,), "browser response session detach")
+                if join_detaches and detach_cancellation is None:
+                    detach_cancellation = capture_cancellation
                 self._browser_response_capture = None
                 self._response_close_listener = None
             # Admission is closed, so this sweep also frees what the drains above landed, even when they were cancelled.
@@ -3648,7 +3697,7 @@ class CDPDownloadInterceptor:
                         continue
                     self._network_egress_monitor.invalidate()
                     LOG.warning("Failed to disable CDP Fetch interception", error_type=type(error).__name__)
-            page_detach_cancellation = await self._detach_sessions(sessions, phase="page CDP session detach")
+            page_detach_cancellation = await detach(sessions, "page CDP session detach")
             if detach_cancellation is None:
                 detach_cancellation = page_detach_cancellation
             self._cdp_sessions.clear()
@@ -3665,6 +3714,8 @@ class CDPDownloadInterceptor:
         )
         if detach_cancellation is not None:
             raise detach_cancellation
+        if join_failure is not None:
+            raise join_failure
 
     @asynccontextmanager
     async def settle_browser_downloads(self, *, keep_producers: bool = False) -> AsyncIterator[None]:

@@ -94,8 +94,45 @@ class RunOwner:
 _execution_owners: ContextVar[dict[str, RunOwner] | None] = ContextVar("run_execution_owners", default=None)
 
 
+# (owner, task) for a block the owner's execution dispatched into a child task it awaits. Context copies reach that
+# task's own children too, so authority is tied to the recorded task, not to the inherited value.
+_dispatched_block: ContextVar[tuple[RunOwner, asyncio.Task[Any]] | None] = ContextVar(
+    "run_dispatched_block", default=None
+)
+
+
 def run_owner(run_id: str) -> RunOwner | None:
     return (_execution_owners.get() or {}).get(run_id)
+
+
+def acts_for_owner(owner: RunOwner | None) -> bool:
+    """Whether the current task is the owner's execution task, or a block that execution dispatched and awaits."""
+    if owner is None:
+        return False
+    task = asyncio.current_task()
+    if task is None:
+        return False
+    if owner.task is task:
+        return True
+    dispatched = _dispatched_block.get()
+    return dispatched is not None and dispatched[1] is task and dispatched[0].is_same(owner)
+
+
+@contextmanager
+def dispatched_block_scope(run_id: str, dispatcher_acts_for: RunOwner | None) -> Iterator[None]:
+    """Run inside the child task a dispatcher created and awaits; delegate only what the dispatcher itself held."""
+    owner = run_owner(run_id)
+    task = asyncio.current_task()
+    token = (
+        _dispatched_block.set((owner, task))
+        if owner is not None and task is not None and owner.is_same(dispatcher_acts_for)
+        else None
+    )
+    try:
+        yield
+    finally:
+        if token is not None:
+            _dispatched_block.reset(token)
 
 
 def is_registered_owner(run_id: str, owner: RunOwner | None) -> bool:
