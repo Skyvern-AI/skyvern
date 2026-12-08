@@ -19,6 +19,9 @@ from skyvern.webeye import schemas as browser_session_schemas
 from skyvern.webeye.schemas import BrowserSessionResponse
 from tests.unit._external_cdp_fakes import CDP_URL, TOKEN, external_session_row
 
+# Turns a hang into a failure and nothing more. A runner can pause for seconds, so no test may rely on it being short.
+HANG_GUARD_SECONDS = 30
+
 # Every field a client is allowed to read off a browser session. Adding a field to
 # BrowserSessionResponse fails the pin below until it is listed here, which is the point:
 # the row carries upstream routing and provider identity, and the response is the allowlist.
@@ -122,7 +125,9 @@ async def test_browser_session_response_uses_infrastructure_aware_recording_sele
         patch.object(app.AGENT_FUNCTION, "select_browser_session_recordings", selector),
         patch.object(app.AGENT_FUNCTION, "resolve_browser_session_connect_url", AsyncMock(return_value=None)),
     ):
-        response = await asyncio.wait_for(BrowserSessionResponse.from_browser_session(session, storage), timeout=0.1)
+        response = await asyncio.wait_for(
+            BrowserSessionResponse.from_browser_session(session, storage), timeout=HANG_GUARD_SECONDS
+        )
 
     assert response.recordings == [vendor_recording]
     selector.assert_awaited_once_with(
@@ -151,7 +156,7 @@ async def test_browser_session_response_bounds_infrastructure_recording_selectio
     storage.get_shared_recordings_in_browser_session = AsyncMock(return_value=[pod_recording])
 
     async def stalled_selection(**_kwargs: object) -> list[FileInfo]:
-        await asyncio.sleep(1)
+        await asyncio.sleep(2 * HANG_GUARD_SECONDS)
         return []
 
     selector = AsyncMock(side_effect=stalled_selection)
@@ -160,7 +165,9 @@ async def test_browser_session_response_bounds_infrastructure_recording_selectio
         patch.object(app.AGENT_FUNCTION, "select_browser_session_recordings", selector),
         patch.object(app.AGENT_FUNCTION, "resolve_browser_session_connect_url", AsyncMock(return_value=None)),
     ):
-        response = await asyncio.wait_for(BrowserSessionResponse.from_browser_session(session, storage), timeout=0.1)
+        response = await asyncio.wait_for(
+            BrowserSessionResponse.from_browser_session(session, storage), timeout=HANG_GUARD_SECONDS
+        )
 
     selector.assert_awaited_once()
     assert response.recordings == []
@@ -229,7 +236,7 @@ async def test_browser_session_response_runs_the_downloads_and_recordings_listin
         BrowserSessionResponse.from_browser_session(
             completed_session(), storage_listing(downloads, recordings), concurrent_listings=True
         ),
-        timeout=1,
+        timeout=HANG_GUARD_SECONDS,
     )
 
     assert response.downloaded_files == [DOWNLOAD]
@@ -246,14 +253,14 @@ async def test_browser_session_response_lists_downloads_then_recordings_by_defau
     building = asyncio.create_task(
         BrowserSessionResponse.from_browser_session(completed_session(), storage_listing(downloads, recordings))
     )
-    await asyncio.wait_for(downloads.started.wait(), timeout=1)
+    await asyncio.wait_for(downloads.started.wait(), timeout=HANG_GUARD_SECONDS)
     for _ in range(3):
         await asyncio.sleep(0)
 
     assert not recordings.started.is_set()
 
     downloads.release.set()
-    response = await asyncio.wait_for(building, timeout=1)
+    response = await asyncio.wait_for(building, timeout=HANG_GUARD_SECONDS)
     assert response.downloaded_files == [DOWNLOAD]
     assert response.recordings == [RECORDING]
 
@@ -279,7 +286,7 @@ async def test_browser_session_response_stops_the_recordings_listing_when_the_do
                 fail_download_lookup=True,
                 concurrent_listings=True,
             ),
-            timeout=1,
+            timeout=HANG_GUARD_SECONDS,
         )
 
     assert recordings.started.is_set()
@@ -301,7 +308,7 @@ async def test_browser_session_response_answers_for_the_downloads_listing_when_b
                 fail_download_lookup=True,
                 concurrent_listings=True,
             ),
-            timeout=1,
+            timeout=HANG_GUARD_SECONDS,
         )
 
     assert exc_info.value.status_code == 503
@@ -316,7 +323,9 @@ async def test_browser_session_response_stops_both_listings_when_the_request_is_
             completed_session(), storage_listing(downloads, recordings), concurrent_listings=True
         )
     )
-    await asyncio.wait_for(asyncio.gather(downloads.started.wait(), recordings.started.wait()), timeout=1)
+    await asyncio.wait_for(
+        asyncio.gather(downloads.started.wait(), recordings.started.wait()), timeout=HANG_GUARD_SECONDS
+    )
 
     building.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -337,7 +346,7 @@ async def test_browser_session_response_keeps_downloads_when_the_recordings_list
 
     response = await asyncio.wait_for(
         BrowserSessionResponse.from_browser_session(completed_session(), storage, fail_download_lookup=True),
-        timeout=1,
+        timeout=HANG_GUARD_SECONDS,
     )
 
     assert response.downloaded_files == [DOWNLOAD]
@@ -353,7 +362,7 @@ async def test_browser_session_response_keeps_recordings_when_the_downloads_list
     monkeypatch.setattr(browser_session_schemas, "GET_DOWNLOADED_FILES_TIMEOUT", 0.01)
 
     response = await asyncio.wait_for(
-        BrowserSessionResponse.from_browser_session(completed_session(), storage), timeout=1
+        BrowserSessionResponse.from_browser_session(completed_session(), storage), timeout=HANG_GUARD_SECONDS
     )
 
     assert response.downloaded_files == []
