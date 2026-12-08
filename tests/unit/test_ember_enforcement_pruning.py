@@ -415,6 +415,7 @@ def _fresh_ctx_for_record() -> SimpleNamespace:
         non_retriable_nav_error_last_emitted_signature=None,
         workflow_yaml=None,
         staged_workflow_yaml=None,
+        persisted_workflow_yaml=None,
         executed_block_labels=set(),
         executed_block_fingerprints={},
         last_workflow=None,
