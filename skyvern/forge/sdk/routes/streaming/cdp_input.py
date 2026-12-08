@@ -106,6 +106,117 @@ _CONSOLE_OBJECT_GROUP = "skyvern-console"
 _COPY_SELECTION_TIMEOUT_SECONDS = 5.0
 _CONSOLE_RATE_LIMIT_WINDOW_SECONDS = 10.0
 _CONSOLE_RATE_LIMIT_MAX_REQUESTS = 20
+_SELECT_POPUP_OBJECT_GROUP = "skyvern-select-popup"
+_SELECT_CALL_TIMEOUT_SECONDS = 5.0
+_SELECT_OPEN_POLLS = 8
+_SELECT_OPEN_POLL_SECONDS = 0.05
+_MAX_SELECT_POPUP_OPTIONS = 2000
+_MAX_SELECT_OPTION_LABEL_CHARS = 200
+
+# Chrome draws an open <select>'s option list in a separate popup widget that Page.startScreencast
+# never captures. The press still opens Chrome's own list; the live view mirrors it, and the pick is
+# sent to that list as trusted arrow keys plus Enter, so the page and the demonstration recorder see a
+# real selection. Same-origin frames and open shadow roots are searched; anything else stays as before.
+_FIND_SELECT_AT_POINT_JS = """(x, y, maxOptions) => {
+  let root = document;
+  let el = null;
+  for (let depth = 0; depth < 16; depth++) {
+    el = root.elementFromPoint(x, y);
+    if (!el) return null;
+    if (el.shadowRoot && el.shadowRoot !== root) {
+      root = el.shadowRoot;
+      continue;
+    }
+    if (el.tagName === "IFRAME" || el.tagName === "FRAME") {
+      let doc = null;
+      try { doc = el.contentDocument; } catch (e) {}
+      if (!doc) return null;
+      const rect = el.getBoundingClientRect();
+      const style = getComputedStyle(el);
+      x -= rect.left + el.clientLeft + parseFloat(style.paddingLeft);
+      y -= rect.top + el.clientTop + parseFloat(style.paddingTop);
+      root = doc;
+      continue;
+    }
+    break;
+  }
+  if (!el || el.tagName !== "SELECT" || el.multiple || el.size > 1 || el.matches(":disabled")) return null;
+  if (el.options.length === 0 || el.options.length > maxOptions) return null;
+  return el;
+}"""
+
+_SELECT_IS_OPEN_JS = """function () {
+  try { return this.matches(":open"); } catch (e) { return this.getRootNode().activeElement === this; }
+}"""
+
+# Chrome's list leaves out options whose computed display is none, on the option or its optgroup (hidden maps to it).
+_SELECT_OPTION_SHOWN_JS = """(option) => {
+  if (getComputedStyle(option).display === "none") return false;
+  const parent = option.parentElement;
+  return !(parent && parent.tagName === "OPTGROUP" && getComputedStyle(parent).display === "none");
+}"""
+
+_DESCRIBE_OPEN_SELECT_JS = (
+    """function (maxLabel) {
+  const isOpen = """
+    + _SELECT_IS_OPEN_JS
+    + """;
+  const isShown = """
+    + _SELECT_OPTION_SHOWN_JS
+    + """;
+  if (!isOpen.call(this)) return null;
+  const rect = this.getBoundingClientRect();
+  let x = rect.left;
+  let y = rect.top;
+  for (let win = this.ownerDocument.defaultView; win && win.frameElement; win = win.parent) {
+    const frame = win.frameElement;
+    const frameRect = frame.getBoundingClientRect();
+    const style = win.parent.getComputedStyle(frame);
+    x += frameRect.left + frame.clientLeft + parseFloat(style.paddingLeft);
+    y += frameRect.top + frame.clientTop + parseFloat(style.paddingTop);
+  }
+  const options = [];
+  Array.from(this.options).forEach((option, index) => {
+    if (!isShown(option)) return;
+    const parent = option.parentElement;
+    options.push({
+      index,
+      label: option.label.slice(0, maxLabel),
+      disabled: option.matches(":disabled"),
+      group: parent && parent.tagName === "OPTGROUP" ? parent.label.slice(0, maxLabel) : null,
+    });
+  });
+  return {
+    selectedIndex: this.selectedIndex,
+    rect: { x, y, width: rect.width, height: rect.height },
+    options,
+  };
+}"""
+)
+
+# Chrome's open list moves between enabled, visible options and starts on the selected one; from a
+# disabled or missing selection the first arrow lands on the nearest option in that direction.
+_SELECT_ARROW_STEPS_JS = (
+    """function (index) {
+  const isOpen = """
+    + _SELECT_IS_OPEN_JS
+    + """;
+  const isShown = """
+    + _SELECT_OPTION_SHOWN_JS
+    + """;
+  if (!isOpen.call(this)) return null;
+  const navigable = [];
+  Array.from(this.options).forEach((option, i) => {
+    if (isShown(option) && !option.matches(":disabled")) navigable.push(i);
+  });
+  const to = navigable.indexOf(index);
+  if (to < 0) return null;
+  const from = navigable.indexOf(this.selectedIndex);
+  if (from >= 0) return to - from;
+  const before = navigable.filter((i) => i < this.selectedIndex).length;
+  return to >= before ? to - before + 1 : to - before;
+}"""
+)
 
 
 def _input_kind_label(kind: object) -> str:
@@ -344,6 +455,90 @@ def _validate_insert_text(msg: dict) -> dict | None:
         # A lone surrogate (half of a split emoji) survives json.loads but not UTF-8.
         return None
     return {"text": text} if size <= MAX_CLIPBOARD_PASTE_BYTES else None
+
+
+async def _find_open_select(cdp_session: CDPSession, x: int, y: int) -> tuple[dict, str] | None:
+    found = await cdp_session.send(
+        "Runtime.evaluate",
+        {
+            "expression": f"({_FIND_SELECT_AT_POINT_JS})({x}, {y}, {_MAX_SELECT_POPUP_OPTIONS})",
+            "objectGroup": _SELECT_POPUP_OBJECT_GROUP,
+        },
+    )
+    object_id = found.get("result", {}).get("objectId")
+    if not object_id:
+        return None
+    # macOS draws the list as a native menu that CDP keys cannot reach, so a mirrored pick could not be committed.
+    try:
+        user_agent = (await cdp_session.send("Browser.getVersion")).get("userAgent", "")
+    except Exception:
+        user_agent = ""
+    if "Macintosh" in user_agent:
+        await cdp_session.send("Runtime.releaseObjectGroup", {"objectGroup": _SELECT_POPUP_OBJECT_GROUP})
+        return None
+    # The press is dispatched just before this runs, so Chrome may not have opened the list yet.
+    for _ in range(_SELECT_OPEN_POLLS):
+        described = await cdp_session.send(
+            "Runtime.callFunctionOn",
+            {
+                "functionDeclaration": _DESCRIBE_OPEN_SELECT_JS,
+                "objectId": object_id,
+                "arguments": [{"value": _MAX_SELECT_OPTION_LABEL_CHARS}],
+                "returnByValue": True,
+            },
+        )
+        popup = described.get("result", {}).get("value")
+        if isinstance(popup, dict):
+            return {"kind": "selectPopup", **popup}, object_id
+        await asyncio.sleep(_SELECT_OPEN_POLL_SECONDS)
+    await cdp_session.send("Runtime.releaseObjectGroup", {"objectGroup": _SELECT_POPUP_OBJECT_GROUP})
+    return None
+
+
+async def _press_key(cdp_session: CDPSession, key: str, virtual_key_code: int) -> None:
+    for event_type in ("rawKeyDown", "keyUp"):
+        await cdp_session.send(
+            "Input.dispatchKeyEvent",
+            {"type": event_type, "key": key, "code": key, "windowsVirtualKeyCode": virtual_key_code},
+        )
+
+
+async def _call_on_select(cdp_session: CDPSession, object_id: str, declaration: str, *args: object) -> object:
+    result = await asyncio.wait_for(
+        cdp_session.send(
+            "Runtime.callFunctionOn",
+            {
+                "functionDeclaration": declaration,
+                "objectId": object_id,
+                "arguments": [{"value": arg} for arg in args],
+                "returnByValue": True,
+            },
+        ),
+        _SELECT_CALL_TIMEOUT_SECONDS,
+    )
+    return result.get("result", {}).get("value")
+
+
+async def _close_select_popup(
+    cdp_session: CDPSession, object_id: str, index: object, log_id_key: str, log_id_value: str
+) -> None:
+    """Commits ``index`` in Chrome's open list as trusted keys, or dismisses the list when it is None."""
+    try:
+        if isinstance(index, int) and not isinstance(index, bool) and 0 <= index < _MAX_SELECT_POPUP_OPTIONS:
+            steps = await _call_on_select(cdp_session, object_id, _SELECT_ARROW_STEPS_JS, index)
+            # The count comes from page JS, which the page can override, so it is bounded here.
+            if isinstance(steps, int) and not isinstance(steps, bool) and abs(steps) < _MAX_SELECT_POPUP_OPTIONS:
+                arrow = ("ArrowDown", 40) if steps > 0 else ("ArrowUp", 38)
+                for _ in range(abs(steps)):
+                    await _press_key(cdp_session, *arrow)
+                await _press_key(cdp_session, "Enter", 13)
+        elif await _call_on_select(
+            cdp_session, object_id, f"function () {{ return ({_SELECT_IS_OPEN_JS}).call(this); }}"
+        ):
+            await _press_key(cdp_session, "Escape", 27)
+        await cdp_session.send("Runtime.releaseObjectGroup", {"objectGroup": _SELECT_POPUP_OBJECT_GROUP})
+    except Exception:
+        LOG.warning("CDP input: failed to close select list", **{log_id_key: log_id_value}, exc_info=True)
 
 
 async def _dispatch_copy_selection(
@@ -868,6 +1063,30 @@ async def _run_input_loop(
     copy_task: asyncio.Task[None] | None = None
     dispatch_failure_close_started = False
     control_holder = uuid.uuid4().hex
+    open_select: tuple[CDPSession, str] | None = None
+    select_watch: asyncio.Task[None] | None = None
+
+    async def close_open_select(index: object = None) -> None:
+        nonlocal open_select
+        if open_select is None:
+            return
+        select_session, object_id = open_select
+        open_select = None
+        await _close_select_popup(select_session, object_id, index, log_id_key, log_id_value)
+
+    async def watch_for_select_popup(cdp_session: CDPSession, x: int, y: int) -> None:
+        nonlocal open_select
+        try:
+            opened = await _find_open_select(cdp_session, x, y)
+        except Exception:
+            LOG.debug("CDP input: select lookup failed", **{log_id_key: log_id_value}, exc_info=True)
+            return
+        if opened is None:
+            return
+        popup, object_id = opened
+        open_select = (cdp_session, object_id)
+        with contextlib.suppress(Exception):
+            await websocket.send_json(popup)
 
     async def dispatch_pipelined_event(
         cdp_session: CDPSession,
@@ -996,6 +1215,9 @@ async def _run_input_loop(
             if kind == "cede-control":
                 channel.interactor = "agent"
                 LOG.info("CDP input: cede-control received", **{log_id_key: log_id_value}, client_id=channel.client_id)
+                if select_watch is not None:
+                    select_watch.cancel()
+                await close_open_select()
                 if controlled_browser_session_id is not None:
                     await release_user_control(channel.organization_id, controlled_browser_session_id, control_holder)
                 continue
@@ -1013,6 +1235,10 @@ async def _run_input_loop(
                     )
                     dropped_log_count += 1
                 await _reply_clipboard_dropped(websocket, kind)
+                continue
+
+            if kind in ("selectOption", "selectDismiss"):
+                await close_open_select(msg.get("index") if kind == "selectOption" else None)
                 continue
 
             try:
@@ -1060,6 +1286,16 @@ async def _run_input_loop(
                 )
                 dispatch_tasks.add(task)
                 task.add_done_callback(dispatch_tasks.discard)
+                if kind == "mouseEvent" and validated["type"] == "mousePressed" and validated["button"] == "left":
+                    # A press while a list is open goes to Chrome's list and closes it.
+                    open_select = None
+                    if select_watch is not None:
+                        select_watch.cancel()
+                    select_watch = asyncio.create_task(
+                        watch_for_select_popup(cdp_session, validated["x"], validated["y"])
+                    )
+                    dispatch_tasks.add(select_watch)
+                    select_watch.add_done_callback(dispatch_tasks.discard)
                 # CDPSession.send writes to one transport before awaiting a response, preserving receive order here.
                 await asyncio.sleep(0)
                 if dispatch_failure_close_started:
@@ -1089,6 +1325,10 @@ async def _run_input_loop(
             task.cancel()
         if pending_tasks:
             await asyncio.gather(*pending_tasks, return_exceptions=True)
+        # A list left open when the viewer goes away would stay open for the agent and other viewers.
+        if open_select is not None:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(close_open_select(), _SELECT_CALL_TIMEOUT_SECONDS)
         if controlled_browser_session_id is not None and channel.interactor == "user":
             await release_user_control(channel.organization_id, controlled_browser_session_id, control_holder)
 
