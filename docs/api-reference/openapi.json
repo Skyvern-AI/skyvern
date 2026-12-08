@@ -12577,15 +12577,6 @@
         ],
         "title": "CodeBlockYAML"
       },
-      "ComputerUseAgentLoop": {
-        "type": "string",
-        "enum": [
-          "task_v1",
-          "vendor_sdk"
-        ],
-        "title": "ComputerUseAgentLoop",
-        "description": "Which loop a computer_use block runs: today's step loop, or the computer-use vendor's own SDK loop."
-      },
       "ComputerUseBlock": {
         "properties": {
           "label": {
@@ -12888,10 +12879,6 @@
             "type": "boolean",
             "title": "Include Extracted Text",
             "default": true
-          },
-          "agent_loop": {
-            "$ref": "#/components/schemas/ComputerUseAgentLoop",
-            "default": "task_v1"
           }
         },
         "type": "object",
@@ -12962,10 +12949,6 @@
           "engine": {
             "$ref": "#/components/schemas/RunEngine",
             "default": "anthropic-cua"
-          },
-          "agent_loop": {
-            "$ref": "#/components/schemas/ComputerUseAgentLoop",
-            "default": "task_v1"
           },
           "max_retries": {
             "type": "integer",
