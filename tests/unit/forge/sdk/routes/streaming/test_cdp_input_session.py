@@ -5,6 +5,7 @@ user keeps interacting with a surface that no longer receives input."""
 import asyncio
 import json
 import socket
+import sys
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, Mock
@@ -19,9 +20,11 @@ from playwright._impl._transport import Transport
 from playwright.async_api import CDPSession
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+from playwright.async_api import async_playwright
 
 from skyvern.forge import app
 from skyvern.forge.sdk.cache.local import LocalCache
+from skyvern.forge.sdk.ember.demonstration_tap import PageTap
 from skyvern.forge.sdk.routes.streaming import cdp_input
 from skyvern.forge.sdk.routes.streaming.channels.message import MessageChannel
 from skyvern.forge.sdk.streaming.user_control import (
@@ -29,6 +32,7 @@ from skyvern.forge.sdk.streaming.user_control import (
     release_user_control,
     user_controls_browser_session,
 )
+from tests.unit.conftest import requires_chromium
 
 
 class _RecordingPlaywrightTransport(Transport):
@@ -170,7 +174,9 @@ def _build(monkeypatch: pytest.MonkeyPatch, page: Any) -> tuple[cdp_input.Active
 
 
 @pytest.mark.asyncio
-async def test_bound_session_survives_a_transient_resolution_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_resolution_failure_keeps_a_bound_session_and_returns_none_before_any_bind(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     session = _FakeSession("first")
     input_session, resolved = _build(monkeypatch, _FakePage(session))
 
@@ -182,13 +188,10 @@ async def test_bound_session_survives_a_transient_resolution_failure(monkeypatch
     assert input_session.page_resolution_failed is False
     assert session.detached is False
 
+    unbound_session, _ = _build(monkeypatch, None)
 
-@pytest.mark.asyncio
-async def test_resolution_failure_before_any_bind_returns_none(monkeypatch: pytest.MonkeyPatch) -> None:
-    input_session, _ = _build(monkeypatch, None)
-
-    assert await input_session.get_session() is None
-    assert input_session.page_resolution_failed is True
+    assert await unbound_session.get_session() is None
+    assert unbound_session.page_resolution_failed is True
 
 
 @pytest.mark.asyncio
@@ -901,3 +904,119 @@ async def test_dispatched_input_event_records_wait_and_dispatch_latency(monkeypa
     # assertions fail if either timing boundary moves to the wrong side of its await.
     assert wait_value >= 0.005
     assert dispatch_value >= 0.005
+
+
+class _ScriptedWebSocket(_FakeWebSocket):
+    """Hands over messages as the test pushes them; None disconnects."""
+
+    def __init__(self) -> None:
+        super().__init__([])
+        self.queue: asyncio.Queue[str | None] = asyncio.Queue()
+
+    async def receive_text(self) -> str:
+        raw = await self.queue.get()
+        if raw is None:
+            raise WebSocketDisconnect()
+        return raw
+
+
+@pytest.mark.asyncio
+@requires_chromium
+@pytest.mark.skipif(
+    sys.platform != "linux", reason="macOS draws a <select> list as a native menu CDP keys cannot reach"
+)
+async def test_live_view_select_picks_are_recorded_and_a_secret_pick_is_cleared() -> None:
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch(headless=True)
+        try:
+            context = await browser.new_context()
+            page = await context.new_page()
+            await page.set_content(
+                """
+                <label for="who">I am</label>
+                <select id="who"><option value="">Select one</option><option>Listed</option>
+                  <option disabled>Nobody</option><option style="display: none">Hidden</option>
+                  <option>Family</option><option>Other</option></select>
+                <label for="exp">Expiration month</label>
+                <select id="exp" autocomplete="cc-exp-month"><option value="">MM</option><option>01</option></select>
+                <label for="color">Color</label>
+                <select id="color"><option>Red</option><option>Blue</option></select>
+                """
+            )
+            tap = PageTap(context)
+            await tap.start([page])
+            cdp_session = await context.new_cdp_session(page)
+            websocket = _ScriptedWebSocket()
+            loop_task = asyncio.create_task(
+                cdp_input._run_input_loop(
+                    websocket,
+                    SimpleNamespace(interactor="user", client_id="c1"),
+                    _FakeInputSession(cdp_session, page),  # type: ignore[arg-type]
+                    "browser_session_id",
+                    "pbs_test",
+                )
+            )
+
+            async def open_list(selector: str) -> dict:
+                box = await page.locator(selector).bounding_box()
+                assert box is not None
+                for event_type in ("mousePressed", "mouseReleased"):
+                    await websocket.queue.put(
+                        json.dumps(
+                            {
+                                "type": "mouseEvent",
+                                "eventType": event_type,
+                                "x": box["x"] + 5,
+                                "y": box["y"] + box["height"] / 2,
+                                "button": "left",
+                                "clickCount": 1,
+                            }
+                        )
+                    )
+                async with asyncio.timeout(10):
+                    while not any(message.get("kind") == "selectPopup" for message in websocket.sent_json):
+                        await asyncio.sleep(0.05)
+                return websocket.sent_json.pop()
+
+            async def settle(selector: str, value: str) -> None:
+                async with asyncio.timeout(10):
+                    while await page.locator(selector).input_value() != value:
+                        await asyncio.sleep(0.05)
+
+            listed = await open_list("#who")
+            assert [option["label"] for option in listed["options"]] == [
+                "Select one",
+                "Listed",
+                "Nobody",
+                "Family",
+                "Other",
+            ]
+            await websocket.queue.put(json.dumps({"type": "selectOption", "index": 4}))
+            await settle("#who", "Family")
+
+            await open_list("#exp")
+            await websocket.queue.put(json.dumps({"type": "selectOption", "index": 1}))
+            await settle("#exp", "01")
+
+            await open_list("#color")
+            await websocket.queue.put(json.dumps({"type": "selectDismiss"}))
+            await websocket.queue.put(None)
+            await loop_task
+            assert not await page.evaluate("document.querySelector('#color').matches(':open')")
+            assert await page.locator("#color").input_value() == "Red"
+
+            await tap.flush()
+            payloads = [event.payload for event in tap.drain_events()]
+            assert any(
+                payload.get("kind") == "select"
+                and payload.get("selector") == "#who"
+                and payload.get("value") == "Family"
+                for payload in payloads
+            )
+            assert any(
+                payload.get("kind") == "secret_select" and payload.get("selector") == "#exp" for payload in payloads
+            )
+            await tap.stop()
+            assert await page.locator("#exp").input_value() == ""
+        finally:
+            await browser.close()
