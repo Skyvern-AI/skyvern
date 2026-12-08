@@ -35,8 +35,10 @@ class RecordingSurface:
         Image.new("RGB", size, "white").save(frame, format="PNG")
         self.png, self.size, self.refusals = frame.getvalue(), size, refusals
         self.sent: list[tuple[Any, ...]] = []
+        self.frames = 0
 
     async def get_frame(self) -> SimpleNamespace:
+        self.frames += 1
         return SimpleNamespace(screenshots=[self.png], window_dimension={"width": self.size[0], "height": self.size[1]})
 
     async def send(self, member: str, *args: Any) -> None:
@@ -102,6 +104,8 @@ class Case:
     turns: list[list[tuple[str, bool]]]
     sent: list[tuple[Any, ...]] = field(default_factory=list)
     last_errors: list[bool] | None = None
+    last_framed: list[bool] | None = None
+    frames: int | None = None
     max_steps: int = 5
     frame: tuple[int, int] = (1280, 720)
     refusals: dict[str, ComputerSurfaceError] = field(default_factory=dict)
@@ -163,6 +167,7 @@ CASES = [
             requests=2,
             turns=[[("left_click", False), ("finish", False)], [("fail", True)]],
             last_errors=[True, True],
+            last_framed=[False, False],
             refusals={"click": ComputerSurfaceError("input_blocked")},
         ),
         id="finish-after-a-refused-action-is-not-recorded",
@@ -210,6 +215,7 @@ CASES = [
             turns=[[("type", True), ("type", False)], [("finish", True)]],
             sent=[("type_text", "Springfield")],
             last_errors=[False, True],
+            last_framed=[False, False],
         ),
         id="a-secret-is-never-typed-on-an-unmaskable-screen",
     ),
@@ -256,6 +262,39 @@ CASES = [
     pytest.param(
         Case(
             replies=[
+                (
+                    [
+                        act("left_click", coordinate=[10, 20]),
+                        act("key", text="Return"),
+                        act("wait", duration=2),
+                        act("screenshot"),
+                    ],
+                    "tool_use",
+                ),
+                ([end("fail", reason="the notice was gone")], "tool_use"),
+            ],
+            ending=Ending("terminated", reason="the notice was gone"),
+            requests=2,
+            turns=[[("left_click", True), ("key", True), ("wait", True), ("screenshot", True)], [("fail", True)]],
+            sent=[("click", 10, 20, "left", 1), ("key", ["Return"], 1), ("wait", 2)],
+            last_framed=[False, True, False, True],
+        ),
+        id="the-last-input-of-a-turn-comes-back-with-the-screen",
+    ),
+    pytest.param(
+        Case(
+            replies=[([act("left_click", coordinate=[10, 20]), end("finish", answer="saved")], "tool_use")],
+            ending=Ending("completed", answer="saved"),
+            requests=1,
+            turns=[[("left_click", True), ("finish", True)]],
+            sent=[("click", 10, 20, "left", 1)],
+            frames=1,
+        ),
+        id="no-frame-after-an-input-the-same-turn-finishes-on",
+    ),
+    pytest.param(
+        Case(
+            replies=[
                 ([act("key", text="Down", repeat=MAX_KEY_REPEAT + 1)], "tool_use"),
                 ([act("scroll", scroll_direction="down", scroll_amount=MAX_SCROLL_AMOUNT + 1)], "tool_use"),
                 ([act("key", text="Down", repeat=MAX_KEY_REPEAT), end("finish", answer="")], "tool_use"),
@@ -277,7 +316,8 @@ async def test_vendor_sdk_loop_ends_runs_as_the_model_and_screen_did(
     card_secret_run: dict[str, str], case: Case
 ) -> None:
     # A wrong ending here is a run that reads completed when the model never finished, or input sent after the run
-    # ended or the screen stopped it; the secret case is a card number typed onto a screen that cannot mask it.
+    # ended or the screen stopped it; the secret case is a card number typed onto a screen that cannot mask it. Only a
+    # turn's last input that went through comes back with the screen, so a short-lived notice is not missed.
     script = json.loads(json.dumps(case.replies).replace("<card_number>", card_secret_run["card_number"]))
     requests: list[dict[str, Any]] = []
     sizes: list[int] = []
@@ -339,6 +379,11 @@ async def test_vendor_sdk_loop_ends_runs_as_the_model_and_screen_did(
     if case.last_errors is not None:
         results = [block for block in requests[-1]["messages"][-1]["content"] if block["type"] == "tool_result"]
         assert [bool(block.get("is_error")) for block in results] == case.last_errors
+    if case.last_framed is not None:
+        results = [block for block in requests[-1]["messages"][-1]["content"] if block["type"] == "tool_result"]
+        assert [bool(image_blocks(block.get("content"))) for block in results] == case.last_framed
+    if case.frames is not None:
+        assert surface.frames == case.frames
     if case.limits_told:
         told = [
             json.dumps(block["content"])
