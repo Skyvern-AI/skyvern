@@ -9,6 +9,7 @@ import {
   mapMouseCoordinates,
   virtualKeyCodeFor,
 } from "./cdpInputUtils";
+import { STREAM_POPUP_ATTRIBUTE } from "./SelectPopupList";
 
 // 4411 is emitted mid-session (page resolution or dispatch failed), so unlike a setup-time close it
 // leaves a channel the user still believes is live; without a reconnect, input is dead until reload.
@@ -50,6 +51,23 @@ interface UseCdpInputOptions {
   onToggleConsole?: () => void;
 }
 
+export interface SelectPopupOption {
+  index: number;
+  label: string;
+  disabled: boolean;
+  group: string | null;
+}
+
+// The remote page's open <select>; its rect is a fraction of the viewport so the
+// stream view can place the list over whatever size the frame is drawn at.
+export interface SelectPopup {
+  options: SelectPopupOption[];
+  selectedIndex: number;
+  rect: { x: number; y: number; width: number; height: number };
+  choose: (index: number) => void;
+  dismiss: () => void;
+}
+
 interface UseCdpInputReturn {
   userIsControlling: boolean;
   setUserIsControlling: (v: boolean) => void;
@@ -72,6 +90,7 @@ interface UseCdpInputReturn {
   copySelection: () => boolean;
   consoleAvailable: boolean;
   evaluateExpression: (expression: string) => Promise<ConsoleResult>;
+  selectPopup: SelectPopup | null;
 }
 
 export type HistoryAction = "back" | "forward" | "reload";
@@ -114,6 +133,25 @@ export function useCdpInput({
   const [inputReady, setInputReady] = useState(false);
   const [navigateError, setNavigateError] = useState<string | null>(null);
   const [consoleAvailable, setConsoleAvailable] = useState(false);
+  const [selectPopupState, setSelectPopupState] = useState<Omit<
+    SelectPopup,
+    "choose" | "dismiss"
+  > | null>(null);
+  const selectPopupOpenRef = useRef(false);
+  selectPopupOpenRef.current = selectPopupState !== null;
+  // The press the remote page is still holding. Its release can land outside the frame (or on
+  // the option list), and a press that only closed the list must not send a release at all.
+  const pressRef = useRef<{
+    x: number;
+    y: number;
+    button: string;
+    forwarded: boolean;
+  } | null>(null);
+  const viewportSizeRef = useRef({
+    width: viewportWidth,
+    height: viewportHeight,
+  });
+  viewportSizeRef.current = { width: viewportWidth, height: viewportHeight };
   const pendingEvaluationsRef = useRef(
     new Map<string, (result: ConsoleResult) => void>(),
   );
@@ -270,6 +308,24 @@ export function useCdpInput({
                 : null,
             );
           }
+          if (
+            msg.kind === "selectPopup" &&
+            Array.isArray(msg.options) &&
+            typeof msg.selectedIndex === "number" &&
+            msg.rect
+          ) {
+            const { width, height } = viewportSizeRef.current;
+            setSelectPopupState({
+              options: msg.options,
+              selectedIndex: msg.selectedIndex,
+              rect: {
+                x: msg.rect.x / width,
+                y: msg.rect.y / height,
+                width: msg.rect.width / width,
+                height: msg.rect.height / height,
+              },
+            });
+          }
           if (msg.kind === "navigate-error") {
             setNavigateError(
               NAVIGATE_ERROR_MESSAGES[msg.reason] ??
@@ -291,6 +347,7 @@ export function useCdpInput({
         console.log("[cdp-input] WebSocket closed", event.code, event.reason);
         if (inputSocketRef.current !== ws) return;
         setInputReady(false);
+        setSelectPopupState(null);
         serverClipboardRef.current = false;
         setConsoleAvailable(false);
         settlePendingEvaluations("The connection to the browser closed.");
@@ -368,6 +425,7 @@ export function useCdpInput({
     // A stale error from a prior take-control stint should not linger next to a page
     // that has since been ceded, retaken, and possibly navigated by other means.
     setNavigateError(null);
+    setSelectPopupState(null);
     const ws = inputSocketRef.current;
     const kind = userIsControlling ? "take-control" : "cede-control";
     if (!ws || ws.readyState !== WebSocket.OPEN) {
@@ -418,6 +476,12 @@ export function useCdpInput({
     };
 
     const handler = (e: WheelEvent) => {
+      if (
+        e.target instanceof Element &&
+        e.target.closest(`[${STREAM_POPUP_ATTRIBUTE}]`)
+      ) {
+        return;
+      }
       e.preventDefault();
       const ws = inputSocketRef.current;
       if (!ws || ws.readyState !== WebSocket.OPEN) return;
@@ -494,6 +558,25 @@ export function useCdpInput({
     [sendInputEvent],
   );
 
+  const closeSelectPopup = useCallback(
+    (payload: Record<string, unknown>) => {
+      if (!selectPopupOpenRef.current) return;
+      selectPopupOpenRef.current = false;
+      setSelectPopupState(null);
+      sendInputEvent(payload);
+      containerRef.current?.focus();
+    },
+    [sendInputEvent],
+  );
+  const chooseSelectOption = useCallback(
+    (index: number) => closeSelectPopup({ type: "selectOption", index }),
+    [closeSelectPopup],
+  );
+  const dismissSelectPopup = useCallback(
+    () => closeSelectPopup({ type: "selectDismiss" }),
+    [closeSelectPopup],
+  );
+
   const flushMouseMove = useCallback(() => {
     mouseMoveAnimationFrameRef.current = null;
     const payload = pendingMouseMoveRef.current;
@@ -503,12 +586,44 @@ export function useCdpInput({
     }
   }, [sendInputEvent]);
 
+  useEffect(() => {
+    if (!interactive || !userIsControlling) return;
+    // The frame's own onMouseUp runs first and clears pressRef; this only sees releases elsewhere.
+    const releaseElsewhere = (e: MouseEvent) => {
+      const press = pressRef.current;
+      pressRef.current = null;
+      if (!press?.forwarded) return;
+      sendInputEvent({
+        type: "mouseEvent",
+        eventType: "mouseReleased",
+        x: press.x,
+        y: press.y,
+        button: press.button,
+        clickCount: 1,
+        modifiers: getModifiers(e),
+      });
+    };
+    window.addEventListener("mouseup", releaseElsewhere);
+    return () => {
+      window.removeEventListener("mouseup", releaseElsewhere);
+      pressRef.current = null;
+    };
+  }, [interactive, userIsControlling, sendInputEvent]);
+
   const handleMouseDown = useCallback(
     (e: React.MouseEvent<HTMLImageElement>) => {
       cancelPendingMouseMove();
       if (!interactive || !userIsControlling) return;
+      const button = mouseButtonName(e.button);
+      // Like Chrome's own popup, a press outside an open list only closes it.
+      if (selectPopupOpenRef.current) {
+        pressRef.current = { x: 0, y: 0, button, forwarded: false };
+        dismissSelectPopup();
+        return;
+      }
       const coords = mapMouseCoordinates(e, viewportWidth, viewportHeight);
       if (!coords) return;
+      pressRef.current = { ...coords, button, forwarded: true };
       sendInputEvent({
         type: "mouseEvent",
         eventType: "mousePressed",
@@ -525,6 +640,7 @@ export function useCdpInput({
       viewportWidth,
       viewportHeight,
       sendInputEvent,
+      dismissSelectPopup,
     ],
   );
 
@@ -532,7 +648,11 @@ export function useCdpInput({
     (e: React.MouseEvent<HTMLImageElement>) => {
       cancelPendingMouseMove();
       if (!interactive || !userIsControlling) return;
-      const coords = mapMouseCoordinates(e, viewportWidth, viewportHeight);
+      const press = pressRef.current;
+      pressRef.current = null;
+      if (press && !press.forwarded) return;
+      const coords =
+        mapMouseCoordinates(e, viewportWidth, viewportHeight) ?? press;
       if (!coords) return;
       sendInputEvent({
         type: "mouseEvent",
@@ -746,5 +866,10 @@ export function useCdpInput({
     copySelection,
     consoleAvailable,
     evaluateExpression,
+    selectPopup: selectPopupState && {
+      ...selectPopupState,
+      choose: chooseSelectOption,
+      dismiss: dismissSelectPopup,
+    },
   };
 }

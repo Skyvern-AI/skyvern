@@ -334,6 +334,7 @@ function BrowserSessionStream({
     copySelection,
     consoleAvailable,
     evaluateExpression,
+    selectPopup,
   } = useCdpInput({
     clientId,
     inputWsUrl,
@@ -765,6 +766,7 @@ function BrowserSessionStream({
         onFrameLoad={markLoad}
         onPasteClipboard={controllable ? pasteClipboard : undefined}
         pastedCharacters={pastedCharacters}
+        selectPopup={selectPopup}
       />
     );
     if (!showConsole) {
