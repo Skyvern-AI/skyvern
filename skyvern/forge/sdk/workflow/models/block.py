@@ -387,6 +387,7 @@ from skyvern.forge.sdk.workflow.models.parameter import (
     ParameterType,
     WorkflowParameter,
     WorkflowParameterType,
+    is_secret_input_parameter,
 )
 from skyvern.forge.sdk.workflow.page_derived_templates import (
     PageDerivedCapture,
@@ -2068,16 +2069,24 @@ class Block(BaseModel, abc.ABC):
         if include_secrets and not is_safe_block_for_secrets:
             include_secrets = False
 
+        # parameters is declared per block type, not on the Block base; get_all_parameters
+        # is not a plain accessor (some overrides resolve run context) so read the field.
+        declared_parameters: list[PARAMETER_TYPE] = getattr(self, "parameters", None) or []
         if include_secrets and include_credential_entries:
-            # parameters is declared per block type, not on the Block base; get_all_parameters
-            # is not a plain accessor (some overrides resolve run context) so read the field.
-            declared_parameters: list[PARAMETER_TYPE] = getattr(self, "parameters", None) or []
             declared_keys = [parameter.key for parameter in declared_parameters if parameter.key]
             template_data.update(
                 workflow_run_context.credential_template_entries(
                     declared_keys, resolve_credential_dicts=is_safe_block_for_secrets
                 )
             )
+        # The trigger starts its child run with the payload rather than prompting with it, so it gets values too.
+        resolves_secret_inputs = is_safe_block_for_secrets or self.block_type == BlockType.WORKFLOW_TRIGGER
+        if resolves_secret_inputs and include_credential_entries:
+            for parameter in declared_parameters:
+                if is_secret_input_parameter(parameter):
+                    placeholder = template_data.get(parameter.key)
+                    if isinstance(placeholder, str) and placeholder in workflow_run_context.secrets:
+                        template_data[parameter.key] = workflow_run_context.secrets[placeholder]
 
         if self.label in template_data:
             current_value = template_data[self.label]
@@ -11026,6 +11035,8 @@ async def wrapper({default_args}):
                         and "cells" in value
                     ):
                         sheets_read_parameter_keys.append(parameter.key)
+                    if is_secret_input_parameter(parameter) and isinstance(value, str):
+                        value = workflow_run_context.secrets.get(value, value)
                     parameter_values[parameter.key] = value
                     continue
                 credential_parameter_keys.add(parameter.key)

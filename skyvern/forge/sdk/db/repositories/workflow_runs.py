@@ -135,7 +135,7 @@ from skyvern.forge.sdk.services.request_principal import (
 )
 from skyvern.forge.sdk.workflow.constants import INTERIM_OUTPUT_SNAPSHOT_MAX_BYTES
 from skyvern.forge.sdk.workflow.credential_selection import clear_credential_selections_for_retry
-from skyvern.forge.sdk.workflow.models.parameter import WorkflowParameter
+from skyvern.forge.sdk.workflow.models.parameter import WorkflowParameter, WorkflowParameterSensitivity
 from skyvern.forge.sdk.workflow.models.workflow import (
     MIXED_RUN_DEFINITION_DIGEST,
     Workflow,
@@ -3622,11 +3622,22 @@ class WorkflowRunsRepository(BaseRepository):
             )
         )
         # Match run parameter value directly (searches all values regardless of parameter definition status).
+        # A secret input's value is masked everywhere it is read, so a substring match would reveal it piece by piece.
         param_value_exists = exists(
             select(1)
             .select_from(WorkflowRunParameterModel)
+            .outerjoin(
+                WorkflowParameterModel,
+                WorkflowParameterModel.workflow_parameter_id == WorkflowRunParameterModel.workflow_parameter_id,
+            )
             .where(WorkflowRunParameterModel.workflow_run_id == workflow_run_id_col)
             .where(WorkflowRunParameterModel.value.icontains(search_key, autoescape=True))
+            .where(
+                or_(
+                    WorkflowParameterModel.sensitivity.is_(None),
+                    WorkflowParameterModel.sensitivity != WorkflowParameterSensitivity.SECRET.value,
+                )
+            )
         )
         extra_headers_match = and_(
             extra_http_headers_col.isnot(None),

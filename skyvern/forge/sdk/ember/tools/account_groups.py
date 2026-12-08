@@ -94,6 +94,7 @@ from skyvern.forge.sdk.workflow.models.parameter import (
     CredentialParameter,
     WorkflowParameter,
     WorkflowParameterType,
+    is_secret_input_parameter,
     is_sensitive_workflow_parameter,
 )
 from skyvern.forge.sdk.workflow.models.tags import CallerType
@@ -844,8 +845,15 @@ def _row_key(row: dict[str, JsonValue], parameters: dict[str, WorkflowParameter]
     return hmac.new(settings.SECRET_KEY.encode(), message, sha256).hexdigest()
 
 
-def _row_label(row: dict[str, JsonValue], position: int) -> str:
-    label = ", ".join(f"{key}: {value if isinstance(value, str) else json.dumps(value)}" for key, value in row.items())
+def _row_label(row: dict[str, JsonValue], position: int, parameters: dict[str, WorkflowParameter]) -> str:
+    # Other chats on the workflow read these labels, so a secret input shows as the run page shows it.
+    shown = {
+        key: REDACTED_SECRET_PLACEHOLDER if is_secret_input_parameter(parameters.get(key)) else value
+        for key, value in row.items()
+    }
+    label = ", ".join(
+        f"{key}: {value if isinstance(value, str) else json.dumps(value)}" for key, value in shown.items()
+    )
     if not label:
         return f"Row {position + 1}"
     return label if len(label) <= _ROW_LABEL_LIMIT else f"{label[: _ROW_LABEL_LIMIT - 1]}…"
@@ -864,7 +872,12 @@ async def _check_row(
             f"Row {position + 1} sets {unknown}, which are not inputs of the saved workflow (its inputs: "
             f"{sorted(parameters)}). Nothing was started. Pass only the saved workflow's input keys."
         )
-    if logins := sorted(key for key in row if is_sensitive_workflow_parameter(parameters[key])):
+    # A secret input is a per-run value like any other; only logins and stored secrets need a release.
+    if logins := sorted(
+        key
+        for key in row
+        if is_sensitive_workflow_parameter(parameters[key]) and not is_secret_input_parameter(parameters[key])
+    ):
         raise AccountGroupRefused(
             f"Row {position + 1} sets {logins}, which take a login or secret, and a row cannot set a login or secret "
             "input; the saved value of such an input still applies to every run. Nothing was started. "
@@ -941,7 +954,7 @@ async def build_row_review(
     review_rows = [
         AccountGroupRow(
             credential_id=key,
-            label=_row_label(row, position),
+            label=_row_label(row, position, parameters),
             inputs=row,
             prior_outcome=prior_outcomes.get(key),
             last_group_id=last_groups.get(key),

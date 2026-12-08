@@ -2,4 +2,4 @@
 
 import typing
 
-WorkflowParameterSensitivity = typing.Union[typing.Literal["permissive", "redacted"], typing.Any]
+WorkflowParameterSensitivity = typing.Union[typing.Literal["permissive", "redacted", "secret"], typing.Any]

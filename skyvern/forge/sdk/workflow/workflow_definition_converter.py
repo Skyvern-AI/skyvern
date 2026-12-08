@@ -87,6 +87,7 @@ from skyvern.forge.sdk.workflow.models.parameter import (
     ParameterType,
     WorkflowParameter,
     WorkflowParameterSensitivity,
+    WorkflowParameterType,
 )
 from skyvern.forge.sdk.workflow.models.pdf_fill_block import PdfFillBlock
 from skyvern.forge.sdk.workflow.models.powerbi_query_block import PowerBIQueryBlock
@@ -116,7 +117,17 @@ def _workflow_parameter_sensitivity(
 ) -> WorkflowParameterSensitivity:
     if parameter.workflow_parameter_type.is_credential_type():
         return WorkflowParameterSensitivity.PERMISSIVE
-    return parameter.sensitivity or previous.get(parameter.key, WorkflowParameterSensitivity.PERMISSIVE)
+    sensitivity = parameter.sensitivity or previous.get(parameter.key, WorkflowParameterSensitivity.PERMISSIVE)
+    # An input saved without a level keeps its previous one, so a type change can carry secret onto a non-string.
+    if (
+        sensitivity == WorkflowParameterSensitivity.SECRET
+        and parameter.workflow_parameter_type != WorkflowParameterType.STRING
+    ):
+        raise InvalidWorkflowDefinition(
+            message=f"Input '{parameter.key}' is marked secret, which only applies to string inputs. "
+            "Set its sensitivity to 'permissive' or 'redacted' when changing its type."
+        )
+    return sensitivity
 
 
 def convert_workflow_definition(

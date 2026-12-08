@@ -7745,7 +7745,7 @@ def _record_executed_block_labels(ember_ctx: EmberContext, result: dict[str, Any
     blocks = data.get("blocks") if isinstance(data, dict) else None
     if not isinstance(blocks, list):
         return
-    fingerprints = workflow_block_fingerprints(ember_ctx.workflow_yaml or "")
+    fingerprints = workflow_block_fingerprints(ember_ctx.workflow_yaml or "", ember_ctx.persisted_workflow_yaml)
     for block in blocks:
         if not isinstance(block, dict) or block.get("status") not in _EXECUTED_BLOCK_STATUSES:
             continue

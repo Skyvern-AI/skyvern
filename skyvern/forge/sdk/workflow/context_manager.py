@@ -107,6 +107,7 @@ from skyvern.forge.sdk.workflow.models.parameter import (
     WorkflowParameter,
     WorkflowParameterSensitivity,
     WorkflowParameterType,
+    is_secret_input_parameter,
 )
 from skyvern.forge.sdk.workflow.page_derived_templates import RootClass, classify_roots
 from skyvern.forge.sdk.workflow.response_value_caps import is_non_completed_envelope
@@ -619,6 +620,16 @@ def _json_leaves(rendered: str) -> list[str] | None:
 _LOOP_TEMPLATE_KEYS = frozenset({"current_index", "current_item", "current_value"})
 
 
+def secret_input_placeholders(context: "WorkflowRunContext") -> frozenset[str]:
+    return context.inherited_secret_input_placeholders | frozenset(
+        placeholder
+        for key, parameter in context.parameters.items()
+        if is_secret_input_parameter(parameter)
+        and isinstance(placeholder := context.values.get(key), str)
+        and placeholder in context.secrets
+    )
+
+
 class WorkflowRunContext:
     attempt_number: int = 1
 
@@ -717,7 +728,16 @@ class WorkflowRunContext:
 
             workflow_run_context.parameters[parameter.key] = parameter
             workflow_run_context.values[parameter.key] = run_parameter.value
-            if parameter.sensitivity == WorkflowParameterSensitivity.REDACTED:
+            if (
+                parameter.sensitivity == WorkflowParameterSensitivity.SECRET
+                and isinstance(run_parameter.value, str)
+                and run_parameter.value not in ("", SCRUBBED_VALUE)
+            ):
+                workflow_run_context.values[parameter.key] = workflow_run_context.register_secret_value(
+                    run_parameter.value
+                )
+            # A secret input is also scrubbed as a redacted one: that scrub has no length floor and ignores Mask Secrets.
+            if parameter.sensitivity in (WorkflowParameterSensitivity.REDACTED, WorkflowParameterSensitivity.SECRET):
                 redacted_values.update(redacted_value_leaves(run_parameter.value))
 
         redacted_values.discard(SCRUBBED_VALUE)
@@ -859,6 +879,8 @@ class WorkflowRunContext:
         self.secrets: dict[str, Any] = {}
         # Values of inputs marked redacted. Kept apart from secrets, which are also hidden from the model.
         self.redacted_values: frozenset[str] = frozenset()
+        # Placeholders for the parent run's secret inputs, in a Task V2 block's inner run, which has no inputs.
+        self.inherited_secret_input_placeholders: frozenset[str] = frozenset()
         self._platform_smtp_secret_ids: dict[str, str] = {}
         self._bitwarden_email: str | None = None
         self._bitwarden_resolved_collection_id: str | None = None
