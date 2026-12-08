@@ -21,6 +21,8 @@ _MIN_VALUE_LENGTH = 2
 _MIN_PHONE_DIGITS = 7
 _MIN_NAME_WORD_LENGTH = 2
 _MAX_NAME_WORDS = 4
+# A yes/no input written as text is not personal data, and stored text holds these words as verdicts that are read back.
+_NEVER_MATCHED = frozenset({"true", "false"})
 
 _DIGITS_AND_PUNCTUATION_RE = re.compile(r"[\d\s().+\-]+")
 # A browser writes a non-breaking space in page HTML as "&nbsp;".
@@ -84,6 +86,11 @@ def redacted_value_leaves(value: Any) -> Iterator[str]:
     elif isinstance(value, (list, tuple)):
         for item in value:
             yield from redacted_value_leaves(item)
+
+
+def longest_redacted_values(values: Iterable[str]) -> frozenset[str]:
+    """At most ``MAX_REDACTED_VALUES_PER_RUN`` of the values, keeping the longest."""
+    return frozenset(sorted(set(values), key=lambda value: (-len(value), value))[:MAX_REDACTED_VALUES_PER_RUN])
 
 
 def _literal(text: str) -> str:
@@ -155,7 +162,7 @@ def _compiled_pattern(values: frozenset[str]) -> re.Pattern[str] | None:
     patterns: set[str] = set()
     for value in values:
         value = value.strip()
-        if len(value) >= _MIN_VALUE_LENGTH:
+        if len(value) >= _MIN_VALUE_LENGTH and value.lower() not in _NEVER_MATCHED:
             patterns |= _value_patterns(value)
     if not patterns:
         return None
@@ -191,7 +198,7 @@ def redacted_value_text_scrubber(values: Collection[str]) -> Callable[[str], str
     return lambda text: pattern.sub(REDACTED_SECRET_PLACEHOLDER, text)
 
 
-def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+def unique_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result = dict(pairs)
     if len(result) != len(pairs):
         raise ValueError("duplicate JSON key")
@@ -203,7 +210,7 @@ def _scrub_json(value: Any, scrub: Callable[[str], str]) -> Any:
         scrubbed = scrub(value)
         if scrubbed != value and value.lstrip()[:1] in ("{", "["):
             try:
-                nested = json.loads(value, object_pairs_hook=_unique_keys)
+                nested = json.loads(value, object_pairs_hook=unique_json_keys)
                 walked = json.dumps(_scrub_json(nested, scrub), ensure_ascii=False)
             except ValueError:
                 return scrubbed
@@ -212,7 +219,7 @@ def _scrub_json(value: Any, scrub: Callable[[str], str]) -> Any:
     if isinstance(value, dict):
         scrubbed_items = {scrub(key): _scrub_json(item, scrub) for key, item in value.items()}
         if len(scrubbed_items) != len(value):
-            # Two keys became the same placeholder; the caller stores the plainly scrubbed text, which keeps both.
+            # Two keys became the same placeholder; the caller scrubs the document as plain text instead.
             raise ValueError("scrubbed JSON keys collide")
         return scrubbed_items
     if isinstance(value, list):
@@ -270,7 +277,7 @@ def scrub_redacted_values_from_bytes(
         return _scrub_html(text, scrub).encode("utf-8", "backslashreplace")
     if json_document:
         try:
-            parsed = json.loads(text, object_pairs_hook=_unique_keys)
+            parsed = json.loads(text, object_pairs_hook=unique_json_keys)
             walked = _scrub_json(parsed, scrub)
         except (ValueError, RecursionError):
             pass

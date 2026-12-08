@@ -113,7 +113,11 @@ from skyvern.forge.sdk.workflow.response_value_caps import is_non_completed_enve
 from skyvern.schemas.emails import EmailTransport
 from skyvern.schemas.workflows import BlockStatus, BlockType
 from skyvern.utils.phone_validation import looks_like_phone_identifier, normalize_identifier
-from skyvern.utils.redacted_input_values import MAX_REDACTED_VALUES_PER_RUN, redacted_value_leaves
+from skyvern.utils.redacted_input_values import (
+    MAX_REDACTED_VALUES_PER_RUN,
+    longest_redacted_values,
+    redacted_value_leaves,
+)
 from skyvern.utils.secret_redaction import (
     MIN_NUMERIC_SECRET_LENGTH,
     MIN_UNANCHORED_SECRET_LENGTH,
@@ -724,9 +728,7 @@ class WorkflowRunContext:
                 value_count=len(redacted_values),
                 kept=MAX_REDACTED_VALUES_PER_RUN,
             )
-        workflow_run_context.redacted_values = frozenset(
-            sorted(redacted_values, key=lambda value: (-len(value), value))[:MAX_REDACTED_VALUES_PER_RUN]
-        )
+        workflow_run_context.redacted_values = longest_redacted_values(redacted_values)
 
         # An at-will credential (credential_id type, no default) that was not provided has
         # no run-parameter row (the value column is NOT NULL), so backfill it as explicit
