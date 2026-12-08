@@ -500,7 +500,7 @@ async def register_external_browser_session(
 async def close_browser_session(
     browser_session_id: str = Path(
         ...,
-        description="The ID of the browser session to close. completed_at will be set when the browser session is closed. browser_session_id starts with `pbs_`",
+        description="The ID of the browser session to close. completed_at, recordings, downloads and the browser profile are written when the session's cleanup finishes, which can be after this call returns. browser_session_id starts with `pbs_`",
         examples=["pbs_123456"],
     ),
     current_org: Organization = Depends(org_auth_service.get_current_org),
@@ -560,8 +560,8 @@ async def close_browser_session(
         403: {"description": "Unauthorized - Invalid or missing authentication"},
         409: {
             "description": (
-                "Conflict - the browser session has ended, is about to expire, is already at its maximum lifetime, "
-                "or runs on infrastructure whose lifetime is fixed at creation"
+                "Conflict - the browser session is closing or has ended, is about to expire, is already at its "
+                "maximum lifetime, or runs on infrastructure whose lifetime is fixed at creation"
             )
         },
         202: {
@@ -641,8 +641,8 @@ async def extend_browser_session(
         404: {"description": "Browser session not found"},
         403: {"description": "Unauthorized - Invalid or missing authentication"},
         409: {
-            "description": "Conflict - browser session has already ended, or its generate_browser_profile was fixed "
-            "when it was created"
+            "description": "Conflict - browser session is closing or has already ended, or its generate_browser_profile "
+            "was fixed when it was created"
         },
     },
 )
@@ -679,11 +679,14 @@ async def update_browser_session(
                 "Create a new session with generate_browser_profile set to capture a browser profile."
             ),
         )
-    updated = await app.DATABASE.browser_sessions.update_persistent_browser_session(
-        browser_session_id,
-        organization_id=current_org.organization_id,
-        generate_browser_profile=request.generate_browser_profile,
+    updated = await app.DATABASE.browser_sessions.set_open_persistent_browser_session_profile_generation(
+        browser_session_id, current_org.organization_id, request.generate_browser_profile
     )
+    if updated is None:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Browser session {browser_session_id} is closing or has ended and can no longer be updated.",
+        )
     response = await BrowserSessionResponse.from_browser_session(updated, app.STORAGE)
     await _redact_browser_session_addresses([response], current_org.organization_id)
     return response

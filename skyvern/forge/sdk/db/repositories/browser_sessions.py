@@ -1592,6 +1592,39 @@ class BrowserSessionsRepository(BaseRepository):
             await session.commit()
             return bool(result.rowcount)
 
+    @db_operation("set_open_persistent_browser_session_profile_generation")
+    async def set_open_persistent_browser_session_profile_generation(
+        self, browser_session_id: str, organization_id: str, generate_browser_profile: bool
+    ) -> PersistentBrowserSession | None:
+        """Set the flag teardown reads, or return None once teardown may already have read it.
+
+        A close writes close_reason before signalling and close_requested_at after; either means the decision may be
+        taken, so the predicate is in the statement rather than in a prior read.
+        """
+        model = PersistentBrowserSessionModel
+        async with self.Session() as session:
+            row = (
+                await session.scalars(
+                    update(model)
+                    .where(
+                        model.persistent_browser_session_id == browser_session_id,
+                        model.organization_id == organization_id,
+                        model.deleted_at.is_(None),
+                        model.completed_at.is_(None),
+                        model.close_requested_at.is_(None),
+                        model.close_reason.is_(None),
+                        or_(model.status.is_(None), model.status.not_in(_FINAL_STATUS_VALUES)),
+                    )
+                    .values(generate_browser_profile=generate_browser_profile)
+                    .returning(model)
+                    .execution_options(populate_existing=True)
+                )
+            ).first()
+            # Read before the commit expires the returned row.
+            updated = self._session_from_row(row) if row is not None else None
+            await session.commit()
+            return updated
+
     @db_operation("update_persistent_browser_session", expected_errors=(BrowserSessionAlreadyEndedError,))
     async def update_persistent_browser_session(
         self,
