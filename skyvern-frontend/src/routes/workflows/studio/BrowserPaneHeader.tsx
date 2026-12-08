@@ -44,7 +44,7 @@ import { cn } from "@/util/utils";
 
 import { PANE_HEADER_ICON_BUTTON_CLASS } from "./constants";
 import { browserIsLive } from "./browserLiveStatus";
-import { runStartupPlaceholder } from "./browserPaneView";
+import { BROWSER_STARTING, runStartupPlaceholder } from "./browserPaneView";
 import { ControlTooltip } from "./ControlTooltip";
 import { useBrowserPaneView } from "./useBrowserPaneView";
 import { useStudioPaneCompact } from "./StudioShellContext";
@@ -140,6 +140,15 @@ export function BrowserPaneViewPills() {
     runId,
     runStream,
   });
+
+  if (liveSurface === "starting") {
+    return (
+      <BrowserLiveStatus
+        state="starting"
+        startingLabel={BROWSER_STARTING.title}
+      />
+    );
+  }
 
   // Recording and Screenshots only ever replay a workflow run; with none open
   // they would point at an old run or at nothing, and Live alone is no switch.
@@ -262,7 +271,13 @@ export function BrowserPaneViewPills() {
               showsDebugBrowserAfterRun ? (
                 <GlobeIcon className="h-3 w-3" />
               ) : (
-                <span className="h-1.5 w-1.5 rounded-full bg-success motion-safe:animate-pulse" />
+                <span
+                  className={cn(
+                    "h-1.5 w-1.5 rounded-full bg-success",
+                    (browserLive || view !== "live") &&
+                      "motion-safe:animate-pulse",
+                  )}
+                />
               )
             }
           />
@@ -296,10 +311,9 @@ export function BrowserPaneActions() {
   const queryClient = useQueryClient();
   const { debugBrowserSessionId: browserSessionId, liveSurface } =
     useBrowserPaneView();
-  // These act on the debug browser; while the pane streams the run's own
-  // browser instead, they'd hit an invisible session, so the ⋯ menu's session
-  // actions are hidden.
-  const debugHidden = liveSurface === "run";
+  // These act on the debug browser; while the pane shows anything else they'd
+  // hit an invisible session, so the ⋯ menu's session actions are hidden.
+  const debugHidden = liveSurface !== "debug";
   const reload = useStudioBrowserStore((s) => s.reload);
   const [confirmRestart, setConfirmRestart] = useState(false);
   const moreActionsRef = useRef<HTMLButtonElement>(null);

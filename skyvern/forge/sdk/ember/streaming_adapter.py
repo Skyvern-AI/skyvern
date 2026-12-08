@@ -550,7 +550,7 @@ async def stream_to_sse(
                 if progress_text is not None:
                     # Presentation-only: render the reject as quiet de-duplicated progress;
                     # enforcement and the turn-halt below still run.
-                    await _emit_code_repair_progress(
+                    await emit_progress_narration(
                         narrator_state=narrator_state,
                         stream=stream,
                         progress_text=progress_text,
@@ -659,7 +659,7 @@ async def stream_to_sse(
         raise
 
 
-async def _emit_code_repair_progress(
+async def emit_progress_narration(
     *,
     narrator_state: NarratorState,
     stream: EventSourceStream,
@@ -667,7 +667,7 @@ async def _emit_code_repair_progress(
     iteration: int,
     client_gone: bool,
 ) -> None:
-    """Surface a code-authoring reject as one quiet progress entry per turn. The persisted activity
+    """Surface a progress line as one quiet entry per turn. The persisted activity
     record runs unconditionally (so a disconnected client gets it on rehydration); only the live
     frame is gated on the client."""
     # Advance the narrator iteration on every classified round-trip, including a de-duplicated one,

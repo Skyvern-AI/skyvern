@@ -88,6 +88,41 @@ _OTP_NOUN_BY_TYPE = {
 }
 
 
+def _inbox_sources(email_context: EmailOTPVerificationContext) -> list[tuple[str, str]]:
+    builtin_sources = (("Gmail", GmailOTPSource.name), ("Outlook", OutlookOTPSource.name))
+    builtin_names = {source_name for _, source_name in builtin_sources}
+    return [
+        *builtin_sources,
+        *(
+            (context.label, source_name)
+            for source_name, context in email_context.per_source.items()
+            if source_name not in builtin_names and context.label
+        ),
+    ]
+
+
+def _needs_reconnect_fact(label: str, count: int) -> str:
+    if count == 1:
+        return (
+            f"1 {label} inbox connected to this organization needs reconnecting in Integrations, "
+            "and codes sent to it cannot be read until it is reconnected"
+        )
+    return (
+        f"{count} {label} inboxes connected to this organization need reconnecting in "
+        "Integrations, and codes sent to them cannot be read until they are reconnected"
+    )
+
+
+def inbox_reconnect_facts(email_context: EmailOTPVerificationContext) -> str:
+    """Counts and labels only, like ``otp_sources_checked``; empty when no inbox needs reconnecting."""
+    facts = []
+    for label, source_name in _inbox_sources(email_context):
+        source = email_context.per_source.get(source_name)
+        if source is not None and source.needs_reconnect_count:
+            facts.append(_needs_reconnect_fact(label, source.needs_reconnect_count))
+    return "; ".join(facts)
+
+
 def otp_sources_checked(
     totp_identifier: str,
     expected_otp_type: OTPType,
@@ -107,16 +142,7 @@ def otp_sources_checked(
     connected_everywhere_empty = inboxes_apply
     sources: list[tuple[str, str]] = []
     if inboxes_apply:
-        builtin_sources = (("Gmail", GmailOTPSource.name), ("Outlook", OutlookOTPSource.name))
-        builtin_names = {source_name for _, source_name in builtin_sources}
-        sources = [
-            *builtin_sources,
-            *(
-                (context.label, source_name)
-                for source_name, context in email_context.per_source.items()
-                if source_name not in builtin_names and context.label
-            ),
-        ]
+        sources = _inbox_sources(email_context)
         for label, source_name in sources:
             source = email_context.per_source.get(source_name)
             if source is not None and source.rerun_required:
@@ -127,13 +153,7 @@ def otp_sources_checked(
             needs_reconnect = source.needs_reconnect_count if source is not None else 0
             if needs_reconnect:
                 connected_everywhere_empty = False
-                lead_facts.append(
-                    f"1 {label} inbox connected to this organization needs reconnecting in Integrations, "
-                    "and codes sent to it cannot be read until it is reconnected"
-                    if needs_reconnect == 1
-                    else f"{needs_reconnect} {label} inboxes connected to this organization need reconnecting in "
-                    "Integrations, and codes sent to them cannot be read until they are reconnected"
-                )
+                lead_facts.append(_needs_reconnect_fact(label, needs_reconnect))
         # Absent inboxes go last, so a downstream prefix cap keeps the facts about inboxes that were searched.
         absent_inbox_facts: list[str] = []
         for label, source_name in sources:
@@ -1168,6 +1188,44 @@ async def resolve_otp_value(
     return None
 
 
+_CODE_WAIT_INBOX_FACTS_TTL_SECONDS = 3600
+
+
+def _code_wait_inbox_facts_key(organization_id: str, workflow_run_id: str) -> str:
+    return f"otp_wait:inbox_reconnect:{organization_id}:{workflow_run_id}"
+
+
+async def _publish_code_wait_inbox_facts(organization_id: str, workflow_run_id: str, facts: str) -> None:
+    try:
+        await app.CACHE.set(
+            _code_wait_inbox_facts_key(organization_id, workflow_run_id),
+            facts,
+            ex=_CODE_WAIT_INBOX_FACTS_TTL_SECONDS,
+        )
+    except Exception:
+        LOG.warning(
+            "Could not publish the code wait's inbox facts",
+            organization_id=organization_id,
+            workflow_run_id=workflow_run_id,
+            exc_info=True,
+        )
+
+
+async def read_code_wait_inbox_facts(organization_id: str, workflow_run_id: str) -> str | None:
+    """The run's latest ``inbox_reconnect_facts`` while it waits for a code; None when there are none or unknown."""
+    try:
+        stored = await app.CACHE.get(_code_wait_inbox_facts_key(organization_id, workflow_run_id))
+    except Exception:
+        LOG.warning(
+            "Could not read the code wait's inbox facts",
+            organization_id=organization_id,
+            workflow_run_id=workflow_run_id,
+            exc_info=True,
+        )
+        return None
+    return stored if isinstance(stored, str) and stored else None
+
+
 async def poll_otp_value(
     organization_id: str,
     task_id: str | None = None,
@@ -1231,6 +1289,8 @@ async def poll_otp_value(
     webhook_otp_context = webhook_context if webhook_context is not None else WebhookOTPVerificationContext()
     sleep_seconds = min(10.0, timeout.total_seconds())
     source = "not_polled"
+    # Unset rather than "", so a call's first inbox search or code overwrites a value an earlier slice published.
+    published_inbox_facts: str | None = None
     while True:
         await asyncio.sleep(sleep_seconds)
         now = datetime.utcnow()
@@ -1390,6 +1450,11 @@ async def poll_otp_value(
         consecutive_failures = 0
         last_error_reason = None
         otp_value = _exclude_rejected_otp(otp_value, rejected_code_hash, multi_field_expected_digits, task_id=task_id)
+        if workflow_run_id and (otp_value or email_otp_context.per_source):
+            inbox_facts = "" if otp_value else inbox_reconnect_facts(email_otp_context)
+            if inbox_facts != published_inbox_facts:
+                published_inbox_facts = inbox_facts
+                await _publish_code_wait_inbox_facts(organization_id, workflow_run_id, inbox_facts)
         if otp_value:
             LOG.info(
                 "Got otp value",

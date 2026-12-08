@@ -57,6 +57,7 @@ from skyvern.exceptions import BrowserSessionExpired
 from skyvern.forge import app as forge_app
 from skyvern.forge.sdk.api.llm.agents_model import SkyvernLitellmProvider, current_model_attempt_telemetry
 from skyvern.forge.sdk.api.llm.exceptions import InvalidLLMConfigError, LLMProviderError
+from skyvern.forge.sdk.cache.local import LocalCache
 from skyvern.forge.sdk.credential_site_policy import LoginSite
 from skyvern.forge.sdk.ember import agent as agent_module
 from skyvern.forge.sdk.ember import enforcement as enforcement_module
@@ -200,6 +201,7 @@ from skyvern.forge.sdk.services.google_oauth_service import GOOGLE_SHEETS_DATA_S
 from skyvern.forge.sdk.workflow.models.workflow import Workflow, WorkflowDefinition, WorkflowRunStatus
 from skyvern.schemas.proxy_location import ProxyLocation
 from skyvern.schemas.workflows import BlockType
+from skyvern.services import otp_service
 from skyvern.services import workflow_service as workflow_service_module
 from skyvern.utils.yaml_loader import safe_load_no_dates
 from skyvern.webeye.actions.action_types import ActionType
@@ -7826,6 +7828,7 @@ class TestEmberConfig:
                         ],
                         "earlier_blocks_not_shown": 0,
                         "left_running": False,
+                        "verification_code_wait_last_reported": "1 Gmail inbox needs reconnecting",
                     }
                 ],
                 id="hard_backstop",
@@ -7845,6 +7848,8 @@ class TestEmberConfig:
         staged_workflow = MagicMock(workflow_id="w_draft")
         stage = _stage_proposal(staged_workflow)
         self._record_run_still_going(monkeypatch)
+        monkeypatch.setattr(forge_app, "CACHE", LocalCache())
+        await otp_service._publish_code_wait_inbox_facts("org-1", "wr_left", "1 Gmail inbox needs reconnecting")
 
         def stage_then_expire(ctx: EmberContext) -> None:
             stage(ctx)

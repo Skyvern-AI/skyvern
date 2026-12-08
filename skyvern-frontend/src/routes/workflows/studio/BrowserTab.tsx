@@ -8,7 +8,7 @@ import type { StreamState } from "@/routes/streaming/streamState";
 import { usePageSlots } from "@/store/PageSlots";
 import { useStudioBrowserStore } from "@/store/useStudioBrowserStore";
 
-import { runStartupPlaceholder } from "./browserPaneView";
+import { BROWSER_STARTING, runStartupPlaceholder } from "./browserPaneView";
 import { HeroRecording } from "./runview/HeroRecording";
 import { HeroScreenshot } from "./runview/HeroScreenshot";
 import { RunLiveStream } from "./runview/RunLiveStream";
@@ -78,7 +78,9 @@ export function BrowserTab() {
   return (
     <div className="relative flex h-full min-h-0 w-full items-center justify-center overflow-hidden bg-slate-950">
       {view === "live" ? (
-        showRunStream ? (
+        liveSurface === "starting" ? (
+          <StreamStatusPanel diagnostic={BROWSER_STARTING} />
+        ) : showRunStream ? (
           workflowRun && runIsRetryWaiting(workflowRun) ? (
             <StreamStatusPanel
               diagnostic={{

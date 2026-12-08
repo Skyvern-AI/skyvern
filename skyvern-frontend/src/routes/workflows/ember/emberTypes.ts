@@ -490,6 +490,7 @@ export type EmberStreamMessageType =
   | "narration"
   | "block_progress"
   | "run_started"
+  | "test_browser_starting"
   | "run_outcome"
   | "turn_start"
   | "design_start"
@@ -925,6 +926,11 @@ export interface EmberRunStartedUpdate {
   type: "run_started";
   workflow_run_id: string;
   skipped_prefix?: SkippedPrefixBlock[];
+  timestamp: string;
+}
+
+export interface EmberTestBrowserStartingUpdate {
+  type: "test_browser_starting";
   timestamp: string;
 }
 

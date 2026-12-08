@@ -254,6 +254,7 @@ from skyvern.forge.sdk.ember.secret_scrub import (
     scrub_secrets_from_structure,
     scrub_secrets_from_text,
 )
+from skyvern.forge.sdk.ember.streaming_adapter import emit_progress_narration
 from skyvern.forge.sdk.ember.tracing_setup import ember_span
 from skyvern.forge.sdk.ember.turn_halt import (
     stash_build_test_superseded_halt,
@@ -276,6 +277,7 @@ from skyvern.forge.sdk.schemas.ember import (
     EmberRunOutcomeUpdate,
     EmberRunStartedUpdate,
     EmberStreamMessageType,
+    EmberTestBrowserStartingUpdate,
 )
 from skyvern.forge.sdk.schemas.ember_turn_outcome import DeliveredOutputFile
 from skyvern.forge.sdk.schemas.persistent_browser_sessions import (
@@ -330,6 +332,7 @@ from skyvern.schemas.browser_session_close import BrowserSessionCloseReason
 from skyvern.schemas.proxy_location import ProxyLocationInput, runtime_proxy_location
 from skyvern.schemas.self_heal import HealEpisodeDetail, HealStatus
 from skyvern.schemas.workflows import BlockStatus, BlockType
+from skyvern.services.otp_service import read_code_wait_inbox_facts
 from skyvern.utils.files import initialize_skyvern_state_file
 from skyvern.utils.raw_secret_redaction import redact_raw_secrets_for_prompt, redact_totp_runtime_values
 from skyvern.webeye.actions.action_types import ActionType
@@ -1188,6 +1191,7 @@ async def recorded_open_step_runs(ctx: EmberContext) -> list[RecordedRunState]:
             earlier_blocks_not_shown=len(blocks) - len(shown),
             left_running=ctx.budget_expiry_state.hard_backstop_reached
             and workflow_run_id in ctx.budget_expiry_state.leavable_run_ids,
+            verification_code_wait_last_reported=await read_code_wait_inbox_facts(ctx.organization_id, workflow_run_id),
         )
         # The same scrub a run tool's own result gets before the model reads it.
         runs.append(
@@ -4906,6 +4910,7 @@ async def _run_blocks_with_minted_browser_claim(
     # Without a session, the workflow service launches the browser in-process,
     # which only works in worker pods (the API image does not ship the browser runs use).
     if use_fresh_session:
+        await _send_test_browser_starting_update(ctx)
         # The chat's browser holds whatever page scouting left open, so a run from the head is
         # given its own; the chat keeps its session and the minted id is threaded in explicitly.
         debug_session_id = ctx.browser_session_id
@@ -5716,6 +5721,18 @@ async def _run_blocks_with_minted_browser_claim(
                     exit_reason = "paused"
                     run_paused = True
                     break
+
+                if progress_enabled and run is not None:
+                    inbox_facts = await read_code_wait_inbox_facts(ctx.organization_id, workflow_run.workflow_run_id)
+                    if inbox_facts:
+                        assert narrator_state is not None
+                        await emit_progress_narration(
+                            narrator_state=narrator_state,
+                            stream=ctx.stream,
+                            progress_text=f"Waiting for a verification code. {inbox_facts}.",
+                            iteration=narrator_state.current_iteration,
+                            client_gone=False,
+                        )
 
                 if stop_at_failed_iteration and block_ts is not None and block_ts != iteration_check_block_ts:
                     try:
@@ -7902,6 +7919,18 @@ async def _send_run_started_update(ember_ctx: EmberContext, workflow_run_id: str
         )
     except Exception:
         LOG.debug("ember run_started send failed", exc_info=True)
+
+
+async def _send_test_browser_starting_update(ember_ctx: EmberContext) -> None:
+    try:
+        await ember_ctx.stream.send(
+            EmberTestBrowserStartingUpdate(
+                type=EmberStreamMessageType.TEST_BROWSER_STARTING,
+                timestamp=datetime.now(UTC),
+            )
+        )
+    except Exception:
+        LOG.debug("ember test_browser_starting send failed", exc_info=True)
 
 
 async def _send_run_outcome_update(

@@ -14,12 +14,14 @@ import pytest
 from structlog.testing import capture_logs
 
 from skyvern.forge import app as forge_app
+from skyvern.forge.sdk.cache.local import LocalCache
 from skyvern.forge.sdk.ember.agent_context import OriginRunRedactionRegistry
 from skyvern.forge.sdk.ember.blocker_signal import (
     assert_clean_user_facing_text,
     contains_internal_machinery_leak,
 )
 from skyvern.forge.sdk.ember.context import EmberContext
+from skyvern.forge.sdk.ember.narration import NarratorState
 from skyvern.forge.sdk.ember.repair_origin_run import (
     OriginBlockOutput,
     OriginExecutionSettings,
@@ -40,13 +42,16 @@ from skyvern.forge.sdk.ember.tools.run_execution import (
     _watchdog_user_facing_summary,
 )
 from skyvern.forge.sdk.ember.turn_origin import TurnOrigin
+from skyvern.forge.sdk.schemas.ember import EmberNarrationUpdate
 from skyvern.forge.sdk.schemas.workflow_runs import WorkflowRunBlock
 from skyvern.schemas.workflows import BlockStatus, BlockType
+from skyvern.services import otp_service
 from skyvern.webeye.actions.action_types import ActionType
 from skyvern.webeye.actions.actions import ActionStatus
 from tests.unit._mcp_browser_fakes import crash_free_browser_state
 from tests.unit.ember_test_helpers import (
     SEARCH_THEN_SELECT_WORKFLOW_YAML,
+    FakeEmberStream,
     adopted_detached_tasks,
     install_fresh_run_browser,
 )
@@ -603,20 +608,27 @@ async def test_a_watchdog_terminated_run_still_carries_its_per_block_page_facts(
 @pytest.mark.asyncio
 async def test_non_paused_watchdog_exit_still_cancels_and_clears(monkeypatch: pytest.MonkeyPatch) -> None:
     """The pause carve-out is scoped to the pause: a run that reaches the ceiling still gets cancelled
-    and still releases the run-session association."""
+    and still releases the run-session association. A code wait's inbox facts reach the chat once."""
     harness = await _install_run_harness(
         monkeypatch,
         workflow_yaml=_EXTRACTION_WORKFLOW_YAML,
         polled_status="running",
     )
     _install_advancing_clock(monkeypatch)
-    ctx = make_ember_ctx(browser_session_id="pbs_chat")
+    monkeypatch.setattr(forge_app, "CACHE", LocalCache())
+    facts = otp_service._needs_reconnect_fact("Gmail", 1)
+    await otp_service._publish_code_wait_inbox_facts("org-1", "wr_paused", facts)
+    stream = FakeEmberStream()
+    ctx = make_ember_ctx(browser_session_id="pbs_chat", stream=stream)
+    ctx.narrator_state = NarratorState()
     ctx.staged_workflow = harness["workflow"]
     ctx.frontier_resume_session_id = "pbs_run"
     before = set(run_execution._DETACHED_CLEANUP_TASKS)
 
     result = await _run_blocks_and_collect_debug({"block_labels": ["extract_heading"], "parameters": {}}, ctx)
 
+    narrations = [sent.narration for sent in stream.sent if isinstance(sent, EmberNarrationUpdate)]
+    assert len(narrations) == 1 and facts in narrations[0]
     assert result["data"]["control_signal"]["kind"] == "watchdog_ceiling"
     assert result["data"]["browser_start"]["kind"] == "separate_context_continued_from_earlier_test"
     harness["cancel_run_task"].assert_awaited_once()
