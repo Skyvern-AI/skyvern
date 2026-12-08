@@ -192,12 +192,13 @@ Some inputs carry personal data the AI model has to read, such as a name, a phon
 
 - The model still sees the value and uses it as usual.
 - Skyvern removes the value from stored text: page HTML, prompts, model responses and logs.
+- On the run page, the value is replaced with a placeholder in each action's reasoning and typed text, in block goals and in failure reasons.
 - Matching is best-effort and loose on purpose. It ignores upper and lower case, phone number punctuation and common date layouts, and it matches each word of a short name on its own. It can blank out more than the exact value.
 - In screenshots, recordings and the live view, a black bar covers the value where the page shows it as text, on sites where the run typed it or opened it in a URL. A site that shows the value without being given it is not covered. A value inside an image or drawn on a canvas is not covered. The same loose matching applies, so one word of a short name is covered wherever a page shows it.
 - A block that works only from screenshots (the **OpenAI CUA** and **Anthropic CUA** engines) sees the bar instead of the value on the page once it has typed it.
 - A page that shows the value as soon as it loads can appear uncovered for a frame or two of the recording before the bar lands. Screenshots are not affected.
 - A PDF that the workflow prints from a page is not covered.
-- Run inputs and block outputs shown in the app are not changed.
+- The run's own inputs and its block outputs are not changed, in the app, the API or webhooks. Anyone who can open the run can read the value there.
 - It works whether **Mask Secrets** is on or off.
 
 Passwords and API keys belong in a [credential input](#credential-inputs), not a redacted one.

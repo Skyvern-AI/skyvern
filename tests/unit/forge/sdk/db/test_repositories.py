@@ -44,6 +44,7 @@ from skyvern.forge.sdk.schemas.tasks import TaskStatus
 from skyvern.forge.sdk.schemas.totp_codes import OTPType, RawTOTPCode, TOTPCode
 from skyvern.forge.sdk.workflow.context_manager import WorkflowContextManager
 from skyvern.forge.sdk.workflow.reached_download_target import GENERATED_FILE_ARTIFACT_IDS_KEY
+from skyvern.forge.sdk.workflow.service import mask_redacted_inputs_in_actions
 from skyvern.schemas.runs import ProxyLocation, RunType
 from skyvern.schemas.workflows import BlockType
 from skyvern.utils import run_data_scrub
@@ -1079,6 +1080,10 @@ _SCRUB_RUN_ID = "wr_scrub_rows"
 _RUN_SECRET = "s3cr3t-value-9f2"
 
 
+def _run_secret_is_a_redacted_input() -> bool:
+    return bool(run_data_scrub.app.WORKFLOW_CONTEXT_MANAGER.redacted_values_for_run(_SCRUB_RUN_ID))
+
+
 async def _scrub_task_row(db: AgentDB, org: str) -> tuple[list[object], list[object]]:
     task = await db.tasks.create_task(
         url="https://example.test/",
@@ -1103,6 +1108,9 @@ async def _scrub_task_row(db: AgentDB, org: str) -> tuple[list[object], list[obj
         ("USER_DEFINED_ERROR", "LOGIN_FAILED")
     ]
     _assert_failure_category_machine_codes_kept(stored.failure_category)
+    if _run_secret_is_a_redacted_input():
+        # The agent matches a new error against the stored rows, so a redacted input's value stays in them.
+        return [stored.failure_reason, stored.failure_category], [stored.extracted_information, stored.errors]
     return [stored.failure_reason, stored.errors, stored.failure_category], [stored.extracted_information]
 
 
@@ -1215,10 +1223,16 @@ async def _scrub_action_row(db: AgentDB, org: str) -> tuple[list[object], list[o
     )
     assert stored_code == typed_code
     assert f"prompt = 'Enter {_RUN_SECRET}'" in stored_code
-    return [row.reasoning, row.response, hydrated.reasoning, hydrated.response], [
-        hydrated.text,
-        row.action_json["text"],
-    ]
+    # The run page and the API mask a redacted input in the fields that are stored as typed.
+    (shown,) = mask_redacted_inputs_in_actions([hydrated], frozenset({_RUN_SECRET}))
+    assert _RUN_SECRET not in shown.model_dump_json()
+    assert shown.text == REDACTED_SECRET_PLACEHOLDER
+    model_text = [row.reasoning, row.response, hydrated.reasoning, hydrated.response]
+    typed_text = [hydrated.text, row.action_json["text"]]
+    if _run_secret_is_a_redacted_input():
+        # Cached-script prompts and the Task V2 answer are built from the stored reasoning and response.
+        return [shown.reasoning, shown.response], [*model_text, *typed_text]
+    return model_text, typed_text
 
 
 def _failure_category_with_run_text() -> list[dict[str, object]]:
@@ -1289,9 +1303,13 @@ async def _scrub_block_row(db: AgentDB, org: str) -> tuple[list[object], list[ob
         loop_values=[{"email": _RUN_SECRET}],
         prompt=f"Summarize {_RUN_SECRET}",
     )
-    assert updated.output == {"rows": [{"email": REDACTED_SECRET_PLACEHOLDER, "count": 2}]}
     assert updated.loop_values == [{"email": REDACTED_SECRET_PLACEHOLDER}]
-    return [block.current_value, updated.output, updated.failure_reason, updated.loop_values, updated.prompt], []
+    scrubbed = [block.current_value, updated.failure_reason, updated.loop_values, updated.prompt]
+    if _run_secret_is_a_redacted_input():
+        # A redacted input's value stays in block output: it is the workflow's result and is read back as data.
+        return scrubbed, [updated.output]
+    assert updated.output == {"rows": [{"email": REDACTED_SECRET_PLACEHOLDER, "count": 2}]}
+    return [*scrubbed, updated.output], []
 
 
 async def _scrub_thought_row(db: AgentDB, org: str) -> tuple[list[object], list[object]]:
@@ -1416,11 +1434,17 @@ _RUN_TEXT_WRITES: dict[str, Callable[[AgentDB, str], Awaitable[tuple[list[object
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("write", list(_RUN_TEXT_WRITES))
+@pytest.mark.parametrize(
+    "known_as",
+    [{"secrets": {"password": _RUN_SECRET}}, {"redacted_values": frozenset({_RUN_SECRET})}],
+    ids=["secret", "redacted_input"],
+)
 async def test_run_text_writes_store_the_runs_secrets_scrubbed(
     agent_db: AgentDB,
     monkeypatch: pytest.MonkeyPatch,
     workflow_context_manager_factory: Callable[..., WorkflowContextManager],
     write: str,
+    known_as: dict[str, object],
 ) -> None:
     monkeypatch.setattr(run_data_scrub.settings, "ENABLE_SECRET_ARTIFACT_REDACTION", True)
     monkeypatch.setattr(run_data_scrub.settings, "ENABLE_ARTIFACT_VALUE_SCRUB_ALL_RUNS", True)
@@ -1428,9 +1452,7 @@ async def test_run_text_writes_store_the_runs_secrets_scrubbed(
     monkeypatch.setattr(
         run_data_scrub.app,
         "WORKFLOW_CONTEXT_MANAGER",
-        workflow_context_manager_factory(
-            workflow_run_id=_SCRUB_RUN_ID, mask_secrets=False, secrets={"password": _RUN_SECRET}
-        ),
+        workflow_context_manager_factory(workflow_run_id=_SCRUB_RUN_ID, mask_secrets=False, **known_as),
     )
     organization = await agent_db.organizations.create_organization(organization_name="Scrub organization")
     org = organization.organization_id

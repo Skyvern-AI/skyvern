@@ -231,10 +231,14 @@ from skyvern.forge.sdk.workflow.service import (
     cap_action_payloads,
     capped_task_v1_response,
     capped_task_v2,
+    mask_redacted_inputs_in_actions,
+    mask_redacted_inputs_in_step,
+    mask_redacted_inputs_in_timeline,
     note_returned_run_status_links,
     one_time_code_markers,
     redact_one_time_code_actions,
     redact_one_time_code_step,
+    redacted_input_values_for_stored_run,
 )
 from skyvern.forge.sdk.workflow.validation import (
     WorkflowProblem,
@@ -5802,6 +5806,17 @@ async def _task_artifact_access(task_id: str, organization_id: str) -> tuple[Bro
     return access, False
 
 
+async def _redacted_input_values_for_actions(
+    actions: Sequence[Action], task_id: str | None = None, organization_id: str | None = None
+) -> frozenset[str]:
+    workflow_run_id = next((action.workflow_run_id for action in actions if action.workflow_run_id), None)
+    if workflow_run_id is None and task_id:
+        # A step that failed before acting has no action to name the run.
+        task = await app.DATABASE.tasks.get_task(task_id, organization_id=organization_id)
+        workflow_run_id = task.workflow_run_id if task else None
+    return await redacted_input_values_for_stored_run(workflow_run_id)
+
+
 @legacy_base_router.get(
     "/tasks/{task_id}/steps",
     tags=["agent"],
@@ -5828,13 +5843,16 @@ async def get_steps(
     steps = await app.DATABASE.tasks.get_task_steps(task_id, organization_id=current_org.organization_id)
     actions = await app.DATABASE.tasks.get_task_actions_hydrated(task_id, organization_id=current_org.organization_id)
     marked_ids, values = one_time_code_markers(actions)
+    redacted_inputs = await _redacted_input_values_for_actions(actions, task_id, current_org.organization_id)
     access, descendant_denied = await _task_artifact_access(task_id, current_org.organization_id)
     return ORJSONResponse(
         [
             (
                 redact_descendant_entity(step, preserve=STEP_METADATA)
                 if descendant_denied
-                else access.redact_output(redact_one_time_code_step(step, marked_ids, values))
+                else access.redact_output(
+                    mask_redacted_inputs_in_step(redact_one_time_code_step(step, marked_ids, values), redacted_inputs)
+                )
             ).model_dump(exclude_none=True)
             for step in steps
         ]
@@ -5959,7 +5977,9 @@ async def get_actions(
     # Action.model_validate on the ORM row returns text=None for every row.
     hydrated = await app.DATABASE.tasks.get_task_actions_hydrated(task_id, organization_id=current_org.organization_id)
     access, descendant_denied = await _task_artifact_access(task_id, current_org.organization_id)
-    actions = redact_one_time_code_actions(hydrated)
+    actions = mask_redacted_inputs_in_actions(
+        redact_one_time_code_actions(hydrated), await _redacted_input_values_for_actions(hydrated)
+    )
     if descendant_denied:
         actions = [
             redact_descendant_entity(Action.model_validate(action.model_dump()), preserve=ACTION_METADATA)
@@ -7948,4 +7968,6 @@ async def _flatten_workflow_run_timeline(
         ]
         final_workflow_run_block_timeline.extend(thought_timeline)
     final_workflow_run_block_timeline.sort(key=lambda x: as_utc(x.created_at), reverse=True)
-    return final_workflow_run_block_timeline
+    return mask_redacted_inputs_in_timeline(
+        final_workflow_run_block_timeline, await redacted_input_values_for_stored_run(workflow_run_id)
+    )

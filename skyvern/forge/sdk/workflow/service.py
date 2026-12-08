@@ -57,6 +57,7 @@ from skyvern.constants import (
     EMBER_RUN_CREATOR,
     GET_DOWNLOADED_FILES_TIMEOUT,
     SAVE_DOWNLOADED_FILES_TIMEOUT,
+    SCRUBBED_VALUE,
 )
 from skyvern.errors.errors import drop_unsolicited_download_errors
 from skyvern.exceptions import (
@@ -349,6 +350,7 @@ from skyvern.forge.sdk.workflow.models.parameter import (
     Parameter,
     ParameterType,
     WorkflowParameter,
+    WorkflowParameterSensitivity,
     WorkflowParameterType,
 )
 from skyvern.forge.sdk.workflow.models.run_limits import get_effective_workflow_run_max_elapsed_time_minutes
@@ -535,6 +537,12 @@ from skyvern.utils.action_redaction import (
 )
 from skyvern.utils.contained_effects import contained_effect
 from skyvern.utils.css_selector import build_action_summaries_with_timing  # shared with script_service
+from skyvern.utils.redacted_input_values import (
+    longest_redacted_values,
+    redacted_value_leaves,
+    redacted_value_text_scrubber,
+    scrub_redacted_values_from_bytes,
+)
 from skyvern.utils.secret_headers import (
     SECRET_HEADER_MASK,
     UnresolvedMaskedHeader,
@@ -1201,6 +1209,163 @@ UNBOUNDED_BLOCK_TEXT_FIELDS = (
     "current_value",
     "final_url",
 )
+
+# Text the run page shows from columns stored as written, because the engine reads them back. Addresses, attached
+# file paths, block outputs and the run's own inputs (`navigation_payload`) are left as they are.
+REDACTED_INPUT_ACTION_FIELDS = ("text", "reasoning", "intention", "response", "description", "data_extraction_goal")
+REDACTED_INPUT_ACTION_PARTS = {
+    "input_or_select_context": ("intention", "field"),
+    "option": ("label", "value"),
+    "click_context": ("thought",),
+}
+REDACTED_INPUT_BLOCK_FIELDS = tuple(f for f in UNBOUNDED_BLOCK_TEXT_FIELDS if f not in ("url", "final_url"))
+REDACTED_INPUT_THOUGHT_FIELDS = ("user_input", "observation", "thought", "answer")
+_ModelT = TypeVar("_ModelT", bound=BaseModel)
+
+
+async def redacted_input_values_for_stored_run(workflow_run_id: str | None) -> frozenset[str]:
+    """The values of the inputs marked redacted on a stored run and the runs above it: a reader has no run context,
+    and the run a Task V2 block starts has no inputs of its own."""
+    if not settings.ENABLE_SECRET_ARTIFACT_REDACTION:
+        return frozenset()
+    values: set[str] = set()
+    seen: set[str] = set()
+    # ponytail: three reads per run level on every timeline request; one joined read if the poll shows in query load.
+    while workflow_run_id and workflow_run_id not in seen:
+        seen.add(workflow_run_id)
+        values.update(
+            leaf
+            for parameter, run_parameter in await app.DATABASE.workflow_runs.get_workflow_run_parameters(
+                workflow_run_id
+            )
+            if parameter.sensitivity == WorkflowParameterSensitivity.REDACTED
+            for leaf in redacted_value_leaves(run_parameter.value)
+        )
+        run = await app.DATABASE.workflow_runs.get_workflow_run(workflow_run_id)
+        workflow_run_id = run.parent_workflow_run_id if run else None
+    return longest_redacted_values(values - {SCRUBBED_VALUE})
+
+
+def _without_redacted_inputs(model: _ModelT, fields: Iterable[str], scrub: Callable[[str], str]) -> _ModelT:
+    changed = {
+        field: scrubbed
+        for field in fields
+        if isinstance(value := getattr(model, field, None), str) and (scrubbed := scrub(value)) != value
+    }
+    return model.model_copy(update=changed) if changed else model
+
+
+def mask_redacted_inputs_in_actions(actions: Sequence[Action], values: frozenset[str]) -> list[Action]:
+    scrub = redacted_value_text_scrubber(values)
+    if scrub is None:
+        return list(actions)
+    masked = []
+    for action in actions:
+        action = _without_redacted_inputs(action, REDACTED_INPUT_ACTION_FIELDS, scrub)
+        update: dict[str, Any] = {
+            name: _without_redacted_inputs(part, fields, scrub)
+            for name, fields in REDACTED_INPUT_ACTION_PARTS.items()
+            if isinstance(part := getattr(action, name, None), BaseModel)
+        }
+        if action.errors:
+            update["errors"] = [_without_redacted_inputs(error, ("reasoning",), scrub) for error in action.errors]
+        masked.append(action.model_copy(update=update) if update else action)
+    return masked
+
+
+def mask_redacted_inputs_in_step(step: Step, values: frozenset[str]) -> Step:
+    scrub = redacted_value_text_scrubber(values)
+    output = step.output
+    if scrub is None or output is None:
+        return step
+
+    def results(items: list[ActionResult]) -> list[ActionResult]:
+        fields = ("exception_message", "followup_message", "committed_option", "committed_value")
+        return [_without_redacted_inputs(item, fields, scrub) for item in items]
+
+    update: dict[str, Any] = {
+        "errors": [_without_redacted_inputs(error, ("reasoning",), scrub) for error in output.errors],
+        "step_exception": output.step_exception and scrub(output.step_exception),
+    }
+    if output.actions_and_results:
+        update["actions_and_results"] = [
+            (mask_redacted_inputs_in_actions([action], values)[0], results(action_results))
+            for action, action_results in output.actions_and_results
+        ]
+    if output.action_results:
+        update["action_results"] = results(output.action_results)
+    return step.model_copy(update={"output": output.model_copy(update=update)})
+
+
+def mask_redacted_inputs_in_run_status(
+    response: WorkflowRunResponseBase, values: frozenset[str]
+) -> WorkflowRunResponseBase:
+    scrub = redacted_value_text_scrubber(values)
+    if scrub is None:
+        return response
+    update: dict[str, Any] = {
+        "attempts": [_without_redacted_inputs(attempt, ("failure_reason",), scrub) for attempt in response.attempts],
+        "failure_category": response.failure_category
+        and [
+            {**entry, "reasoning": scrub(reasoning)} if isinstance(reasoning := entry.get("reasoning"), str) else entry
+            for entry in response.failure_category
+        ],
+    }
+    return _without_redacted_inputs(response, ("failure_reason",), scrub).model_copy(update=update)
+
+
+def mask_redacted_inputs_in_timeline(
+    timeline: list[WorkflowRunTimeline], values: frozenset[str]
+) -> list[WorkflowRunTimeline]:
+    scrub = redacted_value_text_scrubber(values)
+    if scrub is None:
+        return timeline
+
+    def json_text(text: str | None) -> str | None:
+        if not text:
+            return text
+        return scrub_redacted_values_from_bytes(text.encode(), values, json_document=True).decode()
+
+    def json_value(value: Any) -> Any:
+        if not value:
+            return value
+        document = json.dumps(value, ensure_ascii=False).encode()
+        try:
+            return json.loads(scrub_redacted_values_from_bytes(document, values, json_document=True))
+        except ValueError:
+            return [REDACTED_ARTIFACT] if isinstance(value, list) else REDACTED_ARTIFACT
+
+    def block_fields(block: WorkflowRunBlock) -> WorkflowRunBlock:
+        block = _without_redacted_inputs(block, REDACTED_INPUT_BLOCK_FIELDS, scrub)
+        return block.model_copy(
+            update={
+                "recipients": block.recipients and [scrub(recipient) for recipient in block.recipients],
+                "loop_values": json_value(block.loop_values),
+                "data_schema": json_value(block.data_schema),
+            }
+        )
+
+    masked = []
+    for item in timeline:
+        update: dict[str, Any] = {"children": mask_redacted_inputs_in_timeline(item.children, values)}
+        if item.block is not None:
+            block = block_fields(item.block)
+            update["block"] = block.model_copy(
+                update={
+                    "actions": mask_redacted_inputs_in_actions(block.actions, values),
+                    "tool_calls": block.tool_calls
+                    and [
+                        call.model_copy(update={"arguments": json_text(call.arguments), "block": json_text(call.block)})
+                        for call in block.tool_calls
+                    ],
+                }
+            )
+        if item.thought is not None:
+            update["thought"] = _without_redacted_inputs(item.thought, REDACTED_INPUT_THOUGHT_FIELDS, scrub)
+        if item.task_v2_blocks:
+            update["task_v2_blocks"] = [block_fields(block) for block in item.task_v2_blocks]
+        masked.append(item.model_copy(update=update))
+    return masked
 
 
 @dataclass(frozen=True)
@@ -18596,6 +18761,17 @@ class WorkflowService:
             script_id=workflow_run.script_run.script_id if workflow_run.script_run else None,
             errors=errors,
         )
+        # Failure text written without the run's context, or before writes scrubbed it, is stored as written.
+        has_failure_text = bool(
+            response.failure_reason or response.failure_category or any(a.failure_reason for a in response.attempts)
+        )
+        if has_failure_text and (
+            workflow_run.parent_workflow_run_id
+            or any(p.sensitivity == WorkflowParameterSensitivity.REDACTED for p, _ in workflow_parameter_tuples)
+        ):
+            response = mask_redacted_inputs_in_run_status(
+                response, await redacted_input_values_for_stored_run(workflow_run_id)
+            )
         response = access.redact_output(response)
         if status_link_capture is not None and artifact_ids_by_url is not None:
             # Start with the final response and independently verify any retained stored artifact address.

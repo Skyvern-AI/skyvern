@@ -329,7 +329,7 @@ def _dump_attached_files(attached_files: list[EmberAttachedFile] | None) -> list
 def _action_payload_with_run_text_scrubbed(action: Action) -> dict[str, Any]:
     payload = action.model_dump()
     for key in ACTION_JSON_SCRUBBED_KEYS:
-        payload[key] = scrub_run_value(payload.get(key), action.workflow_run_id)
+        payload[key] = scrub_run_value(payload.get(key), action.workflow_run_id, redacted_inputs=False)
     return payload
 
 

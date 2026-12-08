@@ -25,11 +25,12 @@ from skyvern.forge import app
 from skyvern.forge.sdk.artifact.models import ArtifactType
 from skyvern.forge.sdk.artifact.storage.base import FILE_EXTENTSION_MAP
 from skyvern.forge.sdk.core import skyvern_context
+from skyvern.forge.sdk.schemas.har_evidence import is_final_har_user_match_entry
 from skyvern.forge.sdk.workflow.reached_download_target import (
     GENERATED_FILE_ARTIFACT_IDS_KEY,
     WITHDRAWN_FILE_ARTIFACT_IDS_KEY,
 )
-from skyvern.utils.redacted_input_values import scrub_redacted_values_from_bytes
+from skyvern.utils.redacted_input_values import scrub_redacted_values_from_bytes, unique_json_keys
 from skyvern.utils.secret_redaction import (
     MIN_UNANCHORED_SECRET_LENGTH,
     REDACTED_SECRET_PLACEHOLDER,
@@ -240,10 +241,12 @@ def scrub_credential_shape_bytes(kind: ArtifactType, data: bytes, placeholder_id
         return REDACTION_FAILED_STUB
 
 
-def redacted_value_scrub_inputs(kind: ArtifactType, workflow_run_id: str | None) -> frozenset[str]:
+def redacted_value_scrub_inputs(kind: ArtifactType | None, workflow_run_id: str | None) -> frozenset[str]:
     """The values of the run's inputs marked redacted, read apart from the secret lookups, which also hide values
-    from the model."""
-    if kind not in REDACTABLE_TEXT_ARTIFACT_TYPES or not settings.ENABLE_SECRET_ARTIFACT_REDACTION:
+    from the model. ``kind`` is None for a run text column."""
+    if not settings.ENABLE_SECRET_ARTIFACT_REDACTION or (
+        kind is not None and kind not in REDACTABLE_TEXT_ARTIFACT_TYPES
+    ):
         return frozenset()
     try:
         return app.WORKFLOW_CONTEXT_MANAGER.redacted_values_for_run(_resolve_redaction_workflow_run_id(workflow_run_id))
@@ -422,8 +425,8 @@ RUN_TEXT_COLUMNS: frozenset[str] = frozenset(
     }
 )
 
-# Keys of `actions.action_json` scrubbed like their columns: a hydrated action takes these keys over the columns.
-# The other keys stay raw because script generation reads them back (typed text, element data, intention).
+# Keys of `actions.action_json` scrubbed of secrets like their columns; a hydrated action takes them over the columns.
+# Redacted input values stay in every key: script generation and the Task V2 answer read the stored action back.
 ACTION_JSON_SCRUBBED_KEYS: tuple[str, ...] = ("reasoning", "response")
 
 
@@ -478,19 +481,22 @@ def _kept_without_free_text(value: Any) -> Any:
 
 
 @overload
-def scrub_run_text(text: str, workflow_run_id: str | None = None) -> str: ...
+def scrub_run_text(text: str, workflow_run_id: str | None = None, *, redacted_inputs: bool = True) -> str: ...
 
 
 @overload
-def scrub_run_text(text: None, workflow_run_id: str | None = None) -> None: ...
+def scrub_run_text(text: None, workflow_run_id: str | None = None, *, redacted_inputs: bool = True) -> None: ...
 
 
 @overload
-def scrub_run_text(text: str | None, workflow_run_id: str | None = None) -> str | None: ...
+def scrub_run_text(
+    text: str | None, workflow_run_id: str | None = None, *, redacted_inputs: bool = True
+) -> str | None: ...
 
 
-def scrub_run_text(text: str | None, workflow_run_id: str | None = None) -> str | None:
-    """Scrub display text with the text-artifact tiers; text whose run settings cannot be read is withheld."""
+def scrub_run_text(text: str | None, workflow_run_id: str | None = None, *, redacted_inputs: bool = True) -> str | None:
+    """Scrub display text with the text-artifact tiers; text whose run settings cannot be read is withheld.
+    `redacted_inputs` is off for text the engine reads back as data."""
     if not text:
         return text
     original = text.encode("utf-8", errors="surrogatepass")
@@ -503,6 +509,13 @@ def scrub_run_text(text: str | None, workflow_run_id: str | None = None) -> str 
         return _withheld_text(original)
     if inputs is not None:
         data = _redact_text_bytes(data, None, inputs)
+    try:
+        # Plain replacement keeps the bytes around a match, so one text still ends with another after both are scrubbed.
+        if redacted_inputs:
+            data = scrub_redacted_values_from_bytes(data, redacted_value_scrub_inputs(None, workflow_run_id))
+    except Exception:
+        _log_withheld("Redacted input scrub failed; withholding run text", None, original, started)
+        return _withheld_text(original)
     return text if data == original else data.decode("utf-8", errors="replace")
 
 
@@ -514,12 +527,17 @@ def _withheld_text(original: bytes) -> str:
 
 
 def scrub_run_json(
-    value: Any, workflow_run_id: str | None = None, *, withheld_kept_keys: frozenset[str] = frozenset()
+    value: Any,
+    workflow_run_id: str | None = None,
+    *,
+    withheld_kept_keys: frozenset[str] = frozenset(),
+    redacted_inputs: bool = True,
 ) -> Any:
     """Scrub the strings inside a JSON column value; the value keeps its shape and is never replaced by a stub.
 
     When the run's settings cannot be read, every string inside is replaced by the placeholder, except under the
-    top-level `withheld_kept_keys`.
+    top-level `withheld_kept_keys`. `redacted_inputs` is off for a value whose stored copy is compared or read back
+    as data: the loose match on redacted inputs can change a URL, a date or a label.
     """
     if value is None or isinstance(value, (bool, int, float)):
         return value
@@ -541,21 +559,35 @@ def scrub_run_json(
         if scrubbed is None:
             return _withheld_in_shape(json.loads(original), withheld_kept_keys)
         data = scrubbed
+    if redacted_inputs:
+        try:
+            data = scrub_redacted_values_from_bytes(
+                data, redacted_value_scrub_inputs(None, workflow_run_id), json_document=True
+            )
+        except Exception:
+            _log_withheld("Redacted input scrub failed; withholding run value", None, original, started)
+            return _withheld_in_shape(json.loads(original), withheld_kept_keys)
     if data == original:
         return value
     try:
-        return json.loads(data)
+        # Two keys scrubbed to the same placeholder would drop an entry on load.
+        return json.loads(data, object_pairs_hook=unique_json_keys)
     except ValueError:
         LOG.warning("Scrubbed run value is not JSON; withholding its strings", exc_info=True)
         return _withheld_in_shape(json.loads(original), withheld_kept_keys)
 
 
 def scrub_block_output(output: Any, workflow_run_id: str | None = None) -> Any:
-    return scrub_run_json(output, workflow_run_id, withheld_kept_keys=_BLOCK_OUTPUT_WITHHELD_KEPT_KEYS)
+    # The script-run path and download-link renewal read the stored output back, and it is the workflow's result.
+    return scrub_run_json(
+        output, workflow_run_id, withheld_kept_keys=_BLOCK_OUTPUT_WITHHELD_KEPT_KEYS, redacted_inputs=False
+    )
 
 
-def _scrub_rows_keeping(rows: list[Any], workflow_run_id: str | None, machine_keys: tuple[str, ...]) -> list[Any]:
-    scrubbed = scrub_run_json(rows, workflow_run_id)
+def _scrub_rows_keeping(
+    rows: list[Any], workflow_run_id: str | None, machine_keys: tuple[str, ...], *, redacted_inputs: bool = True
+) -> list[Any]:
+    scrubbed = scrub_run_json(rows, workflow_run_id, redacted_inputs=redacted_inputs)
     return [
         {**row, **{key: original[key] for key in machine_keys if key in original}}
         if isinstance(row, dict) and isinstance(original, dict)
@@ -566,7 +598,8 @@ def _scrub_rows_keeping(rows: list[Any], workflow_run_id: str | None, machine_ke
 
 def scrub_run_errors(errors: Sequence[dict[str, Any]], workflow_run_id: str | None = None) -> list[dict[str, Any]]:
     """`scrub_run_json` over `tasks.errors` rows; each row keeps its `error_type` and `error_code` as given."""
-    return _scrub_rows_keeping(list(errors), workflow_run_id, _ERROR_ROW_MACHINE_KEYS)
+    # Redacted inputs stay: the agent matches a new error against the stored rows, and the rows are returned as data.
+    return _scrub_rows_keeping(list(errors), workflow_run_id, _ERROR_ROW_MACHINE_KEYS, redacted_inputs=False)
 
 
 @overload
@@ -585,7 +618,13 @@ def scrub_failure_category(
     """`scrub_run_json` over `failure_category` entries; each keeps its category, reason code and confidence."""
     if not categories:
         return categories
-    return _scrub_rows_keeping(list(categories), workflow_run_id, _FAILURE_CATEGORY_MACHINE_KEYS)
+    rows = list(categories)
+    scrubbed = _scrub_rows_keeping(rows, workflow_run_id, _FAILURE_CATEGORY_MACHINE_KEYS)
+    if not any(is_final_har_user_match_entry(row) for row in rows):
+        return scrubbed
+    # The final match's claim is compared for equality after this round trip and is never shown.
+    claims = _scrub_rows_keeping(rows, workflow_run_id, _FAILURE_CATEGORY_MACHINE_KEYS, redacted_inputs=False)
+    return [claim if is_final_har_user_match_entry(row) else entry for row, entry, claim in zip(rows, scrubbed, claims)]
 
 
 def stored_text_matches(stored: str | None, original: str | None, workflow_run_id: str | None = None) -> bool:
@@ -599,10 +638,10 @@ def stored_text_matches(stored: str | None, original: str | None, workflow_run_i
     return stored == scrub_run_text(original, workflow_run_id)
 
 
-def scrub_run_value(obj: Any, workflow_run_id: str | None = None) -> Any:
+def scrub_run_value(obj: Any, workflow_run_id: str | None = None, *, redacted_inputs: bool = True) -> Any:
     """`scrub_run_text` for a str, `scrub_run_json` for a dict or list; other values pass through."""
     if isinstance(obj, str):
-        return scrub_run_text(obj, workflow_run_id)
+        return scrub_run_text(obj, workflow_run_id, redacted_inputs=redacted_inputs)
     if isinstance(obj, (dict, list)):
-        return scrub_run_json(obj, workflow_run_id)
+        return scrub_run_json(obj, workflow_run_id, redacted_inputs=redacted_inputs)
     return obj
