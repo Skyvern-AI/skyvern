@@ -5766,7 +5766,7 @@ function convertBlocksToBlockYAML(
           totp_verification_url: block.totp_verification_url,
           disable_cache: block.disable_cache ?? false,
           ...blockEngineYAML(block, effectiveDefaultEngine),
-          download_timeout: null, // seconds
+          download_timeout: block.download_timeout ?? null, // seconds
           ...(block.download_target &&
             block.download_target !== "website" && {
               download_target: block.download_target,
