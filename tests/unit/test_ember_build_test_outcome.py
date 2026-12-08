@@ -48,6 +48,7 @@ from skyvern.forge.sdk.ember.build_test_outcome import (
     BLOCK_FACT_URL_MAX_CHARS,
     DOWNLOAD_TEXT_OVER_PACKET_LIMIT,
     DOWNLOAD_TEXT_PAST_CHAR_LIMIT,
+    FAILURE_OMITTED_AGENT_STEP_CHILD,
     OBSERVED_BLOCK_END_URLS_EMPTY,
     OBSERVED_BLOCK_END_URLS_UNREPORTABLE,
     OBSERVED_BLOCK_END_URLS_WITHHELD,
@@ -71,6 +72,7 @@ from skyvern.forge.sdk.ember.build_test_outcome import (
     authored_structure_signature_from_workflow,
     bind_post_run_page_evidence,
     coerce_block_end_urls,
+    newest_failed_block,
     observed_value_extraction_scaffold_lines,
     record_build_test_outcome,
     recorded_outcome_from_author_time_reject,
@@ -79,8 +81,13 @@ from skyvern.forge.sdk.ember.build_test_outcome import (
     recorded_outcome_from_scout_act_observe_hollow,
 )
 from skyvern.forge.sdk.ember.completion_verification import CompletionVerificationResult, CriterionVerdict
-from skyvern.forge.sdk.ember.config import BlockAuthoringPolicy, EmberConfig
+from skyvern.forge.sdk.ember.config import ALL_BLOCK_FAMILIES, BlockAuthoringPolicy, EmberConfig
 from skyvern.forge.sdk.ember.context import AgentResult, CodeAuthoringRepairContext, EmberContext
+from skyvern.forge.sdk.ember.diagnosis_repair_contract import (
+    DiagnosisFailureType,
+    DiagnosisRepairContract,
+    RepairNextAction,
+)
 from skyvern.forge.sdk.ember.enforcement import _summarize_tool_output
 from skyvern.forge.sdk.ember.hooks import EmberRunHooks
 from skyvern.forge.sdk.ember.output_policy import EmberOutputKind
@@ -92,6 +99,7 @@ from skyvern.forge.sdk.ember.output_utils import (
     _compact_block_fact_maps,
     _compact_packet_for_aggregate_limit,
     _compacted_newest_labelled,
+    build_run_blocks_response,
     labelled_url_screen_reasons,
     project_build_test_packet_for_llm,
     project_direct_test_handoff_packet_for_llm,
@@ -115,7 +123,7 @@ from skyvern.forge.sdk.ember.tools.run_execution import (
     _carry_prior_attempt_change_identity_into_result,
     _failed_block_code,
     _failing_code_line,
-    _newest_failed_result,
+    _record_diagnosis_repair_contract,
     _record_run_blocks_result,
     _recorded_run_block_result,
     _run_blocks_and_collect_debug,
@@ -583,6 +591,7 @@ def test_recorded_run_block_projection_keeps_falsey_and_null_outputs() -> None:
             block_type=SimpleNamespace(name="CODE"),
             status="completed",
             workflow_run_block_id="wrb_1",
+            parent_workflow_run_block_id=None,
             task_id=None,
             failure_reason=None,
             error_codes=[],
@@ -3703,7 +3712,7 @@ def test_failed_block_code_reads_the_definition_not_the_run_rows() -> None:
     )
     run_rows = [{"label": "ok_block", "status": "completed"}, {"label": "read_value", "status": "failed"}]
 
-    assert _failed_block_code(workflow, _newest_failed_result(run_rows)) == 'page.locator("button.old")'
+    assert _failed_block_code(workflow, newest_failed_block(run_rows)) == 'page.locator("button.old")'
 
 
 def test_failed_block_code_uses_failed_result_row_order_not_definition_order() -> None:
@@ -3719,7 +3728,7 @@ def test_failed_block_code_uses_failed_result_row_order_not_definition_order() -
     assert (
         _failed_block_code(
             workflow,
-            _newest_failed_result([{"label": "main", "status": "failed"}, {"label": "finally", "status": "failed"}]),
+            newest_failed_block([{"label": "main", "status": "failed"}, {"label": "finally", "status": "failed"}]),
         )
         == 'page.locator("#finally")'
     )
@@ -3736,7 +3745,7 @@ def test_failed_block_code_does_not_skip_a_nullable_label_to_an_earlier_failed_r
     )
     failed_rows = [{"label": "finally", "status": "failed"}, {"label": None, "status": "failed"}]
 
-    selected = _newest_failed_result(failed_rows)
+    selected = newest_failed_block(failed_rows)
 
     assert selected is failed_rows[-1]
     assert _failed_block_code(workflow, selected) is None
@@ -3754,7 +3763,7 @@ def test_nullable_label_sequence_keeps_packet_metadata_and_locator_evidence_on_s
         {"label": "finally", "status": "failed", "failure_reason": "finally failed"},
         {"label": None, "status": "failed", "failure_reason": "unlabeled failed"},
     ]
-    selected = _newest_failed_result(failed_rows)
+    selected = newest_failed_block(failed_rows)
     result = _failed_run_result(None)
     data = result["data"]
     assert isinstance(data, dict)
@@ -3802,11 +3811,154 @@ def test_failure_label_trace_and_locators_share_the_newest_failed_result_row() -
     assert [row.authored_selector for row in packet.failure.locator_observations] == ["#finally"]
 
 
-def test_failed_block_code_is_none_when_nothing_failed() -> None:
-    workflow = SimpleNamespace(workflow_definition={"blocks": [{"label": "a", "block_type": "code", "code": "pass"}]})
+def _agent_step_run_result(
+    *,
+    ok: bool,
+    parent_status: str,
+    failed_child_parent_id: str | None,
+    include_failed_child: bool = True,
+) -> dict[str, Any]:
+    now = datetime(2026, 1, 1, tzinfo=UTC)
 
-    results = [{"label": "a", "status": "completed"}]
-    assert _failed_block_code(workflow, _newest_failed_result(results)) is None
+    def row(
+        block_id: str,
+        block_type: BlockType,
+        label: str,
+        status: str,
+        parent_id: str | None,
+        output: dict[str, JsonValue] | None = None,
+        failure_reason: str | None = None,
+    ) -> WorkflowRunBlock:
+        return WorkflowRunBlock(
+            workflow_run_block_id=block_id,
+            workflow_run_id="wr_agent",
+            organization_id="org-1",
+            parent_workflow_run_block_id=parent_id,
+            block_type=block_type,
+            label=label,
+            status=status,
+            output=output,
+            failure_reason=failure_reason,
+            created_at=now,
+            modified_at=now,
+        )
+
+    rows = [
+        row(
+            "wrb_parent",
+            BlockType.AGENT_STEP,
+            "agent",
+            parent_status,
+            None,
+            output={"answer": "found it"} if parent_status == "completed" else None,
+            failure_reason=None if parent_status == "completed" else "The agent gave up.",
+        ),
+    ]
+    if include_failed_child:
+        rows.append(
+            row(
+                "wrb_child_a",
+                BlockType.NAVIGATION,
+                "child_attempt",
+                "failed",
+                failed_child_parent_id,
+                failure_reason="The button was not on the page.",
+            )
+        )
+    rows.append(row("wrb_child_b", BlockType.NAVIGATION, "child_retry", "completed", "wrb_parent", output={"ok": 1}))
+    blocks = []
+    for block in rows:
+        projected = _recorded_run_block_result(block)
+        if block.output:
+            projected["extracted_data"] = block.output
+        blocks.append(projected)
+    executed = [block["label"] for block in blocks]
+    data: dict[str, Any] = {
+        "workflow_run_id": "wr_agent",
+        "overall_status": "completed" if ok else "failed",
+        "requested_block_labels": ["agent"],
+        "executed_block_labels": executed,
+        "blocks": blocks,
+    }
+    return build_run_blocks_response(ok, data)
+
+
+def _agent_step_observations(
+    result: dict[str, Any], recorded_run_outcome: RecordedRunOutcome
+) -> tuple[RecordedBuildTestOutcome, BuildTestEvidencePacket, DiagnosisRepairContract, str | None]:
+    outcome = recorded_outcome_from_run_blocks_result(result, recorded_run_outcome=recorded_run_outcome)
+    assert outcome is not None
+    ctx = make_ember_ctx(user_message="Find the answer")
+    ctx.authoring_capability = ALL_BLOCK_FAMILIES
+    recorded = copy.deepcopy(result)
+    _record_run_blocks_result(ctx, recorded)
+    diagnosis = _record_diagnosis_repair_contract(ctx, source_tool="update_and_run_blocks", result=recorded)
+    packet = build_test_evidence_packet(ctx, recorded, recorded_outcome=outcome)
+    return outcome, packet, diagnosis, ctx.last_test_failure_reason
+
+
+_SAME_RUN_COMPLETED = RecordedRunOutcome(verdict="not_evaluated", workflow_run_id="wr_agent", run_completed=True)
+_SAME_RUN_FAILED = RecordedRunOutcome(
+    verdict="not_demonstrated", reason_code="blocker_reported", workflow_run_id="wr_agent", run_completed=False
+)
+_OTHER_RUN_COMPLETED = RecordedRunOutcome(verdict="not_evaluated", workflow_run_id="wr_other", run_completed=True)
+
+
+@pytest.mark.parametrize(
+    ("ok", "parent_status", "failed_child_parent_id", "recorded_run_outcome", "recovered"),
+    [
+        pytest.param(True, "completed", "wrb_parent", _SAME_RUN_COMPLETED, True, id="completed_parent"),
+        pytest.param(False, "failed", "wrb_parent", _SAME_RUN_FAILED, False, id="failed_parent"),
+        pytest.param(False, "failed", "wrb_parent", _OTHER_RUN_COMPLETED, False, id="unrelated_completed_run"),
+        pytest.param(True, "completed", "wrb_elsewhere", _SAME_RUN_COMPLETED, False, id="child_of_another_parent"),
+        pytest.param(False, "completed", "wrb_parent", _SAME_RUN_FAILED, True, id="completed_parent_in_failed_run"),
+    ],
+)
+def test_recovered_child_of_a_completed_agent_step_is_an_attempt_not_the_run_failure(
+    ok: bool,
+    parent_status: str,
+    failed_child_parent_id: str,
+    recorded_run_outcome: RecordedRunOutcome,
+    recovered: bool,
+) -> None:
+    result = _agent_step_run_result(ok=ok, parent_status=parent_status, failed_child_parent_id=failed_child_parent_id)
+    outcome, packet, diagnosis, failure_reason = _agent_step_observations(result, recorded_run_outcome)
+    recorded_rows = {(fact.label, fact.status) for fact in outcome.recorded_block_outcome_facts}
+
+    if not recovered:
+        assert "child_attempt" in outcome.failed_block_labels
+        assert outcome.reason_code == "runtime_block_failure"
+        assert outcome.attempted_block_label == "child_attempt"
+        assert packet.failure is not None and packet.failure.block_label == "child_attempt"
+        assert diagnosis.repair_decision.next_action == RepairNextAction.REPAIR
+        assert "child_attempt" in diagnosis.repair_decision.target_blocks
+        return
+
+    clean = _agent_step_run_result(
+        ok=ok, parent_status=parent_status, failed_child_parent_id=None, include_failed_child=False
+    )
+    clean_outcome, clean_packet, clean_diagnosis, clean_failure_reason = _agent_step_observations(
+        clean, recorded_run_outcome
+    )
+    assert (outcome.verdict, outcome.reason_code, outcome.is_authoritative, outcome.attempted_block_label) == (
+        clean_outcome.verdict,
+        clean_outcome.reason_code,
+        clean_outcome.is_authoritative,
+        clean_outcome.attempted_block_label,
+    )
+    assert packet.failure == clean_packet.failure
+    assert diagnosis.diagnosis_result.suspected_failure_type == clean_diagnosis.diagnosis_result.suspected_failure_type
+    assert diagnosis.diagnosis_result.root_cause_summary == clean_diagnosis.diagnosis_result.root_cause_summary
+    assert diagnosis.repair_decision.next_action == clean_diagnosis.repair_decision.next_action
+    assert failure_reason == clean_failure_reason
+    assert "The button was not on the page." not in (failure_reason or "")
+    if ok:
+        assert "child_attempt" in outcome.failed_block_labels
+        assert {("agent", "completed"), ("child_attempt", "failed")} <= recorded_rows
+        assert packet.failure is None
+        assert FAILURE_OMITTED_AGENT_STEP_CHILD in project_build_test_packet_for_llm(packet).omission_notices
+        assert diagnosis.diagnosis_result.suspected_failure_type == DiagnosisFailureType.NO_FAILURE
+        assert diagnosis.repair_decision.next_action == RepairNextAction.NO_CHANGE
 
 
 def test_authored_literal_selectors_are_ordered_by_source_position() -> None:
@@ -4923,6 +5075,7 @@ def test_historical_failure_packet_without_native_identities_remains_valid() -> 
 def test_recorded_run_block_result_keeps_native_machine_identities() -> None:
     row = SimpleNamespace(
         workflow_run_block_id="wrb_native",
+        parent_workflow_run_block_id=None,
         task_id="tsk_native",
         label="native_task",
         block_type=SimpleNamespace(name="TASK"),

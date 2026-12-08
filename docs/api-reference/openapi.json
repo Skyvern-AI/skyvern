@@ -19803,7 +19803,11 @@
           "values": {
             "type": "string",
             "title": "Values",
-            "default": ""
+            "description": "JSON text of the rows to write: an array of rows, each an array of cell values, e.g. [[\"30 %\"]] for one cell. A text cell must be a quoted JSON string; a bare value such as 30 % is rejected. Rows may instead all be JSON objects; column_mapping is then required and maps their keys to sheet column letters at or after the range's first column.",
+            "default": "",
+            "examples": [
+              "[[\"30 %\"]]"
+            ]
           },
           "column_mapping": {
             "anyOf": [

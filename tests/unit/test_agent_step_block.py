@@ -120,6 +120,7 @@ from skyvern.schemas.workflows import (
     BranchCriteriaYAML,
     ConditionalBlockYAML,
     FileParserBlockYAML,
+    GoogleSheetsWriteBlockYAML,
     SendEmailBlockYAML,
     WorkflowDefinitionYAML,
 )
@@ -803,10 +804,12 @@ async def test_catalog_actions_are_offered_by_account_permission_and_run_through
         "values": json.dumps([["{{ secret }}"]]),
         "connection_id": "goc_sheets",
     }
+    one_cell = GoogleSheetsWriteBlockYAML.model_json_schema()["properties"]["values"]["examples"][0]
     model = _ScriptedModel(
         [
             [scripted_call("google_sheets__write_rows", {**arguments, "write_mode": "sideways"}, call_id="bad")],
             [scripted_call("google_sheets__write_rows", arguments, call_id="write")],
+            [scripted_call("google_sheets__write_rows", {**arguments, "values": one_cell}, call_id="one_cell")],
             VALID_FINISH,
         ]
     )
@@ -818,6 +821,11 @@ async def test_catalog_actions_are_offered_by_account_permission_and_run_through
     assert offered == {"gmail__read_inbox", "google_sheets__read_rows", "google_sheets__write_rows"}
     assert _offered_accounts(model, "gmail__read_inbox") == ["goc_mail"]
     assert _offered_accounts(model, "google_sheets__write_rows") == ["goc_sheets"]
+    (write_rows,) = (
+        tool for tool in model.tools[0] if isinstance(tool, FunctionTool) and tool.name == "google_sheets__write_rows"
+    )
+    offered_values = write_rows.params_json_schema["properties"]["values"]
+    assert offered_values["examples"][0] == one_cell
     # The model is told exactly which listed actions it lacks, and none it was given.
     instructions = model.inputs[0][0]
     assert all(name in instructions for name in ("gmail__send_email", "powerbi__query"))
@@ -826,10 +834,15 @@ async def test_catalog_actions_are_offered_by_account_permission_and_run_through
     assert bad["status"] == "invalid_arguments" and "write_mode" in bad["error"] and bad["argument_schema"]
     write = json.loads(tool_outputs_for(model.inputs[-1][1], "write")[0])
     assert write["status"] == "completed" and write["output"]["updated_range"] == "Sheet1!A1"
+    written = json.loads(tool_outputs_for(model.inputs[-1][1], "one_cell")[0])
+    assert written["status"] == "completed" and written["output"]["updated_range"] == "Sheet1!A1"
     # The model's text reaches the sheet as written: an agent's values are never rendered as templates.
-    assert [sent["values"] for sent in sheets_writes] == [[["{{ secret }}"]]]
+    assert [sent["values"] for sent in sheets_writes] == [[["{{ secret }}"]], json.loads(one_cell)]
+    assert sheets_writes[1]["spreadsheet_id"] == "sheet_id" and sheets_writes[1]["range_"] == "'Sheet1'!A1"
     rows = await database.observer.get_workflow_run_blocks(workflow_run_id=RUN, organization_id=ORG)
-    assert [row.block_type for row in rows if row.block_type != BlockType.AGENT_STEP] == [BlockType.INTEGRATION_ACTION]
+    assert [row.block_type for row in rows if row.block_type != BlockType.AGENT_STEP] == [
+        BlockType.INTEGRATION_ACTION
+    ] * 2
 
 
 @pytest.mark.parametrize(

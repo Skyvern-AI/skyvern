@@ -80,6 +80,8 @@ from skyvern.forge.sdk.ember.build_test_outcome import (
     DOWNLOAD_TEXT_PAST_CHAR_LIMIT,
     DOWNLOAD_TEXT_PAST_FILE_LIMIT,
     DOWNLOAD_TEXT_WITHHELD,
+    FAILURE_OMITTED_AGENT_STEP_CHILD,
+    FAILURE_OMITTED_NONE_RECORDED,
     INFRASTRUCTURE_RUNNER_ERROR_CODES,
     OBSERVED_BLOCK_END_URLS_UNREPORTABLE,
     OBSERVED_BLOCK_END_URLS_WITHHELD,
@@ -115,10 +117,12 @@ from skyvern.forge.sdk.ember.build_test_outcome import (
     connect_failure_from_run_blocks_result,
     failed_operation_from_run_blocks_result,
     governing_solver_receipt,
+    newest_failed_block,
     post_run_page_capture_from_result,
     prior_attempt_change_identity,
     record_build_test_outcome,
     recorded_outcome_from_run_blocks_result,
+    recovered_agent_step_child_ids,
     solver_receipt,
 )
 from skyvern.forge.sdk.ember.challenge_evidence import (
@@ -985,6 +989,8 @@ def _recorded_run_block_result(block: WorkflowRunBlock) -> dict[str, Any]:
         "status": block.status,
     }
     result["workflow_run_block_id"] = block.workflow_run_block_id
+    if block.parent_workflow_run_block_id:
+        result["parent_workflow_run_block_id"] = block.parent_workflow_run_block_id
     if block.task_id:
         result["task_id"] = block.task_id
     if block.failure_reason:
@@ -1111,7 +1117,7 @@ def _resolve_run_screenshot_b64(
         return live_capture
     if run_ok:
         return None
-    failed = _newest_failed_result(results)
+    failed = newest_failed_block(results)
     screenshot = failed.get("screenshot_b64") if failed is not None else None
     return screenshot if isinstance(screenshot, str) else None
 
@@ -3003,12 +3009,6 @@ def _unobserved_locator_row(
     reason: BuildTestPacketLocatorUnobservedReason,
 ) -> AuthoredLocatorObservationRow:
     return {"authored_selector": selector, "unobserved_reason": reason}
-
-
-def _newest_failed_result(results: Sequence[Mapping[str, Any]]) -> Mapping[str, Any] | None:
-    """The run's newest failed block row. Every caller passes rows chronologically, so the newest
-    failure is the last match: attribution has to name the failure the run stopped on."""
-    return next((result for result in reversed(results) if result.get("status") in _FAILED_BLOCK_STATUSES), None)
 
 
 def _failed_block_code(workflow: Workflow, failed_result: Mapping[str, Any] | None) -> str | None:
@@ -5939,7 +5939,7 @@ async def _run_blocks_with_minted_browser_claim(
                     result["data"]["new_exit"] = new_exit_receipt.model_dump(mode="json")
                 if run_cancelled_by_watchdog:
                     result[_INTERNAL_RUN_CANCELLED_BY_WATCHDOG_KEY] = True
-                failed_result = _newest_failed_result(result["data"]["blocks"])
+                failed_result = newest_failed_block(result["data"]["blocks"])
                 watchdog_locator_observations = (
                     None
                     if secrets_unregistered
@@ -6097,7 +6097,7 @@ async def _run_blocks_with_minted_browser_claim(
         unreported_predecessor_labels = _unreported_predecessor_labels(results)
 
         action_trace_summary: list[str] = []
-        newest_failed = _newest_failed_result(results)
+        newest_failed = newest_failed_block(results)
         failing_code_line: int | None = None
         if newest_failed is not None:
             action_trace_summary = _failure_action_trace_summary(newest_failed)
@@ -6550,7 +6550,7 @@ async def _get_run_results(
     )
     await _attach_failed_block_screenshots(blocks, results, ctx.organization_id)
 
-    newest_failed = _newest_failed_result(results)
+    newest_failed = newest_failed_block(results)
     action_trace_summary = _failure_action_trace_summary(newest_failed)
     action_observations = _retained_action_observations(results)
     selection_facts = await _run_selection_facts(
@@ -7622,9 +7622,14 @@ def _record_run_blocks_result(
     if isinstance(data, dict):
         blocks = data.get("blocks")
         if isinstance(blocks, list):
+            recovered_ids = recovered_agent_step_child_ids([block for block in blocks if isinstance(block, dict)])
             # Chronological rows: the reason shown is the newest block's, not the run's first stumble.
             for block in reversed(blocks):
-                if isinstance(block, dict) and block.get("failure_reason"):
+                if (
+                    isinstance(block, dict)
+                    and block.get("failure_reason")
+                    and block.get("workflow_run_block_id") not in recovered_ids
+                ):
                     ember_ctx.last_test_failure_reason = str(block["failure_reason"])
                     break
     if ember_ctx.last_test_failure_reason is None:
@@ -8748,7 +8753,8 @@ def build_test_evidence_packet(
 
     raw_blocks = data.get("blocks")
     blocks = raw_blocks if isinstance(raw_blocks, list) else []
-    failed_block = _newest_failed_result([block for block in blocks if isinstance(block, Mapping)])
+    block_rows = [block for block in blocks if isinstance(block, Mapping)]
+    failed_block = newest_failed_block(block_rows)
     action_trace = _packet_string_list(data.get("action_trace_summary"))
     action_observations = _packet_string_list(data.get("action_observations"))
     if not action_observations:
@@ -8835,7 +8841,11 @@ def build_test_evidence_packet(
         if failure.reason is None:
             omission_notices.append("failure.reason omitted: no recorded failure reason exists.")
     else:
-        omission_notices.append("failure omitted: no failed run or failed block was recorded.")
+        omission_notices.append(
+            FAILURE_OMITTED_AGENT_STEP_CHILD
+            if recovered_agent_step_child_ids(block_rows)
+            else FAILURE_OMITTED_NONE_RECORDED
+        )
         terminal_omission = _packet_string(data.get("terminal_page_evidence_omission"))
         if terminal_omission is not None:
             omission_notices.append(f"page_state terminal artifact omitted: {terminal_omission}.")

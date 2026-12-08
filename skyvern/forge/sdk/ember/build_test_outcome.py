@@ -672,6 +672,10 @@ BLOCK_FACT_URL_MAX_CHARS = 2000
 # A notice describing the map must not outgrow the map: nothing downstream bounds omission_notices.
 BLOCK_FACT_SCREEN_NOTICE_MAX_CHARS = 1000
 
+FAILURE_OMITTED_NONE_RECORDED = "failure omitted: no failed run or failed block was recorded."
+FAILURE_OMITTED_AGENT_STEP_CHILD = (
+    "failure omitted: no run failure was recorded; the failed block rows are children of a completed agent_step block."
+)
 OBSERVED_BLOCK_END_URLS_WITHHELD = (
     "observed_block_end_urls withheld: this run touched a sensitive origin, so the pages its blocks "
     "ended on are not reported."
@@ -1691,7 +1695,7 @@ def _recorded_outcome_from_run_blocks_result(
     data = _dict(result.get("data"))
     workflow_run_id = _safe_str(data.get("workflow_run_id"))
     blocks = _block_dicts(data.get("blocks"))
-    failed_block = _newest_failed_block(blocks)
+    failed_block = newest_failed_block(blocks)
     failed_operation = failed_operation_from_run_blocks_result(
         result, block_associations_by_label=block_associations_by_label
     )
@@ -2102,7 +2106,7 @@ def failed_operation_from_run_blocks_result(
     """Project the runner's exact browser-operation code without interpreting failure prose."""
 
     data = _dict(result.get("data"))
-    failed_block = _newest_failed_block(_block_dicts(data.get("blocks")))
+    failed_block = newest_failed_block(_block_dicts(data.get("blocks")))
     if failed_block is None:
         return None
     error_codes = failed_block.get("error_codes")
@@ -2125,7 +2129,7 @@ def failed_block_bound_credential_ids(
     run_parameter_values: Mapping[str, object] | None = None,
 ) -> set[str]:
     """The one saved credential bound to the run's failed code block, or nothing when it is not exactly one."""
-    failed_block = _newest_failed_block(_block_dicts(run_data.get("blocks")))
+    failed_block = newest_failed_block(_block_dicts(run_data.get("blocks")))
     if failed_block is None:
         return set()
     parsed = parse_workflow_yaml(workflow_yaml or "")
@@ -2471,11 +2475,33 @@ def _block_associations(
     )
 
 
-def _newest_failed_block(blocks: Sequence[Mapping[str, object]]) -> Mapping[str, object] | None:
+def recovered_agent_step_child_ids(blocks: Sequence[Mapping[str, object]]) -> set[str]:
+    """Failed rows whose parent is a completed agent_step row in the same result: the agent ran past them."""
+    completed_agent_step_ids = {
+        block_id
+        for block in blocks
+        if _safe_str(block.get("block_type")).upper() == BlockType.AGENT_STEP.name
+        and _safe_str(block.get("status")).lower() in _COMPLETED_BLOCK_STATUSES
+        and (block_id := _safe_str(block.get("workflow_run_block_id")))
+    }
+    return {
+        block_id
+        for block in blocks
+        if _safe_str(block.get("status")).lower() in _FAILED_BLOCK_STATUSES
+        and _safe_str(block.get("parent_workflow_run_block_id")) in completed_agent_step_ids
+        and (block_id := _safe_str(block.get("workflow_run_block_id")))
+    }
+
+
+def newest_failed_block(blocks: Sequence[Mapping[str, object]]) -> Mapping[str, object] | None:
     """``data["blocks"]`` is chronological, so the run's newest failure is the last match: the
     failed operation must name the failure the run stopped on, not an earlier survivable one."""
+    recovered_ids = recovered_agent_step_child_ids(blocks)
     for block in reversed(blocks):
-        if _safe_str(block.get("status")).lower() in _FAILED_BLOCK_STATUSES:
+        if (
+            _safe_str(block.get("status")).lower() in _FAILED_BLOCK_STATUSES
+            and _safe_str(block.get("workflow_run_block_id")) not in recovered_ids
+        ):
             return block
     return None
 
