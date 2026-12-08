@@ -197,9 +197,12 @@ def provider_failure(error: APIStatusError | APIConnectionError) -> Ending:
         said = "The model provider could not be reached"
     # The SDK stamps each attempt with how many retries came before it.
     retries = error.request.headers.get("x-stainless-retry-count", "0")
-    said += f" after {retries} retries." if retries.isdigit() and int(retries) > 0 else "."
+    if retries.isdigit() and int(retries) > 0:
+        said += f" after {retries} {'retry' if int(retries) == 1 else 'retries'}."
+    else:
+        said += "."
     if size is not None:
-        said += f" The request was {size.bytes} bytes with {size.images} images."
+        said += f" The request was {size.bytes} bytes with {size.images} {'image' if size.images == 1 else 'images'}."
     return Ending("failed", said, request=size)
 
 
