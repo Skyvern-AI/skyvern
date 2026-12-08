@@ -2638,7 +2638,7 @@ class RealBrowserState(BrowserState):
         if not await release_display_recorder(recorder):
             raise RuntimeError("Whole-display recorder required forced termination")
 
-    async def detach_remote_driver(self) -> None:
+    async def detach_remote_driver(self, *, join_interceptor_detaches: bool = False) -> None:
         """Release this process's adopted-remote resources without closing the remote browser.
 
         Unlike ``close(..., release_driver=True)``, failures propagate so the persistent-session
@@ -2654,7 +2654,10 @@ class RealBrowserState(BrowserState):
                 if context is not None:
                     interceptor = getattr(context, "_skyvern_cdp_download_interceptor", None)
                     if interceptor is not None:
-                        await interceptor.disable()
+                        if join_interceptor_detaches:
+                            await interceptor.disable(join_detaches=True)
+                        else:
+                            await interceptor.disable()
                         if getattr(context, "_skyvern_cdp_download_interceptor", None) is interceptor:
                             context._skyvern_cdp_download_interceptor = None  # type: ignore[attr-defined]
                 if self.pw is not None:
