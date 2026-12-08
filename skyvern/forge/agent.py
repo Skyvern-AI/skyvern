@@ -479,7 +479,7 @@ from skyvern.webeye.computer_surface import BrowserComputerSurface, ComputerSurf
 from skyvern.webeye.dom_inspection import read_current_url
 from skyvern.webeye.native_downloads import NativeDownloadAttempt, NativeDownloads
 from skyvern.webeye.navigation import StartUrlSiteError
-from skyvern.webeye.real_browser_state import RealBrowserState
+from skyvern.webeye.real_browser_state import RealBrowserState, is_external_browser_state
 from skyvern.webeye.scraper.scraped_page import ElementTreeFormat, ScrapedPage, json_to_html
 from skyvern.webeye.scraper.scraper import (
     page_is_dead_blank,
@@ -3194,9 +3194,21 @@ class ForgeAgent:
 
         task_url = task_block.url
         if task_url is None:
-            browser_state = app.BROWSER_MANAGER.get_for_workflow_run(
-                workflow_run_id=workflow_run.workflow_run_id, parent_workflow_run_id=workflow_run.parent_workflow_run_id
-            )
+            browser_state = app.BROWSER_MANAGER.get_for_workflow_run(workflow_run_id=workflow_run.workflow_run_id)
+            if workflow_run.parent_workflow_run_id:
+                browser_session_id = workflow_run_context.browser_session_id or workflow_run.browser_session_id
+                if browser_state is None and not browser_session_id:
+                    # Only in-memory inheritance uses the parent's cache. An attached child,
+                    # including one sharing a PBS, acquires its session through the browser manager.
+                    browser_state = app.BROWSER_MANAGER.get_for_workflow_run(
+                        workflow_run_id=workflow_run.workflow_run_id,
+                        parent_workflow_run_id=workflow_run.parent_workflow_run_id,
+                    )
+                elif (
+                    browser_session_id and is_external_browser_state(browser_state) and not browser_state.is_connected()
+                ):
+                    # Leave lost attachments to block execution's existing acquisition path.
+                    browser_state = None
             if browser_state is not None:
                 working_page = await resolve_inherited_workflow_task_page(
                     browser_state=browser_state,
