@@ -77,4 +77,11 @@ const useWorkflowPanelStore = create<WorkflowPanelStore>((set, get) => {
   };
 });
 
-export { useWorkflowPanelStore };
+// An Ember review replaces the editor with its canvas; a Version history comparison can show in the Doc.
+const selectEmberComparison = (state: WorkflowPanelStore) =>
+  Boolean(
+    state.workflowPanelState.data?.showComparison &&
+    state.workflowPanelState.data.mode === "ember",
+  );
+
+export { selectEmberComparison, useWorkflowPanelStore };

@@ -9,6 +9,7 @@ import {
   withoutTemplateViaParam,
 } from "../templateGuidance";
 import { removeBlock } from "./doc/docGraphEdits";
+import { DocHistoryActionsProvider } from "./doc/DocProposalView";
 import {
   bindEmberReviewClose,
   captureEditorState,
@@ -255,6 +256,7 @@ import {
 import { DemonstrateFromBlockStatus } from "./DemonstrateFromBlockStatus";
 import { paneWidthsKey } from "../studio/paneLayout";
 import { useStudioPanes } from "../studio/useStudioPanes";
+import { useEditorShowsDoc } from "../studio/useEditorShowsDoc";
 import { EmberButton } from "../ember/EmberButton";
 import { resolveEmberLiveBrowserReady } from "../ember/browserReadiness";
 
@@ -1868,12 +1870,22 @@ function Workspace({
     return id;
   }
 
+  // A Version history comparison shows in the Doc when the Doc is the chosen view.
+  const editorShowsDoc = useEditorShowsDoc();
+  // The Doc's comparison card carries exit and restore, so the history picker must not float over it, even when
+  // the comparison was opened in Visual with the picker showing.
+  const historyPanelOverDoc =
+    editorShowsDoc &&
+    Boolean(workflowPanelState.data?.showComparison) &&
+    workflowPanelState.content === "history";
+
   const handleCompareVersions = (
     version1: WorkflowVersion,
     version2: WorkflowVersion,
   ) => {
     setWorkflowPanelState({
-      active: true,
+      // The panel would float over the Doc's comparison card, which carries the same exit and restore actions.
+      active: !editorShowsDoc,
       content: "history",
       data: {
         version1: JSON.parse(JSON.stringify(version1)),
@@ -2617,7 +2629,8 @@ function Workspace({
       {workflowPanelState.data?.showComparison &&
       workflowPanelState.data?.version1 &&
       workflowPanelState.data?.version2 &&
-      embedded ? (
+      embedded &&
+      !editorShowsDoc ? (
         // Studio: a flex row so Agent History docks beside the comparison; the
         // legacy absolute layout below assumes the old full-width editor.
         withStudioPaneBoundary(
@@ -2649,7 +2662,8 @@ function Workspace({
         )
       ) : workflowPanelState.data?.showComparison &&
         workflowPanelState.data?.version1 &&
-        workflowPanelState.data?.version2 ? (
+        workflowPanelState.data?.version2 &&
+        !editorShowsDoc ? (
         <div className="relative flex h-full w-full overflow-hidden overflow-x-hidden">
           {/* comparison view */}
           <div
@@ -2732,32 +2746,39 @@ function Workspace({
               {/* infinite canvas */}
               {withStudioPaneBoundary(
                 "editor",
-                <FlowRenderer
-                  nodes={nodes}
-                  edges={edges}
-                  setNodes={setNodes}
-                  setEdges={setEdges}
-                  onNodesChange={onNodesChange}
-                  onEdgesChange={onEdgesChange}
-                  initialTitle={initialTitle}
-                  workflow={workflow}
-                  parameterBaseline={
-                    parameterBaselines[workflow.workflow_permanent_id]
-                  }
-                  embedded={embedded}
-                  paneEntryKey={embedded ? studioEntryId : undefined}
-                  paneLayoutKey={
-                    embedded
-                      ? `${studioPanes.join(",")}|${paneWidthsKey(studioPaneWidths)}`
-                      : undefined
-                  }
-                  onRequestDeleteNode={handleRequestDeleteNode}
-                  captureHistoryImmediately={captureWorkflowEditImmediately}
-                  onAddNode={addNode}
-                  historyApplyTrigger={
-                    historyApplyTrigger + restoreApplyTrigger
-                  }
-                />,
+                <DocHistoryActionsProvider
+                  value={{
+                    restore: handleSelectState,
+                    exit: exitVersionHistory,
+                  }}
+                >
+                  <FlowRenderer
+                    nodes={nodes}
+                    edges={edges}
+                    setNodes={setNodes}
+                    setEdges={setEdges}
+                    onNodesChange={onNodesChange}
+                    onEdgesChange={onEdgesChange}
+                    initialTitle={initialTitle}
+                    workflow={workflow}
+                    parameterBaseline={
+                      parameterBaselines[workflow.workflow_permanent_id]
+                    }
+                    embedded={embedded}
+                    paneEntryKey={embedded ? studioEntryId : undefined}
+                    paneLayoutKey={
+                      embedded
+                        ? `${studioPanes.join(",")}|${paneWidthsKey(studioPaneWidths)}`
+                        : undefined
+                    }
+                    onRequestDeleteNode={handleRequestDeleteNode}
+                    captureHistoryImmediately={captureWorkflowEditImmediately}
+                    onAddNode={addNode}
+                    historyApplyTrigger={
+                      historyApplyTrigger + restoreApplyTrigger
+                    }
+                  />
+                </DocHistoryActionsProvider>,
               )}
 
               {/* Studio hosts the toggle in the Editor pane header; legacy
@@ -2786,7 +2807,7 @@ function Workspace({
               ) : null}
 
               {/* sub panels */}
-              {workflowPanelState.active && (
+              {workflowPanelState.active && !historyPanelOverDoc && (
                 <>
                   {!embedded && workflowPanelState.content === "schedules" && (
                     <div
