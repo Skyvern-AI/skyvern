@@ -3554,13 +3554,13 @@
             "required": true,
             "schema": {
               "type": "string",
-              "description": "The ID of the browser session to close. completed_at will be set when the browser session is closed. browser_session_id starts with `pbs_`",
+              "description": "The ID of the browser session to close. completed_at, recordings, downloads and the browser profile are written when the session's cleanup finishes, which can be after this call returns. browser_session_id starts with `pbs_`",
               "examples": [
                 "pbs_123456"
               ],
               "title": "Browser Session Id"
             },
-            "description": "The ID of the browser session to close. completed_at will be set when the browser session is closed. browser_session_id starts with `pbs_`"
+            "description": "The ID of the browser session to close. completed_at, recordings, downloads and the browser profile are written when the session's cleanup finishes, which can be after this call returns. browser_session_id starts with `pbs_`"
           }
         ],
         "responses": {
@@ -3663,7 +3663,7 @@
             "description": "Unauthorized - Invalid or missing authentication"
           },
           "409": {
-            "description": "Conflict - the browser session has ended, is about to expire, is already at its maximum lifetime, or runs on infrastructure whose lifetime is fixed at creation"
+            "description": "Conflict - the browser session is closing or has ended, is about to expire, is already at its maximum lifetime, or runs on infrastructure whose lifetime is fixed at creation"
           },
           "202": {
             "description": "Accepted - the extension was requested but its effect could not be confirmed yet. The body carries the session as last recorded and a `warning`; read `timeout` back with a GET rather than retrying, because each retry adds again."
@@ -3753,7 +3753,7 @@
             "description": "Unauthorized - Invalid or missing authentication"
           },
           "409": {
-            "description": "Conflict - browser session has already ended, or its generate_browser_profile was fixed when it was created"
+            "description": "Conflict - browser session is closing or has already ended, or its generate_browser_profile was fixed when it was created"
           },
           "422": {
             "description": "Validation Error",
