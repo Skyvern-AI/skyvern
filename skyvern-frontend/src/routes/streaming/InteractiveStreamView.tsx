@@ -20,7 +20,8 @@ import {
   StreamControlBar,
   TakeControlButton,
 } from "./StreamControlBar";
-import type { HistoryAction } from "./useCdpInput";
+import { SelectPopupList } from "./SelectPopupList";
+import type { HistoryAction, SelectPopup } from "./useCdpInput";
 
 interface InteractiveStreamViewProps {
   streamImgSrc: string;
@@ -59,6 +60,7 @@ interface InteractiveStreamViewProps {
   onPasteClipboard?: () => void;
   // Set briefly after each paste is sent; null hides the confirmation.
   pastedCharacters?: number | null;
+  selectPopup?: SelectPopup | null;
 }
 
 function UrlBar({
@@ -306,6 +308,7 @@ function InteractiveStreamView({
   onFrameLoad,
   onPasteClipboard,
   pastedCharacters,
+  selectPopup,
 }: InteractiveStreamViewProps) {
   const imgDataUrl = `data:image/${streamFormat};base64,${streamImgSrc}`;
   const frameRef = useRef<HTMLDivElement>(null);
@@ -452,6 +455,14 @@ function InteractiveStreamView({
           </div>
         )}
         <PastedNotice characters={pastedCharacters ?? null} />
+        {selectPopup && userIsControlling && aspectRatio && (
+          <SelectPopupList
+            popup={selectPopup}
+            frameRef={frameRef}
+            aspectRatio={aspectRatio}
+            containerRef={containerRef}
+          />
+        )}
         {showControlButtons && userIsControlling && (
           <StreamControlBar
             onStop={() => setUserIsControlling(false)}
