@@ -879,6 +879,9 @@ async def test_browser_session_mutation_responses_only_reveal_connect_token_to_a
         return_value=BrowserSessionExtension(session=session, granted_minutes=30)
     )
     app_mock.DATABASE.browser_sessions.update_persistent_browser_session = AsyncMock(return_value=session)
+    app_mock.DATABASE.browser_sessions.set_open_persistent_browser_session_profile_generation = AsyncMock(
+        return_value=session
+    )
     principal = SimpleNamespace(organization_id=organization_id, api_key_access_mode="member")
 
     with (
@@ -1005,6 +1008,46 @@ async def test_create_and_history_hide_api_origin_but_preserve_real_user_id(
     assert created.model_dump()["created_by"] == expected_response_created_by
     assert listed.model_dump()["created_by"] == expected_response_created_by
     assert stored.created_by == expected_stored_created_by
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("close", ["not-started", "reason-recorded", "requested", "ended"])
+async def test_a_session_whose_close_has_begun_keeps_the_profile_flag_its_teardown_may_have_read(
+    monkeypatch: pytest.MonkeyPatch, sqlite_engine: AsyncEngine, close: str
+) -> None:
+    # The create route records an analytics event; nothing in this test may leave the process.
+    monkeypatch.setattr(settings, "SKYVERN_TELEMETRY", False)
+    db = AgentDB("sqlite+aiosqlite:///:memory:", db_engine=sqlite_engine)
+    org = await db.organizations.create_organization(organization_name="Closing Org")
+    monkeypatch.setattr(forge_app.DATABASE, "browser_sessions", db.browser_sessions)
+    monkeypatch.setattr(forge_app, "PERSISTENT_SESSIONS_MANAGER", DefaultPersistentSessionsManager(database=db))
+    monkeypatch.setattr(forge_app, "AGENT_FUNCTION", AgentFunction())
+    monkeypatch.setattr(forge_app, "STORAGE", None)
+    created = await browser_sessions_mod.create_browser_session(
+        browser_sessions_mod.CreateBrowserSessionRequest(), current_org=org, user_id=None
+    )
+    session_id, organization_id = created.browser_session_id, org.organization_id
+    before = (
+        await db.browser_sessions.get_persistent_browser_session(session_id, organization_id)
+    ).generate_browser_profile
+    # Teardown reads the flag once its close starts: the reason is written before the signal, the request after it.
+    if close == "reason-recorded":
+        await db.browser_sessions.record_persistent_browser_session_close_reason(session_id, organization_id, "user")
+    elif close == "requested":
+        await db.browser_sessions.mark_persistent_browser_session_close_requested(session_id, organization_id)
+    elif close == "ended":
+        await db.browser_sessions.close_persistent_browser_session(session_id, organization_id)
+
+    request = browser_sessions_mod.UpdateBrowserSessionRequest(generate_browser_profile=not before)
+    if close == "not-started":
+        response = await browser_sessions_mod.update_browser_session(request, session_id, current_org=org)
+        assert response.generate_browser_profile is (not before)
+    else:
+        with pytest.raises(HTTPException) as refused:
+            await browser_sessions_mod.update_browser_session(request, session_id, current_org=org)
+        assert refused.value.status_code == 409
+        stored = await db.browser_sessions.get_persistent_browser_session(session_id, organization_id)
+        assert stored.generate_browser_profile is before
 
 
 @pytest_asyncio.fixture
