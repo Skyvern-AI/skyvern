@@ -236,7 +236,7 @@ def recorded(member: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[A
             return await member(self, context, input)
         except ComputerSurfaceError as refused:
             if refused.stops_run:
-                self.stop = refused.code
+                self.stop = refused
             words = REFUSALS.get(refused.code, f"The machine refused this action ({refused.code}).")
             raise ToolError(words) from None
 
@@ -257,7 +257,7 @@ class ToolsetOnSurface(BetaAsyncAbstractComputerToolset20260801):
         self.pointer: tuple[int, int] | None = None
         self.frame_artifact_id: str | None = None
         self.ending: Ending | None = None
-        self.stop: str | None = None
+        self.stop: ComputerSurfaceError | None = None
         self.turn_failed = False
         self.ran: set[str] = set()
         self.calls: list[ToolCall] = []
@@ -533,7 +533,7 @@ def last_input_call(message: BetaMessage) -> str | None:
 def stopped_by_surface(desk: ToolsetOnSurface) -> Ending | None:
     if desk.stop is None:
         return None
-    return Ending("failed", f"The screen refused further input ({desk.stop}), so the run stopped.")
+    return Ending("failed", desk.stop.failure_reason)
 
 
 def agent_llm_key(client: AsyncAnthropic | AsyncAnthropicBedrock) -> str:

@@ -475,7 +475,12 @@ from skyvern.webeye.cdp_download_interceptor import (
     unique_download_filename,
     unsaved_downloads_since,
 )
-from skyvern.webeye.computer_surface import BrowserComputerSurface, ComputerSurfaceEngineRefused, SurfaceBrowserState
+from skyvern.webeye.computer_surface import (
+    BrowserComputerSurface,
+    ComputerSurfaceEngineRefused,
+    ComputerSurfaceError,
+    SurfaceBrowserState,
+)
 from skyvern.webeye.dom_inspection import read_current_url
 from skyvern.webeye.native_downloads import NativeDownloadAttempt, NativeDownloads
 from skyvern.webeye.navigation import StartUrlSiteError
@@ -13123,7 +13128,30 @@ class ForgeAgent:
 
         return None, None, next_step
 
+    @staticmethod
+    async def _stopped_computer_surface(task: Task) -> ComputerSurfaceError | None:
+        try:
+            surface = await app.AGENT_FUNCTION.get_computer_surface(task)
+        except Exception as error:
+            # A failed lookup falls through to the ordinary retry path.
+            LOG.debug("Computer surface lookup failed", error_type=type(error).__name__)
+            return None
+        return surface.stopped if surface is not None else None
+
     async def handle_failed_step(self, organization: Organization, task: Task, step: Step) -> Step | None:
+        if (stopped := await self._stopped_computer_surface(task)) is not None:
+            # The surface sends nothing more, so a retry could only fail the same way.
+            failure_reason = stopped.failure_reason
+            LOG.warning("Computer surface stopped the run, marking task as failed without retry", code=stopped.code)
+            await self.update_task(
+                task,
+                TaskStatus.failed,
+                failure_reason=failure_reason,
+                failure_category=app.AGENT_FUNCTION.classify_failure(
+                    failure_reason, fallback_to_unknown=True, status=TaskStatus.failed
+                ),
+            )
+            return None
         max_retries_per_step = (
             organization.max_retries_per_step
             # we need to check by None because 0 is a valid value for max_retries_per_step
