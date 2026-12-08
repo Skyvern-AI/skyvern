@@ -115,7 +115,7 @@ export type WorkflowParameter = WorkflowParameterBase & {
   deleted_at: string | null;
 };
 
-export type WorkflowParameterSensitivity = "permissive" | "redacted";
+export type WorkflowParameterSensitivity = "permissive" | "redacted" | "secret";
 
 export type ContextParameter = WorkflowParameterBase & {
   parameter_type: "context";
