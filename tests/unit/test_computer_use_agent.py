@@ -190,10 +190,14 @@ CASES = [
                 ([act("left_click", coordinate=[1, 1])], "tool_use"),
                 ([end("fail", reason="never asked")], "tool_use"),
             ],
-            ending=Ending("failed"),
+            ending=Ending("failed", reason="The machine disconnected, so the run stopped."),
             requests=1,
             turns=[[("left_click", False)]],
-            refusals={"click": ComputerSurfaceError("fenced", stops_run=True)},
+            refusals={
+                "click": ComputerSurfaceError(
+                    "fenced", stops_run=True, reason="The machine disconnected, so the run stopped."
+                )
+            },
         ),
         id="a-stopping-refusal-ends-the-run",
     ),

@@ -22,6 +22,9 @@ MAX_KEY_REPEAT = 100
 
 
 class ComputerSurface(Protocol):
+    @property
+    def stopped(self) -> "ComputerSurfaceError | None": ...
+
     async def get_frame(self) -> ScrapedPage: ...
 
     async def click(self, x: int, y: int, button: str, repeat: int) -> None: ...
@@ -42,12 +45,18 @@ class ComputerSurface(Protocol):
 
 
 class ComputerSurfaceError(Exception):
-    """A surface refused one call. `code` says why; `stops_run` means the run must send the surface nothing more."""
+    """A surface refused one call. `code` says why; `stops_run` means the run must send the surface nothing more, and
+    `reason`, when set, is the run's failure reason."""
 
-    def __init__(self, code: str, *, stops_run: bool = False) -> None:
+    def __init__(self, code: str, *, stops_run: bool = False, reason: str | None = None) -> None:
         self.code = code
         self.stops_run = stops_run
+        self.reason = reason
         super().__init__(code)
+
+    @property
+    def failure_reason(self) -> str:
+        return self.reason or f"The screen refused further input ({self.code}), so the run stopped."
 
 
 class ComputerSurfaceEngineRefused(SkyvernException):
@@ -97,6 +106,8 @@ class SurfaceBrowserState:
 
 
 class BrowserComputerSurface:
+    stopped: ComputerSurfaceError | None = None
+
     def __init__(
         self,
         page: Page | None = None,
