@@ -3,6 +3,7 @@
 export const WorkflowParameterSensitivity = {
     Permissive: "permissive",
     Redacted: "redacted",
+    Secret: "secret",
 } as const;
 export type WorkflowParameterSensitivity =
     (typeof WorkflowParameterSensitivity)[keyof typeof WorkflowParameterSensitivity];
