@@ -33882,7 +33882,8 @@
         "type": "string",
         "enum": [
           "permissive",
-          "redacted"
+          "redacted",
+          "secret"
         ],
         "title": "WorkflowParameterSensitivity"
       },
