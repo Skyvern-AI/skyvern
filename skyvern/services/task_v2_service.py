@@ -83,7 +83,7 @@ from skyvern.forge.sdk.services.browser_session_artifacts import (
 )
 from skyvern.forge.sdk.services.request_principal import RequestPrincipal
 from skyvern.forge.sdk.trace import traced
-from skyvern.forge.sdk.workflow.context_manager import WorkflowRunContext
+from skyvern.forge.sdk.workflow.context_manager import WorkflowRunContext, secret_input_placeholders
 from skyvern.forge.sdk.workflow.exceptions import InsecureCodeDetected
 from skyvern.forge.sdk.workflow.models.block import (
     BlockTypeVar,
@@ -1981,6 +1981,13 @@ async def _set_up_workflow_context(
     )
     # The generated workflow has no inputs to mark, so a block's inner run scrubs what its parent run scrubs.
     context.redacted_values |= app.WORKFLOW_CONTEXT_MANAGER.redacted_values_for_run(parent_workflow_run_id)
+    # The block's prompt was rendered with the parent's placeholders for its secret inputs.
+    if parent_workflow_run_id and app.WORKFLOW_CONTEXT_MANAGER.has_workflow_run_context(parent_workflow_run_id):
+        parent_context = app.WORKFLOW_CONTEXT_MANAGER.get_workflow_run_context(parent_workflow_run_id)
+        inherited = secret_input_placeholders(parent_context)
+        for placeholder in inherited:
+            context.secrets[placeholder] = parent_context.secrets[placeholder]
+        context.inherited_secret_input_placeholders = inherited
 
 
 async def _is_planner_mini_goal_improvements_enabled(organization_id: str) -> bool:

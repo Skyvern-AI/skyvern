@@ -493,6 +493,9 @@ function WorkflowParameterEditPanel({
                     const isNowCredential = newValue === "credential";
 
                     setParameterType(newValue);
+                    if (newValue !== "string" && sensitivity === "secret") {
+                      setSensitivity("permissive");
+                    }
 
                     // Clear credential-specific state when switching away from credential
                     // to prevent stale data if user switches back
@@ -625,7 +628,7 @@ function WorkflowParameterEditPanel({
                       >
                         Sensitivity
                       </Label>
-                      <HelpTooltip content="Permissive: the value is stored and logged as usual. Redacted: for personal data such as names, phone numbers or birth dates. The AI model still sees the value. Skyvern removes it from stored text such as page HTML, prompts, model responses and logs, and covers it in screenshots and recordings on sites where the run types it. Both are best-effort. For passwords and API keys, use a credential instead." />
+                      <HelpTooltip content="Permissive: the value is stored and logged as usual. Redacted: for personal data such as names, phone numbers or birth dates. The AI model still sees the value. Skyvern removes it from stored text such as page HTML, prompts, model responses and logs, and covers it in screenshots and recordings on sites where the run types it. Both are best-effort. Secret (text inputs only): handled like a credential value. The AI model sees a placeholder, the input shows as [REDACTED_SECRET] on the run page and in the API, logs and stored run text are scrubbed of it, the run keeps it unencrypted so it can execute, and blocks that need it, such as typing into a page or a code or HTTP request block, get the real value." />
                     </div>
                     <Select
                       value={sensitivity}
@@ -642,6 +645,9 @@ function WorkflowParameterEditPanel({
                       <SelectContent>
                         <SelectItem value="permissive">Permissive</SelectItem>
                         <SelectItem value="redacted">Redacted</SelectItem>
+                        {parameterType === "string" && (
+                          <SelectItem value="secret">Secret</SelectItem>
+                        )}
                       </SelectContent>
                     </Select>
                   </div>

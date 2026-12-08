@@ -207,7 +207,12 @@ from skyvern.forge.sdk.workflow.exceptions import (
 )
 from skyvern.forge.sdk.workflow.models.agent_step_data_flow import tool_options_with_data_flow
 from skyvern.forge.sdk.workflow.models.agent_step_tools import AgentStepToolOption
-from skyvern.forge.sdk.workflow.models.parameter import CredentialParameter, WorkflowParameter, WorkflowParameterType
+from skyvern.forge.sdk.workflow.models.parameter import (
+    CredentialParameter,
+    WorkflowParameter,
+    WorkflowParameterType,
+    is_secret_input_parameter,
+)
 from skyvern.forge.sdk.workflow.models.tags import CallerType, TagSource, TagWriteContext
 from skyvern.forge.sdk.workflow.models.validators import is_reserved_tag_key
 from skyvern.forge.sdk.workflow.models.workflow import (
@@ -239,6 +244,7 @@ from skyvern.forge.sdk.workflow.service import (
     redact_one_time_code_actions,
     redact_one_time_code_step,
     redacted_input_values_for_stored_run,
+    secret_masked_run_parameters,
 )
 from skyvern.forge.sdk.workflow.validation import (
     WorkflowProblem,
@@ -320,6 +326,7 @@ from skyvern.services.pdf_import_service import pdf_import_service
 from skyvern.services.strict_otp_terminalization import fail_unclaimed_strict_task_v2
 from skyvern.utils.content_disposition import build_attachment_disposition
 from skyvern.utils.organization_slug import is_org_slug_unique_violation
+from skyvern.utils.secret_redaction import REDACTED_SECRET_PLACEHOLDER
 from skyvern.utils.url_validators import validate_webhook_url
 from skyvern.utils.yaml_loader import format_yaml_error, safe_load_workflow_definition_no_dates
 from skyvern.webeye.actions.actions import Action
@@ -827,11 +834,24 @@ def _hydrate_run_request_for_response(
     inherits the workflow's region the same way, so the persisted value is echoed over the request's
     RESIDENTIAL default whenever one was resolved.
     """
-    updates: dict[str, ProxyLocationInput | str | None] = {"browser_type": read_browser_type(workflow_run)}
+    updates: dict[str, ProxyLocationInput | str | dict[str, Any] | None] = {
+        "browser_type": read_browser_type(workflow_run)
+    }
     if workflow_run.proxy_location is not None:
         updates["proxy_location"] = workflow_run.proxy_location
     if workflow is not None:
         updates["title"] = workflow.title
+    if workflow is not None and run_request.parameters:
+        secret_keys = {
+            parameter.key
+            for parameter in workflow.workflow_definition.parameters
+            if is_secret_input_parameter(parameter)
+        }
+        if secret_keys & set(run_request.parameters):
+            updates["parameters"] = {
+                key: REDACTED_SECRET_PLACEHOLDER if key in secret_keys and value not in (None, "") else value
+                for key, value in run_request.parameters.items()
+            }
     return run_request.model_copy(update=updates)
 
 
@@ -5119,7 +5139,9 @@ async def retry_workflow_run(
     workflow_run_request_hydrated = _workflow_run_request_from_workflow_request(
         workflow_id=original_workflow_run.workflow_permanent_id,
         title=original_workflow.title,
-        workflow_request=legacy_workflow_request,
+        workflow_request=legacy_workflow_request.model_copy(
+            update={"data": secret_masked_run_parameters(original_workflow_run_parameter_tuples)}
+        ),
     )
 
     response = WorkflowRunResponse(

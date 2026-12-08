@@ -352,6 +352,7 @@ from skyvern.forge.sdk.workflow.models.parameter import (
     WorkflowParameter,
     WorkflowParameterSensitivity,
     WorkflowParameterType,
+    is_secret_input_parameter,
 )
 from skyvern.forge.sdk.workflow.models.run_limits import get_effective_workflow_run_max_elapsed_time_minutes
 from skyvern.forge.sdk.workflow.models.tags import (
@@ -488,6 +489,7 @@ from skyvern.schemas.workflows import (
     WorkflowDefinitionYAML,
     WorkflowParameterYAML,
     WorkflowStatus,
+    stored_key_secret_input_problem,
 )
 from skyvern.services import script_service, uploaded_file_service, workflow_script_service
 from skyvern.services.organization_log_scope import organization_log_scope
@@ -549,7 +551,12 @@ from skyvern.utils.secret_headers import (
     merge_masked_headers,
     resolve_masked_headers,
 )
-from skyvern.utils.secret_redaction import redact_console_log_bytes, redact_har_bytes, redact_secrets_from_text
+from skyvern.utils.secret_redaction import (
+    REDACTED_SECRET_PLACEHOLDER,
+    redact_console_log_bytes,
+    redact_har_bytes,
+    redact_secrets_from_text,
+)
 from skyvern.utils.strings import is_uuid
 from skyvern.utils.url_validators import prepend_scheme_and_validate_url
 from skyvern.utils.url_validators import validate_url as validate_url_with_blocked_host_check
@@ -1224,7 +1231,7 @@ _ModelT = TypeVar("_ModelT", bound=BaseModel)
 
 
 async def redacted_input_values_for_stored_run(workflow_run_id: str | None) -> frozenset[str]:
-    """The values of the inputs marked redacted on a stored run and the runs above it: a reader has no run context,
+    """The values of the inputs marked redacted or secret on a stored run and the runs above it: a reader has no run context,
     and the run a Task V2 block starts has no inputs of its own."""
     if not settings.ENABLE_SECRET_ARTIFACT_REDACTION:
         return frozenset()
@@ -1238,7 +1245,7 @@ async def redacted_input_values_for_stored_run(workflow_run_id: str | None) -> f
             for parameter, run_parameter in await app.DATABASE.workflow_runs.get_workflow_run_parameters(
                 workflow_run_id
             )
-            if parameter.sensitivity == WorkflowParameterSensitivity.REDACTED
+            if parameter.sensitivity in (WorkflowParameterSensitivity.REDACTED, WorkflowParameterSensitivity.SECRET)
             for leaf in redacted_value_leaves(run_parameter.value)
         )
         run = await app.DATABASE.workflow_runs.get_workflow_run(workflow_run_id)
@@ -3152,6 +3159,17 @@ def block_image_ids(blocks: list[BLOCK_YAML_TYPES] | list[BlockTypeVar]) -> list
         for block in get_all_blocks(blocks)
         for image in [*(block.doc_images or []), *(block.prompt_images or [])]
     ]
+
+
+def secret_masked_run_parameters(
+    parameter_tuples: list[tuple[WorkflowParameter, WorkflowRunParameter]],
+) -> dict[str, Any]:
+    return {
+        parameter.key: REDACTED_SECRET_PLACEHOLDER
+        if is_secret_input_parameter(parameter) and run_parameter.value not in (None, "")
+        else run_parameter.value
+        for parameter, run_parameter in parameter_tuples
+    }
 
 
 class WorkflowService:
@@ -17724,6 +17742,12 @@ class WorkflowService:
     @staticmethod
     def _serialize_workflow_run_parameter_value(workflow_parameter: WorkflowParameter, value: Any) -> Any:
         value = json.dumps(value) if isinstance(value, (dict, list)) else value
+        # The run API shows this placeholder for a secret input, so a client that posts a run's inputs back sends it.
+        if is_secret_input_parameter(workflow_parameter) and value == REDACTED_SECRET_PLACEHOLDER:
+            raise SkyvernHTTPException(
+                f"Input '{workflow_parameter.key}' is secret and was sent as {REDACTED_SECRET_PLACEHOLDER}, the "
+                "placeholder runs show for it. Send the real value."
+            )
         try:
             workflow_parameter.workflow_parameter_type.convert_value(value)
         except InvalidWorkflowParameter:
@@ -18672,7 +18696,7 @@ class WorkflowService:
         if not child_access.allowed:
             errors = _errors_without_child_run_text(errors)
 
-        parameters_with_value = {wfp.key: wfrp.value for wfp, wfrp in workflow_parameter_tuples}
+        parameters_with_value = secret_masked_run_parameters(workflow_parameter_tuples)
 
         total_cost: float | None = None
         if include_cost:
@@ -18767,7 +18791,10 @@ class WorkflowService:
         )
         if has_failure_text and (
             workflow_run.parent_workflow_run_id
-            or any(p.sensitivity == WorkflowParameterSensitivity.REDACTED for p, _ in workflow_parameter_tuples)
+            or any(
+                p.sensitivity in (WorkflowParameterSensitivity.REDACTED, WorkflowParameterSensitivity.SECRET)
+                for p, _ in workflow_parameter_tuples
+            )
         ):
             response = mask_redacted_inputs_in_run_status(
                 response, await redacted_input_values_for_stored_run(workflow_run_id)
@@ -20595,6 +20622,15 @@ class WorkflowService:
             next_version_after_conflict=next_version,
         )
 
+    @staticmethod
+    def _reject_stored_keys_reading_secret_inputs(
+        request: WorkflowCreateYAMLRequest, definition: WorkflowDefinition
+    ) -> None:
+        # After conversion, so an input that inherited secret from the previous version is checked too.
+        secret_keys = {parameter.key for parameter in definition.parameters if is_secret_input_parameter(parameter)}
+        if problem := stored_key_secret_input_problem(request, secret_keys):
+            raise InvalidWorkflowDefinition(message=problem)
+
     async def make_workflow_definition(
         self,
         workflow_id: str,
@@ -20714,6 +20750,7 @@ class WorkflowService:
             workflow_id=workflow_id,
         )
         preserve_workflow_definition_secrets(workflow_definition, None, request.workflow_definition)
+        self._reject_stored_keys_reading_secret_inputs(request, workflow_definition)
         workflow_definition.validate()
         await _validate_powerbi_workflow_save(
             organization_id, workflow_definition, workflow_permanent_id=workflow_permanent_id
@@ -21013,6 +21050,7 @@ class WorkflowService:
                     existing_latest_workflow.workflow_definition if existing_latest_workflow is not None else None,
                     request.workflow_definition,
                 )
+                self._reject_stored_keys_reading_secret_inputs(request, built_definition)
 
                 # Validate the block graph before persisting (detects orphans, cycles, dangling references)
                 self.validate_workflow_block_graph(built_definition)

@@ -156,12 +156,15 @@ function WorkflowParametersPanel({ onMouseDownCapture }: Props) {
                               parameter.dataType,
                             )}
                           </span>
-                          {parameter.sensitivity === "redacted" && (
+                          {(parameter.sensitivity === "redacted" ||
+                            parameter.sensitivity === "secret") && (
                             <Badge
                               variant="secondary"
                               className="shrink-0 px-1.5 py-0"
                             >
-                              Redacted
+                              {parameter.sensitivity === "secret"
+                                ? "Secret"
+                                : "Redacted"}
                             </Badge>
                           )}
                         </>

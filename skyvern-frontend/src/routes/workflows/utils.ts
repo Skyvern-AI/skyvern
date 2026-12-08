@@ -218,6 +218,10 @@ function normalizeWorkflowParameterFormValue(
   parameter: WorkflowParameter,
   value: unknown,
 ): unknown {
+  // The run API returns a placeholder for a secret input, so a rerun asks for the value again.
+  if (parameter.sensitivity === "secret") {
+    return getDefaultFormValueForParameter(parameter);
+  }
   if (parameter.workflow_parameter_type === "json") {
     return normalizeJsonParameterFormValue(value);
   }

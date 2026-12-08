@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Annotated, Any, Literal, Protocol, TypeVar, get_args
 
+import jinja2
 import structlog
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
@@ -887,6 +888,11 @@ class WorkflowParameterYAML(ParameterYAML):
                 f"Input '{self.key}' is a credential, which is already hidden from the model and from stored "
                 "run data; 'redacted' applies to inputs the model reads."
             )
+        if (
+            self.sensitivity == WorkflowParameterSensitivity.SECRET
+            and self.workflow_parameter_type != WorkflowParameterType.STRING
+        ):
+            raise ValueError(f"Input '{self.key}' must be a string input to be marked 'secret'.")
         return self
 
 
@@ -2382,6 +2388,33 @@ class WorkflowDefinitionYAML(BaseModel):
         return self
 
 
+class _StoredKeyTemplates(Protocol):
+    cache_key: str | None
+    browser_profile_key: str | None
+    sequential_key: str | None
+
+
+def stored_key_secret_input_problem(request: _StoredKeyTemplates, secret_keys: set[str]) -> str | None:
+    if not secret_keys:
+        return None
+    for field_name in ("cache_key", "browser_profile_key", "sequential_key"):
+        template = getattr(request, field_name)
+        if not template:
+            continue
+        try:
+            parsed = jinja2.Environment().parse(template)
+        except jinja2.TemplateSyntaxError:
+            # Unreadable, so it cannot be shown to stay clear of the secret inputs.
+            return f"{field_name} is not a valid template, so it cannot be checked against secret inputs."
+        # Names read anywhere in the template, found without compiling it, so a filter only the runtime
+        # registers (such as `domain`) does not hide the references.
+        referenced = {node.name for node in parsed.find_all(jinja2.nodes.Name) if node.ctx == "load"}
+        # A rendered key is stored with the run, so it would keep the secret value in plain text.
+        if used := sorted(referenced & secret_keys):
+            return f"{field_name} cannot use secret input(s) {', '.join(used)}."
+    return None
+
+
 class WorkflowCreateYAMLRequest(BaseModel):
     title: str
     description: str | None = None
@@ -2478,6 +2511,18 @@ class WorkflowCreateYAMLRequest(BaseModel):
     @classmethod
     def _normalize_browser_profile_key(cls, v: str | None) -> str | None:
         return validate_browser_profile_key(v)
+
+    @model_validator(mode="after")
+    def _keys_do_not_read_secret_inputs(self) -> "WorkflowCreateYAMLRequest":
+        secret_keys = {
+            parameter.key
+            for parameter in self.workflow_definition.parameters
+            if isinstance(parameter, WorkflowParameterYAML)
+            and parameter.sensitivity == WorkflowParameterSensitivity.SECRET
+        }
+        if problem := stored_key_secret_input_problem(self, secret_keys):
+            raise ValueError(problem)
+        return self
 
     @field_serializer("cdp_connect_headers")
     def _mask_cdp_connect_headers(self, headers: dict[str, str] | None) -> dict[str, str] | None:

@@ -205,6 +205,25 @@ Passwords and API keys belong in a [credential input](#credential-inputs), not a
 
 In the API, set `sensitivity: redacted` on a workflow parameter.
 
+### Secret inputs
+
+Some text inputs hold a value the model should never read, such as a patient or account identifier, but that a page still needs typed in. Set **Sensitivity** to **Secret** on a text input to handle the run's value like a credential, without making a credential for each run. The Inputs panel marks the input **Secret**.
+
+- The model sees a placeholder. When the run types the input into a page, the real value is typed.
+- Code and HTTP Request blocks that list the input as a parameter get the real value.
+- An **Agent Trigger** block passes the real value to the agent it starts. Mark that agent's input **Secret** too, or its run shows the value.
+- The run page and the run API show `[REDACTED_SECRET]` for the input.
+- Logs and stored run text such as page HTML and prompts are scrubbed of the value at any length, whether **Mask Secrets** is on or off. Block outputs are scrubbed the way credentials are, so a value under 8 characters can stay in them unless **Mask Secrets** is on.
+- The value you passed is stored with the run, unencrypted like other run inputs, so the run can execute and be retried. The app and API never show it, and run search does not match it. For a password or API key, use a [credential input](#credential-inputs), which is kept in a vault.
+- Task V2 blocks get the real value when they type it.
+- A cache key, browser profile key or sequential key can't use a secret input, because Skyvern stores those keys.
+- Rerunning a run leaves a secret input blank, so you enter the value again.
+- Anywhere else the input is read as a template, such as a block's URL, a condition or a loop, it reads the placeholder, not the value, the same as a credential. Pass the value to a Code block if you need to compute with it.
+- A default value is part of the agent's settings, so anyone who can edit the agent can see it. Leave the default empty for a secret input.
+- Only text inputs can be secret.
+
+In the API, set `sensitivity: secret` on a workflow parameter whose `workflow_parameter_type` is `string`.
+
 ### Values every agent has
 
 These names are built in, so you can't use them as input keys:

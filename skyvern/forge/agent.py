@@ -259,6 +259,7 @@ from skyvern.forge.sdk.workflow.context_manager import (
     NON_SECRET_CREDENTIAL_FIELDS,
     SECRET_SUBSTRING_MIN_LENGTH,
     WorkflowRunContext,
+    secret_input_placeholders,
 )
 from skyvern.forge.sdk.workflow.models.block import (
     ActionBlock,
@@ -3540,6 +3541,11 @@ class ForgeAgent:
                 parameters, swapped_literal_tokens = _represent_literals_as_new_placeholders(
                     workflow_run_context, parameters
                 )
+        # A secret input is an identifier the block may enter many times, not a sign-in to ration. It still counts
+        # as a secret entered everywhere else, so the block's completion stays with the running agent.
+        login_budget_exempt_tokens = (
+            secret_input_placeholders(workflow_run_context) if workflow_run_context is not None else frozenset()
+        )
         context = skyvern_context.current()
         turn_dom_arm: RunArm = "unrandomized"
         if context:
@@ -4876,6 +4882,7 @@ class ForgeAgent:
                 label_secret_values=_label_secret_values,
                 login_identifier_tokens=_login_identifier_tokens,
                 swapped_literal_tokens=swapped_literal_tokens,
+                login_budget_exempt_tokens=login_budget_exempt_tokens,
                 single_action_block=single_action_block,
                 target_action_reserve=target_action_reserve,
                 block_completion_judge=block_completion_judge,

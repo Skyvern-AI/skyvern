@@ -44,6 +44,26 @@ _PARAMETER_FIELDS_NOT_BINDINGS = frozenset(
 _INPUT_FIELDS_BLOCKS_IGNORE = frozenset({"description", "sensitivity"})
 
 
+def _block_relevant_input_fields(
+    parameter: Mapping[str, Any], saved_levels: Mapping[str, Any] | None = None
+) -> dict[str, Any]:
+    kept = {key: value for key, value in parameter.items() if key not in _INPUT_FIELDS_BLOCKS_IGNORE}
+    # A secret input reaches blocks and the model as a placeholder, so moving to or from secret changes them.
+    # A save that omits the level keeps the saved one, so an omitted level reads as the saved definition's.
+    key = parameter.get("key")
+    level = parameter.get("sensitivity") or (saved_levels.get(key) if saved_levels and isinstance(key, str) else None)
+    if level == WorkflowParameterSensitivity.SECRET.value:
+        kept["sensitivity"] = WorkflowParameterSensitivity.SECRET.value
+    return kept
+
+
+def _saved_sensitivity_levels(saved_workflow_yaml: str | None) -> dict[str, Any]:
+    parsed = parse_workflow_yaml(saved_workflow_yaml) if saved_workflow_yaml else None
+    if not isinstance(parsed, dict):
+        return {}
+    return {key: parameter.get("sensitivity") for key, parameter in _parameters_by_key(parsed).items()}
+
+
 class NarrativeReviewBlock(TypedDict):
     label: str
     blockType: str
@@ -260,14 +280,16 @@ def _comparison_value(block: Mapping[str, Any], notes_by_label: Mapping[str, str
     }
 
 
-def _workflow_execution_inputs(parsed: Mapping[str, Any]) -> dict[str, Any]:
+def _workflow_execution_inputs(
+    parsed: Mapping[str, Any], saved_levels: Mapping[str, Any] | None = None
+) -> dict[str, Any]:
     definition = parsed.get("workflow_definition")
     if not isinstance(definition, dict):
         return {}
     parameters = definition.get("parameters")
     normalized_parameters = (
         [
-            {key: value for key, value in parameter.items() if key not in _INPUT_FIELDS_BLOCKS_IGNORE}
+            _block_relevant_input_fields(parameter, saved_levels)
             for parameter in parameters
             if isinstance(parameter, dict)
         ]
@@ -374,14 +396,14 @@ def _changed_input_keys(
     before: Mapping[str, dict[str, Any]], after: Mapping[str, dict[str, Any]], input_rows: list[NarrativeReviewInput]
 ) -> set[str]:
     """The changed inputs, plus every parameter bound to one of them, transitively."""
-    # No block reads a description, and sensitivity changes only what stored run data keeps, so editing
-    # either leaves the blocks that read the input unchanged.
+    # No block reads a description, and permissive or redacted changes only what stored run data keeps, so
+    # editing either leaves the blocks that read the input unchanged.
     changed = {
         row["key"]
         for row in input_rows
         if row["change"] != "changed"
-        or _parameter_signature(before[row["key"]], _INPUT_FIELDS_BLOCKS_IGNORE)
-        != _parameter_signature(after[row["key"]], _INPUT_FIELDS_BLOCKS_IGNORE)
+        or _parameter_signature(_block_relevant_input_fields(before[row["key"]]))
+        != _parameter_signature(_block_relevant_input_fields(after[row["key"]]))
     }
     bindings = [
         (key, {field: value for field, value in parameter.items() if field not in _PARAMETER_FIELDS_NOT_BINDINGS})
@@ -489,7 +511,7 @@ def _next_common_label(
     return None
 
 
-def workflow_block_fingerprints(workflow_yaml: str) -> dict[str, set[str]]:
+def workflow_block_fingerprints(workflow_yaml: str, saved_workflow_yaml: str | None = None) -> dict[str, set[str]]:
     if not isinstance(workflow_yaml, str):
         return {}
     parsed = parse_workflow_yaml(workflow_yaml)
@@ -499,7 +521,7 @@ def workflow_block_fingerprints(workflow_yaml: str) -> dict[str, set[str]]:
     if indexed is None:
         return {}
     blocks, _ = indexed
-    execution_inputs = _workflow_execution_inputs(parsed)
+    execution_inputs = _workflow_execution_inputs(parsed, _saved_sensitivity_levels(saved_workflow_yaml))
     notes_by_label = _workflow_step_notes(parsed)
     return {block["label"]: {_block_fingerprint(block, execution_inputs, notes_by_label)} for block in blocks}
 
@@ -596,11 +618,13 @@ def build_review_projection(
     persisted_positions = {label: index for index, label in enumerate(persisted_common)}
     staged_positions = {label: index for index, label in enumerate(staged_common)}
     common_labels = set(persisted_common)
-    staged_execution_inputs = _workflow_execution_inputs(staged)
     persisted_notes = _workflow_step_notes(persisted_compared)
     staged_notes = _workflow_step_notes(staged_compared)
     before_inputs, after_inputs = _input_parameters(
         persisted, staged, candidate if isinstance(candidate, dict) else None
+    )
+    staged_execution_inputs = _workflow_execution_inputs(
+        staged, {key: parameter.get("sensitivity") for key, parameter in after_inputs.items()}
     )
     input_rows = _input_changes(before_inputs, after_inputs)
     changed_inputs = _changed_input_keys(before_inputs, after_inputs, input_rows)
