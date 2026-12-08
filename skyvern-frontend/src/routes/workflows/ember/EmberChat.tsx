@@ -140,6 +140,7 @@ import {
   EmberNarrationUpdate,
   EmberBlockProgressUpdate,
   EmberRunStartedUpdate,
+  EmberTestBrowserStartingUpdate,
   EmberRunOutcomeUpdate,
   EmberTurnStartUpdate,
   EmberWorkflowDraftUpdate,
@@ -295,6 +296,7 @@ import {
   notConfirmedOutcome,
   parseCredentialPause,
   parseUtcIsoMs,
+  RUN_TOOLS,
   toolCallIdOf,
 } from "./narrativeState";
 import { computeFollowSignature, useStickToBottom } from "./useStickToBottom";
@@ -1144,6 +1146,7 @@ type EmberSsePayload =
   | EmberNarrationUpdate
   | EmberBlockProgressUpdate
   | EmberRunStartedUpdate
+  | EmberTestBrowserStartingUpdate
   | EmberRunOutcomeUpdate
   | EmberTurnStartUpdate
   | EmberDesignStartUpdate
@@ -2796,6 +2799,10 @@ export function EmberChat({
   const focusTurnRun = useCallback(
     (runId: string | null | undefined) => {
       if (!docked || !runId) return;
+      const browserStore = useStudioBrowserStore.getState();
+      if (browserStore.emberTestStart?.workflowRunId === null) {
+        browserStore.setEmberTestStart({ workflowRunId: runId });
+      }
       if (focusedTurnRunId.current === runId) return;
       focusedTurnRunId.current = runId;
       if (studioRunIdRef.current === runId) arrivedTurnRunId.current = runId;
@@ -2941,6 +2948,13 @@ export function EmberChat({
     },
     [docked, replaceStudioSearch],
   );
+  const showEmberTestBrowserStarting = useCallback(() => {
+    if (docked) {
+      useStudioBrowserStore
+        .getState()
+        .setEmberTestStart({ workflowRunId: null });
+    }
+  }, [docked]);
   // The pane ignores a pin outside an active turn, so a pin left in the URL by
   // an earlier turn is dropped before a new one can make it count again.
   const releaseEmberBrowser = useCallback(() => {
@@ -9444,9 +9458,15 @@ export function EmberChat({
                 if (payload.debug_session_id) {
                   adoptDebugSession(queryClient, workflowPermanentId);
                 }
+                if (RUN_TOOLS.has(payload.tool_name)) {
+                  useStudioBrowserStore.getState().setEmberTestStart(null);
+                }
                 return false;
               case "narration":
                 applyStoredNarrativeEvent(payload);
+                return false;
+              case "test_browser_starting":
+                showEmberTestBrowserStarting();
                 return false;
               case "run_started":
                 applyStoredNarrativeEvent(payload);
@@ -9459,6 +9479,13 @@ export function EmberChat({
                 // the live poll here so rows appear mid-execution.
                 startRecordedActionsPoll(payload.workflow_run_id);
                 focusTurnRun(payload.workflow_run_id);
+                if (
+                  payload.workflow_run_id &&
+                  useStudioBrowserStore.getState().emberTestStart
+                    ?.workflowRunId === payload.workflow_run_id
+                ) {
+                  useStudioBrowserStore.getState().setEmberTestStart(null);
+                }
                 return false;
               case "run_outcome":
                 applyStoredNarrativeEvent(payload);
@@ -9817,6 +9844,7 @@ export function EmberChat({
       pendingAttachments,
       focusTurnRun,
       focusEmberBrowser,
+      showEmberTestBrowserStarting,
       releaseEmberBrowser,
       releaseTurnRun,
       followBuildLabel,
