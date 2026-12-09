@@ -3236,6 +3236,21 @@ OPTED_IN = {"allow_open_destinations_after_private_read": True}
             1,
             id="unapproved-after-read",
         ),
+        # Enforcing applies only to a step that lists an account read; any other step stays in shadow mode.
+        pytest.param(
+            True,
+            {"tools": ["http_request", "code", "send_email"]},
+            True,
+            COLLECT,
+            False,
+            ("would_refuse", False, None),
+            ["url"],
+            False,
+            "read_run_data",
+            [],
+            0,
+            id="no-account-read-stays-shadow",
+        ),
         pytest.param(
             True,
             API_ONLY,
@@ -3370,8 +3385,12 @@ async def test_an_enforcing_step_refuses_a_destination_outside_its_approvals_onc
     tool = call["block_type"]
 
     with capture_logs() as logs:
+        # Enforcing refuses only on a step that lists an account read, here email_inbox.
         await _run_agent_block(
-            monkeypatch, LUNA_MEDIUM, model, tools=["http_request", "code", "send_email"], **block_fields
+            monkeypatch,
+            LUNA_MEDIUM,
+            model,
+            **{"tools": ["http_request", "code", "send_email", "email_inbox"], **block_fields},
         )
 
     (reply,) = tool_outputs_for(model.inputs[-1][1], "send")
@@ -3403,7 +3422,9 @@ async def test_an_enforcing_step_refuses_a_destination_outside_its_approvals_onc
     ] == ([verdict] if verdict else [])
     record = _exit_record(logs)
     assert record["data_flow_private_read"] == private_read
-    assert (record["data_flow_enforcing"], record["data_flow_refused"]) == (enforce, refused_count)
+    enforcing = enforce and "tools" not in block_fields
+    assert (record["data_flow_enforcing"], record["data_flow_refused"]) == (enforcing, refused_count)
+    assert record["data_flow_account_read"] is ("tools" not in block_fields)
 
 
 @pytest.mark.asyncio
