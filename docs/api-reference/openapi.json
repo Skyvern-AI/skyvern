@@ -20040,6 +20040,25 @@
             ],
             "title": "Secret Response Paths"
           },
+          "max_retries": {
+            "type": "integer",
+            "maximum": 10.0,
+            "minimum": 0.0,
+            "title": "Max Retries",
+            "default": 0
+          },
+          "retry_delay_seconds": {
+            "type": "integer",
+            "maximum": 300.0,
+            "minimum": 0.0,
+            "title": "Retry Delay Seconds",
+            "default": 5
+          },
+          "retry_non_idempotent": {
+            "type": "boolean",
+            "title": "Retry Non Idempotent",
+            "default": false
+          },
           "parameters": {
             "items": {
               "oneOf": [
@@ -20254,6 +20273,28 @@
               }
             ],
             "title": "Secret Response Paths"
+          },
+          "max_retries": {
+            "type": "integer",
+            "maximum": 10.0,
+            "minimum": 0.0,
+            "title": "Max Retries",
+            "description": "How many times to send the request again before the block fails. Failures to connect and 429 answers retry for every method. Timeouts and 5xx answers retry only for GET, HEAD, OPTIONS, PUT and DELETE, unless retry_non_idempotent is on. Other 4xx answers never retry.",
+            "default": 0
+          },
+          "retry_delay_seconds": {
+            "type": "integer",
+            "maximum": 300.0,
+            "minimum": 0.0,
+            "title": "Retry Delay Seconds",
+            "description": "Seconds to wait between tries. A 429 or 503 answer's Retry-After header can lengthen the wait. If it asks for more than 300 seconds, the block fails instead of retrying early.",
+            "default": 5
+          },
+          "retry_non_idempotent": {
+            "type": "boolean",
+            "title": "Retry Non Idempotent",
+            "description": "Also retry POST and PATCH requests after a timeout or 5xx answer. The server may already have acted on the first request, so turn this on only when sending it twice is safe.",
+            "default": false
           },
           "parameter_keys": {
             "anyOf": [
