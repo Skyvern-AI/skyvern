@@ -14,9 +14,7 @@ import pytest
 
 from skyvern.config import settings
 from skyvern.exceptions import AzureConfigurationError, BlockedHost, DownloadSaveIncompleteError, UnresolvableHost
-from skyvern.forge import app as forge_app
 from skyvern.forge.sdk.api.llm.api_handler_factory import LLMAPIHandlerFactory
-from skyvern.forge.sdk.experimentation.drive_shared_drive_search import DRIVE_SHARED_DRIVE_SEARCH_FLAG
 from skyvern.forge.sdk.integrations.connected_accounts import OrgConnection
 from skyvern.forge.sdk.schemas.files import FileInfo
 from skyvern.forge.sdk.services import google_drive_service, google_oauth_service, sftp_service
@@ -448,21 +446,16 @@ async def test_google_drive_native_document_falls_back_to_browser(tmp_path: Path
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("status", "code", "flag_on", "expected"),
+    ("status", "code", "expected"),
     [
-        (403, "fileNotDownloadable", True, "Drive rejected a regular blob download"),
-        (404, "notFound", False, "Drive rejected a regular blob download"),
-        (404, "notFound", True, "cannot see this Drive folder or file"),
-        (403, "insufficientFilePermissions", True, "cannot download this Drive file"),
+        (403, "fileNotDownloadable", "Drive rejected a regular blob download"),
+        (404, "notFound", "cannot see this Drive folder or file"),
+        (403, "insufficientFilePermissions", "cannot download this Drive file"),
     ],
 )
 async def test_google_drive_api_error_does_not_fall_back_to_browser(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: int, code: str, flag_on: bool, expected: str
+    tmp_path: Path, status: int, code: str, expected: str
 ) -> None:
-    async def shared_drive_flag(feature_name: str, distinct_id: str, properties: dict | None = None) -> bool:
-        return flag_on and feature_name == DRIVE_SHARED_DRIVE_SEARCH_FLAG and distinct_id == "organization-id"
-
-    monkeypatch.setattr(forge_app.EXPERIMENTATION_PROVIDER, "is_feature_enabled_cached", shared_drive_flag)
     block = _file_download_block(
         FileDownloadTarget.GOOGLE_DRIVE,
         url="https://drive.google.com/file/d/file_123/view",
@@ -484,7 +477,7 @@ async def test_google_drive_api_error_does_not_fall_back_to_browser(
     assert execution.result.success is False
     assert execution.result.failure_reason is not None
     assert expected in execution.result.failure_reason
-    if flag_on and code != "fileNotDownloadable":
+    if code != "fileNotDownloadable":
         assert "Drive rejected a regular blob download" not in execution.result.failure_reason
         assert "Contributor" not in execution.result.failure_reason
     execution.browser_execute.assert_not_awaited()

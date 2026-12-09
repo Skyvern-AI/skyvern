@@ -241,9 +241,7 @@ from skyvern.forge.sdk.executor.run_liveness import (
     run_lease_tasks_enabled,
 )
 from skyvern.forge.sdk.experimentation.code_block_ai_fallback import code_block_ai_fallback_flag_enabled
-from skyvern.forge.sdk.experimentation.drive_shared_drive_search import drive_shared_drive_search_enabled
 from skyvern.forge.sdk.experimentation.llm_prompt_config import get_llm_handler_for_prompt_type
-from skyvern.forge.sdk.experimentation.sheets_save_as_sheet import sheets_save_as_sheet_enabled
 from skyvern.forge.sdk.experimentation.workflow_block_engine import (
     run_honors_chosen_engine,
     task_v3_disabled,
@@ -13758,11 +13756,6 @@ class FileDestinationBlock(Block):
                 google_access_token = drive_access
 
             folder_id = google_drive_service.extract_folder_id(self.google_drive_folder_id)
-            if google_drive_save_as_sheet and not await sheets_save_as_sheet_enabled(org_id):
-                raise ValueError(
-                    "Save as Google Sheet is not available for this organization. "
-                    "Turn it off on this File Upload block to upload the original files."
-                )
             for file_path in files_to_upload:
                 LOG.info("Uploading file to Google Drive customer storage", file_path=file_path)
                 destination = self._build_google_drive_destination(
@@ -18636,7 +18629,7 @@ class FileDownloadBlock(BaseTaskBlock, FileDestinationBlock):
             return None
         except google_drive_service.GoogleDriveAPIError as exc:
             explained = google_drive_service.explain_access_error(exc, operation="download")
-            if explained and await drive_shared_drive_search_enabled(org_id):
+            if explained:
                 raise explained from None
             raise
 

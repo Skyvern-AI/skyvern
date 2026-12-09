@@ -53,6 +53,25 @@ _DRIVE_FILE_ID_PATTERN = re.compile(DRIVE_FILE_ID_PATTERN)
 _DEFAULT_BACKOFF_SECONDS = 1.0
 _FILE_PERMISSION_403_REASONS = frozenset({"insufficientFilePermissions", "teamDriveMembershipRequired"})
 _sleep = asyncio.sleep
+# Drive rejects a page token replayed under different corpora, so picker tokens carry the mode they were issued in.
+_ALL_DRIVES_TOKEN_PREFIX = "all:"
+_USER_DRIVE_TOKEN_PREFIX = "user:"
+
+
+def tag_page_token(page_token: str | None, search_all_drives: bool) -> str | None:
+    if not page_token:
+        return None
+    prefix = _ALL_DRIVES_TOKEN_PREFIX if search_all_drives else _USER_DRIVE_TOKEN_PREFIX
+    return f"{prefix}{page_token}"
+
+
+def resolve_page_search_mode(page_token: str | None) -> tuple[str | None, bool]:
+    """Return the raw Drive page token and whether to search all drives; a tagged token keeps its issued mode."""
+    if page_token and page_token.startswith(_ALL_DRIVES_TOKEN_PREFIX):
+        return page_token.removeprefix(_ALL_DRIVES_TOKEN_PREFIX), True
+    if page_token and page_token.startswith(_USER_DRIVE_TOKEN_PREFIX):
+        return page_token.removeprefix(_USER_DRIVE_TOKEN_PREFIX), False
+    return page_token or None, True
 
 
 class GoogleDriveAPIError(GoogleAPIError):
