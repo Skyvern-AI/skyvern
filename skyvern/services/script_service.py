@@ -4322,6 +4322,9 @@ async def http_request(
     label: str | None = None,
     parameters: list[str] | None = None,
     secret_response_paths: list[str] | None = None,
+    max_retries: int = 0,
+    retry_delay_seconds: int = 5,
+    retry_non_idempotent: bool = False,
 ) -> None:
     block_validation_output = await _validate_and_get_output_parameter(label, parameters)
     method = _render_template_with_label(method, label)
@@ -4334,6 +4337,9 @@ async def http_request(
         timeout=timeout,
         follow_redirects=follow_redirects,
         secret_response_paths=secret_response_paths,
+        max_retries=max_retries,
+        retry_delay_seconds=retry_delay_seconds,
+        retry_non_idempotent=retry_non_idempotent,
         label=block_validation_output.label,
         output_parameter=block_validation_output.output_parameter,
         parameters=block_validation_output.input_parameters,

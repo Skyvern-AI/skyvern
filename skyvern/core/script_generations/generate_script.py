@@ -2746,6 +2746,21 @@ def _build_http_request_statement(block: dict[str, Any]) -> cst.SimpleStatementL
             )
         )
 
+    # Emitted only when set so scripts cached before retries existed regenerate unchanged.
+    if block.get("max_retries"):
+        for key in ("max_retries", "retry_delay_seconds", "retry_non_idempotent"):
+            if block.get(key) is not None:
+                args.append(
+                    cst.Arg(
+                        keyword=cst.Name(key),
+                        value=_value(block.get(key)),
+                        whitespace_after_arg=cst.ParenthesizedWhitespace(
+                            indent=True,
+                            last_line=cst.SimpleWhitespace(INDENT),
+                        ),
+                    )
+                )
+
     if block.get("label") is not None:
         args.append(
             cst.Arg(
