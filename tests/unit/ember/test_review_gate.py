@@ -98,34 +98,199 @@ def test_projection_classifies_all_changes_and_uses_cumulative_execution_evidenc
     ]
 
 
-def test_projection_marks_reordered_and_rewired_blocks_as_changed() -> None:
-    persisted = _workflow(
-        """    - block_type: task
-      label: first
-      prompt: First
-    - block_type: task
-      label: second
-      prompt: Second
-"""
+def _step(label: str, goal: str = "Go", *, next_label: str | None = None, extra: str = "") -> str:
+    following = f"      next_block_label: {next_label}\n" if next_label else ""
+    return f"    - block_type: navigation\n      label: {label}\n{following}      navigation_goal: {goal}\n{extra}"
+
+
+def _gate(label: str, *targets: str | None, next_label: str | None = None) -> str:
+    branches = "".join(
+        f"        - criteria: {{criteria_type: prompt, expression: 'Branch {index}?'}}\n"
+        f"          next_block_label: {target or 'null'}\n"
+        for index, target in enumerate(targets[:-1])
     )
-    staged = _workflow(
-        """    - block_type: task
-      label: second
-      next_block_label: first
-      prompt: Second
-    - block_type: task
-      label: first
-      prompt: First
-"""
+    following = f"      next_block_label: {next_label}\n" if next_label else ""
+    return (
+        f"    - block_type: conditional\n      label: {label}\n{following}      branch_conditions:\n{branches}"
+        f"        - is_default: true\n          next_block_label: {targets[-1] or 'null'}\n"
     )
 
-    projection = build_review_projection(persisted, staged, {"first", "second"})
 
-    assert projection is not None
-    assert [(row["label"], row["change"]) for row in projection["blocks"]] == [
-        ("second", "changed"),
-        ("first", "changed"),
-    ]
+def _loop(label: str, body: str) -> str:
+    return (
+        f"    - block_type: for_loop\n      label: {label}\n      loop_over_parameter_key: items\n"
+        f"      loop_blocks:\n{textwrap.indent(body, '    ')}"
+    )
+
+
+def _looped(blocks: str) -> str:
+    return _workflow(blocks, parameters="[{parameter_type: workflow, key: items, workflow_parameter_type: json}]")
+
+
+def _versioned(blocks: str, version: int) -> str:
+    return _workflow(blocks).replace("workflow_definition:\n", f"workflow_definition:\n  version: {version}\n")
+
+
+@pytest.mark.parametrize(
+    ("persisted", "staged", "expected"),
+    [
+        (
+            _workflow(_step("first") + _step("second")),
+            _workflow(_step("second", next_label="first") + _step("first")),
+            {"second": "changed", "first": "changed"},
+        ),
+        (
+            _versioned(_step("a") + _step("b") + _step("c"), 1),
+            _versioned(_step("a") + _step("c") + _step("b"), 1),
+            {"a": "changed", "b": "changed", "c": "changed"},
+        ),
+        (
+            _versioned(_step("a") + _step("b") + _step("c"), 2),
+            _versioned(_step("a") + _step("c") + _step("b"), 2),
+            {"a": "changed", "b": "changed", "c": "changed"},
+        ),
+        (
+            _versioned(
+                _step("start", next_label="check")
+                + _gate("check", "a", "report")
+                + _step("a", next_label="b")
+                + _step("b")
+                + _step("report"),
+                2,
+            ),
+            _versioned(
+                _step("report")
+                + _step("start", next_label="check")
+                + _gate("check", "a", "report")
+                + _step("a", "Go elsewhere", next_label="b")
+                + _step("b"),
+                2,
+            ),
+            {"report": "unchanged", "start": "unchanged", "check": "unchanged", "a": "changed", "b": "unchanged"},
+        ),
+        (
+            _versioned(
+                _step("start", next_label="check")
+                + _gate("check", "a", "b", next_label="x")
+                + _step("a")
+                + _step("b")
+                + _step("x", next_label="y")
+                + _step("y"),
+                2,
+            ),
+            _versioned(
+                _step("start", next_label="check")
+                + _gate("check", "a", "b", next_label="y")
+                + _step("a")
+                + _step("b")
+                + _step("x")
+                + _step("y", next_label="x"),
+                2,
+            ),
+            {"start": "unchanged", "check": "changed", "a": "changed", "b": "changed", "x": "changed", "y": "changed"},
+        ),
+        (
+            _versioned(_step("first", next_label="last") + _step("last"), 2),
+            _versioned(_step("first", next_label="gate") + _gate("gate", "last", None) + _step("last"), 2),
+            {"first": "changed", "gate": "added", "last": "unchanged"},
+        ),
+        (
+            _workflow(_step("first") + _step("second", extra="      model: {model_name: ''}\n")),
+            _workflow(_step("first") + _step("second")),
+            {"first": "unchanged", "second": "unchanged"},
+        ),
+        (
+            _workflow(_step("first") + _step("second", extra="      model: {model_name: ''}\n")),
+            _workflow(_step("first") + _step("second", extra="      model: {model_name: other-model}\n")),
+            {"first": "unchanged", "second": "changed"},
+        ),
+        (
+            _looped(_step("s") + _loop("loop", _step("x")) + _step("b") + _step("a")),
+            _looped(_step("s") + _loop("loop", _step("a") + _step("x")) + _step("b")),
+            {"s": "unchanged", "loop": "changed", "a": "changed", "x": "unchanged", "b": "changed"},
+        ),
+        (
+            _workflow(_step("a") + _step("b") + _step("end")).replace(
+                "workflow_definition:\n", "workflow_definition:\n  finally_block_label: end\n"
+            ),
+            _workflow(_step("end") + _step("a") + _step("b")).replace(
+                "workflow_definition:\n", "workflow_definition:\n  finally_block_label: end\n"
+            ),
+            {"end": "unchanged", "a": "unchanged", "b": "unchanged"},
+        ),
+        (
+            _looped(_step("s") + _loop("loop", _gate("check", "a", "b") + _step("a") + _step("b"))),
+            _looped(_step("s") + _loop("loop", _gate("check", "a", "b") + _step("b") + _step("a"))),
+            {"s": "unchanged", "loop": "unchanged", "check": "unchanged", "b": "unchanged", "a": "unchanged"},
+        ),
+        (
+            _looped(_step("s") + _loop("loop", _step("a") + _step("b") + _step("c"))),
+            _looped(_step("s") + _loop("loop", _step("a") + _step("c") + _step("b"))),
+            {"s": "unchanged", "loop": "changed", "a": "changed", "c": "changed", "b": "changed"},
+        ),
+        (
+            _workflow(
+                "    - block_type: http_request\n      label: call\n      method: POST\n      url: https://example.com\n"
+                "      body: {block_type: task, model: one}\n"
+            ),
+            _workflow(
+                "    - block_type: http_request\n      label: call\n      method: POST\n      url: https://example.com\n"
+                "      body: {block_type: task, model: two}\n"
+            ),
+            {"call": "changed"},
+        ),
+        (
+            _workflow(
+                _step("a", extra="      llm_key: SOME_KEY\n      model: {model_name: ''}\n")
+                + "    - block_type: not_a_block_type\n      label: z\n"
+            ),
+            _workflow(
+                _step("a", extra="      llm_key: SOME_KEY\n") + "    - block_type: not_a_block_type\n      label: z\n"
+            ),
+            {"a": "changed", "z": "unchanged"},
+        ),
+        (
+            _workflow(
+                _step("a", extra="      llm_key: SOME_KEY\n      model: null\n")
+                + "    - block_type: not_a_block_type\n      label: z\n"
+            ),
+            _workflow(
+                _step("a", extra="      llm_key: SOME_KEY\n") + "    - block_type: not_a_block_type\n      label: z\n"
+            ),
+            {"a": "unchanged", "z": "unchanged"},
+        ),
+        (
+            _workflow(
+                _step("a", extra="      model: {model_name: ''}\n")
+                + "    - block_type: not_a_block_type\n      label: z\n"
+            ),
+            _workflow(_step("a") + "    - block_type: not_a_block_type\n      label: z\n"),
+            {"a": "unchanged", "z": "unchanged"},
+        ),
+    ],
+    ids=[
+        "rewire",
+        "v1-move",
+        "v2-move-without-conditional",
+        "out-of-chain-order-field-edit",
+        "conditional-own-next",
+        "inserted-conditional-with-ending-branch",
+        "unnamed-model-is-no-model",
+        "named-model-change",
+        "move-into-loop",
+        "finally-block-moved-in-list",
+        "loop-children-reordered-same-edges",
+        "sequential-reorder-inside-loop",
+        "model-change-inside-payload-with-block-type",
+        "raw-fallback-unnamed-model-beside-llm-key",
+        "raw-fallback-null-model-beside-llm-key",
+        "raw-fallback-unnamed-model-without-llm-key",
+    ],
+)
+def test_projection_marks_blocks_whose_fields_or_run_successors_change(
+    persisted: str, staged: str, expected: dict[str, str]
+) -> None:
+    assert _changes(build_review_projection(persisted, staged, set())) == expected
 
 
 def test_projection_ignores_chain_rewiring_caused_by_insertion_and_deletion() -> None:

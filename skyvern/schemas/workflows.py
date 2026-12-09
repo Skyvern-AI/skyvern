@@ -60,6 +60,8 @@ from skyvern.schemas.emails import (
     GMAIL_IMMUTABLE_LABELS,
     GMAIL_ORGANIZE_FORBIDDEN_TARGETS,
     ORGANIZE_ACTIONS_WITH_LABEL,
+    ORGANIZE_MESSAGE_ID_REASON,
+    TRIGGER_EMAIL_NATIVE_ONLY_REASON,
     EmailBodyFormat,
     EmailOrganizeAction,
     EmailTransport,
@@ -2088,7 +2090,15 @@ class EmailInboxBlockYAML(BlockYAML):
     credential_id: str | None = Field(
         default=None, json_schema_extra=_connected_account_field(credential_source="native")
     )
-    message_id: str | None = None
+    message_id: str | None = Field(
+        default=None,
+        description="Read one email by ID. With a Gmail trigger, `{{ email.id }}` is the email that started the run.",
+    )
+    trigger_email: bool = Field(
+        default=False,
+        description="Change only the email that started this run. Use on organize steps when the workflow's Gmail "
+        "trigger uses the same account, and leave sender, subject and newer_than_days empty.",
+    )
     folder: str | None = None
     prompt: str | None = None
     sender: str | None = None
@@ -2116,11 +2126,20 @@ class EmailInboxBlockYAML(BlockYAML):
         if self.organize_action is None:
             if self.organize_label is not None:
                 raise ValueError("organize_label is only used with organize_action")
+            if self.trigger_email:
+                raise ValueError("trigger_email is only used with organize_action")
             return self
         if self.email_client != "gmail":
             raise ValueError("organize_action is only supported with gmail")
         if self.message_id:
-            raise ValueError("organize_action does not support message_id")
+            raise ValueError(ORGANIZE_MESSAGE_ID_REASON)
+        if self.trigger_email and self.credential_source != "native":
+            raise ValueError(TRIGGER_EMAIL_NATIVE_ONLY_REASON)
+        if self.trigger_email and (self.sender or self.subject or self.newer_than_days is not None):
+            raise ValueError(
+                "trigger_email changes only the email that started the run, so sender, subject and newer_than_days "
+                "must be empty"
+            )
         if (self.organize_action in ORGANIZE_ACTIONS_WITH_LABEL) != bool(
             self.organize_label and self.organize_label.strip()
         ):

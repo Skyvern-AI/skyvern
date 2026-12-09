@@ -152,7 +152,7 @@ describe("failedOnlyOnRefusedAccess", () => {
       [block("b1", "extract")],
       false,
     ],
-  ])("%s", (_, blocks, expected) => {
+  ] as [string, BlockState[], boolean][])("%s", (_, blocks, expected) => {
     expect(failedOnlyOnRefusedAccess(turn({ blocks }))).toBe(expected);
   });
 });

@@ -1107,6 +1107,7 @@ def block_yaml_to_block(
             connection_id=block_yaml.connection_id,
             credential_id=block_yaml.credential_id,
             message_id=block_yaml.message_id,
+            trigger_email=block_yaml.trigger_email,
             folder=block_yaml.folder,
             prompt=block_yaml.prompt,
             sender=block_yaml.sender,

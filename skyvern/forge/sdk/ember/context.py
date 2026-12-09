@@ -38,6 +38,7 @@ from skyvern.forge.sdk.ember.verification_evidence import WorkflowVerificationEv
 from skyvern.forge.sdk.workflow.block_notes import block_field_texts
 from skyvern.forge.sdk.workflow.code_block_steps import CREDENTIAL_FILL_TOOL_NAME
 from skyvern.forge.sdk.workflow.models.workflow import Workflow
+from skyvern.schemas.emails import GMAIL_TRIGGER_EMAIL_UNAVAILABLE_ERROR_CODE
 from skyvern.schemas.proxy_location import ProxyLocationInput
 from skyvern.utils.raw_secret_redaction import redact_raw_secrets_for_structured_prompt
 from skyvern.utils.strings import join_phrases
@@ -199,7 +200,7 @@ class NarrativeBlockAttempt(TypedDict):
 
 
 # A failed block carrying one of these was refused access to an account, so the review card says it could not test.
-ACCESS_REFUSAL_ERROR_CODES = frozenset({EMBER_TEST_RUN_UNSUPPORTED_CODE})
+ACCESS_REFUSAL_ERROR_CODES = frozenset({EMBER_TEST_RUN_UNSUPPORTED_CODE, GMAIL_TRIGGER_EMAIL_UNAVAILABLE_ERROR_CODE})
 
 
 # Only the platform's connected-account blocks write the refusal code (saved app actions run as integration_action);

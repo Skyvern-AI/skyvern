@@ -1574,6 +1574,7 @@ function convertToNode(
           includeBody: block.include_body ?? true,
           downloadAttachments: block.download_attachments ?? false,
           messageId: block.message_id ?? "",
+          triggerEmail: block.trigger_email ?? false,
           organizeAction: block.organize_action,
           organizeLabel: block.organize_label,
           parameterKeys: (block.parameters ?? []).map((p) => p.key),
@@ -4297,6 +4298,10 @@ function getWorkflowBlock(
           node.data.organizeAction !== undefined && {
             organize_action: node.data.organizeAction,
           }),
+        ...(node.data.triggerEmail &&
+          node.data.organizeAction != null &&
+          node.data.emailClient === "gmail" &&
+          node.data.credentialSource !== "nango" && { trigger_email: true }),
         ...(keepOrganize &&
           node.data.organizeLabel !== undefined && {
             organize_label: node.data.organizeLabel,
@@ -6100,6 +6105,7 @@ function convertBlocksToBlockYAML(
           include_body: block.include_body,
           download_attachments: block.download_attachments,
           message_id: block.message_id ?? null,
+          ...(block.trigger_email && { trigger_email: true }),
           ...(block.organize_action !== undefined && {
             organize_action: block.organize_action,
           }),

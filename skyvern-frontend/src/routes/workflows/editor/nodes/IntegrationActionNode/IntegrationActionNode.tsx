@@ -85,6 +85,7 @@ import {
 import {
   emailInboxCredentialUpdate,
   emailInboxNodeDefaultData,
+  TRIGGER_EMAIL_ID,
   type EmailInboxNodeData,
 } from "../EmailInboxNode/types";
 import { GoogleSheetsReadFields } from "../GoogleSheetsReadNode/GoogleSheetsReadEditor";
@@ -111,6 +112,8 @@ import {
   emailInboxDataFromAction,
   sendEmailDataFromAction,
   isEmailAction,
+  pointsAtTriggerEmail,
+  triggerEmailInputs,
 } from "./emailProviderBlocks";
 import {
   actionAcceptsAccount,
@@ -563,6 +566,7 @@ const GMAIL_INBOX_FIELDS: Record<string, string> = {
   includeBody: "include_body",
   downloadAttachments: "download_attachments",
   messageId: "message_id",
+  triggerEmail: "trigger_email",
 };
 
 function organizeAction(
@@ -589,7 +593,8 @@ function GmailInboxActionFields({
         label: data.label,
         editable: data.editable,
         credentialId: data.connectionId,
-        credentialSource: "native",
+        credentialSource:
+          knownAccountBackends().get(data.connectionId) ?? "native",
         folder: stringInput(data.inputs.folder, "INBOX"),
         prompt: stringInput(data.inputs.prompt),
         sender: stringInput(data.inputs.sender),
@@ -607,7 +612,8 @@ function GmailInboxActionFields({
             ? data.inputs.include_body
             : emailInboxNodeDefaultData.includeBody,
         downloadAttachments: data.inputs.download_attachments === true,
-        messageId: "",
+        messageId: stringInput(data.inputs.message_id),
+        triggerEmail: data.inputs.trigger_email === true,
         organizeAction: organizeAction(action.id),
         organizeLabel: stringInput(data.inputs.organize_label),
         parameterKeys: data.parameterKeys,
@@ -630,6 +636,11 @@ function GmailInboxActionFields({
             blockId={blockId}
             data={editorData}
             showMessageId={Boolean(data.storedAsEmailBlock)}
+            showTriggerEmail={Boolean(
+              action.inputs.properties?.[
+                isRead ? "message_id" : "trigger_email"
+              ],
+            )}
             update={updateFields}
           />
         </AccordionContent>
@@ -798,7 +809,9 @@ function StoredInboxAccount({
     update({
       connectionId: credentialId,
       parameterKeys: changes.parameterKeys,
-      ...(inbox.emailClient === "gmail" && credentialId !== inbox.credentialId
+      ...(inbox.emailClient === "gmail" &&
+      credentialId !== inbox.credentialId &&
+      data.inputs.message_id !== TRIGGER_EMAIL_ID
         ? { inputs: { ...data.inputs, message_id: "" } }
         : {}),
     });
@@ -947,20 +960,24 @@ function IntegrationActionEditor({ blockId }: { blockId: string }) {
                 actionKey={`${entry.id}.${data.actionId}`}
                 value={data.connectionId}
                 disabled={!data.editable}
-                onChange={(connectionId) =>
-                  update({
-                    connectionId,
-                    // A reply target is a message ID from the previous mailbox.
-                    ...(data.integrationId === "gmail" &&
+                onChange={(connectionId) => {
+                  const inputs = { ...data.inputs };
+                  // A reply target is a message ID from the previous mailbox.
+                  if (
+                    data.integrationId === "gmail" &&
                     data.connectionId &&
                     connectionId !== data.connectionId &&
-                    stringInput(data.inputs.reply_to_message_id)
-                      ? {
-                          inputs: { ...data.inputs, reply_to_message_id: "" },
-                        }
-                      : {}),
-                  })
-                }
+                    stringInput(inputs.reply_to_message_id)
+                  ) {
+                    inputs.reply_to_message_id = "";
+                  }
+                  // Reading by ID and the triggering email need Skyvern's own Google sign-in.
+                  if (knownAccountBackends().get(connectionId) === "nango") {
+                    delete inputs.message_id;
+                    delete inputs.trigger_email;
+                  }
+                  update({ connectionId, inputs });
+                }}
               />
             )}
           </RequiredWhenEmpty>
@@ -979,6 +996,14 @@ function IntegrationActionEditor({ blockId }: { blockId: string }) {
                 Object.prototype.hasOwnProperty.call(properties, key),
               ),
             );
+            if (next && pointsAtTriggerEmail(data.inputs)) {
+              Object.assign(inputs, triggerEmailInputs(next));
+              if (pointsAtTriggerEmail(inputs)) {
+                delete inputs.sender;
+                delete inputs.subject;
+                delete inputs.newer_than_days;
+              }
+            }
             update({
               actionId,
               inputs,

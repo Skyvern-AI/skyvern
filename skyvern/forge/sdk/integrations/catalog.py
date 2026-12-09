@@ -1345,6 +1345,7 @@ def integration_entries(
         if entry.id not in hidden_ids or entry.id in unavailable
     ]
     if gmail_native_organize_available:
+        trigger_email = block_inputs(EmailInboxBlockYAML, ("trigger_email",))["properties"]
         entries = [
             entry.model_copy(
                 update={
@@ -1357,9 +1358,12 @@ def integration_entries(
                                 "inputs": {
                                     **action.inputs,
                                     "properties": {
-                                        name: value
-                                        for name, value in action.inputs["properties"].items()
-                                        if name != "credential_source"
+                                        **{
+                                            name: value
+                                            for name, value in action.inputs["properties"].items()
+                                            if name != "credential_source"
+                                        },
+                                        **trigger_email,
                                     },
                                 },
                                 "credential_backends": ["native", "nango"],

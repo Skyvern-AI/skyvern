@@ -15350,6 +15350,11 @@
             ],
             "title": "Message Id"
           },
+          "trigger_email": {
+            "type": "boolean",
+            "title": "Trigger Email",
+            "default": false
+          },
           "folder": {
             "anyOf": [
               {
@@ -15616,7 +15621,14 @@
                 "type": "null"
               }
             ],
-            "title": "Message Id"
+            "title": "Message Id",
+            "description": "Read one email by ID. With a Gmail trigger, `{{ email.id }}` is the email that started the run."
+          },
+          "trigger_email": {
+            "type": "boolean",
+            "title": "Trigger Email",
+            "description": "Change only the email that started this run. Use on organize steps when the workflow's Gmail trigger uses the same account, and leave sender, subject and newer_than_days empty.",
+            "default": false
           },
           "folder": {
             "anyOf": [
