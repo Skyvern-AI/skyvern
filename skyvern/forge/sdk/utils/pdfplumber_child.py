@@ -2,6 +2,7 @@
 child's own bootstrap, because every call pays for them again in a fresh interpreter."""
 
 import io
+import math
 from typing import Any
 
 import pdfplumber
@@ -33,8 +34,15 @@ def page_count(file_path: str) -> int:
         return len(pdf.pages)
 
 
+def _page_resolution(page: Page, resolution: int, max_page_pixels: int | None) -> float:
+    area_square_inches = float(page.width) * float(page.height) / (72 * 72)
+    if max_page_pixels is None or area_square_inches <= 0:
+        return resolution
+    return min(resolution, math.sqrt(max_page_pixels / area_square_inches))
+
+
 def page_images(
-    file_path: str, max_pages: int | None, resolution: int, max_total_bytes: int
+    file_path: str, max_pages: int | None, resolution: int, max_total_bytes: int, max_page_pixels: int | None = None
 ) -> tuple[list[bytes], int]:
     """Return a PNG per rendered page and the page count, failing once the PNGs pass max_total_bytes in all."""
     images: list[bytes] = []
@@ -43,7 +51,7 @@ def page_images(
         total_pages = len(pdf.pages)
         pages_to_render = total_pages if max_pages is None else min(total_pages, max_pages)
         for page in pdf.pages[:pages_to_render]:
-            img = page.to_image(resolution=resolution)
+            img = page.to_image(resolution=_page_resolution(page, resolution, max_page_pixels))
             buf = io.BytesIO()
             img.original.save(buf, format="PNG")
             page.close()

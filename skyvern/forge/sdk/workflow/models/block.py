@@ -113,6 +113,7 @@ from skyvern.constants import (
     PDF_OCR_FALLBACK_RENDER_RESOLUTION,
     PDF_OCR_MAX_PAGE_IMAGE_BYTES,
     PDF_OCR_MAX_PAGE_IMAGE_EDGE_PX,
+    PDF_OCR_MAX_PAGE_IMAGE_PIXELS,
     PDF_OCR_PAGE_CONCURRENCY,
     PDF_OCR_RENDER_RESOLUTION,
     PDF_OCR_TOTAL_TIMEOUT_SECONDS,
@@ -16483,6 +16484,7 @@ class FileParserBlock(Block):
             max_pages=MAX_PDF_OCR_PAGES,
             resolution=resolution,
             timeout_seconds=budget_seconds,
+            max_page_pixels=PDF_OCR_MAX_PAGE_IMAGE_PIXELS,
         )
 
     async def _resolve_file_parser_handler(

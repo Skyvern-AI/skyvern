@@ -24,6 +24,7 @@ from skyvern.constants import (
     MAX_IMAGE_BLOCKS,
     MAX_TOTAL_DECODED_IMAGE_PIXELS,
     PDF_OCR_FALLBACK_RENDER_RESOLUTION,
+    PDF_OCR_MAX_PAGE_IMAGE_PIXELS,
     PDF_OCR_RENDER_RESOLUTION,
 )
 from skyvern.forge.sdk.utils.capped_subprocess import CappedSubprocessError
@@ -441,6 +442,7 @@ def _render_pdf_pages(file_path: Path, limits: ParserLimits) -> list[bytes]:
             timeout_seconds=limits.timeout_seconds,
             memory_limit_bytes=limits.pdf_memory_bytes,
             max_result_bytes=limits.pdf_result_bytes,
+            max_page_pixels=PDF_OCR_MAX_PAGE_IMAGE_PIXELS,
         )
     except CappedSubprocessError as exc:
         remaining = limits.timeout_seconds - (monotonic() - started_at)
@@ -460,6 +462,7 @@ def _render_pdf_pages(file_path: Path, limits: ParserLimits) -> list[bytes]:
         timeout_seconds=remaining,
         memory_limit_bytes=limits.pdf_memory_bytes,
         max_result_bytes=limits.pdf_result_bytes,
+        max_page_pixels=PDF_OCR_MAX_PAGE_IMAGE_PIXELS,
     )
 
 
