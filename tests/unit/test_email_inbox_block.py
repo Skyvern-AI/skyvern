@@ -15,7 +15,7 @@ from skyvern.forge.sdk.workflow.models.block import Block
 from skyvern.forge.sdk.workflow.models.email_inbox_block import EmailInboxBlock
 from skyvern.forge.sdk.workflow.models.parameter import OutputParameter
 from skyvern.forge.sdk.workflow.workflow_definition_converter import block_yaml_to_block
-from skyvern.schemas.emails import EmailAttachment, EmailMessage
+from skyvern.schemas.emails import TRIGGER_EMAIL_NATIVE_ONLY_REASON, EmailAttachment, EmailMessage
 from skyvern.schemas.workflows import BlockResult, BlockStatus, EmailInboxBlockYAML, WorkflowDefinitionYAML
 from skyvern.services import email
 
@@ -201,6 +201,13 @@ async def test_a_connected_gmail_id_in_credential_id_names_the_field_that_can_us
     assert not result.success
     assert "This run cannot use Connected Gmail" in (result.failure_reason or "")
     assert "Nothing was changed" in (result.failure_reason or "")
+    assert accessed == []
+
+    trigger_on_nango = await _execute_block_for_test(
+        _make_block(credential_source="nango", connection_id="ngc_test", organize_action="archive", trigger_email=True)
+    )
+    assert not trigger_on_nango.success
+    assert trigger_on_nango.failure_reason == TRIGGER_EMAIL_NATIVE_ONLY_REASON
     assert accessed == []
 
 
@@ -744,13 +751,18 @@ async def test_fetch_gmail_by_message_id(
     assert get_message.await_args.kwargs["params"] == {"format": format}
     list_messages.assert_not_awaited()
 
+    empty = await _execute_block_for_test(_make_block(message_id=" "))
+    assert empty.success is False and empty.error_codes == []
+
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("message_id", ["msg_1", " "])
 @pytest.mark.parametrize("overrides", [{"email_client": "outlook"}, {"credential_source": "nango"}])
-async def test_fetch_by_id_rejects_unsupported_connections(overrides: dict[str, str]) -> None:
-    result = await _execute_block_for_test(_make_block(message_id="msg_1", **overrides))
+async def test_fetch_by_id_rejects_unsupported_connections(overrides: dict[str, str], message_id: str) -> None:
+    result = await _execute_block_for_test(_make_block(message_id=message_id, **overrides))
     assert result.success is False
     assert result.failure_reason == "Fetching by message ID requires a native Gmail connection"
+    assert result.error_codes == []
 
 
 def test_fetch_id_yaml_conversion() -> None:

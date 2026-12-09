@@ -14,6 +14,7 @@ import yaml
 from skyvern.forge.sdk.ember.review_gate import build_review_projection, workflow_block_fingerprints
 from skyvern.forge.sdk.ember.tools.frontier import inputs_only_read_by_deleted_block
 from skyvern.forge.sdk.ember.tools.workflow_update import _code_block_safety_errors
+from skyvern.forge.sdk.ember.workflow_block_traversal import workflow_block_locations
 from skyvern.forge.sdk.ember.workflow_yaml import (
     BlockEditError,
     _normalize_ember_yaml,
@@ -25,6 +26,7 @@ from skyvern.forge.sdk.ember.workflow_yaml import (
     stored_workflow_yaml,
 )
 from skyvern.forge.sdk.workflow.authoring_yaml import workflow_to_authoring_yaml
+from skyvern.forge.sdk.workflow.models.block import ForLoopBlock
 
 _WORKFLOW = """title: Lookup
 workflow_definition:
@@ -550,6 +552,126 @@ code: |
 """
 
 
+_NEW_CONDITIONAL = """block_type: conditional
+label: check_row
+branch_conditions:
+  - criteria: {criteria_type: jinja2_template, expression: "{{ current_value.ok }}"}
+    next_block_label: partial_c
+  - is_default: true
+"""
+
+_ROUTED_LOOP_WORKFLOW = """title: Routed loops
+workflow_definition:
+  version: 2
+  parameters:
+    - key: rows
+      parameter_type: workflow
+      workflow_parameter_type: json
+      default_value: []
+  blocks:
+    - block_type: for_loop
+      label: outer_loop
+      loop_over_parameter_key: rows
+      next_block_label: routed_loop
+      loop_blocks:
+        - block_type: code
+          label: inner_a
+          code: a = 1
+          next_block_label: inner_loop
+        - block_type: for_loop
+          label: inner_loop
+          loop_over_parameter_key: rows
+          next_block_label: inner_b
+          loop_blocks:
+            - block_type: code
+              label: deep_a
+              code: d = 1
+              next_block_label: deep_b
+            - block_type: code
+              label: deep_b
+              code: d = 2
+        - block_type: code
+          label: inner_b
+          code: b = 1
+    - block_type: for_loop
+      label: routed_loop
+      loop_over_parameter_key: rows
+      next_block_label: partial_loop
+      loop_blocks:
+        - block_type: conditional
+          label: route
+          next_block_label: merged
+          branch_conditions:
+            - criteria: {criteria_type: jinja2_template, expression: "{{ current_value.active }}"}
+              next_block_label: branch_target
+            - criteria: {criteria_type: jinja2_template, expression: "{{ current_value.retry }}"}
+              next_block_label: branch_tail
+            - is_default: true
+              next_block_label: merged
+        - block_type: code
+          label: branch_target
+          code: t = 1
+          next_block_label: merged
+        - block_type: code
+          label: branch_tail
+          code: t = 2
+        - block_type: code
+          label: merged
+          code: m = 1
+    - block_type: for_loop
+      label: partial_loop
+      loop_over_parameter_key: rows
+      next_block_label: plain_loop
+      loop_blocks:
+        - block_type: code
+          label: partial_a
+          code: p = 1
+        - block_type: code
+          label: partial_b
+          code: p = 2
+          next_block_label: partial_c
+        - block_type: code
+          label: partial_c
+          code: p = 3
+    - block_type: for_loop
+      label: plain_loop
+      loop_over_parameter_key: rows
+      loop_blocks:
+        - block_type: code
+          label: plain_a
+          code: q = 1
+        - block_type: code
+          label: plain_b
+          code: q = 2
+"""
+
+
+_VERSION_1_LOOP_WORKFLOW = """title: Version 1 loop
+workflow_definition:
+  version: 1
+  parameters:
+    - key: rows
+      parameter_type: workflow
+      workflow_parameter_type: json
+      default_value: []
+  blocks:
+    - block_type: for_loop
+      label: outer_loop
+      loop_over_parameter_key: rows
+      loop_blocks:
+        - block_type: code
+          label: inner_a
+          code: a = 1
+          next_block_label: inner_b
+        - block_type: code
+          label: inner_b
+          code: b = 1
+    - block_type: code
+      label: after_loop
+      code: c = 1
+"""
+
+
 class TestAddBlock:
     def test_splices_after_the_named_block_and_relinks_the_chain(self) -> None:
         out = add_block_to_workflow(_WORKFLOW, "open_portal", _NEW_BLOCK)
@@ -580,14 +702,50 @@ class TestAddBlock:
 
     def test_an_unknown_after_label_names_what_exists(self) -> None:
         with pytest.raises(BlockEditError) as exc:
-            add_block_to_workflow(_WORKFLOW, "ghost", _NEW_BLOCK)
-        assert "open_portal" in str(exc.value) and "read_total" in str(exc.value)
+            add_block_to_workflow(_NESTED_WORKFLOW, "ghost", _NEW_BLOCK)
+        assert all(label in str(exc.value) for label in ("Records", "normalize_record", "notify_owner"))
 
-    def test_nested_after_label_remains_out_of_scope(self) -> None:
-        with pytest.raises(BlockEditError) as exc:
-            add_block_to_workflow(_NESTED_WORKFLOW, "normalize_record", _NEW_BLOCK)
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("no_saved_workflow")
+    @pytest.mark.parametrize(
+        ("workflow", "after_label", "new_block", "successor"),
+        [
+            (_ROUTED_LOOP_WORKFLOW, "inner_a", _NEW_BLOCK, "inner_loop"),
+            (_ROUTED_LOOP_WORKFLOW, "deep_a", _NEW_BLOCK, "deep_b"),
+            (_ROUTED_LOOP_WORKFLOW, "branch_target", _NEW_BLOCK, "merged"),
+            (_ROUTED_LOOP_WORKFLOW, "branch_tail", _NEW_BLOCK, "merged"),
+            (_ROUTED_LOOP_WORKFLOW, "partial_a", _NEW_BLOCK, "partial_b"),
+            (_ROUTED_LOOP_WORKFLOW, "plain_a", _NEW_BLOCK, "plain_b"),
+            (_ROUTED_LOOP_WORKFLOW, "partial_b", _NEW_CONDITIONAL, "partial_c"),
+            (_VERSION_1_LOOP_WORKFLOW, "inner_a", _NEW_BLOCK, "inner_b"),
+        ],
+    )
+    async def test_inserts_after_a_nested_block(
+        self, workflow: str, after_label: str, new_block: str, successor: str
+    ) -> None:
+        out = add_block_to_workflow(workflow, after_label, new_block)
 
-        assert "No top-level block" in str(exc.value)
+        saved = await _process_workflow_yaml("w", "wp", "o", out)
+        new_label = yaml.safe_load(new_block)["label"]
+        loops = [block for block in saved.workflow_definition.blocks if isinstance(block, ForLoopBlock)]
+        for loop in loops:
+            loop.validate_loop_blocks()
+        loops += [child for loop in loops for child in loop.loop_blocks if isinstance(child, ForLoopBlock)]
+        (loop,) = (loop for loop in loops if after_label in {child.label for child in loop.loop_blocks})
+        labels = [child.label for child in loop.loop_blocks]
+        assert labels.index(new_label) == labels.index(after_label) + 1
+        _, _, runs_next = loop._build_loop_graph(loop.loop_blocks)
+        assert (runs_next[after_label], runs_next[new_label]) == (new_label, successor)
+
+        parsed, before = yaml.safe_load(out), yaml.safe_load(workflow)
+        restored = {location.block["label"]: location for location in workflow_block_locations(parsed)}
+        del restored[new_label].owner[restored[new_label].index]
+        original_next = {location.block["label"]: location.block for location in workflow_block_locations(before)}
+        if "next_block_label" in original_next[after_label]:
+            restored[after_label].block["next_block_label"] = original_next[after_label]["next_block_label"]
+        else:
+            del restored[after_label].block["next_block_label"]
+        assert parsed == before
 
     def test_a_block_without_a_label_is_refused(self) -> None:
         with pytest.raises(BlockEditError):
