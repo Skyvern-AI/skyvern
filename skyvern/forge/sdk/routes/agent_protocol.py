@@ -32,7 +32,7 @@ from fastapi import (
 from fastapi import status as http_status
 from fastapi.responses import ORJSONResponse, StreamingResponse
 from opentelemetry import trace
-from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic import BaseModel, StringConstraints, TypeAdapter, ValidationError
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from starlette.types import Receive, Scope, Send
 
@@ -6366,6 +6366,7 @@ async def _get_workflow_runs_by_id(
     created_at_end: datetime | None = None,
     run_tags: Sequence[tuple[str | None, str | None]] | None = None,
     include_ember_runs: bool = False,
+    workflow_run_ids: Sequence[str] | None = None,
 ) -> list[WorkflowRun]:
     analytics.capture("skyvern-oss-agent-workflow-runs-get")
     if (
@@ -6395,6 +6396,7 @@ async def _get_workflow_runs_by_id(
                 run_tags=run_tags,
                 project_status_for_reads=True,
                 include_ember_runs=include_ember_runs,
+                workflow_run_ids=workflow_run_ids,
             )
         workflow_runs = await _redact_workflow_run_list(workflow_runs, organization_id)
         await _redact_browser_session_addresses(workflow_runs, organization_id)
@@ -6415,6 +6417,7 @@ async def _get_workflow_runs_by_id(
                 created_at_end=created_at_end,
                 tags=run_tags,
                 exclude_child_runs=exclude_child_runs,
+                workflow_run_ids=workflow_run_ids,
             ),
             page=page,
             page_size=page_size,
@@ -6581,6 +6584,9 @@ async def get_workflow_runs_by_id_legacy(
     ] = None,
     # The agent's Runs tab lists Ember's test runs; API callers keep the existing results.
     include_ember_runs: Annotated[bool, Query(include_in_schema=False)] = False,
+    workflow_run_ids: Annotated[
+        list[Annotated[str, StringConstraints(max_length=64)]] | None, Query(include_in_schema=False, max_length=100)
+    ] = None,
     current_org: Organization = Depends(org_auth_service.get_current_org),
 ) -> list[WorkflowRun]:
     """
@@ -6604,6 +6610,7 @@ async def get_workflow_runs_by_id_legacy(
         exclude_child_runs=False,
         run_tags=run_tags or None,
         include_ember_runs=include_ember_runs,
+        workflow_run_ids=workflow_run_ids,
     )
 
 
