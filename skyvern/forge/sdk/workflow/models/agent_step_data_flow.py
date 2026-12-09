@@ -59,7 +59,7 @@ class DataFlow:
     other: tuple[str, ...] = ()
     # It can send anywhere whatever its arguments say, so no per-argument approval can bound it.
     open: bool = False
-    # It reads one of the owner's connected accounts. Enforcing refuses only on steps that list such a tool.
+    # Reads one of the owner's connected accounts. _unclassified() checks catalog actions; block tools set it by hand.
     account: bool = False
 
 
@@ -200,7 +200,6 @@ TOOL_DATA_FLOW: dict[str, DataFlow] = {
 
 
 def lists_account_read(tools: Collection[str] | None) -> bool:
-    """Whether a step lists a tool that reads one of the owner's connected accounts."""
     return any(flow.account for name in tools or () if (flow := TOOL_DATA_FLOW.get(name)))
 
 
@@ -381,6 +380,12 @@ def block_reads(
     return dumps, reads
 
 
+def _unlabelled_integration_read(integration_id: str, action_id: str) -> bool:
+    # A saved-block-only action has no label, so one that does not change the account counts as a read.
+    found = entry_action(SKYVERN_INTEGRATIONS, integration_id, action_id)
+    return catalog_tool_name(integration_id, action_id) not in TOOL_DATA_FLOW and not (found and found[1].acts)
+
+
 def label_outputs(
     blocks: Sequence[Block],
     ran: Collection[str],
@@ -403,9 +408,7 @@ def label_outputs(
         if block.block_type == BlockType.INTEGRATION_ACTION:
             integration_id, action_id = str(arguments.get("integration_id")), str(arguments.get("action_id"))
             tool, arguments = catalog_tool_name(integration_id, action_id), arguments.get("inputs") or {}
-            # A saved-block-only action has no label, so one that does not change the account counts as a read.
-            found = entry_action(SKYVERN_INTEGRATIONS, integration_id, action_id)
-            unlabelled_read = tool not in TOOL_DATA_FLOW and not (found and found[1].acts)
+            unlabelled_read = _unlabelled_integration_read(integration_id, action_id)
         flow = TOOL_DATA_FLOW.get(tool or "")
         source = _private_source(tool, flow, arguments, signed_in=signed_in) if tool and flow else None
         if source or unlabelled_read:
@@ -442,6 +445,53 @@ def label_outputs(
     # block, such as a child block an earlier agent step ran, is never unlabelled.
     namespaces = () if private & ran or unsaved_outputs else OUTPUT_NAMESPACES
     return {*public, *(f"{label}_output" for label in public), *namespaces}, private_files
+
+
+def account_outputs(
+    blocks: Sequence[Block],
+    ran: Collection[str],
+    dumps: Mapping[str, dict[str, Any]],
+    reads: Mapping[str, Collection[str]],
+    aliases: Mapping[str, str] | None = None,
+) -> set[str]:
+    """The output names that hold data read from a connected account, by the block that read it or one fed by it."""
+    sources: set[str] = set()
+    for block in blocks:
+        arguments = dumps[block.label]
+        tool = _BLOCK_TOOLS.get(block.block_type)
+        if block.block_type == BlockType.INTEGRATION_ACTION:
+            integration_id, action_id = str(arguments.get("integration_id")), str(arguments.get("action_id"))
+            tool = catalog_tool_name(integration_id, action_id)
+            if _unlabelled_integration_read(integration_id, action_id):
+                sources.add(block.label)
+        if (
+            block.block_type == BlockType.POWERBI_QUERY
+            or (block.block_type == BlockType.AGENT_STEP and lists_account_read(arguments.get("tools")))
+            or ((flow := TOOL_DATA_FLOW.get(tool or "")) and flow.account)
+        ):
+            sources.add(block.label)
+    # A loop's output holds its children's per-iteration outputs.
+    while grown := {
+        label
+        for label, dump in dumps.items()
+        if label not in sources and any(child.get("label") in sources for child in dump.get("loop_blocks") or ())
+    }:
+        sources |= grown
+
+    def names() -> set[str]:
+        found = {
+            *sources,
+            *(f"{label}_output" for label in sources),
+            *(OUTPUT_NAMESPACES if sources & set(ran) else ()),
+        }
+        # A context parameter takes its source's value, so it holds the same account data under its own key.
+        while grown := {key for key, source in (aliases or {}).items() if key not in found and source in found}:
+            found |= grown
+        return found
+
+    while grown := {label for label, read in reads.items() if label not in sources and set(read) & names()}:
+        sources |= grown
+    return names()
 
 
 _RECIPIENT_FIELDS = ("recipient_domains", "recipient_addresses")
