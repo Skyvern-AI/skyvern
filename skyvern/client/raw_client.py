@@ -3210,6 +3210,7 @@ class RawSkyvern:
         browser_type: typing.Optional[PersistentBrowserType] = OMIT,
         browser_profile_id: typing.Optional[str] = OMIT,
         generate_browser_profile: typing.Optional[bool] = OMIT,
+        enable_external_downloads: typing.Optional[bool] = OMIT,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> HttpResponse[BrowserSessionResponse]:
         """
@@ -3275,6 +3276,9 @@ class RawSkyvern:
         generate_browser_profile : typing.Optional[bool]
             When true, the session's browser profile (cookies, localStorage, etc.) is saved to storage when the session ends so it can be turned into a reusable browser profile. Defaults to false to avoid storing profiles for sessions that never need them. Sessions started with a browser_profile_id always persist their profile regardless of this flag.
 
+        enable_external_downloads : typing.Optional[bool]
+            Enable explicit file retrieval for a standalone Anchor session. Defaults to false.
+
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
 
@@ -3297,6 +3301,7 @@ class RawSkyvern:
                 "browser_type": browser_type,
                 "browser_profile_id": browser_profile_id,
                 "generate_browser_profile": generate_browser_profile,
+                "enable_external_downloads": enable_external_downloads,
             },
             headers={
                 "content-type": "application/json",
@@ -8947,6 +8952,7 @@ class AsyncRawSkyvern:
         browser_type: typing.Optional[PersistentBrowserType] = OMIT,
         browser_profile_id: typing.Optional[str] = OMIT,
         generate_browser_profile: typing.Optional[bool] = OMIT,
+        enable_external_downloads: typing.Optional[bool] = OMIT,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> AsyncHttpResponse[BrowserSessionResponse]:
         """
@@ -9012,6 +9018,9 @@ class AsyncRawSkyvern:
         generate_browser_profile : typing.Optional[bool]
             When true, the session's browser profile (cookies, localStorage, etc.) is saved to storage when the session ends so it can be turned into a reusable browser profile. Defaults to false to avoid storing profiles for sessions that never need them. Sessions started with a browser_profile_id always persist their profile regardless of this flag.
 
+        enable_external_downloads : typing.Optional[bool]
+            Enable explicit file retrieval for a standalone Anchor session. Defaults to false.
+
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
 
@@ -9034,6 +9043,7 @@ class AsyncRawSkyvern:
                 "browser_type": browser_type,
                 "browser_profile_id": browser_profile_id,
                 "generate_browser_profile": generate_browser_profile,
+                "enable_external_downloads": enable_external_downloads,
             },
             headers={
                 "content-type": "application/json",

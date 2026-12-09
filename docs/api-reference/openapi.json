@@ -3396,6 +3396,7 @@
               "schema": {
                 "$ref": "#/components/schemas/CreateBrowserSessionRequest",
                 "default": {
+                  "enable_external_downloads": false,
                   "timeout": 60,
                   "generate_browser_profile": false,
                   "needs_live_view": false
@@ -13371,6 +13372,12 @@
       },
       "CreateBrowserSessionRequest": {
         "properties": {
+          "enable_external_downloads": {
+            "type": "boolean",
+            "title": "Enable External Downloads",
+            "description": "Enable explicit file retrieval for a standalone Anchor session. The session cannot be adopted by a run.",
+            "default": false
+          },
           "url": {
             "anyOf": [
               {

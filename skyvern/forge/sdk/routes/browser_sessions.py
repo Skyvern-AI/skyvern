@@ -4,6 +4,7 @@ import binascii
 import json
 from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
+from typing import TypedDict
 from urllib.parse import urlparse
 
 import structlog
@@ -88,6 +89,11 @@ from skyvern.webeye.external_cdp_sessions import (
 from skyvern.webeye.schemas import BrowserSessionResponse
 
 LOG = structlog.get_logger(__name__)
+
+
+class _ExternalDownloadOptions(TypedDict, total=False):
+    enable_external_downloads: bool
+
 
 MAX_OPEN_EXTERNAL_BROWSER_SESSIONS = 5
 MAX_EXTERNAL_REGISTRATION_ATTEMPTS_PER_MINUTE = 10
@@ -375,6 +381,9 @@ async def create_browser_session(
         organization_id=current_org.organization_id,
         feature_names={STANDALONE_BROWSER_SESSION_FEATURE_NAME},
     )
+    external_download_options: _ExternalDownloadOptions = (
+        {"enable_external_downloads": True} if browser_session_request.enable_external_downloads else {}
+    )
     async with app.AGENT_FUNCTION.browser_session_create_admission(organization_id=current_org.organization_id):
         browser_session = await app.PERSISTENT_SESSIONS_MANAGER.create_session(
             organization_id=current_org.organization_id,
@@ -389,6 +398,7 @@ async def create_browser_session(
             needs_live_view=browser_session_request.needs_live_view,
             created_by=user_id if user_id is not None else API_BROWSER_SESSION_CREATED_BY,
             session_kind=BrowserSessionKind.api,
+            **external_download_options,
             browser_settings=browser_session_request.browser_settings,
             bot_protection=browser_session_request.bot_protection,
         )

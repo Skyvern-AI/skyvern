@@ -242,6 +242,7 @@ class PersistentSessionsManager(Protocol):
         created_for_workflow_permanent_id: str | None = None,
         bot_protection: BotProtection | None = None,
         workflow_permanent_id: str | None = None,
+        enable_external_downloads: bool = False,
     ) -> PersistentBrowserSession:
         """Create a new browser session.
 

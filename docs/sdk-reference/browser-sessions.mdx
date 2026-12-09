@@ -31,6 +31,7 @@ await skyvern.create_browser_session(
     browser_type: PersistentBrowserType | None = ...,
     browser_profile_id: str | None = ...,
     generate_browser_profile: bool | None = ...,
+    enable_external_downloads: bool | None = ...,
 ) -> BrowserSessionResponse
 ```
 
@@ -87,6 +88,12 @@ Sent only when you pass it
 When true, the session's browser profile (cookies, localStorage, etc.) is saved to storage when the session ends so it can be turned into a reusable browser profile. Defaults to false to avoid storing profiles for sessions that never need them. Sessions started with a browser_profile_id always persist their profile regardless of this flag.
 
 Sent only when you pass it
+</ParamField>
+
+<ParamField path={"enable_external_downloads"} type={"bool | None"}>
+Enable explicit file retrieval for a standalone Anchor session. Defaults to false.
+
+Sent only when you pass it · Python only
 </ParamField>
 
 **Returns** `BrowserSessionResponse` · TypeScript `Promise<BrowserSessionResponse>`

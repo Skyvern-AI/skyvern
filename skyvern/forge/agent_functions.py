@@ -1553,7 +1553,12 @@ class AgentFunction:
         return True
 
     async def browser_session_ids_authorized_for_connect(
-        self, principal: RequestPrincipal | None, organization_id: str, browser_session_ids: set[str]
+        self,
+        principal: RequestPrincipal | None,
+        organization_id: str,
+        browser_session_ids: set[str],
+        *,
+        propagate_lookup_errors: bool = False,
     ) -> set[str]:
         """Return sessions whose client address may include a connect token; OSS has no RBAC enforcement."""
         return browser_session_ids
