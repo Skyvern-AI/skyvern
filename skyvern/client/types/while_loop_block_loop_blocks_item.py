@@ -501,6 +501,9 @@ class WhileLoopBlockLoopBlocksItem_HttpRequest(UniversalBaseModel):
     download_filename: typing.Optional[str] = None
     save_response_as_file: typing.Optional[bool] = None
     secret_response_paths: typing.Optional[typing.List[str]] = None
+    max_retries: typing.Optional[int] = None
+    retry_delay_seconds: typing.Optional[int] = None
+    retry_non_idempotent: typing.Optional[bool] = None
     parameters: typing.Optional[typing.List[HttpRequestBlockParametersItem]] = None
 
     if IS_PYDANTIC_V2:

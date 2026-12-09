@@ -2001,6 +2001,26 @@ class HttpRequestBlockYAML(BlockYAML):
     download_filename: str | None = None
     save_response_as_file: bool = False
     secret_response_paths: list[str] | None = None
+    max_retries: int = Field(
+        default=0,
+        ge=0,
+        le=10,
+        description="How many times to send the request again before the block fails. Failures to connect and 429 "
+        "answers retry for every method. Timeouts and 5xx answers retry only for GET, HEAD, OPTIONS, PUT and DELETE, "
+        "unless retry_non_idempotent is on. Other 4xx answers never retry.",
+    )
+    retry_delay_seconds: int = Field(
+        default=5,
+        ge=0,
+        le=300,
+        description="Seconds to wait between tries. A 429 or 503 answer's Retry-After header can lengthen the wait. "
+        "If it asks for more than 300 seconds, the block fails instead of retrying early.",
+    )
+    retry_non_idempotent: bool = Field(
+        default=False,
+        description="Also retry POST and PATCH requests after a timeout or 5xx answer. The server may already have "
+        "acted on the first request, so turn this on only when sending it twice is safe.",
+    )
 
     # Parameter keys for templating
     parameter_keys: list[str] | None = None

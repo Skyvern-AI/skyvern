@@ -141,6 +141,9 @@ TOOL_DATA_FLOW: dict[str, DataFlow] = {
             "follow_redirects",
             "download_filename",
             "save_response_as_file",
+            "max_retries",
+            "retry_delay_seconds",
+            "retry_non_idempotent",
         ),
     ),
     "human_interaction": DataFlow(

@@ -1486,6 +1486,9 @@ function convertToNode(
           downloadFilename: block.download_filename ?? "",
           saveResponseAsFile: block.save_response_as_file ?? false,
           secretResponsePaths: block.secret_response_paths ?? [],
+          maxRetries: block.max_retries ?? 0,
+          retryDelaySeconds: block.retry_delay_seconds ?? 5,
+          retryNonIdempotent: block.retry_non_idempotent ?? false,
         },
       };
     }
@@ -4217,6 +4220,9 @@ function getWorkflowBlock(
         secret_response_paths: serializeSecretResponsePaths(
           node.data.secretResponsePaths ?? [],
         ),
+        max_retries: node.data.maxRetries ?? 0,
+        retry_delay_seconds: node.data.retryDelaySeconds ?? 5,
+        retry_non_idempotent: node.data.retryNonIdempotent ?? false,
       };
     }
     case "printPage": {
@@ -6036,6 +6042,9 @@ function convertBlocksToBlockYAML(
           secret_response_paths: serializeSecretResponsePaths(
             block.secret_response_paths ?? [],
           ),
+          max_retries: block.max_retries,
+          retry_delay_seconds: block.retry_delay_seconds,
+          retry_non_idempotent: block.retry_non_idempotent,
         };
         return blockYaml;
       }

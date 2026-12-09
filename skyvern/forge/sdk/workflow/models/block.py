@@ -38,7 +38,7 @@ from dataclasses import asdict, dataclass, replace
 from datetime import UTC, date, datetime, time
 from email.message import EmailMessage
 from email.policy import SMTP as SMTP_EMAIL_POLICY
-from email.utils import getaddresses
+from email.utils import getaddresses, parsedate_to_datetime
 from enum import StrEnum
 from functools import partial
 from pathlib import Path, PurePosixPath
@@ -19507,6 +19507,77 @@ def _is_remote_file_url(value: object) -> bool:
     return isinstance(value, str) and value.startswith(("http://", "https://", "www."))
 
 
+HTTP_RETRY_MAX_WAIT_SECONDS = 300
+# RFC 9110 9.2.2: sending one of these again has the same effect on the server as sending it once.
+_IDEMPOTENT_HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "PUT", "DELETE"})
+
+
+def _is_idempotent_http_method(method: str) -> bool:
+    return method.upper() in _IDEMPOTENT_HTTP_METHODS
+
+
+def _is_retryable_http_status(status_code: int, *, may_repeat_side_effects: bool) -> bool:
+    # A 429 means the server refused the request without acting on it, so it is safe for any method.
+    if status_code == 429:
+        return True
+    return may_repeat_side_effects and 500 <= status_code < 600
+
+
+def _is_retryable_http_error(error: BaseException, *, may_repeat_side_effects: bool) -> bool:
+    if isinstance(error, aiohttp.ClientResponseError):
+        return _is_retryable_http_status(error.status, may_repeat_side_effects=may_repeat_side_effects)
+    # A bad certificate or TLS handshake fails the same way on every try.
+    if isinstance(error, (aiohttp.ClientSSLError, aiohttp.ClientConnectorCertificateError, ssl.SSLError)):
+        return False
+    # The request never reached the server, so no method can have had an effect.
+    if isinstance(error, (aiohttp.ClientConnectorError, httpx.ConnectError, httpx.ConnectTimeout)):
+        return True
+    if not may_repeat_side_effects:
+        return False
+    if isinstance(error, (asyncio.TimeoutError, aiohttp.ClientConnectionError, httpx.TransportError)):
+        return True
+    # The controlled egress relay reports an unreachable or timed-out target as its own 502/503/504.
+    return isinstance(error, httpx.HTTPStatusError) and error.response.status_code in (502, 503, 504)
+
+
+def _retry_after_seconds(headers: Mapping[str, str] | None) -> float | None:
+    if not headers:
+        return None
+    value = next((v for k, v in headers.items() if k.lower() == "retry-after"), None)
+    if value is None:
+        return None
+    value = value.strip()
+    if value.isascii() and value.isdigit():
+        return float(value)
+    try:
+        retry_at = parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    if retry_at.tzinfo is None:
+        retry_at = retry_at.replace(tzinfo=UTC)
+    return max(0.0, (retry_at - datetime.now(UTC)).total_seconds())
+
+
+def _http_retry_wait_seconds(
+    retry_delay_seconds: int, status_code: int | None, headers: Mapping[str, str] | None
+) -> float | None:
+    """None when the server asks for a longer wait than the block allows, so a retry would come too early."""
+    if status_code not in (429, 503):
+        return retry_delay_seconds
+    retry_after = _retry_after_seconds(headers)
+    if retry_after is None:
+        return retry_delay_seconds
+    if retry_after > HTTP_RETRY_MAX_WAIT_SECONDS:
+        LOG.info(
+            "Skipping HTTP retry, Retry-After is longer than the block allows",
+            status_code=status_code,
+            retry_after_seconds=retry_after,
+            max_wait_seconds=HTTP_RETRY_MAX_WAIT_SECONDS,
+        )
+        return None
+    return max(float(retry_delay_seconds), retry_after)
+
+
 def _iter_template_strings(value: object) -> Iterator[str]:
     if isinstance(value, str):
         yield value
@@ -19537,6 +19608,9 @@ class HttpRequestBlock(Block):
     download_filename: str | None = None
     save_response_as_file: bool = False
     secret_response_paths: list[str] | None = None
+    max_retries: int = Field(default=0, ge=0, le=10)
+    retry_delay_seconds: int = Field(default=5, ge=0, le=HTTP_RETRY_MAX_WAIT_SECONDS)
+    retry_non_idempotent: bool = False
 
     # Parameters for templating
     parameters: list[PARAMETER_TYPE] = []
@@ -19783,6 +19857,29 @@ class HttpRequestBlock(Block):
             return None
         return next((name for name, file in files.items() if file.checksum == checksum), None)
 
+    def _retry_may_repeat_side_effects(self) -> bool:
+        return self.retry_non_idempotent or _is_idempotent_http_method(self.method)
+
+    async def _wait_before_http_retry(
+        self,
+        workflow_run_context: WorkflowRunContext,
+        workflow_run_id: str,
+        attempt: int,
+        retry_reason: str,
+        wait_seconds: float,
+    ) -> None:
+        LOG.info(
+            "Retrying HTTP request",
+            attempt=attempt,
+            max_retries=self.max_retries,
+            retry_reason=retry_reason,
+            wait_seconds=wait_seconds,
+            url=workflow_run_context.mask_secrets_in_data(self.url),
+            method=self.method,
+            workflow_run_id=workflow_run_id,
+        )
+        await asyncio.sleep(wait_seconds)
+
     async def _execute_file_download(
         self,
         workflow_run_context: WorkflowRunContext,
@@ -19800,18 +19897,39 @@ class HttpRequestBlock(Block):
                 organization_id=organization_id,
             )
 
+        attempt = 0
         try:
             max_size_mb = settings.MAX_HTTP_DOWNLOAD_FILE_SIZE // (1024 * 1024)
             output_dir = get_download_dir(workflow_run_id)
-            file_path = await download_file(
-                self.url,
-                max_size_mb=max_size_mb,
-                headers=self.headers,
-                output_dir=output_dir,
-                filename=self.download_filename,
-                organization_id=organization_id,
-                authorize_redirect=self._authorize_redirect if self._confined_references else None,
-            )
+            while True:
+                attempt += 1
+                try:
+                    file_path = await download_file(
+                        self.url,
+                        max_size_mb=max_size_mb,
+                        headers=self.headers,
+                        output_dir=output_dir,
+                        filename=self.download_filename,
+                        organization_id=organization_id,
+                        authorize_redirect=self._authorize_redirect if self._confined_references else None,
+                    )
+                    break
+                except Exception as e:
+                    # A download is always a GET, so every retryable failure is safe to send again.
+                    if attempt > self.max_retries or not _is_retryable_http_error(e, may_repeat_side_effects=True):
+                        raise
+                    if isinstance(e, aiohttp.ClientResponseError):
+                        retry_reason = f"HTTP {e.status}"
+                        wait = _http_retry_wait_seconds(self.retry_delay_seconds, e.status, e.headers)
+                        if wait is None:
+                            raise
+                        wait_seconds = wait
+                    else:
+                        retry_reason = type(e).__name__
+                        wait_seconds = float(self.retry_delay_seconds)
+                    await self._wait_before_http_retry(
+                        workflow_run_context, workflow_run_id, attempt, retry_reason, wait_seconds
+                    )
             file_name = os.path.basename(file_path)
             await register_workflow_downloads(
                 organization_id=organization_id,
@@ -19821,11 +19939,13 @@ class HttpRequestBlock(Block):
                 files={file_name: file_path},
             )
 
-            response_data = {
+            response_data: dict[str, Any] = {
                 "file_path": file_path,
                 "file_name": file_name,
                 "file_size": os.path.getsize(file_path),
             }
+            if self.max_retries:
+                response_data["attempts"] = attempt
             if run_file := await self._run_file_named_for(workflow_run_context, file_path):
                 response_data["run_file"] = run_file
             elif organization_id:
@@ -19843,11 +19963,14 @@ class HttpRequestBlock(Block):
             )
 
         except aiohttp.ClientResponseError as e:
-            error_data = {"error": f"HTTP {e.status}", "error_type": "http_error"}
+            error_data: dict[str, Any] = {"error": f"HTTP {e.status}", "error_type": "http_error"}
+            if self.max_retries:
+                error_data["attempts"] = attempt
+            tries_note = f" (after {attempt} tries)" if attempt > 1 else ""
             await self.record_output_parameter_value(workflow_run_context, workflow_run_id, error_data)
             return await self.build_block_result(
                 success=False,
-                failure_reason=f"HTTP {e.status}",
+                failure_reason=f"HTTP {e.status}{tries_note}",
                 output_parameter_value=error_data,
                 status=BlockStatus.failed,
                 workflow_run_block_id=workflow_run_block_id,
@@ -19868,6 +19991,9 @@ class HttpRequestBlock(Block):
         except Exception as e:
             masked_error = str(workflow_run_context.mask_secrets_in_data(str(e)))
             error_data = {"error": masked_error, "error_type": "unknown"}
+            if self.max_retries:
+                error_data["attempts"] = attempt
+            tries_note = f" (after {attempt} tries)" if attempt > 1 else ""
             LOG.warning(
                 "File download failed",
                 error=masked_error,
@@ -19877,7 +20003,7 @@ class HttpRequestBlock(Block):
             await self.record_output_parameter_value(workflow_run_context, workflow_run_id, error_data)
             return await self.build_block_result(
                 success=False,
-                failure_reason=f"File download failed: {masked_error}",
+                failure_reason=f"File download failed{tries_note}: {masked_error}",
                 output_parameter_value=error_data,
                 status=BlockStatus.failed,
                 workflow_run_block_id=workflow_run_block_id,
@@ -20103,6 +20229,7 @@ class HttpRequestBlock(Block):
                 organization_id=organization_id,
             )
 
+        attempt = 0
         try:
             request_content_type = self._normalized_media_type(
                 workflow_run_context.mask_secrets_in_data(
@@ -20117,20 +20244,57 @@ class HttpRequestBlock(Block):
                 request_content_type=request_content_type,
                 request_body_size_bytes=self._payload_size_bytes(self.body),
                 files_count=len(self.files or {}),
+                max_retries=self.max_retries,
             )
 
-            status_code, response_headers, response_body = await aiohttp_request(
-                method=self.method,
-                url=self.url,
-                organization_id=organization_id,
-                headers=self.headers,
-                data=self.body,
-                files=self.files,
-                timeout=self.timeout,
-                follow_redirects=self.follow_redirects,
-                authorize_redirect=self._authorize_redirect if self._confined_references else None,
-                use_controlled_egress=True,
-            )
+            may_repeat_side_effects = self._retry_may_repeat_side_effects()
+            while True:
+                attempt += 1
+                redirected = False
+
+                def authorize_hop(next_url: str) -> bool:
+                    nonlocal redirected
+                    redirected = True
+                    return self._authorize_redirect(next_url) if self._confined_references else True
+
+                try:
+                    status_code, response_headers, response_body = await aiohttp_request(
+                        method=self.method,
+                        url=self.url,
+                        organization_id=organization_id,
+                        headers=self.headers,
+                        data=self.body,
+                        files=self.files,
+                        timeout=self.timeout,
+                        follow_redirects=self.follow_redirects,
+                        authorize_redirect=authorize_hop,
+                        use_controlled_egress=True,
+                    )
+                except Exception as e:
+                    # A failure after a redirect means the first hop was answered, so a POST may have acted.
+                    if (
+                        attempt > self.max_retries
+                        or (redirected and not may_repeat_side_effects)
+                        or not _is_retryable_http_error(e, may_repeat_side_effects=may_repeat_side_effects)
+                    ):
+                        raise
+                    retry_reason = type(e).__name__
+                    wait_seconds = float(self.retry_delay_seconds)
+                else:
+                    if (
+                        attempt > self.max_retries
+                        or (redirected and not may_repeat_side_effects)
+                        or not _is_retryable_http_status(status_code, may_repeat_side_effects=may_repeat_side_effects)
+                    ):
+                        break
+                    retry_reason = f"HTTP {status_code}"
+                    wait = _http_retry_wait_seconds(self.retry_delay_seconds, status_code, response_headers)
+                    if wait is None:
+                        break
+                    wait_seconds = wait
+                await self._wait_before_http_retry(
+                    workflow_run_context, workflow_run_id, attempt, retry_reason, wait_seconds
+                )
 
             success = 200 <= status_code < 300
             failure_reason = None
@@ -20161,6 +20325,8 @@ class HttpRequestBlock(Block):
                 "body": response_body,
                 "url": self.url,
             }
+            if self.max_retries:
+                response_data["attempts"] = attempt
 
             if invalid_secret_response_paths:
                 response_data["response_body"] = SECRET_RESPONSE_BODY_REDACTED
@@ -20183,10 +20349,12 @@ class HttpRequestBlock(Block):
                 request_body_size_bytes=self._payload_size_bytes(self.body),
                 response_body_size_bytes=self._payload_size_bytes(response_body),
                 files_count=len(self.files or {}),
+                attempts=attempt,
             )
 
             if failure_reason is None and not success:
-                failure_reason = f"HTTP {status_code}: {response_data.get('response_body', '')}"
+                tries_note = f" (after {attempt} tries)" if attempt > 1 else ""
+                failure_reason = f"HTTP {status_code}{tries_note}: {response_data.get('response_body', '')}"
 
             await self.record_output_parameter_value(workflow_run_context, workflow_run_id, response_data)
 
@@ -20200,11 +20368,14 @@ class HttpRequestBlock(Block):
             )
 
         except asyncio.TimeoutError:
-            error_data = {"error": "Request timed out", "error_type": "timeout"}
+            error_data: dict[str, Any] = {"error": "Request timed out", "error_type": "timeout"}
+            tries_note = f" (after {attempt} tries)" if attempt > 1 else ""
+            if self.max_retries:
+                error_data["attempts"] = attempt
             await self.record_output_parameter_value(workflow_run_context, workflow_run_id, error_data)
             return await self.build_block_result(
                 success=False,
-                failure_reason=f"Request timed out after {self.timeout} seconds",
+                failure_reason=f"Request timed out after {self.timeout} seconds{tries_note}",
                 output_parameter_value=error_data,
                 status=BlockStatus.timed_out,
                 workflow_run_block_id=workflow_run_block_id,
@@ -20213,17 +20384,21 @@ class HttpRequestBlock(Block):
         except Exception as e:
             masked_error = str(workflow_run_context.mask_secrets_in_data(str(e)))
             error_data = {"error": masked_error, "error_type": "unknown"}
+            tries_note = f" (after {attempt} tries)" if attempt > 1 else ""
+            if self.max_retries and attempt:
+                error_data["attempts"] = attempt
             LOG.warning(
                 "HTTP request failed with unexpected error",
                 error=masked_error,
                 url=workflow_run_context.mask_secrets_in_data(self.url),
                 method=self.method,
                 workflow_run_id=workflow_run_id,
+                attempts=attempt,
             )
             await self.record_output_parameter_value(workflow_run_context, workflow_run_id, error_data)
             return await self.build_block_result(
                 success=False,
-                failure_reason=f"HTTP request failed: {masked_error}",
+                failure_reason=f"HTTP request failed{tries_note}: {masked_error}",
                 output_parameter_value=error_data,
                 status=BlockStatus.failed,
                 workflow_run_block_id=workflow_run_block_id,
