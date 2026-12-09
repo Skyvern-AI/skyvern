@@ -21,9 +21,6 @@ from skyvern.forge import app
 from skyvern.forge.agent_functions import AgentFunction
 from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType
 from skyvern.forge.sdk.encrypt.base import DEFAULT_ENCRYPT_METHOD, EncryptMethod
-from skyvern.forge.sdk.experimentation import drive_shared_drive_search
-from skyvern.forge.sdk.experimentation.drive_shared_drive_search import DRIVE_SHARED_DRIVE_SEARCH_FLAG
-from skyvern.forge.sdk.experimentation.sheets_save_as_sheet import SHEETS_SAVE_AS_SHEET_FLAG
 from skyvern.forge.sdk.routes import google_oauth as google_oauth_routes
 from skyvern.forge.sdk.schemas.google_oauth import (
     CreateGoogleOAuthAuthorizeRequest,
@@ -712,17 +709,14 @@ async def test_google_drive_download_removes_partial_file_when_stream_exceeds_li
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("file_name", "save_as_sheet", "organization_id", "resumable", "expected_name", "converts"),
+    ("file_name", "save_as_sheet", "resumable", "expected_name", "converts"),
     [
-        ("report.txt", False, "o_flag_off", False, "report.txt", False),
-        ("report.csv", True, "o_flag_on", False, "report", True),
-        ("report.xlsx", True, "o_flag_on", False, "report", True),
-        ("report.xlsx", True, "o_flag_on", True, "report", True),
-        ("report.pdf", True, "o_flag_on", False, "report.pdf", False),
-        ("report.csv", False, "o_flag_on", False, "report.csv", False),
-        ("report.csv", False, "o_flag_off", False, "report.csv", False),
-        ("report.csv", True, "o_flag_off", False, None, False),
-        ("report.pdf", True, "o_flag_off", False, None, False),
+        ("report.txt", False, False, "report.txt", False),
+        ("report.csv", True, False, "report", True),
+        ("report.xlsx", True, False, "report", True),
+        ("report.xlsx", True, True, "report", True),
+        ("report.pdf", True, False, "report.pdf", False),
+        ("report.csv", False, False, "report.csv", False),
     ],
 )
 async def test_file_upload_block_uploads_to_drive(
@@ -730,9 +724,8 @@ async def test_file_upload_block_uploads_to_drive(
     tmp_path,
     file_name: str,
     save_as_sheet: bool,
-    organization_id: str,
     resumable: bool,
-    expected_name: str | None,
+    expected_name: str,
     converts: bool,
 ) -> None:
     download_dir = tmp_path / "downloads"
@@ -757,13 +750,6 @@ async def test_file_upload_block_uploads_to_drive(
             json={"id": "file_123", "webViewLink": "https://drive.google.com/file/d/file_123/view"},
         )
 
-    async def flag_for_one_org(feature_name: str, distinct_id: str, properties: dict | None = None) -> bool:
-        return (
-            feature_name == SHEETS_SAVE_AS_SHEET_FLAG
-            and distinct_id == "o_flag_on"
-            and properties == {"organization_id": distinct_id}
-        )
-
     async def build_block_result(self: FileUploadBlock, **kwargs: Any) -> SimpleNamespace:
         return SimpleNamespace(**kwargs)
 
@@ -772,7 +758,6 @@ async def test_file_upload_block_uploads_to_drive(
         monkeypatch.setattr(google_drive_service, "DRIVE_MULTIPART_FILE_MAX_BYTES", 4)
         # A host without /etc/mime.types: Python's built-in table has no .xlsx entry.
         monkeypatch.setattr(google_drive_service, "guess_type", mimetypes.MimeTypes(filenames=()).guess_type)
-    monkeypatch.setattr(app.EXPERIMENTATION_PROVIDER, "is_feature_enabled_cached", flag_for_one_org)
     monkeypatch.setattr(
         app.AGENT_FUNCTION, "upload_file_to_customer_storage", AgentFunction().upload_file_to_customer_storage
     )
@@ -784,7 +769,7 @@ async def test_file_upload_block_uploads_to_drive(
         FileUploadBlock,
         "get_workflow_run_context",
         lambda self, _run_id: MagicMock(
-            organization_id=organization_id, get_original_secret_value_or_none=MagicMock(return_value=None)
+            organization_id="o_1", get_original_secret_value_or_none=MagicMock(return_value=None)
         ),
     )
     monkeypatch.setattr(FileUploadBlock, "format_potential_template_parameters", lambda self, _context: None)
@@ -802,13 +787,8 @@ async def test_file_upload_block_uploads_to_drive(
         google_drive_save_as_sheet=save_as_sheet,
     )
 
-    result = await block.execute(workflow_run_id="wr_1", workflow_run_block_id="wrb_1", organization_id=organization_id)
+    result = await block.execute(workflow_run_id="wr_1", workflow_run_block_id="wrb_1", organization_id="o_1")
 
-    if expected_name is None:
-        assert result.success is False
-        assert "Save as Google Sheet is not available for this organization" in result.failure_reason
-        assert drive_creates == []
-        return
     assert result.success is True
     assert result.output_parameter_value == ["https://drive.google.com/file/d/file_123/view"]
     (create,) = drive_creates
@@ -1003,14 +983,12 @@ async def test_google_drive_upload_does_not_retry_retryable_create_response(
         (404, "notFound", "cannot see this Drive folder or file"),
     ],
 )
-@pytest.mark.parametrize("organization_id", ["o_flag_on", "o_flag_off"])
-async def test_google_drive_upload_explains_shared_drive_access_errors_only_for_flagged_org(
+async def test_google_drive_upload_explains_shared_drive_access_errors(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,
     status: int,
     reason: str,
     expected_hint: str,
-    organization_id: str,
 ) -> None:
     source = tmp_path / "report.txt"
     source.write_text("hello-drive")
@@ -1019,11 +997,7 @@ async def test_google_drive_upload_explains_shared_drive_access_errors_only_for_
     async def handler(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(status, json={"error": {"message": raw_google_message, "errors": [{"reason": reason}]}})
 
-    async def flag_for_one_org(feature_name: str, distinct_id: str, properties: dict | None = None) -> bool:
-        return feature_name == DRIVE_SHARED_DRIVE_SEARCH_FLAG and distinct_id == "o_flag_on"
-
     _install_google_drive_transport(monkeypatch, handler)
-    monkeypatch.setattr(app.EXPERIMENTATION_PROVIDER, "is_feature_enabled_cached", flag_for_one_org)
     destination = FileUploadDestination(
         storage_type=FileStorageType.GOOGLE_DRIVE,
         customer_uri="https://drive.google.com/drive/folders/folder_123",
@@ -1034,17 +1008,14 @@ async def test_google_drive_upload_explains_shared_drive_access_errors_only_for_
 
     with pytest.raises(google_drive_service.GoogleDriveAPIError) as exc_info:
         await AgentFunction().upload_file_to_customer_storage(
-            file_path=str(source), destination=destination, organization_id=organization_id
+            file_path=str(source), destination=destination, organization_id="o_1"
         )
 
     assert exc_info.value.status == status
     assert exc_info.value.code == reason
-    if organization_id == "o_flag_on":
-        assert expected_hint in exc_info.value.message
-        assert reason in exc_info.value.message
-        assert "folder_123" not in "".join(traceback.format_exception(exc_info.value))
-    else:
-        assert exc_info.value.message == raw_google_message
+    assert expected_hint in exc_info.value.message
+    assert reason in exc_info.value.message
+    assert "folder_123" not in "".join(traceback.format_exception(exc_info.value))
 
 
 @pytest.mark.asyncio
@@ -2298,7 +2269,6 @@ async def test_google_drive_list_folder_lists_at_most_the_cap_in_one_call(
         "get_request_principal",
         lambda: SimpleNamespace(organization_id="org"),
     )
-    monkeypatch.setattr(drive_shared_drive_search, "drive_shared_drive_search_enabled", AsyncMock(return_value=False))
     nango_item_response = await drive_routes.get_item(
         item_id="nango-file", credential_id="connected-drive", current_org=SimpleNamespace(organization_id="org")
     )
@@ -2313,7 +2283,8 @@ async def test_google_drive_list_folder_lists_at_most_the_cap_in_one_call(
     }
     assert nango_list_response.model_dump(exclude_unset=True) == {
         "files": [{"id": "nango-file", "name": "from-nango"}],
-        "next_page_token": "user:nango-next",
+        "next_page_token": "all:nango-next",
+        "incomplete_search": False,
     }
 
     async def database_unavailable(*_args: Any, **_kwargs: Any) -> set[str]:
