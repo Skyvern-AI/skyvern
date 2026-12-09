@@ -91,6 +91,8 @@ The last mouse or keyboard action of each turn comes back with a screenshot take
 you go on; take another screenshot only when you need to see the screen again later.
 
 End the run by calling finish when the task is complete, or fail when you cannot complete it."""
+# The machine's OS, by the name its client reports, so the model uses that OS's shortcuts (Cmd on a Mac).
+OPERATING_SYSTEMS = {"darwin": "macOS", "windows": "Windows", "linux": "Linux"}
 # What the model reads when a surface refuses a call, by the surface's reason code.
 REFUSALS = {
     "input_blocked": "The screen changed since your last screenshot, or a person has control of it, so nothing was "
@@ -627,6 +629,11 @@ def task_text(task: Task) -> str:
     return redact_for_run(task, "\n\n".join(part for part in parts if part))
 
 
+def with_operating_system(text: str, os_name: str | None) -> str:
+    label = OPERATING_SYSTEMS.get(os_name or "")
+    return f"The computer runs {label}.\n\n{text}" if label else text
+
+
 def typed_value_for(task: Task) -> Callable[[str], str]:
     def typed_value(text: str) -> str:
         value = get_actual_value_of_parameter_if_secret_with_task(task, text)
@@ -852,7 +859,7 @@ async def execute_computer_use_agent(
         ending = await run_agent_loop(
             client=app.ANTHROPIC_CLIENT,
             model=model,
-            task_text=task_text(task),
+            task_text=with_operating_system(task_text(task), await surface.operating_system()),
             desk=desk,
             max_steps=max_steps,
             should_stop=functools.partial(run_stop, task),

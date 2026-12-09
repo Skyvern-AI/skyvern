@@ -43,6 +43,8 @@ class ComputerSurface(Protocol):
 
     async def left_mouse(self, x: int | None, y: int | None, direction: Literal["down", "up"]) -> None: ...
 
+    async def operating_system(self) -> str | None: ...
+
 
 class ComputerSurfaceError(Exception):
     """A surface refused one call. `code` says why; `stops_run` means the run must send the surface nothing more, and
@@ -197,3 +199,6 @@ class BrowserComputerSurface:
 
     async def left_mouse(self, x: int | None, y: int | None, direction: Literal["down", "up"]) -> None:
         await handler_utils.left_mouse(self.page, x, y, direction)
+
+    async def operating_system(self) -> str | None:
+        return None
