@@ -4060,6 +4060,7 @@ class WorkflowRunsRepository(BaseRepository):
         run_tags: Sequence[tuple[str | None, str | None]] | None = None,
         project_status_for_reads: bool = False,
         include_ember_runs: bool = False,
+        workflow_run_ids: Sequence[str] | None = None,
     ) -> list[WorkflowRun]:
         """
         Get runs for a workflow, optionally searching its title, run ID, inputs, webhook URL,
@@ -4087,6 +4088,8 @@ class WorkflowRunsRepository(BaseRepository):
                 query = query.filter(folder_access_filter)
             if exclude_child_runs:
                 query = query.filter(WorkflowRunModel.parent_workflow_run_id.is_(None))
+            if workflow_run_ids is not None:
+                query = query.filter(WorkflowRunModel.workflow_run_id.in_(workflow_run_ids))
             query = self._apply_workflow_run_search_key_filter(query, search_key)
             query = self._apply_error_code_filter(query, error_code, organization_id)
             if status:
