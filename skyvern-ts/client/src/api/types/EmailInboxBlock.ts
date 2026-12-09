@@ -19,6 +19,7 @@ export interface EmailInboxBlock {
     credential_source?: "native" | "nango";
     connection_id?: string;
     credential_id?: string;
+    trigger_email?: boolean;
     folder?: string;
     prompt?: string;
     sender?: string;
