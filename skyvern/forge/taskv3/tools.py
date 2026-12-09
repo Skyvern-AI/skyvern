@@ -157,6 +157,7 @@ from skyvern.forge.taskv3.preflight import PREFLIGHT_TOOL_NAMES, preflight_tool_
 from skyvern.forge.taskv3.run_arms import (
     CHOICE_GROUP_READBACK_FLAG,
     DATE_SEGMENT_AIM_FLAG,
+    GPT6_MIGRATION_FLAG,
     UPLOAD_READBACK_FLAG,
     current_run_arm,
     run_arm_enabled,
@@ -14320,6 +14321,132 @@ async def _upload_target_facts(el: Any) -> _UploadTargetFacts | None:
         return None
 
 
+# The upload target and the page's other file inputs that hold no file, so a file set on the wrong slot is visible in
+# the result. Each input is named as observe names it (aria-label, its labels, aria-labelledby, title); only an input
+# with no such name falls back to the text of its outermost ancestor that holds no other file input, so two slots in
+# one wrapper never share that wrapper's text. Light DOM of the input's document only.
+_FILE_SLOT_SHOWN = 80
+# Captured whole so hidden values are masked before the display cut; a longer capture is withheld, never sliced.
+_FILE_SLOT_READ = 2000
+_FILE_SLOTS_JS = (
+    r"""(el) => {
+  const _labelText = """
+    + _LABEL_TEXT_JS
+    + r""";
+"""
+    + _NATIVE_LABEL_JS
+    + r"""
+  const CAP = """
+    + str(_FILE_SLOT_READ)
+    + r""";
+  const nrm = (v) => String(v == null ? '' : v).replace(/\s+/g, ' ').trim();
+  const rendered = (n) => {
+    try {
+      if (typeof Element.prototype.checkVisibility === 'function') {
+        return Element.prototype.checkVisibility.call(n, { checkOpacity: true, checkVisibilityCSS: true });
+      }
+      return Element.prototype.getClientRects.call(n).length > 0;
+    } catch (e) { return false; }
+  };
+  const fileInputs = (root) => _qsa(root, 'input[type=file]');
+  const labelledBy = (n) => {
+    const idref = _attr(n, 'aria-labelledby');
+    if (!idref) return '';
+    let root = null;
+    try { root = Node.prototype.getRootNode.call(n); } catch (e) { return ''; }
+    const parts = [];
+    for (const id of String(idref).trim().split(/\s+/).slice(0, 8)) {
+      const t = root ? _firstById(root, id) : null;
+      if (!t || !rendered(t) || ['INPUT', 'TEXTAREA', 'SELECT'].indexOf(_tag(t)) !== -1) continue;
+      const x = nrm(_labelText(t));
+      if (x) parts.push(x);
+    }
+    return nrm(parts.join(' '));
+  };
+  const named = (n) => {
+    const labels = [];
+    for (const l of nativeLabelsOf(n)) {
+      if (labels.length >= 8) break;
+      if (!rendered(l)) continue;
+      const t = nrm(_labelText(l));
+      if (t) labels.push(t);
+    }
+    return nrm(_attr(n, 'aria-label')) || nrm(labels.join(' ')) || labelledBy(n) || nrm(_attr(n, 'title'));
+  };
+  const wrapperText = (n) => {
+    let best = '';
+    for (let p = _parentOf(n), i = 0; p && p.nodeType === 1 && i < 6; p = _parentOf(p), i++) {
+      if (fileInputs(p).length > 1) break;
+      if (!rendered(p)) continue;
+      const t = nrm(p.innerText);
+      if (t) best = t;
+    }
+    return best;
+  };
+  const required = (n) => !!n.required || _attr(n, 'aria-required') === 'true';
+  // A file input is often display:none behind a styled button, so only an unrendered parent hides the slot.
+  const shown = (n) => !n.disabled && (!n.parentElement || rendered(n.parentElement));
+  const all = fileInputs(el.ownerDocument);
+  const slot = (n) => {
+    const own = named(n);
+    const text = own || wrapperText(n);
+    const at = all.indexOf(n);
+    const bare = at === -1 ? 'the chosen file input' : 'file input #' + (at + 1);
+    return [text ? text.slice(0, CAP + 1) : bare, required(n), !own && !!text, bare];
+  };
+  const empty = all.filter((n) => n !== el && shown(n) && !(n.files && n.files.length));
+  if (!empty.length) return null;
+  empty.sort((a, b) => Number(required(b)) - Number(required(a)));
+  return {
+    target: slot(el),
+    others: empty.slice(0, 6).map(slot),
+    more: Math.max(0, empty.length - 6),
+  };
+}"""
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class _FileSlots:
+    target: str
+    empty: str
+    other_empty: int
+    other_empty_required: int
+    target_required: bool
+    fallback_labels: int
+
+
+async def _file_slots(el: Any) -> _FileSlots | None:
+    try:
+        async with asyncio.timeout(2):
+            raw = await el.evaluate(_FILE_SLOTS_JS)
+    except Exception:
+        LOG.info("taskv3 file_upload slot facts unreadable", exc_info=True)
+        return None
+    if not isinstance(raw, dict):
+        return None
+    own = raw["target"]
+    others = raw["others"]
+    more = int(raw["more"])
+
+    def slot(captured: list[Any]) -> str:
+        text, required, _fallback, bare = captured
+        shown = str(bare) if len(str(text)) > _FILE_SLOT_READ else " ".join(str(text).split())
+        return repr(_model_text(shown, _FILE_SLOT_SHOWN)) + (" (required)" if required else "")
+
+    empty = ", ".join(slot(captured) for captured in others)
+    if more:
+        empty += f" (+{more} more)"
+    return _FileSlots(
+        target=slot(own),
+        empty=empty,
+        other_empty=len(others) + more,
+        other_empty_required=sum(1 for captured in others if captured[1]),
+        target_required=bool(own[1]),
+        fallback_labels=sum(1 for captured in [own, *others] if captured[2]),
+    )
+
+
 def _accept_excludes(accept: str, filename: str) -> bool:
     """Whether a non-empty accept attribute lists neither the file's extension nor its MIME type. A file whose
     type is unknown is excluded only by an attribute that lists extensions alone."""
@@ -25583,6 +25710,8 @@ def build_browser_tools(
         # page-level fact anyway -- a request a child frame issues is still the page's request, so
         # watching it here is what makes the upload-activity signal correct for a framed field rather
         # than merely non-crashing.
+        levers_on = run_arm_enabled(GPT6_MIGRATION_FLAG, settings.TASK_V3_GPT6_MIGRATION)
+        slots: _FileSlots | None = None
         probe = _UploadActivityProbe(_current_page())
         # Read before the attach on every call: the consume-and-clear check needs the pre-attach text,
         # and whether it will be needed is only known afterwards. One local evaluate, no wait.
@@ -25614,10 +25743,12 @@ def build_browser_tools(
                         error_class="no_file_input",
                     )
                 facts = await _upload_target_facts(chooser.element)
+                slots = await _file_slots(chooser.element)
                 await input_dispatch.set_files(chooser, [local_path])
                 file_input = chooser.element
             else:
                 facts = await _upload_target_facts(file_input)
+                slots = await _file_slots(file_input)
                 await input_dispatch.set_input_files(file_input, [local_path])
             populated = await _input_holds_file(file_input)
             # Settle + a small randomized delay so the upload and a following submit are not dispatched
@@ -25669,7 +25800,28 @@ def build_browser_tools(
                 file_extension=os.path.splitext(local_path)[1].lower(),
             )
 
+        if slots is not None and slots.other_empty:
+            # On both arms, so the A/B compares the same calls; counts only, never a label.
+            LOG.info(
+                "taskv3 file_upload slot facts",
+                gpt6_migration_arm=current_run_arm(GPT6_MIGRATION_FLAG),
+                slots_note_shown=levers_on,
+                populated=populated,
+                target_required=slots.target_required,
+                other_empty=slots.other_empty,
+                other_empty_required=slots.other_empty_required,
+                fallback_labels=slots.fallback_labels,
+            )
+
         def _noted(result: ToolResult) -> ToolResult:
+            # Read before the attach, so it describes a page a navigation or form post has since replaced.
+            if levers_on and slots is not None and slots.empty and not navigated:
+                went = "went to" if result.status == "ok" else "was set on"
+                result = dataclasses.replace(
+                    result,
+                    content=f"{str(result.content).rstrip(' .')}. This file {went} the input labeled {slots.target}; "
+                    f"other file inputs on this page that hold no file, required ones first: {slots.empty}",
+                )
             if not (readback_on and accept_excluded and facts is not None):
                 return result
             accept = _model_text(facts.accept, _FILENAME_MENTION_CHARS)

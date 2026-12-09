@@ -59,10 +59,13 @@ class DataFlow:
     other: tuple[str, ...] = ()
     # It can send anywhere whatever its arguments say, so no per-argument approval can bound it.
     open: bool = False
+    # It reads one of the owner's connected accounts. Enforcing refuses only on steps that list such a tool.
+    account: bool = False
 
 
 _INBOX = DataFlow(
     reads_private=True,
+    account=True,
     other=(
         "email_client",
         "folder",
@@ -155,7 +158,9 @@ TOOL_DATA_FLOW: dict[str, DataFlow] = {
     "outlook__read_inbox": replace(_INBOX, other=(*_INBOX.other, "connection_id")),
     # spreadsheet_url only picks which of the account's sheets to read.
     "google_sheets__read_rows": DataFlow(
-        reads_private=True, other=("spreadsheet_url", "sheet_name", "range", "has_header_row", "connection_id")
+        reads_private=True,
+        account=True,
+        other=("spreadsheet_url", "sheet_name", "range", "has_header_row", "connection_id"),
     ),
     "google_sheets__write_rows": DataFlow(
         destinations=("spreadsheet_url",),
@@ -194,6 +199,11 @@ TOOL_DATA_FLOW: dict[str, DataFlow] = {
 }
 
 
+def lists_account_read(tools: Collection[str] | None) -> bool:
+    """Whether a step lists a tool that reads one of the owner's connected accounts."""
+    return any(flow.account for name in tools or () if (flow := TOOL_DATA_FLOW.get(name)))
+
+
 def _unclassified() -> list[str]:
     block_tools = {**DEDICATED_BLOCK_TOOLS, **RUN_BLOCK_TYPES}
     arguments: dict[str, set[str]] = {
@@ -207,12 +217,24 @@ def _unclassified() -> list[str]:
     for name, expected in arguments.items():
         if (flow := TOOL_DATA_FLOW.get(name)) and (wrong := expected ^ {*flow.destinations, *flow.other}):
             problems.append(f"{name}: {sorted(wrong)}")
+    # A catalog action reads through a connected account, so a private read there must be in the enforced scope.
+    problems += [
+        f"{name}: reads_private without account"
+        for name in CATALOG_ACTION_TOOLS
+        if (flow := TOOL_DATA_FLOW.get(name)) and flow.reads_private and not flow.account
+    ]
+    problems += [
+        f"{name}: account without reads_private"
+        for name, flow in TOOL_DATA_FLOW.items()
+        if flow.account and not flow.reads_private
+    ]
     return problems
 
 
 if _problems := _unclassified():
     raise RuntimeError(
-        "TOOL_DATA_FLOW must label every agent step tool and put each of its arguments in destinations or other: "
+        "TOOL_DATA_FLOW must label every agent step tool, put each of its arguments in destinations or other, and "
+        "mark every catalog action that reads private data as an account read: "
         f"{_problems}"
     )
 
