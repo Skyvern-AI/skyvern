@@ -193,6 +193,86 @@ If the steps run back to back with no pause, build them as one agent instead. Bl
 
 Every session, and every run with a live browser, streams its screen. Click **Take control** on the stream to use the browser yourself: sign in, dismiss a popup, solve a captcha. Click **Stop controlling** to hand it back. This is how you put a person in the loop: run a task, pause while someone reviews or acts in the browser, then run the next task in the same session.
 
+### Download files from an external Anchor session
+
+[Create a browser session](/api-reference/browser-sessions/create-a-session) with
+`enable_external_downloads: true`. This option requires Skyvern Cloud to route the
+standalone session to Anchor. The session is dedicated to the external client and
+cannot be adopted by a Skyvern run.
+
+Connect to the returned browser address using Playwright. Subscribe to
+`Anchor.downloadReady` on the page's CDP session before triggering a download.
+Keep the session open and use the event's `localDownloadId` with your
+authenticated Skyvern HTTP client. This explicit transfer works across separate
+filesystems. Playwright's `Download.save_as()` over CDP still reads the driver's
+local download path.
+
+The example uses a page in a context owned by the caller and serializes download
+actions on that page. Set Chromium's download behavior to `default` with events
+enabled for that context. When creating a context, you can identify its CDP
+context ID from the difference between the results of
+`Target.getBrowserContexts` before and after creation, provided there are no
+concurrent context changes.
+
+```python
+import asyncio
+import os
+import re
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+import httpx
+
+
+async def save_download(page, selector, session_id, destination):
+    cdp = await page.context.new_cdp_session(page)
+    ready = asyncio.get_running_loop().create_future()
+
+    def on_download(event):
+        if not ready.done():
+            ready.set_result(event["localDownloadId"])
+
+    cdp.on("Anchor.downloadReady", on_download)
+    try:
+        await page.locator(selector).click(timeout=15_000)
+        download_id = await asyncio.wait_for(ready, timeout=15)
+    finally:
+        cdp.remove_listener("Anchor.downloadReady", on_download)
+        await cdp.detach()
+
+    if not re.fullmatch(r"pbs_[0-9]{1,20}", session_id):
+        raise ValueError("Invalid browser session ID")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", download_id):
+        raise ValueError("Invalid download ID")
+
+    destination = Path(destination)
+    temporary = None
+    try:
+        async with httpx.AsyncClient(
+            base_url="https://api.skyvern.com",
+            headers={"x-api-key": os.environ["SKYVERN_API_KEY"]},
+            follow_redirects=False,
+            timeout=35,
+        ) as client:
+            path = f"/v1/browser_sessions/{session_id}/downloads/{download_id}"
+            async with client.stream("GET", path) as response:
+                response.raise_for_status()
+                with NamedTemporaryFile(dir=destination.parent, delete=False) as file:
+                    temporary = Path(file.name)
+                    async for chunk in response.aiter_bytes():
+                        file.write(chunk)
+                    if file.tell() != int(response.headers["content-length"]):
+                        raise IOError("Incomplete browser download")
+        temporary.replace(destination)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+```
+
+The API key must have permission to connect to the session. Use your own local
+destination name. Only one download action should be pending per page when using
+this example. Close the session after finishing both downloads.
+
 ## Browser profiles
 
 A profile is a snapshot of a browser's state. Start a session or a run from it and the browser opens already signed in.
