@@ -299,7 +299,7 @@ if settings.ENABLE_OPENAI:
     _register_builtin_config(
         "OPENAI_GPT5",
         LLMConfig(
-            "gpt-5-2025-08-07",
+            "gpt-6.2-sol",
             ["OPENAI_API_KEY"],
             supports_vision=True,
             add_assistant_prefix=False,
@@ -311,7 +311,7 @@ if settings.ENABLE_OPENAI:
     _register_builtin_config(
         "OPENAI_GPT5_MINI",
         LLMConfig(
-            "gpt-5-mini-2025-08-07",
+            "gpt-6.1-terra",
             ["OPENAI_API_KEY"],
             supports_vision=True,
             add_assistant_prefix=False,
@@ -323,7 +323,7 @@ if settings.ENABLE_OPENAI:
     _register_builtin_config(
         "OPENAI_GPT5_MINI_FLEX",
         LLMConfig(
-            "gpt-5-mini-2025-08-07",
+            "gpt-6.1-terra",
             ["OPENAI_API_KEY"],
             supports_vision=True,
             add_assistant_prefix=False,
@@ -332,7 +332,7 @@ if settings.ENABLE_OPENAI:
             reasoning_effort=settings.GPT5_REASONING_EFFORT,
             litellm_params=LiteLLMParams(
                 api_key=settings.OPENAI_API_KEY,
-                model_info={"model_name": "gpt-5-mini-2025-08-07"},
+                model_info={"model_name": "gpt-6.1-terra"},
                 service_tier="flex",
                 timeout=FLEX_EXECUTION_TIMEOUT_SECONDS,
             ),
@@ -341,7 +341,7 @@ if settings.ENABLE_OPENAI:
     _register_builtin_config(
         "OPENAI_GPT5_NANO",
         LLMConfig(
-            "gpt-5-nano-2025-08-07",
+            "gpt-6-luna",
             ["OPENAI_API_KEY"],
             supports_vision=True,
             add_assistant_prefix=False,
@@ -353,7 +353,7 @@ if settings.ENABLE_OPENAI:
     _register_builtin_config(
         "OPENAI_GPT5_NANO_FLEX",
         LLMConfig(
-            "gpt-5-nano-2025-08-07",
+            "gpt-6-luna",
             ["OPENAI_API_KEY"],
             supports_vision=True,
             add_assistant_prefix=False,
@@ -362,7 +362,7 @@ if settings.ENABLE_OPENAI:
             reasoning_effort=settings.GPT5_REASONING_EFFORT,
             litellm_params=LiteLLMParams(
                 api_key=settings.OPENAI_API_KEY,
-                model_info={"model_name": "gpt-5-nano-2025-08-07"},
+                model_info={"model_name": "gpt-6-luna"},
                 service_tier="flex",
                 timeout=FLEX_EXECUTION_TIMEOUT_SECONDS,
             ),
@@ -529,7 +529,7 @@ if settings.ENABLE_OPENAI:
     _register_builtin_config(
         "OPENAI_GPT4_TURBO",
         LLMConfig(
-            "gpt-4-turbo",
+            "gpt-5.6-sol",
             ["OPENAI_API_KEY"],
             supports_vision=False,
             add_assistant_prefix=False,
@@ -558,7 +558,7 @@ if settings.ENABLE_OPENAI:
     _register_builtin_config(
         "OPENAI_GPT4_1_NANO",
         LLMConfig(
-            "gpt-4.1-nano",
+            "gpt-5.6-luna",
             ["OPENAI_API_KEY"],
             supports_vision=True,
             add_assistant_prefix=False,
@@ -568,7 +568,7 @@ if settings.ENABLE_OPENAI:
     _register_builtin_config(
         "OPENAI_GPT4_5",
         LLMConfig(
-            "gpt-4.5-preview",
+            "gpt-4.1",
             ["OPENAI_API_KEY"],
             supports_vision=True,
             add_assistant_prefix=False,
@@ -577,7 +577,7 @@ if settings.ENABLE_OPENAI:
     _register_builtin_config(
         "OPENAI_GPT4V",
         LLMConfig(
-            "gpt-4-turbo",
+            "gpt-5.6-sol",
             ["OPENAI_API_KEY"],
             supports_vision=True,
             add_assistant_prefix=False,
@@ -592,7 +592,7 @@ if settings.ENABLE_OPENAI:
     _register_builtin_config(
         "OPENAI_O3_MINI",
         LLMConfig(
-            "o3-mini",
+            "gpt-5.6-sol",
             ["OPENAI_API_KEY"],
             supports_vision=False,
             add_assistant_prefix=False,
@@ -624,7 +624,7 @@ if settings.ENABLE_OPENAI:
     _register_builtin_config(
         "OPENAI_O4_MINI",
         LLMConfig(
-            "o4-mini",
+            "gpt-5.6-terra",
             ["OPENAI_API_KEY"],
             supports_vision=True,
             add_assistant_prefix=False,
