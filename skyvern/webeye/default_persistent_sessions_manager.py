@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from functools import partial
+from http import HTTPStatus
 from math import floor
 from pathlib import Path
 from typing import Any, cast
@@ -26,6 +27,7 @@ from skyvern.exceptions import (
     BrowserSessionOwnershipConflict,
     BrowserSettingsUnsupported,
     MissingBrowserAddressError,
+    SkyvernHTTPException,
 )
 from skyvern.forge import app
 from skyvern.forge.sdk.api.files import resolve_run_download_id
@@ -825,8 +827,13 @@ class DefaultPersistentSessionsManager(PersistentSessionsManager):
         created_for_workflow_permanent_id: str | None = None,
         bot_protection: BotProtection | None = None,
         workflow_permanent_id: str | None = None,
+        enable_external_downloads: bool = False,
     ) -> PersistentBrowserSession:
         """Create a new browser session for an organization and return its ID with the browser state."""
+        if enable_external_downloads:
+            raise SkyvernHTTPException(
+                "External downloads require Anchor infrastructure.", status_code=HTTPStatus.BAD_REQUEST
+            )
         # The browser launches after this returns, so a dialed CDP browser that cannot take a timezone is refused now.
         if settings.BROWSER_TYPE == "cdp-connect" and requested_timezone_id(browser_settings) is not None:
             raise BrowserSettingsUnsupported()

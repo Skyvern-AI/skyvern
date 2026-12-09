@@ -14,6 +14,10 @@ from skyvern.utils.url_validators import is_tls_or_local_browser_address, valida
 
 
 class CreateBrowserSessionRequest(BaseModel):
+    enable_external_downloads: bool = Field(
+        default=False,
+        description="Enable explicit file retrieval for a standalone Anchor session. The session cannot be adopted by a run.",
+    )
     url: str | None = Field(
         default=None,
         description="Optional URL to open when the standalone browser session starts.",

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Callable
 from contextlib import nullcontext
 from datetime import datetime, timedelta
 from typing import cast
@@ -1492,6 +1493,7 @@ class BrowserSessionsRepository(BaseRepository):
         browser_settings: BrowserSettings | None = None,
         created_for_workflow_run_id: str | None = None,
         created_for_workflow_permanent_id: str | None = None,
+        stage_infra: Callable[[AsyncSession, str], None] | None = None,
     ) -> PersistentBrowserSession:
         """Create a new persistent browser session."""
         extensions_str: list[str] | None = (
@@ -1569,6 +1571,8 @@ class BrowserSessionsRepository(BaseRepository):
                 run.browser_session_id = browser_session.persistent_browser_session_id
             # Validate after this flush (the proxy pin's UPDATE stamps modified_at) and before commit expires the row.
             await session.flush()
+            if stage_infra is not None:
+                stage_infra(session, browser_session.persistent_browser_session_id)
             created = self._session_from_row(browser_session)
             await session.commit()
             return created
