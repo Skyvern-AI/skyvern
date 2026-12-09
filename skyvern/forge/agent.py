@@ -3503,8 +3503,8 @@ class ForgeAgent:
             _realm_document_id,
             _recorded_work_frames,
             downloaded_line,
-            payload_mismatch_note,
             pending_marker,
+            read_download_head,
         )
 
         # Every task re-resolves the live working page on every tool call, so a click that opens a
@@ -3949,7 +3949,7 @@ class ForgeAgent:
                 return [*outputs, *(name for name in recorded if name.startswith(("s3://", "gs://", "azure://")))]
 
             def _download_lines(
-                files: list[str], outputs: list[str], sizes: dict[str, int], notes: dict[str, str]
+                files: list[str], outputs: list[str], sizes: dict[str, int], heads: dict[str, bytes | None]
             ) -> list[str]:
                 cell_copies = {Path(file).parent.name: Path(file) for file in outputs if is_cell_download_copy(file)}
                 lines = []
@@ -3959,19 +3959,20 @@ class ForgeAgent:
                         if is_browser_cell_download_uri(file)
                         else None
                     )
-                    line = downloaded_line(
-                        copy.name if copy is not None else Path(file).name,
-                        sizes.get(file),
-                        file.startswith(("s3://", "gs://", "azure://")),
-                    )
-                    line += notes.get(file, "")
-                    if copy is not None:
-                        with contextlib.suppress(OSError), copy.open("rb") as payload:
-                            shape = _sniff_payload_type(payload.read(4096))
-                            line += (
-                                f" (claimed extension {Path(file).suffix or 'none'}, detected payload shape {shape})"
+                    if copy is None:
+                        lines.append(
+                            downloaded_line(
+                                Path(file).name,
+                                sizes.get(file),
+                                heads.get(file),
+                                file.startswith(("s3://", "gs://", "azure://")),
                             )
-                    lines.append(line)
+                        )
+                        continue
+                    copy_size = None
+                    with contextlib.suppress(OSError):
+                        copy_size = copy.stat().st_size
+                    lines.append(downloaded_line(copy.name, copy_size, read_download_head(copy)))
                 return lines
 
             replay_drain_until: float | None = None
@@ -4016,10 +4017,13 @@ class ForgeAgent:
                         sizes[f] = os.path.getsize(f)
                 return sizes
 
-            def _local_payload_notes() -> dict[str, str]:
-                # Read before finalizing, which can rename a file away from the name its bytes are judged against.
+            def _local_heads(before: list[str]) -> dict[str, bytes | None]:
+                # Read before finalizing, which can rename a file away from the path it is listed under here. Only files
+                # it can report as new are read: the directory holds every earlier file of the run.
                 assert workflow_download_directory is not None
-                return {f: payload_mismatch_note(f) for f in list_files_in_directory(workflow_download_directory)}
+                listed = list_files_in_directory(workflow_download_directory, attempt_started_at=attempt_started_at)
+                new = set(listed) - set(before)
+                return {f: read_download_head(f) for f in new if Path(f).suffix != BROWSER_DOWNLOADING_SUFFIX}
 
             async def _settle_downloads(staged: frozenset[str]) -> str | None:
                 nonlocal download_finalized, download_completion_reason, recorded_files, landed_lines
@@ -4034,7 +4038,7 @@ class ForgeAgent:
                     recorded_now: list[str] = []
                     before = [*(download_baseline_files or []), *staged_paths, *recorded_files]
                     sizes = _local_sizes()
-                    notes = _local_payload_notes()
+                    heads = _local_heads(before)
                     later = await self._finalize_downloaded_files_for_task(
                         task,
                         organization_id=organization.organization_id,
@@ -4047,7 +4051,7 @@ class ForgeAgent:
                     )
                     if later:
                         recorded_files = [*recorded_files, *_kept_after_recording(later, recorded_now)]
-                        landed_lines += _download_lines(later, recorded_now, sizes, notes)
+                        landed_lines += _download_lines(later, recorded_now, sizes, heads)
                         download_completion_reason = "\n".join(landed_lines)
                         LOG.info("Task V3 download finalized", task_id=task.task_id, num_new_files=len(later))
                     return download_completion_reason
@@ -4078,7 +4082,7 @@ class ForgeAgent:
                 recorded_now = []
                 before = [*(download_baseline_files or []), *staged_paths]
                 sizes = _local_sizes()
-                notes = _local_payload_notes()
+                heads = _local_heads(before)
                 new_files = await self._finalize_downloaded_files_for_task(
                     task,
                     organization_id=organization.organization_id,
@@ -4095,7 +4099,7 @@ class ForgeAgent:
                     context.download_completed_task_ids.add(task.task_id)
                 download_finalized = True
                 recorded_files = _kept_after_recording(new_files, recorded_now)
-                landed_lines = _download_lines(new_files, recorded_now, sizes, notes)
+                landed_lines = _download_lines(new_files, recorded_now, sizes, heads)
                 download_completion_reason = "\n".join(landed_lines)
                 LOG.info(
                     "Task V3 download finalized",
