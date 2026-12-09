@@ -761,6 +761,9 @@ export type HttpRequestBlock = WorkflowBlockBase & {
   download_filename: string | null;
   save_response_as_file: boolean;
   secret_response_paths: Array<string> | null;
+  max_retries?: number;
+  retry_delay_seconds?: number;
+  retry_non_idempotent?: boolean;
 };
 
 export type PrintPageBlock = WorkflowBlockBase & {
