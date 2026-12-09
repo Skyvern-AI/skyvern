@@ -47,7 +47,13 @@ async def download_selected_items(
         )
     )
     if not access:
-        raise ValueError("Google Drive account is unavailable or lacks the required permission.")
+        raise ValueError(
+            await google_oauth_service.describe_credential_failure(
+                organization_id,
+                connection_id,
+                visible_reason="Google Drive account is unavailable or lacks the required permission.",
+            )
+        )
     if isinstance(access, UseHop) and (not workflow_run_id or not workflow_run_block_id or not hop_token):
         raise ValueError("Google Drive account is unavailable for this run.")
 
