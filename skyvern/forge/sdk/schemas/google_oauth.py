@@ -86,6 +86,7 @@ class GoogleOAuthCredentialBase(BaseModel):
     initiating_user_id: str | None = Field(default=None, exclude=True, repr=False)
     is_shared: bool = False
     can_make_personal: bool = False
+    can_share: bool = False
     created_at: datetime
     modified_at: datetime
 
@@ -127,6 +128,8 @@ class GoogleOAuthCredentialListResponse(BaseModel):
     action_fit: dict[str, dict[str, Literal["yes", "no", "unknown"]]] = Field(default_factory=dict)
     # Per credential id, whether the signed-in person connected it; never the user id itself.
     connected_by_you: dict[str, bool] = Field(default_factory=dict)
+    # Per shared credential id, the user id of whoever connected it; personal accounts never appear here.
+    shared_by: dict[str, str] = Field(default_factory=dict)
 
 
 class CreateGoogleOAuthAuthorizeRequest(BaseModel):

@@ -87,6 +87,7 @@ export function credentialsWithActionFit(
     ...credential,
     action_fit: data.action_fit?.[credential.id],
     connected_by_you: data.connected_by_you?.[credential.id],
+    shared_by: data.shared_by?.[credential.id],
     gmail_organize_available: data.gmail_organize_available === true,
   }));
 }
@@ -374,6 +375,27 @@ export function useGoogleOAuthCredentials({
     },
   });
 
+  const shareMutation = useMutation({
+    mutationFn: async (credentialId: string) => {
+      const client = await getClient(credentialGetter);
+      return await client.post(
+        `/google/oauth/credentials/${credentialId}/share`,
+      );
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["googleOAuthCredentials"] });
+      broadcastGoogleOAuthCredentialsChanged();
+      toast({ title: "Account shared with organization" });
+    },
+    onError: (error: unknown) => {
+      toast({
+        title: "Error",
+        description: extractApiErrorMessage(error, "Failed to share account"),
+        variant: "destructive",
+      });
+    },
+  });
+
   const deleteCredentialMutation = useMutation({
     mutationFn: async (credentialId: string) => {
       if (!canDelete) {
@@ -425,5 +447,7 @@ export function useGoogleOAuthCredentials({
     isRenamingCredential: renameCredentialMutation.isPending,
     makePersonalAsync: makePersonalMutation.mutateAsync,
     isMakingPersonal: makePersonalMutation.isPending,
+    shareAsync: shareMutation.mutateAsync,
+    isSharing: shareMutation.isPending,
   };
 }

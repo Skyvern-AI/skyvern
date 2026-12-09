@@ -6084,6 +6084,7 @@ _AUTHORING_RUN_LINEAGE_MAX_DEPTH = 10
 _EXECUTED_CALL_DESCRIPTION_MAX_CHARS = 160
 _WITHHELD_CALL_DESCRIPTION = "(description withheld)"
 _WITHHELD_KEY = "(key withheld)"
+_DRIVE_CREDENTIAL_UNAVAILABLE_REASON = "Google Drive credential is not connected or is missing required scopes."
 _NON_TYPING_KEYS = frozenset(
     {
         "Enter",
@@ -13749,7 +13750,11 @@ class FileDestinationBlock(Block):
                     org_id, google_credential_id, list(google_oauth_service.GOOGLE_DRIVE_STEP_SCOPES), api="google"
                 )
                 if not drive_access:
-                    raise ValueError("Google Drive credential is not connected or is missing required scopes")
+                    raise ValueError(
+                        await google_oauth_service.describe_credential_failure(
+                            org_id, google_credential_id, visible_reason=_DRIVE_CREDENTIAL_UNAVAILABLE_REASON
+                        )
+                    )
                 google_access_token = drive_access
 
             folder_id = google_drive_service.extract_folder_id(self.google_drive_folder_id)
@@ -15255,7 +15260,15 @@ class SendEmailBlock(Block):
                 ),
             )
             if row is None:
-                raise _GmailSendRefused(GmailSendErrorCode.CONFIGURATION)
+                raise _GmailSendRefused(
+                    GmailSendErrorCode.CONFIGURATION,
+                    await google_oauth_service.describe_credential_failure(
+                        organization_id,
+                        credential_id,
+                        visible_reason=GMAIL_SEND_FAILURE_MESSAGES[GmailSendErrorCode.CONFIGURATION],
+                    )
+                    + " Nothing was sent.",
+                )
             if not google_oauth_service.has_required_scopes(
                 row.scopes_granted, google_oauth_service.GOOGLE_GMAIL_SCOPES
             ):
@@ -15356,6 +15369,16 @@ class SendEmailBlock(Block):
                         raise _GmailSendRefused(
                             GmailSendErrorCode.CONFIGURATION,
                             f"{CONNECTED_ACCOUNT_IN_CREDENTIAL_ID_REASON} Nothing was sent.",
+                        )
+                    if authorization.status == google_oauth_service.GmailSendAuthorizationStatus.CONFIGURATION:
+                        raise _GmailSendRefused(
+                            GmailSendErrorCode.CONFIGURATION,
+                            await google_oauth_service.describe_credential_failure(
+                                organization_id,
+                                credential_id,
+                                visible_reason=GMAIL_SEND_FAILURE_MESSAGES[GmailSendErrorCode.CONFIGURATION],
+                            )
+                            + " Nothing was sent.",
                         )
                     raise _GmailSendRefused(
                         _GMAIL_AUTHORIZATION_ERROR_CODES.get(authorization.status, GmailSendErrorCode.INTERNAL_ERROR)
@@ -18590,7 +18613,11 @@ class FileDownloadBlock(BaseTaskBlock, FileDestinationBlock):
             org_id, google_credential_id, list(google_oauth_service.GOOGLE_DRIVE_STEP_SCOPES), api="google"
         )
         if not drive_access:
-            raise ValueError("Google Drive credential is not connected or is missing required scopes")
+            raise ValueError(
+                await google_oauth_service.describe_credential_failure(
+                    org_id, google_credential_id, visible_reason=_DRIVE_CREDENTIAL_UNAVAILABLE_REASON
+                )
+            )
 
         try:
             file_path = await google_drive_service.download_file(

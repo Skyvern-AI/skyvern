@@ -1486,21 +1486,25 @@ async def resolve_credential_reference(organization_id: str, reference: str) -> 
     return resolution.credential.id if resolution.credential is not None else reference
 
 
-async def describe_credential_failure(organization_id: str, reference: str) -> str:
+async def describe_credential_failure(
+    organization_id: str,
+    reference: str,
+    *,
+    visible_reason: str = "Reconnect the Google account: no valid access token.",
+) -> str:
     """Explain why ``reference`` produced no access token, in terms the workflow author can act on."""
-    reconnect = "Reconnect the Google account: no valid access token"
     try:
         credentials = await get_visible_credentials_for_org(organization_id)
     except Exception:
         LOG.warning("Failed to list Google connections while describing a credential failure", exc_info=True)
-        return reconnect
+        return visible_reason
     reference = reference.strip()
     if any(credential.id == reference for credential in credentials):
-        return reconnect
+        return visible_reason
 
     matches = resolve_connection_reference(credentials, reference).matches
     if len(matches) == 1:
-        return reconnect
+        return visible_reason
     if len(matches) > 1:
         return (
             f"credential_id '{reference}' matches {len(matches)} connected Google accounts. "
@@ -1515,10 +1519,11 @@ async def describe_credential_failure(organization_id: str, reference: str) -> s
         LOG.warning("Failed to list hidden Google connections while describing a credential failure", exc_info=True)
     if hidden and (not credentials or resolve_connection_reference(hidden, reference).matches):
         return (
-            f"credential_id '{reference}' can't be used by this run: a Google account that isn't shared can be used "
-            "only in runs started by the person who connected it, on a version of the workflow that person saved. "
-            "If you connected it, open and save the workflow, then run it again. Otherwise ask that person to run "
-            "it, or connect your own Google account on the Integrations page and select it in this step."
+            f"credential_id '{reference}' can't be used by this run: this Google account is personal, so only runs "
+            "started by the person who connected it, on a version of the workflow they saved, can use it. If you "
+            "connected it, open and save the workflow, then run it again. Runs started with an API key, or by a "
+            "schedule made with one, need an account shared with the organization: an admin connects it on the "
+            "Integrations page and chooses Share with organization."
         )
     if not credentials:
         return (

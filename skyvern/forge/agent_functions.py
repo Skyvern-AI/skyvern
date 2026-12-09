@@ -3416,6 +3416,14 @@ class AgentFunction:
     async def make_google_credential_personal(self, organization_id: str, credential_id: str) -> bool:
         return False
 
+    async def share_google_credential(
+        self, organization_id: str, credential_id: str
+    ) -> Literal["shared", "already"] | None:
+        return None
+
+    async def can_share_google_credentials(self, organization_id: str) -> bool:
+        return False
+
     async def revoke_departed_google_credential(self, organization_id: str, credential_id: str) -> bool:
         return False
 

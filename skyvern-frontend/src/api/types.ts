@@ -434,6 +434,9 @@ export interface GoogleOAuthCredential {
   account_recorded?: boolean;
   is_shared?: boolean;
   can_make_personal?: boolean;
+  can_share?: boolean;
+  // User id of whoever connected a shared account; resolve it to a name through the creator directory.
+  shared_by?: string;
   // The server's fit for each catalog action, keyed "<integration id>.<action id>". Labels only.
   action_fit?: Record<string, "yes" | "no" | "unknown">;
   // True only when the signed-in person connected this account; only they can open the Drive picker.
@@ -452,6 +455,7 @@ export interface GoogleOAuthCredentialListResponse {
   gmail_organize_available?: boolean;
   action_fit?: Record<string, Record<string, "yes" | "no" | "unknown">>;
   connected_by_you?: Record<string, boolean>;
+  shared_by?: Record<string, string>;
 }
 
 export interface GoogleOAuthClientConfigSafe {

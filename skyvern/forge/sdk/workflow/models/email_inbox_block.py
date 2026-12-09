@@ -531,6 +531,17 @@ class EmailInboxBlock(Block):
                         raise email.GmailAPIError(
                             status=403, code="owner_unconfirmed", message=CONNECTED_ACCOUNT_OWNER_UNCONFIRMED_REASON
                         )
+                    if refusal == GmailHopRefusal.run_not_supported and native_organize:
+                        raise email.GmailAPIError(
+                            status=403,
+                            code="organize_failed",
+                            message=await google_oauth_service.describe_credential_failure(
+                                effective_org_id,
+                                hop_connection_id,
+                                visible_reason=_CONNECTED_ACCOUNT_UNAVAILABLE_REASON,
+                            )
+                            + " Nothing was changed.",
+                        )
                     if refusal == GmailHopRefusal.run_not_supported and self.organize_action is not None:
                         raise email.GmailAPIError(
                             status=403,
@@ -547,6 +558,17 @@ class EmailInboxBlock(Block):
                     if refusal == GmailHopRefusal.run_not_supported:
                         raise email.GmailAPIError(
                             status=403, code="run_not_supported", message=_CONNECTED_ACCOUNT_RUN_NOT_SUPPORTED_REASON
+                        )
+                    if refusal == GmailHopRefusal.account_unavailable and native_organize:
+                        raise email.GmailAPIError(
+                            status=403,
+                            code="organize_failed",
+                            message=await google_oauth_service.describe_credential_failure(
+                                effective_org_id,
+                                hop_connection_id,
+                                visible_reason=_CONNECTED_ACCOUNT_UNAVAILABLE_REASON,
+                            )
+                            + " Nothing was changed.",
                         )
                     if refusal == GmailHopRefusal.account_unavailable:
                         raise email.GmailAPIError(

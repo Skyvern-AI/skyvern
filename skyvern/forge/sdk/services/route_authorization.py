@@ -211,6 +211,7 @@ ROUTE_ACTIONS: Mapping[str, str] = {
     "skyvern.forge.sdk.routes.google_oauth.google_oauth_client_config_impact": "google_oauth.read",
     "skyvern.forge.sdk.routes.google_oauth.rename_google_oauth_credential": "google_oauth.update",
     "skyvern.forge.sdk.routes.google_oauth.make_google_oauth_credential_personal": "google_oauth.make_personal",
+    "skyvern.forge.sdk.routes.google_oauth.share_google_oauth_credential": "google_oauth.share",
     "skyvern.forge.sdk.routes.google_oauth.update_google_oauth_client_config": "google_oauth.update",
     "skyvern.forge.sdk.routes.google_sheets.create_sheet_tab": "google_sheet.create",
     "skyvern.forge.sdk.routes.google_sheets.create_spreadsheet": "google_sheet.create",
