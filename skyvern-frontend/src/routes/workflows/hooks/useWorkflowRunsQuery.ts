@@ -27,6 +27,7 @@ type Props = {
   createdAtEnd?: string;
   tags?: string;
   includeEmberRuns?: boolean;
+  runIds?: Array<string>;
 } & UseQueryOptions;
 
 function useWorkflowRunsQuery({
@@ -40,6 +41,7 @@ function useWorkflowRunsQuery({
   createdAtEnd,
   tags,
   includeEmberRuns,
+  runIds,
   ...queryOptions
 }: Props) {
   const { data: globalWorkflows } = useGlobalWorkflowsQuery();
@@ -51,7 +53,7 @@ function useWorkflowRunsQuery({
     queryKey: getOrgScopedQueryKey(
       [
         "workflowRuns",
-        { statusFilters, tags, includeEmberRuns },
+        { statusFilters, tags, includeEmberRuns, runIds },
         workflowPermanentId,
         page,
         pageSize,
@@ -96,6 +98,9 @@ function useWorkflowRunsQuery({
       if (includeEmberRuns) {
         params.append("include_ember_runs", "true");
       }
+      runIds?.forEach((runId) => {
+        params.append("workflow_run_ids", runId);
+      });
 
       return client
         .get(`/workflows/${workflowPermanentId}/runs`, {
