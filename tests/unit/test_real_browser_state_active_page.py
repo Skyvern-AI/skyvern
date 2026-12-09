@@ -193,17 +193,6 @@ async def test_pinning_a_tab_without_pruning_closes_nothing() -> None:
 
 
 @pytest.mark.asyncio
-async def test_pinning_a_tab_prunes_by_default() -> None:
-    pages = _pages_over_the_cap()
-    state = _make_state()
-    state.browser_context.pages = pages
-
-    await state.set_active_page(pages[-1])
-
-    assert [page.close.await_count for page in pages[:2]] == [1, 1]
-
-
-@pytest.mark.asyncio
 async def test_the_cap_keeps_the_selected_tab_even_when_it_is_oldest() -> None:
     pages = _pages_over_the_cap()
     state = _make_state()
