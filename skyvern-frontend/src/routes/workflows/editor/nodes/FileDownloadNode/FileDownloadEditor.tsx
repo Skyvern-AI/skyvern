@@ -38,7 +38,7 @@ import { IgnoreWorkflowSystemPrompt } from "../IgnoreWorkflowSystemPrompt";
 import { BlockExecutionOptions } from "../components/BlockExecutionOptions";
 import { SftpPrivateKeyField } from "../components/SftpPrivateKeyField";
 import { type FileDownloadNode, type FileDownloadNodeData } from "./types";
-import { useGoogleDriveFolderHelp } from "../useGoogleDriveFolderHelp";
+import { GOOGLE_DRIVE_FOLDER_HELP } from "../useGoogleDriveFolderHelp";
 import { useSelectedCredentialTotpIdentifier } from "../../hooks/useSelectedCredentialTotpIdentifier";
 import {
   blockUrlErrorId,
@@ -98,7 +98,6 @@ function FileDownloadEditorBody({
   blockId: string;
   data: FileDownloadNodeData;
 }) {
-  const driveFolderHelp = useGoogleDriveFolderHelp();
   const {
     editable,
     label,
@@ -617,7 +616,7 @@ function FileDownloadEditorBody({
             </DestinationField>
             <DestinationField
               label="Google Drive Folder ID (Optional)"
-              help={driveFolderHelp}
+              help={GOOGLE_DRIVE_FOLDER_HELP}
             >
               <DriveFileInput
                 name="googleDriveFolderId"
