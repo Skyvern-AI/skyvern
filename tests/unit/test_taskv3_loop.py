@@ -7671,15 +7671,25 @@ async def test_a_recorded_call_that_failed_carries_its_error_text_to_the_round()
         rounds.append(actions)
 
     navs: list[tuple[str, dict[str, Any]]] = []
+    navigate = _erroring_tool("navigate", navs, recordable=True)
+    erroring = navigate.handler
+    quoted = 'Downloaded: a.pdf (9 B). Its first bytes: "secret ok"'
+
+    async def with_download_line(args: dict[str, Any]) -> ToolResult:
+        result = await erroring(args)
+        return dataclasses.replace(
+            result,
+            content=f"{result.content}\n{quoted}",
+            download_row_lines={quoted: "Downloaded: a.pdf (9 B)"},
+        )
+
+    navigate.handler = with_download_line
     script = [[("navigate", {"url": _NAV_URL})], [("finish", {"status": "failed", "reason": "never loaded"})]]
-    await _run(
-        script,
-        [_erroring_tool("navigate", navs, recordable=True), make_finish_tool()],
-        on_action_round=_on_round,
-    )
+    outcome, _ = await _run(script, [navigate, make_finish_tool()], on_action_round=_on_round)
     assert [(a.succeeded, a.outcome, a.error) for round_actions in rounds for a in round_actions] == [
-        (False, None, "navigate failed")
+        (False, None, "navigate failed\nDownloaded: a.pdf (9 B)")
     ]
+    assert any(m.get("name") == "navigate" and quoted in m["content"] for m in outcome.messages)
 
 
 @pytest.mark.asyncio
