@@ -1199,19 +1199,6 @@ def _block_by_label(parsed: dict[str, Any], label: str) -> WorkflowBlockLocation
     return matches[0]
 
 
-def _top_level_block_by_label(blocks: list[Any], label: str) -> dict[str, Any]:
-    matches = [block for block in blocks if isinstance(block, dict) and str(block.get("label") or "") == label]
-    if not matches:
-        known = ", ".join(sorted(str(block.get("label") or "") for block in blocks if isinstance(block, dict)))
-        raise BlockEditError(
-            f"No top-level block labelled {label!r}. The workflow has these top-level blocks: "
-            f"{known or '(no labelled blocks)'}."
-        )
-    if len(matches) > 1:
-        raise BlockEditError(f"{len(matches)} top-level blocks share the label {label!r}; labels must be unique.")
-    return matches[0]
-
-
 def _render_flow_yaml_value(value: Any) -> str:
     rendered = yaml.safe_dump(
         value,
@@ -1540,8 +1527,8 @@ def add_block_to_workflow(
     *,
     parameters: list[Any] | None = None,
 ) -> str:
-    """Splice one new block in after ``after_label``, handing it the predecessor's ``next_block_label`` so the chain
-    stays intact, and return the whole workflow. A version 1 workflow runs in list order, so it is only inserted."""
+    """Splice one new block into the list holding ``after_label``, at any depth, handing it the predecessor's
+    ``next_block_label``, and return the whole workflow. A version 1 top level runs in list order, so it is only inserted."""
     try:
         parsed = safe_load_no_dates(stored_yaml)
     except Exception as exc:
@@ -1549,7 +1536,8 @@ def add_block_to_workflow(
     blocks = _top_level_workflow_blocks(parsed)
     if blocks is None:
         raise BlockEditError("The stored workflow has no workflow_definition.blocks to edit.")
-    predecessor = _top_level_block_by_label(blocks, after_label)
+    location = _block_by_label(parsed, after_label)
+    predecessor = location.block
 
     try:
         new_block = safe_load_no_dates(block_yaml)
@@ -1567,12 +1555,12 @@ def add_block_to_workflow(
             "Use edit_block to change it, or give the new block a different label."
         )
 
-    if not runs_in_list_order(parsed["workflow_definition"]):
+    if location.owner is blocks and runs_in_list_order(parsed["workflow_definition"]):
+        new_block.pop("next_block_label", None)
+    else:
         new_block["next_block_label"] = predecessor.get("next_block_label")
         predecessor["next_block_label"] = new_label
-    else:
-        new_block.pop("next_block_label", None)
-    blocks.insert(blocks.index(predecessor) + 1, new_block)
+    location.owner.insert(location.index + 1, new_block)
 
     if parameters:
         _merge_new_workflow_parameters(parsed, parameters)

@@ -807,8 +807,9 @@ async def add_block_tool(
 
     Prefer this over resending the whole workflow whenever you are adding to a workflow that already
     exists: you send only the new block, so the blocks that already work cannot be disturbed and the workflow
-    is not retyped. `after_label` must name a block that exists; the new block is linked in directly
-    after it and inherits what that block pointed at.
+    is not retyped. `after_label` must name a block that exists, at any depth: the new block goes into
+    the same list right after it, including inside a loop or a conditional branch, and runs before
+    whatever that block led to.
 
     Pass `block` as a single block object including its `label`, with the same keys as a block in the
     workflow YAML; multiline code is a plain JSON string. Declare any new top-level

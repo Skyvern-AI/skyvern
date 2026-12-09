@@ -12,11 +12,14 @@ from typing_extensions import NotRequired, TypedDict
 from skyvern.exceptions import InvalidWorkflowParameter
 from skyvern.forge.sdk.ember.data_write_defaults import DATA_WRITE_BLOCK_TYPES
 from skyvern.forge.sdk.ember.input_references import block_read_keys
+from skyvern.forge.sdk.ember.run_edges import run_successors
 from skyvern.forge.sdk.ember.workflow_credential_utils import parse_workflow_yaml, workflow_blocks
 from skyvern.forge.sdk.ember.workflow_yaml import canonical_ember_workflow
 from skyvern.forge.sdk.integrations.connected_accounts import as_run_block
 from skyvern.forge.sdk.services import google_drive_service
+from skyvern.forge.sdk.workflow.authoring_yaml import runs_in_list_order
 from skyvern.forge.sdk.workflow.block_notes import annotate_notes_read, definition_step_notes, strip_inert_block_fields
+from skyvern.forge.sdk.workflow.models.block import strip_finally_block_references
 from skyvern.forge.sdk.workflow.models.parameter import (
     ParameterType,
     WorkflowParameterSensitivity,
@@ -31,11 +34,14 @@ BlockCoverage = Literal["current_source", "different_source", "never_run", "unkn
 ParameterDefault = str | int | float | bool
 DestinationIdentity = tuple[str, ...]
 DestinationAdapter = Callable[[dict[str, Any], Mapping[str, ParameterDefault]], DestinationIdentity | None]
+RunEdge = tuple[str | None, set[str | None], str | None]
 
 LOG = structlog.get_logger()
 
 _JINJA_ENV = Environment()
 _PARAMETER_IDENTITY_PREFIX = "\0workflow-parameter\0"
+_RUNS_FINALLY = "\0finally\0"
+_NOT_INDEXED = "\0not-indexed\0"
 _IGNORED_FINGERPRINT_KEYS = frozenset({"label"})
 _IGNORED_COMPARISON_KEYS = frozenset({"label", "next_block_label"})
 _PARAMETER_FIELDS_NOT_BINDINGS = frozenset(
@@ -272,10 +278,33 @@ def _workflow_step_notes(parsed: Mapping[str, Any]) -> dict[str, str]:
     return definition_step_notes(definition) if isinstance(definition, dict) else {}
 
 
-def _comparison_value(block: Mapping[str, Any], notes_by_label: Mapping[str, str]) -> dict[str, Any]:
+def _block_value(block: Mapping[str, Any], *, canonical: bool) -> dict[str, Any]:
+    """A model without a model_name runs on the default one, unless raw YAML pairs a non-empty model with an llm_key,
+    which the save then clears. Loop children are keyed by label because only their own edges order a loop body."""
+    value = dict(block)
+    model = value.get("model")
+    if "model" in value and not (isinstance(model, dict) and model.get("model_name")):
+        if canonical or not model or not value.get("llm_key"):
+            del value["model"]
+    children = value.get("loop_blocks")
+    if isinstance(children, list):
+        walked = [
+            _block_value(child, canonical=canonical) if isinstance(child, Mapping) else child for child in children
+        ]
+        labels = [child.get("label") if isinstance(child, dict) else None for child in walked]
+        keyed = all(isinstance(label, str) for label in labels) and len(set(labels)) == len(labels)
+        value["loop_blocks"] = dict(zip(labels, walked)) if keyed else walked
+    return value
+
+
+def _comparison_value(
+    block: Mapping[str, Any], notes_by_label: Mapping[str, str], *, canonical: bool
+) -> dict[str, Any]:
     return {
         key: value
-        for key, value in _without_code_steps(_execution_view(block, notes_by_label)).items()
+        for key, value in _block_value(
+            _without_code_steps(_execution_view(block, notes_by_label)), canonical=canonical
+        ).items()
         if key not in _IGNORED_COMPARISON_KEYS
     }
 
@@ -422,13 +451,13 @@ def _changed_input_keys(
 
 def _workflow_settings(parsed: Mapping[str, Any]) -> dict[str, Any]:
     settings = {key: value for key, value in _workflow_execution_inputs(parsed).items() if key != "parameters"}
-    # The definition version only says how blocks link, which the position and next-block checks compare.
+    # The definition version only says how blocks link, which the run-successor check compares.
     settings["definition"] = {key: value for key, value in settings["definition"].items() if key != "version"}
     return settings
 
 
 def _loop_children_of_changed_loops(
-    blocks: list[dict[str, Any]], notes_by_label: Mapping[str, str], keys: set[str]
+    blocks: list[dict[str, Any]], notes_by_label: Mapping[str, str], keys: set[str], *, canonical: bool
 ) -> set[str]:
     """Labels nested in a loop whose own fields read one of ``keys``: what they iterate over changed."""
     labels: set[str] = set()
@@ -437,7 +466,9 @@ def _loop_children_of_changed_loops(
         if not isinstance(children, list):
             continue
         own_fields = {
-            key: value for key, value in _comparison_value(block, notes_by_label).items() if key != "loop_blocks"
+            key: value
+            for key, value in _comparison_value(block, notes_by_label, canonical=canonical).items()
+            if key != "loop_blocks"
         }
         if block_read_keys(own_fields, keys):
             labels.update(
@@ -454,7 +485,7 @@ def _comparison_documents(
     persisted: dict[str, Any],
     staged: dict[str, Any],
     candidate_settings: Mapping[str, Any],
-) -> tuple[dict[str, Any], dict[str, Any]]:
+) -> tuple[dict[str, Any], dict[str, Any], bool]:
     """Both sides as the save path would write them, so only meaning, not spelling, can differ."""
     try:
         canonical_persisted = canonical_ember_workflow(persisted_workflow_yaml, bind_parameters=False)
@@ -464,7 +495,7 @@ def _comparison_documents(
     except Exception as exc:  # noqa: BLE001 - the card falls back to the written YAML rather than failing the turn.
         # No exc_info: a validation error quotes workflow values, which can include input defaults.
         LOG.warning("ember_review_canonical_comparison_failed", error_type=type(exc).__name__)
-        return persisted, staged
+        return persisted, staged, False
     for raw, canonical in ((persisted, canonical_persisted), (staged, canonical_staged)):
         raw_index, canonical_index = _labeled_blocks(raw), _labeled_blocks(canonical)
         if (
@@ -472,8 +503,8 @@ def _comparison_documents(
             or canonical_index is None
             or [block["label"] for block in raw_index[0]] != [block["label"] for block in canonical_index[0]]
         ):
-            return persisted, staged
-    return canonical_persisted, canonical_staged
+            return persisted, staged, False
+    return canonical_persisted, canonical_staged, True
 
 
 def _block_fingerprint(
@@ -493,22 +524,67 @@ def _block_fingerprint(
     return hashlib.sha256(serialized.encode()).hexdigest()
 
 
-def _next_common_label(
-    block: Mapping[str, Any],
-    blocks_by_label: Mapping[str, Mapping[str, Any]],
-    common_labels: set[str],
-) -> str | None:
-    next_label = block.get("next_block_label")
+def _index_run_edges(
+    blocks: list[Any], parent: str | None, edges: dict[str, RunEdge], *, in_loop: bool, sequential: bool = False
+) -> None:
+    successors, own_next = run_successors(blocks, in_loop=in_loop, sequential=sequential)
+    for label, targets in successors.items():
+        edges[label] = (parent, targets, own_next.get(label))
+    for block in blocks:
+        if isinstance(block, Mapping) and isinstance(children := block.get("loop_blocks"), list):
+            loop_label = block.get("label")
+            _index_run_edges(children, loop_label if isinstance(loop_label, str) else None, edges, in_loop=True)
+
+
+def _run_edges(parsed: Mapping[str, Any]) -> dict[str, RunEdge]:
+    """Each block's enclosing loop, run successors and, for a conditional, its own next block, by the runtime's rules."""
+    definition = parsed.get("workflow_definition")
+    if not isinstance(definition, dict) or not isinstance(blocks := definition.get("blocks"), list):
+        return {}
+    raw_finally_label = definition.get("finally_block_label")
+    finally_label = raw_finally_label if isinstance(raw_finally_label, str) and raw_finally_label else None
+    edges: dict[str, RunEdge] = {}
+    _index_run_edges(
+        strip_finally_block_references(blocks, finally_label) if finally_label else blocks,
+        None,
+        edges,
+        in_loop=False,
+        sequential=runs_in_list_order(definition),
+    )
+    for block in blocks:
+        if finally_label and isinstance(block, Mapping) and block.get("label") == finally_label:
+            edges[finally_label] = (None, {_RUNS_FINALLY}, None)
+            if isinstance(children := block.get("loop_blocks"), list):
+                _index_run_edges(children, finally_label, edges, in_loop=True)
+    return edges
+
+
+def _reached_common(
+    targets: Collection[str | None], edges: Mapping[str, RunEdge], common_labels: Collection[str]
+) -> frozenset[str | None]:
+    """The common blocks, or the run's end (None), that ``targets`` reach through blocks only one side has."""
+    reached: set[str | None] = set()
+    pending = list(targets)
     visited: set[str] = set()
-    while isinstance(next_label, str) and next_label and next_label not in visited:
-        if next_label in common_labels:
-            return next_label
-        visited.add(next_label)
-        next_block = blocks_by_label.get(next_label)
-        if next_block is None:
-            return None
-        next_label = next_block.get("next_block_label")
-    return None
+    while pending:
+        target = pending.pop()
+        if target is None or target in common_labels or target not in edges:
+            reached.add(target)
+        elif target not in visited:
+            visited.add(target)
+            pending.extend(edges[target][1])
+    return frozenset(reached)
+
+
+def _run_place(
+    label: str, edges: Mapping[str, RunEdge], common_labels: Collection[str]
+) -> tuple[str | None, frozenset[str | None], frozenset[str | None]]:
+    parent, successors, own_next = edges.get(label, (None, {_NOT_INDEXED}, None))
+    return (
+        parent,
+        _reached_common(successors, edges, common_labels),
+        _reached_common({own_next}, edges, common_labels),
+    )
 
 
 def workflow_block_fingerprints(workflow_yaml: str, saved_workflow_yaml: str | None = None) -> dict[str, set[str]]:
@@ -608,16 +684,14 @@ def build_review_projection(
         return None
     persisted_blocks, persisted_by_label = persisted_index
     staged_blocks, staged_by_label = staged_index
-    persisted_compared, staged_compared = _comparison_documents(
+    persisted_compared, staged_compared, canonical = _comparison_documents(
         persisted_workflow_yaml, staged_workflow_yaml, persisted, staged, candidate_settings
     )
     compared_persisted_blocks, compared_persisted_by_label = _labeled_blocks(persisted_compared) or persisted_index
     compared_staged_blocks, compared_staged_by_label = _labeled_blocks(staged_compared) or staged_index
-    persisted_common = [block["label"] for block in compared_persisted_blocks if block["label"] in staged_by_label]
-    staged_common = [block["label"] for block in compared_staged_blocks if block["label"] in persisted_by_label]
-    persisted_positions = {label: index for index, label in enumerate(persisted_common)}
-    staged_positions = {label: index for index, label in enumerate(staged_common)}
-    common_labels = set(persisted_common)
+    common_labels = persisted_by_label.keys() & staged_by_label.keys()
+    persisted_edges = _run_edges(persisted_compared)
+    staged_edges = _run_edges(staged_compared)
     persisted_notes = _workflow_step_notes(persisted_compared)
     staged_notes = _workflow_step_notes(staged_compared)
     before_inputs, after_inputs = _input_parameters(
@@ -635,8 +709,8 @@ def build_review_projection(
         and (block_read_keys(persisted_settings, changed_inputs) or block_read_keys(staged_settings, changed_inputs))
     )
     loop_children_changed = (
-        _loop_children_of_changed_loops(compared_persisted_blocks, persisted_notes, changed_inputs)
-        | _loop_children_of_changed_loops(compared_staged_blocks, staged_notes, changed_inputs)
+        _loop_children_of_changed_loops(compared_persisted_blocks, persisted_notes, changed_inputs, canonical=canonical)
+        | _loop_children_of_changed_loops(compared_staged_blocks, staged_notes, changed_inputs, canonical=canonical)
         if changed_inputs
         else set()
     )
@@ -669,8 +743,8 @@ def build_review_projection(
         if label not in persisted_by_label:
             change: ReviewChange = "added"
         else:
-            prior_value = _comparison_value(compared_persisted_by_label[label], persisted_notes)
-            staged_value = _comparison_value(compared_staged_by_label[label], staged_notes)
+            prior_value = _comparison_value(compared_persisted_by_label[label], persisted_notes, canonical=canonical)
+            staged_value = _comparison_value(compared_staged_by_label[label], staged_notes, canonical=canonical)
             reads_changed_input = bool(changed_inputs) and bool(
                 block_read_keys(prior_value, changed_inputs) | block_read_keys(staged_value, changed_inputs)
             )
@@ -679,9 +753,7 @@ def build_review_projection(
                 and not reads_changed_input
                 and label not in loop_children_changed
                 and prior_value == staged_value
-                and persisted_positions[label] == staged_positions[label]
-                and _next_common_label(compared_persisted_by_label[label], compared_persisted_by_label, common_labels)
-                == _next_common_label(compared_staged_by_label[label], compared_staged_by_label, common_labels)
+                and _run_place(label, persisted_edges, common_labels) == _run_place(label, staged_edges, common_labels)
             )
             change = "unchanged" if unchanged else "changed"
         recorded = receipts.get(label)

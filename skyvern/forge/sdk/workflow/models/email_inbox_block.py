@@ -30,6 +30,9 @@ from skyvern.schemas.emails import (
     CONNECTED_ACCOUNT_OWNER_UNCONFIRMED_REASON,
     CONNECTED_ACCOUNT_RESAVE_REASON,
     GMAIL_ORGANIZE_UNCERTAIN_ERROR_CODE,
+    GMAIL_TRIGGER_EMAIL_UNAVAILABLE_ERROR_CODE,
+    ORGANIZE_MESSAGE_ID_REASON,
+    TRIGGER_EMAIL_NATIVE_ONLY_REASON,
     EmailOrganizeAction,
     GmailHopRefusal,
     is_connected_gmail_id,
@@ -51,6 +54,14 @@ _CONNECTED_ACCOUNT_UNAVAILABLE_REASON = (
     "The selected Gmail account is not available to this run. Choose an account you connected on the Integrations "
     "page directly in this block, and keep its folder, sender and subject free of template variables."
 )
+_TRIGGER_EMAIL_UNAVAILABLE_REASON = (
+    "This step changes only the email that started the run, and no Gmail trigger on this step's account started this "
+    "run. Nothing was changed. Send a matching email to test it."
+)
+_EMPTY_MESSAGE_ID_REASON = (
+    'The message ID was empty, so nothing was read. Outside a Gmail-triggered run, set the email input to {"id": '
+    '"<message ID>"}.'
+)
 # Refusals whose message is the whole failure reason, with no HTTP status wrapped around it.
 _CONNECTED_ACCOUNT_REFUSAL_CODES = frozenset(
     {
@@ -61,6 +72,7 @@ _CONNECTED_ACCOUNT_REFUSAL_CODES = frozenset(
         "account_unavailable",
         "organize_failed",
         GMAIL_ORGANIZE_UNCERTAIN_ERROR_CODE,
+        GMAIL_TRIGGER_EMAIL_UNAVAILABLE_ERROR_CODE,
     }
 )
 
@@ -73,6 +85,8 @@ class EmailInboxBlock(Block):
     connection_id: str | None = None
     credential_id: str | None = None
     message_id: str | None = None
+    # Organize only the email whose Gmail trigger delivery started this run; the id comes from that delivery record.
+    trigger_email: bool = False
     folder: str | None = None
     prompt: str | None = None
     sender: str | None = None
@@ -395,6 +409,7 @@ class EmailInboxBlock(Block):
     ) -> BlockResult:
         workflow_run_context = self.get_workflow_run_context(workflow_run_id)
 
+        reads_by_id = bool(self.message_id)
         try:
             self._render_templates(workflow_run_context)
         except Exception as e:
@@ -415,15 +430,28 @@ class EmailInboxBlock(Block):
                 workflow_run_block_id=workflow_run_block_id,
                 organization_id=organization_id,
             )
-        if self.message_id and (self.email_client != "gmail" or self.credential_source != "native"):
+        if reads_by_id and (self.email_client != "gmail" or self.credential_source != "native"):
             return await self._failure(
                 failure_reason="Fetching by message ID requires a native Gmail connection",
                 workflow_run_block_id=workflow_run_block_id,
                 organization_id=organization_id,
             )
+        if reads_by_id and not self.message_id:
+            return await self._failure(
+                failure_reason=_EMPTY_MESSAGE_ID_REASON,
+                workflow_run_block_id=workflow_run_block_id,
+                organization_id=organization_id,
+            )
         if self.organize_action is not None and (self.email_client != "gmail" or self.message_id):
             return await self._failure(
-                failure_reason="Organizing requires a Gmail folder search without a message ID",
+                failure_reason=ORGANIZE_MESSAGE_ID_REASON if self.message_id else "Organizing requires Gmail",
+                workflow_run_block_id=workflow_run_block_id,
+                organization_id=organization_id,
+            )
+        # Only the native path filters to the triggering email; any other path would change every match.
+        if self.trigger_email and self.credential_source != "native":
+            return await self._failure(
+                failure_reason=TRIGGER_EMAIL_NATIVE_ONLY_REASON,
                 workflow_run_block_id=workflow_run_block_id,
                 organization_id=organization_id,
             )
@@ -488,6 +516,12 @@ class EmailInboxBlock(Block):
                             status=403,
                             code="organize_failed",
                             message="Gmail organize is not available in this deployment. Nothing was changed.",
+                        )
+                    if refusal == GmailHopRefusal.trigger_email_unavailable:
+                        raise email.GmailAPIError(
+                            status=403,
+                            code=GMAIL_TRIGGER_EMAIL_UNAVAILABLE_ERROR_CODE,
+                            message=_TRIGGER_EMAIL_UNAVAILABLE_REASON,
                         )
                     if refusal == GmailHopRefusal.resave_required:
                         raise email.GmailAPIError(
@@ -742,6 +776,11 @@ class EmailInboxBlock(Block):
             organization_id=organization_id,
             output_parameter_value=error_data,
             error_codes=[exc.code]
-            if exc.code in (GMAIL_ORGANIZE_UNCERTAIN_ERROR_CODE, EMBER_TEST_RUN_UNSUPPORTED_CODE)
+            if exc.code
+            in (
+                GMAIL_ORGANIZE_UNCERTAIN_ERROR_CODE,
+                EMBER_TEST_RUN_UNSUPPORTED_CODE,
+                GMAIL_TRIGGER_EMAIL_UNAVAILABLE_ERROR_CODE,
+            )
             else None,
         )
