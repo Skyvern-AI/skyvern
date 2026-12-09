@@ -10,6 +10,7 @@ import pytest
 
 from skyvern.forge import app
 from skyvern.forge.sdk.schemas.files import FileInfo
+from skyvern.forge.sdk.services import google_oauth_service
 from skyvern.forge.sdk.workflow.context_manager import WorkflowRunContext
 from skyvern.forge.sdk.workflow.models.block import Block
 from skyvern.forge.sdk.workflow.models.email_inbox_block import EmailInboxBlock
@@ -208,6 +209,24 @@ async def test_a_connected_gmail_id_in_credential_id_names_the_field_that_can_us
     )
     assert not trigger_on_nango.success
     assert trigger_on_nango.failure_reason == TRIGGER_EMAIL_NATIVE_ONLY_REASON
+
+    monkeypatch.setattr(
+        google_oauth_service,
+        "describe_credential_failure",
+        AsyncMock(return_value="credential_id 'cred_test' can't be used by this run."),
+    )
+    personal = await _execute_block_for_test(_make_block(organize_action="archive"))
+    assert not personal.success
+    assert "credential_id 'cred_test' can't be used by this run." in (personal.failure_reason or "")
+    assert "Nothing was changed" in (personal.failure_reason or "")
+    assert accessed == []
+
+    monkeypatch.setattr(_FakeContextForTest, "get_gmail_hop_refusal", lambda *_: "account_unavailable")
+    someone_elses = await _execute_block_for_test(_make_block(organize_action="archive"))
+    assert not someone_elses.success
+    assert someone_elses.output_parameter_value["code"] == "organize_failed"
+    assert "cred_test" in (someone_elses.failure_reason or "")
+    assert "Nothing was changed." in (someone_elses.failure_reason or "")
     assert accessed == []
 
 

@@ -4338,7 +4338,8 @@ async def test_list_google_oauth_credentials_surfaces_error_state(
     # Pickers read each account's fit by credential id, from that credential's own grant.
     fits = body["action_fit"]["goac_error"]
     assert (fits["gmail.read_inbox"], fits["gmail.send_email"]) == ("yes", "no")
-    # Only the person who connected the account, signed in themselves, is told it is theirs; the id never leaves.
+    # Only the person who connected the account, signed in themselves, is told it is theirs; a personal
+    # account's connector id never leaves.
     assert body["connected_by_you"] == {"goac_error": connected_by_you}
     assert "u_owner" not in json.dumps(body)
     list_mock.assert_awaited_once_with(organization_id="org_1")
