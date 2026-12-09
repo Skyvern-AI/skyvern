@@ -88,6 +88,7 @@ from skyvern.forge.sdk.workflow.models.agent_step_data_flow import (
     TOOL_DATA_FLOW,
     block_reads,
     label_outputs,
+    lists_account_read,
     observe_call,
     observe_prompt,
     unchecked_refusal,
@@ -1780,8 +1781,10 @@ async def run_agent_step(
         )
         # Kept apart so that a failed read leaves the step's start taint in place.
         with contained_effect("agent step data flow enforce flag", workflow_run_block_id=workflow_run_block_id):
+            # Enforced only where the step lists an account read; browser, code and output taint wait for ADR 0017.
             state.data_flow_enforcing = (
                 state.data_flow_shadow
+                and lists_account_read(block.tools)
                 and await app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached(
                     # Keyed by org. The rule flag above is keyed by run, so an org enforces on every run only
                     # while the rule flag is on for all of its runs.
@@ -2008,6 +2011,7 @@ async def run_agent_step(
                     "data_flow_signed_in": state.signed_in or "none",
                     "data_flow_private_files": state.private_files,
                     "data_flow_opted_in": state.opted_in,
+                    "data_flow_account_read": lists_account_read(block.tools),
                     "data_flow_enforcing": state.data_flow_enforcing,
                     "data_flow_refused": state.data_flow_refused,
                 }
