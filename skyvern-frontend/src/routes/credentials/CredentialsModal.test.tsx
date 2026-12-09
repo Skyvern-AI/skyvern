@@ -13,7 +13,10 @@ import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { getClient } from "@/api/AxiosClient";
-import type { CredentialApiResponse } from "@/api/types";
+import {
+  type CredentialApiResponse,
+  PINNED_RESIDENTIAL_ISP_PROXY_LOCATION,
+} from "@/api/types";
 import CloudContext from "@/store/CloudContext";
 import { PageSlotsProvider, type PermissionsState } from "@/store/PageSlots";
 
@@ -101,7 +104,9 @@ vi.mock("@/routes/workflows/hooks/useCredentialsQuery", () => ({
 
 // Default off so the existing legacy-path tests are unaffected; the browser-memory
 // describe flips it on per-test.
-const useFeatureFlagMock = vi.hoisted(() => vi.fn(() => false));
+const useFeatureFlagMock = vi.hoisted(() =>
+  vi.fn<() => boolean | undefined>(() => false),
+);
 vi.mock("@/hooks/useFeatureFlag", () => ({
   useFeatureFlag: useFeatureFlagMock,
 }));
@@ -1145,49 +1150,95 @@ describe("CredentialsModal browser-memory profile section (flag on)", () => {
     expect(screen.queryByText("Browser profile")).toBeNull();
   });
 
-  it("create mode submits the IP pin and automatic-profile opt-out", async () => {
-    postMock.mockResolvedValueOnce({
-      data: { credential_id: "c1", name: "credentials" },
-    });
-    renderPasswordCredentialsModal();
-    await waitFor(() => {
-      expect(screen.getByDisplayValue("credentials")).toBeTruthy();
-    });
-    const usernameInput = Array.from(
-      document.querySelectorAll<HTMLInputElement>("input"),
-    ).find(
-      (input) =>
-        input.type === "text" && input.value === "" && input.placeholder === "",
-    );
-    fireEvent.change(usernameInput as HTMLInputElement, {
-      target: { value: "user@example.com" },
-    });
-    fireEvent.change(
-      document.querySelector('input[type="password"]') as HTMLInputElement,
-      { target: { value: "password" } },
-    );
-    fireEvent.click(screen.getByRole("button", { name: "Advanced" }));
-    fireEvent.click(
-      screen.getByRole("checkbox", {
-        name: "Keep the same IP for this credential",
-      }),
-    );
-    fireEvent.click(
-      screen.getByRole("checkbox", {
-        name: "Don't automatically save or reuse a browser profile for this credential",
-      }),
-    );
-    fireEvent.click(screen.getByRole("button", { name: "Save" }));
-    await waitFor(() => {
-      expect(postMock).toHaveBeenCalledWith(
-        "/credentials",
-        expect.objectContaining({
-          browser_profile_id: null,
-          pin_saved_session_ip: true,
-          auto_profile_disabled: true,
-        }),
-      );
-    });
+  it("create mode defaults the visible IP pin on and preserves opt-outs as the flag resolves", async () => {
+    for (const initialFlag of [false, true, undefined]) {
+      for (const optOutOfPin of [false, true]) {
+        useFeatureFlagMock.mockReturnValue(initialFlag);
+        let submitted: Record<string, unknown> | undefined;
+        let saved = false;
+        postMock.mockImplementationOnce(async (_url: string, body) => {
+          submitted = body;
+          return { data: { credential_id: "c1", name: "credentials" } };
+        });
+        const view = renderPasswordCredentialsModal(undefined, vi.fn(), () => {
+          saved = true;
+        });
+        await screen.findByDisplayValue("credentials");
+        if (initialFlag) {
+          fireEvent.click(screen.getByRole("button", { name: "Advanced" }));
+        }
+        const pin = screen.getByRole("checkbox", {
+          name: initialFlag
+            ? "Keep the same IP for this credential"
+            : "Use a consistent IP address",
+        });
+        expect(pin.getAttribute("aria-checked")).toBe("true");
+        if (optOutOfPin) fireEvent.click(pin);
+
+        if (initialFlag === undefined) {
+          useFeatureFlagMock.mockReturnValue(true);
+        }
+        const usernameInput = Array.from(
+          document.querySelectorAll<HTMLInputElement>("input"),
+        ).find(
+          (input) =>
+            input.type === "text" &&
+            input.value === "" &&
+            input.placeholder === "",
+        );
+        fireEvent.change(usernameInput as HTMLInputElement, {
+          target: { value: "user@example.com" },
+        });
+        fireEvent.change(
+          document.querySelector('input[type="password"]') as HTMLInputElement,
+          { target: { value: "password" } },
+        );
+        const flagEnabled = initialFlag !== false;
+        if (initialFlag === undefined) {
+          fireEvent.click(screen.getByRole("button", { name: "Advanced" }));
+        }
+        expect(
+          screen
+            .getByRole("checkbox", {
+              name: flagEnabled
+                ? "Keep the same IP for this credential"
+                : "Use a consistent IP address",
+            })
+            .getAttribute("aria-checked"),
+        ).toBe(String(!optOutOfPin));
+        if (flagEnabled) {
+          expect(
+            screen.queryByRole("checkbox", {
+              name: "Use a consistent IP address",
+            }),
+          ).toBeNull();
+          fireEvent.click(
+            screen.getByRole("checkbox", {
+              name: "Don't automatically save or reuse a browser profile for this credential",
+            }),
+          );
+        }
+        fireEvent.click(screen.getByRole("button", { name: "Save" }));
+        await waitFor(() => expect(saved).toBe(true));
+        expect(submitted).toMatchObject({
+          proxy_location:
+            !flagEnabled && !optOutOfPin
+              ? PINNED_RESIDENTIAL_ISP_PROXY_LOCATION
+              : null,
+        });
+        if (flagEnabled) {
+          expect(submitted).toMatchObject({
+            browser_profile_id: null,
+            pin_saved_session_ip: !optOutOfPin,
+            auto_profile_disabled: true,
+            proxy_session_id: null,
+          });
+        } else {
+          expect(submitted).not.toHaveProperty("pin_saved_session_ip");
+        }
+        view.unmount();
+      }
+    }
   }, 10_000);
 
   it("edit mode shows the Browser profile select and Advanced section", async () => {
