@@ -49,8 +49,7 @@ DELETE_ORG_SKILL_DESCRIPTION = (
     "org-wide skill; `workflow` deletes this workflow's skill of that name. An `organization` delete waits for the\n"
     "user to approve it on a card. A refusal for one of these causes carries `data.reason`: `no_workflow`,\n"
     "`denied`, `secret` when the name contains a value this chat holds as a secret, `declined` when the user did not\n"
-    "approve the card, `folder` for a skill kept in the organization's skills folder, which cannot be deleted here,\n"
-    "or `unknown_skill` with `names`, the skills of the requested scope that can be deleted here."
+    "approve the card, or `unknown_skill` with `names`, the skills of the requested scope that can be deleted here."
 )
 
 

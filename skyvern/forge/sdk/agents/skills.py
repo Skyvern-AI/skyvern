@@ -32,9 +32,7 @@ EVERYONE_SKILL_LABEL = "a Skyvern skill"
 
 SkillOwner = Literal["everyone", "organization", "workflow"]
 SkillError = Literal["unknown_skill", "unknown_file", "withheld"]
-SkillWriteReason = Literal[
-    "invalid", "no_workflow", "unknown_skill", "denied", "conflict", "secret", "folder", "declined"
-]
+SkillWriteReason = Literal["invalid", "no_workflow", "unknown_skill", "denied", "conflict", "secret", "declined"]
 
 _OWNER_RANK: dict[SkillOwner, int] = {"everyone": 0, "organization": 1, "workflow": 2}
 # Holds load records being written, so they are not garbage collected mid-write.
