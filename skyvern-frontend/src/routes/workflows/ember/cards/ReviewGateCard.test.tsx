@@ -209,6 +209,8 @@ describe("ReviewGateCard — untested proposals stay actionable", () => {
 
 describe("ReviewGateCard — Test end-to-end recourse", () => {
   const noop = () => {};
+  const TRIGGER_EMAIL = "gmail_trigger_email_unavailable";
+  const ACCOUNT = "copilot_test_run_unsupported";
 
   it.each(["already_closed", "browser_start_capacity"])(
     "offers a fresh-session retry in the card body after %s",
@@ -299,6 +301,46 @@ describe("ReviewGateCard — Test end-to-end recourse", () => {
     expect(screen.queryByRole("button", { name: "More actions" })).toBeNull();
     expect(testRuns).toBe(0);
   });
+
+  it.each([
+    ["a step that needs the triggering email", [TRIGGER_EMAIL], false],
+    ["that step beside a refused account", [TRIGGER_EMAIL, ACCOUNT], false],
+    ["a refused account alone", [ACCOUNT], true],
+  ])(
+    "offers Test end-to-end after %s only when that run could pass",
+    (_, codes, offered) => {
+      render(
+        <ReviewGateCard
+          latestTurnCause={null}
+          turn={turn({
+            blocks: codes.map((failureCode) => ({
+              ...failedBlock,
+              workflowRunBlockId: `wrb_${failureCode}`,
+              label: failureCode,
+              failureCode,
+            })),
+          })}
+          pending
+          verdict="untested"
+          actionsEnabled
+          hasProposal
+          onAccept={noop}
+          onAlwaysAccept={noop}
+          onReject={noop}
+          onReview={noop}
+          onTestEndToEnd={noop}
+        />,
+      );
+
+      expect(screen.queryByText(/Send a matching email/) === null).toBe(
+        offered,
+      );
+      expect(
+        screen.queryByRole("button", { name: "Test end-to-end" }) !== null,
+      ).toBe(offered);
+      expect(screen.queryByRole("button", { name: "More actions" })).toBeNull();
+    },
+  );
 
   it("ignores the owner turn's refusal when the newest turn recorded no cause", () => {
     render(

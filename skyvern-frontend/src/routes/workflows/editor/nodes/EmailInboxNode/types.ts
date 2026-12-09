@@ -8,6 +8,8 @@ import {
 
 export type EmailClient = "gmail" | "outlook";
 
+export const TRIGGER_EMAIL_ID = "{{ email.id }}";
+
 export type EmailInboxNodeData = NodeBaseData & {
   emailClient: EmailClient;
   credentialId: string;
@@ -22,6 +24,7 @@ export type EmailInboxNodeData = NodeBaseData & {
   includeBody: boolean;
   downloadAttachments: boolean;
   messageId: string;
+  triggerEmail: boolean;
   organizeAction: EmailOrganizeAction | null | undefined;
   organizeLabel: string | null | undefined;
   parameterKeys: Array<string>;
@@ -48,6 +51,7 @@ export const emailInboxNodeDefaultData: EmailInboxNodeData = {
   includeBody: true,
   downloadAttachments: false,
   messageId: "",
+  triggerEmail: false,
   organizeAction: undefined,
   organizeLabel: undefined,
   parameterKeys: [],

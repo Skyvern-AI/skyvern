@@ -800,6 +800,7 @@ export type EmailInboxBlock = WorkflowBlockBase & {
   include_body: boolean;
   download_attachments: boolean;
   message_id?: string | null;
+  trigger_email?: boolean;
   organize_action?: EmailOrganizeAction | null;
   organize_label?: string | null;
   parameters: Array<WorkflowParameter>;
