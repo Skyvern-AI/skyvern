@@ -3424,7 +3424,7 @@ async def test_an_enforcing_step_refuses_a_destination_outside_its_approvals_onc
     assert record["data_flow_private_read"] == private_read
     enforcing = enforce and "tools" not in block_fields
     assert (record["data_flow_enforcing"], record["data_flow_refused"]) == (enforcing, refused_count)
-    assert record["data_flow_account_read"] is ("tools" not in block_fields)
+    assert record["data_flow_account_read"] == ("none" if "tools" in block_fields else "tools")
 
 
 @pytest.mark.asyncio
