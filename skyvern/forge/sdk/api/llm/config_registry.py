@@ -299,37 +299,40 @@ if settings.ENABLE_OPENAI:
     _register_builtin_config(
         "OPENAI_GPT5",
         LLMConfig(
-            "gpt-6.2-sol",
+            "openai/responses/gpt-6.2-sol",
             ["OPENAI_API_KEY"],
             supports_vision=True,
             add_assistant_prefix=False,
             max_completion_tokens=128000,
-            temperature=1,  # GPT-5 only supports temperature=1
-            reasoning_effort=settings.GPT5_REASONING_EFFORT,
+            temperature=None,
+            reasoning_effort=GPT6_REASONING_EFFORT["2_sol"],
+            pin_reasoning_effort=True,
         ),
     )
     _register_builtin_config(
         "OPENAI_GPT5_MINI",
         LLMConfig(
-            "gpt-6.1-terra",
+            "openai/responses/gpt-6.1-terra",
             ["OPENAI_API_KEY"],
             supports_vision=True,
             add_assistant_prefix=False,
             max_completion_tokens=128000,
-            temperature=1,  # GPT-5 only supports temperature=1
-            reasoning_effort=settings.GPT5_REASONING_EFFORT,
+            temperature=None,
+            reasoning_effort=GPT6_REASONING_EFFORT["1_terra"],
+            pin_reasoning_effort=True,
         ),
     )
     _register_builtin_config(
         "OPENAI_GPT5_MINI_FLEX",
         LLMConfig(
-            "gpt-6.1-terra",
+            "openai/responses/gpt-6.1-terra",
             ["OPENAI_API_KEY"],
             supports_vision=True,
             add_assistant_prefix=False,
             max_completion_tokens=128000,
-            temperature=1,  # GPT-5 only supports temperature=1
-            reasoning_effort=settings.GPT5_REASONING_EFFORT,
+            temperature=None,
+            reasoning_effort=GPT6_REASONING_EFFORT["1_terra"],
+            pin_reasoning_effort=True,
             litellm_params=LiteLLMParams(
                 api_key=settings.OPENAI_API_KEY,
                 model_info={"model_name": "gpt-6.1-terra"},
@@ -341,25 +344,27 @@ if settings.ENABLE_OPENAI:
     _register_builtin_config(
         "OPENAI_GPT5_NANO",
         LLMConfig(
-            "gpt-6-luna",
+            "openai/responses/gpt-6-luna",
             ["OPENAI_API_KEY"],
             supports_vision=True,
             add_assistant_prefix=False,
             max_completion_tokens=128000,
-            temperature=1,  # GPT-5 only supports temperature=1
-            reasoning_effort=settings.GPT5_REASONING_EFFORT,
+            temperature=None,
+            reasoning_effort=GPT6_REASONING_EFFORT["luna"],
+            pin_reasoning_effort=True,
         ),
     )
     _register_builtin_config(
         "OPENAI_GPT5_NANO_FLEX",
         LLMConfig(
-            "gpt-6-luna",
+            "openai/responses/gpt-6-luna",
             ["OPENAI_API_KEY"],
             supports_vision=True,
             add_assistant_prefix=False,
             max_completion_tokens=128000,
-            temperature=1,  # GPT-5 only supports temperature=1
-            reasoning_effort=settings.GPT5_REASONING_EFFORT,
+            temperature=None,
+            reasoning_effort=GPT6_REASONING_EFFORT["luna"],
+            pin_reasoning_effort=True,
             litellm_params=LiteLLMParams(
                 api_key=settings.OPENAI_API_KEY,
                 model_info={"model_name": "gpt-6-luna"},
@@ -531,8 +536,11 @@ if settings.ENABLE_OPENAI:
         LLMConfig(
             "gpt-5.6-sol",
             ["OPENAI_API_KEY"],
-            supports_vision=False,
+            supports_vision=True,
             add_assistant_prefix=False,
+            max_completion_tokens=128000,
+            temperature=1,  # GPT-5 only supports temperature=1
+            reasoning_effort=settings.GPT5_REASONING_EFFORT,
         ),
     )
     _register_builtin_config(
@@ -562,7 +570,9 @@ if settings.ENABLE_OPENAI:
             ["OPENAI_API_KEY"],
             supports_vision=True,
             add_assistant_prefix=False,
-            max_completion_tokens=32768,
+            max_completion_tokens=128000,
+            temperature=1,  # GPT-5 only supports temperature=1
+            reasoning_effort=settings.GPT5_REASONING_EFFORT,
         ),
     )
     _register_builtin_config(
@@ -572,6 +582,7 @@ if settings.ENABLE_OPENAI:
             ["OPENAI_API_KEY"],
             supports_vision=True,
             add_assistant_prefix=False,
+            max_completion_tokens=32768,
         ),
     )
     _register_builtin_config(
@@ -581,6 +592,9 @@ if settings.ENABLE_OPENAI:
             ["OPENAI_API_KEY"],
             supports_vision=True,
             add_assistant_prefix=False,
+            max_completion_tokens=128000,
+            temperature=1,  # GPT-5 only supports temperature=1
+            reasoning_effort=settings.GPT5_REASONING_EFFORT,
         ),
     )
     _register_builtin_config(
@@ -594,11 +608,11 @@ if settings.ENABLE_OPENAI:
         LLMConfig(
             "gpt-5.6-sol",
             ["OPENAI_API_KEY"],
-            supports_vision=False,
+            supports_vision=True,
             add_assistant_prefix=False,
-            max_completion_tokens=16384,
-            temperature=None,  # Temperature isn't supported in the O-model series
-            reasoning_effort="high",
+            max_completion_tokens=128000,
+            temperature=1,  # GPT-5 only supports temperature=1
+            reasoning_effort=settings.GPT5_REASONING_EFFORT,
         ),
     )
     _register_builtin_config(
@@ -628,9 +642,9 @@ if settings.ENABLE_OPENAI:
             ["OPENAI_API_KEY"],
             supports_vision=True,
             add_assistant_prefix=False,
-            max_completion_tokens=100000,
-            temperature=None,  # Temperature isn't supported in the O-model series
-            reasoning_effort="high",
+            max_completion_tokens=128000,
+            temperature=1,  # GPT-5 only supports temperature=1
+            reasoning_effort=settings.GPT5_REASONING_EFFORT,
         ),
     )
     _register_builtin_config(

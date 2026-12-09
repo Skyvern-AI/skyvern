@@ -36,10 +36,16 @@ def _openai_section_model_ids() -> list[str]:
     tree = ast.parse(REGISTRY.read_text())
     pinned: list[str] = []
     for node in ast.walk(tree):
-        if not (isinstance(node, ast.If) and isinstance(node.test, ast.Attribute) and node.test.attr == "ENABLE_OPENAI"):
+        if not (
+            isinstance(node, ast.If) and isinstance(node.test, ast.Attribute) and node.test.attr == "ENABLE_OPENAI"
+        ):
             continue
         for call in ast.walk(node):
-            if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id in {"LLMConfig", "LLMRouterModelConfig"}):
+            if not (
+                isinstance(call, ast.Call)
+                and isinstance(call.func, ast.Name)
+                and call.func.id in {"LLMConfig", "LLMRouterModelConfig"}
+            ):
                 continue
             if call.args and isinstance(call.args[0], ast.Constant) and isinstance(call.args[0].value, str):
                 pinned.append(call.args[0].value)
@@ -57,3 +63,45 @@ def test_openai_configs_do_not_pin_shutdown_model_ids() -> None:
 def test_openai_section_registers_configs() -> None:
     # Guard against the extraction above silently matching nothing.
     assert len(_openai_section_model_ids()) >= 10
+
+
+def _openai_section_model_calls() -> list[tuple[str, ast.Call]]:
+    """(model id, call) pairs for LLMConfig/LLMRouterModelConfig calls inside
+    the `if settings.ENABLE_OPENAI:` block."""
+    tree = ast.parse(REGISTRY.read_text())
+    calls: list[tuple[str, ast.Call]] = []
+    for node in ast.walk(tree):
+        if not (
+            isinstance(node, ast.If) and isinstance(node.test, ast.Attribute) and node.test.attr == "ENABLE_OPENAI"
+        ):
+            continue
+        for call in ast.walk(node):
+            if not (
+                isinstance(call, ast.Call)
+                and isinstance(call.func, ast.Name)
+                and call.func.id in {"LLMConfig", "LLMRouterModelConfig"}
+            ):
+                continue
+            if call.args and isinstance(call.args[0], ast.Constant) and isinstance(call.args[0].value, str):
+                calls.append((call.args[0].value, call))
+    return calls
+
+
+def test_gpt6_models_route_through_openai_responses() -> None:
+    # GPT-6 models only work through the Responses API route (see the
+    # canonical OPENAI_GPT6_* configs below the base configs), with
+    # temperature=None and a pinned reasoning effort.
+    calls = _openai_section_model_calls()
+    bare_gpt6 = sorted(model for model, _ in calls if model.startswith("gpt-6"))
+    assert not bare_gpt6, (
+        "GPT-6 models must be routed through the openai/responses/ prefix "
+        f"(as the OPENAI_GPT6_* configs do), got bare ids: {bare_gpt6!r}"
+    )
+    responses = [(model, call) for model, call in calls if model.startswith("openai/responses/gpt-6")]
+    assert responses, "expected at least one config routed through openai/responses/gpt-6*"
+    for model, call in responses:
+        kwargs = {kw.arg: kw.value for kw in call.keywords}
+        temp = kwargs.get("temperature")
+        pin = kwargs.get("pin_reasoning_effort")
+        assert isinstance(temp, ast.Constant) and temp.value is None, f"{model} must set temperature=None"
+        assert isinstance(pin, ast.Constant) and pin.value is True, f"{model} must set pin_reasoning_effort=True"
