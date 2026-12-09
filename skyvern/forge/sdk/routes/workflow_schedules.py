@@ -665,7 +665,9 @@ async def update_workflow_schedule(
             error_type=type(e).__name__,
         )
         try:
-            await app.DATABASE.schedules.update_workflow_schedule(
+            # A later edit may already have replaced this one and reached the backend; scheduled fires read the row,
+            # so restoring the old values over it would run them on stale parameters.
+            rolled_back = await app.DATABASE.schedules.update_workflow_schedule(
                 workflow_schedule_id=workflow_schedule_id,
                 organization_id=organization.organization_id,
                 cron_expression=old_cron,
@@ -678,7 +680,14 @@ async def update_workflow_schedule(
                 interval_seconds=old_interval_seconds,
                 first_fire_at=old_first_fire_at,
                 run_at=old_run_at,
+                only_if_unchanged_from=schedule,
             )
+            if rolled_back is None:
+                LOG.warning(
+                    "Skipped the DB rollback after a backend sync failure: the row changed after this edit",
+                    workflow_permanent_id=workflow_permanent_id,
+                    backend_schedule_id=backend_schedule_id,
+                )
         except Exception as rollback_err:
             LOG.exception(
                 "CRITICAL: DB rollback failed after backend sync failure, DB and backend may be out of sync",
