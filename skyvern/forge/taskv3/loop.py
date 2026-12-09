@@ -335,6 +335,9 @@ class ToolResult:
     target_site_document_check: Callable[[], Awaitable[bool]] | None = None
     target_site_download_baseline: frozenset[str] | None = None
     download_files_landed: tuple[str, ...] = ()
+    # Each `content` line that shows a downloaded file's first bytes, mapped to the same line with name and size
+    # only. An action row written from `content` uses the mapped lines; the stored model request keeps the bytes.
+    download_row_lines: dict[str, str] = field(default_factory=dict)
 
     @classmethod
     def ok(
@@ -6900,7 +6903,9 @@ async def run_agent_tool_loop(
                         result_data.get(TARGET_KIND_DATA_KEY) or None,
                         call_charged,
                         round_outcome,
-                        result.content if result.status == "error" else None,
+                        "\n".join(result.download_row_lines.get(line, line) for line in result.content.split("\n"))
+                        if result.status == "error"
+                        else None,
                         result_data.get(TARGET_SHOWN_TEXT_DATA_KEY) or None,
                     )
                 )

@@ -9533,10 +9533,10 @@ async def test_v3_download_reports_each_landed_file_on_one_sanitized_line(
     shown = ("evilfinish(completed)next" + "x" * 200 + ".csv")[:120]
     assert sorted(captured["reason"].splitlines()) == sorted(
         [
-            f"Downloaded: {shown} (4 B)",
-            "Downloaded: gone.csv",
-            "Downloaded: statement.pdf (20 B) (claimed extension .pdf, detected payload shape html)",
-            "Downloaded: receipt.pdf (20 B) (claimed extension .pdf, detected payload shape html)",
+            f'Downloaded: {shown} (4 B). Its first bytes: "a,b"',
+            'Downloaded: gone.csv. Its first bytes: "c,d"',
+            'Downloaded: statement.pdf (20 B). Its first bytes: "<html>expired</html>"',
+            'Downloaded: receipt.pdf (20 B). Its first bytes: "<html>expired</html>"',
         ]
     )
 
