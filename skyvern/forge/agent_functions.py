@@ -61,7 +61,6 @@ from skyvern.forge.sdk.ember.config import (
 )
 from skyvern.forge.sdk.encrypt.base import DEFAULT_ENCRYPT_METHOD
 from skyvern.forge.sdk.experimentation.billing_tier import BillingTier
-from skyvern.forge.sdk.experimentation.drive_shared_drive_search import drive_shared_drive_search_enabled
 from skyvern.forge.sdk.integrations.catalog import integration_is_live
 from skyvern.forge.sdk.integrations.credential_resolution import (
     CredentialResolutionDenial,
@@ -4237,7 +4236,7 @@ class AgentFunction:
                 )
             except google_drive_service.GoogleDriveAPIError as exc:
                 explained = google_drive_service.explain_access_error(exc, operation="upload")
-                if explained and await drive_shared_drive_search_enabled(organization_id):
+                if explained:
                     raise explained from None
                 raise
             return uploaded_file.web_view_link or f"https://drive.google.com/file/d/{uploaded_file.id}/view"
