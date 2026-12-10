@@ -2441,12 +2441,30 @@ class WorkflowRunContext:
 
         return client_id, client_secret, master_password, None
 
+    async def _get_optional_global_bitwarden_credentials(
+        self,
+        organization: Organization,
+        parameter: BitwardenLoginCredentialParameter
+        | BitwardenSensitiveInformationParameter
+        | BitwardenCreditCardDataParameter,
+    ) -> BitwardenCredentials | None:
+        try:
+            return await self._get_global_bitwarden_credentials(parameter)
+        except Exception:
+            LOG.info(
+                "Global Bitwarden fallback credentials are unavailable",
+                organization_id=organization.organization_id,
+            )
+            return None
+
     async def _get_bitwarden_credential_candidates(
         self,
         organization: Organization,
         parameter: BitwardenLoginCredentialParameter
         | BitwardenSensitiveInformationParameter
         | BitwardenCreditCardDataParameter,
+        *,
+        defer_org_email_fallback: bool = False,
     ) -> list[BitwardenCredentials]:
         org_bw_token = await app.DATABASE.organizations.get_valid_org_auth_token(
             organization_id=organization.organization_id,
@@ -2465,15 +2483,10 @@ class WorkflowRunContext:
             )
         ]
 
-        try:
-            global_credentials = await self._get_global_bitwarden_credentials(parameter)
-        except Exception:
-            LOG.info(
-                "Global Bitwarden fallback credentials are unavailable",
-                organization_id=organization.organization_id,
-            )
-            global_credentials = None
+        if defer_org_email_fallback and org_bw_token.credential.email:
+            return candidates
 
+        global_credentials = await self._get_optional_global_bitwarden_credentials(organization, parameter)
         if global_credentials and global_credentials not in candidates:
             candidates.append(global_credentials)
 
@@ -2524,7 +2537,11 @@ class WorkflowRunContext:
         item_id: str | None = None,
         collection_id: str | None = None,
     ) -> tuple[Any, BitwardenCredentials]:
-        candidates = await self._get_bitwarden_credential_candidates(organization, parameter)
+        default_key = BITWARDEN_AWS_KEY_DEFAULTS["bitwarden_client_id_aws_secret_key"]
+        defer_org_email_fallback = settings.platform_secret_name(default_key) != default_key
+        candidates = await self._get_bitwarden_credential_candidates(
+            organization, parameter, defer_org_email_fallback=defer_org_email_fallback
+        )
         last_error: BitwardenBaseError | None = None
 
         for index, credentials in enumerate(candidates):
@@ -2547,14 +2564,30 @@ class WorkflowRunContext:
                     self._raise_platform_bitwarden_error(error)
                 last_error = error
                 has_fallback = index + 1 < len(candidates)
-                reason = self._bitwarden_global_retry_reason(error) if email and has_fallback else None
-                if reason:
-                    LOG.warning(
-                        "Org-level Bitwarden email auth failed, retrying with global Bitwarden credentials",
-                        reason=reason,
-                    )
-                    continue
-                raise
+                fallback_deferred = defer_org_email_fallback and index == 0 and not has_fallback
+                reason = (
+                    self._bitwarden_global_retry_reason(error)
+                    if email and (has_fallback or fallback_deferred)
+                    else None
+                )
+                if not reason:
+                    raise
+
+            # Leave the org error handler before the AWS client's exception logging.
+            if fallback_deferred:
+                global_credentials = await self._get_optional_global_bitwarden_credentials(organization, parameter)
+                if not global_credentials or global_credentials in candidates:
+                    break
+                try:
+                    self._validate_bitwarden_credentials(*global_credentials)
+                except ValueError:
+                    break
+                candidates.append(global_credentials)
+
+            LOG.warning(
+                "Org-level Bitwarden email auth failed, retrying with global Bitwarden credentials",
+                reason=reason,
+            )
 
         if last_error is not None:
             raise last_error
