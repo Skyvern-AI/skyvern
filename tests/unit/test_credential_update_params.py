@@ -901,7 +901,11 @@ async def test_credential_browser_profile_save_falls_back_to_legacy_archive_for_
     monkeypatch.setattr(
         forge_app.DATABASE.workflows,
         "get_workflow",
-        AsyncMock(return_value=SimpleNamespace(workflow_permanent_id="wpid_123")),
+        AsyncMock(
+            return_value=SimpleNamespace(
+                workflow_permanent_id="wpid_123", workflow_definition=SimpleNamespace(blocks=[], parameters=[])
+            )
+        ),
     )
     monkeypatch.setattr(
         forge_app.DATABASE.browser_sessions,

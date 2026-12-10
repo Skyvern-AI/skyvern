@@ -441,7 +441,11 @@ def test_create_from_run_promotes_even_when_persist_flag_off(monkeypatch: pytest
     # legacy persist_browser_session flag. Fails on the old code (gate raised 400 when persist=False).
     client, mocks = _build_client(monkeypatch)
     mocks.get_workflow_run.return_value = _workflow_run()
-    mocks.get_workflow.return_value = SimpleNamespace(workflow_permanent_id="wp_1", persist_browser_session=False)
+    mocks.get_workflow.return_value = SimpleNamespace(
+        workflow_permanent_id="wp_1",
+        persist_browser_session=False,
+        workflow_definition=SimpleNamespace(blocks=[], parameters=[]),
+    )
     mocks.retrieve_session.return_value = "/tmp/session-dir"
 
     response = client.post("/v1/browser_profiles", json={"name": "promoted", "workflow_run_id": "wr_1"})
@@ -454,7 +458,11 @@ def test_create_from_run_promotes_even_when_persist_flag_off(monkeypatch: pytest
 def test_create_from_run_400_when_no_persisted_archive(monkeypatch: pytest.MonkeyPatch) -> None:
     client, mocks = _build_client(monkeypatch)
     mocks.get_workflow_run.return_value = _workflow_run()
-    mocks.get_workflow.return_value = SimpleNamespace(workflow_permanent_id="wp_1", persist_browser_session=True)
+    mocks.get_workflow.return_value = SimpleNamespace(
+        workflow_permanent_id="wp_1",
+        persist_browser_session=True,
+        workflow_definition=SimpleNamespace(blocks=[], parameters=[]),
+    )
     mocks.retrieve_session.return_value = None
 
     response = client.post("/v1/browser_profiles", json={"name": "promoted", "workflow_run_id": "wr_1"})
@@ -650,6 +658,7 @@ async def _promote_persisted_workflow_archive(
     workflow = SimpleNamespace(
         workflow_permanent_id="wp_1",
         persist_browser_session=True,
+        workflow_definition=SimpleNamespace(blocks=[], parameters=[]),
         browser_profile_key="fixture",
         browser_profile_id=None,
     )
@@ -1062,6 +1071,7 @@ async def test_create_profile_from_workflow_run_still_stores_workflow_archive(
     mocks.get_workflow.return_value = SimpleNamespace(
         workflow_permanent_id="wp_1",
         persist_browser_session=True,
+        workflow_definition=SimpleNamespace(blocks=[], parameters=[]),
     )
     mocks.retrieve_session.return_value = "/tmp/workflow_session_dir"
 
@@ -1110,7 +1120,11 @@ async def test_create_profile_from_workflow_run_discards_the_retrieved_copy_only
     stored_dir.mkdir(parents=True)
     monkeypatch.setattr(browser_profiles_route.settings, "TEMP_PATH", str(temp_root))
     _client, mocks = _build_client(monkeypatch)
-    mocks.get_workflow.return_value = SimpleNamespace(workflow_permanent_id="wp_1", persist_browser_session=True)
+    mocks.get_workflow.return_value = SimpleNamespace(
+        workflow_permanent_id="wp_1",
+        persist_browser_session=True,
+        workflow_definition=SimpleNamespace(blocks=[], parameters=[]),
+    )
     if store_fails:
         mocks.store_profile.side_effect = RuntimeError("upload failed")
 
@@ -1151,6 +1165,7 @@ async def test_create_profile_from_workflow_run_reads_managed_profile_blob(
     mocks.get_workflow.return_value = SimpleNamespace(
         workflow_permanent_id="wp_1",
         persist_browser_session=True,
+        workflow_definition=SimpleNamespace(blocks=[], parameters=[]),
     )
     mocks.retrieve_profile.return_value = BrowserProfileSnapshot("/tmp/managed_profile_dir", encrypted)
 
@@ -1187,6 +1202,7 @@ async def test_create_profile_from_workflow_run_falls_back_to_legacy_archive_for
     mocks.get_workflow.return_value = SimpleNamespace(
         workflow_permanent_id="wp_1",
         persist_browser_session=True,
+        workflow_definition=SimpleNamespace(blocks=[], parameters=[]),
     )
     mocks.retrieve_profile.return_value = None
     mocks.retrieve_session.return_value = "/tmp/workflow_session_dir"
@@ -1226,6 +1242,7 @@ async def test_create_profile_from_workflow_run_skips_user_profile_blob(
     mocks.get_workflow.return_value = SimpleNamespace(
         workflow_permanent_id="wp_1",
         persist_browser_session=True,
+        workflow_definition=SimpleNamespace(blocks=[], parameters=[]),
     )
     mocks.get_db_profile.return_value = SimpleNamespace(is_managed=False)
     mocks.retrieve_session.return_value = "/tmp/workflow_session_dir"
@@ -1260,6 +1277,7 @@ async def test_failed_workflow_run_profile_creation_hard_deletes_half_created_pr
     mocks.get_workflow.return_value = SimpleNamespace(
         workflow_permanent_id="wp_1",
         persist_browser_session=True,
+        workflow_definition=SimpleNamespace(blocks=[], parameters=[]),
     )
     mocks.retrieve_session.return_value = "/tmp/workflow_session_dir"
     mocks.store_profile.side_effect = RuntimeError("s3 upload failed")
@@ -1780,7 +1798,11 @@ async def test_overlapping_saves_of_a_closing_session_create_one_profile(
 
 def _run_and_workflow(persist: bool) -> tuple[SimpleNamespace, SimpleNamespace]:
     run = SimpleNamespace(workflow_id="w", workflow_permanent_id="wpid", browser_session_id=None)
-    workflow = SimpleNamespace(persist_browser_session=persist, workflow_permanent_id="wpid")
+    workflow = SimpleNamespace(
+        persist_browser_session=persist,
+        workflow_permanent_id="wpid",
+        workflow_definition=SimpleNamespace(blocks=[], parameters=[]),
+    )
     return run, workflow
 
 
@@ -1835,7 +1857,9 @@ async def test_persisted_state_dir_exports_engine_sink_for_picked_plain(monkeypa
     # v32: a plain picked run writes its end-state to browser_sink_profile_id (not persist, not a managed
     # profile), so the poll helper must export that sink. Flag-off must NOT (legacy write-back never wrote
     # the pick, so its archive is untouched starting state) -> falls through to the session archive.
-    workflow = SimpleNamespace(workflow_permanent_id="wp")
+    workflow = SimpleNamespace(
+        workflow_permanent_id="wp", workflow_definition=SimpleNamespace(blocks=[], parameters=[])
+    )
     run = SimpleNamespace(browser_profile_id="bp_pick", workflow_permanent_id="wp", browser_sink_profile_id="bp_pick")
     monkeypatch.setattr(
         forge_app,
