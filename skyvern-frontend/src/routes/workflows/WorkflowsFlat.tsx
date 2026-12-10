@@ -59,7 +59,7 @@ import React, {
   useRef,
   useState,
 } from "react";
-import { Link, useNavigate, useSearchParams } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 
 import { useWorkflowStudioEnabled } from "@/hooks/useWorkflowStudioEnabled";
 import { workflowEditorPath } from "./studioNavigation";
@@ -70,7 +70,6 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { NarrativeCard } from "./components/header/NarrativeCard";
 import { BulkActionBar } from "./components/BulkActionBar";
 import { WorkflowRowActions } from "./components/WorkflowRowActions";
 import { WorkflowCreatorLabel } from "./components/WorkflowCreatorLabel";
@@ -620,30 +619,47 @@ function WorkflowsFlat() {
 
   const content = (
     <div className="space-y-10">
-      <div className="flex flex-col justify-between gap-6 xl:h-32 xl:flex-row">
-        <div className="space-y-5">
-          <div className="flex items-center gap-2">
-            <LightningBoltIcon className="size-6" />
-            <h1 className="text-2xl">Agents</h1>
-          </div>
-          <p className="text-sm leading-6 text-muted-foreground">
-            Create your own complex agents by connecting web agents together.
-            Define a series of actions, set it, and forget it.
-          </p>
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div className="flex items-center gap-2">
+          <LightningBoltIcon className="size-6" />
+          <h1 className="text-2xl">Agents</h1>
         </div>
-        <div className="flex flex-wrap gap-5 xl:flex-nowrap">
-          <NarrativeCard
-            index={1}
-            description="Save browser sessions and reuse them in subsequent runs"
+        <div className="flex items-center gap-3">
+          <ImportWorkflowButton
+            onImportStart={startPolling}
+            selectedFolderId={selectedFolderId}
           />
-          <NarrativeCard
-            index={2}
-            description="Connect multiple agents together to carry out complex objectives"
-          />
-          <NarrativeCard
-            index={3}
-            description="Execute non-browser tasks such as sending emails"
-          />
+          <DropdownMenu modal={false}>
+            <DropdownMenuTrigger asChild>
+              <Button disabled={createWorkflowMutation.isPending}>
+                {createWorkflowMutation.isPending ? (
+                  <ReloadIcon className="mr-2 h-4 w-4 animate-spin" />
+                ) : (
+                  <PlusIcon className="mr-2 h-4 w-4" />
+                )}
+                Create
+                <ChevronDownIcon className="ml-2 h-4 w-4" />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end">
+              <DropdownMenuItem
+                onSelect={() => {
+                  createWorkflowMutation.mutate({
+                    ...defaultWorkflowRequest,
+                    folder_id: selectedFolderId,
+                    _via: "blank",
+                  });
+                }}
+              >
+                <PlusIcon className="mr-2 h-4 w-4" />
+                Blank Agent
+              </DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => setIsTemplateDialogOpen(true)}>
+                <BookmarkFilledIcon className="mr-2 h-4 w-4" />
+                From Template
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
         </div>
       </div>
       <div className="space-y-4">
@@ -757,51 +773,6 @@ function WorkflowsFlat() {
                 colors={tagColors}
               />
             ) : null}
-          </div>
-          <div className="flex flex-wrap items-center gap-4">
-            <Link
-              to="/discover"
-              className="text-sm text-muted-foreground hover:text-foreground"
-            >
-              Or start from a description →
-            </Link>
-            <ImportWorkflowButton
-              onImportStart={startPolling}
-              selectedFolderId={selectedFolderId}
-            />
-            <DropdownMenu modal={false}>
-              <DropdownMenuTrigger asChild>
-                <Button disabled={createWorkflowMutation.isPending}>
-                  {createWorkflowMutation.isPending ? (
-                    <ReloadIcon className="mr-2 h-4 w-4 animate-spin" />
-                  ) : (
-                    <PlusIcon className="mr-2 h-4 w-4" />
-                  )}
-                  Create
-                  <ChevronDownIcon className="ml-2 h-4 w-4" />
-                </Button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end">
-                <DropdownMenuItem
-                  onSelect={() => {
-                    createWorkflowMutation.mutate({
-                      ...defaultWorkflowRequest,
-                      folder_id: selectedFolderId,
-                      _via: "blank",
-                    });
-                  }}
-                >
-                  <PlusIcon className="mr-2 h-4 w-4" />
-                  Blank Agent
-                </DropdownMenuItem>
-                <DropdownMenuItem
-                  onSelect={() => setIsTemplateDialogOpen(true)}
-                >
-                  <BookmarkFilledIcon className="mr-2 h-4 w-4" />
-                  From Template
-                </DropdownMenuItem>
-              </DropdownMenuContent>
-            </DropdownMenu>
           </div>
         </div>
         <div className="overflow-hidden rounded-lg border border-border">
