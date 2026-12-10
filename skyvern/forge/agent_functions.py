@@ -27,6 +27,7 @@ from skyvern.errors.errors import UserDefinedError
 from skyvern.exceptions import (
     AzureConfigurationError,
     DisabledBlockExecutionError,
+    SkyvernHTTPException,
     StepUnableToExecuteError,
     TaskAlreadyTimeout,
     UploadFileMaxSizeExceeded,
@@ -182,6 +183,7 @@ if TYPE_CHECKING:
     from skyvern.forge.taskv3.loop import ToolSpec
     from skyvern.forge.taskv3.recovery_capture_tools import CaptureFormat, RecoveryCapturePublisher
     from skyvern.forge.taskv3.tools import PageProvider
+    from skyvern.schemas.runs import WorkflowRunRequest, WorkflowRunResponse
     from skyvern.schemas.workflows import WorkflowStatus
     from skyvern.services.otp_service import OTPValue
     from skyvern.webeye.browser_artifacts import BrowserArtifacts, DownloadBinding
@@ -2909,6 +2911,17 @@ class AgentFunction:
     async def on_run_target_terminal(self, *, organization_id: str, run_id: str, run_kind: str) -> None:
         """Cloud may request desktop input stop after a run becomes terminal."""
         return
+
+    async def start_desktop_targeted_workflow_run(
+        self,
+        *,
+        organization_id: str,
+        desktop_machine_id: str,
+        workflow_run_request: WorkflowRunRequest,
+        create: Callable[[str], Awaitable[WorkflowRunResponse]],
+    ) -> WorkflowRunResponse:
+        """Cloud authorizes the caller for the machine, binds a new run id to it, then calls `create` with that id."""
+        raise SkyvernHTTPException("Desktop machines are not available on this server.", status_code=400)
 
     async def should_defer_workflow_browser_creation(self, workflow_run: WorkflowRun) -> bool:
         return False

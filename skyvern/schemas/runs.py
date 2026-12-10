@@ -18,6 +18,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from pydantic.json_schema import SkipJsonSchema
 
 from skyvern.forge.sdk.db.enums import BrowserSeedSource, WorkflowRunTriggerType
 from skyvern.forge.sdk.schemas.files import FileInfo
@@ -547,6 +548,8 @@ class WorkflowRunRequest(BaseModel):
         description=RUN_FILE_IDS_DOC_STRING,
         examples=[["file_123456789"]],
     )
+    # Dark until release: kept out of the OpenAPI schema, the SDKs and serialized run requests.
+    desktop_machine_id: SkipJsonSchema[str | None] = Field(default=None, min_length=1, max_length=255, exclude=True)
 
     _normalize_totp_identifier = field_validator("totp_identifier")(normalize_blank_totp_identifier)
 
@@ -663,6 +666,12 @@ class BlockRunRequest(WorkflowRunRequest):
         default=None,
         description="ID of the debug session to use for this block run",
     )
+
+    @model_validator(mode="after")
+    def _reject_desktop_machine(self) -> BlockRunRequest:
+        if self.desktop_machine_id is not None:
+            raise ValueError("desktop_machine_id is not supported for block runs.")
+        return self
 
 
 def should_suppress_memory_write(start_fresh_browser: bool | None) -> bool:
