@@ -193,6 +193,7 @@ from skyvern.forge.sdk.ember.output_utils import (
     DOWNLOADS_NOTICE_PREFIX,
     LOOP_INPUTS_KEY,
     REGISTERED_OUTPUTS_NOTICE_PREFIX,
+    _cut_to_serialized_chars,
     bounded_loop_inputs,
     build_run_blocks_response,
     iter_failure_reasons,
@@ -2134,18 +2135,6 @@ def _run_version_unproven_reason(
     if _run_version_rewritten_after_start(run_workflow, run.created_at):
         return "overwritten_after_run_start"
     return None
-
-
-def _cut_to_serialized_chars(text: str, limit: int) -> str:
-    """Longest prefix whose JSON form fits ``limit``; escaping makes one character cost up to 12."""
-    low, high = 0, len(text)
-    while low < high:
-        middle = (low + high + 1) // 2
-        if len(json.dumps(text[:middle])) - 2 <= limit:
-            low = middle
-        else:
-            high = middle - 1
-    return text[:low]
 
 
 def _prompt_safe_text(ctx: EmberContext, text: str) -> str:

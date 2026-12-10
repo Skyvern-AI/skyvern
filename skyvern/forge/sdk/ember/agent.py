@@ -2738,7 +2738,7 @@ async def _run_end_to_end_test_turn(
     )
     sanitized = scrub_secrets_from_structure(
         ctx,
-        sanitize_tool_result_for_llm("run_blocks_and_collect_debug", result),
+        sanitize_tool_result_for_llm("run_blocks_and_collect_debug", result, fit_to_output_limit=False),
     )
     sanitized_data = sanitized.get("data")
     packet = sanitized_data.get(BUILD_TEST_PACKET_KEY) if isinstance(sanitized_data, dict) else None

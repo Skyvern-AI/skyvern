@@ -654,12 +654,17 @@ async def _run_bound_cell(
             if exc.session_ended:
                 if entered_browser:
                     withdraw_frame_captured_before(ember_ctx, cell_started)
-                # Dropped now, or the retry this refusal asks for is spent rediscovering that the
-                # session is over, and only the call after that reopens one.
+                # Dropped now, or the next call is spent rediscovering that the session is over, and only
+                # the call after that reopens one.
                 await _discard_session(host)
             refusal: dict[str, Any] = {"ok": False, "error": str(exc), "error_code": exc.error_code, **notes}
-            if exc.retry_after_seconds is not None:
-                refusal["retry_after_seconds"] = exc.retry_after_seconds
+            facts = {
+                "retry_after_seconds": exc.retry_after_seconds,
+                "waited_seconds": exc.waited_seconds,
+                "lane_live_workers": exc.lane_live_workers,
+                "lane_backlog_count": exc.lane_backlog_count,
+            }
+            refusal.update({key: value for key, value in facts.items() if value is not None})
             return finish(refusal)
         except (EmberBrowserGenerationRetired, EmberBrowserSessionUnavailable) as exc:
             if entered_browser:
