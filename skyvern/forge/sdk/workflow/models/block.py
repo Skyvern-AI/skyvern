@@ -3270,7 +3270,12 @@ class BaseTaskBlock(Block):
                         organization_id=workflow_run.organization_id,
                     )
                     raise
-            elif is_first_task:
+            elif is_first_task or (
+                # A run on a desktop machine can open with computer-use tasks, which register no browser, so its
+                # first browser task creates the machine's browser.
+                app.BROWSER_MANAGER.get_for_workflow_run(workflow_run_id=workflow_run_id) is None
+                and await app.AGENT_FUNCTION.get_computer_surface(task) is not None
+            ):
                 # the first task block will create the browser state and do the navigation
                 manager_navigations: list[BrowserState] = []
 

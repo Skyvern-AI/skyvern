@@ -22,6 +22,7 @@ from playwright.async_api import BrowserContext, Locator, Page
 
 from skyvern.config import settings
 from skyvern.exceptions import UnknownErrorWhileCreatingBrowserContext
+from skyvern.forge.agent_functions import AgentFunction
 from skyvern.forge.sdk.artifact.storage.base import BaseStorage, BrowserProfileSnapshot
 from skyvern.forge.sdk.artifact.storage.local import LocalStorage
 from skyvern.forge.sdk.encrypt.files import ArtifactDecryptionError
@@ -150,6 +151,8 @@ def _factory_harness(monkeypatch: pytest.MonkeyPatch, *, storage: BaseStorage | 
 
         def on_browser_context_abandoned(self, browser_context: Any) -> None:
             return None
+
+        get_run_target_browser = AgentFunction().get_run_target_browser
 
     monkeypatch.setattr(
         factory_module,

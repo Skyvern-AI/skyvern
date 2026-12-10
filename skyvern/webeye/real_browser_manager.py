@@ -66,7 +66,12 @@ from skyvern.webeye.browser_engine import (
     BrowserEngineSelection,
     resolve_browser_engine,
 )
-from skyvern.webeye.browser_factory import BrowserContextFactory, rebind_download_dir
+from skyvern.webeye.browser_factory import (
+    BrowserContextFactory,
+    MachineBrowserAttach,
+    machine_browser_for_run,
+    rebind_download_dir,
+)
 from skyvern.webeye.browser_manager import BrowserCleanupResult, BrowserManager, SupersededRunClaim
 from skyvern.webeye.browser_runtime_events import (
     AcquireMode,
@@ -966,6 +971,25 @@ class RealBrowserManager(BrowserManager):
         profile_export_fork: bool = False,
     ) -> BrowserState:
         requested_at_monotonic = time.monotonic()
+        # Every new browser passes here, so a run targeted at a machine can never get a hosted one.
+        machine_attach = await machine_browser_for_run(
+            organization_id,
+            engine_workflow_run_id or workflow_run_id,
+            task_id,
+            browser_address=browser_address,
+            browser_session_id=browser_session_id,
+        )
+        if machine_attach is not None:
+            # The machine's browser keeps its own network, profile and clock.
+            LOG.info(
+                "Run settings left out for a machine's browser",
+                workflow_run_id=workflow_run_id,
+                proxy_location=str(proxy_location) if proxy_location else None,
+                browser_profile_id=browser_profile_id,
+                timezone_id=timezone_id,
+            )
+            browser_address, cdp_connect_headers = machine_attach.browser_address, machine_attach.cdp_connect_headers
+            proxy_location, browser_profile_id, timezone_id, user_browser_type = None, None, None, None
         acquisition_context = runtime_event_context or BrowserRuntimeLogContext.for_run(
             workflow_run_id=engine_workflow_run_id or workflow_run_id,
             task_id=task_id,
@@ -1057,6 +1081,7 @@ class RealBrowserManager(BrowserManager):
                         user_browser_type=user_browser_type,
                         engine_selection=selection,
                         _reconcile_persistent_init_scripts=browser_session_id is not None,
+                        **(MachineBrowserAttach.ATTACH_ONLY_KWARGS if machine_attach else {}),
                         **({"timezone_id": timezone_id} if timezone_id is not None else {}),
                         **({"_profile_export_fork": True} if profile_export_fork else {}),
                     )
@@ -1115,6 +1140,19 @@ class RealBrowserManager(BrowserManager):
                 )
                 # An application-level retry across engines: the eventual success is not a first-try one.
                 note_fallback_target(FALLBACK_TARGET_CLASSICAL_ENGINE)
+                if machine_attach is not None:
+                    # The attach token is one-use and the failed boot may have spent it.
+                    machine_attach = await machine_browser_for_run(
+                        organization_id,
+                        engine_workflow_run_id or workflow_run_id,
+                        task_id,
+                        browser_address=None,
+                        browser_session_id=browser_session_id,
+                    )
+                    if machine_attach is None:
+                        raise
+                    browser_address = machine_attach.browser_address
+                    cdp_connect_headers = machine_attach.cdp_connect_headers
                 self._repin_engine_selection(run_key, boot_fallback)
                 app.AGENT_FUNCTION.note_browser_relaunch(None, "engine_fallback")
                 return await _start(boot_fallback)

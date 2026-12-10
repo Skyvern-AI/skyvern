@@ -61,11 +61,6 @@ class ComputerSurfaceError(Exception):
         return self.reason or f"The screen refused further input ({self.code}), so the run stopped."
 
 
-class ComputerSurfaceEngineRefused(SkyvernException):
-    def __init__(self, engine: str) -> None:
-        super().__init__(f"A run bound to a computer surface needs a computer-use engine, not {engine}.")
-
-
 class HeldKeysNotSupported(SkyvernException):
     def __init__(self, keys: str) -> None:
         super().__init__(f"Holding {keys} during a click is not supported on this screen. Nothing was clicked.")

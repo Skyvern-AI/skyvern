@@ -2905,10 +2905,18 @@ class AgentFunction:
         run_id: str,
         run_kind: str,
         computer_use_engines: frozenset[RunEngine] | None = None,
-    ) -> None:
-        """Cloud may reserve a desktop target; OSS keeps the existing browser path. `computer_use_engines` is set only
-        for a workflow whose every block is a computer-use block, and holds their engines."""
-        return
+        fits_machine: bool = False,
+    ) -> bool:
+        """Cloud may bind the run to a desktop machine; True means it did, so the run must never get a hosted browser.
+        `fits_machine` means every browser the workflow opens would be the machine's; `computer_use_engines` is None
+        when some block needs that browser."""
+        return False
+
+    async def get_run_target_browser(
+        self, organization_id: str, workflow_run_id: str | None, task_id: str | None
+    ) -> tuple[str, dict[str, str]] | None:
+        """The CDP address and connect headers of the machine browser a targeted run must use; None for any other run."""
+        return None
 
     async def on_run_target_terminal(self, *, organization_id: str, run_id: str, run_kind: str) -> None:
         """Cloud may request desktop input stop after a run becomes terminal."""
