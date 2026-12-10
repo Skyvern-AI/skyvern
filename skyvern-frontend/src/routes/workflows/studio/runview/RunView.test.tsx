@@ -40,6 +40,7 @@ import {
   ArtifactType,
   Status,
   type ActionsApiResponse,
+  type WorkflowRunStatusApiResponseWithWorkflow,
 } from "@/api/types";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { WorkflowPermanentIdContext } from "@/routes/workflows/WorkflowPermanentIdContext";
@@ -58,6 +59,8 @@ import { EmberChat } from "../../ember/EmberChat";
 import { describeCodeBlockFailure } from "../../workflowRun/codeBlockFailure";
 import { StudioPaneCompactContext } from "../StudioShellContext";
 import { RunPaneActions, RunPaneViewToggles } from "./RunPaneHeader";
+import { type RunErrorCode } from "../runProjections";
+import { RunFailureLine } from "./RunFailurePresentation";
 import capturedRun from "../__fixtures__/completed-code-block-run.json";
 import { RunView } from "./RunView";
 
@@ -116,11 +119,6 @@ vi.mock("@/hooks/useFeatureFlag", () => ({
 }));
 vi.mock("../../workflowRun/WorkflowRunVerificationCodeForm", () => ({
   WorkflowRunVerificationCodeForm: () => null,
-}));
-vi.mock("@/routes/tasks/components/tagging/RunTagsEditor", () => ({
-  RunTagsEditor: ({ workflowRunId }: { workflowRunId: string }) => (
-    <div data-testid="run-tags-editor" data-workflow-run-id={workflowRunId} />
-  ),
 }));
 // Radix ScrollArea needs ResizeObserver, which jsdom doesn't provide.
 vi.mock("@/components/ui/scroll-area", () => ({
@@ -769,20 +767,30 @@ describe("RunView view toggles", () => {
     }
   });
 
-  test("keeps workflow run tags reachable in Studio Overview", () => {
-    seedCompletedRun();
-    const { queryByTestId } = renderRunView();
+  test("lists downloaded files in the header, except on embedded surfaces", () => {
+    seedCompletedRun({
+      downloaded_files: [
+        {
+          url: "https://fixture.invalid/report.pdf",
+          filename: "report.pdf",
+          checksum: "fixture-checksum",
+          file_size: 10,
+          modified_at: null,
+          artifact_id: null,
+        },
+      ],
+      downloaded_file_urls: null,
+    });
+    const studio = renderRunView();
+    expect(
+      within(studio.container).getByRole("button", { name: "report.pdf" }),
+    ).not.toBeNull();
+    studio.unmount();
 
-    expect(queryByTestId("run-tags-editor")?.dataset.workflowRunId).toBe(
-      "wr_1",
-    );
-  });
-
-  test("keeps workflow run tags out of embedded surfaces", () => {
-    seedCompletedRun();
-    const { queryByTestId } = renderRunView({}, "/?embed=true");
-
-    expect(queryByTestId("run-tags-editor")).toBeNull();
+    const embedded = renderRunView({}, "/?embed=true");
+    expect(
+      within(embedded.container).queryByRole("button", { name: "report.pdf" }),
+    ).toBeNull();
   });
 
   test("defaults to the Timeline view with the timeline and step detail", () => {
@@ -793,99 +801,6 @@ describe("RunView view toggles", () => {
     expect(scope.getByRole("group", { name: "Run view" })).not.toBeNull();
     // The timeline tree is visible by default (loop row present).
     expect(scope.queryAllByText("checkout-loop").length).toBeGreaterThan(0);
-    // Studio opts into label search (legacy run view does not).
-    expect(scope.getByRole("button", { name: "Search blocks" })).not.toBeNull();
-  });
-
-  test("filters the Studio timeline search by top-level block label", () => {
-    seedCompletedRun();
-    const login = buildBlock({
-      workflow_run_block_id: "wrb_login",
-      label: "Login",
-      created_at: "2026-01-01T00:00:00Z",
-    });
-    const extract = buildBlock({
-      workflow_run_block_id: "wrb_extract",
-      label: "Extract rows",
-      created_at: "2026-01-01T00:01:00Z",
-    });
-    const loop = buildBlock({
-      workflow_run_block_id: "wrb_loop",
-      block_type: "for_loop",
-      label: "checkout_loop",
-      created_at: "2026-01-01T00:02:00Z",
-    });
-    const nested = buildBlock({
-      workflow_run_block_id: "wrb_nested",
-      label: "inner_step",
-      parent_workflow_run_block_id: "wrb_loop",
-      created_at: "2026-01-01T00:03:00Z",
-    });
-    mocks.timeline = [
-      buildBlockItem(login),
-      buildBlockItem(extract),
-      buildBlockItem(loop, [buildBlockItem(nested)]),
-      buildBlockItem(
-        buildBlock({
-          workflow_run_block_id: "wrb_unlabeled",
-          label: null,
-          created_at: "2026-01-01T00:04:00Z",
-        }),
-      ),
-    ];
-
-    const { container } = renderRunView();
-    const scope = within(container);
-    fireEvent.click(scope.getByRole("button", { name: "Search blocks" }));
-
-    expect(screen.getAllByRole("option")).toHaveLength(3);
-    fireEvent.change(screen.getByPlaceholderText("Search blocks…"), {
-      target: { value: "ROWS" },
-    });
-
-    const options = screen.getAllByRole("option");
-    expect(options).toHaveLength(1);
-    expect(options[0]?.textContent).toContain("Extract rows");
-  });
-
-  test("selecting a Studio timeline search result pins its block", () => {
-    seedCompletedRun();
-    mocks.timeline = [
-      buildBlockItem(
-        buildBlock({
-          workflow_run_block_id: "wrb_extract",
-          label: "Extract rows",
-        }),
-      ),
-    ];
-
-    const { container } = renderRunView();
-    const scope = within(container);
-    fireEvent.click(scope.getByRole("button", { name: "Search blocks" }));
-    fireEvent.click(screen.getByRole("option", { name: /Extract rows/ }));
-
-    expect(useRunViewStore.getState().pinnedFrameId).toBe("wrb_extract");
-    expect(screen.queryByPlaceholderText("Search blocks…")).toBeNull();
-  });
-
-  test("keeps Escape in the Studio block search", () => {
-    seedCompletedRun();
-    mocks.timeline = [buildBlockItem(buildBlock({ label: "Login" }))];
-    const windowEscape = vi.fn();
-    window.addEventListener("keydown", windowEscape);
-    try {
-      const { container } = renderRunView();
-      const scope = within(container);
-      fireEvent.click(scope.getByRole("button", { name: "Search blocks" }));
-      fireEvent.keyDown(screen.getByPlaceholderText("Search blocks…"), {
-        key: "Escape",
-      });
-
-      expect(screen.queryByPlaceholderText("Search blocks…")).toBeNull();
-      expect(windowEscape).not.toHaveBeenCalled();
-    } finally {
-      window.removeEventListener("keydown", windowEscape);
-    }
   });
 
   test("the Timeline view leads with the summary meta line", () => {
@@ -905,7 +820,7 @@ describe("RunView view toggles", () => {
     const { container } = renderRunView();
     const scope = within(container);
 
-    // status · duration · counts · search on one line — the run id lives in
+    // status · date · duration · credits on one line — the run id lives in
     // the top bar's "View Run" tab, so the strip carries no id chip, and the
     // timeline below renders no title row of its own.
     expect(scope.queryByText("wr_1")).toBeNull();
@@ -919,12 +834,10 @@ describe("RunView view toggles", () => {
     expect(
       scope.getAllByText("Timeline").every((node) => node.closest("button")),
     ).toBe(true);
-    const strip = scope.getByRole("button", { name: "Search blocks" })
-      .parentElement?.parentElement;
-    expect(strip).not.toBeNull();
-    expect(within(strip as HTMLElement).getByText("credits")).toBeTruthy();
-    expect(within(strip as HTMLElement).getByText("5")).toBeTruthy();
-    expect(within(strip as HTMLElement).getByText("block")).toBeTruthy();
+    expect(scope.getByText("5 credits")).toBeTruthy();
+    const metaLine = scope.getByText("5 credits").parentElement as HTMLElement;
+    expect(within(metaLine).getByText("1 action")).toBeTruthy();
+    expect(scope.queryByText(/^\d+ blocks?$/)).toBeNull();
   });
 
   test("Inputs view shows the run's input metadata, including TOTP diagnostics", () => {
@@ -1664,7 +1577,7 @@ describe("RunView failure presentation", () => {
     expect(queryByTestId("run-failure-line")).toBeNull();
   });
 
-  test("the block name jumps to the failing block, whose detail carries the expansion", () => {
+  test("the failure line states the headline, while the failing block's detail carries the expansion", () => {
     seedFailedCodeRun();
     const { container, getByTestId } = renderRunView({
       onFix: vi.fn(),
@@ -1672,11 +1585,10 @@ describe("RunView failure presentation", () => {
     });
     const line = within(getByTestId("run-failure-line"));
 
-    expect(line.getByText("— The block's code raised an error")).not.toBeNull();
-    // One line at run level: the facts and the disclosure live on the block.
+    expect(line.getByText("The block's code raised an error")).not.toBeNull();
+    expect(line.queryByRole("button", { name: "scrape-prices" })).toBeNull();
+    // The facts and the disclosure live on the block.
     expect(line.queryByText("Technical details")).toBeNull();
-
-    fireEvent.click(line.getByRole("button", { name: "scrape-prices" }));
 
     expect(useRunViewStore.getState().pinnedFrameId).toBe("wrb_code");
     const scope = within(container);
@@ -1726,10 +1638,9 @@ describe("RunView failure presentation", () => {
     // Pinned on the failing block: the title lives on the line only; the
     // detail keeps guidance, badges and the disclosure.
     expect(useRunViewStore.getState().pinnedFrameId).toBe("wrb_code");
-    expect(
-      scope.getByText("— The block's code raised an error"),
-    ).not.toBeNull();
-    expect(scope.queryByText("The block's code raised an error")).toBeNull();
+    expect(scope.getAllByText("The block's code raised an error")).toHaveLength(
+      1,
+    );
     expect(scope.getByText(userCodeGuidance())).not.toBeNull();
     expect(scope.getByText("Technical details")).not.toBeNull();
 
@@ -1739,7 +1650,9 @@ describe("RunView failure presentation", () => {
       act(() => useRunViewStore.getState().pinFrame(actionId));
       expect(scope.getByText("Failure")).not.toBeNull();
       expect(scope.getByText("Technical details")).not.toBeNull();
-      expect(scope.queryByText("The block's code raised an error")).toBeNull();
+      expect(
+        scope.getAllByText("The block's code raised an error"),
+      ).toHaveLength(1);
     }
   });
 
@@ -1775,7 +1688,7 @@ describe("RunView failure presentation", () => {
     );
   });
 
-  test("a finally-only failure keeps its strip label and jump", () => {
+  test("a finally-only failure lands on its block", () => {
     seedCompletedRun({
       status: Status.Failed,
       failure_reason: "cleanup failed: Invalid master password",
@@ -1796,9 +1709,163 @@ describe("RunView failure presentation", () => {
 
     const { getByTestId } = renderRunView();
     const line = within(getByTestId("run-failure-line"));
-    fireEvent.click(line.getByRole("button", { name: "cleanup" }));
+    expect(line.queryByRole("button", { name: "cleanup" })).toBeNull();
 
     expect(useRunViewStore.getState().pinnedFrameId).toBe("wrb_cleanup");
+  });
+
+  function renderFailureLine(errorCodes: Array<RunErrorCode>) {
+    return render(
+      <RunFailureLine
+        errorCodes={errorCodes}
+        headline="Login page asked for a verification code"
+        detail={null}
+        tips={[]}
+      >
+        {null}
+      </RunFailureLine>,
+    );
+  }
+
+  test("the failure line shows the run's error codes under the reason", () => {
+    renderFailureLine([{ code: "no_2fa", message: "No 2FA method set up" }]);
+    const line = within(screen.getByTestId("run-failure-line"));
+    expect(
+      line.getByText("Login page asked for a verification code"),
+    ).toBeTruthy();
+    expect(line.getByText("no_2fa").getAttribute("title")).toBe(
+      "No 2FA method set up",
+    );
+  });
+
+  test("the failure line has no second line when the run has no error code", () => {
+    renderFailureLine([]);
+    const line = screen.getByTestId("run-failure-line");
+    expect(line.querySelector("code")).toBeNull();
+    expect(line.querySelectorAll("p")).toHaveLength(1);
+  });
+
+  describe("the failure reason clamp", () => {
+    const longReason =
+      "The login page rejected the stored credential and then asked for a one-time verification code that was never delivered. ".repeat(
+        4,
+      );
+
+    function mockHeadlineOverflow(overflowing: boolean) {
+      const scroll = vi
+        .spyOn(HTMLElement.prototype, "scrollHeight", "get")
+        .mockImplementation(function (this: HTMLElement) {
+          return this.tagName === "P" && overflowing ? 80 : 40;
+        });
+      const client = vi
+        .spyOn(HTMLElement.prototype, "clientHeight", "get")
+        .mockReturnValue(40);
+      onTestFinished(() => {
+        scroll.mockRestore();
+        client.mockRestore();
+      });
+    }
+
+    function failedRun(id: string) {
+      return {
+        workflow_run_id: id,
+        status: Status.Failed,
+        retry_pending: false,
+      } as unknown as WorkflowRunStatusApiResponseWithWorkflow;
+    }
+
+    function renderClampedLine(
+      headline: string,
+      workflowRun?: WorkflowRunStatusApiResponseWithWorkflow,
+    ) {
+      const element = (run?: WorkflowRunStatusApiResponseWithWorkflow) => (
+        <RunFailureLine
+          workflowRun={run}
+          errorCodes={[
+            { code: "no_2fa", message: null },
+            { code: "login_failed", message: null },
+            { code: "session_expired", message: null },
+          ]}
+          headline={headline}
+          detail={null}
+          tips={[]}
+        >
+          <button type="button">Fix with Ember</button>
+          <button type="button">Retry</button>
+        </RunFailureLine>
+      );
+      const result = render(element(workflowRun));
+      return {
+        ...result,
+        rerenderWith: (run?: WorkflowRunStatusApiResponseWithWorkflow) =>
+          result.rerender(element(run)),
+      };
+    }
+
+    function expectCodesAndActions() {
+      const line = within(screen.getByTestId("run-failure-line"));
+      for (const code of ["no_2fa", "login_failed", "session_expired"]) {
+        expect(line.getByText(code)).toBeTruthy();
+      }
+      expect(line.getByRole("button", { name: "Fix with Ember" })).toBeTruthy();
+      expect(line.getByRole("button", { name: "Retry" })).toBeTruthy();
+    }
+
+    test("a reason that fits has no toggle and stays clamped", () => {
+      mockHeadlineOverflow(false);
+      renderClampedLine("Login page asked for a verification code");
+      const line = within(screen.getByTestId("run-failure-line"));
+      expect(line.queryByRole("button", { name: "Show more" })).toBeNull();
+      expect(
+        line
+          .getByText("Login page asked for a verification code")
+          .classList.contains("line-clamp-2"),
+      ).toBe(true);
+      expectCodesAndActions();
+    });
+
+    test("an overflowing reason toggles between two lines and the full text", () => {
+      mockHeadlineOverflow(true);
+      renderClampedLine(longReason.trim());
+      const line = within(screen.getByTestId("run-failure-line"));
+      const headline = line.getByText(longReason.trim());
+      const toggle = line.getByRole("button", { name: "Show more" });
+      expect(toggle.getAttribute("aria-expanded")).toBe("false");
+      expect(headline.classList.contains("line-clamp-2")).toBe(true);
+      expectCodesAndActions();
+
+      fireEvent.click(toggle);
+      const less = line.getByRole("button", { name: "Show less" });
+      expect(less.getAttribute("aria-expanded")).toBe("true");
+      expect(headline.classList.contains("line-clamp-2")).toBe(false);
+      expectCodesAndActions();
+
+      fireEvent.click(less);
+      expect(
+        line
+          .getByRole("button", { name: "Show more" })
+          .getAttribute("aria-expanded"),
+      ).toBe("false");
+      expect(headline.classList.contains("line-clamp-2")).toBe(true);
+    });
+
+    test("the expanded reason stays open on the same run and collapses for another run", () => {
+      mockHeadlineOverflow(true);
+      const { rerenderWith } = renderClampedLine(
+        longReason.trim(),
+        failedRun("wr_a"),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Show more" }));
+
+      rerenderWith(failedRun("wr_a"));
+      expect(screen.getByRole("button", { name: "Show less" })).toBeTruthy();
+
+      rerenderWith(failedRun("wr_b"));
+      expect(screen.getByRole("button", { name: "Show more" })).toBeTruthy();
+      expect(
+        screen.getByText(longReason.trim()).classList.contains("line-clamp-2"),
+      ).toBe(true);
+    });
   });
 
   test("the block detail's screenshot action opens the Browser pane and pins the block", async () => {
@@ -1936,7 +2003,7 @@ describe("RunView failure presentation", () => {
     const { getByTestId } = renderRunView({ onFix, onRetry });
     const line = within(getByTestId("run-failure-line"));
 
-    expect(line.getByText("— The code sandbox was unreachable")).not.toBeNull();
+    expect(line.getByText("The code sandbox was unreachable")).not.toBeNull();
     expect(line.queryByRole("button", { name: "Fix with Ember" })).toBeNull();
 
     const retry = line.getByRole("button", { name: "Retry" });
@@ -2113,7 +2180,8 @@ describe("RunView failure presentation", () => {
     act(() => useRunViewStore.getState().pinFrame("wrb_early"));
     const scope = within(container);
     expect(scope.getByText("Failure")).not.toBeNull();
-    expect(scope.getByText("Network timeout")).not.toBeNull();
+    // Once on the failure line, once in the block's own detail.
+    expect(scope.getAllByText("Network timeout")).toHaveLength(2);
   });
 });
 
@@ -2296,13 +2364,6 @@ describe("RunView timeline → editor jump", () => {
       false,
       <SelectBlockOnCanvas label={label} />,
     );
-    fireEvent.click(getByRole("button", { name: "Search blocks" }));
-    expect(
-      screen.getAllByRole("option").map((option) => option.textContent),
-    ).toEqual(["#1jump-target-block"]);
-    fireEvent.keyDown(screen.getByPlaceholderText("Search blocks…"), {
-      key: "Escape",
-    });
     const historicalGroup = getByRole("button", { name: /Attempt 1/ });
     expect(historicalGroup.getAttribute("aria-expanded")).toBe("false");
     fireEvent.click(historicalGroup);
