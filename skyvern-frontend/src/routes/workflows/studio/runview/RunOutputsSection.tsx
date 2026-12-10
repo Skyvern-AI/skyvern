@@ -1,9 +1,16 @@
 import { DownloadIcon, FileIcon } from "@radix-ui/react-icons";
+import { useEffect, useRef } from "react";
+
+import { cn } from "@/util/utils";
 
 import { ArtifactDownloadLink } from "@/components/ArtifactDownloadLink";
 import { SummarizeOutput } from "@/components/SummarizeOutput";
 
-import { outputFieldEntries, runErrorRows } from "../runProjections";
+import {
+  formatFileSize,
+  outputFieldEntries,
+  runErrorRows,
+} from "../runProjections";
 import { OverviewCodeBlock } from "./OverviewCodeBlock";
 import { OverviewField } from "./OverviewField";
 import { RunFieldValue } from "./RunFieldValue";
@@ -11,6 +18,7 @@ import { RunFieldValue } from "./RunFieldValue";
 export type RunOutputFile = {
   url: string;
   filename: string;
+  fileSize?: number | null;
   refreshHref?: () => Promise<string | null>;
   retryOnly?: boolean;
 };
@@ -30,6 +38,8 @@ type RunOutputsSectionProps = {
   // (this section unmounts when another tab takes the center).
   summary: string | null;
   onSummary: (summary: string | null) => void;
+  // A file picked from the run header: scrolled to and ringed briefly.
+  focusedFileUrl?: string | null;
 };
 
 /**
@@ -85,7 +95,18 @@ export function RunOutputsSection({
   webhookFailureReason = null,
   summary,
   onSummary,
+  focusedFileUrl = null,
 }: RunOutputsSectionProps) {
+  const filesRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!focusedFileUrl) {
+      return;
+    }
+    const row = Array.from(
+      filesRef.current?.querySelectorAll<HTMLElement>("[data-file-url]") ?? [],
+    ).find((element) => element.dataset.fileUrl === focusedFileUrl);
+    row?.scrollIntoView({ block: "center" });
+  }, [focusedFileUrl]);
   const hasExtracted =
     extractedInformation != null &&
     Object.values(extractedInformation).some((value) => value !== null);
@@ -181,16 +202,23 @@ export function RunOutputsSection({
           <span className="text-xs font-medium text-muted-foreground">
             Downloaded files
           </span>
-          <div className="flex flex-col gap-1">
+          <div ref={filesRef} className="flex flex-col gap-1">
             {files.map((file) => {
-              const className =
-                "group flex items-center gap-2.5 rounded-md border border-border bg-slate-elevation2 px-3 py-2 text-sm text-foreground transition-colors hover:bg-slate-elevation3";
+              const className = cn(
+                "group flex items-center gap-2.5 rounded-md border border-border bg-slate-elevation2 px-3 py-2 text-sm text-foreground transition-colors hover:bg-slate-elevation3",
+                file.url === focusedFileUrl && "ring-1 ring-ring",
+              );
               const content = (
                 <>
                   <FileIcon className="size-4 shrink-0 text-muted-foreground" />
                   <span className="min-w-0 flex-1 truncate text-left">
                     {file.filename}
                   </span>
+                  {typeof file.fileSize === "number" ? (
+                    <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
+                      {formatFileSize(file.fileSize)}
+                    </span>
+                  ) : null}
                   <DownloadIcon className="size-4 shrink-0 text-muted-foreground transition-colors group-hover:text-foreground" />
                 </>
               );
@@ -198,6 +226,7 @@ export function RunOutputsSection({
                 <button
                   key={file.url}
                   type="button"
+                  data-file-url={file.url}
                   aria-label={`Retry download for ${file.filename}`}
                   className={className}
                   onClick={() => {
@@ -216,6 +245,7 @@ export function RunOutputsSection({
                   href={file.url}
                   refreshHref={file.refreshHref}
                   title={file.url}
+                  data-file-url={file.url}
                   aria-label={`Download ${file.filename}`}
                   className={className}
                 >

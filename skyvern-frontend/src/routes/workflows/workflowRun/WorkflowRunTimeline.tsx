@@ -84,9 +84,9 @@ type Props = {
 };
 
 /**
- * The run's executed-block, credit, and action counts. Rendered by this
- * component's legacy header row and by the studio's RunSummaryStrip, so the
- * two surfaces never drift.
+ * The run's executed-block, credit, and action counts for this component's
+ * header row. The studio's RunSummaryStrip renders its own credit and action
+ * counts and no block count.
  */
 function TimelineRunCounts({
   workflowRun,

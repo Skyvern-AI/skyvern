@@ -4,7 +4,6 @@ import {
   runIsRetryWaiting,
 } from "@/routes/workflows/workflowRun/runRetryState";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { MagnifyingGlassIcon } from "@radix-ui/react-icons";
 import {
   Link,
   useLocation,
@@ -15,19 +14,6 @@ import {
 
 import { Status, type DownloadedFileInfo } from "@/api/types";
 import { useActiveOrgId } from "@/store/ActiveOrgContext";
-import {
-  Command,
-  CommandEmpty,
-  CommandGroup,
-  CommandInput,
-  CommandItem,
-  CommandList,
-} from "@/components/ui/command";
-import {
-  Popover,
-  PopoverContent,
-  PopoverTrigger,
-} from "@/components/ui/popover";
 
 import {
   SELECTED_BLOCK_SEARCH_PARAM,
@@ -52,7 +38,6 @@ import {
   shouldShowRecoveryGuidance,
 } from "@/components/onboarding/FirstRunRecoveryGuidance";
 import { useFeatureFlag } from "@/hooks/useFeatureFlag";
-import { RunTagsEditor } from "@/routes/tasks/components/tagging/RunTagsEditor";
 import { useOnboardingStateOptional } from "@/store/onboarding/useOnboardingState";
 import {
   getRecoveryGuidanceRetryNavigation,
@@ -75,14 +60,10 @@ import {
   runDownloadRefresh,
 } from "../../workflowRun/blockDownloadedFiles";
 import {
-  buildBlockOrderIndex,
-  collectTimelineSearchTargets,
   filterTimelineToAttempt,
   findActiveItem,
   findAwaitingHumanInteractionBlock,
-  flattenTimelineChronologically,
   parseActiveIterationParam,
-  type TimelineSearchTarget,
 } from "../../workflowRun/workflowTimelineUtils";
 import { getOrderedRunParameters, getRerunNavigationState } from "../../utils";
 import {
@@ -112,6 +93,7 @@ import {
 import { failedBlockRuns, failingBlock } from "./failingBlock";
 import { RunPlaceholder } from "./RunPlaceholder";
 import { RunFeedback } from "@/components/feedback/RunFeedback";
+import { RunHeaderFiles } from "./RunHeaderFiles";
 import { RunSummaryStrip } from "./RunSummaryStrip";
 import { type WorkflowRunBlock } from "../../types/workflowRunTypes";
 import {
@@ -176,78 +158,6 @@ function useLiveClock(active: boolean) {
     const id = window.setInterval(() => setTick((tick) => tick + 1), 1000);
     return () => window.clearInterval(id);
   }, [active]);
-}
-
-function TimelineBlockSearch({
-  targets,
-  onJump,
-}: {
-  targets: Array<TimelineSearchTarget>;
-  onJump: (target: TimelineSearchTarget) => void;
-}) {
-  const [open, setOpen] = useState(false);
-  const [query, setQuery] = useState("");
-  const closeAndReset = () => {
-    setOpen(false);
-    setQuery("");
-  };
-  return (
-    <Popover
-      open={open}
-      onOpenChange={(next) => (next ? setOpen(true) : closeAndReset())}
-    >
-      <PopoverTrigger asChild>
-        <button
-          type="button"
-          aria-label="Search blocks"
-          className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-        >
-          <MagnifyingGlassIcon className="size-3.5" />
-        </button>
-      </PopoverTrigger>
-      <PopoverContent align="end" sideOffset={6} className="w-64 p-0">
-        <Command
-          onKeyDown={(event) => {
-            // Keep Escape local: Studio may mount the editor canvas beside the
-            // run view, whose window Escape handler would clear its selection.
-            if (event.key === "Escape") {
-              event.stopPropagation();
-              closeAndReset();
-            }
-          }}
-        >
-          <CommandInput
-            placeholder="Search blocks…"
-            value={query}
-            onValueChange={setQuery}
-          />
-          <CommandList>
-            <CommandEmpty>No blocks found.</CommandEmpty>
-            <CommandGroup>
-              {targets.map((target) => (
-                <CommandItem
-                  key={target.block.workflow_run_block_id}
-                  value={target.block.workflow_run_block_id}
-                  keywords={[target.label]}
-                  onSelect={() => {
-                    onJump(target);
-                    closeAndReset();
-                  }}
-                >
-                  {target.order !== null ? (
-                    <span className="mr-2 shrink-0 text-muted-foreground">
-                      #{target.order}
-                    </span>
-                  ) : null}
-                  <span className="truncate">{target.label}</span>
-                </CommandItem>
-              ))}
-            </CommandGroup>
-          </CommandList>
-        </Command>
-      </PopoverContent>
-    </Popover>
-  );
 }
 
 /**
@@ -325,6 +235,7 @@ export function RunView({
   const setPaneView = useRunPaneViewStore((s) => s.setView);
   const resetPaneView = useRunPaneViewStore((s) => s.reset);
   const [outputSummary, setOutputSummary] = useState<string | null>(null);
+  const [focusedFileUrl, setFocusedFileUrl] = useState<string | null>(null);
   const activeOrgId = useActiveOrgId();
   const [retryDownload, setRetryDownload] = useState<{
     scope: string;
@@ -567,16 +478,6 @@ export function RunView({
     () => buildFilmstrip(currentTimeline),
     [currentTimeline],
   );
-  const searchTargets = useMemo(
-    () =>
-      currentTimeline
-        ? collectTimelineSearchTargets(
-            flattenTimelineChronologically(currentTimeline),
-            buildBlockOrderIndex(currentTimeline),
-          )
-        : [],
-    [currentTimeline],
-  );
 
   const outcome = runOutcomeFromStatus(workflowRun);
   // A user-canceled run isn't a failure — don't show the "run failed" CTA.
@@ -789,6 +690,7 @@ export function RunView({
         url,
         filename:
           file?.filename || pickDownloadedFileFilename(url, filenameByUrl),
+        fileSize: file?.file_size ?? null,
       };
       const refresh = runDownloadRefresh(url, file, refetchRun);
       if (refresh && downloadScope) {
@@ -825,6 +727,24 @@ export function RunView({
     }
     return files;
   }, [workflowRun, refetchRun, downloadScope, retryDownload]);
+
+  useEffect(() => {
+    if (!focusedFileUrl) {
+      return;
+    }
+    const timer = window.setTimeout(() => setFocusedFileUrl(null), 2000);
+    return () => window.clearTimeout(timer);
+  }, [focusedFileUrl]);
+  const openOutputFile = useCallback(
+    (url: string) => {
+      setFocusedFileUrl(url);
+      setPaneView("outputs");
+      const next = new URLSearchParams(location.search);
+      next.set("view", "outputs");
+      navigate({ search: toReadableSearch(next) }, { replace: true });
+    },
+    [location.search, navigate, setPaneView],
+  );
 
   const runErrors = useMemo<RunOutputError[]>(() => {
     return normalizeRunOutputErrors(workflowRun?.errors);
@@ -920,12 +840,12 @@ export function RunView({
     workflowRun.started_at ?? null,
     finalized ? (workflowRun.finished_at ?? null) : null,
   );
-  // Once finalized the strip reads "Ran for …" off the run's own endpoints;
-  // only a live run needs the ticking value.
+  // Once finalized the strip computes the duration from the run's own
+  // endpoints; only a live run needs the ticking value.
   const liveElapsed =
     finalized || elapsedValue === ELAPSED_NEVER_STARTED ? null : elapsedValue;
   // When the editor is open and the label is unique on the canvas, focus that
-  // block's node. Shared by the block row, its action rows, and the search.
+  // block's node. Shared by the block row and its action rows.
   const focusCanvasBlock = (block: WorkflowRunBlock) => {
     const handle = useWorkflowBlockSearchStore.getState().handle;
     if (!handle) {
@@ -980,9 +900,17 @@ export function RunView({
         ) : null}
       </>
     ) : null;
-  const jumpToFailedBlock = failedBlock
-    ? () => selectTimelineBlock(failedBlock)
-    : undefined;
+  const feedback =
+    !statusUnavailable &&
+    !runIsPlaceholder &&
+    !canceled &&
+    runIsLogicallyFinal(workflowRun) ? (
+      <RunFeedback
+        targetType="workflow_run"
+        targetId={workflowRun.workflow_run_id}
+        prompt={null}
+      />
+    ) : null;
   const awaitingHumanInteraction = currentTimeline
     ? findAwaitingHumanInteractionBlock(currentTimeline)
     : null;
@@ -997,9 +925,12 @@ export function RunView({
           workflowRunBlock={awaitingHumanInteraction}
         />
       ) : null}
-      {embedded ? null : (
+      {embedded ||
+      !(
+        workflowRun.retried_from_workflow_run_id ||
+        workflowRun.retried_by_workflow_run_id
+      ) ? null : (
         <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1">
-          <RunTagsEditor workflowRunId={workflowRun.workflow_run_id} />
           {workflowRun.retried_from_workflow_run_id ? (
             <Link
               className="text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
@@ -1031,41 +962,35 @@ export function RunView({
 
       {view === "timeline" ? (
         <div className="flex min-h-0 flex-1 flex-col gap-2">
-          <RunSummaryStrip
-            workflowRun={workflowRun}
-            timeline={currentTimeline}
-            liveElapsed={statusUnavailable ? null : liveElapsed}
-            statusUnavailable={statusUnavailable}
-            trailing={
-              <TimelineBlockSearch
-                targets={searchTargets}
-                onJump={(target) => selectTimelineBlock(target.block)}
-              />
-            }
-          />
-          {!statusUnavailable &&
-          !runIsPlaceholder &&
-          !canceled &&
-          runIsLogicallyFinal(workflowRun) ? (
-            <RunFeedback
-              targetType="workflow_run"
-              targetId={workflowRun.workflow_run_id}
-              variant={failed ? "report" : "thumbs"}
-            />
-          ) : null}
-          {failed || runIsRetryWaiting(workflowRun) ? (
-            <RunFailureLine
+          <div className="flex shrink-0 flex-col gap-3 rounded-lg bg-slate-elevation3 p-3">
+            <RunSummaryStrip
               workflowRun={workflowRun}
-              blockLabel={failedBlock?.label ?? null}
-              errorCodes={failureErrorCodes}
-              headline={failureHeadline}
-              detail={failureDetail}
-              onJump={jumpToFailedBlock}
-              tips={failureTips}
-            >
-              {recovery}
-            </RunFailureLine>
-          ) : null}
+              timeline={currentTimeline}
+              liveElapsed={statusUnavailable ? null : liveElapsed}
+              statusUnavailable={statusUnavailable}
+              trailing={feedback}
+            />
+            {!embedded &&
+            !statusUnavailable &&
+            finalized &&
+            workflowRun.status === Status.Completed ? (
+              <RunHeaderFiles
+                files={downloadedFiles.filter((file) => !file.retryOnly)}
+                onOpenFile={openOutputFile}
+              />
+            ) : null}
+            {failed || runIsRetryWaiting(workflowRun) ? (
+              <RunFailureLine
+                workflowRun={workflowRun}
+                errorCodes={failureErrorCodes}
+                headline={failureHeadline}
+                detail={failureDetail}
+                tips={failureTips}
+              >
+                {recovery}
+              </RunFailureLine>
+            ) : null}
+          </div>
           {continuedFailures.length > 0 ? (
             <ContinuedFailuresLine
               count={continuedFailures.length}
@@ -1163,6 +1088,7 @@ export function RunView({
               webhookFailureReason={webhookFailureReason}
               summary={outputSummary}
               onSummary={setOutputSummary}
+              focusedFileUrl={focusedFileUrl}
             />
           ) : (
             <div className="flex h-full items-center justify-center text-sm text-muted-foreground">

@@ -987,34 +987,3 @@ export function buildBlockOrderIndex(
 
   return new Map(blocks.map((block, index) => [block.id, index + 1]));
 }
-
-export type TimelineSearchTarget = {
-  block: WorkflowRunBlock;
-  label: string;
-  order: number | null;
-};
-
-// Top-level rows only: flattenTimelineChronologically hoists conditional
-// branches here; loop/task_v2 children stay out so a looped label doesn't
-// repeat once per iteration.
-export function collectTimelineSearchTargets(
-  items: Array<WorkflowRunTimelineItem>,
-  blockOrder: ReadonlyMap<string, number>,
-): Array<TimelineSearchTarget> {
-  const targets: Array<TimelineSearchTarget> = [];
-  for (const item of items) {
-    if (!isBlockItem(item)) {
-      continue;
-    }
-    const label = item.block.label;
-    if (!label || label.trim() === "") {
-      continue;
-    }
-    targets.push({
-      block: item.block,
-      label,
-      order: blockOrder.get(item.block.workflow_run_block_id) ?? null,
-    });
-  }
-  return targets;
-}
