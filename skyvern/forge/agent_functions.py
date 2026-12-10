@@ -2761,6 +2761,9 @@ class AgentFunction:
     ) -> tuple[bool, datetime | None] | None:
         return None
 
+    def api_key_fix_hint(self, *, expired: bool) -> str | None:
+        return None
+
     async def resolve_org_api_key(self, organization_id: str) -> str | None:
         """Return an org-scoped API key; returns None in the base implementation."""
         return None

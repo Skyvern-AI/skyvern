@@ -75,6 +75,34 @@ class APIKeyStateRejected(HTTPException):
     """An API key failed a fresh database state check."""
 
 
+def _api_key_fix_hint(*, expired: bool) -> str:
+    try:
+        agent_function = app.AGENT_FUNCTION
+    except RuntimeError:
+        # The CDP proxy authenticates API keys without starting a ForgeApp.
+        agent_function = None
+    hint = agent_function.api_key_fix_hint(expired=expired) if agent_function is not None else None
+    return hint or "Use a current API key from your Skyvern server configuration."
+
+
+def _revoked_api_key_detail() -> str:
+    return f"This API key was revoked. {_api_key_fix_hint(expired=False)}"
+
+
+def _expired_api_key_detail(expires_at: datetime | int | None) -> str:
+    when = ""
+    # A signed exp claim can still be outside the range datetime accepts.
+    try:
+        if isinstance(expires_at, int):
+            expires_at = datetime.fromtimestamp(expires_at, UTC)
+        if expires_at is not None:
+            expires_at = expires_at.replace(tzinfo=expires_at.tzinfo or UTC).astimezone(UTC)
+            when = f" on {expires_at:%b} {expires_at.day}, {expires_at.year}"
+    except (OverflowError, OSError, ValueError):
+        pass
+    return f"This API key expired{when}. {_api_key_fix_hint(expired=True)}"
+
+
 @dataclass(frozen=True)
 class _CachedOrganizationAuth:
     organization: Organization
@@ -702,10 +730,10 @@ async def revalidate_api_key_state(
     valid, expires_at = key_state
     if not valid:
         set_request_auth_failure_reason(AuthFailureReason.revoked)
-        raise APIKeyStateRejected(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid credentials")
+        raise APIKeyStateRejected(status_code=status.HTTP_403_FORBIDDEN, detail=_revoked_api_key_detail())
     if _api_key_expired(expires_at):
         set_request_auth_failure_reason(AuthFailureReason.expired)
-        raise APIKeyStateRejected(status_code=status.HTTP_403_FORBIDDEN, detail="API key is expired")
+        raise APIKeyStateRejected(status_code=status.HTTP_403_FORBIDDEN, detail=_expired_api_key_detail(expires_at))
 
 
 def _decode_token_before_cache(x_api_key: str) -> dict[str, object] | None:
@@ -881,17 +909,23 @@ async def resolve_org_from_api_key(
 
     if api_key_db_obj.key_lookup_digest is not None and api_key_db_obj.valid is False:
         set_request_auth_failure_reason(AuthFailureReason.revoked)
-        raise APIKeyStateRejected(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid credentials")
+        raise APIKeyStateRejected(status_code=status.HTTP_403_FORBIDDEN, detail=_revoked_api_key_detail())
     if api_key_db_obj.token_type == OrganizationAuthTokenType.api and _api_key_expired(api_key_db_obj.expires_at):
         set_request_auth_failure_reason(AuthFailureReason.expired)
-        raise APIKeyStateRejected(status_code=status.HTTP_403_FORBIDDEN, detail="API key is expired")
+        raise APIKeyStateRejected(
+            status_code=status.HTTP_403_FORBIDDEN, detail=_expired_api_key_detail(api_key_db_obj.expires_at)
+        )
 
     try:
         _validate_token_expiry(api_key_data)
     except HTTPException:
-        if generation is not None:
-            set_request_auth_failure_reason(AuthFailureReason.expired)
-        raise
+        # generation is None only for ui_session tokens; every API key, legacy or v2, has one.
+        if generation is None:
+            raise
+        set_request_auth_failure_reason(AuthFailureReason.expired)
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail=_expired_api_key_detail(api_key_data.exp)
+        ) from None
 
     if api_key_db_obj.valid is False:
         if api_key_db_obj.token_type == OrganizationAuthTokenType.ui_session:
@@ -902,7 +936,7 @@ async def resolve_org_from_api_key(
         set_request_auth_failure_reason(AuthFailureReason.revoked)
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Your API key has expired. Please retrieve the latest one from https://app.skyvern.com/settings/api-keys",
+            detail=_revoked_api_key_detail(),
         )
 
     if api_key_db_obj.token_type == OrganizationAuthTokenType.api:
@@ -1060,9 +1094,12 @@ async def get_current_org_cached(
         try:
             _validate_token_expiry_before_cache(payload)
         except HTTPException:
-            if generation is not None:
-                set_request_auth_failure_reason(AuthFailureReason.expired)
-            raise
+            if generation is None or payload is None:
+                raise
+            set_request_auth_failure_reason(AuthFailureReason.expired)
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN, detail=_expired_api_key_detail(TokenPayload(**payload).exp)
+            ) from None
         cached_auth = await _get_current_org_cached(
             x_api_key,
             db,
