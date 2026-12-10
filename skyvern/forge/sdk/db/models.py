@@ -2785,6 +2785,12 @@ class GmailSendDispatchModel(Base):
             "status IN ('dispatching', 'accepted', 'failed', 'unknown')",
             name="ck_gmail_send_dispatches_status",
         ),
+        Index(
+            "ix_gmail_send_dispatches_accepted_message",
+            "organization_id",
+            "provider_message_id",
+            postgresql_where=text("status = 'accepted'"),
+        ),
     )
 
     gmail_send_dispatch_id = Column(String, primary_key=True, default=generate_gmail_send_dispatch_id)
