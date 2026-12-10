@@ -476,7 +476,6 @@ from skyvern.webeye.cdp_download_interceptor import (
 )
 from skyvern.webeye.computer_surface import (
     BrowserComputerSurface,
-    ComputerSurfaceEngineRefused,
     ComputerSurfaceError,
     SurfaceBrowserState,
 )
@@ -2623,6 +2622,14 @@ async def _recover_page_action(
                 action.finished_at = naive_utc_now()
                 action.status = ActionStatus.completed if recovered else ActionStatus.failed
                 action.action_id = (await app.DATABASE.workflow_params.create_action(action=action)).action_id
+
+
+def _is_computer_use_task(task: Task, *, when_unknown: bool = False) -> bool:
+    # The step's engine lives on the run context; only execute_step sets it, for the task it is running.
+    context = skyvern_context.current()
+    if context is None or context.task_id != task.task_id:
+        return when_unknown
+    return context.engine in CUA_ENGINES
 
 
 class ForgeAgent:
@@ -9257,12 +9264,11 @@ class ForgeAgent:
             actions_and_results=None,
             step_exception=None,
         )
-        # Asked before any browser exists, on every engine: a run bound to a desktop surface must never reach one,
-        # and one that is targeted but not bound in this process is refused here by the hook.
+        # Asked before any browser exists, on every engine: a targeted run that is not bound in this process is
+        # refused here by the hook. A bound run's computer-use step acts on the surface; any other step gets the
+        # machine's browser, which browser creation enforces for a targeted run.
         surface = await app.AGENT_FUNCTION.get_computer_surface(task)
-        if surface is not None:
-            if engine not in CUA_ENGINES:
-                raise ComputerSurfaceEngineRefused(engine)
+        if surface is not None and engine in CUA_ENGINES:
             return step, cast(BrowserState, SurfaceBrowserState(surface)), detailed_output
         navigated_state: BrowserState | None = None
 
@@ -11290,7 +11296,8 @@ class ForgeAgent:
             except Exception:
                 # A targeted run this process never bound has no frame, and it never registered a hosted browser.
                 surface = None
-            if surface is not None:
+            # A browser task on a bound run ran in the machine's browser, so its final page is that browser's.
+            if surface is not None and (_is_computer_use_task(task) or browser_state is None):
                 browser_state = cast(BrowserState, SurfaceBrowserState(surface))
             if browser_state is not None:
                 # get_working_page() is inside the try so a raise here cannot propagate and strand the
@@ -13134,6 +13141,10 @@ class ForgeAgent:
 
     @staticmethod
     async def _stopped_computer_surface(task: Task) -> ComputerSurfaceError | None:
+        # A browser task on a bound run uses the machine's browser, which a stopped surface does not stop.
+        # A fenced lease also voids the machine's browser, so an unknown engine stops rather than retries.
+        if not _is_computer_use_task(task, when_unknown=True):
+            return None
         try:
             surface = await app.AGENT_FUNCTION.get_computer_surface(task)
         except Exception as error:

@@ -281,6 +281,24 @@ class BrowserActionPolicyNotEnforceable(SkyvernHTTPException):
         )
 
 
+_DESKTOP_MACHINE_BROWSER_REASONS = {
+    "compliance_denied": "this organization's data handling policy does not allow a browser Skyvern does not operate",
+    "data_class_unresolved": "Skyvern could not confirm this organization's data handling policy; retry the run",
+    "strict_otp": "a run that waits for a one-time code must use a browser Skyvern operates",
+    "not_bound": "this server is not connected to the machine",
+    "not_ready": "the machine is offline or not ready",
+    "stale_generation": "the machine is no longer leased to this run",
+    "lookup_failed": "Skyvern could not reach the machine's browser",
+}
+
+
+class DesktopMachineBrowserUnavailable(SkyvernException):
+    def __init__(self, code: str) -> None:
+        self.code = code
+        reason = _DESKTOP_MACHINE_BROWSER_REASONS.get(code, code)
+        super().__init__(f"The desktop machine's browser is unavailable ({reason}), so the run stopped.")
+
+
 class BrowserSettingsUnsupported(SkyvernHTTPException):
     def __init__(self) -> None:
         super().__init__(

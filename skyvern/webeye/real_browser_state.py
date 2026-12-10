@@ -52,7 +52,13 @@ from skyvern.webeye.browser_acquisition_sample import (
 from skyvern.webeye.browser_artifacts import BrowserArtifacts, DownloadBinding
 from skyvern.webeye.browser_diagnostics import _driver_call, _schedule_detach
 from skyvern.webeye.browser_engine import BrowserEngineSelection
-from skyvern.webeye.browser_factory import BrowserCleanupFunc, BrowserContextFactory, resolve_artifact_path
+from skyvern.webeye.browser_factory import (
+    BrowserCleanupFunc,
+    BrowserContextFactory,
+    MachineBrowserAttach,
+    machine_browser_for_run,
+    resolve_artifact_path,
+)
 from skyvern.webeye.browser_health import BrowserOperation
 from skyvern.webeye.browser_runtime_events import (
     AcquireMode,
@@ -887,6 +893,20 @@ class RealBrowserState(BrowserState):
                 )
             # A replacement can run elsewhere than the browser it replaces (a vendor creator degrading to a
             # local launch), so restamp from what its creator records instead of keeping the old runtime.
+            # A relaunch of a run targeted at a machine re-attaches to the machine's browser, never a hosted one.
+            machine_attach = await machine_browser_for_run(
+                organization_id,
+                workflow_run_id,
+                task_id,
+                browser_address=browser_address,
+                browser_session_id=browser_session_id,
+            )
+            if machine_attach is not None:
+                browser_address, cdp_connect_headers = (
+                    machine_attach.browser_address,
+                    machine_attach.cdp_connect_headers,
+                )
+                proxy_location, browser_profile_id, relaunch_profile = None, None, None
             sample_token = None if current_browser_acquisition_sample() else begin_browser_acquisition_sample()
             app.AGENT_FUNCTION.note_browser_relaunch(self, "relaunch")
             try:
@@ -917,7 +937,10 @@ class RealBrowserState(BrowserState):
                     _reconcile_persistent_init_scripts=reconcile_persistent_init_scripts,
                     _sessionless_init_script_registrations=tuple(sessionless_init_script_registrations),
                     **({"_relaunch_profile": relaunch_profile} if relaunch_profile else {}),
-                    **({"timezone_id": self.timezone_id} if self.timezone_id is not None else {}),
+                    **(
+                        {"timezone_id": self.timezone_id} if self.timezone_id is not None and not machine_attach else {}
+                    ),
+                    **(MachineBrowserAttach.ATTACH_ONLY_KWARGS if machine_attach else {}),
                 )
                 self._runtime_event_context = with_acquired_browser_runtime(self._runtime_event_context)
             finally:

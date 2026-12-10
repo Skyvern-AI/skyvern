@@ -17,7 +17,8 @@ from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Literal, Protocol, cast
+from types import MappingProxyType
+from typing import Any, Awaitable, Callable, ClassVar, Literal, Mapping, Protocol, cast
 from urllib.parse import parse_qsl, urlparse
 
 import psutil
@@ -47,6 +48,7 @@ from skyvern.constants import (
 )
 from skyvern.exceptions import (
     BrowserSettingsUnsupported,
+    DesktopMachineBrowserUnavailable,
     UnknownBrowserType,
     UnknownErrorWhileCreatingBrowserContext,
 )
@@ -828,6 +830,37 @@ class BrowserContextCreator(Protocol):
     ) -> Awaitable[tuple[BrowserContext, BrowserArtifacts, BrowserCleanupFunc]]: ...
 
 
+@dataclass(frozen=True)
+class MachineBrowserAttach:
+    browser_address: str
+    cdp_connect_headers: dict[str, str]
+
+    # Dials only the machine's address; machine_attach tells a gated creator to refuse rather than substitute a browser.
+    ATTACH_ONLY_KWARGS: ClassVar[Mapping[str, Any]] = MappingProxyType(
+        {"_browser_type_override": "cdp-connect", "machine_attach": True}
+    )
+
+
+async def machine_browser_for_run(
+    organization_id: str | None,
+    workflow_run_id: str | None,
+    task_id: str | None,
+    *,
+    browser_address: str | None,
+    browser_session_id: str | None,
+) -> MachineBrowserAttach | None:
+    """The machine's browser a run targeted at a desktop machine must attach to; None for any other run."""
+    if browser_address or browser_session_id or not organization_id:
+        return None
+    context = current()
+    run_id = workflow_run_id or (context.workflow_run_id if context else None)
+    target = await app.AGENT_FUNCTION.get_run_target_browser(organization_id, run_id, task_id)
+    if target is None:
+        return None
+    LOG.info("Attaching to a desktop machine's browser", workflow_run_id=run_id, task_id=task_id)
+    return MachineBrowserAttach(*target)
+
+
 class BrowserContextFactory:
     _creators: dict[str, BrowserContextCreator] = {}
     _validator: Callable[[Page], Awaitable[bool]] | None = None
@@ -959,7 +992,7 @@ class BrowserContextFactory:
         reconcile_persistent_init_scripts = bool(kwargs.pop("_reconcile_persistent_init_scripts", False))
         sessionless_init_script_registrations = tuple(kwargs.pop("_sessionless_init_script_registrations", ()))
         route_policy_url = cast(str | None, kwargs.pop("_browser_context_route_policy_url", None))
-        browser_type = settings.BROWSER_TYPE
+        browser_type = cast(str | None, kwargs.pop("_browser_type_override", None)) or settings.BROWSER_TYPE
         browser_context: BrowserContext | None = None
         cleanup_func: BrowserCleanupFunc = None
         local_profile_copy: str | None = None
@@ -1166,7 +1199,13 @@ class BrowserContextFactory:
             if close_cancelled:
                 raise asyncio.CancelledError()
             if not isinstance(e, Exception) or isinstance(
-                e, (UnknownBrowserType, BrowserEngineBootstrapError, BrowserSettingsUnsupported)
+                e,
+                (
+                    UnknownBrowserType,
+                    BrowserEngineBootstrapError,
+                    BrowserSettingsUnsupported,
+                    DesktopMachineBrowserUnavailable,
+                ),
             ):
                 raise e
 

@@ -314,6 +314,7 @@ from skyvern.forge.sdk.workflow.models.block import (
     ComputerUseBlock,
     ConditionalBlock,
     ExtractionBlock,
+    FileDownloadBlock,
     FileParserBlock,
     ForLoopBlock,
     LoginBlock,
@@ -464,6 +465,7 @@ from skyvern.schemas.proxy_pinning import (
 )
 from skyvern.schemas.run_enums import RunEngine, WebhookDeliveryStatus
 from skyvern.schemas.runs import (
+    CUA_ENGINES,
     ProxyLocation,
     ProxyLocationInput,
     RunResponse,
@@ -673,6 +675,19 @@ def partition_reuse_bound_key_by_timezone(reuse_bound_key: str, timezone_id: str
     the exact legacy key so sessions already in flight stay reusable."""
     composite = f"{reuse_bound_key}\x00tz={timezone_id}".encode()
     return f"tz:sha256:{sha256(composite).hexdigest()}"
+
+
+def block_fits_machine(block: BlockTypeVar) -> bool:
+    # A child run (task v2, workflow trigger) creates its browser under a run id no machine targets, a computer-use
+    # engine on a browser block would act on the machine's desktop rather than its browser, and the machine's browser
+    # refuses downloads. A new block type that starts a child run or downloads a file belongs in this refusal.
+    if isinstance(block, TaskV2Block | WorkflowTriggerBlock | FileDownloadBlock):
+        return False
+    if isinstance(block, AgentStepBlock):
+        return "file_download" not in (block.tools or ())
+    if isinstance(block, ComputerUseBlock) or not isinstance(block, BaseTaskBlock):
+        return True
+    return block.engine not in CUA_ENGINES and not block.complete_on_download
 
 
 def run_row_serializes(workflow_run: WorkflowRun) -> bool:
@@ -9449,17 +9464,21 @@ class WorkflowService:
             and not workflow_run.browser_address
             else None
         )
+        desktop_targeted = False
         try:
             await app.AGENT_FUNCTION.before_workflow_run_start(
                 workflow_run,
                 attempt_number=attempt_number,
                 dispatch_claim_started_at=dispatch_claim_started_at,
             )
-            await app.AGENT_FUNCTION.before_run_target_dispatch(
+            desktop_targeted = await app.AGENT_FUNCTION.before_run_target_dispatch(
                 organization_id=organization_id,
                 run_id=workflow_run_id,
                 run_kind="workflow_run",
                 computer_use_engines=computer_use_engines,
+                fits_machine=not browser_session_id
+                and not workflow_run.browser_address
+                and all(block_fits_machine(block) for block in get_all_blocks(blocks)),
             )
         except WorkflowAttemptDispatchSuperseded:
             raise
@@ -9619,6 +9638,7 @@ class WorkflowService:
                     browser_profile_id = workflow_run.browser_profile_id
             if (
                 computer_use_engines is None
+                and not desktop_targeted
                 and (workflow_run.reuse_bound_key or "").startswith("off:force_pending:")
                 and not browser_session_id
                 and not workflow_run.browser_address
@@ -9770,11 +9790,15 @@ class WorkflowService:
             )
             return failed_run
 
-        if computer_use_engines is None and should_acquire_reused_session(
-            browser_session_id=browser_session_id,
-            start_fresh_browser=workflow_run.start_fresh_browser,
-            run_override=workflow_run.reuse_browser_session,
-            workflow_default=workflow.reuse_browser_session,
+        if (
+            computer_use_engines is None
+            and not desktop_targeted
+            and should_acquire_reused_session(
+                browser_session_id=browser_session_id,
+                start_fresh_browser=workflow_run.start_fresh_browser,
+                run_override=workflow_run.reuse_browser_session,
+                workflow_default=workflow.reuse_browser_session,
+            )
         ):
             try:
                 workflow_run, browser_session_id = await self._acquire_and_stamp_reused_session(
@@ -9842,8 +9866,10 @@ class WorkflowService:
             and not any(isinstance(block, LoginBlock) for block in get_all_blocks(workflow.workflow_definition.blocks))
             and not await app.AGENT_FUNCTION.is_browser_memory_engine_enabled(workflow_run)
         )
-        if computer_use_engines is None and (
-            not browser_profile_id or using_managed_browser_profile or using_ordinary_browser_profile
+        if (
+            computer_use_engines is None
+            and not desktop_targeted
+            and (not browser_profile_id or using_managed_browser_profile or using_ordinary_browser_profile)
         ):
             browser_run_kwargs: dict[str, Any] = {"workflow_run_id": workflow_run_id} if browser_dispatch else {}
             try:
