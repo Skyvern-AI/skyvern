@@ -1008,6 +1008,12 @@ class Settings(BaseSettings):
     OLLAMA_MODEL: str | None = None
     OLLAMA_SUPPORTS_VISION: bool = False
 
+    # VERCEL AI GATEWAY
+    ENABLE_VERCEL_AI_GATEWAY: bool = False
+    VERCEL_AI_GATEWAY_API_KEY: str | None = None
+    VERCEL_AI_GATEWAY_MODEL: str | None = None
+    VERCEL_AI_GATEWAY_API_BASE: str = "https://ai-gateway.vercel.sh/v1"
+
     # OPENROUTER
     ENABLE_OPENROUTER: bool = False
     OPENROUTER_API_KEY: str | None = None

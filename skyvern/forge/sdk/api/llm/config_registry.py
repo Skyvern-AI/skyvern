@@ -2077,6 +2077,28 @@ if settings.ENABLE_OLLAMA:
             ),
         )
 
+if settings.ENABLE_VERCEL_AI_GATEWAY:
+    # Register Vercel AI Gateway model configured in settings
+    if settings.VERCEL_AI_GATEWAY_MODEL:
+        vercel_gateway_model_name = settings.VERCEL_AI_GATEWAY_MODEL
+        _register_builtin_config(
+            "VERCEL_AI_GATEWAY",
+            LLMConfig(
+                f"vercel_ai_gateway/{vercel_gateway_model_name}",
+                ["VERCEL_AI_GATEWAY_API_KEY", "VERCEL_AI_GATEWAY_MODEL"],
+                supports_vision=settings.LLM_CONFIG_SUPPORT_VISION,
+                add_assistant_prefix=False,
+                max_completion_tokens=settings.LLM_CONFIG_MAX_TOKENS,
+                litellm_params=LiteLLMParams(
+                    api_key=settings.VERCEL_AI_GATEWAY_API_KEY,
+                    api_base=settings.VERCEL_AI_GATEWAY_API_BASE,
+                    api_version=None,
+                    model_info={"model_name": f"vercel_ai_gateway/{vercel_gateway_model_name}"},
+                ),
+            ),
+        )
+
+
 if settings.ENABLE_OPENROUTER:
     # Register OpenRouter model configured in settings
     if settings.OPENROUTER_MODEL:
