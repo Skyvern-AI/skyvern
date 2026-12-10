@@ -85,10 +85,10 @@ function useLabelsCollapsed(): boolean {
  * The studio's pane toggles, top-center in the top bar. Ember, Editor and
  * Browser are peer TOGGLES (multi-active — each opens or closes its pane). The
  * run pane uses a split control while a run is inspected: its labeled button
- * toggles that run's pane, and the adjacent chevron opens the Past Runs
- * selector. With no run to inspect, the single Past Runs button opens the
- * selector. Labels collapse to icons below xl so the cluster never crowds the
- * title or the run actions.
+ * toggles that run's pane, the copy button inside it copies the run's link,
+ * and the adjacent chevron opens the Past Runs selector. With no run to
+ * inspect, the single Past Runs button opens the selector. Labels collapse to
+ * icons below xl so the cluster never crowds the title or the run actions.
  */
 export function StudioPaneToggles() {
   const { panes, togglePane, openPane } = useStudioPanes();
@@ -135,10 +135,10 @@ export function StudioPaneToggles() {
     workflowDeleted && WORKFLOW_AUTHORING_PANES.includes(id);
 
   type StudioControlId = StudioPaneId | "past-runs" | "copy-run-link";
-  // Visual order, which is also the arrow-key order: run toggle, selector
-  // chevron, copy link.
+  // Visual order, which is also the arrow-key order: run toggle, copy link,
+  // selector chevron.
   const controlIds: StudioControlId[] = paneIds.flatMap((id) =>
-    id === "overview" && runId ? [id, "past-runs", "copy-run-link"] : [id],
+    id === "overview" && runId ? [id, "copy-run-link", "past-runs"] : [id],
   );
 
   // Roving tabindex (WAI-ARIA toolbar): the cluster is one tab stop; arrow
@@ -295,7 +295,7 @@ export function StudioPaneToggles() {
               open={runsSelectorOpen}
               onOpenChange={setRunsSelectorOpen}
             >
-              <span className="group/runctl inline-flex items-center">
+              <span className="inline-flex items-center">
                 {runId ? (
                   labelsCollapsed || showRunStatusDot ? (
                     <Tooltip>
@@ -305,6 +305,26 @@ export function StudioPaneToggles() {
                   ) : (
                     runButton
                   )
+                ) : null}
+                {/* Sibling, not a child of the toggle: a button may not
+                    contain interactive content, and nesting it also made it a
+                    tab stop the roving tabindex above could not control. It
+                    takes the toggle's fill, so it reads as part of that button.
+                    Copies the canonical /runs/:runId link, not the raw id. */}
+                {runId ? (
+                  <CopyButton
+                    value={() => `${window.location.origin}/runs/${runId}`}
+                    ariaLabel="Copy run link"
+                    id={studioTabId("copy-run-link")}
+                    tabIndex={"copy-run-link" === tabStopId ? 0 : -1}
+                    onFocus={() => setFocusedId("copy-run-link")}
+                    className={cn(
+                      "h-8 w-7 shrink-0 rounded-none p-0",
+                      open
+                        ? "bg-accent text-foreground hover:bg-accent hover:text-foreground"
+                        : "text-muted-foreground hover:bg-accent/50 hover:text-foreground",
+                    )}
+                  />
                 ) : null}
                 {runId ? (
                   <Tooltip>
@@ -319,28 +339,6 @@ export function StudioPaneToggles() {
                 ) : (
                   selectorTrigger
                 )}
-                {/* Sibling, not a child of the toggle: a button may not
-                    contain interactive content, and nesting it also made it a
-                    tab stop the roving tabindex above could not control.
-                    Copies the canonical /runs/:runId link, not the raw id. */}
-                {runId ? (
-                  <span
-                    className={cn(
-                      "inline-flex w-0 overflow-hidden opacity-0 transition-all",
-                      "group-hover/runctl:ml-0.5 group-hover/runctl:w-7 group-hover/runctl:opacity-100",
-                      "group-focus-within/runctl:ml-0.5 group-focus-within/runctl:w-7 group-focus-within/runctl:opacity-100",
-                    )}
-                  >
-                    <CopyButton
-                      value={() => `${window.location.origin}/runs/${runId}`}
-                      ariaLabel="Copy run link"
-                      id={studioTabId("copy-run-link")}
-                      tabIndex={"copy-run-link" === tabStopId ? 0 : -1}
-                      onFocus={() => setFocusedId("copy-run-link")}
-                      className="h-7 w-7 shrink-0 p-0 text-muted-foreground hover:text-foreground"
-                    />
-                  </span>
-                ) : null}
               </span>
               <PopoverContent
                 align={runId ? "end" : "start"}
