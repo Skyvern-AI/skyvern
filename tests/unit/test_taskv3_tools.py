@@ -113,6 +113,7 @@ from skyvern.forge.taskv3.tools import (
     _OPAQUE_ID_RUN_RE,
     _OWN_CHIPS_JS,
     _PIERCED_QUERY_JS,
+    _QUESTION_LEFT_OFF,
     _SEMANTIC_COMMIT_STATE_JS,
     _TYPE_TARGET_PROBE_JS,
     _TYPING_REACH_PROBE_JS,
@@ -5705,33 +5706,83 @@ async def test_observe_shadow_radio_is_named_by_its_caption_not_its_value() -> N
 
 @_skip_no_browser
 @pytest.mark.asyncio
-async def test_observe_radiogroup_aria_labelledby_question_reaches_its_radios() -> None:
-    def group(k: str, question: str) -> str:
+@pytest.mark.parametrize(
+    "layout",
+    [
+        "caption-in-option",
+        "list-item-span-named-by-label",
+        "list-item-card",
+        "list-item-heading-only",
+        "options-named-by-group-wrapper",
+    ],
+)
+async def test_observe_radiogroup_aria_labelledby_question_reaches_its_radios(layout: str) -> None:
+    # Where a hidden select follows each list, the listing puts it just above the next group's first radio, so a
+    # radio line without its own question reads as answering the select's question.
+    def option(k: str, v: str, checked: bool) -> str:
+        own = f'id="{k}-{v.lower()}" role="radio" aria-checked="{str(checked).lower()}" tabindex="0"'
+        if layout == "caption-in-option":
+            return f"<div {own}>{v}</div>"
+        if layout == "options-named-by-group-wrapper":
+            return (
+                f'<span {own} aria-labelledby="{k}-w" style="display:inline-block;width:12px;height:12px;'
+                'border:1px solid #333"></span>'
+            )
+        if layout == "list-item-card":
+            return (
+                f'<li><div {own} aria-labelledby="{k}-{v}-c"><span id="{k}-{v}-c">{v}</span> '
+                f"<span>{'This applies to me' if v == 'Yes' else 'This does not apply to me'}</span></div></li>"
+            )
         return (
-            f'<p id="{k}-q">{question}</p>'
-            f'<div role="radiogroup" aria-labelledby="{k}-q">'
-            f'<div id="{k}-yes" role="radio" aria-checked="false" tabindex="0">Yes</div>'
-            f'<div id="{k}-no" role="radio" aria-checked="false" tabindex="-1">No</div></div>'
+            f'<li><span {own} aria-labelledby="{k}-{v}-c" style="display:inline-block;width:12px;height:12px;'
+            f'border:1px solid #333"></span><label id="{k}-{v}-c" for="{k}-{v.lower()}">{v}</label></li>'
         )
 
+    def group(k: str, question: str, answer: str) -> str:
+        options = "".join(option(k, v, v == answer) for v in ("Yes", "No"))
+        if layout == "caption-in-option":
+            return f'<p id="{k}-q">{question}</p><div role="radiogroup" aria-labelledby="{k}-q">{options}</div>'
+        if layout == "list-item-heading-only":
+            return f'<div class="field"><h4>{question}</h4><ul>{options}</ul></div>'
+        if layout == "options-named-by-group-wrapper":
+            return (
+                f'<div id="{k}-w" role="radiogroup" aria-labelledby="{k}-q"><p id="{k}-q">{question}</p>{options}</div>'
+            )
+        choices = "".join(f"<option{' selected' if v == answer else ''}>{v}</option>" for v in ("", "Yes", "No"))
+        return (
+            f'<div><label id="{k}-q" for="{k}-sel">{question}</label></div>'
+            f'<div><ul role="radiogroup" aria-labelledby="{k}-q">{options}</ul>'
+            f'<select id="{k}-sel" style="position:absolute;width:0;height:0;padding:0;border:0;opacity:0">'
+            f"{choices}</select></div>"
+        )
+
+    questions = {"qa": "Do you hold a library card?", "qb": "Have you moved house this year?"}
     html = (
         "<!doctype html><html><body><form>"
-        + group("qa", "Are you legally authorized to work in this country?")
-        + group("qb", "Will you now or in the future require sponsorship?")
+        + group("qa", questions["qa"], "No")
+        + group("qb", questions["qb"], "Yes")
         + "</form></body></html>"
     )
     async with _content_page(html) as page:
         data = await _observe_data(page)
         r = await _tool(build_browser_tools(_fixed_page_provider(page)), "observe").handler({})
+    radio_lines = [line for line in r.content.splitlines() if "/radio" in line]
+    printed = [line.partition(" group=")[2] or None for line in radio_lines]
+    if layout == "list-item-heading-only":
+        # A heading names no group: as with native radios in this layout, each group's first radio gets the marker.
+        assert printed == [_NO_QUESTION_MARKER, None, _NO_QUESTION_MARKER, None], r.content
+        return
     _assert_each_question_reaches_only_its_own_radios(
         data,
         r.content,
-        {
-            "Are you legally authorized to work in this country?": {"#qa-yes", "#qa-no"},
-            "Will you now or in the future require sponsorship?": {"#qb-yes", "#qb-no"},
-        },
+        {q: {f"#{k}-yes", f"#{k}-no"} for k, q in questions.items()},
         key=lambda e: str(e.get("selector")),
     )
+    if layout == "options-named-by-group-wrapper":
+        # The wrapper each option points at holds the question and the other options, so it is no option's caption.
+        assert _NO_QUESTION_MARKER not in r.content, r.content
+        return
+    assert printed == [f"'{questions['qa']}'", None, f"'{questions['qb']}'", None], r.content
 
 
 @_skip_no_browser
@@ -7389,23 +7440,41 @@ async def test_observe_prints_each_choice_group_its_own_question_or_the_marker(
 
 @_skip_no_browser
 @pytest.mark.asyncio
-async def test_observe_marks_a_choice_group_whose_question_the_group_budget_withholds() -> None:
-    filler = "".join(
-        f"<div class=q><div>Question {i}: please describe in your own words whether you have previously held a "
-        f"position that involved {'x' * 60} responsibilities of kind {i}?</div><div>{_yes_no_radios(f'f{i}')}</div></div>"
-        for i in range(30)
-    )
-    legal = "".join(
-        f"<div class=q><div>{q}</div><div>{_yes_no_radios(k)}</div></div>"
-        for k, q in (("au", _AUTH_Q), ("sp", _FUTURE_SPONSOR_Q))
-    )
-    async with _content_page(_choice_form(filler + legal)) as page:
+@pytest.mark.parametrize("source", ["card", "declared"])
+async def test_observe_marks_a_choice_group_whose_question_the_group_budget_withholds(source: str) -> None:
+    if source == "card":
+        groups = [
+            f"<div class=q><div>Question {i}: please describe in your own words whether you have previously held a "
+            f"position that involved {'x' * 60} responsibilities of kind {i}?</div><div>{_yes_no_radios(f'f{i}')}</div></div>"
+            for i in range(30)
+        ] + [
+            f"<div class=q><div>{q}</div><div>{_yes_no_radios(k)}</div></div>"
+            for k, q in (("au", _AUTH_Q), ("sp", _FUTURE_SPONSOR_Q))
+        ]
+    else:
+        # The list groups' questions spend the budget before the fieldsets after them are reached.
+        q = "has the depot recorded a visit from this team during the last twelve months, as far as you know?"
+        box = 'style="display:inline-block;width:12px;height:12px;border:1px solid #333"'
+        groups = [
+            f'<p id="l{i}">L{i}: {q}</p><ul role="radiogroup" aria-labelledby="l{i}">'
+            + "".join(
+                f'<li><span role="radio" aria-checked="false" tabindex="0" aria-labelledby="l{i}{v}" {box}></span>'
+                f'<span id="l{i}{v}">{v}</span></li>'
+                for v in ("Yes", "No")
+            )
+            + "</ul>"
+            for i in range(30)
+        ] + [f"<fieldset><legend>F{i}: {q}</legend>{_yes_no_radios(f'f{i}')}</fieldset>" for i in range(30)]
+    async with _content_page(_choice_form("".join(groups))) as page:
         r = await _tool(build_browser_tools(_fixed_page_provider(page)), "observe").handler({})
     firsts = [line for line in r.content.splitlines() if "/radio" in line][0::2]
-    assert len(firsts) == 32, r.content
+    assert len(firsts) == len(groups), r.content
     # A group whose question the budget withheld still says so, rather than printing nothing.
     assert all(" group=" in line for line in firsts), r.content
-    assert 0 < sum(_MARKER in line for line in firsts) < 32, r.content
+    if source == "card":
+        assert 0 < sum(_MARKER in line for line in firsts) < len(groups), r.content
+    else:
+        assert _QUESTION_LEFT_OFF in firsts[-1] and _NO_QUESTION_MARKER not in r.content, r.content
 
 
 @_skip_no_browser
