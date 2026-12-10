@@ -125,6 +125,12 @@ from skyvern.forge.sdk.ember.build_test_outcome import (
     recovered_agent_step_child_ids,
     solver_receipt,
 )
+from skyvern.forge.sdk.ember.build_test_outside_cancel import (
+    OUTSIDE_CANCEL_KEY,
+    OutsideCancel,
+    outside_cancel_from_result,
+    outside_cancel_sentence,
+)
 from skyvern.forge.sdk.ember.challenge_evidence import (
     ChallengeEvidenceSource,
     ChallengeKind,
@@ -6096,8 +6102,9 @@ async def _run_blocks_with_minted_browser_claim(
         per_block_action_observations = _retained_action_observations_by_label(results)
         unreported_predecessor_labels = _unreported_predecessor_labels(results)
 
+        outside_cancel = _outside_cancel_fact(final_status, run, results)
         action_trace_summary: list[str] = []
-        newest_failed = newest_failed_block(results)
+        newest_failed = newest_failed_block(results) if outside_cancel is None else None
         failing_code_line: int | None = None
         if newest_failed is not None:
             action_trace_summary = _failure_action_trace_summary(newest_failed)
@@ -6144,6 +6151,8 @@ async def _run_blocks_with_minted_browser_claim(
             failure_category = without_output_only_categories(run.failure_category)
             if failure_category:
                 result_data["failure_category"] = failure_category
+        if outside_cancel is not None:
+            result_data[OUTSIDE_CANCEL_KEY] = outside_cancel.model_dump(mode="json", exclude_none=True)
         _attach_loop_inputs(result_data, execution, workflow_run.workflow_run_id, run_block_rows)
         _attach_block_fact_projection(
             result_data,
@@ -6252,7 +6261,7 @@ async def _run_blocks_with_minted_browser_claim(
         )
         settle_terminal_challenge_after_enrichment(ctx, response)
         settled_page_evidence = post_run_page_evidence or ctx.composition_page_evidence
-        if bind_post_run_page_evidence(
+        if outside_cancel is None and bind_post_run_page_evidence(
             ctx,
             result_data,
             # Singular selectors are stripped at this boundary; page_evidence_refs reaches a prompt.
@@ -7408,7 +7417,11 @@ def _record_run_blocks_result(
     # into "the test failed" about a run that is alive and waiting, and ``None`` still bars a
     # verified proposal because that gate requires ``is True``.
     run_paused = isinstance(data, dict) and (data.get("control_signal") or {}).get("kind") == "watchdog_paused"
-    ember_ctx.last_test_ok = None if run_paused or (cancelled_by_watchdog and timeout_latched) else run_ok
+    # A run canceled from outside this chat tested nothing, so it softens like a pause.
+    outside_cancel = outside_cancel_from_result(result)
+    ember_ctx.last_test_ok = (
+        None if run_paused or outside_cancel is not None or (cancelled_by_watchdog and timeout_latched) else run_ok
+    )
     ember_ctx.last_full_workflow_test_ok = False
     # Re-affirmed per run below only when this run satisfies completion; never let a
     # prior run's terminal-ready latch leak into a run that did not verify.
@@ -7615,7 +7628,8 @@ def _record_run_blocks_result(
         _record_build_test_outcome(ember_ctx, result, recorded_outcome, goal_path_omissions)
         return _stash_recorded_run_outcome(ember_ctx, recorded_outcome)
 
-    ember_ctx.last_failed_workflow_yaml = getattr(ember_ctx, "workflow_yaml", None)
+    if outside_cancel is None:
+        ember_ctx.last_failed_workflow_yaml = getattr(ember_ctx, "workflow_yaml", None)
     ember_ctx.last_test_non_retriable_nav_error = _detect_non_retriable_nav_error(result)
 
     data = result.get("data")
@@ -7640,15 +7654,18 @@ def _record_run_blocks_result(
         # User-facing surfaces read this; the result dict keeps the run's own reason for the
         # repair signature, the failure summary and loop detection.
         ember_ctx.last_test_failure_reason = connect_failure_reason
-    # Scoped to the reason a reader will see, exactly as the attribution below is: a run whose first
-    # block timed out and whose second hit the proxy shows the timeout, so calling that run
-    # proxy-owned would put egress copy on it and hold authoring repair off the block that failed.
-    ember_ctx.last_test_proxy_owned_failure = proxy_owns_nav_codes(
-        block_nav_error_codes(result, ember_ctx.last_test_failure_reason)
-    )
-    ember_ctx.last_test_failure_reason = _proxy_attributed_failure_reason(
-        ember_ctx, ember_ctx.last_test_failure_reason, result
-    )
+    if outside_cancel is not None:
+        ember_ctx.last_test_failure_reason = outside_cancel_sentence(outside_cancel, include_block_reasons=False)
+    else:
+        # Scoped to the reason a reader will see, exactly as the attribution below is: a run whose first
+        # block timed out and whose second hit the proxy shows the timeout, so calling that run
+        # proxy-owned would put egress copy on it and hold authoring repair off the block that failed.
+        ember_ctx.last_test_proxy_owned_failure = proxy_owns_nav_codes(
+            block_nav_error_codes(result, ember_ctx.last_test_failure_reason)
+        )
+        ember_ctx.last_test_failure_reason = _proxy_attributed_failure_reason(
+            ember_ctx, ember_ctx.last_test_failure_reason, result
+        )
     _update_verification_evidence_from_run_result(ember_ctx, result)
     if not record_outcome:
         return None
@@ -7668,6 +7685,41 @@ _EXECUTED_BLOCK_STATUSES = frozenset(status.value for status in BlockStatus if s
 _RUN_FAILURE_BLOCK_STATUSES = frozenset(
     {BlockStatus.failed, BlockStatus.terminated, BlockStatus.canceled, BlockStatus.timed_out}
 )
+
+
+_OWN_FAILURE_BLOCK_STATUSES = _RUN_FAILURE_BLOCK_STATUSES - {BlockStatus.canceled}
+
+
+def _outside_cancel_fact(
+    final_status: str,
+    run: WorkflowRun | None,
+    results: Sequence[Mapping[str, object]],
+) -> OutsideCancel | None:
+    """A watchdog cancel never reaches the success path, and supersede and bind conflict write run.failure_reason,
+    so a canceled run here with no failure reason and no block that failed on its own was canceled elsewhere."""
+    if final_status != WorkflowRunStatus.canceled.value or run is None:
+        return None
+    if run.failure_reason:
+        return None
+    recovered_ids = recovered_agent_step_child_ids(results)
+    rows = [row for row in results if row.get("workflow_run_block_id") not in recovered_ids]
+    if any(row.get("status") in _OWN_FAILURE_BLOCK_STATUSES for row in rows):
+        return None
+    return OutsideCancel(
+        canceled_at=run.finished_at,
+        blocks_unfinished_when_read=[
+            label
+            for row in rows
+            if row.get("status") == BlockStatus.running
+            if isinstance(label := row.get("label"), str)
+        ],
+        block_reasons=[
+            reason
+            for row in rows
+            if row.get("status") == BlockStatus.canceled
+            if isinstance(reason := row.get("failure_reason"), str) and reason
+        ],
+    )
 
 
 def _outcome_stamp_block_ids(rows: Sequence[WorkflowRunBlock]) -> list[str]:
@@ -8754,7 +8806,7 @@ def build_test_evidence_packet(
     raw_blocks = data.get("blocks")
     blocks = raw_blocks if isinstance(raw_blocks, list) else []
     block_rows = [block for block in blocks if isinstance(block, Mapping)]
-    failed_block = newest_failed_block(block_rows)
+    failed_block = None if outside_cancel_from_result(result) is not None else newest_failed_block(block_rows)
     action_trace = _packet_string_list(data.get("action_trace_summary"))
     action_observations = _packet_string_list(data.get("action_observations"))
     if not action_observations:
