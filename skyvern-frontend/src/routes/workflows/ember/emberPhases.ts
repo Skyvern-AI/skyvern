@@ -26,8 +26,26 @@ export function hasFailedTestBlock(turn: TurnNarrativeState): boolean {
     .some((b) => b.state === "failed");
 }
 
-// The backend's refusal code for a Copilot test run denied an account (EMBER_TEST_RUN_UNSUPPORTED_CODE).
-const ACCESS_REFUSED_FAILURE_CODES = new Set(["copilot_test_run_unsupported"]);
+// The backend's ACCESS_REFUSAL_ERROR_CODES: a test run denied an account, or a run no Gmail trigger started.
+const ACCESS_REFUSED_FAILURE_CODES: ReadonlySet<string> = new Set([
+  "copilot_test_run_unsupported",
+  "gmail_trigger_email_unavailable",
+]);
+
+export function failedLabelsByCode(
+  turn: TurnNarrativeState,
+): Map<string, string[]> {
+  const byCode = new Map<string, string[]>();
+  for (const b of latestBlocksByLabel(turn.blocks)) {
+    if (b.state === "failed" && b.failureCode !== undefined) {
+      byCode.set(b.failureCode, [
+        ...(byCode.get(b.failureCode) ?? []),
+        b.label,
+      ]);
+    }
+  }
+  return byCode;
+}
 
 // True when the test failed only because it was refused access, so it says nothing about the draft. A loop row
 // carries no code of its own, so it counts as refused when every failed block under it was refused.

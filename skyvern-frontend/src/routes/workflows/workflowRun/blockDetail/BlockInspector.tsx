@@ -376,7 +376,14 @@ function JsonExplorer({ value, rootLabel = "value" }: JsonExplorerProps) {
           className="h-7 border-border bg-slate-elevation2 pr-9 text-xs"
         />
       )}
-      <div className="max-h-80 overflow-auto rounded bg-slate-elevation2 p-2">
+      {/* The search toggle floats over this box's top-right corner; the right
+          padding keeps each row's copy button from sitting under it. */}
+      <div
+        className={cn(
+          "max-h-80 overflow-auto rounded bg-slate-elevation2 p-2",
+          rootIsExpandable && "pr-9",
+        )}
+      >
         <JsonNode
           label={rootLabel}
           value={value}

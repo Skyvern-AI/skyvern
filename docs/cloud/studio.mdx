@@ -26,15 +26,14 @@ To open Studio, click **Open in Editor** (the pencil) in an agent's row on **Age
 
 ## The layout
 
-Studio has five panes. Toggle each one from the top bar, next to the agent's title, and open several side by side. Under 720 pixels wide, Studio shows one pane at a time: pick it from the switch below the pane, while the top bar keeps only the control for the **Run** pane.
+Studio has four panes. Toggle each one from the top bar, next to the agent's title, and open several side by side. Under 720 pixels wide, Studio shows one pane at a time: pick it from the switch below the pane, while the top bar keeps only the control for the **Run** pane.
 
 | Pane | What it does |
 |---|---|
 | **Ember** | Chat that builds and edits the agent for you |
-| **Editor** | The agent's blocks as a flow you edit by hand, in **Visual** or **YAML** view |
+| **Editor** | The agent's blocks, which you edit by hand in three views: **Doc** (the default) reads the agent as a document, with its [triggers](#triggers) at the top; **Visual** shows the blocks as a flow; **YAML** shows the full definition as text |
 | **Browser** | The browser the agent drives: **Live** while something runs, then **Recording** and **Screenshots** |
 | **Run** | One run's **Timeline**, **Inputs** and **Outputs**. With no run open, the control reads **Past Runs** and lists earlier runs. |
-| **Triggers** (lightning icon) | This agent's event triggers, which start it from a signed HTTP request. Shown only for an agent you can change: not a deleted agent, and not a read-only one that offers **Make a Copy to Edit**. See [Event triggers](/developers/event-triggers). |
 
 The right side of the top bar holds the agent's controls. **Schedule**, **More actions** and **Inputs** show while the Ember or Editor pane is open, and Save shows then or whenever you have unsaved changes. Under 720 pixels wide, **Schedule** and **Inputs** move into **More actions**.
 
@@ -113,7 +112,7 @@ Open the **Editor** pane. Blocks run top to bottom in the order shown.
 
 The library holds browser blocks (such as **Browser Task**, **Extraction** and **Login**), data blocks (such as **Text Prompt**, **File Parser** and **Code**), control flow (**Loop**, **Conditional**, **Wait**, **Terminate**) and integrations (**Send Email**, **HTTP Request**, **Google Sheets Read** and **Write**, and others). The [blocks reference](/reference/blocks) documents every block and its fields.
 
-The list ends with **Apps**, one row per app, the ones you have connected first. Click an app to open its actions, then click an action to insert it as a block. Typing in the search box lists matching actions from every app above the blocks. Google Drive's actions are **Upload files**, **Save website downloads to Drive**, **List folder**, **Create subfolder**, **Move file** and **Download from Google Drive**. **Browse all apps** at the bottom opens [Integrations](/cloud/integrations).
+The list ends with **Apps**, one row per app, the ones you have connected first. Click an app to open its actions, then click an action to insert it as a block. Typing in the search box lists matching actions from every app above the blocks. Google Drive's actions are **Upload files**, **Save website downloads to Drive**, **List folder**, **Create folder**, **Move file**, **Create file**, **Find a file or folder** and **Download from Google Drive**. Gmail and Outlook each add one block whose **Action** menu picks what it does. The [blocks reference](/reference/blocks#apps) lists every action's fields. **Browse all apps** at the bottom opens [Integrations](/cloud/integrations).
 
 ### Configure a block
 
@@ -129,9 +128,9 @@ Click **Start** at the top of the flow to open **Agent Settings**, the settings 
 - The **⋯** menu on a block (**Block Actions**) duplicates or deletes it.
 - **Search blocks** (magnifier in the Editor pane header) jumps to a block by name in a long flow.
 
-### Visual and YAML
+### Doc, Visual and YAML
 
-The Editor pane header switches between **Visual** (the flow) and **YAML** (the full agent definition as text). Edits in either view apply to the same agent. YAML is the quickest way to copy an agent's structure or make many edits at once.
+The Editor pane header switches between **Doc**, **YAML** and **Visual**. **Doc** opens first unless you last chose **Visual** for this agent. Edits in any view apply to the same agent. YAML is the quickest way to copy an agent's structure or make many edits at once.
 
 ### Choose an engine per block
 
@@ -237,6 +236,51 @@ These names are built in, so you can't use them as input keys:
 | `workflow_run_outputs` | JSON of every block output so far |
 | `workflow_run_summary` | Merged summary of every block output so far |
 | `current_value`, `current_item`, `current_index` | Inside a **Loop** block only: the current item and its zero-based index |
+
+## Triggers
+
+A trigger starts the agent without anyone clicking **Run**. In the Editor's **Doc** view, **Starts when** at the top lists the agent's triggers and schedules, one chip each, joined by "or". With none, it reads **you press Run**. In the **Visual** view, the **Start** node shows the same list under **Starts when**.
+
+Click **+ Trigger** (or **Add trigger** on the Start node) to add one:
+
+| Option | What it does |
+|---|---|
+| **Schedule** | Runs the agent every hour, day or week, or at a custom time. See [Runs and schedules](/cloud/runs#schedule-an-agent). |
+| **Gmail: New email** | Starts a run for each new email in a connected Gmail account. Admins only. See [Gmail trigger](#gmail-trigger). |
+| **Webhook URL** | Gives the agent a private, signed URL that your system sends data to. See [Event triggers](/developers/event-triggers). |
+| Under **Set up with our team** | Starts the agent when a fax arrives or a file lands in an SFTP folder. **Request** emails Skyvern support. Admins only. |
+
+Click a chip to see which inputs the trigger fills and when it last received an event, and to **Turn on** or **Turn off** the trigger. **Edit** (or **View**) opens its details:
+
+| Tab | What it shows |
+|---|---|
+| **Setup** | For a webhook, the **Endpoint**, how to sign requests and code samples. For Gmail, the account, label, filters, whether the body is included, and **Checks for new email: Every minute**. |
+| **Mapping** | Which part of the event fills each input |
+| **Deliveries** | Each event received, its status and **View run →** for the run it started. **Replay** sends a rejected event again with the current mapping. |
+
+The **⋯** menu holds **Rotate secret** (webhooks only) and **Delete**. When Ember adds triggers, they arrive switched off with **Keep and turn on** and **Discard**.
+
+### Gmail trigger
+
+Only organization admins can add a Gmail trigger.
+
+| Field | What it does |
+|---|---|
+| **Email account** | The connected Gmail account to watch |
+| **Label** | The Gmail label to watch. `INBOX` means every new email in the inbox. |
+| **From contains**, **Subject contains** | Under **Filters**. Only emails whose sender or subject contains this text, ignoring case. |
+| **Only emails with attachments**, **Unread only** | Under **Filters**. Off by default. |
+| **Skip emails that have this label** | Under **Filters**. A label name. |
+| **Extra AI check** | Optional. Describes the emails to act on. Skyvern adds three blocks to the start of the agent that end the run when an email doesn't match. |
+| **Include email body** | Under **What each run gets from the email**. Off by default. |
+| **Name** | Optional |
+
+The trigger fills an input named `email` with the whole email. Blocks read its fields, such as `{{ email.id }}`.
+
+- The trigger checks for new email every minute.
+- Turning it off and on again skips the email that arrived while it was off.
+- The sender and subject are written by whoever sends the email. A filter on them proves nothing about who sent it.
+- With **Include email body** on, the body is stored with each run as an input, and every member who can open the run can read it.
 
 ## Save and versions
 

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import copy
 import json
+from datetime import datetime
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -13,10 +15,19 @@ from skyvern.forge.failure_classifier import with_sign_in_form_visible
 from skyvern.forge.sdk.ember import output_utils as output_utils_module
 from skyvern.forge.sdk.ember.build_test_outcome import (
     BuildTestEvidencePacket,
+    BuildTestPacketDownload,
+    BuildTestPacketRegisteredOutput,
     BuildTestPacketRun,
     BuildTestPacketScreenshot,
+    recorded_outcome_from_run_blocks_result,
 )
+from skyvern.forge.sdk.ember.build_test_outside_cancel import OUTSIDE_CANCEL_KEY
 from skyvern.forge.sdk.ember.composition_evidence import model_visible_composition_evidence
+from skyvern.forge.sdk.ember.diagnosis_repair_contract import (
+    DiagnosisFailureType,
+    RepairNextAction,
+    build_diagnosis_repair_contract,
+)
 from skyvern.forge.sdk.ember.mcp_adapter import _ember_to_call_tool_result
 from skyvern.forge.sdk.ember.output_utils import (
     _AGGREGATE_LIMIT_RESULT_SUMMARY_MAX_ITEMS,
@@ -25,6 +36,7 @@ from skyvern.forge.sdk.ember.output_utils import (
     _BUILD_TEST_PAGE_SUMMARY_MAX_CHARS,
     _BUILD_TEST_PAGE_SUMMARY_MAX_ITEMS,
     _INTERNAL_RUN_CANCELLED_BY_WATCHDOG_KEY,
+    _TOOL_RESULT_BOUND,
     BUILD_TEST_PACKET_KEY,
     MCP_RESULT_PROVENANCE_KEY,
     MCP_RESULT_PROVENANCE_VALUE,
@@ -35,12 +47,19 @@ from skyvern.forge.sdk.ember.output_utils import (
     iter_failure_reasons,
     mark_mcp_result_untrusted_for_llm,
     parse_final_response,
+    project_build_test_packet_for_llm,
     sanitize_tool_result_for_llm,
     screened_recorded_url,
     summarize_tool_result,
     summarize_tool_result_detail,
     user_facing_success,
 )
+from skyvern.forge.sdk.ember.request_policy import RequestPolicy
+from skyvern.forge.sdk.ember.tools._shared import _failed_run_block_labels
+from skyvern.forge.sdk.ember.tools.run_execution import _outside_cancel_fact, _record_run_blocks_result
+from skyvern.forge.sdk.workflow.models.workflow import WorkflowRun, WorkflowRunStatus
+from skyvern.utils.raw_secret_redaction import redact_totp_runtime_values
+from tests.unit.ember_test_helpers import make_ember_ctx
 from tests.unit.helpers import unsolved_captcha_relabel_categories
 
 
@@ -755,26 +774,187 @@ def test_sanitize_build_test_packet_validation_failure_does_not_expose_structure
     assert sanitized["data"]["authoring_repair_context"] == {"page_obstruction_summaries": ["modal_overlay #gate"]}
 
 
-def test_sanitize_run_blocks_debug_preserves_post_run_page_evidence() -> None:
-    evidence = {
-        "workflow_run_id": "wr_123",
-        "observed_after_workflow_run": True,
-        "current_url": "https://portal.example.com/verify",
-        "challenge_state": {"detected": True},
-        "challenge_controls": [{"selector": "iframe[title='reCAPTCHA']"}],
+def _fit_row_packet(
+    workflow_yaml: str | None = None, download_text: str | None = None, output: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    return BuildTestEvidencePacket(
+        canonical_workflow_source="unavailable",
+        canonical_workflow_yaml=workflow_yaml,
+        run=BuildTestPacketRun(workflow_run_id="wr_123", status="completed"),
+        screenshot=BuildTestPacketScreenshot(present=False),
+        downloads=[BuildTestPacketDownload(artifact_id="a_1", text=download_text)] if download_text else [],
+        registered_outputs=[BuildTestPacketRegisteredOutput(label="read", output=output)] if output else [],
+    ).model_dump(mode="json", exclude_none=True)
+
+
+def _fit_row_result(evidence: dict[str, Any], packet: dict[str, Any] | None = None, tail: str = "") -> dict[str, Any]:
+    data: dict[str, Any] = {"workflow_run_id": "wr_123", "blocks": []}
+    if packet is not None:
+        data[BUILD_TEST_PACKET_KEY] = packet
+    data["post_run_page_evidence"] = evidence
+    data["final_fact"] = tail or "kept"
+    return {"ok": True, "data": data}
+
+
+def _select_field(field_id: str, option_total: int = 30) -> dict[str, Any]:
+    options = [
+        {"text": f"Option {index} " + "o" * 60, "value": f"v{index}", "selected": False}
+        for index in range(option_total)
+    ]
+    return {"id": field_id, "type": "select", "options": options, "option_count": 45, "options_omitted": True}
+
+
+def _without_options(evidence: dict[str, Any], *fields: int) -> dict[str, Any]:
+    emptied = copy.deepcopy(evidence)
+    for index in fields:
+        emptied["forms"][0]["fields"][index]["options"] = []
+    return emptied
+
+
+def _padded_to_bound(evidence: dict[str, Any], expected: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    pad = "x" * (_TOOL_RESULT_BOUND - len(json.dumps(_fit_row_result(expected))))
+    return {**evidence, "visible_text_excerpt": pad}, {**expected, "visible_text_excerpt": pad}
+
+
+def _with_size_fact(data: dict[str, Any], size_fact: dict[str, Any]) -> dict[str, Any]:
+    return {
+        ("post_run_page_evidence_omitted" if key == "post_run_page_evidence" else key): value
+        for key, value in {**data, "post_run_page_evidence": size_fact}.items()
     }
-    result = {
+
+
+def _page_evidence_fit_rows() -> list[
+    tuple[str, dict[str, Any], bool, bool, dict[str, Any] | None, int | None, bool, str]
+]:
+    small = {"page_title": "Forms", "visible_text_excerpt": "x" * 5_000}
+    large = {"page_title": "Forms", "visible_text_excerpt": "x" * 70_000}
+    ascii_packet = _fit_row_packet("a: bcdefghij\n" * 1_900, "y" * 15_000)
+    selects = {
+        "page_title": "Forms",
+        "forms": [{"fields": [_select_field("a"), _select_field("b")]}],
+        "visible_text_excerpt": "",
+    }
+    hidden_read = {
+        "page_title": "Forms",
+        "forms": [{"fields": [_select_field("a"), _select_field("b", option_total=1)]}],
+        "key_value_relations": [
+            {
+                "key": "Total",
+                "value": "$5",
+                "selector_candidates": [
+                    {
+                        "selector": selector,
+                        "source": "id",
+                        "match_count": 2,
+                        "visible_match_count": 1,
+                        "first_match_visible": False,
+                    }
+                    for selector in ("#total", "#sum", "#amount")
+                ],
+            }
+        ],
+        "visible_text_excerpt": "",
+    }
+    first_select = _padded_to_bound(selects, _without_options(selects, 0))
+    bare_fallback = _padded_to_bound(hidden_read, _without_options(model_visible_composition_evidence(hidden_read), 0))
+    totp_packet = _fit_row_packet("a: bcdefghij\n" * 2_100, output={"totp_identifier": "a@b.co"})
+    write_result = {
         "ok": True,
-        "data": {
-            "workflow_run_id": "wr_123",
-            "blocks": [],
-            "post_run_page_evidence": evidence,
-        },
+        "data": {BUILD_TEST_PACKET_KEY: totp_packet, "persistence": "saved", "final_fact": "z" * 25_000},
     }
+    run_rows = [
+        (
+            "small_unchanged",
+            _fit_row_result(small, _fit_row_packet("a: b\n" * 100, "y" * 1_000)),
+            True,
+            True,
+            small,
+            None,
+            False,
+        ),
+        ("size_fact", _fit_row_result(large, ascii_packet), True, True, None, len(json.dumps(large)), False),
+        ("opt_out", _fit_row_result(large, ascii_packet), False, False, large, None, False),
+        (
+            "non_ascii_packet",
+            _fit_row_result({"page_title": "Forms"}, _fit_row_packet("漢字: 値\n" * 2_000, "漢" * 18_000)),
+            True,
+            True,
+            {"page_title": "Forms"},
+            None,
+            False,
+        ),
+        ("first_select_omitted", _fit_row_result(first_select[0]), True, True, first_select[1], None, False),
+        ("bare_fallback", _fit_row_result(bare_fallback[0]), True, True, bare_fallback[1], None, False),
+        (
+            "packet_reprojected",
+            _fit_row_result(large, totp_packet, "z" * 21_000),
+            True,
+            True,
+            None,
+            len(json.dumps(large)),
+            True,
+        ),
+        (
+            "residual_keeps_default_packet",
+            _fit_row_result(large, ascii_packet, "z" * 60_000),
+            True,
+            False,
+            None,
+            len(json.dumps(large)),
+            False,
+        ),
+    ]
+    return [(*row, "run_blocks_and_collect_debug") for row in run_rows] + [
+        ("write_result_packet_reprojected", write_result, True, True, None, None, True, "update_workflow")
+    ]
 
-    sanitized = sanitize_tool_result_for_llm("run_blocks_and_collect_debug", result)
 
-    assert sanitized["data"]["post_run_page_evidence"] == evidence
+@pytest.mark.parametrize(
+    ("result", "fit", "within_bound", "expected_evidence", "omitted_chars", "packet_reprojected", "tool_name"),
+    [pytest.param(*row, id=row_id) for row_id, *row in _page_evidence_fit_rows()],
+)
+def test_sanitize_run_result_fits_page_evidence_and_packet_to_output_bound(
+    result: dict[str, Any],
+    fit: bool,
+    within_bound: bool,
+    expected_evidence: dict[str, Any] | None,
+    omitted_chars: int | None,
+    packet_reprojected: bool,
+    tool_name: str,
+) -> None:
+    stored = json.dumps(result)
+
+    sanitized = sanitize_tool_result_for_llm(tool_name, result, fit_to_output_limit=fit)
+    unfitted = sanitize_tool_result_for_llm(tool_name, result, fit_to_output_limit=False)
+
+    assert json.dumps(result) == stored
+    serialized = json.dumps(sanitized)
+    assert (len(serialized) <= _TOOL_RESULT_BOUND) == within_bound
+    assert sanitized["ok"] is True and sanitized["data"]["final_fact"] == result["data"]["final_fact"]
+    data = sanitized["data"]
+    assert data.get("post_run_page_evidence") == expected_evidence
+    omitted = data.get("post_run_page_evidence_omitted")
+    assert (omitted or {}).get("chars") == omitted_chars
+    if omitted is not None:
+        assert list(data).index("post_run_page_evidence_omitted") == list(unfitted["data"]).index(
+            "post_run_page_evidence"
+        )
+    if expected_evidence == result["data"].get("post_run_page_evidence") and not packet_reprojected:
+        assert sanitized == unfitted
+    raw_packet = result["data"].get(BUILD_TEST_PACKET_KEY)
+    if raw_packet is None:
+        return
+    default_packet = redact_totp_runtime_values(
+        project_build_test_packet_for_llm(BuildTestEvidencePacket.model_validate(raw_packet)).model_dump(
+            mode="json", exclude_none=True
+        )
+    )
+    assert (data[BUILD_TEST_PACKET_KEY] == default_packet) != packet_reprojected
+    if omitted is not None and not packet_reprojected:
+        assert sanitized == {**unfitted, "data": _with_size_fact(unfitted["data"], omitted)}
+    if packet_reprojected:
+        assert len(json.dumps(data[BUILD_TEST_PACKET_KEY])) < len(json.dumps(default_packet))
+        assert "[WITHHELD]" in serialized and "a@b.co" not in serialized
 
 
 @pytest.mark.parametrize("tool_name", ["run_blocks_and_collect_debug", "get_run_results"])
@@ -2082,9 +2262,75 @@ def test_build_run_blocks_response_promotes_run_level_failure_reason() -> None:
     assert response["error"] == "Navigation timed out after 60s"
 
 
-def test_build_run_blocks_response_falls_back_when_no_failure_reason() -> None:
-    response = build_run_blocks_response(False, {"workflow_run_id": "wr_test"})
-    assert response["error"] == "Unknown error (no failure reason provided)"
+def test_outside_cancel_is_reported_as_a_cancel_and_graded_as_no_test_signal() -> None:
+    run = WorkflowRun(
+        workflow_run_id="wr_test",
+        workflow_id="w_source",
+        workflow_permanent_id="wfp-1",
+        organization_id="org-1",
+        status=WorkflowRunStatus.canceled,
+        created_at=datetime(2026, 1, 2, 3, 0, 0),
+        modified_at=datetime(2026, 1, 2, 3, 4, 5),
+        finished_at=datetime(2026, 1, 2, 3, 4, 5),
+    )
+    block_rows: list[dict[str, Any]] = [
+        {"label": "open_page", "status": "canceled", "failure_reason": "The block was canceled."},
+        {"label": "slow_code", "status": "running"},
+    ]
+    assert _outside_cancel_fact("canceled", run.model_copy(update={"failure_reason": "Stopped."}), block_rows) is None
+    assert _outside_cancel_fact("canceled", run, [*block_rows, {"label": "x", "status": "failed"}]) is None
+    fact = _outside_cancel_fact("canceled", run, block_rows)
+    assert fact is not None
+
+    response = build_run_blocks_response(
+        False,
+        {
+            "workflow_run_id": "wr_test",
+            "overall_status": "canceled",
+            "blocks": block_rows,
+            OUTSIDE_CANCEL_KEY: fact.model_dump(mode="json", exclude_none=True),
+        },
+    )
+    result = json.loads(json.dumps(response))
+
+    assert "slow_code" in result["error"]
+    assert "Unknown error" not in result["error"]
+    row = format_tool_result_for_user("update_and_run_blocks", result)
+    assert "slow_code" in row
+    assert "The block was canceled." not in row
+    assert user_facing_success(result) is True
+    assert _failed_run_block_labels(result["data"]) == []
+
+    outcome = recorded_outcome_from_run_blocks_result(result)
+    assert outcome is not None
+    assert (outcome.verdict, outcome.reason_code, outcome.is_authoritative, outcome.failed_operation) == (
+        "not_authoritative",
+        "canceled_outside_chat",
+        False,
+        None,
+    )
+
+    ctx = make_ember_ctx(
+        user_message="Test the workflow",
+        request_policy=RequestPolicy(allow_update_workflow=True, allow_run_blocks=True),
+        workflow_yaml="blocks: []",
+    )
+    _record_run_blocks_result(ctx, result)
+    assert ctx.last_test_failure_reason is not None
+    assert "slow_code" in ctx.last_test_failure_reason
+    assert "The block was canceled." not in ctx.last_test_failure_reason
+    assert (ctx.last_test_ok, ctx.last_failed_workflow_yaml, ctx.pending_code_authoring_runtime_repair_context) == (
+        None,
+        None,
+        None,
+    )
+    contract = build_diagnosis_repair_contract(source_tool="update_and_run_blocks", result=result, ctx=ctx)
+    assert (
+        contract.diagnosis_result.suspected_failure_type,
+        contract.diagnosis_input.failed_block_labels,
+        contract.repair_decision.next_action,
+        contract.repair_decision.target_blocks,
+    ) == (DiagnosisFailureType.RUN_CANCELED, [], RepairNextAction.NO_CHANGE, [])
 
 
 def test_credential_lookup_success_summary_is_empty_so_the_row_shows_its_label() -> None:

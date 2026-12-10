@@ -595,6 +595,14 @@ async def list_google_oauth_credentials(
         except Exception:
             LOG.warning("Failed to backfill Google account emails", exc_info=True)
     current_user_id = interactive_human_user_id(get_request_principal(), current_org.organization_id)
+    shareable = [
+        credential
+        for credential in credentials
+        if current_user_id is not None and not credential.is_shared and credential.initiating_user_id == current_user_id
+    ]
+    if shareable and await app.AGENT_FUNCTION.can_share_google_credentials(current_org.organization_id):
+        for credential in shareable:
+            credential.can_share = True
     return GoogleOAuthCredentialListResponse(
         credentials=credentials,
         gmail_organize_available=(await app.AGENT_FUNCTION.google_gmail_organize_available()) is True,
@@ -603,7 +611,33 @@ async def list_google_oauth_credentials(
             credential.id: current_user_id is not None and credential.initiating_user_id == current_user_id
             for credential in credentials
         },
+        shared_by={
+            credential.id: credential.initiating_user_id
+            for credential in credentials
+            if credential.is_shared and credential.initiating_user_id
+        },
     )
+
+
+@google_oauth_router.post("/oauth/credentials/{credential_id}/share")
+async def share_google_oauth_credential(
+    credential_id: str,
+    current_org: Annotated[Organization, Depends(org_auth_service.get_current_org_for_credential_routes)],
+    _request_authorization: None = Depends(require_request_actions(frozenset({"google_oauth.share"}))),
+) -> dict[str, bool]:
+    shared = await app.AGENT_FUNCTION.share_google_credential(current_org.organization_id, credential_id)
+    if shared is None:
+        raise HTTPException(status_code=404, detail="Credential not found")
+    if shared == "shared":
+        await record_request_audit_event(
+            current_org.organization_id,
+            "google_oauth.update",
+            "google_oauth_credential",
+            credential_id,
+            changed_fields=("sharing",),
+            metadata={"sharing": "shared"},
+        )
+    return {"success": True}
 
 
 @google_oauth_router.post("/oauth/credentials/{credential_id}/make-personal")
@@ -621,6 +655,7 @@ async def make_google_oauth_credential_personal(
         "google_oauth_credential",
         credential_id,
         changed_fields=("sharing",),
+        metadata={"sharing": "personal"},
     )
     return {"success": True}
 

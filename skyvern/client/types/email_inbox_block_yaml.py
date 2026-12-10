@@ -27,6 +27,11 @@ class EmailInboxBlockYaml(UniversalBaseModel):
     credential_source: typing.Optional[typing.Literal["native", "nango"]] = None
     connection_id: typing.Optional[str] = None
     credential_id: typing.Optional[str] = None
+    trigger_email: typing.Optional[bool] = pydantic.Field(default=None)
+    """
+    Change only the email that started this run. Use on organize steps when the workflow's Gmail trigger uses the same account, and leave sender, subject and newer_than_days empty.
+    """
+
     folder: typing.Optional[str] = None
     prompt: typing.Optional[str] = None
     sender: typing.Optional[str] = None

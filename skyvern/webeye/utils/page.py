@@ -1396,6 +1396,16 @@ _CDP_RESCUE_RAW_FIRST_SUCCESS_RESERVE_SECONDS = 0.1
 # Left after the rescue's detach so the caller's terminal mapping still runs inside the capture deadline.
 _CDP_RESCUE_DEADLINE_MARGIN_SECONDS = 0.1
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_JPEG_SIGNATURE = b"\xff\xd8\xff"
+
+
+def ensure_png_bytes(data: bytes) -> bytes:
+    if data.startswith(_PNG_SIGNATURE):
+        return data
+    with Image.open(BytesIO(data), formats=("JPEG",)) as image:
+        buffer = BytesIO()
+        image.convert("RGB").save(buffer, format="PNG")
+    return buffer.getvalue()
 
 
 class _RescueDeclined:
@@ -1419,7 +1429,7 @@ async def _cdp_rescue_screenshot(
     engine_selection: BrowserEngineSelection | None = None,
     capture: _CaptureDeadline | None = None,
 ) -> bytes | _RescueDeclined | _RescueTimedOut | None:
-    """Return PNG bytes, a scaled-viewport decline, a timeout, or None after another failed or skipped rescue. With
+    """Return image bytes, a scaled-viewport decline, a timeout, or None after another failed or skipped rescue. With
     a ``capture`` deadline, every stage including detach ends before it, and a window too short for work plus detach
     is skipped."""
     session = None
@@ -1502,10 +1512,11 @@ async def _cdp_rescue_screenshot(
             result = await session.send("Page.captureScreenshot", params)
         stage = ScreenshotStage.VALIDATION
         data = base64.b64decode(result.get("data", ""), validate=False)
-        if data[: len(_PNG_SIGNATURE)] != _PNG_SIGNATURE:
+        if not data.startswith((_PNG_SIGNATURE, _JPEG_SIGNATURE)):
             failure_log(
-                "Raw CDP rescue screenshot returned a non-PNG payload",
+                "Raw CDP rescue screenshot returned an unrecognized image payload",
                 payload_bytes=len(data),
+                payload_prefix=data[:4].hex(),
                 **_fields(ScreenshotStage.VALIDATION, ScreenshotOutcome.ERROR),
             )
             return None

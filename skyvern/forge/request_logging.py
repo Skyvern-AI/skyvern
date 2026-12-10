@@ -204,6 +204,7 @@ _MAX_RESPONSE_READ_BYTES = 1024 * 1024  # 1 MB — skip logging bodies larger th
 _BINARY_PLACEHOLDER = "<binary>"
 _LOGGABLE_CONTENT_TYPES = {"text/", "application/json"}
 _STREAMING_CONTENT_TYPES = ("text/event-stream", "application/x-ndjson")
+_BROWSER_DOWNLOAD_ENDPOINT_RE = re.compile(r"^/v1/browser_sessions/pbs_[0-9]{1,20}/downloads/[A-Za-z0-9_-]{1,100}/?$")
 _ACTION_LOG_ENDPOINT_RE = re.compile(r"^/v1/browser_sessions/[^/]+/action_logs/?$")
 _raw_request_exception_logger: ContextVar[typing.Callable[[int], None] | None] = ContextVar(
     "raw_request_exception_logger", default=None
@@ -689,6 +690,11 @@ async def log_raw_request_middleware(request: Request, call_next: Callable[[Requ
     is_streaming_response = (
         any(content_type in resp_content_type for content_type in _STREAMING_CONTENT_TYPES)
         or f"{http_method} {url_path.rstrip('/')}" in _STREAMING_RESPONSE_ENDPOINTS
+        or (
+            http_method == "GET"
+            and response.status_code == 200
+            and _BROWSER_DOWNLOAD_ENDPOINT_RE.fullmatch(url_path) is not None
+        )
     )
 
     # Skip successful reads before buffering the response body; 4xx/5xx and

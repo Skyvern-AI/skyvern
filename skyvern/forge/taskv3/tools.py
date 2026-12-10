@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import calendar
+import codecs
 import contextlib
 import dataclasses
 import functools
@@ -157,6 +158,7 @@ from skyvern.forge.taskv3.preflight import PREFLIGHT_TOOL_NAMES, preflight_tool_
 from skyvern.forge.taskv3.run_arms import (
     CHOICE_GROUP_READBACK_FLAG,
     DATE_SEGMENT_AIM_FLAG,
+    GPT6_MIGRATION_FLAG,
     UPLOAD_READBACK_FLAG,
     current_run_arm,
     run_arm_enabled,
@@ -173,8 +175,6 @@ from skyvern.webeye.browser_driver_errors import is_driver_error, is_driver_time
 from skyvern.webeye.browser_state import BLANK_PAGE_URLS, is_selectable_page_url
 from skyvern.webeye.cdp_download_interceptor import (
     DownloadTally,
-    _sniff_payload_type,
-    _streamed_payload_contradiction_reason,
     begin_replay_candidate_hold,
     download_tally_for_context,
     replay_candidates_for_context,
@@ -14320,6 +14320,132 @@ async def _upload_target_facts(el: Any) -> _UploadTargetFacts | None:
         return None
 
 
+# The upload target and the page's other file inputs that hold no file, so a file set on the wrong slot is visible in
+# the result. Each input is named as observe names it (aria-label, its labels, aria-labelledby, title); only an input
+# with no such name falls back to the text of its outermost ancestor that holds no other file input, so two slots in
+# one wrapper never share that wrapper's text. Light DOM of the input's document only.
+_FILE_SLOT_SHOWN = 80
+# Captured whole so hidden values are masked before the display cut; a longer capture is withheld, never sliced.
+_FILE_SLOT_READ = 2000
+_FILE_SLOTS_JS = (
+    r"""(el) => {
+  const _labelText = """
+    + _LABEL_TEXT_JS
+    + r""";
+"""
+    + _NATIVE_LABEL_JS
+    + r"""
+  const CAP = """
+    + str(_FILE_SLOT_READ)
+    + r""";
+  const nrm = (v) => String(v == null ? '' : v).replace(/\s+/g, ' ').trim();
+  const rendered = (n) => {
+    try {
+      if (typeof Element.prototype.checkVisibility === 'function') {
+        return Element.prototype.checkVisibility.call(n, { checkOpacity: true, checkVisibilityCSS: true });
+      }
+      return Element.prototype.getClientRects.call(n).length > 0;
+    } catch (e) { return false; }
+  };
+  const fileInputs = (root) => _qsa(root, 'input[type=file]');
+  const labelledBy = (n) => {
+    const idref = _attr(n, 'aria-labelledby');
+    if (!idref) return '';
+    let root = null;
+    try { root = Node.prototype.getRootNode.call(n); } catch (e) { return ''; }
+    const parts = [];
+    for (const id of String(idref).trim().split(/\s+/).slice(0, 8)) {
+      const t = root ? _firstById(root, id) : null;
+      if (!t || !rendered(t) || ['INPUT', 'TEXTAREA', 'SELECT'].indexOf(_tag(t)) !== -1) continue;
+      const x = nrm(_labelText(t));
+      if (x) parts.push(x);
+    }
+    return nrm(parts.join(' '));
+  };
+  const named = (n) => {
+    const labels = [];
+    for (const l of nativeLabelsOf(n)) {
+      if (labels.length >= 8) break;
+      if (!rendered(l)) continue;
+      const t = nrm(_labelText(l));
+      if (t) labels.push(t);
+    }
+    return nrm(_attr(n, 'aria-label')) || nrm(labels.join(' ')) || labelledBy(n) || nrm(_attr(n, 'title'));
+  };
+  const wrapperText = (n) => {
+    let best = '';
+    for (let p = _parentOf(n), i = 0; p && p.nodeType === 1 && i < 6; p = _parentOf(p), i++) {
+      if (fileInputs(p).length > 1) break;
+      if (!rendered(p)) continue;
+      const t = nrm(p.innerText);
+      if (t) best = t;
+    }
+    return best;
+  };
+  const required = (n) => !!n.required || _attr(n, 'aria-required') === 'true';
+  // A file input is often display:none behind a styled button, so only an unrendered parent hides the slot.
+  const shown = (n) => !n.disabled && (!n.parentElement || rendered(n.parentElement));
+  const all = fileInputs(el.ownerDocument);
+  const slot = (n) => {
+    const own = named(n);
+    const text = own || wrapperText(n);
+    const at = all.indexOf(n);
+    const bare = at === -1 ? 'the chosen file input' : 'file input #' + (at + 1);
+    return [text ? text.slice(0, CAP + 1) : bare, required(n), !own && !!text, bare];
+  };
+  const empty = all.filter((n) => n !== el && shown(n) && !(n.files && n.files.length));
+  if (!empty.length) return null;
+  empty.sort((a, b) => Number(required(b)) - Number(required(a)));
+  return {
+    target: slot(el),
+    others: empty.slice(0, 6).map(slot),
+    more: Math.max(0, empty.length - 6),
+  };
+}"""
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class _FileSlots:
+    target: str
+    empty: str
+    other_empty: int
+    other_empty_required: int
+    target_required: bool
+    fallback_labels: int
+
+
+async def _file_slots(el: Any) -> _FileSlots | None:
+    try:
+        async with asyncio.timeout(2):
+            raw = await el.evaluate(_FILE_SLOTS_JS)
+    except Exception:
+        LOG.info("taskv3 file_upload slot facts unreadable", exc_info=True)
+        return None
+    if not isinstance(raw, dict):
+        return None
+    own = raw["target"]
+    others = raw["others"]
+    more = int(raw["more"])
+
+    def slot(captured: list[Any]) -> str:
+        text, required, _fallback, bare = captured
+        shown = str(bare) if len(str(text)) > _FILE_SLOT_READ else " ".join(str(text).split())
+        return repr(_model_text(shown, _FILE_SLOT_SHOWN)) + (" (required)" if required else "")
+
+    empty = ", ".join(slot(captured) for captured in others)
+    if more:
+        empty += f" (+{more} more)"
+    return _FileSlots(
+        target=slot(own),
+        empty=empty,
+        other_empty=len(others) + more,
+        other_empty_required=sum(1 for captured in others if captured[1]),
+        target_required=bool(own[1]),
+        fallback_labels=sum(1 for captured in [own, *others] if captured[2]),
+    )
+
+
 def _accept_excludes(accept: str, filename: str) -> bool:
     """Whether a non-empty accept attribute lists neither the file's extension nor its MIME type. A file whose
     type is unknown is excluded only by an attribute that lists extensions alone."""
@@ -25583,6 +25709,8 @@ def build_browser_tools(
         # page-level fact anyway -- a request a child frame issues is still the page's request, so
         # watching it here is what makes the upload-activity signal correct for a framed field rather
         # than merely non-crashing.
+        levers_on = run_arm_enabled(GPT6_MIGRATION_FLAG, settings.TASK_V3_GPT6_MIGRATION)
+        slots: _FileSlots | None = None
         probe = _UploadActivityProbe(_current_page())
         # Read before the attach on every call: the consume-and-clear check needs the pre-attach text,
         # and whether it will be needed is only known afterwards. One local evaluate, no wait.
@@ -25614,10 +25742,12 @@ def build_browser_tools(
                         error_class="no_file_input",
                     )
                 facts = await _upload_target_facts(chooser.element)
+                slots = await _file_slots(chooser.element)
                 await input_dispatch.set_files(chooser, [local_path])
                 file_input = chooser.element
             else:
                 facts = await _upload_target_facts(file_input)
+                slots = await _file_slots(file_input)
                 await input_dispatch.set_input_files(file_input, [local_path])
             populated = await _input_holds_file(file_input)
             # Settle + a small randomized delay so the upload and a following submit are not dispatched
@@ -25669,7 +25799,28 @@ def build_browser_tools(
                 file_extension=os.path.splitext(local_path)[1].lower(),
             )
 
+        if slots is not None and slots.other_empty:
+            # On both arms, so the A/B compares the same calls; counts only, never a label.
+            LOG.info(
+                "taskv3 file_upload slot facts",
+                gpt6_migration_arm=current_run_arm(GPT6_MIGRATION_FLAG),
+                slots_note_shown=levers_on,
+                populated=populated,
+                target_required=slots.target_required,
+                other_empty=slots.other_empty,
+                other_empty_required=slots.other_empty_required,
+                fallback_labels=slots.fallback_labels,
+            )
+
         def _noted(result: ToolResult) -> ToolResult:
+            # Read before the attach, so it describes a page a navigation or form post has since replaced.
+            if levers_on and slots is not None and slots.empty and not navigated:
+                went = "went to" if result.status == "ok" else "was set on"
+                result = dataclasses.replace(
+                    result,
+                    content=f"{str(result.content).rstrip(' .')}. This file {went} the input labeled {slots.target}; "
+                    f"other file inputs on this page that hold no file, required ones first: {slots.empty}",
+                )
             if not (readback_on and accept_excluded and facts is not None):
                 return result
             accept = _model_text(facts.accept, _FILENAME_MENTION_CHARS)
@@ -27249,6 +27400,12 @@ def build_browser_tools(
 
 _DOWNLOAD_UUID_INFIX_RE = re.compile(r"\.[0-9a-f]{32}$")
 _DOWNLOAD_SIGNAL_MAX_LINES = 5
+_DOWNLOAD_HEAD_CHARS = 1024
+# A file is quoted only when this read holds all of it: a value hidden from the model that runs past the read reaches
+# the mask in part, and the mask matches whole values only.
+_DOWNLOAD_HEAD_READ_BYTES = 256 * 1024
+# str.isspace() accepts these four control bytes; 0x1f begins a gzip file.
+_ASCII_SEPARATOR_CONTROLS = "\x1c\x1d\x1e\x1f"
 # Filenames are server-controlled and get surfaced into the LLM transcript: strip control chars plus
 # Unicode line/paragraph separators, zero-width, and bidi-control characters from the DISPLAYED name
 # (seen-set tracking keeps the raw filesystem name).
@@ -27639,35 +27796,62 @@ def _shows_browser_error_page(frame: Frame) -> bool:
         return False
 
 
-def downloaded_line(name: str, size: int | None, in_session: bool = False) -> str:
-    display = _DOWNLOAD_NOTICE_SANITIZE_RE.sub("", name)[:_DOWNLOAD_FAILURE_URL_MAX]
-    if in_session:
-        return f"Downloaded: {display} (in the browser session's storage)"
-    return f"Downloaded: {display}" if size is None else f"Downloaded: {display} ({_human_download_size(size)})"
-
-
-def payload_mismatch_note(path: str | os.PathLike[str], claimed_name: str | None = None) -> str:
-    """A file's detected payload shape when its bytes contradict the type its name (``claimed_name``, else its own)
-    claims; the model judges it."""
-    name = os.path.basename(path) if claimed_name is None else claimed_name
+def read_download_head(path: str | os.PathLike[str]) -> bytes | None:
     try:
         with open(path, "rb") as payload:
-            if _streamed_payload_contradiction_reason(payload, "", name) is None:
-                return ""
-            payload.seek(0)
-            shape = _sniff_payload_type(payload.read(4096))
+            return payload.read(_DOWNLOAD_HEAD_READ_BYTES)
     except OSError:
-        return ""
-    claimed = _DOWNLOAD_NOTICE_SANITIZE_RE.sub("", os.path.splitext(name)[1])[:_DOWNLOAD_FAILURE_URL_MAX]
-    return f" (claimed extension {claimed or 'none'}, detected payload shape {shape})"
+        return None
 
 
-def held_download_copy_fact(handle: str, copy: HeldDownloadCopy) -> str:
-    display = _DOWNLOAD_NOTICE_SANITIZE_RE.sub("", copy.name)[:_DOWNLOAD_FAILURE_URL_MAX]
+def _download_head_sentence(head: bytes) -> str:
+    whole = len(head) < _DOWNLOAD_HEAD_READ_BYTES
+    try:
+        # Strict, except for a character that the read's own length cut in half.
+        decoded = codecs.getincrementaldecoder("utf-8-sig")().decode(head, whole)
+    except UnicodeDecodeError:
+        decoded = None
+    # All or nothing: the mask reads text, so bytes that are not plain UTF-8 text reach it as something other than
+    # what they hold, and a quote of any part of them could show a piece of a hidden value.
+    if (
+        decoded is None
+        or "\ufffd" in decoded
+        or any(ch in decoded for ch in _ASCII_SEPARATOR_CONTROLS)
+        or not "".join(decoded.split()).isprintable()
+    ):
+        return "Its first bytes are not plain UTF-8 text."
+    if not whole:
+        read = _human_download_size(_DOWNLOAD_HEAD_READ_BYTES)
+        return f"Its first {read} is plain UTF-8 text; only a smaller file is quoted."
+    context = skyvern_context.current()
+    # Masked twice, as the file holds the text and again once whitespace is collapsed: a hidden value can hold a run
+    # of whitespace, and joining lines can form one. Both before the cut, which can split one into an unmatched piece.
+    run = " ".join((decoded if context is None else context.hide_from_model(decoded)).split())
+    run = (run if context is None else context.hide_from_model(run))[:_DOWNLOAD_HEAD_CHARS]
+    return f"Its first bytes: {json.dumps(run, ensure_ascii=False)}" if run else "Its first bytes are blank."
+
+
+def _download_file_fact(name: str, size: int | None, head: bytes | None) -> str:
+    display = _DOWNLOAD_NOTICE_SANITIZE_RE.sub("", name)[:_DOWNLOAD_FAILURE_URL_MAX]
+    if size == 0 or head == b"":
+        return f"{display} (0 B)"
+    fact = display if size is None else f"{display} ({_human_download_size(size)})"
+    return fact if head is None else f"{fact}. {_download_head_sentence(head)}"
+
+
+def downloaded_line(name: str, size: int | None, head: bytes | None = None, in_session: bool = False) -> str:
+    if in_session:
+        display = _DOWNLOAD_NOTICE_SANITIZE_RE.sub("", name)[:_DOWNLOAD_FAILURE_URL_MAX]
+        return f"Downloaded: {display} (in the browser session's storage)"
+    return f"Downloaded: {_download_file_fact(name, size, head)}"
+
+
+def held_download_copy_fact(handle: str, copy: HeldDownloadCopy, head: bytes | None = None) -> str:
+    # A fact that ends in the first-bytes sentence already has its closing punctuation.
     return (
         f"Download candidate {handle} held, not saved -- the browser vendor's copy of a download this block's capture "
-        f"missed: {display} ({_human_download_size(copy.size)}){payload_mismatch_note(copy.path, copy.name)}. It is "
-        f"saved only if you list {handle} in finish's accept_download_candidates."
+        f"missed: {_download_file_fact(copy.name, copy.size, head)}{'' if head else '.'} It is saved only if you list "
+        f"{handle} in finish's accept_download_candidates."
     )
 
 
@@ -27701,6 +27885,8 @@ class DownloadFailureWatch:
         self._report_failures = report_failures
         self._held_copies = held_copies
         self._held_copy_facts: dict[str, str] = {}
+        # Each held fact that shows a file's first bytes, mapped to the same fact with name and size only.
+        self.row_lines: dict[str, str] = {}
         if held_copies is not None:
             held_copies.open_selection()
         self.facts = DownloadFailureFacts(
@@ -27857,13 +28043,15 @@ class DownloadFailureWatch:
     def _held_copy_lines(self) -> dict[str, str]:
         if self._held_copies is None:
             return {}
-        held = self._held_copies.held_copies()
         # Each line is composed once, so a fact the model was shown stays identical when the finish checks it.
-        self._held_copy_facts = {
-            handle: self._held_copy_facts.get(handle) or held_download_copy_fact(handle, copy)
-            for handle, copy in held.items()
-        }
-        return dict(self._held_copy_facts)
+        facts: dict[str, str] = {}
+        for handle, copy in self._held_copies.held_copies().items():
+            if (fact := self._held_copy_facts.get(handle)) is None:
+                fact = held_download_copy_fact(handle, copy, read_download_head(copy.path))
+                self.row_lines[fact] = held_download_copy_fact(handle, copy)
+            facts[handle] = fact
+        self._held_copy_facts = facts
+        return dict(facts)
 
     def _resolve_candidates(self, accepted: frozenset[str]) -> list[str]:
         saved = resolve_replay_candidates_for_context(self._context, accepted)
@@ -28307,6 +28495,7 @@ def _apply_download_signal(
     session_baseline_late = False
     block_files: list[str] = []
     pending: list[str] = []
+    row_lines: dict[str, str] = {}
     baseline = {"done": False}
     baseline_lock = asyncio.Lock()
     attempt_started_at: datetime | None = None
@@ -28500,9 +28689,9 @@ def _apply_download_signal(
             except OSError:
                 size = 0
             display = _DOWNLOAD_NOTICE_SANITIZE_RE.sub("", page_names.get(name, name))[:_DOWNLOAD_FAILURE_URL_MAX]
-            new_lines.append(
-                downloaded_line(display, size) + payload_mismatch_note(os.path.join(downloads_dir or "", name))
-            )
+            shown = downloaded_line(display, size, read_download_head(os.path.join(downloads_dir or "", name)))
+            row_lines[shown] = downloaded_line(display, size)
+            new_lines.append(shown)
             block_files.append(f"{display}, {_human_download_size(size)}")
             landed_files.append(os.path.join(downloads_dir or "", name))
         for uri in session_files:
@@ -28744,13 +28933,15 @@ def _apply_download_signal(
                     seconds=round(waited, 1),
                     route=route,
                 )
-            if not failures:
-                return result
-            return dataclasses.replace(
-                result,
-                content=result.content + "\n" + "\n".join(failures),
-                data={**(result.data or {}), "download_failure_at": len(result.content)},
-            )
+            if failures:
+                result = dataclasses.replace(
+                    result,
+                    content=result.content + "\n" + "\n".join(failures),
+                    data={**(result.data or {}), "download_failure_at": len(result.content)},
+                )
+            rows = {**row_lines, **(failure_watch.row_lines if failure_watch is not None else {})}
+            shown_rows = {line: rows[line] for line in result.content.split("\n") if line in rows}
+            return dataclasses.replace(result, download_row_lines=shown_rows) if shown_rows else result
 
         tool_spec.handler = (
             functools.partial(with_target_capture, wrapped) if tool_spec.name in ("click", "download") else wrapped

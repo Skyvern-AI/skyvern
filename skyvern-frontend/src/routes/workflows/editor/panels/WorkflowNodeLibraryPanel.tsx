@@ -16,9 +16,17 @@ import {
   findIntegrationAction,
   type IntegrationCatalogEntryWithActions,
 } from "../nodes/IntegrationActionNode/types";
-import { isEmailAction } from "../nodes/IntegrationActionNode/emailProviderBlocks";
+import {
+  camel,
+  isEmailAction,
+  triggerEmailInputs,
+} from "../nodes/IntegrationActionNode/emailProviderBlocks";
+import { useWorkflowPermanentId } from "@/routes/workflows/WorkflowPermanentIdContext";
+import { usePageSlots } from "@/store/PageSlots";
 import { appRows, matchingAppActions } from "./appLibrary";
 import { LibraryApps } from "./LibraryApps";
+
+const noGmailTrigger = () => false;
 
 type Props = {
   onNodeClick: (props: AddNodeProps) => void;
@@ -39,6 +47,9 @@ function WorkflowNodeLibraryPanel({ onNodeClick }: Props) {
   const enableAgentBlock = useFeatureFlag(AGENT_BLOCK_FLAG) === true;
   const { data: integrationCatalog } =
     useIntegrationCatalogQuery<IntegrationCatalogEntryWithActions>();
+  const useHasGmailTrigger =
+    usePageSlots().useWorkflowHasGmailTrigger ?? noGmailTrigger;
+  const hasGmailTrigger = useHasGmailTrigger(useWorkflowPermanentId() ?? "");
   const [search, setSearch] = useState("");
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -130,14 +141,28 @@ function WorkflowNodeLibraryPanel({ onNodeClick }: Props) {
       emailProviderBlocks && found && isEmailAction(found.entry, found.action);
     const builtIn =
       found && !providerBlock ? builtInBlockFor(found.action) : null;
-    if (builtIn) addNode(builtIn.nodeType, undefined, builtIn.data);
+    const inputs =
+      hasGmailTrigger && found?.entry.id === "gmail"
+        ? triggerEmailInputs(found.action)
+        : {};
+    if (builtIn)
+      addNode(builtIn.nodeType, undefined, {
+        ...builtIn.data,
+        ...Object.fromEntries(
+          Object.entries(inputs).map(([key, value]) => [camel(key), value]),
+        ),
+      });
     else
       addNode(
         "integrationAction",
         integrationAction,
         providerBlock && found
-          ? { storedAsEmailBlock: true, storedEmailAction: found.action }
-          : undefined,
+          ? {
+              storedAsEmailBlock: true,
+              storedEmailAction: found.action,
+              inputs,
+            }
+          : { inputs },
       );
   };
 

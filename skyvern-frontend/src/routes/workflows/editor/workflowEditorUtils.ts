@@ -260,6 +260,10 @@ import {
   findFinallyBlockNodeId,
   isBlockFinallyGated,
 } from "./sortable/finallyBlockGate";
+import {
+  type MergeGraph,
+  resolveConditionalMergeEdges,
+} from "../conditionalMergeEdges";
 
 /** If the trimmed expression is exactly one `{{ ... }}` wrapper, use `jinja2_template`; otherwise `prompt`. */
 export function inferBranchCriteriaTypeFromExpression(
@@ -1486,6 +1490,9 @@ function convertToNode(
           downloadFilename: block.download_filename ?? "",
           saveResponseAsFile: block.save_response_as_file ?? false,
           secretResponsePaths: block.secret_response_paths ?? [],
+          maxRetries: block.max_retries ?? 0,
+          retryDelaySeconds: block.retry_delay_seconds ?? 5,
+          retryNonIdempotent: block.retry_non_idempotent ?? false,
         },
       };
     }
@@ -1574,6 +1581,7 @@ function convertToNode(
           includeBody: block.include_body ?? true,
           downloadAttachments: block.download_attachments ?? false,
           messageId: block.message_id ?? "",
+          triggerEmail: block.trigger_email ?? false,
           organizeAction: block.organize_action,
           organizeLabel: block.organize_label,
           parameterKeys: (block.parameters ?? []).map((p) => p.key),
@@ -1908,6 +1916,30 @@ export function validateWorkflowBlocks(
     return;
   }
 
+  const withoutFinally = (target: string | null | undefined) =>
+    target === finallyBlockLabel ? null : (target ?? null);
+  const graph: MergeGraph = {
+    labels: new Set(labelToBlock.keys()),
+    branches: new Map(),
+  };
+  const nextMap = new Map<string, string | null>();
+  for (const [label, block] of labelToBlock) {
+    nextMap.set(label, withoutFinally(block.next_block_label));
+    if (block.block_type === "conditional") {
+      graph.branches.set(
+        label,
+        (block as ConditionalBlock).branch_conditions.map((branch) =>
+          withoutFinally(branch.next_block_label),
+        ),
+      );
+    }
+  }
+  const skippedMergeLink = resolveConditionalMergeEdges(
+    [...graph.branches.keys()],
+    graph,
+    nextMap,
+  );
+
   const adjacency = new Map<string, Set<string>>();
   const incoming = new Map<string, number>();
   for (const label of labelToBlock.keys()) {
@@ -1916,7 +1948,7 @@ export function validateWorkflowBlocks(
   }
 
   const addEdge = (source: string, target: string | null | undefined): void => {
-    if (!target || target === finallyBlockLabel) return;
+    if (!target) return;
     if (!labelToBlock.has(target)) {
       throw new WorkflowValidationError(
         `Block ${source} references unknown next_block_label ${target}${where}`,
@@ -1930,13 +1962,20 @@ export function validateWorkflowBlocks(
   };
 
   for (const [label, block] of labelToBlock.entries()) {
-    if (block.block_type === "conditional") {
-      const cond = block as ConditionalBlock;
-      for (const branch of cond.branch_conditions) {
-        addEdge(label, branch.next_block_label);
-      }
-    } else {
-      addEdge(label, block.next_block_label);
+    const targets = graph.branches.get(label);
+    if (!targets) {
+      addEdge(label, nextMap.get(label));
+      continue;
+    }
+    targets.forEach((target) => addEdge(label, target));
+    // The run falls back to the conditional's own next on an empty branch or a continued failure, which can close a
+    // loop that a skipped merge link hid. The runtime's loop-body check leaves this edge out.
+    if (
+      skippedMergeLink &&
+      loopLabel === null &&
+      (block.continue_on_failure || targets.some((target) => !target))
+    ) {
+      addEdge(label, nextMap.get(label));
     }
   }
 
@@ -2255,6 +2294,7 @@ function reconstructConditionalStructure(
             conditionalNodeId: conditionalNode.id,
             conditionalMergeLabel: block.next_block_label ?? null,
             loadedNextLabel: blocksByLabel.get(label)?.next_block_label ?? null,
+            loadedBranchKey: branchKey(conditionalNode.id, branch.id),
           };
           targetNode.parentId = conditionalNode.id;
         }
@@ -3494,7 +3534,7 @@ function labelReachesNode(
     seen.add(node.id);
     if (node.type === "conditional") {
       for (const branch of (node as ConditionalNode).data.branches) {
-        const key = `${node.id}\u0000${branch.id}`;
+        const key = branchKey(node.id, branch.id);
         if (!index.branchHeads.has(key)) {
           index.branchHeads.set(
             key,
@@ -3510,9 +3550,17 @@ function labelReachesNode(
       }
       continue;
     }
-    pending.push(findNextBlockLabel(node.id, nodes, edges, walk));
+    pending.push(
+      findNextBlockLabel(node.id, nodes, edges, walk, {
+        followInheritedMerge: true,
+      }),
+    );
   }
   return false;
+}
+
+function branchKey(conditionalNodeId: string, branchId: string): string {
+  return `${conditionalNodeId}\u0000${branchId}`;
 }
 
 export function findNextBlockLabel(
@@ -3520,6 +3568,7 @@ export function findNextBlockLabel(
   nodes: Array<AppNode>,
   edges: Array<Edge>,
   walk: InheritedMergeWalk = newInheritedMergeWalk(),
+  { followInheritedMerge = false }: { followInheritedMerge?: boolean } = {},
 ): string | null {
   const index = graphIndex(walk, nodes, edges);
   const currentNode = index.byId.get(nodeId);
@@ -3527,6 +3576,21 @@ export function findNextBlockLabel(
   // Helper: get conditional node's merge label
   const getConditionalMergeLabel = (): string | null => {
     if (!currentNode || !isWorkflowBlockNode(currentNode)) {
+      return null;
+    }
+    // A loaded null that still ends its branch saves as null. Null and the merge label run the same unless the runtime
+    // skips the link because the merge already reaches this block, and then null keeps the run ending where it did.
+    const { conditionalNodeId: ownerId, conditionalBranchId } =
+      currentNode.data;
+    if (
+      !followInheritedMerge &&
+      currentNode.type !== "conditional" &&
+      ownerId &&
+      conditionalBranchId &&
+      currentNode.data.loadedNextLabel === null &&
+      currentNode.data.loadedBranchKey ===
+        branchKey(ownerId, conditionalBranchId)
+    ) {
       return null;
     }
 
@@ -3647,6 +3711,26 @@ export function findNextBlockLabel(
   }
 
   return null;
+}
+
+// A kept null branch end runs on to its conditional's merge, so it ends the workflow only when there is no merge.
+export function terminalBlockLabels(
+  nodes: Array<AppNode>,
+  edges: Array<Edge>,
+): Array<string> {
+  const walk = newInheritedMergeWalk();
+  const { byLabel } = graphIndex(walk, nodes, edges);
+  return getWorkflowBlocks(nodes, edges)
+    .map((block) => block.label)
+    .filter((label) => {
+      const node = byLabel.get(label);
+      return (
+        node !== undefined &&
+        findNextBlockLabel(node.id, nodes, edges, walk, {
+          followInheritedMerge: true,
+        }) === null
+      );
+    });
 }
 
 // Navigation blocks used to default to `{ model_name: "" }`, which is not an override.
@@ -4216,6 +4300,9 @@ function getWorkflowBlock(
         secret_response_paths: serializeSecretResponsePaths(
           node.data.secretResponsePaths ?? [],
         ),
+        max_retries: node.data.maxRetries ?? 0,
+        retry_delay_seconds: node.data.retryDelaySeconds ?? 5,
+        retry_non_idempotent: node.data.retryNonIdempotent ?? false,
       };
     }
     case "printPage": {
@@ -4297,6 +4384,10 @@ function getWorkflowBlock(
           node.data.organizeAction !== undefined && {
             organize_action: node.data.organizeAction,
           }),
+        ...(node.data.triggerEmail &&
+          node.data.organizeAction != null &&
+          node.data.emailClient === "gmail" &&
+          node.data.credentialSource !== "nango" && { trigger_email: true }),
         ...(keepOrganize &&
           node.data.organizeLabel !== undefined && {
             organize_label: node.data.organizeLabel,
@@ -6031,6 +6122,9 @@ function convertBlocksToBlockYAML(
           secret_response_paths: serializeSecretResponsePaths(
             block.secret_response_paths ?? [],
           ),
+          max_retries: block.max_retries,
+          retry_delay_seconds: block.retry_delay_seconds,
+          retry_non_idempotent: block.retry_non_idempotent,
         };
         return blockYaml;
       }
@@ -6100,6 +6194,7 @@ function convertBlocksToBlockYAML(
           include_body: block.include_body,
           download_attachments: block.download_attachments,
           message_id: block.message_id ?? null,
+          ...(block.trigger_email && { trigger_email: true }),
           ...(block.organize_action !== undefined && {
             organize_action: block.organize_action,
           }),

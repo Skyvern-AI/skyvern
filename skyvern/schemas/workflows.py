@@ -60,6 +60,8 @@ from skyvern.schemas.emails import (
     GMAIL_IMMUTABLE_LABELS,
     GMAIL_ORGANIZE_FORBIDDEN_TARGETS,
     ORGANIZE_ACTIONS_WITH_LABEL,
+    ORGANIZE_MESSAGE_ID_REASON,
+    TRIGGER_EMAIL_NATIVE_ONLY_REASON,
     EmailBodyFormat,
     EmailOrganizeAction,
     EmailTransport,
@@ -1999,6 +2001,26 @@ class HttpRequestBlockYAML(BlockYAML):
     download_filename: str | None = None
     save_response_as_file: bool = False
     secret_response_paths: list[str] | None = None
+    max_retries: int = Field(
+        default=0,
+        ge=0,
+        le=10,
+        description="How many times to send the request again before the block fails. Failures to connect and 429 "
+        "answers retry for every method. Timeouts and 5xx answers retry only for GET, HEAD, OPTIONS, PUT and DELETE, "
+        "unless retry_non_idempotent is on. Other 4xx answers never retry.",
+    )
+    retry_delay_seconds: int = Field(
+        default=5,
+        ge=0,
+        le=300,
+        description="Seconds to wait between tries. A 429 or 503 answer's Retry-After header can lengthen the wait. "
+        "If it asks for more than 300 seconds, the block fails instead of retrying early.",
+    )
+    retry_non_idempotent: bool = Field(
+        default=False,
+        description="Also retry POST and PATCH requests after a timeout or 5xx answer. The server may already have "
+        "acted on the first request, so turn this on only when sending it twice is safe.",
+    )
 
     # Parameter keys for templating
     parameter_keys: list[str] | None = None
@@ -2088,7 +2110,15 @@ class EmailInboxBlockYAML(BlockYAML):
     credential_id: str | None = Field(
         default=None, json_schema_extra=_connected_account_field(credential_source="native")
     )
-    message_id: str | None = None
+    message_id: str | None = Field(
+        default=None,
+        description="Read one email by ID. With a Gmail trigger, `{{ email.id }}` is the email that started the run.",
+    )
+    trigger_email: bool = Field(
+        default=False,
+        description="Change only the email that started this run. Use on organize steps when the workflow's Gmail "
+        "trigger uses the same account, and leave sender, subject and newer_than_days empty.",
+    )
     folder: str | None = None
     prompt: str | None = None
     sender: str | None = None
@@ -2116,11 +2146,20 @@ class EmailInboxBlockYAML(BlockYAML):
         if self.organize_action is None:
             if self.organize_label is not None:
                 raise ValueError("organize_label is only used with organize_action")
+            if self.trigger_email:
+                raise ValueError("trigger_email is only used with organize_action")
             return self
         if self.email_client != "gmail":
             raise ValueError("organize_action is only supported with gmail")
         if self.message_id:
-            raise ValueError("organize_action does not support message_id")
+            raise ValueError(ORGANIZE_MESSAGE_ID_REASON)
+        if self.trigger_email and self.credential_source != "native":
+            raise ValueError(TRIGGER_EMAIL_NATIVE_ONLY_REASON)
+        if self.trigger_email and (self.sender or self.subject or self.newer_than_days is not None):
+            raise ValueError(
+                "trigger_email changes only the email that started the run, so sender, subject and newer_than_days "
+                "must be empty"
+            )
         if (self.organize_action in ORGANIZE_ACTIONS_WITH_LABEL) != bool(
             self.organize_label and self.organize_label.strip()
         ):

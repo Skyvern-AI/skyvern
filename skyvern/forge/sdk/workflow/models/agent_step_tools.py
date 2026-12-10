@@ -204,6 +204,9 @@ AGENT_BLOCK_TOOLS: dict[BlockType, BlockTool | str] = {
             "follow_redirects",
             "download_filename",
             "save_response_as_file",
+            "max_retries",
+            "retry_delay_seconds",
+            "retry_non_idempotent",
         ),
     ),
     BlockType.HUMAN_INTERACTION: BlockTool(

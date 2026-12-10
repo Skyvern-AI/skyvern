@@ -6,12 +6,12 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from skyvern.forge import app
 from skyvern.forge.agent_functions import record_request_audit_event_strict
-from skyvern.forge.sdk.experimentation.drive_shared_drive_search import resolve_page_search_mode, tag_page_token
 from skyvern.forge.sdk.integrations.google import tokens as google_tokens
 from skyvern.forge.sdk.routes.google_sheets import _mint_access_token
 from skyvern.forge.sdk.schemas.google_drive import GoogleDriveFile, GoogleDriveItem, ListGoogleDriveFilesResponse
 from skyvern.forge.sdk.schemas.organizations import Organization
 from skyvern.forge.sdk.services import google_drive_service, org_auth_service
+from skyvern.forge.sdk.services.google_drive_service import resolve_page_search_mode, tag_page_token
 from skyvern.forge.sdk.services.request_principal import (
     get_request_principal,
     interactive_human_user_id,
@@ -80,7 +80,7 @@ async def list_files(
     page_token: Annotated[str | None, Query(description="Drive v3 pagination token")] = None,
     page_size: Annotated[int, Query(ge=1, le=100)] = 25,
 ) -> ListGoogleDriveFilesResponse:
-    page_token, search_all_drives = await resolve_page_search_mode(current_org.organization_id, page_token)
+    page_token, search_all_drives = resolve_page_search_mode(page_token)
     try:
         if credential_id in await app.AGENT_FUNCTION.nango_connection_ids(current_org.organization_id, {credential_id}):
             principal = get_request_principal()

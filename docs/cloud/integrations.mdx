@@ -63,7 +63,17 @@ Google Sheets, Google Drive, Gmail and Outlook connect through Google or Microso
   </Step>
 </Steps>
 
-A Google account you connect belongs to you: it appears in your account list and in your agents' account pickers, and other members don't see it. An account whose row reads **Shared with organization** is the exception: every member sees it and can pick it. A newly connected account is never shared. A run started with an API key can use only accounts shared with the organization, even when the key is tied to a member.
+A Google account you connect belongs to you: it appears in your account list and in your agents' account pickers, and other members don't see it. An account whose row reads **Shared with organization** is the exception: every member sees it and can pick it, and the row names who connected it, as in **Shared with organization · connected by you**. A newly connected account is never shared; an admin shares one with **Share with organization**, described in [Manage a connected account](#manage-a-connected-account). A run started with an API key, or by a schedule made with one, can use only accounts shared with the organization, even when the key is tied to a member. On a personal account, a block that names the account fails, and its error says how to fix it. Email-based 2FA reads only accounts the run can use, so on a personal account it finds no code and times out.
+
+<a id="who-a-run-acts-for" style={{ scrollMarginTop: "var(--scroll-mt)" }}></a>
+
+Any other run uses a personal Google account only for the person it acts for, and only if that person, signed in to the app, saved the version of the agent the run uses. A save made with an API key, a restored version or a copied agent doesn't count. The run acts for:
+
+- whoever started it in the app;
+- for a schedule, whoever last created or changed the schedule;
+- for an [event trigger](/cloud/studio#triggers), whoever created the trigger or last changed its mapping or rotated its secret.
+
+If the agent was saved by someone else, open it and save it yourself. An Ember test run uses a personal account only when you approve it on the **Couldn't test** card.
 
 Accounts of the earlier **Connected Gmail** and **Connected Google Drive** types no longer work, and the Integrations page no longer lists them. New accounts of these types can't be added: **Connect** on the Gmail and Google Drive rows always uses the steps above. To replace one, click **Connect** on the Gmail or Google Drive row and follow the steps above. Then open each agent that used the old account, pick the new account in its blocks, and save the agent. A Gmail block that still names an old account reads **Saved Gmail account is unavailable. Pick another account.** For each Gmail trigger that reads the old account, note its settings, delete it, and add it again with the new account and those settings. You can't change the account of an existing trigger. The new trigger checks only mail that arrives after it is turned on.
 
@@ -75,12 +85,34 @@ What each connection asks for, and where you use it:
 
 | Integration | Access requested | Where you use it |
 |---|---|---|
-| Google Sheets | Read and write spreadsheets, read Drive file metadata | **Google Sheets Read** and **Google Sheets Write** blocks |
-| Google Drive | Full Drive access | **Cloud Storage** and **File Download** blocks with **Save files to** set to **Google Drive**; **File Download** for Drive links; the **Google Drive** actions in the block library's **Apps** group, which list a folder, find a file or folder, create a folder or file, move a file and download Drive files into the run |
-| Gmail | **Read inbox**: read-only mail. **Send email**: send mail as the account. **Organize email**: label, archive, move and mark mail read. | **Email Inbox** block and email-based 2FA on [credentials](/credentials) (read); **Send Email** block with **Send from** set to the account (send); the Gmail **Label email**, **Archive email**, **Move email** and **Mark email read** actions in the block library's **Apps** group (organize) |
-| Outlook | Read mail (`Mail.Read`). **Enable sending** adds send mail (`Mail.Send`). | **Email Inbox** block, and email-based 2FA on [credentials](/credentials) (read); the Outlook **Send email** action in the block library's **Apps** group (send) |
+| Google Sheets | Read and write spreadsheets, read Drive file metadata | **Google Sheets Read** and **Google Sheets Write** blocks. To start a run from a new row, see [the Sheet guide](#start-a-run-when-a-row-is-added-to-a-google-sheet). |
+| Google Drive | Full Drive access | **Cloud Storage** and **File Download** blocks with **Save files to** set to **Google Drive**; **File Download** for Drive links; the [Google Drive actions](/reference/blocks#google-drive) in the block library's **Apps** group, which list a folder, find a file or folder, create a folder or file, move a file and download Drive files into the run |
+| Gmail | **Read inbox**: read-only mail. **Send email**: send mail as the account. **Organize email**: label, archive, move and mark mail read. | The [Gmail block](/reference/blocks#gmail), the **Email Inbox** block, the [Gmail trigger](/cloud/studio#triggers) and email-based 2FA on [credentials](/credentials) (read); **Send Email** block with **Send from** set to the account (send); the Gmail **Label email**, **Archive email**, **Move email** and **Mark email read** actions in the block library's **Apps** group (organize) |
+| Outlook | Read mail (`Mail.Read`). **Enable sending** adds send mail (`Mail.Send`). | **Email Inbox** block, and email-based 2FA on [credentials](/credentials) (read); the [Outlook block](/reference/blocks#outlook)'s **Send email** action in the block library's **Apps** group (send) |
 
 Block settings are in the [blocks reference](/reference/blocks).
+
+### Gmail
+
+To let agents label, archive, move or mark email read, click **Enable email organization** on the Gmail account's row and approve the extra permission. The row then shows **Organize email**. An account that needs reconnecting, or has no Google account on record, reads **Connect a new Gmail account, then enable email organization.** instead.
+
+<Warning>
+Until Google approves this permission, Google shows an unverified-app warning or blocks the request.
+</Warning>
+
+The organize actions use a personal account only in runs that [act for the person who connected it](#who-a-run-acts-for). They also take only literal text: no parameter references in the account, folder, sender or subject, and no message ID. A label you label or move email to must already exist in Gmail. Field details are in the [blocks reference](/reference/blocks#gmail).
+
+### Outlook
+
+A connected Outlook account can read mail. To let agents send from it, click **Enable sending** on the account row and approve sending with Microsoft. The same account gains send access, with no second row.
+
+An Outlook block sends only from an account connected by the person the run [acts for](#who-a-run-acts-for), so its **Send email** picker lists only accounts you connected. A run that can't send stops before sending, with one of these messages:
+
+| Run | Message |
+|---|---|
+| Started with an API key | Outlook email cannot be sent from this type of run, including API-key runs. Nothing was sent. |
+| The agent or schedule was last saved by someone else | Open and save the workflow or schedule before sending Outlook email. Nothing was sent. |
+| An Ember test run | Outlook email cannot be sent from this test run. Nothing was sent. |
 
 ### Manage a connected account
 
@@ -88,19 +120,170 @@ Open an integration's row under **Connected** to see its accounts. The badge on 
 
 - **Add another account**: click **Add another Gmail account** (or the matching name) to connect a second inbox or Google account.
 - **Rename** or **Disconnect**: open the **...** menu on the account row. The name you set is what agent blocks show in their account picker. An account you left unnamed, or named after its integration, shows its address there instead. Renaming still needs a name.
-- **Make personal** (a Google account shared with the organization): the **...** menu shows it only to the member who connected the account. **Make this account personal?** warns that other members' agents that use the account stop working, and that the account can't be made shared again.
+- **Share with organization** (a Google account): the **...** menu shows it only to an organization admin, and only on a personal account that admin connected. After you confirm, every run in the organization can use the account: runs other members start, runs started with an API key or by a schedule made with one, and runs of an agent any member saved last. Those runs may read, send and organize the account's mail and change its Drive and Sheets files. Sharing doesn't reveal the account's sign-in or change who connected it. An admin can't share an account a member connected. To share a team mailbox, an admin connects it and shares it.
+- **Make personal** (a Google account shared with the organization): the **...** menu shows it only to the member who connected the account. **Make this account personal?** warns that runs you didn't start, including runs started with an API key, can no longer use the account. The change applies from the run's next step. Only an admin who connected the account can share it again, so a member who makes their account personal can't undo it.
 - **Turn on reading or sending** (Gmail): the account row shows **Read inbox** and **Send email**. Click the one that isn't on yet and approve the extra permission. **Send email** stays disabled for an account with no address on record; hovering it shows **Reconnect this account before enabling sending.** Reconnect the account first.
-- **Turn on organizing** (Gmail): to let agents label, archive, move or mark emails read, click **Enable email organization** and approve the extra permission. Once it is on, the row shows **Organize email**. An account that can't add it reads **Connect a new Gmail account, then enable email organization.**
-- **Turn on sending** (Outlook): an Outlook account without send permission shows **Enable sending**. Click it and approve the extra permission.
+- **Turn on organizing** (Gmail): click **Enable email organization**. See [Gmail](#gmail).
+- **Turn on sending** (Outlook): click **Enable sending**. See [Outlook](#outlook).
 - **Reconnect** (Google and Microsoft accounts connected with the steps above): if the row shows **Needs reconnect**, the authorization expired or, for a Google account, you didn't approve every permission. Click **Reconnect** and sign in with the same account. Skyvern updates the same connection, so agents that use the account work again without edits. Sign in with a different account, or leave a permission unapproved, and the previous connection is left unchanged. For a Google account, Skyvern also asks for any permission the connection is missing. A Google connection with no account on record asks **Set Google account?** first, and records the account you then sign in with as the one agents use. A Microsoft connection with no account on record can't be reconnected. Connect the account again and pick it in your agents' blocks. Earlier **Connected Gmail** and **Connected Google Drive** accounts are no longer listed and can't be reconnected. Replace them as described in [Google and Microsoft accounts](#google-and-microsoft-accounts).
 
 Each account also lists what it may do: **Can:** names the actions its permissions cover, **Missing permission for:** names the ones they don't, and **Show scopes** lists the scopes the account granted. An account whose permissions Skyvern never recorded reads **Permissions not recorded. Reconnect to see them.** The opened row ends with an **Actions and triggers →** link to the integration's own page.
+
+When you pick an account in a block, the picker marks one that can't do the block's action:
+
+| Hint | What to do |
+|---|---|
+| **Needs reconnect** | Reconnect the account on Integrations. |
+| **Missing permission for this action. Reconnect it on Integrations.** | Reconnect and approve every permission, or for Outlook sending, click **Enable sending**. |
+| **Reconnect this Gmail account and allow email organization on Integrations.** | Click **Enable email organization** on the account. |
+| **Can only see files you choose** | The Drive account was granted access only to files picked in Google's file picker. |
+| **Permissions unknown** | Skyvern never recorded the account's permissions. Reconnect it to record them. |
 
 With role-based access control on, these controls follow the same grants. Without them, you still see every control, but it is disabled: **Add another account**, the items in the **...** menu, **Reconnect**, Gmail's **Read inbox**, **Send email** and **Enable email organization**, and Outlook's **Enable sending**. Hovering one says that only organization admins can do it.
 
 <Warning>
 Disconnecting cannot be undone. Agents that use the account fail on their next run until you reconnect it or pick another account in their blocks.
 </Warning>
+
+## Start a run when a row is added to a Google Sheet
+
+A short Apps Script in your sheet sends each new row to an agent's webhook trigger, and the row's values become the run's inputs. The run acts for the trigger's owner, so it can write back to Google Sheets with the owner's own connected account if they [saved the agent last](#who-a-run-acts-for).
+
+<Steps>
+  <Step title="Match the agent's inputs to the sheet">
+    Each column needs a header in row 1 that no other column uses. Give the agent one input per column it needs. Input keys take only letters, digits and underscores, so key a column headed `First name` as `first_name`; the next step links each input to its column. A **float** or **integer** input needs plain digits and a value, so format those columns without thousands separators or currency signs, and fill them in every row.
+  </Step>
+  <Step title="Add a webhook trigger">
+    Open the agent in Studio. In the Editor's **Doc** view, under **Starts when**, click **+ Trigger**, then **Webhook URL**. Under **Fill &lt;agent&gt;'s inputs**, map each input to `/` followed by its column's header, such as `/First name` for a column headed `First name`. In a header, write `/` as `~1` and `~` as `~0`: `Date/Time` becomes `/Date~1Time`. Click **Create trigger**. **Trigger created** shows the **Endpoint** and **Signing secret** once: keep it open for the next step.
+  </Step>
+  <Step title="Store the URL and secret in the sheet's script">
+    In the sheet, open **Extensions** → **Apps Script**. In **Project Settings** → **Script properties**, add `SKYVERN_TRIGGER_URL` with the endpoint and `SKYVERN_TRIGGER_SECRET` with the signing secret. Every editor of the sheet can read these. The secret starts this one agent and nothing else, which is why the guide uses it and not an API key.
+
+    <Warning>
+    Anyone who can edit the sheet can read the secret and send any inputs to the trigger, which starts the agent with the trigger owner's connected accounts. They can also change the script, which runs under the Google account of whoever adds the time-driven trigger. Share the sheet for editing only with people you would let do both.
+    </Warning>
+  </Step>
+  <Step title="Paste the script">
+    Replace the editor's contents with the script below. Set `SHEET_NAME` to your tab and `READY_COLUMN` to the column (1 for A) that is filled last when a row is complete.
+
+    ```javascript
+    /** @OnlyCurrentDoc */
+    const SHEET_NAME = 'Sheet1';
+    const READY_COLUMN = 1;
+
+    function skipExistingRows() {
+      const sheet = SpreadsheetApp.getActive().getSheetByName(SHEET_NAME);
+      const headers = skyvernColumns_(sheet);
+      const status = headers.indexOf('skyvern_status') + 1;
+      const rows = sheet.getLastRow() - 1;
+      if (rows < 1) return;
+      const range = sheet.getRange(2, status, rows);
+      const ready = sheet.getRange(2, READY_COLUMN, rows).getDisplayValues();
+      range.setValues(range.getValues().map(([value], i) => [value || (ready[i][0] ? 'skip' : '')]));
+    }
+
+    function sendNewRows() {
+      const lock = LockService.getScriptLock();
+      if (!lock.tryLock(0)) return;
+      try {
+        const props = PropertiesService.getScriptProperties();
+        const url = props.getProperty('SKYVERN_TRIGGER_URL');
+        const secret = props.getProperty('SKYVERN_TRIGGER_SECRET');
+        const sheet = SpreadsheetApp.getActive().getSheetByName(SHEET_NAME);
+        const headers = skyvernColumns_(sheet);
+        const idColumn = headers.indexOf('skyvern_event_id');
+        const statusColumn = headers.indexOf('skyvern_status');
+        const rows = sheet.getDataRange().getDisplayValues().slice(1);
+        rows.forEach((row, index) => {
+          if (!row[READY_COLUMN - 1] || row[statusColumn]) return;
+          const rowNumber = index + 2;
+          let eventId = row[idColumn];
+          if (!eventId) {
+            eventId = Utilities.getUuid();
+            sheet.getRange(rowNumber, idColumn + 1).setValue(eventId);
+            SpreadsheetApp.flush();
+          }
+          const values = {};
+          headers.forEach((header, column) => {
+            if (header && !header.startsWith('skyvern_')) values[header] = row[column];
+          });
+          const status = sendRow_(url, secret, eventId, JSON.stringify(values));
+          if (status) sheet.getRange(rowNumber, statusColumn + 1).setValue(status);
+        });
+      } finally {
+        lock.releaseLock();
+      }
+    }
+
+    function sendRow_(url, secret, eventId, body) {
+      const timestamp = String(Math.floor(Date.now() / 1000));
+      const bodyBytes = Utilities.newBlob(body).getBytes();
+      const signed = Utilities.newBlob(`v1:${timestamp}:${eventId}:`).getBytes().concat(bodyBytes);
+      const digest = Utilities.computeHmacSha256Signature(signed, Utilities.newBlob(secret).getBytes());
+      const signature = digest.map((b) => ((b + 256) % 256).toString(16).padStart(2, '0')).join('');
+      let response;
+      try {
+        response = UrlFetchApp.fetch(url, {
+          method: 'post',
+          contentType: 'application/json',
+          payload: bodyBytes,
+          muteHttpExceptions: true,
+          headers: {
+            'X-Skyvern-Timestamp': timestamp,
+            'X-Skyvern-Event-Id': eventId,
+            'X-Skyvern-Signature': `v1=${signature}`,
+          },
+        });
+      } catch (error) {
+        return null;
+      }
+      const code = response.getResponseCode();
+      if (code >= 500 || code === 408 || code === 429) return null;
+      let answer = {};
+      try {
+        answer = JSON.parse(response.getContentText());
+      } catch (error) {}
+      if (code === 200 || code === 202) return `${answer.status} ${answer.delivery_id}`;
+      return `error ${code} ${answer.reason_code ?? JSON.stringify(answer.detail ?? response.getContentText())}`;
+    }
+
+    function skyvernColumns_(sheet) {
+      const headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getDisplayValues()[0];
+      ['skyvern_event_id', 'skyvern_status'].forEach((name) => {
+        if (headers.includes(name)) return;
+        headers.push(name);
+        sheet.getRange(1, headers.length).setValue(name);
+      });
+      return headers;
+    }
+    ```
+  </Step>
+  <Step title="Mark the existing rows">
+    Run `skipExistingRows` once from the editor's toolbar and approve the permissions. The `@OnlyCurrentDoc` line on the script's first line limits them to this spreadsheet; without it, Google asks for access to all of your spreadsheets. It adds `skyvern_event_id` and `skyvern_status` at the end of row 1 and writes `skip` in the status of every existing row whose ready column is filled, so those rows start nothing. A row whose ready column is still empty is sent once it is filled.
+  </Step>
+  <Step title="Check every minute">
+    In the Apps Script sidebar, click the clock icon, **Triggers**. Add a trigger for `sendNewRows`, **Time-driven** → **Minutes timer** → **Every minute**.
+  </Step>
+  <Step title="Test it">
+    Add a row. Within a minute its `skyvern_status` reads `accepted` followed by a delivery ID. Under **Starts when**, click the trigger, then **Edit**, then **Deliveries**: **View run →** opens the run.
+  </Step>
+</Steps>
+
+Each minute the script sends every row whose ready column is filled and whose status is empty. It saves an event ID in the row before sending and reuses it on every retry, so a row starts at most one run. It sends the values as they are shown in the sheet, keyed by header, without the two `skyvern_` columns. Skyvern stores every sent column with the delivery, encrypted, so it can be replayed. To send fewer columns, move the others to another tab.
+
+What the status column says, and what to do:
+
+| Status | Meaning | What to do |
+|---|---|---|
+| `accepted …`, or another status and a delivery ID | Skyvern has the row. | Nothing. Follow the run from **Deliveries**. If the delivery reads **Not run** with **Inputs failed validation**, a value couldn't become its input's type, such as `1,234` in a number input. Fix the cell, then clear both `skyvern_event_id` and `skyvern_status`. |
+| Empty, with an event ID | Skyvern didn't answer, or answered with a `5xx`, `408` or `429`. | Nothing. The next minute sends it again. |
+| `error 422 …` | The mapping or inputs were rejected. | Fix the mapping or the agent's inputs, then click **Replay** on the delivery in **Deliveries**. |
+| `error 400 …`, `error 401 …`, `error 404 …`, `error 413 …` | The request was refused: a bad body, a wrong secret, a trigger that is off or deleted, or a row over 256 KB. | Fix the cause, then clear the row's status. |
+| `error 409 …` | The row changed after it was first sent. Skyvern may already have the first version and have started its run. | In **Deliveries**, find the delivery whose **Event** matches the row's `skyvern_event_id`. If it reads **Queued** or **Starting**, wait. If it reads **Run started**, write its status in the row yourself. If it reads **Not run** with **Run submission outcome unknown; verify before replaying**, a run may have started anyway: check the agent's runs from around the delivery's time first. Otherwise, if it reads **Rejected**, **Not run** or **Gave up**, clear both `skyvern_event_id` and `skyvern_status` to send the row again. |
+
+Clearing only the status sends the row again under the same event ID, and Skyvern answers with the existing delivery instead of a new run. To send a row again as a new run, clear both columns. [Event triggers](/developers/event-triggers#responses-and-retries) explains each code.
+
+The trigger answers with a delivery, not a run ID. If you need the run ID back in the sheet, start runs with the [run API](/developers/getting-started/quickstart) instead, which can use only [accounts shared with the organization](#google-and-microsoft-accounts).
 
 ## Password vaults
 

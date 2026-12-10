@@ -250,14 +250,22 @@ async def test_close_browser_session_propagates_close_failure_for_a_live_session
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("needs_live_view", [True, False])
+@pytest.mark.parametrize("opt_in", [True, False])
 async def test_create_browser_session_forwards_whether_the_session_will_be_watched(
     needs_live_view: bool,
+    opt_in: bool,
 ) -> None:
     """Dropped here, the session is still created and still connects — it only fails later, when
     someone opens the live view. Defaulting it False is what keeps unattended automation routable."""
     app_mock = MagicMock()
     app_mock.AGENT_FUNCTION.validate_enterprise_feature_access = AsyncMock()
-    app_mock.PERSISTENT_SESSIONS_MANAGER.create_session = AsyncMock(return_value=MagicMock())
+    forwarded: dict[str, Any] = {}
+
+    async def create_session(**kwargs: Any) -> MagicMock:
+        forwarded.update(kwargs)
+        return MagicMock()
+
+    app_mock.PERSISTENT_SESSIONS_MANAGER.create_session = create_session
 
     with (
         patch.object(browser_sessions_mod, "app", app_mock),
@@ -265,11 +273,14 @@ async def test_create_browser_session_forwards_whether_the_session_will_be_watch
         patch.object(browser_sessions_mod, "_redact_browser_session_addresses", AsyncMock()),
     ):
         await browser_sessions_mod.create_browser_session(
-            browser_sessions_mod.CreateBrowserSessionRequest(needs_live_view=needs_live_view),
+            browser_sessions_mod.CreateBrowserSessionRequest(
+                needs_live_view=needs_live_view, enable_external_downloads=opt_in
+            ),
             current_org=SimpleNamespace(organization_id="org_1"),
         )
 
-    assert app_mock.PERSISTENT_SESSIONS_MANAGER.create_session.await_args.kwargs["needs_live_view"] is needs_live_view
+    assert forwarded["needs_live_view"] is needs_live_view
+    assert forwarded.get("enable_external_downloads") is (True if opt_in else None)
 
 
 @pytest.mark.asyncio

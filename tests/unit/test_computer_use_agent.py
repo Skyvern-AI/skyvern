@@ -59,6 +59,9 @@ class RecordingSurface:
     async def key(self, keys: list[str], hold: bool = False, duration: float = 0, repeat: int = 1) -> None:
         await self.send("key", keys, repeat)
 
+    async def operating_system(self) -> str | None:
+        return None
+
     async def scroll(self, x: int | None, y: int | None, scroll_x: int, scroll_y: int) -> None:
         await self.send("scroll", x, y, scroll_x, scroll_y)
 

@@ -6,7 +6,6 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.exc import SQLAlchemyError
 
 from skyvern.forge import app
-from skyvern.forge.sdk.experimentation.drive_shared_drive_search import resolve_page_search_mode, tag_page_token
 from skyvern.forge.sdk.schemas.google_sheets import (
     CreateGoogleSheetTabRequest,
     CreateGoogleSheetTabResponse,
@@ -22,6 +21,7 @@ from skyvern.forge.sdk.schemas.google_sheets import (
 )
 from skyvern.forge.sdk.schemas.organizations import Organization
 from skyvern.forge.sdk.services import google_oauth_service, google_sheets_service, org_auth_service
+from skyvern.forge.sdk.services.google_drive_service import resolve_page_search_mode, tag_page_token
 from skyvern.schemas.google_sheets import column_index_to_letter
 
 LOG = structlog.get_logger()
@@ -151,7 +151,7 @@ async def list_spreadsheets(
     page_token: Annotated[str | None, Query(description="Drive v3 pagination token")] = None,
     page_size: Annotated[int, Query(ge=1, le=100)] = 25,
 ) -> ListGoogleSpreadsheetsResponse:
-    page_token, search_all_drives = await resolve_page_search_mode(current_org.organization_id, page_token)
+    page_token, search_all_drives = resolve_page_search_mode(page_token)
     try:
         paged = await _with_access_token(
             current_org.organization_id,

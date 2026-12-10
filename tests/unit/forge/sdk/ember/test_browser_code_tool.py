@@ -359,24 +359,43 @@ async def test_an_unclassified_acquisition_failure_is_named_by_type_not_by_its_o
     assert "devtools" not in json.dumps(result)
 
 
-@pytest.mark.parametrize("session_ended", [True, False], ids=["session over", "capacity refusal"])
+@pytest.mark.parametrize(
+    ("session_ended", "lane_live_workers", "lane_backlog_count"),
+    [
+        pytest.param(True, 0, 3, id="session over, no live worker and a backlog"),
+        pytest.param(True, 0, None, id="session over, backlog unknown"),
+        pytest.param(True, 2, 0, id="session over, live workers and no backlog"),
+        pytest.param(True, None, None, id="session over, lane unknown"),
+        pytest.param(False, None, None, id="capacity refusal"),
+    ],
+)
 @pytest.mark.asyncio
 async def test_a_refusal_that_says_the_session_is_over_drops_it_now(
-    monkeypatch: pytest.MonkeyPatch, session_ended: bool
+    monkeypatch: pytest.MonkeyPatch,
+    session_ended: bool,
+    lane_live_workers: int | None,
+    lane_backlog_count: int | None,
 ) -> None:
-    """A typed refusal from a session the API has already marked dead is dropped on the spot. Kept, the
-    retry the refusal asks for is spent rediscovering that, and only the call after reopens one. A
-    refusal that leaves the session alive — a full runner — keeps it, so the retry lands on it."""
+    """A typed refusal from a session the API has already marked dead is dropped on the spot, and the
+    queue facts it carries reach the model, a known 0 kept and an unknown left out. A refusal that leaves
+    the session alive, a full runner, keeps it."""
 
     class RefusingSession(_LeaseProbeSession):
         async def run_cell(
             self, code: str, *, timeout_seconds: float, deny_pixels: bool = False
         ) -> BrowserCodeCellResult:
+            if not session_ended:
+                raise BrowserCodeSessionUnavailableError(
+                    "The runner is full.", error_code="busy", retry_after_seconds=5.0
+                )
             raise BrowserCodeSessionUnavailableError(
-                "The code session's relay could not be reached." if session_ended else "The runner is full.",
-                error_code="relay_unavailable" if session_ended else "busy",
-                session_ended=session_ended,
-                retry_after_seconds=None if session_ended else 5.0,
+                "No worker confirmed in time that it took the code session.",
+                error_code="dispatch_unavailable",
+                stage="dispatch",
+                session_ended=True,
+                waited_seconds=105.0,
+                lane_live_workers=lane_live_workers,
+                lane_backlog_count=lane_backlog_count,
             )
 
     probe = RefusingSession()
@@ -404,13 +423,18 @@ async def test_a_refusal_that_says_the_session_is_over_drops_it_now(
     result = await browser_code_module.run_browser_code(ctx, "1")
 
     assert result["ok"] is False
+    lane_keys = ("waited_seconds", "lane_live_workers", "lane_backlog_count")
+    reported = {key: result[key] for key in lane_keys if key in result}
     if session_ended:
         assert probe.closed
         assert ctx.browser_code_host.session is None
+        observed = (105.0, lane_live_workers, lane_backlog_count)
+        assert reported == {key: value for key, value in zip(lane_keys, observed) if value is not None}
     else:
         assert not probe.closed
         assert ctx.browser_code_host.session is probe
         assert result["retry_after_seconds"] == 5.0
+        assert reported == {}
 
 
 @pytest.mark.asyncio

@@ -1035,6 +1035,9 @@ def block_yaml_to_block(
             download_filename=block_yaml.download_filename,
             save_response_as_file=block_yaml.save_response_as_file,
             secret_response_paths=block_yaml.secret_response_paths,
+            max_retries=block_yaml.max_retries,
+            retry_delay_seconds=block_yaml.retry_delay_seconds,
+            retry_non_idempotent=block_yaml.retry_non_idempotent,
             parameters=http_request_block_parameters,
         )
     elif block_yaml.block_type == BlockType.GOTO_URL:
@@ -1107,6 +1110,7 @@ def block_yaml_to_block(
             connection_id=block_yaml.connection_id,
             credential_id=block_yaml.credential_id,
             message_id=block_yaml.message_id,
+            trigger_email=block_yaml.trigger_email,
             folder=block_yaml.folder,
             prompt=block_yaml.prompt,
             sender=block_yaml.sender,

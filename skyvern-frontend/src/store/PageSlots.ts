@@ -207,6 +207,8 @@ export type PageSlots = {
   useAgentRowExtraActions?: (
     workflowPermanentId: string,
   ) => ReadonlyArray<RowActionItem>;
+  // A hook (called on every render of the block library): whether the agent has a Gmail trigger, on or off.
+  useWorkflowHasGmailTrigger?: (workflowPermanentId: string) => boolean;
   emberSkillSavedCard?: React.ComponentType<EmberSkillSavedCardProps>;
   // A hook (called on every render of the Ember composer) for the "/" skill picker.
   useEmberSkillPicker?: (args: EmberSkillPickerArgs) => EmberSkillPicker;

@@ -1,10 +1,11 @@
-import { artifactApiClient } from "@/api/AxiosClient";
+import { artifactApiClient, getClient } from "@/api/AxiosClient";
 import { getWithMintRetry } from "@/api/artifactUrls";
 import { ArtifactApiResponse } from "@/api/types";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import { CodeEditor } from "@/routes/workflows/components/CodeEditor";
-import { useQueries } from "@tanstack/react-query";
+import { useQueries, useQueryClient } from "@tanstack/react-query";
+import { assembleLlmRequest } from "./llmRequestDelta";
 
 // https://stackoverflow.com/a/60338028
 function format(html: string) {
@@ -51,10 +52,13 @@ function getEndpoint(type: "json" | "html" | "text") {
 type Props = {
   type: "json" | "html" | "text";
   artifacts: Array<ArtifactApiResponse>;
+  // Rebuild a model request stored as new messages plus a link to the previous turn's request.
+  assembleRequests?: boolean;
 };
 
-function Artifact({ type, artifacts }: Props) {
+function Artifact({ type, artifacts, assembleRequests = false }: Props) {
   const credentialGetter = useCredentialGetter();
+  const queryClient = useQueryClient();
   const total = artifacts.length;
   const archivedCount = artifacts.filter((a) => a.archived).length;
   const allArchived = total > 0 && archivedCount === total;
@@ -80,12 +84,39 @@ function Artifact({ type, artifacts }: Props) {
     }
   }
 
+  function fetchArtifactById(artifactId: string) {
+    return queryClient.fetchQuery({
+      queryKey: ["artifact", artifactId, "stored"],
+      queryFn: async () => {
+        // GET /artifacts/{id} is mounted at /v1 only, not under /api/v1.
+        const client = await getClient(credentialGetter, "sans-api-v1");
+        const artifact: ArtifactApiResponse = (
+          await client.get(`/artifacts/${artifactId}`)
+        ).data;
+        if (artifact.archived) {
+          throw new Error(`Artifact ${artifactId} is archived`);
+        }
+        return fetchArtifact(artifact);
+      },
+      staleTime: Infinity,
+    });
+  }
+
   const results = useQueries({
     queries:
       artifacts?.map((artifact) => {
         return {
-          queryKey: ["artifact", artifact.artifact_id],
-          queryFn: () => fetchArtifact(artifact),
+          queryKey: [
+            "artifact",
+            artifact.artifact_id,
+            assembleRequests ? "assembled" : "stored",
+          ],
+          queryFn: async () => {
+            const stored = await fetchArtifact(artifact);
+            return assembleRequests
+              ? assembleLlmRequest(stored, fetchArtifactById)
+              : stored;
+          },
           enabled: !artifact.archived,
         };
       }) ?? [],

@@ -40,7 +40,7 @@ _PRODUCTION_DETACH_TIMEOUT_SECONDS = page_module.CDP_RESCUE_DETACH_TIMEOUT_SECON
 _TEST_DETACH_TIMEOUT_SECONDS = 45
 
 
-def _page() -> MagicMock:
+def _page(image_format: str = "PNG") -> MagicMock:
     page = MagicMock(spec=Page)
     page.is_closed.return_value = False
     page.url = "https://example.test/screenshot"
@@ -50,7 +50,7 @@ def _page() -> MagicMock:
     page.screenshot = AsyncMock(side_effect=PlaywrightTimeoutError("waiting for fonts to load"))
     buffer = BytesIO()
     with Image.new("RGB", (80, 60), (20, 70, 180)) as image:
-        image.save(buffer, format="PNG")
+        image.save(buffer, format=image_format)
     session = AsyncMock()
 
     async def send(method: str, params: dict) -> dict:
@@ -123,14 +123,18 @@ def test_observation_fields_omit_optional_measures_when_absent() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("image_format", ["PNG", "JPEG"])
 async def test_cdp_rescue_success_reports_validation_after_file_write(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    image_format: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     log = MagicMock()
     monkeypatch.setattr(page_module, "LOG", log)
-    page = _page()
+    page = _page(image_format)
+    session = page.context.new_cdp_session.return_value
+    sent = base64.b64decode((await session.send("Page.captureScreenshot", {}))["data"])
     path = tmp_path / "nested" / "screenshot.png"
     result = await _current_viewpoint_screenshot_helper(page, file_path=str(path))
+    assert result == sent
     assert path.read_bytes() == result
     cdp = [o for o in _observations(log) if o.get("screenshot.primitive") == "cdp_rescue"]
     assert [(o["screenshot.arm"], o["screenshot.stage"], o["screenshot.outcome"]) for o in cdp] == [

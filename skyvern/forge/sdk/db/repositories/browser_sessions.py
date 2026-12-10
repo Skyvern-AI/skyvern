@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Callable
 from contextlib import nullcontext
 from datetime import datetime, timedelta
 from typing import cast
@@ -92,6 +93,7 @@ def release_browser_session_update(
     expected_runnable_generation_id: str | None,
     observed_last_activity_at: datetime | None,
     allow_retirement_release: bool,
+    current_target_id: str | None | object = _UNSET,
 ) -> Update:
     model = PersistentBrowserSessionModel
     statement = update(model).where(
@@ -108,7 +110,15 @@ def release_browser_session_update(
         statement = statement.where(
             model.last_activity_at.is_not_distinct_from(to_naive_utc(observed_last_activity_at))
         )
-    return statement.values(runnable_type=None, runnable_id=None, runnable_generation_id=None, download_run_id=None)
+    values: dict[str, object] = {
+        "runnable_type": None,
+        "runnable_id": None,
+        "runnable_generation_id": None,
+        "download_run_id": None,
+    }
+    if current_target_id is not _UNSET:
+        values["current_target_id"] = current_target_id
+    return statement.values(**values)
 
 
 def clear_terminal_session_fields(row: PersistentBrowserSessionModel) -> None:
@@ -1492,6 +1502,7 @@ class BrowserSessionsRepository(BaseRepository):
         browser_settings: BrowserSettings | None = None,
         created_for_workflow_run_id: str | None = None,
         created_for_workflow_permanent_id: str | None = None,
+        stage_infra: Callable[[AsyncSession, str], None] | None = None,
     ) -> PersistentBrowserSession:
         """Create a new persistent browser session."""
         extensions_str: list[str] | None = (
@@ -1569,6 +1580,8 @@ class BrowserSessionsRepository(BaseRepository):
                 run.browser_session_id = browser_session.persistent_browser_session_id
             # Validate after this flush (the proxy pin's UPDATE stamps modified_at) and before commit expires the row.
             await session.flush()
+            if stage_infra is not None:
+                stage_infra(session, browser_session.persistent_browser_session_id)
             created = self._session_from_row(browser_session)
             await session.commit()
             return created
@@ -2043,8 +2056,9 @@ class BrowserSessionsRepository(BaseRepository):
         expected_runnable_generation_id: str | None = None,
         observed_last_activity_at: datetime | None = None,
         allow_retirement_release: bool = False,
+        current_target_id: str | None | object = _UNSET,
     ) -> PersistentBrowserSession | None:
-        """Release a specific persistent browser session."""
+        """Release a specific persistent browser session; a given current_target_id is written with the release."""
         async with self.Session() as session:
             base_filters = (
                 PersistentBrowserSessionModel.persistent_browser_session_id == session_id,
@@ -2059,6 +2073,7 @@ class BrowserSessionsRepository(BaseRepository):
                     expected_runnable_generation_id=expected_runnable_generation_id,
                     observed_last_activity_at=observed_last_activity_at,
                     allow_retirement_release=allow_retirement_release,
+                    current_target_id=current_target_id,
                 )
                 result = await session.scalars(statement.returning(PersistentBrowserSessionModel))
                 persistent_browser_session = result.first()
@@ -2089,6 +2104,8 @@ class BrowserSessionsRepository(BaseRepository):
             persistent_browser_session.runnable_id = None
             persistent_browser_session.runnable_generation_id = None
             persistent_browser_session.download_run_id = None
+            if current_target_id is not _UNSET:
+                persistent_browser_session.current_target_id = current_target_id
             await session.commit()
             await session.refresh(persistent_browser_session)
             return self._session_from_row(persistent_browser_session)

@@ -2,6 +2,7 @@ import type { AppNode } from "..";
 import { splitEmailList } from "../../workflowEditorUtils";
 import {
   emailInboxNodeDefaultData,
+  TRIGGER_EMAIL_ID,
   type EmailInboxNode,
   type EmailInboxNodeData,
 } from "../EmailInboxNode/types";
@@ -158,6 +159,7 @@ function emailDataFromAction(
     conditionalNodeId: data.conditionalNodeId,
     conditionalMergeLabel: data.conditionalMergeLabel,
     loadedNextLabel: data.loadedNextLabel,
+    loadedBranchKey: data.loadedBranchKey,
     credentialId: data.connectionId,
     credentialSource: "native",
     connectionId: "",
@@ -202,4 +204,19 @@ export function storedEmailNodeFor(
     | SendEmailNode;
 }
 
-export { isEmailAction };
+export function triggerEmailInputs(
+  action: IntegrationActionSpec,
+): Record<string, unknown> {
+  const properties = action.inputs.properties ?? {};
+  if ("trigger_email" in properties) return { trigger_email: true };
+  if ("message_id" in properties) return { message_id: TRIGGER_EMAIL_ID };
+  return {};
+}
+
+export function pointsAtTriggerEmail(inputs: Record<string, unknown>) {
+  return (
+    inputs.trigger_email === true || inputs.message_id === TRIGGER_EMAIL_ID
+  );
+}
+
+export { camel, isEmailAction };

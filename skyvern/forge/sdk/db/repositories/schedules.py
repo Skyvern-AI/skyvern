@@ -40,6 +40,20 @@ def _naive_utc(value: datetime | None) -> datetime | None:
     return as_utc(value).replace(tzinfo=None) if value is not None else None
 
 
+# What an edit writes, less `enabled`: pause and resume change it too without replacing the edit.
+_EDITED_SCHEDULE_FIELDS = {
+    "backend_schedule_id",
+    "cron_expression",
+    "description",
+    "first_fire_at",
+    "interval_seconds",
+    "name",
+    "parameters",
+    "run_at",
+    "timezone",
+}
+
+
 def _initial_dispatch_status(run_at: datetime | None) -> OneTimeDispatchStatus | None:
     return OneTimeDispatchStatus.pending if run_at is not None else None
 
@@ -282,8 +296,10 @@ class SchedulesRepository(BaseRepository):
         interval_seconds: int | None | _Unset = _UNSET,
         first_fire_at: datetime | None | _Unset = _UNSET,
         run_at: datetime | None | _Unset = _UNSET,
+        only_if_unchanged_from: WorkflowSchedule | None = None,
     ) -> WorkflowSchedule | None:
-        """Returns None when the row is gone or, for a one-time schedule, is no longer pending."""
+        """Returns None when the row is gone, a one-time row is no longer pending, or the row's edited values no
+        longer match only_if_unchanged_from."""
         async with self.Session() as session:
             workflow_schedule = (
                 await session.scalars(
@@ -299,6 +315,10 @@ class SchedulesRepository(BaseRepository):
             ).first()
 
             if not workflow_schedule:
+                return None
+            if only_if_unchanged_from is not None and convert_to_workflow_schedule(workflow_schedule).model_dump(
+                include=_EDITED_SCHEDULE_FIELDS
+            ) != only_if_unchanged_from.model_dump(include=_EDITED_SCHEDULE_FIELDS):
                 return None
 
             _adopt_schedule(workflow_schedule, organization_id)

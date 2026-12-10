@@ -11,6 +11,7 @@ import asyncio
 import gc
 import gzip
 import json
+import math
 import os
 import re
 import struct
@@ -4019,8 +4020,12 @@ class TestScannedPdfOcrResolution:
         cls._scanned_letter_page().save(path, format="PDF", resolution=200.0)
         return path
 
+    @classmethod
+    async def _ocr_image_widths(cls, pdf_path: Path) -> list[int]:
+        return [width for width, _height in await cls._ocr_image_sizes(pdf_path)]
+
     @staticmethod
-    async def _ocr_image_widths(pdf_path: Path) -> list[int]:
+    async def _ocr_image_sizes(pdf_path: Path) -> list[tuple[int, int]]:
         block = _make_file_parser_block("https://example.com/fax.pdf", FileType.PDF)
         handler = AsyncMock(return_value={"extracted_text": "Patient: SYNTHETIC"})
         with pytest.MonkeyPatch.context() as mp:
@@ -4031,7 +4036,7 @@ class TestScannedPdfOcrResolution:
             mp.setattr("skyvern.forge.sdk.workflow.models.block.prompt_engine.load_prompt", MagicMock(return_value="p"))
             text = await block._parse_pdf_file(str(pdf_path))
         assert "SYNTHETIC" in text
-        return [Image.open(BytesIO(call.kwargs["screenshots"][0])).width for call in handler.await_args_list]
+        return [Image.open(BytesIO(call.kwargs["screenshots"][0])).size for call in handler.await_args_list]
 
     async def test_scanned_pages_reach_ocr_at_300_dpi(self, tmp_path: Path) -> None:
         widths = await self._ocr_image_widths(self._scanned_letter_pdf(tmp_path / "fax.pdf"))
@@ -4046,12 +4051,14 @@ class TestScannedPdfOcrResolution:
 
         assert await self._ocr_image_widths(pdf_path) == [1275]
 
-    async def test_an_a0_page_too_large_for_the_render_child_is_read_at_150_dpi(self, tmp_path: Path) -> None:
-        # 331 x 468 px at 10 dpi is an A0 page (33.1 x 46.8 in): 9,930 x 14,040 px at 300 dpi, 4,965 x 7,020 at 150.
+    async def test_an_a0_page_is_sent_within_the_openai_image_patch_limit(self, tmp_path: Path) -> None:
+        # 331 x 468 px at 10 dpi is an A0 page (33.1 x 46.8 in): 4,965 x 7,020 px at 150 dpi needs 34,320 32 px
+        # patches, and OpenAI rejects an image over 30,000 with a 400.
         pdf_path = tmp_path / "a0.pdf"
         Image.new("L", (331, 468), 255).save(pdf_path, format="PDF", resolution=10.0)
 
-        assert await self._ocr_image_widths(pdf_path) == [4965]
+        [(width, height)] = await self._ocr_image_sizes(pdf_path)
+        assert 28_000 < math.ceil(width / 32) * math.ceil(height / 32) <= 30_000
 
     async def test_a_page_over_the_image_pixel_cap_sends_the_document_to_150_dpi(self, tmp_path: Path) -> None:
         # A 10 x 27 in page renders to about 3,000 x 8,100 px at 300 dpi, over the 7,900 px edge cap but small in bytes.

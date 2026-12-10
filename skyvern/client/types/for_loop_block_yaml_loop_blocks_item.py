@@ -615,6 +615,9 @@ class ForLoopBlockYamlLoopBlocksItem_HttpRequest(UniversalBaseModel):
     download_filename: typing.Optional[str] = None
     save_response_as_file: typing.Optional[bool] = None
     secret_response_paths: typing.Optional[typing.List[str]] = None
+    max_retries: typing.Optional[int] = None
+    retry_delay_seconds: typing.Optional[int] = None
+    retry_non_idempotent: typing.Optional[bool] = None
     parameter_keys: typing.Optional[typing.List[str]] = None
 
     if IS_PYDANTIC_V2:
@@ -781,6 +784,7 @@ class ForLoopBlockYamlLoopBlocksItem_EmailInbox(UniversalBaseModel):
     credential_source: typing.Optional[typing.Literal["native", "nango"]] = None
     connection_id: typing.Optional[str] = None
     credential_id: typing.Optional[str] = None
+    trigger_email: typing.Optional[bool] = None
     folder: typing.Optional[str] = None
     prompt: typing.Optional[str] = None
     sender: typing.Optional[str] = None

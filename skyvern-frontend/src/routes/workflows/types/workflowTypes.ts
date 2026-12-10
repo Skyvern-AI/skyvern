@@ -761,6 +761,9 @@ export type HttpRequestBlock = WorkflowBlockBase & {
   download_filename: string | null;
   save_response_as_file: boolean;
   secret_response_paths: Array<string> | null;
+  max_retries?: number;
+  retry_delay_seconds?: number;
+  retry_non_idempotent?: boolean;
 };
 
 export type PrintPageBlock = WorkflowBlockBase & {
@@ -800,6 +803,7 @@ export type EmailInboxBlock = WorkflowBlockBase & {
   include_body: boolean;
   download_attachments: boolean;
   message_id?: string | null;
+  trigger_email?: boolean;
   organize_action?: EmailOrganizeAction | null;
   organize_label?: string | null;
   parameters: Array<WorkflowParameter>;

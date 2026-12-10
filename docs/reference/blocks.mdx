@@ -23,6 +23,9 @@ keywords:
   - Power BI block
   - PDF fill block
   - split PDF block
+  - Google Drive block
+  - Gmail block
+  - Outlook block
 ---
 
 Agents are built from blocks. Each block performs one specific operation: navigating a page, extracting data, making an API call, or branching logic. This page covers every block type available in the Cloud UI [Studio editor](/cloud/studio), grouped by category.
@@ -42,6 +45,7 @@ If you're writing automations in code instead, the equivalent operations are Pag
 | [Control Flow](#control-flow) | Loop, Conditional, AI Validation, Code, Agent, Agent Trigger, Wait, Terminate |
 | [Files](#files) | File Download, Cloud Storage, PDF Fill, Split PDF |
 | [Communication](#communication) | Send Email, HTTP Request, Human Interaction, Email Inbox |
+| [Apps](#apps) | Google Drive, Gmail and Outlook actions |
 
 ---
 
@@ -818,3 +822,89 @@ Folder, Match prompt, Sender and Subject support [parameter references](/cloud/s
 The output holds `email_client`, `folder`, `candidate_count`, `matched_count` and `emails`.
 
 Turn on **Download Attachments** to pass files from matched emails to later blocks. Skyvern saves each matched email's attachments as run downloads and adds `downloaded_files` and `downloaded_file_urls` to the output. A saved attachment also carries its `file_name`, `file_path` and `url` in `emails`. Inline images are skipped. Attachments count toward the same per-file size, per-run size and file-count limits as browser downloads; an attachment that exceeds a limit or cannot be saved carries a `download_error` instead of failing the block.
+
+---
+
+## Apps
+
+The block library ends with **Apps**, one row per app. Click an app, then an action, to add it as a block. Each action needs an account connected on [Integrations](/cloud/integrations). Gmail and Outlook each have one block: choose what it does from its **Action** menu. Google Drive's actions are grouped under **Folders**, **Files** and **Find** in the same menu.
+
+Actions that run a block documented above use that block's fields. Text fields accept [parameter references](/cloud/studio#inputs) unless a row says otherwise.
+
+### Google Drive
+
+| Action | What it runs |
+|--------|--------------|
+| **Upload files** | [Cloud Storage](#cloud-storage) with **Save files to** set to `Google Drive` |
+| **Save website downloads to Drive** | [File Download](#file-download) with a Google Drive destination |
+| **List folder**, **Create folder**, **Move file**, **Create file**, **Find a file or folder**, **Download from Google Drive** | The fields below |
+
+A folder field takes a folder ID or link, a shared drive's ID for its top level, or `root` for My Drive.
+
+| Action | Field | Type | Description |
+|--------|-------|------|-------------|
+| **List folder** | **Folder** | text | Required. The folder to list. |
+| | **Max results** | number | 1–1000 (default: 100) |
+| **Create folder** | **Parent folder** | text | Required. Where the new folder goes. |
+| | **Folder name** | text | Required. Name of the new folder. |
+| **Move file** | **File or folder to move** | text | Required. The file's or folder's ID or Drive link. |
+| | **Destination folder** | text | Required |
+| **Create file** | **Folder** | text | Required. Where the new file goes. |
+| | **File name** | text | Required |
+| | **File type** | select | `Google Sheet` (default), `Google Doc` or `Text file` |
+| | **Content** | text | Text written into the file. Leave empty for a blank file. A Google Sheet reads it as CSV: commas separate cells and lines separate rows. |
+| **Find a file or folder** | **Name contains** | text | Required. Matches files and folders whose name contains this text, newest first. |
+| | **Look in** | text | A folder to search. Only its direct contents are searched. Leave empty to search every drive. |
+| | **Find** | select | `Files` (default), `Folders` or `Files and folders` |
+| | **Max results** | number | 1–100 (default: 10) |
+| **Download from Google Drive** | **Files and folders** | list | Required. Drive file or folder IDs or links, up to 1000. |
+| | **Include subfolders** | switch | Default: off |
+
+Number and switch fields take a fixed value, not a parameter reference.
+
+| Action | Output |
+|--------|--------|
+| **List folder** | `files` (each with `id`, `name`, `web_view_link`), `count`, `folder_id`, `has_more` |
+| **Create folder** | `id`, `name`, `web_view_link`, `parent_id`, `shared_drive_id` |
+| **Move file** | `id`, `name`, `web_view_link`, `parent_id`, `previous_parent_ids`, `moved` |
+| **Create file** | `id`, `name`, `web_view_link`, `parent_id` |
+| **Find a file or folder** | `items` (each with `id`, `name`, `web_view_link`), `count` |
+| **Download from Google Drive** | `downloaded_file_urls`, `files`, `errors` |
+
+Every action needs an account connected with **Connect** on the Google Drive row.
+
+### Gmail
+
+| Action | What it runs |
+|--------|--------------|
+| **Read inbox** | [Email Inbox](#email-inbox), plus **Message ID** below |
+| **Send email** | [Send Email](#send-email) with **Send from** set to `Gmail account`, plus the reply fields below |
+| **Label email**, **Archive email**, **Move email**, **Mark email read** | [Email Inbox](#email-inbox) fields **Folder**, **Match prompt**, **Sender**, **Subject**, **Newer Than Days** and **Max Results**, plus **Organize Label** below |
+
+| Field | Type | Description |
+|-------|------|-------------|
+| **Message ID** | text | **Read inbox** only. Fetches this one email instead of searching. In an agent started by a [Gmail trigger](/cloud/studio#triggers), use `{{ email.id }}`. Needs an account connected with **Connect**. |
+| **Reply to the email that started this agent** | switch | **Send email** only, under **Optional**. In an agent started by a Gmail trigger, sends the email as a reply in that email's thread. Needs an account connected with **Connect**. |
+| **Message to reply to** | text | Shown when the block replies to a message other than the trigger's email, such as one set in YAML. The Gmail message ID to reply to. |
+| **Organize Label** | text | **Label email** and **Move email** only. The name of a Gmail label that already exists. |
+
+The organize actions need [email organization](/cloud/integrations#gmail) turned on for the account. They take literal text only: no parameter references in the account, **Folder**, **Sender**, **Subject** or **Organize Label**, and no **Message ID**. They can't use `SENT`, `DRAFT`, `SPAM` or `TRASH` as a target, and **Move email** can't use `SENT` or `DRAFT` as a source. A label that doesn't exist fails the block with `Gmail label not found: <label>. Nothing was changed.` Their output adds `organized_count` and `organize_action` to the Email Inbox output.
+
+### Outlook
+
+| Action | What it runs |
+|--------|--------------|
+| **Read inbox** | [Email Inbox](#email-inbox) |
+| **Send email** | The fields below |
+
+| Field | Type | Description |
+|-------|------|-------------|
+| **Outlook account** | selector | An account you connected, with [sending turned on](/cloud/integrations#outlook). The picker lists no account a colleague connected. |
+| **To** | text | Comma-separated email addresses |
+| **Cc**, **Bcc** | text | Under **Optional**. Comma-separated email addresses. |
+| **Subject** | text | Email subject line |
+| **Body** | text | Email body |
+| **Format** | select | Under **Optional**. `Text` (default) or `HTML`, as in [Send Email](#send-email). |
+| **File Attachments** | text | Under **Optional**. Comma-separated file paths from this run, uploaded files or file URLs. Folders and the download folder are not attached. |
+
+The output holds `success` and `outcome`. Which runs can send is on [Integrations](/cloud/integrations#outlook).

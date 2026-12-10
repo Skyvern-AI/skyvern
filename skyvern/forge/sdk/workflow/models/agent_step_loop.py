@@ -86,8 +86,10 @@ from skyvern.forge.sdk.workflow.models.agent_step_data_flow import (
     OUTPUT_NAMESPACES,
     PROMPT,
     TOOL_DATA_FLOW,
+    account_outputs,
     block_reads,
     label_outputs,
+    lists_account_read,
     observe_call,
     observe_prompt,
     unchecked_refusal,
@@ -117,6 +119,7 @@ from skyvern.forge.sdk.workflow.models.block import (
 from skyvern.forge.sdk.workflow.models.parameter import (
     PARAMETER_TYPE,
     AWSSecretParameter,
+    ContextParameter,
     OutputParameter,
     ParameterType,
     WorkflowParameter,
@@ -249,6 +252,14 @@ class _RunState:
     # ADR 0040: every call is observed and logged, and refused only while enforcing.
     data_flow_shadow: bool = False
     data_flow_enforcing: bool = False
+    # How the step reaches an account's data: "tools" (it lists an account read), "outputs" (its prompt reads one)
+    # or "read_run_data" (it fetched one mid-step).
+    account_read: str | None = None
+    # The run's names that hold account data, and the enforce flag, so a mid-step fetch of one turns enforcing on.
+    account_names: frozenset[str] = frozenset()
+    enforce_flag: bool = False
+    # False while the shadow rule is on and the outputs could not be checked, logged as "unknown".
+    account_read_checked: bool = False
     data_flow_refused: int = 0
     # What first put private data in the model's context, or None while the step is clean.
     private_read: str | None = None
@@ -1118,6 +1129,9 @@ async def _read_run_data_window(state: _RunState, name: str | None = None, offse
     report = state.results.get(name) if name is not None else None
     if report is None:
         report = {"status": "completed", "output": await _read_run_data(state, name), "error": None}
+    if name is not None and not state.account_read and {name, f"{name}_output"} & state.account_names:
+        state.account_read = "read_run_data"
+        state.data_flow_enforcing = state.enforce_flag
     text = _masked_text(report, state.run_context)
     if not isinstance(offset, int) or not 0 <= offset < len(text):
         raise ValueError(f"offset must be from 0 to {len(text) - 1} for this result.")
@@ -1778,18 +1792,9 @@ async def run_agent_step(
         state.data_flow_shadow = await app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached(
             DATA_FLOW_FLAG, workflow_run_id, properties={"organization_id": organization_id}
         )
-        # Kept apart so that a failed read leaves the step's start taint in place.
-        with contained_effect("agent step data flow enforce flag", workflow_run_block_id=workflow_run_block_id):
-            state.data_flow_enforcing = (
-                state.data_flow_shadow
-                and await app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached(
-                    # Keyed by org. The rule flag above is keyed by run, so an org enforces on every run only
-                    # while the rule flag is on for all of its runs.
-                    DATA_FLOW_ENFORCE_FLAG,
-                    organization_id or workflow_run_id,
-                    properties={"organization_id": organization_id},
-                )
-            )
+        if state.data_flow_shadow and lists_account_read(block.tools):
+            state.account_read = "tools"
+        state.account_read_checked = not state.data_flow_shadow or bool(state.account_read)
         if state.data_flow_shadow:
             definition = run_context.workflow.workflow_definition if run_context.workflow else None
             # The workflow system prompt, own and inherited, and the step's notes are rendered into the instructions too.
@@ -1876,6 +1881,15 @@ async def run_agent_step(
                             reads,
                         )
                         labels.append(unlabelled)
+                    aliases = {
+                        key: parameter.source.key
+                        for key, parameter in run_context.parameters.items()
+                        if isinstance(parameter, ContextParameter)
+                    }
+                    state.account_names = frozenset(account_outputs(blocks, ran, dumps, reads, aliases))
+                    if not state.account_read and roots & state.account_names:
+                        state.account_read = "outputs"
+                state.account_read_checked = True
             state.private_read = observe_prompt(
                 roots,
                 set(run_context.parameters),
@@ -1888,6 +1902,17 @@ async def run_agent_step(
                 workflow_run_block_id=workflow_run_block_id,
                 organization_id=organization_id,
             )
+    # Outside the block above, so a step that lists an account read is still enforced when its start taint fails.
+    with contained_effect("agent step data flow enforce flag", workflow_run_block_id=workflow_run_block_id):
+        # Keyed by org. The rule flag above is keyed by run, so an org enforces on every run only
+        # while the rule flag is on for all of its runs.
+        state.enforce_flag = state.data_flow_shadow and await app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached(
+            DATA_FLOW_ENFORCE_FLAG,
+            organization_id or workflow_run_id,
+            properties={"organization_id": organization_id},
+        )
+        # Only a step that reads an account, by its own tools or through an output, is enforced.
+        state.data_flow_enforcing = bool(state.account_read) and state.enforce_flag
     listed = [name for name in block.tools or () if name in CATALOG_TOOL_NAMES]
     withheld: list[str] = []
     # Saving refuses unknown names, but a stored step keeps a name the catalog later dropped without a legacy entry.
@@ -2008,6 +2033,8 @@ async def run_agent_step(
                     "data_flow_signed_in": state.signed_in or "none",
                     "data_flow_private_files": state.private_files,
                     "data_flow_opted_in": state.opted_in,
+                    "data_flow_account_read": state.account_read
+                    or ("none" if state.account_read_checked else "unknown"),
                     "data_flow_enforcing": state.data_flow_enforcing,
                     "data_flow_refused": state.data_flow_refused,
                 }

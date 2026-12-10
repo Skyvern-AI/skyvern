@@ -6,6 +6,7 @@ from enum import StrEnum
 from pydantic import BaseModel, Field, field_validator
 
 GMAIL_ORGANIZE_UNCERTAIN_ERROR_CODE = "gmail_organize_uncertain"
+GMAIL_TRIGGER_EMAIL_UNAVAILABLE_ERROR_CODE = "gmail_trigger_email_unavailable"
 
 
 def is_custody_gmail_organize_capability(token: str | None) -> bool:
@@ -45,6 +46,7 @@ class GmailHopRefusal(StrEnum):
     ember_test_run = "copilot_test_run"
     organize_unavailable = "organize_unavailable"
     organize_scope_required = "organize_scope_required"
+    trigger_email_unavailable = "trigger_email_unavailable"
 
 
 # Shared by the inbox and send blocks, which word the rest of their refusal differently.
@@ -90,6 +92,12 @@ class EmailOrganizeAction(StrEnum):
 ORGANIZE_ACTIONS_WITH_LABEL = frozenset({EmailOrganizeAction.LABEL, EmailOrganizeAction.MOVE})
 GMAIL_IMMUTABLE_LABELS = frozenset({"SENT", "DRAFT"})
 GMAIL_ORGANIZE_FORBIDDEN_TARGETS = GMAIL_IMMUTABLE_LABELS | {"SPAM", "TRASH"}
+ORGANIZE_MESSAGE_ID_REASON = (
+    "Label, archive, move and mark-read steps cannot take a message ID: a typed ID or one from run data could change "
+    "any email in the mailbox. To change the email that started the run, turn on Use the email that started this "
+    "agent (`trigger_email: true`)."
+)
+TRIGGER_EMAIL_NATIVE_ONLY_REASON = "trigger_email needs a Gmail account connected through Skyvern's own Google sign-in"
 ORGANIZE_NEEDS_CONNECTED_GMAIL_REASON = (
     "Labeling, archiving, moving or marking email read needs a Connected Gmail account. The Google account selected "
     "in this block can only read and send email. Select a Connected Gmail account in this block. Nothing was changed."

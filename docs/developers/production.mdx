@@ -236,7 +236,7 @@ A `retry_policy` placed beside `workflow_definition` instead of inside it return
 - `retry_run_webhook` returns `409` while a retry is pending.
 
 <Warning>
-Use `run_id`, `attempt`, and `retry_pending` together as your idempotency key. Every attempt shares one `run_id`, so keying on `run_id` alone drops the final attempt. A run canceled during its retry delay sends two payloads for the same attempt, first with `retry_pending: true`, then `false`.
+Use `run_id`, `attempt`, and `retry_pending` together as your idempotency key. Every attempt shares one `run_id`, so keying on `run_id` alone drops the final attempt. With `webhook_on_retry: every_attempt`, a run canceled during its retry delay sends two payloads for the same attempt, first with `retry_pending: true`, then `false`. With the default `final_only`, it sends one.
 </Warning>
 
 ## Error handling
@@ -306,7 +306,7 @@ if (run.status === "completed") {
 ```
 </CodeGroup>
 
-Each mapped error looks like `{"error_code": "login_failed", "reasoning": "...", "confidence_float": 0.95}`. In an agent, set `error_code_mapping` on a block instead. A Validation block with `complete_criterion`, `terminate_criterion`, and `error_code_mapping` works like an assertion: it stops the agent with your code as soon as the page shows the wrong state. See [blocks](/reference/blocks).
+Each mapped error looks like `{"error_code": "login_failed", "reasoning": "...", "confidence_float": 0.95}`. In an agent, set `error_code_mapping` on a block instead. An **AI Validation** block with `complete_criterion`, `terminate_criterion`, and `error_code_mapping` works like an assertion: it stops the agent with your code as soon as the page shows the wrong state. See [blocks](/reference/blocks).
 
 Skyvern also adds its own codes to `errors`. They need no mapping:
 
@@ -342,7 +342,7 @@ Some agent run requests can never start. The API answers `400` with a `detail` m
 
 ## Anti-bot and CAPTCHA
 
-Skyvern Cloud solves common CAPTCHAs during a run: reCAPTCHA, hCaptcha, Cloudflare Turnstile, FunCaptcha, MTCaptcha, and text CAPTCHAs. Solving is not guaranteed. Every browser also launches with automation flags removed, and its timezone follows the proxy location so the IP and the clock agree.
+Skyvern Cloud solves common CAPTCHAs during a run: reCAPTCHA, hCaptcha, Cloudflare Turnstile, FunCaptcha, MTCaptcha, and text CAPTCHAs. Solving is not guaranteed.
 
 When a site still blocks runs, work down this list:
 
@@ -413,9 +413,9 @@ A browser profile does not keep the proxy it was created with. To reach a site f
 
 - **Say when it's done.** End every goal with a completion rule, such as "COMPLETE when the confirmation number is shown," and a stop rule, such as "TERMINATE if the login is rejected." Name the submit step: agents sometimes stop after filling a form.
 - **Describe what's visible.** "The blue Submit button under the form" beats an element ID. The agent works from screenshots.
-- **Use the narrowest block.** An Action block does one thing. A Navigation block reaches one goal. A Task block keeps going until it thinks the whole goal is met, so it may click **Next** on every page.
+- **Use the narrowest block.** A **Browser Action** block does one thing. A **Browser Task** block keeps going until it thinks the whole goal is met, so it may click **Next** on every page.
 - **Spell out tricky inputs.** For autocomplete fields: "Type 'Toronto', pick the first matching suggestion, and move on." For dates: give the exact format.
-- **Assert at checkpoints.** Add a Validation block after login and before submitting. It reads the current page, not earlier block outputs. To compare extracted values, use a Code block or check `output` in your own code.
+- **Assert at checkpoints.** Add an **AI Validation** block after login and before submitting. It reads the current page, not earlier block outputs. To compare extracted values, use a Code block or check `output` in your own code.
 - **Make loops recoverable.** Set `continue_on_failure: true` on loops, and start each iteration with a step that returns to the list page. A While loop needs an exit condition that the page itself can show.
 - **Load lazy pages.** Set `max_screenshot_scrolls` so the agent scrolls before it reads the page.
 
@@ -475,7 +475,7 @@ blocks:
         next_block_label: purchase
       - is_default: true
         next_block_label: skip_target
-  - block_type: task
+  - block_type: navigation
     label: purchase
     url: "{{ target_url }}"
     navigation_goal: "Add the item to the cart and check out. COMPLETE when the order confirmation is shown."

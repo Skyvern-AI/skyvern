@@ -34,6 +34,7 @@ import { type AppNode } from "..";
 import { ParametersMultiSelect } from "../TaskNode/ParametersMultiSelect";
 import {
   emailInboxCredentialUpdate,
+  TRIGGER_EMAIL_ID,
   type EmailClient,
   type EmailInboxNode,
   type EmailInboxNodeData,
@@ -75,19 +76,63 @@ type EmailInboxFieldsProps = {
   update: (updates: Partial<EmailInboxNodeData>) => unknown;
 };
 
+function usesTriggerEmail(data: EmailInboxNodeData) {
+  if (data.emailClient !== "gmail" || data.credentialSource === "nango") {
+    return false;
+  }
+  return data.organizeAction
+    ? data.triggerEmail
+    : data.messageId === TRIGGER_EMAIL_ID;
+}
+
 function EmailInboxDataFields({
   blockId,
   data,
   update,
   showMessageId = true,
-}: EmailInboxFieldsProps & { showMessageId?: boolean }) {
+  showTriggerEmail = true,
+}: EmailInboxFieldsProps & {
+  showMessageId?: boolean;
+  showTriggerEmail?: boolean;
+}) {
   const isNango = data.credentialSource === "nango";
+  const triggerEmail = usesTriggerEmail(data);
   return (
     <div className="space-y-3">
+      {showTriggerEmail && data.emailClient === "gmail" && !isNango ? (
+        <div className="flex items-center justify-between gap-2">
+          <Label
+            htmlFor={`${blockId}-trigger-email`}
+            className="text-xs text-tertiary-foreground"
+          >
+            Use the email that started this agent
+          </Label>
+          <Switch
+            id={`${blockId}-trigger-email`}
+            checked={triggerEmail}
+            disabled={!data.editable}
+            onCheckedChange={(checked) =>
+              update({
+                ...(data.organizeAction
+                  ? { triggerEmail: checked }
+                  : { messageId: checked ? TRIGGER_EMAIL_ID : "" }),
+                ...(checked
+                  ? { sender: "", subject: "", newerThanDays: null }
+                  : {}),
+                // The folder field hides, and a hidden template there would still fail the save.
+                ...(checked &&
+                  data.organizeAction &&
+                  data.organizeAction !== "move" && { folder: "" }),
+              })
+            }
+          />
+        </div>
+      ) : null}
       {showMessageId &&
       data.emailClient === "gmail" &&
       !isNango &&
-      !data.organizeAction ? (
+      !data.organizeAction &&
+      !triggerEmail ? (
         <div className="space-y-2">
           <Label
             htmlFor={`${blockId}-message-id`}
@@ -111,21 +156,23 @@ function EmailInboxDataFields({
           </p>
         </div>
       ) : null}
-      <div className="space-y-2">
-        <FieldLabel
-          field="folder"
-          label="Folder"
-          fallback="Gmail label e.g. INBOX / Outlook folder e.g. inbox."
-        />
-        <WorkflowBlockInputTextarea
-          name="folder"
-          nodeId={blockId}
-          onChange={(next) => update({ folder: next })}
-          value={data.folder}
-          placeholder="INBOX"
-          className="nopan text-xs"
-        />
-      </div>
+      {triggerEmail && data.organizeAction !== "move" ? null : (
+        <div className="space-y-2">
+          <FieldLabel
+            field="folder"
+            label="Folder"
+            fallback="Gmail label e.g. INBOX / Outlook folder e.g. inbox."
+          />
+          <WorkflowBlockInputTextarea
+            name="folder"
+            nodeId={blockId}
+            onChange={(next) => update({ folder: next })}
+            value={data.folder}
+            placeholder="INBOX"
+            className="nopan text-xs"
+          />
+        </div>
+      )}
 
       <div className="space-y-2">
         <FieldLabel
@@ -152,61 +199,66 @@ function EmailInboxFilterFields({
   update,
   showReadOptions = true,
 }: EmailInboxFieldsProps & { showReadOptions?: boolean }) {
+  const searches = !usesTriggerEmail(data);
   return (
     <div className="space-y-3">
-      <div className="space-y-2">
-        <FieldLabel
-          field="sender"
-          label="Sender"
-          fallback="Only include emails from this sender."
-        />
-        <WorkflowBlockInputTextarea
-          name="sender"
-          nodeId={blockId}
-          onChange={(next) => update({ sender: next })}
-          value={data.sender}
-          placeholder="sender@example.com"
-          className="nopan text-xs"
-        />
-      </div>
+      {searches ? (
+        <>
+          <div className="space-y-2">
+            <FieldLabel
+              field="sender"
+              label="Sender"
+              fallback="Only include emails from this sender."
+            />
+            <WorkflowBlockInputTextarea
+              name="sender"
+              nodeId={blockId}
+              onChange={(next) => update({ sender: next })}
+              value={data.sender}
+              placeholder="sender@example.com"
+              className="nopan text-xs"
+            />
+          </div>
 
-      <div className="space-y-2">
-        <FieldLabel
-          field="subject"
-          label="Subject"
-          fallback="Only include emails matching this subject."
-        />
-        <WorkflowBlockInputTextarea
-          name="subject"
-          nodeId={blockId}
-          onChange={(next) => update({ subject: next })}
-          value={data.subject}
-          placeholder="Subject contains..."
-          className="nopan text-xs"
-        />
-      </div>
+          <div className="space-y-2">
+            <FieldLabel
+              field="subject"
+              label="Subject"
+              fallback="Only include emails matching this subject."
+            />
+            <WorkflowBlockInputTextarea
+              name="subject"
+              nodeId={blockId}
+              onChange={(next) => update({ subject: next })}
+              value={data.subject}
+              placeholder="Subject contains..."
+              className="nopan text-xs"
+            />
+          </div>
 
-      <div className="space-y-2">
-        <FieldLabel
-          field="newerThanDays"
-          label="Newer Than Days"
-          fallback="Only include emails newer than this many days."
-        />
-        <Input
-          type="number"
-          min={1}
-          value={data.newerThanDays ?? ""}
-          onChange={(event) =>
-            update({
-              newerThanDays: parseNullablePositiveInteger(
-                event.currentTarget.value,
-              ),
-            })
-          }
-          placeholder="Any age"
-          className="nopan text-xs"
-        />
-      </div>
+          <div className="space-y-2">
+            <FieldLabel
+              field="newerThanDays"
+              label="Newer Than Days"
+              fallback="Only include emails newer than this many days."
+            />
+            <Input
+              type="number"
+              min={1}
+              value={data.newerThanDays ?? ""}
+              onChange={(event) =>
+                update({
+                  newerThanDays: parseNullablePositiveInteger(
+                    event.currentTarget.value,
+                  ),
+                })
+              }
+              placeholder="Any age"
+              className="nopan text-xs"
+            />
+          </div>
+        </>
+      ) : null}
 
       <div className="space-y-2">
         <FieldLabel
@@ -292,7 +344,14 @@ function EmailInboxEditorBody({
   );
 
   // A message ID belongs to one mailbox, so it does not survive a client or connection change.
-  const clearMessageId = data.messageId ? { messageId: "" } : {};
+  const clearMessageId =
+    data.messageId && data.messageId !== TRIGGER_EMAIL_ID
+      ? { messageId: "" }
+      : {};
+  const leaveNativeGmail = {
+    ...(data.triggerEmail ? { triggerEmail: false } : {}),
+    ...(data.messageId ? { messageId: "" } : {}),
+  };
 
   const updateEmailClient = (emailClient: EmailClient) => {
     update({
@@ -300,7 +359,7 @@ function EmailInboxEditorBody({
       credentialId: "",
       credentialSource: "native",
       connectionId: "",
-      ...clearMessageId,
+      ...leaveNativeGmail,
     });
   };
 
@@ -368,7 +427,7 @@ function EmailInboxEditorBody({
                     credentialSource,
                     connectionId: id,
                     credentialId: "",
-                    ...clearMessageId,
+                    ...leaveNativeGmail,
                   });
                 }
               }}

@@ -555,13 +555,15 @@ def render_pdf_pages_as_images(
     timeout_seconds: float | None = None,
     memory_limit_bytes: int | None = None,
     max_result_bytes: int | None = None,
+    max_page_pixels: int | None = None,
 ) -> list[bytes]:
     """Render PDF pages as PNG images using pdfplumber.
 
     Returns a list of PNG byte buffers, one per page. Defaults to a bounded page
     cap; pass ``max_pages=None`` to deliberately render every page. Intended for
     vision-LLM fallback when text extraction returns nothing (e.g. scanned /
-    image-based PDFs).
+    image-based PDFs). A page over ``max_page_pixels`` at ``resolution`` is
+    rendered at the lower resolution that fits it.
     """
     identifier = file_identifier or file_path
     log_identifier = identifier.partition("?")[0]
@@ -575,6 +577,7 @@ def render_pdf_pages_as_images(
         max_pages,
         resolution,
         max_result_bytes,
+        max_page_pixels,
         result=_ResultLimit(max_result_bytes, _PAGE_IMAGES_MEMORY_FACTOR),
         log_identifier=log_identifier,
         started_at=time.monotonic(),

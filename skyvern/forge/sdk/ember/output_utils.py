@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import copy
 import itertools
 import json
 import re
@@ -55,11 +56,14 @@ from skyvern.forge.sdk.ember.build_test_outcome import (
     recorded_failure_observation,
     recovered_agent_step_child_ids,
 )
+from skyvern.forge.sdk.ember.build_test_outside_cancel import outside_cancel_from_result, outside_cancel_sentence
 from skyvern.forge.sdk.ember.composition_evidence import (
     INTERNAL_VALIDATION_FAILURE_PREFIX,
     fit_authoring_facts,
     model_visible_composition_evidence,
+    omit_select_options,
 )
+from skyvern.forge.sdk.ember.config import TOTAL_TIMEOUT_SECONDS
 from skyvern.forge.sdk.ember.context import (
     EMBER_RESPONSE_TYPES,
     PageObstruction,
@@ -952,10 +956,11 @@ def bound_output_value(value: JsonValue, value_complete: bool) -> tuple[JsonValu
 def _compact_packet_for_aggregate_limit(
     packet: BuildTestEvidencePacket,
     notices: list[str],
+    budget: int = _BUILD_TEST_PACKET_MAX_CHARS,
 ) -> BuildTestEvidencePacket:
     append_omission_notice(
         notices,
-        f"repeated packet facts shortened further to keep the packet under {_BUILD_TEST_PACKET_MAX_CHARS} characters.",
+        f"repeated packet facts shortened further to keep the packet under {budget} characters.",
     )
     outputs: list[BuildTestPacketRegisteredOutput] = []
     for output in _compacted(
@@ -1159,6 +1164,26 @@ def _fit_available_keys(block_output: JsonValue, label: str | None, notices: lis
     return fitted, keys_shortened or reason_shortened
 
 
+def _delivered_chars(value: JsonValue) -> int:
+    return len(json.dumps(value))
+
+
+def _escaped_chars(text: str) -> int:
+    return _delivered_chars(text) - 2
+
+
+def _cut_to_serialized_chars(text: str, limit: int) -> str:
+    """Longest prefix whose JSON form fits ``limit``; escaping makes one character cost up to 12."""
+    low, high = 0, len(text)
+    while low < high:
+        middle = (low + high + 1) // 2
+        if _escaped_chars(text[:middle]) <= limit:
+            low = middle
+        else:
+            high = middle - 1
+    return text[:low]
+
+
 def _shorten_download_text(packet: BuildTestEvidencePacket, notices: list[str], excess: int) -> BuildTestEvidencePacket:
     # Clipped from the last download backwards; each file keeps its page and character facts.
     over = excess + 200
@@ -1169,14 +1194,17 @@ def _shorten_download_text(packet: BuildTestEvidencePacket, notices: list[str], 
         text = downloads[index].text
         if not text:
             continue
-        kept = max(0, len(text) - over)
-        over -= len(text) - kept
-        downloads[index] = downloads[index].model_copy(update={"text": text[:kept] or None, "truncated": True})
+        escaped = _escaped_chars(text)
+        kept = _cut_to_serialized_chars(text, escaped - over)
+        over -= escaped - _escaped_chars(kept)
+        downloads[index] = downloads[index].model_copy(update={"text": kept or None, "truncated": True})
     append_omission_notice(notices, DOWNLOAD_TEXT_OVER_PACKET_LIMIT)
     return packet.model_copy(update={"downloads": downloads, "omission_notices": notices})
 
 
-def project_build_test_packet_for_llm(packet: BuildTestEvidencePacket) -> BuildTestEvidencePacket:
+def project_build_test_packet_for_llm(
+    packet: BuildTestEvidencePacket, *, budget: int = _BUILD_TEST_PACKET_MAX_CHARS
+) -> BuildTestEvidencePacket:
     """Return the one bounded model projection of a factual build-test packet."""
     notices = list(packet.omission_notices)
     workflow_yaml = packet.canonical_workflow_yaml
@@ -1527,26 +1555,26 @@ def project_build_test_packet_for_llm(packet: BuildTestEvidencePacket) -> BuildT
     )
     projected = projected.model_copy(update={"run": run, "screenshot": screenshot, "omission_notices": notices})
 
-    serialized = json.dumps(projected.model_dump(mode="json", exclude_none=True), ensure_ascii=False)
-    if len(serialized) > _BUILD_TEST_PACKET_MAX_CHARS:
+    def size(candidate: BuildTestEvidencePacket) -> int:
+        return _delivered_chars(candidate.model_dump(mode="json", exclude_none=True))
+
+    if size(projected) > budget:
         # Repeated per-block facts give way before the workflow readback the repair turn needs more.
         projected = _compact_block_fact_maps(projected, notices)
-        serialized = json.dumps(projected.model_dump(mode="json", exclude_none=True), ensure_ascii=False)
-    if len(serialized) > _BUILD_TEST_PACKET_MAX_CHARS:
+    if size(projected) > budget:
         projected = _compact_loop_inputs(projected, notices)
-        serialized = json.dumps(projected.model_dump(mode="json", exclude_none=True), ensure_ascii=False)
-    if len(serialized) > _BUILD_TEST_PACKET_MAX_CHARS and any(download.text for download in projected.downloads):
-        projected = _shorten_download_text(projected, notices, len(serialized) - _BUILD_TEST_PACKET_MAX_CHARS)
-        serialized = json.dumps(projected.model_dump(mode="json", exclude_none=True), ensure_ascii=False)
-    if len(serialized) > _BUILD_TEST_PACKET_MAX_CHARS and projected.canonical_workflow_yaml is not None:
-        excess = len(serialized) - _BUILD_TEST_PACKET_MAX_CHARS
-        retained_chars = max(0, len(projected.canonical_workflow_yaml) - excess - 200)
-        shortened_workflow = projected.canonical_workflow_yaml[:retained_chars]
-        if retained_chars >= 3:
+    if size(projected) > budget and any(download.text for download in projected.downloads):
+        projected = _shorten_download_text(projected, notices, size(projected) - budget)
+    if size(projected) > budget and projected.canonical_workflow_yaml is not None:
+        workflow_yaml = projected.canonical_workflow_yaml
+        shortened_workflow = _cut_to_serialized_chars(
+            workflow_yaml, _escaped_chars(workflow_yaml) - (size(projected) - budget) - 200
+        )
+        if len(shortened_workflow) >= 3:
             shortened_workflow = shortened_workflow[:-3] + "..."
         append_omission_notice(
             notices,
-            f"canonical_workflow_yaml shortened further to keep the packet under {_BUILD_TEST_PACKET_MAX_CHARS} characters.",
+            f"canonical_workflow_yaml shortened further to keep the packet under {budget} characters.",
         )
         projected = projected.model_copy(
             update={
@@ -1555,9 +1583,8 @@ def project_build_test_packet_for_llm(packet: BuildTestEvidencePacket) -> BuildT
                 "omission_notices": notices,
             }
         )
-    serialized = json.dumps(projected.model_dump(mode="json", exclude_none=True), ensure_ascii=False)
-    if len(serialized) > _BUILD_TEST_PACKET_MAX_CHARS:
-        projected = _compact_packet_for_aggregate_limit(projected, notices)
+    if size(projected) > budget:
+        projected = _compact_packet_for_aggregate_limit(projected, notices, budget)
     # Every consumer of this projection renders it to a model, so the packet leaves here already
     # safe. Redacting the parsed structure keeps the typed facts; the text redactor, run over
     # serialized JSON, can consume a delimiter and take the whole document with it (SKY-13986).
@@ -1739,23 +1766,92 @@ def _remove_registered_output_copies(data: dict[str, Any]) -> dict[str, Any]:
 _RECENT_TOOL_OUTPUT_CHAR_CAP = 50_000
 
 
-def _fit_post_run_page_evidence(result: dict[str, Any]) -> None:
-    data = result.get("data")
-    packet = data.get("post_run_page_evidence") if isinstance(data, dict) else None
-    if not isinstance(data, dict) or not isinstance(packet, dict):
-        return
-    if len(json.dumps(result)) <= _RECENT_TOOL_OUTPUT_CHAR_CAP:
-        return
+# The tool wrapper splices the turn clock in ahead of the result after this fit.
+_TOOL_RESULT_BOUND = _RECENT_TOOL_OUTPUT_CHAR_CAP - _delivered_chars({TURN_CLOCK_KEY: TOTAL_TIMEOUT_SECONDS})
+
+
+def _fits_tool_result_bound(result: dict[str, Any]) -> bool:
+    return _delivered_chars(result) <= _TOOL_RESULT_BOUND
+
+
+def _fit_page_evidence(result: dict[str, Any], evidence: dict[str, Any]) -> dict[str, Any]:
+    data = result["data"]
 
     def fits(candidate: dict[str, Any]) -> bool:
-        return len(json.dumps({**result, "data": {**data, "post_run_page_evidence": candidate}})) <= (
-            _RECENT_TOOL_OUTPUT_CHAR_CAP
-        )
+        return _fits_tool_result_bound({**result, "data": {**data, "post_run_page_evidence": candidate}})
 
-    data["post_run_page_evidence"] = fit_authoring_facts(packet, model_visible_composition_evidence(packet), fits)
+    bare = model_visible_composition_evidence(evidence)
+    chosen = fit_authoring_facts(evidence, bare, fits)
+    if fits(chosen):
+        return chosen
+    for variant in (chosen,) if chosen is bare else (chosen, bare):
+        # The variants share nested forms, so each gives up its options on its own copy.
+        shrunk = copy.deepcopy(variant)
+        omit_select_options(shrunk, fits)
+        if fits(shrunk):
+            return shrunk
+    return chosen
 
 
-def sanitize_tool_result_for_llm(tool_name: str, result: dict[str, Any]) -> dict[str, Any]:
+def _with_reprojected_packet(result: dict[str, Any], packet: BuildTestEvidencePacket) -> dict[str, Any] | None:
+    projected = result["data"].get(BUILD_TEST_PACKET_KEY)
+    if not isinstance(projected, dict):
+        return None
+    budget = _delivered_chars(projected)
+    overage = _delivered_chars(result) - _TOOL_RESULT_BOUND
+    # TOTP redaction can lengthen the re-projected packet, so a second pass takes that growth off the budget.
+    for _ in range(2):
+        budget -= overage
+        try:
+            reprojected = redact_totp_runtime_values(
+                project_build_test_packet_for_llm(packet, budget=budget).model_dump(mode="json", exclude_none=True)
+            )
+        except Exception:
+            LOG.exception("ember build test packet re-projection failed")
+            return None
+        result = {**result, "data": {**result["data"], BUILD_TEST_PACKET_KEY: reprojected}}
+        overage = _delivered_chars(result) - _TOOL_RESULT_BOUND
+        if overage <= 0:
+            return result
+    return None
+
+
+def _fit_tool_result(result: dict[str, Any], packet: BuildTestEvidencePacket | None) -> dict[str, Any]:
+    """Fit a run result's page evidence, then re-project the build-test packet any result carries (run and write
+    results alike) into the room left; that packet is kept only if the result then fits, else the 50,000 cut fires."""
+    data = result.get("data")
+    if not isinstance(data, dict) or _fits_tool_result_bound(result):
+        return result
+    evidence = data.get("post_run_page_evidence")
+    if isinstance(evidence, dict):
+        result = {**result, "data": {**data, "post_run_page_evidence": _fit_page_evidence(result, evidence)}}
+        if _fits_tool_result_bound(result):
+            return result
+        size_fact = {
+            "chars": _delivered_chars(evidence),
+            "reason": (
+                f"did not fit beside the rest of this run result under the {_RECENT_TOOL_OUTPUT_CHAR_CAP}-character "
+                "tool output limit."
+            ),
+        }
+        omitted = {
+            **result,
+            "data": {
+                ("post_run_page_evidence_omitted" if key == "post_run_page_evidence" else key): value
+                for key, value in {**result["data"], "post_run_page_evidence": size_fact}.items()
+            },
+        }
+        if _delivered_chars(omitted) < _delivered_chars(result):
+            result = omitted
+        if _fits_tool_result_bound(result):
+            return result
+    reprojected = _with_reprojected_packet(result, packet) if packet is not None else None
+    return reprojected if reprojected is not None else result
+
+
+def sanitize_tool_result_for_llm(
+    tool_name: str, result: dict[str, Any], *, fit_to_output_limit: bool = True
+) -> dict[str, Any]:
     """Strip large/binary fields from tool results before sending to the LLM."""
     sanitized = sanitize_generic_tool_result_for_llm(
         tool_name,
@@ -1777,6 +1873,7 @@ def sanitize_tool_result_for_llm(tool_name: str, result: dict[str, Any]) -> dict
         replacement_fields={"screenshot_base64": _BASE64_IMAGE_OMITTED_MESSAGE},
     )
 
+    typed_packet: BuildTestEvidencePacket | None = None
     data = sanitized.get("data")
     if isinstance(data, dict):
         data = dict(data)
@@ -1857,6 +1954,7 @@ def sanitize_tool_result_for_llm(tool_name: str, result: dict[str, Any]) -> dict
                     data.pop(BUILD_TEST_PACKET_KEY, None)
                     data["build_test_packet_omitted"] = "The internal packet projection failed."
                 else:
+                    typed_packet = packet
                     data = {
                         BUILD_TEST_PACKET_KEY: projected_packet,
                         **{key: value for key, value in data.items() if key != BUILD_TEST_PACKET_KEY},
@@ -1913,14 +2011,14 @@ def sanitize_tool_result_for_llm(tool_name: str, result: dict[str, Any]) -> dict
             else:
                 data.pop("block_fact_omission_notices", None)
             sanitized["data"] = data
-        _fit_post_run_page_evidence(sanitized)
     if tool_name in {"get_org_workflow", "skyvern_workflow_get"} and isinstance(sanitized.get("data"), dict):
         strip_private_workflow_settings(sanitized["data"])
         return {
             **redact_totp_runtime_values({key: value for key, value in sanitized.items() if key != "data"}),
             "data": sanitized["data"],
         }
-    return redact_totp_runtime_values(sanitized)
+    redacted = redact_totp_runtime_values(sanitized)
+    return _fit_tool_result(redacted, typed_packet) if fit_to_output_limit else redacted
 
 
 def iter_failure_reasons(result: dict[str, Any]) -> Iterator[str]:
@@ -2067,6 +2165,8 @@ def user_facing_success(
     # break, so it must not stream with failure affect.
     data = result.get("data")
     if isinstance(data, dict) and (data.get("control_signal") or {}).get("kind") == "watchdog_paused":
+        return True
+    if outside_cancel_from_result(result) is not None:
         return True
     return any(
         signal.blocker_kind in _NEUTRAL_REDIRECT_BLOCKER_KINDS and _blocker_signal_matches_result(signal, result)
@@ -2487,7 +2587,12 @@ def build_run_blocks_response(run_ok: bool, result_data: dict[str, Any]) -> dict
     """Wrap a run-blocks result, promoting the first failure reason to a top-level ``error``."""
     response: dict[str, Any] = {"ok": run_ok, "data": result_data}
     if not run_ok:
-        response["error"] = next(iter_failure_reasons(response), "Unknown error (no failure reason provided)")
+        outside_cancel = outside_cancel_from_result(response)
+        response["error"] = (
+            outside_cancel_sentence(outside_cancel)
+            if outside_cancel is not None
+            else next(iter_failure_reasons(response), "Unknown error (no failure reason provided)")
+        )
     return response
 
 
@@ -2605,6 +2710,8 @@ def format_tool_result_for_user(
         structured = _structured_failure_summary_for_user(result, blocker_signal=blocker_signal, blocked_tool=tool_name)
         if structured is not None:
             return structured
+        if (outside_cancel := outside_cancel_from_result(result)) is not None:
+            return _sanitize_failure_text(outside_cancel_sentence(outside_cancel, include_block_reasons=False), 200)
         return _translate_failure_for_user(_extract_failure_message(result))
     if tool_name in _USER_FACING_EMPTY_SUCCESS_TOOLS:
         return ""

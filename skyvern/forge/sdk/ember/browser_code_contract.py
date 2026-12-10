@@ -48,6 +48,9 @@ class BrowserCodeSessionUnavailableError(Exception):
         retry_after_seconds: float | None = None,
         stage: str | None = None,
         session_ended: bool = False,
+        waited_seconds: float | None = None,
+        lane_live_workers: int | None = None,
+        lane_backlog_count: int | None = None,
     ) -> None:
         super().__init__(message)
         self.error_code = error_code
@@ -56,8 +59,12 @@ class BrowserCodeSessionUnavailableError(Exception):
         # Which step refused: dispatch, session_open or cell_admission.
         self.stage = stage
         # Set when the session this refusal came from is over, so the caller drops it now rather than
-        # spending the retry it was just told to make on discovering that.
+        # spending its next call on discovering that.
         self.session_ended = session_ended
+        # Facts the refusing side observed; None when unknown.
+        self.waited_seconds = waited_seconds
+        self.lane_live_workers = lane_live_workers
+        self.lane_backlog_count = lane_backlog_count
 
 
 @dataclass(frozen=True)

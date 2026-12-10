@@ -50,6 +50,7 @@ import { useWorkflowRunsQuery } from "./hooks/useWorkflowRunsQuery";
 import { useTagKeysQuery } from "./hooks/useTagKeysQuery";
 import { useTagValuesQuery } from "./hooks/useTagValuesQuery";
 import { useWorkflowTagsBatchQuery } from "./hooks/useWorkflowTagsBatchQuery";
+import { TagChip } from "./components/tagging/TagChip";
 import { TagChipList } from "./components/tagging/TagChipList";
 import { TagFilterControl } from "./components/tagging/TagFilterControl";
 import { useRunTagFilterParam } from "./hooks/useRunTagFilterParam";
@@ -110,9 +111,19 @@ function WorkflowPage() {
   // Snapped once on mount so the window stays stable across unrelated
   // searchParams changes (page flips, search) instead of re-sampling `now`.
   const runWindowNow = useRef(new Date());
+  const runIdsParam = searchParams.get("run_ids");
+  const affectedRunIds = useMemo(
+    () => runIdsParam?.split(",").filter(Boolean) ?? [],
+    [runIdsParam],
+  );
+  const filteringByRunIds = affectedRunIds.length > 0;
+  // A run-ID filter lists exactly those runs, so no period window may hide any of them.
   const runWindow = useMemo(
-    () => resolveRunWindow(searchParams, runWindowNow.current),
-    [searchParams],
+    () =>
+      filteringByRunIds
+        ? {}
+        : resolveRunWindow(searchParams, runWindowNow.current),
+    [searchParams, filteringByRunIds],
   );
   const page = searchParams.get("page") ? Number(searchParams.get("page")) : 1;
   const statusFilters = useMemo(
@@ -181,6 +192,7 @@ function WorkflowPage() {
       createdAtEnd: runWindow.createdAtEnd,
       tags: urlTags || undefined,
       includeEmberRuns: true,
+      runIds: filteringByRunIds ? affectedRunIds : undefined,
       enabled: !holdForTaggingFlag,
       refetchOnMount: "always",
     });
@@ -255,6 +267,7 @@ function WorkflowPage() {
       tagsParam,
       runWindow.createdAtStart,
       runWindow.createdAtEnd,
+      runIdsParam,
       workflowPermanentId,
       taggingEnabled,
     ]),
@@ -361,7 +374,7 @@ function WorkflowPage() {
             )}
           </div>
         </div>
-        {WorkflowAnalyticsPanel ? (
+        {WorkflowAnalyticsPanel && !filteringByRunIds ? (
           <WorkflowAnalyticsPanel
             workflowPermanentId={workflowPermanentId}
             workflow={analyticsWorkflow}
@@ -378,6 +391,7 @@ function WorkflowPage() {
         workflowRuns?.length === 0 &&
         statusFilters.length === 0 &&
         tagTerms.length === 0 &&
+        !filteringByRunIds &&
         !debouncedSearch &&
         isNewUser &&
         onboardingState?.first_run_at === null &&
@@ -434,9 +448,21 @@ function WorkflowPage() {
                     colors={tagColors}
                   />
                 ) : null}
+                {filteringByRunIds ? (
+                  <TagChip
+                    tagKey={null}
+                    value={`Affected runs (${affectedRunIds.length})`}
+                    onRemove={() => {
+                      const params = new URLSearchParams(searchParams);
+                      params.delete("run_ids");
+                      params.set("page", "1");
+                      setSearchParams(params, { replace: true });
+                    }}
+                  />
+                ) : null}
               </div>
               <div className="flex flex-wrap items-center gap-2">
-                {WorkflowRunsFilterControls ? (
+                {WorkflowRunsFilterControls && !filteringByRunIds ? (
                   <WorkflowRunsFilterControls />
                 ) : null}
                 <StatusFilterDropdown

@@ -19,13 +19,13 @@ from skyvern.forge.sdk.ember.config import (
     BlockAuthoringPolicy,
     authoring_capability_from_policy,
 )
+from skyvern.forge.sdk.ember.run_edges import normalized_block_type, run_successors
 from skyvern.forge.sdk.ember.runtime import AgentContext
 from skyvern.forge.sdk.ember.tracing_setup import ember_span
 from skyvern.forge.sdk.ember.workflow_yaml import dump_workflow_yaml
 from skyvern.forge.sdk.integrations.connected_accounts import as_run_block
 from skyvern.forge.sdk.schemas.credentials import CredentialType, TotpType
 from skyvern.forge.sdk.workflow.code_block_security import DENIED_PAGE_MEMBERS
-from skyvern.forge.sdk.workflow.models.block import resolve_conditional_merge_edges
 from skyvern.schemas.runs import RunEngine
 from skyvern.utils.strings import join_phrases
 from skyvern.utils.yaml_loader import safe_load_no_dates
@@ -1104,35 +1104,14 @@ def _agent_step_neighbours(blocks: list[Any], *, in_loop: bool = False) -> dict[
     run's edges (next_block_label, the sequential default, conditional branches and merge points) within the
     list that holds it."""
     listed = [block for block in blocks if isinstance(block, Mapping) and isinstance(block.get("label"), str)]
-    by_label: dict[str, Any] = {block["label"]: block for block in listed}
-    types: dict[str, str] = {}
-    for label, block in by_label.items():
-        raw_type = block.get("block_type")
-        types[label] = normalize_ember_block_type_alias(raw_type.strip().lower()) if isinstance(raw_type, str) else ""
-    default_next: dict[str, str | None] = {
-        label: target if isinstance(target := block.get("next_block_label"), str) else None
-        for label, block in by_label.items()
+    types = {block["label"]: normalized_block_type(block) for block in listed}
+    successors = {
+        label: {target for target in targets if target is not None}
+        for label, targets in run_successors(listed, in_loop=in_loop)[0].items()
     }
-    if "conditional" not in types.values():
-        for current, following in zip(listed, listed[1:]):
-            default_next[current["label"]] = default_next[current["label"]] or following["label"]
-    resolve_conditional_merge_edges(listed, by_label, default_next)
-
-    successors: dict[str, set[str]] = {}
-    for label, block in by_label.items():
-        targets = (
-            [
-                branch.get("next_block_label") or (None if in_loop else default_next[label])
-                for branch in block.get("branch_conditions") or []
-                if isinstance(branch, Mapping)
-            ]
-            if types[label] == "conditional"
-            else [default_next[label]]
-        )
-        successors[label] = {target for target in targets if target in by_label}
 
     neighbours: dict[str, dict[str, list[str]]] = {}
-    for label in by_label:
+    for label in types:
         if types[label] == "agent_step":
             neighbours[label] = {
                 "before": sorted({types[source] for source, targets in successors.items() if label in targets}),
