@@ -71,6 +71,8 @@ if TYPE_CHECKING:
 
 LOG = structlog.get_logger()
 
+REQUEST_ARTIFACT_CHECK_SECONDS = 2
+
 MAX_TOKENS = 16000
 MAX_WAIT_SECONDS = 30
 MAX_TYPED_CHARACTERS = 500
@@ -673,6 +675,11 @@ class StepRecords:
         self.llm_caller: LLMCaller | None = None
         self.step_open = True
         self.request: RequestSize | None = None
+        # Request artifacts link only to one whose upload is confirmed (ADR 0012): uploads are fire-and-forget and
+        # swallow failures, so a lost link would drop its messages from every later rebuilt request.
+        self.request_artifact_id: str | None = None
+        self.stored_messages = 0
+        self.pending_request: tuple[str, int] | None = None
 
     def redact(self, text: str) -> str:
         return redact_for_run(self.task, text)
@@ -700,14 +707,48 @@ class StepRecords:
                 last_llm_model=message.model,
             )
             self.step.last_llm_model = message.model
-        with contained_effect("computer use agent model records", task_id=self.task.task_id):
-            for artifact_type, data in (
-                (ArtifactType.LLM_REQUEST, json.dumps(without_image_data(request), default=str)),
-                (ArtifactType.LLM_RESPONSE, message.model_dump_json()),
-            ):
-                await app.ARTIFACT_MANAGER.create_artifact(
-                    step=self.step, artifact_type=artifact_type, data=self.redact(data).encode()
-                )
+        with contained_effect("computer use agent request artifact check", task_id=self.task.task_id):
+            await self.confirm_pending_request()
+        with contained_effect("computer use agent model request", task_id=self.task.task_id):
+            messages = request["messages"]
+            stored = {
+                **{key: value for key, value in request.items() if key != "messages"},
+                "previous_artifact_id": self.request_artifact_id,
+                "new_messages": messages[self.stored_messages :],
+            }
+            artifact_id = await app.ARTIFACT_MANAGER.create_artifact(
+                step=self.step,
+                artifact_type=ArtifactType.LLM_REQUEST,
+                data=self.redact(json.dumps(without_image_data(stored), default=str)).encode(),
+            )
+            self.pending_request = (artifact_id, len(messages))
+        with contained_effect("computer use agent model reply", task_id=self.task.task_id):
+            await app.ARTIFACT_MANAGER.create_artifact(
+                step=self.step,
+                artifact_type=ArtifactType.LLM_RESPONSE,
+                data=self.redact(message.model_dump_json()).encode(),
+            )
+
+    async def confirm_pending_request(self) -> None:
+        if self.pending_request is None:
+            return
+        artifact_id, message_count = self.pending_request
+        self.pending_request = None
+        artifact = await app.DATABASE.artifacts.get_artifact_by_id(artifact_id, self.task.organization_id)
+        # Unconfirmed is always safe: the next artifact then carries these messages too. An upload still in flight,
+        # a denied HEAD (S3 file_exists returns False on any error) and a slow one all land there.
+        try:
+            confirmed = artifact is not None and await asyncio.wait_for(
+                app.STORAGE.file_exists(artifact.uri), timeout=REQUEST_ARTIFACT_CHECK_SECONDS
+            )
+        except TimeoutError:
+            confirmed = False
+        if confirmed:
+            self.request_artifact_id, self.stored_messages = artifact_id, message_count
+        else:
+            LOG.debug(
+                "Computer use agent request artifact unconfirmed", artifact_id=artifact_id, task_id=self.task.task_id
+            )
 
     async def close_turn(self, calls: list[ToolCall]) -> None:
         rows: list[tuple[Action, list[ActionResult]]] = []
