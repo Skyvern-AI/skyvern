@@ -11,8 +11,9 @@ from fastapi.exceptions import RequestValidationError
 from skyvern.forge import app
 from skyvern.forge.agent_functions import record_request_audit_event
 from skyvern.forge.sdk.core.permissions.schedule_limit_checker import ScheduleLimitCheckerFactory
-from skyvern.forge.sdk.db._sentinels import _UNSET
+from skyvern.forge.sdk.db._sentinels import _UNSET, _Unset
 from skyvern.forge.sdk.db.agent_db import ScheduleLimitExceededError
+from skyvern.forge.sdk.db.repositories.schedules import ScheduleDesktopTargetChanged
 from skyvern.forge.sdk.routes.pagination import MAX_PAGE
 from skyvern.forge.sdk.routes.routers import base_router, legacy_base_router
 from skyvern.forge.sdk.schemas.organizations import Organization
@@ -164,6 +165,13 @@ def _resolve_run_at(body: WorkflowScheduleUpsertRequest, existing: WorkflowSched
     return _require_future(body.run_at, "run_at")
 
 
+def _desktop_target_changed(workflow_schedule_id: str) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail=f"Schedule {workflow_schedule_id} changed its desktop machine during this request; read it and retry",
+    )
+
+
 def _one_time_conflict(workflow_schedule_id: str) -> HTTPException:
     return HTTPException(
         status_code=status.HTTP_409_CONFLICT,
@@ -179,7 +187,7 @@ async def _set_schedule_enabled(
 ) -> WorkflowScheduleResponse:
     # Guard lives on both enable/disable route signatures via Depends, so no
     # direct call here — the dependency has already run by the time we arrive.
-    await _ensure_workflow_exists(workflow_permanent_id, organization.organization_id)
+    workflow = await _ensure_workflow_exists(workflow_permanent_id, organization.organization_id)
     existing = await _get_schedule_or_404(
         workflow_schedule_id,
         organization.organization_id,
@@ -193,6 +201,12 @@ async def _set_schedule_enabled(
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="A one-time schedule cannot be paused or resumed; cancel it, or update run_at to move it",
+        )
+    if enabled and existing.desktop_machine_id is not None:
+        await app.AGENT_FUNCTION.authorize_desktop_targeted_schedule(
+            organization_id=organization.organization_id,
+            desktop_machine_id=existing.desktop_machine_id,
+            workflow=workflow,
         )
 
     backend_schedule_id = existing.backend_schedule_id or app.AGENT_FUNCTION.build_workflow_schedule_id(
@@ -210,11 +224,15 @@ async def _set_schedule_enabled(
         )
     previous_enabled = existing.enabled
 
-    schedule = await app.DATABASE.schedules.update_workflow_schedule_enabled(
-        workflow_schedule_id=workflow_schedule_id,
-        organization_id=organization.organization_id,
-        enabled=enabled,
-    )
+    try:
+        schedule = await app.DATABASE.schedules.update_workflow_schedule_enabled(
+            workflow_schedule_id=workflow_schedule_id,
+            organization_id=organization.organization_id,
+            enabled=enabled,
+            expected_desktop_machine_id=existing.desktop_machine_id if enabled else _UNSET,
+        )
+    except ScheduleDesktopTargetChanged:
+        raise _desktop_target_changed(workflow_schedule_id) from None
     if not schedule:
         raise HTTPException(
             status_code=404,
@@ -316,6 +334,29 @@ async def list_organization_schedules(
     )
 
 
+async def _record_schedule_target_change(
+    organization_id: str, schedule: WorkflowSchedule, previous_machine_id: str | None
+) -> None:
+    if previous_machine_id is not None and schedule.desktop_machine_id is not None:
+        await record_request_audit_event(
+            organization_id,
+            "desktop_machine.workflow_schedule.untarget",
+            "desktop_machine",
+            previous_machine_id,
+            related_resource_ids=(schedule.workflow_schedule_id, schedule.workflow_permanent_id),
+        )
+    machine_id = schedule.desktop_machine_id or previous_machine_id
+    await record_request_audit_event(
+        organization_id,
+        "desktop_machine.workflow_schedule.target"
+        if schedule.desktop_machine_id
+        else "desktop_machine.workflow_schedule.untarget",
+        "desktop_machine",
+        machine_id,
+        related_resource_ids=(schedule.workflow_schedule_id, schedule.workflow_permanent_id),
+    )
+
+
 @legacy_base_router.post("/workflows/{workflow_permanent_id}/schedules", include_in_schema=False)
 @base_router.post(
     "/workflows/{workflow_permanent_id}/schedules",
@@ -346,6 +387,12 @@ async def create_workflow_schedule(
     )
     stored_parameters = _strip_none_parameters(body.parameters)
     enabled = body.enabled if body.enabled is not None else True
+    if body.desktop_machine_id is not None:
+        await app.AGENT_FUNCTION.authorize_desktop_targeted_schedule(
+            organization_id=organization.organization_id,
+            desktop_machine_id=body.desktop_machine_id,
+            workflow=workflow,
+        )
 
     max_schedules = await ScheduleLimitCheckerFactory.get_instance().get_schedule_limit(
         organization,
@@ -365,6 +412,7 @@ async def create_workflow_schedule(
             interval_seconds=body.interval_seconds,
             first_fire_at=first_fire_at,
             run_at=run_at,
+            desktop_machine_id=body.desktop_machine_id,
         )
     except ScheduleLimitExceededError as e:
         LOG.info(
@@ -464,6 +512,8 @@ async def create_workflow_schedule(
         schedule.workflow_schedule_id,
         related_resource_ids=(workflow.workflow_permanent_id,),
     )
+    if schedule.desktop_machine_id is not None:
+        await _record_schedule_target_change(organization.organization_id, schedule, None)
     LOG.info(
         "Workflow schedule created",
         organization_id=organization.organization_id,
@@ -578,6 +628,17 @@ async def update_workflow_schedule(
         request_data=body.parameters,
     )
     stored_parameters = _strip_none_parameters(body.parameters)
+    desktop_machine_id: str | None | _Unset = _UNSET
+    if "desktop_machine_id" in body.model_fields_set:
+        desktop_machine_id = body.desktop_machine_id
+    # Any edit that leaves a schedule targeted needs the grant; only clearing the target is open to every editor.
+    resulting_machine_id = existing.desktop_machine_id if isinstance(desktop_machine_id, _Unset) else desktop_machine_id
+    if resulting_machine_id is not None:
+        await app.AGENT_FUNCTION.authorize_desktop_targeted_schedule(
+            organization_id=organization.organization_id,
+            desktop_machine_id=resulting_machine_id,
+            workflow=workflow,
+        )
 
     # Prefer the id already persisted on the row; only re-derive when it's missing.
     # The `or` short-circuits, so a non-empty existing id is never overwritten.
@@ -616,20 +677,26 @@ async def update_workflow_schedule(
     enabled_explicit = "enabled" in body.model_fields_set and body.enabled is not None
     enabled_for_write = body.enabled if enabled_explicit and body.enabled is not None else _UNSET
 
-    schedule = await app.DATABASE.schedules.update_workflow_schedule(
-        workflow_schedule_id=workflow_schedule_id,
-        organization_id=organization.organization_id,
-        cron_expression=body.cron_expression,
-        timezone=body.timezone,
-        enabled=enabled_for_write,
-        parameters=stored_parameters,
-        backend_schedule_id=backend_schedule_id,
-        name=body.name,
-        description=body.description,
-        interval_seconds=body.interval_seconds,
-        first_fire_at=first_fire_at,
-        run_at=run_at,
-    )
+    try:
+        schedule = await app.DATABASE.schedules.update_workflow_schedule(
+            workflow_schedule_id=workflow_schedule_id,
+            organization_id=organization.organization_id,
+            cron_expression=body.cron_expression,
+            timezone=body.timezone,
+            enabled=enabled_for_write,
+            parameters=stored_parameters,
+            backend_schedule_id=backend_schedule_id,
+            name=body.name,
+            description=body.description,
+            interval_seconds=body.interval_seconds,
+            first_fire_at=first_fire_at,
+            run_at=run_at,
+            desktop_machine_id=desktop_machine_id,
+            # The grant above was checked against this target; refuse the write if another request changed it since.
+            expected_desktop_machine_id=existing.desktop_machine_id,
+        )
+    except ScheduleDesktopTargetChanged:
+        raise _desktop_target_changed(workflow_schedule_id) from None
     if not schedule:
         if existing.is_one_time:
             raise _one_time_conflict(workflow_schedule_id)
@@ -680,6 +747,7 @@ async def update_workflow_schedule(
                 interval_seconds=old_interval_seconds,
                 first_fire_at=old_first_fire_at,
                 run_at=old_run_at,
+                desktop_machine_id=existing.desktop_machine_id,
                 only_if_unchanged_from=schedule,
             )
             if rolled_back is None:
@@ -710,6 +778,8 @@ async def update_workflow_schedule(
             changed_fields=changed_fields,
             related_resource_ids=(workflow_permanent_id,),
         )
+    if schedule.desktop_machine_id != existing.desktop_machine_id:
+        await _record_schedule_target_change(organization.organization_id, schedule, existing.desktop_machine_id)
     LOG.info(
         "Workflow schedule updated",
         organization_id=organization.organization_id,
