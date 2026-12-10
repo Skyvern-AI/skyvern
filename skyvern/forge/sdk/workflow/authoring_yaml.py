@@ -24,11 +24,7 @@ def strip_runtime_block_fields(block: dict[str, Any]) -> dict[str, Any]:
     parameters = cleaned.pop("parameters", None)
     if isinstance(parameters, list) and "parameter_keys" not in cleaned:
         parameter_keys = [
-            parameter.get("key")
-            for parameter in parameters
-            if isinstance(parameter, dict)
-            and parameter.get("key")
-            and parameter.get("parameter_type") != ParameterType.OUTPUT.value
+            parameter.get("key") for parameter in parameters if isinstance(parameter, dict) and parameter.get("key")
         ]
         if parameter_keys:
             cleaned["parameter_keys"] = parameter_keys

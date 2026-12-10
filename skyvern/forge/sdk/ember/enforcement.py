@@ -148,6 +148,7 @@ from skyvern.forge.sdk.ember.turn_halt import (
     stash_turn_halt_from_blocker_signal,
 )
 from skyvern.forge.sdk.ember.unrecoverable_tool_error import (
+    BROWSER_DOWNLOADS_KEY,
     PAGE_CRASHES_KEY,
     PAGE_FACT_KEYS,
     PAGE_REQUEST_FAILURES_KEY,
@@ -972,6 +973,8 @@ def _summarize_tool_output(output: str) -> str:
         page_facts = parsed.get(page_fact_key)
         if isinstance(page_facts, list) and page_facts:
             synopsis[page_fact_key] = page_facts
+    if isinstance(parsed.get(BROWSER_DOWNLOADS_KEY), dict) and parsed[BROWSER_DOWNLOADS_KEY]:
+        synopsis[BROWSER_DOWNLOADS_KEY] = parsed[BROWSER_DOWNLOADS_KEY]
 
     data = parsed.get("data")
     # Session continuation can compact the same output again. Re-bound the

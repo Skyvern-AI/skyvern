@@ -16,7 +16,7 @@ from skyvern.forge.sdk.integrations.catalog import (
     released_integrations,
 )
 from skyvern.forge.sdk.integrations.connected_accounts import settable_connected_account_fields
-from skyvern.forge.sdk.workflow.code_block_safety import SANDBOX_IMPORTABLE_MODULES
+from skyvern.forge.sdk.workflow.code_block_safety import SANDBOX_IMPORTABLE_MODULES, module_shims
 from skyvern.schemas.agent_step_tool_names import (
     AGENT_STEP_TOOL_NAMES,
     ALWAYS_OFFERED_TOOLS,
@@ -87,8 +87,12 @@ _CODE_DESCRIPTION = (
     "`await publish_file(filename, data=<bytes> | text=<str> | folder={path: bytes or text})` saves a new run file "
     "(folder= makes a ZIP) and returns its name and size. Imports: "
     + ", ".join(sorted(SANDBOX_IMPORTABLE_MODULES))
-    + "; any other import stops the code before it runs. `open()` cannot reach this run's downloaded files. The "
-    "code's local variables are the output."
+    + "; any other import stops the code before it runs. None is the whole module; they have only "
+    + _listed(
+        tuple(f"{name}.{member}" for name, shim in sorted(module_shims().items()) for member in sorted(vars(shim)))
+    )
+    + ". There is no datetime.time; datetime.datetime(2026, 1, 2, 7, 0).time() works. `open()` cannot reach this "
+    "run's downloaded files. The code's local variables are the output."
 )
 # The element attributes the page scrape's outline keeps and drops (RESERVED_ATTRIBUTES in the scraper).
 PAGE_OUTLINE_KEPT_ATTRIBUTES = ("href", "src", "alt", "title", "aria-label", "name", "type", "value", "placeholder")

@@ -57,6 +57,11 @@ from skyvern.forge.sdk.ember.blocker_signal import (
     EmberToolBlockerSignal,
     stash_blocker_signal,
 )
+from skyvern.forge.sdk.ember.browser_downloads import (
+    ReportedBrowserDownloads,
+    restore_browser_downloads,
+    take_browser_downloads,
+)
 from skyvern.forge.sdk.ember.build_test_connect_failure import BuildTestConnectFailure
 from skyvern.forge.sdk.ember.context import USER_FACING_REASON_PARAM
 from skyvern.forge.sdk.ember.enforcement import requested_output_paths_for_derivation
@@ -105,12 +110,17 @@ from skyvern.forge.sdk.ember.secret_scrub import (
     scrub_secrets_from_text,
 )
 from skyvern.forge.sdk.ember.turn_origin import TurnOrigin
-from skyvern.forge.sdk.ember.unrecoverable_tool_error import PAGE_CRASHES_KEY, PAGE_REQUEST_FAILURES_KEY
+from skyvern.forge.sdk.ember.unrecoverable_tool_error import (
+    BROWSER_DOWNLOADS_KEY,
+    PAGE_CRASHES_KEY,
+    PAGE_REQUEST_FAILURES_KEY,
+)
 from skyvern.forge.sdk.workflow.models.block import parameter_strings
 from skyvern.utils.contained_effects import contained_effect
 from skyvern.utils.secret_scrub import encoded_secret_variants
 from skyvern.webeye.browser_retirement import BrowserRetirementReason
 from skyvern.webeye.browser_state import BrowserState, PageCrashRecord
+from skyvern.webeye.cdp_download_interceptor import DownloadTally
 
 if TYPE_CHECKING:
     from skyvern.forge.sdk.ember.context import EmberContext
@@ -383,6 +393,7 @@ _REPORTED_PAGE_CRASHES: weakref.WeakKeyDictionary[PageCrashRecord, set[bool]] = 
 class HeldPageFacts:
     taken_request_failures: list[tuple[RequestFailureLog, Page, list[RequestFailure]]] = field(default_factory=list)
     taken_page_crashes: list[tuple[PageCrashRecord, bool]] = field(default_factory=list)
+    taken_browser_downloads: list[tuple[BrowserContext, DownloadTally | None]] = field(default_factory=list)
 
     def take(self, ctx: AgentContext, page: Page | None) -> list[ReportedRequestFailure]:
         session_id = effective_browser_session_id(ctx)
@@ -409,6 +420,16 @@ class HeldPageFacts:
         secret_markers = _secret_url_markers(ctx)
         return [_reported_page_crash(ctx, record, secret_markers) for record in taken]
 
+    def take_browser_downloads(self, ctx: AgentContext) -> ReportedBrowserDownloads | None:
+        session_id = effective_browser_session_id(ctx)
+        browser_context = ctx.browser_contexts_by_browser_session.get(session_id) if session_id else None
+        taken = take_browser_downloads(browser_context) if browser_context is not None else None
+        if browser_context is None or taken is None:
+            return None
+        reported, before = taken
+        self.taken_browser_downloads.append((browser_context, before))
+        return reported
+
     def restore_request_failures(self) -> None:
         for log, page, taken in reversed(self.taken_request_failures):
             # A closed tab's id() can be reused by a later page, which would inherit these entries.
@@ -421,13 +442,20 @@ class HeldPageFacts:
             _REPORTED_PAGE_CRASHES.get(record, set()).discard(reopened)
         self.taken_page_crashes.clear()
 
+    def restore_browser_downloads(self) -> None:
+        for browser_context, before in reversed(self.taken_browser_downloads):
+            restore_browser_downloads(browser_context, before)
+        self.taken_browser_downloads.clear()
+
     def restore(self) -> None:
         self.restore_request_failures()
         self.restore_page_crashes()
+        self.restore_browser_downloads()
 
     def release(self) -> None:
         self.taken_request_failures.clear()
         self.taken_page_crashes.clear()
+        self.taken_browser_downloads.clear()
 
 
 # Set while a model-facing post-hook runs, so a hook that stamps its own page_state drains into the call's hold.
@@ -446,12 +474,12 @@ def stamp_page_facts(
     page: Page | None,
 ) -> dict[str, Any]:
     """``result`` led by ``page_state``, the failed requests of the tab it was read from, and the browser's
-    unreported crashes, taken into ``held``. A call with no ``held`` drains nothing; a page_state read from no tab
-    drains only the crashes."""
+    unreported crashes and downloads, taken into ``held``. A call with no ``held`` drains nothing; a page_state
+    read from no tab drains only the crashes and downloads."""
     stamped: dict[str, Any] = {"page_state": page_state, **result}
     if held is None:
         return stamped
-    facts: dict[str, list[dict[str, str]] | list[ReportedPageCrash]] = {}
+    facts: dict[str, list[dict[str, str]] | list[ReportedPageCrash] | ReportedBrowserDownloads] = {}
     if failures := held.take(ctx, page):
         reported = scrub_model_facing_tool_result(ctx, {PAGE_REQUEST_FAILURES_KEY: failures}).get(
             PAGE_REQUEST_FAILURES_KEY
@@ -470,29 +498,43 @@ def stamp_page_facts(
             facts[PAGE_CRASHES_KEY] = [_refit_scrubbed_crash(entry) for entry in reported]
         else:
             held.restore_page_crashes()
+    if downloads := held.take_browser_downloads(ctx):
+        facts[BROWSER_DOWNLOADS_KEY] = downloads
     if not facts:
         return stamped
     with_facts = {"page_state": page_state, **facts, **result}
-    # Page facts never push a result past the recent-output cap, where its tail would be cut off. A crash that
-    # fits without the request failures is kept.
-    if _json_chars(with_facts) <= _RECENT_TOOL_OUTPUT_CHAR_CAP or _json_chars(stamped) > _RECENT_TOOL_OUTPUT_CHAR_CAP:
-        return with_facts
-    held.restore_request_failures()
-    if kept_crashes := facts.get(PAGE_CRASHES_KEY):
-        with_crashes = {"page_state": page_state, PAGE_CRASHES_KEY: kept_crashes, **result}
-        if _json_chars(with_crashes) <= _RECENT_TOOL_OUTPUT_CHAR_CAP:
-            return with_crashes
-    held.restore_page_crashes()
-    return stamped
+    # Page facts never push a result past the recent-output cap, where its tail would be cut off. They go back one
+    # kind at a time, crashes last, so a crash that fits without the others is kept.
+    if _json_chars(stamped) <= _RECENT_TOOL_OUTPUT_CHAR_CAP:
+        for key, restore in (
+            (PAGE_REQUEST_FAILURES_KEY, held.restore_request_failures),
+            (BROWSER_DOWNLOADS_KEY, held.restore_browser_downloads),
+            (PAGE_CRASHES_KEY, held.restore_page_crashes),
+        ):
+            if _json_chars(with_facts) <= _RECENT_TOOL_OUTPUT_CHAR_CAP:
+                break
+            if facts.pop(key, None) is not None:
+                restore()
+                with_facts = {"page_state": page_state, **facts, **result}
+    if downloads and BROWSER_DOWNLOADS_KEY in facts:
+        LOG.info(
+            "ember_browser_downloads_reported",
+            browser_session_id=effective_browser_session_id(ctx),
+            saved=downloads["saved"],
+            not_saved=downloads.get("not_saved", {}),
+            in_progress=downloads["in_progress"],
+            **_ember_log_fields(cast("EmberContext", ctx)),
+        )
+    return with_facts
 
 
 def _scrub_stamped_tool_result(
     ctx: AgentContext, held: HeldPageFacts, result: Any, *, tool_name: str
 ) -> dict[str, Any]:
-    # Page facts must not be what withholds a result that passes without them, so they go back instead. Request
-    # failures go first, so a crash that fits without them is kept.
+    # Page facts must not be what withholds a result that passes without them, so they go back instead. Crashes
+    # go last, so a crash that fits without the others is kept.
     if isinstance(result, dict):
-        for key in (PAGE_REQUEST_FAILURES_KEY, PAGE_CRASHES_KEY):
+        for key in (PAGE_REQUEST_FAILURES_KEY, BROWSER_DOWNLOADS_KEY, PAGE_CRASHES_KEY):
             if (
                 key in result
                 and _scrub_model_facing_tool_result(ctx, result, tool_name=tool_name, carry_inline=False)
@@ -504,6 +546,8 @@ def _scrub_stamped_tool_result(
         held.restore_request_failures()
     if PAGE_CRASHES_KEY not in scrubbed:
         held.restore_page_crashes()
+    if BROWSER_DOWNLOADS_KEY not in scrubbed:
+        held.restore_browser_downloads()
     return scrubbed
 
 

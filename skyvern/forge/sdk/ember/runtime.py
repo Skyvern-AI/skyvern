@@ -43,6 +43,7 @@ from skyvern.forge.sdk.ember.agent_context import (
     PrestartedBrowser,
     SdkActionWorkflowRunCacheKey,
 )
+from skyvern.forge.sdk.ember.browser_downloads import start_reporting_downloads
 from skyvern.forge.sdk.ember.build_test_connect_failure import (
     BROWSER_TOOLS_UNAVAILABLE_ERROR,
     SUPERSEDED_BY_NEWER_TEST_REASON,
@@ -520,7 +521,7 @@ async def resolve_browser_state_for_context(
                     resolved_session_id=_resolved_session_id,
                     organization_id=ctx.organization_id,
                 )
-            track_page_crashes(ctx, _resolved_session_id, injected_state)
+            track_browser_facts(ctx, _resolved_session_id, injected_state)
             return injected_state
         except HealAdoptionFailed:
             return None
@@ -532,7 +533,7 @@ async def resolve_browser_state_for_context(
         # Only this branch's state lives in the pod's cache; the self-heal branch above returns the
         # healer's injected state, which the turn-exit release would look for and never find.
         record_attached_browser_driver(ctx, resolved_session_id, browser_state)
-        track_page_crashes(ctx, resolved_session_id, browser_state)
+        track_browser_facts(ctx, resolved_session_id, browser_state)
     return browser_state
 
 
@@ -771,8 +772,11 @@ def _hold_attached_browser_driver(session_id: str, browser_state: BrowserState, 
     _ATTACHED_TURNS_PER_SESSION[session_id] = (turns + 1 if new_holder else turns, browser_state)
 
 
-def track_page_crashes(ctx: AgentContext, session_id: str, browser_state: BrowserState) -> None:
+def track_browser_facts(ctx: AgentContext, session_id: str, browser_state: BrowserState) -> None:
     ctx.page_crash_records_by_browser_session[session_id] = browser_state.page_crash_records
+    if browser_state.browser_context is not None:
+        ctx.browser_contexts_by_browser_session[session_id] = browser_state.browser_context
+        start_reporting_downloads(browser_state.browser_context)
 
 
 def record_attached_browser_driver(ctx: AgentContext, session_id: str, browser_state: BrowserState) -> None:
@@ -1003,7 +1007,7 @@ async def _mcp_browser_context_impl(
                 browser_session_id, RequestFailureLog()
             ),
         )
-        track_page_crashes(ctx, browser_session_id, browser_state)
+        track_browser_facts(ctx, browser_session_id, browser_state)
         if working_page is not None:
             # The browser state's pin outlives this per-call SessionState, so every tool call
             # starts on the page the last tab operation selected instead of pages[-1].
