@@ -15,6 +15,8 @@ import {
   SkyvernCredential,
 } from "./types";
 
+const ROTATION_SELECTION_STRATEGY = "round_robin" as const;
+
 /**
  * A single credential serializes to an editable workflow `credential_id`
  * parameter (overridable at run/rerun time); only a rotation pool (2+
@@ -55,11 +57,11 @@ function skyvernCredentialToParameterYAML(
 }
 
 /**
- * The parameter edit panel only exposes key/credential/description, so an edit
- * must carry over the rotation pool and fallback config it can't see — a plain
- * rebuild silently wipes them. When the primary credential changes it is
- * removed from the fallback list (a credential may not be its own fallback)
- * and swapped into the head of the rotation pool.
+ * An edit that leaves credentialIds undefined carries over the rotation pool
+ * and fallback config the panel can't see — a plain rebuild silently wipes
+ * them. When the primary credential changes it is removed from the fallback
+ * list (a credential may not be its own fallback) and swapped into the head of
+ * the rotation pool. A defined credentialIds replaces the pool, primary first.
  */
 function applySkyvernCredentialEdit(
   previous: ParametersState[number] | null | undefined,
@@ -67,6 +69,7 @@ function applySkyvernCredentialEdit(
     key: string;
     credentialId: string;
     description?: string | null;
+    credentialIds?: Array<string>;
   },
 ): SkyvernCredential {
   const base: SkyvernCredential = {
@@ -75,29 +78,44 @@ function applySkyvernCredentialEdit(
     credentialId: edit.credentialId,
     description: edit.description ?? null,
   };
-  if (
-    !previous ||
-    previous.parameterType !== "credential" ||
-    !parameterIsSkyvernCredential(previous)
-  ) {
-    return base;
-  }
   if (!edit.credentialId) {
     // Clearing the credential (at-will, no default) drops rotation/fallback
     // config — those shapes require a primary credential.
     return base;
   }
+  const editedPool =
+    edit.credentialIds && edit.credentialIds.length >= 2
+      ? [
+          edit.credentialId,
+          ...edit.credentialIds.filter((id) => id !== edit.credentialId),
+        ]
+      : null;
+  if (
+    !previous ||
+    previous.parameterType !== "credential" ||
+    !parameterIsSkyvernCredential(previous)
+  ) {
+    return editedPool
+      ? {
+          ...base,
+          credentialIds: editedPool,
+          selectionStrategy: ROTATION_SELECTION_STRATEGY,
+        }
+      : base;
+  }
 
   const previousPool = previous.credentialIds ?? [];
   const rotationPool =
-    previousPool.length >= 2
-      ? [
-          edit.credentialId,
-          ...previousPool.filter(
-            (id) => id !== previous.credentialId && id !== edit.credentialId,
-          ),
-        ]
-      : [];
+    edit.credentialIds !== undefined
+      ? (editedPool ?? [])
+      : previousPool.length >= 2
+        ? [
+            edit.credentialId,
+            ...previousPool.filter(
+              (id) => id !== previous.credentialId && id !== edit.credentialId,
+            ),
+          ]
+        : [];
   const credentialIds = rotationPool.length >= 2 ? rotationPool : null;
 
   const fallbackCredentialIds = (previous.fallbackCredentialIds ?? []).filter(
@@ -109,11 +127,12 @@ function applySkyvernCredentialEdit(
     ...base,
     credentialIds,
     selectionStrategy: credentialIds
-      ? (previous.selectionStrategy ?? null)
+      ? (previous.selectionStrategy ?? ROTATION_SELECTION_STRATEGY)
       : null,
     fallbackCredentialIds: hasFallback ? fallbackCredentialIds : null,
     fallbackTrigger: hasFallback ? (previous.fallbackTrigger ?? null) : null,
-    dataType: previous.dataType,
+    // A pool saves as a credential parameter, never as a credential_id input.
+    dataType: credentialIds ? undefined : previous.dataType,
   };
 }
 
@@ -232,5 +251,6 @@ const getInitialParameters = (workflow: WorkflowApiResponse) => {
 export {
   applySkyvernCredentialEdit,
   getInitialParameters,
+  ROTATION_SELECTION_STRATEGY,
   skyvernCredentialToParameterYAML,
 };
