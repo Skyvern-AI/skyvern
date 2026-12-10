@@ -249,7 +249,9 @@ function StepArtifacts({ id, stepProps }: Props) {
         {htmlRaw ? <Artifact type="html" artifacts={htmlRaw} /> : null}
       </TabsContent>
       <TabsContent value="llm_request">
-        {llmRequest ? <Artifact type="json" artifacts={llmRequest} /> : null}
+        {llmRequest ? (
+          <Artifact type="json" artifacts={llmRequest} assembleRequests />
+        ) : null}
       </TabsContent>
       {enable_log_artifacts && (
         <TabsContent value="skyvern_log">
