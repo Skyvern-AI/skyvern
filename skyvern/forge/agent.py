@@ -282,6 +282,7 @@ from skyvern.forge.taskv3.goal_check import (
     GoalJudge,
 )
 from skyvern.forge.taskv3.goal_composition import CodeProgressRecord, StartUrlDownload
+from skyvern.forge.taskv3.handoff_redaction import string_leaves
 from skyvern.forge.taskv3.loop import (
     ACTION_BLOCK_TARGET_ACTION_RESERVE,
     COMPLETION_GATE_GUARD,
@@ -332,6 +333,7 @@ from skyvern.forge.validation_evidence_router import (
 )
 from skyvern.schemas.runs import CUA_ENGINES, ProxyLocation, RunEngine
 from skyvern.schemas.steps import AgentStepOutput
+from skyvern.schemas.workflows import BlockType
 from skyvern.services import run_service, service_utils, uploaded_file_service
 from skyvern.services.action_service import get_action_history
 from skyvern.services.error_detection_service import detect_user_defined_errors_for_task
@@ -1730,6 +1732,38 @@ def _first_plan_carries_single_field_credential_totp(
         actions[0].get("text"),
         active_credential_parameter_key=active_credential_parameter_key,
         allowed_credential_parameter_keys=allowed_credential_parameter_keys,
+    )
+
+
+def _strings_under_key(value: object, key: str) -> Iterator[str]:
+    if isinstance(value, dict):
+        for name, item in value.items():
+            if name == key and isinstance(item, str):
+                yield item
+            else:
+                yield from _strings_under_key(item, key)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _strings_under_key(item, key)
+
+
+def _task_v3_credential_totp_usable(
+    workflow_run_context: WorkflowRunContext | None,
+    parameters: dict[str, Any] | None,
+    *,
+    page_free: bool,
+    block_type: str | None,
+) -> bool:
+    """Whether the task data holds exactly one "totp" entry, and typing it enters a code."""
+    if workflow_run_context is None or page_free or block_type == BlockType.EXTRACTION:
+        return False
+    entries = set(_strings_under_key(parameters, "totp"))
+    # Unscoped, as typing is: the block's credential scope bounds the code tools, not a typed placeholder.
+    return len(entries) == 1 and is_usable_credential_totp_placeholder(
+        workflow_run_context,
+        entries.pop(),
+        active_credential_parameter_key=None,
+        allowed_credential_parameter_keys=None,
     )
 
 
@@ -3500,7 +3534,6 @@ class ForgeAgent:
             caller_known_published_urls,
             mask_signed_urls_in_text,
             sanitize_handoff_url,
-            string_leaves,
         )
         from skyvern.forge.taskv3.opaque_refs import mask_opaque_urls
         from skyvern.forge.taskv3.tools import (
@@ -4803,6 +4836,11 @@ class ForgeAgent:
                 resolve_typed_text=resolve_typed_text,
                 credential_release_guard=release_guard,
                 resolve_totp_placeholder=verification_state.resolve_totp_placeholder,
+                # Without resolve_typed_text a typed placeholder is never turned into its value.
+                credential_totp_usable=resolve_typed_text is not None
+                and _task_v3_credential_totp_usable(
+                    workflow_run_context, parameters, page_free=page_free_validation, block_type=block_type
+                ),
                 page_free=page_free_validation,
                 page_fingerprint=_page_fingerprint,
                 settle_fingerprint=_settle_fingerprint,

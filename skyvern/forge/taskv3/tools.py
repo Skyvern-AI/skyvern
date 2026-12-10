@@ -215,6 +215,7 @@ from skyvern.webeye.utils.flutter_semantics import (
 from skyvern.webeye.utils.page import (
     OTP_INPUT_PRIVACY_JS,
     OTP_SAFE_ELEMENT_HTML_JS,
+    SECRET_VISUAL_MASK_SCRIPT,
     SkyvernFrame,
     apply_secret_visual_mask_to_locator,
     mask_otp_values_in_html,
@@ -8521,6 +8522,11 @@ def _is_runtime_secret(text: str) -> bool:
     return ctx is not None and text.strip() in ctx.runtime_secret_values
 
 
+def _code_boxes_hold(held: str | None, code: str) -> bool:
+    # A box that upper- or lower-cases what it is given still holds the code.
+    return held is not None and held.casefold() == code.casefold()
+
+
 # The input types a field-entry record names; any other page-chosen `type` value is logged as one bucket.
 _ENTRY_VARIANT_TYPES = frozenset(
     {"text", "textarea", "email", "tel", "number", "url", "password", "date", "datetime-local", "month", "time", "week"}
@@ -8885,6 +8891,10 @@ _DATE_SEGMENT_READBACK_JS = (
 # may carry the group's label). `before` counts the boxes right before the target. With `arg.tag`, a run of
 # exactly `arg.n` is tagged data-tv3-codebox=i and its boxes marked for OTP masking; with `arg.secret` the document
 # also records the group size as mark_totp_box does, so masking survives a widget remounting the boxes untagged.
+# With `arg.read` the run is instead every isOtpDigitBox box, whatever its maxlength, on both sides of the target,
+# whose own shape is not checked; a run of exactly `arg.n` is marked for masking before its values are returned, so
+# the digits of a partial or wrong code stay hidden. There the group size is recorded only for a code a secret
+# source produced (`arg.secret`), and only when every box is a digit box.
 _CODE_BOX_GROUP_JS = (
     r"""(arg) => {
   const _q = """
@@ -8895,11 +8905,12 @@ _CODE_BOX_GROUP_JS = (
     + r"""
   const isCodeBox = (el) =>
     isOtpDigitBox(el)
-    && String(el.getAttribute('maxlength') || '').trim() === '1'
+    && (arg.read || String(el.getAttribute('maxlength') || '').trim() === '1')
     && String(el.getAttribute('role') || '').trim().toLowerCase() !== 'spinbutton';
-  _q.all('[data-tv3-codebox]').forEach((e) => e.removeAttribute('data-tv3-codebox'));
+  if (!arg.read) _q.all('[data-tv3-codebox]').forEach((e) => e.removeAttribute('data-tv3-codebox'));
   const target = _q.find(arg.sel) || (arg.el && arg.el.isConnected ? arg.el : null);
-  if (!target || !isCodeBox(target)) return { run: 0, before: 0, ok: false };
+  if (!target) return arg.read ? { values: [] } : { run: 0, before: 0, ok: false };
+  if (!arg.read && !isCodeBox(target)) return { run: 0, before: 0, ok: false };
   const BOUNDARY_TAGS = ['form', 'fieldset', 'section', 'article', 'main', 'aside', 'nav', 'header', 'footer', 'dialog'];
   const nodesUnder = (root) => {
     const out = [];
@@ -8955,8 +8966,17 @@ _CODE_BOX_GROUP_JS = (
     }
     return true;
   };
+  const recordGroupSize = (n) => {
+    const root = target.ownerDocument.documentElement;
+    const previous = Number(root.getAttribute('data-skyvern-otp-filled'));
+    root.setAttribute(
+      'data-skyvern-otp-filled',
+      String(Number.isInteger(previous) && previous >= 2 ? Math.min(previous, n) : n),
+    );
+  };
   let run = 1;
   let before = 0;
+  let group = [target];
   for (let container = otpComposedParent(target), depth = 0; container && depth < 8; depth++) {
     const tag = (container.tagName || '').toLowerCase();
     if (tag === 'html' || tag === 'body') break;
@@ -8973,20 +8993,16 @@ _CODE_BOX_GROUP_JS = (
     if (end > start && !oneField(nodes, inputs.slice(start, end + 1))) break;
     run = Math.max(run, end - at + 1);
     before = Math.max(before, at - start);
-    if (end - at + 1 === arg.n) {
+    if (arg.read) {
+      group = inputs.slice(start, end + 1);
+      if (group.length >= arg.n) break;
+    } else if (end - at + 1 === arg.n) {
       if (arg.tag) {
         inputs.slice(at, end + 1).forEach((el, i) => {
           el.setAttribute('data-tv3-codebox', String(i));
           el.setAttribute('data-skyvern-otp-box', '1');
         });
-        if (arg.secret) {
-          const root = target.ownerDocument.documentElement;
-          const previous = Number(root.getAttribute('data-skyvern-otp-filled'));
-          root.setAttribute(
-            'data-skyvern-otp-filled',
-            String(Number.isInteger(previous) && previous >= 2 ? Math.min(previous, arg.n) : arg.n),
-          );
-        }
+        if (arg.secret) recordGroupSize(arg.n);
       }
       return { run, before, ok: true };
     }
@@ -8994,7 +9010,21 @@ _CODE_BOX_GROUP_JS = (
     if (end - at + 1 > arg.n || BOUNDARY_TAGS.includes(tag) || role === 'group' || role === 'radiogroup') break;
     container = otpComposedParent(container);
   }
-  return { run, before, ok: false };
+  if (!arg.read) return { run, before, ok: false };
+  if (group.length !== arg.n) return { values: [] };
+  group.forEach((el) => el.setAttribute('data-skyvern-otp-box', '1'));
+  if (arg.secret && group.every((el) => isOtpDigitBox(el))) recordGroupSize(arg.n);
+  if (arg.mask) {
+    const maskBox = """
+    + SECRET_VISUAL_MASK_SCRIPT
+    + r""";
+    group.forEach((el) => {
+      try {
+        maskBox(el);
+      } catch (e) {}
+    });
+  }
+  return { values: group.map((el) => String(el.value ?? '')) };
 }"""
 )
 
@@ -22400,6 +22430,22 @@ def build_browser_tools(
         before = probe.get("before")
         return probe["run"], before if isinstance(before, int) else 0, probe.get("ok") is True
 
+    async def _code_box_group_value(page: Any, selector: str, n: int, *, secret: bool, mask: bool) -> str | None:
+        # The values of the run of exactly n boxes around the target, joined, when each box holds one character.
+        try:
+            probe = await page.evaluate(
+                _CODE_BOX_GROUP_JS,
+                {**await _probe_arg(page, selector), "n": n, "read": True, "secret": secret, "mask": mask},
+            )
+        except Exception:
+            return None
+        values = probe.get("values") if isinstance(probe, dict) else None
+        if not isinstance(values, list) or len(values) != n:
+            return None
+        if not all(isinstance(v, str) and len(v) == 1 for v in values):
+            return None
+        return "".join(values)
+
     async def _code_box_state(page: Any, n: int) -> list[dict[str, Any]] | None:
         try:
             state = await page.evaluate(_CODE_BOX_STATE_JS, n)
@@ -22522,9 +22568,7 @@ def build_browser_tools(
             if state is None:
                 return delivered_unverified(n)
             remounted = True
-        held_code = "".join(str(box_state.get("value") or "") for box_state in state)
-        # A box that upper- or lower-cases what it is given still holds the code.
-        if held_code.casefold() == text.casefold():
+        if _code_boxes_hold("".join(str(box_state.get("value") or "") for box_state in state), text):
             outcome("filled", n)
             filled = f"typed one character into each of the {n} boxes of the code field at {selector}"
             if boxes_before:
@@ -22582,7 +22626,8 @@ def build_browser_tools(
         selector = await _typing_target(page, selector)
         text = await _resolve_text(args.get("text", ""), operation="type", page=page, selector=selector)
         # A secret source resolved the text, or it is a value a tool delivered as secret (a one-time code typed as is).
-        typed_secret = text != args.get("text", "") or _is_runtime_secret(text)
+        resolved_secret = text != args.get("text", "")
+        typed_secret = resolved_secret or _is_runtime_secret(text)
         # A code the model types as is never resolves, so _resolve_text did not mask its field.
         if text == args.get("text", "") and _is_runtime_secret(text) and _masks_typed_secrets():
             await _mask_typed_secret_field(page.locator(selector).first)
@@ -22697,8 +22742,7 @@ def build_browser_tools(
                 if blocked is not None:
                     return blocked
                 # Only a code a secret source produced marks the document; an ordinary value never does.
-                secret = text != raw_text
-                if not (await _code_box_group(page, selector, len(code), tag=True, secret=secret))[2]:
+                if not (await _code_box_group(page, selector, len(code), tag=True, secret=resolved_secret))[2]:
                     return ToolResult.error(
                         f"the one-character boxes at {selector} changed before they could be typed into, so "
                         "nothing was typed. Re-observe the field before typing again.",
@@ -22709,7 +22753,7 @@ def build_browser_tools(
                     selector,
                     code,
                     boxes_before=boxes_before,
-                    secret=secret,
+                    secret=resolved_secret,
                     mask=typed_secret and _masks_typed_secrets(),
                     press_enter=bool(press_enter),
                     url_before=url_before,
@@ -22734,7 +22778,12 @@ def build_browser_tools(
                 return await _open_observe_pick(page, selector, text)
             opened_by_typing = await _list_opened_on_an_empty_field(page, selector)
             result = await _type_typeahead_commit(
-                page, selector, text, text_is_secret=typed_secret, date_group=date_group
+                page,
+                selector,
+                text,
+                text_is_secret=typed_secret,
+                resolved_secret=resolved_secret,
+                date_group=date_group,
             )
             return await _close_own_list_on_exit(page, selector, result, opened_by_typing=opened_by_typing)
         # The types that skip the typeahead probe still must not be typed into through an overlay.
@@ -22890,7 +22939,9 @@ def build_browser_tools(
                 error_class="text_not_held",
             )
         entry = (
-            await _one_time_code_read_back(page, selector, written, native_release_url)
+            await _one_time_code_read_back(
+                page, selector, written, native_release_url, secret=typed_secret, resolved_secret=resolved_secret
+            )
             if native_one_time_code
             else await _entry_read_back(
                 page,
@@ -23325,21 +23376,37 @@ def build_browser_tools(
         except Exception:
             return False
 
-    async def _one_time_code_read_back(page: Any, selector: str, text: str, release_url: str | None) -> ToolResult:
+    async def _one_time_code_read_back(
+        page: Any, selector: str, text: str, release_url: str | None, *, secret: bool, resolved_secret: bool
+    ) -> ToolResult:
         # Keys typed into a one-time-code field can drop while the page re-renders: a shorter value gets one atomic
         # rewrite, on the same single field in the document the code was released to. Only a value that still
-        # matches exactly after the page settles is entered; a code is never echoed.
+        # matches exactly after the page settles is entered, in the field or spread across its digit boxes by the
+        # page; a code is never echoed.
         record_entry_variant("one_time_code")
         not_entered = ToolResult.error(
             f"typed a one-time code into {selector}, but the field does not hold it afterwards, so the code is NOT "
             "entered. Re-observe the field before trying again.",
             error_class="text_not_held",
         )
-        held = await _read_field_value(page, selector)
-        if held == text:
-            await asyncio.sleep(_ONE_TIME_CODE_SETTLE_S)
+
+        async def read() -> tuple[str | None, bool]:
             held = await _read_field_value(page, selector)
-        if held == text:
+            in_boxes = held != text and _code_boxes_hold(
+                await _code_box_group_value(
+                    page, selector, len(text), secret=resolved_secret, mask=secret and _masks_typed_secrets()
+                ),
+                text,
+            )
+            # The last read decides, so the call record tells a code its boxes hold from one the field holds.
+            record_entry_variant("one_time_code_boxes" if in_boxes else "one_time_code")
+            return held, held == text or in_boxes
+
+        held, entered = await read()
+        if entered:
+            await asyncio.sleep(_ONE_TIME_CODE_SETTLE_S)
+            held, entered = await read()
+        if entered:
             return entry_outcome(selector, EntryMatch.SAME, shown=None)
         if held is None or len(held) >= len(text):
             return not_entered
@@ -23350,11 +23417,7 @@ def build_browser_tools(
             return not_entered
         await input_dispatch.fill(page, selector, text, timeout=_ACTION_TIMEOUT_MS)
         await asyncio.sleep(_ONE_TIME_CODE_SETTLE_S)
-        return (
-            entry_outcome(selector, EntryMatch.SAME, shown=None)
-            if await _read_field_value(page, selector) == text
-            else not_entered
-        )
+        return entry_outcome(selector, EntryMatch.SAME, shown=None) if (await read())[1] else not_entered
 
     async def _entry_read_back(
         page: Any, selector: str, text: str, *, variant: str, echo: bool, before: str | None = None
@@ -23425,7 +23488,13 @@ def build_browser_tools(
         )
 
     async def _type_typeahead_commit(
-        page: Any, selector: str, text: str, *, text_is_secret: bool, date_group: dict[str, Any] | None = None
+        page: Any,
+        selector: str,
+        text: str,
+        *,
+        text_is_secret: bool,
+        resolved_secret: bool,
+        date_group: dict[str, Any] | None = None,
     ) -> ToolResult:
         # keystroke-type (via _type_and_commit) so a widget that fetches suggestions on key events —
         # not just on a single `input` from fill — still surfaces them, then commit the best match.
@@ -23460,7 +23529,9 @@ def build_browser_tools(
                 await asyncio.sleep(0.3)
                 reacted = await _find_suggestion_rows(page, selector, text, any_region=True) is not None
             if not reacted and one_time_code and date_group is None:
-                return await _one_time_code_read_back(page, selector, text, release_url)
+                return await _one_time_code_read_back(
+                    page, selector, text, release_url, secret=text_is_secret, resolved_secret=resolved_secret
+                )
             if not reacted:
                 if (navigated := await _commit_with_tab(page, selector)) is not None:
                     return navigated
@@ -23650,7 +23721,9 @@ def build_browser_tools(
             if date_error is not None:
                 return date_error
         if one_time_code and not date_group:
-            return await _one_time_code_read_back(page, selector, text, release_url)
+            return await _one_time_code_read_back(
+                page, selector, text, release_url, secret=text_is_secret, resolved_secret=resolved_secret
+            )
         # No suggestion list surfaced. The finder pierces open shadow roots, so it can see a list
         # inside one -- but not one the widget portals elsewhere in the page or renders in a
         # closed root, so inside a component this is still not evidence of absence. Saying
