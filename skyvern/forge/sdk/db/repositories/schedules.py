@@ -75,10 +75,6 @@ def _adopt_schedule(workflow_schedule: WorkflowScheduleModel, organization_id: s
     workflow_schedule.requested_by = key_requester_id(principal, organization_id)
 
 
-class ScheduleDesktopTargetChanged(Exception):
-    """The row's desktop machine is no longer the one the caller authorized against."""
-
-
 class SchedulesRepository(BaseRepository):
     """Database operations for workflow schedules."""
 
@@ -146,7 +142,6 @@ class SchedulesRepository(BaseRepository):
         interval_seconds: int | None = None,
         first_fire_at: datetime | None = None,
         run_at: datetime | None = None,
-        desktop_machine_id: str | None = None,
     ) -> WorkflowSchedule:
         """Create a schedule atomically with org-wide limit enforcement.
 
@@ -176,7 +171,6 @@ class SchedulesRepository(BaseRepository):
                     interval_seconds,
                     first_fire_at,
                     run_at,
-                    desktop_machine_id,
                     use_advisory_lock=False,
                 )
         return await self._create_schedule_with_limit_inner(
@@ -192,7 +186,6 @@ class SchedulesRepository(BaseRepository):
             interval_seconds,
             first_fire_at,
             run_at,
-            desktop_machine_id,
             use_advisory_lock=True,
         )
 
@@ -212,7 +205,6 @@ class SchedulesRepository(BaseRepository):
         interval_seconds: int | None,
         first_fire_at: datetime | None,
         run_at: datetime | None,
-        desktop_machine_id: str | None,
         *,
         use_advisory_lock: bool,
     ) -> WorkflowSchedule:
@@ -256,7 +248,6 @@ class SchedulesRepository(BaseRepository):
                 description=description,
                 created_by=trigger_owner_id(get_request_principal(), organization_id),
                 requested_by=key_requester_id(get_request_principal(), organization_id),
-                desktop_machine_id=desktop_machine_id,
             )
             session.add(workflow_schedule)
             await session.commit()
@@ -305,9 +296,7 @@ class SchedulesRepository(BaseRepository):
         interval_seconds: int | None | _Unset = _UNSET,
         first_fire_at: datetime | None | _Unset = _UNSET,
         run_at: datetime | None | _Unset = _UNSET,
-        desktop_machine_id: str | None | _Unset = _UNSET,
         only_if_unchanged_from: WorkflowSchedule | None = None,
-        expected_desktop_machine_id: str | None | _Unset = _UNSET,
     ) -> WorkflowSchedule | None:
         """Returns None when the row is gone, a one-time row is no longer pending, or the row's edited values no
         longer match only_if_unchanged_from."""
@@ -327,18 +316,10 @@ class SchedulesRepository(BaseRepository):
 
             if not workflow_schedule:
                 return None
-            if only_if_unchanged_from is not None and (
-                convert_to_workflow_schedule(workflow_schedule).model_dump(include=_EDITED_SCHEDULE_FIELDS)
-                != only_if_unchanged_from.model_dump(include=_EDITED_SCHEDULE_FIELDS)
-                # Excluded from model_dump, so compared on its own.
-                or workflow_schedule.desktop_machine_id != only_if_unchanged_from.desktop_machine_id
-            ):
+            if only_if_unchanged_from is not None and convert_to_workflow_schedule(workflow_schedule).model_dump(
+                include=_EDITED_SCHEDULE_FIELDS
+            ) != only_if_unchanged_from.model_dump(include=_EDITED_SCHEDULE_FIELDS):
                 return None
-            if (
-                expected_desktop_machine_id is not _UNSET
-                and workflow_schedule.desktop_machine_id != expected_desktop_machine_id
-            ):
-                raise ScheduleDesktopTargetChanged()
 
             _adopt_schedule(workflow_schedule, organization_id)
             workflow_schedule.cron_expression = cron_expression
@@ -358,8 +339,6 @@ class SchedulesRepository(BaseRepository):
                 workflow_schedule.name = name
             if description is not _UNSET:
                 workflow_schedule.description = description
-            if desktop_machine_id is not _UNSET:
-                workflow_schedule.desktop_machine_id = desktop_machine_id
             workflow_schedule.modified_at = datetime.now(UTC)
             await session.commit()
             await session.refresh(workflow_schedule)
@@ -612,27 +591,19 @@ class SchedulesRepository(BaseRepository):
         workflow_schedule_id: str,
         organization_id: str,
         enabled: bool,
-        expected_desktop_machine_id: str | None | _Unset = _UNSET,
     ) -> WorkflowSchedule | None:
         async with self.Session() as session:
             workflow_schedule = (
                 await session.scalars(
-                    select(WorkflowScheduleModel)
-                    .filter_by(
+                    select(WorkflowScheduleModel).filter_by(
                         workflow_schedule_id=workflow_schedule_id,
                         organization_id=organization_id,
                         deleted_at=None,
                     )
-                    .with_for_update()
                 )
             ).first()
             if not workflow_schedule:
                 return None
-            if (
-                expected_desktop_machine_id is not _UNSET
-                and workflow_schedule.desktop_machine_id != expected_desktop_machine_id
-            ):
-                raise ScheduleDesktopTargetChanged()
             _adopt_schedule(workflow_schedule, organization_id)
             workflow_schedule.enabled = enabled
             workflow_schedule.modified_at = datetime.now(UTC)
