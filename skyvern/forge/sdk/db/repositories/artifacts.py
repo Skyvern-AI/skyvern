@@ -6,7 +6,7 @@ from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, Callable
 
 import structlog
-from sqlalchemy import String, and_, case, delete, false, func, literal, or_, select, update
+from sqlalchemy import Row, String, and_, case, delete, false, func, literal, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from skyvern.forge.sdk.db.base_alchemy_db import _SessionFactory
 
 LOG = structlog.get_logger()
+_LABEL_QUERY_CHUNK = 5000
 
 
 def _legacy_unbound_download() -> ColumnElement[bool]:
@@ -478,6 +479,69 @@ class ArtifactsRepository(BaseRepository):
                 return result
 
             return artifacts
+
+    @db_operation("label_screenshots_with_actions", expected_errors=(Exception,))
+    async def label_screenshots_with_actions(self, artifacts: list[Artifact], organization_id: str) -> None:
+        screenshots = [
+            artifact
+            for artifact in artifacts
+            if artifact.artifact_type == ArtifactType.SCREENSHOT_ACTION
+            and (artifact.task_id or artifact.workflow_run_block_id)
+        ]
+        if not screenshots:
+            return
+        # Code block screenshots are saved against the run block; their actions live on the block's container task.
+        block_ids = sorted(
+            {a.workflow_run_block_id for a in screenshots if not a.task_id and a.workflow_run_block_id is not None}
+        )
+        async with self.Session() as session:
+            block_task_ids: dict[str, str] = {}
+            for start in range(0, len(block_ids), _LABEL_QUERY_CHUNK):
+                block_rows = await session.execute(
+                    select(WorkflowRunBlockModel.workflow_run_block_id, WorkflowRunBlockModel.task_id).where(
+                        WorkflowRunBlockModel.organization_id == organization_id,
+                        WorkflowRunBlockModel.workflow_run_block_id.in_(block_ids[start : start + _LABEL_QUERY_CHUNK]),
+                        WorkflowRunBlockModel.task_id.is_not(None),
+                    )
+                )
+                block_task_ids.update({block_id: task_id for block_id, task_id in block_rows.all()})
+            task_ids = sorted(
+                {
+                    task_id
+                    for a in screenshots
+                    if (task_id := a.task_id or block_task_ids.get(a.workflow_run_block_id or ""))
+                }
+            )
+            rows: list[Row[tuple[str, str, str, int]]] = []
+            for start in range(0, len(task_ids), _LABEL_QUERY_CHUNK):
+                rows.extend(
+                    (
+                        await session.execute(
+                            select(
+                                ActionModel.screenshot_artifact_id,
+                                ActionModel.action_id,
+                                ActionModel.action_type,
+                                ActionModel.action_order,
+                            )
+                            .where(
+                                ActionModel.organization_id == organization_id,
+                                ActionModel.task_id.in_(task_ids[start : start + _LABEL_QUERY_CHUNK]),
+                                ActionModel.screenshot_artifact_id.is_not(None),
+                            )
+                            .order_by(ActionModel.step_order, ActionModel.action_order, ActionModel.created_at)
+                        )
+                    ).all()
+                )
+        by_artifact_id: dict[str, Row[tuple[str, str, str, int]]] = {}
+        for row in rows:
+            by_artifact_id.setdefault(row.screenshot_artifact_id, row)
+        for artifact in screenshots:
+            row = by_artifact_id.get(artifact.artifact_id)
+            if row is None:
+                continue
+            artifact.action_id = row.action_id
+            artifact.action_type = row.action_type
+            artifact.action_order = row.action_order
 
     @db_operation("get_artifact_by_id")
     async def get_artifact_by_id(

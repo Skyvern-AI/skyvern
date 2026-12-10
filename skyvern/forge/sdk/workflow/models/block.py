@@ -19597,6 +19597,18 @@ def _iter_template_strings(value: object) -> Iterator[str]:
             yield from _iter_template_strings(item)
 
 
+def template_roots(value: object) -> set[str]:
+    """Names read by the Jinja templates in a string, or in a mapping or list of strings; unparsable templates add none."""
+    roots: set[str] = set()
+    for template in _iter_template_strings(value):
+        if "{{" in template or "{%" in template:
+            try:
+                roots |= _find_template_roots(jinja_sandbox_env, template)
+            except TemplateSyntaxError:
+                continue
+    return roots
+
+
 class HttpRequestBlock(Block):
     # There is a mypy bug with Literal. Without the type: ignore, mypy will raise an error:
     # Parameter 1 of Literal[...] cannot be of type "Any"

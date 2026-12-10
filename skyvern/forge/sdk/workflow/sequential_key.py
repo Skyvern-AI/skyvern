@@ -1,16 +1,36 @@
 from collections.abc import Mapping
 from hashlib import sha256
-from typing import Any
+from typing import Any, Literal, NamedTuple, get_args
 from urllib.parse import quote
 
+from jinja2 import meta
+
+from skyvern.exceptions import InvalidCredentialId
 from skyvern.forge.sdk.workflow.browser_profile_key import render_browser_profile_key
 from skyvern.forge.sdk.workflow.context_manager import resolve_credential_parameter_binding
 from skyvern.forge.sdk.workflow.definition_limits import (
+    WorkflowDefinitionLimitError,
     render_bounded_identity_template,
     validate_renderable_identity_template_source,
 )
-from skyvern.forge.sdk.workflow.models.block import LoginBlock, get_all_blocks
-from skyvern.forge.sdk.workflow.models.parameter import CredentialParameter, WorkflowParameter, WorkflowParameterType
+from skyvern.forge.sdk.workflow.models.block import (
+    BlockSubclasses,
+    BlockTypeVar,
+    HttpRequestBlock,
+    get_all_blocks,
+    template_roots,
+)
+from skyvern.forge.sdk.workflow.models.parameter import (
+    PARAMETER_TYPE,
+    AzureVaultCredentialParameter,
+    BitwardenLoginCredentialParameter,
+    ContextParameter,
+    CredentialParameter,
+    OnePasswordCredentialParameter,
+    OutputParameter,
+    WorkflowParameter,
+    WorkflowParameterType,
+)
 from skyvern.forge.sdk.workflow.models.workflow import Workflow
 
 _MAX_RAW_REUSE_IDENTITY_BYTES = 256
@@ -35,6 +55,244 @@ def _build_reuse_identity(namespace: str, raw_identity: str) -> str:
     return f"{namespace}:sha256:{sha256(encoded_identity).hexdigest()}"
 
 
+class RunAccountBinding(NamedTuple):
+    parameter_key: str
+    namespace: Literal["cred", "op", "bw", "az"]
+    # Raw credential id for "cred"; "/"-joined, percent-encoded vault fields for the vault namespaces.
+    identity: str
+    pooled: bool
+
+
+def _identity_token(binding: RunAccountBinding) -> str:
+    return quote(binding.identity, safe="") if binding.namespace == "cred" else binding.identity
+
+
+def _is_account_parameter(parameter: PARAMETER_TYPE) -> bool:
+    if isinstance(parameter, WorkflowParameter):
+        return parameter.workflow_parameter_type == WorkflowParameterType.CREDENTIAL_ID
+    return isinstance(
+        parameter,
+        (
+            CredentialParameter,
+            OnePasswordCredentialParameter,
+            BitwardenLoginCredentialParameter,
+            AzureVaultCredentialParameter,
+        ),
+    )
+
+
+_BLOCKS_WITH_PARAMETERS: tuple[type[Any], ...] = tuple(
+    block_class for block_class in get_args(BlockSubclasses) if "parameters" in block_class.model_fields
+)
+
+
+def _declared_parameters(block: BlockTypeVar) -> list[PARAMETER_TYPE]:
+    return block.parameters if isinstance(block, _BLOCKS_WITH_PARAMETERS) else []
+
+
+def _referenced_parameter_keys(block: BlockTypeVar) -> set[str]:
+    declared = {parameter.key for parameter in _declared_parameters(block)}
+    return declared | template_roots(block.model_dump(include=set(block.templatable_fields())))
+
+
+def run_account_parameters(workflow: Workflow) -> list[PARAMETER_TYPE]:
+    """Credential-bearing parameters that decide which account a run acts as, in definition order. A parameter
+    that only HttpRequestBlock blocks reference is left out, since it authenticates an API call, not the browser."""
+    candidates = {
+        parameter.key: parameter
+        for parameter in workflow.workflow_definition.parameters
+        if _is_account_parameter(parameter)
+    }
+    if not candidates:
+        return []
+
+    blocks = get_all_blocks(workflow.workflow_definition.blocks)
+    http_referenced: set[str] = set()
+    browser_referenced: set[str] = set()
+    for block in blocks:
+        (http_referenced if isinstance(block, HttpRequestBlock) else browser_referenced).update(
+            _referenced_parameter_keys(block)
+        )
+    counted = [
+        parameter for key, parameter in candidates.items() if key not in http_referenced or key in browser_referenced
+    ]
+    # A credential parameter whose credential_id names a workflow input reads its account from that input,
+    # so the input is the same account and is not counted again.
+    sources = {parameter.credential_id for parameter in counted if isinstance(parameter, CredentialParameter)}
+    return [
+        parameter
+        for parameter in counted
+        if not (isinstance(parameter, WorkflowParameter) and parameter.key in sources)
+    ]
+
+
+def _account_source_keys(parameter: PARAMETER_TYPE, parameter_keys: set[str]) -> set[str]:
+    """The workflow parameters whose run values pick this parameter's account; empty when the account is fixed."""
+    if isinstance(parameter, WorkflowParameter):
+        return {parameter.key}
+    if isinstance(parameter, CredentialParameter):
+        fields: list[str | None] = [parameter.credential_id]
+    elif isinstance(parameter, OnePasswordCredentialParameter):
+        fields = [parameter.vault_id, parameter.item_id]
+    elif isinstance(parameter, BitwardenLoginCredentialParameter):
+        fields = [parameter.bitwarden_collection_id, parameter.bitwarden_item_id]
+    elif isinstance(parameter, AzureVaultCredentialParameter):
+        fields = [parameter.vault_name, parameter.username_key]
+    else:
+        return set()
+    keys: set[str] = set()
+    for field in fields:
+        if field:
+            keys |= ({field} & parameter_keys) | template_roots(field)
+    return keys
+
+
+def workflow_serves_several_accounts(workflow: Workflow) -> bool:
+    """Whether different runs can act as different accounts: a credential pool or fallback list, or an account read
+    from run values."""
+    parameter_keys = {parameter.key for parameter in workflow.workflow_definition.parameters}
+    return any(
+        (
+            isinstance(parameter, CredentialParameter)
+            and bool(parameter.credential_ids or parameter.fallback_credential_ids)
+        )
+        or bool(_account_source_keys(parameter, parameter_keys))
+        for parameter in run_account_parameters(workflow)
+    )
+
+
+def _render_vault_field(field: str | None, values: Mapping[str, Any], *, required: bool = True) -> str:
+    if not field:
+        if required:
+            raise ValueError("Vault credential field is empty")
+        return ""
+    value = values.get(field)
+    if value is None:
+        try:
+            template = validate_renderable_identity_template_source(field)
+            known = {key for key, known_value in values.items() if known_value is not None}
+            if meta.find_undeclared_variables(template) - known:
+                raise ValueError("Vault credential field uses a value that is unknown before the run starts")
+            value = render_bounded_identity_template(field, values)
+        except WorkflowDefinitionLimitError as exc:
+            # The reuse caller re-raises this subclass, which would fail the run instead of using a fresh browser.
+            raise ValueError(str(exc)) from exc
+    if not isinstance(value, str) or (required and not value):
+        raise ValueError("Vault credential field did not render to an identifier")
+    return value
+
+
+def _vault_identity(*fields: str) -> str:
+    return "/".join(quote(field, safe="") for field in fields)
+
+
+def _resolve_account_binding(
+    parameter: PARAMETER_TYPE,
+    values: Mapping[str, Any],
+    selected_credential_id: str | None,
+    runtime_only_keys: set[str],
+) -> RunAccountBinding | None:
+    if isinstance(parameter, CredentialParameter):
+        pooled = bool(parameter.credential_ids)
+        if selected_credential_id is None:
+            if pooled:
+                raise ValueError(f"Credential pool {parameter.key!r} has no selection for this run")
+            if parameter.credential_id in runtime_only_keys and parameter.credential_id not in values:
+                raise ValueError(f"Credential parameter {parameter.key!r} is only known once the run executes")
+        try:
+            credential_id = resolve_credential_parameter_binding(parameter, values, selected_credential_id)
+        except InvalidCredentialId as exc:
+            raise ValueError(f"Credential parameter {parameter.key!r} is not a credential id") from exc
+        return RunAccountBinding(parameter.key, "cred", credential_id, pooled)
+    if isinstance(parameter, WorkflowParameter):
+        value = values.get(parameter.key)
+        if value is None:
+            return None
+        if not isinstance(value, str) or not value:
+            raise ValueError(f"Credential parameter {parameter.key!r} is not a credential id")
+        return RunAccountBinding(parameter.key, "cred", value, False)
+    if isinstance(parameter, OnePasswordCredentialParameter):
+        identity = _vault_identity(
+            _render_vault_field(parameter.vault_id, values),
+            _render_vault_field(parameter.item_id, values),
+        )
+        return RunAccountBinding(parameter.key, "op", identity, False)
+    if isinstance(parameter, BitwardenLoginCredentialParameter):
+        item_id = _render_vault_field(parameter.bitwarden_item_id, values, required=False)
+        if not item_id:
+            # A URL-only lookup returns whichever vault login matches the domain, so the URL names no account.
+            return None
+        collection_id = _render_vault_field(parameter.bitwarden_collection_id, values, required=False)
+        return RunAccountBinding(parameter.key, "bw", _vault_identity(collection_id, item_id), False)
+    if isinstance(parameter, AzureVaultCredentialParameter):
+        identity = _vault_identity(
+            _render_vault_field(parameter.vault_name, values),
+            _render_vault_field(parameter.username_key, values),
+        )
+        return RunAccountBinding(parameter.key, "az", identity, False)
+    return None
+
+
+def _runtime_only_parameter_keys(workflow: Workflow) -> set[str]:
+    return {
+        parameter.key
+        for parameter in workflow.workflow_definition.parameters
+        if isinstance(parameter, (ContextParameter, OutputParameter))
+    }
+
+
+def resolve_run_account_bindings(
+    workflow: Workflow,
+    parameters: Mapping[str, Any],
+    selections: Mapping[str, str],
+) -> list[RunAccountBinding]:
+    """The accounts a run acts as, one per credential-bearing parameter it resolved. Raises ValueError when one
+    is unknown before the run starts: an unselected pool, a block-output credential, or an unrenderable vault field."""
+    runtime_only_keys = _runtime_only_parameter_keys(workflow)
+    bindings = [
+        _resolve_account_binding(parameter, parameters, selections.get(parameter.key), runtime_only_keys)
+        for parameter in run_account_parameters(workflow)
+    ]
+    return [binding for binding in bindings if binding is not None]
+
+
+def resolve_credential_profile_segment(
+    workflow: Workflow,
+    parameter_values: Mapping[str, Any],
+    selections: Mapping[str, str],
+) -> str | None:
+    """Segment folded into the managed profile key: pool selections raw and in definition order, then each non-pool
+    account that differs from the no-input resolution. Raises ValueError like resolve_run_account_bindings."""
+    runtime_only_keys = _runtime_only_parameter_keys(workflow)
+    defaults = {
+        parameter.key: parameter.default_value
+        for parameter in workflow.workflow_definition.parameters
+        if isinstance(parameter, WorkflowParameter) and parameter.default_value is not None
+    }
+    pooled_parts: list[str] = []
+    account_bindings: list[RunAccountBinding] = []
+    for parameter in run_account_parameters(workflow):
+        binding = _resolve_account_binding(
+            parameter, parameter_values, selections.get(parameter.key), runtime_only_keys
+        )
+        if binding is None:
+            continue
+        if binding.pooled:
+            pooled_parts.append(binding.identity)
+            continue
+        try:
+            default_binding = _resolve_account_binding(parameter, defaults, None, runtime_only_keys)
+        except ValueError:
+            default_binding = None
+        if binding != default_binding:
+            account_bindings.append(binding)
+    account_parts = [
+        f"{quote(binding.parameter_key, safe='')}={binding.namespace}:{_identity_token(binding)}"
+        for binding in account_bindings
+    ]
+    return ",".join([*pooled_parts, *account_parts]) or None
+
+
 def render_sequential_key(
     sequential_key: str,
     parameters: dict[str, Any],
@@ -56,75 +314,20 @@ def render_sequential_key(
     return rendered, merged, colliding
 
 
-def resolve_reuse_bound_key(
+def _configured_reuse_key(
     workflow: Workflow,
     parameters: Mapping[str, Any],
     persisted_selections: Mapping[str, str],
-) -> tuple[str, list[str]]:
-    """Resolve one namespaced browser-reuse identity from persisted run inputs.
-
-    Credential selections have highest precedence. A run with several login credentials gets one
-    deterministic, role-keyed composite identity. Profile and configured sequential templates are fallbacks;
-    the run's max-concurrency slot is intentionally not an input. An otherwise-unkeyed workflow
-    resolves to its permanent-ID sentinel, so ``None`` always means that reuse is not admitted.
-    The ``wf:`` sentinel is the explicit single-account contract: every run of the workflow shares
-    one browser and inherits its authenticated state. A workflow that serves multiple accounts must
-    partition reuse with login credentials, a browser profile key, or a sequential key template.
-    Every raw namespace identity is capped before it reaches an indexed database column.
-    """
-    credential_bindings: set[tuple[str, str]] = set()
-    for block in get_all_blocks(workflow.workflow_definition.blocks):
-        if not isinstance(block, LoginBlock):
-            continue
-        for parameter in block.parameters:
-            if isinstance(parameter, CredentialParameter):
-                selected_credential_id = persisted_selections.get(parameter.key)
-                if parameter.credential_ids and selected_credential_id is None:
-                    raise ValueError(f"Rotating login credential {parameter.key!r} has no persisted selection")
-                credential_bindings.add(
-                    (
-                        parameter.key,
-                        resolve_credential_parameter_binding(
-                            parameter,
-                            parameters,
-                            selected_credential_id,
-                        ),
-                    )
-                )
-            elif (
-                isinstance(parameter, WorkflowParameter)
-                and parameter.workflow_parameter_type == WorkflowParameterType.CREDENTIAL_ID
-            ):
-                credential_id = parameters.get(parameter.key)
-                if credential_id is None:
-                    continue
-                if not isinstance(credential_id, str) or not credential_id:
-                    raise ValueError(f"Login credential parameter {parameter.key!r} is not a credential id")
-                credential_bindings.add((parameter.key, credential_id))
-
-    encoded_credential_bindings = [
-        (quote(parameter_key, safe=""), quote(credential_id, safe=""))
-        for parameter_key, credential_id in sorted(credential_bindings)
-    ]
-    if len(encoded_credential_bindings) == 1:
-        return _build_reuse_identity("cred", encoded_credential_bindings[0][1]), []
-    if encoded_credential_bindings:
-        composite_identity = "+".join(
-            f"{parameter_key}={credential_id}" for parameter_key, credential_id in encoded_credential_bindings
-        )
-        return _build_reuse_identity("creds", composite_identity), []
-
-    colliding = sorted(set(parameters) & set(persisted_selections))
-    merged: dict[str, Any] = {**persisted_selections, **parameters}
+) -> tuple[str, str, list[str]] | None:
+    """(namespace, rendered value, colliding keys) of the workflow's browser profile key, else its sequential key."""
     if workflow.browser_profile_key:
         rendered_profile_key = render_browser_profile_key(
             workflow.browser_profile_key,
-            merged,
+            {**persisted_selections, **parameters},
         )
         if not rendered_profile_key:
             raise ValueError("Browser profile key rendered to an empty reuse identity")
-        return _build_reuse_identity("profile", rendered_profile_key), colliding
-
+        return "profile", rendered_profile_key, sorted(set(parameters) & set(persisted_selections))
     if workflow.sequential_key:
         rendered_sequential_key, _, colliding = render_sequential_key(
             workflow.sequential_key,
@@ -133,6 +336,49 @@ def resolve_reuse_bound_key(
         )
         if not rendered_sequential_key:
             raise ValueError("Sequential key rendered to an empty reuse identity")
-        return _build_reuse_identity("seq", rendered_sequential_key), colliding
+        return "seq", rendered_sequential_key, colliding
+    return None
 
-    return _build_reuse_identity("wf", workflow.workflow_permanent_id), colliding
+
+def resolve_reuse_bound_key(
+    workflow: Workflow,
+    parameters: Mapping[str, Any],
+    persisted_selections: Mapping[str, str],
+) -> tuple[str, list[str]]:
+    """The run's browser-reuse identity: its accounts whatever block uses them, joined with the rendered browser
+    profile key or sequential key when one is set, else that key alone, else ``wf:<wpid>``."""
+    bindings = sorted(resolve_run_account_bindings(workflow, parameters, persisted_selections))
+    configured = _configured_reuse_key(workflow, parameters, persisted_selections)
+    if not bindings:
+        if configured is None:
+            return (
+                _build_reuse_identity("wf", workflow.workflow_permanent_id),
+                sorted(set(parameters) & set(persisted_selections)),
+            )
+        namespace, rendered, colliding = configured
+        return _build_reuse_identity(namespace, rendered), colliding
+
+    if configured is None or (len(bindings) == 1 and configured[1] == bindings[0].identity):
+        if len(bindings) == 1:
+            return _build_reuse_identity(bindings[0].namespace, _identity_token(bindings[0])), []
+        return _build_reuse_identity("creds", _composite_account_identity(bindings)), []
+    # A counted credential that is not what the browser signs in with must not merge runs the configured key splits.
+    namespace, rendered, colliding = configured
+    return (
+        _build_reuse_identity(
+            "creds", f"{_composite_account_identity(bindings)}|{namespace}={quote(rendered, safe='')}"
+        ),
+        colliding,
+    )
+
+
+def _composite_account_identity(bindings: list[RunAccountBinding]) -> str:
+    return "+".join(
+        f"{quote(binding.parameter_key, safe='')}="
+        + (
+            _identity_token(binding)
+            if binding.namespace == "cred"
+            else quote(f"{binding.namespace}:{binding.identity}", safe="")
+        )
+        for binding in bindings
+    )

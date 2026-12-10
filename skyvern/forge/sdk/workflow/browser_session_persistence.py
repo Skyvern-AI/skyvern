@@ -3,6 +3,28 @@ from __future__ import annotations
 from skyvern.forge import app
 from skyvern.forge.sdk.artifact.storage.base import BrowserProfileSnapshot
 from skyvern.forge.sdk.workflow.models.workflow import Workflow, WorkflowRun
+from skyvern.forge.sdk.workflow.sequential_key import resolve_credential_profile_segment, run_account_parameters
+
+
+async def run_skips_legacy_session_archive(workflow: Workflow, workflow_run: WorkflowRun) -> bool:
+    """Whether the run must neither read nor write the workflow's legacy session archive. That archive is keyed by
+    the rendered browser profile key alone, so only a run whose account adds no profile segment may use it."""
+    if not run_account_parameters(workflow):
+        return False
+    parameter_tuples = await app.DATABASE.workflow_runs.get_workflow_run_parameters(
+        workflow_run_id=workflow_run.workflow_run_id,
+    )
+    selections = await app.DATABASE.workflow_run_credential_selections.get_selections_for_run(
+        workflow_run_id=workflow_run.workflow_run_id,
+    )
+    parameter_values = {
+        **{workflow_parameter.key: run_parameter.value for workflow_parameter, run_parameter in parameter_tuples},
+        **selections,
+    }
+    try:
+        return resolve_credential_profile_segment(workflow, parameter_values, selections) is not None
+    except ValueError:
+        return True
 
 
 async def retrieve_persisted_workflow_browser_snapshot(
@@ -41,6 +63,8 @@ async def retrieve_persisted_workflow_browser_snapshot(
         if snapshot is not None:
             return snapshot
 
+    if await run_skips_legacy_session_archive(workflow, workflow_run):
+        return None
     browser_session_storage_key = await app.WORKFLOW_SERVICE.get_workflow_browser_session_storage_key(
         workflow=workflow,
         workflow_run=workflow_run,
