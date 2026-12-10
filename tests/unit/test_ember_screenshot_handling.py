@@ -12,14 +12,16 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from PIL import Image
+from PIL import Image, UnidentifiedImageError
 
 import skyvern.forge.sdk.ember.tools as tools_module
 import skyvern.forge.sdk.ember.tools.run_execution as run_execution_module
+from skyvern.cli.core.browser_ops import do_screenshot
 from skyvern.forge import app as forge_app
 from skyvern.forge.sdk.ember import agent as agent_module
 from skyvern.forge.sdk.ember.context import EmberContext
 from skyvern.forge.sdk.ember.enforcement import _consume_pending_screenshots
+from skyvern.forge.sdk.ember.mcp_adapter import scrub_model_facing_tool_result
 from skyvern.forge.sdk.ember.request_policy import RequestPolicy
 from skyvern.forge.sdk.ember.screenshot_utils import (
     EMBER_SCREENSHOT_MAX_HEIGHT,
@@ -62,6 +64,8 @@ from tests.unit.ember_test_helpers import (
     run_result_block_row,
     sent_image_px,
 )
+
+_CHROMIUM_JPEG = Path(__file__).parent / "fixtures" / "ember" / "chromium_example_viewport.jpg"
 
 
 def _install_mock_database(monkeypatch: pytest.MonkeyPatch, mock_db: Any) -> None:
@@ -184,7 +188,17 @@ class TestEnqueueScreenshot:
         )
         assert len(ctx.pending_screenshots) == 0
 
-    def test_skips_invalid_image(self) -> None:
+    @pytest.mark.parametrize(
+        "screenshot_base64",
+        [
+            pytest.param("not-valid", id="not_base64_image"),
+            pytest.param(
+                base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"broken-image-data").decode() + "A" * 100,
+                id="corrupt_png_header",
+            ),
+        ],
+    )
+    def test_skips_invalid_image(self, screenshot_base64: str) -> None:
         from skyvern.forge.sdk.ember.screenshot_utils import enqueue_screenshot_from_result
 
         ctx = MagicMock()
@@ -192,23 +206,7 @@ class TestEnqueueScreenshot:
         ctx.pending_screenshots = []
         enqueue_screenshot_from_result(
             ctx,
-            {"ok": True, "data": {"screenshot_base64": "not-valid"}},
-            provenance=ScreenshotProvenance.unknown(source_tool="get_browser_screenshot"),
-        )
-        assert len(ctx.pending_screenshots) == 0
-
-    def test_skips_corrupt_header_valid_image(self) -> None:
-        import base64
-
-        from skyvern.forge.sdk.ember.screenshot_utils import enqueue_screenshot_from_result
-
-        ctx = MagicMock()
-        ctx.supports_vision = True
-        ctx.pending_screenshots = []
-        truncated_png = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"broken-image-data").decode()
-        enqueue_screenshot_from_result(
-            ctx,
-            {"ok": True, "data": {"screenshot_base64": truncated_png + "A" * 100}},
+            {"ok": True, "data": {"screenshot_base64": screenshot_base64}},
             provenance=ScreenshotProvenance.unknown(source_tool="get_browser_screenshot"),
         )
         assert len(ctx.pending_screenshots) == 0
@@ -237,6 +235,42 @@ class TestEnqueueScreenshot:
 
         assert len(ctx.pending_screenshots) == 1
         assert ctx.pending_screenshots[0] is not first_entry
+
+
+def _png_bytes() -> bytes:
+    buffer = io.BytesIO()
+    Image.new("RGB", (30, 20), (10, 120, 200)).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        pytest.param(_CHROMIUM_JPEG.read_bytes(), id="chromium_jpeg"),
+        pytest.param(_png_bytes(), id="png"),
+        pytest.param(b"not-an-image", id="garbage"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_captured_screenshot_is_a_png_the_ember_scrub_carries(payload: bytes) -> None:
+    page = MagicMock()
+    page.screenshot = AsyncMock(return_value=payload)
+    if payload == b"not-an-image":
+        with pytest.raises(UnidentifiedImageError):
+            await do_screenshot(page)
+        return
+    png = (await do_screenshot(page)).data
+    if payload.startswith(b"\x89PNG"):
+        assert png == payload
+    png_b64 = base64.b64encode(png).decode()
+
+    scrubbed = scrub_model_facing_tool_result(
+        make_ember_ctx(),
+        {"ok": True, "data": {"inline": True, "mime": "image/png", "data": png_b64}},
+        tool_name="skyvern_screenshot",
+    )
+
+    assert scrubbed["data"]["data"] == png_b64
 
 
 def test_run_result_screenshot_provenance_reads_nested_run_facts() -> None:
