@@ -72,12 +72,16 @@ from skyvern.forge.sdk.ember.output_extraction_plan import (
     candidate_page_context,
     value_designation_probe_expression,
 )
-from skyvern.forge.sdk.ember.output_utils import _RECENT_TOOL_OUTPUT_CHAR_CAP, sanitize_tool_result_for_llm
+from skyvern.forge.sdk.ember.output_utils import (
+    _RECENT_TOOL_OUTPUT_CHAR_CAP,
+    _TOOL_RESULT_BOUND,
+    sanitize_tool_result_for_llm,
+)
 from skyvern.forge.sdk.ember.page_identity import page_location_fingerprint
 from skyvern.forge.sdk.ember.runtime_authoring_repair import _runtime_form_summaries
 from skyvern.forge.sdk.ember.tools import run_execution as run_execution_module
 from skyvern.forge.sdk.ember.tools.blockers import _artifact_challenge_flag_from_result
-from skyvern.forge.sdk.ember.tools.composition_capture import _PAGE_STATE_RESERVE_CHARS, _model_facing_inspect_result
+from skyvern.forge.sdk.ember.tools.composition_capture import _INSPECT_RESULT_BOUND, _model_facing_inspect_result
 from skyvern.forge.sdk.ember.verification_evidence import WorkflowVerificationEvidence
 
 
@@ -5297,7 +5301,7 @@ def test_size_fallback_keeps_counts_only_on_a_value_relation_whose_first_match_i
             return {"ok": True, "data": padded}
         return {"ok": True, "data": {"workflow_run_id": "wr_1", "blocks": [], "post_run_page_evidence": padded}}
 
-    bound = _RECENT_TOOL_OUTPUT_CHAR_CAP - (_PAGE_STATE_RESERVE_CHARS if reader == "inspect_result" else 0)
+    bound = _INSPECT_RESULT_BOUND if reader == "inspect_result" else _TOOL_RESULT_BOUND
     padding = bound if fitting == "nothing" else bound - len(json.dumps(result(tiers[fitting], 0)))
     captured = result(evidence, padding)
 
@@ -5307,6 +5311,9 @@ def test_size_fallback_keeps_counts_only_on_a_value_relation_whose_first_match_i
         else sanitize_tool_result_for_llm("run_blocks_and_collect_debug", captured)
     )
 
+    if reader == "post_run_result" and fitting == "nothing":
+        assert "post_run_page_evidence" not in shaped["data"] and "post_run_page_evidence_omitted" in shaped["data"]
+        return
     packet = shaped["data"] if reader == "inspect_result" else shaped["data"]["post_run_page_evidence"]
     assert {key: value for key, value in packet.items() if key != "visible_text_excerpt"} == tiers[expected]
 
