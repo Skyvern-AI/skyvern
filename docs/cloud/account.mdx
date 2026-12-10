@@ -57,7 +57,7 @@ Skyvern creates the key when your [trial](#your-14-day-trial) starts or when you
 Anyone with the key has full access to your organization: they can start runs, read results and stored credentials, and edit agents. Keep it in a secrets manager or an environment variable. Never commit it or ship it to a browser or mobile app.
 </Warning>
 
-A key issued after 00:45 UTC on December 3, 2026 works for 730 days (two years). After that, requests sent with it get `403` with the `detail` `Auth token is expired` (a few endpoints say `API key is expired` instead). A key issued before then keeps the much longer lifetime it was issued with. [Rotate the key](#rotate-your-key) to get a new one, which starts its own two years.
+A key issued after 00:45 UTC on December 3, 2026 works for 730 days (two years). After that, requests sent with it get `403` with a `detail` that gives the expiry date and links to **Settings → API keys**. A key issued before then keeps the much longer lifetime it was issued with. [Rotate the key](#rotate-your-key) to get a new one, which starts its own two years.
 
 ### Rotate your key
 
@@ -67,7 +67,7 @@ Rotate the key if it may have leaked or someone who had it leaves.
 2. Type `I want to rotate my key` and click **Rotate key**.
 3. Copy the new key and update every script, worker and integration that used the old one.
 
-The old key stops working immediately. Skyvern emails you a confirmation. You can rotate once every 60 seconds.
+The old key stops working immediately: requests sent with it get `403` with a `detail` saying the key was revoked. Skyvern emails you a confirmation. You can rotate once every 60 seconds.
 
 ## API access
 

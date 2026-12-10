@@ -223,6 +223,10 @@ Skyvern widens the target for you: when the proxy provider repeatedly reports th
 **Fix:** send the key in the `x-api-key` header, exactly as generated, with no trailing newline. With Docker Compose, the key is the `cred` value in `.skyvern/credentials.toml`.
 </Accordion>
 
+<Accordion title='API returns 403 "This API key was revoked" or "This API key expired"'>
+**Fix:** use the server's current key. With Docker Compose, that is the `cred` value in `.skyvern/credentials.toml`. The server issues a new local key when it starts and finds the old one expired.
+</Accordion>
+
 <Accordion title="Container exits right after starting">
 **Fix:** run `docker compose logs skyvern`. The usual causes are a missing LLM key or a database that isn't healthy yet (`docker compose ps`).
 </Accordion>
