@@ -10670,6 +10670,7 @@ OBSERVE_GROUP_TEXT_TOTAL_CAP = 4000
 # Points at a read, never at a position: the text beside an unbound group is often a hint, an error or another
 # question.
 _NO_QUESTION_MARKER = "(no question found; read the question in get_html before answering)"
+_QUESTION_LEFT_OFF = "(question left off: the budget for questions ran out)"
 # Display width of each masked-then-capped field of the observe digest. Every render site reads its
 # width here, so the retain margin below is always sized for the widest window.
 OBSERVE_DISPLAY_WIDTHS = {
@@ -11352,8 +11353,8 @@ async (__tv3TextArgs) => {
       return _normText(r.toString());
     } catch (e) { return ''; }
   };
-  // A question precedes its options, so a label laid out before the group's first member (a question
-  // `label for=` that member) is not an option's caption; nor is a label wrapping several options.
+  // A question precedes its options, so a label or aria-labelledby target laid out before the group's first
+  // member (a question `label for=` that member) is not an option's caption; nor is a label wrapping several options.
   const _ownCaption = _memo((el, first) => {
     let t = _normText(el.getAttribute('aria-label'));
     if (!t && el.labels) {
@@ -11368,6 +11369,21 @@ async (__tv3TextArgs) => {
     }
     if (!t) { try { t = _normText(_innerTextOf.call(el)); } catch (e) { t = ''; } }
     if (!t) t = _shadowText(el);
+    // Only when the option draws no text: a card option's wrapper repeats all its text, while aria-labelledby may
+    // name just the caption, which would leave the rest to read as the question.
+    if (!t) {
+      const root = Node.prototype.getRootNode.call(el);
+      const ids = _normText(el.getAttribute('aria-labelledby'));
+      if (ids && root && root.getElementById) {
+        const counts = _idCounts(root);
+        t = _normText(ids.split(' ').slice(0, 20).map((id) => {
+          const n = counts.get(id) === 1 ? root.getElementById(id) : null;
+          if (!n || n === el || _labelHoldsSeveral(n)) return '';
+          const pos = Node.prototype.compareDocumentPosition.call(n, first);
+          return pos & 4 && !(pos & 16) ? '' : _labelTextOf(n);
+        }).join(' '));
+      }
+    }
     return t;
   });
   // How many elements carry each id in a root, counted once per root.
@@ -13010,6 +13026,9 @@ async (__tv3TextArgs) => {
       // A question resolved for the whole group rides on its first listed member only, however short:
       // on a later member it reads as the start of a new group.
       const shared = !!(g && g.entry && g.entry.text) && gtFull === g.entry.text.slice(0, _RETAIN_WIDTH);
+      // The budget alone keeps this question off the line: each branch below would print it if it fit.
+      const heldBack = groupTotal + gt.length > _GROUP_TEXT_TOTAL_CAP
+        && (shared ? !g.entry.shown : !!gt && gt.length > nameLength && gt !== lastGroup);
       if (shared) {
         if (!g.entry.shown && groupTotal + gt.length <= _GROUP_TEXT_TOTAL_CAP) {
           rec.group = gtFull;
@@ -13051,6 +13070,12 @@ async (__tv3TextArgs) => {
         else if (!entry.found) {
           if (!entry.missing) entry.missing = ++radioGroupsMissing;
           rec.group_missing = entry.missing;
+        }
+        // A found question the budget held back still marks its group's first radio: a bare line reads as answering
+        // the question printed above it.
+        if (heldBack && ownGroup && !entry.nearby && !entry.heldBack) {
+          entry.heldBack = true;
+          rec.group_held_back = true;
         }
         // A member printing its group's question after an earlier member took a number carries that
         // number too, so the render can drop the earlier marker.
@@ -16965,6 +16990,8 @@ def build_browser_tools(
             elif e.get("group_missing") and missing_key not in missing_groups_shown:
                 missing_groups_shown.add(missing_key)
                 extra += f" group={_NO_QUESTION_MARKER}"
+            elif e.get("group_held_back"):
+                extra += f" group={_QUESTION_LEFT_OFF}"
             # Kept out of the body: a line's identity, its qualifiers and the duplicate count stay main's.
             near_suffixes.append(_near_suffix(e.get("near"), _field))
             if e.get("a11yRemoved"):
