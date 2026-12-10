@@ -56,6 +56,7 @@ async def test_org_email_bitwarden_auth_falls_back_to_global_credentials(
         BITWARDEN_CLIENT_SECRET="global-client-secret",
         BITWARDEN_MASTER_PASSWORD="global-master-password",
         BITWARDEN_EMAIL=None,
+        platform_secret_name=lambda key: key,
     )
     monkeypatch.setattr(cm, "settings", fake_settings)
 
@@ -179,6 +180,7 @@ async def test_bitwarden_login_error_includes_resolved_collection_and_item_ids(
             BITWARDEN_CLIENT_SECRET="global-client-secret",
             BITWARDEN_MASTER_PASSWORD="global-master-password",
             BITWARDEN_EMAIL=None,
+            platform_secret_name=lambda key: key,
         ),
     )
 
@@ -278,6 +280,7 @@ async def test_bitwarden_sensitive_information_resolves_collection_and_identity_
             BITWARDEN_CLIENT_SECRET="global-client-secret",
             BITWARDEN_MASTER_PASSWORD="global-master-password",
             BITWARDEN_EMAIL=None,
+            platform_secret_name=lambda key: key,
         ),
     )
 
@@ -380,6 +383,7 @@ async def test_bitwarden_credit_card_resolves_collection_and_item_parameters(
             BITWARDEN_CLIENT_SECRET="global-client-secret",
             BITWARDEN_MASTER_PASSWORD="global-master-password",
             BITWARDEN_EMAIL=None,
+            platform_secret_name=lambda key: key,
         ),
     )
 
@@ -491,6 +495,7 @@ async def test_direct_bitwarden_passkeys_require_own_account_and_item_id(
             BITWARDEN_CLIENT_SECRET="shared-client-secret",
             BITWARDEN_MASTER_PASSWORD="shared-password",
             BITWARDEN_EMAIL=None,
+            platform_secret_name=lambda key: key,
         ),
     )
     reads: list[tuple[str | None, bool]] = []
