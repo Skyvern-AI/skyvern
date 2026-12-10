@@ -159,6 +159,7 @@ function emailDataFromAction(
     conditionalNodeId: data.conditionalNodeId,
     conditionalMergeLabel: data.conditionalMergeLabel,
     loadedNextLabel: data.loadedNextLabel,
+    loadedBranchKey: data.loadedBranchKey,
     credentialId: data.connectionId,
     credentialSource: "native",
     connectionId: "",

@@ -75,7 +75,7 @@ import {
 } from "./agentSettingsSummary";
 import { placeholders } from "../../helpContent";
 import { useUpdate } from "../../useUpdate";
-import { getWorkflowBlocks } from "../../workflowEditorUtils";
+import { terminalBlockLabels } from "../../workflowEditorUtils";
 import { type AppNode } from "..";
 import { MAX_SCREENSHOT_SCROLLS_DEFAULT } from "../Taskv2Node/types";
 import {
@@ -280,14 +280,13 @@ function WorkflowSettingsEditorBody({
     prevWebhookUrl.current = data.webhookCallbackUrl;
   }, [data.webhookCallbackUrl, localWebhookUrl]);
 
-  const terminalBlockLabels = useMemo(() => {
-    return getWorkflowBlocks(nodes, edges)
-      .filter((block) => (block.next_block_label ?? null) === null)
-      .map((block) => block.label);
-  }, [nodes, edges]);
+  const terminalLabels = useMemo(
+    () => terminalBlockLabels(nodes, edges),
+    [nodes, edges],
+  );
   const terminalBlockLabelSet = useMemo(
-    () => new Set(terminalBlockLabels),
-    [terminalBlockLabels],
+    () => new Set(terminalLabels),
+    [terminalLabels],
   );
   useEffect(() => {
     if (
@@ -401,7 +400,7 @@ function WorkflowSettingsEditorBody({
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="none">None</SelectItem>
-                {terminalBlockLabels.map((label) => (
+                {terminalLabels.map((label) => (
                   <SelectItem key={label} value={label}>
                     {label}
                   </SelectItem>

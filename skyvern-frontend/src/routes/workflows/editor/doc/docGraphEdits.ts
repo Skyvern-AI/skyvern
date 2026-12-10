@@ -838,6 +838,8 @@ const KEPT_ON_TURN_INTO = [
   "conditionalBranchId",
   "conditionalLabel",
   "conditionalMergeLabel",
+  "loadedNextLabel",
+  "loadedBranchKey",
 ] as const;
 
 /** Changes a step's type in place, keeping its name, notes, screenshots and place in a branch. */
