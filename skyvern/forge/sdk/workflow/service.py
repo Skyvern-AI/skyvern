@@ -18293,6 +18293,7 @@ class WorkflowService:
         attempt_number: int | None = None,
         historical_artifacts: list[Artifact] | None = None,
         comparison: ResponseComparison | None = None,
+        raise_on_timeout: bool = False,
     ) -> tuple[list[FileInfo] | None, list[str] | None]:
         """Fetch downloaded files for a workflow run, including task_v2 files when present."""
         downloaded_files: list[FileInfo] | None = None
@@ -18363,7 +18364,10 @@ class WorkflowService:
             LOG.warning(
                 "Timeout to get downloaded files",
                 workflow_run_id=workflow_run.workflow_run_id,
+                raised=raise_on_timeout,
             )
+            if raise_on_timeout:
+                raise
             downloaded_files = workflow_run_downloaded_files or None
         except Exception:
             LOG.warning(
@@ -18399,6 +18403,7 @@ class WorkflowService:
         cap_output_values: bool = False,
         target_attempt_number: int | None = None,
         workflow_run: WorkflowRun | None = None,
+        raise_on_downloads_timeout: bool = False,
     ) -> WorkflowRunResponseBase:
         # ``cap_output_values`` defaults off so webhook delivery and replay keep full
         # fidelity; only the interactive read surfaces that must fit in one JSON
@@ -18591,6 +18596,7 @@ class WorkflowService:
                             attempt_number=current_attempt,
                             historical_artifacts=historical_artifacts,
                             comparison=comparison,
+                            raise_on_timeout=raise_on_downloads_timeout,
                         ),
                     )
 
@@ -19718,10 +19724,15 @@ class WorkflowService:
         *,
         target_attempt_number: int | None = None,
         require_final: bool = False,
+        raise_on_downloads_timeout: bool = False,
     ) -> PreparedWorkflowWebhook | None:
         workflow_id = workflow_run.workflow_id
         execution_status = workflow_run.status
         execution_finished_at = workflow_run.finished_at
+        # A run without a webhook URL is never delivered, so retrying its downloads read would only delay finalization.
+        raise_on_downloads_timeout = raise_on_downloads_timeout and bool(
+            workflow_run.webhook_callback_url and workflow_run.webhook_callback_url.strip()
+        )
         # Cleanup path: tolerate soft-deleted workflows. If the workflow row
         # has been deleted between run start and cleanup (common when an eval
         # harness tears down a workflow while the run is still executing in
@@ -19734,6 +19745,7 @@ class WorkflowService:
                 include_step_count=True,
                 allow_deleted=True,
                 target_attempt_number=target_attempt_number,
+                raise_on_downloads_timeout=raise_on_downloads_timeout,
             )
         except WorkflowNotFound:
             LOG.warning(
