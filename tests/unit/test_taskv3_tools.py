@@ -18775,6 +18775,24 @@ _CODE_BOXES_REDIRECT_MIDWAY_HTML = (
     "'input', () => { history.pushState(null, '', '#redirected'); });"
     "</script>"
 )
+# A page script for six boxes: a multi-character value is spread from the first box on, keeping only its first
+# `{keep}` characters, and a single character moves on a box; window.writes counts whole six-character writes.
+_SPREAD_ACROSS_BOXES_JS = (
+    "<script>window.writes = 0; const boxes = [...document.querySelectorAll('input')];"
+    " boxes.forEach((b, at) => b.addEventListener('input', (e) => { const v = e.target.value;"
+    " if (v.length === 6) window.writes++; if (v.length > 1) { boxes.forEach((x) => { x.value = ''; });"
+    " [...v].slice(0, {keep}).forEach((c, i) => { boxes[i].value = c; }); }"
+    " else if (v && boxes[at + 1]) boxes[at + 1].focus(); }));</script>"
+)
+_CODE_BOXES_SPREAD_HTML = (
+    '<div id="code">'
+    + "".join(
+        f'<input class="box" type="tel" autocomplete="one-time-code" pattern="\\d*" aria-label="Code character {i + 1}">'
+        for i in range(6)
+    )
+    + "</div>"
+    + _SPREAD_ACROSS_BOXES_JS.replace("{keep}", "6")
+)
 
 
 @_skip_no_browser
@@ -18875,17 +18893,39 @@ async def test_a_code_typed_with_enter_logs_that_enter_was_pressed() -> None:
 @_skip_no_browser
 @pytest.mark.asyncio
 async def test_type_a_code_leaves_unrelated_numeric_fields_readable_in_observe() -> None:
-    html = f"""<div>{_plain_boxes(4, input_type="tel")}</div>
+    html = (
+        _SPREADING_CODE_BOXES_HTML.replace("{keep}", "6")
+        + f"""<div>{_plain_boxes(4, input_type="tel")}</div>
 <form><input id="zip" inputmode="numeric" aria-label="Zip"><input id="phone" inputmode="numeric" aria-label="Phone">
-<input id="acct" inputmode="numeric" aria-label="Account"><input id="last4" inputmode="numeric" aria-label="Last4"></form>"""
+<input id="acct" inputmode="numeric" aria-label="Account"><input id="last4" inputmode="numeric" aria-label="Last4"></form>
+<form>{'<input inputmode="numeric" value="38">' * 7}</form>
+<form><input id="mobile" type="tel" pattern="[0-9]*" aria-label="Mobile">
+<input id="sms" type="tel" autocomplete="one-time-code" inputmode="numeric" aria-label="Text code"></form>
+<div><input id="pin" type="tel" autocomplete="one-time-code">{'<input type="tel" inputmode="numeric" value="77">' * 5}</div>
+<script>sms.oninput = () => {{ sms.value = sms.value.slice(0, 3); }};</script>"""
+    )
     async with _content_page(html) as page:
         tools = build_browser_tools(_fixed_page_provider(page))
         await _tool(tools, "type").handler({"selector": "#zip", "text": "94107"})
+        await _tool(tools, "type").handler({"selector": "#mobile", "text": "4155550123"})
         r = await _tool(tools, "type").handler({"selector": '[aria-label="Code character 1"]', "text": "4829"})
         assert r.status == "ok", r.content
+        # Neither a code field that drops digits beside one numeric field, nor one that holds its code beside five,
+        # is a group of code boxes.
+        r = await _tool(tools, "type").handler({"selector": "#sms", "text": "730261"})
+        assert r.error_class == "text_not_held", r.content
+        r = await _tool(tools, "type").handler({"selector": "#pin", "text": "615243"})
+        assert r.status == "ok", r.content
+        # A code the code tool delivered, which the page spreads across six boxes, hides those six boxes only.
+        with skyvern_context.scoped(SkyvernContext(runtime_secret_values={"012345"})):
+            r = await _tool(tools, "type").handler({"selector": "#code", "text": "012345"})
+        assert r.status == "ok", r.content
         observed = (await _tool(tools, "observe").handler({})).content
-        assert "94107" in observed, observed
-        assert "4829" not in observed
+        assert "94107" in observed and "4155550123" in observed and "'77'" in observed, observed
+        assert observed.count("value='38'") == 7, observed
+        assert "4829" not in observed and "'730" not in observed and "615243" not in observed
+        # The four boxes, the two code fields and the six spread boxes: a changed observe format fails here.
+        assert observed.count("value='(hidden)'") == 12, observed
 
 
 # Two unrelated one-character pairs (initials, a rating) in sibling sections: four boxes, but not one field.
@@ -19147,10 +19187,17 @@ async def test_an_ordinary_value_typed_into_one_character_boxes_is_not_a_secret_
 
 @_skip_no_browser
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "html",
+    [
+        pytest.param(_code_boxes_html("number"), id="typed-one-per-box"),
+        pytest.param(_CODE_BOXES_SPREAD_HTML, id="spread-by-the-page"),
+    ],
+)
 async def test_a_stored_totp_typed_into_one_character_boxes_goes_one_digit_per_box_as_one_secret(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, html: str
 ) -> None:
-    async with _content_page(_code_boxes_html("number")) as page:
+    async with _content_page(html) as page:
         with _credential_totp_run(monkeypatch, seed=_TOTP_SEED, page=page) as run:
             before = time.time()
             r = await _tool(run.tools, "type").handler(
@@ -51856,27 +51903,100 @@ _FOCUS_ONLY_DROPPING_HTML = (
 )
 
 
+# Six unlabeled digit boxes with no maxlength, and a first box that can hold the whole code before five
+# one-character boxes; the page's script spreads a code across either.
+_SPREADING_CODE_BOXES_HTML = (
+    '<div><input id="code" type="tel" autocomplete="one-time-code" pattern="\\d*">'
+    + '<input type="tel" autocomplete="one-time-code" pattern="\\d*">' * 5
+    + "</div>"
+    + _SPREAD_ACROSS_BOXES_JS
+)
+_SPREADING_LONG_FIRST_BOX_HTML = (
+    '<div><input id="code" type="text" autocomplete="one-time-code" maxlength="6">'
+    + '<input type="text" autocomplete="off" maxlength="1">' * 5
+    + "</div>"
+    + _SPREAD_ACROSS_BOXES_JS
+)
+# A digit right after an opening quote: observe quotes a field's name and its value, and names a bare field by value.
+_SHOWN_DIGIT_RE = re.compile(r"'\d")
+
+
 @_skip_no_browser
 @pytest.mark.asyncio
-async def test_a_tel_one_time_code_field_that_keeps_truncating_fails_closed_without_echoing() -> None:
-    html = '<input id="code" type="tel" autocomplete="one-time-code">' + _TRUNCATE_TO_3_JS
+@pytest.mark.parametrize(
+    "html",
+    [
+        pytest.param('<input id="code" type="tel" autocomplete="one-time-code">' + _TRUNCATE_TO_3_JS, id="truncated"),
+        pytest.param(_SPREADING_CODE_BOXES_HTML.replace("{keep}", "5"), id="spread-missing-a-digit"),
+    ],
+)
+async def test_a_tel_one_time_code_field_that_keeps_truncating_fails_closed_without_echoing(html: str) -> None:
     async with _content_page(html) as page:
         tools = build_browser_tools(_fixed_page_provider(page))
-        r = await _tool(tools, "type").handler({"selector": "#code", "text": "012345"})
+        with capture_logs() as logs:
+            r = await _tool(tools, "type").handler({"selector": "#code", "text": "012345"})
+            observed = await _tool(tools, "observe").handler({})
+        filled = await page.eval_on_selector_all("input", "els => els.filter((e) => e.value).length")
     assert (r.status, r.error_class) == ("error", "text_not_held"), (r.status, r.ok_class, r.content)
     assert _no_code_digits(r.content, "012345") and "012" not in r.content, r.content
+    assert "012" not in json.dumps(logs, default=str)
+    assert not _SHOWN_DIGIT_RE.search(observed.content), observed.content
+    # One hidden value per box that holds a digit, so a changed observe format fails here, not passes above.
+    assert filled and observed.content.count("value='(hidden)'") == filled, observed.content
 
 
 @_skip_no_browser
 @pytest.mark.asyncio
-async def test_a_literal_tel_one_time_code_lands_exactly_and_is_never_shown() -> None:
-    async with _content_page('<input id="code" type="tel" autocomplete="one-time-code">') as page:
-        tools = build_browser_tools(_fixed_page_provider(page))
-        r = await _tool(tools, "type").handler({"selector": "#code", "text": "012345"})
-        observed = await _tool(tools, "observe").handler({})
-        assert await page.eval_on_selector("#code", "el => el.value") == "012345"
+@pytest.mark.parametrize(
+    ("html", "selector", "secret", "whole_writes"),
+    [
+        pytest.param(
+            '<input id="code" type="tel" autocomplete="one-time-code"><script>window.writes = 0;'
+            " document.getElementById('code').addEventListener('input', (e) => {"
+            " if (e.target.value.length === 6) window.writes++; });</script>",
+            "#code",
+            False,
+            1,
+            id="one-field",
+        ),
+        pytest.param(
+            _SPREADING_CODE_BOXES_HTML.replace("{keep}", "6"), "#code", True, 1, id="secret-spread-across-boxes"
+        ),
+        pytest.param(
+            _SPREADING_CODE_BOXES_HTML.replace("{keep}", "6"),
+            "input:nth-of-type(2)",
+            True,
+            1,
+            id="secret-spread-from-a-middle-box",
+        ),
+        # The keys land one per box, so no single write carries the whole code.
+        pytest.param(
+            _SPREADING_LONG_FIRST_BOX_HTML.replace("{keep}", "6"), "#code", False, 0, id="first-box-holds-a-whole-code"
+        ),
+    ],
+)
+async def test_a_literal_tel_one_time_code_lands_exactly_and_is_never_shown(
+    card_secret_run: dict[str, str], html: str, selector: str, secret: bool, whole_writes: int
+) -> None:
+    app.WORKFLOW_CONTEXT_MANAGER.workflow_run_contexts[CARD_SECRET_RUN_ID].mask_secrets = True
+    run = SkyvernContext(workflow_run_id=CARD_SECRET_RUN_ID, runtime_secret_values={"012345"} if secret else set())
+    async with _content_page(html) as page:
+        with skyvern_context.scoped(run):
+            tools = build_browser_tools(_fixed_page_provider(page))
+            r = await _tool(tools, "type").handler({"selector": selector, "text": "012345"})
+            entry_record = taskv3_loop._ENTRY_RECORD.get()
+            observed = (await _tool(tools, "observe").handler({})).content
+        assert await page.evaluate("[...document.querySelectorAll('input')].map((b) => b.value).join('')") == "012345"
+        assert await page.evaluate("window.writes") == whole_writes
+        blurred = await page.eval_on_selector_all(
+            "input", "els => els.map((e) => e.getAttribute('data-skyvern-secret-mask') === 'true')"
+        )
+        assert blurred == [secret] * len(blurred)
     assert r.status == "ok" and r.ok_class is None and not r.entry_unconfirmed, r.content
-    assert "12345" not in r.content and "12345" not in observed.content, observed.content
+    assert entry_record == {"entry_variant": "one_time_code" if len(blurred) == 1 else "one_time_code_boxes"}
+    assert "12345" not in r.content and "12345" not in observed and not _SHOWN_DIGIT_RE.search(observed), observed
+    # One hidden value per box, so a changed observe format fails here instead of passing the check above.
+    assert observed.count("value='(hidden)'") == len(blurred), observed
 
 
 @_skip_no_browser
