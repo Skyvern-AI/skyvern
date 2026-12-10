@@ -22,7 +22,7 @@ from skyvern.forge.sdk.ember.turn_origin import TurnOrigin
 from skyvern.forge.sdk.ember.verification_evidence import WorkflowVerificationEvidence
 
 if TYPE_CHECKING:
-    from playwright.async_api import Frame, Page
+    from playwright.async_api import BrowserContext, Frame, Page
 
     from skyvern.cli.core.session_manager import RequestFailureLog
     from skyvern.forge.sdk.core.event_source_stream import EventSourceStream
@@ -344,6 +344,8 @@ class AgentContext:
     request_failure_logs_by_browser_session: dict[str, RequestFailureLog] = field(default_factory=dict)
     # The live record list of the browser state each session last resolved to.
     page_crash_records_by_browser_session: dict[str, Sequence[PageCrashRecord]] = field(default_factory=dict)
+    # The browser context each session last resolved to, whose downloads this turn's results report.
+    browser_contexts_by_browser_session: dict[str, BrowserContext] = field(default_factory=dict)
     browser_session_recovery_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     browser_session_recovery_owner: asyncio.Task[Any] | None = field(default=None, init=False, repr=False)
     browser_session_recovery_depth: int = field(default=0, init=False, repr=False)

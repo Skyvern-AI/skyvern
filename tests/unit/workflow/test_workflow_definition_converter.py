@@ -15,13 +15,14 @@ from skyvern.schemas.workflows import (
 )
 
 
-def test_undefined_for_loop_parameter_is_a_422_validation_error() -> None:
+@pytest.mark.parametrize(("key", "named"), [("items", "'items'"), ("gone_output", "'gone'")])
+def test_undefined_for_loop_parameter_is_a_422_validation_error(key: str, named: str) -> None:
     definition = WorkflowDefinitionYAML(
         parameters=[],
         blocks=[
             ForLoopBlockYAML(
                 label="loop_items",
-                loop_over_parameter_key="items",
+                loop_over_parameter_key=key,
                 loop_blocks=[TaskBlockYAML(label="process_item", url="https://example.com")],
             )
         ],
@@ -32,7 +33,8 @@ def test_undefined_for_loop_parameter_is_a_422_validation_error() -> None:
 
     assert exc_info.value.status_code == 422
     assert "loop_items" in exc_info.value.message
-    assert "'items'" in exc_info.value.message
+    assert f"'{key}'" in exc_info.value.message
+    assert named in exc_info.value.message
 
 
 def test_web_search_outcome_codes_survive_conversion() -> None:

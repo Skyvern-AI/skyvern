@@ -541,9 +541,15 @@ def test_validates_a_stored_workflow_with_input_and_output_parameters() -> None:
         _stored_workflow("Download the invoice for {{ invoice_date }}", "Check {{ first_output }}")
     )
     forward = validate_stored_workflow(_stored_workflow("Check {{ second_output }}", "Download {{ invoice_date }}"))
+    keyed = _stored_workflow("Download the invoice for {{ invoice_date }}", "Check")
+    first, second = keyed.workflow_definition.blocks
+    first.parameters = [*first.parameters, second.output_parameter]
 
     assert clean.valid, clean.problems
     assert [(problem.code, problem.block_label) for problem in forward.problems] == [("forward_reference", "first")]
+    assert [(problem.code, problem.field) for problem in validate_stored_workflow(keyed).problems] == [
+        ("forward_reference", "parameter_keys")
+    ]
 
 
 _LOOP_OF_LOOPS = {

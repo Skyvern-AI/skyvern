@@ -1346,6 +1346,9 @@ class DownloadTally(NamedTuple):
     pending: bool
     # Held candidates the model left unselected; each is also counted in unsolicited_failures.
     discarded_candidates: int = 0
+    # Unlike pending, which is also true while any page response is being inspected, true only while a
+    # browser download or a download capture is open. A capture held for a model's verdict is not downloading.
+    downloading: bool = False
 
 
 def unsaved_downloads_since(before: DownloadTally | None, now: DownloadTally | None) -> dict[str, int]:
@@ -1552,6 +1555,11 @@ class CDPDownloadInterceptor:
             unsolicited_failures=dict(self._unsolicited_download_failure_totals),
             pending=self.has_pending_download_activity(),
             discarded_candidates=self._discarded_candidate_total,
+            downloading=bool(
+                self._browser_download_tasks
+                or self._active_download_attempts.keys()
+                - {candidate.attempt.number for candidate in self._replay_candidates.values()}
+            ),
         )
 
     def record_artifact_outcome(
