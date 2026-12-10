@@ -273,10 +273,10 @@ async def test_do_navigate_rejects_local_url_when_context_does_not_permit() -> N
 @pytest.mark.asyncio
 async def test_do_screenshot_full_page() -> None:
     page = MagicMock()
-    page.screenshot = AsyncMock(return_value=b"png-data")
+    page.screenshot = AsyncMock(return_value=b"\x89PNG\r\n\x1a\npng-data")
 
     result = await do_screenshot(page, full_page=True)
-    assert result.data == b"png-data"
+    assert result.data == b"\x89PNG\r\n\x1a\npng-data"
     assert result.full_page is True
 
 
@@ -289,12 +289,12 @@ async def test_do_screenshot_returns_the_capture_when_the_viewport_probe_never_a
 
     monkeypatch.setattr(browser_ops, "_VIEWPORT_PROBE_TIMEOUT_SECONDS", 0.05)
     page = MagicMock()
-    page.screenshot = AsyncMock(return_value=b"png-data")
+    page.screenshot = AsyncMock(return_value=b"\x89PNG\r\n\x1a\npng-data")
     page.evaluate = wedged_renderer
 
     result = await do_screenshot(page)
 
-    assert result.data == b"png-data"
+    assert result.data == b"\x89PNG\r\n\x1a\npng-data"
     assert result.viewport_css_px is None
 
 
@@ -320,11 +320,11 @@ async def test_do_screenshot_reports_the_css_viewport_only_for_a_viewport_captur
 async def test_do_screenshot_with_selector() -> None:
     page = MagicMock()
     element = MagicMock()
-    element.screenshot = AsyncMock(return_value=b"element-data")
+    element.screenshot = AsyncMock(return_value=b"\x89PNG\r\n\x1a\nelement-data")
     page.locator.return_value = element
 
     result = await do_screenshot(page, selector="#header")
-    assert result.data == b"element-data"
+    assert result.data == b"\x89PNG\r\n\x1a\nelement-data"
 
 
 @pytest.mark.asyncio

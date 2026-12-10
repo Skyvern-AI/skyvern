@@ -28,7 +28,7 @@ from skyvern.exceptions import BlockedHost, SkyvernHTTPException
 from skyvern.forge.sdk.settings_manager import SettingsManager
 from skyvern.utils.url_validators import validate_fetch_url
 from skyvern.webeye.http_interception import http_interception
-from skyvern.webeye.utils.page import JS_FUNCTION_DEFS, SkyvernFrame
+from skyvern.webeye.utils.page import JS_FUNCTION_DEFS, SkyvernFrame, ensure_png_bytes
 
 from .guards import CREDENTIAL_HINT, GuardError, validate_wait_until
 from .js_dispatch import under_action_deadline
@@ -311,7 +311,8 @@ async def do_screenshot(
             restore.add_done_callback(_CURSOR_RESTORES.discard)
             if not cancelled:
                 await restore
-    return ScreenshotResult(data=data, full_page=full_page, viewport_css_px=viewport_css_px)
+    png = await asyncio.to_thread(ensure_png_bytes, data)
+    return ScreenshotResult(data=png, full_page=full_page, viewport_css_px=viewport_css_px)
 
 
 async def _viewport_css_px(page: Any) -> tuple[int, int] | None:
