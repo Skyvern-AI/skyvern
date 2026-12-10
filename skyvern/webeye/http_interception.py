@@ -11,6 +11,11 @@ from skyvern.webeye.cdp_errors import CdpError, CdpProtocolError, CdpTargetClose
 from skyvern.webeye.cdp_fetch import FetchRouter
 from skyvern.webeye.http_routing import RouteHandler, RouteTable, URLMatcher
 
+# Chrome answers success to a close sent while a fulfilled navigation commits, yet keeps the page open. A close it
+# honours lands within about 240 ms, so each attempt, its re-send included, gets 1 s before the close is sent again.
+_CLOSE_CONFIRM_SECONDS = 1.0
+_CLOSE_RESENDS = 2
+
 
 class _SdkSession:
     def __init__(self, session: CDPSession, page: Page) -> None:
@@ -60,6 +65,34 @@ class _SdkSession:
             if message.startswith(prefix):
                 raise protocol_error(method, {"message": message.removeprefix(prefix)}) from error
             raise CdpError(f"{method}: SDK command outcome unknown") from error
+
+    async def _resend_close(self) -> None:
+        target = await self._command("Target.getTargetInfo")
+        await self._command("Target.closeTarget", {"targetId": target["targetInfo"]["targetId"]})
+
+    async def close_page(self) -> None:
+        # Playwright's page.close() resolves only once the target is gone, and a second call never re-sends.
+        closing = asyncio.create_task(self.page.close())
+        failure: BaseException | None = None
+        try:
+            for attempt in range(1 + _CLOSE_RESENDS):
+                # A task: Playwright cancels a command's reply future only when the sending task is cancelled, and a late
+                # error reply to an abandoned future logs as never retrieved.
+                resend = asyncio.create_task(self._resend_close()) if attempt else None
+                try:
+                    done, _ = await asyncio.wait({closing}, timeout=_CLOSE_CONFIRM_SECONDS)
+                    if done:
+                        await closing
+                        return
+                finally:
+                    if resend is not None:
+                        resend.cancel()
+                        await asyncio.gather(resend, return_exceptions=True)
+                        if not resend.cancelled():
+                            failure = resend.exception()
+        finally:
+            closing.cancel()
+        raise CdpTimeoutError("Target.closeTarget: page still open after re-sending the close") from failure
 
     def on(self, event: str, handler: Callable[[dict], None]) -> None:
         self.session.on(event, handler)
@@ -131,7 +164,7 @@ class HttpInterception:
                 self._pages[page] = binding
                 page.on("close", on_close)
             binding.routes.add(matcher, handler)
-            await self._router.enable(binding.session, binding.routes, page.close)
+            await self._router.enable(binding.session, binding.routes, binding.session.close_page)
 
     async def unroute_page(self, page: Page, matcher: URLMatcher) -> None:
         async with self._lock:
