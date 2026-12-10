@@ -349,6 +349,7 @@ async def run_task_v3_agent_loop(
     resolve_typed_text: Callable[[str], Any] | None = None,
     credential_release_guard: CredentialReleaseGuard | None = None,
     resolve_totp_placeholder: TotpPlaceholderResolver | None = None,
+    credential_totp_usable: bool = False,
     page_free: bool = False,
     page_fingerprint: Callable[[], Awaitable[str | None]] | None = None,
     settle_fingerprint: Callable[[], Awaitable[str | None]] | None = None,
@@ -912,6 +913,7 @@ async def run_task_v3_agent_loop(
                 model_starting_url,
                 starting_url_is_current=starting_url_is_current,
                 starting_url_withheld=starting_url_withheld,
+                credential_totp_usable=credential_totp_usable,
             )
             + f"\n\n{defaults_text}"
             # The later user messages count too: they join a transcript that already holds the typed rows.
@@ -931,6 +933,7 @@ async def run_task_v3_agent_loop(
         model_starting_url,
         starting_url_is_current=starting_url_is_current,
         starting_url_withheld=starting_url_withheld,
+        credential_totp_usable=credential_totp_usable,
     )
     # After the data, never in the system prompt: the data and the task's own instructions outrank the default.
     if defaults_text:
