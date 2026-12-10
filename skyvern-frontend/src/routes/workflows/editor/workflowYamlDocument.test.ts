@@ -1737,31 +1737,36 @@ describe("settings patch validation and merge", () => {
   });
 
   test("requires an explicit finally label to target a top-level terminal block", () => {
-    const blocks = [
-      { label: "first", next_block_label: "last" },
-      { label: "last", next_block_label: null },
-    ];
+    const terminalLabels = ["last"];
     expect(() =>
       resolveFinallyBlockLabel(
         "first",
         { finally_block_label: "first" },
-        blocks,
+        terminalLabels,
       ),
     ).toThrow("finally_block_label");
     expect(() =>
       resolveFinallyBlockLabel(
         "nested",
         { finally_block_label: "nested" },
-        blocks,
+        terminalLabels,
       ),
     ).toThrow("finally_block_label");
     expect(
-      resolveFinallyBlockLabel("last", { finally_block_label: "last" }, blocks),
+      resolveFinallyBlockLabel(
+        "last",
+        { finally_block_label: "last" },
+        terminalLabels,
+      ),
     ).toBe("last");
-    expect(resolveFinallyBlockLabel("first", {}, blocks)).toBeNull();
-    expect(resolveFinallyBlockLabel("last", {}, blocks)).toBe("last");
+    expect(resolveFinallyBlockLabel("first", {}, terminalLabels)).toBeNull();
+    expect(resolveFinallyBlockLabel("last", {}, terminalLabels)).toBe("last");
     expect(
-      resolveFinallyBlockLabel(null, { finally_block_label: null }, blocks),
+      resolveFinallyBlockLabel(
+        null,
+        { finally_block_label: null },
+        terminalLabels,
+      ),
     ).toBeNull();
   });
 });

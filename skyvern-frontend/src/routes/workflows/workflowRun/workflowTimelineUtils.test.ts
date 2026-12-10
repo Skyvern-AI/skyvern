@@ -869,56 +869,188 @@ describe("classifyUnexecutedDefinedBlocks", () => {
     });
   });
 
-  test("labels an unexecuted block on the TAKEN branch as not_reached (run ended first)", () => {
-    const defined = [
-      buildDefinedBlock({
-        label: "cond",
-        block_type: "conditional",
-        branch_conditions: [
-          { id: "br_a", next_block_label: "block_a", is_default: false },
-          { id: "br_b", next_block_label: "block_b", is_default: true },
-        ],
-      }),
-      buildDefinedBlock({ label: "block_a", next_block_label: "block_a2" }),
-      buildDefinedBlock({ label: "block_a2", next_block_label: null }),
-      buildDefinedBlock({ label: "block_b", next_block_label: null }),
-    ];
-    const conditional = buildBlock({
-      workflow_run_block_id: "wrb_cond",
-      block_type: "conditional",
-      label: "cond",
-      output: {
-        evaluations: [
-          { is_matched: true, next_block_label: "block_a" },
-          { is_matched: false, next_block_label: "block_b" },
-        ],
-      } as WorkflowRunBlock["output"],
-    });
-    const taken = buildBlock({
-      workflow_run_block_id: "wrb_a",
-      label: "block_a",
-      status: Status.Terminated,
-      parent_workflow_run_block_id: "wrb_cond",
-    });
+  test.each([
+    {
+      shape: "a null last block on the taken branch",
+      defined: () => [
+        buildDefinedBlock({
+          label: "cond",
+          block_type: "conditional",
+          next_block_label: "report",
+          branch_conditions: [
+            { id: "br_a", next_block_label: "block_a", is_default: false },
+            { id: "br_b", next_block_label: "block_b", is_default: true },
+          ],
+        }),
+        buildDefinedBlock({ label: "block_a", next_block_label: "block_a2" }),
+        buildDefinedBlock({ label: "block_a2", next_block_label: null }),
+        buildDefinedBlock({ label: "block_b", next_block_label: "report" }),
+        buildDefinedBlock({ label: "report", next_block_label: null }),
+      ],
+      timeline: () => [
+        buildBlockItem(
+          buildBlock({
+            workflow_run_block_id: "wrb_cond",
+            block_type: "conditional",
+            label: "cond",
+            output: {
+              evaluations: [
+                { is_matched: true, next_block_label: "block_a" },
+                { is_matched: false, next_block_label: "block_b" },
+              ],
+            } as WorkflowRunBlock["output"],
+          }),
+          [
+            buildBlockItem(
+              buildBlock({
+                workflow_run_block_id: "wrb_a",
+                label: "block_a",
+                status: Status.Terminated,
+                parent_workflow_run_block_id: "wrb_cond",
+              }),
+            ),
+          ],
+        ),
+      ],
+      reasons: {
+        block_a2: "not_reached",
+        block_b: "branch_not_taken",
+        report: "not_reached",
+      },
+      skippedBy: { block_b: "wrb_cond" },
+    },
+    {
+      shape:
+        "a nested conditional with no merge of its own on the taken branch",
+      defined: () => [
+        buildDefinedBlock({
+          label: "outer",
+          block_type: "conditional",
+          next_block_label: "report",
+          branch_conditions: [
+            { id: "br_in", next_block_label: "inner", is_default: false },
+            { id: "br_b", next_block_label: "block_b", is_default: true },
+          ],
+        }),
+        buildDefinedBlock({
+          label: "inner",
+          block_type: "conditional",
+          next_block_label: null,
+          branch_conditions: [
+            { id: "br_x", next_block_label: "block_x", is_default: false },
+            { id: "br_y", next_block_label: "block_y", is_default: true },
+          ],
+        }),
+        buildDefinedBlock({ label: "block_x", next_block_label: null }),
+        buildDefinedBlock({ label: "block_y", next_block_label: null }),
+        buildDefinedBlock({ label: "block_b", next_block_label: null }),
+        buildDefinedBlock({ label: "report", next_block_label: null }),
+      ],
+      timeline: () => [
+        buildBlockItem(
+          buildBlock({
+            workflow_run_block_id: "wrb_outer",
+            block_type: "conditional",
+            label: "outer",
+            output: {
+              evaluations: [
+                { is_matched: true, next_block_label: "inner" },
+                { is_matched: false, next_block_label: "block_b" },
+              ],
+            } as WorkflowRunBlock["output"],
+          }),
+          [
+            buildBlockItem(
+              buildBlock({
+                workflow_run_block_id: "wrb_inner",
+                block_type: "conditional",
+                label: "inner",
+                parent_workflow_run_block_id: "wrb_outer",
+                output: {
+                  evaluations: [
+                    { is_matched: true, next_block_label: "block_x" },
+                    { is_matched: false, next_block_label: "block_y" },
+                  ],
+                } as WorkflowRunBlock["output"],
+              }),
+              [
+                buildBlockItem(
+                  buildBlock({
+                    workflow_run_block_id: "wrb_x",
+                    label: "block_x",
+                    status: Status.Terminated,
+                    parent_workflow_run_block_id: "wrb_inner",
+                  }),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ],
+      reasons: {
+        block_y: "branch_not_taken",
+        block_b: "branch_not_taken",
+        report: "not_reached",
+      },
+      skippedBy: { block_y: "wrb_inner", block_b: "wrb_outer" },
+    },
+    {
+      shape: "a conditional that failed because no branch matched",
+      defined: () => [
+        buildDefinedBlock({
+          label: "cond",
+          block_type: "conditional",
+          next_block_label: "report",
+          branch_conditions: [
+            { id: "br_a", next_block_label: "block_a", is_default: false },
+            { id: "br_b", next_block_label: "block_b", is_default: false },
+          ],
+        }),
+        buildDefinedBlock({ label: "block_a", next_block_label: null }),
+        buildDefinedBlock({ label: "block_b", next_block_label: null }),
+        buildDefinedBlock({ label: "report", next_block_label: null }),
+      ],
+      timeline: () => [
+        buildBlockItem(
+          buildBlock({
+            workflow_run_block_id: "wrb_cond",
+            block_type: "conditional",
+            label: "cond",
+            status: Status.Failed,
+            output: {
+              evaluations: [
+                { is_matched: false, next_block_label: "block_a" },
+                { is_matched: false, next_block_label: "block_b" },
+              ],
+            } as WorkflowRunBlock["output"],
+          }),
+        ),
+      ],
+      reasons: {
+        block_a: "branch_not_taken",
+        block_b: "branch_not_taken",
+        report: "not_reached",
+      },
+      skippedBy: { block_a: "wrb_cond", block_b: "wrb_cond" },
+    },
+  ])(
+    "labels unexecuted blocks the taken path runs on to as not_reached: $shape",
+    ({ defined, timeline, reasons, skippedBy }) => {
+      const result = classifyUnexecutedDefinedBlocks(defined(), timeline());
 
-    const result = classifyUnexecutedDefinedBlocks(defined, [
-      buildBlockItem(conditional, [buildBlockItem(taken)]),
-    ]);
-
-    // block_a2 was on the taken path but the run terminated at block_a.
-    expect(reasonsByLabel(result)).toEqual({
-      block_a2: "not_reached",
-      block_b: "branch_not_taken",
-    });
-    expect(
-      result.find((item) => item.block.label === "block_a2")
-        ?.skippedByWorkflowRunBlockId,
-    ).toBeUndefined();
-    expect(
-      result.find((item) => item.block.label === "block_b")
-        ?.skippedByWorkflowRunBlockId,
-    ).toBe("wrb_cond");
-  });
+      expect(reasonsByLabel(result)).toEqual(reasons);
+      expect(
+        Object.fromEntries(
+          result
+            .filter((item) => item.skippedByWorkflowRunBlockId)
+            .map((item) => [
+              item.block.label,
+              item.skippedByWorkflowRunBlockId,
+            ]),
+        ),
+      ).toEqual(skippedBy);
+    },
+  );
 
   test("labels everything not_reached when the conditional itself never executed", () => {
     const defined = [

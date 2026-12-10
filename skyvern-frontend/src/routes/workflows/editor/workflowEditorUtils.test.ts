@@ -1,9 +1,10 @@
 import { QueryClient } from "@tanstack/react-query";
+import type { Edge } from "@xyflow/react";
 import { describe, expect, test } from "vitest";
 
 import { ProxyLocation, RunEngine } from "@/api/types";
 
-import type { AppNode } from "./nodes";
+import { isWorkflowBlockNode, type AppNode } from "./nodes";
 import type { IntegrationCatalogEntryWithActions } from "./nodes/IntegrationActionNode/types";
 import type {
   WorkflowApiResponse,
@@ -33,6 +34,13 @@ import {
 import { collectKnownErrorCodes } from "./nodes/StartNode/retryPolicyUtils";
 import { terminateNodeDefaultData } from "./nodes/TerminateNode/types";
 import { createBranchCondition } from "./nodes/ConditionalNode/types";
+import {
+  insertionPoint,
+  moveBlock,
+  readChain,
+  scopeOfNode,
+} from "./doc/docGraphEdits";
+import { shouldKeepExistingEdgeForInsertion } from "./workflowInsertion";
 
 function minimalTaskBlock(
   overrides: { engine?: RunEngine; engine_pinned?: boolean } = {},
@@ -860,6 +868,22 @@ describe("editor save keeps unedited block fields", () => {
     }),
     { ...code("verify"), model: { model_name: "" } },
   ];
+  const nullEnds = workflow([
+    code("start", "check"),
+    block("check", {
+      block_type: "conditional",
+      next_block_label: "report",
+      branch_conditions: [
+        branch("{{ a }}", "a"),
+        branch("{{ b }}", "b"),
+        branch("{{ c }}", "c"),
+      ],
+    }),
+    code("a"),
+    code("b"),
+    code("c"),
+    code("report"),
+  ]);
   type Edit = (node: AppNode) => AppNode;
   const editCode =
     (label: string): Edit =>
@@ -887,15 +911,75 @@ describe("editor save keeps unedited block fields", () => {
           },
         } as AppNode)
       : node;
+  type Graph = { nodes: Array<AppNode>; edges: Array<Edge> };
+  const unchanged: Edit = (node) => node;
+  const nodeOf = (nodes: Array<AppNode>, label: string) =>
+    nodes.find(
+      (node) => isWorkflowBlockNode(node) && node.data.label === label,
+    )!;
+  // Adds a code block after `previous` the way Workspace.addNode does.
+  const insertAfter =
+    (previous: string, label: string) =>
+    (graph: Graph): Graph => {
+      const before = nodeOf(graph.nodes, previous);
+      const scope = scopeOfNode(before);
+      const index = readChain(graph, scope)!.ids.indexOf(before.id) + 1;
+      const point = insertionPoint(graph, scope, index)!;
+      const node = createNode(
+        { id: label, parentId: point.parent },
+        "codeBlock",
+        label,
+      );
+      const branch = point.branch;
+      const data = branch && {
+        conditionalNodeId: branch.conditionalNodeId,
+        conditionalBranchId: branch.branchId,
+      };
+      if (branch) {
+        node.data = {
+          ...node.data,
+          ...data,
+          conditionalLabel: branch.conditionalLabel,
+          conditionalMergeLabel: branch.mergeLabel ?? null,
+        };
+      }
+      return {
+        nodes: [...graph.nodes, node],
+        edges: [
+          ...graph.edges.filter((edge) =>
+            shouldKeepExistingEdgeForInsertion(edge, { ...point, branch }),
+          ),
+          { id: `${label}-in`, source: point.previous, target: label, data },
+          { id: `${label}-out`, source: label, target: point.next, data },
+        ],
+      };
+    };
+  const moveToEndOf =
+    (label: string, besideLabel: string) =>
+    (graph: Graph): Graph => {
+      const scope = scopeOfNode(nodeOf(graph.nodes, besideLabel));
+      const end = readChain(graph, scope)!.ids.length;
+      const moved = moveBlock(graph, nodeOf(graph.nodes, label).id, scope, end);
+      return moved.kind === "ok" ? moved.graph : graph;
+    };
   // The canvas is not rebuilt after a save, so it can hold an older version than the saved one.
-  const save = (saved: WorkflowApiResponse, edit: Edit, canvas = saved) => {
-    const { nodes, edges } = getElements(
+  const save = (
+    saved: WorkflowApiResponse,
+    edit: Edit,
+    canvas = saved,
+    change = (graph: Graph) => graph,
+  ) => {
+    const loaded = getElements(
       canvas.workflow_definition.blocks,
       SETTINGS,
       true,
     );
+    const { nodes, edges } = change({
+      nodes: loaded.nodes.map(withRenderedDefault).map(edit),
+      edges: loaded.edges,
+    });
     const blocks = keepUneditedBlockFields(
-      getWorkflowBlocks(nodes.map(withRenderedDefault).map(edit), edges),
+      getWorkflowBlocks(nodes, edges),
       saved,
     );
     const byLabel: Record<string, Record<string, unknown>> = {};
@@ -1048,14 +1132,58 @@ describe("editor save keeps unedited block fields", () => {
         inner: { title: "Read the row", url: null },
       },
     },
+    {
+      name: "an unrelated edit keeps a branch's null last block",
+      saved: nullEnds,
+      edit: editCode("start"),
+      expected: {
+        a: { next_block_label: null },
+        b: { next_block_label: null },
+        c: { next_block_label: null },
+      },
+    },
+    {
+      name: "a block inserted before the merge keeps a branch's null last block",
+      saved: nullEnds,
+      edit: unchanged,
+      change: insertAfter("check", "inserted"),
+      expected: {
+        check: { next_block_label: "inserted" },
+        inserted: { next_block_label: "report" },
+        a: { next_block_label: null },
+      },
+    },
+    {
+      name: "a block appended after a branch's null last block joins the merge",
+      saved: nullEnds,
+      edit: unchanged,
+      change: insertAfter("a", "appended"),
+      expected: {
+        a: { next_block_label: "appended" },
+        appended: { next_block_label: "report" },
+        b: { next_block_label: null },
+      },
+    },
+    {
+      name: "a null last block moved to another branch joins the merge",
+      saved: nullEnds,
+      edit: unchanged,
+      change: moveToEndOf("a", "b"),
+      expected: {
+        b: { next_block_label: "a" },
+        a: { next_block_label: "report" },
+        c: { next_block_label: null },
+      },
+    },
   ] as Array<{
     name: string;
     saved: WorkflowApiResponse;
     canvas?: WorkflowApiResponse;
     edit: Edit;
+    change?: (graph: Graph) => Graph;
     expected: Record<string, Record<string, unknown>>;
-  }>)("$name", ({ saved, edit, canvas, expected }) => {
-    const byLabel = save(saved, edit, canvas);
+  }>)("$name", ({ saved, edit, canvas, change, expected }) => {
+    const byLabel = save(saved, edit, canvas, change);
     for (const [label, fields] of Object.entries(expected)) {
       expect(byLabel[label]).toMatchObject(fields);
     }

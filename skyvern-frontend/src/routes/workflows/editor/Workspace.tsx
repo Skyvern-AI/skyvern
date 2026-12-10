@@ -196,6 +196,7 @@ import {
   startNode,
   getWorkflowBlocks,
   keepUneditedBlockFields,
+  terminalBlockLabels,
   getWorkflowErrors,
   upgradeWorkflowDefinitionToVersionTwo,
   withGoalUndoRecordsFrom,
@@ -2260,7 +2261,7 @@ function Workspace({
       settings.finallyBlockLabel = resolveFinallyBlockLabel(
         settings.finallyBlockLabel,
         settingsPatch,
-        repairedBlocks,
+        terminalBlockLabels(repairedNodes, repairedEdges),
       );
       const definition: WorkflowDefinition = {
         ...response.data.workflow_definition,
