@@ -26,6 +26,7 @@ import {
   PopoverAnchor,
   PopoverContent,
 } from "@/components/ui/popover";
+import { flushBufferedEditorEdits } from "@/hooks/useDeferredLockedEdit";
 import { useFeatureFlag } from "@/hooks/useFeatureFlag";
 import { useIntegrationCatalogQuery } from "@/hooks/useIntegrationCatalogQuery";
 import { useEmberActionStore } from "@/store/useEmberActionStore";
@@ -1093,11 +1094,13 @@ export function DocEditBar({
   const saveShortcut = useRef<() => void>(() => {});
   saveShortcut.current = () => {
     if (proposalPending || saving) return;
-    if (hasChanges) {
+    // An edit still being typed (the agent's name) only counts as a change once it is flushed.
+    flushBufferedEditorEdits();
+    const changes = useWorkflowHasChangesStore.getState();
+    if (changes.hasChanges) {
       saveNow();
       return;
     }
-    const changes = useWorkflowHasChangesStore.getState();
     try {
       const saveData = changes.getSaveData();
       const workflow = saveData?.workflow;

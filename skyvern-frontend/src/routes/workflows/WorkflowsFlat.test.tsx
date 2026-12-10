@@ -184,3 +184,62 @@ it("filters agents by a folder picked from the View all dialog", async () => {
     ).toBe(true),
   );
 });
+
+it("leaves empty cells blank and moves the parameters toggle into the row menu", async () => {
+  const agent = {
+    workflow_permanent_id: "wpid_params",
+    workflow_id: "w_params",
+    title: "Agent with inputs",
+    is_template: false,
+    folder_id: null,
+    created_at: "2026-10-01T00:00:00Z",
+    modified_at: "2026-10-01T00:00:00Z",
+    workflow_definition: {
+      parameters: [
+        {
+          parameter_type: "workflow",
+          key: "invoice_month",
+          default_value: "",
+          description: null,
+        },
+      ],
+      blocks: [],
+    },
+  } as unknown as WorkflowApiResponse;
+  getMock.mockImplementation((url: string, config?: { params?: unknown }) => {
+    const params = new URLSearchParams(
+      (config?.params ?? {}) as Record<string, string>,
+    );
+    const isAgentList =
+      url === "/workflows" && params.get("only_workflows") === "true";
+    return Promise.resolve({ data: isAgentList ? [agent] : [] });
+  });
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+
+  render(
+    <QueryClientProvider client={client}>
+      <FeatureFlagContext.Provider value={() => undefined}>
+        <MemoryRouter initialEntries={["/agents"]}>
+          <WorkflowsFlat />
+        </MemoryRouter>
+      </FeatureFlagContext.Provider>
+    </QueryClientProvider>,
+  );
+
+  const title = await screen.findByText("Agent with inputs");
+  const row = title.closest("tr") as HTMLElement;
+  expect(row.textContent).not.toContain("-");
+  expect(screen.queryByRole("button", { name: "Show parameters" })).toBeNull();
+  expect(screen.queryByRole("columnheader", { name: "Actions" })).toBeTruthy();
+
+  fireEvent.pointerDown(
+    screen.getByRole("button", { name: "Actions for Agent with inputs" }),
+    { button: 0, ctrlKey: false },
+  );
+  fireEvent.click(
+    await screen.findByRole("menuitem", { name: /Show parameters/ }),
+  );
+  expect(await screen.findByText("invoice_month")).toBeTruthy();
+});

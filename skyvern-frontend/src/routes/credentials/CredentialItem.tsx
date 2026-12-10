@@ -516,7 +516,10 @@ function CredentialItem({
             Created By
           </p>
           <p className="text-sm">
-            <WorkflowCreatorLabel createdBy={credential.created_by} />
+            <WorkflowCreatorLabel
+              createdBy={credential.created_by}
+              placeholder="-"
+            />
           </p>
         </div>
       )}

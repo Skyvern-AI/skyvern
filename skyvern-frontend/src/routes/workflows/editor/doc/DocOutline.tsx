@@ -11,6 +11,8 @@ import type { DocItem } from "./buildDocTree";
 import { docOutlineEntries } from "./docOutlineEntries";
 import { WorkflowDocActionsContext } from "./WorkflowDocActionsContext";
 
+export const DOC_OUTLINE_MIN_ENTRIES = 8;
+
 /** Dashes at the right edge, one per step; hovering opens the full list. */
 export function DocOutline({
   items,
@@ -47,7 +49,7 @@ export function DocOutline({
     scroller.addEventListener("scroll", update, { passive: true });
     return () => scroller.removeEventListener("scroll", update);
   }, [entries, scrollRef]);
-  if (entries.length < 8) return null;
+  if (entries.length < DOC_OUTLINE_MIN_ENTRIES) return null;
   return (
     <nav
       aria-label="Outline"

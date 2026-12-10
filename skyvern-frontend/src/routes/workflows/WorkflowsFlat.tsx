@@ -44,13 +44,13 @@ import {
   ChevronDownIcon,
   DotsHorizontalIcon,
   LightningBoltIcon,
-  MixerHorizontalIcon,
   Pencil2Icon,
   PlayIcon,
   PlusIcon,
   ReloadIcon,
 } from "@radix-ui/react-icons";
 import { FolderIcon } from "@/components/icons/FolderIcon";
+import { RowIconButton } from "@/components/RowIconButton";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import React, {
   useCallback,
@@ -775,8 +775,8 @@ function WorkflowsFlat() {
             ) : null}
           </div>
         </div>
-        <div className="overflow-hidden rounded-lg border border-border">
-          <Table className="min-w-[960px] table-fixed [&_td:last-child]:pr-6 [&_th:last-child]:pr-6">
+        <div>
+          <Table className="min-w-[960px] table-fixed">
             <TableHeader>
               <TableRow className="group/header">
                 {showCheckbox && (
@@ -807,10 +807,12 @@ function WorkflowsFlat() {
                 </TableHead>
                 <TableHead className="w-[13%]">Folder</TableHead>
                 {showCreator && (
-                  <TableHead className="w-[12%]">Created By</TableHead>
+                  <TableHead className="w-[12%]">Created by</TableHead>
                 )}
-                <TableHead className="w-[13%]">Created At</TableHead>
-                <TableHead className="w-[15%] text-right">Actions</TableHead>
+                <TableHead className="w-[13%]">Created at</TableHead>
+                <TableHead className="w-[15%]">
+                  <span className="sr-only">Actions</span>
+                </TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -844,7 +846,6 @@ function WorkflowsFlat() {
                     </TableCell>
                     <TableCell>
                       <div className="flex justify-end gap-2">
-                        <Skeleton className="h-8 w-8 rounded" />
                         <Skeleton className="h-8 w-8 rounded" />
                         <Skeleton className="h-8 w-8 rounded" />
                         <Skeleton className="h-8 w-8 rounded" />
@@ -899,9 +900,7 @@ function WorkflowsFlat() {
                               </span>
                             </div>
                           </TableCell>
-                          <TableCell>
-                            <span className="text-muted-foreground">-</span>
-                          </TableCell>
+                          <TableCell />
                           {showCreator && (
                             <TableCell>
                               <WorkflowCreatorLabel
@@ -914,23 +913,18 @@ function WorkflowsFlat() {
                           </TableCell>
                           <TableCell>
                             <div className="flex justify-end gap-0.5">
-                              <Button size="icon" variant="secondary" disabled>
+                              <RowIconButton label="Open in editor" disabled>
                                 <Pencil2Icon className="h-4 w-4" />
-                              </Button>
-                              <Button size="icon" variant="ghost" disabled>
-                                <MixerHorizontalIcon className="h-4 w-4" />
-                              </Button>
-                              <Button size="icon" variant="ghost" disabled>
+                              </RowIconButton>
+                              <RowIconButton label="Create new run" disabled>
                                 <PlayIcon className="h-4 w-4" />
-                              </Button>
-                              <Button
-                                size="icon"
-                                variant="ghost"
+                              </RowIconButton>
+                              <RowIconButton
+                                label={`Actions for ${workflow.title}`}
                                 disabled
-                                aria-label={`Actions for ${workflow.title}`}
                               >
                                 <DotsHorizontalIcon className="h-4 w-4" />
-                              </Button>
+                              </RowIconButton>
                             </div>
                           </TableCell>
                         </TableRow>
@@ -943,6 +937,14 @@ function WorkflowsFlat() {
                           currentTags={workflowTags ?? []}
                           taggingEnabled={taggingEnabled}
                           selectedCount={selected.size}
+                          parametersToggle={{
+                            available: hasParameters,
+                            expanded: isExpanded,
+                            onToggle: () =>
+                              toggleParametersExpanded(
+                                workflow.workflow_permanent_id,
+                              ),
+                          }}
                           onNavigate={(path) => navigate(path)}
                           onDeleted={(id) => {
                             if (!selected.has(id)) return;
@@ -1058,7 +1060,10 @@ function WorkflowsFlat() {
                               >
                                 {workflow.folder_id ? (
                                   <div className="flex min-w-0 items-center gap-1.5">
-                                    <FolderIcon className="h-3.5 w-3.5 shrink-0 text-blue-700 dark:text-blue-400" />
+                                    <FolderIcon
+                                      outline
+                                      className="h-3.5 w-3.5 shrink-0 text-muted-foreground"
+                                    />
                                     <span
                                       className="truncate text-sm"
                                       title={
@@ -1075,11 +1080,7 @@ function WorkflowsFlat() {
                                       />
                                     </span>
                                   </div>
-                                ) : (
-                                  <span className="text-muted-foreground">
-                                    -
-                                  </span>
-                                )}
+                                ) : null}
                               </TableCell>
                               {showCreator && (
                                 <TableCell
@@ -1113,85 +1114,31 @@ function WorkflowsFlat() {
                               </TableCell>
                               <TableCell>
                                 <div className="flex justify-end gap-0.5">
-                                  <TooltipProvider>
-                                    <Tooltip>
-                                      <TooltipTrigger asChild>
-                                        <Button
-                                          size="icon"
-                                          variant="secondary"
-                                          onClick={(event) => {
-                                            handleIconClick(
-                                              event,
-                                              workflowEditorPath(
-                                                workflow.workflow_permanent_id,
-                                                studioEnabled,
-                                              ),
-                                            );
-                                          }}
-                                        >
-                                          <Pencil2Icon className="h-4 w-4" />
-                                        </Button>
-                                      </TooltipTrigger>
-                                      <TooltipContent>
-                                        Open in Editor
-                                      </TooltipContent>
-                                    </Tooltip>
-                                  </TooltipProvider>
-                                  <TooltipProvider>
-                                    <Tooltip>
-                                      <TooltipTrigger asChild>
-                                        <span className="inline-flex">
-                                          <Button
-                                            size="icon"
-                                            variant="ghost"
-                                            className="text-muted-foreground hover:text-foreground"
-                                            disabled={!hasParameters}
-                                            aria-label={
-                                              isExpanded
-                                                ? "Hide parameters"
-                                                : "Show parameters"
-                                            }
-                                            onClick={() =>
-                                              toggleParametersExpanded(
-                                                workflow.workflow_permanent_id,
-                                              )
-                                            }
-                                          >
-                                            <MixerHorizontalIcon className="h-4 w-4" />
-                                          </Button>
-                                        </span>
-                                      </TooltipTrigger>
-                                      <TooltipContent>
-                                        {!hasParameters
-                                          ? "No parameters defined"
-                                          : isExpanded
-                                            ? "Hide parameters"
-                                            : "Show parameters"}
-                                      </TooltipContent>
-                                    </Tooltip>
-                                  </TooltipProvider>
-                                  <TooltipProvider>
-                                    <Tooltip>
-                                      <TooltipTrigger asChild>
-                                        <Button
-                                          size="icon"
-                                          variant="ghost"
-                                          className="text-cta hover:text-cta"
-                                          onClick={(event) => {
-                                            handleIconClick(
-                                              event,
-                                              `/agents/${workflow.workflow_permanent_id}/run`,
-                                            );
-                                          }}
-                                        >
-                                          <PlayIcon className="h-4 w-4" />
-                                        </Button>
-                                      </TooltipTrigger>
-                                      <TooltipContent>
-                                        Create New Run
-                                      </TooltipContent>
-                                    </Tooltip>
-                                  </TooltipProvider>
+                                  <RowIconButton
+                                    label="Open in editor"
+                                    onClick={(event) => {
+                                      handleIconClick(
+                                        event,
+                                        workflowEditorPath(
+                                          workflow.workflow_permanent_id,
+                                          studioEnabled,
+                                        ),
+                                      );
+                                    }}
+                                  >
+                                    <Pencil2Icon className="h-4 w-4" />
+                                  </RowIconButton>
+                                  <RowIconButton
+                                    label="Create new run"
+                                    onClick={(event) => {
+                                      handleIconClick(
+                                        event,
+                                        `/agents/${workflow.workflow_permanent_id}/run`,
+                                      );
+                                    }}
+                                  >
+                                    <PlayIcon className="h-4 w-4" />
+                                  </RowIconButton>
                                   {kebab}
                                 </div>
                               </TableCell>

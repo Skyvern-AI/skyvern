@@ -8,7 +8,6 @@ export function DocSection({
   onOpenChange,
   summary,
   summaryNote,
-  actions,
   className,
   children,
 }: {
@@ -17,7 +16,6 @@ export function DocSection({
   onOpenChange: (open: boolean) => void;
   summary: string;
   summaryNote?: string;
-  actions?: ReactNode;
   className?: string;
   children: ReactNode;
 }) {
@@ -62,9 +60,6 @@ export function DocSection({
             ) : null}
           </span>
         )}
-        {actions ? (
-          <div className="ml-auto max-w-full shrink-0">{actions}</div>
-        ) : null}
       </div>
       {/* Hidden, not unmounted, so a step's editing state survives a fold. */}
       <div id={`${id}-body`} hidden={!open}>

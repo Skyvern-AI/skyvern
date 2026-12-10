@@ -1,8 +1,4 @@
-import {
-  ExclamationTriangleIcon,
-  MixerHorizontalIcon,
-  RocketIcon,
-} from "@radix-ui/react-icons";
+import { ExclamationTriangleIcon, RocketIcon } from "@radix-ui/react-icons";
 
 import {
   Select,
@@ -59,12 +55,6 @@ import {
 } from "@/hooks/useWorkflowTaggingEnabled";
 import { useDebounce } from "use-debounce";
 import { Button } from "@/components/ui/button";
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipProvider,
-  TooltipTrigger,
-} from "@/components/ui/tooltip";
 import { useGlobalWorkflowsQuery } from "@/routes/workflows/hooks/useGlobalWorkflowsQuery";
 import { TableSearchInput } from "@/components/TableSearchInput";
 import { useKeywordSearch } from "@/routes/workflows/hooks/useKeywordSearch";
@@ -527,46 +517,10 @@ function RunHistory() {
             {basicLocalTimeFormat(run.created_at)}
           </TableCell>
           <TableCell className="text-neutral-600 dark:text-slate-400">
-            {executionTime ?? "-"}
+            {executionTime}
           </TableCell>
           <TableCell>
-            <div className="flex justify-end gap-0.5">
-              <TooltipProvider>
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <span
-                      className="inline-flex"
-                      onClick={(event) => event.stopPropagation()}
-                    >
-                      <Button
-                        size="icon"
-                        variant="ghost"
-                        disabled={!isWorkflowRun}
-                        aria-label={isExpanded ? "Hide inputs" : "Show inputs"}
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          toggleParametersExpanded(run.run_id);
-                        }}
-                        className={cn(
-                          "text-muted-foreground hover:text-foreground",
-                          isExpanded && "text-blue-400",
-                        )}
-                      >
-                        <MixerHorizontalIcon className="h-4 w-4" />
-                      </Button>
-                    </span>
-                  </TooltipTrigger>
-                  <TooltipContent>
-                    {!isWorkflowRun
-                      ? "Inputs preview is only available for agent runs"
-                      : isExpanded
-                        ? "Hide Inputs"
-                        : "Show Inputs"}
-                  </TooltipContent>
-                </Tooltip>
-              </TooltipProvider>
-              {kebab}
-            </div>
+            <div className="flex justify-end gap-0.5">{kebab}</div>
           </TableCell>
         </TableRow>
       );
@@ -583,6 +537,14 @@ function RunHistory() {
             labelSuggestions={runTagSuggestions?.labels ?? []}
             valueSuggestionsByKey={runTagSuggestions?.valuesByKey}
             selectedCount={selectedRuns.length}
+            inputsToggle={
+              isWorkflowRun
+                ? {
+                    expanded: isExpanded,
+                    onToggle: () => toggleParametersExpanded(run.run_id),
+                  }
+                : undefined
+            }
             onNavigate={navigate}
           >
             {mainRow}
@@ -737,7 +699,7 @@ function RunHistory() {
               </div>
             </div>
           </div>
-          <div className="overflow-hidden rounded-lg border border-border">
+          <div>
             <Table className="min-w-[960px] table-fixed">
               <TableHeader>
                 <TableRow className="group/header">
@@ -761,10 +723,10 @@ function RunHistory() {
                     Status
                   </TableHead>
                   {showCreator && (
-                    <TableHead className="w-[13%]">Created By</TableHead>
+                    <TableHead className="w-[13%]">Created by</TableHead>
                   )}
                   <TableHead className={showCreator ? "w-[21%]" : "w-[27%]"}>
-                    Created At
+                    Created at
                   </TableHead>
                   <TableHead className="w-[8%]">Duration</TableHead>
                   <TableHead className="w-[8%]"></TableHead>

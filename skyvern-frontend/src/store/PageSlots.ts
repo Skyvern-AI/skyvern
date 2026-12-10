@@ -1,7 +1,7 @@
 import type { RowActionItem } from "@/components/RowActions";
 import type { CreatedTrigger } from "@/routes/workflows/ember/narrativeState";
 import type { WorkflowReliability } from "@/routes/workflows/types/reliabilityTypes";
-import { createContext, useContext } from "react";
+import { createContext, useContext, type ReactNode } from "react";
 import type { WorkflowApiResponse } from "@/routes/workflows/types/workflowTypes";
 
 export type WorkflowAnalyticsPanelProps = {
@@ -20,6 +20,13 @@ export type WorkflowDocStartsWhenProps = Readonly<{
   workflowPermanentId: string;
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  // Renders the trigger chips inside the caller's row instead of the Starts when section.
+  // openMenu is a no-op while `loading`; the row shows a busy state instead.
+  asRow?: (row: {
+    chips: ReactNode;
+    openMenu: () => void;
+    loading: boolean;
+  }) => ReactNode;
 }>;
 export type WorkflowInputFields = Readonly<{
   inputKey: string;
