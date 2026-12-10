@@ -834,6 +834,37 @@ class GoogleOAuthRepository(BaseRepository):
             ).scalar_one_or_none()
             return _to_gmail_send_dispatch(row) if row is not None else None
 
+    @db_operation("get_gmail_send_run_id")
+    async def get_gmail_send_run_id(
+        self,
+        *,
+        organization_id: str,
+        provider_message_id: str,
+        email_address: str,
+    ) -> str | None:
+        """The run whose accepted Gmail send produced this message from this mailbox, through any connection in the
+        organization. Takes no caller access on purpose: the match is organization-wide, not one person's."""
+        async with self.Session() as session:
+            return (
+                await session.execute(
+                    select(GmailSendDispatchModel.workflow_run_id)
+                    .join(
+                        GoogleOAuthCredentialModel,
+                        and_(
+                            GoogleOAuthCredentialModel.id == GmailSendDispatchModel.credential_id,
+                            GoogleOAuthCredentialModel.organization_id == GmailSendDispatchModel.organization_id,
+                        ),
+                    )
+                    .where(
+                        GmailSendDispatchModel.organization_id == organization_id,
+                        GmailSendDispatchModel.provider_message_id == provider_message_id,
+                        GmailSendDispatchModel.status == DISPATCH_ACCEPTED,
+                        func.lower(GoogleOAuthCredentialModel.email_address) == func.lower(email_address),
+                    )
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+
     @db_operation("claim_gmail_send_dispatch")
     async def claim_gmail_send_dispatch(
         self,
