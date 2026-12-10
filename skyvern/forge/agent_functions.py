@@ -1692,6 +1692,10 @@ class AgentFunction:
         """Keep the legacy self-hosted refetch behavior."""
         return None
 
+    def get_injected_platform_smtp_secret(self, aws_key: str) -> str | None:
+        """Return an already injected platform SMTP value when the deployment supports it."""
+        return None
+
     async def enforce_platform_aws_secret_ownership(
         self, organization_id: str | None, aws_key: str, *, bitwarden: bool = False
     ) -> str:

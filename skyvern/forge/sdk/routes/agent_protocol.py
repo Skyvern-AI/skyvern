@@ -4254,6 +4254,10 @@ async def get_run_artifacts(
     for i, artifact in enumerate(artifacts_list):
         artifact.signed_url = signed_urls[i]
     await app.ARTIFACT_MANAGER.mark_archived_artifacts(artifacts_list)
+    try:
+        await app.DATABASE.artifacts.label_screenshots_with_actions(artifacts_list, current_org.organization_id)
+    except Exception:
+        LOG.warning("Failed to label run screenshots with their actions", run_id=run_id, exc_info=True)
 
     return ORJSONResponse([artifact.model_dump() for artifact in artifacts_list])
 

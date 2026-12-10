@@ -101,6 +101,7 @@ def _workflow(browser_profile_key: str | None = None) -> SimpleNamespace:
         browser_profile_key=browser_profile_key,
         workflow_permanent_id="wpid_test",
         title="Workflow",
+        workflow_definition=SimpleNamespace(blocks=[], parameters=[]),
     )
 
 

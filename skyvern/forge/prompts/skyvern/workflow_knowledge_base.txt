@@ -58,6 +58,13 @@ workflow_parameter_type: credential_id
 key: <unique_key>
 default_value: <credential_id>
 
+A credential parameter can instead hold a pool of saved credentials. Each run uses one of them, and every block that lists the key in parameter_keys acts as that run's account. A run started from Ember is refused while the pool holds a credential id the user has not approved in the request.
+parameter_type: credential
+key: <unique_key>
+credential_id: <first credential_id>
+credential_ids: [<credential_id>, <credential_id>]
+selection_strategy: round_robin
+
 Using Parameters in Blocks:
 - Reference using Jinja2: {{ param_key }}
 - List parameter_keys in blocks that use them

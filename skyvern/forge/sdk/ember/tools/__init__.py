@@ -415,6 +415,10 @@ async def update_workflow_tool(
     add runtime inputs in `workflow_definition.parameters`, name keys for the
     reusable domain value the user supplies, not the page widget or action used
     to enter it.
+    The saved workflow is what every later run uses: block text and each parameter's
+    `default_value` are saved with it, and a `default_value` is the value of any run that
+    does not pass that key, including scheduled and API runs. A value passed in a test run's
+    `parameters` is not saved with the workflow and is not used by saved, scheduled or API runs.
 
     Use browser inspection and run evidence to fill knowledge gaps while
     building or editing the workflow. Do not invent URL params, form fields,
@@ -541,6 +545,7 @@ async def edit_block_tool(
     the labels too large to return.
 
     For other settings, pass `fields` with just the keys to change (e.g. a navigation goal or url).
+    Block text, such as a navigation goal, is saved with the workflow and used by every later run.
 
     To remove a block use delete_block. Omitting a block here never deletes it.
     """
@@ -820,6 +825,9 @@ async def add_block_tool(
     Each workflow parameter is a flat object, for example
     `{"parameter_type": "workflow", "key": "...", "workflow_parameter_type": "string", "default_value": "..."}`.
     Take its `default_value` from the page when inspecting or running the saved workflow shows one.
+    A `default_value` is saved with the workflow and is the value of any run that does not pass that key,
+    including scheduled and API runs. A value passed in a test run's `parameters` is not saved with the
+    workflow and is not used by saved, scheduled or API runs.
 
     To change a block that already exists use edit_block; to remove one use delete_block.
     """
@@ -1964,6 +1972,10 @@ async def update_and_run_blocks_tool(
     add runtime inputs in `workflow_definition.parameters`, name keys for the
     reusable domain value the user supplies, not the page widget or action used
     to enter it.
+    The saved workflow is what every later run uses: block text and each parameter's
+    `default_value` are saved with it, and a `default_value` is the value of any run that
+    does not pass that key, including scheduled and API runs. A value passed in a test run's
+    `parameters` is not saved with the workflow and is not used by saved, scheduled or API runs.
 
     Pass runtime values for workflow parameters via the `parameters` dict —
     keys must match the workflow parameter `key` field. For a raw secret value (for example, a password), call

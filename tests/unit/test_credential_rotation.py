@@ -34,7 +34,7 @@ from skyvern.forge.sdk.db.repositories.workflow_run_credential_selections import
 )
 from skyvern.forge.sdk.workflow import credential_selection as credential_selection_module
 from skyvern.forge.sdk.workflow import retry_policy as retry_policy_module
-from skyvern.forge.sdk.workflow.browser_profile_key import build_browser_profile_key_digest
+from skyvern.forge.sdk.workflow.browser_profile_key import build_browser_profile_key_digest, render_browser_profile_key
 from skyvern.forge.sdk.workflow.context_manager import WorkflowRunContext
 from skyvern.forge.sdk.workflow.credential_selection import (
     clear_credential_selections_for_retry,
@@ -1105,19 +1105,86 @@ async def test_setup_workflow_run_uses_selected_rotating_credential_for_profile_
     )
 
 
-def test_managed_browser_profile_digest_key_avoids_delimiter_collision() -> None:
-    # A naive "|".join(rendered_key, credential_segment) lets two different (key, credential) pairs
-    # collide onto the same digest, since rendered_key is an unrestricted Jinja render that can
-    # itself contain "|" — e.g. key renders "acct|X" with credential "Y" vs. key "acct" with
-    # credential "X|Y" both naively joining to "acct|X|Y". That would silently reunite two distinct
-    # credentials' state on one managed profile, the exact bug SKY-15192 fixes.
-    service = WorkflowService()
-    workflow = _setup_workflow_with_rotating_credential(browser_profile_key="unused")
+_DEFAULTED_CREDENTIAL_INPUT = _workflow_parameter("acct", WorkflowParameterType.CREDENTIAL_ID).model_copy(
+    update={"default_value": "cred_a"}
+)
 
-    digest_key_a, _ = service._managed_browser_profile_digest_key(workflow, {"login_cred": "Y"}, rendered_key="acct|X")
-    digest_key_b, _ = service._managed_browser_profile_digest_key(workflow, {"login_cred": "X|Y"}, rendered_key="acct")
 
-    assert digest_key_a != digest_key_b
+@pytest.mark.parametrize(
+    ("parameters", "parameter_values", "browser_profile_key", "expected_digest_key"),
+    [
+        (
+            [_credential_parameter(credential_ids=["cred_a", "cred_b"])],
+            {"login_cred": "Y"},
+            "acct|X",
+            f"{build_browser_profile_key_digest('acct|X')}:Y",
+        ),
+        (
+            [_credential_parameter(credential_ids=["cred_a", "cred_b"])],
+            {"login_cred": "X|Y"},
+            "acct",
+            f"{build_browser_profile_key_digest('acct')}:X|Y",
+        ),
+        ([_DEFAULTED_CREDENTIAL_INPUT], {"acct": "cred_a"}, "acct_key", "acct_key"),
+        ([_DEFAULTED_CREDENTIAL_INPUT], {"acct": "cred_b"}, None, "acct=cred:cred_b"),
+        (
+            [_DEFAULTED_CREDENTIAL_INPUT],
+            {"acct": "cred_b"},
+            "{{ acct[:4] }}",
+            f"{build_browser_profile_key_digest('cred')}:acct=cred:cred_b",
+        ),
+        (
+            [_DEFAULTED_CREDENTIAL_INPUT],
+            {"acct": "cred_b", "end_user": "u1"},
+            "{{ end_user }}-cred_b",
+            f"{build_browser_profile_key_digest('u1-cred_b')}:acct=cred:cred_b",
+        ),
+        (
+            [_DEFAULTED_CREDENTIAL_INPUT],
+            {"acct": "cred_b", "region": "us"},
+            "{{ region }}",
+            f"{build_browser_profile_key_digest('us')}:acct=cred:cred_b",
+        ),
+        (
+            [_credential_parameter(credential_id="acct"), _DEFAULTED_CREDENTIAL_INPUT],
+            {"acct": "cred_b"},
+            None,
+            "login_cred=cred:cred_b",
+        ),
+        (
+            [_credential_parameter(credential_ids=["cred_a", "cred_b"]), _DEFAULTED_CREDENTIAL_INPUT],
+            {"login_cred": "cred_b", "acct": "cred_a"},
+            None,
+            "cred_b",
+        ),
+    ],
+    ids=[
+        "pool_key_with_delimiter",
+        "pool_selection_with_delimiter",
+        "credential_input_on_default_keeps_digest",
+        "credential_input_on_other_account",
+        "profile_key_reading_the_account_splits_digest",
+        "profile_key_with_the_account_id_as_a_constant_splits_digest",
+        "profile_key_not_naming_the_account_splits_digest",
+        "credential_parameter_reading_workflow_input_counts_once",
+        "pool_with_default_credential_input",
+    ],
+)
+def test_managed_browser_profile_digest_key_separates_accounts(
+    parameters: list[Parameter],
+    parameter_values: dict[str, str],
+    browser_profile_key: str | None,
+    expected_digest_key: str,
+) -> None:
+    workflow = SimpleNamespace(
+        browser_profile_key=browser_profile_key,
+        workflow_definition=SimpleNamespace(parameters=parameters, blocks=[]),
+    )
+    rendered_key = render_browser_profile_key(browser_profile_key, parameter_values)
+
+    digest_key, _ = WorkflowService()._managed_browser_profile_digest_key(workflow, parameter_values, rendered_key)
+
+    assert digest_key == expected_digest_key
 
 
 @pytest.mark.asyncio

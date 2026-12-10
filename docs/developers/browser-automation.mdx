@@ -23,7 +23,7 @@ keywords:
 
 With the SDK you launch a browser in Skyvern Cloud and get a Playwright page with AI methods added. Use selectors where you know the page, natural language where you don't, and hand whole goals to the agent when a step needs judgment. Your code lives in your repo and runs wherever you deploy it.
 
-This page assumes you have an API key and the SDK installed. If not, start with the [Quickstart](/developers/getting-started/quickstart). Every method and parameter is listed in the [actions reference](/reference/actions).
+This page assumes you have an API key and the SDK installed. If not, start with the [Quickstart](/developers/getting-started/quickstart). The [actions reference](/reference/actions) covers the main page and agent methods, and the [SDK reference](/sdk-reference/browser-automation/page) lists their full parameters.
 
 <Note>
 In Python, the browser and page methods need the `local` extra, which adds Playwright: `pip install "skyvern[local]"`. You need it even when the browser runs in Skyvern Cloud. The TypeScript package (`@skyvern/client`) already includes Playwright.
@@ -293,8 +293,8 @@ for (const file of result.downloaded_files ?? []) {
 ```
 </CodeGroup>
 
-- **`download_suffix`** sets the saved file name. Without an extension, Skyvern keeps the downloaded file's (`"statement-2026-09"` becomes `statement-2026-09.pdf`). With an extension, it's the full name. Don't pass a bare extension like `".pdf"`; that saves as `pdf.pdf`. Without a suffix, files get a generated name like `download-<timestamp>-<random>.pdf`. To keep the name the site gave the file, use `{{ original_filename }}`, alone or with other text: `"{{ fund }}_{{ original_filename }}"` saves `Fund A_Q4 Report.pdf`. Use it as a plain placeholder, without filters.
-- **`download_timeout`** is a hint, in seconds, for how long to wait for the download to start. The overall `timeout` is what fails the call.
+- **`download_suffix`** sets the saved file name. Without an extension, Skyvern keeps the downloaded file's (`"statement-2026-09"` becomes `statement-2026-09.pdf`). With an extension, it's the full name. Don't pass a bare extension like `".pdf"`; that saves as `pdf.pdf`. Without a suffix, files get a generated name like `download-<timestamp>-<random>.pdf`. To keep the name the site gave the file, use `{{ original_filename }}`, alone or with other text: `"q4_{{ original_filename }}"` saves `q4_statement.pdf` when the site names the file `statement.pdf`. Use it as a plain placeholder, without filters.
+- **`download_timeout`** is how long, in seconds, to wait for a download in progress to finish. The overall `timeout` is what fails the call.
 - Each file has `url` (presigned, expires), `filename`, `checksum` (SHA-256), `file_size` and `modified_at`. Files stay in Skyvern's storage; fetch the URL to save a copy, as the [worked example](#worked-example-download-invoices-from-a-vendor-portal) does.
 
 To **upload** a file into a form (Python only), pass a URL Skyvern can fetch. `upload_file` takes a selector, a prompt, or both:
@@ -307,7 +307,9 @@ await page.upload_file(
 )
 ```
 
-In agents built in Studio, the File Download and File Parser blocks do the same jobs; see the [blocks reference](/reference/blocks).
+With a prompt, `upload_file` works differently from `click` and `fill`: it tries the selector first, then AI always does the upload, using the selector only if it worked.
+
+In agents built in Studio, the File Download block downloads files; see the [blocks reference](/reference/blocks).
 
 ## Tabs and frames
 
@@ -335,7 +337,7 @@ const tabs = browser.pages();
 ```
 </CodeGroup>
 
-For content inside an iframe, switch the page into the frame (Python). Later actions on that page, AI and selector alike, run inside the frame until you switch back:
+For content inside an iframe, switch the page into the frame (Python). Later selector actions on that page run inside the frame until you switch back. AI actions, such as `act` or a `prompt`, are not limited to the frame:
 
 ```python
 print(await page.frame_list())                # index, name, url of each frame
@@ -584,7 +586,7 @@ The same building blocks cover most portal work:
 
 <CardGroup cols={3}>
   <Card title="Actions reference" icon="list" href="/reference/actions">
-    Every page and agent method, with parameters and return types.
+    Page and agent methods, with parameters and return types.
   </Card>
   <Card title="Browsers" icon="window-maximize" href="/browsers">
     Sessions, profiles, proxies and connecting your own Chrome.

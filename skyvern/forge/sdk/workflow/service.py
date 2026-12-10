@@ -280,6 +280,7 @@ from skyvern.forge.sdk.workflow.browser_profile_key import (
     build_workflow_browser_session_storage_key,
     render_browser_profile_key,
 )
+from skyvern.forge.sdk.workflow.browser_session_persistence import run_skips_legacy_session_archive
 from skyvern.forge.sdk.workflow.code_block_safety import is_safe_code
 from skyvern.forge.sdk.workflow.context_manager import (
     WorkflowRunContext,
@@ -445,7 +446,9 @@ from skyvern.forge.sdk.workflow.sequential_key import (
     REUSE_ADMISSION_OFF_KILL_SWITCH,
     REUSE_ADMISSION_OFF_UNRESOLVABLE,
     is_reuse_admission_off,
+    resolve_credential_profile_segment,
     resolve_reuse_bound_key,
+    workflow_serves_several_accounts,
 )
 from skyvern.forge.sdk.workflow.status_mapping import (
     BLOCK_STATUS_MAP,
@@ -5071,20 +5074,15 @@ class WorkflowService:
             and (bool(parameter.credential_ids) or bool(parameter.fallback_credential_ids))
         ]
 
-    def _rotating_credential_profile_segment(self, workflow: Workflow, parameter_values: dict[str, Any]) -> str | None:
-        """Segment folded into a managed browser profile's key so each credential in a rotation pool
-        gets its own profile automatically, even when browser_profile_key doesn't reference it or
-        isn't set. Reads the resolved selection already in parameter_values; a parameter
-        with no resolved selection (fail-open legacy pool) is skipped, not guessed. Joining multiple
-        selections with "," is unambiguous because a resolved value is always a generate_credential_id
-        row (cred_<int>), never free text that could itself contain a comma."""
-        return ",".join(filter(None, self._rotating_credential_selections(workflow, parameter_values))) or None
-
-    def _rotating_credential_selections(self, workflow: Workflow, parameter_values: dict[str, Any]) -> list[str | None]:
-        return [
-            selected if isinstance(selected := parameter_values.get(parameter.key), str) and selected else None
-            for parameter in self._get_rotating_credential_parameters(workflow)
-        ]
+    def _run_account_profile_segment(self, workflow: Workflow, parameter_values: dict[str, Any]) -> str | None:
+        """The run's account segment; credential selections were injected into parameter_values at setup.
+        Raises ValueError when the run's account is unknown."""
+        selections = {
+            parameter.key: selected
+            for parameter in self._get_credential_parameters_with_configured_selection(workflow)
+            if isinstance(selected := parameter_values.get(parameter.key), str) and selected
+        }
+        return resolve_credential_profile_segment(workflow, parameter_values, selections)
 
     def _managed_browser_profile_digest_key(
         self, workflow: Workflow, parameter_values: dict[str, Any], rendered_key: str | None
@@ -5097,7 +5095,7 @@ class WorkflowService:
         fixed-width digest before combining, so the split point is never ambiguous. When the two are
         already identical (the customer's key already IS the credential value), skip combining
         entirely and keep today's exact digest rather than gratuitously reseeding."""
-        credential_segment = self._rotating_credential_profile_segment(workflow, parameter_values)
+        credential_segment = self._run_account_profile_segment(workflow, parameter_values)
         if not credential_segment or rendered_key == credential_segment:
             return rendered_key or credential_segment, credential_segment
         if not rendered_key:
@@ -6331,8 +6329,10 @@ class WorkflowService:
             run_override=workflow_run.reuse_browser_session,
             workflow_default=workflow.reuse_browser_session,
         ):
-            if read_only and not all(self._rotating_credential_selections(workflow, parameter_values)):
-                # The run's managed row depends on selections it has not made yet, so its seed is unknown.
+            try:
+                self._run_account_profile_segment(workflow, parameter_values)
+            except ValueError:
+                # The managed row and any seed depend on which account the run acts as, which is unknown.
                 return None, BrowserSeedSource.fresh, None
             managed_browser_profile = (
                 self._find_managed_browser_profile if read_only else self._ensure_managed_browser_profile
@@ -6656,10 +6656,8 @@ class WorkflowService:
             browser_profile_key_digest=digest,
             name=_build_managed_browser_profile_name(workflow.title, rendered_key or credential_segment),
         )
-        # A credential-segmented profile has no legacy counterpart (the wpid_ archive predates
-        # per-credential rotation and was never scoped to one credential) — seeding it would risk
-        # loading a different credential's saved state onto this one, the exact bug this segment
-        # exists to prevent. Skip seeding; the profile just starts empty and accumulates normally.
+        # The legacy archive is keyed by the rendered key alone, so it holds this account's state only when the run's
+        # account adds no segment; a segmented profile starts empty.
         if created and not credential_segment:
             seeded = await self._seed_managed_browser_profile_from_legacy_session(
                 workflow=workflow,
@@ -6742,9 +6740,18 @@ class WorkflowService:
                 read_only=read_only,
             )
             rendered_key = None
-        digest_key, credential_segment = self._managed_browser_profile_digest_key(
-            workflow, parameter_values, rendered_key
-        )
+        try:
+            digest_key, credential_segment = self._managed_browser_profile_digest_key(
+                workflow, parameter_values, rendered_key
+            )
+        except ValueError:
+            LOG.info(
+                "Run account is unknown at setup; using no managed browser profile",
+                workflow_run_id=workflow_run.workflow_run_id,
+                workflow_permanent_id=workflow.workflow_permanent_id,
+                read_only=read_only,
+            )
+            return None
         return rendered_key, credential_segment, build_browser_profile_key_digest(digest_key)
 
     async def _managed_browser_profile_has_content(
@@ -19033,11 +19040,14 @@ class WorkflowService:
                 browser_profile_id=browser_profile.browser_profile_id,
             )
         elif browser_profile is None:
-            # No managed profile to write back to: either none was stamped, or a
-            # stamped managed profile was deleted between setup and finalization.
-            # Persist to the legacy session archive so the run's state isn't lost —
-            # the next run reseeds a managed profile from it. Only the deleted-mid-run
-            # case is unexpected, so warn there.
+            # No managed profile was stamped, or it was deleted mid-run: keep the state in the legacy session archive,
+            # which the next run reseeds from. That archive holds only the default account, so other runs skip it.
+            if await run_skips_legacy_session_archive(workflow, workflow_run):
+                LOG.info(
+                    "Skipped legacy browser session archive write for a run on a non-default or unknown account",
+                    workflow_run_id=workflow_run.workflow_run_id,
+                )
+                return
             if workflow_run.browser_profile_id:
                 LOG.warning(
                     "Managed browser profile missing at finalization; persisting to legacy session archive instead",
@@ -19307,6 +19317,9 @@ class WorkflowService:
         if effective_workflow_run_status != WorkflowRunStatus.completed:
             return
         if workflow.browser_profile_id is not None or not workflow.persist_browser_session:
+            return
+        # A pick outranks the per-account profiles, so promoting one account's profile would hand it to every account.
+        if workflow_serves_several_accounts(workflow):
             return
         if workflow_run.browser_seed_source != BrowserSeedSource.own_memory:
             return

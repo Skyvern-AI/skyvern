@@ -2239,6 +2239,10 @@ class WorkflowRunContext:
                 return value
         if settings.REQUIRE_INJECTED_PLATFORM_SECRETS:
             raise InvalidWorkflowDefinition("The worker requires an injected value for this workflow secret.")
+        if platform_name is not None and platform_name in PLATFORM_SMTP_AWS_KEYS.values():
+            injected_value = app.AGENT_FUNCTION.get_injected_platform_smtp_secret(platform_name)
+            if injected_value:
+                return injected_value
         secret_name = settings.platform_secret_name(platform_name) if platform_name is not None else aws_key
         return await self._aws_client.get_secret(secret_name)
 

@@ -23,6 +23,7 @@ from skyvern.forge.sdk.workflow.context_manager import WorkflowContextManager, W
 from skyvern.forge.sdk.workflow.models.block import LoginBlock
 from skyvern.forge.sdk.workflow.models.parameter import (
     CredentialParameter,
+    OnePasswordCredentialParameter,
     OutputParameter,
     WorkflowParameter,
     WorkflowParameterType,
@@ -44,7 +45,7 @@ def _workflow(*, persist: bool = False, pick: str | None = None, key: str | None
         pin_saved_session_ip=False,
         workflow_permanent_id="wpid_test",
         title="Workflow",
-        workflow_definition=SimpleNamespace(blocks=[]),
+        workflow_definition=SimpleNamespace(blocks=[], parameters=[]),
     )
 
 
@@ -346,12 +347,36 @@ async def test_preview_matches_run_seed(
     assert (run_seed, run_source) == expected_run
 
 
+def _static_login_with_unrenderable_vault_item() -> SimpleNamespace:
+    workflow = _seed_workflow(persist=True, login=_static_login())
+    now = datetime.now(timezone.utc)
+    workflow.workflow_definition.parameters.append(
+        OnePasswordCredentialParameter(
+            key="vault_login",
+            onepassword_credential_parameter_id="opc_1",
+            workflow_id="wf_test",
+            vault_id="vault",
+            item_id="{{ known_after_start }}",
+            created_at=now,
+            modified_at=now,
+        )
+    )
+    return workflow
+
+
 @pytest.mark.asyncio
-async def test_preview_skips_the_managed_lookup_for_an_unselected_pool(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    "build_workflow",
+    [lambda: _seed_workflow(persist=True, login=_pool_login()), _static_login_with_unrenderable_vault_item],
+    ids=["unselected_pool", "unrenderable_vault_item"],
+)
+async def test_unknown_account_seeds_fresh_in_preview_and_run(
+    monkeypatch: pytest.MonkeyPatch, build_workflow: Callable[[], SimpleNamespace]
+) -> None:
     _stub_seed_writes_and_reads(monkeypatch, managed_rows={"": "bp_unsegmented"})
     svc, _, _ = _preview_svc(monkeypatch, has_content=True)
 
-    assert await _preview(svc, _seed_workflow(persist=True, login=_pool_login())) is None
+    assert await _preview_and_run_seed(svc, build_workflow()) == (None, (None, BrowserSeedSource.fresh, None))
 
 
 @pytest.mark.asyncio
@@ -366,7 +391,7 @@ async def test_preview_skips_the_managed_lookup_for_an_unselected_pool(monkeypat
             ("bp_own_a", BrowserSeedSource.own_memory),
             ("bp_own_a", BrowserSeedSource.own_memory),
         ),
-        (True, {"login": "cred_a"}, None, None, None, ("bp_own_a", BrowserSeedSource.own_memory)),
+        (True, {"login": "cred_a"}, None, None, None, (None, BrowserSeedSource.fresh)),
         (
             False,
             {"login": "cred_a"},
@@ -434,8 +459,8 @@ async def test_preview_writes_nothing_where_the_run_creates_and_selects(
     if context:
         assert context.resolved_credential_parameter_ids == {}
 
-    _, run_seed = await _preview_and_run_seed(svc, workflow)
-    assert run_seed == ("bp_cred_selected", BrowserSeedSource.credential, "bp_created")
+    _, run_seed = await _preview_and_run_seed(svc, workflow, {"login": "cred_a"})
+    assert run_seed == ("bp_cred_a", BrowserSeedSource.credential, "bp_created")
 
 
 @pytest.mark.asyncio
@@ -1416,7 +1441,7 @@ def _workflow_credential_parameter(key: str, default_value: str | None) -> Workf
 def _workflow_with_blocks(*blocks: LoginBlock) -> SimpleNamespace:
     return SimpleNamespace(
         workflow_permanent_id="wpid_test",
-        workflow_definition=SimpleNamespace(blocks=list(blocks)),
+        workflow_definition=SimpleNamespace(blocks=list(blocks), parameters=[]),
     )
 
 

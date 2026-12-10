@@ -121,6 +121,9 @@ def create_forge_stub_app() -> ForgeApp:
     fake_app_module.AGENT_FUNCTION.build_recovery_capture_publisher = (
         base_agent_function.build_recovery_capture_publisher
     )
+    fake_app_module.AGENT_FUNCTION.get_injected_platform_smtp_secret = (
+        base_agent_function.get_injected_platform_smtp_secret
+    )
     fake_app_module.AGENT_FUNCTION.enforce_platform_aws_secret_ownership = (
         base_agent_function.enforce_platform_aws_secret_ownership
     )

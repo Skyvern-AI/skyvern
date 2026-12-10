@@ -13,7 +13,7 @@ import {
 } from "@/components/ui/select";
 import { toast } from "@/components/ui/use-toast";
 import { cn } from "@/util/utils";
-import { CodeIcon, Cross2Icon } from "@radix-ui/react-icons";
+import { CodeIcon, Cross2Icon, ReloadIcon } from "@radix-ui/react-icons";
 import { useEffect, useRef, useState } from "react";
 import { BitwardenItemSelector } from "../../components/BitwardenItemSelector";
 import { CredentialParameterSourceSelector } from "../../components/CredentialParameterSourceSelector";
@@ -34,6 +34,7 @@ import {
   parameterIsAzureVaultCredential,
   AUTO_GENERATED_CREDENTIAL_KEY_PATTERN,
 } from "../types";
+import { CredentialRotationList } from "../nodes/LoginNode/CredentialRotationList";
 import { applySkyvernCredentialEdit } from "../utils";
 import { getDefaultValueForParameterType } from "../workflowEditorUtils";
 import { validateBitwardenLoginCredential } from "./util";
@@ -318,6 +319,16 @@ function WorkflowParameterEditPanel({
   const [credentialId, setCredentialId] = useState(
     isSkyvernCredential ? initialValues.credentialId : "",
   );
+  const [rotationCredentialIds, setRotationCredentialIds] = useState<
+    Array<string>
+  >(
+    isSkyvernCredential && (initialValues.credentialIds?.length ?? 0) >= 2
+      ? (initialValues.credentialIds ?? [])
+      : [],
+  );
+  const skyvernCredentialHasFallback =
+    isSkyvernCredential &&
+    (initialValues.fallbackCredentialIds?.length ?? 0) > 0;
   const [opVaultId, setOpVaultId] = useState(
     isOnePasswordCredential ? initialValues.vaultId : "",
   );
@@ -387,10 +398,7 @@ function WorkflowParameterEditPanel({
   // A rotation pool or fallback config serializes to a block-scoped credential parameter,
   // which cannot be left without a default — force the default on there.
   const skyvernCredentialHasPoolConfig =
-    initialValues?.parameterType === "credential" &&
-    parameterIsSkyvernCredential(initialValues) &&
-    ((initialValues.credentialIds?.length ?? 0) >= 2 ||
-      (initialValues.fallbackCredentialIds?.length ?? 0) > 0);
+    rotationCredentialIds.length >= 2 || skyvernCredentialHasFallback;
 
   // Determine what fields to show based on credential data type and source
   const showBitwardenPasswordFields =
@@ -1050,6 +1058,7 @@ function WorkflowParameterEditPanel({
                       setUseDefaultCredential(next);
                       if (!next) {
                         setCredentialId("");
+                        setRotationCredentialIds([]);
                       }
                     }}
                   />
@@ -1067,10 +1076,53 @@ function WorkflowParameterEditPanel({
                     </Label>
                     <HelpTooltip content="Select a credential from your Skyvern credential store. These are managed credentials you've previously added to Skyvern." />
                   </div>
-                  <CredentialParameterSourceSelector
-                    value={credentialId}
-                    onChange={(value) => setCredentialId(value)}
-                  />
+                  {rotationCredentialIds.length > 0 ? (
+                    <div className="space-y-2">
+                      <CredentialRotationList
+                        credentialIds={rotationCredentialIds}
+                        editable
+                        onChange={(ids) => {
+                          setRotationCredentialIds(ids);
+                          setCredentialId(ids[0] ?? "");
+                        }}
+                      />
+                      <p className="text-[11px] leading-4 text-muted-foreground dark:text-slate-500">
+                        Each run uses one of these accounts. Every block that
+                        uses this parameter signs in as that run&apos;s account.
+                      </p>
+                      <button
+                        type="button"
+                        className="text-xs text-muted-foreground transition-colors hover:text-foreground"
+                        onClick={() => setRotationCredentialIds([])}
+                      >
+                        Use single credential
+                      </button>
+                    </div>
+                  ) : (
+                    <>
+                      <CredentialParameterSourceSelector
+                        value={credentialId}
+                        onChange={(value) => setCredentialId(value)}
+                      />
+                      {skyvernCredentialHasFallback ? (
+                        <p className="text-[11px] leading-4 text-muted-foreground dark:text-slate-500">
+                          Credential rotation can&apos;t be combined with
+                          fallback credentials.
+                        </p>
+                      ) : credentialId ? (
+                        <button
+                          type="button"
+                          className="inline-flex items-center gap-1 text-xs text-muted-foreground transition-colors hover:text-foreground"
+                          onClick={() =>
+                            setRotationCredentialIds([credentialId])
+                          }
+                        >
+                          <ReloadIcon className="size-3" />
+                          Rotate between multiple credentials
+                        </button>
+                      ) : null}
+                    </>
+                  )}
                 </div>
               )}
             </div>
@@ -1265,6 +1317,11 @@ function WorkflowParameterEditPanel({
                         key,
                         credentialId: requireCredential ? credentialId : "",
                         description,
+                        credentialIds:
+                          credentialSource === "skyvern" &&
+                          !skyvernCredentialHasFallback
+                            ? rotationCredentialIds
+                            : undefined,
                       }),
                     );
                     return;

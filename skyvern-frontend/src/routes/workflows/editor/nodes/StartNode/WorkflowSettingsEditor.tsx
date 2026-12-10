@@ -85,7 +85,7 @@ import {
 } from "./types";
 
 const PREVENT_OVERLAPPING_RUNS_TOOLTIP =
-  "Queues new runs of this agent until any in-progress run finishes. Does not affect block ordering inside a single run; blocks always execute in declared order. Use this when concurrent runs would collide on shared state, such as the same credentials, browser session, or downstream account.";
+  "With browser reuse off, queues new runs of this agent until any in-progress run finishes; with it on, runs on the same account wait for each other. Does not affect block ordering inside a single run; blocks always execute in declared order. Use this when concurrent runs would collide on shared state, such as the same credentials, browser session, or downstream account.";
 
 const MASK_SECRETS_TOOLTIP =
   "Mask secret values in this workflow's runs. Even with this off, stored page HTML, LLM prompts and responses, logs and network logs are scrubbed of known secret values that are 8 or more characters long. Turning it on also scrubs shorter secret values, hides secrets while they are typed (screenshots, recordings, live browser view), and redacts them from text sent to the LLM and from failure reasons. Turning this on can make debugging harder because secret values are hidden.";
