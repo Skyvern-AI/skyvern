@@ -108,7 +108,7 @@ After a run ends, the top bar's **Run** button reads **Re-run**. It opens the ru
 | `timed_out` | Ran past its time limit |
 | `canceled` | Stopped by a person or the API |
 
-A block that never ran because an earlier branch or condition skipped it shows `skipped`.
+Top-level blocks that never ran are listed in the timeline as greyed rows with a grey dot and no status. A block after the point where the run stopped gets its own greyed row. When the run recorded which branch a conditional took, blocks on a branch it did not take are folded into one collapsed row under that conditional, which names the branch and why it was skipped; expand it to see those blocks.
 
 ## Download recordings, screenshots and files
 

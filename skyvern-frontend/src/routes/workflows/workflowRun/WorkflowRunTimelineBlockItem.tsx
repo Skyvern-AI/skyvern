@@ -897,9 +897,9 @@ type TimelineSkippedStepRowsProps = {
 };
 
 // Negative-space sibling of TimelineActionRows: when a code block fails partway,
-// its definition steps after the failure point never ran. Mirror the block-level
-// "didn't run" treatment (WorkflowRunTimelineUnexecutedBlockItem) one level down
-// — dimmed, hollow dashed marker, neutral slate (never the rose error tone).
+// its definition steps after the failure point never ran. These rows are the
+// step-level counterpart of WorkflowRunTimelineUnexecutedBlockItem, with their
+// own dimmed, hollow dashed marker in neutral slate (never the rose error tone).
 function TimelineSkippedStepRows({
   block,
   steps,
@@ -1076,10 +1076,10 @@ function TimelineSkippedBranchGroup({
 
   return (
     <div>
-      <div className="flex min-h-[24px] items-stretch text-xs opacity-70">
+      <div className="flex min-h-[28px] items-stretch text-xs">
         <IndentRails depth={depth} />
         <div
-          className="flex min-w-0 flex-1 items-center gap-1.5 rounded-r py-0.5 pr-1.5 text-muted-foreground"
+          className="flex min-w-0 flex-1 items-center gap-1.5 rounded-r py-1 pr-1.5 text-muted-foreground"
           style={railHighlightStyle}
           title={title}
         >
@@ -1103,21 +1103,26 @@ function TimelineSkippedBranchGroup({
           </button>
           <div className="flex min-w-0 flex-1 items-center gap-1.5">
             <span
-              className="size-2 shrink-0 rounded-full border border-dashed border-border dark:border-slate-500"
+              className="flex size-3.5 shrink-0 items-center justify-center"
               aria-hidden="true"
-            />
+            >
+              <StatusDot status={null} isFinalized />
+            </span>
             <span className="shrink-0 text-[10px] uppercase tracking-wide text-muted-foreground">
               {branchMarker}
             </span>
-            <span className="min-w-0 flex-1 truncate text-muted-foreground dark:text-slate-500">
+            <span className="min-w-0 flex-1 truncate text-muted-foreground">
               · {branchLabel}
             </span>
-            <span className="shrink-0 rounded bg-muted/60 px-1 text-[10px] text-muted-foreground">
+            <span className="shrink-0 rounded bg-muted px-1 text-[10px] text-muted-foreground">
               {branchReason}
             </span>
             <span className="shrink-0 rounded bg-muted px-1 text-[10px] tabular-nums text-muted-foreground">
               {group.blocks.length}{" "}
               {group.blocks.length === 1 ? "block" : "blocks"}
+            </span>
+            <span className="sr-only">
+              Didn't run: this branch was not taken
             </span>
           </div>
         </div>

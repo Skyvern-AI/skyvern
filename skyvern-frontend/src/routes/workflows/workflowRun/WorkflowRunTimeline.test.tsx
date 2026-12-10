@@ -546,50 +546,7 @@ describe("WorkflowRunTimeline", () => {
     expectDomOrder(["branch_check", "download_loop", "final_navigation"]);
   });
 
-  it("does not show a 'did not execute' ghost for blocks that ran inside a branch", () => {
-    const conditional = buildBlock({
-      workflow_run_block_id: "wrb_cond",
-      block_type: "conditional",
-      label: "branch_check",
-      created_at: "2026-06-10T07:16:29Z",
-    });
-    const branchChild = buildBlock({
-      workflow_run_block_id: "wrb_branch_child",
-      block_type: "navigation",
-      label: "block_8",
-      parent_workflow_run_block_id: "wrb_cond",
-      created_at: "2026-06-10T07:29:32Z",
-    });
-
-    mocks.workflowRun = {
-      status: Status.Completed,
-      total_steps: 0,
-      credits_used: 0,
-      cached_credits_used: 0,
-      workflow: {
-        workflow_definition: {
-          finally_block_label: null,
-          blocks: [
-            { block_type: "navigation", label: "block_8" },
-            { block_type: "navigation", label: "never_ran" },
-          ] as unknown as Array<WorkflowBlock>,
-        },
-      },
-    };
-    mocks.timeline = [
-      buildBlockItem(conditional, [buildBlockItem(branchChild)]),
-    ];
-
-    renderTimeline(null);
-
-    // block_8 executed (inside the branch) — exactly one row, no ghost.
-    expect(screen.getAllByText("block_8")).toHaveLength(1);
-    // never_ran is the only unexecuted defined block.
-    expect(screen.getAllByText("did not execute")).toHaveLength(1);
-    expect(screen.getByText("never_ran")).toBeDefined();
-  });
-
-  it("labels not-taken branch ghosts as skipped and unreached ones as did not execute", () => {
+  it("folds a not-taken branch into one collapsed row and greys unreached blocks", () => {
     const conditional = buildBlock({
       workflow_run_block_id: "wrb_cond",
       block_type: "conditional",
@@ -677,29 +634,27 @@ describe("WorkflowRunTimeline", () => {
       buildBlockItem(conditional, [buildBlockItem(takenChild)]),
     ];
 
-    const { container } = renderTimeline(null);
+    renderTimeline(null);
 
-    const branchType = within(container).getByText("B • Else If");
-    expect(branchType.className).toContain("text-muted-foreground");
-    expect(branchType.className).not.toMatch(
-      /\b(?:rounded|border(?:-\S+)?|bg-\S+|p[xy]-\S+)\b/,
-    );
+    expect(screen.getAllByText("block_8")).toHaveLength(1);
+    expect(screen.queryByText("other_path")).toBeNull();
     expect(screen.getByText("· Use alternate path")).toBeDefined();
     expect(screen.getByText("condition false")).toBeDefined();
     expect(screen.getByText("1 block")).toBeDefined();
-    expect(screen.queryByText("skipped")).toBeNull();
-    const notReachedBadge = screen.getByText("did not execute");
-    expect(notReachedBadge.closest("div.min-w-0")?.textContent).toContain(
-      "tail_block",
-    );
+    expect(
+      screen
+        .getByText("Didn't run: the run ended before reaching this block")
+        .closest("div.min-w-0")?.textContent,
+    ).toContain("tail_block");
 
     fireEvent.click(
       screen.getByRole("button", { name: "Expand skipped branch" }),
     );
-    const skippedBadge = screen.getByText("skipped");
-    expect(skippedBadge.closest("div.min-w-0")?.textContent).toContain(
-      "other_path",
-    );
+    expect(
+      screen
+        .getByText("Didn't run: its conditional branch was not taken")
+        .closest("div.min-w-0")?.textContent,
+    ).toContain("other_path");
     expectDomOrder([
       "branch_check",
       "B • Else If",
