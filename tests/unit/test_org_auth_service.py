@@ -493,6 +493,7 @@ async def test_get_current_org_cached_rejects_rotated_key_before_cache_invalidat
         request_logging._request_identity.reset(identity_token)
 
     assert exc_info.value.status_code == 403
+    assert exc_info.value.detail.startswith("This API key was revoked.")
     assert organizations.validate_calls == 4
     assert revoked_fields["api_key_generation"] == "v2"
     assert revoked_fields["auth_failure_reason"] == "revoked"
@@ -881,6 +882,7 @@ async def test_expired_api_token_is_rejected(monkeypatch: pytest.MonkeyPatch) ->
         request_logging._request_identity.reset(identity_token)
 
     assert excinfo.value.status_code == 403
+    assert excinfo.value.detail.startswith("This API key expired on ")
     assert repository.validation_calls == 0
     assert identity_fields["api_key_generation"] == "v2"
     assert identity_fields["auth_failure_reason"] == "expired"
