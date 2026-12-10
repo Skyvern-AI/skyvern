@@ -840,6 +840,7 @@ class TestBuildSafeVars:
         assert safe_vars["datetime"].date(2026, 9, 13).isoformat() == "2026-09-13"
         assert safe_vars["datetime"].UTC is UTC
         assert not hasattr(safe_vars["datetime"], "now")
+        assert not hasattr(safe_vars["datetime"], "time")
 
     def test_datetime_facade_members_all_run_under_restricted_globals(self) -> None:
         safe_vars = CodeBlock.build_safe_vars()
@@ -862,6 +863,7 @@ class TestBuildSafeVars:
         assert "__import__" not in safe_vars["__builtins__"]
         for rejected in (
             "import os",
+            "import zoneinfo",
             "from os import path",
             'x = __import__("os")',
             "x = datetime.datetime.__mro__",
@@ -1612,6 +1614,7 @@ async def wrapper({default_args}):
             "local_today = datetime.date.today()\n"
             "local_via_today = datetime.datetime.today().date()\n"
             "return {\n"
+            "    'opening': datetime.datetime(2026, 1, 2, 7, 0).time().isoformat(),\n"
             "    'utc_today': utc_today,\n"
             "    'local_today': local_today.isoformat(),\n"
             "    'local_via_today': local_via_today.isoformat(),\n"
@@ -1643,6 +1646,7 @@ async def wrapper({default_args}):
             assert local_before <= stdlib_date.fromisoformat(result["local_today"]) <= local_after
             assert local_before <= stdlib_date.fromisoformat(result["local_via_today"]) <= local_after
             assert result["formatted"] == result["local_today"]
+            assert result["opening"] == "07:00:00"
 
     @pytest.mark.asyncio
     async def test_parameters_cannot_override_sandbox_internals(self) -> None:

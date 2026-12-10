@@ -201,6 +201,7 @@ class _FakePage:
 
 class _FakeBrowserState:
     page_crash_records = ()
+    browser_context = None
 
     def __init__(self, page: _FakePage | None) -> None:
         self._page = page
