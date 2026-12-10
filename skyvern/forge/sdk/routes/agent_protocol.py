@@ -5,7 +5,7 @@ import json
 import random
 import re
 import time
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Awaitable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
@@ -895,17 +895,28 @@ async def run_workflow(
     x_max_steps_override: Annotated[int | None, Header()] = None,
     x_user_agent: Annotated[str | None, Header()] = None,
 ) -> WorkflowRunResponse:
-    return await start_workflow_run(
-        request,
-        background_tasks,
-        workflow_run_request,
-        caller,
-        user_id,
-        template=template,
-        x_api_key=x_api_key,
-        x_max_steps_override=x_max_steps_override,
-        x_user_agent=x_user_agent,
-    )
+    def create(workflow_run_id: str | None = None) -> Awaitable[WorkflowRunResponse]:
+        return start_workflow_run(
+            request,
+            background_tasks,
+            workflow_run_request,
+            caller,
+            user_id,
+            template=template,
+            x_api_key=x_api_key,
+            x_max_steps_override=x_max_steps_override,
+            x_user_agent=x_user_agent,
+            workflow_run_id=workflow_run_id,
+        )
+
+    if workflow_run_request.desktop_machine_id is not None:
+        return await app.AGENT_FUNCTION.start_desktop_targeted_workflow_run(
+            organization_id=caller.organization.organization_id,
+            desktop_machine_id=workflow_run_request.desktop_machine_id,
+            workflow_run_request=workflow_run_request,
+            create=create,
+        )
+    return await create()
 
 
 async def start_workflow_run(
@@ -922,6 +933,9 @@ async def start_workflow_run(
     workflow_run_id: str | None = None,
 ) -> WorkflowRunResponse:
     """Admit and create a workflow run; a caller-chosen workflow_run_id creates the run under that id."""
+    if workflow_run_request.desktop_machine_id is not None and workflow_run_id is None:
+        # Only a start that bound the run id to the machine first may carry a target; any other would run hosted.
+        raise HTTPException(status_code=400, detail="desktop_machine_id is not accepted here.")
     _require_unambiguous_otp_admission(request, workflow_run_request.otp_request_id)
     _require_strict_local_browser_inputs(workflow_run_request, workflow_run_request.otp_request_id)
     if workflow_run_request.webhook_url:

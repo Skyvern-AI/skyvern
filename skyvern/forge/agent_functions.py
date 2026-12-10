@@ -10,7 +10,7 @@ from collections.abc import AsyncIterator, Awaitable, Collection, Mapping, Seque
 from contextlib import AbstractAsyncContextManager, AbstractContextManager, asynccontextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING, Any, BinaryIO, Callable, Literal, TypedDict
+from typing import TYPE_CHECKING, Any, BinaryIO, Callable, Literal, TypedDict, TypeVar
 
 import httpx
 import structlog
@@ -27,6 +27,8 @@ from skyvern.errors.errors import UserDefinedError
 from skyvern.exceptions import (
     AzureConfigurationError,
     DisabledBlockExecutionError,
+    ScheduledDesktopTargetUnavailable,
+    SkyvernHTTPException,
     StepUnableToExecuteError,
     TaskAlreadyTimeout,
     UploadFileMaxSizeExceeded,
@@ -182,6 +184,7 @@ if TYPE_CHECKING:
     from skyvern.forge.taskv3.loop import ToolSpec
     from skyvern.forge.taskv3.recovery_capture_tools import CaptureFormat, RecoveryCapturePublisher
     from skyvern.forge.taskv3.tools import PageProvider
+    from skyvern.schemas.runs import WorkflowRunRequest, WorkflowRunResponse
     from skyvern.schemas.workflows import WorkflowStatus
     from skyvern.services.otp_service import OTPValue
     from skyvern.webeye.browser_artifacts import BrowserArtifacts, DownloadBinding
@@ -189,6 +192,7 @@ if TYPE_CHECKING:
     from skyvern.webeye.computer_surface import ComputerSurface
 
 LOG = structlog.get_logger()
+_T = TypeVar("_T")
 OUTBOUND_RESPONSE_LIMIT_BYTES = 25 * 1024 * 1024
 
 
@@ -2901,14 +2905,59 @@ class AgentFunction:
         run_id: str,
         run_kind: str,
         computer_use_engines: frozenset[RunEngine] | None = None,
-    ) -> None:
-        """Cloud may reserve a desktop target; OSS keeps the existing browser path. `computer_use_engines` is set only
-        for a workflow whose every block is a computer-use block, and holds their engines."""
-        return
+        fits_machine: bool = False,
+    ) -> bool:
+        """Cloud may bind the run to a desktop machine; True means it did, so the run must never get a hosted browser.
+        `fits_machine` means every browser the workflow opens would be the machine's; `computer_use_engines` is None
+        when some block needs that browser."""
+        return False
+
+    async def get_run_target_browser(
+        self, organization_id: str, workflow_run_id: str | None, task_id: str | None
+    ) -> tuple[str, dict[str, str]] | None:
+        """The CDP address and connect headers of the machine browser a targeted run must use; None for any other run."""
+        return None
 
     async def on_run_target_terminal(self, *, organization_id: str, run_id: str, run_kind: str) -> None:
         """Cloud may request desktop input stop after a run becomes terminal."""
         return
+
+    async def start_desktop_targeted_workflow_run(
+        self,
+        *,
+        organization_id: str,
+        desktop_machine_id: str,
+        workflow_run_request: WorkflowRunRequest,
+        create: Callable[[str], Awaitable[WorkflowRunResponse]],
+    ) -> WorkflowRunResponse:
+        """Cloud authorizes the caller for the machine, binds a new run id to it, then calls `create` with that id."""
+        raise SkyvernHTTPException("Desktop machines are not available on this server.", status_code=400)
+
+    async def authorize_desktop_targeted_schedule(
+        self, *, organization_id: str, desktop_machine_id: str, workflow: Workflow
+    ) -> None:
+        """Cloud checks the caller may schedule runs of `workflow` on the machine."""
+        raise SkyvernHTTPException("Desktop machines are not available on this server.", status_code=400)
+
+    async def create_scheduled_run_on_desktop_machine(
+        self,
+        *,
+        organization_id: str,
+        desktop_machine_id: str,
+        workflow_schedule_id: str,
+        workflow_run_id: str,
+        create: Callable[[], Awaitable[_T]],
+    ) -> _T:
+        """Cloud binds the fire's run id to the machine, then calls `create`; it never falls back to a hosted run."""
+        raise ScheduledDesktopTargetUnavailable(workflow_schedule_id)
+
+    async def was_scheduled_run_refused(self, *, organization_id: str, workflow_run_id: str) -> bool:
+        """Cloud reports whether the run carries the terminal marker of a refused desktop fire."""
+        return False
+
+    async def mark_scheduled_run_refused(self, *, organization_id: str, workflow_run_id: str) -> None:
+        """Cloud records that a scheduled fire was refused its machine, so the run can never be retried or dispatched."""
+        return None
 
     async def should_defer_workflow_browser_creation(self, workflow_run: WorkflowRun) -> bool:
         return False

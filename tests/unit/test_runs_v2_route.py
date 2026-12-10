@@ -1699,7 +1699,9 @@ async def test_run_task_refuses_ambiguous_strict_admission_before_creation(
             await agent_protocol.run_workflow(
                 request=matched_route_request(path, otp_bound=otp_bound),
                 background_tasks=BackgroundTasks(),
-                workflow_run_request=SimpleNamespace(otp_request_id=otp_request_id, **resource_kwargs),
+                workflow_run_request=SimpleNamespace(
+                    otp_request_id=otp_request_id, desktop_machine_id=None, **resource_kwargs
+                ),
                 caller=SimpleNamespace(
                     organization=SimpleNamespace(organization_id="org_123", max_steps_per_run=None),
                     caller_type=CallerType.API_KEY,
