@@ -612,11 +612,14 @@ export function DocAddStep({
   place,
   label,
   emptyText,
+  placeholder,
   onDrop,
 }: {
   place: DocPlace;
   label: string;
   emptyText?: string;
+  // Shown as an empty line instead of the "+" button, and as its name; / or a click on it opens the step menu.
+  placeholder?: string;
   // Set while a step is dragged: the row is a drop target.
   onDrop?: () => void;
 }) {
@@ -625,7 +628,18 @@ export function DocAddStep({
   const drop = useDropTarget(onDrop);
   const addRef = useRef<HTMLButtonElement>(null);
   if (!actions.edit)
-    return emptyText ? (
+    return placeholder ? (
+      // Holds the line's place while the editor is locked, as during a save.
+      <div className="-mx-2">
+        <button
+          type="button"
+          disabled
+          className="w-full rounded-md px-2 py-1.5 text-left text-sm text-muted-foreground"
+        >
+          {placeholder}
+        </button>
+      </div>
+    ) : emptyText ? (
       <p className="my-1 text-[13px] text-muted-foreground">{emptyText}.</p>
     ) : null;
   return (
@@ -640,25 +654,45 @@ export function DocAddStep({
         if (added) announceAdded(type);
       }}
     >
-      <p
-        {...drop.handlers}
-        className={cn(
-          "my-1 flex flex-wrap items-center gap-1.5 rounded text-[13px] text-muted-foreground",
-          onDrop && "-mx-2 px-2 py-1 outline-dashed outline-1 outline-border",
-          drop.over && "bg-primary/10 outline-2 outline-primary",
-        )}
-      >
-        {emptyText && <span>{emptyText} ·</span>}
-        <button
-          type="button"
-          data-doc-add-step
-          ref={addRef}
-          onClick={() => setOpen(true)}
-          className="rounded-md px-2 py-1 text-sm text-muted-foreground outline-none hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+      {placeholder ? (
+        <div className="-mx-2">
+          <button
+            type="button"
+            data-doc-add-step
+            ref={addRef}
+            aria-keyshortcuts="/"
+            onClick={() => setOpen(true)}
+            onKeyDown={(event) => {
+              if (event.key !== "/" || event.metaKey || event.ctrlKey) return;
+              event.preventDefault();
+              setOpen(true);
+            }}
+            className="w-full rounded-md px-2 py-1.5 text-left text-sm text-muted-foreground outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            {placeholder}
+          </button>
+        </div>
+      ) : (
+        <p
+          {...drop.handlers}
+          className={cn(
+            "my-1 flex flex-wrap items-center gap-1.5 rounded text-[13px] text-muted-foreground",
+            onDrop && "-mx-2 px-2 py-1 outline-dashed outline-1 outline-border",
+            drop.over && "bg-primary/10 outline-2 outline-primary",
+          )}
         >
-          + {label}
-        </button>
-      </p>
+          {emptyText && <span>{emptyText} ·</span>}
+          <button
+            type="button"
+            data-doc-add-step
+            ref={addRef}
+            onClick={() => setOpen(true)}
+            className="rounded-md px-2 py-1 text-sm text-muted-foreground outline-none hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            + {label}
+          </button>
+        </p>
+      )}
     </DocInsertPopover>
   );
 }

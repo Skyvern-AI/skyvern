@@ -121,12 +121,10 @@ function BrowserProfileItem({
       <TableCell className="truncate text-muted-foreground">
         {profile.description ? (
           <span title={profile.description}>{profile.description}</span>
-        ) : (
-          <span className="opacity-50">—</span>
-        )}
+        ) : null}
       </TableCell>
       <TableCell className="truncate text-muted-foreground">
-        {profile.source_browser_type ?? <span className="opacity-50">—</span>}
+        {profile.source_browser_type}
       </TableCell>
       <TableCell
         className="text-muted-foreground"

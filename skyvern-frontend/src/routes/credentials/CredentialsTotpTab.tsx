@@ -58,7 +58,7 @@ function otpTypeLabel(otpType: OtpTypeValue | null): string {
 
 function renderCodeContent(code: TotpCode) {
   if (!code.code) {
-    return "—";
+    return null;
   }
   if (code.otp_type === OtpType.MagicLink) {
     const href = safeHttpUrl(code.code);
@@ -276,14 +276,14 @@ function CredentialsTotpTab({ variant = "twoFactor" }: Props) {
         )}
 
         {!isFeatureUnavailable && (
-          <div className="rounded-lg border border-slate-700 bg-slate-elevation1">
+          <div>
             <Table>
               <TableHeader>
                 <TableRow>
                   <TableHead className="w-[220px]">Identifier</TableHead>
                   <TableHead>Verification</TableHead>
                   <TableHead>Source</TableHead>
-                  <TableHead>Agent Run</TableHead>
+                  <TableHead>Agent run</TableHead>
                   <TableHead>Created</TableHead>
                   <TableHead>Expires</TableHead>
                 </TableRow>
@@ -319,7 +319,7 @@ function CredentialsTotpTab({ variant = "twoFactor" }: Props) {
                   codes.map((code) => (
                     <TableRow key={code.totp_code_id}>
                       <TableCell className="font-mono text-xs">
-                        {code.totp_identifier ?? "—"}
+                        {code.totp_identifier}
                       </TableCell>
                       <TableCell className="font-semibold">
                         {renderCodeContent(code)}
@@ -335,7 +335,7 @@ function CredentialsTotpTab({ variant = "twoFactor" }: Props) {
                         ) : null}
                       </TableCell>
                       <TableCell className="text-xs">
-                        {code.workflow_run_id ?? "—"}
+                        {code.workflow_run_id}
                       </TableCell>
                       <TableCell
                         className="text-xs"
@@ -353,7 +353,7 @@ function CredentialsTotpTab({ variant = "twoFactor" }: Props) {
                       >
                         {code.expired_at
                           ? basicLocalTimeFormat(code.expired_at)
-                          : "—"}
+                          : null}
                       </TableCell>
                     </TableRow>
                   ))}

@@ -289,15 +289,34 @@ describe("WorkflowPage analytics button", () => {
     ).not.toBeNull();
   });
 
-  it("renders the injected workflow runs filter controls in the Past Runs row", () => {
+  it("renders the injected workflow runs filter controls in the Created at header", () => {
     const FilterStub = () => <div data-testid="filter-controls-stub" />;
-    const { container } = renderWorkflowPage({
+    renderWorkflowPage({
       pageSlots: { workflowRunsFilterControls: FilterStub },
     });
 
+    const createdAtHeader = screen.getByRole("columnheader", {
+      name: /Created at/,
+    });
     expect(
-      container.querySelector('[data-testid="filter-controls-stub"]'),
-    ).not.toBeNull();
+      within(createdAtHeader).getByTestId("filter-controls-stub"),
+    ).toBeTruthy();
+  });
+
+  it("puts the status filter in the Status header and the inputs toggle in the row menu", () => {
+    renderWorkflowPage({
+      workflowRuns: [makeWorkflowRun({ workflow_run_id: "wr_menu" })],
+    });
+
+    const statusHeader = screen.getByRole("columnheader", { name: /Status/ });
+    expect(within(statusHeader).getByTestId("status-filter")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Show inputs" })).toBeNull();
+
+    fireEvent.pointerDown(
+      screen.getByRole("button", { name: "Actions for run wr_menu" }),
+      { button: 0, ctrlKey: false },
+    );
+    expect(screen.getByRole("menuitem", { name: /Show inputs/ })).toBeTruthy();
   });
 
   it("preserves period/from/to while an empty page rolls back", () => {

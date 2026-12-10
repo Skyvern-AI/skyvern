@@ -23,10 +23,6 @@ export const WORKFLOW_TAGGING_FLAG = "WORKFLOW_TAGGING";
 export const AGENT_BLOCK_FLAG = "AGENT_BLOCK_LLM_NAME";
 export const AGENT_STEP_DATA_FLOW_FLAG = "AGENT_STEP_DATA_FLOW_EDITOR";
 
-// Opt-in (0% base rollout) preview gating the workflows directory-tree view.
-// Not enrolled reads as disabled, so the default stays the flat folders/list.
-export const WORKFLOWS_DIRECTORY_TREE_FLAG = "WORKFLOWS_DIRECTORY_TREE";
-
 // Gates the login-block fallback-credential editor. Off ⇒ the fallback config is hidden, because
 // automatic retries only run for orgs in the CREDENTIAL_FALLBACK_RETRY rollout (backend gate), so
 // showing the editor to other orgs would promise a retry that never fires. Server-evaluated via

@@ -196,7 +196,7 @@ function BrowserSessionsContent() {
             </Button>
           </div>
         </div>
-        <div className="overflow-hidden rounded-lg border border-border">
+        <div>
           <Table className="min-w-[960px] table-fixed">
             <TableHeader>
               <TableRow>
@@ -219,7 +219,7 @@ function BrowserSessionsContent() {
                   </span>
                 </TableHead>
                 {showCreator && (
-                  <TableHead className="w-[14%] truncate">Created By</TableHead>
+                  <TableHead className="w-[14%] truncate">Created by</TableHead>
                 )}
                 <TableHead className="w-[12%] truncate">Started</TableHead>
                 <TableHead className="w-[12%] truncate">Timeout</TableHead>
@@ -229,7 +229,7 @@ function BrowserSessionsContent() {
                     showCreator ? "w-[14%]" : "w-[22%]",
                   )}
                 >
-                  CDP Url
+                  CDP URL
                 </TableHead>
               </TableRow>
             </TableHeader>
@@ -254,7 +254,7 @@ function BrowserSessionsContent() {
                   ) : (
                     <span className="opacity-50">never</span>
                   );
-                  const cdpUrl = browserSession.browser_address ?? "-";
+                  const cdpUrl = browserSession.browser_address;
 
                   return (
                     <TableRow
@@ -300,14 +300,14 @@ function BrowserSessionsContent() {
                       <TableCell className="tabular-nums text-muted-foreground">
                         {browserSession.timeout
                           ? `${browserSession.timeout}m`
-                          : "-"}
+                          : null}
                       </TableCell>
                       <TableCell>
                         <div className="flex items-center font-mono text-xs">
                           <div className="truncate text-muted-foreground">
                             {cdpUrl}
                           </div>
-                          {cdpUrl !== "-" ? (
+                          {cdpUrl ? (
                             <CopyButton
                               className="opacity-75 hover:opacity-100"
                               value={cdpUrl}

@@ -8,9 +8,11 @@ type Props = {
   createdBy: string | null | undefined;
   // The member who asked Ember to start the run; only set when Ember started it.
   requestedBy?: string | null;
+  // Shown when there is no creator; table cells leave it unset and stay blank.
+  placeholder?: string;
 };
 
-function WorkflowCreatorLabel({ createdBy, requestedBy }: Props) {
+function WorkflowCreatorLabel({ createdBy, requestedBy, placeholder }: Props) {
   const { resolveMemberName, isSettled } = useWorkflowCreatorDirectory();
   const isEmber = createdBy === EMBER_RUN_CREATOR;
   const requester =
@@ -30,7 +32,9 @@ function WorkflowCreatorLabel({ createdBy, requestedBy }: Props) {
     return <Skeleton className="h-5 w-20" />;
   }
   if (!name) {
-    return <span className="text-muted-foreground">-</span>;
+    return placeholder ? (
+      <span className="text-muted-foreground">{placeholder}</span>
+    ) : null;
   }
   if (requester) {
     // Two spans so a long name truncates while "(via Ember)" stays visible.
