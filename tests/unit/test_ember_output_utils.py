@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -15,8 +16,15 @@ from skyvern.forge.sdk.ember.build_test_outcome import (
     BuildTestEvidencePacket,
     BuildTestPacketRun,
     BuildTestPacketScreenshot,
+    recorded_outcome_from_run_blocks_result,
 )
+from skyvern.forge.sdk.ember.build_test_outside_cancel import OUTSIDE_CANCEL_KEY
 from skyvern.forge.sdk.ember.composition_evidence import model_visible_composition_evidence
+from skyvern.forge.sdk.ember.diagnosis_repair_contract import (
+    DiagnosisFailureType,
+    RepairNextAction,
+    build_diagnosis_repair_contract,
+)
 from skyvern.forge.sdk.ember.mcp_adapter import _ember_to_call_tool_result
 from skyvern.forge.sdk.ember.output_utils import (
     _AGGREGATE_LIMIT_RESULT_SUMMARY_MAX_ITEMS,
@@ -41,6 +49,11 @@ from skyvern.forge.sdk.ember.output_utils import (
     summarize_tool_result_detail,
     user_facing_success,
 )
+from skyvern.forge.sdk.ember.request_policy import RequestPolicy
+from skyvern.forge.sdk.ember.tools._shared import _failed_run_block_labels
+from skyvern.forge.sdk.ember.tools.run_execution import _outside_cancel_fact, _record_run_blocks_result
+from skyvern.forge.sdk.workflow.models.workflow import WorkflowRun, WorkflowRunStatus
+from tests.unit.ember_test_helpers import make_ember_ctx
 from tests.unit.helpers import unsolved_captcha_relabel_categories
 
 
@@ -2082,9 +2095,75 @@ def test_build_run_blocks_response_promotes_run_level_failure_reason() -> None:
     assert response["error"] == "Navigation timed out after 60s"
 
 
-def test_build_run_blocks_response_falls_back_when_no_failure_reason() -> None:
-    response = build_run_blocks_response(False, {"workflow_run_id": "wr_test"})
-    assert response["error"] == "Unknown error (no failure reason provided)"
+def test_outside_cancel_is_reported_as_a_cancel_and_graded_as_no_test_signal() -> None:
+    run = WorkflowRun(
+        workflow_run_id="wr_test",
+        workflow_id="w_source",
+        workflow_permanent_id="wfp-1",
+        organization_id="org-1",
+        status=WorkflowRunStatus.canceled,
+        created_at=datetime(2026, 1, 2, 3, 0, 0),
+        modified_at=datetime(2026, 1, 2, 3, 4, 5),
+        finished_at=datetime(2026, 1, 2, 3, 4, 5),
+    )
+    block_rows: list[dict[str, Any]] = [
+        {"label": "open_page", "status": "canceled", "failure_reason": "The block was canceled."},
+        {"label": "slow_code", "status": "running"},
+    ]
+    assert _outside_cancel_fact("canceled", run.model_copy(update={"failure_reason": "Stopped."}), block_rows) is None
+    assert _outside_cancel_fact("canceled", run, [*block_rows, {"label": "x", "status": "failed"}]) is None
+    fact = _outside_cancel_fact("canceled", run, block_rows)
+    assert fact is not None
+
+    response = build_run_blocks_response(
+        False,
+        {
+            "workflow_run_id": "wr_test",
+            "overall_status": "canceled",
+            "blocks": block_rows,
+            OUTSIDE_CANCEL_KEY: fact.model_dump(mode="json", exclude_none=True),
+        },
+    )
+    result = json.loads(json.dumps(response))
+
+    assert "slow_code" in result["error"]
+    assert "Unknown error" not in result["error"]
+    row = format_tool_result_for_user("update_and_run_blocks", result)
+    assert "slow_code" in row
+    assert "The block was canceled." not in row
+    assert user_facing_success(result) is True
+    assert _failed_run_block_labels(result["data"]) == []
+
+    outcome = recorded_outcome_from_run_blocks_result(result)
+    assert outcome is not None
+    assert (outcome.verdict, outcome.reason_code, outcome.is_authoritative, outcome.failed_operation) == (
+        "not_authoritative",
+        "canceled_outside_chat",
+        False,
+        None,
+    )
+
+    ctx = make_ember_ctx(
+        user_message="Test the workflow",
+        request_policy=RequestPolicy(allow_update_workflow=True, allow_run_blocks=True),
+        workflow_yaml="blocks: []",
+    )
+    _record_run_blocks_result(ctx, result)
+    assert ctx.last_test_failure_reason is not None
+    assert "slow_code" in ctx.last_test_failure_reason
+    assert "The block was canceled." not in ctx.last_test_failure_reason
+    assert (ctx.last_test_ok, ctx.last_failed_workflow_yaml, ctx.pending_code_authoring_runtime_repair_context) == (
+        None,
+        None,
+        None,
+    )
+    contract = build_diagnosis_repair_contract(source_tool="update_and_run_blocks", result=result, ctx=ctx)
+    assert (
+        contract.diagnosis_result.suspected_failure_type,
+        contract.diagnosis_input.failed_block_labels,
+        contract.repair_decision.next_action,
+        contract.repair_decision.target_blocks,
+    ) == (DiagnosisFailureType.RUN_CANCELED, [], RepairNextAction.NO_CHANGE, [])
 
 
 def test_credential_lookup_success_summary_is_empty_so_the_row_shows_its_label() -> None:

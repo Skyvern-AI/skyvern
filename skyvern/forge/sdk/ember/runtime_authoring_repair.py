@@ -13,6 +13,7 @@ from skyvern.forge.sdk.ember.build_test_outcome import (
     append_omission_notice,
     newest_failed_block,
 )
+from skyvern.forge.sdk.ember.build_test_outside_cancel import outside_cancel_from_result
 from skyvern.forge.sdk.ember.challenge_evidence import (
     RUNTIME_SOLVABLE_CHALLENGE_KINDS,
     ChallengeKind,
@@ -641,7 +642,7 @@ def record_pending_runtime_authoring_repair_context(
 ) -> None:
     """``workflow_yaml`` is the snapshot the run executed; the context's copy can already be a
     later draft by the time the result lands."""
-    if bool(result.get("ok", False)):
+    if bool(result.get("ok", False)) or outside_cancel_from_result(result) is not None:
         clear_runtime_authoring_repair_context(ember_ctx)
         return
     data = result.get("data")
@@ -755,6 +756,8 @@ def _pending_state_has_stop_or_ask_precedence(ember_ctx: Any, pending: CodeAutho
 
 
 def _result_has_terminal_or_ask_precedence(ember_ctx: Any, data: dict[str, Any], result: dict[str, Any]) -> bool:
+    if outside_cancel_from_result(result) is not None:
+        return True
     if _error_text_requires_stop(ember_ctx, data, result):
         return True
     if _error_text_requires_ask(data, result):

@@ -18,6 +18,7 @@ from skyvern.cli.core.session_manager import ensure_browser_hooks, get_current_s
 from skyvern.exceptions import InvalidUrl
 from skyvern.forge import app
 from skyvern.forge.sdk.ember.blocker_signal import EmberToolBlockerSignal, stash_blocker_signal
+from skyvern.forge.sdk.ember.build_test_outside_cancel import outside_cancel_from_result
 from skyvern.forge.sdk.ember.composition_browser_expressions import (
     COMPOSITION_STRIPPED_HTML_EXPRESSION as _COMPOSITION_STRIPPED_HTML_EXPRESSION,
 )
@@ -171,6 +172,8 @@ def _completed_run_block_labels(data: Mapping[str, object]) -> list[str]:
 
 
 def _failed_run_block_labels(data: Mapping[str, object]) -> list[str]:
+    if outside_cancel_from_result({"data": data}) is not None:
+        return []
     labels = [
         str(block.get("label") or "").strip()
         for block in _run_result_blocks(data)

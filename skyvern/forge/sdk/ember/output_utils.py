@@ -55,6 +55,7 @@ from skyvern.forge.sdk.ember.build_test_outcome import (
     recorded_failure_observation,
     recovered_agent_step_child_ids,
 )
+from skyvern.forge.sdk.ember.build_test_outside_cancel import outside_cancel_from_result, outside_cancel_sentence
 from skyvern.forge.sdk.ember.composition_evidence import (
     INTERNAL_VALIDATION_FAILURE_PREFIX,
     fit_authoring_facts,
@@ -2068,6 +2069,8 @@ def user_facing_success(
     data = result.get("data")
     if isinstance(data, dict) and (data.get("control_signal") or {}).get("kind") == "watchdog_paused":
         return True
+    if outside_cancel_from_result(result) is not None:
+        return True
     return any(
         signal.blocker_kind in _NEUTRAL_REDIRECT_BLOCKER_KINDS and _blocker_signal_matches_result(signal, result)
         for signal in _iter_blocker_signals(blocker_signal)
@@ -2487,7 +2490,12 @@ def build_run_blocks_response(run_ok: bool, result_data: dict[str, Any]) -> dict
     """Wrap a run-blocks result, promoting the first failure reason to a top-level ``error``."""
     response: dict[str, Any] = {"ok": run_ok, "data": result_data}
     if not run_ok:
-        response["error"] = next(iter_failure_reasons(response), "Unknown error (no failure reason provided)")
+        outside_cancel = outside_cancel_from_result(response)
+        response["error"] = (
+            outside_cancel_sentence(outside_cancel)
+            if outside_cancel is not None
+            else next(iter_failure_reasons(response), "Unknown error (no failure reason provided)")
+        )
     return response
 
 
@@ -2605,6 +2613,8 @@ def format_tool_result_for_user(
         structured = _structured_failure_summary_for_user(result, blocker_signal=blocker_signal, blocked_tool=tool_name)
         if structured is not None:
             return structured
+        if (outside_cancel := outside_cancel_from_result(result)) is not None:
+            return _sanitize_failure_text(outside_cancel_sentence(outside_cancel, include_block_reasons=False), 200)
         return _translate_failure_for_user(_extract_failure_message(result))
     if tool_name in _USER_FACING_EMPTY_SUCCESS_TOOLS:
         return ""

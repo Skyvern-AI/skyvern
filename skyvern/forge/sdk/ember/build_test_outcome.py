@@ -19,6 +19,7 @@ from skyvern.forge.sdk.ember.build_test_connect_failure import (
     BuildTestConnectFailure,
     build_test_connect_failure_sentence,
 )
+from skyvern.forge.sdk.ember.build_test_outside_cancel import outside_cancel_from_result, outside_cancel_sentence
 from skyvern.forge.sdk.ember.challenge_evidence import (
     MAX_CHALLENGE_FRAME_HOSTS,
     carrier_backed_anti_bot_categories,
@@ -80,6 +81,7 @@ BuildTestOutcomeReasonCode = Literal[
     "required_input_unbound",
     "definition_contract_unsatisfied",
     "fallback_floor_turn_unsatisfiable",
+    "canceled_outside_chat",
 ]
 _TERMINAL_CHALLENGE_REASON_CODES: frozenset[BuildTestOutcomeReasonCode] = frozenset({"terminal_challenge_blocker"})
 PostRunPagePathKind = Literal["login", "challenge", "incomplete_navigation", "non_page_outcome"]
@@ -1735,6 +1737,23 @@ def _recorded_outcome_from_run_blocks_result(
     executed_block_associations = _block_associations(blocks, block_associations_by_label, _EXECUTED_BLOCK_STATUSES)
     completed_block_associations = _block_associations(blocks, block_associations_by_label, _COMPLETED_BLOCK_STATUSES)
     block_shape_hashes = dict(block_shape_hashes or {})
+    outside_cancel = outside_cancel_from_result(result)
+    if outside_cancel is not None:
+        return RecordedBuildTestOutcome(
+            phase="persisted_block_run",
+            attempted_tool="update_and_run_blocks",
+            verdict="not_authoritative",
+            reason_code="canceled_outside_chat",
+            workflow_run_id=workflow_run_id or None,
+            block_labels=block_labels,
+            requested_block_labels=requested_block_labels,
+            executed_block_labels=executed_block_labels,
+            block_shape_hashes=block_shape_hashes,
+            executed_block_associations=executed_block_associations,
+            completed_block_associations=completed_block_associations,
+            authored_structure_signature=authored_structure_signature,
+            observed_evidence_summary=outside_cancel_sentence(outside_cancel),
+        )
     referenced_unbound_keys = _referenced_unbound_input_keys(
         result,
         failed_block,
@@ -2105,6 +2124,8 @@ def failed_operation_from_run_blocks_result(
 ) -> BuildTestFailedOperation | None:
     """Project the runner's exact browser-operation code without interpreting failure prose."""
 
+    if outside_cancel_from_result(result) is not None:
+        return None
     data = _dict(result.get("data"))
     failed_block = newest_failed_block(_block_dicts(data.get("blocks")))
     if failed_block is None:
