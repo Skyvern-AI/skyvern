@@ -9,6 +9,7 @@ import functools
 import io
 import json
 import math
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol
@@ -78,6 +79,8 @@ MAX_WAIT_SECONDS = 30
 MAX_TYPED_CHARACTERS = 500
 MAX_SCROLL_AMOUNT = 30
 DRAG_STEPS = 5
+# Longer than the default double-click time on Windows and macOS (500 ms) and GTK (400 ms).
+DOUBLE_CLICK_SECONDS = 0.6
 # The model's image limit: 2576 px on the long edge and 4784 patches of 28 px.
 MAX_EDGE, MAX_PATCHES, PATCH = 2576, 4784, 28
 SYSTEM_PROMPT = """You are operating a screen in an unattended run. Nobody is watching, so do not ask questions.
@@ -296,6 +299,7 @@ class ToolsetOnSurface(BetaAsyncAbstractComputerToolset20260801):
         self.frame_size, self.model_size = (0, 0), (0, 0)
         # The product's surface has no pointer query, so the last position this adapter moved the mouse to.
         self.pointer: tuple[int, int] | None = None
+        self.clicked_at: float | None = None
         self.frame_artifact_id: str | None = None
         self.ending: Ending | None = None
         self.stop: ComputerSurfaceError | None = None
@@ -375,7 +379,7 @@ class ToolsetOnSurface(BetaAsyncAbstractComputerToolset20260801):
         self.held(keys)
         x, y = self.point(coordinate)
         await self.surface.click(x, y, button, repeat)
-        self.pointer = (x, y)
+        self.pointer, self.clicked_at = (x, y), time.monotonic()
 
     @recorded
     async def screenshot(self, context: BetaToolsetCallContext, input: BaseModel) -> BetaScreenshotResult:
@@ -419,6 +423,9 @@ class ToolsetOnSurface(BetaAsyncAbstractComputerToolset20260801):
             (start[0] + (end[0] - start[0]) * i // DRAG_STEPS, start[1] + (end[1] - start[1]) * i // DRAG_STEPS)
             for i in range(1, DRAG_STEPS + 1)
         ]
+        # A press soon after a click is a double-click to the toolkit, which opens the item instead of dragging it.
+        if self.clicked_at is not None and (since := time.monotonic() - self.clicked_at) < DOUBLE_CLICK_SECONDS:
+            await self.surface.wait(DOUBLE_CLICK_SECONDS - since)
         await self.surface.drag(*start, path)
         self.pointer = end
 
