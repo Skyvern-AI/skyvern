@@ -484,7 +484,7 @@ def _verbatim_otp_value(content: str, otp_type: OTPType | None, llm_value: str |
     return scored[0][1]
 
 
-def _registrable_url_domain(url: str) -> str | None:
+def _registrable_url_domain(url: str, *, host_fallback: bool = True) -> str | None:
     try:
         hostname = canonical_navigation_host(url)
     except InvalidUrl:
@@ -492,7 +492,7 @@ def _registrable_url_domain(url: str) -> str | None:
     if not hostname:
         return None
     extracted = _DOMAIN_EXTRACT(hostname)
-    return extracted.top_domain_under_public_suffix or hostname.casefold()
+    return extracted.top_domain_under_public_suffix or (hostname.casefold() if host_fallback else None)
 
 
 def _forwarded_magic_link_matches_task_site(otp_value: OTPValue, source: str | None, task_url: str | None) -> bool:
@@ -1330,6 +1330,7 @@ async def poll_otp_value(
     last_error_reason: str | None = None
     org_token: OrganizationAuthToken | None = None
     email_otp_context = email_context if email_context is not None else EmailOTPVerificationContext()
+    email_otp_context.spam_sender_site = _registrable_url_domain(task_url, host_fallback=False) if task_url else None
     raw_otp_context = raw_context if raw_context is not None else RawOTPVerificationContext()
     webhook_otp_context = webhook_context if webhook_context is not None else WebhookOTPVerificationContext()
     sleep_seconds = min(10.0, timeout.total_seconds())
