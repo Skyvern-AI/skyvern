@@ -728,7 +728,7 @@ Fields in **Advanced Settings** (SMTP only):
 
 | Field | Type | Description |
 |-------|------|-------------|
-| **Sender (From)** | text | The From address. With a custom SMTP server, use an address that server may send as. |
+| **Sender (From)** | text | The From address, used with a custom SMTP server: use an address that server may send as. On Skyvern Cloud without an SMTP Host, mail always comes from automations@skyvern.com and this field is ignored. |
 | **SMTP Host** | text | Your SMTP server. Leave blank to use Skyvern's default sender. |
 | **SMTP Port** | number | Defaults to 587. Port 465 uses implicit TLS; other ports use STARTTLS. |
 | **SMTP Username** | text | Login for your SMTP server |
