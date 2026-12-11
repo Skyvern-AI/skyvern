@@ -2,7 +2,7 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, NamedTuple, Protocol
 
 import structlog
 from playwright.async_api import Page
@@ -19,6 +19,14 @@ LOG = structlog.get_logger()
 
 # The most presses one key call sends, so a single call cannot hold the screen for long.
 MAX_KEY_REPEAT = 100
+
+
+class ForegroundWindow(NamedTuple):
+    """The window that had keyboard focus when the last frame was captured, as the machine reports it. `app` is the
+    owning process's executable, which on-screen content cannot set; `title` is the window's own text, which it can."""
+
+    app: str
+    title: str | None
 
 
 class ComputerSurface(Protocol):
@@ -44,6 +52,8 @@ class ComputerSurface(Protocol):
     async def left_mouse(self, x: int | None, y: int | None, direction: Literal["down", "up"]) -> None: ...
 
     async def operating_system(self) -> str | None: ...
+
+    def foreground_window(self) -> ForegroundWindow | None: ...
 
 
 class ComputerSurfaceError(Exception):
@@ -196,4 +206,7 @@ class BrowserComputerSurface:
         await handler_utils.left_mouse(self.page, x, y, direction)
 
     async def operating_system(self) -> str | None:
+        return None
+
+    def foreground_window(self) -> ForegroundWindow | None:
         return None

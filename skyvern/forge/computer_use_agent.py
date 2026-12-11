@@ -10,7 +10,7 @@ import io
 import json
 import math
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
@@ -253,6 +253,17 @@ def provider_failure(error: APIStatusError | APIConnectionError) -> Ending:
     return Ending("failed", said, request=size)
 
 
+def with_window(surface: ComputerSurface, content: str | Iterable[Any]) -> list[Any]:
+    """A screenshot's content blocks, followed by the window that had focus when it was taken, if the machine said."""
+    blocks: list[Any] = [{"type": "text", "text": content}] if isinstance(content, str) else list(content)
+    window = surface.foreground_window()
+    if window is None:
+        return blocks
+    # The title is left out: a web page sets its own, so it can name any app.
+    fact = f"The machine reports that keyboard input goes to a window of the program {json.dumps(window.app)}."
+    return [*blocks, {"type": "text", "text": fact}]
+
+
 def result_text(content: object) -> str:
     if isinstance(content, str):
         return content
@@ -318,6 +329,8 @@ class ToolsetOnSurface(BetaAsyncAbstractComputerToolset20260801):
     async def tool_result(self, tool_use: BetaToolUseBlock) -> Any:
         result = await super().tool_result(tool_use)
         self.turn_failed = self.turn_failed or bool(result.get("is_error"))
+        if tool_use.name == "screenshot" and tool_use.id in self.ran and not result.get("is_error"):
+            result["content"] = with_window(self.surface, result.get("content") or [])
         if tool_use.id in self.ran:
             self.calls.append(
                 ToolCall(
@@ -338,7 +351,7 @@ class ToolsetOnSurface(BetaAsyncAbstractComputerToolset20260801):
     async def frame_after_action(self) -> list[Any]:
         # No input follows in this turn, so the desktop surface's fence moves to a frame the model is about to see.
         try:
-            return list(await self.call(BetaToolsetCallContext(), "screenshot", {}))
+            return with_window(self.surface, await self.call(BetaToolsetCallContext(), "screenshot", {}))
         except ToolError as failed:
             return [
                 {"type": "text", "text": f"No screenshot was taken after this action: {result_text(failed.content)}"}
@@ -505,6 +518,7 @@ async def run_agent_loop(
     if ending := await should_stop():
         return ending
     tools = [desk, *ending_tools(desk)]
+    first = with_window(desk.surface, first)
     conversation: list[Any] = [{"role": "user", "content": [{"type": "text", "text": task_text}, *first]}]
     output_config: BetaOutputConfigParam | Omit = {"effort": effort} if effort else omit
     request = {
