@@ -168,7 +168,7 @@ from skyvern.utils.contained_effects import contained_effect
 from skyvern.utils.date_values import canonical_iso_date
 from skyvern.utils.url_validators import redact_url_query
 from skyvern.webeye.action_deadline import cancellable_driver_call, under_action_deadline
-from skyvern.webeye.actions.handler import ScopedXhrDownloadCapture
+from skyvern.webeye.actions.handler import _BLOB_RETENTION_ARMING_TIMEOUT_SECONDS, ScopedXhrDownloadCapture
 from skyvern.webeye.actions.key_names import normalize_key_chord
 from skyvern.webeye.browser_artifacts import HeldDownloadCopy
 from skyvern.webeye.browser_driver_errors import is_driver_error, is_driver_timeout_error
@@ -177,6 +177,7 @@ from skyvern.webeye.cdp_download_interceptor import (
     DownloadTally,
     begin_replay_candidate_hold,
     download_tally_for_context,
+    has_download_interceptor_for_context,
     replay_candidates_for_context,
     resolve_replay_candidates_for_context,
     set_replay_candidate_mode_for_context,
@@ -218,7 +219,9 @@ from skyvern.webeye.utils.page import (
     SECRET_VISUAL_MASK_SCRIPT,
     SkyvernFrame,
     apply_secret_visual_mask_to_locator,
+    install_blob_url_retention,
     mask_otp_values_in_html,
+    teardown_blob_url_retention,
 )
 
 if TYPE_CHECKING:
@@ -28840,6 +28843,36 @@ def _apply_download_signal(
             if navigation_watch is not None:
                 navigation_watch.finish_download_target()
 
+    async def with_blob_retention(handler: ToolHandler, args: dict[str, Any]) -> ToolResult:
+        # A page that mints a blob, clicks it and revokes it in one task drops the object URL before the
+        # interceptor's in-page read on a remote browser; the same retention the step engine arms keeps it
+        # readable through the click and its download wait.
+        download_page = None
+        if page_provider is not None and not (uses_cell_downloads is not None and uses_cell_downloads()):
+            with contextlib.suppress(Exception):
+                download_page = await page_provider()
+        if not isinstance(download_page, Page) or not (
+            _in_browser_session() or has_download_interceptor_for_context(download_page.context)
+        ):
+            return await handler(args)
+        context = skyvern_context.current()
+        workflow_run_id = context.workflow_run_id if context else None
+        try:
+            # Inside the finally's scope: a cancelled install may already have patched some frames.
+            try:
+                async with asyncio.timeout(_BLOB_RETENTION_ARMING_TIMEOUT_SECONDS):
+                    await install_blob_url_retention(download_page, workflow_run_id=workflow_run_id)
+            except Exception:
+                LOG.debug("taskv3 download could not arm blob URL retention", exc_info=True)
+            return await handler(args)
+        finally:
+            try:
+                async with asyncio.timeout(_BLOB_RETENTION_ARMING_TIMEOUT_SECONDS):
+                    await teardown_blob_url_retention(download_page, workflow_run_id=workflow_run_id)
+            except Exception:
+                with contained_effect("blob retention teardown log"):
+                    LOG.debug("taskv3 download could not tear down blob URL retention", exc_info=True)
+
     for tool_spec in tools:
         if not downloads_dir and failure_watch is None and tool_spec.name != "click":
             continue
@@ -29046,6 +29079,8 @@ def _apply_download_signal(
         tool_spec.handler = (
             functools.partial(with_target_capture, wrapped) if tool_spec.name in ("click", "download") else wrapped
         )
+        if tool_spec.name == "download":
+            tool_spec.handler = functools.partial(with_blob_retention, tool_spec.handler)
 
 
 def _with_preflight(
