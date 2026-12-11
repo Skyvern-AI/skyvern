@@ -744,33 +744,6 @@ function findFirstLeafBlockId(
 }
 
 /**
- * Deepest running block. An outer container can still be Running while
- * a descendant is doing the actual work — show the descendant.
- */
-function findRunningBlock(
-  timeline: Array<WorkflowRunTimelineItem>,
-): WorkflowRunBlock | null {
-  let best: WorkflowRunBlock | null = null;
-  let bestDepth = -1;
-  const stack = [...timeline].reverse().map((item) => ({ item, depth: 0 }));
-
-  while (stack.length > 0) {
-    const { item, depth } = stack.pop()!;
-    if (isBlockItem(item) && item.block.status === Status.Running) {
-      if (depth > bestDepth) {
-        best = item.block;
-        bestDepth = depth;
-      }
-    }
-    for (const child of [...item.children].reverse()) {
-      stack.push({ item: child, depth: depth + 1 });
-    }
-  }
-
-  return best;
-}
-
-/**
  * The human-interaction block the run is currently paused on, wherever it sits
  * in the tree. Only a running one counts: a resolved block's prompt would act
  * on a later pause.
@@ -831,59 +804,6 @@ function findLastExecutedBlock(
 }
 
 /**
- * Thoughts belong to a block by subtree OR by `created_at` within the
- * block's lifespan. Returned chronologically.
- */
-function findThoughtsForBlock(
-  timeline: Array<WorkflowRunTimelineItem>,
-  block: WorkflowRunBlock,
-): Array<ObserverThought> {
-  const start = new Date(block.created_at).getTime();
-  const end = new Date(block.modified_at).getTime();
-  const thoughts: Array<ObserverThought> = [];
-  const seen = new Set<string>();
-
-  function collectInBlockSubtree(items: Array<WorkflowRunTimelineItem>) {
-    const stack = [...items];
-    while (stack.length > 0) {
-      const item = stack.pop()!;
-      if (isThoughtItem(item)) {
-        if (!seen.has(item.thought.thought_id)) {
-          seen.add(item.thought.thought_id);
-          thoughts.push(item.thought);
-        }
-      }
-      stack.push(...item.children);
-    }
-  }
-
-  const stack = [...timeline];
-  while (stack.length > 0) {
-    const item = stack.pop()!;
-    if (
-      isBlockItem(item) &&
-      item.block.workflow_run_block_id === block.workflow_run_block_id
-    ) {
-      collectInBlockSubtree(item.children);
-    }
-    if (isThoughtItem(item)) {
-      const t = new Date(item.thought.created_at).getTime();
-      if (t >= start && t <= end && !seen.has(item.thought.thought_id)) {
-        seen.add(item.thought.thought_id);
-        thoughts.push(item.thought);
-      }
-    }
-    stack.push(...item.children);
-  }
-
-  thoughts.sort(
-    (a, b) =>
-      new Date(a.created_at).getTime() - new Date(b.created_at).getTime(),
-  );
-  return thoughts;
-}
-
-/**
  * Aggregate the status of an iteration's children. Returns Completed only
  * when every child is in a truly terminal state (Completed or Skipped).
  * Pending children (Created/Queued/Paused/null) surface as null so the
@@ -937,8 +857,6 @@ export {
   findBlockSurroundingAction,
   findBlockSurroundingThought,
   findLastExecutedBlock,
-  findRunningBlock,
-  findThoughtsForBlock,
   findTimelineBlock,
   flattenTimelineChronologically,
   getConditionalEvaluationError,

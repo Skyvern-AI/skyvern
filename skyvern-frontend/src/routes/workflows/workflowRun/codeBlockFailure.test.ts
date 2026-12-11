@@ -9,9 +9,7 @@ import type {
 import {
   describeCodeBlockFailure,
   failingCodeLineFromActions,
-  failureSupportsScreenshot,
   findRunCodeBlockFailure,
-  lastBrowserStep,
 } from "./codeBlockFailure";
 
 type FailedBlock = Pick<
@@ -562,36 +560,6 @@ describe("findRunCodeBlockFailure", () => {
   });
 });
 
-describe("failureSupportsScreenshot", () => {
-  // Only faults that are claims about the page have a capture worth offering.
-  const kinds = {
-    "user-code": true,
-    browser: true,
-    declared: false,
-    infrastructure: false,
-    limit: false,
-    cancelled: false,
-  } as const;
-
-  for (const [kind, supported] of Object.entries(kinds)) {
-    test(`${kind} -> ${supported}`, () => {
-      expect(
-        failureSupportsScreenshot({
-          kind: kind as keyof typeof kinds,
-          code: null,
-          title: "t",
-          guidance: "g",
-          line: null,
-          recovery: "fix",
-          message: null,
-          exceptionClass: null,
-          sourceLine: null,
-        }),
-      ).toBe(supported);
-    });
-  }
-});
-
 describe("guard denials under unsupported_page_operation", () => {
   // All five guards report the same error code, so the code alone cannot pick the remedy.
   // The regression these guard against: telling someone who exhausted the per-run operation
@@ -671,51 +639,5 @@ describe("guard denials under unsupported_page_operation", () => {
       }),
     );
     expect(failure?.code).toBe("no_tables_available");
-  });
-});
-
-describe("lastBrowserStep", () => {
-  function recorded(
-    actionType: ActionsApiResponse["action_type"],
-    status: Status,
-    createdAt: string,
-  ): ActionsApiResponse {
-    return {
-      ...failedAction(null),
-      action_type: actionType,
-      status,
-      created_at: createdAt,
-    };
-  }
-
-  test("names the last browser step and how long before the error it ran", () => {
-    expect(
-      lastBrowserStep([
-        recorded(
-          ActionTypes.NullAction,
-          Status.Failed,
-          "2026-11-04T20:06:13.66Z",
-        ),
-        recorded(
-          ActionTypes.Click,
-          Status.Completed,
-          "2026-11-04T20:06:10.11Z",
-        ),
-        recorded(
-          ActionTypes.InputText,
-          Status.Completed,
-          "2026-11-04T20:06:05Z",
-        ),
-      ]),
-    ).toEqual({ label: "Click", secondsBeforeError: 3.55 });
-  });
-
-  test("is absent when no browser step was recorded", () => {
-    expect(
-      lastBrowserStep([
-        recorded(ActionTypes.NullAction, Status.Failed, "2026-11-04T20:06:13Z"),
-      ]),
-    ).toBeNull();
-    expect(lastBrowserStep(null)).toBeNull();
   });
 });
