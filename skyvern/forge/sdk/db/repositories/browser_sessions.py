@@ -907,7 +907,8 @@ class BrowserSessionsRepository(BaseRepository):
         self,
         profile_id: str,
         organization_id: str,
-    ) -> None:
+    ) -> list[str]:
+        """Permanently delete a profile row (live or soft-deleted) and detach any linked credentials in one transaction."""
         async with self.Session() as session:
             query = (
                 select(BrowserProfileModel)
@@ -917,8 +918,19 @@ class BrowserSessionsRepository(BaseRepository):
             browser_profile = (await session.scalars(query)).first()
             if not browser_profile:
                 raise BrowserProfileNotFound(profile_id=profile_id, organization_id=organization_id)
+
+            linked_credentials = (
+                await session.scalars(
+                    select(CredentialModel).filter_by(browser_profile_id=profile_id, organization_id=organization_id)
+                )
+            ).all()
+            cleared_credential_ids = [credential.credential_id for credential in linked_credentials]
+            for credential in linked_credentials:
+                credential.browser_profile_id = None
+
             await session.delete(browser_profile)
             await session.commit()
+            return cleared_credential_ids
 
     @db_operation("update_browser_profile")
     async def update_browser_profile(
