@@ -1105,57 +1105,67 @@ async def test_setup_workflow_run_uses_selected_rotating_credential_for_profile_
     )
 
 
+def _account_digest(digest_key: str) -> str:
+    return f"acct-{build_browser_profile_key_digest(digest_key)}"
+
+
 _DEFAULTED_CREDENTIAL_INPUT = _workflow_parameter("acct", WorkflowParameterType.CREDENTIAL_ID).model_copy(
     update={"default_value": "cred_a"}
 )
 
 
 @pytest.mark.parametrize(
-    ("parameters", "parameter_values", "browser_profile_key", "expected_digest_key"),
+    ("parameters", "parameter_values", "browser_profile_key", "expected_digest"),
     [
         (
             [_credential_parameter(credential_ids=["cred_a", "cred_b"])],
             {"login_cred": "Y"},
             "acct|X",
-            f"{build_browser_profile_key_digest('acct|X')}:Y",
+            build_browser_profile_key_digest(f"{build_browser_profile_key_digest('acct|X')}:Y"),
         ),
         (
             [_credential_parameter(credential_ids=["cred_a", "cred_b"])],
             {"login_cred": "X|Y"},
             "acct",
-            f"{build_browser_profile_key_digest('acct')}:X|Y",
+            build_browser_profile_key_digest(f"{build_browser_profile_key_digest('acct')}:X|Y"),
         ),
-        ([_DEFAULTED_CREDENTIAL_INPUT], {"acct": "cred_a"}, "acct_key", "acct_key"),
-        ([_DEFAULTED_CREDENTIAL_INPUT], {"acct": "cred_b"}, None, "acct=cred:cred_b"),
+        ([_DEFAULTED_CREDENTIAL_INPUT], {"acct": "cred_a"}, "acct_key", build_browser_profile_key_digest("acct_key")),
+        ([_DEFAULTED_CREDENTIAL_INPUT], {"acct": "cred_b"}, None, _account_digest("acct=cred:cred_b")),
         (
             [_DEFAULTED_CREDENTIAL_INPUT],
             {"acct": "cred_b"},
             "{{ acct[:4] }}",
-            f"{build_browser_profile_key_digest('cred')}:acct=cred:cred_b",
+            _account_digest(f"{build_browser_profile_key_digest('cred')}:acct=cred:cred_b"),
         ),
         (
             [_DEFAULTED_CREDENTIAL_INPUT],
             {"acct": "cred_b", "end_user": "u1"},
             "{{ end_user }}-cred_b",
-            f"{build_browser_profile_key_digest('u1-cred_b')}:acct=cred:cred_b",
+            _account_digest(f"{build_browser_profile_key_digest('u1-cred_b')}:acct=cred:cred_b"),
         ),
         (
             [_DEFAULTED_CREDENTIAL_INPUT],
-            {"acct": "cred_b", "region": "us"},
-            "{{ region }}",
-            f"{build_browser_profile_key_digest('us')}:acct=cred:cred_b",
+            {"acct": "cred_b"},
+            "{{ acct }}",
+            _account_digest(f"{build_browser_profile_key_digest('cred_b')}:acct=cred:cred_b"),
+        ),
+        (
+            [_DEFAULTED_CREDENTIAL_INPUT],
+            {"acct": "cred_b"},
+            "acct=cred:cred_b",
+            _account_digest(f"{build_browser_profile_key_digest('acct=cred:cred_b')}:acct=cred:cred_b"),
         ),
         (
             [_credential_parameter(credential_id="acct"), _DEFAULTED_CREDENTIAL_INPUT],
             {"acct": "cred_b"},
             None,
-            "login_cred=cred:cred_b",
+            _account_digest("login_cred=cred:cred_b"),
         ),
         (
             [_credential_parameter(credential_ids=["cred_a", "cred_b"]), _DEFAULTED_CREDENTIAL_INPUT],
             {"login_cred": "cred_b", "acct": "cred_a"},
             None,
-            "cred_b",
+            build_browser_profile_key_digest("cred_b"),
         ),
     ],
     ids=[
@@ -1165,16 +1175,17 @@ _DEFAULTED_CREDENTIAL_INPUT = _workflow_parameter("acct", WorkflowParameterType.
         "credential_input_on_other_account",
         "profile_key_reading_the_account_splits_digest",
         "profile_key_with_the_account_id_as_a_constant_splits_digest",
-        "profile_key_not_naming_the_account_splits_digest",
+        "profile_key_naming_the_account_splits_digest",
+        "profile_key_equal_to_the_account_segment_splits_digest",
         "credential_parameter_reading_workflow_input_counts_once",
         "pool_with_default_credential_input",
     ],
 )
-def test_managed_browser_profile_digest_key_separates_accounts(
+def test_managed_browser_profile_digest_separates_accounts(
     parameters: list[Parameter],
     parameter_values: dict[str, str],
     browser_profile_key: str | None,
-    expected_digest_key: str,
+    expected_digest: str,
 ) -> None:
     workflow = SimpleNamespace(
         browser_profile_key=browser_profile_key,
@@ -1182,9 +1193,9 @@ def test_managed_browser_profile_digest_key_separates_accounts(
     )
     rendered_key = render_browser_profile_key(browser_profile_key, parameter_values)
 
-    digest_key, _ = WorkflowService()._managed_browser_profile_digest_key(workflow, parameter_values, rendered_key)
+    digest, _ = WorkflowService()._managed_browser_profile_digest(workflow, parameter_values, rendered_key)
 
-    assert digest_key == expected_digest_key
+    assert digest == expected_digest
 
 
 @pytest.mark.asyncio

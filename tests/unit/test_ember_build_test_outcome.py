@@ -18,7 +18,9 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from structlog.testing import capture_logs
 
 from skyvern.config import settings
+from skyvern.exceptions import CODE_BLOCK_BROWSER_NOT_ACQUIRED_ERROR_CODE, CredentialUseRefused
 from skyvern.forge import app as forge_app
+from skyvern.forge.agent_functions import AgentFunction
 from skyvern.forge.failure_classifier import with_sign_in_form_visible
 from skyvern.forge.sdk.artifact.models import ArtifactType
 from skyvern.forge.sdk.cache.local import LocalCache
@@ -88,7 +90,7 @@ from skyvern.forge.sdk.ember.diagnosis_repair_contract import (
     DiagnosisRepairContract,
     RepairNextAction,
 )
-from skyvern.forge.sdk.ember.enforcement import _summarize_tool_output
+from skyvern.forge.sdk.ember.enforcement import _summarize_tool_output, enforcement_decision
 from skyvern.forge.sdk.ember.hooks import EmberRunHooks
 from skyvern.forge.sdk.ember.output_policy import EmberOutputKind
 from skyvern.forge.sdk.ember.output_utils import (
@@ -154,6 +156,7 @@ from skyvern.forge.sdk.schemas.workflow_runs import WorkflowRunBlock
 from skyvern.forge.sdk.workflow.authoring_yaml import workflow_to_authoring_yaml
 from skyvern.forge.sdk.workflow.context_manager import WorkflowRunContext
 from skyvern.forge.sdk.workflow.exceptions import FailedToFormatJinjaStyleParameter
+from skyvern.forge.sdk.workflow.models import block as block_module
 from skyvern.forge.sdk.workflow.models.block import CodeBlock, ForLoopBlock, render_failure_reason
 from skyvern.forge.sdk.workflow.models.google_sheets_blocks import GoogleSheetsWriteBlock
 from skyvern.forge.sdk.workflow.models.parameter import (
@@ -170,7 +173,7 @@ from skyvern.forge.sdk.workflow.models.workflow import (
     workflow_definition_sha256,
 )
 from skyvern.schemas.self_heal import HealEpisode, HealSkipReason, HealStatus
-from skyvern.schemas.workflows import BlockType
+from skyvern.schemas.workflows import BlockStatus, BlockType
 from skyvern.services import workflow_service as workflow_service_module
 from skyvern.utils.secret_scrub import clear_session_scrub_values
 from skyvern.webeye.actions.action_types import ActionType
@@ -198,6 +201,7 @@ from tests.unit.ember_test_helpers import (
     terminal_extraction_block,
     two_page_login_yaml,
 )
+from tests.unit.test_block_description_caching import _setup_mocks as _setup_block_execution_mocks
 
 
 def test_structural_key_changes_when_page_or_result_structure_changes() -> None:
@@ -646,10 +650,11 @@ _BROWSER_LOST_AFTER_RUN_START = (
 
 
 @pytest.mark.parametrize(
-    ("state", "workflow_run_id", "sentence"),
+    ("state", "workflow_run_id", "diagnostic", "sentence"),
     [
         (
             "provisioning_unavailable",
+            None,
             None,
             "Build test did not start: no test browser was ready in time. This was a problem on Skyvern's side, "
             "not with the workflow or the account's credits. No run started. Trying again may work.",
@@ -657,24 +662,27 @@ _BROWSER_LOST_AFTER_RUN_START = (
         (
             "cdp_connect_failed",
             None,
+            None,
             "Build test did not start: Skyvern could not connect to the test browser. This was a problem on "
             "Skyvern's side, not with the workflow or the account's credits. No run started. Trying again may work.",
         ),
         (
             "already_closed",
             None,
+            None,
             "Build test did not start: the test browser had already closed. No run started. "
             "Trying again in a fresh browser may work.",
         ),
-        ("provisioning_unavailable", "wr_1", _BROWSER_LOST_AFTER_RUN_START),
-        ("cdp_connect_failed", "wr_1", _BROWSER_LOST_AFTER_RUN_START),
-        ("already_closed", "wr_1", _BROWSER_LOST_AFTER_RUN_START),
+        ("provisioning_unavailable", "wr_1", None, _BROWSER_LOST_AFTER_RUN_START),
+        ("cdp_connect_failed", "wr_1", None, _BROWSER_LOST_AFTER_RUN_START),
+        ("already_closed", "wr_1", None, _BROWSER_LOST_AFTER_RUN_START),
+        ("provisioning_unavailable", None, BROWSER_TOOLS_UNAVAILABLE_ERROR, BROWSER_TOOLS_UNAVAILABLE_ERROR),
     ],
 )
 def test_a_browser_start_failure_reads_as_a_plain_sentence_and_keeps_its_typed_state(
-    state: BuildTestConnectFailureState, workflow_run_id: str | None, sentence: str
+    state: BuildTestConnectFailureState, workflow_run_id: str | None, diagnostic: str | None, sentence: str
 ) -> None:
-    failure = BuildTestConnectFailure(state=state, workflow_run_id=workflow_run_id)
+    failure = BuildTestConnectFailure(state=state, workflow_run_id=workflow_run_id, diagnostic=diagnostic)
 
     result = runtime._build_test_connect_failure_result(failure)
 
@@ -684,10 +692,247 @@ def test_a_browser_start_failure_reads_as_a_plain_sentence_and_keeps_its_typed_s
     assert result["data"]["build_test_connect_failure"]["state"] == state
 
 
-def test_a_denied_browser_keeps_its_denial_instead_of_a_retry_invitation() -> None:
-    failure = BuildTestConnectFailure(state="provisioning_unavailable", diagnostic=BROWSER_TOOLS_UNAVAILABLE_ERROR)
+class _AcquisitionRefused(RuntimeError):
+    pass
 
-    assert build_test_connect_failure_sentence(failure) == BROWSER_TOOLS_UNAVAILABLE_ERROR
+
+_ACQUISITION_SENTINEL = "attach-token-sentinel-7f3c2b"
+_PRE_CODE_RUN_ID = "wr_pre_code_acquisition"
+
+
+async def _pre_code_acquisition_write(monkeypatch: pytest.MonkeyPatch, raised: Exception | None) -> dict[str, Any]:
+    """Run a real CodeBlock whose browser acquisition raises ``raised`` (or returns no browser) and return the
+    run-block row write it made."""
+    writes: list[dict[str, Any]] = []
+
+    async def update_workflow_run_block(**kwargs: object) -> None:
+        writes.append(kwargs)
+
+    async def refuse_browser(*_args: object, **_kwargs: object) -> None:
+        if raised is not None:
+            raise raised
+
+    mock_app = MagicMock()
+    _setup_block_execution_mocks(mock_app)
+    mock_app.DATABASE.observer.update_workflow_run_block = update_workflow_run_block
+    mock_app.AGENT_FUNCTION.validate_code_block = AsyncMock()
+    mock_app.AGENT_FUNCTION.validate_block_execution = AsyncMock()
+    mock_app.AGENT_FUNCTION.prepare_codeblock_control_flow_exception.side_effect = (
+        AgentFunction().prepare_codeblock_control_flow_exception
+    )
+    mock_app.WORKFLOW_CONTEXT_MANAGER.artifact_redaction_enabled.return_value = False
+    mock_app.WORKFLOW_CONTEXT_MANAGER.runtime_secret_values_for_artifacts.return_value = []
+    monkeypatch.setattr(block_module, "app", mock_app)
+    monkeypatch.setattr(CodeBlock, "get_or_create_browser_state", refuse_browser)
+    monkeypatch.setattr(CodeBlock, "record_output_parameter_value", AsyncMock())
+    monkeypatch.setattr(CodeBlock, "_generate_workflow_run_block_description", AsyncMock())
+
+    now = datetime.now(UTC)
+    block = CodeBlock(
+        label="collect_rows",
+        code="rows = 1",
+        output_parameter=OutputParameter(
+            output_parameter_id="op_rows",
+            key="collect_rows_output",
+            workflow_id="w_rows",
+            created_at=now,
+            modified_at=now,
+        ),
+    )
+    result = await block.execute_safe(workflow_run_id=_PRE_CODE_RUN_ID)
+    assert result.success is False
+    assert writes, "the block must persist its failed row"
+    return writes[-1]
+
+
+def _row_from_write(write: dict[str, Any], *, parent_workflow_run_block_id: str | None = None) -> dict[str, Any]:
+    return _recorded_run_block_result(
+        SimpleNamespace(
+            label="collect_rows",
+            block_type=BlockType.CODE,
+            status=BlockStatus(write["status"]).value,
+            workflow_run_block_id=write["workflow_run_block_id"],
+            parent_workflow_run_block_id=parent_workflow_run_block_id,
+            task_id=None,
+            failure_reason=write["failure_reason"],
+            error_codes=write["error_codes"],
+            output=write["output"],
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "acquisition",
+        "none_return",
+        "access_refused",
+        "os_permission_error",
+        "other_block_failed",
+        "secret_collision",
+        "prior_repair_context",
+        "loop_child",
+        "declared_spoof",
+        "hydrate",
+        "syntax_control",
+        "success_control",
+    ],
+)
+@pytest.mark.asyncio
+async def test_pre_code_browser_acquisition_reaches_the_test_result_and_display(
+    monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    raised = {
+        "none_return": None,
+        "access_refused": CredentialUseRefused(_ACQUISITION_SENTINEL),
+        "os_permission_error": PermissionError(13, _ACQUISITION_SENTINEL),
+    }.get(case, _AcquisitionRefused(_ACQUISITION_SENTINEL))
+    if case == "hydrate":
+        write = await _pre_code_acquisition_write(monkeypatch, raised)
+        persisted = run_result_block_row(
+            "collect_rows", "failed", failure_reason=write["failure_reason"], error_codes=write["error_codes"]
+        )
+        persisted.block_type = BlockType.CODE
+        persisted.workflow_run_block_id = write["workflow_run_block_id"]
+        persisted.parent_workflow_run_block_id = None
+        install_get_run_results_harness(monkeypatch, blocks=[persisted], run_status="failed")
+
+        hydrated = await run_execution_module.hydrate_prior_run_packet(
+            make_ember_ctx(workflow_permanent_id="wpid-1"), workflow_run_id="wr-1"
+        )
+
+        assert hydrated is not None
+        assert hydrated["failure"]["connect_failure"] == BuildTestConnectFailure(
+            state="browser_not_obtained", workflow_run_id="wr-1", workflow_run_block_id=write["workflow_run_block_id"]
+        ).model_dump(mode="json", exclude_none=True)
+        assert "failed_operation" not in hydrated["failure"]
+        assert _ACQUISITION_SENTINEL not in json.dumps(hydrated)
+        return
+
+    ctx = make_ember_ctx()
+    run_ok = False
+    data: dict[str, Any] = {"workflow_run_id": _PRE_CODE_RUN_ID, "overall_status": "failed"}
+    if case == "success_control":
+        output = await _execute_code_block(monkeypatch, _REPAIRED_CODE)
+        rows = [
+            {
+                "label": "collect_payment_options",
+                "block_type": "CODE",
+                "status": "completed",
+                "workflow_run_block_id": "wrb_success",
+                "output": output,
+            }
+        ]
+        run_ok = True
+        data["overall_status"] = "completed"
+    elif case == "syntax_control":
+        rows = [
+            {
+                "label": "collect_rows",
+                "block_type": "CODE",
+                "status": "failed",
+                "workflow_run_block_id": "wrb_syntax",
+                "failure_reason": "Failed to execute code block. Reason: SyntaxError: invalid syntax (line 4)",
+                "error_codes": ["user_code_error"],
+                "output": None,
+            }
+        ]
+        data["failing_code_line"] = 4
+    else:
+        write = await _pre_code_acquisition_write(monkeypatch, raised)
+        if case == "loop_child":
+            first_iteration = _row_from_write(write, parent_workflow_run_block_id="wrb_loop")
+            rows = [
+                {
+                    "label": "each_row",
+                    "block_type": "FOR_LOOP",
+                    "status": "failed",
+                    "workflow_run_block_id": "wrb_loop",
+                    "failure_reason": "A loop iteration failed.",
+                    "output": None,
+                },
+                first_iteration,
+                {**first_iteration, "workflow_run_block_id": "wrb_second_iteration"},
+            ]
+        elif case == "other_block_failed":
+            rows = [
+                {
+                    "label": "open_site",
+                    "block_type": "NAVIGATION",
+                    "status": "failed",
+                    "workflow_run_block_id": "wrb_navigation",
+                    "failure_reason": "The page did not load.",
+                    "output": None,
+                },
+                _row_from_write(write),
+            ]
+        else:
+            rows = [_row_from_write(write)]
+        if case == "declared_spoof":
+            rows[-1]["error_codes"] = [CODE_BLOCK_BROWSER_NOT_ACQUIRED_ERROR_CODE]
+            rows[-1]["output"] = {"declared_error_code": CODE_BLOCK_BROWSER_NOT_ACQUIRED_ERROR_CODE}
+        if case == "secret_collision":
+            register_secret_scrub_value(ctx, "acquired")
+        if case == "prior_repair_context":
+            ctx.pending_code_authoring_runtime_repair_context = CodeAuthoringRepairContext(
+                block_label="collect_rows",
+                reason_code="runtime_block_failure",
+                runtime_failure_reason="An earlier run failed.",
+                workflow_run_id="wr_earlier_run",
+            )
+    labels = [row["label"] for row in rows]
+    data.update({"requested_block_labels": labels, "executed_block_labels": labels, "blocks": rows})
+    result: dict[str, Any] = {"ok": run_ok, "data": data}
+
+    recorded = run_execution_module._commit_run_blocks_record(ctx, result)
+    pending_repair_after_commit = ctx.pending_code_authoring_runtime_repair_context
+    finalized = finalize_build_test_result(
+        ctx, source_tool="update_and_run_blocks", result=result, recorded_outcome=ctx.latest_recorded_build_test_outcome
+    )
+    outcome = ctx.latest_recorded_build_test_outcome
+    packet = finalized["data"][BUILD_TEST_PACKET_KEY]
+    prompt = _recorded_build_test_outcome_prompt(ctx)
+    contract = ctx.latest_diagnosis_repair_contract
+    assert recorded is not None
+    assert contract is not None
+
+    if case == "success_control":
+        assert ctx.last_test_ok is True
+        assert recorded.run_completed is True
+        assert outcome is None or outcome.connect_failure is None
+        assert "failure" not in packet
+        return
+    if case in {"syntax_control", "declared_spoof"}:
+        assert outcome is not None
+        assert outcome.connect_failure is None
+        assert outcome.verdict == "repairable_failure"
+        if case == "syntax_control":
+            assert packet["failure"]["failing_line"] == 4
+            assert packet["failure"]["block_label"] == "collect_rows"
+        return
+
+    if case == "other_block_failed":
+        assert outcome is None or outcome.verdict != "repairable_failure"
+        assert pending_repair_after_commit is None
+        return
+    expected = BuildTestConnectFailure(
+        state="browser_access_refused" if case == "access_refused" else "browser_not_obtained",
+        workflow_run_id=_PRE_CODE_RUN_ID,
+        workflow_run_block_id=write["workflow_run_block_id"],
+    )
+    sentence = build_test_connect_failure_sentence(expected)
+    assert recorded.display_reason == sentence
+    assert enforcement_decision(ctx) is None
+    assert outcome is not None
+    assert (outcome.verdict, outcome.connect_failure) == ("not_authoritative", expected)
+    assert outcome.failed_operation is None
+    assert packet["failure"]["connect_failure"] == expected.model_dump(mode="json", exclude_none=True)
+    assert "failed_operation" not in packet["failure"]
+    assert "failing_line" not in packet["failure"]
+    assert pending_repair_after_commit is None
+    disclosed = json.dumps(finalized, default=str) + prompt + recorded.display_reason
+    assert _ACQUISITION_SENTINEL not in disclosed
+    assert _AcquisitionRefused.__name__ not in disclosed
 
 
 @pytest.mark.asyncio

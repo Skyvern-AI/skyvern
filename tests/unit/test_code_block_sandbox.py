@@ -2686,10 +2686,10 @@ class TestCodeBlockOtpSeedConfinement:
 
         bound = _bind_code_block_otp(_CREDENTIAL_KEY, _ORG_ID, _WORKFLOW_RUN_ID)
         captured = [cell.cell_contents for cell in (bound.__closure__ or ())]
-        # Security invariant: the closure may hold only opaque string ids — never a
+        # Security invariant: the closure may hold only opaque string ids and the unset webhook URL — never a
         # WorkflowRunContext (non-str) or the TOTP seed. Avoids asserting an exact cell
         # count, which is a CPython layout detail brittle to benign refactors.
-        assert all(isinstance(value, str) for value in captured)
+        assert all(value is None or isinstance(value, str) for value in captured)
         assert _RFC_TOTP_SEED not in captured
         assert {_CREDENTIAL_KEY, _ORG_ID, _WORKFLOW_RUN_ID} <= set(captured)
 
