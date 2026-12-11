@@ -1,3 +1,4 @@
+import asyncio
 import re
 from collections.abc import Collection
 from contextlib import nullcontext
@@ -32,6 +33,8 @@ _AUTH_RESULTS_COMMENT = re.compile(r"\([^()]*\)")
 _DKIM_PASS_DOMAIN = re.compile(r"\s*dkim\s*=\s*pass\b.*?\bheader\.(?:d=|i=[^@\s;]*@)(\S*)", re.IGNORECASE | re.DOTALL)
 _DMARC_PASS_DOMAIN = re.compile(r"\s*dmarc\s*=\s*pass\b.*?\bheader\.from=(\S*)", re.IGNORECASE | re.DOTALL)
 _DOMAIN_NAME = re.compile(r"[a-z0-9.-]+", re.IGNORECASE)
+# One Gmail call can retry for about a minute, so a slow Spam search must not hold Inbox results past a caller's wait.
+_SPAM_SEARCH_TIMEOUT_SECONDS = 10
 _MAX_EXTERNALIZED_TEXT_PART_FETCHES = 4
 _MAX_EXTERNALIZED_TEXT_PART_BYTES = 256 * 1024
 _decode = gmail_client.decode
@@ -400,13 +403,13 @@ async def search_recent_otp_messages(
         candidates = await _search(http_client)
         if spam_site:
             try:
-                candidates += await _search(http_client, spam_site)
+                candidates += await asyncio.wait_for(_search(http_client, spam_site), _SPAM_SEARCH_TIMEOUT_SECONDS)
             except GmailAPIError as exc:
                 # The Spam search only adds to the Inbox search; its failure must not hide what that found.
                 if exc.code == "reconnect_required":
                     raise
                 LOG.warning("Gmail Spam search for OTP messages failed", status=exc.status, code=exc.code)
-            except ValueError as exc:
+            except (TimeoutError, ValueError) as exc:
                 LOG.warning("Gmail Spam search for OTP messages failed", error_type=type(exc).__name__)
     return sorted(
         candidates, key=lambda item: item.internal_date or datetime.min.replace(tzinfo=timezone.utc), reverse=True
