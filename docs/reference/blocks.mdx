@@ -357,7 +357,7 @@ The output includes `rows_written`, `updated_range`, `write_mode` and `spreadshe
 
 ### Power BI Query
 
-Run a read-only DAX query against a Power BI dataset. Power BI is available on Enterprise plans.
+Run a read-only DAX query against a Power BI dataset. New Power BI connections are unavailable: the block is not in the block library, and the **Power BI** row on [Integrations](/cloud/integrations) shows **Request →** instead of **Connect**.
 
 | Field | Type | Description |
 |-------|------|-------------|
@@ -366,7 +366,7 @@ Run a read-only DAX query against a Power BI dataset. Power BI is available on E
 | **DAX query** | text | A read-only query, e.g. `EVALUATE 'Table'` |
 | **Maximum rows** | number | From 1 to 100,000 (default: 1000). A result with more rows than this fails the query instead of returning part of it. |
 
-The DAX query must be literal text. The dataset can be literal text or a single input parameter reference, such as `{{ dataset_id }}`. The block runs only when the person who connected the Power BI account starts the run from the agent editor; other runs fail. The output is a list of row objects.
+The DAX query must be literal text. The dataset can be literal text or a single input parameter reference, such as `{{ dataset_id }}`. The output is a list of row objects. A Power BI Query block saved in an agent earlier fails when the agent runs, and the block shows why, for example **Power BI queries are not currently available.**
 
 ---
 
