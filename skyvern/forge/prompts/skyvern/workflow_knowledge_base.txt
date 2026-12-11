@@ -712,7 +712,7 @@ smtp_host_secret_parameter_key: <param_key>     # Optional: Only to point at you
 smtp_port_secret_parameter_key: <param_key>     # Optional: See smtp_host_secret_parameter_key
 smtp_username_secret_parameter_key: <param_key> # Optional: See smtp_host_secret_parameter_key
 smtp_password_secret_parameter_key: <param_key> # Optional: See smtp_host_secret_parameter_key
-sender: <email_address>                         # Required: Sender email address
+sender: <email_address>                         # Optional on Skyvern Cloud: leave empty unless the user gives their own address together with their own SMTP server (custom_smtp_*), since Cloud otherwise sends from its own fixed address and ignores this field. Required with custom_smtp_* and on self-hosted installs: an address that SMTP server may send as
 recipients: [<email_address>]                   # Required: Recipient list
 subject: <subject_line>                         # Required: Email subject
 body: <email_body>                              # Required: Email body
@@ -734,7 +734,6 @@ blocks:
   - block_type: send_email
     label: notify_ops
     next_block_label: null
-    sender: "automation@example.com"
     recipients: ["ops@example.com"]
     subject: "Daily report ready"
     body: "The latest report is ready for review."
@@ -754,7 +753,7 @@ block_type: human_interaction
 label: <unique_label>
 recipients: [<email_address>]                   # Required: Who gets notified; ask the user for an address if you do not have one
 timeout_seconds: <number>                       # Optional: How long to wait for the person before the block times out (default: 7200). A paused run is reaped after about 4.5 hours, so values beyond that do not extend the wait
-sender: <email_address>                         # Optional: A copy is BCC'd here as the record of the send (default: "hello@skyvern.com")
+sender: <email_address>                         # Optional: Leave unset; Skyvern Cloud sends from its own fixed address
 subject: <subject_line>                         # Optional: Notification subject (default: "Human interaction required for workflow run")
 body: <email_body>                              # Optional: Notification body (default: "Your interaction is required for a workflow run!")
 body_format: <text|html>                        # Optional: "text" (default) or "html"; in html mode the run link and instructions are appended as an HTML footer

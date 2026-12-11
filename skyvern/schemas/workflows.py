@@ -1429,7 +1429,11 @@ class SendEmailBlockYAML(BlockYAML):
     custom_smtp_port: int | None = Field(default=None, ge=1, le=65535)
     custom_smtp_username: str | None = None
     custom_smtp_password: str | None = None
-    sender: str = Field(default="", description="From address. Required for SMTP.")
+    sender: str = Field(
+        default="",
+        description="From address. Required with custom_smtp_host. Skyvern Cloud sends mail without custom_smtp_host "
+        "from its own fixed address and ignores this field. Not used by connected email transports.",
+    )
     recipients: list[str]
     subject: str
     body: str
@@ -1473,8 +1477,8 @@ class SendEmailBlockYAML(BlockYAML):
             custom_smtp_text = (self.custom_smtp_host, self.custom_smtp_username, self.custom_smtp_password)
             if self.custom_smtp_port is not None or any(value and value.strip() for value in custom_smtp_text):
                 raise ValueError(f"custom SMTP settings cannot be combined with the {self.transport} transport")
-        elif "sender" not in self.model_fields_set:
-            raise ValueError("sender is required unless the transport is gmail")
+        elif self.custom_smtp_host and self.custom_smtp_host.strip() and not self.sender.strip():
+            raise ValueError("sender is required with custom_smtp_host")
         elif any(entry.strip() for entry in (*self.cc, *self.bcc)):
             raise ValueError("cc and bcc are only supported with connected email transports")
         return self
