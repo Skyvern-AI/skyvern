@@ -12,6 +12,10 @@ export const SKYVERN_DOWNLOAD_DIRECTORY = "SKYVERN_DOWNLOAD_DIRECTORY";
 
 export const EMAIL_BLOCK_SENDER = "hello@skyvern.com";
 
+// Skyvern Cloud sends workflow email from this address unless the step uses its own SMTP server or a connected account.
+// Must match WORKFLOW_PLATFORM_EMAIL_SENDER in cloud/constants.py.
+export const CLOUD_PLATFORM_EMAIL_SENDER = "automations@skyvern.com";
+
 // Reserved parameters that are always available
 // See: skyvern/forge/sdk/workflow/models/parameter.py RESERVED_PARAMETER_KEYS
 export const GLOBAL_RESERVED_PARAMETERS = [

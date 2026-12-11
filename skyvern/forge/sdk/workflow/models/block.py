@@ -14935,8 +14935,6 @@ class SendEmailBlock(Block):
         return parameters
 
     def format_potential_template_parameters(self, workflow_run_context: WorkflowRunContext) -> None:
-        if self.transport not in (EmailTransport.GMAIL, EmailTransport.OUTLOOK):
-            self.sender = self.render_templatable_field("sender", self.sender, workflow_run_context)
         if self.reply_to_message_id:
             self.reply_to_message_id = self.render_templatable_field(
                 "reply_to_message_id", self.reply_to_message_id, workflow_run_context
@@ -14962,6 +14960,12 @@ class SendEmailBlock(Block):
             self.custom_smtp_username = self.render_templatable_field(
                 "custom_smtp_username", self.custom_smtp_username, workflow_run_context
             )
+        # A sender the deployment replaces is never sent, so a bad reference in it must not fail the block.
+        if (
+            self.transport not in (EmailTransport.GMAIL, EmailTransport.OUTLOOK)
+            and self._effective_sender().address == self.sender
+        ):
+            self.sender = self.render_templatable_field("sender", self.sender, workflow_run_context)
         # Only a full "{{ param }}" reference is a template; a literal password that merely
         # contains Jinja-looking characters must never be rendered (it would corrupt the
         # password and could leak it through template-error messages).
@@ -15007,6 +15011,11 @@ class SendEmailBlock(Block):
 
     def has_custom_smtp(self) -> bool:
         return bool(self.custom_smtp_host and self.custom_smtp_host.strip())
+
+    def _effective_sender(self) -> email.PlatformEmailSender:
+        if not self.has_custom_smtp():
+            return app.AGENT_FUNCTION.platform_email_sender(self.sender)
+        return email.PlatformEmailSender(address=self.sender, record_copy=True)
 
     async def _resolve_custom_smtp_parameters(
         self, workflow_run_context: WorkflowRunContext
@@ -15149,15 +15158,18 @@ class SendEmailBlock(Block):
         workflow_run_context: WorkflowRunContext,
         workflow_run_id: str,
         organization_id: str | None = None,
+        sender: email.PlatformEmailSender | None = None,
     ) -> EmailMessage:
+        sender = sender or self._effective_sender()
         msg = EmailMessage()
         msg["X-Skyvern-Automation"] = "send-email-block"
         # Flattened after Jinja rendering: a substituted value carrying a newline would otherwise
         # be rejected by the email header policy and fail the send.
         msg["Subject"] = self.subject.strip().replace("\n", "").replace("\r", "")
         msg["To"] = ", ".join(self.get_real_email_recipients(workflow_run_context))
-        msg["BCC"] = self.sender  # BCC the sender so there is a record of the email being sent
-        msg["From"] = self.sender
+        if sender.record_copy:
+            msg["BCC"] = sender.address
+        msg["From"] = sender.address
         if self.body and workflow_run_context.has_parameter(self.body) and workflow_run_context.has_value(self.body):
             # We're purposely not decrypting the body parameter value here because we don't want to expose secrets
             body_parameter_value = workflow_run_context.get_value(self.body)
@@ -15833,6 +15845,19 @@ class SendEmailBlock(Block):
                 organization_id,
             )
         use_custom_smtp = self.has_custom_smtp()
+        sender = self._effective_sender()
+        if not sender.address.strip():
+            failure_reason = "Sender (From) is required. Set it to an address your SMTP server may send as."
+            result_dict = {"success": False, "error": failure_reason}
+            await self.record_output_parameter_value(workflow_run_context, workflow_run_id, result_dict)
+            return await self.build_block_result(
+                success=False,
+                failure_reason=failure_reason,
+                output_parameter_value=result_dict,
+                status=BlockStatus.failed,
+                workflow_run_block_id=workflow_run_block_id,
+                organization_id=organization_id,
+            )
         if not use_custom_smtp:
             smtp_host_value, smtp_port_value, smtp_username_value, smtp_password_value = self._decrypt_smtp_parameters(
                 workflow_run_context
@@ -15848,6 +15873,7 @@ class SendEmailBlock(Block):
                 message = await self._build_email_message(
                     workflow_run_context,
                     workflow_run_id,
+                    sender=sender,
                     organization_id=organization_id,
                 )
                 # The whole SMTP session runs in a worker thread: a slow or stalling
@@ -15871,6 +15897,7 @@ class SendEmailBlock(Block):
                 message = await self._build_email_message(
                     workflow_run_context,
                     workflow_run_id,
+                    sender=sender,
                     organization_id=organization_id,
                 )
                 smtp_client.send_message(message)
@@ -18147,10 +18174,12 @@ class HumanInteractionBlock(BaseTaskBlock):
             html_footer = None
         subject = f"{self.subject} - Workflow Run ID: {workflow_run_id}"
 
+        sender = app.AGENT_FUNCTION.platform_email_sender(self.sender)
         try:
             await email.send(
                 body=body,
-                sender=self.sender,
+                sender=sender.address,
+                record_copy=sender.record_copy,
                 subject=subject,
                 recipients=self.recipients,
                 body_format=self.body_format,

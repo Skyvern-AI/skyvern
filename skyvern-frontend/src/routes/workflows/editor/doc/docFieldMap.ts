@@ -230,10 +230,11 @@ export const DOC_FIELD_MAP: Partial<
       emptyChip: "always",
     }),
     onLine(field("subject", L.subject), { icon: "text", emptyChip: "never" }),
-    // Gmail sends from the connected account and saves an empty sender.
+    // Connected accounts send as themselves and save an empty sender.
     {
       ...field("sender", L.sender),
-      hiddenWhen: (saved) => saved.transport === "gmail",
+      hiddenWhen: (saved) =>
+        saved.transport === "gmail" || saved.transport === "outlook",
     },
   ],
   // The title is the editor's name for the target; one loaded without it shows the target's id.

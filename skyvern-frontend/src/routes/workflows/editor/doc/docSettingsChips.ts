@@ -298,15 +298,31 @@ export function docLoginCredentialKeys(
 export function docKeySettings(
   node: AppNode,
   loginCredentialKeys: ReadonlySet<string>,
+  platformEmailSender?: string,
 ): DocSettingRow[] {
   if (!isWorkflowBlockNode(node)) return [];
   const saved = savedBlock(node);
   if (!saved) return [];
+  const sendsFromPlatform =
+    platformEmailSender !== undefined &&
+    saved.block_type === "send_email" &&
+    !String(saved.custom_smtp_host ?? "").trim();
   const lines = proseKeys(node);
   const changedKeys = changedFromNewStep(node, saved);
-  return typeSpecs(saved).flatMap((spec) => {
+  return typeSpecs(saved).flatMap((spec): DocSettingRow[] => {
     if (spec.hiddenWhen?.(saved)) return [];
     if (spec.keys.every((key) => lines.has(key))) return [];
+    if (sendsFromPlatform && spec.keys[0] === "sender") {
+      return [
+        {
+          key: spec.keys[0],
+          label: spec.label,
+          value: platformEmailSender,
+          meta: spec.meta,
+          changed: false,
+        },
+      ];
+    }
     // The Login panel reads only the first entry as the credential and keeps later ones as inputs; a first entry that
     // is not a credential (a dangling reference, a plain input) is left out, since the Doc cannot tell what it is.
     const values = spec.keys.map((key) => {

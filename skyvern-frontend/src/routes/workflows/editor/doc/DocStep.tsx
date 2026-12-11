@@ -37,6 +37,8 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { cn } from "@/util/utils";
+import CloudContext from "@/store/CloudContext";
+import { CLOUD_PLATFORM_EMAIL_SENDER } from "../constants";
 import { DocKeyLabel, DocKeyTooltip } from "./DocKeyLabel";
 import type { WorkflowBlockNode } from "../nodes";
 import { announceDoc, announceMoved, announceTurnedInto } from "./docAnnounce";
@@ -653,9 +655,15 @@ export function DocStepBody({
           ...prose.filter((f) => f.key !== fields[0]!.key),
         ]
       : prose;
+  const isCloud = useContext(CloudContext);
   const keyFields = useMemo(
-    () => docKeySettings(node, actions.loginCredentialKeys),
-    [node, actions.loginCredentialKeys],
+    () =>
+      docKeySettings(
+        node,
+        actions.loginCredentialKeys,
+        isCloud ? CLOUD_PLATFORM_EMAIL_SENDER : undefined,
+      ),
+    [node, actions.loginCredentialKeys, isCloud],
   );
   const settingRows = useDocStepMetaRows(node, keyFields);
   const metaRows = settingRows.line;

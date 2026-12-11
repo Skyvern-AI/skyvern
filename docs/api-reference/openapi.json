@@ -26026,7 +26026,7 @@
           "sender": {
             "type": "string",
             "title": "Sender",
-            "description": "From address. Required for SMTP.",
+            "description": "From address. Required with custom_smtp_host. Skyvern Cloud sends mail without custom_smtp_host from its own fixed address and ignores this field. Not used by connected email transports.",
             "default": ""
           },
           "recipients": {
