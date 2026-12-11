@@ -42,7 +42,7 @@ from skyvern.utils.url_validators import (
 from skyvern.webeye.proxy_refusal_receipts import BROWSER_PROXY_REFUSALS
 
 if TYPE_CHECKING:
-    from playwright.async_api import BrowserContext, CDPSession, Frame, JSHandle, Locator, Page, Request, Response
+    from playwright.async_api import BrowserContext, CDPSession, Frame, Locator, Page, Request, Response
 
     from skyvern.webeye.browser_state import BrowserState
 
@@ -242,6 +242,58 @@ _WATCH_SELF_GET_JS = """(el, options) => {
     return stop;
 }"""
 
+# Chromium returns the existing world for a name already created in a frame document, so each document holds at most
+# one watcher world however many clicks it sees.
+_WATCH_WORLD_NAME = "__skyvern_native_get_world"
+
+_COLLECT_WATCHED_NODES_JS = """(binding, type) => {
+    const emit = globalThis[binding];
+    const nodes = [];
+    const take = event => { nodes.push(event.composedPath()[0]); };
+    document.addEventListener(type, take, true);
+    emit.nodes = () => {
+        document.removeEventListener(type, take, true);
+        delete emit.nodes;
+        return nodes;
+    };
+    return emit;
+}"""
+
+# Runs in the page's own realm, where the driver resolved the button; the event is how it reaches the watcher's world.
+# The driver resolves controls through selectors, which do not pierce closed shadow roots, so the button is never hidden
+# from the capture listener's composedPath().
+_HAND_OVER_WATCHED_NODES_JS = """(el, type) => {
+    el.dispatchEvent(new CustomEvent(type, {composed: true}));
+}"""
+
+_WATCH_HANDED_OVER_NODES_JS = (
+    """function (binding, name, iframe) {
+    const [el, ...rest] = this.nodes();
+    if (!el || rest.length) throw new Error('unexpected watched nodes');
+    ("""
+    + _WATCH_SELF_GET_JS
+    + """)(el, name ? {binding, iframe, name} : binding);
+}"""
+)
+
+_UNWATCH_JS = """function (binding) {
+    const emit = globalThis[binding];
+    if (typeof emit !== 'function') return;
+    emit.nodes?.();
+    emit.stop?.();
+    delete globalThis[binding];
+}"""
+
+
+def _world_result(reply: dict) -> dict:
+    if details := reply.get("exceptionDetails"):
+        cause = (details.get("exception", {}).get("description") or details.get("text") or "").split("\n", 1)[0]
+        raise RuntimeError(
+            f"the watcher's isolated world raised at {details.get('lineNumber')}:{details.get('columnNumber')}: "
+            f"{cause[:200]}"
+        )
+    return reply["result"]
+
 
 class SelfGetNavigation:
     """One dispatch's native navigation witness, private to the browser capture."""
@@ -257,9 +309,8 @@ class SelfGetNavigation:
         self._session: CDPSession | None = None
         self._acquisition: asyncio.Task[None] | None = None
         self._context_id: int | None = None
-        self._unique_context_id: str | None = None
-        self._stop: JSHandle | None = None
-        self._iframe: JSHandle | None = None
+        self._watcher: str | None = None
+        self._watching = False
         self._address: str | None = None
         self._request: Request | None = None
         self._confirmed = False
@@ -362,50 +413,53 @@ class SelfGetNavigation:
                     return
                 frame_id = frames[0]
 
-            def context_created(event: dict) -> None:
-                context = event["context"]
-                aux = context.get("auxData", {})
-                if aux.get("frameId") == frame_id and aux.get("isDefault"):
-                    self._context_id = context["id"]
-                    self._unique_context_id = context.get("uniqueId")
-
-            session.on("Runtime.executionContextCreated", context_created)
-            try:
-                await session.send("Runtime.enable")
-            finally:
-                session.remove_listener("Runtime.executionContextCreated", context_created)
-            if self._context_id is None or not self._unique_context_id or frame.url != source_url:
+            # The watcher runs in an isolated world with Runtime left disabled on this session. Disabling Runtime while
+            # a child frame commits leaves that frame without an execution context.
+            world = await session.send(
+                "Page.createIsolatedWorld", {"frameId": frame_id, "worldName": _WATCH_WORLD_NAME}
+            )
+            self._context_id = world["executionContextId"]
+            if frame.url != source_url:
                 return
             session.on("Runtime.bindingCalled", self._receive)
-            await session.send("Runtime.addBinding", {"name": self._binding, "executionContextId": self._context_id})
-            if destination := self.target.destination:
-                owner = asyncio.current_task()
-                cancellations = owner.cancelling() if owner is not None else 0
-
-                async def acquire_iframe() -> None:
-                    if self._revoked or (owner is not None and owner.cancelling() != cancellations):
-                        return
-                    iframe = await destination.frame_element()
-                    if self._revoked:
-                        with contextlib.suppress(Exception):
-                            await iframe.dispose()
-                        return
-                    self._iframe = iframe
-
-                await self._own_acquisition(acquire_iframe)
-                if self._iframe is None:
-                    return
-                self._stop = await self.target.locator.evaluate_handle(
-                    _WATCH_SELF_GET_JS,
-                    {"binding": self._binding, "iframe": self._iframe, "name": self.target.name},
-                    timeout=500,
-                )
-            else:
-                self._stop = await self.target.locator.evaluate_handle(_WATCH_SELF_GET_JS, self._binding, timeout=500)
+            handover = uuid4().hex
+            # One session runs its commands in order, so the collector sees the binding without a second round trip.
+            collect = f"({_COLLECT_WATCHED_NODES_JS})({json.dumps(self._binding)}, {json.dumps(handover)})"
+            _, collected = await asyncio.gather(
+                session.send("Runtime.addBinding", {"name": self._binding, "executionContextId": self._context_id}),
+                session.send("Runtime.evaluate", {"contextId": self._context_id, "expression": collect}),
+            )
+            self._watcher = _world_result(collected)["objectId"]
+            iframe: dict[str, str] = {}
+            if self.target.destination and root_session:
+                # The frame tree omits cross-process children; the watcher then gets no iframe and installs nothing.
+                children = [
+                    child["frame"]["id"]
+                    for child in tree.get("childFrames", ())
+                    if child["frame"].get("name") == self.target.name
+                ]
+                if len(children) == 1:
+                    owner = await session.send("DOM.getFrameOwner", {"frameId": children[0]})
+                    resolved = await session.send(
+                        "DOM.resolveNode",
+                        {"backendNodeId": owner["backendNodeId"], "executionContextId": self._context_id},
+                    )
+                    iframe = {"objectId": resolved["object"]["objectId"]}
+            await self.target.locator.evaluate(_HAND_OVER_WATCHED_NODES_JS, handover, timeout=500)
+            installed = await session.send(
+                "Runtime.callFunctionOn",
+                {
+                    "objectId": self._watcher,
+                    "functionDeclaration": _WATCH_HANDED_OVER_NODES_JS,
+                    "arguments": [{"value": self._binding}, {"value": self.target.name}, iframe],
+                },
+            )
+            _world_result(installed)
+            self._watching = True
 
     def quiet(self) -> bool:
         """Watching, and has seen neither the submission's navigation start nor anything revoking the watch."""
-        return self._stop is not None and self._address is None and not self._revoked
+        return self._watching and self._address is None and not self._revoked
 
     def _receive(self, params: dict) -> None:
         if params.get("name") != self._binding or params.get("executionContextId") != self._context_id or self._revoked:
@@ -467,33 +521,31 @@ class SelfGetNavigation:
     async def _dispose(self) -> None:
         self._release_acquisition()
         bounded = SelfGetNavigation._within_teardown_budget
+        session, self._session = self._session, None
+        watcher, self._watcher = self._watcher, None
         try:
-            stop, self._stop = self._stop, None
-            if stop is not None:
-                try:
-                    await bounded(stop.evaluate("stop => stop()"))
-                finally:
-                    await bounded(stop.dispose())
+            if session is not None and self._context_id is not None:
+                # The world may hold the binding and listeners even if arm was interrupted before the browser answered.
+                if watcher is not None:
+                    unwatch = session.send(
+                        "Runtime.callFunctionOn",
+                        {
+                            "objectId": watcher,
+                            "functionDeclaration": _UNWATCH_JS,
+                            "arguments": [{"value": self._binding}],
+                        },
+                    )
+                else:
+                    # Without the object id the context id may name another document by now; the unique binding
+                    # name keeps the call a no-op there.
+                    expression = f"({_UNWATCH_JS})({json.dumps(self._binding)})"
+                    unwatch = session.send(
+                        "Runtime.evaluate", {"contextId": self._context_id, "expression": expression}
+                    )
+                await bounded(unwatch)
         finally:
-            iframe, self._iframe = self._iframe, None
-            if iframe is not None:
-                await bounded(iframe.dispose())
-            session, self._session = self._session, None
             if session is not None:
                 try:
-                    if self._unique_context_id:
-                        # The browser may have installed the listeners before it returned the handle.
-                        # Use the original realm even if arm or handle cleanup was interrupted.
-                        binding = json.dumps(self._binding)
-                        await bounded(
-                            session.send(
-                                "Runtime.evaluate",
-                                {
-                                    "uniqueContextId": self._unique_context_id,
-                                    "expression": f"globalThis[{binding}]?.stop?.(); delete globalThis[{binding}]",
-                                },
-                            )
-                        )
                     await bounded(session.send("Runtime.removeBinding", {"name": self._binding}))
                 finally:
                     await bounded(session.detach())
