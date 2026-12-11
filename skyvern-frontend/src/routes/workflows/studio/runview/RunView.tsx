@@ -49,8 +49,6 @@ import {
 import { useRefreshOnboardingOnRunCompletion } from "../../hooks/useRefreshOnboardingOnRunCompletion";
 import { useWorkflowRunTimelineQuery } from "../../hooks/useWorkflowRunTimelineQuery";
 import { useWorkflowRunWithWorkflowQuery } from "../../hooks/useWorkflowRunWithWorkflowQuery";
-import { ResizableTimelineSplit } from "../../workflowRun/ResizableTimelineSplit";
-import { WorkflowRunBlockDetail } from "../../workflowRun/WorkflowRunBlockDetail";
 import { WorkflowRunHumanInteraction } from "../../workflowRun/WorkflowRunHumanInteraction";
 import { WorkflowRunTimeline } from "../../workflowRun/WorkflowRunTimeline";
 import { WorkflowRunVerificationCodeForm } from "../../workflowRun/WorkflowRunVerificationCodeForm";
@@ -97,6 +95,7 @@ import {
   type RunOutputFile,
 } from "./RunOutputsSection";
 import { failedBlockRuns, failingBlock } from "./failingBlock";
+import { RunBlockCard } from "./RunBlockCard";
 import { RunPlaceholder } from "./RunPlaceholder";
 import { RunFeedback } from "@/components/feedback/RunFeedback";
 import { RunHeaderFiles } from "./RunHeaderFiles";
@@ -223,12 +222,7 @@ export function RunView({
   const pinFrame = useRunViewStore((s) => s.pinFrame);
   const jumpToLive = useRunViewStore((s) => s.jumpToLive);
   const resetRunView = useRunViewStore((s) => s.reset);
-  const {
-    panes: studioPanes,
-    openPane,
-    setOpenPanes,
-    preserveNextEntry,
-  } = useStudioPanes();
+  const { panes: studioPanes, preserveNextEntry } = useStudioPanes();
   const runPaneOpen = studioPanes.includes("overview");
   const docOnScreen = useDocOnScreen();
   const navigate = useNavigate();
@@ -1031,66 +1025,42 @@ export function RunView({
               onJump={() => selectTimelineBlock(continuedFailures[0]!)}
             />
           ) : null}
-          <ResizableTimelineSplit
-            className="flex-1"
-            top={
-              <div className="min-h-0 overflow-hidden">
-                <WorkflowRunTimeline
-                  workflowRunId={workflowRunId}
-                  hideBorder
-                  hideHeader
-                  activeItem={activeItem}
-                  activeIteration={activeIteration}
-                  onActionItemSelected={(item) => {
-                    // Pin first: the canvas→run sync sees a pin already inside
-                    // this block and leaves it on the action instead of
-                    // bouncing back to the block header.
-                    pinFrame(item.action.action_id);
-                    focusCanvasBlock(item.block);
-                  }}
-                  onBlockItemSelected={selectTimelineBlock}
-                  onThoughtItemSelected={(thought) => {
-                    pinFrame(thought.thought_id);
-                  }}
-                  onLiveStreamSelected={() => {
-                    pinFrame("stream");
-                  }}
-                  onIterationSelected={(loopBlock, iterationIndex) => {
-                    pinFrame(loopBlock.workflow_run_block_id, iterationIndex);
-                  }}
-                />
-              </div>
+          <div className="min-h-0 flex-1 overflow-hidden">
+            <WorkflowRunTimeline
+              workflowRunId={workflowRunId}
+              hideBorder
+              hideHeader
+              activeItem={activeItem}
+              activeIteration={activeIteration}
+              onActionItemSelected={(item) => {
+                // Pin first: the canvas→run sync sees a pin already inside
+                // this block and leaves it on the action instead of
+                // bouncing back to the block header.
+                pinFrame(item.action.action_id);
+                focusCanvasBlock(item.block);
+              }}
+              onBlockItemSelected={selectTimelineBlock}
+              onThoughtItemSelected={(thought) => {
+                pinFrame(thought.thought_id);
+              }}
+              onLiveStreamSelected={() => {
+                pinFrame("stream");
+              }}
+              onIterationSelected={(loopBlock, iterationIndex) => {
+                pinFrame(loopBlock.workflow_run_block_id, iterationIndex);
+              }}
+            />
+          </div>
+          <RunBlockCard
+            activeItem={activeItem}
+            timeline={
+              (pinnedFrameId && pinnedFrameId !== "stream"
+                ? timeline
+                : currentTimeline) ?? []
             }
-            bottom={
-              <div className="flex min-h-0 flex-col overflow-hidden border-t border-border">
-                <WorkflowRunBlockDetail
-                  activeItem={activeItem}
-                  activeIteration={activeIteration}
-                  timeline={
-                    (pinnedFrameId && pinnedFrameId !== "stream"
-                      ? timeline
-                      : currentTimeline) ?? []
-                  }
-                  timelineReady={Boolean(timeline)}
-                  showDownloadedFiles
-                  workflowRunId={workflowRunId}
-                  onThoughtSelect={(thought) => pinFrame(thought.thought_id)}
-                  onViewScreenshot={(workflowRunBlockId) => {
-                    if (embedded) {
-                      setOpenPanes(["browser"], { byUser: true });
-                    } else {
-                      openPane("browser");
-                    }
-                    // Let the pane-open navigation commit before mirroring the
-                    // pin; otherwise the pin's URL writer can drop `browser`.
-                    requestAnimationFrame(() => pinFrame(workflowRunBlockId));
-                  }}
-                  onFix={embedded ? undefined : onFix}
-                  statedFailureBlockId={failed ? failureBlockId : null}
-                  statedFailureHeadline={failed ? failureHeadline : null}
-                />
-              </div>
-            }
+            runFinalized={finalized}
+            definitionBlocks={workflow?.workflow_definition?.blocks}
+            runParameters={runInputs.parameters}
           />
         </div>
       ) : view === "inputs" ? (

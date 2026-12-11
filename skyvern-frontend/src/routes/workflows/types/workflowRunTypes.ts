@@ -285,18 +285,6 @@ export function getExtractedInformationDisplayValue(
   return block.output.extracted_information ?? null;
 }
 
-export function getBlockOutputDisplayValue(
-  block: BlockExtractionDisplayFields,
-): unknown {
-  if (
-    shouldShowExtractedInformation(block) &&
-    hasExtractedInformation(block.output)
-  ) {
-    return block.output.extracted_information;
-  }
-  return block.output;
-}
-
 // Branch evaluation types for conditional blocks
 export type BranchEvaluation = {
   branch_id: string;

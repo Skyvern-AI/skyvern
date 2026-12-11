@@ -3,11 +3,7 @@
 import { StudioPaneDefaultsProvider } from "../StudioPaneDefaults";
 import { useStudioPanes } from "../useStudioPanes";
 
-import {
-  QueryClient,
-  QueryClientProvider,
-  useQuery,
-} from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   act,
   cleanup,
@@ -37,7 +33,6 @@ import { type ReactNode } from "react";
 
 import {
   ActionTypes,
-  ArtifactType,
   Status,
   type ActionsApiResponse,
   type WorkflowRunStatusApiResponseWithWorkflow,
@@ -56,7 +51,6 @@ import type {
   WorkflowRunTimelineItem,
 } from "../../types/workflowRunTypes";
 import { EmberChat } from "../../ember/EmberChat";
-import { describeCodeBlockFailure } from "../../workflowRun/codeBlockFailure";
 import { StudioPaneCompactContext } from "../StudioShellContext";
 import { RunPaneViewToggles } from "./RunPaneHeader";
 import { type RunErrorCode } from "../runProjections";
@@ -334,20 +328,6 @@ function LocationSpy() {
       <div data-testid="location-state">{JSON.stringify(location.state)}</div>
     </>
   );
-}
-
-// Subscribes to the failure card's artifact query so a test can wait for its
-// result to reach the DOM instead of for the request to start.
-function ArtifactsQueryProbe({
-  workflowRunBlockId,
-}: {
-  workflowRunBlockId: string;
-}) {
-  const { status } = useQuery({
-    queryKey: ["workflowRunBlock", workflowRunBlockId, "artifacts"],
-    enabled: false,
-  });
-  return <div data-testid="artifacts-query">{status}</div>;
 }
 
 // Stands in for the editor canvas: selecting a block there mirrors the label
@@ -1352,10 +1332,14 @@ describe("RunView failed blocks of a run that continued", () => {
     fireEvent.click(line.getByRole("button", { name: /fill_policy_dates/ }));
     expect(useRunViewStore.getState().pinnedFrameId).toBe("wrb_row0");
 
-    const scope = within(container);
-    expect(scope.getByText("missing.")).not.toBeNull();
-    fireEvent.click(scope.getByRole("button", { name: "Fix with Ember" }));
-    expect(onFix).toHaveBeenCalledWith("fill_policy_dates");
+    const card = within(
+      within(container).getByRole("region", { name: "Selected block" }),
+    );
+    expect(card.getByText("fill_policy_dates")).not.toBeNull();
+    // The card never shows a block's failure reason or a Fix.
+    expect(card.queryByText("missing.")).toBeNull();
+    expect(card.queryByRole("button", { name: "Fix with Ember" })).toBeNull();
+    expect(card.queryByRole("tab")).toBeNull();
   });
 
   test("a completed run without failed blocks shows no continued-failures line", () => {
@@ -1371,41 +1355,6 @@ describe("RunView failed blocks of a run that continued", () => {
     const { queryByTestId } = renderRunView({ onFix: vi.fn() });
 
     expect(queryByTestId("run-continued-failures-line")).toBeNull();
-  });
-
-  test("the card offers Fix only once the run is final", () => {
-    seedContinuedLoopFailure(Status.Running);
-    const view = renderRunView({ onFix: vi.fn() }, "/?wr=wr_1");
-    act(() => useRunViewStore.getState().pinFrame("wrb_row0"));
-    const scope = within(view.container);
-
-    expect(scope.getByText("missing.")).not.toBeNull();
-    expect(scope.queryByRole("button", { name: "Fix with Ember" })).toBeNull();
-
-    seedContinuedLoopFailure(Status.Completed);
-    view.rerenderRunView();
-
-    expect(
-      scope.getByRole("button", { name: "Fix with Ember" }),
-    ).not.toBeNull();
-  });
-
-  test("a retry-only failure, or a block from another run, gets no Fix on its card", () => {
-    for (const [errorCode, blockRunId] of [
-      ["runner_unavailable", "wr_1"],
-      ["user_code_error", "wr_child"],
-    ]) {
-      seedContinuedLoopFailure(Status.Completed, errorCode, blockRunId);
-      const view = renderRunView({ onFix: vi.fn() });
-      act(() => useRunViewStore.getState().pinFrame("wrb_row0"));
-
-      expect(
-        within(view.container).queryByRole("button", {
-          name: "Fix with Ember",
-        }),
-      ).toBeNull();
-      cleanup();
-    }
   });
 });
 
@@ -1441,11 +1390,6 @@ describe("RunView failure presentation", () => {
       ),
     ];
   }
-
-  const userCodeGuidance = () =>
-    describeCodeBlockFailure(
-      buildBlock({ block_type: "code", error_codes: ["user_code_error"] }),
-    )!.guidance;
 
   test("leads with the failure headline and working Fix and Retry CTAs", () => {
     seedCompletedRun({
@@ -1598,7 +1542,7 @@ describe("RunView failure presentation", () => {
     expect(queryByTestId("run-failure-line")).toBeNull();
   });
 
-  test("the failure line states the headline, while the failing block's detail carries the expansion", () => {
+  test("the failure line states the headline and the failing block's card names the block", () => {
     seedFailedCodeRun();
     const { container, getByTestId } = renderRunView({
       onFix: vi.fn(),
@@ -1613,68 +1557,12 @@ describe("RunView failure presentation", () => {
 
     expect(useRunViewStore.getState().pinnedFrameId).toBe("wrb_code");
     const scope = within(container);
-    expect(scope.getByText(userCodeGuidance())).not.toBeNull();
-    fireEvent.click(scope.getByText("Technical details"));
-    expect(scope.getByText("NameError")).not.toBeNull();
-    expect(scope.getByText("user_code_error")).not.toBeNull();
-    // The run-level line already offers Fix for this block, so the card does not repeat it.
+    const card = within(scope.getByRole("region", { name: "Selected block" }));
+    expect(card.getByText("scrape-prices")).not.toBeNull();
+    expect(scope.queryByText("Technical details")).toBeNull();
     expect(
       scope.getAllByRole("button", { name: "Fix with Ember" }),
     ).toHaveLength(1);
-  });
-
-  test("the detail expands the line without restating it", () => {
-    seedCompletedRun({
-      status: Status.Failed,
-      failure_reason:
-        "code block failed. failure reason: CodeBlock failed with NameError at line 6: name 'min' is not defined.",
-    });
-    mocks.timeline = [
-      buildBlockItem(
-        buildBlock({
-          workflow_run_block_id: "wrb_code",
-          label: "scrape-prices",
-          block_type: "code",
-          status: Status.Failed,
-          error_codes: ["user_code_error"],
-          failure_reason:
-            "CodeBlock failed with NameError at line 6: name 'min' is not defined.",
-          actions: [
-            buildAction({
-              action_id: "act_fail",
-              action_order: 1,
-              status: Status.Failed,
-            }),
-            buildAction({ action_id: "act_ok", action_order: 0 }),
-          ],
-        }),
-      ),
-    ];
-    const { container } = renderRunView(
-      { onFix: vi.fn(), onRetry: vi.fn() },
-      "/?wr=wr_1",
-    );
-    const scope = within(container);
-
-    // Pinned on the failing block: the title lives on the line only; the
-    // detail keeps guidance, badges and the disclosure.
-    expect(useRunViewStore.getState().pinnedFrameId).toBe("wrb_code");
-    expect(scope.getAllByText("The block's code raised an error")).toHaveLength(
-      1,
-    );
-    expect(scope.getByText(userCodeGuidance())).not.toBeNull();
-    expect(scope.getByText("Technical details")).not.toBeNull();
-
-    // Reached through one of its action rows, the block's failure still expands
-    // (SKY-12240 keeps it on every action's Summary) and still skips the title.
-    for (const actionId of ["act_ok", "act_fail"]) {
-      act(() => useRunViewStore.getState().pinFrame(actionId));
-      expect(scope.getByText("Failure")).not.toBeNull();
-      expect(scope.getByText("Technical details")).not.toBeNull();
-      expect(
-        scope.getAllByText("The block's code raised an error"),
-      ).toHaveLength(1);
-    }
   });
 
   test("a failed run's deep link lands on the failing block, not the last item", () => {
@@ -1889,131 +1777,6 @@ describe("RunView failure presentation", () => {
     });
   });
 
-  test("the block detail's screenshot action opens the Browser pane and pins the block", async () => {
-    getSpy.mockResolvedValue({
-      data: [
-        {
-          artifact_id: "art_screenshot",
-          artifact_type: ArtifactType.ActionScreenshot,
-          created_at: "2026-08-27T00:00:00Z",
-          modified_at: "2026-08-27T00:00:00Z",
-          organization_id: "org_1",
-          task_id: "task_1",
-          step_id: "step_1",
-          uri: "s3://bucket/screenshot.png",
-        },
-      ],
-    });
-    seedFailedCodeRun(
-      "CodeBlock failed because a browser operation failed at line 4.",
-      "browser_operation_failed",
-    );
-    const { container, getByTestId } = renderRunView(
-      {},
-      "/?wr=wr_1&panes=overview",
-    );
-    expect(useRunViewStore.getState().pinnedFrameId).toBe("wrb_code");
-
-    fireEvent.click(
-      await within(container).findByRole("button", {
-        name: "View block screenshot",
-      }),
-    );
-
-    await waitFor(() =>
-      expect(getByTestId("runtime-panes").textContent).toContain("browser"),
-    );
-    expect(getByTestId("location-search").textContent).toContain(
-      "panes=overview",
-    );
-    await waitFor(() =>
-      expect(useRunViewStore.getState().pinnedFrameId).toBe("wrb_code"),
-    );
-  });
-
-  test("the embedded screenshot action replaces Overview with Browser", async () => {
-    getSpy.mockResolvedValue({
-      data: [
-        {
-          artifact_id: "art_screenshot",
-          artifact_type: ArtifactType.ActionScreenshot,
-          created_at: "2026-08-27T00:00:00Z",
-          modified_at: "2026-08-27T00:00:00Z",
-          organization_id: "org_1",
-          task_id: "task_1",
-          step_id: "step_1",
-          uri: "s3://bucket/screenshot.png",
-        },
-      ],
-    });
-    seedFailedCodeRun(
-      "CodeBlock failed because a browser operation failed at line 4.",
-      "browser_operation_failed",
-    );
-    const { container, getByTestId } = renderRunView(
-      {},
-      "/?wr=wr_1&embed=true&panes=overview",
-    );
-
-    fireEvent.click(
-      await within(container).findByRole("button", {
-        name: "View block screenshot",
-      }),
-    );
-
-    await waitFor(() =>
-      expect(getByTestId("runtime-panes").textContent).toBe("browser"),
-    );
-    expect(getByTestId("location-search").textContent).toContain(
-      "panes=overview",
-    );
-  });
-
-  test("hides the screenshot link when the failed block has no capture", async () => {
-    getSpy.mockResolvedValue({ data: [] });
-    seedCompletedRun({
-      status: Status.Failed,
-      failure_reason:
-        "code block failed. failure reason: CodeBlock failed because a browser operation failed at line 4.",
-    });
-    mocks.timeline = [
-      buildBlockItem(
-        buildBlock({
-          workflow_run_block_id: "wrb_failed",
-          block_type: "code",
-          status: Status.Failed,
-          error_codes: ["browser_operation_failed"],
-          failure_reason:
-            "CodeBlock failed because a browser operation failed at line 4.",
-        }),
-      ),
-    ];
-
-    const { container, getByTestId } = renderRunView(
-      { onFix: vi.fn(), onRetry: vi.fn() },
-      "/?wr=wr_1",
-      false,
-      <ArtifactsQueryProbe workflowRunBlockId="wrb_failed" />,
-    );
-    const line = within(getByTestId("run-failure-line"));
-    const scope = within(container);
-    // The link is also absent while the artifact query is in flight, so wait
-    // for the empty result to reach the DOM, not just for the request to start.
-    await waitFor(() =>
-      expect(getByTestId("artifacts-query").textContent).toBe("success"),
-    );
-
-    // Absent from the a11y tree entirely, disabled included: a link into an
-    // empty Browser pane is worse than no link.
-    expect(
-      scope.queryByRole("button", {
-        name: "View block screenshot",
-        hidden: true,
-      }),
-    ).toBeNull();
-    expect(line.getByRole("button", { name: "Retry" })).not.toBeNull();
-  });
-
   test("a sandbox fault offers a retry instead of an Ember fix", () => {
     seedFailedCodeRun(
       "Secure CodeBlock runner is unavailable. Please retry.",
@@ -2130,80 +1893,6 @@ describe("RunView failure presentation", () => {
     ).toHaveLength(1);
     expect(scope.queryByText("Failure")).toBeNull();
   });
-
-  test("a block reason that diverges from the run's own headline is never dropped", () => {
-    seedCompletedRun({
-      status: Status.Failed,
-      failure_reason: "Task failed",
-    });
-    mocks.timeline = [
-      buildBlockItem(
-        buildBlock({
-          workflow_run_block_id: "wrb_mismatch",
-          label: "submit-form",
-          status: Status.Failed,
-          failure_reason: "POST returned 401. The token expired.",
-        }),
-      ),
-    ];
-    const { container } = renderRunView(
-      { onFix: vi.fn(), onRetry: vi.fn() },
-      "/?wr=wr_1",
-    );
-    const scope = within(container);
-
-    expect(useRunViewStore.getState().pinnedFrameId).toBe("wrb_mismatch");
-    // The strip states the run's own generic headline ("Task failed"); the
-    // pinned block's more specific reason was never actually shown there,
-    // so the detail panel must still say it in full.
-    expect(
-      scope.getByText("POST returned 401. The token expired."),
-    ).not.toBeNull();
-  });
-
-  test("a non-culprit failed block is never suppressed just because its headline text matches", () => {
-    seedCompletedRun({
-      status: Status.Failed,
-      failure_reason: "Network timeout",
-    });
-    mocks.timeline = [
-      buildBlockItem(
-        buildBlock({
-          workflow_run_block_id: "wrb_early",
-          label: "flaky-request",
-          status: Status.Failed,
-          continue_on_failure: true,
-          failure_reason: "Network timeout",
-        }),
-      ),
-      buildBlockItem(
-        buildBlock({
-          workflow_run_block_id: "wrb_last",
-          label: "final-request",
-          status: Status.Failed,
-          failure_reason: "Network timeout",
-        }),
-      ),
-    ];
-    const { container } = renderRunView(
-      { onFix: vi.fn(), onRetry: vi.fn() },
-      "/?wr=wr_1",
-    );
-
-    // Auto-pin lands on the culprit — the strip's headline is about this
-    // block, so its own identical reason is correctly suppressed.
-    expect(useRunViewStore.getState().pinnedFrameId).toBe("wrb_last");
-    expect(within(container).queryByText("Failure")).toBeNull();
-
-    // Navigating to the earlier continue_on_failure block, whose parsed
-    // headline happens to be the same text, must NOT suppress it: the
-    // strip never actually described this block.
-    act(() => useRunViewStore.getState().pinFrame("wrb_early"));
-    const scope = within(container);
-    expect(scope.getByText("Failure")).not.toBeNull();
-    // Once on the failure line, once in the block's own detail.
-    expect(scope.getAllByText("Network timeout")).toHaveLength(2);
-  });
 });
 
 describe("RunView live affordances", () => {
@@ -2281,19 +1970,8 @@ describe("RunView iteration selection", () => {
     const { container } = renderRunView({}, "/?active=wrb_loop");
     const scope = within(container);
 
-    // The detail header's meta line is the one place the selected iteration
-    // and its value render. Baseline: the loop's own current iteration.
-    const headerMeta = () =>
-      container.querySelector('[data-slot="block-detail-header-meta"]')
-        ?.textContent ?? "";
-    expect(headerMeta()).toContain("Iteration 1");
-    expect(scope.getByText("alpha")).not.toBeNull();
-
     // Drill into iteration 2 (the timeline row).
     fireEvent.click(scope.getByText("Iteration 2"));
-    expect(headerMeta()).toContain("Iteration 2");
-    expect(scope.getByText("beta")).not.toBeNull();
-    expect(scope.queryByText("alpha")).toBeNull();
     // The iteration scope is shared with the Browser pane via the store.
     expect(useRunViewStore.getState().activeIteration).toBe(1);
     await waitFor(() => {
@@ -2305,8 +1983,6 @@ describe("RunView iteration selection", () => {
     // Click the loop block row (descriptor text is timeline-only). The detail
     // must fall back to the loop's own iteration instead of staying on 2.
     fireEvent.click(scope.getByText(/Loop over 2 values/));
-    expect(headerMeta()).toContain("Iteration 1");
-    expect(scope.getByText("alpha")).not.toBeNull();
     expect(useRunViewStore.getState().activeIteration).toBeNull();
     await waitFor(() => {
       expect(screen.getByTestId("location-search").textContent).toBe(

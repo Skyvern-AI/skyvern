@@ -1,9 +1,4 @@
-import {
-  ActionTypes,
-  getReadableActionType,
-  Status,
-  type ActionsApiResponse,
-} from "@/api/types";
+import { Status, type ActionsApiResponse } from "@/api/types";
 import { isRecord } from "@/util/utils";
 
 import {
@@ -43,12 +38,6 @@ export type CodeBlockFailure = {
 export type RunCodeBlockFailure = CodeBlockFailure & {
   workflowRunBlockId: string;
 };
-
-// Only code and browser faults are claims about the page; infrastructure, limit, and cancelled
-// failures have no page state worth showing.
-export function failureSupportsScreenshot(failure: CodeBlockFailure): boolean {
-  return failure.kind === "user-code" || failure.kind === "browser";
-}
 
 type CodeBlockFailureTemplate = Omit<
   CodeBlockFailure,
@@ -561,33 +550,6 @@ export function findRunCodeBlockFailure(
   return failure === null
     ? null
     : { ...failure, workflowRunBlockId: culprit.workflow_run_block_id };
-}
-
-// Actions arrive newest-first; the failed row the recorder adds for a raise is a null action, not a
-// browser step.
-export function lastBrowserStep(
-  actions: Array<ActionsApiResponse> | null | undefined,
-): { label: string; secondsBeforeError: number | null } | null {
-  const recorded = actions ?? [];
-  const step = recorded.find(
-    (action) => action.action_type !== ActionTypes.NullAction,
-  );
-  if (!step) {
-    return null;
-  }
-  const errorAt = Date.parse(
-    recorded.find((action) => action.status === Status.Failed)?.created_at ??
-      "",
-  );
-  const stepAt = Date.parse(step.created_at ?? "");
-  const gap = errorAt - stepAt;
-  return {
-    label: getReadableActionType(step.action_type),
-    secondsBeforeError:
-      step.status !== Status.Failed && Number.isFinite(gap) && gap >= 0
-        ? gap / 1000
-        : null,
-  };
 }
 
 export function formatCodeBlockErrorCode(code: string): string {

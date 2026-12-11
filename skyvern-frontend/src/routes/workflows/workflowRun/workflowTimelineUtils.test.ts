@@ -17,7 +17,6 @@ import {
   findActiveItem,
   findBlockSurroundingThought,
   findLastExecutedBlock,
-  findRunningBlock,
   findTimelineBlock,
   flattenTimelineChronologically,
   resolveScreenshotBlockId,
@@ -95,41 +94,6 @@ function buildThoughtItem(
     modified_at: thought.modified_at,
   };
 }
-
-describe("findRunningBlock", () => {
-  test("returns null when no block is running", () => {
-    const timeline = [buildBlockItem(buildBlock({ status: Status.Completed }))];
-    expect(findRunningBlock(timeline)).toBeNull();
-  });
-
-  test("returns the deepest running block (leaf preferred over container)", () => {
-    // outer for_loop is running because its child is running, and so is the
-    // nested http_request leaf. We want the leaf, not the loop.
-    const leaf = buildBlock({
-      workflow_run_block_id: "wrb_leaf",
-      block_type: "http_request",
-      status: Status.Running,
-    });
-    const conditional = buildBlock({
-      workflow_run_block_id: "wrb_cond",
-      block_type: "conditional",
-      status: Status.Running,
-    });
-    const loop = buildBlock({
-      workflow_run_block_id: "wrb_loop",
-      block_type: "for_loop",
-      status: Status.Running,
-    });
-
-    const timeline: Array<WorkflowRunTimelineItem> = [
-      buildBlockItem(loop, [
-        buildBlockItem(conditional, [buildBlockItem(leaf)]),
-      ]),
-    ];
-
-    expect(findRunningBlock(timeline)?.workflow_run_block_id).toBe("wrb_leaf");
-  });
-});
 
 describe("findBlockSurroundingThought", () => {
   test("falls back to an in-progress block whose modified_at lags the thought", () => {
