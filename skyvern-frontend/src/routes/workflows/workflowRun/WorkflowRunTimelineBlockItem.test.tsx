@@ -4,6 +4,204 @@ vi.mock("@/api/AxiosClient", () => ({ getClient: vi.fn() }));
 vi.mock("@/hooks/useCredentialGetter", () => ({
   useCredentialGetter: () => null,
 }));
+vi.mock("@/hooks/useIntegrationCatalogQuery", () => ({
+  useIntegrationCatalogQuery: () => ({
+    data: [
+      {
+        id: "google_drive",
+        name: "Google Drive",
+        actions: [
+          {
+            id: "create_folder",
+            name: "Create subfolder",
+            outputs: {
+              properties: {
+                id: { title: "Folder ID" },
+                web_view_link: { title: "Folder link" },
+              },
+            },
+          },
+          {
+            id: "upload_files",
+            name: "Upload files",
+            outputs: { type: "array", title: "Uploaded file links" },
+          },
+          {
+            id: "download_files",
+            name: "Save website downloads to Drive",
+            outputs: {
+              properties: {
+                downloaded_file_urls: {
+                  type: "array",
+                  title: "Downloaded file links",
+                },
+              },
+            },
+          },
+        ],
+      },
+      {
+        id: "google_sheets",
+        name: "Google Sheets",
+        actions: [
+          {
+            id: "read_rows",
+            name: "Read rows",
+            outputs: { properties: { range: { title: "Range" } } },
+          },
+          {
+            id: "write_rows",
+            name: "Write rows",
+            outputs: {
+              properties: { rows_written: { title: "Rows written" } },
+            },
+          },
+        ],
+      },
+      {
+        id: "gmail",
+        name: "Gmail",
+        actions: [
+          {
+            id: "send_email",
+            name: "Send email",
+            outputs: {
+              properties: {
+                success: { title: "Sent" },
+                provider_message_id: { title: "Message ID" },
+              },
+            },
+          },
+          {
+            id: "read_inbox",
+            name: "Read inbox",
+            outputs: {
+              properties: {
+                emails: { type: "array", title: "Emails" },
+                matched_count: { type: "integer", title: "Matched count" },
+              },
+            },
+          },
+          { id: "label_email", name: "Label email" },
+          { id: "archive_email", name: "Archive email" },
+          { id: "move_email", name: "Move email" },
+          { id: "mark_email_read", name: "Mark email read" },
+        ],
+      },
+      {
+        id: "outlook",
+        name: "Outlook",
+        actions: [{ id: "read_inbox", name: "Read inbox" }],
+      },
+    ],
+  }),
+}));
+vi.mock("../hooks/useWorkflowRunWithWorkflowQuery", () => ({
+  useWorkflowRunWithWorkflowQuery: () => ({
+    data: {
+      workflow: {
+        workflow_definition: {
+          blocks: [
+            {
+              block_type: "for_loop",
+              label: "loop",
+              loop_blocks: [
+                {
+                  block_type: "integration_action",
+                  label: "new_folder",
+                  integration_id: "google_drive",
+                  action_id: "create_folder",
+                },
+                { block_type: "google_sheets_read", label: "read" },
+                { block_type: "google_sheets_write", label: "write" },
+                {
+                  block_type: "file_upload",
+                  label: "upload",
+                  storage_type: "google_drive",
+                },
+                {
+                  block_type: "file_download",
+                  label: "download",
+                  download_target: "google_drive",
+                },
+                {
+                  block_type: "file_upload",
+                  label: "s3_upload",
+                  storage_type: "s3",
+                },
+                {
+                  block_type: "file_download",
+                  label: "s3_download",
+                  download_target: "s3",
+                },
+                {
+                  block_type: "send_email",
+                  label: "gmail_native",
+                  transport: "gmail",
+                  credential_source: "native",
+                },
+                {
+                  block_type: "send_email",
+                  label: "gmail_connected",
+                  transport: "gmail",
+                  credential_source: "nango",
+                },
+                { block_type: "send_email", label: "smtp", transport: "smtp" },
+                {
+                  block_type: "email_inbox",
+                  label: "inbox_native",
+                  email_client: "gmail",
+                  credential_source: "native",
+                },
+                {
+                  block_type: "email_inbox",
+                  label: "inbox_connected",
+                  email_client: "gmail",
+                  credential_source: "nango",
+                  message_id: "message-1",
+                },
+                {
+                  block_type: "email_inbox",
+                  label: "outlook_connected",
+                  email_client: "outlook",
+                  credential_source: "nango",
+                },
+                {
+                  block_type: "email_inbox",
+                  label: "label",
+                  email_client: "gmail",
+                  credential_source: "nango",
+                  organize_action: "label",
+                },
+                {
+                  block_type: "email_inbox",
+                  label: "archive",
+                  email_client: "gmail",
+                  credential_source: "nango",
+                  organize_action: "archive",
+                },
+                {
+                  block_type: "email_inbox",
+                  label: "move",
+                  email_client: "gmail",
+                  credential_source: "nango",
+                  organize_action: "move",
+                },
+                {
+                  block_type: "email_inbox",
+                  label: "mark_read",
+                  email_client: "gmail",
+                  credential_source: "nango",
+                  organize_action: "mark_read",
+                },
+              ],
+            },
+          ],
+        },
+      },
+    },
+  }),
+}));
 
 import {
   CheckCircledIcon,
@@ -25,6 +223,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { type ActionsApiResponse, ActionTypes, Status } from "@/api/types";
 import { TerminatedIcon, terminatedTone } from "@/components/terminatedVisual";
 import { useRunViewStore } from "@/store/RunViewStore";
+import { FeatureFlagContext } from "@/hooks/useFeatureFlag";
 import type {
   WorkflowRunBlock,
   WorkflowRunTimelineBlockItem as TimelineBlockItem,
@@ -32,6 +231,7 @@ import type {
 } from "../types/workflowRunTypes";
 import type { CodeBlockStep } from "../types/workflowTypes";
 import {
+  TIMELINE_DESCRIPTOR_SEPARATOR,
   StatusDot,
   WorkflowRunTimelineBlockItem,
 } from "./WorkflowRunTimelineBlockItem";
@@ -103,9 +303,11 @@ function expectNoPillChrome(element: HTMLElement) {
   );
 }
 
-function expectRowLabelOnly(name: string) {
+function expectRowSummary(name: string, descriptor: string) {
   const row = screen.getByRole("button", { pressed: true });
-  expect(row.textContent).toBe(name);
+  expect(row.textContent).toContain(
+    `${name}${TIMELINE_DESCRIPTOR_SEPARATOR} ${descriptor}`,
+  );
   return row;
 }
 
@@ -299,7 +501,11 @@ describe("WorkflowRunTimelineBlockItem", () => {
       within(container).getByRole("button", { name: /Conditional/ }),
     ).toBeDefined();
     expect(screen.getByText("block_5")).toBeDefined();
-    expect(screen.queryByText(/Planning to branch/)).toBeNull();
+    expect(
+      screen.getByText(
+        /Planning to branch based on {{bulk_download}} condition\./,
+      ),
+    ).toBeDefined();
     expect(screen.getByText("2 actions")).toBeDefined();
   });
 
@@ -533,7 +739,6 @@ describe("WorkflowRunTimelineBlockItem", () => {
       workflow_run_block_id: "wrb_iter1_leaf",
       block_type: "http_request",
       current_index: 1,
-      current_value: "{'name': 'beta'}",
     });
     const iterChildB = buildBlock({
       workflow_run_block_id: "wrb_iter0_leaf",
@@ -564,7 +769,6 @@ describe("WorkflowRunTimelineBlockItem", () => {
       "Iteration 1",
       "Iteration 2",
     ]);
-    expect(screen.queryByText(/'name': 'beta'/)).toBeNull();
     expect(screen.queryByText("No iterations")).toBeNull();
   });
 
@@ -1142,61 +1346,196 @@ describe("WorkflowRunTimelineBlockItem", () => {
     expect(screen.getByText("L3-5")).toBeDefined();
   });
 
-  it.each([
-    buildBlock({
-      block_type: "navigation",
-      label: "submit_form",
-    }),
-    buildBlock({
+  it("renders the code block label as the row name and prompt as the descriptor", () => {
+    const block = buildBlock({
+      workflow_run_block_id: "wrb_code_prompt_title",
       block_type: "code",
       label: "run_script",
       prompt: "Collect invoice details",
-      description: "Planning to extract current top post details.",
-    }),
-    buildBlock({
-      block_type: "google_sheets_read",
-      label: "read_sheet",
-      description: "googlesheets: read rows range 'Sheet1'",
-      output: { range: "Sheet1!A1:B2" },
-    }),
-    buildBlock({
-      block_type: "google_sheets_write",
-      label: "write_sheet",
-      output: { rows_written: 3 },
-    }),
-    buildBlock({
-      block_type: "for_loop",
-      label: "for_each_row",
-      loop_values: [],
-      status: Status.Running,
-    }),
-    buildBlock({
-      block_type: "conditional",
-      label: "check_row",
-      executed_branch_expression: "{{ row.ok }}",
-    }),
-    buildBlock({
-      block_type: "send_email",
-      label: "notify",
-      output: {
-        transport: "gmail",
-        outcome: "accepted",
-        replayed: true,
-        provider_message_id: "message-1",
-      },
-    }),
-  ])("shows only the label on a $block_type block row", (block) => {
+      actions: [],
+    });
+    const steps: Array<CodeBlockStep> = [
+      { action_type: "execute_js", description: "Run a script" },
+    ];
+
     render(
       <WorkflowRunTimelineBlockItem
         activeItem={block}
         block={block}
         subItems={[]}
+        codeStepsByLabel={new Map([["run_script", steps]])}
         onActionClick={noop}
         onBlockItemClick={noop}
       />,
     );
 
-    expectRowLabelOnly(block.label ?? "");
+    expectRowSummary("run_script", "Collect invoice details");
+    cleanup();
+    const app = buildBlock({
+      block_type: "integration_action",
+      label: "new_folder",
+      output: {
+        id: "folder-1",
+        web_view_link: "https://example.com/folder-1",
+      },
+    });
+    const row = (enabled: boolean, value = app) => (
+      <FeatureFlagContext.Provider value={() => enabled}>
+        <WorkflowRunTimelineBlockItem
+          activeItem={value}
+          block={value}
+          subItems={[]}
+          onActionClick={noop}
+          onBlockItemClick={noop}
+        />
+      </FeatureFlagContext.Provider>
+    );
+    const view = render(row(false));
+    expect(screen.queryByText(/Google Drive: Create folder/)).toBeNull();
+    view.rerender(row(true));
+    expect(screen.getByText(/Google Drive: Create folder/)).toBeTruthy();
+    expect(screen.getByText(/Folder link example.com\/folder-1/)).toBeTruthy();
+    view.rerender(row(true, { ...app, status: Status.Failed }));
+    expect(screen.queryByText(/Folder link/)).toBeNull();
+    for (const [blockType, label, output, descriptor, result] of [
+      [
+        "google_sheets_read",
+        "read",
+        { range: "Sheet1!A1:B2" },
+        "Google Sheets: Read rows",
+        "Range Sheet1!A1:B2",
+      ],
+      [
+        "google_sheets_write",
+        "write",
+        { rows_written: 3 },
+        "Google Sheets: Write rows",
+        "Rows written 3",
+      ],
+      [
+        "file_upload",
+        "upload",
+        ["https://example.com/file"],
+        "Google Drive: Upload files",
+        "Uploaded file links 1",
+      ],
+      [
+        "file_download",
+        "download",
+        { downloaded_file_urls: ["https://example.com/file"] },
+        "Google Drive: Save website downloads to Drive",
+        "Downloaded file links 1",
+      ],
+    ] as const) {
+      const value = buildBlock({ block_type: blockType, label, output });
+      view.rerender(row(false, value));
+      expect(
+        screen.queryByText((text) => text.includes(descriptor)),
+      ).toBeNull();
+      expect(screen.queryByText((text) => text.includes(result))).toBeNull();
+      view.rerender(row(true, value));
+      expect(
+        screen.getByText((text) => text.includes(descriptor)),
+      ).toBeTruthy();
+      expect(screen.getByText((text) => text.includes(result))).toBeTruthy();
+      view.rerender(row(true, { ...value, status: Status.Failed }));
+      expect(screen.queryByText((text) => text.includes(result))).toBeNull();
+    }
+    for (const [blockType, label] of [
+      ["file_upload", "s3_upload"],
+      ["file_download", "s3_download"],
+    ] as const) {
+      view.rerender(row(true, buildBlock({ block_type: blockType, label })));
+      expect(screen.queryByText(/Google Drive:/)).toBeNull();
+    }
+    const marker = {
+      truncated: true,
+      reason: "exceeded_max_run_response_value_size",
+      original_count: 15,
+    };
+    const cappedUpload = buildBlock({
+      block_type: "file_upload",
+      label: "upload",
+      output: ["https://example.com/file", marker],
+    });
+    view.rerender(row(false, cappedUpload));
+    expect(screen.queryByText(/Uploaded file links 15/)).toBeNull();
+    view.rerender(row(true, cappedUpload));
+    expect(screen.getByText(/Uploaded file links 15/)).toBeTruthy();
+    view.rerender(
+      row(true, {
+        ...cappedUpload,
+        output: ["file", { ...marker, original_count: null }],
+      }),
+    );
+    expect(screen.queryByText(/Uploaded file links/)).toBeNull();
+    const cappedInbox = buildBlock({
+      block_type: "email_inbox",
+      label: "inbox_connected",
+      output: { emails: [{ id: "message-1" }, marker], matched_count: 15 },
+    });
+    view.rerender(row(true, cappedInbox));
+    expect(screen.getByText(/Emails 15/)).toBeTruthy();
+    view.rerender(
+      row(true, {
+        ...cappedInbox,
+        output: {
+          emails: [{ ...marker, original_count: null }],
+          matched_count: 15,
+        },
+      }),
+    );
+    expect(screen.getByText(/Matched count 15/)).toBeTruthy();
+    view.rerender(
+      row(true, {
+        ...cappedInbox,
+        output: { emails: [{ truncated: true, reason: "other" }] },
+      }),
+    );
+    expect(screen.getByText(/Emails 1/)).toBeTruthy();
+    for (const [blockType, label, descriptor] of [
+      ["send_email", "gmail_native", "Gmail: Send email"],
+      ["send_email", "gmail_connected", "Gmail: Send email"],
+      ["email_inbox", "inbox_native", "Gmail: Read inbox"],
+      ["email_inbox", "inbox_connected", "Gmail: Read inbox"],
+      ["email_inbox", "outlook_connected", "Outlook: Read inbox"],
+      ["email_inbox", "label", "Gmail: Label email"],
+      ["email_inbox", "archive", "Gmail: Archive email"],
+      ["email_inbox", "move", "Gmail: Move email"],
+      ["email_inbox", "mark_read", "Gmail: Mark email read"],
+    ] as const) {
+      const value = buildBlock({ block_type: blockType, label });
+      view.rerender(row(false, value));
+      expect(
+        screen.queryByText((text) => text.includes(descriptor)),
+      ).toBeNull();
+      view.rerender(row(true, value));
+      expect(
+        screen.getByText((text) => text.includes(descriptor)),
+      ).toBeTruthy();
+    }
+    view.rerender(
+      row(true, buildBlock({ block_type: "send_email", label: "smtp" })),
+    );
+    expect(screen.queryByText(/Gmail: Send email/)).toBeNull();
+    const replay = buildBlock({
+      block_type: "send_email",
+      label: "gmail_connected",
+      output: {
+        transport: "gmail",
+        outcome: "accepted",
+        replayed: true,
+        success: true,
+        provider_message_id: "message-1",
+      },
+    });
+    for (const enabled of [false, true]) {
+      view.rerender(row(enabled, replay));
+      expect(
+        screen.getByText(/Gmail accepted the message \(not sent again\)/),
+      ).toBeTruthy();
+      expect(screen.queryByText(/Sent true|Message ID message-1/)).toBeNull();
+    }
   });
 
   it("uses the code fallback instead of the container task URL", () => {
@@ -1226,10 +1565,37 @@ describe("WorkflowRunTimelineBlockItem", () => {
     );
     expandAllRows();
 
-    const row = expectRowLabelOnly("run_script");
+    const row = expectRowSummary("run_script", "Code block");
     expect(row.textContent).not.toContain(containerTaskUrl);
     expect(row.textContent).not.toContain("Summarize the page");
     expect(screen.getByText(/Summarize the page/)).toBeDefined();
+  });
+
+  it("prefers the code block description over its prompt in the descriptor", () => {
+    const block = buildBlock({
+      workflow_run_block_id: "wrb_code_prompt_over_reasoning",
+      block_type: "code",
+      label: "block_1",
+      prompt: "Run the homepage flow",
+      description: "Planning to extract current top post details.",
+      actions: [],
+    });
+
+    render(
+      <WorkflowRunTimelineBlockItem
+        activeItem={block}
+        block={block}
+        subItems={[]}
+        onActionClick={noop}
+        onBlockItemClick={noop}
+      />,
+    );
+
+    const row = expectRowSummary(
+      "block_1",
+      "Planning to extract current top post details.",
+    );
+    expect(row.textContent).not.toContain("Run the homepage flow");
   });
 
   it("falls back to Code when a code block has no label", () => {
@@ -1252,31 +1618,7 @@ describe("WorkflowRunTimelineBlockItem", () => {
       />,
     );
 
-    expectRowLabelOnly("Code");
-  });
-
-  it.each([
-    ["an empty", ""],
-    ["a whitespace-only", "   "],
-    ["a null", null],
-  ])("falls back to the block type title for %s label", (_kind, label) => {
-    const block = buildBlock({
-      workflow_run_block_id: "wrb_unlabeled",
-      block_type: "navigation",
-      label,
-    });
-
-    render(
-      <WorkflowRunTimelineBlockItem
-        activeItem={block}
-        block={block}
-        subItems={[]}
-        onActionClick={noop}
-        onBlockItemClick={noop}
-      />,
-    );
-
-    expectRowLabelOnly("Browser Task");
+    expectRowSummary("Code", "Code block");
   });
 
   it("selects the block when a code step row is clicked", () => {

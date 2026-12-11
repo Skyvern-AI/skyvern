@@ -2027,13 +2027,9 @@ describe("RunView iteration selection", () => {
       );
     });
 
-    // Click the loop block row. The selection must fall back to the loop's own
-    // iteration instead of staying on 2.
-    const loopRow = scope
-      .getAllByRole("button", { pressed: false })
-      .find((button) => button.textContent?.includes("checkout-loop"));
-    expect(loopRow).toBeDefined();
-    fireEvent.click(loopRow!);
+    // Click the loop block row (descriptor text is timeline-only). The detail
+    // must fall back to the loop's own iteration instead of staying on 2.
+    fireEvent.click(scope.getByText(/Loop over 2 values/));
     expect(useRunViewStore.getState().activeIteration).toBeNull();
     await waitFor(() => {
       expect(screen.getByTestId("location-search").textContent).toBe(
