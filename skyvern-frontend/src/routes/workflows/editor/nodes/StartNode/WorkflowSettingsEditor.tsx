@@ -387,7 +387,7 @@ function WorkflowSettingsEditorBody({
           <div className="space-y-2">
             <div className="flex items-center gap-2">
               <Label>Execute on Any Outcome</Label>
-              <HelpTooltip content="Select a block that will always run after the agent completes, whether it succeeds, fails, or terminates early. Useful for cleanup tasks like logging out." />
+              <HelpTooltip content="Select a block that will always run after the agent completes, whether it succeeds, fails, terminates early, or hits its time limit. It does not run when the run is canceled. Useful for cleanup tasks like logging out." />
             </div>
             <Select
               value={data.finallyBlockLabel ?? "none"}
