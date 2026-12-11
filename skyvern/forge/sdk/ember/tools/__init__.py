@@ -2564,6 +2564,9 @@ In model-authored code blocks, `await otp("<address>")` reads the one-time code 
 passwordless email-code sign-in, where the code lands in a connected Gmail or Outlook inbox
 and address is a bare email (no saved credential required): pass only the email address
 string to `otp()` and ensure an active Gmail or Outlook connection exists for that mailbox.
+When the code block sets `totp_verification_url`, `otp("<address>")` asks that webhook first on each poll
+and reads the address's inboxes only when that request did not error. A sign-in link from that webhook is
+never returned: the call keeps waiting for a code.
 For a saved credential, choose and declare the workflow parameter key, then cite the observed
 `credential_id` and `credential_field` in `code_artifact_metadata.input_bindings`; use that
 declared parameter in the authored code. A code block that signs in should, after submitting,

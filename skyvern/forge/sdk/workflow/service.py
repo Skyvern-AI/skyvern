@@ -446,7 +446,7 @@ from skyvern.forge.sdk.workflow.sequential_key import (
     REUSE_ADMISSION_OFF_KILL_SWITCH,
     REUSE_ADMISSION_OFF_UNRESOLVABLE,
     is_reuse_admission_off,
-    resolve_credential_profile_segment,
+    resolve_credential_profile_parts,
     resolve_reuse_bound_key,
     workflow_serves_several_accounts,
 )
@@ -5074,33 +5074,39 @@ class WorkflowService:
             and (bool(parameter.credential_ids) or bool(parameter.fallback_credential_ids))
         ]
 
-    def _run_account_profile_segment(self, workflow: Workflow, parameter_values: dict[str, Any]) -> str | None:
-        """The run's account segment; credential selections were injected into parameter_values at setup.
-        Raises ValueError when the run's account is unknown."""
+    def _run_account_profile_parts(
+        self, workflow: Workflow, parameter_values: dict[str, Any]
+    ) -> tuple[list[str], list[str]]:
+        """The run's (pool, account) segment parts; credential selections were injected into parameter_values at
+        setup. Raises ValueError when the run's account is unknown."""
         selections = {
             parameter.key: selected
             for parameter in self._get_credential_parameters_with_configured_selection(workflow)
             if isinstance(selected := parameter_values.get(parameter.key), str) and selected
         }
-        return resolve_credential_profile_segment(workflow, parameter_values, selections)
+        return resolve_credential_profile_parts(workflow, parameter_values, selections)
 
-    def _managed_browser_profile_digest_key(
+    def _managed_browser_profile_digest(
         self, workflow: Workflow, parameter_values: dict[str, Any], rendered_key: str | None
-    ) -> tuple[str | None, str | None]:
-        """(digest_key, credential_segment) for a managed browser profile. rendered_key is an
+    ) -> tuple[str, str | None]:
+        """(digest, credential_segment) for a managed browser profile. rendered_key is an
         unrestricted Jinja render of workflow-parameter values (browser_profile_key.py) — it can
         contain any character, so joining it with credential_segment by a plain delimiter would let
         two different (key, credential) pairs collide onto the same digest (e.g. key renders
         "acct|1" with no credential vs. key "acct" with credential "1"). Collapse rendered_key to its
-        fixed-width digest before combining, so the split point is never ambiguous. When the two are
-        already identical (the customer's key already IS the credential value), skip combining
-        entirely and keep today's exact digest rather than gratuitously reseeding."""
-        credential_segment = self._run_account_profile_segment(workflow, parameter_values)
-        if not credential_segment or rendered_key == credential_segment:
-            return rendered_key or credential_segment, credential_segment
-        if not rendered_key:
-            return credential_segment, credential_segment
-        return f"{build_browser_profile_key_digest(rendered_key)}:{credential_segment}", credential_segment
+        fixed-width digest before combining, so the split point is never ambiguous. When the key already IS
+        the pool selection, keep today's exact digest; an unsegmented default account could render any key."""
+        pooled_parts, account_parts = self._run_account_profile_parts(workflow, parameter_values)
+        credential_segment = ",".join([*pooled_parts, *account_parts]) or None
+        if not credential_segment or (not account_parts and rendered_key == credential_segment):
+            return build_browser_profile_key_digest(rendered_key or credential_segment), credential_segment
+        digest = build_browser_profile_key_digest(
+            f"{build_browser_profile_key_digest(rendered_key)}:{credential_segment}"
+            if rendered_key
+            else credential_segment
+        )
+        # A rendered key can be any text, so only a prefix no hex digest has keeps an account's profile apart from it.
+        return (f"acct-{digest}" if account_parts else digest), credential_segment
 
     def _get_run_credential_parameter_overrides(
         self,
@@ -6330,7 +6336,7 @@ class WorkflowService:
             workflow_default=workflow.reuse_browser_session,
         ):
             try:
-                self._run_account_profile_segment(workflow, parameter_values)
+                self._run_account_profile_parts(workflow, parameter_values)
             except ValueError:
                 # The managed row and any seed depend on which account the run acts as, which is unknown.
                 return None, BrowserSeedSource.fresh, None
@@ -6741,9 +6747,7 @@ class WorkflowService:
             )
             rendered_key = None
         try:
-            digest_key, credential_segment = self._managed_browser_profile_digest_key(
-                workflow, parameter_values, rendered_key
-            )
+            digest, credential_segment = self._managed_browser_profile_digest(workflow, parameter_values, rendered_key)
         except ValueError:
             LOG.info(
                 "Run account is unknown at setup; using no managed browser profile",
@@ -6752,7 +6756,7 @@ class WorkflowService:
                 read_only=read_only,
             )
             return None
-        return rendered_key, credential_segment, build_browser_profile_key_digest(digest_key)
+        return rendered_key, credential_segment, digest
 
     async def _managed_browser_profile_has_content(
         self, *, browser_profile_id: str, organization_id: str, fallback_on_error: bool = True

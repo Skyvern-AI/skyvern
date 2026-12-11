@@ -376,8 +376,11 @@ def _saved_credential_guidance() -> str:
         f"object. For a `password` credential, read {username} and {password}, use {otp} for "
         f"{join_phrases(list(_ONE_TIME_CODE_TOTP_TYPE_NAMES.values()), 'or')} "
         f"one-time codes, and use {magic_link} when the scouted page offers an emailed sign-in link; that "
-        "broker navigates the page without exposing the sign-in link to authored code. Never put literal secret "
-        "values in code."
+        "broker navigates the page without exposing the sign-in link to authored code. When the code or sign-in link "
+        "reaches the user's own 2FA Verification URL webhook, set the code block's `totp_verification_url` to that "
+        f"URL (a literal or a parameter reference); {otp} and {magic_link} then ask it ahead of any email/SMS "
+        "source and take no URL argument. A poll whose webhook request errors skips the email/SMS sources, so set it "
+        "only when that webhook is where the code arrives. Never put literal secret values in code."
     )
 
 

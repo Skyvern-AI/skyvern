@@ -5,8 +5,8 @@ import functools
 import os
 import time
 import weakref
-from collections.abc import AsyncIterator, Callable, Iterable
-from contextlib import asynccontextmanager, suppress
+from collections.abc import AsyncIterator, Callable, Iterable, Iterator
+from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, NoReturn, TypedDict
@@ -16,6 +16,7 @@ import structlog
 from skyvern.config import settings
 from skyvern.constants import BROWSER_CLOSE_TIMEOUT
 from skyvern.exceptions import (
+    CredentialUseRefused,
     FailedToNavigateToUrl,
     MissingBrowserState,
     MissingBrowserStateForBrowserSession,
@@ -110,6 +111,14 @@ if TYPE_CHECKING:
     from skyvern.forge.sdk.schemas.persistent_browser_sessions import PersistentBrowserType
 
 LOG = structlog.get_logger()
+
+
+@contextmanager
+def _credential_use_refusal() -> Iterator[None]:
+    try:
+        yield
+    except PermissionError as exc:
+        raise CredentialUseRefused(*exc.args) from exc
 
 
 class _BrowserStateGenerationKwargs(TypedDict, total=False):
@@ -1514,15 +1523,16 @@ class RealBrowserManager(BrowserManager):
         *,
         before_navigation: Callable[[BrowserState], None] | None = None,
     ) -> BrowserState:
-        if task.workflow_run_id:
-            await app.AGENT_FUNCTION.enforce_workflow_run_credential_use(
-                None,
-                task.workflow_run_id,
-                organization_id=task.organization_id,
-                browser_session_id=browser_session_id,
-            )
-        elif task.requested_by and (browser_session_id or task.totp_identifier):
-            await app.AGENT_FUNCTION.enforce_task_credential_use(task, browser_session_id)
+        with _credential_use_refusal():
+            if task.workflow_run_id:
+                await app.AGENT_FUNCTION.enforce_workflow_run_credential_use(
+                    None,
+                    task.workflow_run_id,
+                    organization_id=task.organization_id,
+                    browser_session_id=browser_session_id,
+                )
+            elif task.requested_by and (browser_session_id or task.totp_identifier):
+                await app.AGENT_FUNCTION.enforce_task_credential_use(task, browser_session_id)
 
         browser_state = self.get_for_task(task_id=task.task_id, workflow_run_id=task.workflow_run_id)
         lost_external_browser = False
@@ -1773,14 +1783,15 @@ class RealBrowserManager(BrowserManager):
             browser_profile_id = workflow_run.browser_profile_id
 
         # Shared run/task/SDK attachment boundary; route guards remain early 403s.
-        await app.AGENT_FUNCTION.enforce_workflow_run_credential_use(
-            None,
-            workflow_run_id,
-            organization_id=workflow_run.organization_id,
-            browser_profile_id=browser_profile_id,
-            browser_session_id=browser_session_id,
-            requested_by=workflow_run.requested_by,
-        )
+        with _credential_use_refusal():
+            await app.AGENT_FUNCTION.enforce_workflow_run_credential_use(
+                None,
+                workflow_run_id,
+                organization_id=workflow_run.organization_id,
+                browser_profile_id=browser_profile_id,
+                browser_session_id=browser_session_id,
+                requested_by=workflow_run.requested_by,
+            )
 
         context = skyvern_context.current()
         # A synthetic run never begins the session; only an explicit runnable can acquire it.

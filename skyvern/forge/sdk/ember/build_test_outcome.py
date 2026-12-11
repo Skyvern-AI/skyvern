@@ -14,9 +14,15 @@ import structlog
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, field_validator, model_validator
 
+from skyvern.exceptions import (
+    CODE_BLOCK_BROWSER_ACCESS_REFUSED_ERROR_CODE,
+    CODE_BLOCK_BROWSER_NOT_ACQUIRED_ERROR_CODE,
+    CODE_BLOCK_BROWSER_STAGE_ERROR_CODES,
+)
 from skyvern.forge.sdk.ember.agent_context import RegisteredDownloadTextError
 from skyvern.forge.sdk.ember.build_test_connect_failure import (
     BuildTestConnectFailure,
+    BuildTestConnectFailureState,
     build_test_connect_failure_sentence,
 )
 from skyvern.forge.sdk.ember.build_test_outside_cancel import outside_cancel_from_result, outside_cancel_sentence
@@ -111,6 +117,8 @@ TerminalCause = Literal[
     "already_closed",
     "provisioning_unavailable",
     "cdp_connect_failed",
+    "browser_not_obtained",
+    "browser_access_refused",
     "occupied",
     "billing_credit_admission_refusal",
     "fixed_ip_incompatible",
@@ -1722,6 +1730,9 @@ def _recorded_outcome_from_run_blocks_result(
             workflow_run_id=connect_failure.workflow_run_id,
             requested_block_labels=requested_block_labels,
             structural_failure_identity=f"build_test_connect:{connect_failure.state}",
+            completed_block_associations=_block_associations(
+                blocks, block_associations_by_label, _COMPLETED_BLOCK_STATUSES
+            ),
             connect_failure=connect_failure,
             observed_evidence_summary=build_test_connect_failure_sentence(connect_failure),
             key_provenance={"structural_failure_identity": "typed build-test browser acquisition fact"},
@@ -2198,11 +2209,56 @@ def connect_failure_from_run_blocks_result(result: Mapping[str, object]) -> Buil
     data = _dict(result.get("data"))
     payload = data.get("build_test_connect_failure")
     if not isinstance(payload, Mapping):
-        return None
+        return _code_block_browser_not_acquired(result, data)
     try:
         return BuildTestConnectFailure.model_validate(payload)
     except ValueError:
         return None
+
+
+_LOOP_BLOCK_TYPE_NAMES = frozenset({BlockType.FOR_LOOP.name, BlockType.WHILE_LOOP.name})
+_BROWSER_STAGE_STATES: dict[str, BuildTestConnectFailureState] = {
+    CODE_BLOCK_BROWSER_NOT_ACQUIRED_ERROR_CODE: "browser_not_obtained",
+    CODE_BLOCK_BROWSER_ACCESS_REFUSED_ERROR_CODE: "browser_access_refused",
+}
+
+
+def _code_block_browser_not_acquired(
+    result: Mapping[str, object], data: Mapping[str, object]
+) -> BuildTestConnectFailure | None:
+    """The run stopped because CODE block runs never obtained their browser. Any other failed row, other than a
+    loop enclosing one of them, means the run failed for its own reasons too, so the fact is not claimed then."""
+    run_failed = result.get("ok") is False or _safe_str(data.get("overall_status")).lower() in _FAILED_BLOCK_STATUSES
+    workflow_run_id = _safe_str(data.get("workflow_run_id"))
+    if not run_failed or not workflow_run_id or data.get("control_signal") is not None:
+        return None
+    blocks = _block_dicts(data.get("blocks"))
+    failed = [block for block in blocks if _safe_str(block.get("status")).lower() in _FAILED_BLOCK_STATUSES]
+    matches = [
+        (_safe_str(block.get("workflow_run_block_id")), code)
+        for block in failed
+        if _safe_str(block.get("block_type")).upper() == BlockType.CODE.name
+        for code in undeclared_browser_stage_codes(block)
+    ]
+    match_ids = [block_id for block_id, _ in matches]
+    if not match_ids or not all(match_ids) or set(match_ids) & recovered_agent_step_child_ids(blocks):
+        return None
+    rows_by_id = {block_id: block for block in blocks if (block_id := _safe_str(block.get("workflow_run_block_id")))}
+    allowed_failed_ids = set(match_ids)
+    for match_id in match_ids:
+        seen: set[str] = set()
+        parent_id = _safe_str(rows_by_id[match_id].get("parent_workflow_run_block_id"))
+        while parent_id in rows_by_id and parent_id not in seen:
+            seen.add(parent_id)
+            parent = rows_by_id[parent_id]
+            if _safe_str(parent.get("block_type")).upper() in _LOOP_BLOCK_TYPE_NAMES:
+                allowed_failed_ids.add(parent_id)
+            parent_id = _safe_str(parent.get("parent_workflow_run_block_id"))
+    if any(_safe_str(block.get("workflow_run_block_id")) not in allowed_failed_ids for block in failed):
+        return None
+    return BuildTestConnectFailure(
+        state=_BROWSER_STAGE_STATES[matches[0][1]], workflow_run_id=workflow_run_id, workflow_run_block_id=match_ids[0]
+    )
 
 
 def _stable_hash(payload: object) -> str:
@@ -2514,6 +2570,16 @@ def recovered_agent_step_child_ids(blocks: Sequence[Mapping[str, object]]) -> se
     }
 
 
+def undeclared_browser_stage_codes(block: Mapping[str, object]) -> list[str]:
+    """Skyvern's own "Code block never got its browser" codes on a row, unless the block's code declared it."""
+    declared = _dict(block.get("output")).get("declared_error_code")
+    return [
+        code
+        for code in _string_list(block.get("error_codes"))
+        if code in CODE_BLOCK_BROWSER_STAGE_ERROR_CODES and code != declared
+    ]
+
+
 def newest_failed_block(blocks: Sequence[Mapping[str, object]]) -> Mapping[str, object] | None:
     """``data["blocks"]`` is chronological, so the run's newest failure is the last match: the
     failed operation must name the failure the run stopped on, not an earlier survivable one."""
@@ -2584,7 +2650,11 @@ def _code_execution_failure_identity(
     if not _is_code_block_failure(failed_block):
         return ""
     error_codes = _clean_list(_string_list(failed_block.get("error_codes")))
-    if not error_codes or any(code in _NOT_AUTHORED_CODE_ERROR_CODES for code in error_codes):
+    if (
+        not error_codes
+        or any(code in _NOT_AUTHORED_CODE_ERROR_CODES for code in error_codes)
+        or undeclared_browser_stage_codes(failed_block)
+    ):
         return ""
     payload: dict[str, object] = {
         "source": "generated_code_execution",

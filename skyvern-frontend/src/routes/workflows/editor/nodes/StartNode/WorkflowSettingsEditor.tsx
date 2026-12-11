@@ -85,16 +85,16 @@ import {
 } from "./types";
 
 const PREVENT_OVERLAPPING_RUNS_TOOLTIP =
-  "With browser reuse off, queues new runs of this agent until any in-progress run finishes; with it on, runs on the same account wait for each other. Does not affect block ordering inside a single run; blocks always execute in declared order. Use this when concurrent runs would collide on shared state, such as the same credentials, browser session, or downstream account.";
+  "With browser reuse off, queues new runs of this agent until any in-progress run finishes; with it on, runs on the same account wait for each other, unless a browser profile key or sequential key tells them apart. Does not affect block ordering inside a single run; blocks always execute in declared order. Use this when concurrent runs would collide on shared state, such as the same credentials, browser session, or downstream account.";
 
 const MASK_SECRETS_TOOLTIP =
   "Mask secret values in this workflow's runs. Even with this off, stored page HTML, LLM prompts and responses, logs and network logs are scrubbed of known secret values that are 8 or more characters long. Turning it on also scrubs shorter secret values, hides secrets while they are typed (screenshots, recordings, live browser view), and redacts them from text sent to the LLM and from failure reasons. Turning this on can make debugging harder because secret values are hidden.";
 
 const SEQUENTIAL_KEY_TOOLTIP =
-  "Scope the run queue. Runs with the same key are queued together; runs with different keys can still execute in parallel. Templated against agent inputs, for example {{ account_id }} to serialize per account.";
+  "Scope the run queue. Runs with the same key are queued together; runs with different keys can still execute in parallel. With browser reuse on, runs that sign in with different saved credentials are already queued apart. Templated against agent inputs, for example {{ account_id }}.";
 
 const BROWSER_PROFILE_KEY_TOOLTIP =
-  "Template for separating saved browser profiles. Use + to insert an agent input, or type a static key. Runs with the same rendered value reuse the same saved profile.";
+  "Template for separating saved browser profiles. Use + to insert an agent input, or type a static key. Runs that render the same value reuse the same saved profile, unless they sign in with different saved credentials.";
 
 const PIN_SAVED_SESSION_IP_TOOLTIP =
   "Pin this workflow's saved sessions to a consistent proxy IP across runs, so restored logins are not invalidated by IP changes. Requires the Residential (ISP) proxy location. With a Browser Profile Key, each saved profile keeps its own IP.";
@@ -585,13 +585,14 @@ function WorkflowSettingsEditorBody({
                         });
                       }}
                       value={data.browserProfileKey ?? ""}
-                      placeholder="{{ credential_id }}"
+                      placeholder="{{ customer_id }}"
                       className="nopan text-xs"
                       data-testid="browser-profile-key-template"
                     />
                     <p className="text-xs text-muted-foreground">
-                      Use + to insert an input like {"{{ credential_id }}"}.
-                      Leave empty to use one saved profile for this agent.
+                      Runs that sign in with different saved credentials already
+                      get separate profiles. Use + to insert an input that
+                      splits profiles further, or leave empty.
                     </p>
                     {!data.runSequentially && data.browserProfileKey && (
                       <p className="text-xs text-amber-700 dark:text-amber-300">

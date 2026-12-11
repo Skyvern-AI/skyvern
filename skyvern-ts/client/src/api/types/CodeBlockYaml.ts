@@ -17,6 +17,8 @@ export interface CodeBlockYaml {
     steps?: Skyvern.CodeBlockStepYaml[];
     /** JSON schema of the object this block's return produces; keys match the return keys; null when the block returns nothing */
     data_schema?: CodeBlockYaml.DataSchema;
+    /** 2FA Verification URL: a webhook the worker asks, ahead of email/SMS sources, when otp() or credential.otp() waits for a code and when credential.magic_link(page) waits for a sign-in link, which it opens in the page. A poll whose webhook request errors skips the email/SMS sources. One URL serves every such call in the block; the helpers take no URL argument */
+    totp_verification_url?: string;
 }
 
 export namespace CodeBlockYaml {

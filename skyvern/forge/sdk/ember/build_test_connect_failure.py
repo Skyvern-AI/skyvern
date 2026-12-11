@@ -9,6 +9,8 @@ BuildTestConnectFailureState = Literal[
     "already_closed",
     "provisioning_unavailable",
     "cdp_connect_failed",
+    "browser_not_obtained",
+    "browser_access_refused",
     "occupied",
     "billing_credit_admission_refusal",
     "fixed_ip_incompatible",
@@ -19,6 +21,7 @@ BuildTestConnectFailureState = Literal[
     "browser_start_capacity",
 ]
 _NO_RETRY_STATES = (
+    "browser_access_refused",
     "billing_credit_admission_refusal",
     "fixed_ip_incompatible",
     "browser_requirement_unavailable",
@@ -126,6 +129,13 @@ def build_test_connect_failure_sentence(failure: BuildTestConnectFailure) -> str
         return (
             f"Build-test browser session is already running another test{holder} and cannot take a second one: "
             "retry in a fresh session, or wait for the running test to finish."
+        )
+    if failure.state == "browser_not_obtained":
+        return "The test run started, but its browser was not obtained, so the Code block did not run."
+    if failure.state == "browser_access_refused":
+        return (
+            "The test run started, but this run is not allowed to use the browser's saved credentials or profile, "
+            "so the Code block did not run."
         )
     if failure.workflow_run_id:
         return (

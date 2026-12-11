@@ -495,7 +495,7 @@ class EmailInboxBlock(Block):
                     if (
                         refusal is None
                         and native_organize
-                        and not await app.AGENT_FUNCTION.google_gmail_organize_available()
+                        and not await app.AGENT_FUNCTION.google_gmail_organize_available(effective_org_id)
                     ):
                         refusal = GmailHopRefusal.organize_unavailable
                     if refusal == GmailHopRefusal.reconnect:

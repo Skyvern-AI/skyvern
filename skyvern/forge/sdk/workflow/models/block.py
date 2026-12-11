@@ -123,6 +123,8 @@ from skyvern.constants import (
 from skyvern.errors.errors import UserDefinedError
 from skyvern.exceptions import (
     BROWSER_CONNECTION_LOST_ERROR_CODE,
+    CODE_BLOCK_BROWSER_ACCESS_REFUSED_ERROR_CODE,
+    CODE_BLOCK_BROWSER_NOT_ACQUIRED_ERROR_CODE,
     RUN_FINALIZED_ELSEWHERE_REASON,
     AzureConfigurationError,
     BlockedHost,
@@ -133,6 +135,7 @@ from skyvern.exceptions import (
     CodeBlockRunnerSelectionError,
     ConditionalBranchEvaluationError,
     ContextParameterValueNotFound,
+    CredentialUseRefused,
     DownloadFileMaxSizeExceeded,
     DownloadSaveIncompleteError,
     FailedToGetTOTPVerificationCode,
@@ -5927,6 +5930,10 @@ class CodeBlockDownloadClaimError(Exception):
     """Sanitized download-claim error: never includes file paths, URLs, or file bytes."""
 
 
+CODE_BLOCK_BROWSER_NOT_ACQUIRED_FAILURE_REASON = "The browser could not be obtained, so the code block did not run."
+CODE_BLOCK_BROWSER_ACCESS_REFUSED_FAILURE_REASON = (
+    "This run is not allowed to use the browser's saved credentials or profile, so the code block did not run."
+)
 CODE_BLOCK_TAB_OPEN_FAILURE_REASON = "Code block could not open a tab in the browser session; the session's browser may be held by another Playwright client"
 # Attach at-failure evidence only while the row is still this attempt's unsuccessful outcome.
 # A heal or a later attempt leaves it running/completed, and that result must not be overwritten.
@@ -6679,12 +6686,38 @@ _OTP_VERB_BY_TYPE = {
 }
 
 
+def _otp_mismatch_clause(
+    expected_otp_type: OTPType,
+    observed_by_source: list[tuple[str, set[OTPType]]],
+) -> str | None:
+    mismatched_by_source = [
+        (source, sorted(observed for observed in observed_types if observed is not expected_otp_type))
+        for source, observed_types in observed_by_source
+    ]
+    mismatched_by_source = [(source, mismatched) for source, mismatched in mismatched_by_source if mismatched]
+    if not mismatched_by_source:
+        return None
+    delivered = " and ".join(
+        f"{source} {', '.join(observed.value for observed in mismatched)}"
+        for source, mismatched in mismatched_by_source
+    )
+    # .get, not [], so a future OTPType cannot turn this error path into a KeyError.
+    suggested = _OTP_VERB_BY_TYPE.get(mismatched_by_source[0][1][0], "the matching verb")
+    attempted = _OTP_VERB_BY_TYPE.get(expected_otp_type, "this verb")
+    return f"but {delivered}. This sign-in uses the other flow: author {suggested} instead of {attempted}."
+
+
+_MAILBOX_SOURCE = "this mailbox delivered"
+_WEBHOOK_SOURCE = "the 2FA verification webhook returned"
+
+
 def _otp_wait_failure(
     totp_identifier: str,
     expected_otp_type: OTPType,
     email_context: otp_email.EmailOTPVerificationContext,
     raw_context: otp_service.RawOTPVerificationContext,
     budget_seconds: int,
+    webhook_context: otp_service.WebhookOTPVerificationContext | None = None,
 ) -> CodeBlockOTPError:
     """Report what the wait observed: a mismatch when the other kind of OTP arrived, otherwise the
     sources it checked.
@@ -6692,24 +6725,23 @@ def _otp_wait_failure(
     Both exist because a wrong verb and an unreachable mailbox otherwise look exactly like a mailbox
     that stayed empty, which leaves the authoring retry with nothing to act on.
     """
-    observed_otp_types = email_context.observed_otp_types | raw_context.observed_otp_types
-    mismatched = sorted(observed for observed in observed_otp_types if observed is not expected_otp_type)
-    if not mismatched:
-        # Sources first: every downstream cap slices a prefix, and the shortest (120 chars in
-        # copilot turn compaction) starts after a ~45-char platform frame.
-        return CodeBlockOTPError(
-            f"{otp_service.otp_sources_checked(totp_identifier, expected_otp_type, email_context, raw_context)} "
-            f"OTP was not received within {budget_seconds} seconds."
+    observed_by_source = [
+        (_WEBHOOK_SOURCE, webhook_context.observed_otp_types if webhook_context is not None else set()),
+        (_MAILBOX_SOURCE, email_context.observed_otp_types | raw_context.observed_otp_types),
+    ]
+    mismatch = _otp_mismatch_clause(expected_otp_type, observed_by_source)
+    if mismatch is not None:
+        return CodeBlockOTPError(f"Waited {budget_seconds}s for an OTP of type {expected_otp_type.value}, {mismatch}")
+    webhook_fact = webhook_context.wait_fact() if webhook_context is not None else None
+    if totp_identifier or webhook_fact is None:
+        sources_checked = otp_service.otp_sources_checked(
+            totp_identifier, expected_otp_type, email_context, raw_context, webhook_fact=webhook_fact
         )
-    found = ", ".join(observed.value for observed in mismatched)
-    # .get, not [], so a future OTPType cannot turn this error path into a KeyError.
-    suggested = _OTP_VERB_BY_TYPE.get(mismatched[0], "the matching verb")
-    attempted = _OTP_VERB_BY_TYPE.get(expected_otp_type, "this verb")
-    return CodeBlockOTPError(
-        f"Waited {budget_seconds}s for an OTP of type {expected_otp_type.value}, "
-        f"but this mailbox delivered {found}. This sign-in uses the other flow: "
-        f"author {suggested} instead of {attempted}."
-    )
+    else:
+        sources_checked = f"Sources checked: {webhook_fact}."
+    # Sources first: every downstream cap slices a prefix, and the shortest (120 chars in
+    # copilot turn compaction) starts after a ~45-char platform frame.
+    return CodeBlockOTPError(f"{sources_checked} OTP was not received within {budget_seconds} seconds.")
 
 
 async def _poll_code_block_otp(
@@ -6722,6 +6754,7 @@ async def _poll_code_block_otp(
     subject: str,
     expected_otp_type: OTPType,
     task_url: str | None = None,
+    totp_verification_url: str | None = None,
 ) -> otp_service.OTPValue:
     if not organization_id:
         raise CodeBlockOTPError("OTP is unavailable: no organization is associated with this code block.")
@@ -6747,6 +6780,7 @@ async def _poll_code_block_otp(
 
     email_context = otp_email.EmailOTPVerificationContext()
     raw_context = otp_service.RawOTPVerificationContext()
+    webhook_context = otp_service.WebhookOTPVerificationContext() if totp_verification_url else None
     try:
         polled = await asyncio.wait_for(
             otp_service.poll_otp_value(
@@ -6755,24 +6789,36 @@ async def _poll_code_block_otp(
                 workflow_run_id=workflow_run_id,
                 workflow_permanent_id=workflow_run.workflow_permanent_id,
                 otp_request_id=workflow_run.otp_request_id,
+                totp_verification_url=totp_verification_url,
                 totp_identifier=totp_identifier,
                 created_after=created_after,
                 expected_otp_type=expected_otp_type,
                 email_context=email_context,
                 raw_context=raw_context,
+                webhook_context=webhook_context,
                 task_url=task_url,
+                leave_wrong_kind_webhook_value_unclaimed=True,
             ),
             timeout=budget_seconds,
         )
-    except asyncio.TimeoutError:
-        raise _otp_wait_failure(totp_identifier, expected_otp_type, email_context, raw_context, budget_seconds)
-    except (NoTOTPVerificationCodeFound, FailedToGetTOTPVerificationCode):
-        raise CodeBlockOTPError(f"OTP could not be retrieved for {subject}.")
+    except (asyncio.TimeoutError, NoTOTPVerificationCodeFound, FailedToGetTOTPVerificationCode):
+        raise _otp_wait_failure(
+            totp_identifier, expected_otp_type, email_context, raw_context, budget_seconds, webhook_context
+        )
 
     if polled is None:
+        if totp_verification_url:
+            raise CodeBlockOTPError(
+                f"OTP could not be retrieved for {subject}: this organization has no webhook signing key, "
+                "so the 2FA verification webhook was not called."
+            )
         raise CodeBlockOTPError(f"OTP could not be retrieved for {subject}.")
 
     _register_code_block_secret(workflow_run_context, polled.value)
+    # Only the webhook can answer with the other kind: every stored and inbox lookup filters by type.
+    if totp_verification_url and polled.get_otp_type() is not expected_otp_type:
+        mismatch = _otp_mismatch_clause(expected_otp_type, [(_WEBHOOK_SOURCE, {polled.get_otp_type()})])
+        raise CodeBlockOTPError(f"Expected an OTP of type {expected_otp_type.value}, {mismatch}")
     return polled
 
 
@@ -6789,6 +6835,7 @@ async def _resolve_code_block_otp(
     workflow_run_id: str | None,
     *,
     budget_seconds: int,
+    totp_verification_url: str | None = None,
 ) -> str:
     """Resolve a fresh OTP at call time for one credential: re-mint its TOTP (the staleness
     fix) or poll its email/SMS/magic-link, registering the value as a secret before return.
@@ -6806,20 +6853,22 @@ async def _resolve_code_block_otp(
         return otp_value.value
 
     totp_identifier = workflow_run_context.get_credential_totp_identifier(credential_parameter_key)
-    if not totp_identifier:
+    if not totp_identifier and not totp_verification_url:
         raise CodeBlockOTPError(
             "No OTP source is configured for this credential. "
-            "Add a TOTP secret or an email/SMS identifier to the credential."
+            "Add a TOTP secret or an email/SMS identifier to the credential, or set this block's "
+            "2FA Verification URL."
         )
 
     polled = await _poll_code_block_otp(
-        totp_identifier,
+        totp_identifier or "",
         organization_id,
         workflow_run_id,
         workflow_run_context,
         budget_seconds=budget_seconds,
         subject="this credential",
         expected_otp_type=OTPType.TOTP,
+        totp_verification_url=totp_verification_url,
     )
     return polled.value
 
@@ -6831,6 +6880,7 @@ async def _resolve_code_block_magic_link(
     *,
     budget_seconds: int,
     task_url: str | None = None,
+    totp_verification_url: str | None = None,
 ) -> str:
     """Resolve a fresh sign-in link for one credential, for the caller to navigate to.
 
@@ -6842,15 +6892,15 @@ async def _resolve_code_block_magic_link(
     workflow_run_context = _code_block_workflow_run_context(workflow_run_id)
 
     totp_identifier = workflow_run_context.get_credential_totp_identifier(credential_parameter_key)
-    if not totp_identifier:
+    if not totp_identifier and not totp_verification_url:
         raise CodeBlockOTPError(
             "No email or SMS identifier is configured for this credential, so no sign-in link can be "
-            "received. Add an email/SMS identifier to the credential; an authenticator secret cannot "
-            "produce a sign-in link."
+            "received. Add an email/SMS identifier to the credential, or set this block's 2FA Verification "
+            "URL; an authenticator secret cannot produce a sign-in link."
         )
 
     polled = await _poll_code_block_otp(
-        totp_identifier,
+        totp_identifier or "",
         organization_id,
         workflow_run_id,
         workflow_run_context,
@@ -6858,6 +6908,7 @@ async def _resolve_code_block_magic_link(
         subject="this credential",
         expected_otp_type=OTPType.MAGIC_LINK,
         task_url=task_url,
+        totp_verification_url=totp_verification_url,
     )
     return polled.value
 
@@ -6868,6 +6919,7 @@ async def _resolve_code_block_otp_for_identifier(
     workflow_run_id: str | None,
     *,
     budget_seconds: int,
+    totp_verification_url: str | None = None,
 ) -> OTPResult:
     """Resolve a fresh OTP for a bare email/SMS identifier, with no credential in play."""
     if not workflow_run_id:
@@ -6882,6 +6934,7 @@ async def _resolve_code_block_otp_for_identifier(
         budget_seconds=budget_seconds,
         subject="this address",
         expected_otp_type=OTPType.TOTP,
+        totp_verification_url=totp_verification_url,
     )
     return OTPResult(polled.value, polled.get_otp_type())
 
@@ -6890,9 +6943,11 @@ def _bind_code_block_otp(
     credential_parameter_key: str,
     organization_id: str | None,
     workflow_run_id: str | None,
+    *,
+    totp_verification_url: str | None = None,
 ) -> Callable[[], Awaitable[str]]:
     """Build the awaitable ``otp`` method bound onto a code block's Credential, closing over
-    only opaque ids so the seed stays unreachable from the method's cells."""
+    only opaque ids and the block's webhook URL so the seed stays unreachable from the method's cells."""
 
     async def otp() -> str:
         return await _resolve_code_block_otp(
@@ -6900,6 +6955,7 @@ def _bind_code_block_otp(
             organization_id,
             workflow_run_id,
             budget_seconds=settings.CODE_BLOCK_OTP_POLL_TIMEOUT_SECONDS,
+            totp_verification_url=totp_verification_url,
         )
 
     return otp
@@ -6910,6 +6966,8 @@ def _bind_code_block_magic_link(
     organization_id: str | None,
     workflow_run_id: str | None,
     expected_page: Page | RecordingPage | None = None,
+    *,
+    totp_verification_url: str | None = None,
 ) -> Callable[[Page | RecordingPage], Awaitable[None]]:
     """Build the awaitable ``magic_link`` method bound onto a code block's Credential.
 
@@ -6935,6 +6993,7 @@ def _bind_code_block_magic_link(
             workflow_run_id,
             budget_seconds=settings.CODE_BLOCK_OTP_POLL_TIMEOUT_SECONDS,
             task_url=page.url,
+            totp_verification_url=totp_verification_url,
         )
         await navigate_with_retry(
             navigate=lambda strategy: page.goto(link, timeout=settings.BROWSER_LOADING_TIMEOUT_MS, wait_until=strategy),
@@ -6954,6 +7013,7 @@ async def _code_block_otp_builtin(
     *,
     organization_id: str | None = None,
     workflow_run_id: str | None = None,
+    totp_verification_url: str | None = None,
 ) -> str:
     """Top-level ``await otp(...)`` sugar. Given a credential it forwards to that credential's
     bound otp(), which returns a bare code string; given a bare email/SMS address it resolves
@@ -6964,6 +7024,7 @@ async def _code_block_otp_builtin(
             organization_id,
             workflow_run_id,
             budget_seconds=settings.CODE_BLOCK_OTP_POLL_TIMEOUT_SECONDS,
+            totp_verification_url=totp_verification_url,
         )
     bound = getattr(credential, "otp", None)
     if not callable(bound):
@@ -7964,12 +8025,15 @@ class CodeBlock(Block):
     user_owned_goal: bool | None = None
     goal_needs_regeneration: bool | None = None
     code_edited_by_hand: bool | None = None
+    totp_verification_url: str | None = None
 
     BLOCKED_ATTRS: ClassVar[frozenset[str]] = CODE_BLOCK_BLOCKED_ATTRS
 
     execute_safe = _execute_parameter_observing_block_safe
 
-    TEMPLATABLE_FIELDS: ClassVar[frozenset[str]] = frozenset({"code", "error_code_mapping", "prompt", "data_schema"})
+    TEMPLATABLE_FIELDS: ClassVar[frozenset[str]] = frozenset(
+        {"code", "error_code_mapping", "prompt", "data_schema", "totp_verification_url"}
+    )
 
     _REFERENCED_FALLBACK_VALUE_MAX_CHARS: ClassVar[int] = 20_000
     _REFERENCED_FALLBACK_TOTAL_MAX_CHARS: ClassVar[int] = 40_000
@@ -8115,11 +8179,18 @@ class CodeBlock(Block):
         safe_vars["solve_captcha"] = _bind_code_block_solve_captcha(
             organization_id, workflow_run_id, browser_session_id
         )
-        safe_vars["otp"] = partial(
-            _code_block_otp_builtin,
-            organization_id=organization_id,
-            workflow_run_id=workflow_run_id,
-        )
+        totp_verification_url = self.totp_verification_url
+
+        # A closure, not a partial: a partial's .keywords is readable from block code and would expose the URL.
+        async def otp(credential: object) -> str:
+            return await _code_block_otp_builtin(
+                credential,
+                organization_id=organization_id,
+                workflow_run_id=workflow_run_id,
+                totp_verification_url=totp_verification_url,
+            )
+
+        safe_vars["otp"] = otp
         safe_vars["click_and_claim_download"] = _bind_code_block_download_claim(
             organization_id=organization_id,
             workflow_run_id=workflow_run_id,
@@ -8184,7 +8255,11 @@ class CodeBlock(Block):
                     # can define a class carrying any capability a structural check looks for, and
                     # would then receive the sign-in link through its own goto().
                     value.magic_link = _bind_code_block_magic_link(
-                        key, organization_id, workflow_run_id, expected_page=page
+                        key,
+                        organization_id,
+                        workflow_run_id,
+                        expected_page=page,
+                        totp_verification_url=self.totp_verification_url,
                     )
                 if not is_safe_var:
                     safe_vars[key] = value
@@ -8323,6 +8398,13 @@ async def wrapper({default_args}):
             self.prompt = self.render_templatable_field("prompt", self.prompt, workflow_run_context)
         if isinstance(self.data_schema, str):
             self.data_schema = self.render_templatable_field("data_schema", self.data_schema, workflow_run_context)
+        if self.totp_verification_url:
+            self.totp_verification_url = self.render_templatable_field(
+                "totp_verification_url", self.totp_verification_url, workflow_run_context
+            )
+            self.totp_verification_url = prepend_scheme_and_validate_url(
+                self.totp_verification_url, field_name="totp_verification_url"
+            )
 
         # Match BaseTaskBlock: inherit first, let block entries override, then render both
         # keys and descriptions through the workflow context. Rendered entries are untrusted
@@ -10920,20 +11002,45 @@ async def wrapper({default_args}):
             organization_id or workflow_run_context.organization_id, resolved_download_id
         )
         download_dir_before = local_download_dir_file_identities(resolved_download_id)
-        browser_state = await self.get_or_create_browser_state(
-            workflow_run_id=workflow_run_id,
-            organization_id=organization_id,
-            browser_session_id=browser_session_id,
-            download_run_id_override=resolved_download_id,
-        )
+        browser_failure = (CODE_BLOCK_BROWSER_NOT_ACQUIRED_FAILURE_REASON, CODE_BLOCK_BROWSER_NOT_ACQUIRED_ERROR_CODE)
+        try:
+            browser_state = await self.get_or_create_browser_state(
+                workflow_run_id=workflow_run_id,
+                organization_id=organization_id,
+                browser_session_id=browser_session_id,
+                download_run_id_override=resolved_download_id,
+            )
+        except (MissingBrowserState, MissingBrowserStatePage):
+            raise
+        except Exception as exc:
+            # Returned, not raised: execute() would rewrite the raise into a machinery failure that reads as the
+            # code's own. The exception text can carry attach credentials, so only its class and frames are logged.
+            summary = _summarize_machinery_exception(exc)
+            LOG.error(
+                "Code block could not obtain a browser",
+                workflow_run_id=workflow_run_id,
+                workflow_run_block_id=workflow_run_block_id,
+                block_label=self.label,
+                exception_class=summary.operator_class,
+                stack=summary.stack,
+            )
+            await self._invalidate_stale_output_on_failure(workflow_run_id, None, include_missing_value_guard=True)
+            browser_state = None
+            if isinstance(exc, CredentialUseRefused):
+                browser_failure = (
+                    CODE_BLOCK_BROWSER_ACCESS_REFUSED_FAILURE_REASON,
+                    CODE_BLOCK_BROWSER_ACCESS_REFUSED_ERROR_CODE,
+                )
         if not browser_state:
+            failure_reason, error_code = browser_failure
             return await self.build_block_result(
                 success=False,
-                failure_reason="No browser found to run the code block",
+                failure_reason=failure_reason,
                 output_parameter_value=None,
                 status=BlockStatus.failed,
                 workflow_run_block_id=workflow_run_block_id,
                 organization_id=organization_id,
+                error_codes=[error_code],
             )
 
         page = await browser_state.get_working_page()
@@ -11075,9 +11182,17 @@ async def wrapper({default_args}):
                         parameter_values[credential_field] = real_secret_value
                         real_secret_values[credential_field] = real_secret_value
                     credential_namespace = Credential(**real_secret_values)
-                    credential_namespace.otp = _bind_code_block_otp(parameter.key, organization_id, workflow_run_id)
+                    credential_namespace.otp = _bind_code_block_otp(
+                        parameter.key,
+                        organization_id,
+                        workflow_run_id,
+                        totp_verification_url=self.totp_verification_url,
+                    )
                     credential_namespace.magic_link = _bind_code_block_magic_link(
-                        parameter.key, organization_id, workflow_run_id
+                        parameter.key,
+                        organization_id,
+                        workflow_run_id,
+                        totp_verification_url=self.totp_verification_url,
                     )
                     parameter_values[parameter.key] = credential_namespace
                     armed = credential_release_guard.arm_login(

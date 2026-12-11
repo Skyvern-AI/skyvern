@@ -3995,11 +3995,15 @@ async def run_code(
     parameters: list[str] | None = None,
 ) -> dict[str, Any]:
     block_validation_output = await _validate_and_get_output_parameter(label, parameters)
+    definition = _find_block_definition(
+        block_validation_output.workflow.workflow_definition.blocks, block_validation_output.label
+    )
     code_block = CodeBlock(
         code=code,
         label=block_validation_output.label,
         parameters=block_validation_output.input_parameters,
         output_parameter=block_validation_output.output_parameter,
+        totp_verification_url=definition.totp_verification_url if isinstance(definition, CodeBlock) else None,
     )
     block_result = await code_block.execute_safe(
         workflow_run_id=block_validation_output.workflow_run_id,

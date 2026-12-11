@@ -371,24 +371,38 @@ def _patch_totp_url_response(
 
 @pytest.mark.usefixtures("public_dns")
 class TestGetOtpValueFromUrl:
+    @pytest.mark.parametrize(
+        ("verification_code", "expected"),
+        [
+            ("123456", OTPValue(value="123456", type="totp")),
+            (246813, None),
+            ([2, 4, 6, 8, 1, 3], None),
+        ],
+        ids=["string", "number", "list"],
+    )
     @pytest.mark.asyncio
-    async def test_returns_totp_from_valid_json_verification_code(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test_returns_totp_from_valid_json_verification_code(
+        self, monkeypatch: pytest.MonkeyPatch, verification_code: object, expected: OTPValue | None
+    ) -> None:
         _patch_totp_url_response(
             monkeypatch,
             status_code=200,
             headers={"Content-Type": "application/json"},
-            response_body={"verification_code": "123456"},
+            response_body={"verification_code": verification_code},
             is_json_response=True,
         )
 
+        context = otp_service.WebhookOTPVerificationContext()
         result = await _get_otp_value_from_url(
             organization_id="o_test",
             url="https://example.com/totp",
             api_key="api-key",
             task_id="tsk_test",
+            context=context,
         )
 
-        assert result == OTPValue(value="123456", type="totp")
+        assert result == expected
+        assert context.never_conformed() is (expected is None)
 
     @pytest.mark.asyncio
     async def test_text_plain_200_raises_actionable_error(self, monkeypatch: pytest.MonkeyPatch) -> None:

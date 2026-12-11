@@ -610,6 +610,7 @@ def block_yaml_to_block(
             user_owned_goal=block_yaml.user_owned_goal,
             goal_needs_regeneration=block_yaml.goal_needs_regeneration,
             code_edited_by_hand=block_yaml.code_edited_by_hand,
+            totp_verification_url=block_yaml.totp_verification_url,
         )
     elif block_yaml.block_type == BlockType.TEXT_PROMPT:
         return TextPromptBlock(

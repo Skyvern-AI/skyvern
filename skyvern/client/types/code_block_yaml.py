@@ -32,6 +32,11 @@ class CodeBlockYaml(UniversalBaseModel):
     JSON schema of the object this block's return produces; keys match the return keys; null when the block returns nothing
     """
 
+    totp_verification_url: typing.Optional[str] = pydantic.Field(default=None)
+    """
+    2FA Verification URL: a webhook the worker asks, ahead of email/SMS sources, when otp() or credential.otp() waits for a code and when credential.magic_link(page) waits for a sign-in link, which it opens in the page. A poll whose webhook request errors skips the email/SMS sources. One URL serves every such call in the block; the helpers take no URL argument
+    """
+
     if IS_PYDANTIC_V2:
         model_config: typing.ClassVar[pydantic.ConfigDict] = pydantic.ConfigDict(extra="allow", frozen=True)  # type: ignore # Pydantic v2
     else:

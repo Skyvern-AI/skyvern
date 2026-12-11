@@ -212,7 +212,7 @@ describe("ReviewGateCard — Test end-to-end recourse", () => {
   const TRIGGER_EMAIL = "gmail_trigger_email_unavailable";
   const ACCOUNT = "copilot_test_run_unsupported";
 
-  it.each(["already_closed", "browser_start_capacity"])(
+  it.each(["already_closed", "browser_start_capacity", "browser_not_obtained"])(
     "offers a fresh-session retry in the card body after %s",
     (cause) => {
       render(
