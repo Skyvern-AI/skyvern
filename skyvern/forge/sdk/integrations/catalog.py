@@ -1504,7 +1504,9 @@ async def integration_entries_for_org(
     except Exception:  # noqa: BLE001 - availability failures leave Gmail dark.
         gmail_available = False
     try:
-        gmail_native_organize_available = (await app.AGENT_FUNCTION.google_gmail_organize_available()) is True
+        gmail_native_organize_available = (
+            await app.AGENT_FUNCTION.google_gmail_organize_available(organization_id)
+        ) is True
     except Exception:  # noqa: BLE001 - unavailable permissions must not break the catalog.
         gmail_native_organize_available = False
     try:

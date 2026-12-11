@@ -19,7 +19,7 @@ import re
 from collections.abc import Iterable, Iterator
 
 from skyvern.constants import PROXY_TRANSPORT_NAV_ERRORS, SKIP_INNER_NAV_RETRY_ERRORS
-from skyvern.exceptions import NO_ADDRESS_RECORD_NAV_ERROR_CODE
+from skyvern.exceptions import CODE_BLOCK_BROWSER_STAGE_ERROR_CODES, NO_ADDRESS_RECORD_NAV_ERROR_CODE
 
 _DRIVER_NAV_ERROR_CODE = re.compile(r"net::ERR_[A-Z0-9_]+")
 
@@ -81,8 +81,9 @@ def _declared_error_code(source: dict[str, object]) -> str | None:
     return declared if isinstance(declared, str) and declared else None
 
 
-def driver_nav_code_positions(result: object) -> list[tuple[int, int, str]]:
-    """``(holder, index, code)`` for each driver navigation code in a run result's ``error_codes``.
+def machine_code_positions(result: object) -> list[tuple[int, int, str]]:
+    """``(holder, index, code)`` for each driver navigation code, and each of Skyvern's own Code block
+    browser-stage codes, in a run result's ``error_codes``.
 
     Holder 0 is the run, then each block in order. A caller that has to scrub the result snapshots
     these first: a registered value occurring inside a code ("net") would otherwise corrupt the verdict.
@@ -98,11 +99,13 @@ def driver_nav_code_positions(result: object) -> list[tuple[int, int, str]]:
         for holder_index, holder in enumerate(holders)
         if isinstance(holder, dict) and isinstance(holder.get("error_codes"), list)
         for code_index, code in enumerate(holder["error_codes"])
-        if isinstance(code, str) and _DRIVER_NAV_ERROR_CODE.fullmatch(code) and code != _declared_error_code(holder)
+        if isinstance(code, str)
+        and (_DRIVER_NAV_ERROR_CODE.fullmatch(code) or code in CODE_BLOCK_BROWSER_STAGE_ERROR_CODES)
+        and code != _declared_error_code(holder)
     ]
 
 
-def restore_driver_nav_codes(result: object, positions: list[tuple[int, int, str]]) -> None:
+def restore_machine_codes(result: object, positions: list[tuple[int, int, str]]) -> None:
     data = result.get("data") if isinstance(result, dict) else None
     if not isinstance(data, dict):
         return

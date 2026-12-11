@@ -12,6 +12,7 @@ from skyvern.forge.sdk.ember.build_test_outcome import (
     BuildTestPacketPageState,
     append_omission_notice,
     newest_failed_block,
+    undeclared_browser_stage_codes,
 )
 from skyvern.forge.sdk.ember.build_test_outside_cancel import outside_cancel_from_result
 from skyvern.forge.sdk.ember.challenge_evidence import (
@@ -655,6 +656,9 @@ def record_pending_runtime_authoring_repair_context(
         return
     blocks = data.get("blocks")
     block = newest_failed_block([row for row in blocks if isinstance(row, dict)] if isinstance(blocks, list) else [])
+    if block is not None and undeclared_browser_stage_codes(block):
+        clear_runtime_authoring_repair_context(ember_ctx)
+        return
     failure_reason = ""
     block_label = _bounded_runtime_text(data.get("frontier_start_label"), 80)
     failed_block_status = _bounded_runtime_text(data.get("overall_status"), 40)

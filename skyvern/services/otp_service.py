@@ -130,10 +130,14 @@ def otp_sources_checked(
     raw_context: RawOTPVerificationContext,
     *,
     webhook_checked: bool = False,
+    webhook_fact: str | None = None,
 ) -> str:
     """Counts only: addresses, credential ids, identifiers and codes must never reach this text."""
     # Leading facts come first because every downstream cap slices a prefix.
-    lead_facts = ["verification webhook returned no code"] if webhook_checked else []
+    if webhook_fact:
+        lead_facts = [webhook_fact]
+    else:
+        lead_facts = ["verification webhook returned no code"] if webhook_checked else []
     if email_context.gmail_restriction_reason:
         lead_facts.insert(0, email_context.gmail_restriction_reason)
     inbox_facts: list[str] = []
@@ -265,6 +269,22 @@ class WebhookOTPVerificationContext:
     responses: int = 0
     contract_satisfied: bool = False
     statuses: Counter[int] = field(default_factory=Counter)
+    requests_started: int = 0
+    unreachable_requests: int = 0
+    refused_requests: int = 0
+    refusal_detail: str | None = None
+    # Kinds the webhook answered that the caller did not ask for.
+    observed_otp_types: set[OTPType] = field(default_factory=set)
+
+    def record_request_failure(self, error: Exception) -> None:
+        if isinstance(error, TOTPWebhookRedirectRefused):
+            self.refused_requests += 1
+            self.refusal_detail = str(error)
+        elif isinstance(error, BlockedHost) and not isinstance(error, UnresolvableHost):
+            self.refused_requests += 1
+            self.refusal_detail = BLOCKED_HOST_ALLOWLIST_HINT
+        else:
+            self.unreachable_requests += 1
 
     def record(self, status_code: int, *, contract_satisfied: bool) -> None:
         self.responses += 1
@@ -280,6 +300,30 @@ class WebhookOTPVerificationContext:
             f"{status}x{count}" for status, count in sorted(self.statuses.items(), key=lambda kv: (-kv[1], kv[0]))
         )
         return f"webhook_responses={self.responses} http_status={breakdown}"
+
+    def wait_fact(self) -> str:
+        """What the webhook did during a wait that ended without a code; counts and fixed text only."""
+        facts: list[str] = []
+        if self.never_conformed():
+            facts.append(f"2FA verification webhook never returned the documented response ({self.summary()})")
+        elif self.responses:
+            facts.append(
+                f"2FA verification webhook answered {self.responses} time{'s' if self.responses != 1 else ''} "
+                "without a usable code"
+            )
+        if self.refused_requests:
+            facts.append(
+                f"{self.refused_requests} request{'s' if self.refused_requests != 1 else ''} to the 2FA "
+                f"verification webhook blocked ({(self.refusal_detail or '').rstrip('.')})"
+            )
+        if self.unreachable_requests:
+            facts.append(
+                f"2FA verification webhook could not be reached ({self.unreachable_requests} failed "
+                f"request{'s' if self.unreachable_requests != 1 else ''})"
+            )
+        if self.requests_started > self.responses + self.refused_requests + self.unreachable_requests:
+            facts.append("a request to the 2FA verification webhook was still pending when the wait ended")
+        return "; ".join(facts) or "2FA verification webhook was not called before the wait ended"
 
 
 _MFA_PARAMETER_KEY_HINTS = ("mfa", "otp", "verification")
@@ -1247,6 +1291,7 @@ async def poll_otp_value(
     multi_field_expected_digits: int | None = None,
     *,
     surface_magic_link: MagicLinkSurfacing | None = None,
+    leave_wrong_kind_webhook_value_unclaimed: bool = False,
 ) -> OTPValue | None:
     """Poll until an OTP of ``expected_otp_type`` arrives or the wall-clock budget expires.
 
@@ -1379,7 +1424,18 @@ async def poll_otp_value(
                     context=webhook_otp_context,
                     expected_otp_type=expected_otp_type,
                 )
-                if otp_request_id is not None and otp_value is not None:
+                wrong_kind = (
+                    otp_value is not None
+                    and expected_otp_type is not None
+                    and otp_value.get_otp_type() != expected_otp_type
+                )
+                if otp_value is not None and wrong_kind:
+                    webhook_otp_context.observed_otp_types.add(otp_value.get_otp_type())
+                if (
+                    otp_request_id is not None
+                    and otp_value is not None
+                    and not (wrong_kind and leave_wrong_kind_webhook_value_unclaimed)
+                ):
                     # A strict webhook response is not consumable until this exact
                     # original owner wins the durable insert-and-claim race. Filter a
                     # code the caller already rejected before recording the response,
@@ -1523,6 +1579,8 @@ async def _get_otp_value_from_url(
         payload=request_data,
         api_key=api_key,
     )
+    if context is not None:
+        context.requests_started += 1
     try:
         status_code, response_headers, response_body, is_json_response = await _post_totp_verification_url(
             url=url,
@@ -1535,6 +1593,8 @@ async def _get_otp_value_from_url(
             "Failed to get otp value from url",
             exception_type=type(e).__name__,
         )
+        if context is not None:
+            context.record_request_failure(e)
         raise FailedToGetTOTPVerificationCode(
             task_id=task_id,
             workflow_run_id=workflow_run_id,
@@ -1545,7 +1605,10 @@ async def _get_otp_value_from_url(
     if context is not None:
         context.record(
             status_code,
-            contract_satisfied=status_code == 200 and is_json_response and isinstance(response_body, dict),
+            contract_satisfied=status_code == 200
+            and is_json_response
+            and isinstance(response_body, dict)
+            and isinstance(response_body.get("verification_code"), str | None),
         )
     if status_code != 200:
         LOG.warning(
@@ -1596,11 +1659,14 @@ async def _get_otp_value_from_url(
         return None
 
     content = response_body.get("verification_code", None)
-    if not content:
+    # A non-string would fail OTPValue validation, and that error text carries the value. A JSON number is
+    # not read as its digits: it cannot carry a code's leading zeros.
+    if not content or not isinstance(content, str):
         LOG.warning(
             "No verification_code found in TOTP webhook response",
             http_status=status_code,
             content_type=content_type,
+            verification_code_type=type(content).__name__,
             response_keys=list(response_body.keys()),
             expected_response_shape=TOTP_WEBHOOK_EXPECTED_RESPONSE_SHAPE,
         )
@@ -1622,6 +1688,8 @@ async def _get_otp_value_from_url(
         if otp_value is not None and expected_otp_type is not None and otp_value.get_otp_type() != expected_otp_type:
             # The enforcement is only a prompt instruction, so a parse can still answer with the
             # other kind of OTP. The expected one may still arrive within the polling budget.
+            if context is not None:
+                context.observed_otp_types.add(otp_value.get_otp_type())
             LOG.warning(
                 "TOTP webhook returned an OTP of another type; continuing to poll",
                 expected_otp_type=expected_otp_type.value,
@@ -1632,6 +1700,8 @@ async def _get_otp_value_from_url(
             return None
 
     if not otp_value:
+        if context is not None and expected_otp_type is OTPType.TOTP and looks_like_magic_link(content):
+            context.observed_otp_types.add(OTPType.MAGIC_LINK)
         LOG.warning(
             "Failed to parse otp login from the totp url",
             content_length=len(content) if isinstance(content, str) else None,

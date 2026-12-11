@@ -177,10 +177,10 @@ from skyvern.forge.sdk.ember.heal_content_sanitization import build_heal_episode
 from skyvern.forge.sdk.ember.narration import _TERMINAL_BLOCK_STATUSES, NarratorState, narrator_poll_tick
 from skyvern.forge.sdk.ember.nav_attribution import (
     block_nav_error_codes,
-    driver_nav_code_positions,
     iter_failure_reason_codes,
+    machine_code_positions,
     proxy_owns_nav_codes,
-    restore_driver_nav_codes,
+    restore_machine_codes,
     target_owns_nav_codes,
 )
 from skyvern.forge.sdk.ember.outcome_verification_trace import record_gate_decision
@@ -7754,12 +7754,10 @@ def _skipped_prefix_blocks(
     return skipped
 
 
-def _preserved_driver_nav_codes(ember_ctx: EmberContext, result: dict[str, Any]) -> list[tuple[int, int, str]]:
-    """The driver codes to put back after scrubbing: a code that is itself a registered value stays scrubbed."""
+def _preserved_machine_codes(ember_ctx: EmberContext, result: dict[str, Any]) -> list[tuple[int, int, str]]:
+    """The machine codes to put back after scrubbing: a code that is itself a registered value stays scrubbed."""
     return [
-        position
-        for position in driver_nav_code_positions(result)
-        if not is_registered_scrub_value(ember_ctx, position[2])
+        position for position in machine_code_positions(result) if not is_registered_scrub_value(ember_ctx, position[2])
     ]
 
 
@@ -7768,15 +7766,19 @@ def _commit_run_blocks_record(ember_ctx: EmberContext, result: dict[str, Any]) -
 
     The browser-loss stamp runs here rather than at the shared seam: the commit happens upstream of
     that seam, so a stamp applied there would never reach the committed record."""
-    driver_codes = _preserved_driver_nav_codes(ember_ctx, result)
+    driver_codes = _preserved_machine_codes(ember_ctx, result)
     sanitized = redact_totp_runtime_values(scrub_secrets_from_structure(ember_ctx, result))
     if sanitized is not result:
         result.clear()
         result.update(sanitized)
-    restore_driver_nav_codes(result, driver_codes)
+    restore_machine_codes(result, driver_codes)
     connect_failure_reason = _stamp_run_side_connect_failure(ember_ctx, result)
+    code_block_not_acquired_reason = None if connect_failure_reason else _stamp_code_block_not_acquired(result)
     recorded = _record_run_blocks_result(
-        ember_ctx, result, completion_verification=None, connect_failure_reason=connect_failure_reason
+        ember_ctx,
+        result,
+        completion_verification=None,
+        connect_failure_reason=connect_failure_reason or code_block_not_acquired_reason,
     )
     result[_INTERNAL_RUN_OUTCOME_RECORDED_KEY] = True
     if isinstance(result, _ExecutionResult):
@@ -8189,6 +8191,17 @@ def _stamp_run_side_connect_failure(ember_ctx: EmberContext, result: dict[str, A
         browser_session_id=session_id if isinstance(session_id, str) and session_id else None,
         workflow_run_id=workflow_run_id,
     )
+    data["build_test_connect_failure"] = failure.model_dump(mode="json", exclude_none=True)
+    return build_test_connect_failure_sentence(failure)
+
+
+def _stamp_code_block_not_acquired(result: dict[str, Any]) -> str | None:
+    data = result.get("data")
+    if not isinstance(data, dict) or data.get("build_test_connect_failure") is not None:
+        return None
+    failure = connect_failure_from_run_blocks_result(result)
+    if failure is None:
+        return None
     data["build_test_connect_failure"] = failure.model_dump(mode="json", exclude_none=True)
     return build_test_connect_failure_sentence(failure)
 
@@ -9027,7 +9040,7 @@ def finalize_build_test_result(
         )
     # Both scrubs below reach the model, so the driver codes the run commit restored are restored again:
     # in the result, and in the packet's copy of the failed block's codes.
-    driver_codes = _preserved_driver_nav_codes(ember_ctx, result)
+    driver_codes = _preserved_machine_codes(ember_ctx, result)
     driver_code_values = {code for _, _, code in driver_codes}
     packet_payload = packet.model_dump(mode="json", exclude_none=True)
     packet_failure = packet_payload.get("failure")
@@ -9038,7 +9051,7 @@ def finalize_build_test_result(
     if sanitized is not result:
         result.clear()
         result.update(sanitized)
-    restore_driver_nav_codes(result, driver_codes)
+    restore_machine_codes(result, driver_codes)
     scrubbed_data = result.get("data")
     scrubbed_packet = scrubbed_data.get(BUILD_TEST_PACKET_KEY) if isinstance(scrubbed_data, dict) else None
     scrubbed_failure = scrubbed_packet.get("failure") if isinstance(scrubbed_packet, dict) else None

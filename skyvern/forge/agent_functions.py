@@ -1198,7 +1198,7 @@ class AgentFunction:
     def report_plaintext_totp_write(self) -> None:
         return None
 
-    async def google_gmail_organize_available(self) -> bool:
+    async def google_gmail_organize_available(self, organization_id: str) -> bool:
         return False
 
     async def nango_gmail_catalog_available(self, organization_id: str) -> bool:

@@ -605,6 +605,17 @@ def _browser_state_diagnostic_suffix(
 BROWSER_CONNECTION_LOST_ERROR_CODE = "browser_connection_lost"
 
 
+class CredentialUseRefused(PermissionError):
+    """Credential-use rules refused this run's browser session or profile."""
+
+
+CODE_BLOCK_BROWSER_NOT_ACQUIRED_ERROR_CODE = "code_block_browser_not_acquired"
+CODE_BLOCK_BROWSER_ACCESS_REFUSED_ERROR_CODE = "code_block_browser_access_refused"
+CODE_BLOCK_BROWSER_STAGE_ERROR_CODES = frozenset(
+    {CODE_BLOCK_BROWSER_NOT_ACQUIRED_ERROR_CODE, CODE_BLOCK_BROWSER_ACCESS_REFUSED_ERROR_CODE}
+)
+
+
 class MissingBrowserState(SkyvernException):
     def __init__(
         self,

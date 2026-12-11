@@ -159,7 +159,7 @@ async def google_oauth_authorize(
     """Kick off the Google OAuth 2.0 authorization flow."""
     if (
         request.scope_profile == google_oauth_service.GOOGLE_OAUTH_SCOPE_PROFILE_GMAIL_ORGANIZE
-        and not await app.AGENT_FUNCTION.google_gmail_organize_available()
+        and not await app.AGENT_FUNCTION.google_gmail_organize_available(current_org.organization_id)
     ):
         raise HTTPException(status_code=404, detail="Gmail organization is not available")
     try:
@@ -218,7 +218,7 @@ async def google_oauth_callback(
     if (
         google_oauth_service.GOOGLE_GMAIL_MODIFY_SCOPE in context.scopes_requested
         and google_oauth_service.GOOGLE_GMAIL_MODIFY_SCOPE not in context.scopes_granted
-        and not await app.AGENT_FUNCTION.google_gmail_organize_available()
+        and not await app.AGENT_FUNCTION.google_gmail_organize_available(current_org.organization_id)
     ):
         raise HTTPException(status_code=404, detail="Gmail organization is not available")
     if not context.consent_code_verifier:
@@ -605,7 +605,8 @@ async def list_google_oauth_credentials(
             credential.can_share = True
     return GoogleOAuthCredentialListResponse(
         credentials=credentials,
-        gmail_organize_available=(await app.AGENT_FUNCTION.google_gmail_organize_available()) is True,
+        gmail_organize_available=(await app.AGENT_FUNCTION.google_gmail_organize_available(current_org.organization_id))
+        is True,
         action_fit={credential.id: action_fits("google", credential.scopes_granted) for credential in credentials},
         connected_by_you={
             credential.id: current_user_id is not None and credential.initiating_user_id == current_user_id

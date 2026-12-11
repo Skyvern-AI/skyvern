@@ -17,6 +17,7 @@ from skyvern.forge.sdk.workflow.models.block import (
     BlockSubclasses,
     BlockTypeVar,
     HttpRequestBlock,
+    LoginBlock,
     get_all_blocks,
     template_roots,
 )
@@ -45,6 +46,10 @@ REUSE_ADMISSION_OFF_DISABLED = "off:disabled"
 def is_reuse_admission_off(reuse_bound_key: str | None) -> bool:
     """Return whether the resolved admission tuple explicitly disables browser reuse."""
     return reuse_bound_key is not None and reuse_bound_key.startswith(REUSE_ADMISSION_OFF_PREFIX)
+
+
+class EmptyReuseKeyError(ValueError):
+    """The workflow's browser profile key or sequential key rendered empty for this run."""
 
 
 def _build_reuse_identity(namespace: str, raw_identity: str) -> str:
@@ -93,6 +98,15 @@ def _declared_parameters(block: BlockTypeVar) -> list[PARAMETER_TYPE]:
 def _referenced_parameter_keys(block: BlockTypeVar) -> set[str]:
     declared = {parameter.key for parameter in _declared_parameters(block)}
     return declared | template_roots(block.model_dump(include=set(block.templatable_fields())))
+
+
+def _login_block_parameter_keys(workflow: Workflow) -> set[str]:
+    return {
+        key
+        for block in get_all_blocks(workflow.workflow_definition.blocks)
+        if isinstance(block, LoginBlock)
+        for key in _referenced_parameter_keys(block)
+    }
 
 
 def run_account_parameters(workflow: Workflow) -> list[PARAMETER_TYPE]:
@@ -261,8 +275,18 @@ def resolve_credential_profile_segment(
     parameter_values: Mapping[str, Any],
     selections: Mapping[str, str],
 ) -> str | None:
-    """Segment folded into the managed profile key: pool selections raw and in definition order, then each non-pool
-    account that differs from the no-input resolution. Raises ValueError like resolve_run_account_bindings."""
+    """Segment folded into the managed profile key; raises ValueError like resolve_run_account_bindings."""
+    pooled_parts, account_parts = resolve_credential_profile_parts(workflow, parameter_values, selections)
+    return ",".join([*pooled_parts, *account_parts]) or None
+
+
+def resolve_credential_profile_parts(
+    workflow: Workflow,
+    parameter_values: Mapping[str, Any],
+    selections: Mapping[str, str],
+) -> tuple[list[str], list[str]]:
+    """(pool selections raw, in definition order; each non-pool account that differs from the no-input resolution).
+    Raises ValueError like resolve_run_account_bindings."""
     runtime_only_keys = _runtime_only_parameter_keys(workflow)
     defaults = {
         parameter.key: parameter.default_value
@@ -290,7 +314,7 @@ def resolve_credential_profile_segment(
         f"{quote(binding.parameter_key, safe='')}={binding.namespace}:{_identity_token(binding)}"
         for binding in account_bindings
     ]
-    return ",".join([*pooled_parts, *account_parts]) or None
+    return pooled_parts, account_parts
 
 
 def render_sequential_key(
@@ -326,7 +350,7 @@ def _configured_reuse_key(
             {**persisted_selections, **parameters},
         )
         if not rendered_profile_key:
-            raise ValueError("Browser profile key rendered to an empty reuse identity")
+            raise EmptyReuseKeyError("Browser profile key rendered to an empty reuse identity")
         return "profile", rendered_profile_key, sorted(set(parameters) & set(persisted_selections))
     if workflow.sequential_key:
         rendered_sequential_key, _, colliding = render_sequential_key(
@@ -335,7 +359,7 @@ def _configured_reuse_key(
             dict(persisted_selections),
         )
         if not rendered_sequential_key:
-            raise ValueError("Sequential key rendered to an empty reuse identity")
+            raise EmptyReuseKeyError("Sequential key rendered to an empty reuse identity")
         return "seq", rendered_sequential_key, colliding
     return None
 
@@ -348,8 +372,8 @@ def resolve_reuse_bound_key(
     """The run's browser-reuse identity: its accounts whatever block uses them, joined with the rendered browser
     profile key or sequential key when one is set, else that key alone, else ``wf:<wpid>``."""
     bindings = sorted(resolve_run_account_bindings(workflow, parameters, persisted_selections))
-    configured = _configured_reuse_key(workflow, parameters, persisted_selections)
     if not bindings:
+        configured = _configured_reuse_key(workflow, parameters, persisted_selections)
         if configured is None:
             return (
                 _build_reuse_identity("wf", workflow.workflow_permanent_id),
@@ -358,6 +382,13 @@ def resolve_reuse_bound_key(
         namespace, rendered, colliding = configured
         return _build_reuse_identity(namespace, rendered), colliding
 
+    try:
+        configured = _configured_reuse_key(workflow, parameters, persisted_selections)
+    except EmptyReuseKeyError:
+        # A Login block's account decided the browser before any key did; another account must not merge runs.
+        if not _login_block_parameter_keys(workflow) & {binding.parameter_key for binding in bindings}:
+            raise
+        configured = None
     if configured is None or (len(bindings) == 1 and configured[1] == bindings[0].identity):
         if len(bindings) == 1:
             return _build_reuse_identity(bindings[0].namespace, _identity_token(bindings[0])), []
