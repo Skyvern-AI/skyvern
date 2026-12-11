@@ -2965,7 +2965,11 @@ function FlowRenderer({
                   {!hideBackground && (
                     <Background
                       variant={BackgroundVariant.Dots}
-                      bgColor="hsl(var(--background))"
+                      bgColor={
+                        embedded
+                          ? "hsl(var(--slate-elevation-1))"
+                          : "hsl(var(--background))"
+                      }
                     />
                   )}
                   {!readOnly && (

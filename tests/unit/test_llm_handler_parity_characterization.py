@@ -50,7 +50,7 @@ from skyvern.forge.sdk.ember.cost_telemetry import ember_cost_scope
 from skyvern.forge.sdk.models import Step, StepStatus
 from skyvern.forge.sdk.workflow.context_manager import WorkflowContextManager
 from skyvern.schemas.llm import LLMConfig, LLMRouterConfig, LLMRouterModelConfig
-from tests.unit.helpers import FakeLLMResponse
+from tests.unit.helpers import FakeLLMResponse, RouterWithCooldownCache
 
 ROUTER_LLM_KEY = "PARITY_TEST_ROUTER"
 LLM_COST = 0.01
@@ -406,7 +406,7 @@ async def _run_router(
         temperature=None,
     )
 
-    class FakeRouter:
+    class FakeRouter(RouterWithCooldownCache):
         # model_list attribute satisfies the RouterWithModelList protocol used by
         # the vertex-cache primary path.
         def __init__(self, **kwargs: Any) -> None:

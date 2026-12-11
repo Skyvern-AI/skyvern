@@ -259,7 +259,8 @@ export function StudioPane({
       style={{ order, minWidth: minWidth ?? STUDIO_PANE_MIN_WIDTH[id], flex }}
       className={cn(
         "relative min-h-0 flex-col overflow-hidden bg-slate-elevation1",
-        !chromeless && "rounded-lg border-2 border-border",
+        !chromeless &&
+          "rounded-lg border border-border dark:border-transparent",
         expanded && "absolute inset-3 z-30",
         transitionFromBounds !== null &&
           "pointer-events-none z-30 will-change-transform",
@@ -315,7 +316,7 @@ export function StudioPane({
           reorder.onMove(event.key === "ArrowLeft" ? -1 : 1);
         }}
         className={cn(
-          "flex h-11 shrink-0 cursor-grab select-none items-center gap-2 border-b border-border px-2 [container-name:pane-header] [container-type:inline-size] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring active:cursor-grabbing",
+          "flex h-11 shrink-0 cursor-grab select-none items-center gap-2 px-2 [container-name:pane-header] [container-type:inline-size] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring active:cursor-grabbing",
           chromeless && "hidden",
         )}
       >
@@ -472,7 +473,7 @@ function CollapsedPaneStrip({
           aria-controls={studioPanelId(id)}
           style={{ order, width: STUDIO_PANE_STRIP_WIDTH_PX }}
           className={cn(
-            "flex shrink-0 flex-col items-center gap-2 rounded-lg border-2 border-border bg-slate-elevation1 py-3 text-xs font-medium text-muted-foreground",
+            "flex shrink-0 flex-col items-center gap-2 rounded-lg border border-border bg-slate-elevation1 py-3 text-xs font-medium text-muted-foreground dark:border-transparent",
             "hover:bg-accent/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
             leading ? "mr-3" : "ml-3",
           )}

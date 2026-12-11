@@ -1281,6 +1281,10 @@ def _build_litellm_router(llm_config: LLMRouterConfig) -> litellm.Router:
         set_verbose=(False if settings.is_cloud_environment() else llm_config.set_verbose),
         enable_pre_call_checks=True,
     )
+    if llm_config.redis_host:
+        # Provider exceptions can echo customer input. Keep cooldown timing and status shared.
+        router.cooldown_cache.exception_masker.visible_prefix = 0
+        router.cooldown_cache.exception_masker.visible_suffix = 0
     # LiteLLM's Deployment validation removes str subclasses. Keep source identities
     # on the router that owns these deployments, including across cached-config changes.
     router._skyvern_model_group_provenance = MappingProxyType(

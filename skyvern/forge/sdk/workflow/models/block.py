@@ -2284,8 +2284,10 @@ class Block(BaseModel, abc.ABC):
                 block=prompt_block_data,
             )
             cache_key = "wrb-description:" + hashlib.sha256(description_generation_prompt.encode()).hexdigest()
+            cached_description = None
             try:
-                cached_description = await app.CACHE.get(cache_key)
+                if app.CACHE.data_cache_enabled:
+                    cached_description = await app.CACHE.get(cache_key)
             except Exception:
                 LOG.debug("Failed to read cached workflow run block description", exc_info=True)
                 cached_description = None
@@ -2305,7 +2307,7 @@ class Block(BaseModel, abc.ABC):
                     description=description,
                     workflow_run_block_id=workflow_run_block_id,
                 )
-                if isinstance(description, str) and description:
+                if app.CACHE.data_cache_enabled and isinstance(description, str) and description:
                     try:
                         await app.CACHE.set(cache_key, description)
                     except Exception:
