@@ -218,8 +218,10 @@ export function RunView({
     [timeline, workflowRun],
   );
   const pinnedFrameId = useRunViewStore((s) => s.pinnedFrameId);
+  const pinnedAutomatically = useRunViewStore((s) => s.pinnedAutomatically);
   const activeIteration = useRunViewStore((s) => s.activeIteration);
   const pinFrame = useRunViewStore((s) => s.pinFrame);
+  const autoPinFrame = useRunViewStore((s) => s.autoPinFrame);
   const jumpToLive = useRunViewStore((s) => s.jumpToLive);
   const resetRunView = useRunViewStore((s) => s.reset);
   const { panes: studioPanes, preserveNextEntry } = useStudioPanes();
@@ -239,6 +241,8 @@ export function RunView({
   const view = useRunPaneViewStore((s) => s.view);
   const setPaneView = useRunPaneViewStore((s) => s.setView);
   const resetPaneView = useRunPaneViewStore((s) => s.reset);
+  const selectionIsAutomatic =
+    pinnedFrameId === null || pinnedFrameId === "stream" || pinnedAutomatically;
   const [watchedStatuses, setWatchedStatuses] = useState<WatchedRunStatuses>(
     () => new Set(),
   );
@@ -591,7 +595,7 @@ export function RunView({
     const target =
       failed && failureBlockId ? failureBlockId : landingSelectionId;
     if (target) {
-      pinFrame(target);
+      autoPinFrame(target);
     }
   }, [
     workflowRunId,
@@ -600,7 +604,7 @@ export function RunView({
     landingSelectionId,
     failed,
     failureBlockId,
-    pinFrame,
+    autoPinFrame,
     pathRunId,
     runIsPlaceholder,
     timelineIsPlaceholder,
@@ -1030,6 +1034,8 @@ export function RunView({
               workflowRunId={workflowRunId}
               hideBorder
               hideHeader
+              revealActiveItem={!selectionIsAutomatic}
+              stoppedBlockId={failureBlockId}
               activeItem={activeItem}
               activeIteration={activeIteration}
               onActionItemSelected={(item) => {

@@ -636,6 +636,8 @@ describe("WorkflowRunTimeline", () => {
 
     renderTimeline(null);
 
+    expect(screen.queryByText("· Use alternate path")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Expand" }));
     expect(screen.getAllByText("block_8")).toHaveLength(1);
     expect(screen.queryByText("other_path")).toBeNull();
     expect(screen.getByText("· Use alternate path")).toBeDefined();
@@ -868,6 +870,182 @@ describe("timeline selection reveal", () => {
     );
 
     expect(screen.getByText("submit_form")).toBeTruthy();
+  });
+});
+
+describe("timeline auto-reveal", () => {
+  function timelineElement(stoppedBlockId: string | null = null) {
+    return (
+      <WorkflowRunTimeline
+        workflowRunId={undefined}
+        activeItem={null}
+        revealActiveItem={false}
+        stoppedBlockId={stoppedBlockId}
+        onLiveStreamSelected={noop}
+        onActionItemSelected={noop}
+        onBlockItemSelected={noop}
+        onThoughtItemSelected={noop}
+        onIterationSelected={noop}
+      />
+    );
+  }
+
+  function seedRun(status: Status) {
+    mocks.workflowRun = {
+      status,
+      total_steps: 0,
+      credits_used: 0,
+      cached_credits_used: 0,
+      workflow: {
+        workflow_definition: { blocks: [], finally_block_label: null },
+      },
+    };
+  }
+
+  const finishedBlock = buildBlockItem(
+    buildBlock({
+      workflow_run_block_id: "wrb_portal",
+      block_type: "for_loop",
+      label: "earlier_loop",
+      loop_values: ["a"],
+      created_at: "2026-01-01T00:00:00Z",
+    }),
+    [
+      buildBlockItem(
+        buildBlock({
+          workflow_run_block_id: "wrb_portal_child",
+          label: "earlier_child",
+          current_index: 0,
+          created_at: "2026-01-01T00:00:01Z",
+        }),
+      ),
+    ],
+  );
+
+  // outer loop > iteration > inner loop > iteration > leaf
+  function nestedRun(
+    leafStatus: Status,
+    loopStatus: Status,
+    leafIteration: number,
+  ): WorkflowRunTimelineItem {
+    const leaf = buildBlock({
+      workflow_run_block_id: `wrb_leaf_${leafIteration}`,
+      label: `leaf_${leafIteration}`,
+      status: leafStatus,
+      current_index: leafIteration,
+      created_at: `2026-01-01T00:00:1${leafIteration}Z`,
+    });
+    const doneLeaf = buildBlock({
+      workflow_run_block_id: "wrb_leaf_done",
+      label: "leaf_done",
+      current_index: 0,
+      created_at: "2026-01-01T00:00:05Z",
+    });
+    const inner = buildBlock({
+      workflow_run_block_id: "wrb_inner",
+      block_type: "for_loop",
+      label: "inner_loop",
+      status: loopStatus,
+      loop_values: ["x", "y", "z"],
+      current_index: 1,
+      created_at: "2026-01-01T00:00:04Z",
+    });
+    const siblingIteration = buildBlock({
+      workflow_run_block_id: "wrb_sibling",
+      label: "sibling_iteration_child",
+      current_index: 0,
+      created_at: "2026-01-01T00:00:03Z",
+    });
+    return buildBlockItem(
+      buildBlock({
+        workflow_run_block_id: "wrb_outer",
+        block_type: "for_loop",
+        label: "outer_loop",
+        status: loopStatus,
+        loop_values: ["p", "q"],
+        created_at: "2026-01-01T00:00:02Z",
+      }),
+      [
+        buildBlockItem(siblingIteration),
+        buildBlockItem(inner, [buildBlockItem(doneLeaf), buildBlockItem(leaf)]),
+      ],
+    );
+  }
+
+  it("keeps every row closed while the run is still going", () => {
+    seedRun(Status.Running);
+    mocks.timeline = [
+      finishedBlock,
+      nestedRun(Status.Running, Status.Running, 1),
+    ];
+
+    const view = render(timelineElement());
+
+    expect(screen.queryByText("leaf_1")).toBeNull();
+    expect(screen.queryByText("earlier_child")).toBeNull();
+    expect(screen.queryByText("sibling_iteration_child")).toBeNull();
+    expect(screen.queryByText("leaf_done")).toBeNull();
+
+    mocks.timeline = [
+      finishedBlock,
+      nestedRun(Status.Running, Status.Running, 2),
+    ];
+    view.rerender(timelineElement());
+    expect(screen.queryByText("leaf_2")).toBeNull();
+  });
+
+  it("keeps a manual expand while the run continues", () => {
+    seedRun(Status.Running);
+    mocks.timeline = [nestedRun(Status.Running, Status.Running, 1)];
+
+    const view = render(timelineElement());
+    fireEvent.click(screen.getAllByRole("button", { name: "Expand" })[0]!);
+    expect(screen.getByText("Iteration 2")).toBeTruthy();
+
+    mocks.timeline = [nestedRun(Status.Running, Status.Running, 2)];
+    view.rerender(timelineElement());
+    expect(screen.getByText("Iteration 2")).toBeTruthy();
+  });
+
+  it("shows a failure three loops deep on load", () => {
+    seedRun(Status.Failed);
+    const leaf = buildBlock({
+      workflow_run_block_id: "wrb_fail_leaf",
+      label: "download_invoice",
+      status: Status.Failed,
+      current_index: 2,
+      created_at: "2026-01-01T00:00:30Z",
+    });
+    const loop = (
+      id: string,
+      index: number | null,
+      child: WorkflowRunTimelineItem,
+    ) =>
+      buildBlockItem(
+        buildBlock({
+          workflow_run_block_id: id,
+          block_type: "for_loop",
+          label: id,
+          status: Status.Failed,
+          loop_values: ["1", "2", "3"],
+          current_index: index,
+          created_at: "2026-01-01T00:00:20Z",
+        }),
+        [child],
+      );
+    mocks.timeline = [
+      finishedBlock,
+      loop(
+        "loop_a",
+        null,
+        loop("loop_b", 1, loop("loop_c", 0, buildBlockItem(leaf))),
+      ),
+    ];
+
+    render(timelineElement("wrb_fail_leaf"));
+
+    expect(screen.getByText("download_invoice")).toBeTruthy();
+    expect(screen.queryByText("earlier_child")).toBeNull();
   });
 });
 

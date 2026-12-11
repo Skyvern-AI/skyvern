@@ -1571,6 +1571,52 @@ describe("RunView failure presentation", () => {
     expect(useRunViewStore.getState().pinnedFrameId).toBe("wrb_code");
   });
 
+  test("landing on a failed run opens only the block it stopped on until the user picks a nested item", () => {
+    const reason = "CodeBlock failed with NameError at line 6";
+    seedFailedCodeRun(reason);
+    mocks.timeline = [
+      buildBlockItem(
+        buildBlock({
+          workflow_run_block_id: "wrb_cleanup",
+          label: "cleanup",
+          status: Status.Completed,
+          actions: [buildAction({ action_id: "act_cleanup", action_order: 0 })],
+        }),
+      ),
+      buildBlockItem(
+        buildBlock({
+          workflow_run_block_id: "wrb_code",
+          label: "scrape-prices",
+          block_type: "code",
+          status: Status.Failed,
+          error_codes: ["user_code_error"],
+          failure_reason: reason,
+          actions: [buildAction({ action_id: "act_code", action_order: 0 })],
+        }),
+      ),
+      buildBlockItem(
+        buildBlock({
+          workflow_run_block_id: "wrb_later",
+          label: "notify",
+          status: Status.Failed,
+          actions: [buildAction({ action_id: "act_later", action_order: 0 })],
+        }),
+      ),
+    ];
+    const { container } = renderRunView({}, "/?wr=wr_1");
+    const scope = within(container);
+
+    expect(useRunViewStore.getState().pinnedFrameId).toBe("wrb_code");
+    const chevrons = () =>
+      scope
+        .getAllByRole("button", { name: /^(Expand|Collapse)$/ })
+        .map((button) => button.getAttribute("aria-label"));
+    expect(chevrons()).toEqual(["Expand", "Collapse", "Expand"]);
+
+    act(() => useRunViewStore.getState().pinFrame("act_cleanup"));
+    expect(chevrons()).toEqual(["Collapse", "Collapse", "Expand"]);
+  });
+
   test("a failed Ember-focused run does not auto-pin its failing block", () => {
     seedFailedCodeRun();
     const { getByTestId } = renderRunView({}, "/?wr=wr_1&wrs=ember");
@@ -1965,10 +2011,11 @@ describe("RunView live affordances", () => {
 describe("RunView iteration selection", () => {
   test("selecting the loop block after an iteration clears the iteration scope", async () => {
     seedForLoopRun();
-    // Seed ?active= so the loop is the selected (and expanded) item on mount,
-    // making its iteration rows visible.
+    // Seed ?active= so the loop is the selected item on mount; selecting a row
+    // doesn't open it, so expand it to show its iteration rows.
     const { container } = renderRunView({}, "/?active=wrb_loop");
     const scope = within(container);
+    fireEvent.click(scope.getByRole("button", { name: "Expand" }));
 
     // Drill into iteration 2 (the timeline row).
     fireEvent.click(scope.getByText("Iteration 2"));
@@ -2114,11 +2161,11 @@ describe("RunView timeline → editor jump", () => {
     };
     const focusBlock = registerHandle();
 
-    // ?active= on the block expands it so its action rows render.
     const { container } = renderRunView(
       {},
       "/?wr=wr_1&active=wrb_jump&panes=editor,overview",
     );
+    fireEvent.click(within(container).getByRole("button", { name: "Expand" }));
     // The row's name is its status glyph label, index, and sr-only action type.
     fireEvent.click(
       within(container).getByRole("button", {
