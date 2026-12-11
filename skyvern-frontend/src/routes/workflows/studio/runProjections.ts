@@ -457,3 +457,28 @@ export function buildActionIndex(
   walk(timeline ?? []);
   return index;
 }
+
+// Text for display and copy; null when the value is empty.
+// Empty: nullish, blank text, [] and {}. 0, false and "0" are real values.
+export function isEmptyRunValue(value: unknown): boolean {
+  if (value === null || value === undefined) {
+    return true;
+  }
+  if (typeof value === "string") {
+    return value.trim() === "";
+  }
+  if (Array.isArray(value)) {
+    return value.length === 0;
+  }
+  if (typeof value === "object") {
+    return Object.keys(value).length === 0;
+  }
+  return false;
+}
+
+export function runValueText(value: unknown): string | null {
+  if (isEmptyRunValue(value)) {
+    return null;
+  }
+  return typeof value === "object" ? JSON.stringify(value) : String(value);
+}

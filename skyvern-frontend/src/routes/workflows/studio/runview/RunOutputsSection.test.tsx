@@ -3,35 +3,27 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, test, vi } from "vitest";
 
-vi.mock("@/components/SummarizeOutput", () => ({
-  SummarizeOutput: ({
-    contextKey,
-    outputJson,
-  }: {
-    contextKey: string;
-    outputJson: string;
-  }) => (
-    <div
-      data-testid="summarize"
-      data-context-key={contextKey}
-      data-output-json={outputJson}
-    />
-  ),
-}));
 vi.mock("./OverviewCodeBlock", () => ({
   OverviewCodeBlock: ({ value }: { value: string }) => <pre>{value}</pre>,
 }));
 
+import { runDataHeadingClassName } from "./RunDataTable";
 import { RunOutputsSection } from "./RunOutputsSection";
 
+function expectSharedHeadingStyle() {
+  const headings = screen.getAllByRole("heading");
+  expect(headings.length).toBeGreaterThan(0);
+  for (const heading of headings) {
+    expect(heading.className).toBe(runDataHeadingClassName);
+    expect(heading.querySelector(".font-mono")).toBeNull();
+  }
+}
+
 const baseProps = {
-  workflowRunId: "wr_1",
   outputs: null,
   extractedInformation: null,
   files: [],
   errors: [],
-  summary: null,
-  onSummary: () => {},
 };
 
 afterEach(cleanup);
@@ -42,53 +34,25 @@ describe("RunOutputsSection run outputs", () => {
     additional_output: "full-run-only",
   };
 
-  test("renders extracted information, then run outputs, then files", () => {
+  test("renders files, then extracted information, then per-block outputs", () => {
     render(
       <RunOutputsSection
         {...baseProps}
         outputs={outputs}
         extractedInformation={{ answer: 42 }}
-        files={[{ url: "https://x.test/y.pdf", filename: "y.pdf" }]}
+        files={[{ url: "https://x.test/y.pdf", filename: "y.pdf", size: 2048 }]}
       />,
     );
-    const labels = screen
-      .getAllByText(/^(Extracted information|Run outputs|Downloaded files)$/)
-      .map((el) => el.textContent);
-    expect(labels).toEqual([
+    expect(screen.getAllByRole("heading").map((h) => h.textContent)).toEqual([
+      "Files · 1",
       "Extracted information",
-      "Run outputs",
-      "Downloaded files",
+      "additional",
     ]);
+    expect(screen.getByText("2.0 KB")).not.toBeNull();
+    // Outputs carry no summarize action.
+    expect(screen.queryByRole("button", { name: /summar/i })).toBeNull();
     // The full outputs object carries a field that is absent from extracted info.
     expect(screen.getByText(/full-run-only/)).not.toBeNull();
-  });
-
-  test("binds the sole summarizer to the compact full outputs", () => {
-    render(
-      <RunOutputsSection
-        {...baseProps}
-        outputs={outputs}
-        extractedInformation={{ answer: 42 }}
-      />,
-    );
-    expect(screen.getAllByTestId("summarize")).toHaveLength(1);
-    const summarizer = screen.getByTestId("summarize");
-    expect(summarizer.getAttribute("data-context-key")).toBe("run:wr_1");
-    expect(summarizer.getAttribute("data-output-json")).toBe(
-      JSON.stringify(outputs),
-    );
-  });
-
-  test("shows the generated summary under run outputs", () => {
-    render(
-      <RunOutputsSection
-        {...baseProps}
-        outputs={outputs}
-        extractedInformation={{ answer: 42 }}
-        summary="A short summary."
-      />,
-    );
-    expect(screen.getByText("A short summary.")).not.toBeNull();
   });
 
   test("renders no run outputs section when outputs is null", () => {
@@ -99,7 +63,6 @@ describe("RunOutputsSection run outputs", () => {
       />,
     );
     expect(screen.queryByText("Run outputs")).toBeNull();
-    expect(screen.queryByTestId("summarize")).toBeNull();
   });
 
   test("hides the run outputs header when outputs holds only extracted_information", () => {
@@ -112,66 +75,181 @@ describe("RunOutputsSection run outputs", () => {
     );
     // Extracted information keeps its own dedicated section.
     expect(screen.queryByText("Extracted information")).not.toBeNull();
-    // No per-field run outputs remain, so no empty header or Summarize button.
+    // No per-field run outputs remain, so no empty per-block section.
     expect(screen.queryByText("Run outputs")).toBeNull();
-    expect(screen.queryByTestId("summarize")).toBeNull();
   });
 
-  test("keeps the run outputs block when only a persisted summary remains", () => {
-    render(
-      <RunOutputsSection
-        {...baseProps}
-        outputs={{ extracted_information: { answer: 42 } }}
-        extractedInformation={{ answer: 42 }}
-        summary="A persisted summary."
-      />,
-    );
-    expect(screen.queryByText("Run outputs")).not.toBeNull();
-    expect(screen.getByText("A persisted summary.")).not.toBeNull();
-  });
-
-  test("splits the outputs bag into per-block fields, excluding extracted_information", () => {
+  test("titles each block's outputs with its label and block type, one row per key", () => {
     render(
       <RunOutputsSection
         {...baseProps}
         outputs={{
           extracted_information: { answer: 42 },
-          summary_block: "done",
-          data_block: { rows: 2 },
+          open_site_output: {
+            task_id: "tsk_1",
+            status: "completed",
+            extracted_information: "Home",
+          },
+          get_stars_output: 22600,
         }}
         extractedInformation={{ answer: 42 }}
+        blockTypes={new Map([["open_site", "navigation"]])}
       />,
     );
 
-    // Each non-extracted output key becomes its own labeled field.
-    expect(screen.queryByText("summary_block")).not.toBeNull();
-    expect(screen.queryByText("done")).not.toBeNull();
-    // extracted_information keeps its dedicated section and is not repeated as a
-    // per-block output field.
-    expect(screen.queryByText("extracted_information")).toBeNull();
-    // The nested block output renders the collapsible searchable tree.
-    expect(
-      screen.getAllByRole("button", { name: "Search JSON" }).length,
-    ).toBeGreaterThan(0);
+    const headings = screen.getAllByRole("heading").map((h) => h.textContent);
+    expect(headings).toContain("open_site · Browser Task");
+    // A block missing from the definition keeps its bare label.
+    expect(headings).toContain("get_stars");
+    expect(headings).not.toContain("extracted_information");
+    expectSharedHeadingStyle();
+    expect(screen.getByText("· Browser Task").className).toContain(
+      "text-muted-foreground",
+    );
+    expect(screen.getByText("extracted_information")).not.toBeNull();
+    expect(screen.getByText("Home")).not.toBeNull();
+    expect(screen.queryByText("task_id")).toBeNull();
+    expect(screen.getByText("22600")).not.toBeNull();
   });
 
-  test("renders code-only outputs with no extracted information, files, or errors", () => {
+  test('hides empty output rows and all-empty blocks; keeps 0, false and "0"', () => {
     render(
       <RunOutputsSection
         {...baseProps}
         outputs={{
-          get_stars_output: { star_count: 22600, evidence_text: "22.6k stars" },
-          extracted_information: [],
+          filled_output: {
+            total: 0,
+            ok: false,
+            code: "0",
+            note: " ",
+            items: [],
+            meta: {},
+            gone: null,
+          },
+          empty_output: { a: null, b: [] },
+          null_output: null,
+          extracted_information: null,
         }}
+        extractedInformation={null}
       />,
     );
 
-    // The early return must not swallow a code-only run's returned values.
-    expect(screen.getByText("Run outputs")).not.toBeNull();
-    expect(screen.getAllByText("get_stars_output").length).toBeGreaterThan(0);
-    expect(
-      screen.getAllByRole("button", { name: "Search JSON" }).length,
-    ).toBeGreaterThan(0);
+    expect(screen.getAllByRole("heading").map((h) => h.textContent)).toEqual([
+      "filled",
+    ]);
+    for (const key of ["total", "ok", "code"]) {
+      expect(screen.getByText(key)).not.toBeNull();
+    }
+    for (const key of ["note", "items", "meta", "gone"]) {
+      expect(screen.queryByText(key)).toBeNull();
+    }
+    expect(screen.queryByText("—")).toBeNull();
+  });
+
+  test("prunes each block by its type and nests long values behind a collapsed row", () => {
+    render(
+      <RunOutputsSection
+        {...baseProps}
+        outputs={{
+          fetch_output: {
+            status_code: 200,
+            response_body: { items: [{ id: 1 }, { id: 2 }] },
+            response_headers: { "content-type": "application/json" },
+            request_url: "https://api.example.test",
+          },
+        }}
+        blockTypes={new Map([["fetch", "http_request"]])}
+      />,
+    );
+
+    expect(screen.getByText("status_code")).not.toBeNull();
+    expect(screen.queryByText("response_headers")).toBeNull();
+    expect(screen.queryByText("request_url")).toBeNull();
+    // Nested values start collapsed.
+    expect(screen.queryByText("items")).toBeNull();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Expand response_body" }),
+    );
+    expect(screen.getByText("items")).not.toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Expand items" }));
+    expect(screen.getByText("[1]")).not.toBeNull();
+  });
+
+  test("the JSON view keeps empty fields", () => {
+    render(
+      <RunOutputsSection {...baseProps} outputs={{ a_output: { b: null } }} />,
+    );
+    fireEvent.mouseDown(screen.getByRole("tab", { name: "JSON" }), {
+      button: 0,
+      ctrlKey: false,
+    });
+    expect(screen.getByText(/"b": null/)).not.toBeNull();
+  });
+
+  test("the JSON view shows the raw outputs", () => {
+    render(
+      <RunOutputsSection {...baseProps} outputs={{ a_output: { b: 1 } }} />,
+    );
+    fireEvent.mouseDown(screen.getByRole("tab", { name: "JSON" }), {
+      button: 0,
+      ctrlKey: false,
+    });
+    expect(screen.queryByRole("heading")).toBeNull();
+    expect(screen.getByText(/"b": 1/)).not.toBeNull();
+  });
+});
+
+describe("RunOutputsSection headers", () => {
+  test("files, extracted information, errors and webhook headers share the inputs header style", () => {
+    render(
+      <RunOutputsSection
+        {...baseProps}
+        extractedInformation={{ answer: 42 }}
+        files={[{ url: "https://x.test/y.pdf", filename: "y.pdf" }]}
+        errors={[{ error_code: "E_SYNTH", reasoning: "synthetic failure" }]}
+        webhookFailureReason="Webhook endpoint returned 500"
+      />,
+    );
+    const headings = screen.getAllByRole("heading").map((h) => h.textContent);
+    expect(headings).toEqual(
+      expect.arrayContaining([
+        "Errors · 1",
+        "Webhook failure reason",
+        "Files · 1",
+        "Extracted information",
+      ]),
+    );
+    expectSharedHeadingStyle();
+  });
+
+  test("loop iteration and inner block headers share the header style", () => {
+    render(
+      <RunOutputsSection
+        {...baseProps}
+        outputs={{
+          each_row_output: [
+            [
+              {
+                loop_value: "first-value",
+                output_parameter: { key: "check_output" },
+                output_value: { branch_taken: "yes", evaluations: [] },
+              },
+            ],
+          ],
+        }}
+        blockTypes={
+          new Map([
+            ["each_row", "for_loop"],
+            ["check", "conditional"],
+          ])
+        }
+      />,
+    );
+    const headings = screen.getAllByRole("heading").map((h) => h.textContent);
+    expect(headings).toEqual(
+      expect.arrayContaining(["Iteration 1 · first-value", "check"]),
+    );
+    expectSharedHeadingStyle();
   });
 });
 
@@ -192,38 +270,11 @@ describe("RunOutputsSection task 2.0 and webhook surfaces", () => {
       <RunOutputsSection {...baseProps} observerOutput={{ answer: 42 }} />,
     );
     expect(screen.queryByText("Task 2.0 output")).not.toBeNull();
-    expect(screen.queryByText(/"answer": 42/)).not.toBeNull();
+    expect(screen.getByText("42")).not.toBeNull();
   });
 
   test("renders nothing without any output signal", () => {
     const { container } = render(<RunOutputsSection {...baseProps} />);
     expect(container.firstChild).toBeNull();
-  });
-});
-
-describe("RunOutputsSection output search", () => {
-  test("each block's explorer searches itself, behind its own toggle", () => {
-    render(
-      <RunOutputsSection
-        {...baseProps}
-        outputs={{
-          block_a_output: { invoice_total: 120 },
-          block_b_output: { shipping_carrier: "ups" },
-        }}
-      />,
-    );
-    // No field is open until asked for, so n blocks do not stack n inputs.
-    expect(screen.queryByPlaceholderText("Search JSON")).toBeNull();
-    const toggles = screen.getAllByRole("button", { name: "Search JSON" });
-    expect(toggles).toHaveLength(2);
-
-    fireEvent.click(toggles[1]!);
-    fireEvent.change(screen.getByPlaceholderText("Search JSON"), {
-      target: { value: "120" },
-    });
-
-    // Scoped: block_b empties on a value only block_a holds; block_a is untouched.
-    expect(screen.queryAllByText(/^shipping_carrier/)).toHaveLength(0);
-    expect(screen.getAllByText(/^invoice_total/).length).toBeGreaterThan(0);
   });
 });

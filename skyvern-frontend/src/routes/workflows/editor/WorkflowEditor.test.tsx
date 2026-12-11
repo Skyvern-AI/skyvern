@@ -363,7 +363,6 @@ vi.mock("../studio/StudioWorkflowPanels", () => ({
 }));
 vi.mock("../studio/runview/RunPaneHeader", () => ({
   RunPaneViewToggles: () => null,
-  RunPaneActions: () => null,
 }));
 vi.mock("@/components/onboarding/ProductTour", () => ({
   ProductTour: () => null,

@@ -1,119 +1,132 @@
+import { useState } from "react";
 import { Link } from "react-router-dom";
 
-import { CopyButton } from "@/components/CopyButton";
-import { WorkflowBlockIcon } from "@/routes/workflows/editor/nodes/WorkflowBlockIcon";
-import { workflowBlockTitle } from "@/routes/workflows/editor/nodes/types";
+import { type CredentialApiResponse } from "@/api/types";
 
-import type { WorkflowParameter } from "../../types/workflowTypes";
-import type { BlockPrompt } from "./blockPrompts";
-import { OverviewField } from "./OverviewField";
-import { ClampedProse, RunFieldValue } from "./RunFieldValue";
+import { useCredentialQuery } from "../../hooks/useCredentialQuery";
+import {
+  WorkflowParameterValueType,
+  type WorkflowParameter,
+} from "../../types/workflowTypes";
+import { OverviewCodeBlock } from "./OverviewCodeBlock";
+import {
+  type RunDataMode,
+  RunDataEntry,
+  RunDataModeToggle,
+  RunDataRow,
+  RunDataSection,
+  RunDataValue,
+} from "./RunDataTable";
+import { isEmptyRunValue } from "../runProjections";
 
+// An empty value hides the row; `to` links the value.
 export type RunInputMeta = { label: string; value: string; to?: string };
 
-const metaValueClassName = "min-w-0 flex-1 break-words text-sm text-foreground";
+const VAULT_LABELS: Record<
+  NonNullable<CredentialApiResponse["vault_type"]>,
+  string
+> = {
+  skyvern: "Skyvern",
+  bitwarden: "Bitwarden",
+  bitwarden_connected: "Bitwarden",
+  onepassword: "1Password",
+  azure_vault: "Azure Key Vault",
+  gcp: "GCP Secret Manager",
+  aws_secrets_manager: "AWS Secrets Manager",
+  custom: "Custom",
+};
 
 type RunInputsSectionProps = {
   // Ordered [key, value, definition] entries for the agent (workflow) inputs this run used.
   parameters: Array<[string, unknown, WorkflowParameter?]>;
-  blockPrompts: BlockPrompt[];
-  // Run-level non-parameter inputs (webhook, proxy, headers, …).
+  // Run-level settings (browser, started by, webhook, proxy, …).
   meta: RunInputMeta[];
+  // The run's raw parameters, shown as-is in the JSON view.
+  rawInputs?: Record<string, unknown>;
 };
+
+function CredentialValue({ credentialId }: { credentialId: string }) {
+  const { data: credential } = useCredentialQuery(credentialId, {
+    retry: false,
+  });
+  const source = credential?.vault_type
+    ? VAULT_LABELS[credential.vault_type]
+    : null;
+  return (
+    <>
+      {credential?.name ?? credentialId}
+      {source ? (
+        <span className="text-muted-foreground"> · {source}</span>
+      ) : null}
+    </>
+  );
+}
 
 export function RunInputsSection({
   parameters,
-  blockPrompts,
   meta,
+  rawInputs = {},
 }: RunInputsSectionProps) {
-  if (
-    parameters.length === 0 &&
-    blockPrompts.length === 0 &&
-    meta.length === 0
-  ) {
-    return null;
-  }
+  const [mode, setMode] = useState<RunDataMode>("table");
+  const filledParameters = parameters.filter(
+    ([, value]) => !isEmptyRunValue(value),
+  );
+  const credentials = filledParameters.filter(
+    ([, , definition]) =>
+      definition?.workflow_parameter_type ===
+      WorkflowParameterValueType.CredentialId,
+  );
+  const plainParameters = filledParameters.filter(
+    (entry) => !credentials.includes(entry),
+  );
+  const settings = meta.filter((entry) => !isEmptyRunValue(entry.value));
 
   return (
-    <div className="flex flex-col gap-5">
-      {parameters.length > 0 ? (
-        <div className="flex flex-col gap-2">
-          <span className="text-xs font-medium text-muted-foreground">
-            Run inputs
-          </span>
-          <div className="flex flex-col gap-4">
-            {parameters.map(([key, value, definition]) => (
-              <OverviewField key={key} label={key}>
-                <div className="flex flex-col gap-1.5">
-                  {definition?.description ? (
-                    <span className="text-xs text-muted-foreground">
-                      {definition.description}
-                    </span>
-                  ) : null}
-                  <RunFieldValue value={value} label={key} />
-                </div>
-              </OverviewField>
-            ))}
-          </div>
-        </div>
-      ) : null}
-      {blockPrompts.length > 0 ? (
-        <div className="flex flex-col gap-2">
-          <span className="text-xs font-medium text-muted-foreground">
-            Block prompts
-          </span>
-          <div className="flex flex-col gap-4">
-            {blockPrompts.map((block, index) => {
-              const typeLabel = workflowBlockTitle[block.blockType];
-              return (
-                <div
-                  // Block labels are only softly unique across loop scopes, so
-                  // pair with the flattened index to keep keys stable.
-                  key={`${block.blockLabel}-${index}`}
+    <div className="flex flex-col gap-4">
+      <div className="flex justify-end">
+        <RunDataModeToggle mode={mode} onModeChange={setMode} />
+      </div>
+      {mode === "json" ? (
+        <OverviewCodeBlock
+          value={JSON.stringify(rawInputs, null, 2)}
+          maxHeight="none"
+        />
+      ) : (
+        <div className="flex flex-col gap-10">
+          {plainParameters.length + credentials.length + settings.length ===
+          0 ? (
+            <p className="text-sm text-muted-foreground">
+              No inputs for this run
+            </p>
+          ) : null}
+          {plainParameters.length > 0 ? (
+            <RunDataSection title="Parameters">
+              {plainParameters.map(([key, value]) => (
+                <RunDataEntry key={key} label={key} value={value} />
+              ))}
+            </RunDataSection>
+          ) : null}
+          {credentials.length > 0 ? (
+            <RunDataSection title="Credentials">
+              {credentials.map(([key, value]) => (
+                <RunDataRow key={key} label={key}>
+                  {typeof value === "string" ? (
+                    <CredentialValue credentialId={value} />
+                  ) : (
+                    <RunDataValue value={value} />
+                  )}
+                </RunDataRow>
+              ))}
+            </RunDataSection>
+          ) : null}
+          {settings.length > 0 ? (
+            <RunDataSection title="Run settings">
+              {settings.map((entry) => (
+                <RunDataRow
+                  key={entry.label}
+                  label={entry.label}
+                  copyValue={entry.value}
                 >
-                  <div className="mb-3 flex items-center gap-2 text-sm font-medium text-foreground">
-                    <WorkflowBlockIcon
-                      workflowBlockType={block.blockType}
-                      className="size-4 shrink-0 text-tertiary-foreground"
-                    />
-                    <span className="min-w-0 truncate">{block.blockLabel}</span>
-                    {typeLabel ? (
-                      <span className="shrink-0 font-normal text-muted-foreground">
-                        {typeLabel}
-                      </span>
-                    ) : null}
-                  </div>
-                  <div className="flex flex-col gap-3">
-                    {block.fields.map((field) => (
-                      <div key={field.fieldLabel} className="flex flex-col">
-                        <span className="mb-1 text-[11px] font-medium text-muted-foreground">
-                          {field.fieldLabel}
-                        </span>
-                        <ClampedProse text={field.prompt} />
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </div>
-      ) : null}
-      {meta.length > 0 ? (
-        <div className="flex flex-col gap-2">
-          <span className="text-xs font-medium text-muted-foreground">
-            Other inputs
-          </span>
-          <div className="divide-y divide-border/50">
-            {meta.map((entry) => (
-              <div
-                key={entry.label}
-                className="group flex items-start gap-3 py-1.5"
-              >
-                <span className="w-32 shrink-0 pt-px text-[11px] font-medium text-muted-foreground">
-                  {entry.label}
-                </span>
-                <span className={metaValueClassName}>
                   {entry.to ? (
                     <Link
                       to={entry.to}
@@ -122,18 +135,14 @@ export function RunInputsSection({
                       {entry.value}
                     </Link>
                   ) : (
-                    entry.value
+                    <RunDataValue value={entry.value} />
                   )}
-                </span>
-                <CopyButton
-                  value={entry.value}
-                  className="h-6 w-6 shrink-0 text-muted-foreground opacity-0 transition-opacity hover:text-foreground focus-visible:opacity-100 group-hover:opacity-100"
-                />
-              </div>
-            ))}
-          </div>
+                </RunDataRow>
+              ))}
+            </RunDataSection>
+          ) : null}
         </div>
-      ) : null}
+      )}
     </div>
   );
 }
