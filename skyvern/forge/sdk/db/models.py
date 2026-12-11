@@ -1379,6 +1379,15 @@ class CredentialParameterModel(Base):
     deleted_at = Column(DateTime, nullable=True)
 
 
+class WorkflowRunLoginCredentialModel(Base):
+    __tablename__ = "workflow_run_login_credentials"
+    __table_args__ = (Index("ix_wr_login_credentials_lookup", "organization_id", "credential_id", "workflow_run_id"),)
+
+    workflow_run_id = Column(String, ForeignKey("workflow_runs.workflow_run_id", ondelete="CASCADE"), primary_key=True)
+    organization_id = Column(String, primary_key=True)
+    credential_id = Column(String, primary_key=True)
+
+
 class WorkflowRunCredentialSelectionModel(Base):
     __tablename__ = "workflow_run_credential_selections"
     __table_args__ = (

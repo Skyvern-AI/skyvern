@@ -1281,9 +1281,32 @@ def _refuse_statement_after_browser_connection_loss() -> None:
         )
 
 
-async def _run_cached_function(cached_fn: Callable) -> Any:
+def _authored_login_block(workflow: Workflow, label: str) -> LoginBlock | None:
+    matches = [block for block in get_all_blocks(workflow.workflow_definition.blocks) if block.label == label]
+    if len(matches) == 1 and isinstance(matches[0], LoginBlock):
+        return matches[0]
+    return None
+
+
+async def _record_authored_login_credentials(label: str) -> None:
+    context = skyvern_context.current()
+    if not context or not context.workflow_run_id or not context.organization_id:
+        return
+    try:
+        workflow_run_context = app.WORKFLOW_CONTEXT_MANAGER.get_workflow_run_context(context.workflow_run_id)
+    except WorkflowRunContextNotInitialized:
+        return
+    if workflow_run_context.workflow is not None:
+        authored_login = _authored_login_block(workflow_run_context.workflow, label)
+        if authored_login is not None:
+            await authored_login.record_login_credentials(workflow_run_context, context.organization_id)
+
+
+async def _run_cached_function(cached_fn: Callable, *, login_label: str | None = None) -> Any:
     _refuse_statement_after_browser_connection_loss()
     run_context = script_run_context_manager.ensure_run_context()
+    if login_label is not None:
+        await _record_authored_login_credentials(login_label)
     return await cached_fn(page=run_context.page, context=run_context)
 
 
@@ -1649,6 +1672,7 @@ async def _fallback_to_ai_run(
     include_action_history_in_verification: bool = False,
     error: Exception | None = None,
     workflow_run_block_id: str | None = None,
+    login_label: str | None = None,
 ) -> BlockStatus | None:
     context = skyvern_context.current()
     if not (
@@ -1937,6 +1961,13 @@ async def _fallback_to_ai_run(
                 organization_id=organization_id,
                 engine=engine.value,
             )
+        if (
+            block_type == BlockType.LOGIN
+            and workflow_run_block_id
+            and login_label is not None
+            and get_browser_connection_loss(app.BROWSER_MANAGER.get_for_workflow_run(workflow_run_id)) is None
+        ):
+            await _record_authored_login_credentials(login_label)
         await app.agent.execute_step(
             organization=organization,
             task=task,
@@ -3366,6 +3397,7 @@ async def login(
     context: skyvern_context.SkyvernContext | None
     cache_key = cache_key or label
     cached_fn = script_run_context_manager.get_cached_fn(cache_key)
+    authored_label = label if label is not None else cache_key
     if cache_key and cached_fn:
         _refuse_statement_after_browser_connection_loss()
         # Auto-create workflow block run and task if workflow_run_id is available
@@ -3392,7 +3424,10 @@ async def login(
         context.cached_block_label = cache_key
         try:
             await _prepare_cached_block_inputs(cache_key, prompt)
-            await _run_cached_function(cached_fn)
+            await _run_cached_function(
+                cached_fn,
+                login_label=authored_label if workflow_run_block_id else None,
+            )
 
             # Update block status to completed if workflow block was created
             if workflow_run_block_id:
@@ -3419,6 +3454,7 @@ async def login(
                 totp_url=totp_url,
                 error=e,
                 workflow_run_block_id=workflow_run_block_id,
+                login_label=authored_label,
                 error_code_mapping=error_code_mapping,
             )
             _raise_if_browser_connection_lost(fallback_status)
@@ -3440,6 +3476,8 @@ async def login(
             model=model,
         )
         login_block._built_by_script = True
+        if label is not None:
+            login_block._script_login_credential_source = _authored_login_block(block_validation_output.workflow, label)
         login_result = await login_block.execute_safe(
             workflow_run_id=block_validation_output.workflow_run_id,
             parent_workflow_run_block_id=block_validation_output.context.parent_workflow_run_block_id,

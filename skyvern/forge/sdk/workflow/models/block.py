@@ -385,6 +385,7 @@ from skyvern.forge.sdk.workflow.models.parameter import (
     UNUSED_CUSTOM_SMTP_PLACEHOLDER_AWS_KEY,
     AWSSecretParameter,
     ContextParameter,
+    CredentialParameter,
     OutputParameter,
     ParameterType,
     WorkflowParameter,
@@ -3142,6 +3143,10 @@ class BaseTaskBlock(Block):
                 workflow_run_block_id=workflow_run_block_id,
                 organization_id=organization_id,
             )
+
+        if isinstance(self, LoginBlock):
+            source = self._script_login_credential_source or self
+            await source.record_login_credentials(workflow_run_context, workflow_run.organization_id)
 
         # if the task url is parameterized, we need to get the value from the workflow run context
         if self.url and workflow_run_context.has_parameter(self.url) and workflow_run_context.has_value(self.url):
@@ -18545,6 +18550,42 @@ class LoginBlock(BaseTaskBlock):
     skip_saved_profile: bool = False
     # script_service.login() constructs its block without parameters; an empty list there is not an authoring gap.
     _built_by_script: bool = PrivateAttr(default=False)
+    _script_login_credential_source: LoginBlock | None = PrivateAttr(default=None)
+    _declared_login_parameters: tuple[PARAMETER_TYPE, ...] | None = PrivateAttr(default=None)
+
+    def get_all_parameters(self, workflow_run_id: str) -> list[PARAMETER_TYPE]:
+        if self._declared_login_parameters is None:
+            # Preserve the declarations before discovery adds a URL parameter for execution.
+            self._declared_login_parameters = tuple(self.parameters)
+        return super().get_all_parameters(workflow_run_id)
+
+    async def record_login_credentials(self, context: WorkflowRunContext, organization_id: str) -> None:
+        if context.organization_id != organization_id:
+            return
+        declared_parameters = self._declared_login_parameters
+        if declared_parameters is None:
+            declared_parameters = tuple(self.parameters)
+        credential_ids = {
+            credential_id
+            for parameter in declared_parameters
+            if isinstance(parameter, CredentialParameter)
+            or (
+                isinstance(parameter, WorkflowParameter)
+                and parameter.workflow_parameter_type == WorkflowParameterType.CREDENTIAL_ID
+            )
+            if (credential_id := context.registered_credential_parameter_ids.get(parameter.key))
+        }
+        if not credential_ids:
+            return
+        try:
+            async with asyncio.timeout(1):
+                await app.DATABASE.workflow_runs.record_login_credentials(
+                    organization_id=organization_id,
+                    workflow_run_id=context.workflow_run_id,
+                    credential_ids=credential_ids,
+                )
+        except Exception:
+            LOG.warning("Could not record reached login bindings", workflow_run_id=context.workflow_run_id)
 
     def preflight_failure_reason(
         self, workflow_run_context: WorkflowRunContext, workflow_run: WorkflowRun

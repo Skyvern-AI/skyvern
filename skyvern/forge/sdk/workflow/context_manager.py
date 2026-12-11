@@ -910,6 +910,7 @@ class WorkflowRunContext:
         # than re-derived from the id, so the visual mask does not depend on parsing the id back.
         self.card_secret_ids: set[str] = set()
         self.resolved_credential_parameter_ids: dict[str, str] = {}
+        self.registered_credential_parameter_ids: dict[str, str] = {}
         self._credential_authorization_started = False
         self.authorized_credential_ids: set[str] = set()
         self.authorized_vault_item_ids: set[tuple[str, str | None, str]] = set()
@@ -2027,6 +2028,8 @@ class WorkflowRunContext:
                 organization,
             )
             self.values[parameter.key]["totp"] = totp_secret_id
+
+        self.registered_credential_parameter_ids[parameter.key] = credential_id
 
     def get_credential_totp_identifier(self, parameter_key: str) -> str | None:
         return self.credential_totp_identifiers.get(parameter_key)
