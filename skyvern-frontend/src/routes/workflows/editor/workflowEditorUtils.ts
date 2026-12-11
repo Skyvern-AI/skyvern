@@ -1231,6 +1231,7 @@ function convertToNode(
           userOwnedGoal: block.user_owned_goal ?? null,
           goalNeedsRegeneration: block.goal_needs_regeneration ?? null,
           codeEditedByHand: block.code_edited_by_hand ?? null,
+          totpVerificationUrl: block.totp_verification_url ?? null,
         },
       };
     }
@@ -4157,6 +4158,7 @@ function getWorkflowBlock(
         user_owned_goal: node.data.userOwnedGoal,
         goal_needs_regeneration: node.data.goalNeedsRegeneration,
         code_edited_by_hand: node.data.codeEditedByHand,
+        totp_verification_url: node.data.totpVerificationUrl,
       };
     }
     case "dataExport": {
@@ -5947,6 +5949,7 @@ function convertBlocksToBlockYAML(
           user_owned_goal: block.user_owned_goal,
           goal_needs_regeneration: block.goal_needs_regeneration,
           code_edited_by_hand: block.code_edited_by_hand,
+          totp_verification_url: block.totp_verification_url ?? null,
         };
         return blockYaml;
       }

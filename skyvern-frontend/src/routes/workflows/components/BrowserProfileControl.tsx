@@ -77,7 +77,7 @@ function BrowserProfileControl({
           nodeId={nodeId ?? ""}
           value={codeValue}
           onChange={(value) => onCodeChange(value)}
-          placeholder="{{ credential_id }}"
+          placeholder="{{ customer_id }}"
           className="nopan text-xs"
         />
         <p className="whitespace-normal break-words text-xs text-muted-foreground">

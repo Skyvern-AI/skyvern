@@ -250,6 +250,7 @@ type BuildTestConnectFailureState =
   | "already_closed"
   | "provisioning_unavailable"
   | "cdp_connect_failed"
+  | "browser_not_obtained"
   | "occupied"
   | "billing_credit_admission_refusal"
   | "browser_start_capacity";
@@ -261,6 +262,7 @@ export function isBuildTestConnectFailureState(
     value === "already_closed" ||
     value === "provisioning_unavailable" ||
     value === "cdp_connect_failed" ||
+    value === "browser_not_obtained" ||
     value === "occupied" ||
     value === "billing_credit_admission_refusal" ||
     value === "browser_start_capacity"

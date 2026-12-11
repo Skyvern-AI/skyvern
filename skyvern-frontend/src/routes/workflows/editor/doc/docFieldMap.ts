@@ -133,7 +133,11 @@ export const DOC_FIELD_MAP: Partial<
     errorCodes(),
     pageUrl(),
   ],
-  code: [errorCodes(), field("continue_on_failure", L.continueOnFailure, "No")],
+  code: [
+    errorCodes(),
+    field("continue_on_failure", L.continueOnFailure, "No"),
+    { ...field("totp_verification_url", L.twoFactor), addLabel: "2FA" },
+  ],
   extraction: [
     pageUrl(),
     field("engine", L.engine, "Default"),

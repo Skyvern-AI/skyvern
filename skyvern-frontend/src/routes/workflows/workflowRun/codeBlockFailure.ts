@@ -159,6 +159,19 @@ const FAILURE_TEMPLATES: Record<string, CodeBlockFailureTemplate> = {
     ...INFRASTRUCTURE,
     title: "The code sandbox was unreachable",
   },
+  code_block_browser_not_acquired: {
+    ...INFRASTRUCTURE,
+    title: "The block's browser could not be obtained",
+    guidance:
+      "The code never ran, so this is a Skyvern-side fault, not a problem with the block's code. Retry the run, and reach out if it keeps happening.",
+  },
+  code_block_browser_access_refused: {
+    kind: "infrastructure",
+    title: "The run was not allowed to use the browser",
+    guidance:
+      "The code never ran: this run is not allowed to use the browser's saved credentials or profile. Check who can use them, then run it again.",
+    recovery: "retry",
+  },
   protocol_error: INFRASTRUCTURE,
   internal_error: INFRASTRUCTURE,
   child_exited: INFRASTRUCTURE,

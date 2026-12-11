@@ -1052,7 +1052,8 @@ function LoginBlockCredentialSelector({
                   <p className="text-[11px] leading-4 text-muted-foreground dark:text-slate-500">
                     With browser reuse off, this agent&apos;s runs go one at a
                     time. With it on, runs on the same account wait for each
-                    other.
+                    other, unless a browser profile key or sequential key tells
+                    them apart.
                   </p>
                 </div>
                 <Switch
@@ -1073,7 +1074,8 @@ function LoginBlockCredentialSelector({
                     <HelpTooltip content="Each rotated account keeps its own live browser signed in between runs." />
                     <p className="text-[11px] leading-4 text-muted-foreground dark:text-slate-500">
                       Keeps each account&apos;s browser signed in between runs.
-                      Runs on the same account wait for each other.
+                      Runs on the same account wait for each other, unless a
+                      browser profile key or sequential key tells them apart.
                     </p>
                   </div>
                   <Switch

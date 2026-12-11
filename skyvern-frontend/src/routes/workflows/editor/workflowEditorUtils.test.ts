@@ -156,6 +156,7 @@ function codeBlock(goalNeedsRegeneration: boolean | null): AppNode {
       userOwnedGoal: true,
       goalNeedsRegeneration,
       codeEditedByHand: null,
+      totpVerificationUrl: null,
       model: null,
     },
   } as AppNode;

@@ -95,9 +95,13 @@ describe("describeCodeBlockFailure", () => {
     });
   });
 
-  test("a busy runner is an infrastructure state, not a code defect", () => {
+  test.each([
+    "busy",
+    "code_block_browser_not_acquired",
+    "code_block_browser_access_refused",
+  ])("%s is an infrastructure state, not a code defect", (code) => {
     expect(
-      describeCodeBlockFailure(block({ error_codes: ["busy"] })),
+      describeCodeBlockFailure(block({ error_codes: [code] })),
     ).toMatchObject({ kind: "infrastructure", recovery: "retry" });
   });
 

@@ -46,6 +46,7 @@ const baseData: CodeBlockNodeData = {
   userOwnedGoal: null,
   goalNeedsRegeneration: null,
   codeEditedByHand: null,
+  totpVerificationUrl: null,
   model: null,
 };
 
