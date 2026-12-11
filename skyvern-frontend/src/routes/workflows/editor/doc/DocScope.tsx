@@ -596,7 +596,7 @@ function DocInsertLine({
             actions.setPendingNote({ ownerNodeId, placement: "above" });
           }}
           className={cn(
-            "absolute -left-[30px] top-1/2 grid size-5 -translate-y-1/2 place-items-center rounded-full border-[1.5px] border-muted-foreground/40 bg-background text-muted-foreground opacity-0 outline-none transition-opacity hover:border-muted-foreground hover:text-foreground focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring group-hover/ins:opacity-100",
+            "absolute -left-[30px] top-1/2 grid size-5 -translate-y-1/2 place-items-center rounded-full border-[1.5px] border-muted-foreground/40 bg-slate-elevation1 text-muted-foreground opacity-0 outline-none transition-opacity hover:border-muted-foreground hover:text-foreground focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring group-hover/ins:opacity-100",
             open && "opacity-100",
           )}
         >

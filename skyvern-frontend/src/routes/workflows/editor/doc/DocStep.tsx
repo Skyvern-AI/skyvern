@@ -388,7 +388,7 @@ function DocStepMenu({
               onDragEnd={() => actions.setDragId(null)}
               className={cn(
                 // The background hides a parent loop's rule where the grip sits; the pseudo-element is the 36px touch target.
-                "relative grid size-6 place-items-center rounded bg-background text-muted-foreground outline-none hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring [@media(hover:none)]:before:absolute [@media(hover:none)]:before:-inset-1.5 [@media(hover:none)]:before:content-['']",
+                "relative grid size-6 place-items-center rounded bg-slate-elevation1 text-muted-foreground outline-none hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring [@media(hover:none)]:before:absolute [@media(hover:none)]:before:-inset-1.5 [@media(hover:none)]:before:content-['']",
                 !place.isFinally &&
                   "cursor-grab active:cursor-grabbing [@media(hover:none)]:cursor-pointer",
               )}

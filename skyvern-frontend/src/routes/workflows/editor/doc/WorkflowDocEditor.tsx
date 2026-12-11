@@ -1322,7 +1322,7 @@ export function WorkflowDocEditor({
         role="region"
         aria-label="Workflow document"
         // Covers the whole pane and pads below the run-blocking card: a gap above the Doc would show the canvas underneath.
-        className="absolute inset-0 z-30 flex min-w-0 bg-background pt-[var(--run-blocking-surface-bottom,0px)] text-foreground outline-none"
+        className="absolute inset-0 z-30 flex min-w-0 bg-slate-elevation1 pt-[var(--run-blocking-surface-bottom,0px)] text-foreground outline-none"
         onKeyDown={(event) => {
           if (event.key === "Escape") {
             event.stopPropagation();
@@ -1512,7 +1512,7 @@ export function WorkflowDocEditor({
             {description?.trim() && (
               <section
                 aria-label="Summary"
-                className="mb-4 rounded-lg bg-slate-elevation1 px-5 py-4"
+                className="mb-4 rounded-lg bg-slate-elevation2 px-5 py-4"
               >
                 <p className="text-xs font-medium text-muted-foreground">
                   Summary

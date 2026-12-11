@@ -76,7 +76,7 @@ export function BrowserTab() {
   const showRunStream = liveSurface === "run" && runId != null;
 
   return (
-    <div className="relative flex h-full min-h-0 w-full items-center justify-center overflow-hidden bg-slate-950">
+    <div className="relative flex h-full min-h-0 w-full items-center justify-center overflow-hidden bg-slate-elevation1">
       {view === "live" ? (
         liveSurface === "starting" ? (
           <StreamStatusPanel diagnostic={BROWSER_STARTING} />

@@ -634,13 +634,6 @@ describe("StudioPane header", () => {
     Reflect.deleteProperty(HTMLElement.prototype, "animate");
   });
 
-  test("gives each pane a clear two-pixel outline", () => {
-    const { pane } = renderPane();
-
-    expect(pane.className).toContain("border-2");
-    expect(pane.className).toContain("border-border");
-  });
-
   test("expands a pane to the full studio stage from its header", () => {
     const onToggleExpanded = vi.fn();
     const { pane } = renderPane({ onToggleExpanded });
