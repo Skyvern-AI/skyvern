@@ -358,7 +358,10 @@ from skyvern.forge.sdk.workflow.models.parameter import (
     WorkflowParameterType,
     is_secret_input_parameter,
 )
-from skyvern.forge.sdk.workflow.models.run_limits import get_effective_workflow_run_max_elapsed_time_minutes
+from skyvern.forge.sdk.workflow.models.run_limits import (
+    FINALLY_BLOCK_AFTER_TIME_LIMIT_SECONDS,
+    get_effective_workflow_run_max_elapsed_time_minutes,
+)
 from skyvern.forge.sdk.workflow.models.tags import (
     INTEGRATION_PLATFORM_RUN_TAG_KEY,
     CallerType,
@@ -9182,6 +9185,21 @@ class WorkflowService:
                         on_finalization_denied()
                 raise
 
+    async def _later_attempt_exists(self, workflow_run_id: str, attempt_number: int) -> bool:
+        if not run_lease_tasks_enabled():
+            return False
+        try:
+            attempts = await app.DATABASE.workflow_run_attempts.get_attempts(workflow_run_id)
+        except Exception:
+            LOG.warning(
+                "Could not check for a later workflow attempt; treating this attempt as the latest",
+                workflow_run_id=workflow_run_id,
+                attempt_number=attempt_number,
+                exc_info=True,
+            )
+            return False
+        return any(attempt.attempt_number > attempt_number for attempt in attempts)
+
     async def _leave_if_attempt_superseded(
         self,
         workflow_run_id: str,
@@ -9192,19 +9210,7 @@ class WorkflowService:
         workflow_run_context: WorkflowRunContext | None,
         stream_tombstone: Any = None,
     ) -> None:
-        if not run_lease_tasks_enabled():
-            return
-        try:
-            attempts = await app.DATABASE.workflow_run_attempts.get_attempts(workflow_run_id)
-        except Exception:
-            LOG.warning(
-                "Could not check for a later workflow attempt; finalizing this attempt",
-                workflow_run_id=workflow_run_id,
-                attempt_number=attempt_number,
-                exc_info=True,
-            )
-            return
-        if any(attempt.attempt_number > attempt_number for attempt in attempts):
+        if await self._later_attempt_exists(workflow_run_id, attempt_number):
             if on_finalization_denied is not None:
                 on_finalization_denied()
             await self._dispose_superseded_attempt(
@@ -10090,6 +10096,13 @@ class WorkflowService:
             )
             timeout_failure_reason = _format_workflow_run_elapsed_timeout_failure_reason(effective_max_elapsed_minutes)
             max_elapsed_timeout_seconds = _get_workflow_run_max_elapsed_timeout_seconds(workflow_run)
+            # Not clamped at zero like the remaining time above, so a late resume gets no fresh window.
+            limit_deadline = (
+                asyncio.get_running_loop().time()
+                + effective_max_elapsed_minutes * 60
+                - (datetime.now(UTC) - _as_utc(workflow_run.started_at or workflow_run.created_at)).total_seconds()
+            )
+            finally_block_label = workflow.workflow_definition.finally_block_label
             LOG.debug(
                 "Workflow run elapsed timeout computed",
                 workflow_run_id=workflow_run_id,
@@ -10137,21 +10150,161 @@ class WorkflowService:
                     _on_terminal_write=capture_owner,
                 )
 
-            if max_elapsed_timeout_seconds <= 0:
-                # Capture the terminal intent so the finally's interrupted-body backstop
-                # doesn't treat this deliberate return as an interruption.
-                pre_finally_failure_reason = _require_elapsed_timeout_failure_reason(timeout_failure_reason)
-                workflow_run = await self.mark_workflow_run_as_timed_out(
-                    workflow_run_id=workflow_run_id,
-                    failure_reason=pre_finally_failure_reason,
-                    fallback_workflow_run=workflow_run,
-                    **attempt_fence_kwargs,
-                    _on_terminal_write=capture_owner,
+            finally_block_started = False
+
+            def any_outcome_step_skipped() -> bool:
+                if (
+                    not finally_block_label
+                    or finally_block_started
+                    or pre_finally_status is None
+                    or pre_finally_status == WorkflowRunStatus.canceled
+                ):
+                    return True
+                # The shielded timed_out write swallows a cancel, so a pending cancel is checked here.
+                current_task = asyncio.current_task()
+                if current_task is not None and current_task.cancelling() > 0:
+                    LOG.info("Skipping the any-outcome block for a pending cancel", workflow_run_id=workflow_run_id)
+                    return True
+                return False
+
+            async def run_any_outcome_step() -> None:
+                nonlocal workflow_run, pre_finally_status, pre_finally_failure_reason, pre_finally_failure_category
+                nonlocal before_finally, finally_block_set_terminal_outcome, run_minutes_recorded_through
+                nonlocal finally_block_started
+                if any_outcome_step_skipped():
+                    return
+                assert pre_finally_status is not None
+                if workflow_run.status.value in DIAGNOSABLE_FAILURE_STATUSES:
+                    try:
+                        before_finally = await failure_before_finally(workflow_run, attempt_number)
+                    except Exception:
+                        LOG.warning(
+                            "Failed to read the failure's owner before the finally block",
+                            workflow_run_id=workflow_run_id,
+                            exc_info=True,
+                        )
+                run_ended = pre_finally_status.is_final()
+                workflow_run_context.run_status = pre_finally_status if run_ended else WorkflowRunStatus.completed
+                workflow_run_context.run_failure_reason = pre_finally_failure_reason if run_ended else None
+                # Temporarily set to running for terminal workflows (for frontend UX)
+                if workflow_run.status in (
+                    WorkflowRunStatus.failed,
+                    WorkflowRunStatus.terminated,
+                    WorkflowRunStatus.timed_out,
+                ):
+                    # A terminal write stamps ``finished_at`` in the same breath as it
+                    # records run minutes, so the stamp is the instant those minutes
+                    # were measured to. A row that reached a terminal status without one
+                    # (bulk stuck-run cleanup writes status only) recorded nothing, and
+                    # the re-finalization is then the run's first and only sample.
+                    run_minutes_recorded_through = workflow_run.finished_at
+                    workflow_run = await self._update_workflow_run_status(
+                        workflow_run_id=workflow_run_id,
+                        status=WorkflowRunStatus.running,
+                        failure_reason=None,
+                    )
+                finally_block_started = True
+                finally_block_execution = await self._execute_finally_block_if_configured(
+                    workflow=workflow,
+                    workflow_run=workflow_run,
+                    organization=organization,
+                    browser_session_id=browser_session_id,
                 )
-                pre_finally_status = WorkflowRunStatus.timed_out
-                pre_finally_browser_persistence_status = pre_finally_status
-                return workflow_run
-            else:
+                if isinstance(finally_block_execution, WorkflowRunDispatchStopped):
+                    workflow_run = finally_block_execution.workflow_run
+                    pre_finally_status = workflow_run.status
+                    pre_finally_failure_reason = workflow_run.failure_reason
+                    pre_finally_failure_category = workflow_run.failure_category
+                elif finally_block_execution is not None:
+                    finally_block, finally_block_result = finally_block_execution
+                    assert pre_finally_status is not None
+                    status_before_finally_result = pre_finally_status
+                    failure_reason_before_finally_result = pre_finally_failure_reason
+                    (
+                        finally_target_status,
+                        finally_failure_reason,
+                        finally_failure_category,
+                    ) = self._resolve_block_terminal_outcome(
+                        block=finally_block,
+                        block_result=finally_block_result,
+                    )
+                    if not status_before_finally_result.is_final() and finally_target_status is not None:
+                        # Keep the terminal outcome as intent until browser
+                        # cleanup/write-back has landed. Sequential dependents
+                        # remain blocked while this row is still running.
+                        pre_finally_status = finally_target_status
+                        pre_finally_failure_reason = finally_failure_reason
+                        # Tagged now: the deferred write lands after browser cleanup, when the run's
+                        # browser can no longer say which profile it loaded.
+                        pre_finally_failure_category = self._with_saved_profile_signed_out(
+                            workflow_run_id,
+                            finally_target_status,
+                            finally_failure_category
+                            if finally_failure_category is not None
+                            else self._classify_workflow_terminal_failure(
+                                finally_target_status,
+                                finally_failure_reason,
+                            ),
+                        )
+                        finally_block_set_terminal_outcome = True
+                    (
+                        workflow_run,
+                        pre_finally_status,
+                        pre_finally_failure_reason,
+                    ) = await self._apply_finally_block_result(
+                        block=finally_block,
+                        block_result=finally_block_result,
+                        workflow_run=workflow_run,
+                        pre_finally_status=status_before_finally_result,
+                        pre_finally_failure_reason=failure_reason_before_finally_result,
+                        defer_status_write=True,
+                        _on_terminal_write=capture_owner,
+                    )
+
+            async def run_any_outcome_step_after_time_limit() -> None:
+                nonlocal workflow_run
+                if any_outcome_step_skipped():
+                    return
+                # A refused attempt-fenced timed_out write returns a row in another status.
+                if workflow_run.status != pre_finally_status or await self._later_attempt_exists(
+                    workflow_run_id, attempt_number
+                ):
+                    LOG.info(
+                        "Skipping the any-outcome block: this attempt does not own the run's final status",
+                        workflow_run_id=workflow_run_id,
+                        attempt_number=attempt_number,
+                        workflow_run_status=workflow_run.status,
+                    )
+                    return
+                window_end = limit_deadline + FINALLY_BLOCK_AFTER_TIME_LIMIT_SECONDS
+                if asyncio.get_running_loop().time() < window_end:
+                    if step_context := skyvern_context.current():
+                        step_context.max_elapsed_deadline = window_end
+                    window_context = asyncio.timeout_at(window_end)
+                    try:
+                        async with window_context:
+                            await run_any_outcome_step()
+                        return
+                    except TimeoutError:
+                        if not window_context.expired():
+                            raise
+                        # The reopen-to-running write may have committed without returning; finalize
+                        # skips its write on a final local status, which would leave the row running.
+                        refreshed_run = await app.DATABASE.workflow_runs.get_workflow_run(
+                            workflow_run_id=workflow_run_id,
+                            organization_id=workflow_run.organization_id,
+                        )
+                        if refreshed_run is not None:
+                            workflow_run = refreshed_run
+                LOG.warning(
+                    "Any-outcome block cut off after the run time limit",
+                    workflow_run_id=workflow_run_id,
+                    block_label=finally_block_label,
+                    window_seconds=FINALLY_BLOCK_AFTER_TIME_LIMIT_SECONDS,
+                )
+
+            time_limit_hit = max_elapsed_timeout_seconds <= 0
+            if not time_limit_hit:
                 timeout_context = asyncio.timeout(max_elapsed_timeout_seconds)
                 # Publish the same deadline the timeout enforces, so work that can block for
                 # a long time can give up in time to still do something useful instead of
@@ -10164,218 +10317,113 @@ class WorkflowService:
                 except TimeoutError:
                     if not timeout_context.expired():
                         raise
-                    pre_finally_failure_reason = _require_elapsed_timeout_failure_reason(timeout_failure_reason)
-                    workflow_run = await self.mark_workflow_run_as_timed_out(
-                        workflow_run_id=workflow_run_id,
-                        failure_reason=pre_finally_failure_reason,
-                        fallback_workflow_run=workflow_run,
-                        **attempt_fence_kwargs,
-                        _on_terminal_write=capture_owner,
-                    )
-                    pre_finally_status = WorkflowRunStatus.timed_out
-                    pre_finally_browser_persistence_status = pre_finally_status
-                    return workflow_run
+                    time_limit_hit = True
 
-            post_run_timeout_seconds = _get_workflow_run_max_elapsed_timeout_seconds(workflow_run)
-            if post_run_timeout_seconds <= POST_RUN_TIMEOUT_EXHAUSTED_THRESHOLD_SECONDS:
-                (
-                    workflow_run,
-                    pre_finally_status,
-                    pre_finally_failure_reason,
-                ) = await self._shield_post_run_elapsed_timeout(
-                    workflow_run_id=workflow_run_id,
-                    organization_id=organization_id,
-                    workflow_run=workflow_run,
-                    pre_finally_status=pre_finally_status,
-                    pre_finally_failure_reason=pre_finally_failure_reason,
-                    timeout_failure_reason=_require_elapsed_timeout_failure_reason(timeout_failure_reason),
-                    **attempt_fence_kwargs,
-                    _on_terminal_write=capture_owner,
-                )
-                pre_finally_browser_persistence_status = pre_finally_status
-                return workflow_run
+            if not time_limit_hit:
+                post_run_timeout_seconds = _get_workflow_run_max_elapsed_timeout_seconds(workflow_run)
+                time_limit_hit = post_run_timeout_seconds <= POST_RUN_TIMEOUT_EXHAUSTED_THRESHOLD_SECONDS
 
-            post_run_timeout_context = asyncio.timeout(post_run_timeout_seconds)
-            try:
-                async with post_run_timeout_context:
-                    # Check if there's a finally block configured
-                    finally_block_label = workflow.workflow_definition.finally_block_label
-
-                    # Refresh workflow_run from DB to pick up status/failure_reason
-                    # set by _execute_workflow_blocks.
-                    if refreshed_workflow_run := await app.DATABASE.workflow_runs.get_workflow_run(
-                        workflow_run_id=workflow_run_id,
-                        organization_id=organization_id,
-                    ):
-                        workflow_run = refreshed_workflow_run
-
-                    pre_finally_status = workflow_run.status
-                    pre_finally_failure_reason = workflow_run.failure_reason
-                    pre_finally_browser_persistence_status = pre_finally_status
-                    if finally_block_label and pre_finally_status.value in DIAGNOSABLE_FAILURE_STATUSES:
-                        try:
-                            before_finally = await failure_before_finally(workflow_run, attempt_number)
-                        except Exception:
-                            LOG.warning(
-                                "Failed to read the failure's owner before the finally block",
-                                workflow_run_id=workflow_run_id,
-                                exc_info=True,
-                            )
-
-                    # Statuses that always skip script generation
-                    skip_statuses = {WorkflowRunStatus.canceled, WorkflowRunStatus.failed, WorkflowRunStatus.timed_out}
-                    # When generate_script_on_terminal is enabled, allow terminated runs to generate scripts
-                    if not workflow.generate_script_on_terminal:
-                        skip_statuses.add(WorkflowRunStatus.terminated)
-
-                    if pre_finally_status not in skip_statuses:
-                        await self.generate_script_if_needed(
-                            workflow=workflow,
-                            workflow_run=workflow_run,
-                            block_labels=block_labels,
-                            blocks_to_update=blocks_to_update,
-                            finalize=True,  # Force regeneration to ensure field mappings have complete action data
-                            has_conditionals=has_conditionals,
-                        )
-                    else:
-                        LOG.info(
-                            "Skipping post-run script generation due to run status",
+            if not time_limit_hit:
+                post_run_timeout_context = asyncio.timeout(post_run_timeout_seconds)
+                try:
+                    async with post_run_timeout_context:
+                        # Refresh workflow_run from DB to pick up status/failure_reason
+                        # set by _execute_workflow_blocks.
+                        if refreshed_workflow_run := await app.DATABASE.workflow_runs.get_workflow_run(
                             workflow_run_id=workflow_run_id,
-                            workflow_permanent_id=workflow.workflow_permanent_id,
-                            pre_finally_status=pre_finally_status,
-                            blocks_to_update_count=len(blocks_to_update),
-                        )
-
-                    # Trigger AI Script Reviewer for adaptive caching workflows
-                    # Include terminated and failed runs — the reviewer filters to only
-                    # episodes where the AI fallback succeeded (actionable signal).
-                    # Skip canceled (user stopped) and timed_out (infrastructure issue)
-                    # Only trigger if the script was actually executed this run — reviewing based on
-                    # agent-only runs provides no signal about script quality and wastes LLM tokens.
-                    # Only trigger if this run used the latest script version — stale runs produce
-                    # episodes that may already be fixed in newer versions, and reviewing them creates
-                    # redundant/regressive versions.
-                    is_script_execution = await self.should_run_script(workflow, workflow_run)
-                    if (
-                        is_adaptive_caching(workflow, workflow_run)
-                        and is_script_execution
-                        and not await self._ran_a_block_on_v3(workflow_run)
-                        and pre_finally_status
-                        not in (
-                            WorkflowRunStatus.canceled,
-                            WorkflowRunStatus.timed_out,
-                        )
-                    ):
-                        should_trigger_reviewer = True
-                        current_ctx = skyvern_context.current()
-                        if current_ctx and current_ctx.script_id:
-                            latest_script = await app.DATABASE.scripts.get_latest_script_version(
-                                script_id=current_ctx.script_id,
-                                organization_id=workflow.organization_id,
-                            )
-                            if latest_script and latest_script.script_revision_id != current_ctx.script_revision_id:
-                                should_trigger_reviewer = False
-                                LOG.info(
-                                    "Skipping script reviewer - run used stale script version",
-                                    workflow_run_id=workflow_run.workflow_run_id,
-                                    used_revision=current_ctx.script_revision_id,
-                                    latest_revision=latest_script.script_revision_id,
-                                    latest_version=latest_script.version,
-                                )
-                        if should_trigger_reviewer:
-                            asyncio.create_task(
-                                self._trigger_script_reviewer(
-                                    workflow, workflow_run, pre_finally_status=pre_finally_status
-                                ),
-                                name=f"script_reviewer_{workflow_run.workflow_run_id}",
-                            )
-                    elif is_adaptive_caching(workflow, workflow_run):
-                        LOG.info(
-                            "Skipping script reviewer - script was not executed this run",
-                            workflow_run_id=workflow_run.workflow_run_id,
-                            run_with=workflow_run.run_with,
-                        )
-
-                    # Execute finally block if configured. Skip only for canceled runs; elapsed-time timeouts return
-                    # before post-run work, while other timeout statuses can still run cleanup within the remaining cap.
-                    should_run_finally = finally_block_label and pre_finally_status != WorkflowRunStatus.canceled
-                    if should_run_finally:
-                        # Temporarily set to running for terminal workflows (for frontend UX)
-                        if pre_finally_status in (
-                            WorkflowRunStatus.failed,
-                            WorkflowRunStatus.terminated,
-                            WorkflowRunStatus.timed_out,
+                            organization_id=organization_id,
                         ):
-                            # A terminal write stamps ``finished_at`` in the same breath as it
-                            # records run minutes, so the stamp is the instant those minutes
-                            # were measured to. A row that reached a terminal status without one
-                            # (bulk stuck-run cleanup writes status only) recorded nothing, and
-                            # the re-finalization is then the run's first and only sample.
-                            run_minutes_recorded_through = workflow_run.finished_at
-                            workflow_run = await self._update_workflow_run_status(
-                                workflow_run_id=workflow_run_id,
-                                status=WorkflowRunStatus.running,
-                                failure_reason=None,
-                            )
-                        finally_block_execution = await self._execute_finally_block_if_configured(
-                            workflow=workflow,
-                            workflow_run=workflow_run,
-                            organization=organization,
-                            browser_session_id=browser_session_id,
-                        )
-                        if isinstance(finally_block_execution, WorkflowRunDispatchStopped):
-                            workflow_run = finally_block_execution.workflow_run
-                            pre_finally_status = workflow_run.status
-                            pre_finally_failure_reason = workflow_run.failure_reason
-                            pre_finally_failure_category = workflow_run.failure_category
-                        elif finally_block_execution is not None:
-                            finally_block, finally_block_result = finally_block_execution
-                            assert pre_finally_status is not None
-                            status_before_finally_result = pre_finally_status
-                            failure_reason_before_finally_result = pre_finally_failure_reason
-                            (
-                                finally_target_status,
-                                finally_failure_reason,
-                                finally_failure_category,
-                            ) = self._resolve_block_terminal_outcome(
-                                block=finally_block,
-                                block_result=finally_block_result,
-                            )
-                            if not status_before_finally_result.is_final() and finally_target_status is not None:
-                                # Keep the terminal outcome as intent until browser
-                                # cleanup/write-back has landed. Sequential dependents
-                                # remain blocked while this row is still running.
-                                pre_finally_status = finally_target_status
-                                pre_finally_failure_reason = finally_failure_reason
-                                # Tagged now: the deferred write lands after browser cleanup, when the run's
-                                # browser can no longer say which profile it loaded.
-                                pre_finally_failure_category = self._with_saved_profile_signed_out(
-                                    workflow_run_id,
-                                    finally_target_status,
-                                    finally_failure_category
-                                    if finally_failure_category is not None
-                                    else self._classify_workflow_terminal_failure(
-                                        finally_target_status,
-                                        finally_failure_reason,
-                                    ),
-                                )
-                                finally_block_set_terminal_outcome = True
-                            (
-                                workflow_run,
-                                pre_finally_status,
-                                pre_finally_failure_reason,
-                            ) = await self._apply_finally_block_result(
-                                block=finally_block,
-                                block_result=finally_block_result,
+                            workflow_run = refreshed_workflow_run
+
+                        pre_finally_status = workflow_run.status
+                        pre_finally_failure_reason = workflow_run.failure_reason
+                        pre_finally_browser_persistence_status = pre_finally_status
+
+                        # Statuses that always skip script generation
+                        skip_statuses = {
+                            WorkflowRunStatus.canceled,
+                            WorkflowRunStatus.failed,
+                            WorkflowRunStatus.timed_out,
+                        }
+                        # When generate_script_on_terminal is enabled, allow terminated runs to generate scripts
+                        if not workflow.generate_script_on_terminal:
+                            skip_statuses.add(WorkflowRunStatus.terminated)
+
+                        if pre_finally_status not in skip_statuses:
+                            await self.generate_script_if_needed(
+                                workflow=workflow,
                                 workflow_run=workflow_run,
-                                pre_finally_status=status_before_finally_result,
-                                pre_finally_failure_reason=failure_reason_before_finally_result,
-                                defer_status_write=True,
-                                _on_terminal_write=capture_owner,
+                                block_labels=block_labels,
+                                blocks_to_update=blocks_to_update,
+                                finalize=True,  # Force regeneration to ensure field mappings have complete action data
+                                has_conditionals=has_conditionals,
                             )
-            except TimeoutError:
-                if not post_run_timeout_context.expired():
-                    raise
+                        else:
+                            LOG.info(
+                                "Skipping post-run script generation due to run status",
+                                workflow_run_id=workflow_run_id,
+                                workflow_permanent_id=workflow.workflow_permanent_id,
+                                pre_finally_status=pre_finally_status,
+                                blocks_to_update_count=len(blocks_to_update),
+                            )
+
+                        # Trigger AI Script Reviewer for adaptive caching workflows
+                        # Include terminated and failed runs — the reviewer filters to only
+                        # episodes where the AI fallback succeeded (actionable signal).
+                        # Skip canceled (user stopped) and timed_out (infrastructure issue)
+                        # Only trigger if the script was actually executed this run — reviewing based on
+                        # agent-only runs provides no signal about script quality and wastes LLM tokens.
+                        # Only trigger if this run used the latest script version — stale runs produce
+                        # episodes that may already be fixed in newer versions, and reviewing them creates
+                        # redundant/regressive versions.
+                        is_script_execution = await self.should_run_script(workflow, workflow_run)
+                        if (
+                            is_adaptive_caching(workflow, workflow_run)
+                            and is_script_execution
+                            and not await self._ran_a_block_on_v3(workflow_run)
+                            and pre_finally_status
+                            not in (
+                                WorkflowRunStatus.canceled,
+                                WorkflowRunStatus.timed_out,
+                            )
+                        ):
+                            should_trigger_reviewer = True
+                            current_ctx = skyvern_context.current()
+                            if current_ctx and current_ctx.script_id:
+                                latest_script = await app.DATABASE.scripts.get_latest_script_version(
+                                    script_id=current_ctx.script_id,
+                                    organization_id=workflow.organization_id,
+                                )
+                                if latest_script and latest_script.script_revision_id != current_ctx.script_revision_id:
+                                    should_trigger_reviewer = False
+                                    LOG.info(
+                                        "Skipping script reviewer - run used stale script version",
+                                        workflow_run_id=workflow_run.workflow_run_id,
+                                        used_revision=current_ctx.script_revision_id,
+                                        latest_revision=latest_script.script_revision_id,
+                                        latest_version=latest_script.version,
+                                    )
+                            if should_trigger_reviewer:
+                                asyncio.create_task(
+                                    self._trigger_script_reviewer(
+                                        workflow, workflow_run, pre_finally_status=pre_finally_status
+                                    ),
+                                    name=f"script_reviewer_{workflow_run.workflow_run_id}",
+                                )
+                        elif is_adaptive_caching(workflow, workflow_run):
+                            LOG.info(
+                                "Skipping script reviewer - script was not executed this run",
+                                workflow_run_id=workflow_run.workflow_run_id,
+                                run_with=workflow_run.run_with,
+                            )
+
+                        await run_any_outcome_step()
+                except TimeoutError:
+                    if not post_run_timeout_context.expired():
+                        raise
+                    time_limit_hit = True
+
+            if time_limit_hit:
                 (
                     workflow_run,
                     pre_finally_status,
@@ -10390,10 +10438,14 @@ class WorkflowService:
                     **attempt_fence_kwargs,
                     _on_terminal_write=capture_owner,
                 )
-                if pre_finally_browser_persistence_status is None:
-                    # A timeout before the body outcome was captured must retain
-                    # the terminal guard instead of treating ``None`` as success.
+                if (
+                    pre_finally_browser_persistence_status is None
+                    or not pre_finally_browser_persistence_status.is_final()
+                ):
+                    # The any-outcome block reopens the row to running, so the finally's refresh
+                    # cannot be trusted to see the timeout; a non-final body outcome takes it here.
                     pre_finally_browser_persistence_status = pre_finally_status
+                await run_any_outcome_step_after_time_limit()
         finally:
             # Shielded finalize runs even when the try body was cancelled
             # mid-flight (e.g. the copilot tool's orphan-task cancel path, or

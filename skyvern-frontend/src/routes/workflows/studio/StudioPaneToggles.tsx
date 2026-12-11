@@ -1,4 +1,4 @@
-import { useEffect, useState, type KeyboardEvent } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { ChevronDownIcon } from "@radix-ui/react-icons";
 
 import { Status } from "@/api/types";
@@ -110,13 +110,29 @@ export function StudioPaneToggles() {
     ? availablePaneIds.filter((id) => id === "overview")
     : availablePaneIds;
   const [runsSelectorOpen, setRunsSelectorOpen] = useState(false);
+  // The run's copy button takes no room at rest. Opening it shifts the chevron,
+  // so while the pointer is on the control it never closes, and it opens only
+  // from the run button (selector closed) or from its own focus.
+  const [runCopyHover, setRunCopyHover] = useState(false);
+  const [pointerOnRunControl, setPointerOnRunControl] = useState(false);
+  const [runCopyHeld, setRunCopyHeld] = useState(false);
+  const runCopyRef = useRef<HTMLSpanElement>(null);
+  // Keyboard focus opens it in CSS, where React cannot see it, so whether it
+  // is open is read from the DOM.
+  const runCopyShown = () => (runCopyRef.current?.offsetWidth ?? 0) > 0;
+  // The selector hangs from the chevron: a copy button shown as the selector
+  // opens stays until focus has come back from it (onCloseAutoFocus below).
+  const setSelectorOpen = (next: boolean) => {
+    setRunsSelectorOpen(next);
+    if (next) setRunCopyHeld(runCopyShown());
+  };
 
   // Picking a run in the selector opens/retargets the run pane. The row's own
   // handler pushes ?wr= first; openPane then merges against the live URL, so
   // this materializes the run pane (overview) without dropping the new ?wr=.
   const onSelectRun = () => {
     openPane("overview");
-    setRunsSelectorOpen(false);
+    setSelectorOpen(false);
   };
 
   const onToggle = (id: StudioPaneId) => {
@@ -255,6 +271,13 @@ export function StudioPaneToggles() {
               tabIndex={id === tabStopId ? 0 : -1}
               onFocus={() => setFocusedId(id)}
               onClick={runId ? () => onToggle(id) : undefined}
+              onMouseEnter={
+                runId
+                  ? () => {
+                      if (!runsSelectorOpen) setRunCopyHover(true);
+                    }
+                  : undefined
+              }
               className={cn(buttonClassName, runId && "rounded-r-none pr-2")}
             >
               {iconAndDot}
@@ -293,9 +316,19 @@ export function StudioPaneToggles() {
             <Popover
               key={id}
               open={runsSelectorOpen}
-              onOpenChange={setRunsSelectorOpen}
+              onOpenChange={setSelectorOpen}
             >
-              <span className="group/runctl inline-flex items-center">
+              <span
+                className="group/runctl inline-flex items-center"
+                onMouseEnter={() => {
+                  setPointerOnRunControl(true);
+                  if (runCopyShown()) setRunCopyHover(true);
+                }}
+                onMouseLeave={() => {
+                  setPointerOnRunControl(false);
+                  setRunCopyHover(false);
+                }}
+              >
                 {runId ? (
                   labelsCollapsed || showRunStatusDot ? (
                     <Tooltip>
@@ -312,20 +345,33 @@ export function StudioPaneToggles() {
                     takes the toggle's fill, so it reads as part of that button.
                     Copies the canonical /runs/:runId link, not the raw id. */}
                 {runId ? (
-                  <CopyButton
-                    value={() => `${window.location.origin}/runs/${runId}`}
-                    ariaLabel="Copy run link"
-                    id={studioTabId("copy-run-link")}
-                    tabIndex={"copy-run-link" === tabStopId ? 0 : -1}
-                    onFocus={() => setFocusedId("copy-run-link")}
+                  <span
+                    ref={runCopyRef}
                     className={cn(
-                      "h-8 w-7 shrink-0 rounded-none p-0",
-                      "[&_svg]:opacity-0 [&_svg]:transition-opacity group-focus-within/runctl:[&_svg]:opacity-100 group-hover/runctl:[&_svg]:opacity-100",
-                      open
-                        ? "bg-accent text-foreground hover:bg-accent hover:text-foreground"
-                        : "text-muted-foreground hover:bg-accent/50 hover:text-foreground",
+                      "inline-flex w-0 shrink-0 overflow-hidden transition-[width]",
+                      !pointerOnRunControl &&
+                        "group-has-[:focus-visible]/runctl:w-7",
+                      (runCopyHover || runCopyHeld) && "w-7",
                     )}
-                  />
+                  >
+                    <CopyButton
+                      value={() => `${window.location.origin}/runs/${runId}`}
+                      ariaLabel="Copy run link"
+                      id={studioTabId("copy-run-link")}
+                      tabIndex={"copy-run-link" === tabStopId ? 0 : -1}
+                      onFocus={() => {
+                        setFocusedId("copy-run-link");
+                        if (pointerOnRunControl) setRunCopyHover(true);
+                      }}
+                      className={cn(
+                        // The wrapper clips, so the focus ring draws inside.
+                        "h-8 w-7 shrink-0 rounded-none p-0 focus-visible:ring-inset",
+                        open
+                          ? "bg-accent text-foreground hover:bg-accent hover:text-foreground"
+                          : "text-muted-foreground hover:bg-accent/50 hover:text-foreground",
+                      )}
+                    />
+                  </span>
                 ) : null}
                 {runId ? (
                   <Tooltip>
@@ -345,6 +391,7 @@ export function StudioPaneToggles() {
                 align={runId ? "end" : "start"}
                 sideOffset={8}
                 className="w-[22rem] p-0"
+                onCloseAutoFocus={() => setRunCopyHeld(false)}
               >
                 <PastRunsList open={runsSelectorOpen} onSelect={onSelectRun} />
               </PopoverContent>
