@@ -234,7 +234,7 @@ These names are built in, so you can't use them as input keys:
 | `workflow_id`, `workflow_permanent_id` | The agent's IDs |
 | `workflow_title` | The agent's title |
 | `workflow_run_outputs` | JSON of every block output so far |
-| `workflow_run_summary` | Merged summary of every block output so far |
+| `workflow_run_summary` | Merged summary of every block output so far. In the **Execute on Any Outcome** block, its `status` and `failure_reason` are the run's own (`timed_out` after the time limit) |
 | `current_value`, `current_item`, `current_index` | Inside a **Loop** block only: the current item and its zero-based index |
 
 ## Triggers
