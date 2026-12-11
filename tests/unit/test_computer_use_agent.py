@@ -25,7 +25,7 @@ from skyvern.forge.computer_use_agent import (
     task_text,
     typed_value_for,
 )
-from skyvern.webeye.computer_surface import MAX_KEY_REPEAT, ComputerSurfaceError
+from skyvern.webeye.computer_surface import MAX_KEY_REPEAT, ComputerSurfaceError, ForegroundWindow
 from tests.unit.conftest import CARD_SECRET_RUN_ID
 
 CARD_NUMBER = "4111111111111111"
@@ -34,10 +34,15 @@ CARD_NUMBER = "4111111111111111"
 class RecordingSurface:
     """A screen of one size that keeps every input it was sent, and refuses the members it is told to."""
 
-    def __init__(self, size: tuple[int, int], refusals: dict[str, ComputerSurfaceError]) -> None:
+    def __init__(
+        self,
+        size: tuple[int, int],
+        refusals: dict[str, ComputerSurfaceError],
+        window: ForegroundWindow | None = None,
+    ) -> None:
         frame = io.BytesIO()
         Image.new("RGB", size, "white").save(frame, format="PNG")
-        self.png, self.size, self.refusals = frame.getvalue(), size, refusals
+        self.png, self.size, self.refusals, self.window = frame.getvalue(), size, refusals, window
         self.sent: list[tuple[Any, ...]] = []
         self.frames = 0
 
@@ -61,6 +66,9 @@ class RecordingSurface:
 
     async def operating_system(self) -> str | None:
         return None
+
+    def foreground_window(self) -> ForegroundWindow | None:
+        return self.window
 
     async def scroll(self, x: int | None, y: int | None, scroll_x: int, scroll_y: int) -> None:
         await self.send("scroll", x, y, scroll_x, scroll_y)
@@ -126,6 +134,7 @@ class Case:
     limits_told: list[int] = field(default_factory=list)
     route: RouteLimits = CLAUDE_API_LIMITS
     effort: Literal["low", "medium", "high", "xhigh", "max"] | None = None
+    window: ForegroundWindow | None = None
 
 
 CASES = [
@@ -356,6 +365,21 @@ CASES = [
         ),
         id="input-over-a-limit-is-refused-with-the-limit",
     ),
+    pytest.param(
+        Case(
+            replies=[
+                ([act("screenshot")], "tool_use"),
+                ([act("left_click", coordinate=[10, 20])], "tool_use"),
+                ([end("finish", answer="done")], "tool_use"),
+            ],
+            ending=Ending("completed", answer="done"),
+            requests=3,
+            turns=[[("screenshot", True)], [("left_click", True)], [("finish", True)]],
+            sent=[("click", 10, 20, "left", 1)],
+            window=ForegroundWindow("chromium", "Records - session expired"),
+        ),
+        id="every-screenshot-names-the-program-that-has-focus",
+    ),
 ]
 
 
@@ -393,7 +417,7 @@ async def test_computer_use_agent_loop_ends_runs_as_the_model_and_screen_did(
         complete_criterion=None,
         terminate_criterion=None,
     )
-    surface, records = RecordingSurface(case.frame, case.refusals), TurnRecords()
+    surface, records = RecordingSurface(case.frame, case.refusals, case.window), TurnRecords()
     checks = 0
 
     async def should_stop() -> Ending | None:
@@ -435,6 +459,16 @@ async def test_computer_use_agent_loop_ends_runs_as_the_model_and_screen_did(
         assert [bool(image_blocks(block.get("content"))) for block in results] == case.last_framed
     if case.frames is not None:
         assert surface.frames == case.frames
+    # A web page can call itself any app in its title; only the machine can say which program keyboard input reaches.
+    if case.window:
+        screens = [requests[0]["messages"][0]["content"]] + [
+            block["content"]
+            for block in requests[-1]["messages"][-1]["content"] + requests[1]["messages"][-1]["content"]
+            if block["type"] == "tool_result"
+        ]
+        told = [[block["text"] for block in screen if block["type"] == "text"] for screen in screens]
+        assert all(image_blocks(screen) for screen in screens)
+        assert all(any('"chromium"' in text for text in texts) for texts in told), told
     if case.limits_told:
         told = [
             json.dumps(block["content"])
