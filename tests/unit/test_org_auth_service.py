@@ -2097,6 +2097,9 @@ async def test_principal_does_not_leak_into_a_later_unauthenticated_request(
         ("q3Zt9vJxR2mN8kL0pWfYcH7sA1dE5gU6iO4bT2nVwXy", True),
         ("-----BEGIN PUBLIC KEY-----\nMIIB\n-----END PUBLIC KEY-----", False),
         ('{"kty":"oct","k":"abc"}', False),
+        ("secret_placeholder", False),
+        ("PLACEHOLDER", True),
+        ("secret_placeholder\n", False),
     ],
 )
 def test_signing_key_shape_is_checked_at_startup(
