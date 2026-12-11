@@ -6468,24 +6468,32 @@ class WorkflowService:
         loader out. parameter_values carries the in-memory render values so a request-supplied
         WorkflowParameter/CREDENTIAL_ID resolves at setup, before run parameters are persisted.
 
-        Returns an empty list when resolution must defer to the mid-run stamp: any conditional branching
-        (the executing branch is unknown at setup) or not exactly one non-skip login block. Best-effort:
-        a resolution failure defers rather than aborting setup."""
-        all_blocks = get_all_blocks(workflow.workflow_definition.blocks)
-        if any(isinstance(block, ConditionalBlock) for block in all_blocks):
+        With conditional branches or several login blocks the executing block is unknown at setup, so
+        this resolves only when every non-skip login block resolves to the same credentials; otherwise it
+        returns an empty list and defers to the mid-run stamp. Best-effort: a resolution failure defers
+        rather than aborting setup."""
+        login_blocks = [
+            b
+            for b in get_all_blocks(workflow.workflow_definition.blocks)
+            if isinstance(b, LoginBlock) and not b.skip_saved_profile
+        ]
+        if not login_blocks:
             return []
-        login_blocks = [b for b in all_blocks if isinstance(b, LoginBlock) and not b.skip_saved_profile]
-        if len(login_blocks) != 1:
-            return []
+        shared_credential_ids: list[str] | None = None
         try:
-            return await self._resolve_login_block_credential_ids(
-                login_blocks[0],
-                workflow_run_id,
-                organization_id,
-                workflow.workflow_permanent_id,
-                run_parameter_values=parameter_values,
-                read_only=read_only,
-            )
+            for login_block in login_blocks:
+                credential_ids = await self._resolve_login_block_credential_ids(
+                    login_block,
+                    workflow_run_id,
+                    organization_id,
+                    workflow.workflow_permanent_id,
+                    run_parameter_values=parameter_values,
+                    read_only=read_only,
+                )
+                if shared_credential_ids is None:
+                    shared_credential_ids = credential_ids
+                elif credential_ids != shared_credential_ids:
+                    return []
         except Exception:
             LOG.warning(
                 "Failed to resolve setup login credential ids",
@@ -6493,6 +6501,7 @@ class WorkflowService:
                 exc_info=True,
             )
             return []
+        return shared_credential_ids or []
 
     async def _resolve_active_credential_pin_for_setup(
         self,
@@ -6830,9 +6839,9 @@ class WorkflowService:
         _resolve_single_login_credential_ids_for_setup) so the credential's saved profile can seed the
         run before any browser is created.
 
-        Only resolves when a single login block makes the credential unambiguous. With multiple login
-        blocks (e.g. one per conditional branch) the executing block is unknown at setup, so resolution
-        is deferred to the mid-run login-block stamp rather than risk seeding the wrong account."""
+        Only resolves when every login block shares one credential, so the account is unambiguous even
+        when the executing branch is unknown at setup; otherwise it defers to the mid-run login-block
+        stamp rather than risk seeding the wrong account."""
         credential_ids = await self._resolve_single_login_credential_ids_for_setup(
             workflow=workflow,
             workflow_run_id=workflow_run_id,
