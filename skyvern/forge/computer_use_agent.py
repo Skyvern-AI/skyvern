@@ -9,7 +9,8 @@ import functools
 import io
 import json
 import math
-from collections.abc import Awaitable, Callable
+import time
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
@@ -78,6 +79,8 @@ MAX_WAIT_SECONDS = 30
 MAX_TYPED_CHARACTERS = 500
 MAX_SCROLL_AMOUNT = 30
 DRAG_STEPS = 5
+# Longer than the default double-click time on Windows and macOS (500 ms) and GTK (400 ms).
+DOUBLE_CLICK_SECONDS = 0.6
 # The model's image limit: 2576 px on the long edge and 4784 patches of 28 px.
 MAX_EDGE, MAX_PATCHES, PATCH = 2576, 4784, 28
 SYSTEM_PROMPT = """You are operating a screen in an unattended run. Nobody is watching, so do not ask questions.
@@ -250,6 +253,17 @@ def provider_failure(error: APIStatusError | APIConnectionError) -> Ending:
     return Ending("failed", said, request=size)
 
 
+def with_window(surface: ComputerSurface, content: str | Iterable[Any]) -> list[Any]:
+    """A screenshot's content blocks, followed by the window that had focus when it was taken, if the machine said."""
+    blocks: list[Any] = [{"type": "text", "text": content}] if isinstance(content, str) else list(content)
+    window = surface.foreground_window()
+    if window is None:
+        return blocks
+    # The title is left out: a web page sets its own, so it can name any app.
+    fact = f"The machine reports that keyboard input goes to a window of the program {json.dumps(window.app)}."
+    return [*blocks, {"type": "text", "text": fact}]
+
+
 def result_text(content: object) -> str:
     if isinstance(content, str):
         return content
@@ -296,6 +310,7 @@ class ToolsetOnSurface(BetaAsyncAbstractComputerToolset20260801):
         self.frame_size, self.model_size = (0, 0), (0, 0)
         # The product's surface has no pointer query, so the last position this adapter moved the mouse to.
         self.pointer: tuple[int, int] | None = None
+        self.clicked_at: float | None = None
         self.frame_artifact_id: str | None = None
         self.ending: Ending | None = None
         self.stop: ComputerSurfaceError | None = None
@@ -314,6 +329,8 @@ class ToolsetOnSurface(BetaAsyncAbstractComputerToolset20260801):
     async def tool_result(self, tool_use: BetaToolUseBlock) -> Any:
         result = await super().tool_result(tool_use)
         self.turn_failed = self.turn_failed or bool(result.get("is_error"))
+        if tool_use.name == "screenshot" and tool_use.id in self.ran and not result.get("is_error"):
+            result["content"] = with_window(self.surface, result.get("content") or [])
         if tool_use.id in self.ran:
             self.calls.append(
                 ToolCall(
@@ -334,7 +351,7 @@ class ToolsetOnSurface(BetaAsyncAbstractComputerToolset20260801):
     async def frame_after_action(self) -> list[Any]:
         # No input follows in this turn, so the desktop surface's fence moves to a frame the model is about to see.
         try:
-            return list(await self.call(BetaToolsetCallContext(), "screenshot", {}))
+            return with_window(self.surface, await self.call(BetaToolsetCallContext(), "screenshot", {}))
         except ToolError as failed:
             return [
                 {"type": "text", "text": f"No screenshot was taken after this action: {result_text(failed.content)}"}
@@ -375,7 +392,7 @@ class ToolsetOnSurface(BetaAsyncAbstractComputerToolset20260801):
         self.held(keys)
         x, y = self.point(coordinate)
         await self.surface.click(x, y, button, repeat)
-        self.pointer = (x, y)
+        self.pointer, self.clicked_at = (x, y), time.monotonic()
 
     @recorded
     async def screenshot(self, context: BetaToolsetCallContext, input: BaseModel) -> BetaScreenshotResult:
@@ -419,6 +436,9 @@ class ToolsetOnSurface(BetaAsyncAbstractComputerToolset20260801):
             (start[0] + (end[0] - start[0]) * i // DRAG_STEPS, start[1] + (end[1] - start[1]) * i // DRAG_STEPS)
             for i in range(1, DRAG_STEPS + 1)
         ]
+        # A press soon after a click is a double-click to the toolkit, which opens the item instead of dragging it.
+        if self.clicked_at is not None and (since := time.monotonic() - self.clicked_at) < DOUBLE_CLICK_SECONDS:
+            await self.surface.wait(DOUBLE_CLICK_SECONDS - since)
         await self.surface.drag(*start, path)
         self.pointer = end
 
@@ -498,6 +518,7 @@ async def run_agent_loop(
     if ending := await should_stop():
         return ending
     tools = [desk, *ending_tools(desk)]
+    first = with_window(desk.surface, first)
     conversation: list[Any] = [{"role": "user", "content": [{"type": "text", "text": task_text}, *first]}]
     output_config: BetaOutputConfigParam | Omit = {"effort": effort} if effort else omit
     request = {

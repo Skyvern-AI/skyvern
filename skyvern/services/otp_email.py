@@ -75,6 +75,7 @@ class EmailOTPSourceContext:
     # Set by a source that applies to this step but holds no permission to read any inbox for it.
     permission_missing: bool = False
     provider_state: dict[str, dict] = field(default_factory=dict)
+    spam_sender_site: str | None = None
 
     def has_seen_message(self, credential_id: str, message_id: str) -> bool:
         return (credential_id, message_id) in self.seen_message_keys
@@ -103,13 +104,17 @@ class EmailOTPVerificationContext:
 
     per_source: dict[str, EmailOTPSourceContext] = field(default_factory=dict)
     gmail_restriction_reason: str | None = None
+    spam_sender_site: str | None = None
     # Types seen but rejected for not matching the caller's expected_otp_type. A rejected
     # message is never persisted, so this is the only surviving record that a wrong-verb
     # caller waited out its budget while the other kind of OTP was sitting in the inbox.
     observed_otp_types: set[OTPType] = field(default_factory=set)
 
     def for_source(self, source_name: str) -> EmailOTPSourceContext:
-        return self.per_source.setdefault(source_name, EmailOTPSourceContext())
+        context = self.per_source.get(source_name)
+        if context is None:
+            context = self.per_source[source_name] = EmailOTPSourceContext(spam_sender_site=self.spam_sender_site)
+        return context
 
 
 class EmailOTPSource(Protocol):
@@ -204,6 +209,7 @@ class GmailOTPSource:
                 max_results=max_results,
                 client=client,
                 excluded_message_ids=excluded_message_ids,
+                spam_sender_site=context.spam_sender_site,
             )
         except google_gmail_service.GmailAPIError as exc:
             raise EmailOTPSearchError(

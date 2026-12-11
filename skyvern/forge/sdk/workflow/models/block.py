@@ -385,6 +385,7 @@ from skyvern.forge.sdk.workflow.models.parameter import (
     UNUSED_CUSTOM_SMTP_PLACEHOLDER_AWS_KEY,
     AWSSecretParameter,
     ContextParameter,
+    CredentialParameter,
     OutputParameter,
     ParameterType,
     WorkflowParameter,
@@ -3142,6 +3143,10 @@ class BaseTaskBlock(Block):
                 workflow_run_block_id=workflow_run_block_id,
                 organization_id=organization_id,
             )
+
+        if isinstance(self, LoginBlock):
+            source = self._script_login_credential_source or self
+            await source.record_login_credentials(workflow_run_context, workflow_run.organization_id)
 
         # if the task url is parameterized, we need to get the value from the workflow run context
         if self.url and workflow_run_context.has_parameter(self.url) and workflow_run_context.has_value(self.url):
@@ -14935,8 +14940,6 @@ class SendEmailBlock(Block):
         return parameters
 
     def format_potential_template_parameters(self, workflow_run_context: WorkflowRunContext) -> None:
-        if self.transport not in (EmailTransport.GMAIL, EmailTransport.OUTLOOK):
-            self.sender = self.render_templatable_field("sender", self.sender, workflow_run_context)
         if self.reply_to_message_id:
             self.reply_to_message_id = self.render_templatable_field(
                 "reply_to_message_id", self.reply_to_message_id, workflow_run_context
@@ -14962,6 +14965,12 @@ class SendEmailBlock(Block):
             self.custom_smtp_username = self.render_templatable_field(
                 "custom_smtp_username", self.custom_smtp_username, workflow_run_context
             )
+        # A sender the deployment replaces is never sent, so a bad reference in it must not fail the block.
+        if (
+            self.transport not in (EmailTransport.GMAIL, EmailTransport.OUTLOOK)
+            and self._effective_sender().address == self.sender
+        ):
+            self.sender = self.render_templatable_field("sender", self.sender, workflow_run_context)
         # Only a full "{{ param }}" reference is a template; a literal password that merely
         # contains Jinja-looking characters must never be rendered (it would corrupt the
         # password and could leak it through template-error messages).
@@ -15007,6 +15016,11 @@ class SendEmailBlock(Block):
 
     def has_custom_smtp(self) -> bool:
         return bool(self.custom_smtp_host and self.custom_smtp_host.strip())
+
+    def _effective_sender(self) -> email.PlatformEmailSender:
+        if not self.has_custom_smtp():
+            return app.AGENT_FUNCTION.platform_email_sender(self.sender)
+        return email.PlatformEmailSender(address=self.sender, record_copy=True)
 
     async def _resolve_custom_smtp_parameters(
         self, workflow_run_context: WorkflowRunContext
@@ -15149,15 +15163,18 @@ class SendEmailBlock(Block):
         workflow_run_context: WorkflowRunContext,
         workflow_run_id: str,
         organization_id: str | None = None,
+        sender: email.PlatformEmailSender | None = None,
     ) -> EmailMessage:
+        sender = sender or self._effective_sender()
         msg = EmailMessage()
         msg["X-Skyvern-Automation"] = "send-email-block"
         # Flattened after Jinja rendering: a substituted value carrying a newline would otherwise
         # be rejected by the email header policy and fail the send.
         msg["Subject"] = self.subject.strip().replace("\n", "").replace("\r", "")
         msg["To"] = ", ".join(self.get_real_email_recipients(workflow_run_context))
-        msg["BCC"] = self.sender  # BCC the sender so there is a record of the email being sent
-        msg["From"] = self.sender
+        if sender.record_copy:
+            msg["BCC"] = sender.address
+        msg["From"] = sender.address
         if self.body and workflow_run_context.has_parameter(self.body) and workflow_run_context.has_value(self.body):
             # We're purposely not decrypting the body parameter value here because we don't want to expose secrets
             body_parameter_value = workflow_run_context.get_value(self.body)
@@ -15833,6 +15850,19 @@ class SendEmailBlock(Block):
                 organization_id,
             )
         use_custom_smtp = self.has_custom_smtp()
+        sender = self._effective_sender()
+        if not sender.address.strip():
+            failure_reason = "Sender (From) is required. Set it to an address your SMTP server may send as."
+            result_dict = {"success": False, "error": failure_reason}
+            await self.record_output_parameter_value(workflow_run_context, workflow_run_id, result_dict)
+            return await self.build_block_result(
+                success=False,
+                failure_reason=failure_reason,
+                output_parameter_value=result_dict,
+                status=BlockStatus.failed,
+                workflow_run_block_id=workflow_run_block_id,
+                organization_id=organization_id,
+            )
         if not use_custom_smtp:
             smtp_host_value, smtp_port_value, smtp_username_value, smtp_password_value = self._decrypt_smtp_parameters(
                 workflow_run_context
@@ -15848,6 +15878,7 @@ class SendEmailBlock(Block):
                 message = await self._build_email_message(
                     workflow_run_context,
                     workflow_run_id,
+                    sender=sender,
                     organization_id=organization_id,
                 )
                 # The whole SMTP session runs in a worker thread: a slow or stalling
@@ -15871,6 +15902,7 @@ class SendEmailBlock(Block):
                 message = await self._build_email_message(
                     workflow_run_context,
                     workflow_run_id,
+                    sender=sender,
                     organization_id=organization_id,
                 )
                 smtp_client.send_message(message)
@@ -18147,10 +18179,12 @@ class HumanInteractionBlock(BaseTaskBlock):
             html_footer = None
         subject = f"{self.subject} - Workflow Run ID: {workflow_run_id}"
 
+        sender = app.AGENT_FUNCTION.platform_email_sender(self.sender)
         try:
             await email.send(
                 body=body,
-                sender=self.sender,
+                sender=sender.address,
+                record_copy=sender.record_copy,
                 subject=subject,
                 recipients=self.recipients,
                 body_format=self.body_format,
@@ -18516,6 +18550,42 @@ class LoginBlock(BaseTaskBlock):
     skip_saved_profile: bool = False
     # script_service.login() constructs its block without parameters; an empty list there is not an authoring gap.
     _built_by_script: bool = PrivateAttr(default=False)
+    _script_login_credential_source: LoginBlock | None = PrivateAttr(default=None)
+    _declared_login_parameters: tuple[PARAMETER_TYPE, ...] | None = PrivateAttr(default=None)
+
+    def get_all_parameters(self, workflow_run_id: str) -> list[PARAMETER_TYPE]:
+        if self._declared_login_parameters is None:
+            # Preserve the declarations before discovery adds a URL parameter for execution.
+            self._declared_login_parameters = tuple(self.parameters)
+        return super().get_all_parameters(workflow_run_id)
+
+    async def record_login_credentials(self, context: WorkflowRunContext, organization_id: str) -> None:
+        if context.organization_id != organization_id:
+            return
+        declared_parameters = self._declared_login_parameters
+        if declared_parameters is None:
+            declared_parameters = tuple(self.parameters)
+        credential_ids = {
+            credential_id
+            for parameter in declared_parameters
+            if isinstance(parameter, CredentialParameter)
+            or (
+                isinstance(parameter, WorkflowParameter)
+                and parameter.workflow_parameter_type == WorkflowParameterType.CREDENTIAL_ID
+            )
+            if (credential_id := context.registered_credential_parameter_ids.get(parameter.key))
+        }
+        if not credential_ids:
+            return
+        try:
+            async with asyncio.timeout(1):
+                await app.DATABASE.workflow_runs.record_login_credentials(
+                    organization_id=organization_id,
+                    workflow_run_id=context.workflow_run_id,
+                    credential_ids=credential_ids,
+                )
+        except Exception:
+            LOG.warning("Could not record reached login bindings", workflow_run_id=context.workflow_run_id)
 
     def preflight_failure_reason(
         self, workflow_run_context: WorkflowRunContext, workflow_run: WorkflowRun

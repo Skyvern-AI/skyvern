@@ -2491,8 +2491,14 @@ def test_gmail_send_yaml_keeps_a_blank_draft_and_rejects_the_other_transports_fi
 
     assert (draft.sender, draft.credential_id, draft.recipients, draft.cc, draft.bcc) == ("", None, [], [], [])
     assert _send_email_block_yaml().transport is None
-    with pytest.raises(ValidationError, match="sender is required unless the transport is gmail"):
-        SendEmailBlockYAML(label="send_email", recipients=["to@example.com"], subject="s", body="b")
+    with pytest.raises(ValidationError, match="sender is required with custom_smtp_host"):
+        SendEmailBlockYAML(
+            label="send_email",
+            recipients=["to@example.com"],
+            subject="s",
+            body="b",
+            custom_smtp_host="smtp.example.com",
+        )
     with pytest.raises(ValidationError, match="cannot be combined with the gmail transport"):
         _send_email_block_yaml(transport="gmail", custom_smtp_host="smtp.example.com")
     for enabled in (False, True):

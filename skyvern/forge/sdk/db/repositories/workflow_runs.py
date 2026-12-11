@@ -37,6 +37,8 @@ from sqlalchemy import (
     update,
 )
 from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import RowMapping
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError, StatementError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -103,6 +105,7 @@ from skyvern.forge.sdk.db.models import (
     WorkflowRunCredentialSelectionModel,
     WorkflowRunGroupItemModel,
     WorkflowRunGroupModel,
+    WorkflowRunLoginCredentialModel,
     WorkflowRunModel,
     WorkflowRunOutputParameterModel,
     WorkflowRunParameterModel,
@@ -684,6 +687,19 @@ class FinalWebhookDeliveryState(NamedTuple):
 
 class WorkflowRunsRepository(BaseRepository):
     """Database operations for workflow runs."""
+
+    @db_operation("record_workflow_run_login_credentials", log_errors=False)
+    async def record_login_credentials(
+        self, *, organization_id: str, workflow_run_id: str, credential_ids: set[str]
+    ) -> None:
+        async with self.Session() as session:
+            insert = sqlite_insert if session.get_bind().dialect.name == "sqlite" else pg_insert
+            rows = [
+                {"workflow_run_id": workflow_run_id, "organization_id": organization_id, "credential_id": credential_id}
+                for credential_id in sorted(credential_ids)
+            ]
+            await session.execute(insert(WorkflowRunLoginCredentialModel).values(rows).on_conflict_do_nothing())
+            await session.commit()
 
     @db_operation("list_workflow_run_activity_for_export", log_errors=False)
     async def list_for_activity_export(

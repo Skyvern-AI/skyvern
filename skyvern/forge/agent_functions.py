@@ -39,6 +39,7 @@ from skyvern.forge.prompts import prompt_engine
 from skyvern.forge.sdk.agents.skills import AvailableSkill, SkillWriteReason
 from skyvern.forge.sdk.api.aws import AsyncAWSClient
 from skyvern.forge.sdk.api.azure import AzureClientFactory
+from skyvern.forge.sdk.api.email import PlatformEmailSender
 from skyvern.forge.sdk.api.llm.api_handler import LLMAPIHandler
 from skyvern.forge.sdk.api.llm.api_handler_factory import get_org_aware_secondary_llm_api_handler
 from skyvern.forge.sdk.api.llm.exceptions import LLMProviderError
@@ -1473,6 +1474,9 @@ class AgentFunction:
 
     def should_log_request_bodies(self, organization_id: str) -> bool:
         return True
+
+    def platform_email_sender(self, requested_sender: str) -> PlatformEmailSender:
+        return PlatformEmailSender(address=requested_sender, record_copy=True)
 
     async def accessible_workflow_folder_ids(self, principal: RequestPrincipal | None) -> set[str] | None:
         """Return visible folder IDs for Cloud request lists; OSS keeps organization-wide visibility."""

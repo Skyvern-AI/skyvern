@@ -1240,9 +1240,11 @@ def _build_litellm_router(llm_config: LLMRouterConfig) -> litellm.Router:
     engines) so both dispatch router/fallback groups identically. Behavior-identical to the
     original inline construction.
     """
-    cache_kwargs: dict[str, int] = {}
+    cache_kwargs: dict[str, int | bool] = {}
     if llm_config.redis_max_connections is not None:
         cache_kwargs["max_connections"] = llm_config.redis_max_connections
+    if llm_config.redis_ssl:
+        cache_kwargs["ssl"] = True
 
     fallback_groups: list[str]
     if not llm_config.fallback_model_group:

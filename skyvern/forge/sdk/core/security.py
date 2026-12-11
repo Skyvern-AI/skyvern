@@ -54,7 +54,19 @@ def _normalize_json_dumps(payload: dict) -> str:
     return json.dumps(_normalize_numbers(payload), separators=(",", ":"), ensure_ascii=False)
 
 
+# Published defaults: anyone can sign API keys with them. The settings default "PLACEHOLDER" still boots, for local
+# development and the default Docker setup; deployment templates' placeholders do not.
+_DEFAULT_SECRET_KEY: str = type(settings).model_fields["SECRET_KEY"].default
+PUBLIC_SECRET_KEYS = frozenset({"", _DEFAULT_SECRET_KEY.lower(), "secret_placeholder"})
+
+
+def secret_key_is_public(secret_key: str) -> bool:
+    return secret_key.strip().lower() in PUBLIC_SECRET_KEYS
+
+
 def assert_signing_key_usable() -> None:
+    if secret_key_is_public(settings.SECRET_KEY) and settings.SECRET_KEY != _DEFAULT_SECRET_KEY:
+        raise RuntimeError("SECRET_KEY is a published placeholder; set it to a long random string")
     # PyJWT >= 2.14 refuses HMAC keys shaped like PEM, SSH or JWK material. Fail at boot
     # rather than rejecting every API key at request time.
     try:

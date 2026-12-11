@@ -295,7 +295,7 @@ export function StudioPaneToggles() {
               open={runsSelectorOpen}
               onOpenChange={setRunsSelectorOpen}
             >
-              <span className="inline-flex items-center">
+              <span className="group/runctl inline-flex items-center">
                 {runId ? (
                   labelsCollapsed || showRunStatusDot ? (
                     <Tooltip>
@@ -320,6 +320,7 @@ export function StudioPaneToggles() {
                     onFocus={() => setFocusedId("copy-run-link")}
                     className={cn(
                       "h-8 w-7 shrink-0 rounded-none p-0",
+                      "[&_svg]:opacity-0 [&_svg]:transition-opacity group-focus-within/runctl:[&_svg]:opacity-100 group-hover/runctl:[&_svg]:opacity-100",
                       open
                         ? "bg-accent text-foreground hover:bg-accent hover:text-foreground"
                         : "text-muted-foreground hover:bg-accent/50 hover:text-foreground",

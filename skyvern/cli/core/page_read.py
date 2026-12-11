@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Literal, Sequence
 import structlog
 
 from skyvern.config import settings
+from skyvern.forge.sdk.core.security import secret_key_is_public
 
 LOG = structlog.get_logger(__name__)
 
@@ -217,7 +218,7 @@ def _warn_cursor_key_fallback() -> None:
 
 def _cursor_key_is_fallback() -> bool:
     configured_key = settings.SECRET_KEY
-    return not configured_key or configured_key == type(settings).model_fields["SECRET_KEY"].default
+    return secret_key_is_public(configured_key)
 
 
 def _cursor_signing_key() -> bytes:

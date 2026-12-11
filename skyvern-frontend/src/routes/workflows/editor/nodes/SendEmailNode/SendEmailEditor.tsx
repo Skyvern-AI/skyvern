@@ -1,4 +1,5 @@
 import { useNodesData } from "@xyflow/react";
+import { useContext } from "react";
 
 import { HelpTooltip } from "@/components/HelpTooltip";
 import {
@@ -20,12 +21,15 @@ import { Switch } from "@/components/ui/switch";
 import { WorkflowBlockInput } from "@/components/WorkflowBlockInput";
 import { WorkflowBlockInputTextarea } from "@/components/WorkflowBlockInputTextarea";
 import { Badge } from "@/components/ui/badge";
+import CloudContext from "@/store/CloudContext";
 
 import { CredentialSourceSelector } from "@/routes/workflows/components/CredentialSourceSelector";
 import { type EmailTransport } from "@/routes/workflows/types/workflowTypes";
 
 import {
   AI_IMPROVE_CONFIGS,
+  CLOUD_PLATFORM_EMAIL_SENDER,
+  EMAIL_BLOCK_SENDER,
   SKYVERN_DOWNLOAD_DIRECTORY,
 } from "../../constants";
 import { helpTooltips } from "../../helpContent";
@@ -448,10 +452,22 @@ function SmtpAdvancedSettings({
     customSmtpPassword,
   } = data;
   const update = useUpdate<SendEmailNode["data"]>({ id: blockId, editable });
+  const isCloud = useContext(CloudContext);
+  const sendsFromPlatform = isCloud && !customSmtpHost?.trim();
 
   return (
     <>
       <Separator />
+      {sendsFromPlatform ? (
+        <p
+          className="text-xs text-muted-foreground"
+          data-testid="send-email-platform-sender"
+        >
+          Sent from {CLOUD_PLATFORM_EMAIL_SENDER}. To send from your own
+          address, connect a Gmail account under Send from, or set a custom SMTP
+          server in Advanced Settings.
+        </p>
+      ) : null}
       <Accordion type="single" collapsible>
         <AccordionItem value="advanced" className="border-b-0">
           <AccordionTrigger className="py-0">
@@ -464,14 +480,27 @@ function SmtpAdvancedSettings({
                   <Label className="text-xs text-tertiary-foreground">
                     Sender (From)
                   </Label>
-                  <HelpTooltip content="The From address for the email. When using a custom SMTP server below, set this to an address that server is allowed to send as." />
+                  <HelpTooltip
+                    content={
+                      isCloud
+                        ? `The From address when you use a custom SMTP server below; set it to an address that server is allowed to send as. Without one, mail is sent from ${CLOUD_PLATFORM_EMAIL_SENDER} and this field is not used.`
+                        : "The From address for the email. When using a custom SMTP server below, set this to an address that server is allowed to send as."
+                    }
+                  />
                 </div>
                 <WorkflowBlockInput
                   name="sender"
                   nodeId={blockId}
                   onChange={(value) => update({ sender: value })}
-                  value={sender}
-                  placeholder="hello@skyvern.com"
+                  // New steps are pre-filled with the OSS default, which Cloud never sends from.
+                  value={
+                    sendsFromPlatform && sender === EMAIL_BLOCK_SENDER
+                      ? ""
+                      : sender
+                  }
+                  placeholder={
+                    isCloud ? "you@yourdomain.com" : "hello@skyvern.com"
+                  }
                   className="nopan text-xs"
                 />
               </div>
