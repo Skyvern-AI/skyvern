@@ -461,6 +461,7 @@ Execute custom Python code. The block's inputs are available as global variables
 | **Inputs** | select | In **Code**. Inputs available as globals in the code |
 | **Code Input** | code editor | In **Code**. Python code to execute |
 | **Error Messages** | JSON | Error codes the code may raise, each with the condition it reports. Raise one with `raise ErrorCode("code", "reason")`. A code that isn't listed fails the block like any other exception. |
+| **2FA Verification URL** | text | Endpoint Skyvern asks for a code, ahead of email and SMS sources, when the code calls `await login_credential.otp()` and the credential has no authenticator secret. A poll whose request to it fails skips the email and SMS sources for that poll. Each call waits up to 120 seconds. The request carries no `task_id`. Code in the block may be able to read this address. |
 
 After you edit the Goal, the block shows **Goal changed — not applied yet** in place of **Generate**. **Apply new Goal** has Ember rebuild the code to match, and **Undo** restores the old Goal. When you edit the code of a block that has a Goal, it shows **Code changed — Goal may be out of date**, with **Update Goal** and **Keep Goal**.
 
