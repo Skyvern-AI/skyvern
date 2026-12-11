@@ -148,6 +148,7 @@ def create_forge_stub_app() -> ForgeApp:
         base_agent_function.ember_browser_pattern_accepting_calls
     )
     fake_app_module.AGENT_FUNCTION.ember_trigger_sources = base_agent_function.ember_trigger_sources
+    fake_app_module.AGENT_FUNCTION.platform_email_sender = base_agent_function.platform_email_sender
     # Class constant, not a method — _LazyNamespace would auto-mock it into a non-iterable AsyncMock
     # and break every caller that scans it for close-page phrases.
     fake_app_module.AGENT_FUNCTION.MAGIC_LINK_CLOSE_SIGNALS = base_agent_function.MAGIC_LINK_CLOSE_SIGNALS
