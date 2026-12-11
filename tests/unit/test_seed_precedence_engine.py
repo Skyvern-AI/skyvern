@@ -1584,24 +1584,49 @@ async def test_mid_run_credential_opt_out_is_engine_gated(monkeypatch: pytest.Mo
 
 
 @pytest.mark.asyncio
-async def test_setup_credential_defers_when_multiple_login_blocks(monkeypatch: pytest.MonkeyPatch) -> None:
-    get_credential = AsyncMock()
-    monkeypatch.setattr(app.DATABASE.credentials, "get_credential", get_credential)
+@pytest.mark.parametrize(
+    ("second_credential_id", "expected"),
+    [("cred_a", "bp_cred_a"), ("cred_b", None)],
+    ids=["shared_credential_seeds", "different_credentials_defer"],
+)
+async def test_setup_credential_with_multiple_login_blocks(
+    monkeypatch: pytest.MonkeyPatch, second_credential_id: str, expected: str | None
+) -> None:
+    monkeypatch.setattr(app.WORKFLOW_CONTEXT_MANAGER, "workflow_run_contexts", {})
+    monkeypatch.setattr(
+        app.DATABASE.credentials,
+        "get_credential",
+        AsyncMock(
+            side_effect=lambda credential_id, organization_id: SimpleNamespace(
+                credential_id=credential_id, browser_profile_id=f"bp_{credential_id}", auto_profile_disabled=False
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        app.DATABASE.browser_sessions,
+        "get_browser_profile",
+        AsyncMock(
+            side_effect=lambda profile_id, organization_id: SimpleNamespace(
+                browser_profile_id=profile_id, workflow_permanent_id=None
+            )
+        ),
+    )
+    monkeypatch.setattr(app.DATABASE.browser_sessions, "get_browser_profile_sources", AsyncMock(return_value={}))
     workflow = _workflow_with_blocks(
         _login_block("a", _credential_parameter("a", "cred_a")),
-        _login_block("b", _credential_parameter("b", "cred_b")),
+        _login_block("b", _credential_parameter("b", second_credential_id)),
     )
 
     result = await WorkflowService()._resolve_credential_browser_profile_id_for_setup(
         workflow=workflow,  # type: ignore[arg-type]
         workflow_run_id="wr_test",
         organization_id="o_test",
-        parameter_values={},
+        parameter_values={"a": "cred_a", "b": second_credential_id},
     )
 
-    # Ambiguous which login block executes -> defer to the mid-run stamp, don't even look one up.
-    assert result is None
-    get_credential.assert_not_awaited()
+    # Branches whose login blocks all sign into one account seed that account's profile at setup, so a
+    # browser opened by an earlier block already holds it; different accounts defer to the mid-run stamp.
+    assert result == expected
 
 
 @pytest.mark.asyncio
