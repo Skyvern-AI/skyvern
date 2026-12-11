@@ -48,7 +48,7 @@ from skyvern.forge.sdk.api.azure import AsyncAzureVaultClient
 from skyvern.forge.sdk.api.files import _sibling_filename, resolve_run_download_id
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.credential_site_policy import LoginSite
-from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType
+from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType, WorkflowRunStatus
 from skyvern.forge.sdk.schemas.credentials import CredentialVaultType, PasswordCredential
 from skyvern.forge.sdk.schemas.files import FileInfo
 from skyvern.forge.sdk.schemas.organizations import Organization
@@ -632,6 +632,9 @@ def secret_input_placeholders(context: "WorkflowRunContext") -> frozenset[str]:
 
 class WorkflowRunContext:
     attempt_number: int = 1
+    # The run's own outcome, set before the any-outcome block runs; the summary reports it over block statuses.
+    run_status: WorkflowRunStatus | None = None
+    run_failure_reason: str | None = None
 
     @classmethod
     async def init(
@@ -1724,11 +1727,11 @@ class WorkflowRunContext:
 
         Returns a dict with:
             - workflow_run_id: The workflow run ID
-            - status: Status from the last block
+            - status: The run's own status when set, else the last block's
             - output.extracted_information: Merged extracted_information from all blocks
             - downloaded_files: Aggregated list from all blocks
             - errors: Aggregated list from all blocks
-            - failure_reason: First non-null failure reason found
+            - failure_reason: The run's own failure reason when its status is set, else the first non-null one found
         """
         last_status: str | None = None
         merged_extracted_information: dict[str, Any] = {}
@@ -1760,6 +1763,10 @@ class WorkflowRunContext:
                 failure_reason = block_output.get("failure_reason")
                 if failure_reason:
                     aggregated_failure_reason = failure_reason
+
+        if self.run_status is not None:
+            last_status = str(self.run_status)
+            aggregated_failure_reason = self.run_failure_reason
 
         return {
             "workflow_run_id": self.workflow_run_id,
