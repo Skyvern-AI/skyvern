@@ -74,19 +74,18 @@ Click **Stop** in the top bar, then **Stop run** to confirm. The run ends with s
 
 ## Read a run
 
-The **Run** pane has three views:
+The **Run** pane header has four tabs:
 
-| View | What it shows |
+| Tab | What it shows |
 |---|---|
-| **Timeline** | Each block in order with its status, and the actions inside it. Click a block to see its details. |
+| **Overview** | The run's timeline: each block in order with its status, and the actions inside it. Click a block to see its details. |
 | **Inputs** | The input values and settings this run used, such as the webhook URL, proxy, browser session and browser profile |
 | **Outputs** | **Extracted information**, **Run outputs**, **Errors**, **Webhook failure reason** and **Downloaded files** |
+| **API & webhooks** | **Re-run via API** copies this run as a cURL or PowerShell command. **Test webhook** resends the run's payload to a URL once the run has finished. While the run is in progress, **Notifications** lets you pick statuses to be notified about. |
 
 <img src="/images/cloud/cloud-run-timeline.png" alt="A completed run with the Browser pane on Screenshots and the Run pane Timeline showing the block and its action" />
 
 A run started by a [Gmail trigger](/cloud/studio#gmail-trigger) shows **Started by Gmail: New email** at the top of the Run pane, followed by the email's subject.
-
-**API & Webhooks** in the Run pane header copies this run as a cURL or PowerShell command and offers **Test Webhook**.
 
 When a run fails, the top of the Run pane shows the reason and the run's error codes. Each code is listed once; hover a code to read its message. Past three codes the line ends with **+N more**, and **Outputs** → **Errors** lists every code. **Fix with Ember** sends the failure to Ember, which proposes a fix in the Ember pane. **Retry** opens the run form to run it again.
 
