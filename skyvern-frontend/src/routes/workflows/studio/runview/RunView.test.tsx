@@ -58,7 +58,7 @@ import type {
 import { EmberChat } from "../../ember/EmberChat";
 import { describeCodeBlockFailure } from "../../workflowRun/codeBlockFailure";
 import { StudioPaneCompactContext } from "../StudioShellContext";
-import { RunPaneActions, RunPaneViewToggles } from "./RunPaneHeader";
+import { RunPaneViewToggles } from "./RunPaneHeader";
 import { type RunErrorCode } from "../runProjections";
 import { RunFailureLine } from "./RunFailurePresentation";
 import capturedRun from "../__fixtures__/completed-code-block-run.json";
@@ -411,6 +411,17 @@ function SameRunSelectionNavigation() {
   );
 }
 
+// Radix tabs select on mousedown, not click.
+function selectRunTab(
+  name: string,
+  scope: Pick<typeof screen, "getByRole"> = screen,
+) {
+  fireEvent.mouseDown(scope.getByRole("tab", { name }), {
+    button: 0,
+    ctrlKey: false,
+  });
+}
+
 function renderRunView(
   props: Partial<Parameters<typeof RunView>[0]> = {},
   initialEntry:
@@ -562,16 +573,10 @@ describe("RunView legacy run-page parity", () => {
 });
 
 describe("RunView view toggles", () => {
-  test("keeps status notification controls for an active run", async () => {
+  test("keeps status notification controls for an active run in the API & webhooks tab", async () => {
     seedRunningRun();
-    renderRunView(
-      {},
-      "/?wr=wr_1",
-      false,
-      <TooltipProvider delayDuration={0}>
-        <RunPaneActions />
-      </TooltipProvider>,
-    );
+    renderRunView({}, "/?wr=wr_1");
+    selectRunTab("API & webhooks");
 
     fireEvent.pointerDown(screen.getByRole("button", { name: "Notify" }), {
       button: 0,
@@ -597,6 +602,24 @@ describe("RunView view toggles", () => {
         name: "Notify, 6 statuses selected",
       }),
     ).toBeTruthy();
+  });
+
+  test("the API & webhooks tab offers the copy commands and the webhook test inline", () => {
+    seedCompletedRun();
+    renderRunView({}, "/?wr=wr_1");
+    selectRunTab("API & webhooks");
+
+    expect(screen.getByRole("button", { name: "Copy cURL" })).not.toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Copy PowerShell" }),
+    ).not.toBeNull();
+    expect(
+      screen.getByRole("heading", { name: "Test webhook" }),
+    ).not.toBeNull();
+    expect(screen.getByLabelText("Webhook URL")).not.toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    // A finished run has nothing left to notify about.
+    expect(screen.queryByRole("button", { name: "Notify" })).toBeNull();
   });
 
   test("links to the runs before and after a retry", () => {
@@ -629,14 +652,14 @@ describe("RunView view toggles", () => {
     expect(useRunViewStore.getState().pinnedFrameId).toBe("wrb_loop");
     expect(useRunViewStore.getState().activeIteration).toBe(2);
 
-    fireEvent.click(screen.getByRole("button", { name: "Inputs" }));
+    selectRunTab("Inputs");
     await waitFor(() => {
       expect(screen.getByTestId("location-search").textContent).toContain(
         "view=inputs",
       );
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "Timeline" }));
+    selectRunTab("Overview");
     await waitFor(() => {
       expect(screen.getByTestId("location-search").textContent).toContain(
         "view=timeline",
@@ -701,7 +724,7 @@ describe("RunView view toggles", () => {
     seedCompletedRun();
     renderRunView({}, "/?wr=wr_1");
 
-    fireEvent.click(screen.getByRole("button", { name: "Inputs" }));
+    selectRunTab("Inputs");
 
     await waitFor(() => {
       expect(screen.getByTestId("runtime-panes").textContent).toContain(
@@ -798,7 +821,9 @@ describe("RunView view toggles", () => {
     const { container } = renderRunView();
     const scope = within(container);
 
-    expect(scope.getByRole("group", { name: "Run view" })).not.toBeNull();
+    expect(
+      scope.getByRole("tab", { name: "Overview", selected: true }),
+    ).not.toBeNull();
     // The timeline tree is visible by default (loop row present).
     expect(scope.queryAllByText("checkout-loop").length).toBeGreaterThan(0);
   });
@@ -829,11 +854,8 @@ describe("RunView view toggles", () => {
     ).toBeGreaterThan(0);
     expect(scope.queryByText("Steps")).toBeNull();
     expect(scope.queryByText("Credits")).toBeNull();
-    // The only "Timeline" left is the pane header's view pill; the list no
-    // longer paints a title row of its own.
-    expect(
-      scope.getAllByText("Timeline").every((node) => node.closest("button")),
-    ).toBe(true);
+    // The timeline list paints no title row of its own.
+    expect(scope.queryByText("Timeline")).toBeNull();
     expect(scope.getByText("5 credits")).toBeTruthy();
     const metaLine = scope.getByText("5 credits").parentElement as HTMLElement;
     expect(within(metaLine).getByText("1 action")).toBeTruthy();
@@ -849,8 +871,8 @@ describe("RunView view toggles", () => {
     const { container } = renderRunView();
     const scope = within(container);
 
-    fireEvent.click(scope.getByRole("button", { name: "Inputs" }));
-    expect(scope.getByText("Webhook URL")).not.toBeNull();
+    selectRunTab("Inputs", scope);
+    expect(scope.getByText("Webhook")).not.toBeNull();
     expect(scope.getByText("https://example.test/hook")).not.toBeNull();
     expect(scope.getByText("TOTP URL")).not.toBeNull();
     expect(scope.getByText("https://example.test/totp")).not.toBeNull();
@@ -869,7 +891,7 @@ describe("RunView view toggles", () => {
     expect(scope.queryByText("pbs_1")).toBeNull();
     expect(scope.queryByText("bp_1")).toBeNull();
 
-    fireEvent.click(scope.getByRole("button", { name: "Inputs" }));
+    selectRunTab("Inputs", scope);
     expect(scope.getByText("Browser session")).not.toBeNull();
     expect(
       scope.getByRole("link", { name: "pbs_1" }).getAttribute("href"),
@@ -888,7 +910,7 @@ describe("RunView view toggles", () => {
     const { container } = renderRunView();
     const scope = within(container);
 
-    fireEvent.click(scope.getByRole("button", { name: "Inputs" }));
+    selectRunTab("Inputs", scope);
     expect(
       scope.getByRole("link", { name: "pbs_only" }).getAttribute("href"),
     ).toBe("/browser-session/pbs_only/stream");
@@ -907,7 +929,7 @@ describe("RunView view toggles", () => {
     const { container } = renderRunView();
     const scope = within(container);
 
-    fireEvent.click(scope.getByRole("button", { name: "Inputs" }));
+    selectRunTab("Inputs", scope);
     expect(scope.getByText("TOTP URL")).not.toBeNull();
     expect(scope.getByText("https://example.test/totp-v2")).not.toBeNull();
     expect(scope.getByText("TOTP identifier")).not.toBeNull();
@@ -921,8 +943,8 @@ describe("RunView view toggles", () => {
     const { container } = renderRunView();
     const scope = within(container);
 
-    fireEvent.click(scope.getByRole("button", { name: "Inputs" }));
-    expect(scope.getByText("Webhook URL")).not.toBeNull();
+    selectRunTab("Inputs", scope);
+    expect(scope.getByText("Webhook")).not.toBeNull();
     expect(scope.queryByText("TOTP URL")).toBeNull();
     expect(scope.queryByText("TOTP identifier")).toBeNull();
   });
@@ -932,14 +954,16 @@ describe("RunView view toggles", () => {
     const { container } = renderRunView();
     const scope = within(container);
 
-    fireEvent.click(scope.getByRole("button", { name: "Inputs" }));
-    expect(scope.getByText("No inputs for this run")).not.toBeNull();
+    selectRunTab("Inputs", scope);
+    // Unset settings are hidden rather than shown as dashes.
+    expect(scope.queryByText("Started by")).toBeNull();
+    expect(scope.queryByText("—")).toBeNull();
 
-    fireEvent.click(scope.getByRole("button", { name: "Outputs" }));
+    selectRunTab("Outputs", scope);
     expect(scope.getByText("No output captured for this run")).not.toBeNull();
   });
 
-  test("definition block prompts count as run inputs", () => {
+  test("definition block prompts stay out of the Inputs tab", () => {
     seedCompletedRun({
       workflow: {
         workflow_definition: {
@@ -957,13 +981,10 @@ describe("RunView view toggles", () => {
     const { container } = renderRunView();
     const scope = within(container);
 
-    fireEvent.click(scope.getByRole("button", { name: "Inputs" }));
+    selectRunTab("Inputs", scope);
 
-    expect(scope.queryByText("navigation block")).not.toBeNull();
-    expect(
-      scope.queryByText("Navigate to the next synthetic step"),
-    ).not.toBeNull();
-    expect(scope.queryByText("No inputs for this run")).toBeNull();
+    expect(scope.queryByText("Block prompts")).toBeNull();
+    expect(scope.queryByText("Navigate to the next synthetic step")).toBeNull();
   });
 });
 
@@ -2072,7 +2093,7 @@ describe("RunView failure presentation", () => {
       scope.getByText("Login page rejected the credentials"),
     ).not.toBeNull();
 
-    fireEvent.click(scope.getByRole("button", { name: "Outputs" }));
+    selectRunTab("Outputs", scope);
     expect(queryByTestId("run-failure-line")).toBeNull();
     expect(scope.queryByText("Login page rejected the credentials")).toBeNull();
   });
@@ -2203,29 +2224,22 @@ describe("RunView live affordances", () => {
     expect(mocks.refetchRunStatus).not.toHaveBeenCalled();
   });
 
-  test("a running run shows the Live chip; clicking hands off to the Browser pane", () => {
+  test("a running run's header is one tabset: no Live chip, Notify, or API menu", () => {
     seedRunningRun();
-    useRunViewStore.getState().pinFrame("act_1");
-    // Park the Browser pane on a pinned replay view: the Live CTA promises
-    // live, so the pinned pill must not swallow the handoff.
-    useStudioBrowserStore.setState({ view: "screenshots" });
-    const { container, getByTestId } = renderRunView(
-      {},
-      "/?wr=wr_1&panes=overview",
-    );
+    const { container } = renderRunView({}, "/?wr=wr_1&panes=overview");
     const scope = within(container);
 
-    fireEvent.click(
-      scope.getByRole("button", { name: "Watch live in the Browser pane" }),
-    );
-
-    // Unpins to the live edge and pins the Browser pane's view intent to live.
-    expect(useRunViewStore.getState().pinnedFrameId).toBeNull();
-    expect(useStudioBrowserStore.getState().view).toBe("live");
-    expect(getByTestId("runtime-panes").textContent).toContain("browser");
-    expect(getByTestId("location-search").textContent).toBe(
-      "?wr=wr_1&panes=overview",
-    );
+    expect(
+      scope
+        .getAllByRole("tab")
+        .map((tab) => tab.textContent)
+        .slice(0, 4),
+    ).toEqual(["Overview", "Inputs", "Outputs", "API & webhooks"]);
+    expect(
+      scope.queryByRole("button", { name: "Watch live in the Browser pane" }),
+    ).toBeNull();
+    expect(scope.queryByRole("button", { name: "Notify" })).toBeNull();
+    expect(scope.queryByRole("button", { name: "API & Webhooks" })).toBeNull();
   });
 
   test("a queued run shows only the queued status pill — no Live chip, no banner", () => {
@@ -2516,7 +2530,7 @@ describe("RunView output signals", () => {
           return { isError: false, data: mocks.workflowRun };
         });
 
-      fireEvent.click(scope.getByRole("button", { name: "Outputs" }));
+      selectRunTab("Outputs", scope);
 
       expect(scope.getByText("Errors")).not.toBeNull();
       // A field, not an alert: no title prose, and each code renders once.
@@ -2527,7 +2541,7 @@ describe("RunView output signals", () => {
         scope.getByText("The expected invoice was not available."),
       ).not.toBeNull();
       expect(scope.queryByText("confidence_float")).toBeNull();
-      expect(scope.getByText("Downloaded files")).not.toBeNull();
+      expect(scope.getByText("Files")).not.toBeNull();
       expect(scope.getByText("report.pdf")).not.toBeNull();
       await act(async () => {
         fireEvent.click(
@@ -2572,10 +2586,23 @@ describe("RunView output signals", () => {
     const { container } = renderRunView();
     const scope = within(container);
 
-    fireEvent.click(scope.getByRole("button", { name: "Outputs" }));
+    selectRunTab("Outputs", scope);
 
     expect(scope.getByText("Extracted information")).not.toBeNull();
-    expect(scope.getByText("Run outputs")).not.toBeNull();
+    expect(scope.getByText("additional")).not.toBeNull();
+  });
+
+  test("the Outputs JSON view keeps a search control", () => {
+    seedCompletedRun({ outputs: { a_output: { b: 1 } } });
+    const { container } = renderRunView();
+    const scope = within(container);
+
+    selectRunTab("Outputs", scope);
+    fireEvent.mouseDown(scope.getByRole("tab", { name: "JSON" }), {
+      button: 0,
+      ctrlKey: false,
+    });
+    expect(scope.getByRole("button", { name: "Search" })).not.toBeNull();
   });
 
   test("shows a code block's returned outputs when there is no extracted information", () => {
@@ -2589,11 +2616,10 @@ describe("RunView output signals", () => {
     const { container } = renderRunView();
     const scope = within(container);
 
-    fireEvent.click(scope.getByRole("button", { name: "Outputs" }));
+    selectRunTab("Outputs", scope);
 
     expect(scope.queryByText("No output captured for this run")).toBeNull();
-    expect(scope.getByText("Run outputs")).not.toBeNull();
-    expect(scope.getAllByText("get_stars_output").length).toBeGreaterThan(0);
+    expect(scope.getByText("get_stars")).not.toBeNull();
     expect(scope.getByText("22600")).not.toBeNull();
   });
 
@@ -2607,7 +2633,7 @@ describe("RunView output signals", () => {
     const { container } = renderRunView();
     const scope = within(container);
 
-    fireEvent.click(scope.getByRole("button", { name: "Outputs" }));
+    selectRunTab("Outputs", scope);
     expect(scope.queryByText("Errors")).toBeNull();
   });
 
@@ -2617,7 +2643,7 @@ describe("RunView output signals", () => {
     const { container } = renderRunView();
     const scope = within(container);
 
-    fireEvent.click(scope.getByRole("button", { name: "Outputs" }));
+    selectRunTab("Outputs", scope);
     expect(scope.getByText("No output captured for this run")).not.toBeNull();
     expect(scope.queryByText("Errors")).toBeNull();
     expect(scope.queryByText("Downloaded files")).toBeNull();
@@ -2662,7 +2688,7 @@ describe("RunView output signals", () => {
     await waitFor(() =>
       expect(screen.getByText(corroboratingProse)).not.toBeNull(),
     );
-    fireEvent.click(runView.getByRole("button", { name: "Outputs" }));
+    selectRunTab("Outputs", runView);
 
     expect(runView.getByText("No output captured for this run")).not.toBeNull();
     expect(runView.queryByText(corroboratingProse)).toBeNull();

@@ -1,65 +1,88 @@
-import {
-  runIsRetryWaiting,
-  runIsExecuting,
-  runIsLogicallyFinal,
-} from "@/routes/workflows/workflowRun/runRetryState";
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
-import {
-  ActivityLogIcon,
-  FileTextIcon,
-  ListBulletIcon,
-  Share1Icon,
-} from "@radix-ui/react-icons";
 
-import { ApiWebhookActionsMenu } from "@/components/ApiWebhookActionsMenu";
-import { WebhookReplayDialog } from "@/components/WebhookReplayDialog";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
-  Tooltip,
-  TooltipContent,
-  TooltipTrigger,
-} from "@/components/ui/tooltip";
-import { useCopyApiCredential } from "@/hooks/useApiCredential";
-import { Status } from "@/api/types";
+  type RunPaneView,
+  useRunPaneViewStore,
+} from "@/store/useRunPaneViewStore";
 
-import { useRunViewStore } from "@/store/RunViewStore";
-import { useRunPaneViewStore } from "@/store/useRunPaneViewStore";
-import { useStudioBrowserStore } from "@/store/useStudioBrowserStore";
-import {
-  API_KEY_PLACEHOLDER,
-  type ApiCommandOptions,
-} from "@/util/apiCommands";
-import { runsApiBaseUrl } from "@/util/env";
 import { cn } from "@/util/utils";
 
 import { useWorkflowRunWithWorkflowQuery } from "../../hooks/useWorkflowRunWithWorkflowQuery";
-import { WorkflowRunStatusAlert } from "../../workflowRun/WorkflowRunStatusAlert";
-import { studioPanelId } from "../constants";
-import { useStudioPaneCompact } from "../StudioShellContext";
+import { PaneHeaderDivider } from "../PaneHeaderDivider";
+import { toReadableSearch } from "../panes";
 import { useStudioInspectedRun } from "../useStudioInspectedRun";
 import { useStudioPanes } from "../useStudioPanes";
-import { ViewToggle } from "../ViewToggle";
-import { toReadableSearch } from "../panes";
+
+const RUN_PANE_TABS: Array<{ view: RunPaneView; label: string }> = [
+  { view: "timeline", label: "Overview" },
+  { view: "inputs", label: "Inputs" },
+  { view: "outputs", label: "Outputs" },
+  { view: "api", label: "API & webhooks" },
+];
+
+function isRunPaneTab(value: string): value is RunPaneView {
+  return RUN_PANE_TABS.some((tab) => tab.view === value);
+}
+
+const FADE_LEFT =
+  "[mask-image:linear-gradient(to_right,transparent,#000_2.5rem)]";
+const FADE_RIGHT =
+  "[mask-image:linear-gradient(to_right,#000_calc(100%-2.5rem),transparent)]";
+const FADE_BOTH =
+  "[mask-image:linear-gradient(to_right,transparent,#000_2.5rem,#000_calc(100%-2.5rem),transparent)]";
+
+/** Which edges of a horizontally scrolling element hide more content. */
+function useScrollEdges() {
+  const [el, setEl] = useState<HTMLDivElement | null>(null);
+  const [edges, setEdges] = useState({ left: false, right: false });
+  useEffect(() => {
+    if (!el) return;
+    const measure = () => {
+      const left = el.scrollLeft > 1;
+      const right = el.scrollLeft + el.clientWidth < el.scrollWidth - 1;
+      setEdges((current) =>
+        current.left === left && current.right === right
+          ? current
+          : { left, right },
+      );
+    };
+    measure();
+    el.addEventListener("scroll", measure, { passive: true });
+    const observer =
+      typeof ResizeObserver === "undefined"
+        ? null
+        : new ResizeObserver(measure);
+    observer?.observe(el);
+    for (const child of el.children) observer?.observe(child);
+    return () => {
+      el.removeEventListener("scroll", measure);
+      observer?.disconnect();
+    };
+  }, [el]);
+  return { ref: setEl, edges };
+}
 
 /**
- * Left header cluster of the Overview pane: the Timeline / Inputs / Outputs
- * view toggles, and the Live handoff chip while the run executes. The selected view lives in
- * useRunPaneViewStore; RunView renders the body.
+ * The Run pane's one tabset (Overview / Inputs / Outputs / API & webhooks).
+ * The selected view lives in useRunPaneViewStore; RunView renders the body.
+ * A pane too narrow for every label scrolls the tabset rather than clipping it,
+ * and fades the edge that hides more tabs.
  */
 export function RunPaneViewToggles() {
-  const compact = useStudioPaneCompact();
   const { runId } = useStudioInspectedRun();
-  const { data: workflowRun, isError: statusUnavailable } =
-    useWorkflowRunWithWorkflowQuery({ workflowRunId: runId });
+  const { data: workflowRun } = useWorkflowRunWithWorkflowQuery({
+    workflowRunId: runId,
+  });
   const view = useRunPaneViewStore((s) => s.view);
   const setView = useRunPaneViewStore((s) => s.setView);
   const location = useLocation();
   const navigate = useNavigate();
-  const jumpToLive = useRunViewStore((s) => s.jumpToLive);
-  const setBrowserPaneView = useStudioBrowserStore((s) => s.setView);
   const { openPane, resolveLivePanes } = useStudioPanes();
+  const { ref: tabsListRef, edges } = useScrollEdges();
   const selectView = useCallback(
-    (nextView: Parameters<typeof setView>[0]) => {
+    (nextView: RunPaneView) => {
       setView(nextView);
       const next = new URLSearchParams(location.search);
       next.set("view", nextView);
@@ -69,180 +92,45 @@ export function RunPaneViewToggles() {
     [location.search, navigate, openPane, resolveLivePanes, setView],
   );
 
-  const focusBrowserPane = useCallback(() => {
-    // An explicit "watch live": unpin back to the live edge and hand the
-    // Browser pane a live intent (it may be sitting on a replay view).
-    jumpToLive();
-    setBrowserPaneView("live");
-    openPane("browser");
-    // Defer past the pane-open commit so the scroll sees the visible panel.
-    requestAnimationFrame(() => {
-      const reduceMotion =
-        typeof window.matchMedia === "function" &&
-        window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-      document.getElementById(studioPanelId("browser"))?.scrollIntoView({
-        behavior: reduceMotion ? "auto" : "smooth",
-        block: "nearest",
-        inline: "nearest",
-      });
-    });
-  }, [jumpToLive, setBrowserPaneView, openPane]);
-
   if (!workflowRun) {
     return null;
   }
-  const provisioning =
-    workflowRun.status === Status.Created ||
-    workflowRun.status === Status.Queued;
-  const showLive =
-    !statusUnavailable && runIsExecuting(workflowRun) && !provisioning;
 
   return (
     <>
-      <div
-        role="group"
-        aria-label="Run view"
-        className="flex min-w-0 shrink items-center gap-1 overflow-hidden"
-      >
-        <ViewToggle
-          active={view === "timeline"}
-          onClick={() => selectView("timeline")}
-          compact={compact}
-          label="Timeline"
-          icon={<ActivityLogIcon className="h-3 w-3" />}
-        />
-        <ViewToggle
-          active={view === "inputs"}
-          onClick={() => selectView("inputs")}
-          compact={compact}
-          label="Inputs"
-          icon={<ListBulletIcon className="h-3 w-3" />}
-        />
-        <ViewToggle
-          active={view === "outputs"}
-          onClick={() => selectView("outputs")}
-          compact={compact}
-          label="Outputs"
-          icon={<FileTextIcon className="h-3 w-3" />}
-        />
-      </div>
-      {showLive
-        ? (() => {
-            const liveChip = (
-              <button
-                type="button"
-                onClick={focusBrowserPane}
-                // Names the handoff, not the state: the Browser pane's Live
-                // *view* toggle already answers to "Live".
-                aria-label="Watch live in the Browser pane"
-                className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-1.5 text-xs font-medium text-muted-foreground hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-              >
-                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-success" />
-                {compact ? null : "Live"}
-              </button>
-            );
-            // Labelled → self-describing; icon-collapsed keeps the tooltip.
-            return compact ? (
-              <Tooltip>
-                <TooltipTrigger asChild>{liveChip}</TooltipTrigger>
-                <TooltipContent side="bottom">
-                  Watch live in the Browser pane
-                </TooltipContent>
-              </Tooltip>
-            ) : (
-              liveChip
-            );
-          })()
-        : null}
-    </>
-  );
-}
-
-/**
- * Right header cluster of the Overview pane: the API & Webhooks menu for the
- * inspected run, relocated from the retired run-hero header.
- */
-export function RunPaneActions() {
-  const compact = useStudioPaneCompact();
-  const copyApiCredential = useCopyApiCredential();
-  const { runId } = useStudioInspectedRun();
-  const { data: workflowRun, isError: statusUnavailable } =
-    useWorkflowRunWithWorkflowQuery({ workflowRunId: runId });
-  const [replayOpen, setReplayOpen] = useState(false);
-  if (!workflowRun) {
-    return null;
-  }
-  const finalized = runIsLogicallyFinal(workflowRun);
-  const statusAlert = (
-    <WorkflowRunStatusAlert
-      run={workflowRun}
-      title={workflowRun.workflow?.title}
-      visible={!statusUnavailable && !finalized}
-    />
-  );
-  // Legacy parity: the menu re-runs the workflow via API, which is gone with
-  // the source agent. Status notifications still apply to its in-flight run.
-  if (workflowRun.workflow?.deleted_at) {
-    return statusAlert;
-  }
-  return (
-    <>
-      {statusAlert}
-      <ApiWebhookActionsMenu
-        triggerTooltip={compact ? "API & Webhooks" : undefined}
-        trigger={
-          <button
-            type="button"
-            aria-label="API & Webhooks"
-            className={cn(
-              "inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md text-xs font-medium",
-              compact ? "w-7 justify-center px-0" : "px-1.5",
-              "text-muted-foreground hover:bg-accent hover:text-accent-foreground",
-              "focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-            )}
-          >
-            <Share1Icon className="h-3.5 w-3.5" />
-            {compact ? null : "API & Webhooks"}
-          </button>
-        }
-        getOptions={() => {
-          const headers: Record<string, string> = {
-            "Content-Type": "application/json",
-            "x-api-key": copyApiCredential ?? API_KEY_PLACEHOLDER,
-          };
-          const body: Record<string, unknown> = {
-            workflow_id: workflowRun.workflow?.workflow_permanent_id,
-            parameters: workflowRun.parameters,
-            proxy_location: workflowRun.proxy_location,
-          };
-          if (workflowRun.max_screenshot_scrolls != null) {
-            body.max_screenshot_scrolls = workflowRun.max_screenshot_scrolls;
-          }
-          if (workflowRun.webhook_callback_url) {
-            body.webhook_url = workflowRun.webhook_callback_url;
-          }
-          return {
-            method: "POST",
-            url: `${runsApiBaseUrl}/run/workflows`,
-            body,
-            headers,
-          } satisfies ApiCommandOptions;
+      <PaneHeaderDivider />
+      <Tabs
+        value={view}
+        onValueChange={(next) => {
+          if (isRunPaneTab(next)) selectView(next);
         }}
-        disabledReason={
-          workflowRun && runIsRetryWaiting(workflowRun)
-            ? "Unavailable while a retry is pending"
-            : undefined
-        }
-        webhookDisabled={!finalized}
-        onTestWebhook={() => setReplayOpen(true)}
-      />
-      <WebhookReplayDialog
-        runId={workflowRun.workflow_run_id}
-        disabled={!finalized}
-        open={replayOpen}
-        onOpenChange={setReplayOpen}
-        hideTrigger
-      />
+        className="min-w-0"
+      >
+        <TabsList
+          ref={tabsListRef}
+          aria-label="Run view"
+          className={cn(
+            "h-7 max-w-full justify-start gap-0.5 overflow-x-auto bg-transparent p-0 [scrollbar-width:none]",
+            edges.left && edges.right
+              ? FADE_BOTH
+              : edges.left
+                ? FADE_LEFT
+                : edges.right
+                  ? FADE_RIGHT
+                  : null,
+          )}
+        >
+          {RUN_PANE_TABS.map((tab) => (
+            <TabsTrigger
+              key={tab.view}
+              value={tab.view}
+              className="h-7 shrink-0 px-2 text-xs font-medium text-muted-foreground hover:text-foreground focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-offset-0 data-[state=active]:bg-slate-elevation3 data-[state=active]:text-foreground data-[state=active]:shadow-none"
+            >
+              {tab.label}
+            </TabsTrigger>
+          ))}
+        </TabsList>
+      </Tabs>
     </>
   );
 }

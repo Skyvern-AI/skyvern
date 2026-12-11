@@ -1,6 +1,7 @@
 import { create } from "zustand";
 
-export type RunPaneView = "timeline" | "inputs" | "outputs";
+// "timeline" is the Overview tab; the value stays so ?view=timeline links keep working.
+export type RunPaneView = "timeline" | "inputs" | "outputs" | "api";
 
 /**
  * Which body view the studio's Overview pane shows. Lives in a store because

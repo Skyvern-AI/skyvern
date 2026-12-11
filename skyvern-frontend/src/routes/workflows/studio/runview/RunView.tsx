@@ -81,10 +81,16 @@ import {
   toReadableSearch,
 } from "../panes";
 import { useStudioPanes } from "../useStudioPanes";
-import { collectBlockPrompts } from "./blockPrompts";
 import { formatFailureReason } from "../../workflowRun/failureReasonFormat";
 import { matchFailureTips } from "./failureTips";
+import { RunApiWebhooksView } from "./RunApiWebhooksView";
 import { RunInputsSection, type RunInputMeta } from "./RunInputsSection";
+import {
+  useRunStatusNotifications,
+  type WatchedRunStatuses,
+} from "../../workflowRun/useRunStatusNotifications";
+import { visitWorkflowBlocks } from "../../workflowBlockUtils";
+import { type WorkflowBlockType } from "../../types/workflowTypes";
 import {
   RunOutputsSection,
   type RunOutputError,
@@ -108,7 +114,12 @@ const RECOVERY_GUIDANCE_TREATMENT_SURFACE_FLAG =
   "RECOVERY_GUIDANCE_TREATMENT_SURFACE";
 
 function isRunPaneView(value: string | null): value is RunPaneView {
-  return value === "timeline" || value === "inputs" || value === "outputs";
+  return (
+    value === "timeline" ||
+    value === "inputs" ||
+    value === "outputs" ||
+    value === "api"
+  );
 }
 
 type RunViewProps = {
@@ -234,7 +245,9 @@ export function RunView({
   const view = useRunPaneViewStore((s) => s.view);
   const setPaneView = useRunPaneViewStore((s) => s.setView);
   const resetPaneView = useRunPaneViewStore((s) => s.reset);
-  const [outputSummary, setOutputSummary] = useState<string | null>(null);
+  const [watchedStatuses, setWatchedStatuses] = useState<WatchedRunStatuses>(
+    () => new Set(),
+  );
   const [focusedFileUrl, setFocusedFileUrl] = useState<string | null>(null);
   const activeOrgId = useActiveOrgId();
   const [retryDownload, setRetryDownload] = useState<{
@@ -327,7 +340,7 @@ export function RunView({
   // A pinned frame belongs to one run; drop it when the run changes.
   useEffect(() => {
     resetRunView();
-    setOutputSummary(null);
+    setWatchedStatuses(new Set());
     resetPaneView();
     // Adopt the standing editor selection without acting on it, so a cold open
     // and a run switch land via ?active= / the auto-pin one-shot rather than
@@ -690,7 +703,7 @@ export function RunView({
         url,
         filename:
           file?.filename || pickDownloadedFileFilename(url, filenameByUrl),
-        fileSize: file?.file_size ?? null,
+        size: file?.file_size ?? null,
       };
       const refresh = runDownloadRefresh(url, file, refetchRun);
       if (refresh && downloadScope) {
@@ -757,9 +770,6 @@ export function RunView({
   const runInputs = useMemo(() => {
     const definitionParameters =
       workflowRun?.workflow?.workflow_definition?.parameters;
-    const blockPrompts = collectBlockPrompts(
-      workflowRun?.workflow?.workflow_definition?.blocks ?? [],
-    );
     const runParameters =
       (workflowRun?.parameters as Record<string, unknown> | undefined) ?? {};
     const parameters = getOrderedRunParameters(
@@ -778,7 +788,17 @@ export function RunView({
       const text = typeof value === "string" ? value : JSON.stringify(value);
       meta.push({ label, value: text, to: href?.(text) });
     };
-    pushMeta("Webhook URL", workflowRun?.webhook_callback_url);
+    const startedBy = workflowRun?.started_by;
+    meta.push(
+      { label: "Browser", value: workflowRun?.browser_type ?? "" },
+      {
+        label: "Started by",
+        value: startedBy
+          ? [startedBy.title, startedBy.detail].filter(Boolean).join(" · ")
+          : "",
+      },
+      { label: "Webhook", value: workflowRun?.webhook_callback_url ?? "" },
+    );
     // Task 2.0 runs store TOTP config on task_v2, not the top-level run.
     pushMeta(
       "TOTP URL",
@@ -802,8 +822,25 @@ export function RunView({
       (id) => `/browser-profiles/${id}`,
     );
     pushMeta("Max screenshot scrolls", workflowRun?.max_screenshot_scrolls);
-    return { parameters, blockPrompts, meta };
+    return { parameters, meta };
   }, [workflowRun]);
+
+  const outputBlockTypes = useMemo(() => {
+    const types = new Map<string, WorkflowBlockType>();
+    visitWorkflowBlocks(
+      workflowRun?.workflow?.workflow_definition?.blocks ?? [],
+      (block) => {
+        types.set(block.label, block.block_type);
+      },
+    );
+    return types;
+  }, [workflowRun]);
+
+  useRunStatusNotifications({
+    run: workflowRun ?? { status: Status.Created },
+    title: workflowRun?.workflow?.title,
+    watched: watchedStatuses,
+  });
 
   // Task 2.0 runs carry their output (and any webhook failure) on task_v2,
   // not on the workflow-run outputs field.
@@ -813,10 +850,6 @@ export function RunView({
     workflowRun?.webhook_failure_reason ??
     null;
 
-  const hasInputs =
-    runInputs.parameters.length > 0 ||
-    runInputs.blockPrompts.length > 0 ||
-    runInputs.meta.length > 0;
   const hasOutputs = runHasOutputs(workflowRun) || downloadedFiles.length > 0;
 
   if (!workflowRun) {
@@ -1062,32 +1095,32 @@ export function RunView({
         </div>
       ) : view === "inputs" ? (
         <div className="min-h-0 flex-1 overflow-y-auto">
-          {hasInputs ? (
-            <RunInputsSection
-              parameters={runInputs.parameters}
-              blockPrompts={runInputs.blockPrompts}
-              meta={runInputs.meta}
-            />
-          ) : (
-            <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
-              No inputs for this run
-            </div>
-          )}
+          <RunInputsSection
+            parameters={runInputs.parameters}
+            meta={runInputs.meta}
+            rawInputs={workflowRun.parameters ?? {}}
+          />
+        </div>
+      ) : view === "api" ? (
+        <div className="min-h-0 flex-1 overflow-y-auto">
+          <RunApiWebhooksView
+            workflowRun={workflowRun}
+            statusUnavailable={statusUnavailable}
+            watchedStatuses={watchedStatuses}
+            onWatchedStatusesChange={setWatchedStatuses}
+          />
         </div>
       ) : (
         <div className="min-h-0 flex-1 overflow-y-auto">
           {hasOutputs ? (
             <RunOutputsSection
-              workflowRunId={workflowRun.workflow_run_id}
-              workflowTitle={workflowRun.workflow?.title}
               outputs={workflowRun.outputs}
               extractedInformation={extractedInformation}
               files={downloadedFiles}
               errors={runErrors}
               observerOutput={observerOutput}
               webhookFailureReason={webhookFailureReason}
-              summary={outputSummary}
-              onSummary={setOutputSummary}
+              blockTypes={outputBlockTypes}
               focusedFileUrl={focusedFileUrl}
             />
           ) : (

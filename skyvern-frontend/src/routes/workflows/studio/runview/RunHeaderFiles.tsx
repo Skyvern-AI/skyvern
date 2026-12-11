@@ -39,9 +39,9 @@ export function RunHeaderFiles({ files, onOpenFile }: RunHeaderFilesProps) {
             >
               {file.filename}
             </button>
-            {typeof file.fileSize === "number" ? (
+            {typeof file.size === "number" ? (
               <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
-                {formatFileSize(file.fileSize)}
+                {formatFileSize(file.size)}
               </span>
             ) : null}
             <ArtifactDownloadLink

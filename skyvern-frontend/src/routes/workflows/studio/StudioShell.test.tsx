@@ -1,6 +1,13 @@
 // @vitest-environment jsdom
 
-import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  within,
+} from "@testing-library/react";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { type ReactNode } from "react";
 import { MemoryRouter } from "react-router-dom";
@@ -67,7 +74,6 @@ vi.mock("./EditorTab", async () => {
 });
 vi.mock("./RunTab", () => ({ RunTab: () => null }));
 vi.mock("./runview/RunPaneHeader", () => ({
-  RunPaneActions: () => null,
   RunPaneViewToggles: () => null,
 }));
 vi.mock("./StudioBrowserStream", () => ({ StudioBrowserStream: () => null }));
@@ -366,6 +372,24 @@ describe("StudioShell with a pane folded for the Doc", () => {
     } finally {
       useStudioBrowserStore.setState({ hasUnseenActivity: false });
     }
+  });
+
+  test("the Run pane drops its expand control but a folded Run keeps Restore", () => {
+    renderDoc("editor,overview");
+    const run = screen.getByRole("region", { name: "Run" });
+    expect(
+      within(run).queryByRole("button", { name: "Expand Run pane" }),
+    ).toBeNull();
+    cleanup();
+
+    docFold.folded = ["overview"];
+    renderDoc("editor,overview");
+    fireEvent.click(screen.getByRole("button", { name: /^Show Run pane/ }));
+    expect(
+      within(screen.getByRole("region", { name: "Run" })).getByRole("button", {
+        name: "Restore Run pane",
+      }),
+    ).toBeTruthy();
   });
 
   test("keyboard focus follows a folded pane as it opens and folds again", () => {

@@ -51,7 +51,7 @@ import { StudioPaneAttentionDot } from "./StudioPaneAttentionDot";
 import { BrowserTab } from "./BrowserTab";
 import { EditorTab, type StudioWorkspaceProps } from "./EditorTab";
 import { RunTab } from "./RunTab";
-import { RunPaneActions, RunPaneViewToggles } from "./runview/RunPaneHeader";
+import { RunPaneViewToggles } from "./runview/RunPaneHeader";
 import { StudioBrowserStream } from "./StudioBrowserStream";
 import {
   PANE_HEADER_ICON_BUTTON_CLASS,
@@ -124,6 +124,7 @@ export function StudioPane({
   flex,
   minWidth,
   expandable = true,
+  expandButton = "always",
   reorder,
   onClose,
   expanded,
@@ -134,6 +135,7 @@ export function StudioPane({
   headerExtras,
   headerActions,
   iconBadge,
+  emphasizeLabel = false,
   chromeless = false,
   children,
 }: {
@@ -143,6 +145,9 @@ export function StudioPane({
   flex: string | undefined;
   minWidth?: number;
   expandable?: boolean;
+  // "whileExpanded" drops the expand control from the docked header but keeps
+  // Restore once the pane is expanded (a folded pane opens expanded).
+  expandButton?: "always" | "whileExpanded";
   reorder: PaneReorder;
   onClose: () => void;
   expanded: boolean;
@@ -156,6 +161,8 @@ export function StudioPane({
   headerActions?: ReactNode;
   // Presence-badge overlay on the pane icon (e.g. the Ember active dot).
   iconBadge?: ReactNode;
+  // Bold, never-truncated pane label for headers that lead with a tabset.
+  emphasizeLabel?: boolean;
   chromeless?: boolean;
   children: ReactNode;
 }) {
@@ -330,7 +337,12 @@ export function StudioPane({
           {iconBadge}
         </span>
         <span
-          className="min-w-0 truncate text-xs font-medium text-foreground"
+          className={cn(
+            "text-xs text-foreground",
+            emphasizeLabel
+              ? "shrink-0 font-semibold"
+              : "min-w-0 truncate font-medium",
+          )}
           title={`Drag to reorder the ${accessibleLabel} pane (or Ctrl/Cmd+Shift+←/→)`}
         >
           {label}
@@ -347,7 +359,7 @@ export function StudioPane({
             </div>
           ) : null}
         </StudioPaneCompactContext.Provider>
-        {expandable ? (
+        {expandable && (expandButton === "always" || expanded) ? (
           <Tooltip>
             <TooltipTrigger asChild>
               <button
@@ -1251,8 +1263,9 @@ function StudioStage(props: StudioWorkspaceProps) {
               </StudioPane>
               <StudioPane
                 {...paneProps("overview")}
+                expandButton="whileExpanded"
+                emphasizeLabel
                 headerExtras={<RunPaneViewToggles />}
-                headerActions={<RunPaneActions />}
               >
                 <PaneErrorBoundary
                   key={`${props.workflow.workflow_permanent_id}:run`}
