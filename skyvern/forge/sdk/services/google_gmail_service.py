@@ -1,4 +1,6 @@
+import re
 from collections.abc import Collection
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from math import ceil
@@ -22,6 +24,14 @@ _OTP_QUERY_TERMS = (
 # Plus addresses usually serve one site, so broader terms are less likely to match unrelated mail.
 _PLUS_ADDRESS_OTP_QUERY_TERMS = _OTP_QUERY_TERMS[:-1] + " OR activate OR activation OR confirm OR confirmation)"
 _SAFE_EMAIL_QUERY_IDENTIFIER = SAFE_EMAIL_ADDRESS_PATTERN
+_GOOGLE_AUTHSERV_ID = "mx.google.com"
+_AUTH_RESULTS_QUOTED = re.compile(r'"(?:[^"\\]|\\.)*"')
+_AUTH_RESULTS_COMMENT = re.compile(r"\([^()]*\)")
+# Each capture is the whole first domain token, and _is_within_site refuses a token with any other character:
+# a check that read only the token's start would take "site.example_x.attacker.test" for "site.example".
+_DKIM_PASS_DOMAIN = re.compile(r"\s*dkim\s*=\s*pass\b.*?\bheader\.(?:d=|i=[^@\s;]*@)(\S*)", re.IGNORECASE | re.DOTALL)
+_DMARC_PASS_DOMAIN = re.compile(r"\s*dmarc\s*=\s*pass\b.*?\bheader\.from=(\S*)", re.IGNORECASE | re.DOTALL)
+_DOMAIN_NAME = re.compile(r"[a-z0-9.-]+", re.IGNORECASE)
 _MAX_EXTERNALIZED_TEXT_PART_FETCHES = 4
 _MAX_EXTERNALIZED_TEXT_PART_BYTES = 256 * 1024
 _decode = gmail_client.decode
@@ -89,13 +99,55 @@ def _newer_than_query(created_after: datetime | None) -> str:
     return f"newer_than:{days}d"
 
 
+def _is_plus_address(identifier: str) -> bool:
+    return "+" in identifier.strip().split("@", 1)[0]
+
+
 def _build_query(totp_identifier: str, *, created_after: datetime | None = None) -> str | None:
     identifier = totp_identifier.strip()
     if not _SAFE_EMAIL_QUERY_IDENTIFIER.fullmatch(identifier):
         return None
     quoted = '"' + identifier.replace("\\", "\\\\").replace('"', '\\"') + '"'
-    terms = _PLUS_ADDRESS_OTP_QUERY_TERMS if "+" in identifier.split("@", 1)[0] else _OTP_QUERY_TERMS
+    terms = _PLUS_ADDRESS_OTP_QUERY_TERMS if _is_plus_address(identifier) else _OTP_QUERY_TERMS
     return f"{_newer_than_query(created_after)} {terms} (to:{quoted} OR deliveredto:{quoted})"
+
+
+def _is_within_site(domain: str, site: str) -> bool:
+    if not _DOMAIN_NAME.fullmatch(domain):
+        return False
+    host, site = domain.casefold().rstrip("."), site.casefold()
+    return host == site or host.endswith("." + site)
+
+
+def _google_sender_check_names_site(headers: list[Any], site: str) -> bool:
+    """Whether the topmost Authentication-Results header is Gmail's own and shows a DKIM pass and a DMARC pass for
+    ``site``, a registrable domain. Only the topmost header counts: a lower one can come from the sender."""
+    value = next(
+        (
+            header.get("value")
+            for header in headers
+            if isinstance(header, dict) and str(header.get("name", "")).casefold() == "authentication-results"
+        ),
+        None,
+    )
+    # A backslash escape can hide a quote or a parenthesis from the stripping below, so the check refuses it.
+    if not isinstance(value, str) or "\\" in value:
+        return False
+    # Quoted strings go first: a quoted sender address can hold ";", "(" or "=" and must not shape the results.
+    text = _AUTH_RESULTS_QUOTED.sub('""', value)
+    while (stripped := _AUTH_RESULTS_COMMENT.sub(" ", text)) != text:
+        text = stripped
+    if any(char in text.replace('""', "") for char in '"()'):
+        return False
+    authserv_id, *results = text.split(";")
+    if authserv_id.strip().casefold() != _GOOGLE_AUTHSERV_ID:
+        return False
+    return all(
+        any(
+            (match := pattern.match(result)) is not None and _is_within_site(match.group(1), site) for result in results
+        )
+        for pattern in (_DKIM_PASS_DOMAIN, _DMARC_PASS_DOMAIN)
+    )
 
 
 def _internal_date(message: dict[str, Any]) -> datetime | None:
@@ -245,37 +297,67 @@ async def search_recent_otp_messages(
     max_results: int = 10,
     client: httpx.AsyncClient | None = None,
     excluded_message_ids: Collection[str] | None = None,
+    spam_sender_site: str | None = None,
 ) -> list[GmailMessageCandidate]:
+    """With ``spam_sender_site`` (the run's registrable domain), a plus address is also searched in Spam, and a Spam
+    message is read only after Google's own sender check names that site."""
     query = _build_query(totp_identifier, created_after=created_after)
     if query is None:
         return []
     cutoff = _as_utc(created_after) if created_after else None
     excluded_ids = set(excluded_message_ids or ())
+    spam_site = spam_sender_site if _is_plus_address(totp_identifier) else None
 
-    async def _search(client_: httpx.AsyncClient) -> list[GmailMessageCandidate]:
+    async def _get_message(
+        client_: httpx.AsyncClient, message_id: str, params: dict[str, str]
+    ) -> dict[str, Any] | None:
+        """The message, or None when Gmail refuses it as too large."""
+        try:
+            return await _get_json(
+                client_,
+                f"{GMAIL_API_BASE}/users/me/messages/{quote(message_id, safe='')}",
+                access_token=access_token,
+                params=params,
+            )
+        except GmailAPIError as exc:
+            if exc.code != "message_too_large":
+                raise
+            return None
+
+    async def _sender_check_passes(client_: httpx.AsyncClient, message_id: str, site: str) -> bool:
+        message = await _get_message(
+            client_, message_id, {"format": "metadata", "metadataHeaders": "Authentication-Results"}
+        )
+        payload = message.get("payload") if message else None
+        headers = payload.get("headers") if isinstance(payload, dict) else None
+        return _google_sender_check_names_site(headers if isinstance(headers, list) else [], site)
+
+    async def _search(client_: httpx.AsyncClient, site: str | None = None) -> list[GmailMessageCandidate]:
         payload = await _get_json(
             client_,
             f"{GMAIL_API_BASE}/users/me/messages",
             access_token=access_token,
-            params={"q": query, "maxResults": max(1, min(max_results, 20)), "includeSpamTrash": "false"},
+            params={
+                "q": f"in:spam {query}" if site else query,
+                "maxResults": max(1, min(max_results, 20)),
+                "includeSpamTrash": "true" if site else "false",
+            },
         )
         candidates_: list[GmailMessageCandidate] = []
+        spam_listed = spam_passed = 0
         for ref in (payload.get("messages") or [])[:max_results]:
             message_id = ref.get("id") if isinstance(ref, dict) else None
             if not isinstance(message_id, str):
                 continue
             if message_id in excluded_ids:
                 continue
-            try:
-                message = await _get_json(
-                    client_,
-                    f"{GMAIL_API_BASE}/users/me/messages/{quote(message_id, safe='')}",
-                    access_token=access_token,
-                    params={"format": "full"},
-                )
-            except GmailAPIError as exc:
-                if exc.code != "message_too_large":
-                    raise
+            if site:
+                spam_listed += 1
+                if not await _sender_check_passes(client_, message_id, site):
+                    continue
+                spam_passed += 1
+            message = await _get_message(client_, message_id, {"format": "full"})
+            if message is None:
                 continue
             internal_date = _internal_date(message)
             if not internal_date:
@@ -310,13 +392,22 @@ async def search_recent_otp_messages(
             if not candidate:
                 continue
             candidates_.append(candidate)
+        if spam_listed:
+            LOG.info("Searched Gmail Spam for OTP messages", spam_messages=spam_listed, sender_check_passed=spam_passed)
         return candidates_
 
-    if client is None:
-        async with httpx.AsyncClient(timeout=20.0) as owned_client:
-            candidates = await _search(owned_client)
-    else:
-        candidates = await _search(client)
+    async with nullcontext(client) if client is not None else httpx.AsyncClient(timeout=20.0) as http_client:
+        candidates = await _search(http_client)
+        if spam_site:
+            try:
+                candidates += await _search(http_client, spam_site)
+            except GmailAPIError as exc:
+                # The Spam search only adds to the Inbox search; its failure must not hide what that found.
+                if exc.code == "reconnect_required":
+                    raise
+                LOG.warning("Gmail Spam search for OTP messages failed", status=exc.status, code=exc.code)
+            except ValueError as exc:
+                LOG.warning("Gmail Spam search for OTP messages failed", error_type=type(exc).__name__)
     return sorted(
         candidates, key=lambda item: item.internal_date or datetime.min.replace(tzinfo=timezone.utc), reverse=True
     )
