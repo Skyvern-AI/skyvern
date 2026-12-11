@@ -90,10 +90,16 @@ def runtime_events(logs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     ],
 )
 async def test_terminal_request_reports_one_bounded_failure(
-    page: MagicMock, failure: Exception, outcome: str, raised_type: type[Exception]
+    page: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: Exception,
+    outcome: str,
+    raised_type: type[Exception],
 ) -> None:
     page.screenshot.side_effect = failure
     page.context.new_cdp_session.side_effect = RuntimeError("private provider endpoint")
+    # The test checks the reported timeout_ms, not the deadline, which a stalled runner could expire before mapping.
+    monkeypatch.setattr(page_module, "asyncio", ScopedAsyncio(timeout_at=lambda _: asyncio.timeout(None)))
     with capture_logs() as logs, pytest.raises(raised_type) as raised:
         await SkyvernFrame.take_scrolling_screenshot(page, mode=ScreenshotMode.LITE, scrolling_number=2, timeout=1234)
     assert raised.value.__cause__ is failure
