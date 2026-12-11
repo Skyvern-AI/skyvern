@@ -2732,7 +2732,7 @@ class WorkflowRunContext:
 
         except BitwardenBaseError as e:
             self._append_lookup_context_to_exception(e, lookup_context)
-            LOG.error(f"Failed to get secret from Bitwarden. Error: {e}")
+            LOG.warning(f"Failed to get secret from Bitwarden. Error: {e}")
             raise e
 
     async def register_azure_vault_credential_parameter_value(
@@ -2893,7 +2893,7 @@ class WorkflowRunContext:
 
         except BitwardenBaseError as e:
             self._append_lookup_context_to_exception(e, lookup_context)
-            LOG.error(f"Failed to get sensitive information from Bitwarden. Error: {e}")
+            LOG.warning(f"Failed to get sensitive information from Bitwarden. Error: {e}")
             raise e
 
     async def register_bitwarden_credit_card_data_parameter_value(
@@ -3011,7 +3011,7 @@ class WorkflowRunContext:
 
         except BitwardenBaseError as e:
             self._append_lookup_context_to_exception(e, lookup_context)
-            LOG.error(f"Failed to get credit card data from Bitwarden. Error: {e}")
+            LOG.warning(f"Failed to get credit card data from Bitwarden. Error: {e}")
             raise e
 
     async def register_parameter_value(
