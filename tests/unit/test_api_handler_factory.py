@@ -47,7 +47,13 @@ from skyvern.schemas.llm import LLMRouterConfig, LLMRouterModelConfig
 from skyvern.utils import secret_scrub
 from skyvern.utils.secret_scrub import REDACTED_SECRET_PLACEHOLDER
 from tests.unit.forge_log_capture import capture_runtime_logs
-from tests.unit.helpers import DummyLogger, FakeLLMResponse, fallback_receipts, router_test_context
+from tests.unit.helpers import (
+    DummyLogger,
+    FakeLLMResponse,
+    RouterWithCooldownCache,
+    fallback_receipts,
+    router_test_context,
+)
 
 
 def _custom_llm_config(model_name: str, api_base: str = "https://llm.example.test/v1") -> LLMConfig:
@@ -2121,7 +2127,7 @@ def test_router_constructor_receives_default_timeout(monkeypatch: pytest.MonkeyP
 
     captured: dict[str, Any] = {}
 
-    class _CapturingRouter:
+    class _CapturingRouter(RouterWithCooldownCache):
         def __init__(self, **kwargs: Any) -> None:
             captured.update(kwargs)
 
@@ -2148,7 +2154,7 @@ def test_router_constructor_receives_redis_connection_limit(
 ) -> None:
     captured: dict[str, Any] = {}
 
-    class _CapturingRouter:
+    class _CapturingRouter(RouterWithCooldownCache):
         def __init__(self, **kwargs: Any) -> None:
             captured.update(kwargs)
 
@@ -2171,7 +2177,7 @@ def test_router_fallbacks_payload_expands_per_hop(monkeypatch: pytest.MonkeyPatc
 
     captured: dict[str, Any] = {}
 
-    class _CapturingRouter:
+    class _CapturingRouter(RouterWithCooldownCache):
         def __init__(self, **kwargs: Any) -> None:
             captured.update(kwargs)
 
@@ -2199,7 +2205,7 @@ def test_router_fallbacks_payload_single_hop_unchanged(monkeypatch: pytest.Monke
 
     captured: dict[str, Any] = {}
 
-    class _CapturingRouter:
+    class _CapturingRouter(RouterWithCooldownCache):
         def __init__(self, **kwargs: Any) -> None:
             captured.update(kwargs)
 
@@ -2220,7 +2226,7 @@ def test_router_fallbacks_payload_empty_when_no_fallbacks(monkeypatch: pytest.Mo
 
     captured: dict[str, Any] = {}
 
-    class _CapturingRouter:
+    class _CapturingRouter(RouterWithCooldownCache):
         def __init__(self, **kwargs: Any) -> None:
             captured.update(kwargs)
 
@@ -2261,7 +2267,7 @@ async def test_router_acompletion_does_not_pass_timeout_kwarg(monkeypatch: pytes
 
     captured_calls: list[dict[str, Any]] = []
 
-    class _CapturingRouter:
+    class _CapturingRouter(RouterWithCooldownCache):
         def __init__(self, **kwargs: Any) -> None:
             self._main = kwargs.get("model_list", [{}])[0].get("model_name", "primary-group")
 
@@ -2289,7 +2295,7 @@ async def test_router_handler_reports_an_unparseable_body_as_such(monkeypatch: p
     """The router ladder already treated this as retryable through its ValueError branch, which
     logs every such failure as a token limit. Keep the classification, name the real cause."""
 
-    class _UnparseableRouter:
+    class _UnparseableRouter(RouterWithCooldownCache):
         def __init__(self, **kwargs: Any) -> None:
             pass
 
@@ -2321,7 +2327,7 @@ async def test_router_retries_content_filter_on_first_non_gemini_fallback(monkey
     calls: list[str] = []
     fallback_kwargs: dict[str, Any] = {}
 
-    class _FilterThenSucceedRouter:
+    class _FilterThenSucceedRouter(RouterWithCooldownCache):
         def __init__(self, **kwargs: Any) -> None:
             pass
 
@@ -2363,7 +2369,7 @@ async def test_router_does_not_retry_content_filter_without_non_gemini_fallback(
 
     calls: list[str] = []
 
-    class _AlwaysFilterRouter:
+    class _AlwaysFilterRouter(RouterWithCooldownCache):
         def __init__(self, **kwargs: Any) -> None:
             pass
 
@@ -2392,7 +2398,7 @@ async def test_router_retries_content_filter_on_dedicated_escape_group(monkeypat
 
     calls: list[str] = []
 
-    class _FilterThenEscapeRouter:
+    class _FilterThenEscapeRouter(RouterWithCooldownCache):
         def __init__(self, **kwargs: Any) -> None:
             pass
 
@@ -2426,7 +2432,7 @@ async def test_parse_failure_names_the_llm_key_and_prompt(monkeypatch: pytest.Mo
     route produced it. The handler stamps the attribution on the way out (SKY-18083)."""
     from skyvern.forge.sdk.api.llm.exceptions import BaseLLMError
 
-    class _UnparseableContentRouter:
+    class _UnparseableContentRouter(RouterWithCooldownCache):
         def __init__(self, **kwargs: Any) -> None:
             pass
 
@@ -2454,7 +2460,7 @@ async def test_router_does_not_retry_content_filter_for_non_gemini_model(monkeyp
 
     calls: list[str] = []
 
-    class _FilterRouter:
+    class _FilterRouter(RouterWithCooldownCache):
         def __init__(self, **kwargs: Any) -> None:
             pass
 
@@ -2482,7 +2488,7 @@ def test_router_fallback_chain_no_duplicate_keys_or_overlapping_chains(monkeypat
 
     captured: dict[str, Any] = {}
 
-    class _CapturingRouter:
+    class _CapturingRouter(RouterWithCooldownCache):
         def __init__(self, **kwargs: Any) -> None:
             captured.update(kwargs)
 
@@ -3062,7 +3068,7 @@ def _make_flex_style_router_config() -> LLMRouterConfig:
     )
 
 
-class _DeploymentAwareRouter:
+class _DeploymentAwareRouter(RouterWithCooldownCache):
     """FakeRouter whose responses carry _hidden_params.model_id resolvable via get_deployment."""
 
     responses: list[FakeLLMResponse] = []
@@ -3833,7 +3839,7 @@ async def _ignore_failure(awaitable: Any) -> None:
 
 
 def _install_fake_router(monkeypatch: pytest.MonkeyPatch, acompletion: AsyncMock) -> None:
-    class FakeRouter:
+    class FakeRouter(RouterWithCooldownCache):
         def __init__(self, *_: object, **__: object) -> None:
             self.fallback_model = "f-group"
 
