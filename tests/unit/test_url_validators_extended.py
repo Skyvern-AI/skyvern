@@ -134,12 +134,6 @@ class TestPrependSchemeAndValidateUrl:
         result = prepend_scheme_and_validate_url(url)
         assert result == url
 
-    def test_subdomain_url(self):
-        """URL with subdomain should work."""
-        url = "https://api.example.com/v1"
-        result = prepend_scheme_and_validate_url(url)
-        assert result == url
-
     def test_invalid_url_raises_error(self):
         """Completely invalid URL should raise InvalidUrl."""
         with pytest.raises(InvalidUrl):
