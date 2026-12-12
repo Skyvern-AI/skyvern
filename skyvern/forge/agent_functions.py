@@ -1320,6 +1320,11 @@ class AgentFunction:
         max_results: int,
         include_body: bool,
         include_attachments: bool = False,
+        unread_only: bool = False,
+        skip_label: str | None = None,
+        received_since_run_start: bool = False,
+        received_after: str | None = None,
+        exclude_message_ids: list[str] | None = None,
         native_organize: bool = False,
         custody_organize: bool = False,
     ) -> list[dict[str, object]]:

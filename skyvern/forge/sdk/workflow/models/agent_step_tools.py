@@ -24,6 +24,7 @@ from skyvern.schemas.agent_step_tool_names import (
     LEGACY_AGENT_STEP_TOOL_NAMES,
     catalog_tool_name,
 )
+from skyvern.schemas.emails import INBOX_FILTER_FIELDS
 from skyvern.schemas.workflows import (
     BlockType,
     BlockYAML,
@@ -244,6 +245,7 @@ AGENT_BLOCK_TOOLS: dict[BlockType, BlockTool | str] = {
             "max_results",
             "include_body",
             "download_attachments",
+            *INBOX_FILTER_FIELDS,
         ),
     ),
     BlockType.DATA_EXPORT: BlockTool(DataExportBlockYAML, ("data", "data_schema", "file_name")),

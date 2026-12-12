@@ -4,7 +4,6 @@ from collections.abc import Collection
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from math import ceil
 from typing import Any
 from urllib.parse import quote
 
@@ -12,6 +11,7 @@ import httpx
 import structlog
 
 from skyvern.services.email import gmail_client
+from skyvern.services.email.gmail_client import _as_utc, _internal_date, _newer_than_query
 from skyvern.utils.email_validation import SAFE_EMAIL_ADDRESS_PATTERN
 
 GMAIL_API_BASE = gmail_client.GMAIL_API_BASE
@@ -90,18 +90,6 @@ async def fetch_profile_email(
         return None
 
 
-def _as_utc(value: datetime) -> datetime:
-    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
-
-
-def _newer_than_query(created_after: datetime | None) -> str:
-    if not created_after:
-        return "newer_than:1d"
-    seconds = max(1, (datetime.now(timezone.utc) - _as_utc(created_after)).total_seconds())
-    days = max(1, ceil(seconds / 86_400))
-    return f"newer_than:{days}d"
-
-
 def _is_plus_address(identifier: str) -> bool:
     return "+" in identifier.strip().split("@", 1)[0]
 
@@ -151,13 +139,6 @@ def _google_sender_check_names_site(headers: list[Any], site: str) -> bool:
         )
         for pattern in (_DKIM_PASS_DOMAIN, _DMARC_PASS_DOMAIN)
     )
-
-
-def _internal_date(message: dict[str, Any]) -> datetime | None:
-    try:
-        return datetime.fromtimestamp(int(message["internalDate"]) / 1000, tz=timezone.utc)
-    except (KeyError, TypeError, ValueError, OSError):
-        return None
 
 
 def _externalized_text_parts(payload: dict[str, Any]) -> list[tuple[str, int | None, str]]:
