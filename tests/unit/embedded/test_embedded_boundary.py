@@ -12,7 +12,7 @@ async def test_unique_llm_key_no_collision() -> None:
     from skyvern import Skyvern
     from skyvern.config import settings
     from skyvern.forge.sdk.api.llm.config_registry import LLMConfigRegistry
-    from skyvern.forge.sdk.api.llm.models import LLMConfig
+    from skyvern.schemas.llm import LLMConfig
 
     config = LLMConfig(
         model_name="gpt-4o-mini",

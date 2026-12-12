@@ -22,7 +22,7 @@ from skyvern.forge.sdk.api.llm.api_handler_factory import (
     EXTRACT_ACTION_PROMPT_NAME,
     LLMAPIHandlerFactory,
 )
-from skyvern.forge.sdk.api.llm.models import LLMConfig
+from skyvern.schemas.llm import LLMConfig
 from tests.unit.helpers import FakeLLMResponse
 
 LLM_SPAN_NAME = "skyvern.llm.request"
