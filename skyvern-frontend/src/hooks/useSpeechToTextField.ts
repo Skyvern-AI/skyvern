@@ -23,12 +23,17 @@ export function useSpeechToTextField({
     });
   }, []);
 
+  const handleSpeechNotice = useCallback((message: string) => {
+    toast({ title: "Voice input", description: message });
+  }, []);
+
   const getBaseText = useCallback(() => value, [value]);
 
   const speech = useSpeechToText({
     getBaseText,
     onTranscript: onChange,
     onError: handleSpeechError,
+    onNotice: handleSpeechNotice,
     enabled,
   });
 
