@@ -10,7 +10,7 @@ from collections.abc import AsyncIterator, Awaitable, Collection, Mapping, Seque
 from contextlib import AbstractAsyncContextManager, AbstractContextManager, asynccontextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING, Any, BinaryIO, Callable, Literal, TypedDict, TypeVar
+from typing import TYPE_CHECKING, Any, BinaryIO, Callable, Literal, TypedDict
 
 import httpx
 import structlog
@@ -27,7 +27,6 @@ from skyvern.errors.errors import UserDefinedError
 from skyvern.exceptions import (
     AzureConfigurationError,
     DisabledBlockExecutionError,
-    ScheduledDesktopTargetUnavailable,
     SkyvernHTTPException,
     StepUnableToExecuteError,
     TaskAlreadyTimeout,
@@ -193,7 +192,6 @@ if TYPE_CHECKING:
     from skyvern.webeye.computer_surface import ComputerSurface
 
 LOG = structlog.get_logger()
-_T = TypeVar("_T")
 OUTBOUND_RESPONSE_LIMIT_BYTES = 25 * 1024 * 1024
 
 
@@ -2948,32 +2946,6 @@ class AgentFunction:
     ) -> WorkflowRunResponse:
         """Cloud authorizes the caller for the machine, binds a new run id to it, then calls `create` with that id."""
         raise SkyvernHTTPException("Desktop machines are not available on this server.", status_code=400)
-
-    async def authorize_desktop_targeted_schedule(
-        self, *, organization_id: str, desktop_machine_id: str, workflow: Workflow
-    ) -> None:
-        """Cloud checks the caller may schedule runs of `workflow` on the machine."""
-        raise SkyvernHTTPException("Desktop machines are not available on this server.", status_code=400)
-
-    async def create_scheduled_run_on_desktop_machine(
-        self,
-        *,
-        organization_id: str,
-        desktop_machine_id: str,
-        workflow_schedule_id: str,
-        workflow_run_id: str,
-        create: Callable[[], Awaitable[_T]],
-    ) -> _T:
-        """Cloud binds the fire's run id to the machine, then calls `create`; it never falls back to a hosted run."""
-        raise ScheduledDesktopTargetUnavailable(workflow_schedule_id)
-
-    async def was_scheduled_run_refused(self, *, organization_id: str, workflow_run_id: str) -> bool:
-        """Cloud reports whether the run carries the terminal marker of a refused desktop fire."""
-        return False
-
-    async def mark_scheduled_run_refused(self, *, organization_id: str, workflow_run_id: str) -> None:
-        """Cloud records that a scheduled fire was refused its machine, so the run can never be retried or dispatched."""
-        return None
 
     async def should_defer_workflow_browser_creation(self, workflow_run: WorkflowRun) -> bool:
         return False

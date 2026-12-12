@@ -885,7 +885,6 @@ class WorkflowScheduleModel(Base):
     description = Column(String, nullable=True)
     created_by = Column(String, nullable=True)
     requested_by = Column(String, nullable=True)
-    desktop_machine_id = Column(String, nullable=True)
 
     created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
     modified_at = Column(

@@ -3,7 +3,6 @@ from enum import StrEnum
 from typing import Any, Self
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
-from pydantic.json_schema import SkipJsonSchema
 
 from skyvern.forge.sdk.workflow.schedules import (
     LATEST_FIRST_FIRE_AT,
@@ -56,9 +55,6 @@ class WorkflowSchedule(BaseModel):
     created_at: datetime
     modified_at: datetime
     deleted_at: datetime | None = None
-    # Dark until release, like WorkflowRunRequest.desktop_machine_id. exclude=True drops it from model_dump, so a
-    # serialized schedule loses its machine: re-read the row before firing.
-    desktop_machine_id: SkipJsonSchema[str | None] = Field(default=None, exclude=True)
 
     _instants_as_utc = field_validator("first_fire_at", "run_at")(_anchor_as_utc)
 
@@ -168,8 +164,6 @@ class WorkflowScheduleUpsertRequest(BaseModel):
     parameters: dict[str, Any] | None = None
     name: str | None = None
     description: str | None = None
-    # Dark until release. On update an omitted field keeps the schedule's machine and an explicit null clears it.
-    desktop_machine_id: SkipJsonSchema[str | None] = Field(default=None, min_length=1, max_length=255, exclude=True)
 
     @field_validator("first_fire_at", "run_at")
     @classmethod
