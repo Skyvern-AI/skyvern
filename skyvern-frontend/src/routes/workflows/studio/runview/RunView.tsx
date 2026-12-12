@@ -903,7 +903,10 @@ export function RunView({
     ? codeFailure.title
     : failureReason.headline;
   const failureDetail = failureReason.detail;
-  const failureTips = matchFailureTips(workflowRun.failure_reason ?? null);
+  const failureTips = [
+    ...(codeFailure ? [codeFailure.guidance] : []),
+    ...matchFailureTips(workflowRun.failure_reason ?? null),
+  ];
   // Editing code cannot reach a sandbox that was never available, so a fault the
   // block did not cause offers a retry alone rather than an Ember session that
   // would rewrite working code.

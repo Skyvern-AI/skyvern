@@ -56,6 +56,18 @@ describe("failingBlock", () => {
     ).toBe("search");
   });
 
+  test("a failed code block is the target even when its AI fallback also failed", () => {
+    const code = blockItem("export", Status.Failed, false, [
+      blockItem("fallback", Status.Failed),
+    ]);
+
+    expect(
+      failingBlock([
+        { ...code, block: { ...code.block, block_type: "code" } },
+      ] as Array<WorkflowRunTimelineItem>)?.label,
+    ).toBe("export");
+  });
+
   test("prefers a pre-finally failure but keeps a finally-only target", () => {
     expect(
       failingBlock(
