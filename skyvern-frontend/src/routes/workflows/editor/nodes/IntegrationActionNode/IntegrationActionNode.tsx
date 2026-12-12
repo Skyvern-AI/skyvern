@@ -463,7 +463,13 @@ type RichActionFieldsProps = {
   action: IntegrationActionSpec;
   blockId: string;
   data: IntegrationActionNodeData;
-  update: (updates: Partial<IntegrationActionNodeData>) => unknown;
+  update: (
+    updates:
+      | Partial<IntegrationActionNodeData>
+      | ((
+          current: IntegrationActionNodeData,
+        ) => Partial<IntegrationActionNodeData>),
+  ) => unknown;
 };
 
 const SHEETS_READ_FIELDS: Record<string, string> = {
@@ -499,9 +505,13 @@ function GoogleSheetsReadActionFields({
       showAccount={false}
       showParameters={false}
       update={(changes) =>
-        update({
-          inputs: updateActionInputs(data.inputs, changes, SHEETS_READ_FIELDS),
-        })
+        update((current) => ({
+          inputs: updateActionInputs(
+            current.inputs,
+            changes,
+            SHEETS_READ_FIELDS,
+          ),
+        }))
       }
     />
   );
@@ -543,18 +553,26 @@ function GoogleSheetsWriteActionFields({
       showAccount={false}
       showParameters={false}
       update={(changes) =>
-        update({
+        update((current) => ({
           inputs: updateActionInputs(
-            data.inputs,
+            current.inputs,
             changes,
             SHEETS_WRITE_FIELDS,
             { columnMapping: columnMappingOutput },
           ),
-        })
+        }))
       }
     />
   );
 }
+
+const GMAIL_INBOX_FILTER_INPUTS = {
+  unreadOnly: "unread_only",
+  skipLabel: "skip_label",
+  receivedSinceRunStart: "received_since_run_start",
+  receivedAfter: "received_after",
+  maxWaitSeconds: "max_wait_seconds",
+};
 
 const GMAIL_INBOX_FIELDS: Record<string, string> = {
   folder: "folder",
@@ -567,6 +585,18 @@ const GMAIL_INBOX_FIELDS: Record<string, string> = {
   downloadAttachments: "download_attachments",
   messageId: "message_id",
   triggerEmail: "trigger_email",
+  ...GMAIL_INBOX_FILTER_INPUTS,
+};
+
+// Defaults are left out of the inputs, so a step that sets none of them saves as before.
+const GMAIL_INBOX_SERIALIZERS = {
+  unreadOnly: (value: unknown) => (value === true ? true : undefined),
+  skipLabel: (value: unknown) => stringInput(value) || undefined,
+  receivedSinceRunStart: (value: unknown) =>
+    value === true ? true : undefined,
+  receivedAfter: (value: unknown) => stringInput(value) || undefined,
+  maxWaitSeconds: (value: unknown) =>
+    typeof value === "number" ? value : undefined,
 };
 
 function organizeAction(
@@ -616,12 +646,26 @@ function GmailInboxActionFields({
         triggerEmail: data.inputs.trigger_email === true,
         organizeAction: organizeAction(action.id),
         organizeLabel: stringInput(data.inputs.organize_label),
+        unreadOnly: data.inputs.unread_only === true,
+        skipLabel: stringInput(data.inputs.skip_label),
+        receivedSinceRunStart: data.inputs.received_since_run_start === true,
+        receivedAfter: stringInput(data.inputs.received_after),
+        maxWaitSeconds:
+          typeof data.inputs.max_wait_seconds === "number"
+            ? data.inputs.max_wait_seconds
+            : null,
         parameterKeys: data.parameterKeys,
       };
   const updateFields = (changes: Partial<EmailInboxNodeData>) =>
-    update({
-      inputs: updateActionInputs(data.inputs, changes, GMAIL_INBOX_FIELDS),
-    });
+    update((current) => ({
+      inputs: updateActionInputs(
+        current.inputs,
+        changes,
+        GMAIL_INBOX_FIELDS,
+        // A stored email step rebuilds its fields over the values it loaded with, so a cleared default must be written.
+        current.storedAsEmailBlock ? {} : GMAIL_INBOX_SERIALIZERS,
+      ),
+    }));
   const updatesEnabled =
     useFeatureFlag(WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG) === true;
   const labelField = editableInputs(action.inputs).find(
@@ -682,12 +726,14 @@ function GmailInboxActionFields({
                 value={data.inputs.organize_label}
                 disabled={!data.editable}
                 required
-                onChange={(value) => {
-                  const inputs = { ...data.inputs };
-                  if (value === undefined) delete inputs.organize_label;
-                  else inputs.organize_label = value;
-                  update({ inputs });
-                }}
+                onChange={(value) =>
+                  update((current) => {
+                    const inputs = { ...current.inputs };
+                    if (value === undefined) delete inputs.organize_label;
+                    else inputs.organize_label = value;
+                    return { inputs };
+                  })
+                }
               />
             </div>
           ) : null}
@@ -748,24 +794,26 @@ function GmailSendActionFields({
       showTransport={false}
       showReply={data.integrationId === "gmail"}
       sections={Boolean(data.storedAsEmailBlock)}
-      update={(changes) => {
-        const inputs = updateActionInputs(
-          data.inputs,
-          changes,
-          GMAIL_SEND_FIELDS,
-          LIST_SERIALIZERS,
-        );
-        if (updatesEnabled && inputs.recipients === undefined) {
-          inputs.recipients = [];
-        }
-        if (
-          stringInput(inputs.reply_to_message_id).trim() &&
-          inputs.subject === undefined
-        ) {
-          inputs.subject = "";
-        }
-        update({ inputs });
-      }}
+      update={(changes) =>
+        update((current) => {
+          const inputs = updateActionInputs(
+            current.inputs,
+            changes,
+            GMAIL_SEND_FIELDS,
+            LIST_SERIALIZERS,
+          );
+          if (updatesEnabled && inputs.recipients === undefined) {
+            inputs.recipients = [];
+          }
+          if (
+            stringInput(inputs.reply_to_message_id).trim() &&
+            inputs.subject === undefined
+          ) {
+            inputs.subject = "";
+          }
+          return { inputs };
+        })
+      }
     />
   );
 }
@@ -971,10 +1019,15 @@ function IntegrationActionEditor({ blockId }: { blockId: string }) {
                   ) {
                     inputs.reply_to_message_id = "";
                   }
-                  // Reading by ID and the triggering email need Skyvern's own Google sign-in.
+                  // Reading by ID, the triggering email and the inbox filters need Skyvern's own Google sign-in.
                   if (knownAccountBackends().get(connectionId) === "nango") {
                     delete inputs.message_id;
                     delete inputs.trigger_email;
+                    for (const input of Object.values(
+                      GMAIL_INBOX_FILTER_INPUTS,
+                    )) {
+                      delete inputs[input];
+                    }
                   }
                   update({ connectionId, inputs });
                 }}
@@ -1146,12 +1199,14 @@ function IntegrationActionEditor({ blockId }: { blockId: string }) {
                 disabled={!data.editable}
                 connectionId={data.connectionId}
                 required={required.has(key)}
-                onChange={(value) => {
-                  const inputs = { ...data.inputs };
-                  if (value === undefined) delete inputs[key];
-                  else inputs[key] = value;
-                  update({ inputs });
-                }}
+                onChange={(value) =>
+                  update((current) => {
+                    const inputs = { ...current.inputs };
+                    if (value === undefined) delete inputs[key];
+                    else inputs[key] = value;
+                    return { inputs };
+                  })
+                }
               />
             </RequiredWhenEmpty>
           </div>

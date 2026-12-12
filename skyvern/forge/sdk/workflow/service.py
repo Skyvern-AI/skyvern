@@ -22,7 +22,7 @@ from hashlib import sha256
 from http import HTTPStatus
 from itertools import chain
 from types import MappingProxyType
-from typing import Any, Literal, NamedTuple, TypeVar, cast, overload
+from typing import Any, Literal, NamedTuple, NoReturn, TypeVar, cast, overload
 from urllib.parse import SplitResult, parse_qsl, unquote, urlsplit
 
 import structlog
@@ -32,7 +32,7 @@ from botocore.session import get_session as get_botocore_session
 from fastapi import HTTPException
 from jinja2 import TemplateSyntaxError
 from jinja2 import meta as jinja2_meta
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -208,7 +208,7 @@ from skyvern.forge.sdk.experimentation.workflow_block_engine import (
     unset_engine_routes_as_v1,
 )
 from skyvern.forge.sdk.forge_log import exception_log_fields
-from skyvern.forge.sdk.integrations.catalog import lookup_action
+from skyvern.forge.sdk.integrations.catalog import all_integration_entries, entry_action, lookup_action
 from skyvern.forge.sdk.models import Step, StepStatus
 from skyvern.forge.sdk.schemas.browser_profiles import BrowserProfile
 from skyvern.forge.sdk.schemas.credentials import Credential, credential_auto_profile_disabled
@@ -340,7 +340,12 @@ from skyvern.forge.sdk.workflow.models.block import (
     takes_default_engine,
     v3_ab_ineligibility_reason,
 )
-from skyvern.forge.sdk.workflow.models.integration_action_block import IntegrationActionBlock, runnable_blocks
+from skyvern.forge.sdk.workflow.models.integration_action_block import (
+    IntegrationActionBlock,
+    IntegrationActionError,
+    runnable_blocks,
+    validate_action_inputs,
+)
 from skyvern.forge.sdk.workflow.models.parameter import (
     AWSSecretParameter,
     AzureVaultCredentialParameter,
@@ -464,6 +469,7 @@ from skyvern.schemas.browser_session_close import BrowserSessionCloseReason
 from skyvern.schemas.browser_session_kind import BrowserSessionKind
 from skyvern.schemas.browser_session_timeouts import REUSE_MIN_REMAINING_LIFETIME_SECONDS, lived_full_lifetime
 from skyvern.schemas.browser_settings import BrowserSettings, requested_timezone_id
+from skyvern.schemas.emails import INBOX_FILTERS_NEED_NATIVE_REASON, sets_inbox_filter
 from skyvern.schemas.proxy_pinning import (
     derive_proxy_session_id,
     redact_proxy_session_id,
@@ -495,6 +501,7 @@ from skyvern.schemas.workflows import (
     BlockType,
     CodeBlockFailureKind,
     CredentialParameterYAML,
+    EmailInboxBlockYAML,
     WorkflowCreateYAMLRequest,
     WorkflowDefinitionYAML,
     WorkflowParameterYAML,
@@ -2210,7 +2217,7 @@ def _reject_mcp_truncation_markers(workflow_definition: WorkflowDefinition) -> N
         )
 
 
-def _validate_integration_action_secret_inputs(workflow_definition: WorkflowDefinition) -> None:
+def _validate_integration_action_inputs(workflow_definition: WorkflowDefinition) -> None:
     # Secrets are encrypted only in their own block fields, so one passed as an action input would be stored in clear.
     secret_fields = SENSITIVE_DESTINATION_FIELDS | SENSITIVE_SEND_EMAIL_FIELDS
     for block in get_all_blocks(workflow_definition.blocks):
@@ -2220,6 +2227,39 @@ def _validate_integration_action_secret_inputs(workflow_definition: WorkflowDefi
                 status_code=HTTPStatus.BAD_REQUEST,
                 error_code="integration_action_secret_input",
             )
+        if isinstance(block, IntegrationActionBlock) and sets_inbox_filter(block.inputs):
+            _validate_inbox_filter_inputs(block)
+
+
+def _validate_inbox_filter_inputs(block: IntegrationActionBlock) -> None:
+    """Older inbox actions are checked only at run time; one that sets a new inbox filter is checked at save."""
+    found = entry_action(all_integration_entries(), block.integration_id, block.action_id)
+    if found is None or found[1].runs_via != f"block:{BlockType.EMAIL_INBOX.value}":
+        return
+    action = found[1]
+
+    def refuse(reason: str) -> NoReturn:
+        raise SkyvernHTTPException(
+            f"{block.label}: {reason}", status_code=HTTPStatus.BAD_REQUEST, error_code="invalid_inbox_filter"
+        )
+
+    if block.inputs.get("credential_source") == "nango":
+        refuse(INBOX_FILTERS_NEED_NATIVE_REASON)
+    pinned = {name: schema["const"] for name, schema in action.inputs["properties"].items() if "const" in schema}
+    # The block's own check first: its messages name the fix, where the action schema's name only the rule.
+    try:
+        EmailInboxBlockYAML.model_validate(
+            {**pinned, **block.inputs, "block_type": BlockType.EMAIL_INBOX, "label": block.label}
+        )
+    except ValidationError as e:
+        # Field names and the rule only: pydantic's error input repeats the values, which may be sensitive.
+        error = e.errors()[0]
+        field = ".".join(str(part) for part in error["loc"])
+        refuse(f"{field + ': ' if field else ''}{error['msg'].removeprefix('Value error, ')}")
+    try:
+        validate_action_inputs(action, block.inputs)
+    except IntegrationActionError as e:
+        refuse(str(e))
 
 
 async def _validate_agent_step_workflow_save(
@@ -13878,7 +13918,7 @@ class WorkflowService:
             await self._validate_bitwarden_ownership_on_save(organization_id, workflow_definition.parameters)
             self._validate_code_block_templates(workflow_definition)
             self._validate_block_engines(workflow_definition)
-            _validate_integration_action_secret_inputs(workflow_definition)
+            _validate_integration_action_inputs(workflow_definition)
             if encrypt_secrets:
                 await encrypt_workflow_definition_secrets(workflow_definition, organization_id)
             created_workflow = await app.DATABASE.workflows.create_workflow(
@@ -14620,7 +14660,7 @@ class WorkflowService:
                 workflow_definition,
                 lambda: self._replaced_definition(workflow_id, organization_id, prior_definition),
             )
-            _validate_integration_action_secret_inputs(workflow_definition)
+            _validate_integration_action_inputs(workflow_definition)
             if validate_code_block_templates:
                 self._validate_code_block_templates(workflow_definition)
             if validate_block_image_files and block_image_ids(workflow_definition.blocks):
@@ -20887,7 +20927,7 @@ class WorkflowService:
             return previous.workflow_definition if previous is not None else None
 
         await _validate_agent_step_workflow_save(organization_id, workflow_definition, previous_definition)
-        _validate_integration_action_secret_inputs(workflow_definition)
+        _validate_integration_action_inputs(workflow_definition)
         self.validate_workflow_block_graph(workflow_definition)
         self._validate_payload_templates(workflow_definition)
         self._validate_new_code_block_safety(workflow_definition, None)

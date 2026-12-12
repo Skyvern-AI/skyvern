@@ -23,7 +23,7 @@ from skyvern.forge.sdk.services.request_principal import (
     is_interactive_human,
 )
 from skyvern.forge.sdk.settings_manager import SettingsManager
-from skyvern.schemas.emails import ORGANIZE_ACTIONS_WITH_LABEL, EmailOrganizeAction
+from skyvern.schemas.emails import INBOX_FILTER_FIELDS, ORGANIZE_ACTIONS_WITH_LABEL, EmailOrganizeAction
 from skyvern.schemas.workflows import (
     BlockType,
     BlockYAML,
@@ -242,6 +242,7 @@ _EMAIL_INBOX_FIELDS = (
     "max_results",
     "include_body",
     "download_attachments",
+    *INBOX_FILTER_FIELDS,
 )
 
 
@@ -267,7 +268,7 @@ def _outlook_send_inputs() -> dict[str, Any]:
     return inputs
 
 
-_ORGANIZE_FIELDS = ("folder", "prompt", "sender", "subject", "newer_than_days", "max_results")
+_ORGANIZE_FIELDS = ("folder", "prompt", "sender", "subject", "newer_than_days", "max_results", *INBOX_FILTER_FIELDS)
 
 
 def _organize_action(action_id: str, action: EmailOrganizeAction, name: str, description: str) -> IntegrationAction:

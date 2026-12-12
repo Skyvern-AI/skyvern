@@ -1,3 +1,6 @@
+from collections.abc import Collection
+from datetime import datetime
+
 import httpx
 import structlog
 from pydantic import BaseModel, ValidationError
@@ -29,6 +32,10 @@ async def list_folder_messages(
     max_results: int,
     include_body: bool,
     include_attachments: bool = False,
+    unread_only: bool = False,
+    skip_label: str | None = None,
+    received_after: datetime | None = None,
+    exclude_ids: Collection[str] = (),
     client: httpx.AsyncClient | None = None,
 ) -> list[EmailMessage]:
     if email_client == "gmail":
@@ -38,9 +45,13 @@ async def list_folder_messages(
             sender=sender,
             subject=subject,
             newer_than_days=newer_than_days,
+            unread_only=unread_only,
+            skip_label=skip_label,
+            received_after=received_after,
             max_results=max_results,
             include_body=include_body,
             include_attachments=include_attachments,
+            exclude_ids=exclude_ids,
             client=client,
         )
     if email_client == "outlook":
@@ -50,9 +61,13 @@ async def list_folder_messages(
             sender=sender,
             subject=subject,
             newer_than_days=newer_than_days,
+            unread_only=unread_only,
+            skip_label=skip_label,
+            received_after=received_after,
             max_results=max_results,
             include_body=include_body,
             include_attachments=include_attachments,
+            exclude_ids=exclude_ids,
             client=client,
         )
     raise ValueError(f"Unsupported email_client: {email_client}")

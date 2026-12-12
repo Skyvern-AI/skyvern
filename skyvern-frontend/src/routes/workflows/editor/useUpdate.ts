@@ -33,17 +33,25 @@ export function useUpdate<T extends Record<string, unknown>>({
   const readOnlyScope = useWorkflowScopeReadOnly();
 
   const update = useCallback(
-    (updates: Partial<T>, options?: { source: "workflow" }) => {
+    (
+      updates: Partial<T> | ((current: T) => Partial<T>),
+      options?: { source: "workflow" },
+    ) => {
       if (!editable || readOnlyScope || refuseMutationDuringYamlCommit())
         return false;
       if (options?.source !== "workflow")
         useWorkflowTitleStore.getState().recordEmberGraphEdit();
       // Only a pick in the engine dropdown marks skyvern-1.0 as a pin; a load carries the stored marker.
+      const withPin = (changes: Partial<T>) =>
+        "engine" in changes
+          ? { ...changes, enginePinned: changes.engine === RunEngine.SkyvernV1 }
+          : changes;
+      // A function sees the node's latest queued data, so two updates in one tick both land.
       updateNodeData(
         id,
-        "engine" in updates
-          ? { ...updates, enginePinned: updates.engine === RunEngine.SkyvernV1 }
-          : updates,
+        typeof updates === "function"
+          ? (node) => withPin(updates(node.data as T))
+          : withPin(updates),
       );
       return true;
     },

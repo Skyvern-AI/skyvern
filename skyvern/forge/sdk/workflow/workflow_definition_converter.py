@@ -1122,6 +1122,11 @@ def block_yaml_to_block(
             download_attachments=block_yaml.download_attachments,
             organize_action=block_yaml.organize_action,
             organize_label=block_yaml.organize_label,
+            unread_only=block_yaml.unread_only,
+            skip_label=block_yaml.skip_label,
+            received_since_run_start=block_yaml.received_since_run_start,
+            received_after=block_yaml.received_after,
+            max_wait_seconds=block_yaml.max_wait_seconds,
             parameters=email_inbox_parameters,
         )
     elif block_yaml.block_type == BlockType.GOOGLE_SHEETS_WRITE:

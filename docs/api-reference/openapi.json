@@ -15512,6 +15512,49 @@
             ],
             "title": "Organize Label"
           },
+          "unread_only": {
+            "type": "boolean",
+            "title": "Unread Only",
+            "default": false
+          },
+          "skip_label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Skip Label"
+          },
+          "received_since_run_start": {
+            "type": "boolean",
+            "title": "Received Since Run Start",
+            "default": false
+          },
+          "received_after": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Received After"
+          },
+          "max_wait_seconds": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Wait Seconds"
+          },
           "parameters": {
             "items": {
               "oneOf": [
@@ -15790,6 +15833,55 @@
             ],
             "title": "Organize Label",
             "description": "Existing Gmail label name for organize_action label or move. Must be literal text."
+          },
+          "unread_only": {
+            "type": "boolean",
+            "title": "Unread Only",
+            "description": "Read only unread emails. On a schedule, a Gmail organize step that marks email read skips what the last run handled; only Gmail accounts allowed to organize email can do that, so other Gmail accounts, and Outlook, skip only mail a person or a mail rule read.",
+            "default": false
+          },
+          "skip_label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Skip Label",
+            "description": "Skip emails that carry this Gmail label (name or ID) or Outlook category, in any case. With a skip label, Gmail checks the newest 100 emails and Outlook the newest 10 times max_results (at most 250), so add a time bound for a folder with a backlog. On a schedule, a Gmail organize step that adds this label skips what the last run handled, where the account is allowed to organize email; elsewhere only mail a person or a mail rule labelled is skipped."
+          },
+          "received_since_run_start": {
+            "type": "boolean",
+            "title": "Received Since Run Start",
+            "description": "Read only emails received after this run started.",
+            "default": false
+          },
+          "received_after": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Received After",
+            "description": "Read only emails received at or after this time, in ISO 8601 such as 2026-12-07T09:00:00-08:00. A time with no offset is UTC. With received_since_run_start too, the later time wins."
+          },
+          "max_wait_seconds": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Wait Seconds",
+            "description": "Wait up to this many seconds for a matching email, checking every 15 seconds; the step fails if none arrives. Without it, finding no email is a success. A wait adds no time bound of its own, so pair it with received_since_run_start or received_after to skip older mail."
           },
           "parameter_keys": {
             "anyOf": [

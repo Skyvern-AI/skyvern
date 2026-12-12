@@ -102,8 +102,11 @@ vi.mock("@/hooks/useIntegrationCatalogQuery", () => ({
   useIntegrationAppNames: () => [],
 }));
 vi.mock("../../useUpdate", () => ({
-  useUpdate: () => (updates: object) => {
-    Object.assign(drive.node.data, updates);
+  useUpdate: () => (updates: object | ((current: object) => object)) => {
+    Object.assign(
+      drive.node.data,
+      typeof updates === "function" ? updates(drive.node.data) : updates,
+    );
     drive.refresh?.();
   },
 }));
