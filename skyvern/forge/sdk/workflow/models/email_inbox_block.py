@@ -1,5 +1,7 @@
 import asyncio
 import os
+import time
+from datetime import UTC
 from pathlib import Path
 from typing import Any, ClassVar, Literal
 from urllib.parse import quote
@@ -13,6 +15,7 @@ from skyvern.forge import app
 from skyvern.forge.sdk.api.files import get_path_for_workflow_download_directory, resolve_run_download_id
 from skyvern.forge.sdk.artifact.storage.base import get_download_retry_started_at, is_file_from_retry_attempt
 from skyvern.forge.sdk.core import skyvern_context
+from skyvern.forge.sdk.db.enums import WorkflowRunStatus
 from skyvern.forge.sdk.integrations.credential_resolution import CONNECT_ACCOUNT_DIRECTLY
 from skyvern.forge.sdk.schemas.files import FileInfo
 from skyvern.forge.sdk.services import google_oauth_service
@@ -31,12 +34,17 @@ from skyvern.schemas.emails import (
     CONNECTED_ACCOUNT_RESAVE_REASON,
     GMAIL_ORGANIZE_UNCERTAIN_ERROR_CODE,
     GMAIL_TRIGGER_EMAIL_UNAVAILABLE_ERROR_CODE,
+    INBOX_FILTER_FIELDS,
+    INBOX_FILTERS_NEED_NATIVE_REASON,
     ORGANIZE_MESSAGE_ID_REASON,
+    RECEIVED_AFTER_UNPARSEABLE_REASON,
     TRIGGER_EMAIL_NATIVE_ONLY_REASON,
     EmailOrganizeAction,
     GmailHopRefusal,
     is_connected_gmail_id,
     is_custody_gmail_organize_capability,
+    parse_received_after,
+    sets_inbox_filter,
 )
 from skyvern.schemas.workflows import BlockResult, BlockStatus, BlockType
 from skyvern.services import email
@@ -44,6 +52,9 @@ from skyvern.services.email.gmail import _message_from_gmail
 from skyvern.services.email.gmail_client import GMAIL_API_BASE, get_json
 
 LOG = structlog.get_logger()
+_WAIT_CHECK_INTERVAL_SECONDS = 15
+# ponytail: the organize route takes the latest 1000 judged ids; past that an older one can be listed and judged again.
+_MAX_EXCLUDED_MESSAGE_IDS = 1000
 
 _CONNECTED_ACCOUNT_RUN_NOT_SUPPORTED_REASON = (
     "This Gmail account cannot be read in a run started with an API key, or in a webhook, job recipe or directory "
@@ -98,10 +109,15 @@ class EmailInboxBlock(Block):
     # Applied to every matched email; never templated, so the run's capability can bind the exact change.
     organize_action: EmailOrganizeAction | None = None
     organize_label: str | None = None
+    unread_only: bool = False
+    skip_label: str | None = None
+    received_since_run_start: bool = False
+    received_after: str | None = None
+    max_wait_seconds: int | None = None
     parameters: list[PARAMETER_TYPE] = []
 
     TEMPLATABLE_FIELDS: ClassVar[frozenset[str]] = frozenset(
-        {"credential_id", "folder", "prompt", "sender", "subject", "message_id"}
+        {"credential_id", "folder", "prompt", "sender", "subject", "message_id", "skip_label", "received_after"}
     )
 
     def get_all_parameters(self, workflow_run_id: str) -> list[PARAMETER_TYPE]:
@@ -122,6 +138,14 @@ class EmailInboxBlock(Block):
             self.sender = self.render_templatable_field("sender", self.sender, workflow_run_context)
         if self.subject:
             self.subject = self.render_templatable_field("subject", self.subject, workflow_run_context)
+        # An organize step's listing is checked against the saved block, so its filters stay literal.
+        if self.organize_action is None:
+            if self.skip_label:
+                self.skip_label = self.render_templatable_field("skip_label", self.skip_label, workflow_run_context)
+            if self.received_after:
+                self.received_after = self.render_templatable_field(
+                    "received_after", self.received_after, workflow_run_context
+                )
 
     async def _failure(
         self,
@@ -455,6 +479,19 @@ class EmailInboxBlock(Block):
                 workflow_run_block_id=workflow_run_block_id,
                 organization_id=organization_id,
             )
+        if self.credential_source == "nango" and sets_inbox_filter(self.model_dump(include=set(INBOX_FILTER_FIELDS))):
+            return await self._failure(
+                failure_reason=INBOX_FILTERS_NEED_NATIVE_REASON,
+                workflow_run_block_id=workflow_run_block_id,
+                organization_id=organization_id,
+            )
+        received_after = parse_received_after(self.received_after) if self.received_after else None
+        if self.received_after and received_after is None:
+            return await self._failure(
+                failure_reason=RECEIVED_AFTER_UNPARSEABLE_REASON,
+                workflow_run_block_id=workflow_run_block_id,
+                organization_id=organization_id,
+            )
         if self.credential_source == "native" and not self.credential_id:
             return await self._failure(
                 failure_reason="credential_id is required",
@@ -478,7 +515,21 @@ class EmailInboxBlock(Block):
             and is_custody_gmail_organize_capability(workflow_run_context.get_gmail_hop_token(self.label))
         )
         folder_used = None if self.message_id else self.folder or ("INBOX" if self.email_client == "gmail" else "inbox")
-        try:
+        if self.received_since_run_start:
+            run = await app.DATABASE.workflow_runs.get_workflow_run(workflow_run_id, organization_id=effective_org_id)
+            if run is None:
+                return await self._failure(
+                    failure_reason="Could not read when this run started, so no email was read.",
+                    workflow_run_block_id=workflow_run_block_id,
+                    organization_id=organization_id,
+                )
+            run_start = run.started_at or run.created_at
+            run_start = run_start.replace(tzinfo=UTC) if run_start.tzinfo is None else run_start.astimezone(UTC)
+            received_after = max(filter(None, (received_after, run_start)))
+        criteria = self.prompt.strip() if self.prompt else ""
+
+        async def _check() -> list[email.EmailMessage] | BlockResult:
+            nonlocal access_token
             if self.credential_source == "nango" or native_organize:
                 hop_connection_id = self.credential_id if native_organize else self.connection_id
                 if (
@@ -590,6 +641,11 @@ class EmailInboxBlock(Block):
                     max_results=max(1, min(self.max_results, 100)),
                     include_body=self.include_body,
                     include_attachments=self.download_attachments,
+                    unread_only=self.unread_only,
+                    skip_label=self.skip_label,
+                    received_since_run_start=self.received_since_run_start,
+                    received_after=self.received_after,
+                    exclude_message_ids=list(seen)[-_MAX_EXCLUDED_MESSAGE_IDS:],
                     **({"native_organize": True} if native_organize else {}),
                     **({"custody_organize": True} if custody_organize else {}),
                 )
@@ -651,46 +707,78 @@ class EmailInboxBlock(Block):
                         sender=self.sender,
                         subject=self.subject,
                         newer_than_days=self.newer_than_days,
+                        unread_only=self.unread_only,
+                        skip_label=self.skip_label,
+                        received_after=received_after,
                         max_results=self.max_results,
                         include_body=self.include_body,
                         include_attachments=self.download_attachments,
+                        exclude_ids=seen,
                     )
-        except email.GmailAPIError as e:
-            return await self._api_failure(
-                provider="Gmail",
-                exc=e,
-                workflow_run_context=workflow_run_context,
-                workflow_run_id=workflow_run_id,
-                workflow_run_block_id=workflow_run_block_id,
-                organization_id=organization_id,
-            )
-        except email.OutlookAPIError as e:
-            return await self._api_failure(
-                provider="Outlook",
-                exc=e,
-                workflow_run_context=workflow_run_context,
-                workflow_run_id=workflow_run_id,
-                workflow_run_block_id=workflow_run_block_id,
-                organization_id=organization_id,
-            )
+            return candidates
 
-        # A Gmail message too large to read in full is left out, but named in the output so the skip is visible;
-        # the id stays out of logs.
-        candidate_count = len(candidates)
-        skipped = [c for c in candidates if c.attachment_list_error == "message_too_large"]
+        # Emails a check already judged are left out of later listings, so they cannot keep an older match out of
+        # the newest max_results. A dict keeps the order they were seen in.
+        seen: dict[str, None] = {}
+        skipped: dict[str, email.EmailMessage] = {}
+        deadline = time.monotonic() + self.max_wait_seconds if self.max_wait_seconds else None
+        while True:
+            try:
+                checked = await _check()
+            except email.GmailAPIError as e:
+                return await self._api_failure(
+                    provider="Gmail",
+                    exc=e,
+                    workflow_run_context=workflow_run_context,
+                    workflow_run_id=workflow_run_id,
+                    workflow_run_block_id=workflow_run_block_id,
+                    organization_id=organization_id,
+                )
+            except email.OutlookAPIError as e:
+                return await self._api_failure(
+                    provider="Outlook",
+                    exc=e,
+                    workflow_run_context=workflow_run_context,
+                    workflow_run_id=workflow_run_id,
+                    workflow_run_block_id=workflow_run_block_id,
+                    organization_id=organization_id,
+                )
+            if isinstance(checked, BlockResult):
+                return checked
+            # A Gmail message too large to read in full is left out, but named in the output so the skip is visible;
+            # the id stays out of logs.
+            candidate_count = len(checked)
+            skipped |= {c.id: c for c in checked if c.attachment_list_error == "message_too_large"}
+            candidates = [c for c in checked if c.attachment_list_error != "message_too_large" and c.id not in seen]
+            seen.update(dict.fromkeys(c.id for c in checked))
+            matched = (
+                await self._match_emails(candidates, criteria=criteria, organization_id=effective_org_id)
+                if criteria
+                else candidates
+            )
+            if matched or deadline is None:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return await self._failure(
+                    failure_reason=f"No matching email arrived within {self.max_wait_seconds} seconds.",
+                    workflow_run_block_id=workflow_run_block_id,
+                    organization_id=organization_id,
+                )
+            await asyncio.sleep(min(_WAIT_CHECK_INTERVAL_SECONDS, remaining))
+            run = await app.DATABASE.workflow_runs.get_workflow_run(workflow_run_id, organization_id=effective_org_id)
+            if run is None or run.status != WorkflowRunStatus.running:
+                return await self._failure(
+                    failure_reason="The run ended while waiting for email.",
+                    workflow_run_block_id=workflow_run_block_id,
+                    organization_id=organization_id,
+                )
         if skipped:
             LOG.warning(
                 "Skipped Gmail messages over the read size limit",
                 workflow_run_block_id=workflow_run_block_id,
                 skipped_count=len(skipped),
             )
-            candidates = [c for c in candidates if c.attachment_list_error != "message_too_large"]
-        criteria = self.prompt.strip() if self.prompt else ""
-        matched = (
-            await self._match_emails(candidates, criteria=criteria, organization_id=effective_org_id)
-            if criteria
-            else candidates
-        )
         emails = [message.model_dump(mode="json") for message in matched]
         downloaded_files: list[FileInfo] = []
         if self.download_attachments:
@@ -760,7 +848,7 @@ class EmailInboxBlock(Block):
             output_data["organize_action"] = self.organize_action.value
             output_data["organized_count"] = len(matched)
         if skipped:
-            output_data["skipped_messages"] = [{"id": c.id, "reason": "message_too_large"} for c in skipped]
+            output_data["skipped_messages"] = [{"id": c_id, "reason": "message_too_large"} for c_id in skipped]
         if self.download_attachments:
             output_data["downloaded_files"] = [file.model_dump() for file in downloaded_files]
             output_data["downloaded_file_urls"] = [file.url for file in downloaded_files]

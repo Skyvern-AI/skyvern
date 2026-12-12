@@ -926,16 +926,36 @@ def _message_from_graph(
     )
 
 
-def _filter_expression(sender: str | None, newer_than_days: int | None) -> str | None:
-    filters: list[str] = []
+def _filter_expression(
+    sender: str | None,
+    newer_than_days: int | None,
+    *,
+    unread_only: bool = False,
+    received_after: datetime | None = None,
+) -> str | None:
+    cutoff = received_after
     if newer_than_days is not None:
-        cutoff = datetime.now(UTC) - timedelta(days=max(0, newer_than_days))
-        filters.append(f"receivedDateTime ge {cutoff.isoformat().replace('+00:00', 'Z')}")
-    elif sender:
-        filters.append(f"receivedDateTime ge {_PERMISSIVE_RECEIVED_DATETIME_LOWER_BOUND}")
+        days_cutoff = datetime.now(UTC) - timedelta(days=max(0, newer_than_days))
+        cutoff = days_cutoff if cutoff is None else max(_as_utc(cutoff), days_cutoff)
+    filters: list[str] = []
     if sender:
         filters.append(f"from/emailAddress/address eq '{_escape_odata_string(sender)}'")
-    return " and ".join(filters) if filters else None
+    if unread_only:
+        filters.append("isRead eq false")
+    if not filters and cutoff is None:
+        return None
+    # Graph refuses $orderby receivedDateTime unless receivedDateTime leads $filter (InefficientFilter).
+    lower_bound = _graph_datetime_parameter(cutoff) if cutoff is not None else _PERMISSIVE_RECEIVED_DATETIME_LOWER_BOUND
+    return " and ".join([f"receivedDateTime ge {lower_bound}", *filters])
+
+
+def _has_category(message: dict[str, Any], category: str | None) -> bool:
+    if not category:
+        return False
+    raw_categories = message.get("categories")
+    categories = raw_categories if isinstance(raw_categories, list) else []
+    wanted = category.strip().casefold()
+    return any(isinstance(item, str) and item.casefold() == wanted for item in categories)
 
 
 def _subject_matches(message: dict[str, Any], subject_filter: str | None) -> bool:
@@ -953,12 +973,16 @@ async def list_folder_messages(
     sender: str | None = None,
     subject: str | None = None,
     newer_than_days: int | None = None,
+    unread_only: bool = False,
+    skip_label: str | None = None,
+    received_after: datetime | None = None,
     max_results: int = 25,
     include_body: bool = True,
     include_attachments: bool = False,
+    exclude_ids: Collection[str] = (),
     client: httpx.AsyncClient | None = None,
 ) -> list[EmailMessage]:
-    async def _list(client_: httpx.AsyncClient) -> list[EmailMessage]:
+    async def _list(client_: httpx.AsyncClient, widen: bool) -> list[EmailMessage]:
         folder_id = await _resolve_folder_id(client_, access_token, folder)
         select_fields = [
             "id",
@@ -972,16 +996,19 @@ async def list_folder_messages(
             "hasAttachments",
             "isRead",
             "webLink",
+            "categories",
         ]
         if include_body:
             select_fields.append("body")
         max_results_clamped = _clamp_max_results(max_results)
         params: dict[str, Any] = {
-            "$top": max_results_clamped,
+            "$top": min(100, max_results_clamped + len(exclude_ids)) if widen else max_results_clamped,
             "$orderby": "receivedDateTime desc",
             "$select": ",".join(select_fields),
         }
-        filter_expression = _filter_expression(sender, newer_than_days)
+        filter_expression = _filter_expression(
+            sender, newer_than_days, unread_only=unread_only, received_after=received_after
+        )
         if filter_expression:
             params["$filter"] = filter_expression
         subject_filter = subject.lower() if subject else None
@@ -1003,7 +1030,12 @@ async def list_folder_messages(
                     truncated = True
                     break
                 fetched_count += 1
-                if not isinstance(item, dict) or not _subject_matches(item, subject_filter):
+                if (
+                    not isinstance(item, dict)
+                    or item.get("id") in exclude_ids
+                    or not _subject_matches(item, subject_filter)
+                    or _has_category(item, skip_label)
+                ):
                     continue
                 message_id = item.get("id")
                 item_attachments: list[EmailAttachment] = []
@@ -1036,7 +1068,7 @@ async def list_folder_messages(
                     messages.append(message)
                 if len(messages) >= max_results_clamped:
                     break
-            if not subject_filter or len(messages) >= max_results_clamped or truncated:
+            if not (subject_filter or skip_label or exclude_ids) or len(messages) >= max_results_clamped or truncated:
                 break
             if page_count >= _MAX_SUBJECT_FILTER_PAGES:
                 truncated = True
@@ -1053,7 +1085,17 @@ async def list_folder_messages(
             )
         return messages
 
+    async def _read(client_: httpx.AsyncClient) -> list[EmailMessage]:
+        if exclude_ids:
+            try:
+                return await _list(client_, widen=True)
+            except OutlookAPIError as exc:
+                # A page widened by judged emails can pass the response cap when bodies are large.
+                if exc.code != "response_too_large":
+                    raise
+        return await _list(client_, widen=False)
+
     if client is None:
         async with httpx.AsyncClient(timeout=20.0) as owned_client:
-            return await _list(owned_client)
-    return await _list(client)
+            return await _read(owned_client)
+    return await _read(client)

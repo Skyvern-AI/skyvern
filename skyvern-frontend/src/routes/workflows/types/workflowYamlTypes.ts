@@ -626,6 +626,11 @@ export type EmailInboxBlockYAML = BlockYAMLBase & {
   trigger_email?: boolean;
   organize_action?: EmailOrganizeAction | null;
   organize_label?: string | null;
+  unread_only?: boolean;
+  skip_label?: string | null;
+  received_since_run_start?: boolean;
+  received_after?: string | null;
+  max_wait_seconds?: number | null;
   parameter_keys?: Array<string> | null;
 };
 

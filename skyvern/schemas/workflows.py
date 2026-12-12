@@ -59,12 +59,17 @@ from skyvern.schemas.browser_settings import BrowserSettings, require_known_time
 from skyvern.schemas.emails import (
     GMAIL_IMMUTABLE_LABELS,
     GMAIL_ORGANIZE_FORBIDDEN_TARGETS,
+    INBOX_FILTER_FIELDS,
+    INBOX_FILTERS_WITH_ONE_EMAIL_REASON,
     ORGANIZE_ACTIONS_WITH_LABEL,
     ORGANIZE_MESSAGE_ID_REASON,
+    RECEIVED_AFTER_UNPARSEABLE_REASON,
     TRIGGER_EMAIL_NATIVE_ONLY_REASON,
     EmailBodyFormat,
     EmailOrganizeAction,
     EmailTransport,
+    parse_received_after,
+    sets_inbox_filter,
 )
 from skyvern.schemas.runs import CUA_ENGINES, GeoTarget, ProxyLocation, RunEngine, normalize_browser_type
 from skyvern.utils.header_masking import mask_literal_header_values
@@ -2147,10 +2152,58 @@ class EmailInboxBlockYAML(BlockYAML):
         max_length=256,
         description="Existing Gmail label name for organize_action label or move. Must be literal text.",
     )
+    unread_only: bool = Field(
+        default=False,
+        description="Read only unread emails. On a schedule, a Gmail organize step that marks email read skips what "
+        "the last run handled; only Gmail accounts allowed to organize email can do that, so other Gmail accounts, "
+        "and Outlook, skip only mail a person or a mail rule read.",
+    )
+    skip_label: str | None = Field(
+        default=None,
+        description="Skip emails that carry this Gmail label (name or ID) or Outlook category, in any case. With a "
+        "skip label, Gmail checks the newest 100 emails and Outlook the newest 10 times max_results (at most 250), so "
+        "add a time bound for a folder with a backlog. On a schedule, a Gmail organize step that adds this label "
+        "skips what the last run handled, where the account is allowed to organize email; elsewhere only mail a "
+        "person or a mail rule labelled is skipped.",
+    )
+    received_since_run_start: bool = Field(
+        default=False, description="Read only emails received after this run started."
+    )
+    received_after: str | None = Field(
+        default=None,
+        description="Read only emails received at or after this time, in ISO 8601 such as 2026-12-07T09:00:00-08:00. "
+        "A time with no offset is UTC. With received_since_run_start too, the later time wins.",
+    )
+    max_wait_seconds: int | None = Field(
+        default=None,
+        ge=1,
+        description="Wait up to this many seconds for a matching email, checking every 15 seconds; the step fails if "
+        "none arrives. Without it, finding no email is a success. A wait adds no time bound of its own, so pair it "
+        "with received_since_run_start or received_after to skip older mail.",
+    )
     parameter_keys: list[str] | None = None
 
     @model_validator(mode="after")
     def _validate_organize(self) -> "EmailInboxBlockYAML":
+        if sets_inbox_filter(self.model_dump(include=set(INBOX_FILTER_FIELDS))) and (
+            self.message_id or self.trigger_email
+        ):
+            raise ValueError(INBOX_FILTERS_WITH_ONE_EMAIL_REASON)
+        if self.organize_action is not None and any(
+            marker in value
+            for value in (self.skip_label or "", self.received_after or "")
+            for marker in ("{{", "{%", "{#")
+        ):
+            raise ValueError("skip_label and received_after must be literal on organize steps; type the value itself")
+        if (
+            self.received_after
+            and not any(marker in self.received_after for marker in ("{{", "{%", "{#"))
+            and parse_received_after(self.received_after) is None
+        ):
+            raise ValueError(RECEIVED_AFTER_UNPARSEABLE_REASON)
+        # Checked here, not as the field's `le`: the published OpenAPI schema must not change with a deployment setting.
+        if self.max_wait_seconds is not None and self.max_wait_seconds > settings.WORKFLOW_WAIT_BLOCK_MAX_SEC:
+            raise ValueError(f"max_wait_seconds is at most {settings.WORKFLOW_WAIT_BLOCK_MAX_SEC}; lower the wait")
         if self.organize_action is None:
             if self.organize_label is not None:
                 raise ValueError("organize_label is only used with organize_action")

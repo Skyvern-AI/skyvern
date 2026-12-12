@@ -29,6 +29,7 @@ from skyvern.forge.sdk.workflow.models.agent_step_tools import (
     tool_options,
 )
 from skyvern.schemas.agent_step_tool_names import BROWSER_TOOL_NAMES, catalog_tool_name
+from skyvern.schemas.emails import INBOX_FILTER_FIELDS
 from skyvern.schemas.google_sheets import extract_spreadsheet_id
 from skyvern.schemas.workflows import AgentStepApprovedDestinations, BlockType
 from skyvern.utils.secret_redaction import SENSITIVE_HEADER_NAMES, SENSITIVE_QUERY_PARAM_NAMES
@@ -76,6 +77,7 @@ _INBOX = DataFlow(
         "max_results",
         "include_body",
         "download_attachments",
+        *INBOX_FILTER_FIELDS,
     ),
 )
 _FILE_URL = ("file_url",)

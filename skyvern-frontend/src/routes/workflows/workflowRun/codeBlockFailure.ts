@@ -101,7 +101,7 @@ const FAILURE_TEMPLATES: Record<string, CodeBlockFailureTemplate> = {
     kind: "limit",
     title: "The code block ran out of time",
     guidance:
-      "It hit the code block time limit. Retry if the site was slow; Fix with Ember can narrow what the block waits on or split the work across blocks.",
+      "It hit the code block time limit. Retry if the site was slow. If the block works through a list of items, Fix with Ember can process them in smaller batches or one at a time, or split the work across blocks, so each part finishes within the limit.",
     recovery: "either",
   },
   output_limit_exceeded: {
@@ -453,6 +453,83 @@ function templateFor(
     : { code: null, template: FAILURE_TEMPLATES.unspecified! };
 }
 
+// Playwright words an operation that ran out of time as "Timeout <ms>ms exceeded", on both engines, prefixed
+// "<Class>.<method>: " only for calls through its API wrapper (its own waiters and Skyvern's typing interception
+// raise it bare). The generic browser and time-limit templates misattribute it: the block still had time left.
+const PLAYWRIGHT_TIMEOUT =
+  /(?:\b[A-Z][A-Za-z]*\.([a-z_]+): )?Timeout (\d+)ms exceeded/;
+const PAGE_LOAD_METHODS = new Set(["goto", "reload", "go_back", "go_forward"]);
+const CLICK_METHODS = new Set([
+  "click",
+  "dblclick",
+  "tap",
+  "check",
+  "uncheck",
+  "set_checked",
+]);
+const INPUT_METHODS = new Set([
+  "fill",
+  "type",
+  "press",
+  "press_sequentially",
+  "select_option",
+  "set_input_files",
+  "clear",
+]);
+
+function formatTimeoutDuration(ms: number): string {
+  if (ms < 1000) {
+    return `${ms} ${ms === 1 ? "millisecond" : "milliseconds"}`;
+  }
+  const seconds = Math.round(ms / 100) / 10;
+  return `${seconds} ${seconds === 1 ? "second" : "seconds"}`;
+}
+
+function playwrightTimeoutTemplate(
+  text: string,
+): CodeBlockFailureTemplate | null {
+  const match = text.match(PLAYWRIGHT_TIMEOUT);
+  if (!match?.[2]) {
+    return null;
+  }
+  const method = match[1] ?? "";
+  const duration = formatTimeoutDuration(Number.parseInt(match[2], 10));
+  if (PAGE_LOAD_METHODS.has(method)) {
+    return {
+      kind: "browser",
+      title: `A page took more than ${duration} to load`,
+      guidance:
+        "The site was slow to finish loading, so the code stopped waiting for it. Retry if the site was having a slow moment. If it keeps happening, Fix with Ember can wait only for the element the next step needs instead of the whole page. If the block works through many pages in one go, Fix with Ember can also process them in smaller batches so each part finishes well within the code block time limit.",
+      recovery: "either",
+    };
+  }
+  if (CLICK_METHODS.has(method)) {
+    return {
+      kind: "browser",
+      title: `A click on the page did not go through within ${duration}`,
+      guidance:
+        "The element may not have appeared yet, or something else on the page, such as a pop-up or overlay, was covering it. Check this block's screenshot. Retry if the site was slow; if it keeps happening, Fix with Ember can wait for the element or close what is in the way.",
+      recovery: "either",
+    };
+  }
+  if (INPUT_METHODS.has(method)) {
+    return {
+      kind: "browser",
+      title: `Filling in a field on the page did not finish within ${duration}`,
+      guidance:
+        "The field may not have appeared yet, or it was covered or disabled. Check this block's screenshot. Retry if the site was slow; if it keeps happening, Fix with Ember can wait for the field or update the step if the page changed.",
+      recovery: "either",
+    };
+  }
+  return {
+    kind: "browser",
+    title: `A browser operation did not finish within ${duration}`,
+    guidance:
+      "The page did not reach the state the code was waiting for in time. Check this block's screenshot. Retry if the site was slow; if the page changed, Fix with Ember can update the step.",
+    recovery: "either",
+  };
+}
+
 /**
  * Classify a failed code block into the error state the UI presents: a plain
  * headline, one actionable next step, and which recovery affordances make sense.
@@ -479,8 +556,20 @@ export function describeCodeBlockFailure(
   if (!resolved) {
     return null;
   }
-  const { template, code } = resolved;
   const facts = codeFailureFacts(block.output);
+  const { code } = resolved;
+  // A runner-stamped `timeout` is the block's own time limit, so only a reason-only `timeout` (the
+  // inline engine's TimeoutError) may be an operation timeout. A declared error keeps its heading, and
+  // the AI fallback's own reason, appended after the code's, never describes the code block.
+  const operationTimeout =
+    resolved.template.kind !== "declared" &&
+    (code === "browser_operation_failed" ||
+      (code === "timeout" && !errorCodes.includes("timeout")))
+      ? playwrightTimeoutTemplate(
+          `${facts.message ?? ""}\n${reason.split("\nAI fallback:")[0]}`,
+        )
+      : null;
+  const template = operationTimeout ?? resolved.template;
   const line =
     facts.line ??
     lineFromReason(reason) ??

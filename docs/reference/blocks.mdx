@@ -817,8 +817,15 @@ Fields under **Optional Filters:**
 | **Max Results** | number | Maximum number of emails to return (default: 25, max: 100) |
 | **Include Body** | switch | Include email body text in the results (default: on). When off, **Match prompt** cannot see message bodies either. |
 | **Download Attachments** | switch | Download attachments from matched emails (default: off) |
+| **Unread only** | switch | Only include unread emails (default: off) |
+| **Skip emails with this label** | text | Skip emails that carry this Gmail label (name or ID) or Outlook category, in any case. With a skip label, Gmail checks only the newest 100 emails and Outlook the newest 10 times **Max Results** (at most 250), so add a time bound for a folder with a backlog. |
+| **Only emails received after this run started** | switch | Only include emails that arrived after the run started (default: off) |
+| **Received after** | text | Only include emails received at or after this time, in ISO 8601 such as `2026-12-07T09:00:00-08:00`. A time with no offset is UTC. The picker next to it fills in your browser's offset. With the run-start switch on too, the later time wins. |
+| **Wait up to (seconds)** | number | 1–1800. Check every 15 seconds until a matching email arrives, and fail with `No matching email arrived within N seconds.` if none does. A wait adds no time bound, so setting it with no bound turns on the run-start switch. Without a wait, finding no email is a success. |
 
-Folder, Match prompt, Sender and Subject support [parameter references](/cloud/studio#inputs).
+Folder, Match prompt, Sender, Subject, Skip emails with this label and Received after support [parameter references](/cloud/studio#inputs). **Unread only** through **Wait up to (seconds)** don't apply to a **Message ID** read or to the email that started the run, and need an account connected with **Connect**.
+
+On a schedule, a Gmail organize step can skip what the last run handled: set **Skip emails with this label** to the label it adds, or turn on **Unread only** with **Mark email read**. Until Google approves the organize permission, only some Gmail accounts have it; other Gmail accounts, and Outlook, skip only mail a person or a mail rule read, labelled or categorised.
 
 The output holds `email_client`, `folder`, `candidate_count`, `matched_count` and `emails`.
 
@@ -880,7 +887,7 @@ Every action needs an account connected with **Connect** on the Google Drive row
 |--------|--------------|
 | **Read inbox** | [Email Inbox](#email-inbox), plus **Message ID** below |
 | **Send email** | [Send Email](#send-email) with **Send from** set to `Gmail account`, plus the reply fields below |
-| **Label email**, **Archive email**, **Move email**, **Mark email read** | [Email Inbox](#email-inbox) fields **Folder**, **Match prompt**, **Sender**, **Subject**, **Newer Than Days** and **Max Results**, plus **Organize Label** below |
+| **Label email**, **Archive email**, **Move email**, **Mark email read** | [Email Inbox](#email-inbox) fields **Folder**, **Match prompt**, **Sender**, **Subject**, **Newer Than Days**, **Max Results**, **Unread only** through **Wait up to (seconds)**, plus **Organize Label** below |
 
 | Field | Type | Description |
 |-------|------|-------------|
@@ -889,7 +896,7 @@ Every action needs an account connected with **Connect** on the Google Drive row
 | **Message to reply to** | text | Shown when the block replies to a message other than the trigger's email, such as one set in YAML. The Gmail message ID to reply to. |
 | **Organize Label** | text | **Label email** and **Move email** only. The name of a Gmail label that already exists. |
 
-The organize actions need [email organization](/cloud/integrations#gmail) turned on for the account. They take literal text only: no parameter references in the account, **Folder**, **Sender**, **Subject** or **Organize Label**, and no **Message ID**. They can't use `SENT`, `DRAFT`, `SPAM` or `TRASH` as a target, and **Move email** can't use `SENT` or `DRAFT` as a source. A label that doesn't exist fails the block with `Gmail label not found: <label>. Nothing was changed.` Their output adds `organized_count` and `organize_action` to the Email Inbox output.
+The organize actions need [email organization](/cloud/integrations#gmail) turned on for the account. They take literal text only: no parameter references in the account, **Folder**, **Sender**, **Subject**, **Skip emails with this label**, **Received after** or **Organize Label**, and no **Message ID**. They can't use `SENT`, `DRAFT`, `SPAM` or `TRASH` as a target, and **Move email** can't use `SENT` or `DRAFT` as a source. A label that doesn't exist fails the block with `Gmail label not found: <label>. Nothing was changed.` Their output adds `organized_count` and `organize_action` to the Email Inbox output.
 
 ### Outlook
 

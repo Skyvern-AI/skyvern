@@ -26,6 +26,11 @@ export interface EmailInboxBlockYaml {
     include_body?: boolean;
     organize_action?: EmailOrganizeAction;
     organize_label?: string;
+    unread_only?: boolean;
+    skip_label?: string;
+    received_since_run_start?: boolean;
+    received_after?: string;
+    max_wait_seconds?: number;
     parameter_keys?: string[];
 }
 

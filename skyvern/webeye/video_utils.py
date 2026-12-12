@@ -184,7 +184,9 @@ async def _remux_webm(src_path: str) -> str | None:
     )
 
 
-async def remux_mp4_faststart(src_path: str) -> str | None:
+async def remux_mp4_faststart(
+    src_path: str, *, input_format: str | None = None, timeout_seconds: float | None = None
+) -> str | None:
     """Stream-copy an MP4 into a non-fragmented, faststart (front-``moov``) layout.
 
     Fragmented MP4s (``empty_moov`` + ``moof`` fragments, no ``sidx``) carry a
@@ -193,7 +195,8 @@ async def remux_mp4_faststart(src_path: str) -> str | None:
     remux rewrites one front ``moov`` with real sample tables and duration. The
     temp output is created beside the source so the caller can swap it in with an
     atomic ``os.replace`` on the same mount. Returns a temp path, or ``None`` if
-    ffmpeg is missing or the remux fails.
+    ffmpeg is missing or the remux fails. ``input_format`` pins the demuxer and
+    local-file-only protocols for a source whose bytes are not trusted.
     """
     if shutil.which(FFMPEG_BINARY) is None:
         LOG.warning("ffmpeg binary not found on PATH, skipping mp4 faststart remux", src=src_path)
@@ -202,8 +205,9 @@ async def remux_mp4_faststart(src_path: str) -> str | None:
         src_path,
         suffix=".mp4",
         output_args=["-c", "copy", "-movflags", "+faststart"],
-        timeout_seconds=FFMPEG_REMUX_TIMEOUT_SECONDS,
+        timeout_seconds=timeout_seconds or FFMPEG_REMUX_TIMEOUT_SECONDS,
         operation="ffmpeg mp4 faststart remux",
+        input_args=_local_input_args(input_format) if input_format is not None else None,
         output_dir=os.path.dirname(src_path) or None,
     )
 
