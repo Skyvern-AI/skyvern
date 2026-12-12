@@ -34,6 +34,7 @@ import { type AppNode } from "..";
 import { ParametersMultiSelect } from "../TaskNode/ParametersMultiSelect";
 import {
   emailInboxCredentialUpdate,
+  clearedInboxFilters,
   TRIGGER_EMAIL_ID,
   type EmailClient,
   type EmailInboxNode,
@@ -46,6 +47,29 @@ function parseNullablePositiveInteger(value: string): number | null {
   }
   const parsed = Number.parseInt(value, 10);
   return Number.isNaN(parsed) ? null : parsed;
+}
+
+const pad = (value: number) => String(value).padStart(2, "0");
+
+// The native picker works in local time; the saved value carries the browser's offset for that date.
+function pickerToIso(value: string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  const offset = -date.getTimezoneOffset();
+  const sign = offset >= 0 ? "+" : "-";
+  const minutes = Math.abs(offset);
+  return `${value.slice(0, 16)}:00${sign}${pad(Math.floor(minutes / 60))}:${pad(minutes % 60)}`;
+}
+
+function isoToPicker(value: string): string {
+  const text = value.trim();
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(text)) return "";
+  // The server reads a time with no offset as UTC; JavaScript would read it as local time.
+  const date = new Date(
+    /([zZ]|[+-]\d{2}:?\d{2})$/.test(text) ? text : `${text}Z`,
+  );
+  if (Number.isNaN(date.getTime())) return "";
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
 function parsePositiveInteger(value: string, fallback: number): number {
@@ -117,7 +141,12 @@ function EmailInboxDataFields({
                   ? { triggerEmail: checked }
                   : { messageId: checked ? TRIGGER_EMAIL_ID : "" }),
                 ...(checked
-                  ? { sender: "", subject: "", newerThanDays: null }
+                  ? {
+                      sender: "",
+                      subject: "",
+                      newerThanDays: null,
+                      ...clearedInboxFilters(data),
+                    }
                   : {}),
                 // The folder field hides, and a hidden template there would still fail the save.
                 ...(checked &&
@@ -145,7 +174,12 @@ function EmailInboxDataFields({
             name="messageId"
             nodeId={blockId}
             value={data.messageId}
-            onChange={(value) => update({ messageId: value })}
+            onChange={(value) =>
+              update({
+                messageId: value,
+                ...(value.trim() ? clearedInboxFilters(data) : {}),
+              })
+            }
             disabled={!data.editable}
             className="nopan text-xs"
           />
@@ -200,6 +234,9 @@ function EmailInboxFilterFields({
   showReadOptions = true,
 }: EmailInboxFieldsProps & { showReadOptions?: boolean }) {
   const searches = !usesTriggerEmail(data);
+  const filtersApply =
+    searches && !data.messageId.trim() && data.credentialSource !== "nango";
+  const category = data.emailClient === "outlook" ? "category" : "label";
   return (
     <div className="space-y-3">
       {searches ? (
@@ -254,6 +291,115 @@ function EmailInboxFilterFields({
                 })
               }
               placeholder="Any age"
+              className="nopan text-xs"
+            />
+          </div>
+        </>
+      ) : null}
+
+      {filtersApply ? (
+        <>
+          <div className="flex items-center justify-between">
+            <FieldLabel
+              field="unreadOnly"
+              label="Unread only"
+              fallback="Read only unread emails."
+            />
+            <Switch
+              aria-label="Unread only"
+              checked={data.unreadOnly}
+              onCheckedChange={(checked) => update({ unreadOnly: checked })}
+            />
+          </div>
+
+          <div className="space-y-2">
+            <FieldLabel
+              field="skipLabel"
+              label={`Skip emails with this ${category}`}
+              fallback={`Skip emails that carry this ${category}.`}
+            />
+            <WorkflowBlockInputTextarea
+              name="skipLabel"
+              nodeId={blockId}
+              onChange={(next) => update({ skipLabel: next })}
+              value={data.skipLabel}
+              placeholder={data.emailClient === "outlook" ? "Done" : "done"}
+              className="nopan text-xs"
+            />
+          </div>
+
+          <div className="flex items-center justify-between gap-2">
+            <FieldLabel
+              field="receivedSinceRunStart"
+              label="Only emails received after this run started"
+              fallback="Read only emails that arrived after this run started."
+            />
+            <Switch
+              aria-label="Only emails received after this run started"
+              checked={data.receivedSinceRunStart}
+              onCheckedChange={(checked) =>
+                update({ receivedSinceRunStart: checked })
+              }
+            />
+          </div>
+
+          <div className="space-y-2">
+            <FieldLabel
+              field="receivedAfter"
+              label="Received after"
+              fallback="Read only emails received at or after this time."
+            />
+            <WorkflowBlockInputTextarea
+              name="receivedAfter"
+              nodeId={blockId}
+              onChange={(next) => update({ receivedAfter: next })}
+              value={data.receivedAfter}
+              placeholder="2026-12-07T09:00:00-08:00"
+              className="nopan text-xs"
+            />
+            <Input
+              type="datetime-local"
+              aria-label="Pick received after"
+              value={isoToPicker(data.receivedAfter)}
+              onChange={(event) =>
+                update({
+                  receivedAfter: event.currentTarget.value
+                    ? pickerToIso(event.currentTarget.value)
+                    : "",
+                })
+              }
+              className="nopan text-xs [color-scheme:light] dark:[color-scheme:dark]"
+            />
+          </div>
+
+          <div className="space-y-2">
+            <FieldLabel
+              field="maxWaitSeconds"
+              label="Wait up to (seconds)"
+              fallback="Wait for a matching email, checking every 15 seconds."
+            />
+            <Input
+              type="number"
+              min={1}
+              max={1800}
+              value={data.maxWaitSeconds ?? ""}
+              onChange={(event) => {
+                const maxWaitSeconds = parseNullablePositiveInteger(
+                  event.currentTarget.value,
+                );
+                update({
+                  maxWaitSeconds,
+                  // A wait adds no time bound, so without one it would return mail that was already there. Only a
+                  // newly set wait turns run start on, so switching it off later sticks.
+                  ...(maxWaitSeconds != null &&
+                    data.maxWaitSeconds == null &&
+                    !data.receivedAfter.trim() &&
+                    !data.receivedSinceRunStart && {
+                      receivedSinceRunStart: true,
+                    }),
+                });
+              }}
+              placeholder="No wait"
               className="nopan text-xs"
             />
           </div>
@@ -428,6 +574,7 @@ function EmailInboxEditorBody({
                     connectionId: id,
                     credentialId: "",
                     ...leaveNativeGmail,
+                    ...clearedInboxFilters(data),
                   });
                 }
               }}

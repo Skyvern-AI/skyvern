@@ -27,6 +27,11 @@ export type EmailInboxNodeData = NodeBaseData & {
   triggerEmail: boolean;
   organizeAction: EmailOrganizeAction | null | undefined;
   organizeLabel: string | null | undefined;
+  unreadOnly: boolean;
+  skipLabel: string;
+  receivedSinceRunStart: boolean;
+  receivedAfter: string;
+  maxWaitSeconds: number | null;
   parameterKeys: Array<string>;
 };
 
@@ -54,8 +59,34 @@ export const emailInboxNodeDefaultData: EmailInboxNodeData = {
   triggerEmail: false,
   organizeAction: undefined,
   organizeLabel: undefined,
+  unreadOnly: false,
+  skipLabel: "",
+  receivedSinceRunStart: false,
+  receivedAfter: "",
+  maxWaitSeconds: null,
   parameterKeys: [],
 };
+
+// A message ID, the trigger email and a Connected Gmail account each read without these filters.
+export function clearedInboxFilters(
+  data: EmailInboxNodeData,
+): Partial<EmailInboxNodeData> {
+  const set =
+    data.unreadOnly ||
+    data.skipLabel !== "" ||
+    data.receivedSinceRunStart ||
+    data.receivedAfter !== "" ||
+    data.maxWaitSeconds != null;
+  return set
+    ? {
+        unreadOnly: false,
+        skipLabel: "",
+        receivedSinceRunStart: false,
+        receivedAfter: "",
+        maxWaitSeconds: null,
+      }
+    : {};
+}
 
 export function isEmailInboxNode(node: Node): node is EmailInboxNode {
   return node.type === "emailInbox";
@@ -79,6 +110,8 @@ export function emailInboxCredentialUpdate(
         data.sender,
         data.subject,
         data.messageId,
+        data.skipLabel,
+        data.receivedAfter,
       ].some((value) => containsJinjaReference(value, previousParameterKey))
     : false;
   const parameterKeys = previousParameterKeyIsUsedElsewhere
