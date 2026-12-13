@@ -8,6 +8,9 @@ export type JsonSchema = {
   description?: string;
   enum?: unknown[];
   format?: string;
+  // With format "connection_option": which choices to offer, and the input whose value they depend on.
+  "x-option-kind"?: string;
+  "x-option-parent"?: string;
   default?: unknown;
   examples?: unknown[];
   const?: unknown;

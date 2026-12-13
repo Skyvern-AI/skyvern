@@ -175,3 +175,47 @@ export function useCompleteOAuthConnection() {
     onSettled: () => invalidateConnectionQueries(queryClient),
   });
 }
+
+export type OAuthConnectionOption = { value: string; label: string };
+export type OAuthConnectionOptionList = {
+  options: OAuthConnectionOption[];
+  truncated: boolean;
+};
+
+// Choices for an action field marked format "connection_option", read with the chosen account.
+export function useOAuthConnectionOptions(
+  provider: string | undefined,
+  connectionId: string | undefined,
+  kind: string | undefined,
+  parent: string | undefined,
+  enabled: boolean,
+) {
+  const credentialGetter = useCredentialGetter();
+  return useQuery({
+    queryKey: [
+      ...OAUTH_CONNECTIONS_QUERY_KEY,
+      "options",
+      provider,
+      connectionId,
+      kind,
+      parent ?? "",
+    ],
+    enabled: enabled && Boolean(provider && connectionId && kind),
+    queryFn: async () => {
+      const client = await getClient(credentialGetter);
+      const params = parent ? `?parent=${encodeURIComponent(parent)}` : "";
+      const response = await client.get<OAuthConnectionOptionList>(
+        path(
+          provider!,
+          `/connections/${encodeURIComponent(connectionId!)}/options/${encodeURIComponent(kind!)}${params}`,
+        ),
+      );
+      return {
+        options: response.data.options,
+        truncated: Boolean(response.data.truncated),
+      };
+    },
+    staleTime: 60_000,
+    retry: false,
+  });
+}

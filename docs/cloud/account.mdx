@@ -27,7 +27,7 @@ Everything in Skyvern (agents, runs, credentials, API keys, credits) belongs to 
 | Organization | **General** | Organization ID and name, organization profile |
 | | **Members** | Invite teammates and manage their roles |
 | | **Billing** | Plan, credit usage, extra credits, payment method |
-| | **API keys** | Your organization's API key and **Rotate API Key** |
+| | **API keys** | Your organization's keys, **Create API key**, **Rotate** and **Revoke** |
 | | **Limits** | Step limits and artifact link expiry |
 | | **Models** | Custom LLMs and default models |
 | Account | **Profile** | Your name, email addresses and connected accounts |
@@ -47,7 +47,7 @@ Skyvern creates the key when your [trial](#your-14-day-trial) starts or when you
     Go to **Settings → API keys**. The sidebar shortcut **Integrations → API keys** opens the same page.
   </Step>
   <Step title="Reveal or copy the key">
-    The key is masked. Click the eye icon to reveal it, or the copy icon to copy it.
+    **Default key · signs webhooks** sits above the list, masked. Click the eye icon to reveal it, or the copy icon to copy it. If your browser blocks the copy, the icon turns into a cross and the tooltip reads **Couldn't copy. Reveal it and copy it by hand.**
   </Step>
 </Steps>
 
@@ -57,17 +57,32 @@ Skyvern creates the key when your [trial](#your-14-day-trial) starts or when you
 Anyone with the key has full access to your organization: they can start runs, read results and stored credentials, and edit agents. Keep it in a secrets manager or an environment variable. Never commit it or ship it to a browser or mobile app.
 </Warning>
 
-A key issued after 00:45 UTC on December 3, 2026 works for 730 days (two years). After that, requests sent with it get `403` with a `detail` that gives the expiry date and links to **Settings → API keys**. A key issued before then keeps the much longer lifetime it was issued with. [Rotate the key](#rotate-your-key) to get a new one, which starts its own two years.
+Below the default key, the page lists every key in your organization, with its **Name**, **Created**, **Expires** and **Last used**. A key that expires within 30 days, or that has already expired, carries a badge in **Expires**. If it is the default key or one made with **Create API key**, a banner at the top of the page says so too. A key in an older format carries a **Legacy format** badge; hover it to read what to do. The default key is the only row with **Rotate**; every other row has **Revoke**.
+
+The default key works for 730 days (two years) if it was issued after 00:45 UTC on December 3, 2026. A default key issued before then keeps the much longer lifetime it was issued with. A key you make with **Create API key** lasts until the expiry you pick, a year at most. Once a key expires, requests sent with it get `403` with a `detail` that gives the expiry date and links to **Settings → API keys**. [Rotate the default key](#rotate-your-key) to get a new one, which starts its own two years.
 
 ### Rotate your key
 
 Rotate the key if it may have leaked or someone who had it leaves.
 
-1. Click **Rotate API Key**.
+1. Click **Rotate** on the default key's row.
 2. Type `I want to rotate my key` and click **Rotate key**.
 3. Copy the new key and update every script, worker and integration that used the old one.
 
-The old key stops working immediately: requests sent with it get `403` with a `detail` saying the key was revoked. Skyvern emails you a confirmation. You can rotate once every 60 seconds.
+The old key stops working immediately: requests sent with it get `403` with a `detail` saying the key was revoked. Skyvern emails you a confirmation.
+
+### Create a key
+
+Give each integration its own key, so you can revoke one without breaking the others.
+
+1. Click **Create API key**.
+2. Type a **Name**, up to 120 characters. `Full org` is reserved for the default key.
+3. Pick **Expires after**: **30 days**, **90 days**, **6 months**, **1 year** or **Custom date**, which takes any date from tomorrow to a year from today. The default is **1 year**, and a year is the longest a created key can last.
+4. Click **Create key**, then copy the key. It is shown once.
+
+### Revoke a key
+
+Click **Revoke** on the key's row, then **Revoke key**. Requests that use it are rejected right away, and you can't undo it. The default key has no **Revoke**, because it signs webhooks; rotate it instead.
 
 ## API access
 
