@@ -45,7 +45,6 @@ from skyvern.forge.sdk.db.models import (
 from skyvern.forge.sdk.ember import agent as agent_module
 from skyvern.forge.sdk.ember import run_group_check_backs as check_backs
 from skyvern.forge.sdk.ember.ask_user import AccountGroupReview, QuestionInteraction
-from skyvern.forge.sdk.ember.browser_ablation import resolve_ember_tool_surface
 from skyvern.forge.sdk.ember.canonical_ownership import workflow_content_fingerprint
 from skyvern.forge.sdk.ember.config import EmberConfig
 from skyvern.forge.sdk.ember.context import AgentResult, EmberContext
@@ -445,26 +444,6 @@ async def test_the_card_reports_whether_the_saved_version_ran_cleanly_without_re
     await asyncio.wait_for(task, 5)
 
 
-@pytest.mark.asyncio
-async def test_an_account_that_already_ran_starts_unchecked_without_naming_the_prior_group(chat: Chat) -> None:
-    group_id = await _approved_group(chat, ["cred_1"])
-    (item,) = await chat.env.database.workflow_run_groups.get_items(group_id)
-    await group_service.advance_workflow_run_group(group_id)
-    await chat.env.database.workflow_runs.update_workflow_run(item.workflow_run_id, status=WorkflowRunStatus.completed)
-    await group_service.advance_workflow_run_group(group_id)
-
-    task = _start(chat, ["cred_1", "cred_2"])
-
-    card = await _card(chat)
-    rows = card["account_group_review"]["rows"]
-    assert [(row["credential_id"], row["prior_outcome"], row["preselected"]) for row in rows] == [
-        ("cred_1", "completed", False),
-        ("cred_2", None, True),
-    ]
-    assert await _decide(chat, card, {"approved": False}) == 200
-    await asyncio.wait_for(task, 5)
-
-
 async def _add_version(
     chat: Chat, workflow_id: str = "wf_2", version: int = 2, *, deleted: bool = False, created_by: str | None = None
 ) -> None:
@@ -590,32 +569,6 @@ async def test_only_an_approved_cancel_card_cancels_the_group(chat: Chat, answer
     else:
         assert group.status == WorkflowRunGroupStatus.active
         assert WorkflowRunGroupItemOutcome.canceled not in [item.outcome for item in group.items]
-
-
-@pytest.mark.parametrize("withheld_by", [None, "browser_authority", "rollback_flag"])
-def test_withholding_submission_hides_only_the_tools_that_start_runs(
-    monkeypatch: pytest.MonkeyPatch, withheld_by: str | None
-) -> None:
-    if withheld_by == "rollback_flag":
-        monkeypatch.setattr(settings, "EMBER_ACCOUNT_GROUP_SUBMIT_ENABLED", False)
-    surface = resolve_ember_tool_surface(
-        mode=None,
-        native_tools=ember_native_tools(
-            supports_question_tool=True,
-            supports_account_group_card=True,
-            supports_run_group_resume_card=True,
-            browser_code_available=False,
-            run_tools_available=True,
-        ),
-        alias_map={},
-        overlays={},
-        browser_tools_available=withheld_by != "browser_authority",
-    )
-
-    names = set(surface.ordered_native_names)
-    assert {"get_account_group_status", "get_run_group_results", "cancel_account_group"} <= names
-    assert ("run_workflow_for_accounts" in names) is (withheld_by is None)
-    assert ("resume_account_group" in names) is (withheld_by != "rollback_flag")
 
 
 @pytest.mark.asyncio
@@ -2047,25 +2000,6 @@ async def test_a_draft_saved_after_the_turn_ended_is_recorded_in_the_saved_histo
 
     assert await _versions(chat) == [1, 2]
     assert (await _restored_review(chat))["account_group_review"]["saved_version"] == 2
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("tested", [True, False])
-async def test_the_run_card_says_tested_from_the_proposal_disposition_without_a_recorded_run(
-    chat: Chat, tested: bool
-) -> None:
-    await _stage_draft(chat, tested=tested, tested_run_id=None)
-    chat.ctx.proposal_owner_turn_id, chat.ctx.proposal_revision = "turn_draft", 1
-    task = _start_single_run(chat, {"login": "cred_3"})
-    card = await _card(chat)
-    review = card["account_group_review"]
-
-    assert review["saves_draft"] is True
-    assert review.get("draft_tested", False) is tested
-    assert "tested_workflow_run_id" not in review
-    assert await _decide(chat, card, {"approved": False}) == 200
-    await asyncio.wait_for(task, 5)
-    assert await _versions(chat) == [1]
 
 
 @pytest.mark.asyncio

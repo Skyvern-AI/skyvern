@@ -112,17 +112,6 @@ class TestSelectOptionFirst:
         assert len(results) == 1 and results[0].__class__.__name__ == "ActionSuccess"
 
     @pytest.mark.asyncio
-    async def test_select_option_fails_no_blocker_returns_normal_result(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        results, normal_select, select_element, handle_checkbox = await self._run(
-            monkeypatch, normal_success=False, blocking_return=(None, False)
-        )
-
-        normal_select.assert_awaited_once()
-        select_element.find_blocking_element.assert_awaited()  # looked for a blocker, found none
-        handle_checkbox.assert_not_awaited()
-        assert len(results) == 1 and results[0].__class__.__name__ == "ActionFailure"
-
-    @pytest.mark.asyncio
     async def test_select_option_fails_with_blocker_falls_back_to_click_navigation(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

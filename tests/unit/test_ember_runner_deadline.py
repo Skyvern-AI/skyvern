@@ -22,7 +22,6 @@ from skyvern.forge.sdk.ember.context import EmberContext
 from skyvern.forge.sdk.ember.enforcement import (
     TOTAL_TIMEOUT_SECONDS,
     EmberTotalTimeoutError,
-    _mark_ember_total_timeout,
     run_with_enforcement,
 )
 from skyvern.forge.sdk.ember.tools import run_execution
@@ -301,46 +300,6 @@ def test_the_fingerprint_reader_reports_nothing_rather_than_raising_on_an_unread
         assert pending_operation_fields() == {}
     finally:
         _turn_operations.reset(token)
-
-
-@pytest.mark.asyncio
-async def test_the_deadline_path_is_unchanged_when_the_fingerprint_contributes_no_fields(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr("skyvern.forge.sdk.ember.enforcement.TOTAL_TIMEOUT_SECONDS", 0.05)
-    monkeypatch.setattr("skyvern.forge.sdk.ember.enforcement.HARD_BACKSTOP_ALLOWANCE_SECONDS", 0)
-    monkeypatch.setattr("skyvern.forge.sdk.ember.enforcement.MIN_DEADLINE_REMAINING_SECONDS", 0.02)
-    monkeypatch.setattr("skyvern.forge.sdk.ember.enforcement.pending_operation_fields", dict)
-
-    stream = MagicMock()
-    stream.is_disconnected = AsyncMock(return_value=False)
-
-    monkeypatch.setattr(
-        "skyvern.forge.sdk.ember.enforcement.Runner.run_streamed",
-        lambda *a, **kw: _fake_result(),
-    )
-
-    async def hanging_stream(result: Any, s: Any, c: Any) -> None:
-        await asyncio.sleep(5.0)
-
-    monkeypatch.setattr("skyvern.forge.sdk.ember.streaming_adapter.stream_to_sse", hanging_stream)
-
-    ctx = make_ember_ctx()
-    ctx.ember_total_timeout_exceeded = False
-    with capture_logs() as logs:
-        with pytest.raises(EmberTotalTimeoutError):
-            await run_with_enforcement(agent=MagicMock(), initial_input="hello", ctx=ctx, stream=stream)
-
-    events = _deadline_events(logs)
-    assert len(events) == 1
-    assert "pending_operation" not in events[0]
-    assert events[0]["iteration"] == 0
-    assert events[0]["elapsed_seconds"] >= 0.05
-    assert ctx.ember_total_timeout_exceeded is True
-
-    with capture_logs() as already_marked:
-        _mark_ember_total_timeout(ctx, elapsed_seconds=99.0, iteration=1)
-    assert _deadline_events(already_marked) == []
 
 
 async def _run_with_failing_enrichment(

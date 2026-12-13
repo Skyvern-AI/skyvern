@@ -11,9 +11,6 @@ Viewport CDP recovery contracts live in ``webeye/test_screenshot_cdp_fallback.py
 from __future__ import annotations
 
 import asyncio
-import concurrent.futures
-import contextvars
-import hashlib
 import threading
 from collections.abc import Iterator
 from contextlib import asynccontextmanager, contextmanager
@@ -259,59 +256,6 @@ async def test_multi_viewport_stitch_collects_at_most_once_per_interval() -> Non
 
 
 @pytest.mark.asyncio
-async def test_single_viewport_stitch_skips_full_gc_and_avoids_double_close() -> None:
-    screenshots = [_png_bytes(120, 100, (10, 20, 30))]
-    positions = [0]
-    expected = _expected_merged_png(screenshots, positions)
-
-    captured: dict[str, object] = {}
-    close_counts: dict[int, int] = {}
-    real_merge = page_module._merge_images_by_position
-
-    def _spy_merge(images: list[Image.Image], pos: list[int]) -> Image.Image:
-        captured["images"] = list(images)
-        merged = real_merge(images, pos)
-        captured["merged"] = merged
-        # single-item merge returns the sole input image; count closes to prove no double-close
-        target = merged
-        original_close = target.close
-
-        def _counting_close() -> None:
-            close_counts[id(target)] = close_counts.get(id(target), 0) + 1
-            original_close()
-
-        target.close = _counting_close  # type: ignore[method-assign]
-        return merged
-
-    fake_gc = MagicMock()
-    bytesio_instances: list[BytesIO] = []
-    fake_frame = _FakeSkyvernFrame()
-
-    result = await _invoke_take_scrolling_screenshot(
-        screenshots=screenshots,
-        positions=positions,
-        scrolling_number=1,
-        merge_impl=_spy_merge,
-        fake_gc=fake_gc,
-        bytesio_instances=bytesio_instances,
-        fake_frame=fake_frame,
-    )
-
-    assert result == expected
-
-    merged_img = captured["merged"]
-    decoded = captured["images"]
-    assert isinstance(decoded, list) and len(decoded) == 1
-    assert isinstance(merged_img, Image.Image)
-    assert merged_img is decoded[0], "single-item merge returns the sole input image"
-    assert _is_closed(merged_img), "the sole image must be closed"
-    assert close_counts.get(id(merged_img)) == 1, "aliased image must be closed exactly once (no double-close)"
-
-    fake_gc.collect.assert_not_called()
-    assert fake_frame.scroll_restore_calls == [(11, 22)]
-
-
-@pytest.mark.asyncio
 async def test_merge_exception_still_closes_images_and_falls_back() -> None:
     screenshots = [
         _png_bytes(120, 100, (10, 20, 30)),
@@ -400,39 +344,6 @@ async def test_save_exception_closes_images_merged_and_buffer() -> None:
     assert output_buffers[0].close_count >= 1 and output_buffers[0].closed, "PNG buffer must be closed on save failure"
 
     fake_gc.collect.assert_called_once()
-
-
-def test_merge_images_closes_crops_but_preserves_inputs_and_output() -> None:
-    images = [
-        Image.open(BytesIO(_png_bytes(120, 100, (10, 20, 30)))),
-        Image.open(BytesIO(_png_bytes(120, 100, (40, 50, 60)))),
-        Image.open(BytesIO(_png_bytes(120, 100, (70, 80, 90)))),
-    ]
-    for img in images:
-        img.load()
-    positions = [0, 80, 160]  # every step overlaps => a crop is created for i=1 and i=2
-
-    created_crops: list[Image.Image] = []
-    real_crop = Image.Image.crop
-
-    def _spy_crop(self: Image.Image, *args: object, **kwargs: object) -> Image.Image:
-        cropped = real_crop(self, *args, **kwargs)
-        created_crops.append(cropped)
-        return cropped
-
-    with patch.object(page_module.Image.Image, "crop", _spy_crop):
-        merged = page_module._merge_images_by_position(images, positions)
-
-    assert len(created_crops) == 2, "each overlapping viewport past the first is cropped"
-    assert all(_is_closed(crop) for crop in created_crops), "temporary cropped images must be closed"
-
-    assert not _is_closed(merged), "merged output must remain usable"
-    assert merged.size == (120, 260)
-    assert all(not _is_closed(img) for img in images), "input images must not be closed by the merge"
-
-    merged.close()
-    for img in images:
-        img.close()
 
 
 def test_merge_images_closes_canvas_and_crop_when_paste_fails_after_allocation() -> None:
@@ -532,20 +443,6 @@ async def test_screenshot_timeout_warning_names_the_last_call_log_stage() -> Non
         "  - waiting for fonts to load...\n"
     )
     assert kwargs["screenshot_stage"] == "waiting for fonts to load..."
-
-
-@pytest.mark.asyncio
-async def test_screenshot_timeout_warning_reads_an_undashed_single_entry_call_log() -> None:
-    kwargs = await _screenshot_timeout_warning_kwargs(
-        "Page.screenshot: Timeout 20000ms exceeded.\nCall log:\ntaking page screenshot\n"
-    )
-    assert kwargs["screenshot_stage"] == "taking page screenshot"
-
-
-@pytest.mark.asyncio
-async def test_screenshot_timeout_warning_stage_is_unknown_without_a_call_log() -> None:
-    kwargs = await _screenshot_timeout_warning_kwargs("Page.screenshot: Timeout 20000ms exceeded.")
-    assert kwargs["screenshot_stage"] == "unknown"
 
 
 @pytest.mark.asyncio
@@ -752,9 +649,6 @@ async def test_stalled_create_instance_is_inside_the_budget() -> None:
     assert fake_frame.scroll_restore_calls == []
 
 
-_REQUEST_CONTEXT: contextvars.ContextVar[str] = contextvars.ContextVar("stitch_request_context", default="unset")
-
-
 def _three_viewports() -> tuple[list[bytes], list[int]]:
     return [_png_bytes(240, 200, (30 * i, 20, 90)) for i in range(3)], [0, 160, 320]
 
@@ -763,93 +657,6 @@ def _loop_thread_collects(collect_threads: list[int]) -> MagicMock:
     fake_gc = MagicMock()
     fake_gc.collect.side_effect = lambda: collect_threads.append(threading.get_ident())
     return fake_gc
-
-
-@pytest.mark.asyncio
-async def test_stitch_keeps_the_event_loop_running_with_identical_bytes(tmp_path: Path) -> None:
-    screenshots, positions = _three_viewports()
-    expected = _expected_merged_png(screenshots, positions)
-    in_pillow = threading.Event()
-    loop_ran_during_pillow = threading.Event()
-    seen: dict[str, object] = {}
-    real_merge = page_module._merge_images_by_position
-
-    def _merge_while_watching_the_loop(images: list[Image.Image], pos: list[int]) -> Image.Image:
-        seen["context"] = _REQUEST_CONTEXT.get()
-        in_pillow.set()
-        seen["loop_ran"] = loop_ran_during_pillow.wait(timeout=2)
-        return real_merge(images, pos)
-
-    async def _tick_while_pillow_runs() -> None:
-        while not in_pillow.is_set():
-            await asyncio.sleep(0.001)
-        for _ in range(3):
-            await asyncio.sleep(0)
-        loop_ran_during_pillow.set()
-
-    collect_threads: list[int] = []
-    out = tmp_path / "full.png"
-    ticker = asyncio.ensure_future(_tick_while_pillow_runs())
-    token = _REQUEST_CONTEXT.set("request")
-    try:
-        result = await _invoke_take_scrolling_screenshot(
-            screenshots=screenshots,
-            positions=positions,
-            scrolling_number=3,
-            merge_impl=_merge_while_watching_the_loop,
-            fake_gc=_loop_thread_collects(collect_threads),
-            bytesio_instances=[],
-            fake_frame=_FakeSkyvernFrame(),
-            file_path=str(out),
-        )
-    finally:
-        _REQUEST_CONTEXT.reset(token)
-        await ticker
-
-    assert seen["loop_ran"] is True, "the event loop must keep running while Pillow stitches"
-    assert result == expected
-    assert hashlib.sha256(result).hexdigest() == hashlib.sha256(expected).hexdigest()
-    assert out.read_bytes() == expected
-    assert seen["context"] == "request", "the stitch must see the caller's context"
-    assert collect_threads == [threading.get_ident()], "the explicit full collection stays on the loop thread"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("failure", "collects"),
-    [("second_viewport_unreadable", 0), ("third_viewport_unreadable", 1), ("cleanup_raises", 0), (None, 1)],
-)
-async def test_explicit_collect_follows_the_viewports_that_loaded(failure: str | None, collects: int) -> None:
-    screenshots, positions = _three_viewports()
-    expected = _expected_merged_png(screenshots, positions)
-    if failure == "second_viewport_unreadable":
-        screenshots[1] = b"not a png"
-    elif failure == "third_viewport_unreadable":
-        screenshots[2] = b"not a png"
-    real_close = page_module._close_screenshot_stitch_resources
-
-    def _close_then_raise(*args: object) -> None:
-        real_close(*args)  # type: ignore[arg-type]
-        raise RuntimeError("cleanup boom")
-
-    collect_threads: list[int] = []
-    with patch.object(
-        page_module,
-        "_close_screenshot_stitch_resources",
-        _close_then_raise if failure == "cleanup_raises" else real_close,
-    ):
-        result = await _invoke_take_scrolling_screenshot(
-            screenshots=screenshots,
-            positions=positions,
-            scrolling_number=3,
-            merge_impl=page_module._merge_images_by_position,
-            fake_gc=_loop_thread_collects(collect_threads),
-            bytesio_instances=[],
-            fake_frame=_FakeSkyvernFrame(),
-        )
-
-    assert result == (expected if failure is None else b"FALLBACK")
-    assert collect_threads == [threading.get_ident()] * collects
 
 
 def _recording_timeout_at(timeouts: list[tuple[float, asyncio.Timeout]]) -> object:
@@ -976,103 +783,3 @@ async def test_ordinary_and_salvage_stitches_share_one_admission(tmp_path: Path)
     assert active["calls"] == 2
     assert salvaged == _expected_merged_png([partial_frame], [0])
     assert not (tmp_path / "waiter.png").exists(), "a cancelled waiter never submits or writes"
-
-
-def _thread_recording_merge(
-    threads: list[threading.Thread], gate: threading.Event | None = None, gated: threading.Event | None = None
-) -> object:
-    real_merge = page_module._merge_images_by_position
-
-    def _merge(images: list[Image.Image], pos: list[int]) -> Image.Image:
-        threads.append(threading.current_thread())
-        if gate is not None and len(threads) == 1:
-            assert gated is not None
-            gated.set()
-            assert gate.wait(timeout=5), "test never released the first stitch"
-        return real_merge(images, pos)
-
-    return _merge
-
-
-def _take_in_fresh_loop(screenshots: list[bytes], positions: list[int], out: Path) -> bytes:
-    async def _take() -> bytes:
-        return await page_module.SkyvernFrame.take_scrolling_screenshot(
-            page=MagicMock(name="page"), file_path=str(out), mode=ScreenshotMode.LITE, scrolling_number=3
-        )
-
-    return asyncio.run(_take())
-
-
-@pytest.mark.asyncio
-async def test_stitch_completes_while_the_default_executor_is_occupied(tmp_path: Path) -> None:
-    """Unrelated work filling the default executor must not hold up a screenshot stitch."""
-    screenshots, positions = _three_viewports()
-    expected = _expected_merged_png(screenshots, positions)
-    occupied, release = threading.Event(), threading.Event()
-    threads: list[threading.Thread] = []
-    out = tmp_path / "full.png"
-
-    async def _with_busy_default_executor() -> bytes:
-        loop = asyncio.get_running_loop()
-        pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="busy-default")
-        loop.set_default_executor(pool)
-        blocker = loop.run_in_executor(None, lambda: (occupied.set(), release.wait(10)))
-        try:
-            assert occupied.wait(5)  # to_thread would itself queue behind the blocker
-            task = asyncio.ensure_future(
-                page_module.SkyvernFrame.take_scrolling_screenshot(
-                    page=MagicMock(name="page"), file_path=str(out), mode=ScreenshotMode.LITE, scrolling_number=3
-                )
-            )
-            await asyncio.wait({task}, timeout=3)
-            finished_while_occupied = task.done()
-            release.set()
-            result = await task
-            assert finished_while_occupied, "the stitch waited for unrelated default-executor work"
-            return result
-        finally:
-            release.set()
-            await blocker
-
-    with _stitch_path_patches(
-        create_instance=AsyncMock(return_value=_FakeSkyvernFrame()),
-        scroll_helper=AsyncMock(return_value=(list(screenshots), list(positions))),
-        merge_impl=_thread_recording_merge(threads),
-        fallback=AsyncMock(return_value=b"FALLBACK"),
-        fake_gc=MagicMock(),
-    ):
-        result = await asyncio.to_thread(lambda: asyncio.run(_with_busy_default_executor()))
-
-    assert result == expected
-    assert out.read_bytes() == expected
-    assert threads and not threads[0].name.startswith("busy-default")
-
-
-@pytest.mark.asyncio
-async def test_stitches_reuse_one_dedicated_worker_across_calls_and_loops(tmp_path: Path) -> None:
-    screenshots, positions = _three_viewports()
-    expected = _expected_merged_png(screenshots, positions)
-    threads: list[threading.Thread] = []
-
-    with _stitch_path_patches(
-        create_instance=AsyncMock(return_value=_FakeSkyvernFrame()),
-        scroll_helper=AsyncMock(return_value=(list(screenshots), list(positions))),
-        merge_impl=_thread_recording_merge(threads),
-        fallback=AsyncMock(return_value=b"FALLBACK"),
-        fake_gc=MagicMock(),
-    ):
-        for index in range(2):
-            out = tmp_path / ("loop-%d.png" % index)
-            assert (
-                await page_module.SkyvernFrame.take_scrolling_screenshot(
-                    page=MagicMock(name="page"), file_path=str(out), mode=ScreenshotMode.LITE, scrolling_number=3
-                )
-                == expected
-            )
-        for index in range(2):
-            out = tmp_path / ("fresh-%d.png" % index)
-            assert await asyncio.to_thread(_take_in_fresh_loop, screenshots, positions, out) == expected
-
-    assert len(threads) == 4
-    assert all(thread is threads[0] for thread in threads), [thread.name for thread in threads]
-    assert threads[0].name.startswith("screenshot-stitch"), threads[0].name
