@@ -4,7 +4,7 @@ import { WorkflowParametersPanel } from "../editor/panels/WorkflowParametersPane
 import { WorkflowSchedulePanel } from "../editor/panels/schedulePanel/WorkflowSchedulePanel";
 
 /**
- * Inputs / Schedule panels rendered at shell level so they open over any tab —
+ * Inputs / Schedule panels render at shell level so they open over any tab —
  * the editor canvas is display:none on Browser/Overview tabs and would hide them.
  */
 export function StudioWorkflowPanels() {
@@ -30,7 +30,7 @@ export function StudioWorkflowPanels() {
           <WorkflowParametersPanel />
         </div>
       ) : (
-        <div className="absolute right-3 top-3 z-40 max-h-[calc(100%-1.5rem)] overflow-y-auto">
+        <div className="absolute right-3 top-3 z-40 max-h-[calc(100%-1.5rem)] max-w-[calc(100%-1.5rem)] overflow-y-auto [&>*]:max-w-full">
           <WorkflowSchedulePanel onClose={close} />
         </div>
       )}

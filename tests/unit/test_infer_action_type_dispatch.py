@@ -8,12 +8,12 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from skyvern.exceptions import FailedToParseActionInstruction
+from skyvern.exceptions import FailedToParseActionInstruction, UnsupportedActionType
 from skyvern.forge.agent import ForgeAgent
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.db.enums import TaskType
-from skyvern.forge.sdk.models import StepStatus
+from skyvern.forge.sdk.models import Step, StepStatus
 from tests.unit.helpers import make_organization, make_step, make_task
 
 
@@ -56,19 +56,21 @@ def patched_agent(monkeypatch: pytest.MonkeyPatch) -> ForgeAgent:
     return agent
 
 
-def _patch_infer_response(monkeypatch: pytest.MonkeyPatch, json_response: dict) -> None:
-    fake_llm = AsyncMock(return_value=json_response)
+def _patch_infer_response(monkeypatch: pytest.MonkeyPatch, response: dict | Exception) -> None:
+    fake_llm = AsyncMock(side_effect=response) if isinstance(response, Exception) else AsyncMock(return_value=response)
     monkeypatch.setattr(
         "skyvern.forge.agent.LLMAPIHandlerFactory.get_override_llm_api_handler",
         MagicMock(return_value=fake_llm),
     )
 
 
-async def _build_for_action_task(patched_agent: ForgeAgent, navigation_goal: str):
+async def _build_for_action_task(patched_agent: ForgeAgent, navigation_goal: str, steps: list[Step] | None = None):
     now = datetime.now(UTC)
     org = make_organization(now)
     task = make_task(now, org, task_type=TaskType.action, navigation_goal=navigation_goal)
     step = make_step(now, task, step_id="step-1", status=StepStatus.created, order=0, output=None)
+    if steps is not None:
+        steps.append(step)
 
     ctx = SkyvernContext(tz_info=None)
     token = skyvern_context._context.set(ctx)
@@ -99,16 +101,27 @@ async def test_inferred_hover_dispatches_to_single_hover_template(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("response", "exception_type"),
+    [
+        ({"error": "UNKNOWN_ACTION"}, FailedToParseActionInstruction),
+        ({"inferred_actions": [{"action_type": "DRAG"}]}, UnsupportedActionType),
+        ({"inferred_actions": [{"action_type": "DOUBLE_CLICK"}]}, KeyError),
+        (RuntimeError("Inference provider unavailable"), RuntimeError),
+    ],
+)
 async def test_unknown_action_still_raises_failed_to_parse(
-    patched_agent: ForgeAgent, monkeypatch: pytest.MonkeyPatch
+    patched_agent: ForgeAgent,
+    monkeypatch: pytest.MonkeyPatch,
+    response: dict | Exception,
+    exception_type: type[Exception],
 ) -> None:
-    _patch_infer_response(
-        monkeypatch,
-        {"error": "UNKNOWN_ACTION", "thought": "The instruction asks to drag an item."},
-    )
-
-    with pytest.raises(FailedToParseActionInstruction):
-        await _build_for_action_task(patched_agent, "Drag the card to the other column")
+    _patch_infer_response(monkeypatch, response)
+    steps: list[Step] = []
+    with pytest.raises(exception_type) as error:
+        await _build_for_action_task(patched_agent, "Drag the card to the other column", steps)
+    assert error.type is exception_type
+    assert steps[0]._inferring_action_instruction
 
 
 @pytest.mark.asyncio

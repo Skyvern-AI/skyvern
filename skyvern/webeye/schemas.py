@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 from skyvern.config import settings
 from skyvern.constants import GET_DOWNLOADED_FILES_TIMEOUT
 from skyvern.forge import app
+from skyvern.forge.sdk.artifact.models import ArtifactType
 from skyvern.forge.sdk.artifact.storage.base import BaseStorage
 from skyvern.forge.sdk.schemas.files import FileInfo
 from skyvern.forge.sdk.schemas.persistent_browser_sessions import (
@@ -22,6 +23,8 @@ from skyvern.forge.sdk.schemas.persistent_browser_sessions import (
     is_external_cdp_session_open,
     seconds_until_external_deadline,
 )
+from skyvern.forge.sdk.services.request_principal import get_request_principal
+from skyvern.forge.sdk.services.request_reads import defer_file_link_issuance, note_returned_file_links
 from skyvern.schemas.browser_settings import BrowserSettings, BrowserSettingsReceipt
 
 LOG = structlog.get_logger()
@@ -42,7 +45,10 @@ class BrowserSessionResponse(BaseModel):
     )
     runnable_type: str | None = Field(
         None,
-        description="Type of the current runnable associated with this session (workflow, task etc)",
+        description=(
+            "Type of the current runnable associated with this session (workflow, task etc). "
+            "`copilot_build_test_prestart` marks a browser Ember started before a test run."
+        ),
         examples=["task", "workflow_run"],
     )
     runnable_id: str | None = Field(
@@ -57,6 +63,9 @@ class BrowserSessionResponse(BaseModel):
         None,
         description="Url for connecting to the browser",
         examples=["http://localhost:9222", "https://3.12.10.11/browser/123456"],
+    )
+    browser_address_redacted: bool = Field(
+        False, description="Whether the browser address was withheld because this caller cannot connect"
     )
     app_url: str | None = Field(
         None,
@@ -100,7 +109,9 @@ class BrowserSessionResponse(BaseModel):
     recordings: list[FileInfo] | None = Field(None, description="The list of video recordings from the browser session")
     started_at: datetime | None = Field(None, description="Timestamp when the session was started")
     completed_at: datetime | None = Field(None, description="Timestamp when the session was completed")
-    created_by: str | None = Field(None, description="ID of the user who created the session")
+    created_by: str | None = Field(
+        None, description="ID of the user who created the session, or `copilot`. `copilot` means Ember."
+    )
     created_at: datetime = Field(
         description="Timestamp when the session was created (the timestamp for the initial request)"
     )
@@ -155,17 +166,21 @@ class BrowserSessionResponse(BaseModel):
         download_path = (
             f"/app/downloads/{browser_session.organization_id}/{browser_session.persistent_browser_session_id}"
         )
+        artifacts_accessible = not storage or await app.AGENT_FUNCTION.can_access_browser_session_artifacts(
+            get_request_principal(), browser_session.organization_id, browser_session.persistent_browser_session_id
+        )
         downloaded_files: list[FileInfo] = []
         recordings: list[FileInfo] = []
-        if storage:
+        if storage and artifacts_accessible:
 
             async def list_downloads() -> list[FileInfo]:
                 try:
                     async with asyncio.timeout(GET_DOWNLOADED_FILES_TIMEOUT):
-                        return await storage.get_shared_downloaded_files_in_browser_session(
-                            organization_id=browser_session.organization_id,
-                            browser_session_id=browser_session.persistent_browser_session_id,
-                        )
+                        with defer_file_link_issuance():
+                            return await storage.get_shared_downloaded_files_in_browser_session(
+                                organization_id=browser_session.organization_id,
+                                browser_session_id=browser_session.persistent_browser_session_id,
+                            )
                 except asyncio.TimeoutError:
                     LOG.warning(
                         "Timeout getting downloaded files",
@@ -181,10 +196,11 @@ class BrowserSessionResponse(BaseModel):
             async def list_recordings() -> list[FileInfo]:
                 try:
                     async with asyncio.timeout(GET_DOWNLOADED_FILES_TIMEOUT):
-                        listed = await storage.get_shared_recordings_in_browser_session(
-                            organization_id=browser_session.organization_id,
-                            browser_session_id=browser_session.persistent_browser_session_id,
-                        )
+                        with defer_file_link_issuance():
+                            listed = await storage.get_shared_recordings_in_browser_session(
+                                organization_id=browser_session.organization_id,
+                                browser_session_id=browser_session.persistent_browser_session_id,
+                            )
                         if listed:
                             listed = await app.AGENT_FUNCTION.select_browser_session_recordings(
                                 organization_id=browser_session.organization_id,
@@ -219,17 +235,31 @@ class BrowserSessionResponse(BaseModel):
             # Sort recordings by modified_at in descending order (newest first)
             # Treat None as "oldest".
             recordings.sort(key=lambda f: (f.modified_at is not None, f.modified_at), reverse=True)
+            note_returned_file_links(
+                "browser_session",
+                browser_session.persistent_browser_session_id,
+                ArtifactType.RECORDING,
+                ((file_info.url, file_info.artifact_id) for file_info in recordings),
+            )
+            note_returned_file_links(
+                "browser_session",
+                browser_session.persistent_browser_session_id,
+                ArtifactType.DOWNLOAD,
+                ((file_info.url, file_info.artifact_id) for file_info in downloaded_files),
+            )
 
-        browser_address = await app.AGENT_FUNCTION.resolve_browser_session_connect_url(
-            organization_id=browser_session.organization_id,
-            browser_session_id=browser_session.persistent_browser_session_id,
-            browser_address=browser_session.browser_address,
-            # A registered external browser is dialed only in-process, never minted a router URL.
-            upstream_cdp_url=None if is_external_cdp_session(browser_session) else browser_session.upstream_cdp_url,
-        )
+        browser_address = None
+        if artifacts_accessible:
+            browser_address = await app.AGENT_FUNCTION.resolve_browser_session_connect_url(
+                organization_id=browser_session.organization_id,
+                browser_session_id=browser_session.persistent_browser_session_id,
+                browser_address=browser_session.browser_address,
+                # A registered external browser is dialed only in-process, never minted a router URL.
+                upstream_cdp_url=None if is_external_cdp_session(browser_session) else browser_session.upstream_cdp_url,
+            )
 
         stream_transport: str | None = None
-        if include_stream_transport:
+        if include_stream_transport and artifacts_accessible:
             # The response contract admits exactly two transport words; anything else a resolver
             # produces is withheld rather than serialized to clients.
             stream_transport = await app.AGENT_FUNCTION.resolve_stream_transport(
@@ -255,7 +285,9 @@ class BrowserSessionResponse(BaseModel):
             runnable_id=browser_session.runnable_id,
             timeout=browser_session.timeout_minutes,
             browser_address=browser_address,
-            vnc_streaming_supported=bool(browser_session.ip_address or browser_session.browser_address)
+            browser_address_redacted=not artifacts_accessible,
+            vnc_streaming_supported=artifacts_accessible
+            and bool(browser_session.ip_address or browser_session.browser_address)
             and await app.AGENT_FUNCTION.supports_live_view(
                 browser_session.persistent_browser_session_id,
                 ip_address=browser_session.ip_address,
@@ -268,8 +300,8 @@ class BrowserSessionResponse(BaseModel):
             modified_at=browser_session.modified_at,
             deleted_at=browser_session.deleted_at,
             download_path=download_path,
-            downloaded_files=downloaded_files,
-            recordings=recordings,
+            downloaded_files=downloaded_files if artifacts_accessible else None,
+            recordings=recordings if artifacts_accessible else None,
             extensions=browser_session.extensions,
             browser_type=browser_session.browser_type,
             browser_profile_id=browser_session.browser_profile_id,

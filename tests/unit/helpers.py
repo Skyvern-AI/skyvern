@@ -1,27 +1,52 @@
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
+import secrets
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
+from functools import cached_property
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Iterator, Sequence
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
-from playwright.async_api import Error as PlaywrightError
+from litellm.caching.dual_cache import DualCache  # type: ignore[import-not-found]
+from litellm.router_utils.cooldown_cache import CooldownCache  # type: ignore[import-not-found]
 from pytest import MonkeyPatch  # type: ignore[import-not-found]
 
 from skyvern.exceptions import MissingBrowserStatePage, get_user_facing_exception_message
 from skyvern.forge import app
 from skyvern.forge.agent import ForgeAgent
+from skyvern.forge.async_operations import AgentPhase, AsyncOperation, AsyncOperationPool
 from skyvern.forge.failure_classifier import classify_from_failure_reason
 from skyvern.forge.sdk.api.llm import api_handler_factory
 from skyvern.forge.sdk.api.llm.config_registry import LLMConfigRegistry
 from skyvern.forge.sdk.api.llm.models import LLMRouterConfig, LLMRouterModelConfig
+from skyvern.forge.sdk.artifact import manager as artifact_manager_module
+from skyvern.forge.sdk.artifact.models import Artifact, ArtifactType
+from skyvern.forge.sdk.artifact.storage.base import (
+    StoredObjectChangedError,
+    StoredObjectVersion,
+    StreamingArtifactStorage,
+)
+from skyvern.forge.sdk.artifact.storage.unique_pdfs import unique_pdf_file_infos
+from skyvern.forge.sdk.core import skyvern_context
+from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
+from skyvern.forge.sdk.db.agent_db import AgentDB
 from skyvern.forge.sdk.db.enums import TaskType
+from skyvern.forge.sdk.db.repositories.workflow_runs import WorkflowRunBlockErrorRow
+from skyvern.forge.sdk.executor.run_liveness import RunWriteAuthority
+from skyvern.forge.sdk.integrations import connected_accounts
 from skyvern.forge.sdk.models import Step, StepStatus
+from skyvern.forge.sdk.schemas.files import FileInfo
 from skyvern.forge.sdk.schemas.organizations import Organization
 from skyvern.forge.sdk.schemas.tasks import Task, TaskStatus
+from skyvern.forge.sdk.workflow.service import _merge_workflow_run_errors
+from skyvern.forge.taskv3.loop import JUSTIFY_HOLD_MESSAGE
 from skyvern.schemas.steps import AgentStepOutput
 from skyvern.utils.action_redaction import REDACTED_INPUT_VALUE, REDACTED_OTP_VALUE
 from skyvern.utils.secret_redaction import REDACTED_SECRET_PLACEHOLDER
@@ -35,8 +60,25 @@ from skyvern.webeye.actions.actions import (
     InputTextAction,
     VerificationCodeAction,
 )
-from skyvern.webeye.actions.responses import ActionFailure, ActionResult, ActionSuccess
+from skyvern.webeye.actions.responses import ActionResult, ActionSuccess
+from skyvern.webeye.string_util import remove_whitespace
 from tests.unit.scoped_asyncio import ScopedAsyncio
+
+
+def held_finish_restated(history: Sequence[dict[str, Any]]) -> list[tuple[str, dict[str, Any]]]:
+    """The finish the justification hold answered in the last model turn, made again as a model with a real reason
+    would; an empty turn when the last turn had no held finish."""
+    calls: dict[str, Any] = {}
+    restated: list[tuple[str, dict[str, Any]]] = []
+    for message in history:
+        if message.get("role") == "assistant":
+            calls = {call["id"]: call["function"] for call in message.get("tool_calls") or []}
+            restated = []
+        elif message.get("role") == "tool" and message.get("content") == JUSTIFY_HOLD_MESSAGE:
+            function = calls.get(message.get("tool_call_id"))
+            if function is not None and function.get("name") == "finish":
+                restated = [("finish", json.loads(function.get("arguments") or "{}"))]
+    return restated
 
 
 class FakeLLMResponse:
@@ -105,6 +147,12 @@ def fallback_receipts(logs: Sequence[dict[str, Any]]) -> list[tuple[str, str, st
         for log in logs
         if log["event"] in counted and "fallback_outcome" in log
     ]
+
+
+class RouterWithCooldownCache:
+    @cached_property
+    def cooldown_cache(self) -> CooldownCache:
+        return CooldownCache(cache=DualCache(), default_cooldown_time=60)
 
 
 @dataclass
@@ -264,6 +312,53 @@ def make_step(
     return Step(**base)
 
 
+class ParkedOperation(AsyncOperation):
+    """A pooled operation that runs until cancelled and, like the cloud mouse movement, swallows that cancellation."""
+
+    def __init__(self, task_id: str, *, unwind_steps: int = 0) -> None:
+        super().__init__(task_id, "PARKED", AgentPhase.scrape, page=MagicMock())
+        self.started = asyncio.Event()
+        self.settled = asyncio.Event()
+        self.handled_cancellation = False
+        self.on_cancel: Callable[[], object] | None = None
+        # Event-loop passes the operation takes to finish after its cancellation, so ending is observably later.
+        self.unwind_steps = unwind_steps
+
+    async def execute(self) -> None:
+        self.started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            self.handled_cancellation = True
+            if self.on_cancel is not None:
+                self.on_cancel()
+            for _ in range(self.unwind_steps):
+                await asyncio.sleep(0)
+        finally:
+            self.settled.set()
+
+
+async def start_pooled_operation(pool: AsyncOperationPool, operation: ParkedOperation) -> asyncio.Task:
+    pool.add_operations(operation.task_id, [operation])
+    pool.run_operation(operation.task_id, operation.agent_phase)
+    aio_task = pool.get_aio_task(operation.task_id, operation.type)
+    assert aio_task is not None
+    await asyncio.wait_for(operation.started.wait(), timeout=2)
+    return aio_task
+
+
+async def stop_pooled_operations(pool: AsyncOperationPool, *task_ids: str) -> None:
+    """Test teardown: reap whatever these tasks left in the process-wide pool, so no test leaks a running operation."""
+    running = [aio_task for task_id in task_ids for aio_task in pool.get_aio_tasks(task_id)]
+    for aio_task in running:
+        aio_task.cancel()
+    if running:
+        await asyncio.wait(running, timeout=2)
+    for task_id in task_ids:
+        pool._remove_aio_tasks(task_id)
+        pool._remove_operations(task_id)
+
+
 @dataclass
 class ParallelVerificationMocks:
     create_step: AsyncMock
@@ -346,6 +441,190 @@ def setup_parallel_verification_mocks(
     )
 
 
+# The repository's update_step adds these deltas to the step's own running totals, as the SQL update does.
+_STEP_COUNTER_COLUMNS = {
+    "incremental_cost": "step_cost",
+    "incremental_input_tokens": "input_token_count",
+    "incremental_output_tokens": "output_token_count",
+    "incremental_reasoning_tokens": "reasoning_token_count",
+    "incremental_cached_tokens": "cached_token_count",
+}
+
+
+@dataclass
+class InMemoryTaskStepRepo:
+    """Backs app.DATABASE.tasks for one task and step, so the real ForgeAgent update methods read back their writes."""
+
+    task: Task | None = None
+    step: Step | None = None
+
+    async def create_task(self, *, url: str, organization_id: str | None, **fields: Any) -> Task:
+        fields["max_screenshot_scrolls"] = fields.pop("max_screenshot_scrolling_times", None)
+        now = datetime.now(UTC)
+        self.task = Task(
+            task_id=f"tsk_{secrets.token_hex(6)}",
+            url=url,
+            organization_id=organization_id,
+            status=TaskStatus.created,
+            created_at=now,
+            modified_at=now,
+            **{name: value for name, value in fields.items() if value is not None},
+        )
+        return self.task
+
+    async def create_step(self, task_id: str, *, order: int, retry_index: int, organization_id: str | None) -> Step:
+        now = datetime.now(UTC)
+        self.step = Step(
+            task_id=task_id,
+            step_id=f"stp_{secrets.token_hex(6)}",
+            status=StepStatus.created,
+            order=order,
+            retry_index=retry_index,
+            is_last=False,
+            organization_id=organization_id,
+            created_at=now,
+            modified_at=now,
+        )
+        return self.step
+
+    async def get_task(self, task_id: str, organization_id: str | None = None) -> Task | None:
+        return self.task if self.task is not None and self.task.task_id == task_id else None
+
+    async def set_final_failure_diagnostic(
+        self,
+        task_id: str,
+        organization_id: str,
+        finished_at: datetime,
+        *,
+        system_errors: list[dict[str, Any]],
+        compose_failure_reason: Callable[[str | None], str],
+    ) -> Task | None:
+        task = await self.get_task(task_id, organization_id)
+        eligible = {TaskStatus.failed, TaskStatus.terminated}
+        if task is None or task.finished_at != finished_at or task.status not in eligible:
+            return None
+        present = {(row["error_type"], row["error_code"]) for row in task.errors or []}
+        missing = [row for row in system_errors if (row["error_type"], row["error_code"]) not in present]
+        if missing:
+            task.errors = [*(task.errors or []), *missing]
+            task.failure_reason = compose_failure_reason(task.failure_reason)
+        return task
+
+    async def update_task(self, task_id: str, organization_id: str | None = None, **updates: Any) -> Task:
+        updated, _ = await self.update_task_and_claim_finish(task_id, organization_id=organization_id, **updates)
+        return updated
+
+    async def update_task_and_claim_finish(
+        self,
+        task_id: str,
+        status: TaskStatus | None = None,
+        organization_id: str | None = None,
+        errors: list[dict[str, Any]] | None = None,
+        *,
+        keep_final_status: bool = False,
+        **updates: Any,
+    ) -> tuple[Task, bool]:
+        task = self.task
+        assert task is not None and task.task_id == task_id, f"no task {task_id}"
+        if keep_final_status and task.status.is_final():
+            return task, False
+        finish_claimed = False
+        if status is not None:
+            task.status = status
+            if status == TaskStatus.running and task.started_at is None:
+                task.started_at = datetime.now(UTC)
+            if status.is_final() and task.finished_at is None:
+                task.finished_at = datetime.now(UTC)
+                finish_claimed = True
+        if errors is not None:
+            task.errors = [*(task.errors or []), *errors]
+        for key, value in updates.items():
+            if value is not None:
+                setattr(task, key, value)
+        return task, finish_claimed
+
+    async def update_task_and_claim_finish_for_cancel(
+        self,
+        task_id: str,
+        organization_id: str | None,
+        audit_actor: Any = None,
+        failure_reason: str | None = None,
+        errors: list[dict[str, Any]] | None = None,
+        extracted_information: dict[str, Any] | list | str | None = None,
+        webhook_failure_reason: str | None = None,
+    ) -> tuple[Task, bool, bool]:
+        task = self.task
+        assert task is not None and task.task_id == task_id, f"no task {task_id}"
+        if task.status.is_final():
+            return task, False, False
+
+        finish_claimed = task.finished_at is None
+        task.status = TaskStatus.canceled
+        if finish_claimed:
+            task.finished_at = datetime.now(UTC)
+        if failure_reason is not None:
+            task.failure_reason = failure_reason
+        if errors is not None:
+            task.errors = [*(task.errors or []), *errors]
+        if extracted_information is not None:
+            task.extracted_information = extracted_information
+        if webhook_failure_reason is not None:
+            task.webhook_failure_reason = webhook_failure_reason
+        return task, finish_claimed, True
+
+    async def update_step(
+        self,
+        task_id: str,
+        step_id: str,
+        organization_id: str | None = None,
+        *,
+        write_authority_for_run: Callable[[str], RunWriteAuthority | None] | None = None,
+        **updates: Any,
+    ) -> Step:
+        assert self.step is not None and self.step.step_id == step_id, f"no step {step_id}"
+        for key, value in updates.items():
+            if key in _STEP_COUNTER_COLUMNS:
+                column = _STEP_COUNTER_COLUMNS[key]
+                if value is not None:
+                    setattr(self.step, column, (getattr(self.step, column) or 0) + value)
+            else:
+                setattr(self.step, key, value)
+        return self.step
+
+    async def get_first_step(self, task_id: str, organization_id: str | None = None) -> None:
+        return None
+
+    async def get_task_steps(self, task_id: str, organization_id: str | None = None) -> list[Step]:
+        return [self.step] if self.step is not None and self.step.task_id == task_id else []
+
+    async def get_latest_step(self, task_id: str, organization_id: str | None = None) -> Step | None:
+        steps = await self.get_task_steps(task_id, organization_id)
+        return steps[-1] if steps else None
+
+    async def get_run(self, run_id: str, organization_id: str | None = None) -> None:
+        return None
+
+    def install(self, monkeypatch: MonkeyPatch) -> None:
+        for name in (
+            "create_task",
+            "create_step",
+            "get_task",
+            "set_final_failure_diagnostic",
+            "update_task",
+            "update_task_and_claim_finish",
+            "update_task_and_claim_finish_for_cancel",
+            "update_step",
+            "get_first_step",
+            "get_task_steps",
+            "get_latest_step",
+            "get_run",
+        ):
+            monkeypatch.setattr(app.DATABASE.tasks, name, getattr(self, name))
+        monkeypatch.setattr(
+            app.DATABASE.observer, "get_workflow_run_block_engine_by_task_id", AsyncMock(return_value=None)
+        )
+
+
 def make_browser_state() -> tuple[MagicMock, MagicMock, MagicMock]:
     return MagicMock(), MagicMock(), MagicMock()
 
@@ -397,7 +676,7 @@ _IDENTITY_FIELDS = (
 
 
 def _fetched_code_action(**overrides: Any) -> VerificationCodeAction:
-    # Shaped as parse_actions writes it, with the code in reasoning and intention.
+    # Stored rows can still quote the code in reasoning and intention, so the scrubber must handle them.
     reasoning = f"Received verification code: {ONE_TIME_CODE}"
     return VerificationCodeAction(
         verification_code=ONE_TIME_CODE,
@@ -527,6 +806,11 @@ _CLICK_ERROR = 'Locator.click: Timeout 5000ms exceeded.\nCall log:\nwaiting for 
 _TYPE_ERROR = f'elementHandle.type: Target closed\nCall log:\n  -   elementHandle.type("{ONE_TIME_CODE}")\n'
 
 
+def _stored_failure(message: str) -> ActionResult:
+    # A row stored before ActionFailure dropped the driver's call log still holds it, typed value and all.
+    return ActionResult(success=False, exception_type="Error", exception_message=remove_whitespace(message))
+
+
 def _step(step_id: str, order: int, output: dict[str, Any]) -> Step:
     created_at = datetime(2026, 9, 18, 12, 0, 0)
     return Step.model_validate(
@@ -561,11 +845,11 @@ def make_one_time_code_steps() -> list[Step]:
                 finished_at=entered_at,
                 status=ActionStatus.failed,
             ),
-            [ActionFailure(PlaywrightError(_FILL_ERROR))],
+            [_stored_failure(_FILL_ERROR)],
         ),
         (
             ClickAction(action_id="act_submit", element_id="submit", step_id="stp_test", action_order=2),
-            [ActionFailure(PlaywrightError(_CLICK_ERROR))],
+            [_stored_failure(_CLICK_ERROR)],
         ),
         (
             CompleteAction(
@@ -588,7 +872,7 @@ def make_one_time_code_steps() -> list[Step]:
                 reasoning=CLICK_REASONING,
                 intention=CLICK_REASONING,
             ),
-            [ActionFailure(PlaywrightError(_CLICK_ERROR))],
+            [_stored_failure(_CLICK_ERROR)],
         ),
     ]
     # Only the saved rows of these inputs carry a marker, so the step copy holds the plain code.
@@ -602,7 +886,7 @@ def make_one_time_code_steps() -> list[Step]:
                 step_id="stp_test",
                 action_order=order,
             ),
-            [ActionFailure(PlaywrightError(_FILL_ERROR))],
+            [_stored_failure(_FILL_ERROR)],
         )
         for action_id, order in (("act_otp_saved_only", 6), ("act_otp_untyped", 7))
     ]
@@ -612,8 +896,8 @@ def make_one_time_code_steps() -> list[Step]:
     legacy = AgentStepOutput(
         actions_and_results=[],
         action_results=[
-            ActionFailure(PlaywrightError(_FILL_ERROR)),
-            ActionFailure(PlaywrightError(_TYPE_ERROR)),
+            _stored_failure(_FILL_ERROR),
+            _stored_failure(_TYPE_ERROR),
             ActionSuccess(data={"failure_rate": "4.2%"}),
         ],
     )
@@ -680,3 +964,190 @@ def make_session_factory_yielding(rows: list[Any]) -> Any:
             return _Result()
 
     return staticmethod(lambda *_args: _Session())
+
+
+def make_pdf(text: str) -> bytes:
+    """A complete one-page PDF whose page text is ``text``."""
+    stream = f"BT /F1 18 Tf 20 100 Td ({text}) Tj ET".encode()
+    objects = [
+        b"<</Type/Catalog/Pages 2 0 R>>",
+        b"<</Type/Pages/Kids[3 0 R]/Count 1>>",
+        b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 200]/Resources<</Font<</F1 4 0 R>>>>/Contents 5 0 R>>",
+        b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>",
+        b"<</Length %d>>stream\n" % len(stream) + stream + b"\nendstream",
+    ]
+    body, offsets = b"%PDF-1.4\n", []
+    for number, content in enumerate(objects, 1):
+        offsets.append(len(body))
+        body += b"%d 0 obj\n" % number + content + b"\nendobj\n"
+    xref = len(body)
+    body += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1)
+    body += b"".join(b"%010d 00000 n \n" % offset for offset in offsets)
+    return body + b"trailer<</Size %d/Root 1 0 R>>\nstartxref\n%d\n%%%%EOF\n" % (len(objects) + 1, xref)
+
+
+class StreamedDownloadObjects(StreamingArtifactStorage):
+    """Object-store fake serving each artifact URI's bytes only through the bounded streaming read.
+
+    ``replaced`` URIs change version once opened; ``endless`` URIs keep streaming past their stated size; ``stalled``
+    URIs never deliver a chunk.
+    """
+
+    def __init__(self, objects: dict[str, bytes | None], listing: Sequence[Any] = ()) -> None:
+        self.objects = objects
+        self.listing = list(listing)
+        self.replaced: set[str] = set()
+        self.endless: set[str] = set()
+        self.stalled: set[str] = set()
+        self.reads: list[str] = []
+        self.closed: list[str] = []
+
+    async def get_downloaded_files(self, **_: Any) -> list[Any]:
+        return list(self.listing)
+
+    def manages_local_file_uri(self, uri: str, organization_id: str) -> bool:
+        return False
+
+    def can_stream_artifact(self, artifact: Any) -> bool:
+        return True
+
+    async def stat_artifact(self, artifact: Any) -> StoredObjectVersion | None:
+        data = self.objects.get(artifact.uri)
+        return None if data is None else StoredObjectVersion(size=len(data), etag="v1")
+
+    async def open_artifact_stream(
+        self, artifact: Any, *, byte_range: tuple[int, int] | None = None, etag: str | None = None
+    ) -> Any:
+        self.reads.append(artifact.artifact_id)
+        stored = self.objects.get(artifact.uri)
+        if stored is None:
+            return None
+        data: bytes = stored
+        objects = self
+
+        class _Stream:
+            content_length = len(data)
+
+            async def iter_chunks(self, chunk_size: int) -> Any:
+                if artifact.uri in objects.replaced:
+                    raise StoredObjectChangedError(artifact.uri)
+                if artifact.uri in objects.stalled:
+                    await asyncio.Event().wait()
+                for start in range(0, len(data), chunk_size):
+                    yield data[start : start + chunk_size]
+                while artifact.uri in objects.endless:
+                    yield b"0" * chunk_size
+
+            async def aclose(self) -> None:
+                objects.closed.append(artifact.artifact_id)
+
+        return _Stream()
+
+    async def retrieve_artifact(self, artifact: Any) -> bytes | None:
+        raise AssertionError("a whole-object read is not bounded")
+
+
+def pdf_download_rows(
+    prefix: str, claimed: list[bytes], organization_id: str = "o_1", run_id: str = "wr_1"
+) -> tuple[list[Artifact], list[FileInfo]]:
+    rows = [
+        Artifact(
+            artifact_id=f"a_{i}",
+            artifact_type=ArtifactType.DOWNLOAD,
+            uri=f"{prefix}/a_{i}.pdf",
+            organization_id=organization_id,
+            run_id=run_id,
+            checksum=hashlib.sha256(data).hexdigest(),
+            file_size=len(data),
+            created_at=datetime(2026, 11, 3, i, tzinfo=UTC),
+            modified_at=datetime(2026, 11, 3, i, tzinfo=UTC),
+        )
+        for i, data in enumerate(claimed)
+    ]
+    files = [
+        FileInfo(
+            url=f"https://files.example/{row.artifact_id}",
+            checksum=row.checksum,
+            filename=f"{row.artifact_id}.pdf",
+            file_size=row.file_size,
+            artifact_id=row.artifact_id,
+        )
+        for row in rows
+    ]
+    return rows, files
+
+
+# A stored backend lists one copy only when both pinned reads prove equal content.
+PINNED_READ_CASES = [
+    ("equal", ["a_0", "a_2"]),
+    ("replaced", ["a_0", "a_1", "a_2"]),
+    ("differs", ["a_0", "a_1", "a_2"]),
+    ("oversize", ["a_0", "a_1", "a_2"]),
+    ("missing", ["a_0", "a_1", "a_2"]),
+]
+
+
+async def unique_stored_pdf_ids(monkeypatch: Any, storage: Any, prefix: str, claimed: list[bytes]) -> list[str]:
+    rows, files = pdf_download_rows(prefix, claimed)
+    monkeypatch.setattr(app, "STORAGE", storage)
+    monkeypatch.setattr(app.DATABASE.artifacts, "get_artifacts_by_ids", AsyncMock(return_value=rows))
+    return [file_info.artifact_id or "" for file_info in await unique_pdf_file_infos(files, "o_1", ["wr_1"])]
+
+
+BLOCK_ERROR_FACT_KEYS = frozenset(
+    {
+        "workflow_run_block_id",
+        "block_label",
+        "block_type",
+        "loop_index",
+        "final_url",
+        "exception_class",
+        "exception_message",
+        "failing_line",
+        "source_line",
+    }
+)
+
+
+def merge_block_error_reasons(
+    task_errors: list[dict[str, Any]], rows: list[tuple[Any, ...]], **kwargs: Any
+) -> list[dict[str, Any]]:
+    """The merged errors rows without the per-block facts, for tests that pin codes and reasoning."""
+    errors = _merge_workflow_run_errors(task_errors, [WorkflowRunBlockErrorRow(*row) for row in rows], **kwargs)
+    return [{key: value for key, value in error.items() if key not in BLOCK_ERROR_FACT_KEYS} for error in errors]
+
+
+async def register_download(
+    db: AgentDB, path: Path, context: SkyvernContext, organization_id: str | None = None, prefix: str = ""
+) -> Artifact:
+    """``path`` registered by the real manager as a download of ``context``'s run, read back from ``db``."""
+    organization_id, run_id = organization_id or context.organization_id, context.run_id
+    assert organization_id and run_id
+    skyvern_context.set(context)
+    try:
+        with patch.object(artifact_manager_module, "app", SimpleNamespace(DATABASE=db)):
+            artifact_id = await artifact_manager_module.ArtifactManager().create_download_artifact(
+                organization_id=organization_id,
+                run_id=run_id,
+                uri=f"s3://uploads/{organization_id}/{run_id}/{prefix}{path.name}",
+                filename=path.name,
+                checksum=hashlib.sha256(path.read_bytes()).hexdigest(),
+                file_size=path.stat().st_size,
+                source_path=str(path),
+            )
+    finally:
+        skyvern_context.reset()
+    artifact = await db.artifacts.get_artifact_by_id(artifact_id, organization_id)
+    assert artifact is not None
+    return artifact
+
+
+@contextmanager
+def connected_accounts_are(*accounts: connected_accounts.OrgConnection, agent_app: Any = None) -> Iterator[None]:
+    """The org's connected accounts are `accounts`, with backend hooks served from `agent_app` when a test patches a
+    module's `app`."""
+    with (
+        patch.object(connected_accounts, "org_connections", AsyncMock(return_value=list(accounts))),
+        patch.object(connected_accounts, "app", agent_app or app),
+    ):
+        yield

@@ -1,25 +1,28 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Collection
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
 
 import structlog
-from sqlalchemy import exists, func, or_, select, text, update
+from sqlalchemy import Subquery, exists, func, or_, select, text, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from sqlalchemy.orm import aliased
+from sqlalchemy.sql.elements import ColumnElement
 
-from skyvern.constants import DEFAULT_SCRIPT_RUN_ID, DEFAULT_WORKFLOW_TITLES
+from skyvern.constants import DEFAULT_SCRIPT_RUN_ID, DEFAULT_WORKFLOW_TITLES, EMBER_RUN_CREATOR
 from skyvern.exceptions import WorkflowPinnedByRunGroup
+from skyvern.forge import app
 from skyvern.forge.sdk.browser_action_policy import BrowserActionPolicy, declare_policy
 from skyvern.forge.sdk.db._error_handling import db_operation
 from skyvern.forge.sdk.db._sentinels import _UNSET
 from skyvern.forge.sdk.db._soft_delete import exclude_deleted
 from skyvern.forge.sdk.db.base_repository import BaseRepository
+from skyvern.forge.sdk.db.enums import WorkflowBuildSource
 from skyvern.forge.sdk.db.exceptions import NotFoundError
 from skyvern.forge.sdk.db.models import (
     AWSSecretParameterModel,
@@ -42,6 +45,13 @@ from skyvern.forge.sdk.db.models import (
 from skyvern.forge.sdk.db.repositories.workflow_parameters import WorkflowParametersRepository
 from skyvern.forge.sdk.db.tag_filters import workflow_tag_wpid_subqueries
 from skyvern.forge.sdk.db.utils import convert_to_workflow, nullable_column_equals, serialize_proxy_location
+from skyvern.forge.sdk.services.request_principal import (
+    get_request_principal,
+    human_user_id,
+    is_interactive_human,
+    key_requester_id,
+    requesting_user_id,
+)
 from skyvern.forge.sdk.workflow.browser_action_policy_enrollment import (
     carried_policy,
     read_policy,
@@ -51,7 +61,12 @@ from skyvern.forge.sdk.workflow.browser_action_policy_enrollment import (
 )
 from skyvern.forge.sdk.workflow.models.block import Block, ForLoopBlock, WhileLoopBlock
 from skyvern.forge.sdk.workflow.models.parameter import OutputParameter
-from skyvern.forge.sdk.workflow.models.workflow import COPILOT_TEST_WORKFLOW_CREATOR, Workflow, WorkflowDefinition
+from skyvern.forge.sdk.workflow.models.workflow import (
+    EMBER_TEST_WORKFLOW_CREATOR,
+    WORKFLOW_HUMAN_SAVE,
+    Workflow,
+    WorkflowDefinition,
+)
 from skyvern.forge.sdk.workflow.runtime_completion import carried_contract, with_contract
 from skyvern.schemas.runs import ProxyLocationInput
 from skyvern.schemas.workflow_run_groups import WorkflowRunGroupStatus
@@ -64,8 +79,55 @@ LOG = structlog.get_logger()
 WORKFLOW_CREATION_LOCK_TIMEOUT_SECONDS = 10
 
 
+def is_saved_workflow_version(model: type[WorkflowModel]) -> ColumnElement[bool]:
+    return or_(model.created_by.is_(None), model.created_by != EMBER_TEST_WORKFLOW_CREATOR)
+
+
+def _ember_edited_for(organization_id: str | None, edited_by: str | None) -> str | None:
+    # Copilot saves inside the live request of the person it works for; a background save records nobody.
+    return requesting_user_id(organization_id) if organization_id and edited_by == EMBER_RUN_CREATOR else None
+
+
+def _save_provenance(organization_id: str | None, requested_by: str | None | object) -> str | None:
+    """A key's save records the key; otherwise a supplied value, else the signed-in person's marker; None is unknown."""
+    principal = get_request_principal()
+    if not organization_id:
+        return None
+    key_actor = key_requester_id(principal, organization_id)
+    if key_actor:
+        return key_actor
+    if requested_by is not _UNSET:
+        # A copy or restore cannot vouch that a person approved the definition it writes.
+        if isinstance(requested_by, str) and requested_by.startswith(WORKFLOW_HUMAN_SAVE):
+            return None
+        return cast(str | None, requested_by)
+    user_id = human_user_id(principal, organization_id)
+    if is_interactive_human(principal) and user_id:
+        return f"{WORKFLOW_HUMAN_SAVE}{user_id}"
+    return None
+
+
+def _first_version_subquery(organization_id: str, workflow_permanent_ids: set[str] | None = None) -> Subquery:
+    """Earliest non-test version per agent, deleted versions included: the row that names the agent's creator."""
+    query = select(
+        WorkflowModel.organization_id,
+        WorkflowModel.workflow_permanent_id,
+        func.min(WorkflowModel.version).label("min_version"),
+    ).where(
+        WorkflowModel.organization_id == organization_id,
+        or_(WorkflowModel.created_by.is_(None), WorkflowModel.created_by != EMBER_TEST_WORKFLOW_CREATOR),
+    )
+    if workflow_permanent_ids is not None:
+        query = query.where(WorkflowModel.workflow_permanent_id.in_(workflow_permanent_ids))
+    return query.group_by(WorkflowModel.organization_id, WorkflowModel.workflow_permanent_id).subquery()
+
+
 class WorkflowCreationLockTimeout(Exception):
     pass
+
+
+class WorkflowFolderChangedError(ValueError):
+    """The workflow moved after its folder access was checked for deletion."""
 
 
 @dataclass(frozen=True)
@@ -114,9 +176,13 @@ async def _refuse_if_pinned_by_run_group(session: AsyncSession, workflow_id: str
     pinned = await session.scalar(
         select(WorkflowRunGroupModel.workflow_run_group_id)
         .where(WorkflowRunGroupModel.workflow_id == workflow_id)
+        # Two branches, so each stays inside its own partial index on workflow_run_groups.
         .where(
-            WorkflowRunGroupModel.status.in_(
-                [WorkflowRunGroupStatus.active.value, WorkflowRunGroupStatus.cancel_requested.value]
+            or_(
+                WorkflowRunGroupModel.status.in_(
+                    [WorkflowRunGroupStatus.active.value, WorkflowRunGroupStatus.cancel_requested.value]
+                ),
+                WorkflowRunGroupModel.status == WorkflowRunGroupStatus.paused.value,
             )
         )
         .limit(1)
@@ -178,34 +244,36 @@ class WorkflowsRepository(BaseRepository):
             raise RuntimeError("Workflow creation locking requires a database engine")
         if lock_key is not None:
             while True:
-                async with self._db_engine.connect() as connection:
-                    async with connection.begin():
-                        acquired = await connection.scalar(
-                            text("SELECT pg_try_advisory_xact_lock(hashtext(:key))"),
-                            {"key": lock_key},
-                        )
-                        if acquired:
-                            async with self.Session.bind_connection(connection):
-                                yield
-                            return
+                async with self._db_engine.connect() as connection, connection.begin():
+                    acquired = await connection.scalar(
+                        text("SELECT pg_try_advisory_xact_lock(hashtext(:key))"),
+                        {"key": lock_key},
+                    )
+                    if acquired:
+                        async with self.Session.bind_connection(connection):
+                            yield
+                        return
                 # ponytail: Polling frees the SQL pool; use a lock service if this key becomes hot.
                 await asyncio.sleep(0.1)
-        async with self._db_engine.connect() as connection:
-            async with connection.begin():
-                async with self.Session.bind_connection(connection):
-                    yield
+        async with self._db_engine.connect() as connection, connection.begin():
+            async with self.Session.bind_connection(connection):
+                yield
 
     @asynccontextmanager
-    async def version_write_transaction(self) -> AsyncIterator[None]:
+    async def version_write_transaction(self, workflow_permanent_id: str | None = None) -> AsyncIterator[None]:
         """Bind every write in the block to one transaction.
 
         A save allocates its version row before it can build the definition that fills it (the
         definition is keyed by the new ``workflow_id``). Committing the row first publishes an
         empty workflow as the latest version, so every write between entering and leaving this
-        block becomes visible at once instead.
+        block becomes visible at once instead. Updates also serialize with deletion for this workflow.
         """
-        async with self._workflow_creation_transaction():
-            yield
+        if workflow_permanent_id is None:
+            async with self._workflow_creation_transaction():
+                yield
+        else:
+            async with self.acquire_workflow_creation_lock(workflow_permanent_id):
+                yield
 
     async def _latest_version_definition(
         self, session: Any, workflow_permanent_id: str, organization_id: str | None
@@ -245,7 +313,7 @@ class WorkflowsRepository(BaseRepository):
             .filter_by(workflow_permanent_id=workflow_permanent_id, organization_id=organization_id)
             .filter(WorkflowModel.workflow_id != workflow_id)
             .filter(WorkflowModel.deleted_at.is_(None))
-            .filter(or_(WorkflowModel.created_by.is_(None), WorkflowModel.created_by != COPILOT_TEST_WORKFLOW_CREATOR))
+            .filter(or_(WorkflowModel.created_by.is_(None), WorkflowModel.created_by != EMBER_TEST_WORKFLOW_CREATOR))
             .filter(
                 WorkflowModel.version
                 > select(WorkflowModel.version).filter_by(workflow_id=workflow_id).scalar_subquery()
@@ -305,7 +373,10 @@ class WorkflowsRepository(BaseRepository):
         folder_id: str | None = None,
         created_by: str | None = None,
         edited_by: str | None = None,
+        edited_for: str | None | object = _UNSET,
+        build_source: WorkflowBuildSource | None = None,
         workflow_id: str | None = None,
+        requested_by: str | None | object = _UNSET,
     ) -> Workflow:
         async with self.Session() as session:
             # Policy is never taken from the caller's definition: a new version inherits exactly what
@@ -353,6 +424,13 @@ class WorkflowsRepository(BaseRepository):
                 folder_id=folder_id,
                 created_by=created_by,
                 edited_by=edited_by,
+                edited_for=(
+                    _ember_edited_for(organization_id, edited_by)
+                    if edited_for is _UNSET
+                    else cast(str | None, edited_for)
+                ),
+                build_source=build_source,
+                requested_by=_save_provenance(organization_id, requested_by),
             )
             if workflow_permanent_id:
                 workflow.workflow_permanent_id = workflow_permanent_id
@@ -360,9 +438,7 @@ class WorkflowsRepository(BaseRepository):
                 workflow.workflow_id = workflow_id
             if version:
                 workflow.version = version
-            session.add(workflow)
-
-            # Update folder's modified_at if folder_id is provided
+            # Serialize creates with folder cascades so the cascade sees this row or rejects the create.
             if folder_id:
                 # Validate folder exists and belongs to the same organization
                 folder_stmt = (
@@ -370,14 +446,16 @@ class WorkflowsRepository(BaseRepository):
                     .where(FolderModel.folder_id == folder_id)
                     .where(FolderModel.organization_id == organization_id)
                     .where(FolderModel.deleted_at.is_(None))
+                    .with_for_update()
                 )
                 folder_model = await session.scalar(folder_stmt)
                 if not folder_model:
                     raise ValueError(
                         f"Folder {folder_id} not found or does not belong to organization {organization_id}"
                     )
-                folder_model.modified_at = datetime.now(timezone.utc)
+                folder_model.modified_at = datetime.now(UTC).replace(tzinfo=None)
 
+            session.add(workflow)
             await session.commit()
             await session.refresh(workflow)
             return convert_to_workflow(workflow, self.debug_enabled)
@@ -443,25 +521,25 @@ class WorkflowsRepository(BaseRepository):
                 .where(WorkflowModel.workflow_id == workflow_id)
                 .where(WorkflowModel.organization_id == organization_id)
                 .where(WorkflowModel.deleted_at.is_(None))
-                .values(deleted_at=datetime.now(timezone.utc))
+                .values(deleted_at=datetime.now(UTC))
             )
             await session.execute(update_deleted_at_query)
             await session.commit()
 
     @db_operation("is_workflow_copilot_authored")
-    async def is_workflow_copilot_authored(self, workflow_permanent_id: str, organization_id: str) -> bool:
+    async def is_ember_authored(self, workflow_permanent_id: str, organization_id: str) -> bool:
         """Any saved version stamped by copilot marks the lineage. Test snapshots do not. The latest row is not a
         durable signal: user saves re-stamp created_by/edited_by. Deleted versions still count —
         provenance is historical."""
-        copilot_version_exists = (
+        ember_version_exists = (
             select(WorkflowModel.workflow_id)
             .filter_by(workflow_permanent_id=workflow_permanent_id, organization_id=organization_id)
-            .filter(or_(WorkflowModel.created_by == "copilot", WorkflowModel.edited_by == "copilot"))
-            .filter(or_(WorkflowModel.created_by.is_(None), WorkflowModel.created_by != COPILOT_TEST_WORKFLOW_CREATOR))
+            .filter(or_(WorkflowModel.created_by == EMBER_RUN_CREATOR, WorkflowModel.edited_by == EMBER_RUN_CREATOR))
+            .filter(or_(WorkflowModel.created_by.is_(None), WorkflowModel.created_by != EMBER_TEST_WORKFLOW_CREATOR))
             .limit(1)
         )
         async with self.Session() as session:
-            return (await session.scalar(copilot_version_exists)) is not None
+            return (await session.scalar(ember_version_exists)) is not None
 
     @db_operation("get_workflow")
     async def get_workflow(self, workflow_id: str, organization_id: str | None = None) -> Workflow | None:
@@ -502,7 +580,7 @@ class WorkflowsRepository(BaseRepository):
             # saved-workflow resolution must not select an in-flight test snapshot.
             get_workflow_query = get_workflow_query.filter(
                 WorkflowModel.deleted_at.is_(None),
-                or_(WorkflowModel.created_by.is_(None), WorkflowModel.created_by != COPILOT_TEST_WORKFLOW_CREATOR),
+                is_saved_workflow_version(WorkflowModel),
             )
         if organization_id:
             get_workflow_query = get_workflow_query.filter_by(organization_id=organization_id)
@@ -529,6 +607,56 @@ class WorkflowsRepository(BaseRepository):
                     is_template=is_template,
                 )
             return None
+
+    @db_operation("get_workflow_browser_profile_id")
+    async def get_workflow_browser_profile_id(
+        self, workflow_permanent_id: str, organization_id: str, version: int | None = None
+    ) -> str | None:
+        """The saved browser profile of the version get_workflow_by_permanent_id would return."""
+        query = select(WorkflowModel.browser_profile_id).where(
+            WorkflowModel.workflow_permanent_id == workflow_permanent_id,
+            WorkflowModel.organization_id == organization_id,
+            WorkflowModel.deleted_at.is_(None),
+            or_(WorkflowModel.created_by.is_(None), WorkflowModel.created_by != EMBER_TEST_WORKFLOW_CREATOR),
+        )
+        if version:
+            query = query.where(WorkflowModel.version == version)
+        async with self.Session() as session:
+            return await session.scalar(query.order_by(WorkflowModel.version.desc()).limit(1))
+
+    @db_operation("get_workflow_original_creators")
+    async def get_workflow_original_creators(
+        self, workflow_permanent_ids: set[str], organization_id: str
+    ) -> dict[str, str | None]:
+        if not workflow_permanent_ids:
+            return {}
+        async with self.Session() as session:
+            workflow_ids = (
+                select(WorkflowModel.organization_id, WorkflowModel.workflow_permanent_id)
+                .where(
+                    WorkflowModel.organization_id == organization_id,
+                    WorkflowModel.workflow_permanent_id.in_(workflow_permanent_ids),
+                )
+                .group_by(WorkflowModel.organization_id, WorkflowModel.workflow_permanent_id)
+                .subquery()
+            )
+            first_versions = _first_version_subquery(organization_id, workflow_permanent_ids)
+            result = await session.execute(
+                select(workflow_ids.c.workflow_permanent_id, WorkflowModel.created_by)
+                .select_from(workflow_ids)
+                .outerjoin(
+                    first_versions,
+                    (workflow_ids.c.organization_id == first_versions.c.organization_id)
+                    & (workflow_ids.c.workflow_permanent_id == first_versions.c.workflow_permanent_id),
+                )
+                .outerjoin(
+                    WorkflowModel,
+                    (WorkflowModel.organization_id == workflow_ids.c.organization_id)
+                    & (WorkflowModel.workflow_permanent_id == workflow_ids.c.workflow_permanent_id)
+                    & (WorkflowModel.version == first_versions.c.min_version),
+                )
+            )
+            return dict(result.all())
 
     @db_operation("get_workflow_for_workflow_run")
     async def get_workflow_for_workflow_run(
@@ -601,7 +729,7 @@ class WorkflowsRepository(BaseRepository):
         if filter_deleted:
             get_workflows_query = get_workflows_query.filter(
                 WorkflowModel.deleted_at.is_(None),
-                or_(WorkflowModel.created_by.is_(None), WorkflowModel.created_by != COPILOT_TEST_WORKFLOW_CREATOR),
+                or_(WorkflowModel.created_by.is_(None), WorkflowModel.created_by != EMBER_TEST_WORKFLOW_CREATOR),
             )
         if organization_id:
             get_workflows_query = get_workflows_query.filter_by(organization_id=organization_id)
@@ -611,7 +739,9 @@ class WorkflowsRepository(BaseRepository):
             workflows = (await session.scalars(get_workflows_query)).all()
             template_permanent_ids: set[str] = set()
             if workflows and organization_id:
-                template_permanent_ids = await self.get_org_template_permanent_ids(organization_id)
+                template_permanent_ids = await self.get_org_template_permanent_ids(
+                    organization_id, workflow_permanent_ids={workflow_permanent_id}
+                )
 
             return [
                 convert_to_workflow(
@@ -646,9 +776,7 @@ class WorkflowsRepository(BaseRepository):
                 )
                 .where(WorkflowModel.workflow_permanent_id.in_(workflow_permanent_ids))
                 .where(WorkflowModel.deleted_at.is_(None))
-                .where(
-                    or_(WorkflowModel.created_by.is_(None), WorkflowModel.created_by != COPILOT_TEST_WORKFLOW_CREATOR)
-                )
+                .where(or_(WorkflowModel.created_by.is_(None), WorkflowModel.created_by != EMBER_TEST_WORKFLOW_CREATOR))
                 .group_by(
                     WorkflowModel.workflow_permanent_id,
                 )
@@ -694,6 +822,11 @@ class WorkflowsRepository(BaseRepository):
         non-deleted workflows in the org, filtering out soft-deleted workflows."""
         if not workflow_permanent_ids:
             return set()
+        principal = get_request_principal()
+        accessible_folder_ids = await app.AGENT_FUNCTION.accessible_workflow_folder_ids(principal)
+        scoped_folder_ceiling = (
+            principal is not None and principal.api_key_access_mode == "scoped" and principal.api_key_reach == "folders"
+        )
         async with self.Session() as session:
             stmt = (
                 select(WorkflowModel.workflow_permanent_id)
@@ -702,6 +835,25 @@ class WorkflowsRepository(BaseRepository):
                 .where(WorkflowModel.deleted_at.is_(None))
                 .distinct()
             )
+            if accessible_folder_ids is not None:
+                # Folder moves only touch the latest live version, so judge each workflow by that version.
+                latest = aliased(WorkflowModel)
+                current_folder_id = (
+                    select(latest.folder_id)
+                    .where(
+                        latest.organization_id == organization_id,
+                        latest.workflow_permanent_id == WorkflowModel.workflow_permanent_id,
+                        latest.deleted_at.is_(None),
+                    )
+                    .order_by(latest.version.desc())
+                    .limit(1)
+                    .correlate_except(latest)
+                    .scalar_subquery()
+                )
+                folder_filter = current_folder_id.in_(accessible_folder_ids)
+                if not scoped_folder_ceiling:
+                    folder_filter = or_(current_folder_id.is_(None), folder_filter)
+                stmt = stmt.where(folder_filter)
             return set((await session.execute(stmt)).scalars().all())
 
     @db_operation("get_workflows_by_organization_id")
@@ -743,6 +895,11 @@ class WorkflowsRepository(BaseRepository):
         """
         if page < 1:
             raise ValueError(f"Page must be greater than 0, got {page}")
+        principal = get_request_principal()
+        accessible_folder_ids = await app.AGENT_FUNCTION.accessible_workflow_folder_ids(principal)
+        scoped_folder_ceiling = (
+            principal is not None and principal.api_key_access_mode == "scoped" and principal.api_key_reach == "folders"
+        )
         db_page = page - 1
         async with self.Session() as session:
             subquery = (
@@ -750,21 +907,20 @@ class WorkflowsRepository(BaseRepository):
                     WorkflowModel.organization_id,
                     WorkflowModel.workflow_permanent_id,
                     func.max(WorkflowModel.version).label("max_version"),
-                    func.min(WorkflowModel.version).label("min_version"),
                 )
                 .where(WorkflowModel.organization_id == organization_id)
                 .where(WorkflowModel.deleted_at.is_(None))
-                .where(
-                    or_(WorkflowModel.created_by.is_(None), WorkflowModel.created_by != COPILOT_TEST_WORKFLOW_CREATOR)
-                )
+                .where(or_(WorkflowModel.created_by.is_(None), WorkflowModel.created_by != EMBER_TEST_WORKFLOW_CREATOR))
                 .group_by(
                     WorkflowModel.organization_id,
                     WorkflowModel.workflow_permanent_id,
                 )
                 .subquery()
             )
-            # Saves re-stamp created_by on each new version, so the true creator is the earliest version's row.
+            # Saves re-stamp created_by on each new version, so the true creator is the earliest version's row,
+            # found the same way as get_workflow_original_creators so the list and the delete check agree.
             origin = aliased(WorkflowModel)
+            first_versions = _first_version_subquery(organization_id)
             # Deleted versions still count toward when the agent was born, as in get_workflow_permanent_id_created_at.
             lineage = aliased(WorkflowModel)
             first_created_at = (
@@ -785,10 +941,15 @@ class WorkflowsRepository(BaseRepository):
                     & (WorkflowModel.version == subquery.c.max_version),
                 )
                 .join(
+                    first_versions,
+                    (first_versions.c.organization_id == subquery.c.organization_id)
+                    & (first_versions.c.workflow_permanent_id == subquery.c.workflow_permanent_id),
+                )
+                .join(
                     origin,
-                    (origin.organization_id == subquery.c.organization_id)
-                    & (origin.workflow_permanent_id == subquery.c.workflow_permanent_id)
-                    & (origin.version == subquery.c.min_version),
+                    (origin.organization_id == first_versions.c.organization_id)
+                    & (origin.workflow_permanent_id == first_versions.c.workflow_permanent_id)
+                    & (origin.version == first_versions.c.min_version),
                 )
                 .outerjoin(
                     FolderModel,
@@ -811,6 +972,11 @@ class WorkflowsRepository(BaseRepository):
                 main_query = main_query.where(WorkflowModel.status.in_(statuses))
             if folder_id:
                 main_query = main_query.where(WorkflowModel.folder_id == folder_id)
+            if accessible_folder_ids is not None:
+                folder_filter = WorkflowModel.folder_id.in_(accessible_folder_ids)
+                if not scoped_folder_ceiling:
+                    folder_filter = or_(WorkflowModel.folder_id.is_(None), folder_filter)
+                main_query = main_query.where(folder_filter)
             if workflow_tags:
                 for subquery in workflow_tag_wpid_subqueries(workflow_tags, organization_id):
                     main_query = main_query.where(WorkflowModel.workflow_permanent_id.in_(subquery))
@@ -949,7 +1115,10 @@ class WorkflowsRepository(BaseRepository):
             rows = (await session.execute(main_query)).all()
             template_permanent_ids: set[str] = set()
             if rows and organization_id:
-                template_permanent_ids = await self.get_org_template_permanent_ids(organization_id)
+                page_permanent_ids = {workflow_model.workflow_permanent_id for workflow_model, _, _ in rows}
+                template_permanent_ids = await self.get_org_template_permanent_ids(
+                    organization_id, workflow_permanent_ids=page_permanent_ids
+                )
 
             workflows: list[Workflow] = []
             for workflow_model, original_created_by, original_created_at in rows:
@@ -958,7 +1127,7 @@ class WorkflowsRepository(BaseRepository):
                     self.debug_enabled,
                     is_template=workflow_model.workflow_permanent_id in template_permanent_ids,
                 )
-                workflow.original_created_by = original_created_by
+                workflow.set_original_created_by(original_created_by)
                 workflow.original_created_at = original_created_at
                 workflows.append(workflow)
             return workflows
@@ -979,6 +1148,7 @@ class WorkflowsRepository(BaseRepository):
                 .where(WorkflowModel.organization_id == organization_id)
                 .where(WorkflowModel.deleted_at.is_(None))
                 .where(WorkflowModel.browser_profile_id.is_(None))
+                .where(or_(WorkflowModel.created_by.is_(None), WorkflowModel.created_by != EMBER_TEST_WORKFLOW_CREATOR))
                 .values(browser_profile_id=browser_profile_id)
             )
             await session.commit()
@@ -1020,7 +1190,10 @@ class WorkflowsRepository(BaseRepository):
         sequential_key: str | None | object = _UNSET,
         created_by: str | None | object = _UNSET,
         edited_by: str | None | object = _UNSET,
+        edited_for: str | None | object = _UNSET,
+        build_source: WorkflowBuildSource | None | object = _UNSET,
         refuse_if_pinned_by_run_group: bool = False,
+        requested_by: str | None | object = _UNSET,
     ) -> Workflow:
         async with self.Session() as session:
             get_workflow_query = exclude_deleted(
@@ -1098,6 +1271,16 @@ class WorkflowsRepository(BaseRepository):
                     workflow.created_by = cast(str | None, created_by)
                 if edited_by is not _UNSET:
                     workflow.edited_by = cast(str | None, edited_by)
+                    # A restore passes the original row's value back; a new save is stamped from the live request.
+                    workflow.edited_for = (
+                        _ember_edited_for(workflow.organization_id, workflow.edited_by)
+                        if edited_for is _UNSET
+                        else cast(str | None, edited_for)
+                    )
+                if build_source is not _UNSET:
+                    workflow.build_source = cast(WorkflowBuildSource | None, build_source)
+                if requested_by is not _UNSET or workflow_definition is not None:
+                    workflow.requested_by = _save_provenance(workflow.organization_id, requested_by)
                 await session.commit()
                 await session.refresh(workflow)
                 is_template = (
@@ -1135,9 +1318,7 @@ class WorkflowsRepository(BaseRepository):
                 .where(WorkflowModel.organization_id == organization_id)
                 .where(WorkflowModel.version > expected_version)
                 .where(WorkflowModel.deleted_at.is_(None))
-                .where(
-                    or_(WorkflowModel.created_by.is_(None), WorkflowModel.created_by != COPILOT_TEST_WORKFLOW_CREATOR)
-                )
+                .where(or_(WorkflowModel.created_by.is_(None), WorkflowModel.created_by != EMBER_TEST_WORKFLOW_CREATOR))
                 .exists()
             )
             update_workflow_query = (
@@ -1223,9 +1404,7 @@ class WorkflowsRepository(BaseRepository):
                 .where(WorkflowModel.organization_id == organization_id)
                 .where(WorkflowModel.version > expected_version)
                 .where(WorkflowModel.deleted_at.is_(None))
-                .where(
-                    or_(WorkflowModel.created_by.is_(None), WorkflowModel.created_by != COPILOT_TEST_WORKFLOW_CREATOR)
-                )
+                .where(or_(WorkflowModel.created_by.is_(None), WorkflowModel.created_by != EMBER_TEST_WORKFLOW_CREATOR))
                 .exists()
             )
             update_workflow_query = (
@@ -1359,8 +1538,11 @@ class WorkflowsRepository(BaseRepository):
         sequential_key: str | None | object = _UNSET,
         created_by: str | None | object = _UNSET,
         edited_by: str | None | object = _UNSET,
+        edited_for: str | None | object = _UNSET,
+        build_source: WorkflowBuildSource | None | object = _UNSET,
         preserve_completion_contract: bool = True,
         refuse_if_pinned_by_run_group: bool = False,
+        requested_by: str | None | object = _UNSET,
     ) -> Workflow:
         """One-session, one-commit update of the workflow row + definition-parameter rows.
 
@@ -1485,6 +1667,16 @@ class WorkflowsRepository(BaseRepository):
                 workflow.created_by = cast(str | None, created_by)
             if edited_by is not _UNSET:
                 workflow.edited_by = cast(str | None, edited_by)
+                # A restore passes the original row's value back; a new save is stamped from the live request.
+                workflow.edited_for = (
+                    _ember_edited_for(workflow.organization_id, workflow.edited_by)
+                    if edited_for is _UNSET
+                    else cast(str | None, edited_for)
+                )
+            if build_source is not _UNSET:
+                workflow.build_source = cast(WorkflowBuildSource | None, build_source)
+            if requested_by is not _UNSET or workflow_definition is not None:
+                workflow.requested_by = _save_provenance(workflow.organization_id, requested_by)
 
             await session.commit()
             await session.refresh(workflow)
@@ -1502,55 +1694,76 @@ class WorkflowsRepository(BaseRepository):
                 is_template=is_template,
             )
 
-    @db_operation("soft_delete_workflow_and_schedules_by_permanent_id")
+    @db_operation("soft_delete_workflow_and_schedules_by_permanent_id", expected_errors=(WorkflowFolderChangedError,))
     async def soft_delete_workflow_and_schedules_by_permanent_id(
         self,
         workflow_permanent_id: str,
         organization_id: str | None = None,
-    ) -> tuple[list[str], str | None]:
-        """Soft-delete a workflow and its active schedules in a single DB transaction."""
-        async with self.Session() as session:
-            select_query = (
-                select(WorkflowScheduleModel.workflow_schedule_id)
-                .where(WorkflowScheduleModel.workflow_permanent_id == workflow_permanent_id)
-                .where(WorkflowScheduleModel.deleted_at.is_(None))
-            )
-            if organization_id is not None:
-                select_query = select_query.where(WorkflowScheduleModel.organization_id == organization_id)
-            result = await session.execute(select_query)
-            schedule_ids = list(result.scalars().all())
+        *,
+        expected_folder_assignment: tuple[str, str | None] | None = None,
+    ) -> tuple[list[tuple[str, str | None]], str | None]:
+        """Soft-delete a workflow and its active schedules in one transaction; returns (schedule id, backend id)."""
+        async with self.acquire_workflow_creation_lock(workflow_permanent_id):
+            async with self.Session() as session:
+                if expected_folder_assignment is not None:
+                    expected_workflow_id, expected_folder_id = expected_folder_assignment
+                    if expected_workflow_id != workflow_permanent_id:
+                        raise WorkflowFolderChangedError("Workflow folder changed during delete; retry the request.")
+                    workflow_query = (
+                        select(WorkflowModel)
+                        .where(WorkflowModel.workflow_permanent_id == workflow_permanent_id)
+                        .where(WorkflowModel.deleted_at.is_(None))
+                    )
+                    if organization_id is not None:
+                        workflow_query = workflow_query.where(WorkflowModel.organization_id == organization_id)
+                    current_workflow = await session.scalar(
+                        workflow_query.order_by(WorkflowModel.version.desc()).limit(1).with_for_update()
+                    )
+                    if current_workflow is not None and current_workflow.folder_id != expected_folder_id:
+                        raise WorkflowFolderChangedError("Workflow folder changed during delete; retry the request.")
 
-            deleted_at = datetime.now(timezone.utc)
-            if schedule_ids:
-                update_schedules_query = (
-                    update(WorkflowScheduleModel)
-                    .where(WorkflowScheduleModel.workflow_schedule_id.in_(schedule_ids))
-                    .values(deleted_at=deleted_at)
+                select_query = (
+                    select(WorkflowScheduleModel.workflow_schedule_id, WorkflowScheduleModel.backend_schedule_id)
+                    .where(WorkflowScheduleModel.workflow_permanent_id == workflow_permanent_id)
+                    .where(WorkflowScheduleModel.deleted_at.is_(None))
                 )
-                await session.execute(update_schedules_query)
+                if organization_id is not None:
+                    select_query = select_query.where(WorkflowScheduleModel.organization_id == organization_id)
+                result = await session.execute(select_query)
+                deleted_schedules = [(row[0], row[1]) for row in result.all()]
+                schedule_ids = [schedule_id for schedule_id, _ in deleted_schedules]
 
-            update_workflow_query = (
-                update(WorkflowModel)
-                .where(WorkflowModel.workflow_permanent_id == workflow_permanent_id)
-                .where(WorkflowModel.deleted_at.is_(None))
-            )
-            if organization_id is not None:
-                update_workflow_query = update_workflow_query.filter_by(organization_id=organization_id)
-            workflow_result = await session.execute(
-                update_workflow_query.values(deleted_at=deleted_at).returning(WorkflowModel.workflow_permanent_id)
-            )
-            deleted_workflow_id = workflow_result.scalars().first()
-            recording_delete_query = update(BrowserRecordingModel).where(
-                BrowserRecordingModel.workflow_permanent_id == workflow_permanent_id,
-                BrowserRecordingModel.deleted_at.is_(None),
-            )
-            if organization_id is not None:
-                recording_delete_query = recording_delete_query.where(
-                    BrowserRecordingModel.organization_id == organization_id
+                deleted_at = datetime.now(UTC)
+                if schedule_ids:
+                    update_schedules_query = (
+                        update(WorkflowScheduleModel)
+                        .where(WorkflowScheduleModel.workflow_schedule_id.in_(schedule_ids))
+                        .values(deleted_at=deleted_at)
+                    )
+                    await session.execute(update_schedules_query)
+
+                update_workflow_query = (
+                    update(WorkflowModel)
+                    .where(WorkflowModel.workflow_permanent_id == workflow_permanent_id)
+                    .where(WorkflowModel.deleted_at.is_(None))
                 )
-            await session.execute(recording_delete_query.values(deleted_at=deleted_at))
-            await session.commit()
-            return schedule_ids, deleted_workflow_id
+                if organization_id is not None:
+                    update_workflow_query = update_workflow_query.filter_by(organization_id=organization_id)
+                workflow_result = await session.execute(
+                    update_workflow_query.values(deleted_at=deleted_at).returning(WorkflowModel.workflow_permanent_id)
+                )
+                deleted_workflow_id = workflow_result.scalars().first()
+                recording_delete_query = update(BrowserRecordingModel).where(
+                    BrowserRecordingModel.workflow_permanent_id == workflow_permanent_id,
+                    BrowserRecordingModel.deleted_at.is_(None),
+                )
+                if organization_id is not None:
+                    recording_delete_query = recording_delete_query.where(
+                        BrowserRecordingModel.organization_id == organization_id
+                    )
+                await session.execute(recording_delete_query.values(deleted_at=deleted_at))
+                await session.commit()
+                return deleted_schedules, deleted_workflow_id
 
     @db_operation("add_workflow_template")
     async def add_workflow_template(
@@ -1592,7 +1805,7 @@ class WorkflowsRepository(BaseRepository):
                 .where(WorkflowTemplateModel.workflow_permanent_id == workflow_permanent_id)
                 .where(WorkflowTemplateModel.organization_id == organization_id)
                 .where(WorkflowTemplateModel.deleted_at.is_(None))
-                .values(deleted_at=datetime.now(timezone.utc))
+                .values(deleted_at=datetime.now(UTC))
             )
             await session.execute(update_deleted_at_query)
             await session.commit()
@@ -1601,14 +1814,22 @@ class WorkflowsRepository(BaseRepository):
     async def get_org_template_permanent_ids(
         self,
         organization_id: str,
+        *,
+        workflow_permanent_ids: Collection[str] | None = None,
     ) -> set[str]:
-        """Get all workflow_permanent_ids that are templates for an organization."""
+        """Get active template IDs for an organization, optionally restricted to the given IDs."""
+        if workflow_permanent_ids is not None and not workflow_permanent_ids:
+            return set()
+
+        query = (
+            select(WorkflowTemplateModel.workflow_permanent_id)
+            .where(WorkflowTemplateModel.organization_id == organization_id)
+            .where(WorkflowTemplateModel.deleted_at.is_(None))
+        )
+        if workflow_permanent_ids is not None:
+            query = query.where(WorkflowTemplateModel.workflow_permanent_id.in_(workflow_permanent_ids))
         async with self.Session() as session:
-            result = await session.scalars(
-                select(WorkflowTemplateModel.workflow_permanent_id)
-                .where(WorkflowTemplateModel.organization_id == organization_id)
-                .where(WorkflowTemplateModel.deleted_at.is_(None))
-            )
+            result = await session.scalars(query)
             return set(result.all())
 
     @db_operation("is_workflow_template")

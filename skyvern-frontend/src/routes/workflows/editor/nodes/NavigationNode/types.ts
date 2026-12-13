@@ -6,6 +6,8 @@ import { debuggableWorkflowBlockTypes } from "@/routes/workflows/types/workflowT
 export const MAX_STEPS_DEFAULT = 25;
 
 export type NavigationNodeData = NodeBaseData & {
+  completeVerification?: boolean;
+  completeCriterionIsUntrusted?: boolean;
   url: string;
   navigationGoal: string;
   errorCodeMapping: string;
@@ -37,7 +39,7 @@ export const navigationNodeDefaultData: NavigationNodeData = {
   completeCriterion: "",
   terminateCriterion: "",
   errorCodeMapping: "null",
-  model: { model_name: "" },
+  model: null,
   engine: null,
   maxRetries: null,
   maxStepsOverride: null,

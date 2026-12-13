@@ -27,6 +27,9 @@ const flagState = vi.hoisted(() => ({
 vi.mock("posthog-js/react", () => ({
   useFeatureFlagVariantKey: () => flagState.variant,
 }));
+vi.mock("@/hooks/usePostHogFeatureFlag", () => ({
+  usePostHogFeatureFlagVariantKey: () => flagState.variant,
+}));
 
 const COMPLETED_STATE: OnboardingState = {
   tour_completed_at: "2026-06-01T00:00:00Z",
@@ -115,6 +118,26 @@ describe("useContextualHints", () => {
       organization_id: undefined,
       step_id: "onboarding.hint_shown:v1",
     });
+  });
+
+  it("an anchor under the Doc (inert) shows no hint and spends nothing; it shows once the canvas is back", () => {
+    const cover = document.createElement("div");
+    cover.setAttribute("inert", "");
+    document.body.appendChild(cover);
+    const adder = document.createElement("div");
+    adder.setAttribute("data-tour", "node-adder");
+    cover.appendChild(adder);
+    const ctx = makeCtx();
+    renderAt("/workflows/wpid_1/build", ctx);
+
+    vi.advanceTimersByTime(DRIVE_AND_SHOW_MS);
+    expect(vi.mocked(driver)).not.toHaveBeenCalled();
+    expect(ctx.updateState).not.toHaveBeenCalled();
+
+    cover.removeAttribute("inert");
+    vi.advanceTimersByTime(DRIVE_AND_SHOW_MS);
+    expect(vi.mocked(driver)).toHaveBeenCalledOnce();
+    expect(ctx.updateState).toHaveBeenCalledWith({ seen_hint_block: true });
   });
 
   it("does not show when the Layer-1 tour is not completed", () => {

@@ -17,7 +17,7 @@ from skyvern.forge.sdk.browser_network_egress_monitor import BrowserNetworkEgres
 from skyvern.forge.sdk.core.http_request_authorization import deny_unenrolled_redirect_hop
 from skyvern.forge.sdk.db.repositories.browser_sessions import BrowserSessionsRepository
 from skyvern.forge.sdk.encrypt import encryptor
-from skyvern.forge.sdk.encrypt.base import EncryptMethod
+from skyvern.forge.sdk.encrypt.base import DEFAULT_ENCRYPT_METHOD
 from skyvern.forge.sdk.schemas.persistent_browser_sessions import (
     EXTERNAL_CDP_BROWSER_VENDOR,
     PersistentBrowserSession,
@@ -35,6 +35,8 @@ from skyvern.utils.url_validators import (
 from skyvern.webeye.browser_artifacts import BrowserArtifacts
 from skyvern.webeye.cdp_discovery import resolve_websocket_url
 from skyvern.webeye.cdp_download_interceptor import CDPDownloadInterceptor, bind_download_interceptor_to_context
+from skyvern.webeye.frame_documents import ensure_frame_document_recorder
+from skyvern.webeye.main_world_eval import default_evaluate_to_main_world
 from skyvern.webeye.persistent_sessions_manager import PersistentSessionsManager
 from skyvern.webeye.real_browser_state import RealBrowserState
 
@@ -195,12 +197,12 @@ async def close_expired_external_cdp_sessions(
 
 async def seal_cdp_url(cdp_url: str) -> str:
     """The stored form of a registration's address; the database, and every copy made of it, sees only this."""
-    return await encryptor.encrypt(cdp_url, EncryptMethod.AES)
+    return await encryptor.encrypt(cdp_url, DEFAULT_ENCRYPT_METHOD)
 
 
 async def attach_registered_cdp_browser(sealed_cdp_url: str) -> RealBrowserState:
     try:
-        cdp_url = await encryptor.decrypt(sealed_cdp_url, EncryptMethod.AES)
+        cdp_url = await encryptor.decrypt_unlabeled(sealed_cdp_url)
     except Exception as error:
         LOG.warning("Could not read a registered external CDP address", error_type=type(error).__name__)
         raise ExternalBrowserUnavailable("the stored address cannot be read") from None
@@ -238,6 +240,7 @@ async def connect_external_cdp_browser(cdp_url: str) -> RealBrowserState:
             if ws_url != cdp_url:
                 await check_external_cdp_address(ws_url)
             pw = await async_playwright().start()
+            default_evaluate_to_main_world(pw)
             browser = await pw.chromium.connect_over_cdp(ws_url, timeout=EXTERNAL_CDP_CONNECT_TIMEOUT_MS)
     except (BlockedHost, ExternalBrowserEndpointNotEncrypted):
         if pw is not None:
@@ -258,6 +261,7 @@ async def connect_external_cdp_browser(cdp_url: str) -> RealBrowserState:
         raise ExternalBrowserUnavailable("the browser exposes no default context")
     browser_context = browser.contexts[0]
     browser_context._skyvern_external_browser = True  # type: ignore[attr-defined]
+    ensure_frame_document_recorder(browser_context)
     # Ownership only, as for an adopted session: page-level Fetch would put a fail-closed request gate on the
     # caller's own tabs. A run rebinds it to its download scope when it acquires the browser.
     await bind_download_interceptor_to_context(

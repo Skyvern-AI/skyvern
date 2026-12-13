@@ -2,8 +2,15 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
+import os
+import re
+import select
 import shutil
+import subprocess
+import sys
 import threading
+import time
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, call
@@ -404,9 +411,10 @@ def test_run_mcp_http_transport_wires_auth_middleware(monkeypatch: pytest.Monkey
     set_stateless = MagicMock()
 
     monkeypatch.setattr(run_commands, "_cleanup_mcp_resources", cleanup)
-    monkeypatch.setattr(run_commands.atexit, "register", register)
+    monkeypatch.setattr(run_commands, "atexit", SimpleNamespace(register=register))
     monkeypatch.setattr("skyvern.cli.mcp_tools.mcp.run_async", run)
     monkeypatch.setattr("skyvern.cli.core.session_manager.set_stateless_http_mode", set_stateless)
+    monkeypatch.setattr("skyvern.forge.forge_app_initializer.start_forge_app", MagicMock())
 
     run_commands.run_mcp(
         transport="streamable-http",
@@ -444,6 +452,7 @@ def _compose_standalone_mcp_http_app(monkeypatch: pytest.MonkeyPatch, inner: Any
     monkeypatch.setattr(run_commands, "_cleanup_mcp_resources", AsyncMock())
     monkeypatch.setattr(run_commands.atexit, "register", MagicMock())
     monkeypatch.setattr("skyvern.cli.mcp_tools.mcp.run_async", run)
+    monkeypatch.setattr("skyvern.forge.forge_app_initializer.start_forge_app", MagicMock())
 
     run_commands.run_mcp(transport="streamable-http", port=9010, path="mcp")
 
@@ -470,11 +479,16 @@ def test_standalone_mcp_origin_validation_precedes_api_key_auth(monkeypatch: pyt
             raise HTTPException(status_code=401, detail="Invalid API key")
         return SimpleNamespace(
             organization=SimpleNamespace(organization_id="STORMBREAKER-org"),
-            token=SimpleNamespace(token_type=mcp_http_auth.OrganizationAuthTokenType.api),
+            token=SimpleNamespace(
+                id="oat_test",
+                token_type=mcp_http_auth.OrganizationAuthTokenType.api,
+                key_lookup_digest=None,
+            ),
         )
 
     monkeypatch.setattr(mcp_http_auth, "get_auth_db", lambda: auth_db)
     monkeypatch.setattr(mcp_http_auth, "resolve_org_from_api_key", resolve_org_from_api_key)
+    monkeypatch.setattr(mcp_http_auth, "revalidate_api_key_state", AsyncMock(return_value=None))
     mcp_http_auth._api_key_validation_cache.clear()
 
     async def mcp_endpoint(request: Request) -> JSONResponse:
@@ -526,10 +540,104 @@ def test_standalone_mcp_origin_validation_precedes_api_key_auth(monkeypatch: pyt
     assert card.headers["access-control-allow-origin"] == "*"
 
 
-@pytest.mark.asyncio
-async def test_run_task_tool_registration_points_to_browser_module() -> None:
-    from skyvern.cli.mcp_tools import mcp  # noqa: PLC0415
+# A stdio MCP process is spawned per client session, so whatever it imports at boot is paid once per session.
+# These pull in the LLM, workflow and database stack (~330 MB) that no stdio tool needs until it runs.
+SERVER_ONLY_MODULES = frozenset(
+    {
+        "litellm",
+        "openai",
+        "anthropic",
+        "pandas",
+        "azure",
+        "docx",
+        "asyncssh",
+        "libcst",
+        "psycopg",
+        "skyvern.forge.agent_functions",
+        "skyvern.forge.sdk.api.llm.config_registry",
+        "skyvern.core.script_generations.skyvern_page",
+        "skyvern.cli.core.mcp_http_auth",
+    }
+)
+# Boot imports about 2,300 modules; main imported about 7,100. The cap catches a leak through a module the set above omits.
+MAX_BOOT_MODULES = 4_000
+_IMPORT_TIME_LINE = re.compile(r"^import time:\s+\d+ \|\s+\d+ \|\s*(\S+)$")
 
-    tool = await mcp.get_tool("skyvern_run_task")
-    assert tool is not None
-    assert tool.fn.__module__ == "skyvern.cli.mcp_tools.browser"
+
+def _next_json_line(proc: subprocess.Popen[bytes], buffer: bytearray, deadline: float) -> dict[str, Any]:
+    assert proc.stdout is not None
+    while True:
+        newline = buffer.find(b"\n")
+        if newline >= 0:
+            line = bytes(buffer[:newline])
+            del buffer[: newline + 1]
+            try:
+                return json.loads(line)
+            except ValueError:
+                continue
+        remaining = deadline - time.monotonic()
+        assert remaining > 0, "timed out waiting for the MCP server"
+        if select.select([proc.stdout], [], [], remaining)[0]:
+            chunk = os.read(proc.stdout.fileno(), 65536)
+            assert chunk, "the MCP server closed stdout"
+            buffer.extend(chunk)
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="the probe reads the server stdout with select, which Windows pipes lack"
+)
+def test_stdio_server_boot_and_shutdown_never_import_the_server_graph(tmp_path: Any) -> None:
+    import_log = tmp_path / "importtime.txt"
+    env = {
+        **os.environ,
+        "SKYVERN_API_KEY": "test-key",
+        "SKYVERN_BASE_URL": "http://127.0.0.1:9",
+        "SKYVERN_TELEMETRY": "false",
+    }
+    with import_log.open("wb") as stderr:
+        proc = subprocess.Popen(
+            [sys.executable, "-X", "importtime", "-m", "skyvern", "run", "mcp"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=stderr,
+            env=env,
+        )
+        try:
+            assert proc.stdin is not None
+            buffer = bytearray()
+            deadline = time.monotonic() + 120
+            requests: list[dict[str, Any]] = [
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": {},
+                        "clientInfo": {"name": "boot-probe", "version": "0"},
+                    },
+                },
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+            ]
+            for request in requests:
+                proc.stdin.write(json.dumps(request).encode() + b"\n")
+                proc.stdin.flush()
+                if "id" in request:
+                    response = _next_json_line(proc, buffer, deadline)
+                    while response.get("id") != request["id"]:
+                        response = _next_json_line(proc, buffer, deadline)
+            tool_names = {tool["name"] for tool in response["result"]["tools"]}
+            proc.stdin.close()
+            proc.wait(timeout=60)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+    assert "skyvern_browser_session_create" in tool_names
+    imported = {
+        match.group(1) for line in import_log.read_text().splitlines() if (match := _IMPORT_TIME_LINE.match(line))
+    }
+    assert sorted(SERVER_ONLY_MODULES & imported) == []
+    assert len(imported) < MAX_BOOT_MODULES, f"{len(imported)} modules imported at boot"

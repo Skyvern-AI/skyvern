@@ -17,13 +17,15 @@ import {
   beforeEach,
   describe,
   expect,
+  onTestFinished,
   test,
   vi,
 } from "vitest";
 
 import { ProxyLocation, Status } from "@/api/types";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { useCopilotActionStore } from "@/store/useCopilotActionStore";
+import { useEmberActionStore } from "@/store/useEmberActionStore";
+import { useEmberProposalStore } from "@/store/EmberProposalStore";
 import {
   clearDeferredEdits,
   deferredEdits,
@@ -57,6 +59,17 @@ vi.mock("../editor/hooks/useSaveWorkflow", () => ({
   useSaveWorkflow: () => saveWorkflowSpy,
 }));
 vi.mock("@/api/AxiosClient", () => ({ getClient: getClientMock }));
+const docScreen = vi.hoisted(() => ({
+  onScreen: false,
+  panes: ["editor"] as string[],
+}));
+vi.mock("../editor/doc/useDocOnScreen", () => ({
+  useDocOnScreen: () => docScreen.onScreen,
+}));
+vi.mock("./useStudioPanes", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./useStudioPanes")>()),
+  useStudioPanes: () => ({ panes: docScreen.panes }),
+}));
 vi.mock("@/hooks/useCredentialGetter", () => ({
   useCredentialGetter: () => vi.fn(),
 }));
@@ -65,7 +78,6 @@ import { stringify as toYaml } from "yaml";
 
 import type { BlockYAML } from "@/routes/workflows/types/workflowYamlTypes";
 import { snapshotOf } from "@/routes/workflows/editor/workflowChangesSummary";
-import { useRecordingStore } from "@/store/useRecordingStore";
 import {
   SaveRefusedError,
   SaveStaleError,
@@ -79,6 +91,13 @@ import { useWorkflowYamlEditorStore } from "@/store/WorkflowYamlEditorStore";
 import { useAutoGenerateWorkflowTitle } from "../hooks/useAutoGenerateWorkflowTitle";
 import { taskNodeDefaultData } from "../editor/nodes/TaskNode/types";
 
+import { useRunValidationStore } from "../editor/runValidation/useRunValidationStore";
+import {
+  DOC_RUN_AGENT_EVENT,
+  DOC_SHOW_PROBLEMS_EVENT,
+} from "../editor/doc/docKeys";
+import { publishDocCriticalProblems } from "../editor/doc/docRunCheckStore";
+import { DocEditBar } from "../editor/doc/DocEditing";
 import { RunStopButton, SaveButton, TitleSection } from "./StudioTopBar";
 
 // jsdom lacks ResizeObserver, which Radix's tooltip popper constructs once a
@@ -155,6 +174,11 @@ function mockRun(status: Status, overrides: Record<string, unknown> = {}) {
       ...overrides,
     },
   });
+}
+
+// RunStopButton reads this store, so touching it re-renders with the run mock's new value.
+function rerenderRun() {
+  act(() => useRunValidationStore.setState({ blockingBlocks: [] }));
 }
 
 function locationState() {
@@ -315,7 +339,7 @@ describe("RunStopButton concurrency with a live block run", () => {
 
   test("an editor-open layout is NOT carried into the run form (full runs reset)", () => {
     mockRun(Status.Completed);
-    renderAt("/workflows/wpid_1/studio?wr=wr_1&panes=editor,copilot");
+    renderAt("/workflows/wpid_1/studio?wr=wr_1&panes=editor,ember");
 
     fireEvent.click(screen.getByRole("button", { name: "Re-run" }));
 
@@ -374,14 +398,17 @@ const saveData = (blocks: Array<BlockYAML>): WorkflowSaveData =>
     settings: { proxyLocation: "RESIDENTIAL" },
     workflow: {
       title: "T",
+      workflow_permanent_id: "wpid_1",
+      version: 1,
       workflow_definition: { version: 2, blocks: [], parameters: [] },
     },
   }) as unknown as WorkflowSaveData;
 
-function renderSaveButton() {
+function renderSaveButton(withDoc = false) {
   return render(
     <TooltipProvider delayDuration={0}>
       <SaveButton />
+      {withDoc && <DocEditBar />}
     </TooltipProvider>,
   );
 }
@@ -392,18 +419,75 @@ function renderSaveButton() {
 // list. Each case here has `contentDirty` stale-false to exercise that gap.
 describe("SaveButton confirmation gating", () => {
   afterEach(() => {
+    useEmberProposalStore.setState({ proposal: null });
     useWorkflowSnapshotStore.getState().clearSnapshot();
     useWorkflowHasChangesStore.setState({
       getSaveData: () => null,
       saveIsPending: false,
       saveBlockedReason: null,
+      baseVersions: {},
     });
     useWorkflowYamlEditorStore.setState({
       active: false,
       draft: "",
       entrySnapshot: "",
+      authoringInProgress: false,
+      emberAcceptance: null,
     });
-    useRecordingStore.setState({ isRecording: false });
+  });
+
+  test.each([
+    {
+      lock: { authoringInProgress: true },
+      reason: "Finish the current authoring action before saving",
+    },
+    {
+      lock: { emberAcceptance: Symbol("acceptance") },
+      reason: "Wait for the Ember change to finish",
+    },
+  ])(
+    "disables Save while the editor is locked: $reason",
+    ({ lock, reason }) => {
+      const clean = saveData([block("a", { url: "x" })]);
+      useWorkflowHasChangesStore.setState({
+        getSaveData: () => clean,
+        hasChanges: true,
+        saveIsPending: false,
+      });
+      useWorkflowYamlEditorStore.setState(lock);
+
+      renderSaveButton();
+      const save = screen.getByRole("button", {
+        name: "Save workflow",
+        description: reason,
+      });
+      expect(save.matches(":disabled")).toBe(true);
+
+      act(() =>
+        useWorkflowYamlEditorStore.setState({
+          authoringInProgress: false,
+          emberAcceptance: null,
+        }),
+      );
+      expect(save.matches(":disabled")).toBe(false);
+    },
+  );
+
+  test("disables Save while the Doc has a pending Ember proposal", () => {
+    useEmberProposalStore.setState({ proposal: {} as never });
+
+    renderSaveButton();
+    const save = screen.getByRole("button", {
+      name: "Save workflow",
+      description: "Resolve the Ember proposal before saving.",
+    });
+    expect(save.matches(":disabled")).toBe(true);
+
+    fireEvent.click(save);
+    expect(saveWorkflowSpy).not.toHaveBeenCalled();
+
+    act(() => useEmberProposalStore.setState({ proposal: null }));
+    expect(save.matches(":disabled")).toBe(false);
   });
 
   test("confirms a dirty draft even when contentDirty is stale-false", () => {
@@ -456,28 +540,160 @@ describe("SaveButton confirmation gating", () => {
   );
 
   test.each([
-    [true, 1],
-    [false, 0],
+    { name: "existing changes", hasChanges: true, expectedSave: true },
+    {
+      name: "change check fails with existing changes",
+      hasChanges: true,
+      checkThrows: true,
+      expectedSave: true,
+    },
+    {
+      name: "dirty check fails after a save hint",
+      viewerHasSaved: false,
+      savedByAnotherPerson: false,
+      baseVersion: 1,
+      dirtyCheckThrows: true,
+    },
+    {
+      name: "dirty check fails after a confirmation hint",
+      viewerHasSaved: false,
+      savedByAnotherPerson: true,
+      baseVersion: 1,
+      dirtyCheckThrows: true,
+    },
+    {
+      name: "no owner marker",
+      viewerHasSaved: false,
+      savedByAnotherPerson: false,
+      baseVersion: 1,
+      expectedSave: true,
+    },
+    {
+      name: "other saver",
+      viewerHasSaved: false,
+      savedByAnotherPerson: true,
+      baseVersion: 1,
+      expectedConfirm: true,
+    },
+    {
+      name: "other saver from Doc shortcut",
+      viewerHasSaved: false,
+      savedByAnotherPerson: true,
+      baseVersion: 1,
+      expectedConfirm: true,
+      useShortcut: true,
+    },
+    {
+      name: "other saver from Doc Ctrl+S",
+      viewerHasSaved: false,
+      savedByAnotherPerson: true,
+      baseVersion: 1,
+      expectedConfirm: true,
+      useShortcut: true,
+      useCtrlKey: true,
+    },
+    {
+      name: "Doc shortcut while saving is locked",
+      viewerHasSaved: false,
+      savedByAnotherPerson: true,
+      baseVersion: 1,
+      useShortcut: true,
+      saveLocked: true,
+    },
+    {
+      name: "stale base with other saver",
+      viewerHasSaved: false,
+      savedByAnotherPerson: true,
+      baseVersion: 2,
+    },
+    {
+      name: "stale base",
+      viewerHasSaved: false,
+      savedByAnotherPerson: false,
+      baseVersion: 2,
+    },
+    { name: "already saved", viewerHasSaved: true, baseVersion: 1 },
+    { name: "null hint", viewerHasSaved: null, baseVersion: 1 },
+    { name: "missing hint", baseVersion: 1 },
   ])(
-    "a draft matching the baseline saves with no confirmation only when the editor has changes (hasChanges %s)",
-    (hasChanges, saves) => {
+    "Save with $name",
+    ({
+      hasChanges = false,
+      viewerHasSaved,
+      savedByAnotherPerson,
+      baseVersion,
+      checkThrows = false,
+      dirtyCheckThrows = false,
+      useShortcut = false,
+      useCtrlKey = false,
+      saveLocked = false,
+      expectedSave = false,
+      expectedConfirm = false,
+    }) => {
       const clean = saveData([block("a", { url: "x" })]);
+      clean.workflow.viewer_has_saved = viewerHasSaved;
+      clean.workflow.saved_by_another_person = savedByAnotherPerson;
+      const snapshot = snapshotOf(clean);
+      if (dirtyCheckThrows) {
+        Object.defineProperty(clean, "blocks", {
+          get: () => {
+            throw new Error("dirty check failed");
+          },
+        });
+      }
+      let saved = false;
+      saveWorkflowSpy.mockImplementationOnce(async () => {
+        saved = true;
+      });
       useWorkflowHasChangesStore.setState({
-        getSaveData: () => clean,
+        getSaveData: () => {
+          if (checkThrows) throw new Error("change check failed");
+          return clean;
+        },
         saveIsPending: false,
         hasChanges,
+        baseVersions: baseVersion === undefined ? {} : { wpid_1: baseVersion },
       });
       useWorkflowSnapshotStore.setState({
-        snapshot: snapshotOf(clean),
+        snapshot,
         contentDirty: false,
         userHasEdited: false,
       });
+      useWorkflowYamlEditorStore.setState({ authoringInProgress: saveLocked });
 
-      renderSaveButton();
-      fireEvent.click(screen.getByRole("button", { name: "Save workflow" }));
+      renderSaveButton(useShortcut);
+      const requestSave = () => {
+        if (useShortcut)
+          fireEvent.keyDown(document.body, {
+            key: "s",
+            metaKey: !useCtrlKey,
+            ctrlKey: useCtrlKey,
+          });
+        else
+          fireEvent.click(
+            screen.getByRole("button", { name: "Save workflow" }),
+          );
+      };
+      requestSave();
 
       expect(screen.queryByText("Saving Changes")).toBeNull();
-      expect(saveWorkflowSpy).toHaveBeenCalledTimes(saves);
+      expect(saved).toBe(expectedSave);
+      if (expectedConfirm) {
+        expect(screen.getByText("Save without changes?")).toBeTruthy();
+        expect(
+          screen.getByText(
+            "Another person saved this workflow last. If you save it, their scheduled and triggered runs of this workflow will fail at connected-account steps until they save it again. Save only if this workflow should run for you.",
+          ),
+        ).toBeTruthy();
+        fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+        expect(saved).toBe(false);
+        requestSave();
+        fireEvent.click(screen.getByRole("button", { name: "Save" }));
+        expect(saved).toBe(true);
+      } else {
+        expect(screen.queryByText("Save without changes?")).toBeNull();
+      }
+      saveWorkflowSpy.mockReset();
     },
   );
 
@@ -520,7 +736,7 @@ describe("SaveButton confirmation gating", () => {
       getSaveData: () => clean,
       saveIsPending: false,
       saveBlockedReason:
-        "This workflow changed after Copilot staged its proposal.",
+        "This workflow changed after Ember staged its proposal.",
     });
     useWorkflowSnapshotStore.setState({
       snapshot: snapshotOf(clean),
@@ -531,7 +747,7 @@ describe("SaveButton confirmation gating", () => {
     renderSaveButton();
     const save = screen.getByRole("button", {
       name: "Save workflow (paused)",
-      description: "This workflow changed after Copilot staged its proposal.",
+      description: "This workflow changed after Ember staged its proposal.",
     });
     expect(save.matches(":disabled")).toBe(false);
     fireEvent.click(save);
@@ -539,7 +755,7 @@ describe("SaveButton confirmation gating", () => {
     expect(
       screen.getByRole("dialog", {
         name: "Save is paused",
-        description: "This workflow changed after Copilot staged its proposal.",
+        description: "This workflow changed after Ember staged its proposal.",
       }),
     ).toBeTruthy();
     expect(
@@ -576,7 +792,7 @@ describe("SaveButton with a new Goal that isn't applied yet", () => {
       getSaveData: () => null,
       saveIsPending: false,
     });
-    useCopilotActionStore.setState({
+    useEmberActionStore.setState({
       pendingGoalChanges: [],
       pendingBuild: null,
       generatingBlockLabel: null,
@@ -585,8 +801,8 @@ describe("SaveButton with a new Goal that isn't applied yet", () => {
     });
   });
 
-  test("asks instead of saving, and Apply asks the copilot to follow the new Goal", () => {
-    useCopilotActionStore.setState({
+  test("asks instead of saving, and Apply asks the Ember to follow the new Goal", () => {
+    useEmberActionStore.setState({
       pendingGoalChanges: [{ label: "a", goal: "New", previousGoal: "Old" }],
     });
 
@@ -598,7 +814,7 @@ describe("SaveButton with a new Goal that isn't applied yet", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Apply new Goal" }));
 
-    expect(useCopilotActionStore.getState().pendingBuild).toEqual({
+    expect(useEmberActionStore.getState().pendingBuild).toEqual({
       blockLabel: "a",
       prompt: "New",
       applyingGoalChange: true,
@@ -612,9 +828,9 @@ describe("SaveButton with a new Goal that isn't applied yet", () => {
     useWorkflowHasChangesStore.setState({ getSaveData: () => edited });
     const undoGoalChange = vi.fn(() => {
       useWorkflowHasChangesStore.setState({ getSaveData: afterUndo });
-      useCopilotActionStore.getState().setPendingGoalChanges([]);
+      useEmberActionStore.getState().setPendingGoalChanges([]);
     });
-    useCopilotActionStore.setState({
+    useEmberActionStore.setState({
       pendingGoalChanges: [{ label: "a", goal: "New", previousGoal: "Old" }],
       undoGoalChange,
     });
@@ -631,7 +847,7 @@ describe("SaveButton with a new Goal that isn't applied yet", () => {
   });
 
   test("offers no undo when the old Goal is unknown", () => {
-    useCopilotActionStore.setState({
+    useEmberActionStore.setState({
       pendingGoalChanges: [{ label: "a", goal: "New", previousGoal: null }],
     });
 
@@ -650,11 +866,10 @@ describe("TitleSection title link + edit affordance", () => {
     clearDeferredEdits();
     useWorkflowYamlEditorStore.setState({
       commitInProgress: false,
-      copilotAcceptance: null,
+      emberAcceptance: null,
     });
     useWorkflowTitleStore.setState({ title: "My Workflow" });
     useWorkflowHasChangesStore.setState({ hasChanges: false });
-    useRecordingStore.setState({ isRecording: false });
   });
 
   function AutoTitleGenerator() {
@@ -706,7 +921,7 @@ describe("TitleSection title link + edit affordance", () => {
     renderTitleSection();
     const link = screen.getByRole("link", { name: "My Workflow" });
     expect(link.getAttribute("href")).toBe("/agents/wpid_abc/runs");
-    // jsdom can't evaluate :hover; pin the color cue (mirrors WorkflowScriptsPage's runs link).
+    // jsdom can't evaluate :hover; pin the color cue.
     expect(link.className).toContain("hover:text-blue-700");
     expect(link.className).toContain("dark:hover:text-blue-400");
     // Radix mounts the tooltip content on focus (visible + a11y copies), so
@@ -733,8 +948,8 @@ describe("TitleSection title link + edit affordance", () => {
   });
 
   test.each([
-    { commitInProgress: true, copilotAcceptance: null },
-    { commitInProgress: false, copilotAcceptance: Symbol("acceptance") },
+    { commitInProgress: true, emberAcceptance: null },
+    { commitInProgress: false, emberAcceptance: Symbol("acceptance") },
   ])("preserves a rename entered before the editor locks: %s", (lock) => {
     renderTitleSection();
     fireEvent.click(
@@ -754,7 +969,7 @@ describe("TitleSection title link + edit affordance", () => {
     act(() =>
       useWorkflowYamlEditorStore.setState({
         commitInProgress: false,
-        copilotAcceptance: null,
+        emberAcceptance: null,
       }),
     );
     expect(useWorkflowTitleStore.getState().title).toBe("Renamed during save");
@@ -773,7 +988,7 @@ describe("TitleSection title link + edit affordance", () => {
       });
       act(() =>
         useWorkflowYamlEditorStore.setState({
-          copilotAcceptance: Symbol("queued-send"),
+          emberAcceptance: Symbol("queued-send"),
         }),
       );
       view.unmount();
@@ -791,7 +1006,7 @@ describe("TitleSection title link + edit affordance", () => {
         expect(useWorkflowTitleStore.getState().title).toBe(storeTitle);
         expect(useWorkflowHasChangesStore.getState().hasChanges).toBe(false);
         act(() =>
-          useWorkflowYamlEditorStore.setState({ copilotAcceptance: null }),
+          useWorkflowYamlEditorStore.setState({ emberAcceptance: null }),
         );
         const applies = storeTitle === "My Workflow";
         expect(useWorkflowTitleStore.getState().title).toBe(
@@ -983,5 +1198,328 @@ describe("RunStopButton on an agent with no blocks", () => {
     fireEvent.click(runButton);
     expect(screen.queryByText("Start a full run?")).toBeNull();
     expect(screen.queryByRole("button", { name: /Stop/ })).not.toBeNull();
+  });
+});
+
+describe("RunStopButton from the Doc", () => {
+  afterEach(() => {
+    useRunValidationStore.setState({ blockingBlocks: [] });
+  });
+
+  test("Shift+Enter on a Doc line opens the run form, as Run does, and does nothing while Run is blocked", () => {
+    workflowRunQueryMock.mockReturnValue({ data: undefined });
+    useRunValidationStore.setState({
+      blockingBlocks: [
+        { id: "n1", label: "Log in", ancestorIds: [], path: [] },
+      ],
+    });
+    renderAt("/workflows/wpid_1/studio");
+    act(() => {
+      window.dispatchEvent(new Event(DOC_RUN_AGENT_EVENT));
+    });
+    expect(screen.queryByTestId("location")).toBeNull();
+
+    act(() => {
+      useRunValidationStore.setState({ blockingBlocks: [] });
+    });
+    act(() => {
+      window.dispatchEvent(new Event(DOC_RUN_AGENT_EVENT));
+    });
+    expect(screen.getByTestId("location").textContent).toBe(
+      "/agents/wpid_1/run",
+    );
+  });
+  test("Shift+Enter during a block run asks the same 'Start a full run?' question as the visible Run", () => {
+    renderAt("/workflows/wpid_1/studio?wr=wr_1&bl=Block%201");
+    act(() => {
+      window.dispatchEvent(new Event(DOC_RUN_AGENT_EVENT));
+    });
+    expect(screen.queryByText("Start a full run?")).not.toBeNull();
+    expect(screen.queryByTestId("location")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Start full run" }));
+    expect(screen.getByTestId("location").textContent).toBe(
+      "/agents/wpid_1/run",
+    );
+  });
+
+  test("a block run that ends with the full-run question open does not reopen it with the next block run", () => {
+    renderAt("/workflows/wpid_1/studio?wr=wr_1&bl=Block%201");
+    act(() => {
+      window.dispatchEvent(new Event(DOC_RUN_AGENT_EVENT));
+    });
+    expect(screen.queryByText("Start a full run?")).not.toBeNull();
+    mockRun(Status.Completed);
+    rerenderRun();
+    mockRun(Status.Running);
+    rerenderRun();
+    expect(screen.queryByText("Start a full run?")).toBeNull();
+  });
+
+  test("Shift+Enter during a full run starts nothing", () => {
+    renderAt("/workflows/wpid_1/studio?wr=wr_1");
+    act(() => {
+      window.dispatchEvent(new Event(DOC_RUN_AGENT_EVENT));
+    });
+    expect(screen.queryByText("Start a full run?")).toBeNull();
+    expect(screen.queryByTestId("location")).toBeNull();
+  });
+});
+
+describe("RunStopButton with critical Doc problems", () => {
+  const critical = [
+    {
+      key: "n1:fix:0",
+      step: "Go to URL · Open the site",
+      message: "This step has no URL. Type it on the line, or use @.",
+    },
+  ];
+  beforeEach(() => {
+    workflowRunQueryMock.mockReturnValue({ data: undefined });
+    docScreen.onScreen = true;
+    publishDocCriticalProblems(critical);
+  });
+  afterEach(() => {
+    docScreen.onScreen = false;
+    docScreen.panes = ["editor"];
+    publishDocCriticalProblems([]);
+  });
+
+  test("Escape returns focus to Run, and Fix problems hands the list where focus was", async () => {
+    const shown = vi.fn();
+    window.addEventListener(DOC_SHOW_PROBLEMS_EVENT, shown);
+    try {
+      renderAt("/workflows/wpid_1/studio");
+      const run = screen.getByRole("button", { name: /Run/ });
+      act(() => run.focus());
+      fireEvent.click(run);
+      fireEvent.keyDown(document.activeElement ?? document.body, {
+        key: "Escape",
+      });
+      expect(screen.queryByText("Run with 1 problem?")).toBeNull();
+      await waitFor(() => expect(document.activeElement).toBe(run));
+
+      fireEvent.click(run);
+      fireEvent.click(screen.getByRole("button", { name: "Fix problems" }));
+      expect(
+        (shown.mock.calls[0]![0] as CustomEvent).detail.returnPoint.element,
+      ).toBe(run);
+    } finally {
+      window.removeEventListener(DOC_SHOW_PROBLEMS_EVENT, shown);
+    }
+  });
+
+  const docLine = (label: string) => {
+    const el = document.createElement("div");
+    el.setAttribute("data-doc-line", "");
+    el.setAttribute("role", "textbox");
+    el.setAttribute("aria-label", label);
+    el.tabIndex = 0;
+    return el;
+  };
+  // Run pressed from the line at `pressedAt` (inside step n1 unless `topLevel`); the Doc remounts it as
+  // `remountedLabel` while the question is open.
+  const askFromLine = ({
+    labels,
+    pressedAt,
+    topLevel = false,
+  }: {
+    labels: string[];
+    pressedAt: number;
+    topLevel?: boolean;
+  }) => {
+    renderAt("/workflows/wpid_1/studio");
+    const step = document.createElement("div");
+    if (!topLevel) step.setAttribute("data-doc-node-id", "n1");
+    const lines = labels.map(docLine);
+    step.append(...lines);
+    document.body.append(step);
+    onTestFinished(() => step.remove());
+    act(() => lines[pressedAt]!.focus());
+    act(() => {
+      window.dispatchEvent(new Event(DOC_RUN_AGENT_EVENT));
+    });
+    expect(screen.queryByText("Run with 1 problem?")).not.toBeNull();
+    return lines;
+  };
+  const remountAndEscape = (line: HTMLElement, remountedLabel: string) => {
+    const remounted = docLine(remountedLabel);
+    line.replaceWith(remounted);
+    fireEvent.keyDown(document.activeElement ?? document.body, {
+      key: "Escape",
+    });
+    return remounted;
+  };
+
+  test("Escape returns focus to the remounted line Run was pressed from, not the step's first line", async () => {
+    const lines = askFromLine({
+      labels: ["navigation navigationGoal", "navigation url"],
+      pressedAt: 1,
+    });
+    const remounted = remountAndEscape(lines[1]!, "navigation url");
+    await waitFor(() => expect(document.activeElement).toBe(remounted));
+  });
+
+  test("Escape returns to the second of two Notes in a loop when it remounts, not the first", async () => {
+    const lines = askFromLine({ labels: ["Note", "Note"], pressedAt: 1 });
+    const remounted = remountAndEscape(lines[1]!, "Note");
+    await waitFor(() => expect(document.activeElement).toBe(remounted));
+    expect(document.activeElement).not.toBe(lines[0]);
+  });
+
+  test("Escape falls back to the step's first line when the line Run was pressed from is gone", async () => {
+    const lines = askFromLine({
+      labels: ["navigation navigationGoal", "navigation url"],
+      pressedAt: 1,
+    });
+    remountAndEscape(lines[1]!, "navigation title");
+    await waitFor(() => expect(document.activeElement).toBe(lines[0]));
+  });
+
+  test("Escape from a top-level Note that remounted lands on Run, not on the page", async () => {
+    const lines = askFromLine({
+      labels: ["Note"],
+      pressedAt: 0,
+      topLevel: true,
+    });
+    remountAndEscape(lines[0]!, "Note");
+    const run = screen.getByRole("button", { name: /Run/ });
+    await waitFor(() => expect(document.activeElement).toBe(run));
+  });
+
+  test("Fix problems hands the list the pressed line's step, label and index", () => {
+    const shown = vi.fn();
+    window.addEventListener(DOC_SHOW_PROBLEMS_EVENT, shown);
+    onTestFinished(() =>
+      window.removeEventListener(DOC_SHOW_PROBLEMS_EVENT, shown),
+    );
+    const lines = askFromLine({ labels: ["Note", "Note"], pressedAt: 1 });
+    fireEvent.click(screen.getByRole("button", { name: "Fix problems" }));
+    expect((shown.mock.calls[0]![0] as CustomEvent).detail.returnPoint).toEqual(
+      { element: lines[1], stepId: "n1", lineLabel: "Note", lineIndex: 1 },
+    );
+  });
+
+  test("asked from the 'Start a full run?' question, Escape returns focus to Run", async () => {
+    mockRun(Status.Running);
+    renderAt("/workflows/wpid_1/studio?wr=wr_1&bl=Block%201");
+    const run = screen.getByRole("button", { name: /Run/ });
+    fireEvent.click(run);
+    const start = screen.getByRole("button", { name: "Start full run" });
+    act(() => start.focus());
+    fireEvent.click(start);
+    expect(screen.queryByText("Run with 1 problem?")).not.toBeNull();
+    fireEvent.keyDown(document.activeElement ?? document.body, {
+      key: "Escape",
+    });
+    await waitFor(() => expect(document.activeElement).toBe(run));
+
+    // Fix problems hands the Doc's list the same place to return to, not the closed question's button.
+    const shown = vi.fn();
+    window.addEventListener(DOC_SHOW_PROBLEMS_EVENT, shown);
+    onTestFinished(() =>
+      window.removeEventListener(DOC_SHOW_PROBLEMS_EVENT, shown),
+    );
+    fireEvent.click(run);
+    fireEvent.click(screen.getByRole("button", { name: "Start full run" }));
+    fireEvent.click(screen.getByRole("button", { name: "Fix problems" }));
+    expect(
+      (shown.mock.calls[0]![0] as CustomEvent).detail.returnPoint.element,
+    ).toBe(run);
+  });
+
+  test("the question shows the problems at the click, even if the check changes while it is open", () => {
+    renderAt("/workflows/wpid_1/studio");
+    fireEvent.click(screen.getByRole("button", { name: /Run/ }));
+    act(() => publishDocCriticalProblems([]));
+    expect(screen.queryByText("Run with 1 problem?")).not.toBeNull();
+    expect(
+      screen.queryByText(
+        "This step has no URL. Type it on the line, or use @.",
+      ),
+    ).not.toBeNull();
+  });
+
+  test("a question left open when a run starts does not come back after it", () => {
+    renderAt("/workflows/wpid_1/studio?wr=wr_1");
+    fireEvent.click(screen.getByRole("button", { name: /Run/ }));
+    expect(screen.queryByText("Run with 1 problem?")).not.toBeNull();
+    mockRun(Status.Running);
+    rerenderRun();
+    mockRun(Status.Completed);
+    rerenderRun();
+    expect(screen.queryByText("Run with 1 problem?")).toBeNull();
+  });
+
+  test("with the Editor pane closed, Run does not ask", () => {
+    docScreen.panes = ["run"];
+    renderAt("/workflows/wpid_1/studio");
+    fireEvent.click(screen.getByRole("button", { name: /Run/ }));
+    expect(screen.queryByText(/Run with/)).toBeNull();
+    expect(screen.getByTestId("location").textContent).toBe(
+      "/agents/wpid_1/run",
+    );
+  });
+
+  test("Run asks first and starts nothing; Run anyway opens the run form", () => {
+    renderAt("/workflows/wpid_1/studio");
+    fireEvent.click(screen.getByRole("button", { name: /Run/ }));
+    expect(screen.queryByText("Run with 1 problem?")).not.toBeNull();
+    expect(
+      screen.queryByText(
+        "This step has no URL. Type it on the line, or use @.",
+      ),
+    ).not.toBeNull();
+    expect(screen.queryByTestId("location")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Run anyway" }));
+    expect(screen.getByTestId("location").textContent).toBe(
+      "/agents/wpid_1/run",
+    );
+  });
+
+  test("Fix problems opens the Doc's problems list and starts nothing", () => {
+    const shown = vi.fn();
+    window.addEventListener(DOC_SHOW_PROBLEMS_EVENT, shown);
+    try {
+      renderAt("/workflows/wpid_1/studio");
+      fireEvent.click(screen.getByRole("button", { name: /Run/ }));
+      fireEvent.click(screen.getByRole("button", { name: "Fix problems" }));
+      expect(shown).toHaveBeenCalled();
+      expect(screen.queryByText("Run with 1 problem?")).toBeNull();
+      expect(screen.queryByTestId("location")).toBeNull();
+    } finally {
+      window.removeEventListener(DOC_SHOW_PROBLEMS_EVENT, shown);
+    }
+  });
+
+  test("Shift+Enter asks the same question", () => {
+    renderAt("/workflows/wpid_1/studio");
+    act(() => {
+      window.dispatchEvent(new Event(DOC_RUN_AGENT_EVENT));
+    });
+    expect(screen.queryByText("Run with 1 problem?")).not.toBeNull();
+    expect(screen.queryByTestId("location")).toBeNull();
+  });
+
+  test("with no critical problem, or with the Doc off screen, Run starts at once", () => {
+    publishDocCriticalProblems([]);
+    renderAt("/workflows/wpid_1/studio");
+    fireEvent.click(screen.getByRole("button", { name: /Run/ }));
+    expect(screen.queryByText(/Run with/)).toBeNull();
+    expect(screen.getByTestId("location").textContent).toBe(
+      "/agents/wpid_1/run",
+    );
+    cleanup();
+
+    // The Visual editor never asks, even while a hidden Doc holds problems.
+    publishDocCriticalProblems(critical);
+    docScreen.onScreen = false;
+    renderAt("/workflows/wpid_1/studio");
+    fireEvent.click(screen.getByRole("button", { name: /Run/ }));
+    expect(screen.queryByText(/Run with/)).toBeNull();
+    expect(screen.getByTestId("location").textContent).toBe(
+      "/agents/wpid_1/run",
+    );
   });
 });

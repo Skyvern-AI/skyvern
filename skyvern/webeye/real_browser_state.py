@@ -3,15 +3,17 @@ from __future__ import annotations
 import asyncio
 import random
 import time
+import uuid
 import weakref
-from collections.abc import Awaitable, Callable, Collection
+from collections import deque
+from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from typing import Any, Literal, TypedDict, TypeGuard
+from typing import Any, Literal, Protocol, TypedDict, TypeGuard, runtime_checkable
 from urllib.parse import urlparse
 
 import structlog
-from playwright.async_api import Browser, BrowserContext, Page, Playwright, async_playwright
+from playwright.async_api import Browser, BrowserContext, Frame, Page, Playwright, Request, Response, async_playwright
 
 from skyvern.config import settings
 from skyvern.constants import (
@@ -20,30 +22,43 @@ from skyvern.constants import (
     BROWSER_INTERCEPTOR_DISABLE_TIMEOUT,
     BROWSER_PAGE_CLOSE_TIMEOUT,
     CRASHED_PAGE_CLOSE_ATTEMPTS,
+    NAV_ERROR_MAX_BROWSER_DRAWS,
     NAVIGATION_MAX_RETRY_TIME,
+    PROXY_TRANSPORT_NAV_MAX_BROWSER_DRAWS,
 )
 from skyvern.exceptions import (
+    BROWSER_CONNECTION_LOST_ERROR_CODE,
     BrowserStateDiagnostic,
     EmptyBrowserContext,
     ExternalBrowserUnavailable,
     FailedToNavigateToUrl,
     FailedToReloadPage,
     FailedToStopLoadingPage,
+    MissingBrowserState,
     MissingBrowserStatePage,
+    NavigationStartedDownload,
     UnresolvableNavigationHost,
 )
 from skyvern.forge import app
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.trace import traced
 from skyvern.schemas.runs import ProxyLocationInput
+from skyvern.webeye.actions.actions import Action
 from skyvern.webeye.browser_acquisition_sample import (
     begin_browser_acquisition_sample,
     close_browser_acquisition_sample,
     current_browser_acquisition_sample,
 )
 from skyvern.webeye.browser_artifacts import BrowserArtifacts, DownloadBinding
+from skyvern.webeye.browser_diagnostics import _driver_call, _schedule_detach
 from skyvern.webeye.browser_engine import BrowserEngineSelection
-from skyvern.webeye.browser_factory import BrowserCleanupFunc, BrowserContextFactory, resolve_artifact_path
+from skyvern.webeye.browser_factory import (
+    BrowserCleanupFunc,
+    BrowserContextFactory,
+    MachineBrowserAttach,
+    machine_browser_for_run,
+    resolve_artifact_path,
+)
 from skyvern.webeye.browser_health import BrowserOperation
 from skyvern.webeye.browser_runtime_events import (
     AcquireMode,
@@ -56,18 +71,29 @@ from skyvern.webeye.browser_runtime_events import (
     log_browser_runtime_event,
     with_acquired_browser_runtime,
 )
-from skyvern.webeye.browser_state import BLANK_PAGE_URLS, BrowserState, is_selectable_page_url
+from skyvern.webeye.browser_state import BLANK_PAGE_URLS, BrowserState, PageCrashRecord, is_selectable_page_url
 from skyvern.webeye.cdp_download_interceptor import (
     disable_download_interceptor_for_context,
+    download_urls_for_page,
     has_download_interceptor_for_context,
 )
 from skyvern.webeye.display_recorder import DisplayRecorder, release_display_recorder
+from skyvern.webeye.document_navigation import DocumentNavigation
 from skyvern.webeye.driver_connection import (
     close_driver_connection_on_transport_loss,
     driver_transport_error_future,
     kill_driver_process,
 )
-from skyvern.webeye.navigation import is_permanent_navigation_error, navigate_with_retry
+from skyvern.webeye.frame_documents import drop_frame_document_recorder
+from skyvern.webeye.main_world_eval import default_evaluate_to_main_world
+from skyvern.webeye.navigation import (
+    StartUrlSiteError,
+    driver_nav_error_code,
+    is_permanent_navigation_error,
+    is_proxy_transport_navigation_error,
+    navigate_with_retry,
+)
+from skyvern.webeye.redacted_screen_mask import cover_opened_redacted_values, mask_redacted_values_on_screen
 from skyvern.webeye.scraper import scraper
 from skyvern.webeye.scraper.scraped_page import CleanupElementTreeFunc, ScrapedPage, ScrapeExcludeFunc
 from skyvern.webeye.session_cookies import persist_session_cookies
@@ -78,6 +104,7 @@ LOG = structlog.get_logger()
 SETTLE_TIME_MS = 750
 SETTLE_JITTER_MS = 500
 RECOVERABLE_BLANK_PAGE_URLS = {":"}
+BROWSER_ADDRESS_RESULT_TIMEOUT_SECONDS = 0.5
 
 
 class _BrowserConnectionProbeFailed(str):
@@ -100,6 +127,8 @@ class _RuntimeEndObservation:
     evidence: DisconnectEvidence
     close_requested: bool
     run_phase: RunPhase
+    # Captured from the observed generation's own artifacts so deferred emission never reads a replacement's id.
+    provider_session_id: str | None = None
 
 
 def browser_context_stopped_reason(context: BrowserContext | None) -> str | None:
@@ -108,12 +137,12 @@ def browser_context_stopped_reason(context: BrowserContext | None) -> str | None
     A reused browser state (e.g. a persistent debug session) can have a stopped driver after a
     prior owner's cleanup; page.goto then raises "Connection closed while reading from the
     driver". A bare pw.stop() leaves browser.is_connected() stale and never flips
-    _close_was_called, so the shared driver Connection's closed-error is inspected too.
+    _closing_or_closed, so the shared driver Connection's closed-error is inspected too.
     """
     if context is None:
         return "browser_context_missing"
     impl = getattr(context, "_impl_obj", None)
-    if getattr(impl, "_close_was_called", False) is True:
+    if getattr(impl, "_closing_or_closed", False) is True:
         return "browser_context_close_called"
     if getattr(impl, "_closed", False) is True:
         return "browser_context_closed"
@@ -190,6 +219,234 @@ def _chain_browser_cleanups(first: BrowserCleanupFunc, second: BrowserCleanupFun
     return _both
 
 
+# These terminal responses leave the current document in place; ordinary responses still need to commit.
+_NO_DOCUMENT_STATUSES = frozenset({204, 205, 304})
+# Past this many remembered requests a page's documents' requests are unknown.
+_MAX_REMEMBERED_REQUESTS = 512
+
+# Playwright learns of a document commit from the renderer, which can be before the browser has recorded it as the
+# current history entry. A reload in that gap reloads the previous entry, so it waits this long for the two to agree.
+_COMMITTED_ENTRY_WAIT_SECONDS = 0.5
+_COMMITTED_ENTRY_POLL_SECONDS = 0.02
+
+
+@runtime_checkable
+class _FrameIdentified(Protocol):
+    """Raw-CDP requests and frames expose their CDP frame id; Playwright's do not."""
+
+    @property
+    def frame_id(self) -> str | None: ...
+
+
+class _MainFrameNavigation:
+    """A page's in-flight main-frame document navigation, observed only through browser events.
+
+    While such a navigation is pending, evaluate calls against the page are deferred until it commits,
+    so the page's own scripts cannot report it.
+    """
+
+    def __init__(self, page: Page, *, observed_from_creation: bool = False, child: Frame | None = None) -> None:
+        # Weak, so the browser state's per-page registry does not keep a closed page alive.
+        self._page_ref = weakref.ref(page)
+        self._request: Request | None = None
+        self._request_sent: tuple[Request, ...] | None = None
+        self._request_hops: tuple[tuple[Request, ...] | None, ...] = ()
+        self.started_at: float | None = None
+        # (method, url) -> the requests the page sent with it, in order, for urls admitted to origin capture only, and
+        # only while every request the page sent was seen: its HAR holds one entry per request in the same order.
+        self._sent: dict[tuple[str, str], list[Request]] = {}
+        self._sent_complete = observed_from_creation
+        self._remembered = 0
+        # Every such request up to the one that committed the main frame's current document, and the same for each of
+        # its earlier redirect hops, when that commit was observed for the pending request it answered; None when the
+        # document's request is unknown.
+        self._committed: tuple[tuple[Request, ...], tuple[tuple[Request, ...] | None, ...]] | None = None
+        self.document_id: str | None = None
+        self.closed = False
+        self._idle = asyncio.Event()
+        self._idle.set()
+        self._commit_emitter_ref: weakref.ReferenceType[Any] | None = None
+        self._handlers: dict[str, Any] = {
+            "request": self._on_request,
+            "response": self._on_response,
+            "requestfailed": self._on_request_failed,
+            "close": self._on_gone,
+            "crash": self._on_gone,
+        }
+        if child is not None:
+            self._handlers = {}
+        attached: list[str] = []
+        try:
+            if isinstance(page.main_frame, _FrameIdentified):
+                # The raw-CDP facade emits this only for Page.frameNavigated (document commits),
+                # unlike Playwright's public event, which also includes same-document URL changes.
+                self._handlers["framenavigated"] = self._on_cdp_frame_navigated
+            else:
+                # The same event used by expect_navigation(wait_until="commit") carries the
+                # committed request identity. Headers and same-document events cannot prove commit.
+                emitter = (child or page.main_frame)._impl_obj._event_emitter
+                self._commit_emitter_ref = weakref.ref(emitter)
+                emitter.on("navigated", self._on_document_navigated)
+            for event, handler in self._handlers.items():
+                page.on(event, handler)  # type: ignore[call-overload]
+                attached.append(event)
+        except Exception:
+            self._handlers = {event: self._handlers[event] for event in attached}
+            self.detach()
+            raise
+
+    @property
+    def is_pending(self) -> bool:
+        return self._request is not None and not self.closed
+
+    async def wait(self, deadline: float) -> None:
+        """Return once nothing is pending or the monotonic ``deadline`` passes."""
+        while self.is_pending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            try:
+                async with asyncio.timeout(remaining):
+                    await self._idle.wait()
+            except TimeoutError:
+                return
+
+    def detach(self) -> None:
+        handlers, self._handlers = self._handlers, {}
+        # A detached observer can no longer see the navigation; wake any waiter as closed.
+        self.closed = True
+        self.document_id = None
+        self._committed = None
+        self._forget_sent()
+        self._settle()
+        emitter_ref, self._commit_emitter_ref = self._commit_emitter_ref, None
+        if emitter_ref is not None and (emitter := emitter_ref()) is not None:
+            emitter.remove_listener("navigated", self._on_document_navigated)
+        page = self._page_ref()
+        if page is None:
+            return
+        for event, handler in handlers.items():
+            try:
+                page.remove_listener(event, handler)  # type: ignore[call-overload]
+            except Exception:
+                LOG.debug("Failed to remove main-frame navigation listener", page_event=event, exc_info=True)
+
+    def _is_main_frame_document(self, request: Request) -> bool:
+        if not request.is_navigation_request():
+            return False
+        page = self._page_ref()
+        frame = request.frame
+        if page is None or frame is not page.main_frame:
+            return False
+        # The raw-CDP engine's request.frame falls back to the main frame for a frame id it does not know.
+        if isinstance(request, _FrameIdentified) and isinstance(frame, _FrameIdentified):
+            return frame.frame_id == request.frame_id
+        return True
+
+    @property
+    def committed_document(self) -> DocumentNavigation | None:
+        return DocumentNavigation.of(*self._committed) if self._committed is not None and not self.closed else None
+
+    def _remember_sent(self, request: Request) -> tuple[Request, ...] | None:
+        """The page's requests so far with ``request``'s method and url, when its url is admitted to origin capture and
+        the page's requests are all known; nothing is kept for any other url."""
+        if not self._sent_complete:
+            return None
+        try:
+            if not scraper.captures_origin(request.url):
+                return None
+            key = (request.method, request.url)
+        except Exception:
+            self._forget_sent()
+            return None
+        if self._remembered >= _MAX_REMEMBERED_REQUESTS:
+            self._forget_sent()
+            return None
+        sent = self._sent.setdefault(key, [])
+        sent.append(request)
+        self._remembered += 1
+        return tuple(sent)
+
+    def _forget_sent(self) -> None:
+        self._sent_complete, self._sent, self._remembered = False, {}, 0
+
+    def _on_request(self, request: Request) -> None:
+        sent = self._remember_sent(request)
+        try:
+            if not self._is_main_frame_document(request):
+                return
+        except Exception:
+            return
+        if self._request is not None and request.redirected_from is self._request:
+            self._request_hops = (*self._request_hops, self._request_sent)
+            self._request = request
+            self._request_sent = sent
+            return
+        self._request = request
+        self._request_sent = sent
+        self._request_hops = ()
+        self.started_at = time.monotonic()
+        # A fresh event rather than clear(): the browser-API census counts every .clear() call site as a page
+        # sink. Only an idle event is replaced, so a waiter never holds a superseded one.
+        if self._idle.is_set():
+            self._idle = asyncio.Event()
+
+    def _on_response(self, response: Response) -> None:
+        if self._request is not None and response.request is self._request and response.status in _NO_DOCUMENT_STATUSES:
+            self._settle()
+
+    def _on_document_navigated(self, event: dict[str, Any]) -> None:
+        document = event.get("newDocument")
+        if "error" in event or document is None:
+            return
+        self.document_id = getattr(document.get("request"), "_guid", "")
+        if self._request is not None and document.get("request") is self._request._impl_obj._channel:
+            sent = self._request_sent
+            self._committed = (sent, self._request_hops) if sent is not None else None
+            self._settle()
+        else:
+            # A history or untracked commit can name a stale request, or none: its document's request is unknown.
+            self._committed = None
+
+    def _on_cdp_frame_navigated(self, frame: Any) -> None:
+        page = self._page_ref()
+        if page is not None and frame is page.main_frame:
+            self.document_id = getattr(frame, "loader_id", None)
+            # The raw-CDP engine matches commits by URL only, which cannot tell repeated loads apart.
+            self._committed = None
+        if (
+            page is not None
+            and frame is page.main_frame
+            and self._request is not None
+            and frame.url.split("#", 1)[0] == self._request.url.split("#", 1)[0]
+        ):
+            self._settle()
+
+    def _on_request_failed(self, request: Request) -> None:
+        # Identity-keyed: a superseded navigation's late failure must not settle its replacement.
+        if self._request is not None and request is self._request:
+            self._settle()
+
+    def _on_gone(self, _page: Page) -> None:
+        self.detach()
+
+    def _settle(self) -> None:
+        self._request = None
+        self._request_sent = None
+        self._request_hops = ()
+        self.started_at = None
+        self._idle.set()
+
+
+def _navigation_started_download(
+    browser_context: BrowserContext | None, page: Page, downloads_before: int, navigation_urls: set[str]
+) -> bool:
+    # Only a download of this navigation's own main-frame request or redirect hop counts, not another response's.
+    # None means no interceptor, before or after a teardown; that is no evidence of a download.
+    downloads = download_urls_for_page(browser_context, page)
+    return downloads is not None and any(url in navigation_urls for url in downloads[downloads_before:])
+
+
 class RealBrowserState(BrowserState):
     def __init__(
         self,
@@ -209,6 +466,8 @@ class RealBrowserState(BrowserState):
         self.external_browser = external_browser
         self._runtime_event_context = runtime_event_context or BrowserRuntimeLogContext.current()
         self._run_released = False
+        self._run_http_cache_bound = False
+        self._run_http_cache_seed_closed = False
         if engine_selection is not None:
             self._runtime_event_context = replace(self._runtime_event_context, browser_engine=engine_selection.name)
         self._acquisition_reported_context: BrowserRuntimeLogContext | None = None
@@ -216,6 +475,8 @@ class RealBrowserState(BrowserState):
             weakref.WeakKeyDictionary()
         )
         self.__page = page
+        self._browser_address: str | None = None
+        self._navigation_run_id: str | None = None
         # An explicitly selected tab (set by NEW_TAB/SWITCH_TAB). When set, it overrides the
         # last-page default in get_working_page so multi-tab targeting is deterministic.
         self.__active_page: Page | None = None
@@ -229,8 +490,13 @@ class RealBrowserState(BrowserState):
         self._disconnect_listener_browser: Browser | None = None
         self._disconnect_listener_browser_context: BrowserContext | None = None
         self._crash_listener_pages: weakref.WeakSet[Page] = weakref.WeakSet()
+        self._main_frame_navigations: weakref.WeakKeyDictionary[Page, _MainFrameNavigation] = (
+            weakref.WeakKeyDictionary()
+        )
         self._crashed_pages: weakref.WeakSet[Page] = weakref.WeakSet()
         self._crashed_targets_closing: weakref.WeakSet[Page] = weakref.WeakSet()
+        self._page_crash_records: deque[PageCrashRecord] = deque(maxlen=5)
+        self._unreopened_page_crashes: weakref.WeakKeyDictionary[Page, PageCrashRecord] = weakref.WeakKeyDictionary()
         # Cleared while a recovery is producing the working page (opening it, closing crashed targets,
         # restoring its URL): consumers wait for the finished page instead of driving about:blank or
         # opening a tab of their own.
@@ -268,11 +534,16 @@ class RealBrowserState(BrowserState):
         # A release retry after a transient DB failure must not repeat local CDP teardown.
         self._remote_driver_detached = False
         self._browser_state_diagnostic: BrowserStateDiagnostic | None = None
+        # The run that saw this browser end unexpectedly, and how. Unlike the diagnostic it survives a context
+        # rebuild, so that run never gets the browser back; a later run that reuses this state does not see it.
+        self._connection_loss: tuple[str | None, BrowserStateDiagnostic] | None = None
         # HTTP status of the most recent navigate_to_url (None until one runs, or when it produced no
         # response). Read by the Task V3 loop to classify a dead/removed starting URL; v1 ignores it.
         self.last_navigation_status: int | None = None
         # The URL that status came back on, recorded from the same response so the pair cannot disagree.
         self.last_navigation_url: str | None = None
+        self.last_navigation_site_error: StartUrlSiteError | None = None
+        self._action_site_error: tuple[str, datetime | None, tuple[str, int], StartUrlSiteError] | None = None
         # The proxy this browser was actually built with. Downstream layers see only a flattened
         # sentence, which cannot say which hop it went through.
         self.built_with_proxy_location: ProxyLocationInput = None
@@ -303,16 +574,31 @@ class RealBrowserState(BrowserState):
         self._browser_context = context
         if context is not None:
             self._watch_context_for_crashes(context)
+            self._set_run_http_cache()
 
     def add_on_close(self, callback: Callable[[], Awaitable[None]]) -> None:
         self._on_close_callbacks.append(callback)
 
     def bind_runtime_event_context(self, context: BrowserRuntimeLogContext) -> None:
+        previous = self._runtime_event_context
+        # A workflow's tasks share its authority. Reacquiring that same owner must not rotate a live
+        # generation (Task V2 acquires before its planned navigation), nor restore a revoked seed.
+        same_owner = (
+            self._run_http_cache_bound
+            and not self._run_released
+            and (context.workflow_run_id is not None or context.task_id is not None)
+            and previous.workflow_run_id == context.workflow_run_id
+            and (context.workflow_run_id is not None or previous.task_id == context.task_id)
+            and previous.browser_session_id == (context.browser_session_id or previous.browser_session_id)
+        )
         self._run_released = False
+        self._run_http_cache_bound = True
         self._runtime_event_context = replace(
             context,
             browser_session_id=context.browser_session_id or self._runtime_event_context.browser_session_id,
         ).with_browser_dimensions_of(self._runtime_event_context)
+        if not same_owner:
+            self._set_run_http_cache()
 
     @property
     def runtime_event_context(self) -> BrowserRuntimeLogContext:
@@ -320,6 +606,19 @@ class RealBrowserState(BrowserState):
 
     def mark_run_released(self) -> None:
         self._run_released = True
+        self._run_http_cache_seed_closed = True
+        self._set_run_http_cache()
+        app.AGENT_FUNCTION.on_browser_run_released(self.browser_context or self.browser_artifacts)
+
+    # A new owner/context gets a new generation and release turns it off, even when the context outlives its run.
+    def _set_run_http_cache(self) -> None:
+        if self._browser_context is not None:
+            generation = None if self._run_released else uuid.uuid4().hex
+            fresh_run = self._run_http_cache_bound and not self._run_released and not self._run_http_cache_seed_closed
+            if fresh_run:
+                # The seed opportunity belongs to the run owner, not to each replacement context.
+                self._run_http_cache_seed_closed = True
+            app.AGENT_FUNCTION.set_browser_run_http_cache(self._browser_context, generation, fresh_run=fresh_run)
 
     @property
     def _run_phase(self) -> RunPhase:
@@ -412,15 +711,27 @@ class RealBrowserState(BrowserState):
         # A tab can die on its own (a download-turned-navigation, a renderer crash) while the
         # context survives. Recover here rather than in each consumer: every caller that needs a
         # page treats "no page" as fatal, so one of them recovering only relocates the failure.
-        if self.browser_context is None or self.external_browser or not self.is_connected():
+        if (
+            self.browser_context is None
+            or self.external_browser
+            or not self.is_connected()
+            or self.get_browser_connection_loss() is not None
+        ):
             return None
         async with self._reopen_working_page_lock:
             already_reopened = await self.get_working_page()
+            if self.get_browser_connection_loss() is not None:
+                return None
             if already_reopened is not None:
                 await self._close_crashed_targets()
                 return already_reopened
             lost_page = self.__page
             restore_url = lost_page.url if lost_page is not None else ""
+            crash = self._unreopened_page_crashes.get(lost_page) if lost_page is not None else None
+            if lost_page is not None and crash is None:
+                crash = PageCrashRecord(crashed_at=datetime.now(UTC), crashed_url=restore_url, cause="page_lost")
+                self._page_crash_records.append(crash)
+                self._unreopened_page_crashes[lost_page] = crash
             # A fresh event per recovery rather than clear(): the browser-API census counts every
             # .clear() call site as a page sink.
             ready = self._working_page_ready = asyncio.Event()
@@ -434,12 +745,16 @@ class RealBrowserState(BrowserState):
                     LOG.warning("Failed to re-open a working page after the previous one was lost", exc_info=True)
                     return None
                 await self.set_working_page(page)
+                if lost_page is not None:
+                    self._unreopened_page_crashes.pop(lost_page, None)
                 # Whoever opens the replacement closes the crashed targets, and does it before a restore
                 # that can retry for minutes: the reaper may be queued behind this lock.
                 await self._close_crashed_targets()
                 if restore_url and restore_url not in BLANK_PAGE_URLS:
                     try:
                         await self.navigate_to_url(page=page, url=restore_url)
+                        if crash is not None:
+                            crash.reopened = True
                     except Exception:
                         LOG.warning(
                             "Re-opened the working page but could not restore the URL it was on",
@@ -542,11 +857,28 @@ class RealBrowserState(BrowserState):
         display_recording_owner_id: str | None = None,
         reconcile_persistent_init_scripts: bool = False,
         sessionless_init_script_registrations: Collection[Any] = (),
+        *,
+        before_navigation: Callable[[BrowserState], None] | None = None,
     ) -> None:
+        self._refuse_after_connection_loss()
         if self.browser_context is None:
             if self.external_browser:
                 raise ExternalBrowserUnavailable.lost()
             LOG.info("creating browser context")
+            previous_artifacts = self.browser_artifacts
+            relaunch_profile = None
+            identity = previous_artifacts._local_workflow_profile_identity if previous_artifacts else None
+            if (
+                previous_artifacts is not None
+                and identity
+                and previous_artifacts._local_profile_working_dir
+                and previous_artifacts._local_profile_context_closed
+                and previous_artifacts._local_profile_workflow_pending
+                and (workflow_run_id, organization_id, browser_profile_id or identity[2]) == identity
+                and not (browser_address or browser_session_id or self.profile_read_only)
+            ):
+                browser_profile_id = identity[2]
+                relaunch_profile = previous_artifacts
             context = skyvern_context.current()
             effective_route_policy_url = (
                 browser_context_route_policy_url or self.browser_context_route_policy_url or url
@@ -561,7 +893,22 @@ class RealBrowserState(BrowserState):
                 )
             # A replacement can run elsewhere than the browser it replaces (a vendor creator degrading to a
             # local launch), so restamp from what its creator records instead of keeping the old runtime.
+            # A relaunch of a run targeted at a machine re-attaches to the machine's browser, never a hosted one.
+            machine_attach = await machine_browser_for_run(
+                organization_id,
+                workflow_run_id,
+                task_id,
+                browser_address=browser_address,
+                browser_session_id=browser_session_id,
+            )
+            if machine_attach is not None:
+                browser_address, cdp_connect_headers = (
+                    machine_attach.browser_address,
+                    machine_attach.cdp_connect_headers,
+                )
+                proxy_location, browser_profile_id, relaunch_profile = None, None, None
             sample_token = None if current_browser_acquisition_sample() else begin_browser_acquisition_sample()
+            app.AGENT_FUNCTION.note_browser_relaunch(self, "relaunch")
             try:
                 (
                     browser_context,
@@ -589,7 +936,11 @@ class RealBrowserState(BrowserState):
                     display_recording_owner_id=display_recording_owner_id,
                     _reconcile_persistent_init_scripts=reconcile_persistent_init_scripts,
                     _sessionless_init_script_registrations=tuple(sessionless_init_script_registrations),
-                    **({"timezone_id": self.timezone_id} if self.timezone_id is not None else {}),
+                    **({"_relaunch_profile": relaunch_profile} if relaunch_profile else {}),
+                    **(
+                        {"timezone_id": self.timezone_id} if self.timezone_id is not None and not machine_attach else {}
+                    ),
+                    **(MachineBrowserAttach.ATTACH_ONLY_KWARGS if machine_attach else {}),
                 )
                 self._runtime_event_context = with_acquired_browser_runtime(self._runtime_event_context)
             finally:
@@ -598,9 +949,12 @@ class RealBrowserState(BrowserState):
             self.browser_context = browser_context
             self.browser_context_route_policy_url = effective_route_policy_url
             self.browser_artifacts = browser_artifacts
-            if self.profile_read_only:
-                # A replaced context may still leave its profile copy behind; delete it with this one.
+            if self.profile_read_only or (previous_artifacts and previous_artifacts._local_profile_working_dir):
                 browser_cleanup = _chain_browser_cleanups(self.browser_cleanup, browser_cleanup)
+            if relaunch_profile is not None:
+                relaunch_profile._local_profile_working_dir = None
+            elif previous_artifacts and previous_artifacts._local_profile_context_closed:
+                previous_artifacts._local_profile_workflow_pending = False
             self.browser_cleanup = browser_cleanup
             self._browser_state_diagnostic = None
             self._ever_connected = True
@@ -610,7 +964,8 @@ class RealBrowserState(BrowserState):
             skyvern_context.record_browser_success()
             LOG.info("browser context is created")
 
-        if await self.get_working_page() is None:
+        working_page = await self.get_working_page()
+        if working_page is None:
             page: Page | None = None
             use_existing_page = False
             # Some remote browser sessions bind their capture/streaming to the
@@ -628,6 +983,7 @@ class RealBrowserState(BrowserState):
                 if pages:
                     page = pages[-1]
                     use_existing_page = True
+            self._refuse_after_connection_loss()
             if page is None:
                 page = await self.browser_context.new_page()
 
@@ -636,17 +992,100 @@ class RealBrowserState(BrowserState):
                 await self._close_all_other_pages(discard_orphaned_videos=True)
 
             if url and not _same_page_ignoring_fragment(page.url, url):
+                if before_navigation is not None:
+                    before_navigation(self)
+                # The acquiring run covers again once the page is up; this is for what the first page shows.
+                await mask_redacted_values_on_screen(self.browser_context, keep_previous=True)
                 try:
                     await self.navigate_to_url(page=page, url=url)
+                except Exception:
+                    # A failed first navigation still leaves the working page; a cancellation starts nothing new.
+                    self._note_working_page_ready(page)
+                    raise
+                else:
+                    self._note_working_page_ready(page)
                 finally:
                     # Arm ONLY around the optional initial navigate: a successful first navigation records the
                     # target page; a permanent navigation failure still records the current diagnostic/error
                     # page; the original navigation exception propagates unchanged (arm never masks it).
                     self._arm_display_recorder()
                 return
+            working_page = page
 
         # No initial navigation ran (page already existed, or no/same URL): arm now that a working page exists.
+        self._note_working_page_ready(working_page)
         self._arm_display_recorder()
+
+    def _note_working_page_ready(self, page: Page) -> None:
+        # The hook only schedules; it can neither delay nor fail the run, nor mask a navigation error.
+        browser_context = self.browser_context
+        if browser_context is None:
+            return
+        try:
+            app.AGENT_FUNCTION.note_working_page_ready(browser_context, page)
+        except Exception:
+            LOG.warning("Failed to report the working page ready", exc_info=True)
+
+    def begin_navigation(self) -> None:
+        browser_context = getattr(self, "_browser_context", None)
+        interceptor = getattr(browser_context, "_skyvern_cdp_download_interceptor", None)
+        consume_auth_challenges = getattr(interceptor, "consume_navigation_auth_challenges", None)
+        if consume_auth_challenges is not None:
+            consume_auth_challenges()
+
+    async def record_navigation_result(self, error: BaseException | None, url: str | None = None) -> None:
+        browser_context = getattr(self, "_browser_context", None)
+        interceptor = getattr(browser_context, "_skyvern_cdp_download_interceptor", None)
+        consume_auth_challenges = getattr(interceptor, "consume_navigation_auth_challenges", None)
+        proxy_auth_rejection_seen, auth_challenge_seen = (
+            consume_auth_challenges() if consume_auth_challenges is not None else (False, False)
+        )
+        context = skyvern_context.current()
+        browser_address = getattr(self, "_browser_address", None)
+        if not browser_address or context is None or not context.browser_address_is_server_assigned:
+            return
+
+        run_id = (
+            context.workflow_run_id or getattr(self, "_navigation_run_id", None) or context.task_id or context.run_id
+        )
+        try:
+            if error is None:
+                if (
+                    url is not None
+                    and urlparse(url).scheme.lower() in {"http", "https"}
+                    and getattr(interceptor, "proxy_auth_credentials", None)
+                ):
+                    await asyncio.wait_for(
+                        app.AGENT_FUNCTION.record_server_assigned_address_navigation_success(
+                            browser_address=browser_address,
+                            run_id=run_id,
+                        ),
+                        timeout=BROWSER_ADDRESS_RESULT_TIMEOUT_SECONDS,
+                    )
+            else:
+                if not getattr(interceptor, "proxy_auth_credentials", None) or (
+                    auth_challenge_seen and not proxy_auth_rejection_seen
+                ):
+                    return
+                nav_error_code = (
+                    error.nav_error_code
+                    if isinstance(error, FailedToNavigateToUrl)
+                    else driver_nav_error_code(str(error))
+                )
+                await asyncio.wait_for(
+                    app.AGENT_FUNCTION.record_server_assigned_address_navigation_failure(
+                        browser_address=browser_address,
+                        nav_error_code=nav_error_code,
+                        run_id=run_id,
+                        workflow_permanent_id=context.workflow_permanent_id,
+                    ),
+                    timeout=BROWSER_ADDRESS_RESULT_TIMEOUT_SECONDS,
+                )
+        except Exception:
+            LOG.warning(
+                "Failed to record a navigation result against the run's assigned browser address",
+                exc_info=True,
+            )
 
     def _arm_display_recorder(self) -> None:
         """Begin the whole-display recorder's timeline once a working page exists (two-phase capture,
@@ -664,17 +1103,173 @@ class RealBrowserState(BrowserState):
             total_wait_ms += random.randint(0, SETTLE_JITTER_MS)
         await asyncio.sleep(total_wait_ms / 1000)
 
+    def _site_error_for_response(self, page: Page, response: Response | None) -> StartUrlSiteError | None:
+        return self.site_request_error(page, getattr(response, "request", None), getattr(response, "status", None))
+
+    @staticmethod
+    def observe_action_frame(page: Page, frame: Frame) -> None:
+        # Reuse the commit event on the selected child only. Raw CDP frames expose their loader directly.
+        if frame is not page.main_frame and not isinstance(frame, _FrameIdentified):
+            if not hasattr(frame, "_skyvern_action_navigation"):
+                frame._skyvern_action_navigation = _MainFrameNavigation(page, child=frame)  # type: ignore[attr-defined]
+
+    @staticmethod
+    async def wait_for_child_action_commit(
+        page: Page,
+        frame: Frame,
+        request: Request,
+        *,
+        deadline: float,
+        wake: asyncio.Event,
+        still_retained: Callable[[], bool],
+    ) -> bool:
+        """Wait only for the captured Playwright request to commit in its existing child tracker."""
+        if not isinstance(frame, Frame) or not isinstance(request, Request) or frame is page.main_frame:
+            return False
+        tracker = getattr(frame, "_skyvern_action_navigation", None)
+        emitter = frame._impl_obj._event_emitter
+        if tracker is None or tracker._commit_emitter_ref is None or tracker._commit_emitter_ref() is not emitter:
+            return False
+
+        def live() -> bool:
+            return (
+                not page.is_closed()
+                and frame.page is page
+                and not frame.is_detached()
+                and not tracker.closed
+                and getattr(frame, "_skyvern_action_navigation", None) is tracker
+                and still_retained()
+            )
+
+        if tracker.document_id is not None or not live() or asyncio.get_running_loop().time() >= deadline:
+            return False
+        channel = request._impl_obj._channel
+        matched = False
+
+        def committed(event: dict[str, Any]) -> None:
+            nonlocal matched
+            document = event.get("newDocument")
+            if document is None and "error" not in event:
+                return  # Same-document notification.
+            matched = (
+                not wake.is_set()
+                and live()
+                and "error" not in event
+                and document is not None
+                and document.get("request") is channel
+                and tracker.document_id == request._impl_obj._guid
+            )
+            wake.set()
+
+        def gone(*_: object) -> None:
+            nonlocal matched
+            matched = False
+            wake.set()
+
+        def frame_detached(detached: Frame) -> None:
+            if detached is frame:
+                gone()
+
+        def new_request(other: Request) -> None:
+            if other is not request and other.is_navigation_request() and other.frame is frame:
+                gone()
+
+        def failed(other: Request) -> None:
+            if other is request:
+                gone()
+
+        registrations: tuple[tuple[Any, str, Callable[..., None]], ...] = (
+            (emitter, "navigated", committed),
+            (page, "framedetached", frame_detached),
+            (page, "close", gone),
+            (page, "crash", gone),
+            (page, "request", new_request),
+            (page, "requestfailed", failed),
+        )
+        installed = []
+        try:
+            for sender, name, listener in registrations:
+                sender.on(name, listener)
+                installed.append((sender, name, listener))
+            if not live() or tracker.document_id is not None:
+                return False
+            try:
+                async with asyncio.timeout_at(deadline):
+                    await wake.wait()
+            except TimeoutError:
+                return False
+            return matched and live() and tracker.document_id == request._impl_obj._guid
+        finally:
+            for sender, name, listener in reversed(installed):
+                sender.remove_listener(name, listener)
+
+    def site_request_error(
+        self, page: Page, request: Request | None, status: int | None, *, frame: Frame | None = None
+    ) -> StartUrlSiteError | None:
+        if type(status) is not int or not 500 <= status < 600:
+            return None
+        document_id = getattr(request, "loader_id", None) or getattr(getattr(request, "_impl_obj", None), "_guid", None)
+        if type(document_id) is not str:
+            return None
+        owner = frame.page if frame is not None else page
+        navigation = getattr(self, "_main_frame_navigations", {}).get(owner)
+        if frame is not None and frame is not owner.main_frame:
+            navigation = getattr(frame, "_skyvern_action_navigation", None)
+        if navigation is None and not isinstance(frame, _FrameIdentified):
+            return None
+        if getattr(navigation, "closed", False):
+            return None
+        # Playwright announces an owned popup after its first document commits. If no later commit
+        # was observed, the capture's exact initial request supplies that commit's identity.
+        if owner is not page and navigation is not None and navigation.document_id is None:
+            navigation.document_id = getattr(frame, "loader_id", document_id)
+
+        def document_is_current() -> bool:
+            current = navigation.document_id if navigation is not None else getattr(frame, "loader_id", None)
+            return (
+                not owner.is_closed()
+                and not getattr(navigation, "closed", False)
+                and (frame is None or not frame.is_detached())
+                and (frame is not None and frame is not page.main_frame or self.__page is page)
+                and current == document_id
+            )
+
+        async def is_current() -> bool:
+            if navigation is not None and navigation.document_id != document_id:
+                return False
+            return await self.get_working_page(prune_excess_pages=False) is owner and document_is_current()
+
+        return StartUrlSiteError(status, is_current, document_is_current)
+
+    def record_action_site_error(
+        self, task_id: str, started_at: datetime | None, action: Action, evidence: StartUrlSiteError | None
+    ) -> int | None:
+        self._action_site_error = None
+        if evidence and action.step_id is not None and action.action_order is not None:
+            self._action_site_error = (task_id, started_at, (action.step_id, action.action_order), evidence)
+        return evidence.status if evidence else None
+
+    def revoked_site_action(self, task_id: str, started_at: datetime | None) -> tuple[str, int] | None:
+        receipt = getattr(self, "_action_site_error", None)
+        if receipt is not None and (task_id, started_at) == receipt[:2] and not receipt[3].document_is_current():
+            return receipt[2]
+        return None
+
     async def navigate_to_url(
         self,
         page: Page,
         url: str,
         retry_times: int = NAVIGATION_MAX_RETRY_TIME,
         wait_until: Literal["load", "domcontentloaded", "commit"] = "load",
-    ) -> None:
+    ) -> int | None:
+        self.last_navigation_site_error = None
+        self._refuse_after_connection_loss()
+        cover_opened_redacted_values(page, url)
         landed_url: str | None = None
+        site_error: StartUrlSiteError | None = None
 
         async def goto(strategy: str) -> object:
-            nonlocal landed_url
+            nonlocal landed_url, site_error
             response = await page.goto(url, timeout=settings.BROWSER_LOADING_TIMEOUT_MS, wait_until=strategy)
             # Read off the SAME response the status is read from (duck-typed like _navigation_status:
             # whichever engine's response object this is, its url is the last redirect hop's). The settle
@@ -683,17 +1278,51 @@ class RealBrowserState(BrowserState):
             # page would pair the status with a page the status was never about (SKY-16271).
             response_url = getattr(response, "url", None)
             landed_url = response_url if isinstance(response_url, str) else None
+            site_error = self._site_error_for_response(page, response)
             return response
 
-        self.last_navigation_status = await navigate_with_retry(
-            navigate=goto,
-            url=url,
-            retry_times=retry_times,
-            settle=self._wait_for_settle,
-            wait_until=wait_until,
-        )
+        browser_context = getattr(self, "_browser_context", None)
+        downloads_before = len(download_urls_for_page(browser_context, page) or [])
+        navigation_urls: set[str] = set()
+
+        def _on_request(request: Request) -> None:
+            try:
+                if request.is_navigation_request() and request.frame == page.main_frame:
+                    navigation_urls.add(request.url)
+            except Exception:
+                # A service worker's request has no frame, so Playwright raises instead of returning one.
+                LOG.debug("Navigation request listener skipped a request", exc_info=True)
+
+        page.on("request", _on_request)
+        self.begin_navigation()
+        try:
+            status = await navigate_with_retry(
+                navigate=goto,
+                url=url,
+                retry_times=retry_times,
+                settle=self._wait_for_settle,
+                wait_until=wait_until,
+                stop_retrying=lambda: self.get_browser_connection_loss() is not None,
+                download_started=lambda: _navigation_started_download(
+                    browser_context, page, downloads_before, navigation_urls
+                ),
+                browser_context=page.context,
+            )
+        except NavigationStartedDownload:
+            # The server answered with a file, so the address and proxy worked.
+            await self.record_navigation_result(None, url=url)
+            raise
+        except Exception as navigation_error:
+            await self.record_navigation_result(navigation_error)
+            raise
+        finally:
+            page.remove_listener("request", _on_request)
+        self.last_navigation_status = status
         self.last_navigation_url = landed_url
+        self.last_navigation_site_error = site_error
+        await self.record_navigation_result(None, url=url)
         await self._wait_for_challenge_solver(page=page)
+        return status
 
     async def _wait_for_challenge_solver(self, page: Page) -> None:
         await app.AGENT_FUNCTION.wait_for_challenge_solver(page=page)
@@ -832,73 +1461,88 @@ class RealBrowserState(BrowserState):
         browser_address: str | None = None,
         browser_profile_id: str | None = None,
         browser_session_id: str | None = None,
+        navigation_run_id: str | None = None,
+        before_navigation: Callable[[BrowserState], None] | None = None,
     ) -> Page:
+        if browser_address is not None:
+            self._browser_address = browser_address
+        if navigation_run_id or workflow_run_id or task_id:
+            self._navigation_run_id = navigation_run_id or workflow_run_id or task_id
         page = await self.get_working_page()
         if page is not None:
             return page
 
-        try:
-            await self.check_and_fix_state(
-                url=url,
-                proxy_location=proxy_location,
-                task_id=task_id,
-                workflow_run_id=workflow_run_id,
-                workflow_permanent_id=workflow_permanent_id,
-                script_id=script_id,
-                organization_id=organization_id,
-                extra_http_headers=extra_http_headers,
-                cdp_connect_headers=cdp_connect_headers,
-                browser_address=browser_address,
-                browser_profile_id=browser_profile_id,
-                browser_session_id=browser_session_id,
-            )
-        except Exception as e:
-            # Recreating the context draws a different proxy node, and no proxy node can invent an
-            # address record for a host that has none.
-            if isinstance(e, UnresolvableNavigationHost):
-                raise
-            error_message = e.error_message if isinstance(e, FailedToNavigateToUrl) else str(e)
-            if is_permanent_navigation_error(error_message):
-                raise
-            if "net::ERR" not in error_message:
-                raise
-            if not await self.close_current_open_page():
-                LOG.warning("Failed to close the current open page")
-                raise
-            await self.check_and_fix_state(
-                url=url,
-                proxy_location=proxy_location,
-                task_id=task_id,
-                workflow_run_id=workflow_run_id,
-                workflow_permanent_id=workflow_permanent_id,
-                script_id=script_id,
-                organization_id=organization_id,
-                extra_http_headers=extra_http_headers,
-                cdp_connect_headers=cdp_connect_headers,
-                browser_address=browser_address,
-                browser_profile_id=browser_profile_id,
-                browser_session_id=browser_session_id,
-            )
+        abandoned_cleanup: BrowserCleanupFunc = None
+
+        async def fix_state() -> None:
+            nonlocal abandoned_cleanup
+            try:
+                await self.check_and_fix_state(
+                    url=url,
+                    proxy_location=proxy_location,
+                    task_id=task_id,
+                    workflow_run_id=workflow_run_id,
+                    workflow_permanent_id=workflow_permanent_id,
+                    script_id=script_id,
+                    organization_id=organization_id,
+                    extra_http_headers=extra_http_headers,
+                    cdp_connect_headers=cdp_connect_headers,
+                    browser_address=browser_address,
+                    browser_profile_id=browser_profile_id,
+                    browser_session_id=browser_session_id,
+                    before_navigation=before_navigation,
+                )
+            finally:
+                # A draw we walked away from owns a browser, an egress proxy and extension copies, and the
+                # rebuild below replaces browser_cleanup with the new launch's. The run makes one cleanup
+                # pass, so the abandoned launch's teardown has to ride on the replacement's or it never runs.
+                if abandoned_cleanup is not None:
+                    self.browser_cleanup = _chain_browser_cleanups(abandoned_cleanup, self.browser_cleanup)
+                    abandoned_cleanup = None
+
+        draw = 1
+        while True:
+            try:
+                await fix_state()
+                break
+            except Exception as e:
+                # Recreating the context draws a different proxy node, and no proxy node can invent an
+                # address record for a host that has none.
+                if isinstance(e, UnresolvableNavigationHost):
+                    raise
+                error_message = e.error_message if isinstance(e, FailedToNavigateToUrl) else str(e)
+                if is_permanent_navigation_error(error_message):
+                    raise
+                if "net::ERR" not in error_message:
+                    raise
+                draws_allowed = (
+                    PROXY_TRANSPORT_NAV_MAX_BROWSER_DRAWS
+                    if is_proxy_transport_navigation_error(error_message)
+                    else NAV_ERROR_MAX_BROWSER_DRAWS
+                )
+                if draw >= draws_allowed:
+                    raise
+                if not await self.close_current_open_page():
+                    LOG.warning("Failed to close the current open page")
+                    raise
+                if not (self.profile_read_only or self.browser_artifacts._local_profile_working_dir):
+                    abandoned_cleanup = _chain_browser_cleanups(abandoned_cleanup, self.browser_cleanup)
+                LOG.info(
+                    "Navigation failed before a page was ready; drawing another browser",
+                    draw=draw,
+                    draws_allowed=draws_allowed,
+                    nav_error_code=driver_nav_error_code(error_message),
+                )
+                draw += 1
         page = await self.__assert_page()
 
         if not await self.validate_browser_context(await self.get_working_page()):
             if not await self.close_current_open_page():
                 LOG.warning("Failed to close the current open page, going to skip the browser context validation")
                 return page
-            await self.check_and_fix_state(
-                url=url,
-                proxy_location=proxy_location,
-                task_id=task_id,
-                workflow_run_id=workflow_run_id,
-                workflow_permanent_id=workflow_permanent_id,
-                script_id=script_id,
-                organization_id=organization_id,
-                extra_http_headers=extra_http_headers,
-                cdp_connect_headers=cdp_connect_headers,
-                browser_address=browser_address,
-                browser_profile_id=browser_profile_id,
-                browser_session_id=browser_session_id,
-            )
+            if not (self.profile_read_only or self.browser_artifacts._local_profile_working_dir):
+                abandoned_cleanup = self.browser_cleanup
+            await fix_state()
             page = await self.__assert_page()
         return page
 
@@ -906,7 +1550,7 @@ class RealBrowserState(BrowserState):
         if context not in self._disconnect_listener_contexts:
             try:
                 context.on("close", self._on_browser_context_closed)
-                context.on("page", self._watch_page_for_crash)
+                context.on("page", self._watch_new_page)
                 self._disconnect_listener_contexts.add(context)
             except Exception:
                 LOG.debug("Failed to register browser context disconnect listener", exc_info=True)
@@ -950,14 +1594,57 @@ class RealBrowserState(BrowserState):
         except Exception:
             LOG.debug("Failed to register browser disconnect listener", exc_info=True)
 
-    def _watch_page_for_crash(self, page: Page) -> None:
-        if page in self._crash_listener_pages:
+    def _watch_new_page(self, page: Page) -> None:
+        # A page opened by new_page() is announced before it sends any request, so its observer sees every one. A popup
+        # can send its first request before it is announced, so its requests are never known to be complete.
+        try:
+            from_creation = page._impl_obj._opener is None
+        except Exception:
+            from_creation = False
+        self._watch_page_for_crash(page, observed_from_creation=from_creation)
+
+    def _watch_page_for_crash(self, page: Page, *, observed_from_creation: bool = False) -> None:
+        if page not in self._crash_listener_pages:
+            try:
+                page.on("crash", self._on_page_crashed)
+                self._crash_listener_pages.add(page)
+            except Exception:
+                LOG.debug("Failed to register page crash listener", exc_info=True)
+        self._observe_main_frame_navigation(page, observed_from_creation=observed_from_creation)
+
+    def _observe_main_frame_navigation(self, page: Page, *, observed_from_creation: bool = False) -> None:
+        if page in self._main_frame_navigations:
             return
         try:
-            page.on("crash", self._on_page_crashed)
-            self._crash_listener_pages.add(page)
+            self._main_frame_navigations[page] = _MainFrameNavigation(
+                page, observed_from_creation=observed_from_creation
+            )
+            page._skyvern_site_error = weakref.WeakMethod(self._site_error_for_response)  # type: ignore[attr-defined]
         except Exception:
-            LOG.debug("Failed to register page crash listener", exc_info=True)
+            LOG.debug("Failed to observe main-frame navigation", exc_info=True)
+
+    def _release_main_frame_navigations(self) -> None:
+        navigations = list(self._main_frame_navigations.values())
+        self._main_frame_navigations = weakref.WeakKeyDictionary()
+        for navigation in navigations:
+            navigation.detach()
+
+    def committed_document_navigation(self, page: Page) -> DocumentNavigation | None:
+        navigation = self._main_frame_navigations.get(page)
+        return navigation.committed_document if navigation is not None else None
+
+    async def wait_for_main_frame_navigation(self, page: Page, deadline: float) -> None:
+        navigation = self._main_frame_navigations.get(page)
+        if navigation is None or navigation.started_at is None or not navigation.is_pending:
+            return
+        # The navigation's own loading budget also caps the wait, so a later scrape cannot restart it.
+        waited_from = time.monotonic()
+        await navigation.wait(min(deadline, navigation.started_at + settings.BROWSER_LOADING_TIMEOUT_MS / 1000))
+        LOG.info(
+            "Waited for an in-flight page navigation before scraping",
+            settled=not navigation.is_pending and not navigation.closed,
+            waited_ms=int((time.monotonic() - waited_from) * 1000),
+        )
 
     def _on_page_crashed(self, page: Page) -> None:
         # A crashed tab stays in context.pages and keeps winning get_working_page, so later operations
@@ -973,6 +1660,9 @@ class RealBrowserState(BrowserState):
                 expected=False,
                 run_phase=self._run_phase,
             )
+            crash = PageCrashRecord(crashed_at=datetime.now(UTC), crashed_url=page.url, cause="page_crash")
+            self._page_crash_records.append(crash)
+            self._unreopened_page_crashes[page] = crash
         # Recorded before the close is scheduled: the close is a detached task, and until it lands the
         # crashed page is still in context.pages. Callers in that window must not be handed it.
         self._crashed_pages.add(page)
@@ -1125,15 +1815,7 @@ class RealBrowserState(BrowserState):
         observation_source: Literal["liveness_probe", "browser_event", "driver_event"] = "liveness_probe",
         disconnect_evidence: DisconnectEvidence = "liveness_state",
     ) -> None:
-        if self._browser_state_diagnostic is not None or not self._ever_connected:
-            return
-        pending = self._deferred_runtime_end
-        if (
-            self._runtime_events_deferred
-            and pending is not None
-            and pending.context is self.browser_context
-            and pending.driver is self.pw
-        ):
+        if not self._ever_connected:
             return
         observation = self._make_runtime_end_observation(
             reason,
@@ -1144,7 +1826,20 @@ class RealBrowserState(BrowserState):
             event=event,
             observation_source=observation_source,
             disconnect_evidence=disconnect_evidence,
+            provider_session_id=self.browser_artifacts.provider_session_id if self.browser_artifacts else None,
         )
+        # Before the first-diagnostic dedupe: a probe failure may already have latched the diagnostic.
+        self._latch_connection_loss(observation)
+        if self._browser_state_diagnostic is not None:
+            return
+        pending = self._deferred_runtime_end
+        if (
+            self._runtime_events_deferred
+            and pending is not None
+            and pending.context is self.browser_context
+            and pending.driver is self.pw
+        ):
+            return
         if self._runtime_events_deferred:
             self._deferred_runtime_end = observation
             return
@@ -1161,6 +1856,7 @@ class RealBrowserState(BrowserState):
         event: str = "browser_context_disconnected",
         observation_source: Literal["liveness_probe", "browser_event", "driver_event"] = "liveness_probe",
         disconnect_evidence: DisconnectEvidence = "liveness_state",
+        provider_session_id: str | None = None,
     ) -> _RuntimeEndObservation:
         disconnect_observed_at = datetime.now(UTC)
         diagnostic = BrowserStateDiagnostic(
@@ -1197,6 +1893,7 @@ class RealBrowserState(BrowserState):
             evidence=disconnect_evidence,
             close_requested=close_requested,
             run_phase=self._run_phase,
+            provider_session_id=provider_session_id if observation_source == "browser_event" and not expected else None,
         )
 
     def _replay_deferred_runtime_end(self) -> None:
@@ -1248,11 +1945,56 @@ class RealBrowserState(BrowserState):
             disconnect_observed_at=diagnostic.disconnect_observed_at.isoformat(),
             disconnect_observation_source=observation.source,
             close_requested=observation.close_requested,
-            remote_browser_session_id=diagnostic.browser_session_id,
+            remote_browser_session_id=diagnostic.browser_session_id or observation.provider_session_id,
         )
 
     def get_browser_state_diagnostic(self) -> BrowserStateDiagnostic | None:
         return self._browser_state_diagnostic
+
+    def _run_owner(self) -> str | None:
+        return self._runtime_event_context.workflow_run_id or self._runtime_event_context.task_id
+
+    def _latch_connection_loss(self, observation: _RuntimeEndObservation) -> None:
+        owner = self._run_owner()
+        # No run owns an unbound or not-yet-published state, so its loss is not a run's terminal fact.
+        if (
+            owner is None
+            or self._runtime_events_deferred
+            or observation.source != "browser_event"
+            or observation.expected
+            or observation.run_phase != "active"
+            or observation.context is None
+            or observation.context is not self.browser_context
+            or observation.driver is not self.pw
+            or (self._connection_loss is not None and self._connection_loss[0] == owner)
+        ):
+            return
+        self._connection_loss = (owner, observation.diagnostic)
+
+    @property
+    def page_crash_records(self) -> Sequence[PageCrashRecord]:
+        return self._page_crash_records
+
+    def get_browser_connection_loss(self) -> BrowserStateDiagnostic | None:
+        if self._connection_loss is None or self._connection_loss[0] != self._run_owner():
+            return None
+        return self._connection_loss[1]
+
+    @property
+    def active_run_owner(self) -> str | None:
+        return None if self._run_released else self._run_owner()
+
+    def _refuse_after_connection_loss(self) -> None:
+        # Reconnect, context rebuild and navigation for the owning run stop here, before any side effect.
+        connection_loss = self.get_browser_connection_loss()
+        if connection_loss is not None:
+            raise MissingBrowserState(
+                task_id=self._runtime_event_context.task_id,
+                workflow_run_id=self._runtime_event_context.workflow_run_id,
+                diagnostic=connection_loss,
+                detected_at=datetime.now(UTC),
+                failure_reason=BROWSER_CONNECTION_LOST_ERROR_CODE,
+            )
 
     def _connection_status(self) -> tuple[bool, str | None]:
         stopped = browser_context_stopped_reason(self.browser_context)
@@ -1279,6 +2021,7 @@ class RealBrowserState(BrowserState):
         browser_session_id: str | None = None,
         stale_context_is_unusable: bool = False,
     ) -> None:
+        self._refuse_after_connection_loss()
         # Rebuild through a fresh Playwright driver only after the old connection is known dead or
         # an explicitly unusable connection has completed bounded shutdown.
         stale_pw = self.pw
@@ -1444,6 +2187,7 @@ class RealBrowserState(BrowserState):
                 close_requested=stale_close_requested,
                 event=event,
                 observation_source=source,
+                provider_session_id=stale_browser_artifacts.provider_session_id if stale_browser_artifacts else None,
             )
 
         try:
@@ -1452,6 +2196,7 @@ class RealBrowserState(BrowserState):
             else:
                 fresh_pw = await async_playwright().start()
                 close_driver_connection_on_transport_loss(fresh_pw)
+                default_evaluate_to_main_world(fresh_pw)
         except BaseException:
             stale_diagnostic = self._browser_state_diagnostic
             stale_deferred_runtime_end = self._deferred_runtime_end
@@ -1495,6 +2240,8 @@ class RealBrowserState(BrowserState):
                 fresh_pw.stop(), BROWSER_CLOSE_TIMEOUT, "new Playwright driver shutdown after failed reconnect"
             )
             raise
+        if stale_context is not None and stale_context is not self.browser_context:
+            app.AGENT_FUNCTION.on_browser_context_retired(stale_context)
 
         def observe_stale_loss() -> None:
             stale_transport_error = driver_transport_error_future(stale_pw)
@@ -1605,8 +2352,12 @@ class RealBrowserState(BrowserState):
                 await self._close_all_other_pages()
                 if self.browser_context is not None:
                     context = self.browser_context
+                    artifacts = self.browser_artifacts
+                    if artifacts._local_profile_workflow_pending and artifacts._local_profile_working_dir:
+                        await persist_session_cookies(context, artifacts._local_profile_working_dir, strict=True)
                     self._expect_runtime_end("context_recreation", context)
                     await context.close()
+                    artifacts._local_profile_context_closed = True
                 self._sessionless_init_script_registrations = []
                 self.browser_context = None
                 await self.set_working_page(None)
@@ -1627,6 +2378,7 @@ class RealBrowserState(BrowserState):
             raise FailedToStopLoadingPage(url=page.url, error_message=repr(e))
 
     async def new_page(self) -> Page:
+        self._refuse_after_connection_loss()
         if self.browser_context is None:
             raise EmptyBrowserContext()
         return await self.browser_context.new_page()
@@ -1637,11 +2389,59 @@ class RealBrowserState(BrowserState):
         if is_engine_timeout(error, self.engine_selection):
             skyvern_context.record_browser_timeout(BrowserOperation.RELOAD)
 
-    async def reload_page(self, degradation: bool = False, page: Page | None = None) -> None:
+    async def _wait_for_browser_to_record_page(self, page: Page) -> None:
+        """Wait, bounded, until the browser's current history entry is the page's url, so a reload cannot land on
+        the entry before it and submit an auto-submitting form again. Entries with the same url cannot be told apart,
+        and an error page is left alone since its url is not its entry's. Any failure lets the reload proceed."""
+        if page.url.startswith("chrome-error:"):
+            return
+        started = time.monotonic()
+        deadline = started + _COMMITTED_ENTRY_WAIT_SECONDS
+        session = None
+        behind_polls = 0
+        try:
+            session = await _driver_call(
+                page.context.new_cdp_session(page), deadline - time.monotonic(), on_late_result=_schedule_detach
+            )
+            while True:
+                history = await _driver_call(session.send("Page.getNavigationHistory"), deadline - time.monotonic())
+                entry_url = history["entries"][history["currentIndex"]]["url"]
+                if entry_url.split("#", 1)[0] == page.url.split("#", 1)[0]:
+                    break
+                behind_polls += 1
+                if time.monotonic() >= deadline:
+                    raise TimeoutError
+                await asyncio.sleep(_COMMITTED_ENTRY_POLL_SECONDS)
+            if behind_polls:
+                LOG.info(
+                    "Waited for the browser to record the page before reloading it",
+                    waited_ms=int((time.monotonic() - started) * 1000),
+                    behind_polls=behind_polls,
+                )
+        except TimeoutError:
+            LOG.warning("The browser had not recorded the page before reloading it", url=page.url)
+        except Exception:
+            LOG.debug("Could not confirm the browser recorded the page before reloading it", exc_info=True)
+        finally:
+            if session is not None:
+                _schedule_detach(session)
+
+    async def reload_page(
+        self,
+        degradation: bool = False,
+        page: Page | None = None,
+        still_wanted: Callable[[Page], Awaitable[bool]] | None = None,
+    ) -> bool:
+        """Reload the page; False, without reloading, when `still_wanted` says the reload no longer stands."""
         # A caller that pins its own page passes it, since the working-page accessor would reload
         # (and repoint to) the newest tab instead.
         if page is None:
             page = await self.__assert_page()
+        await self._wait_for_browser_to_record_page(page)
+        # Awaited last, so nothing between its answer and the reload below can change it.
+        if still_wanted is not None and not await still_wanted(page):
+            LOG.info("Reload withheld: the request for it no longer stands", url=page.url)
+            return False
         url = page.url
 
         if not degradation:
@@ -1657,7 +2457,7 @@ class RealBrowserState(BrowserState):
                 self._record_reload_timeout(e)
                 LOG.exception("Error while reload url", error=repr(e))
                 raise FailedToReloadPage(url=url, error_message=repr(e))
-            return
+            return True
 
         strategies: list[str] = ["load", "domcontentloaded", "commit"]
         for i, strategy in enumerate(strategies):
@@ -1674,10 +2474,11 @@ class RealBrowserState(BrowserState):
                 skyvern_context.record_browser_success()
                 await self._wait_for_settle()
                 await self._wait_for_challenge_solver(page=page)
-                return
+                return True
             except Exception as e:
                 self._record_reload_timeout(e)
-                if i < len(strategies) - 1:
+                # A reload that failed after the owning run lost its browser is final; degrading would send another.
+                if i < len(strategies) - 1 and self.get_browser_connection_loss() is None:
                     LOG.warning(
                         "Reload timed out, degrading wait strategy",
                         url=url,
@@ -1688,6 +2489,8 @@ class RealBrowserState(BrowserState):
                     continue
                 LOG.warning("Error while reload url after degradation", error=repr(e), exc_info=True)
                 raise FailedToReloadPage(url=url, error_message=repr(e))
+        # Unreachable: every strategy above returns or raises.
+        raise FailedToReloadPage(url=url, error_message="no reload strategy left")
 
     async def scrape_website(
         self,
@@ -1707,6 +2510,7 @@ class RealBrowserState(BrowserState):
         wait_seconds: float = 0,
         must_included_tags: list[str] | None = None,
         allow_transient_ui_suppression: bool = False,
+        navigation_deadline: float | None = None,
     ) -> ScrapedPage:
         page = await self.get_working_page()
         if page is not None:
@@ -1727,10 +2531,20 @@ class RealBrowserState(BrowserState):
             wait_seconds=wait_seconds,
             must_included_tags=must_included_tags,
             allow_transient_ui_suppression=allow_transient_ui_suppression,
+            navigation_deadline=navigation_deadline,
         )
 
-    async def close(self, close_browser_on_completion: bool = True, release_driver: bool | None = None) -> bool:
+    async def close(
+        self,
+        close_browser_on_completion: bool = True,
+        release_driver: bool | None = None,
+        *,
+        persist_session_state: bool = True,
+    ) -> bool:
         if self.external_browser:
+            # A keep-alive close (both controls off) leaves the pages to a later run, which still needs them tracked.
+            if close_browser_on_completion or release_driver is not False:
+                self._release_main_frame_navigations()
             if close_browser_on_completion:
                 await self._run_on_close_callbacks()
             if release_driver is not False:
@@ -1749,6 +2563,8 @@ class RealBrowserState(BrowserState):
         # ``release_driver_on_close`` marker.
         if release_driver is None:
             release_driver = close_browser_on_completion or self.release_driver_on_close
+        if close_browser_on_completion or release_driver:
+            self._release_main_frame_navigations()
         LOG.info("Closing browser state", sampling=True)
 
         # Each teardown phase runs in its OWN bounded region so a phase that hangs — a
@@ -1792,7 +2608,7 @@ class RealBrowserState(BrowserState):
                 nonlocal teardown_active, teardown_settled
                 teardown_active = True
                 try:
-                    await self._teardown_context()
+                    await self._teardown_context(persist_session_state=persist_session_state)
                 finally:
                     teardown_active = False
                     teardown_settled = True
@@ -1817,7 +2633,22 @@ class RealBrowserState(BrowserState):
                         BROWSER_CLOSE_TIMEOUT,
                         "whole-display recorder stop",
                     )
-                await self._run_browser_cleanup_bounded()
+                try:
+                    if self.browser_artifacts is not None:
+                        writeback = self.browser_artifacts._profile_writeback
+                        self.browser_artifacts._profile_writeback = None
+                        if (
+                            recording_finalized
+                            and context is not None
+                            and persist_session_state
+                            and writeback is not None
+                        ):
+                            try:
+                                await writeback()
+                            except Exception:
+                                LOG.exception("Failed to write back closed browser profile")
+                finally:
+                    await self._run_browser_cleanup_bounded()
             finally:
                 close_phases_finished = True
                 if not teardown_active and (teardown_settled or not recording_finalized):
@@ -1830,7 +2661,7 @@ class RealBrowserState(BrowserState):
         if not await release_display_recorder(recorder):
             raise RuntimeError("Whole-display recorder required forced termination")
 
-    async def detach_remote_driver(self) -> None:
+    async def detach_remote_driver(self, *, join_interceptor_detaches: bool = False) -> None:
         """Release this process's adopted-remote resources without closing the remote browser.
 
         Unlike ``close(..., release_driver=True)``, failures propagate so the persistent-session
@@ -1846,7 +2677,10 @@ class RealBrowserState(BrowserState):
                 if context is not None:
                     interceptor = getattr(context, "_skyvern_cdp_download_interceptor", None)
                     if interceptor is not None:
-                        await interceptor.disable()
+                        if join_interceptor_detaches:
+                            await interceptor.disable(join_detaches=True)
+                        else:
+                            await interceptor.disable()
                         if getattr(context, "_skyvern_cdp_download_interceptor", None) is interceptor:
                             context._skyvern_cdp_download_interceptor = None  # type: ignore[attr-defined]
                 if self.pw is not None:
@@ -1856,6 +2690,9 @@ class RealBrowserState(BrowserState):
             if context is not None:
                 self._expected_runtime_ends.pop(context, None)
             raise
+        if context is not None:
+            # Stopping the driver emits no context close, which is what drops the recorder otherwise.
+            drop_frame_document_recorder(context)
         self._remote_driver_detached = True
 
     async def _run_bounded_detachable(
@@ -1919,26 +2756,36 @@ class RealBrowserState(BrowserState):
 
         task.add_done_callback(_retrieve)
 
-    async def _teardown_context(self) -> None:
+    async def _teardown_context(self, *, persist_session_state: bool = True) -> None:
         # Only fire on-close observers on a real teardown. Shared / parent-child close calls pass
         # ``close_browser_on_completion=False`` to leave the browser alive for another run; firing
         # callbacks then would stop the surviving run's publisher and freeze its livestream.
-        await self._run_on_close_callbacks()
+        # A superseded attempt's close skips them and the cookie write: it must not touch its successor's state.
+        if persist_session_state:
+            await self._run_on_close_callbacks()
         if self.browser_context is None:
             return
         LOG.info("Closing browser context and its pages")
-        session_dir = self.browser_artifacts.browser_session_dir if self.browser_artifacts else None
-        try:
-            await persist_session_cookies(self.browser_context, session_dir)
-        except Exception:
-            LOG.warning("Failed to persist session cookies during teardown", exc_info=True)
+        if persist_session_state:
+            artifacts = self.browser_artifacts
+            session_dir = artifacts.browser_session_dir if artifacts else None
+            try:
+                strict = {"strict": True} if artifacts is not None and artifacts._profile_writeback is not None else {}
+                await persist_session_cookies(self.browser_context, session_dir, **strict)
+            except Exception:
+                if artifacts is not None:
+                    artifacts._profile_writeback = None
+                LOG.warning("Failed to persist session cookies during teardown", exc_info=True)
         await self.browser_context.close()
         self._sessionless_init_script_registrations = []
         LOG.info("Main browser context and all its pages are closed")
 
     async def _run_browser_cleanup_bounded(self) -> None:
         cleanup = self.browser_cleanup
-        if cleanup is None or self.browser_context is None:
+        if cleanup is None or (
+            self.browser_context is None
+            and not (self.browser_artifacts and self.browser_artifacts._local_profile_context_closed)
+        ):
             return
         # One-shot: a re-entrant close() must not stop/delete the paid provider twice.
         self.browser_cleanup = None

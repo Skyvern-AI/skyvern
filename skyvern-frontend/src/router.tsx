@@ -4,6 +4,7 @@ import {
   DebugRoute,
   EditRoute,
   StudioRoute,
+  TriggersRoute,
   WorkflowRunRoute,
 } from "@/routes/workflows/StudioRouteGates";
 import { LegacyWorkflowsRedirect } from "@/routes/workflows/LegacyWorkflowsRedirect";
@@ -24,8 +25,6 @@ import { TaskParameters } from "./routes/tasks/detail/TaskParameters";
 import { TaskRecording } from "./routes/tasks/detail/TaskRecording";
 import { TasksPage } from "./routes/tasks/list/TasksPage";
 import { WorkflowPage } from "./routes/workflows/WorkflowPage";
-import { WorkflowScriptDetailPage } from "./routes/workflows/WorkflowScriptDetailPage";
-import { WorkflowScriptsPage } from "./routes/workflows/WorkflowScriptsPage";
 import { WorkflowRunParameters } from "./routes/workflows/WorkflowRunParameters";
 import { Workflows } from "./routes/workflows/Workflows";
 import { WorkflowsPageLayout } from "./routes/workflows/WorkflowsPageLayout";
@@ -38,8 +37,11 @@ import { Integrations } from "@/routes/integrations/Integrations";
 import { RecipeComingSoonPage } from "@/routes/recipes/RecipeComingSoonPage";
 import { RecipesPage } from "@/routes/recipes/RecipesPage";
 import { RunRouter } from "@/routes/runs/RunRouter";
+import { WorkflowRunGroupPage } from "@/routes/workflows/workflowRun/WorkflowRunGroupPage";
 import { SchedulesRoute } from "@/routes/schedules/SchedulesRoute";
 import { ScheduleDetailRoute } from "@/routes/schedules/ScheduleDetailRoute";
+import { OidcCallback } from "@/routes/auth/OidcCallback";
+import { OrganizationMembers } from "@/routes/settings/OrganizationMembers";
 
 const recipeComingSoonRoutes = [
   {
@@ -95,6 +97,11 @@ const recipeComingSoonRoutes = [
     description:
       "Skyvern's Job Apps Agent allows you to automate job applications with agents",
   },
+  {
+    path: "recipes/seo",
+    title: "SEO",
+    description: "Submit your product to web directories.",
+  },
 ].map(({ path, title, description }) => ({
   path,
   element: <PageLayout />,
@@ -107,6 +114,10 @@ const recipeComingSoonRoutes = [
 }));
 
 const router = createBrowserRouter([
+  {
+    path: "/oidc/callback",
+    element: <OidcCallback />,
+  },
   {
     path: "browser-session/:browserSessionId",
     element: <BrowserSession />,
@@ -140,6 +151,11 @@ const router = createBrowserRouter([
       {
         path: "runs/:runId/*",
         element: <RunRouter />,
+      },
+      {
+        path: "run-groups/:groupId",
+        element: <PageLayout />,
+        children: [{ index: true, element: <WorkflowRunGroupPage /> }],
       },
       {
         path: "schedules",
@@ -258,6 +274,10 @@ const router = createBrowserRouter([
                 element: <StudioRoute />,
               },
               {
+                path: "triggers",
+                element: <TriggersRoute />,
+              },
+              {
                 path: "run",
                 element: <WorkflowRunParameters />,
               },
@@ -266,18 +286,9 @@ const router = createBrowserRouter([
                 element: <WorkflowPage />,
               },
               {
-                path: "scripts",
-                element: <Outlet />,
-                children: [
-                  {
-                    index: true,
-                    element: <WorkflowScriptsPage />,
-                  },
-                  {
-                    path: ":scriptId",
-                    element: <WorkflowScriptDetailPage />,
-                  },
-                ],
+                // Script pages were removed; old links land on the agent's runs.
+                path: "scripts/*",
+                element: <Navigate to="../runs" replace />,
               },
               {
                 path: ":workflowRunId/*",
@@ -329,6 +340,10 @@ const router = createBrowserRouter([
           {
             path: "labels",
             element: <LabelManagement />,
+          },
+          {
+            path: "members",
+            element: <OrganizationMembers />,
           },
         ],
       },

@@ -37,14 +37,16 @@ from skyvern.forge.sdk.experimentation.workflow_block_engine import (
     WORKFLOW_TASK_V3_AB_FLAG,
     WorkflowBlockEngineRouteReason,
 )
+from skyvern.forge.sdk.models import StepStatus
 from skyvern.forge.sdk.schemas.tasks import Task, TaskStatus
 from skyvern.forge.sdk.workflow import service as service_module
 from skyvern.forge.sdk.workflow.models.block import BlockType, V3AbIneligibleReason
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRunStatus
 from skyvern.forge.sdk.workflow.service import WorkflowService
-from skyvern.schemas.run_enums import RunEngine
+from skyvern.schemas.run_enums import RunEngine, RunType
 from tests.unit._workflow_block_engine_fakes import FakeExperimentationProvider, resolve_arm
 from tests.unit.force_stub_app import make_workflow_run_attempts_fake
+from tests.unit.helpers import make_step
 
 
 def _make_row(*, started: bool) -> MagicMock:
@@ -65,6 +67,8 @@ def _make_row(*, started: bool) -> MagicMock:
     row.failure_category = None
     row.sequential_key = None
     row.depends_on_workflow_run_id = None
+    row.sequential_credential_id = None
+    row.reuse_bound_key = None
     return row
 
 
@@ -219,8 +223,8 @@ async def test_task_v1_emission_reads_started_at_from_the_claim_not_the_entry_re
     monkeypatch.setattr(app.DATABASE.tasks, "get_task", AsyncMock(return_value=entry_task))
     monkeypatch.setattr(
         app.DATABASE.tasks,
-        "update_task_and_claim_finish",
-        AsyncMock(return_value=(claimed_task, True)),
+        "update_task_and_claim_finish_for_cancel",
+        AsyncMock(return_value=(claimed_task, True, True)),
     )
     monkeypatch.setattr(agent_module, "save_task_logs", AsyncMock())
 
@@ -230,6 +234,30 @@ async def test_task_v1_emission_reads_started_at_from_the_claim_not_the_entry_re
     kwargs = record_run_duration.await_args.kwargs
     assert kwargs.get("excluded_reason") is None
     assert kwargs["duration_seconds"] == pytest.approx(9 * 60, abs=5)
+
+
+@pytest.mark.asyncio
+async def test_task_v1_cancel_callback_uses_status_transition_not_finish_claim(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = datetime.now(UTC)
+    entry_task = _make_task(status=TaskStatus.running, started_at=now - timedelta(minutes=5), finished_at=now)
+    canceled_task = _make_task(status=TaskStatus.canceled, started_at=entry_task.started_at, finished_at=now)
+    cancel_update = AsyncMock(return_value=(canceled_task, False, True))
+    callback = AsyncMock()
+    monkeypatch.setattr(app.DATABASE.tasks, "get_task", AsyncMock(return_value=entry_task))
+    monkeypatch.setattr(app.DATABASE.tasks, "update_task_and_claim_finish_for_cancel", cancel_update)
+    monkeypatch.setattr(agent_module, "save_task_logs", AsyncMock())
+
+    result, status_changed = await ForgeAgent().update_task_for_cancel(
+        entry_task,
+        audit_actor=SimpleNamespace(),
+        on_transition=callback,
+    )
+
+    assert result is canceled_task
+    assert status_changed is True
+    callback.assert_awaited_once()
 
 
 FINALLY_BLOCK_SECONDS = 5 * 60
@@ -319,9 +347,12 @@ async def test_finally_block_re_finalization_records_only_the_minutes_it_added(
             workflow_schedule_id=None,
             sequential_key=None,
             depends_on_workflow_run_id=None,
+            sequential_credential_id=None,
             task_queue=None,
             browser_session_id=None,
             browser_profile_id=None,
+            browser_seed_source=None,
+            browser_sink_profile_id=None,
             debug_session_id=None,
             copilot_session_id=None,
             browser_address=None,
@@ -401,7 +432,7 @@ async def test_finally_block_re_finalization_records_only_the_minutes_it_added(
     monkeypatch.setattr(svc, "get_workflow_output_parameters", AsyncMock(return_value=[]))
     monkeypatch.setattr(svc, "_collect_inherited_workflow_system_prompt", AsyncMock(return_value=None))
     monkeypatch.setattr(svc, "auto_create_browser_session_if_needed", AsyncMock(return_value=None))
-    monkeypatch.setattr(svc, "_browser_profile_is_managed", AsyncMock(return_value=False))
+    monkeypatch.setattr(svc, "_get_run_browser_profile", AsyncMock(return_value=None))
     monkeypatch.setattr(svc, "_execute_workflow_blocks", AsyncMock(side_effect=terminalize_inside_body))
     monkeypatch.setattr(svc, "generate_script_if_needed", AsyncMock())
     monkeypatch.setattr(svc, "should_run_script", AsyncMock(return_value=False))
@@ -434,16 +465,24 @@ async def test_finally_block_re_finalization_records_only_the_minutes_it_added(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("run_type", "engine", "model"),
+    [
+        (RunType.task_v1, RunEngine.skyvern_v1, "known-model"),
+        (RunType.openai_cua, RunEngine.openai_cua, "known-model"),
+        (RunType.anthropic_cua, RunEngine.anthropic_cua, "known-model"),
+        (RunType.ui_tars, RunEngine.ui_tars, "known-model"),
+        (RunType.openai_cua, RunEngine.openai_cua, None),
+        (RunType.task_v3, RunEngine.skyvern_v1, "known-model"),
+    ],
+)
 async def test_duration_metrics_log_carries_task_run_type_for_a_bare_task(
     monkeypatch: pytest.MonkeyPatch,
     record_run_duration: AsyncMock,
+    run_type: RunType,
+    engine: RunEngine,
+    model: str | None,
 ) -> None:
-    # The v1-vs-v3 wall-time dashboard needs an engine discriminator on "Task duration metrics";
-    # a bare task resolves it from its own task_runs row (SKY-15499).
-    from structlog.testing import capture_logs
-
-    from skyvern.schemas.run_enums import RunType
-
     now = datetime.now(UTC)
     entry_task = _make_task(status=TaskStatus.running, started_at=now - timedelta(minutes=5))
     claimed_task = _make_task(status=TaskStatus.completed, started_at=now - timedelta(minutes=5), finished_at=now)
@@ -451,15 +490,27 @@ async def test_duration_metrics_log_carries_task_run_type_for_a_bare_task(
     monkeypatch.setattr(
         app.DATABASE.tasks, "update_task_and_claim_finish", AsyncMock(return_value=(claimed_task, True))
     )
-    monkeypatch.setattr(app.DATABASE.tasks, "get_run", AsyncMock(return_value=MagicMock(task_run_type=RunType.task_v3)))
+    monkeypatch.setattr(app.DATABASE.tasks, "get_run", AsyncMock(return_value=MagicMock(task_run_type=run_type)))
     monkeypatch.setattr(agent_module, "save_task_logs", AsyncMock())
+    monkeypatch.setattr(agent_module, "save_step_logs", AsyncMock())
+    step = make_step(now, entry_task, step_id="step_duration", status=StepStatus.running, order=0, output=None)
+    step.last_llm_model = model
+    monkeypatch.setattr(app.DATABASE.tasks, "get_step", AsyncMock(side_effect=AssertionError("unexpected step read")))
+    monkeypatch.setattr(app.DATABASE.tasks, "update_step", AsyncMock(return_value=step))
+    context = SkyvernContext(task_id=entry_task.task_id, engine=engine)
 
-    with capture_logs() as logs:
+    with skyvern_context.scoped(context), capture_logs() as logs:
         await ForgeAgent().update_task(entry_task, status=TaskStatus.completed)
+        await ForgeAgent().update_step(step, status=StepStatus.failed)
 
     duration_logs = [e for e in logs if e.get("event") == "Task duration metrics"]
     assert len(duration_logs) == 1
-    assert duration_logs[0]["task_run_type"] == "task_v3"
+    assert duration_logs[0]["task_run_type"] == run_type.value
+    assert duration_logs[0]["engine"] == engine.value
+    step_logs = [e for e in logs if e.get("event") == "Step duration metrics"]
+    assert len(step_logs) == 1
+    assert step_logs[0]["engine"] == engine.value
+    assert step_logs[0]["model"] == model
 
 
 @pytest.mark.asyncio
@@ -495,6 +546,7 @@ async def test_duration_metrics_log_resolves_engine_from_the_block_for_a_workflo
     duration_logs = [e for e in logs if e.get("event") == "Task duration metrics"]
     assert len(duration_logs) == 1
     assert duration_logs[0]["task_run_type"] == "task_v1"
+    assert duration_logs[0]["engine"] == RunEngine.skyvern_v1.value
 
 
 @pytest.mark.asyncio
@@ -522,6 +574,7 @@ async def test_duration_metrics_log_survives_a_failed_run_type_resolution(
     duration_logs = [e for e in logs if e.get("event") == "Task duration metrics"]
     assert len(duration_logs) == 1
     assert duration_logs[0]["task_run_type"] is None
+    assert duration_logs[0]["engine"] is None
 
 
 def test_run_type_by_engine_mapping_is_exhaustive() -> None:
@@ -733,7 +786,7 @@ async def test_duration_log_reads_unknown_for_a_different_runs_context(
     # Null, not false: a code-mode run whose attribution was lost must not read as an agent-mode run.
     assert duration_logs[0]["would_be_code"] is None
     # And no route_reason, which is why the single-log arm read documented in
-    # cloud_docs/feature-flags/task-v3-billing-tier-rollout.md cannot see this population at all: a
+    # the Task V3 billing-tier rollout doc cannot see this population at all: a
     # route_reason filter drops these rows from both arms, so they have to be counted and
     # reattributed from the arm-resolution log rather than filtered away (SKY-16122).
     assert duration_logs[0]["route_reason"] is None

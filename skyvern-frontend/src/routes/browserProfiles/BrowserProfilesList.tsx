@@ -17,14 +17,14 @@ import {
   BULK_CONCURRENCY_LIMIT,
   runWithConcurrency,
 } from "@/util/runWithConcurrency";
+import { SimplePagination } from "@/components/ui/pagination";
 import {
-  Pagination,
-  PaginationContent,
-  PaginationItem,
-  PaginationLink,
-  PaginationNext,
-  PaginationPrevious,
-} from "@/components/ui/pagination";
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
   Table,
@@ -36,7 +36,6 @@ import {
 } from "@/components/ui/table";
 import { useBrowserProfilesQuery } from "@/routes/workflows/hooks/useBrowserProfilesQuery";
 import { useBrowserProfileCreateStore } from "@/store/useBrowserProfileCreateStore";
-import { cn } from "@/util/utils";
 
 import { BrowserProfileItem } from "./BrowserProfileItem";
 
@@ -56,16 +55,6 @@ function BrowserProfilesList({ searchKey, managed }: Props = {}) {
     const params = new URLSearchParams(searchParams);
     Object.entries(patch).forEach(([k, v]) => params.set(k, v));
     setSearchParams(params, { replace: true });
-  }
-
-  function handlePreviousPage() {
-    if (page === 1) return;
-    setParamPatch({ page: String(page - 1) });
-  }
-
-  function handleNextPage() {
-    if (isNextDisabled) return;
-    setParamPatch({ page: String(page + 1) });
   }
 
   const {
@@ -240,8 +229,8 @@ function BrowserProfilesList({ searchKey, managed }: Props = {}) {
 
   return (
     <div className="space-y-4">
-      <div className="overflow-hidden rounded-lg border border-border">
-        <Table className="w-full table-fixed">
+      <div>
+        <Table className="min-w-[960px] table-fixed">
           <TableHeader>
             <TableRow className="group/header">
               <SelectionHeaderCheckboxCell
@@ -254,9 +243,11 @@ function BrowserProfilesList({ searchKey, managed }: Props = {}) {
               />
               <TableHead className="w-[20%] truncate">Name</TableHead>
               <TableHead className="w-[37%] truncate">Description</TableHead>
-              <TableHead className="w-[15%] truncate">Source Browser</TableHead>
+              <TableHead className="w-[15%] truncate">Source browser</TableHead>
               <TableHead className="w-[15%] truncate">Created</TableHead>
-              <TableHead className="w-32 text-right">Actions</TableHead>
+              <TableHead className="w-32">
+                <span className="sr-only">Actions</span>
+              </TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -271,18 +262,10 @@ function BrowserProfilesList({ searchKey, managed }: Props = {}) {
                     </span>
                   </div>
                 </TableCell>
-                <TableCell className="text-slate-400">
-                  <span className="opacity-50">—</span>
-                </TableCell>
-                <TableCell className="text-slate-400">
-                  <span className="opacity-50">—</span>
-                </TableCell>
-                <TableCell className="text-slate-400">
-                  <span className="opacity-50">—</span>
-                </TableCell>
-                <TableCell>
-                  <span className="opacity-50">—</span>
-                </TableCell>
+                <TableCell />
+                <TableCell />
+                <TableCell />
+                <TableCell />
               </TableRow>
             ) : null}
             {pageItems.map((profile, index) => (
@@ -297,51 +280,39 @@ function BrowserProfilesList({ searchKey, managed }: Props = {}) {
             ))}
           </TableBody>
         </Table>
-        <div className="relative px-3 py-3">
-          <div className="absolute left-3 top-1/2 flex -translate-y-1/2 items-center gap-2 text-sm">
+        <div className="relative flex flex-col items-center gap-2 px-3 py-3 sm:block">
+          <div className="flex items-center gap-2 text-sm sm:absolute sm:left-3 sm:top-1/2 sm:-translate-y-1/2">
             <span className="text-neutral-600 dark:text-slate-400">
               Items per page
             </span>
-            <select
-              className="h-8 rounded-md border border-input bg-background px-2 text-sm"
-              value={itemsPerPage}
-              onChange={(e) => {
-                const next = Number(e.target.value);
+            <Select
+              value={String(itemsPerPage)}
+              onValueChange={(size) => {
                 const params = new URLSearchParams(searchParams);
-                params.set("page_size", String(next));
+                params.set("page_size", size);
                 params.set("page", "1");
                 setSearchParams(params, { replace: true });
               }}
             >
-              <option value={5}>5</option>
-              <option value={10}>10</option>
-              <option value={20}>20</option>
-              <option value={50}>50</option>
-            </select>
+              <SelectTrigger className="w-[65px]">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="5">5</SelectItem>
+                <SelectItem value="10">10</SelectItem>
+                <SelectItem value="20">20</SelectItem>
+                <SelectItem value="50">50</SelectItem>
+              </SelectContent>
+            </Select>
           </div>
-          <Pagination className="pt-0">
-            <PaginationContent>
-              <PaginationItem>
-                <PaginationPrevious
-                  className={cn({
-                    "cursor-not-allowed opacity-50": page === 1,
-                  })}
-                  onClick={handlePreviousPage}
-                />
-              </PaginationItem>
-              <PaginationItem>
-                <PaginationLink>{page}</PaginationLink>
-              </PaginationItem>
-              <PaginationItem>
-                <PaginationNext
-                  className={cn({
-                    "cursor-not-allowed opacity-50": isNextDisabled,
-                  })}
-                  onClick={handleNextPage}
-                />
-              </PaginationItem>
-            </PaginationContent>
-          </Pagination>
+          <SimplePagination
+            className="pt-0"
+            page={page}
+            hasNext={!isNextDisabled}
+            onPageChange={(nextPage) =>
+              setParamPatch({ page: String(nextPage) })
+            }
+          />
         </div>
       </div>
       {selectedProfiles.length > 0 && (

@@ -10,6 +10,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from skyvern.forge.sdk.schemas.tasks import TaskStatus
 from skyvern.forge.sdk.workflow.context_manager import WorkflowRunContext
 from skyvern.forge.sdk.workflow.models.parameter import OutputParameter, ParameterType
+from skyvern.webeye.browser_runtime_events import BrowserRuntimeLogContext
+from skyvern.webeye.real_browser_state import RealBrowserState
 
 
 def output_parameter(key: str = "task_output") -> OutputParameter:
@@ -38,6 +40,21 @@ def _workflow_run_context(values: dict[str, Any] | None = None) -> WorkflowRunCo
     return ctx
 
 
+def run_bound_browser_state(workflow_run_id: str) -> tuple[RealBrowserState, MagicMock]:
+    """A run-bound browser state and its still-open current context."""
+    context = MagicMock(browser=MagicMock())
+    state = RealBrowserState(pw=MagicMock(), browser_context=context)
+    state.bind_runtime_event_context(BrowserRuntimeLogContext(workflow_run_id=workflow_run_id))
+    return state, context
+
+
+def lost_browser_state(workflow_run_id: str) -> RealBrowserState:
+    """A run-bound browser state whose current context has just closed unexpectedly."""
+    state, context = run_bound_browser_state(workflow_run_id)
+    state._on_browser_context_closed(context)
+    return state
+
+
 @dataclass(frozen=True)
 class BlockExecuteDeps:
     task: SimpleNamespace
@@ -62,6 +79,7 @@ def mock_block_execute_deps(
         organization_id="o_test",
         browser_profile_id=None,
         browser_address=None,
+        requested_by=None,
     )
 
     working_page = SimpleNamespace(url=working_page_url)
@@ -101,6 +119,14 @@ def mock_block_execute_deps(
     agent.create_task_and_step_from_block = AsyncMock(return_value=(task, step))
     agent.execute_step = AsyncMock()
 
+    async def _navigate_to_block_url(
+        *, browser_state: MagicMock, page: object, url: str, wait_until: str, **_kwargs: object
+    ) -> bool:
+        await browser_state.navigate_to_url(page=page, url=url, wait_until=wait_until)
+        return False
+
+    agent.navigate_to_block_url = _navigate_to_block_url
+
     with (
         patch("skyvern.forge.sdk.workflow.models.block.app") as mock_app,
         patch(
@@ -116,6 +142,7 @@ def mock_block_execute_deps(
         mock_app.WORKFLOW_SERVICE = workflow_service
         mock_app.DATABASE = database
         mock_app.agent = agent
+        mock_app.AGENT_FUNCTION.get_workflow_run_retry_refusal = AsyncMock(return_value=None)
 
         yield BlockExecuteDeps(
             task=task,

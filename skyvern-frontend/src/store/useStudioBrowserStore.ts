@@ -25,6 +25,11 @@ type StudioBrowserState = {
   hasUnseenActivity: boolean;
   reloadNonce: number;
   view: BrowserPaneViewIntent;
+  // A docked Ember turn is running; a browser pin in the URL counts only then.
+  emberTurnActive: boolean;
+  // A docked Ember test is getting its own browser; run_started fills the run
+  // id, and the pane holds this state until it has loaded that run.
+  emberTestStart: { workflowRunId: string | null } | null;
   setStreamUrl: (url: string | null) => void;
   setDebugStreamState: (
     state: StreamState,
@@ -35,6 +40,8 @@ type StudioBrowserState = {
   clearActivity: () => void;
   reload: () => void;
   setView: (view: BrowserPaneViewIntent) => void;
+  setEmberTurnActive: (active: boolean) => void;
+  setEmberTestStart: (start: { workflowRunId: string | null } | null) => void;
   reset: () => void;
 };
 
@@ -45,6 +52,8 @@ export const useStudioBrowserStore = create<StudioBrowserState>()((set) => ({
   hasUnseenActivity: false,
   reloadNonce: 0,
   view: "auto",
+  emberTurnActive: false,
+  emberTestStart: null,
   setStreamUrl: (streamUrl) => set({ streamUrl }),
   setDebugStreamState: (state, browserSessionId) =>
     set({ debugStream: { browserSessionId, state } }),
@@ -60,6 +69,9 @@ export const useStudioBrowserStore = create<StudioBrowserState>()((set) => ({
     ),
   reload: () => set((state) => ({ reloadNonce: state.reloadNonce + 1 })),
   setView: (view) => set({ view }),
+  setEmberTurnActive: (emberTurnActive) =>
+    set({ emberTurnActive, emberTestStart: null }),
+  setEmberTestStart: (emberTestStart) => set({ emberTestStart }),
   // Also clears the view intent: workflow navigation resets this store without
   // a selection/run change, so a stale replay pill could otherwise survive.
   reset: () =>

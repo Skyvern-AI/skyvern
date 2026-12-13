@@ -25,6 +25,7 @@ from skyvern.core.script_generations.transform_workflow_run import (
 from skyvern.forge import app
 from skyvern.forge.sdk.cache.factory import CacheFactory
 from skyvern.forge.sdk.core import skyvern_context
+from skyvern.forge.sdk.services.browser_session_artifacts import browser_session_artifact_system_read
 from skyvern.forge.sdk.workflow.models.block import get_all_blocks
 from skyvern.forge.sdk.workflow.models.workflow import Workflow, WorkflowRun, is_adaptive_caching
 from skyvern.schemas.scripts import FileEncoding, Script, ScriptFileCreate, ScriptStatus
@@ -104,7 +105,7 @@ _CACHED_DECORATOR_RE = re.compile(
 )
 
 
-def _validate_main_py(source: str) -> bytes:
+def _validate_main_py(source: str, *, base_main_py: str | None = None) -> bytes:
     content = base64.b64encode(source.encode("utf-8")).decode("utf-8")
     file = ScriptFileCreate(
         path="main.py",
@@ -112,7 +113,16 @@ def _validate_main_py(source: str) -> bytes:
         encoding=FileEncoding.BASE64,
         mime_type="text/x-python",
     )
-    return script_service.validate_uploaded_script_files([file])[file.path]
+    # A patch may keep the static-module header its base revision already has, but never add or change one.
+    header = source.split("\n", 1)[0]
+    keeps_base_header = (
+        base_main_py is not None
+        and header.startswith(script_service.STATIC_MODULE_MARKER)
+        and header == base_main_py.split("\n", 1)[0]
+    )
+    return script_service.validate_uploaded_script_files([file], allow_static_module_marker=keeps_base_header)[
+        file.path
+    ]
 
 
 def _cached_label_from_decorator(decorator: ast.expr) -> str | None:
@@ -282,8 +292,8 @@ def _jinja_domain_filter(url: str) -> str:
     """Extract the domain (netloc) from a URL for use as a cache key grouping.
 
     Examples:
-        "https://jobs.lever.co/textnow/abc" → "jobs.lever.co"
-        "https://boards.greenhouse.io/robinhood/jobs/123" → "boards.greenhouse.io"
+        "https://jobs.example.com/acme/abc" → "jobs.example.com"
+        "https://boards.example.org/acme/jobs/123" → "boards.example.org"
     """
     try:
         return urllib.parse.urlparse(str(url)).netloc or str(url)
@@ -1000,10 +1010,11 @@ async def generate_workflow_script(
             cached_block_sources = await _load_cached_script_block_sources(cached_script, workflow.organization_id)
 
         adaptive = is_adaptive_caching(workflow, workflow_run)
-        codegen_input = await transform_workflow_run_to_code_gen_input(
-            workflow_run_id=workflow_run.workflow_run_id,
-            organization_id=workflow.organization_id,
-        )
+        with browser_session_artifact_system_read():
+            codegen_input = await transform_workflow_run_to_code_gen_input(
+                workflow_run_id=workflow_run.workflow_run_id,
+                organization_id=workflow.organization_id,
+            )
 
         block_labels = [block.get("label") for block in codegen_input.workflow_blocks if block.get("label")]
 
@@ -2120,7 +2131,7 @@ async def create_script_version_from_review(
                         )
                         return new_script
 
-            patched_bytes = _validate_main_py(patched_main)
+            patched_bytes = _validate_main_py(patched_main, base_main_py=main_py_content)
             patched_hash = hashlib.sha256(patched_bytes).hexdigest()
 
             main_artifact_id = await app.ARTIFACT_MANAGER.create_script_file_artifact(

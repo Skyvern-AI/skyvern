@@ -343,33 +343,68 @@ async def test_delete_credential_does_not_touch_vault_when_db_delete_fails(monke
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "auth", ["legacy", "configured", "MASTER_PASSWORD", "ORGANIZATION_ID", "CLIENT_ID", "CLIENT_SECRET"]
+)
 async def test_delete_credential_removes_db_row_when_vault_item_already_gone(
     monkeypatch: pytest.MonkeyPatch,
+    auth: str,
 ) -> None:
-    item_url = f"{bitwarden_module.BITWARDEN_SERVER_BASE_URL}/object/item/item_old"
+    keys = ("MASTER_PASSWORD", "ORGANIZATION_ID", "CLIENT_ID", "CLIENT_SECRET")
+    configured = {f"SKYVERN_AUTH_BITWARDEN_{key}": f"fixture-{key}" for key in keys}
+    monkeypatch.setattr(bitwarden_module.settings, "REQUIRE_INJECTED_PLATFORM_SECRETS", auth != "legacy")
+    monkeypatch.setattr(bitwarden_module.settings, "USE_STAGING_PLATFORM_SECRETS", True)
+    monkeypatch.setattr(bitwarden_module.settings, "ENV", "staging")
+    monkeypatch.setattr(bitwarden_module.settings, "AWS_REGION", "us-east-1")
+    for key, name in zip(keys, configured, strict=True):
+        monkeypatch.setattr(bitwarden_module.settings, name, None if auth in {"legacy", key} else configured[name])
+    staged = {f"{name}_staging": value for name, value in configured.items()}
+    aws = SimpleNamespace(
+        get_secret=AsyncMock(
+            side_effect=staged.__getitem__ if auth == "legacy" else AssertionError("Strict mode reached AWS")
+        )
+    )
+    monkeypatch.setattr(bitwarden_module, "get_aws_client", lambda: aws)
+
+    async def unlock(password: str) -> None:
+        assert auth in {"legacy", "configured"} and password == configured["SKYVERN_AUTH_BITWARDEN_MASTER_PASSWORD"]
+
+    monkeypatch.setattr(bitwarden_module.BitwardenService, "_unlock_using_server", unlock)
+    login = {"username": "fixture-user", "password": "fixture-password"}
+    result = {"data": {"type": 1, "name": "Fixture", "login": login}}
+    monkeypatch.setattr(bitwarden_module, "aiohttp_get_json", AsyncMock(return_value=result))
+    service, credential = BitwardenCredentialVaultService(), _credential()
+    if auth in keys:
+        with pytest.raises(bitwarden_module.BitwardenSecretError, match="is not set"):
+            await service.get_credential_item(credential)
+        return
+
+    item = await service.get_credential_item(credential)
+    assert isinstance(item.credential, bitwarden_module.PasswordCredential)
+    assert item.credential.username == "fixture-user"
+    assert item.item_id == credential.item_id
     monkeypatch.setattr(
         app.DATABASE.credentials,
         "get_organization_bitwarden_collection",
         AsyncMock(return_value=SimpleNamespace(collection_id="collection_test")),
     )
     monkeypatch.setattr(
-        bitwarden_module.BitwardenService,
-        "_get_skyvern_auth_secrets",
-        AsyncMock(return_value=("master-password", "client-id", "client-secret", "admin-password")),
+        bitwarden_module, "aiohttp_delete", AsyncMock(side_effect=HttpException(404, "fixture missing"))
     )
-    monkeypatch.setattr(bitwarden_module.BitwardenService, "_unlock_using_server", AsyncMock())
-    aiohttp_delete = AsyncMock(side_effect=HttpException(404, item_url))
-    monkeypatch.setattr(bitwarden_module, "aiohttp_delete", aiohttp_delete)
-    db_delete = AsyncMock()
-    monkeypatch.setattr(app.DATABASE.credentials, "delete_credential", db_delete)
-    orphaned = AsyncMock()
-    monkeypatch.setattr(app.AGENT_FUNCTION, "on_credential_item_orphaned", orphaned)
+    rows = {(credential.credential_id, credential.organization_id): credential}
 
-    await BitwardenCredentialVaultService().delete_credential(_credential())
+    async def delete_row(credential_id: str, organization_id: str) -> None:
+        rows.pop((credential_id, organization_id))
 
-    db_delete.assert_awaited_once_with("cred_test", "org_test")
-    aiohttp_delete.assert_awaited_once_with(item_url, timeout=120)
-    orphaned.assert_not_awaited()
+    monkeypatch.setattr(app.DATABASE.credentials, "delete_credential", delete_row)
+    monkeypatch.setattr(
+        app.AGENT_FUNCTION,
+        "on_credential_item_orphaned",
+        AsyncMock(side_effect=AssertionError("Missing fixture item was enqueued as an orphan")),
+    )
+
+    await service.delete_credential(credential)
+    assert not rows
 
 
 @pytest.mark.asyncio

@@ -88,9 +88,6 @@ function RunLiveStreamTransport({
           browserSessionId={browserSessionId}
           interactive={interactive}
           showControlButtons={interactive}
-          // A recording can be live while this per-run stream mounts and unmounts;
-          // StudioBrowserStream owns the session-level reset.
-          resetRecordingOnUnmount={false}
           onClose={() => setVncFailed(true)}
           onStreamStateChange={onStreamStateChange}
         />
@@ -105,8 +102,10 @@ function RunLiveStreamTransport({
         browserSessionId={browserSessionId}
         interactive={interactive}
         showControlButtons={interactive}
+        showConsole={interactive}
         onUrlChange={onUrlChange}
         onStreamStateChange={onStreamStateChange}
+        forceCdp={vncFailed}
         centered
       />
     );
@@ -118,6 +117,7 @@ function RunLiveStreamTransport({
       alwaysShowStream
       interactive={interactive}
       showControlButtons={interactive}
+      showConsole={interactive}
       onUrlChange={onUrlChange}
       onStreamStateChange={onStreamStateChange}
       centered

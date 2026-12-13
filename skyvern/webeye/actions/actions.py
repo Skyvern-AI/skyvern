@@ -175,6 +175,7 @@ class Action(BaseModel):
     # WebAction fields
     file_name: str | None = None
     file_url: str | None = None
+    download_url: str | None = Field(default=None, description="Origin URL recorded by a download action.")
     download: bool | None = None
     download_triggered: bool | None = None  # Whether a download was triggered by this action
     downloaded_files: list[str] | None = None  # List of file names downloaded by this action
@@ -316,8 +317,8 @@ class ClosePageAction(Action):
     # When set, close the open tab at this index in the open-tabs list instead of the current tab.
     tab_index: int | None = None
     # Set only when the agent synthesized this close to recover from a dead blank working page.
-    # Persists into action_json via model_dump; gates the recovery recheck, the completed-step
-    # guards, and the cached-script marker filter.
+    # Persists into action_json via model_dump; gates recovery rechecks, completed-step guards, and
+    # cached-script support checks.
     is_internal_recovery: bool = False
 
 
@@ -340,6 +341,8 @@ class ClickAction(WebAction):
     button: str = "left"
     # normal click: 1, double click: 2, triple click: 3
     repeat: int = 1
+    # As the computer tool sent them, such as "ctrl".
+    held_keys: str | None = None
 
     def __repr__(self) -> str:
         return f"ClickAction(element_id={self.element_id}, file_url={self.file_url}, download={self.download}, x={self.x}, y={self.y}, button={self.button}, repeat={self.repeat}, tool_call_id={self.tool_call_id})"
@@ -402,7 +405,6 @@ class DownloadFileAction(Action):
     download: bool = True
     file_name: str
     byte: Annotated[bytes | None, Field(exclude=True)] = None  # bytes data
-    download_url: str | None = None  # URL to download file from
 
     def __repr__(self) -> str:
         return f"DownloadFileAction(file_name={self.file_name}, download_url={self.download_url}, has_byte={self.byte is not None})"
@@ -525,6 +527,38 @@ class LeftMouseAction(Action):
 class ExecuteJsAction(Action):
     action_type: ActionType = ActionType.EXECUTE_JS
     js_code: str
+
+
+ACTION_TYPE_TO_CLASS: dict[str, type[Action]] = {
+    ActionType.CLICK: ClickAction,
+    ActionType.INPUT_TEXT: InputTextAction,
+    ActionType.PASTE_TEXT: PasteTextAction,
+    ActionType.UPLOAD_FILE: UploadFileAction,
+    ActionType.DOWNLOAD_FILE: DownloadFileAction,
+    ActionType.NULL_ACTION: NullAction,
+    ActionType.TERMINATE: TerminateAction,
+    ActionType.COMPLETE: CompleteAction,
+    ActionType.SELECT_OPTION: SelectOptionAction,
+    ActionType.CHECKBOX: CheckboxAction,
+    ActionType.WAIT: WaitAction,
+    ActionType.HOVER: HoverAction,
+    ActionType.SOLVE_CAPTCHA: SolveCaptchaAction,
+    ActionType.RELOAD_PAGE: ReloadPageAction,
+    ActionType.CLOSE_PAGE: ClosePageAction,
+    ActionType.NEW_TAB: NewTabAction,
+    ActionType.SWITCH_TAB: SwitchTabAction,
+    ActionType.EXTRACT: ExtractAction,
+    ActionType.SCROLL: ScrollAction,
+    ActionType.KEYPRESS: KeypressAction,
+    ActionType.MOVE: MoveAction,
+    ActionType.DRAG: DragAction,
+    ActionType.VERIFICATION_CODE: VerificationCodeAction,
+    ActionType.LEFT_MOUSE: LeftMouseAction,
+    ActionType.GOTO_URL: GotoUrlAction,
+    ActionType.GO_BACK: GoBackAction,
+    ActionType.GO_FORWARD: GoForwardAction,
+    ActionType.EXECUTE_JS: ExecuteJsAction,
+}
 
 
 class ScrapeResult(BaseModel):

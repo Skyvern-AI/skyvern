@@ -8,8 +8,9 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from structlog.testing import capture_logs
 
-from skyvern.errors.errors import LoginUnconfirmedError, TimeoutGetTOTPVerificationCodeError, UserDefinedError
+from skyvern.errors.errors import TimeoutGetTOTPVerificationCodeError, UserDefinedError
 from skyvern.webeye.actions.actions import TerminateAction
 from skyvern.webeye.actions.handler import extract_user_defined_errors, handle_terminate_action
 from skyvern.webeye.actions.models import DetailedAgentStepOutput
@@ -183,42 +184,38 @@ async def test_terminate_preserves_errors_when_extract_fails() -> None:
 
 
 @pytest.mark.asyncio
-async def test_terminate_gates_merged_credential_verdicts_only_once() -> None:
-    task = _make_task(error_code_mapping={"invalid_credentials": "the submitted credentials were rejected"})
-    step = _make_step()
-    scraped_page = _make_scraped_page()
-    original = UserDefinedError(
-        error_code="invalid_credentials",
-        reasoning="The login failed",
-        confidence_float=1.0,
-    )
-    original._skyvern_defined = True
-    action = TerminateAction(reasoning="The login failed", errors=[original])
-    extracted = UserDefinedError(
-        error_code="invalid_credentials",
-        reasoning="The page says the login failed",
-        confidence_float=0.9,
-    )
+async def test_terminate_does_not_log_malformed_llm_error_payload(monkeypatch: pytest.MonkeyPatch) -> None:
+    sentinel = "private-malformed-terminate-error-sentinel"
+    task = _make_task(error_code_mapping={"LOGIN_FAILED": "the login did not complete"})
+    task.navigation_goal = "Log in"
+    task.navigation_payload = {}
+    action = TerminateAction(reasoning="Page validation failed", errors=[])
 
     with (
-        patch(
-            "skyvern.webeye.actions.handler.extract_user_defined_errors",
-            new_callable=AsyncMock,
-            return_value=[extracted],
-        ) as extract,
-        patch(
-            "skyvern.webeye.actions.handler.confirm_credential_verdicts",
-            new_callable=AsyncMock,
-            return_value=[LoginUnconfirmedError().to_user_defined_error()],
-        ) as confirm,
+        _surface_errors_llm_returns(
+            monkeypatch,
+            [{"error_code": sentinel, "reasoning": sentinel, "confidence_float": sentinel}],
+        ),
+        capture_logs() as events,
     ):
-        await handle_terminate_action(action=action, page=MagicMock(), scraped_page=scraped_page, task=task, step=step)
+        results = await handle_terminate_action(
+            action=action,
+            page=MagicMock(),
+            scraped_page=_make_scraped_page(),
+            task=task,
+            step=_make_step(),
+        )
 
-    extract.assert_awaited_once()
-    assert extract.await_args.kwargs["confirm_credentials"] is False
-    confirm.assert_awaited_once()
-    assert [error.error_code for error in confirm.await_args.kwargs["errors"]] == ["invalid_credentials"]
-    assert [error.error_code for error in action.errors] == ["CREDENTIAL_LOGIN_UNCONFIRMED"]
+    assert len(results) == 1
+    assert isinstance(results[0], ActionSuccess)
+    event = next(
+        event
+        for event in events
+        if event["event"] == "extract_user_defined_errors failed, using errors from action reasoning"
+    )
+    assert event["error_type"] == "ValidationError"
+    assert "exc_info" not in event
+    assert sentinel not in repr(event)
 
 
 @pytest.mark.asyncio

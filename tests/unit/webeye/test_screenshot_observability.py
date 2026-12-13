@@ -11,7 +11,6 @@ import base64
 import contextlib
 from io import BytesIO
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -22,7 +21,7 @@ from playwright.async_api import Page
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from skyvern.forge.sdk.settings_manager import SettingsManager
-from skyvern.webeye.browser_engine import SKYCDP_ENGINE_NAME, BrowserEngineMetadata, BrowserEngineSelection
+from skyvern.webeye.browser_engine import BrowserEngineMetadata, BrowserEngineSelection
 from skyvern.webeye.utils import page as page_module
 from skyvern.webeye.utils.page import (
     ScreenshotEligibility,
@@ -32,6 +31,7 @@ from skyvern.webeye.utils.page import (
     _current_viewpoint_screenshot_helper,
     _screenshot_observation_fields,
 )
+from tests.unit.conftest import skycdp_engine_selection
 from tests.unit.scoped_asyncio import ScopedAsyncio
 
 # Read before the autouse fixture shrinks it, so a test can run detach under its real budget.
@@ -40,7 +40,7 @@ _PRODUCTION_DETACH_TIMEOUT_SECONDS = page_module.CDP_RESCUE_DETACH_TIMEOUT_SECON
 _TEST_DETACH_TIMEOUT_SECONDS = 45
 
 
-def _page() -> MagicMock:
+def _page(image_format: str = "PNG") -> MagicMock:
     page = MagicMock(spec=Page)
     page.is_closed.return_value = False
     page.url = "https://example.test/screenshot"
@@ -50,7 +50,7 @@ def _page() -> MagicMock:
     page.screenshot = AsyncMock(side_effect=PlaywrightTimeoutError("waiting for fonts to load"))
     buffer = BytesIO()
     with Image.new("RGB", (80, 60), (20, 70, 180)) as image:
-        image.save(buffer, format="PNG")
+        image.save(buffer, format=image_format)
     session = AsyncMock()
 
     async def send(method: str, params: dict) -> dict:
@@ -123,14 +123,18 @@ def test_observation_fields_omit_optional_measures_when_absent() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("image_format", ["PNG", "JPEG"])
 async def test_cdp_rescue_success_reports_validation_after_file_write(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    image_format: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     log = MagicMock()
     monkeypatch.setattr(page_module, "LOG", log)
-    page = _page()
+    page = _page(image_format)
+    session = page.context.new_cdp_session.return_value
+    sent = base64.b64decode((await session.send("Page.captureScreenshot", {}))["data"])
     path = tmp_path / "nested" / "screenshot.png"
     result = await _current_viewpoint_screenshot_helper(page, file_path=str(path))
+    assert result == sent
     assert path.read_bytes() == result
     cdp = [o for o in _observations(log) if o.get("screenshot.primitive") == "cdp_rescue"]
     assert [(o["screenshot.arm"], o["screenshot.stage"], o["screenshot.outcome"]) for o in cdp] == [
@@ -406,11 +410,7 @@ async def test_ineligible_paths_emit_decline_reason(kind: str, reason: str, monk
         page.context.browser.browser_type.name = "firefox"
     selection = None
     if kind == "skycdp":
-        selection = SimpleNamespace(
-            name=SKYCDP_ENGINE_NAME,
-            is_engine_error=lambda exc: isinstance(exc, PlaywrightError),
-            is_engine_timeout_error=lambda exc: isinstance(exc, PlaywrightTimeoutError),
-        )
+        selection = skycdp_engine_selection()
     page.screenshot.side_effect = [PlaywrightTimeoutError("first"), b"playwright-retry"]
     assert (
         await _current_viewpoint_screenshot_helper(page, full_page=kind == "full_page", engine_selection=selection)

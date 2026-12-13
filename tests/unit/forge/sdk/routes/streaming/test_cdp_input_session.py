@@ -4,9 +4,11 @@ user keeps interacting with a surface that no longer receives input."""
 
 import asyncio
 import json
+import socket
+import sys
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from fastapi import WebSocketDisconnect
@@ -18,8 +20,19 @@ from playwright._impl._transport import Transport
 from playwright.async_api import CDPSession
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+from playwright.async_api import async_playwright
 
+from skyvern.forge import app
+from skyvern.forge.sdk.cache.local import LocalCache
+from skyvern.forge.sdk.ember.demonstration_tap import PageTap
 from skyvern.forge.sdk.routes.streaming import cdp_input
+from skyvern.forge.sdk.routes.streaming.channels.message import MessageChannel
+from skyvern.forge.sdk.streaming.user_control import (
+    mark_user_control,
+    release_user_control,
+    user_controls_browser_session,
+)
+from tests.unit.conftest import requires_chromium
 
 
 class _RecordingPlaywrightTransport(Transport):
@@ -161,7 +174,9 @@ def _build(monkeypatch: pytest.MonkeyPatch, page: Any) -> tuple[cdp_input.Active
 
 
 @pytest.mark.asyncio
-async def test_bound_session_survives_a_transient_resolution_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_resolution_failure_keeps_a_bound_session_and_returns_none_before_any_bind(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     session = _FakeSession("first")
     input_session, resolved = _build(monkeypatch, _FakePage(session))
 
@@ -173,13 +188,10 @@ async def test_bound_session_survives_a_transient_resolution_failure(monkeypatch
     assert input_session.page_resolution_failed is False
     assert session.detached is False
 
+    unbound_session, _ = _build(monkeypatch, None)
 
-@pytest.mark.asyncio
-async def test_resolution_failure_before_any_bind_returns_none(monkeypatch: pytest.MonkeyPatch) -> None:
-    input_session, _ = _build(monkeypatch, None)
-
-    assert await input_session.get_session() is None
-    assert input_session.page_resolution_failed is True
+    assert await unbound_session.get_session() is None
+    assert unbound_session.page_resolution_failed is True
 
 
 @pytest.mark.asyncio
@@ -266,6 +278,67 @@ class _FakeWebSocket:
         self.closed = (code, reason)
 
 
+class _ControlProbingWebSocket(_FakeWebSocket):
+    """Reads whether another process would see the browser as controlled before handing over each message, and closes
+    the stream's sibling message socket once the first message is handled."""
+
+    def __init__(self, messages: list[str], sibling: MessageChannel) -> None:
+        super().__init__(messages)
+        self.sibling = sibling
+        self.controlled_before: list[bool] = []
+
+    async def receive_text(self) -> str:
+        if len(self.controlled_before) == 1:
+            await self.sibling.close()
+        self.controlled_before.append(await user_controls_browser_session("org_1", "pbs_test"))
+        return await super().receive_text()
+
+
+@pytest.mark.asyncio
+async def test_take_control_is_visible_to_other_processes_until_this_socket_cedes_or_closes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache = LocalCache()
+    cache.is_shared = True
+    monkeypatch.setattr(app, "CACHE", cache)
+    channel = SimpleNamespace(interactor="agent", client_id="c1", organization_id="org_1")
+    sibling = MessageChannel(
+        client_id="c1",
+        organization_id="org_1",
+        websocket=AsyncMock(),
+        browser_session=SimpleNamespace(persistent_browser_session_id="pbs_test"),  # type: ignore[arg-type]
+    )
+    take, cede = json.dumps({"kind": "take-control"}), json.dumps({"kind": "cede-control"})
+    websocket = _ControlProbingWebSocket([take, cede, take], sibling)
+
+    await cdp_input._run_input_loop(
+        websocket,
+        channel,
+        _FakeInputSession(_FakeSession("s")),
+        "browser_session_id",
+        "pbs_test",
+        controlled_browser_session_id="pbs_test",
+    )
+
+    assert websocket.controlled_before == [False, True, False, True]
+    assert await user_controls_browser_session("org_1", "pbs_test") is False
+
+
+@pytest.mark.asyncio
+async def test_one_tab_ceding_keeps_another_tabs_take_control(monkeypatch: pytest.MonkeyPatch) -> None:
+    cache = LocalCache()
+    cache.is_shared = True
+    monkeypatch.setattr(app, "CACHE", cache)
+
+    await mark_user_control("org_1", "pbs_test", "tab_a")
+    await mark_user_control("org_1", "pbs_test", "tab_b")
+    await release_user_control("org_1", "pbs_test", "tab_b")
+    assert await user_controls_browser_session("org_1", "pbs_test") is True
+
+    await release_user_control("org_1", "pbs_test", "tab_a")
+    assert await user_controls_browser_session("org_1", "pbs_test") is False
+
+
 class _BlockingWebSocket(_FakeWebSocket):
     def __init__(self, messages: list[str]) -> None:
         super().__init__(messages)
@@ -288,10 +361,14 @@ class _BlockingWebSocket(_FakeWebSocket):
         self.disconnected.set()
 
 
+@pytest.mark.usefixtures("public_dns")
 class TestNavigateEvent:
     """SKY-13683: a live-view URL input navigates the remote page over the existing
     cdp_input WebSocket, gated by the same take-control check as mouse/keyboard input,
-    and validated through the same SSRF guard every real page navigation goes through."""
+    and validated through the same SSRF guard every real page navigation goes through.
+
+    The guard refuses a destination it cannot resolve, so these fixture origins need an address
+    to get past it; a test that wants the refusal stubs the resolver itself."""
 
     @pytest.mark.asyncio
     async def test_dropped_when_not_in_control(self) -> None:
@@ -337,14 +414,14 @@ class TestNavigateEvent:
         channel = SimpleNamespace(interactor="user", client_id="c1")
         websocket = _FakeWebSocket(
             [
-                json.dumps({"type": "navigateEvent", "url": "https://unresolvable.invalid"}),
+                json.dumps({"type": "navigateEvent", "url": "https://refused.example.test"}),
                 json.dumps({"type": "mouseEvent", "eventType": "mouseMoved", "x": 10, "y": 20}),
             ]
         )
 
         await cdp_input._run_input_loop(websocket, channel, input_session, "browser_session_id", "pbs_test")
 
-        assert page.goto_calls == ["https://unresolvable.invalid", "about:blank"]
+        assert page.goto_calls == ["https://refused.example.test", "about:blank"]
         assert page.goto_timeouts == [None, 5000]
         assert websocket.sent_json == [{"kind": "navigate-error", "reason": "failed"}]
         assert session.sent == [
@@ -412,14 +489,14 @@ class TestNavigateEvent:
         channel = SimpleNamespace(interactor="user", client_id="c1")
         websocket = _PendingCommitWebSocket(
             [
-                json.dumps({"type": "navigateEvent", "url": "https://public.invalid"}),
+                json.dumps({"type": "navigateEvent", "url": "https://slow.example.test"}),
                 json.dumps({"type": "mouseEvent", "eventType": "mouseMoved", "x": 10, "y": 20}),
             ]
         )
 
         await cdp_input._run_input_loop(websocket, channel, input_session, "browser_session_id", "pbs_test")
 
-        assert page.goto_calls == ["https://public.invalid", "about:blank"]
+        assert page.goto_calls == ["https://slow.example.test", "about:blank"]
         assert input_dispatch_urls == ["about:blank"]
         assert websocket.sent_json == [{"kind": "navigate-error", "reason": "failed"}]
         assert websocket.closed is None
@@ -443,14 +520,14 @@ class TestNavigateEvent:
         channel = SimpleNamespace(interactor="user", client_id="c1")
         websocket = _FakeWebSocket(
             [
-                json.dumps({"type": "navigateEvent", "url": "https://public.invalid"}),
+                json.dumps({"type": "navigateEvent", "url": "https://redirected.example.test"}),
                 json.dumps({"type": "mouseEvent", "eventType": "mouseMoved", "x": 10, "y": 20}),
             ]
         )
 
         await cdp_input._run_input_loop(websocket, channel, input_session, "browser_session_id", "pbs_test")
 
-        assert page.goto_calls == ["https://public.invalid", "about:blank"]
+        assert page.goto_calls == ["https://redirected.example.test", "about:blank"]
         assert input_dispatch_urls == ["about:blank"]
         assert websocket.sent_json == [{"kind": "navigate-error", "reason": "failed"}]
         assert websocket.closed is None
@@ -472,6 +549,36 @@ class TestNavigateEvent:
         assert page.goto_calls == []
         assert websocket.sent_json == [{"kind": "navigate-error", "reason": "blocked"}]
         assert websocket.closed is None
+
+    @pytest.mark.asyncio
+    async def test_unresolvable_destination_is_refused_without_closing_the_input_channel(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """SKY-18836: the guard refuses a host it cannot resolve, so this path is newly reachable.
+        The viewer must get a navigate-error and keep typing; closing the channel would strand the
+        session on one dead URL."""
+
+        def no_such_host(*args: object, **kwargs: object) -> list[object]:
+            raise socket.gaierror(socket.EAI_NONAME, "nodename nor servname provided, or not known")
+
+        monkeypatch.setattr("skyvern.utils.url_validators.socket.getaddrinfo", no_such_host)
+        page = _FakeNavigablePage()
+        session = _FakeSession("s")
+        input_session = _FakeInputSession(session, page=page)
+        channel = SimpleNamespace(interactor="user", client_id="c1")
+        websocket = _FakeWebSocket(
+            [
+                json.dumps({"type": "navigateEvent", "url": "https://gone.example.com/"}),
+                json.dumps({"type": "mouseEvent", "eventType": "mouseMoved", "x": 10, "y": 20}),
+            ]
+        )
+
+        await cdp_input._run_input_loop(websocket, channel, input_session, "browser_session_id", "pbs_test")
+
+        assert page.goto_calls == []
+        assert websocket.sent_json == [{"kind": "navigate-error", "reason": "failed"}]
+        assert websocket.closed is None
+        assert len(session.sent) == 1
 
     @pytest.mark.asyncio
     async def test_rejects_empty_url_without_dispatching(self) -> None:
@@ -575,6 +682,7 @@ def _dispatched(session: _FakeSession) -> list[tuple[str, dict]]:
     return [call for call in session.sent if call[0] != "Page.getNavigationHistory"]
 
 
+@pytest.mark.usefixtures("public_dns")
 class TestHistoryNavigation:
     """SKY-13724: the live-view browser chrome drives back/forward/reload over the same
     cdp_input socket, behind the same take-control gate, and re-validates the history entry
@@ -748,6 +856,8 @@ async def test_dispatched_input_event_records_wait_and_dispatch_latency(monkeypa
     dispatch_hist, wait_hist = Mock(), Mock()
     monkeypatch.setattr(cdp_input, "_input_dispatch_seconds", dispatch_hist)
     monkeypatch.setattr(cdp_input, "_input_wait_seconds", wait_hist)
+    dispatch_recorded = asyncio.Event()
+    dispatch_hist.record.side_effect = lambda *_: dispatch_recorded.set()
     incoming = [
         json.dumps(
             {
@@ -778,9 +888,11 @@ async def test_dispatched_input_event_records_wait_and_dispatch_latency(monkeypa
     loop_task = asyncio.create_task(
         cdp_input._run_input_loop(websocket, channel, input_session, "browser_session_id", "pbs_1")
     )
-    async with asyncio.timeout(0.5):
-        while not fake_session.sent:
-            await asyncio.sleep(0)
+    # The record or an early loop exit ends the wait, so a slow runner only delays it. The 30 s bound is far
+    # above any runner stall; it only keeps an event the loop drops from hanging runs with no per-test timeout.
+    loop_task.add_done_callback(lambda _: dispatch_recorded.set())
+    async with asyncio.timeout(30):
+        await dispatch_recorded.wait()
     websocket.disconnected.set()
     await loop_task
 
@@ -792,3 +904,119 @@ async def test_dispatched_input_event_records_wait_and_dispatch_latency(monkeypa
     # assertions fail if either timing boundary moves to the wrong side of its await.
     assert wait_value >= 0.005
     assert dispatch_value >= 0.005
+
+
+class _ScriptedWebSocket(_FakeWebSocket):
+    """Hands over messages as the test pushes them; None disconnects."""
+
+    def __init__(self) -> None:
+        super().__init__([])
+        self.queue: asyncio.Queue[str | None] = asyncio.Queue()
+
+    async def receive_text(self) -> str:
+        raw = await self.queue.get()
+        if raw is None:
+            raise WebSocketDisconnect()
+        return raw
+
+
+@pytest.mark.asyncio
+@requires_chromium
+@pytest.mark.skipif(
+    sys.platform != "linux", reason="macOS draws a <select> list as a native menu CDP keys cannot reach"
+)
+async def test_live_view_select_picks_are_recorded_and_a_secret_pick_is_cleared() -> None:
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch(headless=True)
+        try:
+            context = await browser.new_context()
+            page = await context.new_page()
+            await page.set_content(
+                """
+                <label for="who">I am</label>
+                <select id="who"><option value="">Select one</option><option>Listed</option>
+                  <option disabled>Nobody</option><option style="display: none">Hidden</option>
+                  <option>Family</option><option>Other</option></select>
+                <label for="exp">Expiration month</label>
+                <select id="exp" autocomplete="cc-exp-month"><option value="">MM</option><option>01</option></select>
+                <label for="color">Color</label>
+                <select id="color"><option>Red</option><option>Blue</option></select>
+                """
+            )
+            tap = PageTap(context)
+            await tap.start([page])
+            cdp_session = await context.new_cdp_session(page)
+            websocket = _ScriptedWebSocket()
+            loop_task = asyncio.create_task(
+                cdp_input._run_input_loop(
+                    websocket,
+                    SimpleNamespace(interactor="user", client_id="c1"),
+                    _FakeInputSession(cdp_session, page),  # type: ignore[arg-type]
+                    "browser_session_id",
+                    "pbs_test",
+                )
+            )
+
+            async def open_list(selector: str) -> dict:
+                box = await page.locator(selector).bounding_box()
+                assert box is not None
+                for event_type in ("mousePressed", "mouseReleased"):
+                    await websocket.queue.put(
+                        json.dumps(
+                            {
+                                "type": "mouseEvent",
+                                "eventType": event_type,
+                                "x": box["x"] + 5,
+                                "y": box["y"] + box["height"] / 2,
+                                "button": "left",
+                                "clickCount": 1,
+                            }
+                        )
+                    )
+                async with asyncio.timeout(10):
+                    while not any(message.get("kind") == "selectPopup" for message in websocket.sent_json):
+                        await asyncio.sleep(0.05)
+                return websocket.sent_json.pop()
+
+            async def settle(selector: str, value: str) -> None:
+                async with asyncio.timeout(10):
+                    while await page.locator(selector).input_value() != value:
+                        await asyncio.sleep(0.05)
+
+            listed = await open_list("#who")
+            assert [option["label"] for option in listed["options"]] == [
+                "Select one",
+                "Listed",
+                "Nobody",
+                "Family",
+                "Other",
+            ]
+            await websocket.queue.put(json.dumps({"type": "selectOption", "index": 4}))
+            await settle("#who", "Family")
+
+            await open_list("#exp")
+            await websocket.queue.put(json.dumps({"type": "selectOption", "index": 1}))
+            await settle("#exp", "01")
+
+            await open_list("#color")
+            await websocket.queue.put(json.dumps({"type": "selectDismiss"}))
+            await websocket.queue.put(None)
+            await loop_task
+            assert not await page.evaluate("document.querySelector('#color').matches(':open')")
+            assert await page.locator("#color").input_value() == "Red"
+
+            await tap.flush()
+            payloads = [event.payload for event in tap.drain_events()]
+            assert any(
+                payload.get("kind") == "select"
+                and payload.get("selector") == "#who"
+                and payload.get("value") == "Family"
+                for payload in payloads
+            )
+            assert any(
+                payload.get("kind") == "secret_select" and payload.get("selector") == "#exp" for payload in payloads
+            )
+            await tap.stop()
+            assert await page.locator("#exp").input_value() == ""
+        finally:
+            await browser.close()

@@ -1,8 +1,17 @@
+import { Status } from "@/api/types";
 import type { BrowserPaneViewIntent } from "@/store/useStudioBrowserStore";
 
 import type { RunVisuals } from "./useRunVisuals";
 
 export type BrowserPaneView = "live" | "recording" | "screenshots";
+
+export type LiveSurface = "debug" | "run" | "starting";
+
+export const BROWSER_STARTING = {
+  title: "Starting the browser",
+  detail: "Getting your run's browser ready…",
+  pending: true,
+};
 
 type ResolveBrowserPaneViewArgs = {
   intent: BrowserPaneViewIntent;
@@ -16,8 +25,10 @@ type ResolveBrowserPaneViewArgs = {
   // A block-scoped run (?bl=) shares the live debug session; the live browser
   // stays the surface even after it finalizes (the block-iterate loop).
   blockRunInDebugSession: boolean;
-  // The Copilot introduced the run focus and still owns its automatic view.
+  // The Ember introduced the run focus and still owns its automatic view.
   systemFocused: boolean;
+  // The browser Ember's latest call named is one the studio can stream now.
+  emberBrowserFocused: boolean;
   // The inspected run executed in the live debug session, so that browser is
   // still the run's evidence once it finishes.
   runInDebugSession: boolean;
@@ -35,10 +46,35 @@ type ResolveLiveSurfaceArgs = {
   // A browser recording pins the live surface to the debug browser (the
   // recorder drives it), even if an inspected run streams elsewhere.
   recording: boolean;
+  // Which live browser Ember's latest call named, when the studio can stream it.
+  emberBrowserSurface: "debug" | "run" | null;
   running: boolean;
   runInDebugSession: boolean;
   hasRunId: boolean;
 };
+
+// A queued run is waiting for its turn, not starting a browser, and a run that
+// already names a browser is past that step.
+export function runStartupPlaceholder(run: {
+  status: Status;
+  browser_session_id?: string | null;
+}): { title: string; detail: string; pending: boolean } {
+  if (run.status === Status.Queued) {
+    return {
+      title: "Run queued",
+      detail: "Waiting for its turn to start…",
+      pending: true,
+    };
+  }
+  if (run.browser_session_id) {
+    return {
+      title: "Browser ready",
+      detail: "The run starts in a moment…",
+      pending: false,
+    };
+  }
+  return BROWSER_STARTING;
+}
 
 // A pill is offered only once there is something behind it, running or not:
 // recordings land at finalize, screenshots as the run takes each action.
@@ -61,13 +97,14 @@ export function resolveReplayAvailability(
  */
 export function resolveLiveSurface({
   recording,
+  emberBrowserSurface,
   running,
   runInDebugSession,
   hasRunId,
 }: ResolveLiveSurfaceArgs): "debug" | "run" {
-  return !recording && running && !runInDebugSession && hasRunId
-    ? "run"
-    : "debug";
+  if (recording) return "debug";
+  if (emberBrowserSurface) return emberBrowserSurface;
+  return running && !runInDebugSession && hasRunId ? "run" : "debug";
 }
 
 /**
@@ -85,6 +122,7 @@ export function resolveBrowserPaneView({
   inspectingRun,
   blockRunInDebugSession,
   systemFocused,
+  emberBrowserFocused,
   runInDebugSession,
   running,
   hasRecording,
@@ -114,6 +152,9 @@ export function resolveBrowserPaneView({
   }
   if (scrubbing && screenshotsAvailable) {
     return "screenshots";
+  }
+  if (emberBrowserFocused) {
+    return "live";
   }
   // System focus keeps Live only while the run is still on that browser; a
   // finished run that minted its own browser replays like any inspected run.

@@ -3,7 +3,6 @@ import { useParams } from "react-router-dom";
 
 import { statusIsRunningOrQueued } from "@/routes/tasks/types";
 import { useWorkflowRunQuery } from "@/routes/workflows/hooks/useWorkflowRunQuery";
-import { useRecordingStore } from "@/store/useRecordingStore";
 import { cn } from "@/util/utils";
 
 import { useCollapseContext } from "../../collapse/CollapseContext";
@@ -23,15 +22,10 @@ function FileUploadNode({ id, data }: NodeProps<FileUploadNode>) {
     urlBlockLabel !== undefined && urlBlockLabel === label;
   const thisBlockIsPlaying =
     workflowRunIsRunningOrQueued && thisBlockIsTargetted;
-  const recordingStore = useRecordingStore();
   const { open } = useCollapseContext();
 
   return (
-    <div
-      className={cn({
-        "pointer-events-none opacity-50": recordingStore.isRecording,
-      })}
-    >
+    <div>
       <Handle
         type="source"
         position={Position.Bottom}
@@ -57,7 +51,15 @@ function FileUploadNode({ id, data }: NodeProps<FileUploadNode>) {
       >
         <NodeHeader
           blockLabel={label}
+          blockTitle={
+            data.storageType === "google_drive"
+              ? "Cloud Storage · Google Drive"
+              : undefined
+          }
           editable={editable}
+          integrationLogo={
+            data.storageType === "google_drive" ? "google_drive" : undefined
+          }
           nodeId={id}
           totpIdentifier={null}
           totpUrl={null}

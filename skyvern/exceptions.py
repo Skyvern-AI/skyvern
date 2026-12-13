@@ -8,6 +8,7 @@ from importlib.util import find_spec
 from typing import TYPE_CHECKING, Literal, NoReturn
 
 from skyvern.schemas.browser_session_timeouts import MAX_EXTENDED_TIMEOUT
+from skyvern.utils.strings import is_uuid
 
 if TYPE_CHECKING:
     from skyvern.errors.errors import UserDefinedError
@@ -138,16 +139,26 @@ class SkyvernClientException(SkyvernException):
 
 
 class SkyvernHTTPException(SkyvernException):
-    def __init__(self, message: str | None = None, status_code: int | HTTPStatus = HTTPStatus.BAD_REQUEST):
+    def __init__(
+        self,
+        message: str | None = None,
+        status_code: int | HTTPStatus = HTTPStatus.BAD_REQUEST,
+        error_code: str | None = None,
+        headers: dict[str, str] | None = None,
+    ):
         self.status_code = int(status_code)
+        # Serialized alongside `detail` only when set, so a caller can branch on the cause without
+        # matching on prose. Treat a code as a published contract once a response carries it.
+        self.error_code = error_code
+        self.headers = headers
         super().__init__(message)
 
 
 class WorkflowPinnedByRunGroup(SkyvernHTTPException):
     def __init__(self, workflow_id: str) -> None:
         super().__init__(
-            f"Workflow version {workflow_id} is running as a workflow run group, so it cannot be edited in place "
-            "until that group finishes. Save the change as a new version instead.",
+            f"Workflow version {workflow_id} is in use by a workflow run group that has not finished, so it cannot be "
+            "edited in place. Save the change as a new version instead.",
             status_code=HTTPStatus.CONFLICT,
         )
 
@@ -270,6 +281,24 @@ class BrowserActionPolicyNotEnforceable(SkyvernHTTPException):
         )
 
 
+_DESKTOP_MACHINE_BROWSER_REASONS = {
+    "compliance_denied": "this organization's data handling policy does not allow a browser Skyvern does not operate",
+    "data_class_unresolved": "Skyvern could not confirm this organization's data handling policy; retry the run",
+    "strict_otp": "a run that waits for a one-time code must use a browser Skyvern operates",
+    "not_bound": "this server is not connected to the machine",
+    "not_ready": "the machine is offline or not ready",
+    "stale_generation": "the machine is no longer leased to this run",
+    "lookup_failed": "Skyvern could not reach the machine's browser",
+}
+
+
+class DesktopMachineBrowserUnavailable(SkyvernException):
+    def __init__(self, code: str) -> None:
+        self.code = code
+        reason = _DESKTOP_MACHINE_BROWSER_REASONS.get(code, code)
+        super().__init__(f"The desktop machine's browser is unavailable ({reason}), so the run stopped.")
+
+
 class BrowserSettingsUnsupported(SkyvernHTTPException):
     def __init__(self) -> None:
         super().__init__(
@@ -307,12 +336,38 @@ class InvalidOpenAIResponseFormat(SkyvernException):
 
 
 class PhoneNumberInputMismatch(SkyvernException):
-    def __init__(self, *, expected_digit_count: int, actual_digit_count: int):
+    def __init__(self, *, expected_digit_count: int, actual_digit_count: int, message: str | None = None):
         self.expected_digit_count = expected_digit_count
         self.actual_digit_count = actual_digit_count
         super().__init__(
-            "Phone input read-back mismatch: "
-            f"expected {expected_digit_count} digits, found {actual_digit_count} digits."
+            message
+            or (
+                "Phone input read-back mismatch: "
+                f"expected {expected_digit_count} digits, found {actual_digit_count} digits."
+            )
+        )
+
+
+class PhoneNumberInputCountryCodeMismatch(PhoneNumberInputMismatch):
+    def __init__(self, *, expected_digit_count: int, actual_digit_count: int):
+        message = (
+            (
+                f"Phone input reads its value as an international number but holds {actual_digit_count} digits "
+                f"instead of the {expected_digit_count} entered, so its country calling code is gone and the "
+                "number now reads as another country. Enter the whole number, country calling code included, "
+                "into this field."
+            )
+            if actual_digit_count != expected_digit_count
+            else (
+                f"Phone input put a '+' in front of the {actual_digit_count} digits entered, so their leading "
+                "digits now read as a country calling code. Enter the number together with its country calling "
+                "code from the task data; do not guess one."
+            )
+        )
+        super().__init__(
+            expected_digit_count=expected_digit_count,
+            actual_digit_count=actual_digit_count,
+            message=message,
         )
 
 
@@ -339,7 +394,7 @@ class CardNumberInputMismatch(SkyvernException):
 class SecretInputMismatch(SkyvernException):
     def __init__(self) -> None:
         # No secret material in the message: not the value, its length, or its character classes.
-        super().__init__("Secret input read-back mismatch after atomic re-entry.")
+        super().__init__("Secret input read-back mismatch after re-entry.")
 
 
 class FreeTextInputMismatch(SkyvernException):
@@ -427,6 +482,12 @@ class FailedToSendWebhook(SkyvernException):
         super().__init__(f"Failed to send webhook. {workflow_run_str} {workflow_str} {task_str} {task_v2_str}")
 
 
+class ProxyPolicyError(ValueError):
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        super().__init__(f"Proxy policy refused ({reason})")
+
+
 class ProxyLocationNotSupportedError(SkyvernException):
     def __init__(self, proxy_location: str | None = None):
         super().__init__(f"Unknown proxy location: {proxy_location}")
@@ -462,6 +523,17 @@ class MissingElement(SkyvernException):
         super().__init__(
             f"Found no elements. Might be due to previous actions which removed this element."
             f" selector={selector} element_id={element_id}",
+        )
+
+
+class FrameChainLoop(MissingElement):
+    """Subclasses MissingElement so action handlers treat it as a known failure; the element was not removed."""
+
+    def __init__(self, frame_id: str) -> None:
+        SkyvernException.__init__(
+            self,
+            "The element's iframe chain in the scraped page loops back on itself or nests too deeply, so the"
+            f" element cannot be located on this page state. frame_id={frame_id}",
         )
 
 
@@ -530,6 +602,20 @@ def _browser_state_diagnostic_suffix(
     return suffix
 
 
+BROWSER_CONNECTION_LOST_ERROR_CODE = "browser_connection_lost"
+
+
+class CredentialUseRefused(PermissionError):
+    """Credential-use rules refused this run's browser session or profile."""
+
+
+CODE_BLOCK_BROWSER_NOT_ACQUIRED_ERROR_CODE = "code_block_browser_not_acquired"
+CODE_BLOCK_BROWSER_ACCESS_REFUSED_ERROR_CODE = "code_block_browser_access_refused"
+CODE_BLOCK_BROWSER_STAGE_ERROR_CODES = frozenset(
+    {CODE_BLOCK_BROWSER_NOT_ACQUIRED_ERROR_CODE, CODE_BLOCK_BROWSER_ACCESS_REFUSED_ERROR_CODE}
+)
+
+
 class MissingBrowserState(SkyvernException):
     def __init__(
         self,
@@ -591,6 +677,10 @@ class BrowserProfileNotApplied(SkyvernException):
 class MissingWorkflowRunBrowserState(SkyvernException):
     def __init__(self, workflow_run_id: str, task_id: str) -> None:
         super().__init__(f"Browser state for workflow run {workflow_run_id} and task {task_id} is missing.")
+
+
+class GestureNotSent(RuntimeError):
+    """A click or key was refused before it reached the page."""
 
 
 class CaptchaSolveError(SkyvernException):
@@ -657,6 +747,14 @@ class WorkflowHasNoBlocks(SkyvernHTTPException):
         super().__init__(
             f"Workflow {workflow_permanent_id} has no blocks to run. Add at least one block before running it.",
             status_code=HTTPStatus.BAD_REQUEST,
+        )
+
+
+class ScheduledDesktopTargetUnavailable(SkyvernException):
+    def __init__(self, workflow_schedule_id: str) -> None:
+        super().__init__(
+            f"Schedule {workflow_schedule_id} targets a desktop machine that is not an active machine of the "
+            "organization; the run was not started on a hosted browser."
         )
 
 
@@ -760,11 +858,16 @@ def sanitize_credential_for_error(credential_id: object) -> str:
 
 class InvalidCredentialId(SkyvernHTTPException):
     def __init__(self, credential_id: str) -> None:
-        super().__init__(
+        message = (
             f"Invalid credential ID: {sanitize_credential_for_error(credential_id)}."
-            " Failed to resolve to a valid credential.",
-            status_code=HTTPStatus.BAD_REQUEST,
+            " Failed to resolve to a valid credential."
         )
+        if isinstance(credential_id, str) and is_uuid(credential_id):
+            message += (
+                " Credential IDs start with cred_. For a Bitwarden item ID, use a bitwarden_login_credential"
+                " parameter's bitwarden_item_id field."
+            )
+        super().__init__(message, status_code=HTTPStatus.BAD_REQUEST)
 
 
 class SequentialCredentialLimitExceeded(SkyvernHTTPException):
@@ -818,13 +921,13 @@ class SyncTriggeredSequentialCredentialUnsupported(SkyvernException):
         )
 
 
-class CopilotInlineSequentialCredentialUnsupported(SkyvernException):
+class EmberInlineSequentialCredentialUnsupported(SkyvernException):
     def __init__(self, workflow_run_id: str) -> None:
         super().__init__(
-            f"Copilot run {workflow_run_id} resolves to a sequential credential, but the copilot inline "
+            f"Ember run {workflow_run_id} resolves to a sequential credential, but the Ember inline "
             "block-run path executes in-process and never reaches the Temporal V2 serialization gate, so it "
             "cannot be serialized against other runs using the same credential. The run fails closed rather "
-            "than running unserialized. Clear run_sequentially on the credential, or enable the copilot "
+            "than running unserialized. Clear run_sequentially on the credential, or enable the Ember "
             "dispatch flag so the run publishes through the gate."
         )
 
@@ -858,6 +961,15 @@ class BlockedNavigationDestination(FailedToNavigateToUrl):
         super().__init__(url=url, error_message=f"blocked navigation destination: {reason}")
 
 
+class NavigationStartedDownload(FailedToNavigateToUrl):
+    """The URL is a file: the browser started downloading it instead of loading a page. Every retry
+    would start another copy of the same download, so navigation stops at the first attempt."""
+
+
+class StartUrlDownloadFailed(NavigationStartedDownload):
+    """The file download a start URL began was not saved."""
+
+
 # Leads the error_message below, and so the run's failure_reason. A consumer that only ever sees
 # that string matches on this instead of restating the prose, since the egress-attributable browser
 # error code stays in the message and would otherwise classify the failure as ours.
@@ -885,6 +997,29 @@ class UnresolvableNavigationHost(FailedToNavigateToUrl):
             url=url,
             error_message=f"{host} {NO_ADDRESS_RECORD_NAV_ERROR_MARKER}: {error_message}",
             nav_error_code=NO_ADDRESS_RECORD_NAV_ERROR_CODE,
+        )
+
+
+# Leads the error_message below for the same reason NO_ADDRESS_RECORD_NAV_ERROR_MARKER leads its own.
+UNREACHABLE_HOST_NAV_ERROR_MARKER = "did not accept a connection in time"
+
+
+class UnreachableNavigationHost(FailedToNavigateToUrl):
+    """The run's proxy provider reported that its connection to the target host timed out in this attempt, so the
+    tunnel failure the browser reports is recorded as the site's. It keeps the browser's own code, so every retry and
+    recovery path that reads codes still treats it as that tunnel failure; only the recorded category moves.
+    """
+
+    def __init__(
+        self, url: str, host: str, upstream_status: int, error_message: str, nav_error_code: str | None
+    ) -> None:
+        self.host = host
+        # Kept off the message: it reaches the run's failure_reason, and the status is one provider's private code.
+        self.upstream_status = upstream_status
+        super().__init__(
+            url=url,
+            error_message=f"{host} {UNREACHABLE_HOST_NAV_ERROR_MARKER}: {error_message}",
+            nav_error_code=nav_error_code,
         )
 
 
@@ -923,8 +1058,8 @@ class DisabledFeature(SkyvernException):
 
 
 class UnknownBrowserType(SkyvernException):
-    def __init__(self, browser_type: str) -> None:
-        super().__init__(f"Unknown browser type {browser_type}")
+    def __init__(self) -> None:
+        super().__init__("The selected browser type is unavailable.")
 
 
 class CdpConnectionConfigurationError(SkyvernException):
@@ -1049,6 +1184,12 @@ class ScreenshotTargetClosed(FailedToTakeScreenshot):
     pass
 
 
+class ScreenshotPageHasNoDrawnArea(FailedToTakeScreenshot):
+    """The viewport collapsed to zero in one axis, so there was nothing to capture. Distinct from its
+    parent because the parent also wraps renderer crashes and protocol errors, which are ours, not the
+    page's."""
+
+
 class EmptyScrapePage(SkyvernException):
     def __init__(self) -> None:
         super().__init__("Failed to scrape the page, returned an NONE result")
@@ -1096,8 +1237,8 @@ class MissingStarterUrl(SkyvernException):
         self.block_label = block_label
         location = f"block '{block_label}'" if block_label else "the first browser block"
         super().__init__(
-            f"{location} has no starting URL set. The first browser block must have a URL to navigate to. "
-            "Set a URL on the block, or reference a workflow parameter (e.g. '{{ starting_url }}')."
+            f"{location} has no starting URL set, and this run's browser has not opened a page yet, so there is no page "
+            "to start on."
         )
 
 
@@ -1165,6 +1306,24 @@ class BitwardenLoginError(BitwardenBaseError):
         super().__init__(f"Error logging in to Bitwarden: {message}")
 
 
+class BitwardenCredentialsRejectedError(BitwardenLoginError):
+    pass
+
+
+BITWARDEN_VERIFICATION_REQUIRED_MESSAGE = (
+    "Bitwarden asked for a verification code (a new-device check or two-step login), "
+    "and Skyvern cannot enter codes. Add your Bitwarden personal API key in Skyvern's Bitwarden settings."
+)
+
+
+class BitwardenVerificationRequiredError(BitwardenLoginError):
+    def __init__(
+        self,
+        message: str = BITWARDEN_VERIFICATION_REQUIRED_MESSAGE,
+    ) -> None:
+        super().__init__(message)
+
+
 class BitwardenUnlockError(BitwardenBaseError):
     def __init__(self, message: str) -> None:
         super().__init__(f"Error unlocking Bitwarden: {message}")
@@ -1196,7 +1355,8 @@ class BitwardenGetItemError(BitwardenBaseError):
 
 
 class BitwardenListItemsError(BitwardenBaseError):
-    def __init__(self, message: str) -> None:
+    def __init__(self, message: str, *, missing_item: bool = False) -> None:
+        self.missing_item = missing_item
         super().__init__(f"Error listing items in Bitwarden: {message}")
 
 
@@ -1359,6 +1519,15 @@ class InvalidElementForTextInput(SkyvernException):
         super().__init__(message)
 
 
+class InputElementCoveredByUntypeableElement(SkyvernException):
+    def __init__(self, element_id: str, blocking_element_id: str, blocking_tag_name: str):
+        super().__init__(
+            f"The element with id={element_id} is covered by the {blocking_tag_name} element with "
+            f"id={blocking_element_id}, which doesn't support text input. Dismiss or answer the pop-up "
+            f"that owns id={blocking_element_id} first, then type into id={element_id} again."
+        )
+
+
 class FailedToClearInputField(SkyvernException):
     def __init__(self, element_id: str, tag_name: str):
         super().__init__(
@@ -1403,6 +1572,24 @@ class FailToClick(SkyvernException):
         super().__init__(f"Failed to click({anchor}). element_id={element_id}, error_msg={msg}")
 
 
+class FailToOpenLink(SkyvernException):
+    """A cross-origin link followed as a same-tab navigation that failed.
+
+    Withholds the driver's error, which names a third-party URL the planner never asked to visit and
+    so reads in the action history as the agent having left the site its goal told it to stay on.
+    """
+
+    def __init__(self, page_moved: bool) -> None:
+        # Every clause here is either true by construction (the destination is cross-origin) or
+        # measured (page_moved); a failed goto can still commit an error page, so it is never assumed.
+        landed = (
+            "The browser is no longer on the page it was on before this action."
+            if page_moved
+            else "The current page is unchanged."
+        )
+        super().__init__(f"Failed to open the link: its destination is on another site. {landed}")
+
+
 class FailToHover(SkyvernException):
     def __init__(self, element_id: str, msg: str):
         super().__init__(f"Failed to hover. element_id={element_id}, error_msg={msg}")
@@ -1438,6 +1625,15 @@ class EmptySelect(SkyvernException):
         super().__init__(
             f"nothing is selected, try to select again. element_id={element_id}",
         )
+
+
+RUN_FINALIZED_ELSEWHERE_REASON = "Another server already finalized this run"
+
+
+class ChildStartRefusedAfterLeaseLoss(SkyvernException):
+    def __init__(self, task_id: str) -> None:
+        self.task_id = task_id
+        super().__init__(RUN_FINALIZED_ELSEWHERE_REASON)
 
 
 class TaskAlreadyCanceled(SkyvernHTTPException):
@@ -1584,6 +1780,8 @@ class InvalidUrl(SkyvernHTTPException):
     def __init__(
         self, url: str, *, field_name: str = "url", reason: Literal["malformed", "unsupported scheme"] = "malformed"
     ) -> None:
+        self.field_name = field_name
+        self.reason = reason
         super().__init__(f"Invalid {field_name}: {reason}. Use an HTTP or HTTPS URL with at most 2083 characters.")
 
 
@@ -1603,8 +1801,17 @@ class UnresolvableHost(BlockedHost):
 
 
 class InvalidWorkflowParameter(SkyvernHTTPException):
-    def __init__(self, expected_parameter_type: str, value: str, workflow_permanent_id: str | None = None) -> None:
-        message = f"Invalid workflow parameter. Expected parameter type: {expected_parameter_type}. Value: {value}."
+    # The message reaches the response body, the request log and the run's failure reason, so it names the
+    # parameter and never the rejected value; the caller already has what it sent.
+    def __init__(
+        self,
+        expected_parameter_type: str,
+        parameter_key: str | None = None,
+        workflow_permanent_id: str | None = None,
+    ) -> None:
+        message = f"Invalid workflow parameter. Expected parameter type: {expected_parameter_type}."
+        if parameter_key:
+            message += f" Parameter: {parameter_key}."
         if workflow_permanent_id:
             message += f" Workflow permanent id: {workflow_permanent_id}"
         super().__init__(
@@ -1643,6 +1850,20 @@ class InputToReadonlyElement(SkyvernException):
         )
 
 
+class ScrollMadeNoProgress(SkyvernException):
+    def __init__(self, element_id: str, direction: str, boundary: str | None = None):
+        reason = (
+            f" because the content is already scrolled to the {boundary}"
+            if boundary
+            else " and the content did not move"
+        )
+        super().__init__(
+            f"Scrolling {direction} from element(id={element_id}) revealed no new content{reason}. "
+            "Repeating this scroll will not change the page: work with the content already visible, "
+            "scroll the other direction, or interact with a different element."
+        )
+
+
 class FailedToParseActionInstruction(SkyvernException):
     def __init__(self, reason: str | None, error_type: str | None):
         super().__init__(
@@ -1676,6 +1897,8 @@ class NoTOTPVerificationCodeFound(SkyvernHTTPException):
     # Status-code summary of what totp_verification_url returned, set only when the
     # endpoint answered every poll without ever honoring the documented response shape.
     webhook_diagnostics: str | None = None
+    # Counts-only sentence naming the sources the poll tried; never carries a code, identifier or URL.
+    sources_checked: str | None = None
 
     def __init__(
         self,
@@ -1685,8 +1908,10 @@ class NoTOTPVerificationCodeFound(SkyvernHTTPException):
         totp_verification_url: str | None = None,
         totp_identifier: str | None = None,
         webhook_diagnostics: str | None = None,
+        sources_checked: str | None = None,
     ) -> None:
         self.webhook_diagnostics = webhook_diagnostics
+        self.sources_checked = sources_checked
         msg = "No TOTP verification code found."
         if task_id:
             msg += f" task_id={task_id}"
@@ -1826,13 +2051,27 @@ REREGISTER_EXTERNAL_BROWSER = (
     "(POST /v1/browser_sessions/external) and pass the new id."
 )
 
+# HTTP error codes are separate from persisted failure_category reason codes, even where their values match.
+BROWSER_SESSION_EXPIRED_ERROR_CODE = "browser_session_expired"
+BROWSER_SESSION_CLOSED_ERROR_CODE = "browser_session_closed"
+BROWSER_SESSION_STARTUP_TIMEOUT_ERROR_CODE = "browser_session_startup_timeout"
+TOO_MANY_STARTING_BROWSER_SESSIONS_ERROR_CODE = "too_many_starting_browser_sessions"
+
 
 class BrowserSessionClosed(SkyvernHTTPException):
-    def __init__(self, browser_session_id: str, *, reason: str | None = None, registered: bool = False) -> None:
+    def __init__(
+        self,
+        browser_session_id: str,
+        *,
+        reason: str | None = None,
+        registered: bool = False,
+        error_code: str = BROWSER_SESSION_CLOSED_ERROR_CODE,
+    ) -> None:
         remedy = REREGISTER_EXTERNAL_BROWSER if registered else "Create a new browser session and retry."
         super().__init__(
             f"Browser session {browser_session_id} {reason or 'is closed'}. {remedy}",
             status_code=HTTPStatus.GONE,
+            error_code=error_code,
         )
 
 
@@ -1865,11 +2104,17 @@ class BrowserSessionExpired(BrowserSessionClosed):
         self.bound = bound
         if refused_at_submission and not registered:
             SkyvernHTTPException.__init__(
-                self, self.expired_before_run_message(run_created=False), status_code=HTTPStatus.GONE
+                self,
+                self.expired_before_run_message(run_created=False),
+                status_code=HTTPStatus.GONE,
+                error_code=BROWSER_SESSION_EXPIRED_ERROR_CODE,
             )
         else:
             super().__init__(
-                browser_session_id, reason="expired after reaching its configured lifetime", registered=registered
+                browser_session_id,
+                reason="expired after reaching its configured lifetime",
+                registered=registered,
+                error_code=BROWSER_SESSION_EXPIRED_ERROR_CODE,
             )
 
     def expired_before_run_message(self, *, run_created: bool) -> str:
@@ -1940,8 +2185,24 @@ class BrowserSessionSwitchNotAllowed(SkyvernException):
 class BrowserSessionStartupTimeout(SkyvernHTTPException):
     def __init__(self, browser_session_id: str) -> None:
         super().__init__(
-            f"Browser session {browser_session_id} failed to start within the timeout period.",
+            f"Browser session {browser_session_id} failed to start within the timeout period. "
+            "Create a new browser session and retry with its id.",
             status_code=HTTPStatus.GATEWAY_TIMEOUT,
+            error_code=BROWSER_SESSION_STARTUP_TIMEOUT_ERROR_CODE,
+        )
+
+
+class TooManyStartingBrowserSessions(SkyvernHTTPException):
+    def __init__(self, retry_after_seconds: int, *, starting_sessions: int, max_starting_sessions: int) -> None:
+        self.retry_after_seconds = retry_after_seconds
+        self.starting_sessions = starting_sessions
+        self.max_starting_sessions = max_starting_sessions
+        super().__init__(
+            "Too many browser sessions are starting for this organization at once. "
+            f"Retry in {retry_after_seconds} seconds.",
+            status_code=HTTPStatus.TOO_MANY_REQUESTS,
+            error_code=TOO_MANY_STARTING_BROWSER_SESSIONS_ERROR_CODE,
+            headers={"Retry-After": str(retry_after_seconds)},
         )
 
 
@@ -1955,7 +2216,9 @@ class BrowserProfileNotFound(SkyvernHTTPException):
 
 class APIKeyNotFound(SkyvernHTTPException):
     def __init__(self, organization_id: str) -> None:
-        super().__init__(f"No valid API key token found for organization {organization_id}")
+        super().__init__(
+            f"No valid API key token found for organization {organization_id}. Create one in Settings > API Keys."
+        )
 
 
 class ElementOutOfCurrentViewport(SkyvernException):
@@ -2078,6 +2341,19 @@ class PDFParsingError(SkyvernException):
         self.pdfplumber_error = pdfplumber_error
         super().__init__(
             f"Failed to parse PDF '{file_identifier}'. pypdf error: {pypdf_error}; pdfplumber error: {pdfplumber_error}"
+        )
+
+
+class SplitPdfTooManyPages(SkyvernException):
+    """Raised when a PDF has more pages than the split planner can excerpt within its input budget."""
+
+    def __init__(self, total_pages: int, max_pages: int, min_per_page_tokens: int) -> None:
+        self.total_pages = total_pages
+        self.max_pages = max_pages
+        super().__init__(
+            f"Cannot plan a split of a {total_pages}-page PDF: the planner reads at most {max_pages} pages, so that "
+            f"every page keeps the {min_per_page_tokens} tokens of text it needs to be assigned to a document. "
+            "Split the source PDF into smaller files first."
         )
 
 

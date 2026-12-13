@@ -42,6 +42,7 @@ from skyvern.exceptions import (
     ScreenshotTargetClosed,
 )
 from skyvern.forge.agent import ForgeAgent
+from skyvern.forge.sdk.artifact.models import ArtifactType
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.models import StepStatus
@@ -128,14 +129,6 @@ class TestRecordArtifactsAfterActionTargetClosed:
 
         assert any("Failed to record screenshot after action" in str(call.args[0]) for call in log.error.call_args_list)
         log.exception.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_other_screenshot_failures_still_log_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        log, kwargs = _agent_rig(monkeypatch, FailedToTakeScreenshot(error_message="Target crashed"))
-
-        await ForgeAgent.record_artifacts_after_action(MagicMock(), **kwargs)
-
-        assert any("Failed to record screenshot after action" in str(call.args[0]) for call in log.error.call_args_list)
 
     @pytest.mark.asyncio
     async def test_capture_deadline_timeout_warns_without_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -545,6 +538,7 @@ class TestCleanUpTaskTargetClosed:
         app_mock.DATABASE.tasks.get_task = AsyncMock(return_value=task)
         app_mock.BROWSER_MANAGER.get_for_task = MagicMock(return_value=browser_state)
         app_mock.ARTIFACT_MANAGER.create_artifact = AsyncMock()
+        app_mock.AGENT_FUNCTION.get_computer_surface = AsyncMock(return_value=None)
         monkeypatch.setattr(agent_mod, "app", app_mock)
         monkeypatch.setattr(agent_mod.analytics, "capture", MagicMock())
         monkeypatch.setattr(agent_mod, "settle_browser_downloads_for_context", _noop_async_context)
@@ -600,6 +594,50 @@ class TestCleanUpTaskTargetClosed:
             "Failed to take screenshot before sending task response" in str(call.args[0])
             for call in log.exception.call_args_list
         )
+
+
+class TestCleanUpTaskWorkflowRunBrowser:
+    @pytest.mark.asyncio
+    async def test_browser_registered_under_run_id_only_gets_final_screenshot_and_settle(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Task V3 workflow blocks never alias pages[task_id]; cleanup must still find the run's browser.
+        now = datetime.now(UTC)
+        organization = make_organization(now)
+        task = make_task(now, organization, workflow_run_id="wr-cleanup")
+        step = make_step(now, task, step_id="step-cleanup", status=StepStatus.completed, order=0, output=None)
+
+        browser_state, _, page = make_browser_state()
+        browser_state.get_working_page = AsyncMock(return_value=page)
+        browser_state.take_fullpage_screenshot = AsyncMock(return_value=b"png")
+        manager = RealBrowserManager()
+        manager.pages["wr-cleanup"] = browser_state
+
+        app_mock = MagicMock()
+        app_mock.DATABASE.tasks.get_task = AsyncMock(return_value=task)
+        app_mock.BROWSER_MANAGER = manager
+        app_mock.ARTIFACT_MANAGER.create_artifact = AsyncMock()
+        app_mock.AGENT_FUNCTION.get_computer_surface = AsyncMock(return_value=None)
+        monkeypatch.setattr(agent_mod, "app", app_mock)
+        monkeypatch.setattr(agent_mod.analytics, "capture", MagicMock())
+        settled_contexts: list[object] = []
+
+        @asynccontextmanager
+        async def recording_settle(browser_context: object, *args: Any, **kwargs: Any) -> AsyncIterator[None]:
+            settled_contexts.append(browser_context)
+            yield
+
+        monkeypatch.setattr(agent_mod, "settle_browser_downloads_for_context", recording_settle)
+        skyvern_context.set(SkyvernContext(task_id=task.task_id, organization_id=task.organization_id))
+
+        await ForgeAgent().clean_up_task(task=task, last_step=step)
+
+        artifact_types = [
+            call.kwargs["artifact_type"] for call in app_mock.ARTIFACT_MANAGER.create_artifact.call_args_list
+        ]
+        assert ArtifactType.SCREENSHOT_FINAL in artifact_types
+        assert settled_contexts == [browser_state.browser_context]
+        assert task.task_id not in manager.pages
 
 
 class TestHandleActionTargetClosed:
@@ -737,9 +775,10 @@ class TestStepBoundaryBrowserLoss:
         manager = RealBrowserManager()
         manager.pages[task.task_id] = browser_state  # type: ignore[assignment]
         monkeypatch.setattr(agent_mod.app, "BROWSER_MANAGER", manager)
+        monkeypatch.setattr(agent_mod.app.AGENT_FUNCTION, "get_computer_surface", AsyncMock(return_value=None))
         skyvern_context.set(SkyvernContext(task_id=task.task_id, organization_id=task.organization_id))
 
-        return ForgeAgent(), {"task": task, "step": step}
+        return ForgeAgent(), {"task": task, "step": step, "engine": RunEngine.skyvern_v1}
 
     @pytest.mark.asyncio
     async def test_cached_dead_browser_fails_the_step_before_it_starts(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -787,7 +826,6 @@ class TestStepBoundaryBrowserLoss:
 class TestTaskV2IterationTargetClosed:
     """Structural guard: ``run_task_v2_helper`` needs a full workflow-run rig to drive, so this pins
     the clause ordering instead — the closed-target handler must precede the generic ``LOG.exception``.
-    Same ``inspect.getsource`` approach already used in ``test_screenshot_attribution.py``.
     """
 
     def test_closed_target_handled_before_generic_exception(self) -> None:

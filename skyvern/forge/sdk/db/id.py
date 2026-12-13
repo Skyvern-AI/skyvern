@@ -3,6 +3,7 @@ import itertools
 import os
 import platform
 import random
+import re
 import time
 
 # 6/20/2022 12AM
@@ -49,6 +50,9 @@ BROWSER_RECORDING_PREFIX = "br"
 GMAIL_SEND_DISPATCH_PREFIX = "gsd"
 GOOGLE_OAUTH_CREDENTIAL_PREFIX = "goac"
 MICROSOFT_OAUTH_CREDENTIAL_PREFIX = "moac"
+EMAIL_CONFIG_PREFIX = "emc"
+FORWARDING_ADDRESS_PREFIX = "fea"
+INBOUND_EMAIL_PREFIX = "ibe"
 ORGANIZATION_BITWARDEN_COLLECTION_PREFIX = "obc"
 TASK_V2_ID = "tsk_v2"
 THOUGHT_ID = "ot"
@@ -77,9 +81,9 @@ WORKFLOW_RUN_PREFIX = "wr"
 WORKFLOW_SCRIPT_PREFIX = "ws"
 WORKFLOW_TEMPLATE_PREFIX = "wt"
 ORGANIZATION_BILLING_PREFIX = "ob"
-WORKFLOW_COPILOT_CHAT_PREFIX = "wcc"
-WORKFLOW_COPILOT_CHAT_MESSAGE_PREFIX = "wccm"
-WORKFLOW_COPILOT_COMPLETION_CRITERIA_SET_PREFIX = "wccs"
+EMBER_CHAT_PREFIX = "wcc"
+EMBER_CHAT_MESSAGE_PREFIX = "wccm"
+EMBER_COMPLETION_CRITERIA_SET_PREFIX = "wccs"
 WORKFLOW_RUN_CREDENTIAL_SELECTION_PREFIX = "wrcs"
 SCRIPT_FALLBACK_EPISODE_PREFIX = "sfe"
 HEAL_EPISODE_PREFIX = "he"
@@ -92,6 +96,7 @@ TAG_KEY_PREFIX = "tkey"
 TAG_VALUE_PREFIX = "tval"
 UPLOADED_FILE_PREFIX = "file"
 RUN_FEEDBACK_PREFIX = "fb"
+AGENT_FEEDBACK_PREFIX = "afb"
 
 
 def generate_workflow_id() -> str:
@@ -214,6 +219,21 @@ def generate_totp_code_id() -> str:
     return f"{TOTP_CODE_PREFIX}_{int_id}"
 
 
+def generate_email_config_id() -> str:
+    int_id = generate_id()
+    return f"{EMAIL_CONFIG_PREFIX}_{int_id}"
+
+
+def generate_forwarding_address_id() -> str:
+    int_id = generate_id()
+    return f"{FORWARDING_ADDRESS_PREFIX}_{int_id}"
+
+
+def generate_inbound_email_id() -> str:
+    int_id = generate_id()
+    return f"{INBOUND_EMAIL_PREFIX}_{int_id}"
+
+
 def generate_sms_config_id() -> str:
     int_id = generate_id()
     return f"{SMS_CONFIG_PREFIX}_{int_id}"
@@ -309,14 +329,36 @@ def generate_uploaded_file_id() -> str:
     return f"{UPLOADED_FILE_PREFIX}_{int_id}"
 
 
+# Ids are generated from a 64-bit int, so a real one never exceeds 20 digits.
+_UPLOADED_FILE_ID_PATTERN = re.compile(rf"^{UPLOADED_FILE_PREFIX}_[0-9]{{1,20}}$")
+
+
+def is_uploaded_file_id(value: str) -> bool:
+    """Whether a value names a file uploaded through ``POST /v1/upload_file``.
+
+    Distinguishable from a URL by construction: an id carries no scheme, and ``file_`` is not
+    a parsable URL scheme, so this can never shadow a ``file://`` path.
+    """
+    return bool(_UPLOADED_FILE_ID_PATTERN.match(value.strip()))
+
+
 def generate_run_feedback_id() -> str:
     int_id = generate_id()
     return f"{RUN_FEEDBACK_PREFIX}_{int_id}"
 
 
+def generate_agent_feedback_id() -> str:
+    int_id = generate_id()
+    return f"{AGENT_FEEDBACK_PREFIX}_{int_id}"
+
+
 def generate_gmail_send_dispatch_id() -> str:
     int_id = generate_id()
     return f"{GMAIL_SEND_DISPATCH_PREFIX}_{int_id}"
+
+
+def generate_outlook_send_dispatch_id() -> str:
+    return f"osd_{generate_id()}"
 
 
 def generate_google_oauth_credential_id() -> str:
@@ -359,19 +401,19 @@ def generate_billing_id() -> str:
     return f"{ORGANIZATION_BILLING_PREFIX}_{int_id}"
 
 
-def generate_workflow_copilot_chat_id() -> str:
+def generate_ember_chat_id() -> str:
     int_id = generate_id()
-    return f"{WORKFLOW_COPILOT_CHAT_PREFIX}_{int_id}"
+    return f"{EMBER_CHAT_PREFIX}_{int_id}"
 
 
-def generate_workflow_copilot_chat_message_id() -> str:
+def generate_ember_chat_message_id() -> str:
     int_id = generate_id()
-    return f"{WORKFLOW_COPILOT_CHAT_MESSAGE_PREFIX}_{int_id}"
+    return f"{EMBER_CHAT_MESSAGE_PREFIX}_{int_id}"
 
 
-def generate_workflow_copilot_completion_criteria_set_id() -> str:
+def generate_ember_completion_criteria_set_id() -> str:
     int_id = generate_id()
-    return f"{WORKFLOW_COPILOT_COMPLETION_CRITERIA_SET_PREFIX}_{int_id}"
+    return f"{EMBER_COMPLETION_CRITERIA_SET_PREFIX}_{int_id}"
 
 
 def generate_workflow_run_credential_selection_id() -> str:

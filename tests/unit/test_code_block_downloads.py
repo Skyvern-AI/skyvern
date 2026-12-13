@@ -42,16 +42,11 @@ from skyvern.forge.sdk.artifact.storage import s3 as s3_module
 from skyvern.forge.sdk.artifact.storage.local import LocalStorage
 from skyvern.forge.sdk.artifact.storage.s3 import S3Storage
 from skyvern.forge.sdk.browser_network_egress_monitor import BrowserNetworkEgressMonitor
-from skyvern.forge.sdk.copilot.reached_download_target import (
-    block_output_has_registered_download,
-    code_is_download_intent,
-    generated_file_artifact_ids,
-)
-from skyvern.forge.sdk.copilot.tools.run_execution import build_test_evidence_packet
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.http_request_authorization import RunScopedRedirectHopAuthorizer
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.db.utils import downloaded_file_count_from_output
+from skyvern.forge.sdk.ember.tools.run_execution import build_test_evidence_packet
 from skyvern.forge.sdk.schemas.files import FileInfo
 from skyvern.forge.sdk.workflow import code_block_authorized_files
 from skyvern.forge.sdk.workflow.code_block_authorized_files import (
@@ -67,12 +62,17 @@ from skyvern.forge.sdk.workflow.models.parameter import (
     WorkflowParameter,
     WorkflowParameterType,
 )
+from skyvern.forge.sdk.workflow.reached_download_target import (
+    block_output_has_registered_download,
+    code_is_download_intent,
+    generated_file_artifact_ids,
+)
 from skyvern.schemas.workflows import BlockResult, BlockStatus
 from skyvern.services import uploaded_file_service
 from skyvern.webeye.browser_artifacts import BrowserArtifacts, DownloadBinding
 from skyvern.webeye.cdp_download_interceptor import CDPDownloadInterceptor
 from tests.unit.conftest import SESSION_DOWNLOAD_BYTES, make_claimed_download_mock, registered_download_row
-from tests.unit.copilot_test_helpers import make_copilot_ctx
+from tests.unit.ember_test_helpers import make_ember_ctx
 from tests.unit.scoped_asyncio import ScopedAsyncio
 
 _BLOCK_CREATED_AT = datetime(2026, 6, 14, 11, 0, tzinfo=UTC)
@@ -120,7 +120,7 @@ def _isolated_download_path(tmp_path, monkeypatch: pytest.MonkeyPatch) -> str:
     return str(download_root)
 
 
-def _copilot_workflow() -> SimpleNamespace:
+def _ember_workflow() -> SimpleNamespace:
     return SimpleNamespace(
         created_by="copilot",
         edited_by=None,
@@ -140,6 +140,7 @@ def _wire_block_runtime(
     page = SimpleNamespace(context=SimpleNamespace(), url="https://example.test/")
     browser_state = SimpleNamespace(
         get_working_page=AsyncMock(return_value=page),
+        engine_selection=None,
         browser_artifacts=BrowserArtifacts(download_binding=download_binding),
     )
     monkeypatch.setattr(CodeBlock, "get_or_create_browser_state", AsyncMock(return_value=browser_state))
@@ -269,6 +270,7 @@ def _fake_storage_app(
             get_downloaded_file_signature_aliases=lambda _: [],
             list_downloading_files_in_browser_session=in_flight or AsyncMock(return_value=[]),
         ),
+        BROWSER_MANAGER=SimpleNamespace(get_for_workflow_run=lambda *_args, **_kwargs: None),
         AGENT_FUNCTION=SimpleNamespace(
             validate_code_block=AsyncMock(),
             validate_block_execution=AsyncMock(),
@@ -829,6 +831,7 @@ async def test_two_file_inputs_sharing_a_basename_each_keep_their_own_bytes_and_
         AsyncMock(
             return_value=SimpleNamespace(
                 get_working_page=AsyncMock(return_value=UploadPage()),
+                engine_selection=None,
                 browser_artifacts=BrowserArtifacts(download_binding=DownloadBinding.RUN_DIR),
             )
         ),
@@ -888,6 +891,7 @@ async def test_a_setup_failure_stops_the_block_download_log_listening(
         AsyncMock(
             return_value=SimpleNamespace(
                 get_working_page=AsyncMock(return_value=SimpleNamespace(context=context, url="https://example.test/")),
+                engine_selection=None,
                 browser_artifacts=BrowserArtifacts(download_binding=DownloadBinding.SESSION_DIR),
             )
         ),
@@ -997,6 +1001,7 @@ async def test_an_inline_session_block_uploads_the_download_it_claimed_from_the_
         AsyncMock(
             return_value=SimpleNamespace(
                 get_working_page=AsyncMock(return_value=page),
+                engine_selection=None,
                 browser_artifacts=BrowserArtifacts(download_binding=DownloadBinding.SESSION_DIR),
             )
         ),
@@ -1019,6 +1024,7 @@ async def test_an_inline_session_block_uploads_the_download_it_claimed_from_the_
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("unresolvable_dns")
 async def test_a_parameter_named_after_the_attach_helper_still_wins(
     monkeypatch: pytest.MonkeyPatch, _isolated_download_path: str
 ) -> None:
@@ -1109,13 +1115,13 @@ async def test_download_intent_block_registering_nothing_is_counted(
 
 
 @pytest.mark.asyncio
-async def test_copilot_authored_download_block_registering_nothing_is_counted_with_lineage(
+async def test_ember_authored_download_block_registering_nothing_is_counted_with_lineage(
     monkeypatch: pytest.MonkeyPatch, _isolated_download_path: str
 ) -> None:
     skyvern_context.set(SkyvernContext(organization_id="o_1", workflow_run_id="wr_1", run_id="wr_1"))
 
     _fake_storage_app(monkeypatch, save=AsyncMock(), get=AsyncMock(return_value=[]))
-    _wire_block_runtime(monkeypatch, workflow=_copilot_workflow())
+    _wire_block_runtime(monkeypatch, workflow=_ember_workflow())
 
     # The production shape, executed: page is a stub, so page.expect_download raises inside the
     # try, the bare except converts it into the blocker string, and the code returns normally.
@@ -1134,7 +1140,7 @@ async def test_copilot_authored_download_block_registering_nothing_is_counted_wi
 
 
 @pytest.mark.asyncio
-async def test_copilot_authored_download_block_that_registers_a_file_succeeds(
+async def test_ember_authored_download_block_that_registers_a_file_succeeds(
     monkeypatch: pytest.MonkeyPatch, _isolated_download_path: str
 ) -> None:
     skyvern_context.set(SkyvernContext(organization_id="o_1", workflow_run_id="wr_1", run_id="wr_1"))
@@ -1147,7 +1153,7 @@ async def test_copilot_authored_download_block_that_registers_a_file_succeeds(
         modified_at=datetime(2026, 6, 14, 12, 0, tzinfo=UTC),
     )
     _fake_storage_app(monkeypatch, save=AsyncMock(), get=AsyncMock(side_effect=[[], [file_info]]))
-    _wire_block_runtime(monkeypatch, workflow=_copilot_workflow())
+    _wire_block_runtime(monkeypatch, workflow=_ember_workflow())
 
     block = CodeBlock(
         label="download_invoice",
@@ -1278,7 +1284,7 @@ async def test_secure_runner_download_intent_is_counted_too(
     skyvern_context.set(SkyvernContext(organization_id="o_1", workflow_run_id="wr_1", run_id="wr_1"))
 
     _fake_storage_app(monkeypatch, save=AsyncMock(), get=AsyncMock(return_value=[]))
-    _wire_block_runtime(monkeypatch, workflow=_copilot_workflow())
+    _wire_block_runtime(monkeypatch, workflow=_ember_workflow())
     _wire_secure_runner(monkeypatch, output={"downloaded_files": [], "blocker": "no downloadable file"})
 
     block = CodeBlock(
@@ -1341,7 +1347,7 @@ async def test_secure_runner_registered_download_is_not_counted(
     skyvern_context.set(SkyvernContext(organization_id="o_1", workflow_run_id="wr_1", run_id="wr_1"))
 
     _fake_storage_app(monkeypatch, save=AsyncMock(), get=AsyncMock(return_value=[]))
-    _wire_block_runtime(monkeypatch, workflow=_copilot_workflow())
+    _wire_block_runtime(monkeypatch, workflow=_ember_workflow())
     _wire_secure_runner(monkeypatch, output={"downloaded_files": [{"filename": "invoice.pdf"}]})
 
     block = CodeBlock(
@@ -1601,7 +1607,7 @@ async def test_raising_block_binds_download_that_already_landed(
     assert output["downloaded_file_artifact_ids"] == ["a_dl_1"]
     assert result.failure_reason == "Failed to execute code block. Reason: RuntimeError: Download is starting"
     assert result.failure_reason != block_module.DOWNLOAD_BINDING_FAILURE_REASON
-    assert _persisted_output() == output
+    assert {**_persisted_output(), "code_failure": output["code_failure"]} == output
 
 
 @pytest.mark.asyncio
@@ -1630,14 +1636,14 @@ async def test_raising_block_with_unregistered_download_persists_non_null_output
     persisted = _persisted_output()
     assert persisted is not None
     assert persisted[block_module.UNBOUND_DOWNLOAD_OUTPUT_KEY] is True
-    assert persisted == result.output_parameter_value
+    assert {**persisted, "code_failure": result.output_parameter_value["code_failure"]} == result.output_parameter_value
 
 
 @pytest.mark.asyncio
 async def test_raising_block_without_download_still_persists_no_output(
     monkeypatch: pytest.MonkeyPatch, _isolated_download_path: str
 ) -> None:
-    """A failure that downloaded nothing is unchanged: no registration, no output."""
+    """A failure that downloaded nothing records no output; only the block row carries the failure."""
     skyvern_context.set(SkyvernContext(organization_id="o_1", workflow_run_id="wr_1", run_id="wr_1"))
 
     _fake_storage_app(monkeypatch, save=AsyncMock(), get=AsyncMock(return_value=[]))
@@ -1656,7 +1662,10 @@ async def test_raising_block_without_download_still_persists_no_output(
     result = await block.execute(workflow_run_id="wr_1", workflow_run_block_id="", organization_id="o_1")
 
     assert result.success is False
-    assert result.output_parameter_value is None
+    assert result.error_codes == ["user_code_error"]
+    assert result.output_parameter_value == block_module.build_block_failure_output(result.failure_reason, []) | {
+        "code_failure": {"exception_class": "RuntimeError", "message": "boom", "line": None}
+    }
     CodeBlock.record_output_parameter_value.assert_not_awaited()
 
 
@@ -2734,7 +2743,12 @@ async def test_session_lane_is_inert_without_artifact_content_signing(
     claim.assert_not_awaited()
     fake_app.DATABASE.observer.get_workflow_run_block.assert_not_awaited()
     save_mock.assert_not_awaited()
-    assert result.output_parameter_value is None
+    assert result.output_parameter_value is not None
+    assert not result.output_parameter_value.keys() & {
+        "downloaded_files",
+        "downloaded_file_urls",
+        block_module.UNBOUND_DOWNLOAD_OUTPUT_KEY,
+    }
 
 
 @pytest.mark.asyncio
@@ -2815,7 +2829,7 @@ async def test_secure_runner_typed_download_waits_for_delayed_final_session_row(
     assert persisted["downloaded_file_artifact_ids"] == [_SESSION_FILE.artifact_id]
 
     packet = build_test_evidence_packet(
-        make_copilot_ctx(),
+        make_ember_ctx(),
         {
             "ok": True,
             "data": {

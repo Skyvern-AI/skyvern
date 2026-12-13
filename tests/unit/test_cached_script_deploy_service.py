@@ -1,3 +1,4 @@
+import asyncio
 import base64
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -205,8 +206,12 @@ def _stub_app(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         restored_workflow_scripts=[],
         soft_deleted_script_revisions=[],
         artifacts=[],
+        stored_artifacts=[],
+        existing_script_file=None,
+        existing_artifact=None,
         fail_dispatch_update=False,
         fail_create_artifact=False,
+        fail_store_artifact=False,
     )
 
     class Workflows:
@@ -252,6 +257,9 @@ def _stub_app(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         async def create_script_file(self, **kwargs: object) -> SimpleNamespace:
             state.created_files.append(kwargs)
             return SimpleNamespace(file_id=f"sf_{len(state.created_files)}")
+
+        async def get_script_file_by_path(self, **_: object) -> SimpleNamespace | None:
+            return state.existing_script_file
 
         async def get_latest_script_version(self, **_: object) -> SimpleNamespace:
             return SimpleNamespace(script_id="s_existing", script_revision_id="sr_existing", version=1, run_id=None)
@@ -300,6 +308,10 @@ def _stub_app(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         async def soft_delete_script_by_revision(self, **kwargs: object) -> None:
             state.soft_deleted_script_revisions.append(kwargs["script_revision_id"])
 
+    class Artifacts:
+        async def get_artifact_by_id(self, artifact_id: str, organization_id: str) -> SimpleNamespace | None:
+            return state.existing_artifact
+
     class ArtifactManager:
         async def create_script_file_artifact(self, **kwargs: object) -> str:
             if state.fail_create_artifact:
@@ -307,10 +319,17 @@ def _stub_app(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
             state.artifacts.append(kwargs)
             return f"artifact_{len(state.artifacts)}"
 
+        async def overwrite_artifact_data(self, artifact: SimpleNamespace, data: bytes) -> None:
+            # Yield once so an unawaited upload stays in flight for the rest of the caller's turn.
+            await asyncio.sleep(0)
+            if state.fail_store_artifact:
+                raise RuntimeError("storage write failed")
+            state.stored_artifacts.append((artifact, data))
+
     monkeypatch.setattr(
         cached_script_deploy_service.app,
         "DATABASE",
-        SimpleNamespace(workflows=Workflows(), scripts=Scripts()),
+        SimpleNamespace(workflows=Workflows(), scripts=Scripts(), artifacts=Artifacts()),
     )
     monkeypatch.setattr(
         cached_script_deploy_service.app,
@@ -799,6 +818,9 @@ async def run(parameters):
         ("subprocess", "import subprocess\nsubprocess.Popen(['true'])\n"),
         ("ctypes", "import ctypes\n"),
         ("socket", "import socket\n"),
+        ("types", "import types\nvalue = types.CodeType\n"),
+        ("types", "import types as runtime\nvalue = runtime.FunctionType\n"),
+        ("types", "from types import CodeType, FunctionType\n"),
         ("operator", "import operator\noperator.attrgetter('__class__')\n"),
         ("multiprocessing", "import multiprocessing\n"),
         ("importlib", "import importlib\n"),
@@ -828,6 +850,42 @@ def test_uploaded_python_rejects_module_execution_imports(module_name: str, sour
 
     assert exc.value.status_code == 400
     assert module_name in str(exc.value.detail)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "import types\n"
+        "code = types.CodeType(0, 0, 0, 0, 0, 0, b'', (), (), (), '', '', '', 0, b'', b'', (), ())\n"
+        "types.FunctionType(code, {})()\n",
+        "from types import CodeType, FunctionType\nFunctionType(CodeType, {})()\n",
+        "import types as runtime\nrebuilt = runtime.FunctionType\n",
+        # Attribute access must be rejected independently of import checks.
+        "import asyncio\nrebuilt = asyncio.coroutines.types.FunctionType\n",
+        "import asyncio\ncode = asyncio.coroutines.types.CodeType\n",
+        "import asyncio\nrebuilt = asyncio.coroutines.types.LambdaType\n",
+    ],
+)
+def test_uploaded_python_rejects_bytecode_reconstruction(source: str) -> None:
+    with pytest.raises(HTTPException) as exc:
+        _validate_uploaded_source(source)
+
+    assert exc.value.status_code == 400
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "import sys\nsys.path.insert(0, '../old_revision')\nimport helper\n",
+        "import asyncio\nasyncio.sys.path.insert(0, '../old_revision')\nimport helper\n",
+    ],
+)
+def test_uploaded_python_rejects_sys_module_access(source: str) -> None:
+    with pytest.raises(HTTPException) as exc:
+        _validate_uploaded_source(source)
+
+    assert exc.value.status_code == 400
+    assert "sys" in str(exc.value.detail)
 
 
 @pytest.mark.parametrize("module_name", ["os", "shutil", "nt", "posix"])
@@ -917,7 +975,6 @@ def test_uploaded_python_rejects_locals_and_builtins_module_escapes(blocked_name
         "value = page.request\n",
         "from __future__ import annotations\n",
         "import os.path\n",
-        "import sys\n",
         "value = '{}-{}'.format(a, b)\n",
         "template = '{}/{}'\nvalue = template.format(a, b)\n",
         "class C:\n    def __init__(self):\n        self._value = 1\n\n    def get(self):\n        return self._value\n",
@@ -1129,6 +1186,41 @@ async def test_build_file_tree_validates_when_decoded_bytes_are_omitted(_stub_ap
 
     assert exc.value.status_code == 400
     _assert_no_persistence_writes(_stub_app)
+
+
+async def _save_pending_file(source: str) -> dict[str, script_service.FileNode]:
+    return await script_service.build_file_tree(
+        files=[_script_file("main.py", source)],
+        organization_id="org_test",
+        script_id="s_test",
+        script_version=1,
+        script_revision_id="sr_test",
+        pending=True,
+    )
+
+
+@pytest.mark.asyncio
+async def test_pending_save_stores_new_bytes_before_returning_the_tree(_stub_app: SimpleNamespace) -> None:
+    # A run started right after the save reads storage, so the overwrite cannot still be in flight.
+    _stub_app.existing_script_file = SimpleNamespace(file_id="sf_1", artifact_id="artifact_1")
+    _stub_app.existing_artifact = SimpleNamespace(artifact_id="artifact_1")
+    source = "value = 1\n"
+
+    file_tree = await _save_pending_file(source)
+
+    assert _stub_app.stored_artifacts == [(_stub_app.existing_artifact, source.encode("utf-8"))]
+    assert file_tree["main.py"].size == len(source)
+    assert _stub_app.artifacts == []
+
+
+@pytest.mark.asyncio
+async def test_pending_save_raises_when_the_storage_overwrite_fails(_stub_app: SimpleNamespace) -> None:
+    _stub_app.existing_script_file = SimpleNamespace(file_id="sf_1", artifact_id="artifact_1")
+    _stub_app.existing_artifact = SimpleNamespace(artifact_id="artifact_1")
+    _stub_app.fail_store_artifact = True
+
+    with pytest.raises(RuntimeError):
+        await _save_pending_file("value = 1\n")
 
 
 @pytest.mark.asyncio

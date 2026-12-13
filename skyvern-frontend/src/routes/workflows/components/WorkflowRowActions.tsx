@@ -4,6 +4,7 @@ import {
   BookmarkIcon,
   CopyIcon,
   DownloadIcon,
+  MixerHorizontalIcon,
   Pencil2Icon,
   PlayIcon,
   TokensIcon,
@@ -18,8 +19,10 @@ import {
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { toast } from "@/components/ui/use-toast";
 import { useWorkflowStudioEnabled } from "@/hooks/useWorkflowStudioEnabled";
+import { usePageSlots } from "@/store/PageSlots";
 import { useUpdateWorkflowFolderMutation } from "../hooks/useFolderMutations";
 import { useApplyWorkflowTagsMutation } from "../hooks/useWorkflowTagMutations";
+import { useWorkflowDeleteAccess } from "../hooks/useWorkflowDeleteAccess";
 import { useWorkflowRowActions } from "../hooks/useWorkflowRowActions";
 import { workflowEditorPath } from "../studioNavigation";
 import { Tag, TagKey } from "../types/tagTypes";
@@ -41,10 +44,18 @@ type Props = {
   selectedCount?: number;
   // From useWorkflowTaggingEnabled: true only once the WORKFLOW_TAGGING flag resolves on.
   taggingEnabled: boolean;
+  // Rows with an inline parameters panel get a Show/Hide parameters item.
+  parametersToggle?: {
+    available: boolean;
+    expanded: boolean;
+    onToggle: () => void;
+  };
   // The row renderer; place the provided kebab last in the actions cell. It is
   // null while a selection is active (row menus yield to the bulk bar).
   children: (kebab: React.ReactNode) => React.ReactElement;
 };
+
+const noActions = (): ReadonlyArray<RowActionItem> => [];
 
 function WorkflowRowActions({
   workflow,
@@ -56,6 +67,7 @@ function WorkflowRowActions({
   onDeleted,
   selectedCount = 0,
   taggingEnabled,
+  parametersToggle,
   children,
 }: Props) {
   const studioEnabled = useWorkflowStudioEnabled();
@@ -66,6 +78,10 @@ function WorkflowRowActions({
   // Right-click still targets the single clicked row; until SKY-11504 lets it act
   // on the whole selection, steer multi-select to the bulk Actions bar.
   const isMultiSelect = selectedCount > 1;
+  const useExtraActions = usePageSlots().useAgentRowExtraActions ?? noActions;
+  const extraActions = useExtraActions(workflow.workflow_permanent_id);
+  const deleteAccess = useWorkflowDeleteAccess();
+  const canDelete = deleteAccess.canDelete(workflow.original_created_by);
 
   const {
     clone,
@@ -133,6 +149,21 @@ function WorkflowRowActions({
     }
   }
 
+  const parametersItems: Array<RowActionItem> = parametersToggle
+    ? [
+        {
+          kind: "item",
+          label: !parametersToggle.available
+            ? "No parameters defined"
+            : parametersToggle.expanded
+              ? "Hide parameters"
+              : "Show parameters",
+          icon: <MixerHorizontalIcon className="mr-2 h-4 w-4" />,
+          disabled: !parametersToggle.available,
+          onSelect: parametersToggle.onToggle,
+        },
+      ]
+    : [];
   const items: Array<RowActionItem> = [];
   if (isMultiSelect) {
     items.push(
@@ -146,6 +177,7 @@ function WorkflowRowActions({
         ),
       },
       { kind: "separator" },
+      ...parametersItems,
     );
   }
   if (selectedCount <= 1) {
@@ -166,6 +198,8 @@ function WorkflowRowActions({
         onSelect: () =>
           onNavigate(`/agents/${workflow.workflow_permanent_id}/run`),
       },
+      ...parametersItems,
+      ...extraActions,
       { kind: "separator" },
     );
   }
@@ -244,6 +278,7 @@ function WorkflowRowActions({
       icon: <GarbageIcon className="mr-2 h-4 w-4 text-destructive" />,
       destructive: true,
       disabled: isMultiSelect,
+      denied: canDelete ? undefined : { reason: deleteAccess.deniedReason },
       onSelect: () => setDeleteOpen(true),
     },
   );

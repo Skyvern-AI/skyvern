@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from pydantic import ValidationError
+from structlog.testing import capture_logs
 
 from skyvern.exceptions import BrowserSessionClosed, BrowserSessionExpired, BrowserSessionStartupTimeout
 from skyvern.forge.sdk.routes import browser_sessions as browser_sessions_routes
@@ -241,6 +242,7 @@ def test_session_is_active_matches_positive_remaining_time() -> None:
 async def _create_session(timeout: int | None) -> tuple[MagicMock, BrowserSessionResponse]:
     app_mock = MagicMock()
     app_mock.AGENT_FUNCTION.validate_enterprise_feature_access = AsyncMock()
+    app_mock.AGENT_FUNCTION.browser_session_ids_authorized_for_connect = AsyncMock(return_value={"pbs_1"})
     app_mock.PERSISTENT_SESSIONS_MANAGER.create_session = AsyncMock(
         return_value=SimpleNamespace(persistent_browser_session_id="pbs_1")
     )
@@ -368,3 +370,17 @@ def test_unusable_browser_session_error_tells_expiry_from_an_early_close(
     error = unusable_browser_session_error(_ended_session(**overrides))
 
     assert type(error) is expected
+
+
+def test_submission_refusal_emits_a_structured_countable_event() -> None:
+    with capture_logs() as logs:
+        error = unusable_browser_session_error(
+            _ended_session(), refused_at_submission=True, submission_path="workflow_run"
+        )
+
+    assert isinstance(error, BrowserSessionExpired)
+    assert len(logs) == 1
+    assert logs[0]["event"] == "browser_session_run_refused"
+    assert logs[0]["error_code"] == "browser_session_expired"
+    assert logs[0]["browser_session_id"] == "pbs_x"
+    assert logs[0]["submission_path"] == "workflow_run"

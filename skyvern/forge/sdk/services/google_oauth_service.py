@@ -11,8 +11,12 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import hmac
+import json
 import secrets
-from collections.abc import Mapping, Sequence
+import unicodedata
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from enum import StrEnum
 from urllib.parse import urlparse
@@ -40,18 +44,21 @@ from skyvern.forge.sdk.db.repositories.google_oauth import (  # noqa: F401
     STATE_PENDING_CONSENT,
     STATE_REVOKED,
     GmailSendUpgradeUnavailableError,
+    GoogleCredentialAccess,
     InvalidConsentNonceError,
     PendingConsentContext,
 )
 from skyvern.forge.sdk.encrypt import encryptor
-from skyvern.forge.sdk.encrypt.base import EncryptMethod
+from skyvern.forge.sdk.encrypt.base import DEFAULT_ENCRYPT_METHOD
+from skyvern.forge.sdk.schemas.google_credential_authorization import GoogleCredentialAuthorizationContext
 from skyvern.forge.sdk.schemas.google_oauth import (
     GOOGLE_GMAIL_SEND_SCOPE,
     GoogleOAuthClientConfig,
     GoogleOAuthClientConfigSafe,
     GoogleOAuthCredentialBase,
 )
-from skyvern.forge.sdk.services import oauth_consent
+from skyvern.forge.sdk.services import oauth_consent, oauth_redirect_uri
+from skyvern.forge.sdk.services.request_principal import synthetic_user_id
 from skyvern.forge.sdk.settings_manager import SettingsManager
 from skyvern.utils.email_validation import normalize_email_address
 
@@ -65,28 +72,40 @@ GOOGLE_REVOKE_ENDPOINT = "https://oauth2.googleapis.com/revoke"
 # - spreadsheets: read/write sheet cells and create new spreadsheets
 # - drive.metadata.readonly: list file metadata (required for the picker search)
 GOOGLE_SHEETS_DATA_SCOPE = "https://www.googleapis.com/auth/spreadsheets"
+GOOGLE_SHEETS_READONLY_SCOPE = "https://www.googleapis.com/auth/spreadsheets.readonly"
 GOOGLE_SHEETS_SCOPES: tuple[str, ...] = (
     GOOGLE_SHEETS_DATA_SCOPE,
     "https://www.googleapis.com/auth/drive.metadata.readonly",
 )
 GOOGLE_GMAIL_READONLY_SCOPE = "https://www.googleapis.com/auth/gmail.readonly"
+GOOGLE_GMAIL_MODIFY_SCOPE = "https://www.googleapis.com/auth/gmail.modify"
 GOOGLE_GMAIL_SCOPES: tuple[str, ...] = (GOOGLE_GMAIL_READONLY_SCOPE,)
-# Drive uploads accept pasted folder IDs/URLs. drive.file cannot write to
-# arbitrary existing folders unless the app created or Picker-selected them, so
-# this profile intentionally uses full Drive scope until a Picker flow exists.
+# Drive uploads accept pasted folder IDs/URLs. Full Drive remains the capability
+# required by those actions; the consent profile also asks for drive.file so the
+# browser picker can mint a chosen-files-only token from the same connection.
 GOOGLE_DRIVE_SCOPES: tuple[str, ...] = ("https://www.googleapis.com/auth/drive",)
+# Only the files a person chooses in the picker or the app creates.
+GOOGLE_DRIVE_FILE_SCOPE = "https://www.googleapis.com/auth/drive.file"
+GOOGLE_DRIVE_FILE_SCOPES: tuple[str, ...] = (GOOGLE_DRIVE_FILE_SCOPE,)
+GOOGLE_DRIVE_CONSENT_SCOPES: frozenset[str] = frozenset((*GOOGLE_DRIVE_SCOPES, GOOGLE_DRIVE_FILE_SCOPE))
+# What a Drive step requires; _REQUIRED_SCOPE_RULES says which grants meet it.
+GOOGLE_DRIVE_STEP_SCOPES: tuple[str, ...] = (GOOGLE_DRIVE_FILE_SCOPE,)
 # openid and email make Google return an ID token, which is the only server-verified account identity.
 GOOGLE_GMAIL_SEND_SCOPES: tuple[str, ...] = (GOOGLE_GMAIL_SEND_SCOPE, "openid", "email")
 GOOGLE_OAUTH_SCOPE_PROFILE_SHEETS = "google_sheets"
 GOOGLE_OAUTH_SCOPE_PROFILE_GMAIL = "gmail"
 GOOGLE_OAUTH_SCOPE_PROFILE_DRIVE = "google_drive"
+GOOGLE_OAUTH_SCOPE_PROFILE_DRIVE_FILE = "google_drive_file"
 GOOGLE_OAUTH_SCOPE_PROFILE_GMAIL_SEND = "gmail_send"
+GOOGLE_OAUTH_SCOPE_PROFILE_GMAIL_ORGANIZE = "gmail_organize"
 GOOGLE_OAUTH_SCOPE_PROFILE_GMAIL_READ_SEND = "gmail_read_send"
 GOOGLE_OAUTH_SCOPE_PROFILES: dict[str, tuple[str, ...]] = {
     GOOGLE_OAUTH_SCOPE_PROFILE_SHEETS: GOOGLE_SHEETS_SCOPES,
     GOOGLE_OAUTH_SCOPE_PROFILE_GMAIL: GOOGLE_GMAIL_SCOPES,
-    GOOGLE_OAUTH_SCOPE_PROFILE_DRIVE: GOOGLE_DRIVE_SCOPES,
+    GOOGLE_OAUTH_SCOPE_PROFILE_DRIVE: (*GOOGLE_DRIVE_SCOPES, GOOGLE_DRIVE_FILE_SCOPE),
+    GOOGLE_OAUTH_SCOPE_PROFILE_DRIVE_FILE: GOOGLE_DRIVE_FILE_SCOPES,
     GOOGLE_OAUTH_SCOPE_PROFILE_GMAIL_SEND: GOOGLE_GMAIL_SEND_SCOPES,
+    GOOGLE_OAUTH_SCOPE_PROFILE_GMAIL_ORGANIZE: (GOOGLE_GMAIL_MODIFY_SCOPE, "openid", "email"),
     GOOGLE_OAUTH_SCOPE_PROFILE_GMAIL_READ_SEND: (*GOOGLE_GMAIL_SCOPES, *GOOGLE_GMAIL_SEND_SCOPES),
 }
 _SEND_UPGRADE_SCOPE_PROFILES = frozenset(
@@ -97,8 +116,53 @@ _GOOGLE_SCOPE_ALIASES = {
     "email": "https://www.googleapis.com/auth/userinfo.email",
     "profile": "https://www.googleapis.com/auth/userinfo.profile",
 }
+_NARROW_DRIVE_ALLOWED_SCOPES = frozenset(
+    {GOOGLE_DRIVE_FILE_SCOPE, "openid", _GOOGLE_SCOPE_ALIASES["email"]},
+)
+
+
+def is_narrow_drive_grant(granted_scopes: Iterable[str] | None) -> bool:
+    """True only for a "chosen files only" Drive grant: no scope beyond narrow Drive and the identity scopes."""
+    granted = _normalized_scopes(granted_scopes or ())
+    return not granted.isdisjoint(GOOGLE_DRIVE_FILE_SCOPES) and granted <= _NARROW_DRIVE_ALLOWED_SCOPES
+
+
+def grants_drive_steps(granted_scopes: Iterable[str] | None) -> bool:
+    granted = _normalized_scopes(granted_scopes or ())
+    return not granted.isdisjoint(GOOGLE_DRIVE_SCOPES) or is_narrow_drive_grant(granted)
+
+
+def grants_sheets_data(granted: Iterable[str] | None) -> bool:
+    return not set(granted or ()).isdisjoint({GOOGLE_SHEETS_DATA_SCOPE, *GOOGLE_DRIVE_SCOPES})
+
+
+def grants_sheets_reads(granted: Iterable[str] | None) -> bool:
+    scopes = set(granted or ())
+    return not scopes.isdisjoint({GOOGLE_SHEETS_READONLY_SCOPE}) or grants_sheets_data(scopes)
+
+
+def grants_gmail_organize(granted_scopes: Iterable[str] | None) -> bool:
+    return not set(granted_scopes or ()).isdisjoint((GOOGLE_GMAIL_MODIFY_SCOPE, "https://mail.google.com/"))
+
+
+# Older Sheets connections hold the narrow Drive scope beside their Sheets scopes, so holding it must not make them
+# Drive accounts: a requirement for a scope listed here is met by its rule, not by membership.
+_REQUIRED_SCOPE_RULES: dict[str, Callable[[Iterable[str] | None], bool]] = {
+    GOOGLE_DRIVE_FILE_SCOPE: grants_drive_steps,
+    GOOGLE_SHEETS_DATA_SCOPE: grants_sheets_data,
+    GOOGLE_SHEETS_READONLY_SCOPE: grants_sheets_reads,
+    GOOGLE_GMAIL_READONLY_SCOPE: lambda granted: (
+        not set(granted or ()).isdisjoint(
+            {GOOGLE_GMAIL_READONLY_SCOPE, "https://www.googleapis.com/auth/gmail.modify", "https://mail.google.com/"}
+        )
+    ),
+    GOOGLE_GMAIL_MODIFY_SCOPE: grants_gmail_organize,
+}
 
 CONSENT_TTL_SECONDS = 600
+ORGANIZATION_CLIENT_CONFIG_RESAVE_MESSAGE = (
+    "Google OAuth client configuration must be re-saved with exact redirect URIs"
+)
 GOOGLE_ACCESS_TOKEN_CACHE_LOCK_TIMEOUT_SECONDS = 120
 GOOGLE_ACCESS_TOKEN_CACHE_LOCK_BLOCKING_TIMEOUT_SECONDS = 125
 
@@ -111,25 +175,33 @@ def google_access_token_cache_lock_key(organization_id: str, credential_id: str)
     return f"{google_access_token_cache_key(organization_id, credential_id)}:lock"
 
 
-def google_access_token_cache_lock(organization_id: str, credential_id: str) -> AsyncLock:
+def google_access_token_cache_lock(
+    organization_id: str,
+    credential_id: str,
+    blocking_timeout: int = GOOGLE_ACCESS_TOKEN_CACHE_LOCK_BLOCKING_TIMEOUT_SECONDS,
+) -> AsyncLock:
     get_lock = getattr(app.CACHE, "get_lock", None)
     lock_name = google_access_token_cache_lock_key(organization_id, credential_id)
     if get_lock is None:
         return NoopLock(lock_name)
     return get_lock(
         lock_name,
-        blocking_timeout=GOOGLE_ACCESS_TOKEN_CACHE_LOCK_BLOCKING_TIMEOUT_SECONDS,
+        blocking_timeout=blocking_timeout,
         timeout=GOOGLE_ACCESS_TOKEN_CACHE_LOCK_TIMEOUT_SECONDS,
     )
 
 
 async def invalidate_google_access_token_cache(organization_id: str, credential_id: str) -> None:
     async with google_access_token_cache_lock(organization_id, credential_id):
-        await app.CACHE.set(
-            google_access_token_cache_key(organization_id, credential_id),
-            "",
-            ex=datetime.timedelta(seconds=30),
-        )
+        await _invalidate_google_access_token_cache_locked(organization_id, credential_id)
+
+
+async def _invalidate_google_access_token_cache_locked(organization_id: str, credential_id: str) -> None:
+    await app.CACHE.set(
+        google_access_token_cache_key(organization_id, credential_id),
+        "",
+        ex=datetime.timedelta(seconds=30),
+    )
 
 
 class EncryptionNotConfiguredError(RuntimeError):
@@ -147,6 +219,10 @@ class ExpiredRefreshTokenError(MissingAccessTokenError):
     (as opposed to a transient transport error)."""
 
 
+class InvalidScopeError(MissingAccessTokenError):
+    """Raised when Google rejects scopes requested during a refresh."""
+
+
 class RotatedRefreshTokenPersistenceError(RuntimeError):
     pass
 
@@ -157,7 +233,7 @@ class CredentialNotReauthorizableError(ValueError):
 
 
 class InvalidRedirectURIError(ValueError):
-    """Raised when the supplied OAuth redirect_uri host is not on the allowlist."""
+    """Raised when the supplied OAuth redirect_uri is not one of the registered redirect URIs."""
 
 
 class InvalidAppOriginError(ValueError):
@@ -174,6 +250,10 @@ class OrganizationGoogleOAuthConfigDisabledError(RuntimeError):
 
 class ClientConfigMismatchError(ValueError):
     """Raised when a credential's stored OAuth client no longer matches the resolved client config."""
+
+
+class GoogleCredentialChangedError(ValueError):
+    pass
 
 
 class OrganizationClientConfigUnavailableError(RuntimeError):
@@ -200,11 +280,32 @@ GMAIL_SEND_CONSENT_REJECTION_MESSAGES: dict[GmailSendConsentRejection, str] = {
     ),
 }
 
+GOOGLE_RECONNECT_CONSENT_REJECTION_MESSAGES: dict[GmailSendConsentRejection, str] = {
+    GmailSendConsentRejection.IDENTITY_UNVERIFIED: (
+        "Google did not return a verified account identity. Reconnect with the same account and try again. "
+        "The previous connection is unchanged."
+    ),
+    GmailSendConsentRejection.SCOPES_NOT_GRANTED: (
+        "Grant every requested Google permission and try again. The previous connection is unchanged."
+    ),
+    GmailSendConsentRejection.ACCOUNT_MISMATCH: (
+        "Reconnect with the same Google account. The previous connection is unchanged."
+    ),
+}
+
 
 class GmailSendConsentRejectedError(ValueError):
-    def __init__(self, rejection: GmailSendConsentRejection) -> None:
-        super().__init__(GMAIL_SEND_CONSENT_REJECTION_MESSAGES[rejection])
+    def __init__(
+        self,
+        rejection: GmailSendConsentRejection,
+        *,
+        gmail_send: bool = True,
+        missing_scopes: frozenset[str] = frozenset(),
+    ) -> None:
+        messages = GMAIL_SEND_CONSENT_REJECTION_MESSAGES if gmail_send else GOOGLE_RECONNECT_CONSENT_REJECTION_MESSAGES
+        super().__init__(messages[rejection])
         self.rejection = rejection
+        self.missing_scopes = missing_scopes
 
 
 @dataclass(frozen=True)
@@ -235,6 +336,13 @@ def _is_invalid_grant(exc: RefreshError) -> bool:
     return bool(exc.args and isinstance(exc.args[0], str) and exc.args[0].split(":", 1)[0] == "invalid_grant")
 
 
+def _is_invalid_scope(exc: RefreshError) -> bool:
+    for detail in exc.args:
+        if isinstance(detail, Mapping):
+            return detail.get("error") == "invalid_scope"
+    return bool(exc.args and isinstance(exc.args[0], str) and exc.args[0].split(":", 1)[0] == "invalid_scope")
+
+
 @dataclass(frozen=True)
 class GoogleCredentialSecrets:
     """Decrypted credential material needed to mint an access token."""
@@ -250,17 +358,22 @@ class GoogleCredentialSecrets:
 class GoogleRefreshResult:
     access_token: str
     credential_version: datetime.datetime | None
+    granted_scopes: tuple[str, ...] | None = None
+    expires_at: datetime.datetime | None = None
 
 
 @dataclass(frozen=True)
 class GoogleOAuthClientConfigResolution:
     config: GoogleOAuthClientConfig | None
     source: str
+    # A stored org config from before exact redirect URIs (it carries ``redirect_hosts`` or no
+    # ``redirect_uris``) still refreshes tokens, but cannot start a consent until it is re-saved.
+    requires_resave: bool = False
 
     def safe(self) -> GoogleOAuthClientConfigSafe:
         return GoogleOAuthClientConfigSafe(
             client_id=self.config.client_id if self.config else None,
-            redirect_hosts=list(self.config.redirect_hosts) if self.config else [],
+            redirect_uris=list(self.config.redirect_uris) if self.config else [],
             app_origins=list(self.config.app_origins) if self.config else [],
             client_secret_configured=bool(self.config and self.config.client_secret),
             configured=self.config is not None,
@@ -284,7 +397,7 @@ def _settings_client_config() -> GoogleOAuthClientConfig | None:
     return GoogleOAuthClientConfig(
         client_id=settings.GOOGLE_OAUTH_CLIENT_ID,
         client_secret=settings.GOOGLE_OAUTH_CLIENT_SECRET,
-        redirect_hosts=list(settings.GOOGLE_OAUTH_REDIRECT_HOSTS),
+        redirect_uris=list(settings.GOOGLE_OAUTH_REDIRECT_URIS),
         app_origins=list(settings.GOOGLE_OAUTH_APP_ORIGINS),
     )
 
@@ -330,9 +443,12 @@ async def resolve_client_config(
                     "Stored organization Google OAuth client config is invalid"
                 )
             try:
+                raw_config = json.loads(token.token)
+                org_config = GoogleOAuthClientConfig.model_validate(raw_config)
                 return GoogleOAuthClientConfigResolution(
-                    config=GoogleOAuthClientConfig.model_validate_json(token.token),
+                    config=org_config,
                     source="organization",
+                    requires_resave="redirect_hosts" in raw_config or not org_config.redirect_uris,
                 )
             except Exception:
                 LOG.warning(
@@ -347,53 +463,95 @@ async def resolve_client_config(
     return GoogleOAuthClientConfigResolution(config=env_config, source="environment" if env_config else "missing")
 
 
+async def _invalidate_flipped_access_tokens(organization_id: str, credential_ids: list[str]) -> None:
+    if not credential_ids:
+        return
+    LOG.info(
+        "Marked Google OAuth credentials for reconnect after client config change",
+        organization_id=organization_id,
+        count=len(credential_ids),
+    )
+    # A cached access token outlives the state flip, so callers would keep using a credential marked for reconnect.
+    for credential_id in credential_ids:
+        try:
+            await _invalidate_google_access_token_cache_locked(organization_id, credential_id)
+        except Exception:
+            LOG.warning(
+                "Failed to invalidate access-token cache after client config change",
+                credential_id=credential_id,
+                exc_info=True,
+            )
+
+
+class GoogleClientConfigImpactChangedError(ValueError):
+    pass
+
+
+def google_client_config_lock(organization_id: str) -> AsyncLock:
+    get_lock = getattr(app.CACHE, "get_lock", None)
+    name = f"google:client_config:{organization_id}:lock"
+    if get_lock is None:
+        return NoopLock(name)
+    return get_lock(
+        name,
+        blocking_timeout=GOOGLE_ACCESS_TOKEN_CACHE_LOCK_BLOCKING_TIMEOUT_SECONDS,
+        timeout=GOOGLE_ACCESS_TOKEN_CACHE_LOCK_TIMEOUT_SECONDS,
+    )
+
+
+@asynccontextmanager
+async def _locked_google_client_config_change(
+    organization_id: str, client_id: str | None, expected_affected_count: int | None
+) -> AsyncIterator[None]:
+    lock = google_client_config_lock(organization_id)
+    if isinstance(lock, NoopLock) and app.AGENT_FUNCTION.google_client_config_requires_shared_lock():
+        raise ValueError("Google client configuration lock unavailable")
+    async with asyncio.timeout(60):
+        async with lock:
+            affected = set(await app.AGENT_FUNCTION.google_client_config_affected_ids(organization_id, client_id))
+            async with AsyncExitStack() as stack:
+                for credential_id in sorted(affected):
+                    credential_lock = google_access_token_cache_lock(organization_id, credential_id)
+                    if (
+                        isinstance(credential_lock, NoopLock)
+                        and app.AGENT_FUNCTION.google_client_config_requires_shared_lock()
+                    ):
+                        raise ValueError("Google credential lock unavailable")
+                    await stack.enter_async_context(credential_lock)
+                current = set(await app.AGENT_FUNCTION.google_client_config_affected_ids(organization_id, client_id))
+                if current != affected or (
+                    expected_affected_count is not None and len(current) != expected_affected_count
+                ):
+                    raise GoogleClientConfigImpactChangedError(
+                        "The affected account count changed; review it and confirm again."
+                    )
+                yield
+
+
 async def save_client_config(
     organization_id: str,
     config: GoogleOAuthClientConfig,
+    *,
+    expected_affected_count: int | None = None,
 ) -> GoogleOAuthClientConfigResolution:
     _require_organization_client_config_enabled()
     _require_encryption()
-    token_payload = config.model_dump_json()
-    await app.DATABASE.organizations.replace_org_auth_token(
-        organization_id=organization_id,
-        token_type=OrganizationAuthTokenType.google_oauth_client_config,
-        token=token_payload,
-        encrypted_method=EncryptMethod.AES,
-    )
-    now = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
-    flipped = await app.DATABASE.google_oauth.mark_active_mismatched_client_as_error(
-        organization_id=organization_id,
-        new_client_id=config.client_id,
-        now=now,
-    )
-    if flipped:
-        LOG.info(
-            "Marked Google OAuth credentials for reconnect after client config change",
-            organization_id=organization_id,
-            count=flipped,
+    async with _locked_google_client_config_change(organization_id, config.client_id, expected_affected_count):
+        token_payload = config.model_dump_json()
+        _, flipped = await app.AGENT_FUNCTION.apply_google_client_config(
+            organization_id, config.client_id, token_payload
         )
+        await _invalidate_flipped_access_tokens(organization_id, flipped)
     return GoogleOAuthClientConfigResolution(config=config, source="organization")
 
 
-async def delete_client_config(organization_id: str) -> bool:
+async def delete_client_config(organization_id: str, *, expected_affected_count: int | None = None) -> bool:
     _require_organization_client_config_enabled()
-    invalidated = await app.DATABASE.organizations.invalidate_org_auth_tokens(
-        organization_id=organization_id,
-        token_type=OrganizationAuthTokenType.google_oauth_client_config,
-    )
     env_config = _settings_client_config()
-    now = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
-    flipped = await app.DATABASE.google_oauth.mark_active_mismatched_client_as_error(
-        organization_id=organization_id,
-        new_client_id=env_config.client_id if env_config else None,
-        now=now,
-    )
-    if flipped:
-        LOG.info(
-            "Marked Google OAuth credentials for reconnect after client config change",
-            organization_id=organization_id,
-            count=flipped,
-        )
+    client_id = env_config.client_id if env_config else None
+    async with _locked_google_client_config_change(organization_id, client_id, expected_affected_count):
+        invalidated, flipped = await app.AGENT_FUNCTION.apply_google_client_config(organization_id, client_id, None)
+        await _invalidate_flipped_access_tokens(organization_id, flipped)
     return bool(invalidated or flipped)
 
 
@@ -425,7 +583,7 @@ def scopes_for_profile(scope_profile: str | None) -> list[str]:
     return list(GOOGLE_OAUTH_SCOPE_PROFILES[scope_profile])
 
 
-def _normalized_scopes(scopes: Sequence[str]) -> set[str]:
+def _normalized_scopes(scopes: Iterable[str]) -> set[str]:
     return {_GOOGLE_SCOPE_ALIASES.get(scope, scope) for scope in scopes}
 
 
@@ -435,46 +593,31 @@ def _merge_scopes(*scope_lists: Sequence[str]) -> list[str]:
 
 def has_required_scopes(
     granted_scopes: list[str] | tuple[str, ...] | None,
-    required_scopes: list[str] | tuple[str, ...],
+    required_scopes: Sequence[str],
 ) -> bool:
     granted = set(granted_scopes or [])
-    return all(scope in granted for scope in required_scopes)
-
-
-_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+    return all(
+        rule(granted) if (rule := _REQUIRED_SCOPE_RULES.get(scope)) else scope in granted for scope in required_scopes
+    )
 
 
 def _validate_redirect_uri(redirect_uri: str, client_config: GoogleOAuthClientConfig | None = None) -> None:
-    """Validate redirect_uri against the allowlist; defense-in-depth alongside Google's check.
-
-    Beyond the host allowlist, we enforce scheme=https for non-loopback hosts so
-    an attacker who controls ``http://allowed-host.com`` can't satisfy a
-    hostname-only allowlist intended for ``https://allowed-host.com``.
-    """
-    allowlist = client_config.redirect_hosts if client_config else settings.GOOGLE_OAUTH_REDIRECT_HOSTS
-    if not allowlist:
-        # Empty allowlist + no client_id = OAuth not configured at all → silent
+    """Require an exact match against the registered redirect URIs; defense-in-depth alongside Google's check."""
+    registered = client_config.redirect_uris if client_config else settings.GOOGLE_OAUTH_REDIRECT_URIS
+    if not registered:
+        # No registered URIs + no client_id = OAuth not configured at all → silent
         # pass-through (the consent flow itself will fail later in
-        # ``_require_client_credentials``). Empty allowlist + client_id = misconfig
+        # ``_require_client_credentials``). No registered URIs + client_id = misconfig
         # we must catch up-front so we don't leak a redirect_uri to Google unchecked.
         configured_client_id = client_config.client_id if client_config else settings.GOOGLE_OAUTH_CLIENT_ID
         if configured_client_id:
             raise InvalidRedirectURIError(
-                "GOOGLE_OAUTH_REDIRECT_HOSTS must be configured when GOOGLE_OAUTH_CLIENT_ID is set"
+                "GOOGLE_OAUTH_REDIRECT_URIS must be configured when GOOGLE_OAUTH_CLIENT_ID is set"
             )
         return
-    try:
-        parsed = urlparse(redirect_uri)
-        scheme = parsed.scheme
-        # ``parsed.hostname`` is already lowercased; lowercase the allowlist too so an
-        # operator who configures ``MyApp.Example.Com`` doesn't reject every redirect.
-        host = parsed.hostname or ""
-    except Exception as exc:
-        raise InvalidRedirectURIError(f"Invalid redirect_uri: {exc}")
-    if host not in {h.strip().lower() for h in allowlist if h and h.strip()}:
-        raise InvalidRedirectURIError(f"redirect_uri host not allowed: {host}")
-    if scheme != "https" and host not in _LOOPBACK_HOSTS:
-        raise InvalidRedirectURIError(f"redirect_uri must use https for non-loopback host: {host}")
+    rejection = oauth_redirect_uri.redirect_uri_rejection(redirect_uri, registered)
+    if rejection:
+        raise InvalidRedirectURIError(rejection)
 
 
 def _validate_app_origin(app_origin: str, client_config: GoogleOAuthClientConfig | None = None) -> None:
@@ -495,16 +638,20 @@ def _validate_app_origin(app_origin: str, client_config: GoogleOAuthClientConfig
     if not allowlist:
         raise InvalidAppOriginError("GOOGLE_OAUTH_APP_ORIGINS is not configured; app_origin is not accepted")
 
+    if any(char in "\\@?#" or char.isspace() or unicodedata.category(char) == "Cc" for char in app_origin):
+        raise InvalidAppOriginError("app_origin must be a plain origin")
+
     try:
         parsed = urlparse(app_origin)
         scheme = parsed.scheme
         netloc = parsed.netloc
         host = parsed.hostname or ""
+        _ = parsed.port
     except Exception as exc:
         raise InvalidAppOriginError(f"Invalid app_origin URL: {exc}")
 
-    if not scheme or not netloc:
-        raise InvalidAppOriginError(f"app_origin must include scheme and hostname: {app_origin!r}")
+    if not scheme or not netloc or not host or parsed.path or parsed.params or netloc.endswith(":"):
+        raise InvalidAppOriginError(f"app_origin must be a plain origin: {app_origin!r}")
 
     canonical = f"{scheme}://{netloc}"
 
@@ -539,7 +686,7 @@ def build_authorize_url(
 ) -> tuple[str, str]:
     """Assemble the Google OAuth 2.0 consent URL the browser should navigate to.
 
-    Self-validates ``redirect_uri`` against the host allowlist (defense-in-depth)
+    Self-validates ``redirect_uri`` against the exact registered redirect URIs (defense-in-depth)
     so direct callers cannot bypass the check. ``start_authorization`` also
     validates up-front to avoid leaking a pending DB row on rejection.
 
@@ -585,17 +732,20 @@ def build_authorize_url(
 class GoogleAuthorizationStart:
     authorize_url: str
     state: str
+    # The row this consent creates or reconnects; the callback promotes this same id.
+    credential_id: str
 
 
 async def start_authorization(
     organization_id: str,
     redirect_uri: str,
     credential_name: str = "Default",
-    scopes_requested: str | list[str] | tuple[str, ...] | None = None,
     scope_profile: str | None = None,
     app_origin: str | None = None,
     credential_id: str | None = None,
     initiator_id: str | None = None,
+    set_account: bool = False,
+    reconnect_state: bool = False,
 ) -> GoogleAuthorizationStart:
     """Start the consent flow, build the authorize URL, and persist the PKCE verifier.
 
@@ -608,11 +758,18 @@ async def start_authorization(
     resolved_config = await resolve_client_config(organization_id)
     if resolved_config.config is None:
         raise ValueError("Google OAuth client credentials are not configured")
+    if resolved_config.requires_resave:
+        LOG.warning("Organization Google OAuth client config needs re-saving", organization_id=organization_id)
+        raise InvalidRedirectURIError(ORGANIZATION_CLIENT_CONFIG_RESAVE_MESSAGE)
     _validate_redirect_uri(redirect_uri, resolved_config.config)
     if app_origin is not None:
         _validate_app_origin(app_origin, resolved_config.config)
+    access = await app.AGENT_FUNCTION.google_credential_access(organization_id, "manage")
 
+    is_plain_reconnect = credential_id is not None and scope_profile is None
     state = oauth_consent.generate_consent_state()
+    if reconnect_state:
+        state = f"{oauth_consent.RECONNECT_STATE_PREFIX}{state}"
     nonce = oauth_consent.consent_nonce(state, initiator_id)
     # Pre-generate the PKCE verifier so the pending row lands with the verifier
     # populated in a single DB write — a crash mid-flow can no longer leave a
@@ -622,56 +779,79 @@ async def start_authorization(
     consent_expires_at = now + datetime.timedelta(seconds=CONSENT_TTL_SECONDS)
 
     if credential_id is not None:
-        # Re-request the scopes originally granted to this connection unless the caller overrides,
-        # so the reconnected credential stays usable by the same workflow blocks.
-        if scope_profile is not None:
-            requested_scopes_override = scopes_for_profile(scope_profile)
-        elif scopes_requested is not None:
-            requested_scopes_override = _coerce_scopes(scopes_requested)
-        else:
-            requested_scopes_override = None
+        reauth_credential_id = credential_id
+        consent_client_id = resolved_config.config.client_id
+        # Re-request the scopes already granted (plus any profile) so the same workflow blocks keep working.
+        requested_scopes_override = scopes_for_profile(scope_profile) if scope_profile is not None else None
         is_send_upgrade = scope_profile in _SEND_UPGRADE_SCOPE_PROFILES
-        is_plain_reconnect = requested_scopes_override is None
+        is_organize_upgrade = scope_profile == GOOGLE_OAUTH_SCOPE_PROFILE_GMAIL_ORGANIZE
 
         def adjust_scopes(row: GoogleOAuthCredentialBase, scopes: list[str]) -> list[str]:
-            if is_send_upgrade:
-                if not (row.google_subject or row.email_address):
+            if is_organize_upgrade and not row.google_subject:
+                raise GmailSendUpgradeUnavailableError(
+                    "This connection has no verified Google account identity. Create a new Gmail connection instead."
+                )
+            # Without a recorded account the callback cannot prove the same account signed in again, so the user
+            # must explicitly choose which account the connection uses (set_account); the callback records it.
+            if not (row.google_subject or row.email_address or set_account):
+                if is_send_upgrade:
                     raise GmailSendUpgradeUnavailableError(
                         "This connection has no recorded Google account, so sending cannot be added to it. "
                         "Create a new Gmail connection for sending."
                     )
-                return _merge_scopes(row.scopes_granted, scopes)
-            if GOOGLE_GMAIL_SEND_SCOPE in row.scopes_granted:
-                return _merge_scopes(scopes, GOOGLE_GMAIL_SEND_SCOPES)
+                raise GmailSendUpgradeUnavailableError(
+                    "This connection has no recorded Google account, so it cannot be reconnected in place. "
+                    "Create a new connection instead."
+                )
             if is_plain_reconnect:
-                # A cancelled send upgrade leaves its scopes in scopes_requested; a reconnect must not ask for them.
-                ungranted = _normalized_scopes(GOOGLE_GMAIL_SEND_SCOPES) - _normalized_scopes(row.scopes_granted)
-                kept = [scope for scope in scopes if not _normalized_scopes([scope]) & ungranted]
-                return kept or list(row.scopes_granted)
-            return scopes
+                merged = list(row.scopes_granted) or scopes
+                if GOOGLE_DRIVE_FILE_SCOPE not in row.scopes_granted and has_required_scopes(
+                    row.scopes_granted, GOOGLE_DRIVE_SCOPES
+                ):
+                    merged = _merge_scopes(merged, (GOOGLE_DRIVE_FILE_SCOPE,))
+            else:
+                merged = (
+                    _merge_scopes(row.scopes_granted, scopes)
+                    if is_send_upgrade
+                    else _merge_scopes(scopes, row.scopes_granted)
+                )
+            if GOOGLE_GMAIL_SEND_SCOPE in row.scopes_granted:
+                merged = _merge_scopes(merged, GOOGLE_GMAIL_SEND_SCOPES)
+            normalized_email_scope = _normalized_scopes(["email"])
+            merged = [scope for scope in merged if _normalized_scopes([scope]) != normalized_email_scope]
+            merged = _merge_scopes(merged, ("openid", "email"))
+            return merged
 
-        reauth = await app.DATABASE.google_oauth.begin_reauthorization(
-            credential_id=credential_id,
-            organization_id=organization_id,
-            consent_nonce=nonce,
-            consent_redirect_uri=redirect_uri,
-            consent_expires_at=consent_expires_at,
-            consent_code_verifier=code_verifier,
-            now=now,
-            consent_app_origin=app_origin,
-            client_id=resolved_config.config.client_id,
-            requested_scopes=requested_scopes_override,
-            fallback_scopes=list(GOOGLE_SHEETS_SCOPES),
-            adjust_scopes=adjust_scopes,
-        )
+        async def begin_reauthorization(
+            authorization: GoogleCredentialAccess | None,
+        ) -> GoogleOAuthCredentialBase | None:
+            return await app.DATABASE.google_oauth.begin_reauthorization(
+                credential_id=reauth_credential_id,
+                organization_id=organization_id,
+                consent_nonce=nonce,
+                consent_redirect_uri=redirect_uri,
+                consent_expires_at=consent_expires_at,
+                consent_code_verifier=code_verifier,
+                now=now,
+                consent_app_origin=app_origin,
+                client_id=consent_client_id,
+                requested_scopes=requested_scopes_override,
+                fallback_scopes=list(GOOGLE_SHEETS_SCOPES),
+                adjust_scopes=adjust_scopes,
+                access=authorization,
+            )
+
+        async with google_access_token_cache_lock(organization_id, credential_id):
+            reauth = await begin_reauthorization(access)
+            if reauth is None and access is not None:
+                claim_access = await app.AGENT_FUNCTION.google_credential_access(organization_id, "claim")
+                reauth = await begin_reauthorization(claim_access)
         if reauth is None:
             raise CredentialNotReauthorizableError("Google OAuth credential not found or not in a reconnectable state")
         requested_scopes = _coerce_scopes(reauth.scopes_requested or reauth.scopes_granted)
     else:
         credential_id = generate_google_oauth_credential_id()
-        requested_scopes = (
-            scopes_for_profile(scope_profile) if scopes_requested is None else _coerce_scopes(scopes_requested)
-        )
+        requested_scopes = _merge_scopes(scopes_for_profile(scope_profile), ("openid", "email"))
         await app.DATABASE.google_oauth.insert_pending_credential(
             credential_id=credential_id,
             organization_id=organization_id,
@@ -683,6 +863,7 @@ async def start_authorization(
             consent_app_origin=app_origin,
             consent_code_verifier=code_verifier,
             client_id=resolved_config.config.client_id,
+            access=access,
         )
 
     authorize_url, _ = build_authorize_url(
@@ -693,7 +874,7 @@ async def start_authorization(
         client_config=resolved_config.config,
     )
 
-    return GoogleAuthorizationStart(authorize_url=authorize_url, state=state)
+    return GoogleAuthorizationStart(authorize_url=authorize_url, state=state, credential_id=credential_id)
 
 
 async def promote_pending_credential(
@@ -703,32 +884,47 @@ async def promote_pending_credential(
     refresh_token: str,
     scopes_granted: str | list[str] | tuple[str, ...] | None,
     identity: GoogleIdentity | None = None,
+    *,
+    credential_id: str,
+    is_claim: bool = False,
+    consent_client_id: str | None = None,
 ) -> GoogleOAuthCredentialBase:
     """Encrypt the refresh token and promote the matching pending row to active."""
     nonce = oauth_consent.consent_nonce(state, initiator_id)
     _require_encryption()
-    encrypted_token = await encryptor.encrypt(refresh_token, EncryptMethod.AES)
-    now = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
-    credential = await app.DATABASE.google_oauth.promote_pending_to_active(
-        organization_id=organization_id,
-        nonce=nonce,
-        encrypted_refresh_token=encrypted_token,
-        encrypted_method=EncryptMethod.AES,
-        scopes_granted=_coerce_scopes(scopes_granted),
-        now=now,
-        google_subject=identity.subject if identity else None,
-        email_address=identity.email if identity else None,
-    )
-    # On a re-auth the credential id is reused, so serialize invalidation with token refreshes before
-    # dropping the cached token. The next call then mints from the freshly stored refresh token.
-    try:
-        await invalidate_google_access_token_cache(organization_id, credential.id)
-    except Exception:
-        LOG.warning(
-            "Failed to invalidate access-token cache after promotion",
-            credential_id=credential.id,
-            exc_info=True,
+    encrypted_token = await encryptor.encrypt(refresh_token, DEFAULT_ENCRYPT_METHOD)
+    async with (
+        google_client_config_lock(organization_id),
+        google_access_token_cache_lock(organization_id, credential_id),
+    ):
+        if consent_client_id is not None:
+            resolved = await resolve_client_config(organization_id)
+            if resolved.config is None or resolved.config.client_id != consent_client_id:
+                raise InvalidConsentNonceError("Google OAuth client configuration changed; restart consent")
+        now = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
+        credential = await app.DATABASE.google_oauth.promote_pending_to_active(
+            organization_id=organization_id,
+            credential_id=credential_id,
+            nonce=nonce,
+            encrypted_refresh_token=encrypted_token,
+            encrypted_method=DEFAULT_ENCRYPT_METHOD,
+            scopes_granted=_coerce_scopes(scopes_granted),
+            now=now,
+            initiating_user_id=None if initiator_id == synthetic_user_id(organization_id) else initiator_id,
+            google_subject=identity.subject if identity else None,
+            email_address=identity.email if identity else None,
+            access=await app.AGENT_FUNCTION.google_credential_access(
+                organization_id, "claim" if is_claim else "manage"
+            ),
         )
+        if credential.id != credential_id:
+            raise InvalidConsentNonceError("Unknown or already consumed OAuth consent nonce")
+        try:
+            await _invalidate_google_access_token_cache_locked(organization_id, credential.id)
+        except Exception:
+            LOG.warning(
+                "Failed to invalidate access-token cache after promotion", credential_id=credential.id, exc_info=True
+            )
     return credential
 
 
@@ -736,6 +932,8 @@ async def mark_credential_expired(
     organization_id: str,
     credential_id: str,
     expected_version: datetime.datetime | None = None,
+    *,
+    authorization_context: GoogleCredentialAuthorizationContext | None = None,
 ) -> None:
     """Flip an active credential to the "needs reconnect" (``error``) state after its refresh token
     is rejected upstream, and invalidate any cached access token. Best-effort: never raises, so the
@@ -743,12 +941,18 @@ async def mark_credential_expired(
     """
     now = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
     try:
-        flipped = await app.DATABASE.google_oauth.mark_needs_reconnect(
-            organization_id=organization_id,
-            credential_id=credential_id,
-            now=now,
-            expected_version=expected_version,
-        )
+        async with google_access_token_cache_lock(organization_id, credential_id):
+            flipped = await app.DATABASE.google_oauth.mark_needs_reconnect(
+                organization_id=organization_id,
+                credential_id=credential_id,
+                now=now,
+                expected_version=expected_version,
+                access=await app.AGENT_FUNCTION.google_credential_access(
+                    organization_id, "use", credential_id=credential_id, authorization_context=authorization_context
+                ),
+            )
+            if flipped is not None:
+                await _invalidate_google_access_token_cache_locked(organization_id, credential_id)
     except Exception:
         LOG.warning(
             "Failed to mark Google OAuth credential as needing reconnect",
@@ -763,14 +967,6 @@ async def mark_credential_expired(
         credential_id=credential_id,
         organization_id=organization_id,
     )
-    try:
-        await invalidate_google_access_token_cache(organization_id, credential_id)
-    except Exception:
-        LOG.warning(
-            "Failed to invalidate access-token cache after marking credential expired",
-            credential_id=credential_id,
-            exc_info=True,
-        )
 
 
 async def load_pending_consent_context(
@@ -779,10 +975,19 @@ async def load_pending_consent_context(
     initiator_id: str | None,
 ) -> PendingConsentContext | None:
     """Fetch the redirect_uri + PKCE verifier the callback needs to replay to Google."""
-    return await app.DATABASE.google_oauth.load_pending_by_nonce(
+    access = await app.AGENT_FUNCTION.google_credential_access(organization_id, "manage")
+    pending = await app.DATABASE.google_oauth.load_pending_by_nonce(
         organization_id=organization_id,
         nonce=oauth_consent.consent_nonce(state, initiator_id),
+        access=access,
     )
+    if pending is None and access is not None:
+        pending = await app.DATABASE.google_oauth.load_pending_by_nonce(
+            organization_id=organization_id,
+            nonce=oauth_consent.consent_nonce(state, initiator_id),
+            access=await app.AGENT_FUNCTION.google_credential_access(organization_id, "claim"),
+        )
+    return pending
 
 
 async def exchange_code_for_tokens(
@@ -851,18 +1056,53 @@ async def verify_google_identity(id_token: str | None, client_id: str) -> Google
     return GoogleIdentity(subject=subject, email=normalize_email_address(email))
 
 
+def _required_consent_scopes(context: PendingConsentContext, scopes_granted: Sequence[str]) -> set[str]:
+    prior_scopes = _normalized_scopes(context.scopes_granted)
+    required_scopes = _normalized_scopes(context.scopes_requested) | prior_scopes
+    granted_scopes = _normalized_scopes(scopes_granted)
+    if not required_scopes.isdisjoint({GOOGLE_GMAIL_MODIFY_SCOPE}) and grants_gmail_organize(granted_scopes):
+        required_scopes.remove(GOOGLE_GMAIL_MODIFY_SCOPE)
+    if (
+        GOOGLE_DRIVE_FILE_SCOPE in required_scopes  # nosemgrep: incomplete-url-substring-sanitization
+        and GOOGLE_DRIVE_FILE_SCOPE not in prior_scopes
+        and _normalized_scopes(GOOGLE_DRIVE_SCOPES) <= granted_scopes
+    ):
+        required_scopes.remove(GOOGLE_DRIVE_FILE_SCOPE)
+    return required_scopes
+
+
 async def verify_gmail_send_consent(
     context: PendingConsentContext,
     scopes_granted: Sequence[str],
     id_token: str | None,
     client_id: str,
-) -> GoogleIdentity:
-    """Check a consent that asked for gmail.send before anything is written to the connection."""
-    identity = await verify_google_identity(id_token, client_id)
+    *,
+    gmail_send: bool = True,
+) -> GoogleIdentity | None:
+    """Check reconnect consent before anything is written to the connection."""
+    if gmail_send:
+        identity = await verify_google_identity(id_token, client_id)
+        if identity is None:
+            raise GmailSendConsentRejectedError(GmailSendConsentRejection.IDENTITY_UNVERIFIED)
+    else:
+        identity = None
+    missing_scopes = frozenset(_required_consent_scopes(context, scopes_granted) - _normalized_scopes(scopes_granted))
+    if missing_scopes:
+        raise GmailSendConsentRejectedError(
+            GmailSendConsentRejection.SCOPES_NOT_GRANTED,
+            gmail_send=gmail_send,
+            missing_scopes=missing_scopes,
+        )
+    identity_required = gmail_send or bool(context.google_subject or context.email_address)
+    if not identity_required:
+        return None
     if identity is None:
-        raise GmailSendConsentRejectedError(GmailSendConsentRejection.IDENTITY_UNVERIFIED)
-    if not _normalized_scopes(context.scopes_requested) <= _normalized_scopes(scopes_granted):
-        raise GmailSendConsentRejectedError(GmailSendConsentRejection.SCOPES_NOT_GRANTED)
+        identity = await verify_google_identity(id_token, client_id)
+        if identity is None:
+            raise GmailSendConsentRejectedError(
+                GmailSendConsentRejection.IDENTITY_UNVERIFIED,
+                gmail_send=gmail_send,
+            )
     if context.google_subject:
         same_account = identity.subject == context.google_subject
     elif context.email_address:
@@ -870,7 +1110,7 @@ async def verify_gmail_send_consent(
     else:
         same_account = True
     if not same_account:
-        raise GmailSendConsentRejectedError(GmailSendConsentRejection.ACCOUNT_MISMATCH)
+        raise GmailSendConsentRejectedError(GmailSendConsentRejection.ACCOUNT_MISMATCH, gmail_send=gmail_send)
     return identity
 
 
@@ -879,7 +1119,11 @@ async def resolve_gmail_send_authorization(organization_id: str, credential_id: 
     credential_id = (credential_id or "").strip()
     if not credential_id:
         return GmailSendAuthorization(GmailSendAuthorizationStatus.CONFIGURATION)
-    row = await app.DATABASE.google_oauth.get_credential(organization_id, credential_id)
+    row = await app.DATABASE.google_oauth.get_credential(
+        organization_id,
+        credential_id,
+        access=await app.AGENT_FUNCTION.google_credential_access(organization_id, "use", credential_id=credential_id),
+    )
     if row is None:
         return GmailSendAuthorization(GmailSendAuthorizationStatus.CONFIGURATION)
     if row.state == STATE_ERROR:
@@ -890,21 +1134,40 @@ async def resolve_gmail_send_authorization(organization_id: str, credential_id: 
         return GmailSendAuthorization(GmailSendAuthorizationStatus.MISSING_SCOPE)
     if not row.google_subject or not row.email_address:
         return GmailSendAuthorization(GmailSendAuthorizationStatus.RECONNECT)
-    try:
+
+    async def refresh_for_send() -> GoogleRefreshResult:
+        current = await app.DATABASE.google_oauth.get_credential(
+            organization_id,
+            credential_id,
+            access=await app.AGENT_FUNCTION.google_credential_access(
+                organization_id, "use", credential_id=credential_id
+            ),
+        )
+        if (
+            current is None
+            or current.google_subject != row.google_subject
+            or current.email_address != row.email_address
+        ):
+            raise GoogleCredentialChangedError("Google credential changed during token refresh")
         credential_secrets = await load_credential_secrets(organization_id, credential_id)
-        # The token must belong to the row whose identity and scopes were just checked.
         if credential_secrets.credential_version != row.modified_at:
-            return GmailSendAuthorization(GmailSendAuthorizationStatus.RECONNECT)
-        # One token refresh per send; reuse the access-token cache if send volume makes this slow.
-        refreshed = await refresh_and_rotate(
+            raise GoogleCredentialChangedError("Google credential changed during token refresh")
+        return await refresh_and_rotate(
             organization_id=organization_id,
             credential_id=credential_id,
             credential_secrets=credential_secrets,
+        )
+
+    try:
+        refreshed = await app.AGENT_FUNCTION.refresh_google_credential(
+            organization_id, credential_id, refresh_for_send, required_scopes=(GOOGLE_GMAIL_SEND_SCOPE,)
         )
     except ExpiredRefreshTokenError:
         await mark_credential_expired(organization_id, credential_id, expected_version=row.modified_at)
         return GmailSendAuthorization(GmailSendAuthorizationStatus.RECONNECT)
     except ClientConfigMismatchError:
+        return GmailSendAuthorization(GmailSendAuthorizationStatus.RECONNECT)
+    except GoogleCredentialChangedError:
         return GmailSendAuthorization(GmailSendAuthorizationStatus.RECONNECT)
     except Exception as exc:
         LOG.warning(
@@ -944,6 +1207,8 @@ async def refresh_access_token(
     except RefreshError as exc:
         if _is_invalid_grant(exc):
             raise ExpiredRefreshTokenError(f"Google rejected the refresh token: {exc}") from exc
+        if _is_invalid_scope(exc):
+            raise InvalidScopeError(f"Google rejected the requested scopes: {exc}") from exc
         raise MissingAccessTokenError(f"Google token refresh failed: {exc}") from exc
     except GoogleAuthError as exc:
         raise MissingAccessTokenError(f"Google token refresh failed: {exc}") from exc
@@ -956,11 +1221,16 @@ async def refresh_access_token(
 async def load_credential_secrets(
     organization_id: str,
     credential_id: str,
+    *,
+    authorization_context: GoogleCredentialAuthorizationContext | None = None,
 ) -> GoogleCredentialSecrets:
     """Fetch + decrypt an active credential's refresh token."""
     payload = await app.DATABASE.google_oauth.load_active_ciphertext(
         organization_id=organization_id,
         credential_id=credential_id,
+        access=await app.AGENT_FUNCTION.google_credential_access(
+            organization_id, "use", credential_id=credential_id, authorization_context=authorization_context
+        ),
     )
     if payload is None:
         raise ValueError(f"No active Google OAuth credential found: {credential_id}")
@@ -1005,6 +1275,7 @@ async def access_token_from_secrets(
 async def credentials_from_secrets(
     credential_secrets: GoogleCredentialSecrets,
     organization_id: str | None = None,
+    requested_scopes: Sequence[str] | None = None,
 ) -> Credentials:
     """Build a refreshed ``Credentials`` from already-decrypted secrets. Network-only; no DB."""
     resolved_config = await resolve_client_config(organization_id, strict=False)
@@ -1021,13 +1292,15 @@ async def credentials_from_secrets(
         token_uri=GOOGLE_TOKEN_ENDPOINT,
         client_id=client_id,
         client_secret=client_secret,
-        scopes=credential_secrets.scopes,
+        scopes=list(requested_scopes) if requested_scopes is not None else credential_secrets.scopes,
     )
     try:
         await asyncio.to_thread(creds.refresh, GoogleAuthRequest())
     except RefreshError as exc:
         if _is_invalid_grant(exc):
             raise ExpiredRefreshTokenError(f"Google rejected the refresh token: {exc}") from exc
+        if _is_invalid_scope(exc):
+            raise InvalidScopeError(f"Google rejected the requested scopes: {exc}") from exc
         raise MissingAccessTokenError(f"Google token refresh failed: {exc}") from exc
     except GoogleAuthError as exc:
         raise MissingAccessTokenError(f"Google token refresh failed: {exc}") from exc
@@ -1036,13 +1309,35 @@ async def credentials_from_secrets(
     return creds
 
 
+async def _ciphertext_if_token_unchanged(organization_id: str, credential_id: str, refresh_token: str) -> str | None:
+    payload = await app.DATABASE.google_oauth.load_active_ciphertext(
+        organization_id=organization_id,
+        credential_id=credential_id,
+        access=await app.AGENT_FUNCTION.google_credential_access(organization_id, "use", credential_id=credential_id),
+    )
+    if payload is None:
+        return None
+    stored_refresh_token = await encryptor.decrypt(payload.encrypted_refresh_token, payload.encrypted_method)
+    if not hmac.compare_digest(stored_refresh_token, refresh_token):
+        return None
+    return payload.encrypted_refresh_token
+
+
 async def refresh_and_rotate(
     *,
     organization_id: str,
     credential_id: str,
     credential_secrets: GoogleCredentialSecrets,
+    requested_scopes: Sequence[str] | None = None,
 ) -> GoogleRefreshResult:
-    creds = await credentials_from_secrets(credential_secrets, organization_id)
+    if requested_scopes is None:
+        creds = await credentials_from_secrets(credential_secrets, organization_id)
+    else:
+        creds = await credentials_from_secrets(
+            credential_secrets,
+            organization_id,
+            requested_scopes=requested_scopes,
+        )
     access_token = creds.token
     if not isinstance(access_token, str) or not access_token:
         raise MissingAccessTokenError("Google token response did not include access_token")
@@ -1057,16 +1352,30 @@ async def refresh_and_rotate(
         try:
             if credential_secrets.encrypted_refresh_token is None:
                 raise ValueError("Google OAuth credential is missing its encrypted refresh token")
-            encrypted_refresh_token = await encryptor.encrypt(new_refresh_token, EncryptMethod.AES)
+            encrypted_refresh_token = await encryptor.encrypt(new_refresh_token, DEFAULT_ENCRYPT_METHOD)
             now = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
-            updated = await app.DATABASE.google_oauth.update_active_refresh_token(
-                organization_id=organization_id,
-                credential_id=credential_id,
-                encrypted_refresh_token=encrypted_refresh_token,
-                encrypted_method=EncryptMethod.AES,
-                now=now,
-                expected_encrypted_refresh_token=credential_secrets.encrypted_refresh_token,
-            )
+
+            async def replace_refresh_token(expected_encrypted_refresh_token: str) -> bool:
+                return await app.DATABASE.google_oauth.update_active_refresh_token(
+                    organization_id=organization_id,
+                    credential_id=credential_id,
+                    encrypted_refresh_token=encrypted_refresh_token,
+                    encrypted_method=DEFAULT_ENCRYPT_METHOD,
+                    now=now,
+                    expected_encrypted_refresh_token=expected_encrypted_refresh_token,
+                    access=await app.AGENT_FUNCTION.google_credential_access(
+                        organization_id, "use", credential_id=credential_id
+                    ),
+                )
+
+            updated = await replace_refresh_token(credential_secrets.encrypted_refresh_token)
+            if not updated:
+                # A re-encryption (e.g. the AES-GCM backfill) changes the ciphertext but not the token; retry once
+                # against the new ciphertext so the rotated token is not lost.
+                current_ciphertext = await _ciphertext_if_token_unchanged(
+                    organization_id, credential_id, credential_secrets.refresh_token
+                )
+                updated = current_ciphertext is not None and await replace_refresh_token(current_ciphertext)
             if not updated:
                 raise ValueError("Google OAuth credential changed during refresh-token rotation")
             credential_version = now
@@ -1079,16 +1388,36 @@ async def refresh_and_rotate(
             raise RotatedRefreshTokenPersistenceError(
                 "Failed to persist rotated Google refresh token; reconnect the Google account"
             ) from exc
-    return GoogleRefreshResult(access_token=access_token, credential_version=credential_version)
+    granted_scopes = None
+    expires_at = None
+    if requested_scopes is not None:
+        granted_scopes = tuple(creds.granted_scopes) if creds.granted_scopes is not None else None
+        expires_at = creds.expiry
+    return GoogleRefreshResult(
+        access_token=access_token,
+        credential_version=credential_version,
+        granted_scopes=granted_scopes,
+        expires_at=expires_at,
+    )
 
 
-async def get_credentials_for_org(organization_id: str) -> list[GoogleOAuthCredentialBase]:
+async def get_credentials_for_org(
+    organization_id: str, *, authorization_context: GoogleCredentialAuthorizationContext | None = None
+) -> list[GoogleOAuthCredentialBase]:
     """List all active Google OAuth credentials for an organization (metadata only)."""
-    return await app.DATABASE.google_oauth.list_active_for_org(organization_id=organization_id)
+    return await app.DATABASE.google_oauth.list_active_for_org(
+        organization_id=organization_id,
+        access=await app.AGENT_FUNCTION.google_credential_access(
+            organization_id, "list", authorization_context=authorization_context
+        ),
+    )
 
 
 async def get_visible_credentials_for_org(organization_id: str) -> list[GoogleOAuthCredentialBase]:
-    return await app.DATABASE.google_oauth.list_visible_for_org(organization_id=organization_id)
+    return await app.DATABASE.google_oauth.list_visible_for_org(
+        organization_id=organization_id,
+        access=await app.AGENT_FUNCTION.google_credential_access(organization_id, "list"),
+    )
 
 
 def _matches_reference(credential: GoogleOAuthCredentialBase, normalized_reference: str) -> bool:
@@ -1157,26 +1486,44 @@ async def resolve_credential_reference(organization_id: str, reference: str) -> 
     return resolution.credential.id if resolution.credential is not None else reference
 
 
-async def describe_credential_failure(organization_id: str, reference: str) -> str:
+async def describe_credential_failure(
+    organization_id: str,
+    reference: str,
+    *,
+    visible_reason: str = "Reconnect the Google account: no valid access token.",
+) -> str:
     """Explain why ``reference`` produced no access token, in terms the workflow author can act on."""
-    reconnect = "Reconnect the Google account: no valid access token"
     try:
         credentials = await get_visible_credentials_for_org(organization_id)
     except Exception:
         LOG.warning("Failed to list Google connections while describing a credential failure", exc_info=True)
-        return reconnect
-
+        return visible_reason
     reference = reference.strip()
     if any(credential.id == reference for credential in credentials):
-        return reconnect
+        return visible_reason
 
     matches = resolve_connection_reference(credentials, reference).matches
     if len(matches) == 1:
-        return reconnect
+        return visible_reason
     if len(matches) > 1:
         return (
             f"credential_id '{reference}' matches {len(matches)} connected Google accounts. "
             "Rename them on the Integrations page, or pick the account in the block editor."
+        )
+    hidden: list[GoogleOAuthCredentialBase] = []
+    try:
+        access = await app.AGENT_FUNCTION.google_credential_access(organization_id, "list")
+        if access is not None:
+            hidden = await app.DATABASE.google_oauth.list_hidden_for_org(organization_id, access=access)
+    except Exception:
+        LOG.warning("Failed to list hidden Google connections while describing a credential failure", exc_info=True)
+    if hidden and (not credentials or resolve_connection_reference(hidden, reference).matches):
+        return (
+            f"credential_id '{reference}' can't be used by this run: this Google account is personal, so only runs "
+            "started by the person who connected it, on a version of the workflow they saved, can use it. If you "
+            "connected it, open and save the workflow, then run it again. Runs started with an API key, or by a "
+            "schedule made with one, need an account shared with the organization: an admin connects it on the "
+            "Integrations page and chooses Share with organization."
         )
     if not credentials:
         return (
@@ -1199,13 +1546,17 @@ async def update_email_address(
     only_if_null: bool,
     expected_version: datetime.datetime | None = None,
 ) -> bool:
-    return await app.DATABASE.google_oauth.update_email_address(
-        organization_id=organization_id,
-        credential_id=credential_id,
-        email_address=email_address,
-        only_if_null=only_if_null,
-        expected_version=expected_version,
-    )
+    async with google_access_token_cache_lock(organization_id, credential_id):
+        return await app.DATABASE.google_oauth.update_email_address(
+            organization_id=organization_id,
+            credential_id=credential_id,
+            email_address=email_address,
+            only_if_null=only_if_null,
+            expected_version=expected_version,
+            access=await app.AGENT_FUNCTION.google_credential_access(
+                organization_id, "use", credential_id=credential_id
+            ),
+        )
 
 
 # google-auth 2.x has no first-class async revoke helper; keep the 10-line httpx POST.
@@ -1241,52 +1592,55 @@ async def rename_credential(
         credential_id=credential_id,
         credential_name=credential_name,
         now=now,
+        access=await app.AGENT_FUNCTION.google_credential_access(organization_id, "manage"),
     )
 
 
 async def revoke_credential(organization_id: str, credential_id: str) -> bool:
     """Revoke upstream at Google, mark local row revoked, invalidate access-token cache."""
-    payload = await app.DATABASE.google_oauth.load_ciphertext_for_revoke(
-        organization_id=organization_id,
-        credential_id=credential_id,
-    )
-    if not payload.exists:
-        return False
-
-    refresh_token: str | None = None
-    if payload.encrypted_refresh_token and payload.encrypted_method:
-        try:
-            refresh_token = await encryptor.decrypt(payload.encrypted_refresh_token, payload.encrypted_method)
-        except Exception as exc:
-            LOG.warning(
-                "Failed to decrypt refresh token for upstream revocation",
-                credential_id=credential_id,
-                error=str(exc),
-            )
-    if refresh_token:
-        await _revoke_refresh_token_at_google(refresh_token)
-
-    now = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
-    revoked_id = await app.DATABASE.google_oauth.mark_revoked_and_scrub(
-        organization_id=organization_id,
-        credential_id=credential_id,
-        now=now,
-    )
-
-    if revoked_id is not None:
-        try:
-            # 30s tombstone outlives any in-flight token refresh that beat the revoke commit.
-            await invalidate_google_access_token_cache(organization_id, credential_id)
-        except Exception:
-            LOG.warning(
-                "Failed to invalidate access-token cache on revoke",
-                credential_id=credential_id,
-                exc_info=True,
-            )
-        LOG.info(
-            "Revoked Google OAuth credential",
-            credential_id=credential_id,
+    async with google_access_token_cache_lock(organization_id, credential_id):
+        payload = await app.DATABASE.google_oauth.load_ciphertext_for_revoke(
             organization_id=organization_id,
+            credential_id=credential_id,
+            access=await app.AGENT_FUNCTION.google_credential_access(organization_id, "manage"),
         )
-        return True
-    return False
+        if not payload.exists:
+            return False
+
+        refresh_token: str | None = None
+        if payload.encrypted_refresh_token and payload.encrypted_method:
+            try:
+                refresh_token = await encryptor.decrypt(payload.encrypted_refresh_token, payload.encrypted_method)
+            except Exception as exc:
+                LOG.warning(
+                    "Failed to decrypt refresh token for upstream revocation",
+                    credential_id=credential_id,
+                    error=str(exc),
+                )
+        if refresh_token:
+            await _revoke_refresh_token_at_google(refresh_token)
+
+        now = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
+        revoked_id = await app.DATABASE.google_oauth.mark_revoked_and_scrub(
+            organization_id=organization_id,
+            credential_id=credential_id,
+            now=now,
+            access=await app.AGENT_FUNCTION.google_credential_access(organization_id, "manage"),
+        )
+
+        if revoked_id is not None:
+            try:
+                await _invalidate_google_access_token_cache_locked(organization_id, credential_id)
+            except Exception:
+                LOG.warning(
+                    "Failed to invalidate access-token cache on revoke",
+                    credential_id=credential_id,
+                    exc_info=True,
+                )
+            LOG.info(
+                "Revoked Google OAuth credential",
+                credential_id=credential_id,
+                organization_id=organization_id,
+            )
+            return True
+        return False

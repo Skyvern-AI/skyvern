@@ -1,29 +1,49 @@
-export type StudioPaneId = "copilot" | "editor" | "browser" | "overview";
+export type StudioPaneId =
+  | "ember"
+  | "editor"
+  | "browser"
+  | "overview"
+  | "triggers";
 
 export const SYSTEM_RUN_FOCUS_PARAM = "wrs";
+export const EMBER_RUN_FOCUS = "ember";
+// Both values mark an Ember-owned focus, whichever one a link was written with.
+const EMBER_RUN_FOCUS_MARKERS = new Set(["copilot", "ember"]);
+
+// While Ember acts in a page between runs, SYSTEM_RUN_FOCUS_PARAM holds that
+// browser's session id in place of EMBER_RUN_FOCUS.
+export function emberBrowserFocusSessionId(
+  params: URLSearchParams,
+): string | null {
+  const value = params.get(SYSTEM_RUN_FOCUS_PARAM);
+  return value && !EMBER_RUN_FOCUS_MARKERS.has(value) ? value : null;
+}
 
 export const STUDIO_PANE_IDS: readonly StudioPaneId[] = [
-  "copilot",
+  "ember",
   "editor",
   "browser",
   "overview",
+  "triggers",
 ];
 
 export const STUDIO_PANES_PARAM = "panes";
+export const STUDIO_CHAT_PARAM = "chat";
 
 // Accepted forever on parse so pre-rename ?panes= links keep working; the
-// canonical id ("overview") is what serializes back out.
+// canonical id is what serializes back out.
 const STUDIO_PANE_ID_ALIASES: Record<string, StudioPaneId> = {
   run: "overview",
   timeline: "overview",
+  copilot: "ember",
 };
 
 export const CREATE_STUDIO_PANES: readonly StudioPaneId[] = [
-  "copilot",
+  "ember",
   "browser",
 ];
 export const DEFAULT_STUDIO_PANES: readonly StudioPaneId[] = [
-  "copilot",
+  "ember",
   "editor",
 ];
 
@@ -35,11 +55,11 @@ export const RUN_APPEND_PANES: readonly StudioPaneId[] = [
   "browser",
 ];
 
-// Panes that mutate the workflow (Copilot builds, Editor saves), as opposed to
+// Panes that mutate the workflow (Ember builds, Editor saves), as opposed to
 // the ones that only watch a run. The top bar keys its authoring controls off
 // this, and it is also what a deleted agent blocks.
 export const WORKFLOW_AUTHORING_PANES: readonly StudioPaneId[] = [
-  "copilot",
+  "ember",
   "editor",
 ];
 
@@ -53,21 +73,65 @@ export function panesWithoutDeletedBlocked(
   return panes.filter((id) => !WORKFLOW_AUTHORING_PANES.includes(id));
 }
 
-// Copilot / Editor / Overview share one narrow floor; the browser viewport
+// Ember / Editor / Overview share one narrow floor; the browser viewport
 // keeps a little more room. The stage clamps shared links and nudges on
 // over-tight opens against these numbers (fitPanesToWidth below), and divider
 // resizes clamp against them too.
 export const STUDIO_PANE_MIN_WIDTH: Record<StudioPaneId, number> = {
-  copilot: 260,
+  ember: 260,
   editor: 260,
   browser: 300,
   overview: 260,
+  triggers: 300,
 };
 
 // Stage chrome for the fit math; must match the stage p-3 and the divider
 // width (the resize dividers are the inter-pane gap) in StudioShell.tsx.
 export const STUDIO_STAGE_PADDING_PX = 24;
 export const STUDIO_STAGE_GAP_PX = 12;
+
+// The Doc reads as prose, so the Editor keeps more room while it shows the Doc.
+export const STUDIO_DOC_MIN_WIDTH = 360;
+// A pane collapsed to make room for the Doc keeps this strip in its slot.
+export const STUDIO_PANE_STRIP_WIDTH_PX = 36;
+// Panes give way to the Doc in this order; the Editor never collapses.
+const DOC_COLLAPSE_ORDER: readonly StudioPaneId[] = [
+  "triggers",
+  "browser",
+  "overview",
+  "ember",
+];
+
+// Panes to collapse into strips so the Editor's Doc keeps STUDIO_DOC_MIN_WIDTH.
+// Stops as soon as the row fits, or when nothing else can give way.
+export function panesCollapsedForDoc(
+  panes: readonly StudioPaneId[],
+  stageWidth: number,
+): StudioPaneId[] {
+  if (stageWidth <= 0 || !panes.includes("editor")) {
+    return [];
+  }
+  const collapsed: StudioPaneId[] = [];
+  const fits = () => {
+    const laid = panes.filter((id) => !collapsed.includes(id));
+    const total =
+      laid.reduce(
+        (sum, id) =>
+          sum +
+          (id === "editor" ? STUDIO_DOC_MIN_WIDTH : STUDIO_PANE_MIN_WIDTH[id]),
+        0,
+      ) +
+      collapsed.length * (STUDIO_PANE_STRIP_WIDTH_PX + STUDIO_STAGE_GAP_PX) +
+      STUDIO_STAGE_GAP_PX * (laid.length - 1) +
+      STUDIO_STAGE_PADDING_PX;
+    return total <= stageWidth;
+  };
+  for (const id of DOC_COLLAPSE_ORDER) {
+    if (fits()) break;
+    if (panes.includes(id)) collapsed.push(id);
+  }
+  return collapsed;
+}
 
 function isStudioPaneId(value: string): value is StudioPaneId {
   return (STUDIO_PANE_IDS as readonly string[]).includes(value);
@@ -164,9 +228,12 @@ export function resolveOpenPanes(
     );
   const view = params.get("view");
   const requiredPane = view === "recording" ? "browser" : "overview";
+  // "code" is a removed view; its old links still open the Overview pane, which shows the timeline.
   const hasContentView =
     view !== null &&
-    ["recording", "timeline", "outputs", "inputs", "code"].includes(view);
+    ["recording", "timeline", "outputs", "inputs", "api", "code"].includes(
+      view,
+    );
   if (params.get("embed") === "true") {
     if (hasContentView) return [requiredPane];
     panes =
@@ -249,7 +316,7 @@ export function withPaneClosed(
   return panes.filter((p) => p !== id);
 }
 // Commas are legal unencoded in query values and parse back identically; keep
-// ?panes=copilot,browser readable no matter which writer serialized last.
+// ?panes=ember,browser readable no matter which writer serialized last.
 export function toReadableSearch(params: URLSearchParams): string {
   const raw = params.toString().replace(/%2C/g, ",");
   return raw ? `?${raw}` : "";
@@ -270,7 +337,7 @@ export function searchWithRunReference(
     return search;
   }
   params.set("wr", runId);
-  // This run came from outside the query, so it is the user's, not a copilot
+  // This run came from outside the query, so it is the user's, not an Ember
   // focus. Any marker left in the search belongs to a run that is gone —
   // keeping it would pin a genuine run view to the edit class.
   params.delete(SYSTEM_RUN_FOCUS_PARAM);

@@ -9,6 +9,7 @@ export interface WorkflowParameter {
     workflow_parameter_type: Skyvern.WorkflowParameterType;
     workflow_id: string;
     default_value?: WorkflowParameter.DefaultValue;
+    sensitivity?: Skyvern.WorkflowParameterSensitivity;
     created_at: string;
     modified_at: string;
     deleted_at?: string;

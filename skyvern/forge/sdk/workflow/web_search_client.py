@@ -20,6 +20,11 @@ LOG = structlog.get_logger()
 SearchProvider = Literal["google", "exa"]
 ProviderChoice = Literal["auto", "google", "exa"]
 SEARCH_TIMEOUT_SECONDS = 180
+REQUEST_TIMEOUT_SECONDS = 30
+# The upstream slow tail is per-request, so each attempt is an independent draw. Three of them fit
+# inside SEARCH_TIMEOUT_SECONDS per provider; pagination and a provider fallback can still reach
+# that ceiling, which stays the hard bound on the whole search.
+REQUEST_ATTEMPTS = 3
 
 
 def _site_restriction(query: str) -> tuple[str, str] | None:
@@ -71,6 +76,66 @@ class SearchResult(TypedDict):
     position: int
 
 
+class LocalResult(TypedDict):
+    title: str | None
+    website: str | None
+    phone: str | None
+    address: str | None
+    rating: float | None
+
+
+class KnowledgeGraph(TypedDict):
+    title: str
+    type: str | None
+    website: str | None
+    phone: str | None
+    address: str | None
+    description: str | None
+
+
+class ShoppingResult(TypedDict):
+    title: str | None
+    source: str | None
+    price: str | None
+    link: str | None
+
+
+class SearchFacts(TypedDict):
+    local_results: list[LocalResult]
+    knowledge_graph: KnowledgeGraph | None
+    shopping_results: list[ShoppingResult]
+
+
+def _text(value: Any) -> str | None:
+    return value if isinstance(value, str) else None
+
+
+def _http_link(value: Any) -> str | None:
+    return value if _http_url(value) is not None else None
+
+
+def _local_result(place: dict[str, Any]) -> LocalResult:
+    links = place.get("links")
+    links = links if isinstance(links, dict) else {}
+    rating = place.get("rating")
+    return LocalResult(
+        title=_text(place.get("title")),
+        website=_http_link(links.get("website")),
+        phone=_text(place.get("phone")),
+        address=_text(place.get("address")),
+        rating=float(rating) if isinstance(rating, (int, float)) and not isinstance(rating, bool) else None,
+    )
+
+
+def _shopping_result(item: dict[str, Any]) -> ShoppingResult:
+    return ShoppingResult(
+        title=_text(item.get("title")),
+        source=_text(item.get("source")),
+        price=_text(item.get("price")),
+        link=_http_link(item.get("link")),
+    )
+
+
 @dataclass
 class SearchResponse:
     query: str
@@ -85,14 +150,40 @@ class SearchResponse:
     http_status_provider: SearchProvider | None = None
     fallback_reason: str | None = None
 
+    def facts(self) -> SearchFacts:
+        """Google's first-page listings, panel and products; empty for a query filtered to a single site."""
+        facts = SearchFacts(local_results=[], knowledge_graph=None, shopping_results=[])
+        if self.provider != "google" or not self.pages or _site_restriction(self.query) is not None:
+            return facts
+        page = self.pages[0]
+        local = page.get("local_results")
+        places = local.get("places") if isinstance(local, dict) else None
+        if isinstance(places, list):
+            facts["local_results"] = [_local_result(place) for place in places if isinstance(place, dict)]
+        panel = page.get("knowledge_graph")
+        if isinstance(panel, dict) and isinstance(panel.get("title"), str):
+            facts["knowledge_graph"] = KnowledgeGraph(
+                title=panel["title"],
+                type=_text(panel.get("type")),
+                website=_http_link(panel.get("website")),
+                phone=_text(panel.get("phone")),
+                address=_text(panel.get("address")),
+                description=_text(panel.get("description")),
+            )
+        for key in ("shopping_results", "immersive_products"):
+            items = page.get(key)
+            if isinstance(items, list):
+                facts["shopping_results"].extend(_shopping_result(item) for item in items if isinstance(item, dict))
+        return facts
+
     def output(self) -> dict[str, Any]:
         return {
             "query": self.query,
             "provider": self.provider,
+            **self.facts(),
             "results": self.results,
             "total_count": len(self.results),
             "prompt_output": self.prompt_output,
-            "raw_response": {"pages": self.pages},
         }
 
 
@@ -110,24 +201,56 @@ def redact_keys(value: Any, secret_values: Collection[str] = ()) -> Any:
     return value
 
 
+def timeout_message(provider: SearchProvider, attempts: int = REQUEST_ATTEMPTS) -> str:
+    attempt_count = f"{attempts} attempts" if attempts > 1 else "1 attempt"
+    return f"{provider.title()} search timed out after {attempt_count} of {REQUEST_TIMEOUT_SECONDS} seconds."
+
+
+async def _request_with_retries(
+    provider: SearchProvider, url: str, payload: dict[str, Any] | None, attempts: int
+) -> tuple[int, dict[str, Any]]:
+    """Only a timed-out attempt is retried; a served response is returned on any status, for the
+    caller to judge."""
+    attempt = 1
+    while True:
+        try:
+            status, _, body = await aiohttp_request(
+                method="GET" if provider == "google" else "POST",
+                url=url,
+                headers={"x-api-key": settings.EXA_API_KEY or ""} if provider == "exa" else None,
+                json_data=payload,
+                timeout=REQUEST_TIMEOUT_SECONDS,
+                follow_redirects=False,
+            )
+        except TimeoutError:
+            if attempt == attempts:
+                raise TimeoutError(timeout_message(provider, attempts)) from None
+            with contained_effect("log search request retry"):
+                LOG.info(
+                    "Search request timed out; retrying",
+                    provider=provider,
+                    attempt=attempt,
+                    attempts=attempts,
+                    timeout_seconds=REQUEST_TIMEOUT_SECONDS,
+                )
+            attempt += 1
+        except Exception:
+            raise WebSearchError(f"{provider.title()} search request failed.") from None
+        else:
+            return status, body
+
+
 async def request(
-    response: SearchResponse, provider: SearchProvider, url: str, payload: dict[str, Any] | None = None
+    response: SearchResponse,
+    provider: SearchProvider,
+    url: str,
+    payload: dict[str, Any] | None = None,
+    attempts: int = REQUEST_ATTEMPTS,
 ) -> dict[str, Any]:
     # SerpAPI authenticates in the URL; the HTTP instrumentor does not redact api_key.
     token = attach(set_value(_SUPPRESS_HTTP_INSTRUMENTATION_KEY, True))
     try:
-        status, _, body = await aiohttp_request(
-            method="GET" if provider == "google" else "POST",
-            url=url,
-            headers={"x-api-key": settings.EXA_API_KEY or ""} if provider == "exa" else None,
-            json_data=payload,
-            timeout=30,
-            follow_redirects=False,
-        )
-    except TimeoutError:
-        raise TimeoutError(f"{provider.title()} search timed out after 30 seconds.") from None
-    except Exception:
-        raise WebSearchError(f"{provider.title()} search request failed.") from None
+        status, body = await _request_with_retries(provider, url, payload, attempts)
     finally:
         detach(token)
 
@@ -211,7 +334,12 @@ async def google_search(response: SearchResponse, num_results: int, max_pages: i
                 query = urlencode({**params, "no_cache": "true"})
                 page_status = (response.http_status, response.http_status_provider)
                 try:
-                    fresh_body = await request(response, "google", f"https://serpapi.com/search.json?{query}")
+                    # One attempt: this page is uncached and the slowest request of the search, and the
+                    # page in hand reaches response.results only after this loop, so a retry here risks
+                    # the global deadline discarding it.
+                    fresh_body = await request(
+                        response, "google", f"https://serpapi.com/search.json?{query}", attempts=1
+                    )
                 except Exception:  # noqa: BLE001
                     # The page already in hand is what gets reported, so its status stays the reported one.
                     response.http_status, response.http_status_provider = page_status
@@ -283,7 +411,8 @@ async def exa_search(response: SearchResponse, num_results: int) -> None:
     append_results(response, body.get("results"), num_results)
     if not response.results:
         return
-    # The snippet lookup is best-effort; the reported status stays the search's.
+    # The snippet lookup is best-effort; the reported status stays the search's. It gets one attempt
+    # so retrying it cannot spend the budget the caller still needs to keep the results it holds.
     search_status = (response.http_status, response.http_status_provider)
     try:
         contents = await request(
@@ -295,6 +424,7 @@ async def exa_search(response: SearchResponse, num_results: int) -> None:
                 "highlights": {"maxCharacters": 1000, "query": payload["query"]},
                 "maxAgeHours": -1,
             },
+            attempts=1,
         )
         if contents.get("error"):
             raise WebSearchError("Exa highlights request did not complete successfully.")
@@ -347,7 +477,7 @@ async def search(response: SearchResponse, provider: ProviderChoice, num_results
     except (TimeoutError, WebSearchError) as exc:
         if provider != "auto" or response.results or not settings.EXA_API_KEY:
             raise
-        response.fallback_reason = str(exc) or "Google search timed out after 30 seconds."
+        response.fallback_reason = str(exc) or timeout_message("google")
         response.provider = "exa"
         response.pages.clear()
         await exa_search(response, num_results)

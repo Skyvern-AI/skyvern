@@ -93,7 +93,8 @@ class WorkflowBlockEngineArmDecision:
     values the experiment bucketed on rather than reading them again and possibly disagreeing with
     the routing line. A field is None when the resolution never got that far: ``billing_tier`` on an
     ineligible or killed run -- the same meaning it carries on the arm-resolution log, where it never
-    doubles as "nobody looked" -- and every field when no experimentation provider is configured.
+    doubles as "nobody looked" -- and every field when neither an experimentation provider nor the
+    chosen-engine cutoff is configured.
     """
 
     route_reason: WorkflowBlockEngineRouteReason | None = None
@@ -198,14 +199,15 @@ def _born_at_or_after(born_at: datetime | None, cutoff: datetime | None) -> bool
     return born_at is not None and cutoff is not None and born_at >= _as_utc(cutoff)
 
 
-def _is_kept_workflow_run(workflow_status: WorkflowStatus, trigger_type: WorkflowRunTriggerType | None) -> bool:
-    # An auto_generated running version is a per-call workflow the login, download_files, credential
-    # test-login and SDK endpoints mint and run in one request, and enrolling those would move standing
-    # API traffic rather than the workflows a customer keeps; the birth version's status would be the
-    # wrong test, because the prompt box writes version 1 as auto_generated and the editor save that
-    # keeps it writes the next as published. The job-recipe endpoints are per-call too but build a
-    # published definition, so only their trigger kind excludes them.
-    return workflow_status != WorkflowStatus.auto_generated and trigger_type not in PER_CALL_WORKFLOW_RUN_TRIGGER_TYPES
+def _is_kept_workflow_run(
+    workflow_status: WorkflowStatus, trigger_type: WorkflowRunTriggerType | None, *, ember_test_copy: bool
+) -> bool:
+    # auto_generated marks the per-call workflows the login, download_files, credential test-login and SDK endpoints
+    # mint and run in one request, except Copilot's test copy, a version of a kept workflow. Job-recipe runs are
+    # per-call by trigger kind whatever their status.
+    return (
+        workflow_status != WorkflowStatus.auto_generated or ember_test_copy
+    ) and trigger_type not in PER_CALL_WORKFLOW_RUN_TRIGGER_TYPES
 
 
 async def _ab_flag_puts_run_in_treatment(
@@ -283,6 +285,7 @@ async def resolve_workflow_block_engine_arm(
     takes_default_engine: bool | None,
     pinned_v1_blocks: int = 0,
     would_be_code: bool = False,
+    ember_test_copy: bool = False,
 ) -> None:
     """Resolve the workflow-block engine A/B once at execution start and pin the arm on the context.
 
@@ -306,12 +309,11 @@ async def resolve_workflow_block_engine_arm(
     script run's uncached blocks and AI fallback.
     ``WORKFLOW_TASK_V3_AB_NEW_WORKFLOWS`` can randomize those unset blocks per run for a listed org or
     workflow: variant ``v1`` leaves the override unset, ``v3`` sets it, and anything else keeps v3.
+    This is the only rule that applies with no flag provider, where the cutoff is what makes v3 the default.
 
-    ``workflow_status`` is the status of the version this run executes and ``trigger_type`` is how
-    the run was launched. Together they are what separates a workflow a customer keeps from the
-    per-call throwaways several endpoints mint and run in one request: most of those run while still
-    auto_generated, and the job-recipe endpoints build a published definition, so neither test alone
-    covers them.
+    ``workflow_status``, ``trigger_type`` and ``copilot_test_copy`` (the run executes Copilot's test copy of a
+    workflow) separate a workflow a customer keeps from the per-call throwaways several endpoints run while still
+    auto_generated or under a job-recipe trigger; Copilot's copy counts as kept even though it is auto_generated.
 
     ``pinned_v1_blocks`` counts blocks a person pinned to skyvern-1.0 (see ``pinned_v1_block_count``);
     eligibility already keeps such a run out of the A/B, and this labels it ``pinned_v1_engine``.
@@ -325,8 +327,9 @@ async def resolve_workflow_block_engine_arm(
     if context.workflow_block_engine_resolved_run_id == workflow_run_id:
         return
     provider = app.EXPERIMENTATION_PROVIDER
-    if isinstance(provider, NoOpExperimentationProvider):
-        # No experimentation configured (OSS default) -> control, and never query the provider.
+    no_flag_provider = isinstance(provider, NoOpExperimentationProvider)
+    if no_flag_provider and settings.TASK_V3_CHOSEN_ENGINE_CUTOFF is None:
+        # Neither a flag provider nor the chosen-engine cutoff (OSS default) -> control, and never query the provider.
         context.workflow_block_engine_override = None
         context.workflow_block_engine_arm_decision = NO_ARM_DECISION
         context.workflow_block_engine_resolved_run_id = workflow_run_id
@@ -336,7 +339,8 @@ async def resolve_workflow_block_engine_arm(
             return
         override: RunEngine | None = None
         honors_chosen_engine = False
-        run_is_eligible = ineligibility_reason is None
+        # Without a flag provider there is no A/B to be eligible for: only the chosen-engine cutoff can move a run.
+        run_is_eligible = ineligibility_reason is None and not no_flag_provider
         billing_tier: BillingTier | None = None
         route_reason = (
             WorkflowBlockEngineRouteReason.pinned_v1_engine
@@ -346,7 +350,7 @@ async def resolve_workflow_block_engine_arm(
         chosen_engine_candidate = (
             settings.TASK_V3_CHOSEN_ENGINE_CUTOFF is not None
             and takes_default_engine is not None
-            and _is_kept_workflow_run(workflow_status, trigger_type)
+            and _is_kept_workflow_run(workflow_status, trigger_type, ember_test_copy=ember_test_copy)
         )
         # Both cutoff rules compare the same birth timestamp, so it is read at most once per run.
         birth_reads: list[datetime | None] = []
@@ -402,7 +406,7 @@ async def resolve_workflow_block_engine_arm(
                     takes_new_workflow_default = (
                         not would_be_code
                         and billing_tier == BillingTier.SELF_SERVE
-                        and _is_kept_workflow_run(workflow_status, trigger_type)
+                        and _is_kept_workflow_run(workflow_status, trigger_type, ember_test_copy=ember_test_copy)
                         and await born_at_or_after(settings.TASK_V3_DEFAULT_ENGINE_WORKFLOW_CUTOFF)
                     )
                     if takes_new_workflow_default:
@@ -517,7 +521,7 @@ async def effective_default_engine(workflow_permanent_id: str, organization_id: 
     a workflow someone opens there.
     """
     cutoff = settings.TASK_V3_CHOSEN_ENGINE_CUTOFF
-    if cutoff is None or isinstance(app.EXPERIMENTATION_PROVIDER, NoOpExperimentationProvider):
+    if cutoff is None:
         return None
     if _born_at_or_after(await _workflow_birth(workflow_permanent_id, organization_id), cutoff):
         return RunEngine.skyvern_v3
@@ -531,7 +535,7 @@ async def unset_engine_routes_as_v1(workflow_permanent_id: str, organization_id:
     toward a caller comparing definitions seeing a change, so a cached script is regenerated, not reused stale.
     """
     cutoff = settings.TASK_V3_CHOSEN_ENGINE_CUTOFF
-    if cutoff is None or isinstance(app.EXPERIMENTATION_PROVIDER, NoOpExperimentationProvider):
+    if cutoff is None:
         return True
     born_at = await _workflow_birth(workflow_permanent_id, organization_id)
     return born_at is not None and not _born_at_or_after(born_at, cutoff)

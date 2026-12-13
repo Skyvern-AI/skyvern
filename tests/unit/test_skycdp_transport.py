@@ -17,6 +17,10 @@ from skyvern.webeye.skycdp.transport import CdpTransport
 
 pytestmark = pytest.mark.asyncio
 
+# The fakes answer in memory, so a handoff that works settles in under 50 event-loop turns. A wall-clock bound fails
+# instead whenever a busy runner stalls the worker past it, though the loop never missed a turn.
+SETTLE_TURNS = 1_000
+
 
 class FakeSocket:
     """An in-memory stand-in for a websockets client connection."""
@@ -48,12 +52,12 @@ class FakeSocket:
         self.closed = True
         self._inbox.put_nowait(None)
 
-    async def wait_for_sent(self, count: int, timeout: float = 1.0) -> None:
-        deadline = asyncio.get_running_loop().time() + timeout
-        while len(self.sent) < count:
-            if asyncio.get_running_loop().time() > deadline:
-                raise AssertionError(f"expected {count} sent frames, saw {len(self.sent)}")
+    async def wait_for_sent(self, count: int) -> None:
+        for _ in range(SETTLE_TURNS):
+            if len(self.sent) >= count:
+                return
             await asyncio.sleep(0)
+        raise AssertionError(f"expected {count} sent frames, saw {len(self.sent)}")
 
 
 async def _started_transport() -> tuple[CdpTransport, FakeSocket]:

@@ -41,6 +41,7 @@ export type WorkflowRunBlock = {
   continue_on_failure: boolean;
   task_id: string | null;
   url: string | null;
+  final_url?: string | null;
   navigation_goal: string | null;
   navigation_payload: Record<string, unknown> | null;
   data_extraction_goal: string | null;
@@ -78,6 +79,23 @@ export type WorkflowRunBlock = {
   instructions?: string | null;
   positive_descriptor?: string | null;
   negative_descriptor?: string | null;
+
+  // agent step block: its calls in run order, the last one possibly still running
+  tool_calls?: Array<AgentStepToolCall> | null;
+};
+
+export type AgentStepToolCall = {
+  index: number;
+  tool: string;
+  status?: Status | "invalid_arguments" | null;
+  started_at: string;
+  finished_at?: string | null;
+  arguments: string;
+  block_type?: WorkflowBlockType | null;
+  label?: string | null;
+  // The child block's workflow YAML block, as JSON.
+  block?: string | null;
+  child_workflow_run_block_id?: string | null;
 };
 
 export function isWorkflowRunLoopContainerBlock(block: {
@@ -90,6 +108,8 @@ export type WorkflowRunTimelineBlockItem = {
   attempt?: number;
   type: "block";
   block: WorkflowRunBlock;
+  // Set on the first row that replaced a task_v2 block: the replaced blocks' own rows, innermost first.
+  task_v2_blocks?: Array<WorkflowRunBlock> | null;
   children: Array<WorkflowRunTimelineItem>;
   thought: null;
   created_at: string;
@@ -265,18 +285,6 @@ export function getExtractedInformationDisplayValue(
   return block.output.extracted_information ?? null;
 }
 
-export function getBlockOutputDisplayValue(
-  block: BlockExtractionDisplayFields,
-): unknown {
-  if (
-    shouldShowExtractedInformation(block) &&
-    hasExtractedInformation(block.output)
-  ) {
-    return block.output.extracted_information;
-  }
-  return block.output;
-}
-
 // Branch evaluation types for conditional blocks
 export type BranchEvaluation = {
   branch_id: string;
@@ -307,43 +315,4 @@ export function hasEvaluations(
     "evaluations" in output &&
     Array.isArray((output as ConditionalBlockOutput).evaluations)
   );
-}
-
-export type GmailSendOutput = {
-  transport: "gmail";
-  outcome: "accepted" | "failed" | "unknown";
-  provider_message_id: string | null;
-  replayed: boolean;
-};
-
-export function readGmailSendOutput(output: unknown): GmailSendOutput | null {
-  if (typeof output !== "object" || output === null) {
-    return null;
-  }
-  const candidate = output as Partial<GmailSendOutput>;
-  if (
-    candidate.transport !== "gmail" ||
-    (candidate.outcome !== "accepted" &&
-      candidate.outcome !== "failed" &&
-      candidate.outcome !== "unknown")
-  ) {
-    return null;
-  }
-  return {
-    transport: "gmail",
-    outcome: candidate.outcome,
-    provider_message_id: candidate.provider_message_id ?? null,
-    replayed: candidate.replayed === true,
-  };
-}
-
-export const gmailOutcomeTitles: Record<GmailSendOutput["outcome"], string> = {
-  accepted: "Gmail accepted the message",
-  failed: "Not sent",
-  unknown: "Outcome unknown",
-};
-
-export function gmailSendOutcomeSummary(output: GmailSendOutput): string {
-  const title = gmailOutcomeTitles[output.outcome];
-  return output.replayed ? `${title} (not sent again)` : title;
 }

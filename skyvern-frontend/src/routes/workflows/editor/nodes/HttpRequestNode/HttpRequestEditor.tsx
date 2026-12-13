@@ -69,6 +69,21 @@ const followRedirectsTooltip =
   "Whether to automatically follow HTTP redirects.";
 const downloadFilenameTooltip =
   "The complete filename (without extension) for downloaded files. Extension is automatically determined from the response Content-Type.";
+const maxRetriesTooltip =
+  "How many times to send the request again before the block fails. Failures to connect and 429 answers retry for every method. Timeouts and 5xx answers retry only for GET, HEAD, OPTIONS, PUT and DELETE, unless the Also Retry POST and PATCH switch is on. Other 4xx answers never retry.";
+const retryDelayTooltip =
+  "Seconds to wait between tries. A 429 or 503 answer's Retry-After header can lengthen the wait. If it asks for more than 300 seconds, the block fails instead of retrying early.";
+const retryNonIdempotentTooltip =
+  "Also retry POST and PATCH requests after a timeout or 5xx answer. The server may already have acted on the first request, so turn this on only when sending it twice is safe.";
+
+function clampInt(raw: string, min: number, max: number, fallback: number) {
+  const parsed = parseInt(raw);
+  if (Number.isNaN(parsed)) {
+    return fallback;
+  }
+  return Math.min(max, Math.max(min, parsed));
+}
+
 const secretResponsePathsTooltip =
   "One dot-path per line into the JSON response body (e.g. data.ssn). Matched values are stored as secrets: hidden from outputs, logs, and the AI, and usable in later blocks like credentials.";
 
@@ -105,6 +120,9 @@ function HttpRequestEditorBody({
     saveResponseAsFile,
     secretResponsePaths = [],
     continueOnFailure,
+    maxRetries = 0,
+    retryDelaySeconds = 5,
+    retryNonIdempotent = false,
   } = data;
 
   const nodes = useNodes<AppNode>();
@@ -414,6 +432,70 @@ function HttpRequestEditorBody({
                     />
                   </div>
                 </div>
+              </div>
+              <div className="flex gap-4">
+                <div className="w-32 space-y-2">
+                  <div className="flex gap-2">
+                    <Label className="text-xs text-tertiary-foreground">
+                      Retries
+                    </Label>
+                    <HelpTooltip content={maxRetriesTooltip} />
+                  </div>
+                  <Input
+                    type="number"
+                    min="0"
+                    max="10"
+                    value={maxRetries}
+                    onChange={(event) =>
+                      update({
+                        maxRetries: clampInt(event.target.value, 0, 10, 0),
+                      })
+                    }
+                    className="nopan text-xs"
+                    disabled={!editable}
+                  />
+                </div>
+                <div className="w-40 space-y-2">
+                  <div className="flex gap-2">
+                    <Label className="text-xs text-tertiary-foreground">
+                      Wait Between Tries
+                    </Label>
+                    <HelpTooltip content={retryDelayTooltip} />
+                  </div>
+                  <Input
+                    type="number"
+                    min="0"
+                    max="300"
+                    value={retryDelaySeconds}
+                    onChange={(event) =>
+                      update({
+                        retryDelaySeconds: clampInt(
+                          event.target.value,
+                          0,
+                          300,
+                          5,
+                        ),
+                      })
+                    }
+                    className="nopan text-xs"
+                    disabled={!editable || maxRetries === 0}
+                  />
+                </div>
+              </div>
+              <div className="flex items-center justify-between">
+                <div className="flex gap-2">
+                  <Label className="text-xs text-tertiary-foreground">
+                    Also Retry POST and PATCH
+                  </Label>
+                  <HelpTooltip content={retryNonIdempotentTooltip} />
+                </div>
+                <Switch
+                  checked={retryNonIdempotent}
+                  onCheckedChange={(checked) =>
+                    update({ retryNonIdempotent: checked })
+                  }
+                  disabled={!editable || maxRetries === 0}
+                />
               </div>
               <div className="space-y-2">
                 <div className="flex items-center justify-between">

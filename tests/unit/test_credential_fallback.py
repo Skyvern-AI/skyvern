@@ -8,13 +8,19 @@ import pytest
 from sqlalchemy.exc import IntegrityError
 
 from skyvern.exceptions import InvalidCredentialId, SkyvernHTTPException
+from skyvern.forge.failure_classifier import FAILURE_CLASSIFIER_V2_REASON_CODE
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.db.enums import WorkflowRunTriggerType
+from skyvern.forge.sdk.schemas.har_evidence import (
+    FINAL_HAR_USER_MATCH_REASON_CODE,
+)
+from skyvern.forge.sdk.schemas.workflow_runs import WorkflowRunBlock
 from skyvern.forge.sdk.workflow.context_manager import WorkflowRunContext
 from skyvern.forge.sdk.workflow.credential_fallback import (
     ANY_FAILURE,
     CREDENTIAL_FAILURES,
+    _block_that_ended_the_run,
     _trigger_matches,
     maybe_start_credential_fallback_retry,
 )
@@ -22,7 +28,14 @@ from skyvern.forge.sdk.workflow.models.parameter import CredentialParameter
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRun, WorkflowRunStatus
 from skyvern.forge.sdk.workflow.service import WorkflowService
 from skyvern.forge.sdk.workflow.workflow_definition_converter import convert_workflow_definition
-from skyvern.schemas.workflows import CredentialParameterYAML, WorkflowDefinitionYAML
+from skyvern.schemas.workflows import (
+    BlockResult,
+    BlockStatus,
+    BlockType,
+    CredentialParameterYAML,
+    WorkflowDefinitionYAML,
+)
+from skyvern.webeye.browser_artifacts import BrowserArtifacts
 from tests.unit.force_stub_app import make_workflow_run_attempts_fake
 
 
@@ -66,6 +79,7 @@ def _workflow_run(
     workflow_schedule_id: str | None = None,
     copilot_session_id: str | None = None,
     start_fresh_browser: bool | None = None,
+    otp_request_id: str | None = None,
 ) -> WorkflowRun:
     now = datetime.now(timezone.utc)
     return WorkflowRun(
@@ -88,6 +102,7 @@ def _workflow_run(
         workflow_schedule_id=workflow_schedule_id,
         copilot_session_id=copilot_session_id,
         start_fresh_browser=start_fresh_browser,
+        otp_request_id=otp_request_id,
         trigger_type=WorkflowRunTriggerType.api,
         created_at=now,
         modified_at=now,
@@ -109,6 +124,7 @@ async def _validate_parameter(parameter: CredentialParameter, existing_ids: list
     organization = SimpleNamespace(organization_id="org_test")
     existing = [SimpleNamespace(credential_id=credential_id) for credential_id in existing_ids or []]
     with patch("skyvern.forge.sdk.workflow.service.app") as mock_app:
+        mock_app.AGENT_FUNCTION.enforce_credential_use = AsyncMock()
         mock_app.DATABASE.credentials.get_credentials_by_ids = AsyncMock(return_value=existing)
         await service._validate_and_normalize_credential_rotation_parameters([parameter], organization)
 
@@ -119,7 +135,7 @@ async def test_workflow_save_validation_dedupes_fallback_credentials_preserving_
         fallback_credential_ids=["cred_b", "cred_c", "cred_b", "cred_d", "cred_c"],
     )
 
-    await _validate_parameter(parameter, ["cred_b", "cred_c", "cred_d"])
+    await _validate_parameter(parameter, ["cred_primary", "cred_b", "cred_c", "cred_d"])
 
     assert parameter.fallback_credential_ids == ["cred_b", "cred_c", "cred_d"]
     assert parameter.credential_id == "cred_primary"
@@ -130,7 +146,7 @@ async def test_workflow_save_validation_rejects_unknown_fallback_credential_id()
     parameter = _credential_parameter(fallback_credential_ids=["cred_missing"])
 
     with pytest.raises(InvalidCredentialId):
-        await _validate_parameter(parameter, [])
+        await _validate_parameter(parameter, ["cred_primary"])
 
 
 @pytest.mark.asyncio
@@ -138,7 +154,7 @@ async def test_workflow_save_validation_rejects_bad_fallback_trigger() -> None:
     parameter = _credential_parameter(fallback_credential_ids=["cred_b"], fallback_trigger="later")
 
     with pytest.raises(SkyvernHTTPException, match="fallback_trigger"):
-        await _validate_parameter(parameter, ["cred_b"])
+        await _validate_parameter(parameter, ["cred_primary", "cred_b"])
 
 
 @pytest.mark.asyncio
@@ -153,7 +169,7 @@ async def test_workflow_save_validation_rejects_trigger_without_fallback_list() 
 async def test_workflow_save_validation_normalizes_empty_fallback_list_to_none() -> None:
     parameter = _credential_parameter(fallback_credential_ids=[])
 
-    await _validate_parameter(parameter)
+    await _validate_parameter(parameter, ["cred_primary"])
 
     assert parameter.fallback_credential_ids is None
 
@@ -162,7 +178,7 @@ async def test_workflow_save_validation_normalizes_empty_fallback_list_to_none()
 async def test_workflow_save_validation_drops_primary_credential_from_fallbacks() -> None:
     parameter = _credential_parameter(fallback_credential_ids=["cred_primary", "cred_b"])
 
-    await _validate_parameter(parameter, ["cred_b"])
+    await _validate_parameter(parameter, ["cred_primary", "cred_b"])
 
     assert parameter.fallback_credential_ids == ["cred_b"]
 
@@ -206,7 +222,7 @@ async def test_workflow_save_validation_allows_rotation_without_fallback_credent
 async def test_workflow_save_validation_allows_fallback_credentials_without_rotation() -> None:
     parameter = _credential_parameter(fallback_credential_ids=["cred_b", "cred_c"])
 
-    await _validate_parameter(parameter, ["cred_b", "cred_c"])
+    await _validate_parameter(parameter, ["cred_primary", "cred_b", "cred_c"])
 
     assert parameter.credential_ids is None
     assert parameter.fallback_credential_ids == ["cred_b", "cred_c"]
@@ -229,6 +245,35 @@ def test_credential_failure_trigger_falls_back_to_failure_reason_classification(
     workflow_run = _workflow_run(failure_category=None, failure_reason="The password was incorrect during login")
 
     assert _trigger_matches(workflow_run, CREDENTIAL_FAILURES)
+
+
+@pytest.mark.parametrize("categories", [[], [{"category": "AUTH_FAILURE"}]])
+def test_the_final_recording_match_claim_is_not_a_credential_category(categories: list) -> None:
+    # A run holding only the claim still falls back to its failure reason, as a run without categories does.
+    claim = {"reason_code": FINAL_HAR_USER_MATCH_REASON_CODE, "identity": {}, "state": "done"}
+    workflow_run = _workflow_run(
+        failure_category=[claim, *categories], failure_reason="The password was incorrect during login"
+    )
+
+    assert _trigger_matches(workflow_run, CREDENTIAL_FAILURES)
+
+
+@pytest.mark.parametrize(
+    ("model_label", "failure_reason", "matches"),
+    [
+        # The model's label alone never starts a fallback (ADR 0028)...
+        ("AUTH_FAILURE", "Timed out waiting for the page", False),
+        # ...and a list holding only the model's entry is reclassified from the failure reason, as an empty list is.
+        ("ELEMENT_NOT_FOUND", "The password was incorrect during login", True),
+    ],
+)
+def test_the_model_classifier_label_leaves_the_fallback_decision_unchanged(
+    model_label: str, failure_reason: str, matches: bool
+) -> None:
+    model = {"category": model_label, "confidence_float": 0.9, "reason_code": FAILURE_CLASSIFIER_V2_REASON_CODE}
+    workflow_run = _workflow_run(failure_category=[model], failure_reason=failure_reason)
+
+    assert _trigger_matches(workflow_run, CREDENTIAL_FAILURES) is matches
 
 
 @pytest.mark.parametrize(
@@ -272,6 +317,9 @@ async def _run_fallback_retry(
     flag_error: Exception | None = None,
     run_tags: dict[str, str] | None = None,
     run_group_item: object | None = None,
+    block_error_codes: list[str] | None = None,
+    block_rows: list[tuple[str, str | None, dict | None]] | None = None,
+    child_runs: list[tuple[WorkflowRun, list[tuple[str, str | None, dict | None]]]] | None = None,
 ) -> tuple[str | None, AsyncMock, MagicMock]:
     captured: dict[str, object] = {}
 
@@ -297,9 +345,39 @@ async def _run_fallback_retry(
         mock_app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached = AsyncMock(
             side_effect=flag_error, return_value=flag_enabled
         )
+        mock_app.AGENT_FUNCTION.get_workflow_run_retry_refusal = AsyncMock(return_value=None)
         mock_app.AGENT_FUNCTION.is_block_scoped_workflow_run = AsyncMock(return_value=block_scoped)
         mock_app.AGENT_FUNCTION.strip_proxy_session_extra_http_headers = _strip_marker_header
         mock_app.DATABASE.debug.has_block_run_for_workflow_run = AsyncMock(return_value=False)
+
+        def fake_rows(rows: list[tuple[str, str | None, dict | None]]) -> list[SimpleNamespace]:
+            return [
+                SimpleNamespace(
+                    error_codes=block_error_codes or [],
+                    status=status,
+                    failure_reason=failure_reason,
+                    output=output,
+                    block_type=block_type[0]
+                    if block_type
+                    else BlockType.WORKFLOW_TRIGGER
+                    if isinstance(output, dict) and "workflow_run_id" in output
+                    else BlockType.CODE,
+                )
+                for status, failure_reason, output, *block_type in rows
+            ]
+
+        children = {run.workflow_run_id: (run, rows) for run, rows in child_runs or []}
+
+        async def fake_get_workflow_run_blocks(workflow_run_id: str, organization_id: str) -> list[SimpleNamespace]:
+            if workflow_run_id in children:
+                return fake_rows(children[workflow_run_id][1])
+            return fake_rows(block_rows or [("failed", None, None)])
+
+        async def fake_get_workflow_run(workflow_run_id: str, organization_id: str) -> WorkflowRun | None:
+            return children[workflow_run_id][0] if workflow_run_id in children else None
+
+        mock_app.DATABASE.observer.get_workflow_run_blocks = AsyncMock(side_effect=fake_get_workflow_run_blocks)
+        mock_app.DATABASE.workflow_runs.get_workflow_run = AsyncMock(side_effect=fake_get_workflow_run)
         mock_app.DATABASE.workflow_run_groups.get_item_by_workflow_run_id = AsyncMock(return_value=run_group_item)
         mock_app.WORKFLOW_SERVICE.get_workflow = AsyncMock(return_value=_workflow(parameters))
         if retried_by_results is not None:
@@ -332,6 +410,184 @@ async def _run_fallback_retry(
         mock_app.DATABASE.tags.get_active_grouped_tags_for_run = AsyncMock(return_value=run_tags)
         result = await maybe_start_credential_fallback_retry(workflow_run, "org_test")
         return result, run_workflow_mock, mock_app
+
+
+@pytest.mark.asyncio
+async def test_any_failure_fallback_is_not_started_after_the_run_lost_its_browser() -> None:
+    workflow_run = _workflow_run(failure_category=[{"category": "AUTH_FAILURE"}])
+    login = _credential_parameter(fallback_credential_ids=["cred_fb1"], fallback_trigger=ANY_FAILURE)
+
+    result, run_workflow_mock, _ = await _run_fallback_retry(
+        workflow_run=workflow_run, parameters=[login], block_error_codes=["browser_connection_lost"]
+    )
+
+    assert result is None
+    run_workflow_mock.assert_not_awaited()
+
+    strict_run = _workflow_run(
+        workflow_run_id="wr_strict",
+        failure_category=[{"category": "AUTH_FAILURE"}],
+        otp_request_id="otpr_strict",
+    )
+    strict_result, strict_run_workflow_mock, _ = await _run_fallback_retry(
+        workflow_run=strict_run,
+        parameters=[login],
+    )
+
+    assert strict_result is None
+    assert "context_at_call" not in strict_run_workflow_mock.captured
+
+
+_RENDER_TEXT = (
+    "Failed to format CodeBlock parameters. Missing key or attribute in `login.password` (field code, line 3)."
+)
+_RENDER_ROW = ("failed", _RENDER_TEXT, {"failure_reason": _RENDER_TEXT, "render_failure": {"kind": "Missing key"}})
+_LOGIN_ROW = ("failed", "Login rejected", {"failure_reason": "Login rejected"})
+_CREDENTIAL_ROW = ("failed", "Credential not found", {"failure_reason": "Credential not found"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("block_rows", "run_failure_reason", "fallback_starts"),
+    [
+        ([_RENDER_ROW], f"code block failed. failure reason: {_RENDER_TEXT}", False),
+        ([("completed", None, None), _RENDER_ROW], f"code block failed. failure reason: {_RENDER_TEXT}", False),
+        ([_LOGIN_ROW, _RENDER_ROW], "login block failed. failure reason: Login rejected", True),
+        ([_LOGIN_ROW], "login block failed. failure reason: Login rejected", True),
+        ([_RENDER_ROW, _LOGIN_ROW], "login block failed. failure reason: Login rejected", True),
+        ([_CREDENTIAL_ROW, _RENDER_ROW], "code block failed. failure reason: Credential not found", True),
+        ([_RENDER_ROW, ("completed", None, None)], f"code block failed. failure reason: {_RENDER_TEXT}", False),
+        ([_RENDER_ROW], "Failed to initialize workflow run context: credential not found", True),
+    ],
+    ids=[
+        "render-failure-ended-run",
+        "finally-completed-after-it",
+        "run-continued-past-it",
+        "no-render-failure",
+        "finally-failed-to-render-after-login-failure",
+        "finally-failed-on-a-credential-after-a-continued-render-failure",
+        "only-finally-failed-to-render",
+        "earlier-attempt-render-failure-then-no-failed-row",
+    ],
+)
+async def test_credential_failures_fallback_ignores_the_render_failure_that_ended_the_run(
+    block_rows: list[tuple[str, str | None, dict | None]], run_failure_reason: str, fallback_starts: bool
+) -> None:
+    workflow_run = _workflow_run(failure_category=[{"category": "AUTH_FAILURE"}], failure_reason=run_failure_reason)
+    login = _credential_parameter(fallback_credential_ids=["cred_fb1"])
+
+    result, run_workflow_mock, _ = await _run_fallback_retry(
+        workflow_run=workflow_run, parameters=[login], block_rows=block_rows
+    )
+
+    assert (result is not None) is fallback_starts
+    assert run_workflow_mock.await_count == (1 if fallback_starts else 0)
+
+
+_POWERBI_TEXT = "Power BI queries require every triggering workflow to be saved by the connection owner."
+_POWERBI_OUTPUT = {
+    "error": "trigger_chain_owner_required",
+    "failure_category": [{"category": "CREDENTIAL_ERROR", "confidence_float": 1.0, "reasoning": _POWERBI_TEXT}],
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("ending_block_type", "fallback_starts"),
+    [(BlockType.CODE, True), (BlockType.POWERBI_QUERY, False)],
+    ids=["same-label-on-another-block", "powerbi-refusal"],
+)
+async def test_credential_failures_fallback_ignores_a_powerbi_refusal_labeled_credential_error(
+    ending_block_type: BlockType, fallback_starts: bool
+) -> None:
+    workflow_run = _workflow_run(
+        failure_category=_POWERBI_OUTPUT["failure_category"],
+        failure_reason=f"powerbi block failed. failure reason: {_POWERBI_TEXT}",
+    )
+    login = _credential_parameter(fallback_credential_ids=["cred_fb1"])
+    assert _trigger_matches(workflow_run, login.fallback_trigger) is True
+
+    result, run_workflow_mock, _ = await _run_fallback_retry(
+        workflow_run=workflow_run,
+        parameters=[login],
+        block_rows=[("failed", _POWERBI_TEXT, _POWERBI_OUTPUT, ending_block_type)],
+    )
+
+    assert (result is not None) is fallback_starts
+    assert run_workflow_mock.await_count == (1 if fallback_starts else 0)
+
+
+def _trigger_chain(
+    depth: int, ending_rows: list[tuple[str, str | None, dict | None]], ending_reason: str
+) -> tuple[
+    list[tuple[str, str | None, dict | None]], str, list[tuple[WorkflowRun, list[tuple[str, str | None, dict | None]]]]
+]:
+    """A parent run whose workflow-trigger block runs a chain of `depth` child runs, the last ended by `ending_rows`."""
+    child_runs = []
+    rows, reason = ending_rows, ending_reason
+    for level in range(depth, 0, -1):
+        child_runs.append((_workflow_run(workflow_run_id=f"wr_child_{level}", failure_reason=reason), rows))
+        rows = [("failed", reason, {"workflow_run_id": f"wr_child_{level}", "failure_reason": reason})]
+        reason = f"workflow_trigger block failed. failure reason: {reason}"
+    return rows, reason, child_runs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("depth", "ending_rows", "ending_reason", "fallback_starts"),
+    [
+        (1, [_RENDER_ROW], f"code block failed. failure reason: {_RENDER_TEXT}", False),
+        (1, [_LOGIN_ROW], "login block failed. failure reason: Login rejected", True),
+        (10, [_RENDER_ROW], f"code block failed. failure reason: {_RENDER_TEXT}", False),
+    ],
+    ids=["child-ended-by-render-failure", "child-ended-by-login-failure", "deepest-supported-child"],
+)
+async def test_credential_failures_fallback_follows_a_workflow_trigger_into_its_child_run(
+    depth: int,
+    ending_rows: list[tuple[str, str | None, dict | None]],
+    ending_reason: str,
+    fallback_starts: bool,
+) -> None:
+    parent_rows, parent_reason, child_runs = _trigger_chain(depth, ending_rows, ending_reason)
+    workflow_run = _workflow_run(failure_category=[{"category": "AUTH_FAILURE"}], failure_reason=parent_reason)
+    login = _credential_parameter(fallback_credential_ids=["cred_fb1"])
+
+    result, run_workflow_mock, _ = await _run_fallback_retry(
+        workflow_run=workflow_run, parameters=[login], block_rows=parent_rows, child_runs=child_runs
+    )
+
+    assert (result is not None) is fallback_starts
+    assert run_workflow_mock.await_count == (1 if fallback_starts else 0)
+
+
+def _run_block(status: BlockStatus, failure_reason: str) -> WorkflowRunBlock:
+    now = datetime.now(timezone.utc)
+    return WorkflowRunBlock(
+        workflow_run_block_id=f"wrb_{failure_reason}",
+        workflow_run_id="wr_failed",
+        organization_id="org_test",
+        block_type=BlockType.CODE,
+        status=status.value,
+        failure_reason=failure_reason,
+        created_at=now,
+        modified_at=now,
+    )
+
+
+@pytest.mark.parametrize("status", [BlockStatus.failed, BlockStatus.terminated, BlockStatus.timed_out])
+def test_the_ending_block_is_found_from_the_run_reason_the_service_writes(status: BlockStatus) -> None:
+    block = SimpleNamespace(block_type=BlockType.CODE, continue_on_failure=False)
+    block_result = BlockResult(success=False, output_parameter=MagicMock(), status=status, failure_reason=_RENDER_TEXT)
+    _, run_failure_reason, _ = WorkflowService._resolve_block_terminal_outcome(
+        block=block,  # type: ignore[arg-type]
+        block_result=block_result,
+    )
+    ending = _run_block(status, _RENDER_TEXT)
+
+    assert (
+        _block_that_ended_the_run([ending, _run_block(BlockStatus.failed, "Login rejected")], run_failure_reason)
+        is ending
+    )
 
 
 @pytest.mark.asyncio
@@ -616,7 +872,7 @@ async def test_completed_run_bails_before_flag_check_and_db_reads() -> None:
 
 
 @pytest.mark.asyncio
-async def test_copilot_scoped_run_does_not_retry() -> None:
+async def test_ember_scoped_run_does_not_retry() -> None:
     workflow_run = _workflow_run(
         failure_category=[{"category": "AUTH_FAILURE"}],
         copilot_session_id="cs_1",
@@ -948,7 +1204,7 @@ async def test_clean_up_workflow_preserves_body_success_without_retrying_finally
     persist_browser_session = AsyncMock()
     service._persist_workflow_browser_session_if_needed = persist_browser_session  # type: ignore[method-assign]
     browser_cleanup_result = SimpleNamespace(
-        browser_state=object(),
+        browser_state=SimpleNamespace(browser_artifacts=BrowserArtifacts()),
         tasks=[],
         all_workflow_task_ids=[],
         child_workflow_run_ids=[],

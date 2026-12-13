@@ -8,6 +8,7 @@ import type { StreamState } from "@/routes/streaming/streamState";
 import { usePageSlots } from "@/store/PageSlots";
 import { useStudioBrowserStore } from "@/store/useStudioBrowserStore";
 
+import { BROWSER_STARTING, runStartupPlaceholder } from "./browserPaneView";
 import { HeroRecording } from "./runview/HeroRecording";
 import { HeroScreenshot } from "./runview/HeroScreenshot";
 import { RunLiveStream } from "./runview/RunLiveStream";
@@ -75,9 +76,11 @@ export function BrowserTab() {
   const showRunStream = liveSurface === "run" && runId != null;
 
   return (
-    <div className="relative flex h-full min-h-0 w-full items-center justify-center overflow-hidden bg-slate-950">
+    <div className="relative flex h-full min-h-0 w-full items-center justify-center overflow-hidden bg-slate-elevation1">
       {view === "live" ? (
-        showRunStream ? (
+        liveSurface === "starting" ? (
+          <StreamStatusPanel diagnostic={BROWSER_STARTING} />
+        ) : showRunStream ? (
           workflowRun && runIsRetryWaiting(workflowRun) ? (
             <StreamStatusPanel
               diagnostic={{
@@ -86,15 +89,11 @@ export function BrowserTab() {
                 pending: true,
               }}
             />
-          ) : provisioning ? (
+          ) : provisioning && workflowRun ? (
             // Mounting the stream while the run is still queued opens a
             // socket the backend never feeds; wait until it actually runs.
             <StreamStatusPanel
-              diagnostic={{
-                title: "Starting the browser",
-                detail: "Getting your run's browser ready…",
-                pending: true,
-              }}
+              diagnostic={runStartupPlaceholder(workflowRun)}
               footer={
                 FirstRunWaitCard ? (
                   <FirstRunWaitCard phase="run_provisioning" />

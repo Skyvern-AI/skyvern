@@ -7,6 +7,7 @@ import { HelpTooltip } from "@/components/HelpTooltip";
 import { ModelSelector } from "@/components/ModelSelector";
 import { WorkflowBlockInput } from "@/components/WorkflowBlockInput";
 import { WorkflowBlockInputTextarea } from "@/components/WorkflowBlockInputTextarea";
+import { DriveFileInput } from "@/routes/workflows/components/DriveFileCombobox";
 import { GoogleOAuthCredentialSelector } from "@/routes/workflows/components/GoogleOAuthCredentialSelector";
 import {
   Accordion,
@@ -25,7 +26,7 @@ import {
 } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
-import { GOOGLE_DRIVE_REQUIRED_SCOPES } from "@/util/googleScopes";
+import { GOOGLE_DRIVE_STEP_SCOPES } from "@/util/googleScopes";
 import { cn } from "@/util/utils";
 
 import { ErrorCodeMappingEditor } from "../../ErrorCodeMappingEditor";
@@ -33,10 +34,11 @@ import { AI_IMPROVE_CONFIGS } from "../../constants";
 import { helpTooltips, placeholders } from "../../helpContent";
 import { useHasInteractedThisSession } from "../../panels/useHasInteractedThisSession";
 import { type AppNode } from "..";
-import { DisableCache } from "../DisableCache";
 import { IgnoreWorkflowSystemPrompt } from "../IgnoreWorkflowSystemPrompt";
 import { BlockExecutionOptions } from "../components/BlockExecutionOptions";
+import { SftpPrivateKeyField } from "../components/SftpPrivateKeyField";
 import { type FileDownloadNode, type FileDownloadNodeData } from "./types";
+import { GOOGLE_DRIVE_FOLDER_HELP } from "../useGoogleDriveFolderHelp";
 import { useSelectedCredentialTotpIdentifier } from "../../hooks/useSelectedCredentialTotpIdentifier";
 import {
   blockUrlErrorId,
@@ -109,7 +111,6 @@ function FileDownloadEditorBody({
     errorCodeMapping,
     continueOnFailure,
     nextLoopOnFailure,
-    disableCache,
     downloadSuffix,
     totpIdentifier,
     totpVerificationUrl,
@@ -134,6 +135,7 @@ function FileDownloadEditorBody({
     sftpPrivateKeyPassphrase,
     sftpRemotePath,
     sftpHostKey,
+    sftpSourcePath,
   } = data;
 
   const nodes = useNodes<AppNode>();
@@ -149,43 +151,203 @@ function FileDownloadEditorBody({
   const parentLoopSkipsOnFail = getParentLoopSkipsOnFail(nodes, blockId);
   const update = useUpdate<FileDownloadNodeData>({ id: blockId, editable });
   const hasInteracted = useHasInteractedThisSession();
+  const hasSftpSource = Boolean(sftpSourcePath);
   const credentialTotpIdentifier = useSelectedCredentialTotpIdentifier(
     parameterKeys.length > 0 ? parameterKeys[0] : undefined,
   );
   // Keep an already-selected account editable even once the URL stops looking like a
   // Drive link, so the field never disappears with a value still attached to the block.
   const showGoogleDriveSourceAccount =
+    !hasSftpSource &&
     downloadTarget !== "website" &&
     downloadTarget !== "google_drive" &&
     (urlMayBeGoogleDrive(url) || Boolean(googleCredentialId));
 
+  // One connection serves both roles, so these fields render beside whichever
+  // role the block is using: the destination picker when SFTP is the target,
+  // otherwise next to the source path under Advanced Settings.
+  const sftpConnectionFields = (
+    <>
+      <DestinationField
+        label={
+          hasSftpSource
+            ? downloadTarget === "sftp"
+              ? "SFTP Host (Source and Destination)"
+              : "SFTP Host (Source)"
+            : "SFTP Host"
+        }
+        help={
+          hasSftpSource
+            ? downloadTarget === "sftp"
+              ? "The SFTP host used to read the source file and upload files to the destination."
+              : "The SFTP host to read files from."
+            : "The SFTP host to upload files to."
+        }
+      >
+        <WorkflowBlockInputTextarea
+          name="sftpHost"
+          nodeId={blockId}
+          onChange={(value) => update({ sftpHost: value })}
+          value={sftpHost ?? ""}
+          className="nopan text-xs"
+        />
+      </DestinationField>
+      <DestinationField
+        label="Port"
+        help="Numeric only — template values are not supported. Defaults to 22 if left blank."
+      >
+        <WorkflowBlockInputTextarea
+          name="sftpPort"
+          nodeId={blockId}
+          onChange={(value) =>
+            update({ sftpPort: value.replace(/[^0-9]/g, "") })
+          }
+          value={sftpPort ?? ""}
+          className="nopan text-xs"
+        />
+      </DestinationField>
+      <DestinationField label="Username" help="The SFTP username.">
+        <WorkflowBlockInputTextarea
+          name="sftpUsername"
+          nodeId={blockId}
+          onChange={(value) => update({ sftpUsername: value })}
+          value={sftpUsername ?? ""}
+          className="nopan text-xs"
+        />
+      </DestinationField>
+      <DestinationField
+        label="Password"
+        help="Password auth. Leave blank if using a private key. Reference a secret parameter for security."
+      >
+        <WorkflowBlockInput
+          name="sftpPassword"
+          nodeId={blockId}
+          type="password"
+          onChange={(value) => update({ sftpPassword: value })}
+          value={sftpPassword ?? ""}
+          className="nopan text-xs"
+        />
+      </DestinationField>
+      <DestinationField
+        label="Private Key"
+        help="PEM private key for key-based auth. Leave blank if using a password. Reference a secret parameter for security."
+      >
+        <SftpPrivateKeyField
+          key={blockId}
+          nodeId={blockId}
+          onChange={(value) => update({ sftpPrivateKey: value })}
+          value={sftpPrivateKey ?? ""}
+          disabled={!editable}
+          className="nopan text-xs"
+        />
+      </DestinationField>
+      <DestinationField
+        label="Private Key Passphrase (Optional)"
+        help="Optional passphrase for the private key."
+      >
+        <WorkflowBlockInput
+          name="sftpPrivateKeyPassphrase"
+          nodeId={blockId}
+          type="password"
+          onChange={(value) => update({ sftpPrivateKeyPassphrase: value })}
+          value={sftpPrivateKeyPassphrase ?? ""}
+          className="nopan text-xs"
+        />
+      </DestinationField>
+      {downloadTarget === "sftp" && (
+        <DestinationField
+          label="(Optional) Remote Directory"
+          help="Remote directory to upload into. Created if it does not exist. Defaults to the login directory."
+        >
+          <WorkflowBlockInputTextarea
+            name="sftpRemotePath"
+            nodeId={blockId}
+            onChange={(value) => update({ sftpRemotePath: value })}
+            value={sftpRemotePath ?? ""}
+            className="nopan text-xs"
+          />
+        </DestinationField>
+      )}
+      <DestinationField
+        label={
+          hasSftpSource
+            ? "Host Key (Required for SFTP source)"
+            : "(Optional) Host Key"
+        }
+        help={
+          hasSftpSource
+            ? "Required when reading from SFTP. Pin the server's host key (e.g. 'ssh-ed25519 AAAA...') so the connection can be verified."
+            : "If blank, the server's host key is NOT verified and the connection can be intercepted (MITM). Pin a host key (e.g. 'ssh-ed25519 AAAA...') for untrusted networks."
+        }
+      >
+        <WorkflowBlockInputTextarea
+          name="sftpHostKey"
+          nodeId={blockId}
+          aria-required={hasSftpSource}
+          onChange={(value) => update({ sftpHostKey: value })}
+          value={sftpHostKey ?? ""}
+          className="nopan text-xs"
+        />
+      </DestinationField>
+    </>
+  );
+
   return (
     <div data-testid="file-download-block-form" className="space-y-4">
       <div className="space-y-4">
+        <div className="text-xs font-medium uppercase tracking-wider text-muted-foreground">
+          Get files
+        </div>
         <div className="space-y-2">
           <div className="flex gap-2">
             <Label className="text-xs text-tertiary-foreground">URL</Label>
-            <HelpTooltip content={urlTooltip} />
+            <HelpTooltip
+              content={
+                hasSftpSource
+                  ? "A URL is not required when reading a file from SFTP."
+                  : urlTooltip
+              }
+            />
           </div>
-          <WorkflowBlockInputTextarea
-            name="url"
-            nodeId={blockId}
-            onChange={(next) => update({ url: next })}
-            value={url}
-            placeholder={urlPlaceholder}
-            aria-invalid={urlError !== null}
-            aria-describedby={urlError ? blockUrlErrorId(blockId) : undefined}
-            className={cn(
-              "nopan text-xs",
-              urlError !== null && "border-destructive",
-            )}
-          />
+          {showGoogleDriveSourceAccount && googleCredentialId ? (
+            <DriveFileInput
+              name="url"
+              nodeId={blockId}
+              credentialId={googleCredentialId}
+              kind="file"
+              onChange={(next) => update({ url: next })}
+              value={url}
+              placeholder={urlPlaceholder}
+              aria-invalid={urlError !== null}
+              aria-describedby={urlError ? blockUrlErrorId(blockId) : undefined}
+              className={cn(urlError !== null && "border-destructive")}
+            />
+          ) : (
+            <WorkflowBlockInputTextarea
+              name="url"
+              nodeId={blockId}
+              onChange={(next) => update({ url: next })}
+              value={url}
+              placeholder={urlPlaceholder}
+              aria-invalid={urlError !== null}
+              aria-describedby={urlError ? blockUrlErrorId(blockId) : undefined}
+              className={cn(
+                "nopan text-xs",
+                urlError !== null && "border-destructive",
+              )}
+            />
+          )}
           {urlError ? (
             <p
               id={blockUrlErrorId(blockId)}
               className="text-xs text-destructive"
             >
               {urlError}
+            </p>
+          ) : hasSftpSource ? (
+            <p className="text-xs text-muted-foreground dark:text-slate-500">
+              This block reads from SFTP, configured under Advanced Settings, so
+              it does not need a URL.
             </p>
           ) : (
             isFirstBrowserTask &&
@@ -196,58 +358,83 @@ function FileDownloadEditorBody({
             )
           )}
         </div>
-        <div className="space-y-2">
-          <div className="flex gap-2">
-            <Label className="text-xs text-tertiary-foreground">
-              Download Goal
-            </Label>
-            <HelpTooltip content={navigationGoalTooltip} />
-          </div>
-          <WorkflowBlockInputTextarea
-            name="navigationGoal"
-            aiImprove={AI_IMPROVE_CONFIGS.fileDownload.navigationGoal}
-            nodeId={blockId}
-            onChange={(next) => update({ navigationGoal: next })}
-            value={navigationGoal}
-            placeholder={navigationGoalPlaceholder}
-            className="nopan text-xs"
-          />
-        </div>
-        <div className="space-y-2">
-          <div className="flex items-center gap-2">
-            <Label className="text-xs text-tertiary-foreground">
-              Download Timeout (sec)
-            </Label>
-            <HelpTooltip
-              content={`The maximum time to wait for downloads to complete, in seconds. If not set, defaults to ${BROWSER_DOWNLOAD_TIMEOUT_SECONDS} seconds.`}
-            />
-            <Input
-              className="ml-auto w-16 text-right"
-              type="number"
-              min={1}
-              value={downloadTimeout ?? ""}
-              placeholder={`${BROWSER_DOWNLOAD_TIMEOUT_SECONDS}`}
-              onChange={(event) => {
-                // Empty input clears the override; numeric inputs land
-                // verbatim. The previous `if (next) { update(...) }`
-                // silently dropped `0`, so a user typing "0" thinking
-                // "no timeout" got no save and no feedback.
-                if (event.target.value === "") {
-                  update({ downloadTimeout: null });
-                  return;
-                }
-                const next = Number(event.target.value);
-                if (Number.isFinite(next) && next >= 0) {
-                  update({ downloadTimeout: next });
-                }
-              }}
+        {showGoogleDriveSourceAccount && (
+          <div className="space-y-2">
+            <div className="flex gap-2">
+              <Label className="text-xs text-tertiary-foreground">
+                Google Drive Source Account (Optional)
+              </Label>
+              <HelpTooltip content="Only applies when the URL above is a private Google Drive link: the file is fetched through this connected account instead of the browser." />
+            </div>
+            <GoogleOAuthCredentialSelector
+              nodeId={blockId}
+              value={googleCredentialId ?? ""}
+              onChange={(value) => update({ googleCredentialId: value })}
+              requiredScopes={GOOGLE_DRIVE_STEP_SCOPES}
+              showEmail
+              optional
             />
           </div>
-        </div>
+        )}
+        {!hasSftpSource && (
+          <>
+            <div className="space-y-2">
+              <div className="flex gap-2">
+                <Label className="text-xs text-tertiary-foreground">
+                  Download Goal
+                </Label>
+                <HelpTooltip content={navigationGoalTooltip} />
+              </div>
+              <WorkflowBlockInputTextarea
+                name="navigationGoal"
+                aiImprove={AI_IMPROVE_CONFIGS.fileDownload.navigationGoal}
+                nodeId={blockId}
+                onChange={(next) => update({ navigationGoal: next })}
+                value={navigationGoal}
+                placeholder={navigationGoalPlaceholder}
+                className="nopan text-xs"
+              />
+            </div>
+            <div className="space-y-2">
+              <div className="flex items-center gap-2">
+                <Label className="text-xs text-tertiary-foreground">
+                  Download Timeout (sec)
+                </Label>
+                <HelpTooltip
+                  content={`The maximum time to wait for downloads to complete, in seconds. If not set, defaults to ${BROWSER_DOWNLOAD_TIMEOUT_SECONDS} seconds.`}
+                />
+                <Input
+                  className="ml-auto w-16 text-right"
+                  type="number"
+                  min={1}
+                  value={downloadTimeout ?? ""}
+                  placeholder={`${BROWSER_DOWNLOAD_TIMEOUT_SECONDS}`}
+                  onChange={(event) => {
+                    // Empty input clears the override; numeric inputs land
+                    // verbatim. The previous `if (next) { update(...) }`
+                    // silently dropped `0`, so a user typing "0" thinking
+                    // "no timeout" got no save and no feedback.
+                    if (event.target.value === "") {
+                      update({ downloadTimeout: null });
+                      return;
+                    }
+                    const next = Number(event.target.value);
+                    if (Number.isFinite(next) && next >= 0) {
+                      update({ downloadTimeout: next });
+                    }
+                  }}
+                />
+              </div>
+            </div>
+          </>
+        )}
 
+        <Separator />
         <div className="space-y-2">
           <div className="flex items-center gap-2">
-            <Label className="text-sm text-slate-400">Download Target</Label>
+            <div className="text-xs font-medium uppercase tracking-wider text-muted-foreground">
+              Save files to
+            </div>
             <HelpTooltip
               content={helpTooltips["fileDownload"]["download_target"]}
             />
@@ -267,11 +454,11 @@ function FileDownloadEditorBody({
             }
             disabled={!editable}
           >
-            <SelectTrigger className="nopan text-xs">
-              <SelectValue placeholder="Select download target" />
+            <SelectTrigger className="nopan text-xs" aria-label="Save files to">
+              <SelectValue placeholder="Select where to save files" />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="website">Website</SelectItem>
+              <SelectItem value="website">Keep in Skyvern</SelectItem>
               <SelectItem value="s3">AWS S3</SelectItem>
               <SelectItem value="azure">Azure Blob Storage</SelectItem>
               <SelectItem value="google_drive">Google Drive</SelectItem>
@@ -423,142 +610,27 @@ function FileDownloadEditorBody({
                 nodeId={blockId}
                 value={googleCredentialId ?? ""}
                 onChange={(value) => update({ googleCredentialId: value })}
-                requiredScopes={GOOGLE_DRIVE_REQUIRED_SCOPES}
+                requiredScopes={GOOGLE_DRIVE_STEP_SCOPES}
+                showEmail
               />
             </DestinationField>
             <DestinationField
               label="Google Drive Folder ID (Optional)"
-              help="Destination Google Drive folder. You can paste a Drive folder URL or a bare folder ID. Leave empty to upload to the account's My Drive root."
+              help={GOOGLE_DRIVE_FOLDER_HELP}
             >
-              <WorkflowBlockInputTextarea
+              <DriveFileInput
                 name="googleDriveFolderId"
                 nodeId={blockId}
+                credentialId={googleCredentialId ?? ""}
+                kind="folder"
                 onChange={(value) => update({ googleDriveFolderId: value })}
                 value={googleDriveFolderId ?? ""}
-                className="nopan text-xs"
               />
             </DestinationField>
           </>
         )}
 
-        {downloadTarget === "sftp" && (
-          <>
-            <DestinationField
-              label="SFTP Host"
-              help="The SFTP host to upload files to."
-            >
-              <WorkflowBlockInputTextarea
-                name="sftpHost"
-                nodeId={blockId}
-                onChange={(value) => update({ sftpHost: value })}
-                value={sftpHost ?? ""}
-                className="nopan text-xs"
-              />
-            </DestinationField>
-            <DestinationField
-              label="Port"
-              help="Numeric only — template values are not supported. Defaults to 22 if left blank."
-            >
-              <WorkflowBlockInputTextarea
-                name="sftpPort"
-                nodeId={blockId}
-                onChange={(value) =>
-                  update({ sftpPort: value.replace(/[^0-9]/g, "") })
-                }
-                value={sftpPort ?? ""}
-                className="nopan text-xs"
-              />
-            </DestinationField>
-            <DestinationField label="Username" help="The SFTP username.">
-              <WorkflowBlockInputTextarea
-                name="sftpUsername"
-                nodeId={blockId}
-                onChange={(value) => update({ sftpUsername: value })}
-                value={sftpUsername ?? ""}
-                className="nopan text-xs"
-              />
-            </DestinationField>
-            <DestinationField
-              label="Password"
-              help="Password auth. Leave blank if using a private key. Reference a secret parameter for security."
-            >
-              <WorkflowBlockInput
-                name="sftpPassword"
-                nodeId={blockId}
-                type="password"
-                onChange={(value) => update({ sftpPassword: value })}
-                value={sftpPassword ?? ""}
-                className="nopan text-xs"
-              />
-            </DestinationField>
-            <DestinationField
-              label="Private Key"
-              help="PEM private key for key-based auth. Leave blank if using a password. Reference a secret parameter for security."
-            >
-              <WorkflowBlockInputTextarea
-                name="sftpPrivateKey"
-                nodeId={blockId}
-                onChange={(value) => update({ sftpPrivateKey: value })}
-                value={sftpPrivateKey ?? ""}
-                className="nopan text-xs"
-              />
-            </DestinationField>
-            <DestinationField
-              label="Private Key Passphrase (Optional)"
-              help="Optional passphrase for the private key."
-            >
-              <WorkflowBlockInput
-                name="sftpPrivateKeyPassphrase"
-                nodeId={blockId}
-                type="password"
-                onChange={(value) =>
-                  update({ sftpPrivateKeyPassphrase: value })
-                }
-                value={sftpPrivateKeyPassphrase ?? ""}
-                className="nopan text-xs"
-              />
-            </DestinationField>
-            <DestinationField
-              label="(Optional) Remote Directory"
-              help="Remote directory to upload into. Created if it does not exist. Defaults to the login directory."
-            >
-              <WorkflowBlockInputTextarea
-                name="sftpRemotePath"
-                nodeId={blockId}
-                onChange={(value) => update({ sftpRemotePath: value })}
-                value={sftpRemotePath ?? ""}
-                className="nopan text-xs"
-              />
-            </DestinationField>
-            <DestinationField
-              label="(Optional) Host Key"
-              help="If blank, the server's host key is NOT verified and the connection can be intercepted (MITM). Pin a host key (e.g. 'ssh-ed25519 AAAA...') for untrusted networks."
-            >
-              <WorkflowBlockInputTextarea
-                name="sftpHostKey"
-                nodeId={blockId}
-                onChange={(value) => update({ sftpHostKey: value })}
-                value={sftpHostKey ?? ""}
-                className="nopan text-xs"
-              />
-            </DestinationField>
-          </>
-        )}
-
-        {showGoogleDriveSourceAccount && (
-          <DestinationField
-            label="Google Drive Source Account (Optional)"
-            help="Only applies when the URL above is a private Google Drive link: the file is fetched through this connected account instead of the browser."
-          >
-            <GoogleOAuthCredentialSelector
-              nodeId={blockId}
-              value={googleCredentialId ?? ""}
-              onChange={(value) => update({ googleCredentialId: value })}
-              requiredScopes={GOOGLE_DRIVE_REQUIRED_SCOPES}
-              optional
-            />
-          </DestinationField>
-        )}
+        {downloadTarget === "sftp" && sftpConnectionFields}
 
         {downloadTarget !== "website" && (
           <DestinationField
@@ -595,6 +667,31 @@ function FileDownloadEditorBody({
           </AccordionTrigger>
           <AccordionContent className="pl-6 pr-1 pt-1">
             <div className="space-y-4">
+              <div className="space-y-4">
+                <div className="flex items-center gap-2">
+                  <Label className="text-sm font-medium text-foreground">
+                    Read from SFTP (Optional)
+                  </Label>
+                  <HelpTooltip content="Read the file from an SFTP server instead of browsing for it. A source path replaces the URL and download goal above." />
+                </div>
+                <DestinationField
+                  label="SFTP Source Path"
+                  help="The file path to read from the SFTP server. Setting this path uses SFTP as the source instead of a browser URL."
+                >
+                  <WorkflowBlockInputTextarea
+                    name="sftpSourcePath"
+                    nodeId={blockId}
+                    onChange={(value) => update({ sftpSourcePath: value })}
+                    value={sftpSourcePath ?? ""}
+                    placeholder="/path/to/file"
+                    className="nopan text-xs"
+                  />
+                </DestinationField>
+                {hasSftpSource &&
+                  downloadTarget !== "sftp" &&
+                  sftpConnectionFields}
+              </div>
+              <Separator />
               <div className="space-y-2">
                 <ModelSelector
                   className="nopan w-52 text-xs"
@@ -692,11 +789,6 @@ function FileDownloadEditorBody({
                 onNextLoopOnFailureChange={(checked) =>
                   update({ nextLoopOnFailure: checked })
                 }
-              />
-              <DisableCache
-                disableCache={disableCache}
-                editable={editable}
-                onDisableCacheChange={(next) => update({ disableCache: next })}
               />
               <IgnoreWorkflowSystemPrompt
                 ignoreWorkflowSystemPrompt={

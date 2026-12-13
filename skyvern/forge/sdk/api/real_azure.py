@@ -1,15 +1,18 @@
 """Real implementations of Azure clients (Vault and Storage) and their factories."""
 
+import os
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from mimetypes import add_type, guess_type
 from typing import IO, Self
 
 import structlog
-from azure.core.exceptions import ResourceNotFoundError
+from azure.core import MatchConditions
+from azure.core.exceptions import ResourceExistsError, ResourceModifiedError, ResourceNotFoundError
 from azure.identity.aio import ClientSecretCredential, DefaultAzureCredential
 from azure.keyvault.secrets.aio import SecretClient
 from azure.storage.blob import BlobSasPermissions, ContentSettings, StandardBlobTier, generate_blob_sas
-from azure.storage.blob.aio import BlobServiceClient
+from azure.storage.blob.aio import BlobServiceClient, StorageStreamDownloader
 
 from skyvern.config import settings
 from skyvern.forge.sdk.api.azure import (
@@ -19,6 +22,7 @@ from skyvern.forge.sdk.api.azure import (
     AzureUri,
 )
 from skyvern.forge.sdk.schemas.organizations import AzureClientSecretCredential
+from skyvern.utils.content_disposition import build_attachment_disposition
 
 # Register custom mime types for mimetypes guessing
 add_type("application/json", ".har")
@@ -182,6 +186,63 @@ class RealAsyncAzureStorageClient(AsyncAzureStorageClient):
             tags=tags,
         )
 
+    async def put_file_if_absent(
+        self,
+        uri: str,
+        data: bytes,
+        checksum: str,
+        tier: StandardBlobTier = StandardBlobTier.HOT,
+    ) -> None:
+        """Write a blob only if none exists. An existing blob with the same size and checksum is left alone; a different one raises."""
+        parsed = AzureUri(uri)
+        await self._ensure_container_exists(parsed.container)
+        container_client = self._get_blob_service_client().get_container_client(parsed.container)
+        try:
+            await container_client.upload_blob(
+                name=parsed.blob_path,
+                data=data,
+                overwrite=False,
+                standard_blob_tier=tier,
+                metadata={"sha256_checksum": checksum},
+            )
+        except ResourceExistsError:
+            existing = await container_client.get_blob_client(parsed.blob_path).get_blob_properties()
+            if existing.size != len(data) or (existing.metadata or {}).get("sha256_checksum") != checksum:
+                raise ValueError("existing object differs from the confirmed download") from None
+
+    async def put_file_if_match(
+        self,
+        uri: str,
+        data: bytes,
+        etag: str | None,
+        tier: StandardBlobTier = StandardBlobTier.HOT,
+        tags: dict[str, str] | None = None,
+    ) -> bool:
+        """Replace a blob only while it still has ``etag``, or create it only while absent when ``etag`` is None.
+
+        False when the blob changed, appeared or was deleted since it was read."""
+        parsed = AzureUri(uri)
+        await self._ensure_container_exists(parsed.container)
+        container_client = self._get_blob_service_client().get_container_client(parsed.container)
+        try:
+            if etag:
+                await container_client.upload_blob(
+                    name=parsed.blob_path,
+                    data=data,
+                    overwrite=True,
+                    etag=etag,
+                    match_condition=MatchConditions.IfNotModified,
+                    standard_blob_tier=tier,
+                    tags=tags,
+                )
+            else:
+                await container_client.upload_blob(
+                    name=parsed.blob_path, data=data, overwrite=False, standard_blob_tier=tier, tags=tags
+                )
+        except (ResourceExistsError, ResourceModifiedError, ResourceNotFoundError):
+            return False
+        return True
+
     async def upload_file_from_path(
         self,
         uri: str,
@@ -229,14 +290,29 @@ class RealAsyncAzureStorageClient(AsyncAzureStorageClient):
         )
         return uri
 
-    async def download_file(self, uri: str, log_exception: bool = True) -> bytes | None:
+    async def download_file(
+        self,
+        uri: str,
+        log_exception: bool = True,
+        length: int | None = None,
+        *,
+        raise_on_error: bool = False,
+        on_version: Callable[[str], None] | None = None,
+    ) -> bytes | None:
+        """The whole blob, or only its first ``length`` bytes."""
         parsed = AzureUri(uri)
         try:
             client = self._get_blob_service_client()
             container_client = client.get_container_client(parsed.container)
             blob_client = container_client.get_blob_client(parsed.blob_path)
-            download = await blob_client.download_blob()
-            return await download.readall()
+            if length is None:
+                download = await blob_client.download_blob()
+            else:
+                download = await blob_client.download_blob(offset=0, length=length)
+            data = await download.readall()
+            if on_version is not None and (etag := download.properties.etag):
+                on_version(etag)
+            return data
         except ResourceNotFoundError:
             if log_exception:
                 LOG.warning("Azure blob not found", uri=uri)
@@ -244,7 +320,16 @@ class RealAsyncAzureStorageClient(AsyncAzureStorageClient):
         except Exception:
             if log_exception:
                 LOG.exception("Failed to download from Azure", uri=uri)
+            if raise_on_error:
+                raise
             return None
+
+    async def open_blob_download(self, uri: str, etag: str) -> StorageStreamDownloader[bytes]:
+        """A chunked download that fails once the blob is no longer the ``etag`` version."""
+        parsed = AzureUri(uri)
+        container_client = self._get_blob_service_client().get_container_client(parsed.container)
+        blob_client = container_client.get_blob_client(parsed.blob_path)
+        return await blob_client.download_blob(etag=etag, match_condition=MatchConditions.IfNotModified)
 
     async def get_blob_properties(self, uri: str) -> dict | None:
         parsed = AzureUri(uri)
@@ -306,8 +391,22 @@ class RealAsyncAzureStorageClient(AsyncAzureStorageClient):
             LOG.exception("Failed to list Azure blobs", container=container, prefix=prefix)
             return []
 
-    def create_sas_url(self, uri: str, expiry_hours: int = 24) -> str | None:
+    def create_sas_url(
+        self,
+        uri: str,
+        expiry_seconds: int = 24 * 60 * 60,
+        attachment_filename: str | None = None,
+        inline_content_type: str | None = None,
+    ) -> str | None:
         parsed = AzureUri(uri)
+        content_disposition = None
+        content_type = None
+        if attachment_filename is not None:
+            content_disposition = build_attachment_disposition(attachment_filename)
+            content_type = "application/octet-stream"
+        elif inline_content_type is not None:
+            content_disposition = "inline"
+            content_type = inline_content_type
         try:
             sas_token = generate_blob_sas(
                 account_name=self.account_name,
@@ -315,7 +414,9 @@ class RealAsyncAzureStorageClient(AsyncAzureStorageClient):
                 blob_name=parsed.blob_path,
                 account_key=self.account_key,
                 permission=BlobSasPermissions(read=True),
-                expiry=datetime.now(timezone.utc) + timedelta(hours=expiry_hours),
+                expiry=datetime.now(timezone.utc) + timedelta(seconds=expiry_seconds),
+                content_disposition=content_disposition,
+                content_type=content_type,
             )
             return (
                 f"https://{self.account_name}.blob.core.windows.net/{parsed.container}/{parsed.blob_path}?{sas_token}"
@@ -324,11 +425,30 @@ class RealAsyncAzureStorageClient(AsyncAzureStorageClient):
             LOG.exception("Failed to create SAS URL", uri=uri)
             return None
 
-    async def create_sas_urls(self, uris: list[str], expiry_hours: int = 24) -> list[str] | None:
+    async def create_sas_urls(
+        self,
+        uris: list[str],
+        expiry_seconds: int = 24 * 60 * 60,
+        attachment_filenames: list[str | None] | None = None,
+        inline_content_type: str | None = None,
+    ) -> list[str] | None:
+        """With ``attachment_filenames`` (one per uri, None for the blob basename), the URLs force an
+        attachment download as octet-stream so stored user content never renders on the storage origin.
+        ``inline_content_type`` instead serves every uri inline as that type."""
+        if attachment_filenames is not None and len(attachment_filenames) != len(uris):
+            raise ValueError("attachment_filenames must have one entry per uri")
         try:
             sas_urls: list[str] = []
-            for uri in uris:
-                url = self.create_sas_url(uri, expiry_hours)
+            for index, uri in enumerate(uris):
+                attachment_filename = None
+                if attachment_filenames is not None:
+                    attachment_filename = attachment_filenames[index] or os.path.basename(AzureUri(uri).blob_path)
+                url = self.create_sas_url(
+                    uri,
+                    expiry_seconds,
+                    attachment_filename=attachment_filename,
+                    inline_content_type=inline_content_type,
+                )
                 if url is None:
                     LOG.warning("SAS URL generation failed, aborting batch", failed_uri=uri, uris=uris)
                     return None
@@ -357,6 +477,7 @@ class RealAsyncAzureStorageClient(AsyncAzureStorageClient):
             "Metadata": props.get("metadata", {}),
             "LastModified": props.get("last_modified"),
             "ContentLength": props.get("size"),
+            "ETag": props.get("etag"),
         }
 
     async def delete_file(self, uri: str) -> None:

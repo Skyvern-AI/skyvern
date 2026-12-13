@@ -44,6 +44,9 @@ function HttpRequestBlockFormBody({
       downloadFilename: data.downloadFilename,
       saveResponseAsFile: data.saveResponseAsFile,
       secretResponsePaths: data.secretResponsePaths ?? [],
+      maxRetries: data.maxRetries,
+      retryDelaySeconds: data.retryDelaySeconds,
+      retryNonIdempotent: data.retryNonIdempotent,
       continueOnFailure: data.continueOnFailure,
     }),
     [
@@ -58,6 +61,9 @@ function HttpRequestBlockFormBody({
       data.downloadFilename,
       data.saveResponseAsFile,
       data.secretResponsePaths,
+      data.maxRetries,
+      data.retryDelaySeconds,
+      data.retryNonIdempotent,
       data.continueOnFailure,
     ],
   );

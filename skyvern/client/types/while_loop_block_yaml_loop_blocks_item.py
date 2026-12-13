@@ -13,6 +13,7 @@ from .branch_condition_yaml import BranchConditionYaml
 from .branch_criteria_yaml import BranchCriteriaYaml
 from .code_block_step_yaml import CodeBlockStepYaml
 from .code_block_yaml_data_schema import CodeBlockYamlDataSchema
+from .email_organize_action import EmailOrganizeAction
 from .email_inbox_block_yaml_email_client import EmailInboxBlockYamlEmailClient
 from .extraction_block_yaml_data_schema import ExtractionBlockYamlDataSchema
 from .file_storage_type import FileStorageType
@@ -125,6 +126,7 @@ class WhileLoopBlockYamlLoopBlocksItem_Code(UniversalBaseModel):
     prompt: typing.Optional[str] = None
     steps: typing.Optional[typing.List[CodeBlockStepYaml]] = None
     data_schema: typing.Optional[CodeBlockYamlDataSchema] = None
+    totp_verification_url: typing.Optional[str] = None
 
     if IS_PYDANTIC_V2:
         model_config: typing.ClassVar[pydantic.ConfigDict] = pydantic.ConfigDict(extra="allow", frozen=True)  # type: ignore # Pydantic v2
@@ -218,6 +220,7 @@ class WhileLoopBlockYamlLoopBlocksItem_FileUpload(UniversalBaseModel):
     azure_folder_path: typing.Optional[str] = None
     google_credential_id: typing.Optional[str] = None
     google_drive_folder_id: typing.Optional[str] = None
+    google_drive_save_as_sheet: typing.Optional[bool] = None
     sftp_host: typing.Optional[str] = None
     sftp_port: typing.Optional[int] = None
     sftp_username: typing.Optional[str] = None
@@ -613,6 +616,9 @@ class WhileLoopBlockYamlLoopBlocksItem_HttpRequest(UniversalBaseModel):
     download_filename: typing.Optional[str] = None
     save_response_as_file: typing.Optional[bool] = None
     secret_response_paths: typing.Optional[typing.List[str]] = None
+    max_retries: typing.Optional[int] = None
+    retry_delay_seconds: typing.Optional[int] = None
+    retry_non_idempotent: typing.Optional[bool] = None
     parameter_keys: typing.Optional[typing.List[str]] = None
 
     if IS_PYDANTIC_V2:
@@ -776,7 +782,10 @@ class WhileLoopBlockYamlLoopBlocksItem_EmailInbox(UniversalBaseModel):
     ignore_workflow_system_prompt: typing.Optional[bool] = None
     next_loop_on_failure: typing.Optional[bool] = None
     email_client: EmailInboxBlockYamlEmailClient
+    credential_source: typing.Optional[typing.Literal["native", "nango"]] = None
+    connection_id: typing.Optional[str] = None
     credential_id: typing.Optional[str] = None
+    trigger_email: typing.Optional[bool] = None
     folder: typing.Optional[str] = None
     prompt: typing.Optional[str] = None
     sender: typing.Optional[str] = None
@@ -784,6 +793,13 @@ class WhileLoopBlockYamlLoopBlocksItem_EmailInbox(UniversalBaseModel):
     newer_than_days: typing.Optional[int] = None
     max_results: typing.Optional[int] = None
     include_body: typing.Optional[bool] = None
+    organize_action: typing.Optional[EmailOrganizeAction] = None
+    organize_label: typing.Optional[str] = None
+    unread_only: typing.Optional[bool] = None
+    skip_label: typing.Optional[str] = None
+    received_since_run_start: typing.Optional[bool] = None
+    received_after: typing.Optional[str] = None
+    max_wait_seconds: typing.Optional[int] = None
     parameter_keys: typing.Optional[typing.List[str]] = None
 
     if IS_PYDANTIC_V2:

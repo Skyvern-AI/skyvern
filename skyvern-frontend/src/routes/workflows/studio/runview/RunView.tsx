@@ -4,7 +4,6 @@ import {
   runIsRetryWaiting,
 } from "@/routes/workflows/workflowRun/runRetryState";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { MagnifyingGlassIcon } from "@radix-ui/react-icons";
 import {
   Link,
   useLocation,
@@ -13,20 +12,8 @@ import {
   useSearchParams,
 } from "react-router-dom";
 
-import { Status } from "@/api/types";
-import {
-  Command,
-  CommandEmpty,
-  CommandGroup,
-  CommandInput,
-  CommandItem,
-  CommandList,
-} from "@/components/ui/command";
-import {
-  Popover,
-  PopoverContent,
-  PopoverTrigger,
-} from "@/components/ui/popover";
+import { Status, type DownloadedFileInfo } from "@/api/types";
+import { useActiveOrgId } from "@/store/ActiveOrgContext";
 
 import {
   SELECTED_BLOCK_SEARCH_PARAM,
@@ -39,6 +26,8 @@ import {
 import { useRunViewStore } from "@/store/RunViewStore";
 import { useStudioBrowserStore } from "@/store/useStudioBrowserStore";
 import { useWorkflowBlockSearchStore } from "@/store/WorkflowBlockSearchStore";
+import { useDocOnScreen } from "../../editor/doc/useDocOnScreen";
+import { useLocateBlockStore } from "../../editor/runValidation/useLocateBlockStore";
 import {
   type WorkflowRunMilestoneCardProps,
   usePageSlots,
@@ -49,7 +38,6 @@ import {
   shouldShowRecoveryGuidance,
 } from "@/components/onboarding/FirstRunRecoveryGuidance";
 import { useFeatureFlag } from "@/hooks/useFeatureFlag";
-import { RunTagsEditor } from "@/routes/tasks/components/tagging/RunTagsEditor";
 import { useOnboardingStateOptional } from "@/store/onboarding/useOnboardingState";
 import {
   getRecoveryGuidanceRetryNavigation,
@@ -58,30 +46,22 @@ import {
   type RecoveryGuidanceTelemetryContext,
 } from "@/util/onboarding/recoveryGuidanceTelemetry";
 
-import { constructCacheKeyValue } from "../../editor/utils";
-import { useBlockScriptsQuery } from "../../hooks/useBlockScriptsQuery";
-import { useFallbackEpisodesQuery } from "../../hooks/useFallbackEpisodesQuery";
 import { useRefreshOnboardingOnRunCompletion } from "../../hooks/useRefreshOnboardingOnRunCompletion";
 import { useWorkflowRunTimelineQuery } from "../../hooks/useWorkflowRunTimelineQuery";
 import { useWorkflowRunWithWorkflowQuery } from "../../hooks/useWorkflowRunWithWorkflowQuery";
-import { ResizableTimelineSplit } from "../../workflowRun/ResizableTimelineSplit";
-import { WorkflowRunBlockDetail } from "../../workflowRun/WorkflowRunBlockDetail";
-import { WorkflowRunCode } from "../../workflowRun/WorkflowRunCode";
 import { WorkflowRunHumanInteraction } from "../../workflowRun/WorkflowRunHumanInteraction";
-import { ScriptUpdateCard } from "../../workflowRun/ScriptUpdateCard";
 import { WorkflowRunTimeline } from "../../workflowRun/WorkflowRunTimeline";
 import { WorkflowRunVerificationCodeForm } from "../../workflowRun/WorkflowRunVerificationCodeForm";
 import { findRunCodeBlockFailure } from "../../workflowRun/codeBlockFailure";
-import { pickDownloadedFileFilename } from "../../workflowRun/blockDownloadedFiles";
 import {
-  buildBlockOrderIndex,
-  collectTimelineSearchTargets,
+  pickDownloadedFileFilename,
+  runDownloadRefresh,
+} from "../../workflowRun/blockDownloadedFiles";
+import {
   filterTimelineToAttempt,
   findActiveItem,
   findAwaitingHumanInteractionBlock,
-  flattenTimelineChronologically,
   parseActiveIterationParam,
-  type TimelineSearchTarget,
 } from "../../workflowRun/workflowTimelineUtils";
 import { getOrderedRunParameters, getRerunNavigationState } from "../../utils";
 import {
@@ -99,21 +79,30 @@ import {
   toReadableSearch,
 } from "../panes";
 import { useStudioPanes } from "../useStudioPanes";
-import { collectBlockPrompts } from "./blockPrompts";
 import { formatFailureReason } from "../../workflowRun/failureReasonFormat";
 import { matchFailureTips } from "./failureTips";
+import { RunApiWebhooksView } from "./RunApiWebhooksView";
 import { RunInputsSection, type RunInputMeta } from "./RunInputsSection";
+import {
+  useRunStatusNotifications,
+  type WatchedRunStatuses,
+} from "../../workflowRun/useRunStatusNotifications";
+import { visitWorkflowBlocks } from "../../workflowBlockUtils";
+import { type WorkflowBlockType } from "../../types/workflowTypes";
 import {
   RunOutputsSection,
   type RunOutputError,
   type RunOutputFile,
 } from "./RunOutputsSection";
-import { failingBlock } from "./failingBlock";
+import { failedBlockRuns, failingBlock } from "./failingBlock";
+import { RunBlockCard } from "./RunBlockCard";
 import { RunPlaceholder } from "./RunPlaceholder";
 import { RunFeedback } from "@/components/feedback/RunFeedback";
+import { RunHeaderFiles } from "./RunHeaderFiles";
 import { RunSummaryStrip } from "./RunSummaryStrip";
 import { type WorkflowRunBlock } from "../../types/workflowRunTypes";
 import {
+  ContinuedFailuresLine,
   FailureRecoveryActions,
   RunFailureLine,
 } from "./RunFailurePresentation";
@@ -128,7 +117,7 @@ function isRunPaneView(value: string | null): value is RunPaneView {
     value === "timeline" ||
     value === "inputs" ||
     value === "outputs" ||
-    value === "code"
+    value === "api"
   );
 }
 
@@ -140,6 +129,8 @@ type RunViewProps = {
   onFix?: (failingLabel?: string | null) => void;
   onRetry?: () => void;
   milestoneRerun?: WorkflowRunMilestoneCardProps["rerun"];
+  // False keeps the pinned step out of ?active= (a ?active= URL reloads into the run layout).
+  mirrorSelectionToUrl?: boolean;
 };
 
 function isRunOutputError(value: unknown): value is RunOutputError {
@@ -179,78 +170,6 @@ function useLiveClock(active: boolean) {
   }, [active]);
 }
 
-function TimelineBlockSearch({
-  targets,
-  onJump,
-}: {
-  targets: Array<TimelineSearchTarget>;
-  onJump: (target: TimelineSearchTarget) => void;
-}) {
-  const [open, setOpen] = useState(false);
-  const [query, setQuery] = useState("");
-  const closeAndReset = () => {
-    setOpen(false);
-    setQuery("");
-  };
-  return (
-    <Popover
-      open={open}
-      onOpenChange={(next) => (next ? setOpen(true) : closeAndReset())}
-    >
-      <PopoverTrigger asChild>
-        <button
-          type="button"
-          aria-label="Search blocks"
-          className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-        >
-          <MagnifyingGlassIcon className="size-3.5" />
-        </button>
-      </PopoverTrigger>
-      <PopoverContent align="end" sideOffset={6} className="w-64 p-0">
-        <Command
-          onKeyDown={(event) => {
-            // Keep Escape local: Studio may mount the editor canvas beside the
-            // run view, whose window Escape handler would clear its selection.
-            if (event.key === "Escape") {
-              event.stopPropagation();
-              closeAndReset();
-            }
-          }}
-        >
-          <CommandInput
-            placeholder="Search blocks…"
-            value={query}
-            onValueChange={setQuery}
-          />
-          <CommandList>
-            <CommandEmpty>No blocks found.</CommandEmpty>
-            <CommandGroup>
-              {targets.map((target) => (
-                <CommandItem
-                  key={target.block.workflow_run_block_id}
-                  value={target.block.workflow_run_block_id}
-                  keywords={[target.label]}
-                  onSelect={() => {
-                    onJump(target);
-                    closeAndReset();
-                  }}
-                >
-                  {target.order !== null ? (
-                    <span className="mr-2 shrink-0 text-muted-foreground">
-                      #{target.order}
-                    </span>
-                  ) : null}
-                  <span className="truncate">{target.label}</span>
-                </CommandItem>
-              ))}
-            </CommandGroup>
-          </CommandList>
-        </Command>
-      </PopoverContent>
-    </Popover>
-  );
-}
-
 /**
  * Overview pane body: the run timeline + step detail (under the summary strip),
  * with Inputs / Outputs / Code as sibling views. The view toggles live in the
@@ -264,6 +183,7 @@ export function RunView({
   onFix,
   onRetry,
   milestoneRerun,
+  mirrorSelectionToUrl = true,
 }: RunViewProps) {
   const { workflowRunMilestoneCard: WorkflowRunMilestoneCard } = usePageSlots();
   const { runId: pathRunId } = useParams();
@@ -275,6 +195,7 @@ export function RunView({
     isLoading,
     isPlaceholderData: runIsPlaceholder,
     isError: statusUnavailable,
+    refetch: refetchRun,
   } = useWorkflowRunWithWorkflowQuery(queryOptions);
   useRefreshOnboardingOnRunCompletion(
     runIsPlaceholder ? undefined : workflowRun,
@@ -297,17 +218,15 @@ export function RunView({
     [timeline, workflowRun],
   );
   const pinnedFrameId = useRunViewStore((s) => s.pinnedFrameId);
+  const pinnedAutomatically = useRunViewStore((s) => s.pinnedAutomatically);
   const activeIteration = useRunViewStore((s) => s.activeIteration);
   const pinFrame = useRunViewStore((s) => s.pinFrame);
+  const autoPinFrame = useRunViewStore((s) => s.autoPinFrame);
   const jumpToLive = useRunViewStore((s) => s.jumpToLive);
   const resetRunView = useRunViewStore((s) => s.reset);
-  const {
-    panes: studioPanes,
-    openPane,
-    setOpenPanes,
-    preserveNextEntry,
-  } = useStudioPanes();
+  const { panes: studioPanes, preserveNextEntry } = useStudioPanes();
   const runPaneOpen = studioPanes.includes("overview");
+  const docOnScreen = useDocOnScreen();
   const navigate = useNavigate();
   const location = useLocation();
   const [searchParams] = useSearchParams();
@@ -322,30 +241,23 @@ export function RunView({
   const view = useRunPaneViewStore((s) => s.view);
   const setPaneView = useRunPaneViewStore((s) => s.setView);
   const resetPaneView = useRunPaneViewStore((s) => s.reset);
-  const [outputSummary, setOutputSummary] = useState<string | null>(null);
+  const selectionIsAutomatic =
+    pinnedFrameId === null || pinnedFrameId === "stream" || pinnedAutomatically;
+  const [watchedStatuses, setWatchedStatuses] = useState<WatchedRunStatuses>(
+    () => new Set(),
+  );
+  const [focusedFileUrl, setFocusedFileUrl] = useState<string | null>(null);
+  const activeOrgId = useActiveOrgId();
+  const [retryDownload, setRetryDownload] = useState<{
+    scope: string;
+    file: RunOutputFile;
+  } | null>(null);
   const finalized =
     !statusUnavailable && workflowRun
       ? runIsLogicallyFinal(workflowRun)
       : false;
   const workflow = workflowRun?.workflow;
   const workflowPermanentId = workflow?.workflow_permanent_id;
-  const isWorkflowDeleted = Boolean(workflow?.deleted_at);
-  const cacheKey = workflow?.cache_key ?? "";
-  const cacheKeyValue =
-    constructCacheKeyValue({ codeKey: cacheKey, workflow, workflowRun }) ?? "";
-  const { data: blockScriptsPublished } = useBlockScriptsQuery({
-    cacheKey,
-    cacheKeyValue,
-    enabled: finalized && !isWorkflowDeleted,
-    workflowPermanentId,
-    status: "published",
-    workflowRunId: workflowRun?.workflow_run_id,
-  });
-  const { data: fallbackEpisodes } = useFallbackEpisodesQuery({
-    workflowPermanentId,
-    workflowRunId: workflowRun?.workflow_run_id,
-    enabled: finalized && !isWorkflowDeleted,
-  });
   const onboarding = useOnboardingStateOptional();
   const recoveryGuidanceTreatmentSurfaceEnabled =
     useFeatureFlag(RECOVERY_GUIDANCE_TREATMENT_SURFACE_FLAG) === true;
@@ -426,7 +338,7 @@ export function RunView({
   // A pinned frame belongs to one run; drop it when the run changes.
   useEffect(() => {
     resetRunView();
-    setOutputSummary(null);
+    setWatchedStatuses(new Set());
     resetPaneView();
     // Adopt the standing editor selection without acting on it, so a cold open
     // and a run switch land via ?active= / the auto-pin one-shot rather than
@@ -505,8 +417,11 @@ export function RunView({
     const next = new URLSearchParams(
       window.location.search || searchParamsRef.current.toString(),
     );
+    // Not mirroring also clears a selection left in the URL from before.
     const desired =
-      pinnedFrameId && !/:\d+$/.test(pinnedFrameId) ? pinnedFrameId : null;
+      mirrorSelectionToUrl && pinnedFrameId && !/:\d+$/.test(pinnedFrameId)
+        ? pinnedFrameId
+        : null;
     const desiredIteration =
       desired && activeIteration !== null ? String(activeIteration) : null;
     if (
@@ -534,6 +449,7 @@ export function RunView({
     workflowRunId,
     navigate,
     preserveNextEntry,
+    mirrorSelectionToUrl,
   ]);
 
   // Stabilize an ?active=-only deep link by ADDING ?wr= when it's absent. Gated on
@@ -573,16 +489,6 @@ export function RunView({
     () => buildFilmstrip(currentTimeline),
     [currentTimeline],
   );
-  const searchTargets = useMemo(
-    () =>
-      currentTimeline
-        ? collectTimelineSearchTargets(
-            flattenTimelineChronologically(currentTimeline),
-            buildBlockOrderIndex(currentTimeline),
-          )
-        : [],
-    [currentTimeline],
-  );
 
   const outcome = runOutcomeFromStatus(workflowRun);
   // A user-canceled run isn't a failure — don't show the "run failed" CTA.
@@ -613,6 +519,13 @@ export function RunView({
   const failedBlock = useMemo(
     () => failingBlock(currentTimeline, finallyBlockLabel),
     [currentTimeline, finallyBlockLabel],
+  );
+  const continuedFailures = useMemo(
+    () =>
+      outcome === "success" && !runIsPlaceholder
+        ? failedBlockRuns(currentTimeline)
+        : [],
+    [outcome, runIsPlaceholder, currentTimeline],
   );
   const failureBlockId =
     codeFailure?.workflowRunBlockId ??
@@ -682,7 +595,7 @@ export function RunView({
     const target =
       failed && failureBlockId ? failureBlockId : landingSelectionId;
     if (target) {
-      pinFrame(target);
+      autoPinFrame(target);
     }
   }, [
     workflowRunId,
@@ -691,7 +604,7 @@ export function RunView({
     landingSelectionId,
     failed,
     failureBlockId,
-    pinFrame,
+    autoPinFrame,
     pathRunId,
     runIsPlaceholder,
     timelineIsPlaceholder,
@@ -767,32 +680,82 @@ export function RunView({
       : null;
   }, [workflowRun]);
 
+  const downloadScope =
+    workflowRun && !runIsPlaceholder
+      ? JSON.stringify([
+          activeOrgId,
+          workflowRun.workflow_run_id,
+          getRunAttempt(workflowRun),
+        ])
+      : null;
   const downloadedFiles = useMemo<RunOutputFile[]>(() => {
     const filenameByUrl = new Map<string, string>();
     const files: RunOutputFile[] = [];
     const seen = new Set<string>();
-    const pushFile = (url: string, filename?: string | null) => {
+    const pushFile = (url: string, file?: DownloadedFileInfo) => {
       if (seen.has(url)) {
         return;
       }
       seen.add(url);
-      files.push({
+      const output: RunOutputFile = {
         url,
-        filename: filename || pickDownloadedFileFilename(url, filenameByUrl),
-      });
+        filename:
+          file?.filename || pickDownloadedFileFilename(url, filenameByUrl),
+        size: file?.file_size ?? null,
+      };
+      const refresh = runDownloadRefresh(url, file, refetchRun);
+      if (refresh && downloadScope) {
+        output.refreshHref = async () => {
+          const selection = { scope: downloadScope, file: output };
+          setRetryDownload(selection);
+          const refreshed = await refresh();
+          if (refreshed && refreshed !== url) {
+            setRetryDownload((current) =>
+              current === selection ? null : current,
+            );
+          }
+          return refreshed;
+        };
+      }
+      files.push(output);
     };
     for (const file of workflowRun?.downloaded_files ?? []) {
       if (file.filename) {
         filenameByUrl.set(file.url, file.filename);
       }
-      pushFile(file.url, file.filename);
+      pushFile(file.url, file);
     }
     // Prefer rich metadata first; URL fallback only fills gaps without duplicating.
     for (const url of workflowRun?.downloaded_file_urls ?? []) {
       pushFile(url);
     }
+    if (
+      retryDownload &&
+      retryDownload.scope === downloadScope &&
+      !seen.has(retryDownload.file.url)
+    ) {
+      files.push({ ...retryDownload.file, retryOnly: true });
+    }
     return files;
-  }, [workflowRun]);
+  }, [workflowRun, refetchRun, downloadScope, retryDownload]);
+
+  useEffect(() => {
+    if (!focusedFileUrl) {
+      return;
+    }
+    const timer = window.setTimeout(() => setFocusedFileUrl(null), 2000);
+    return () => window.clearTimeout(timer);
+  }, [focusedFileUrl]);
+  const openOutputFile = useCallback(
+    (url: string) => {
+      setFocusedFileUrl(url);
+      setPaneView("outputs");
+      const next = new URLSearchParams(location.search);
+      next.set("view", "outputs");
+      navigate({ search: toReadableSearch(next) }, { replace: true });
+    },
+    [location.search, navigate, setPaneView],
+  );
 
   const runErrors = useMemo<RunOutputError[]>(() => {
     return normalizeRunOutputErrors(workflowRun?.errors);
@@ -805,9 +768,6 @@ export function RunView({
   const runInputs = useMemo(() => {
     const definitionParameters =
       workflowRun?.workflow?.workflow_definition?.parameters;
-    const blockPrompts = collectBlockPrompts(
-      workflowRun?.workflow?.workflow_definition?.blocks ?? [],
-    );
     const runParameters =
       (workflowRun?.parameters as Record<string, unknown> | undefined) ?? {};
     const parameters = getOrderedRunParameters(
@@ -826,7 +786,17 @@ export function RunView({
       const text = typeof value === "string" ? value : JSON.stringify(value);
       meta.push({ label, value: text, to: href?.(text) });
     };
-    pushMeta("Webhook URL", workflowRun?.webhook_callback_url);
+    const startedBy = workflowRun?.started_by;
+    meta.push(
+      { label: "Browser", value: workflowRun?.browser_type ?? "" },
+      {
+        label: "Started by",
+        value: startedBy
+          ? [startedBy.title, startedBy.detail].filter(Boolean).join(" · ")
+          : "",
+      },
+      { label: "Webhook", value: workflowRun?.webhook_callback_url ?? "" },
+    );
     // Task 2.0 runs store TOTP config on task_v2, not the top-level run.
     pushMeta(
       "TOTP URL",
@@ -849,10 +819,26 @@ export function RunView({
       workflowRun?.browser_profile_id,
       (id) => `/browser-profiles/${id}`,
     );
-    pushMeta("Run with", workflowRun?.run_with);
     pushMeta("Max screenshot scrolls", workflowRun?.max_screenshot_scrolls);
-    return { parameters, blockPrompts, meta };
+    return { parameters, meta };
   }, [workflowRun]);
+
+  const outputBlockTypes = useMemo(() => {
+    const types = new Map<string, WorkflowBlockType>();
+    visitWorkflowBlocks(
+      workflowRun?.workflow?.workflow_definition?.blocks ?? [],
+      (block) => {
+        types.set(block.label, block.block_type);
+      },
+    );
+    return types;
+  }, [workflowRun]);
+
+  useRunStatusNotifications({
+    run: workflowRun ?? { status: Status.Created },
+    title: workflowRun?.workflow?.title,
+    watched: watchedStatuses,
+  });
 
   // Task 2.0 runs carry their output (and any webhook failure) on task_v2,
   // not on the workflow-run outputs field.
@@ -862,11 +848,7 @@ export function RunView({
     workflowRun?.webhook_failure_reason ??
     null;
 
-  const hasInputs =
-    runInputs.parameters.length > 0 ||
-    runInputs.blockPrompts.length > 0 ||
-    runInputs.meta.length > 0;
-  const hasOutputs = runHasOutputs(workflowRun);
+  const hasOutputs = runHasOutputs(workflowRun) || downloadedFiles.length > 0;
 
   if (!workflowRun) {
     return (
@@ -889,12 +871,12 @@ export function RunView({
     workflowRun.started_at ?? null,
     finalized ? (workflowRun.finished_at ?? null) : null,
   );
-  // Once finalized the strip reads "Ran for …" off the run's own endpoints;
-  // only a live run needs the ticking value.
+  // Once finalized the strip computes the duration from the run's own
+  // endpoints; only a live run needs the ticking value.
   const liveElapsed =
     finalized || elapsedValue === ELAPSED_NEVER_STARTED ? null : elapsedValue;
   // When the editor is open and the label is unique on the canvas, focus that
-  // block's node. Shared by the block row, its action rows, and the search.
+  // block's node. Shared by the block row and its action rows.
   const focusCanvasBlock = (block: WorkflowRunBlock) => {
     const handle = useWorkflowBlockSearchStore.getState().handle;
     if (!handle) {
@@ -905,9 +887,10 @@ export function RunView({
       targets: handle.getTargets(),
       label: block.label,
     });
-    if (nodeId) {
-      handle.focusBlock(nodeId);
-    }
+    if (!nodeId) return;
+    // The canvas stays mounted behind the Doc; the Doc scrolls to and flashes a located block instead.
+    if (docOnScreen) useLocateBlockStore.getState().requestLocate(nodeId);
+    else handle.focusBlock(nodeId);
   };
   const selectTimelineBlock = (block: WorkflowRunBlock) => {
     pinFrame(block.workflow_run_block_id);
@@ -920,9 +903,12 @@ export function RunView({
     ? codeFailure.title
     : failureReason.headline;
   const failureDetail = failureReason.detail;
-  const failureTips = matchFailureTips(workflowRun.failure_reason ?? null);
+  const failureTips = [
+    ...(codeFailure ? [codeFailure.guidance] : []),
+    ...matchFailureTips(workflowRun.failure_reason ?? null),
+  ];
   // Editing code cannot reach a sandbox that was never available, so a fault the
-  // block did not cause offers a retry alone rather than a copilot session that
+  // block did not cause offers a retry alone rather than an Ember session that
   // would rewrite working code.
   const showFix = codeFailure === null || codeFailure.recovery !== "retry";
   const hasFixAction = Boolean(onFix && showFix);
@@ -948,9 +934,17 @@ export function RunView({
         ) : null}
       </>
     ) : null;
-  const jumpToFailedBlock = failedBlock
-    ? () => selectTimelineBlock(failedBlock)
-    : undefined;
+  const feedback =
+    !statusUnavailable &&
+    !runIsPlaceholder &&
+    !canceled &&
+    runIsLogicallyFinal(workflowRun) ? (
+      <RunFeedback
+        targetType="workflow_run"
+        targetId={workflowRun.workflow_run_id}
+        prompt={null}
+      />
+    ) : null;
   const awaitingHumanInteraction = currentTimeline
     ? findAwaitingHumanInteractionBlock(currentTimeline)
     : null;
@@ -965,9 +959,12 @@ export function RunView({
           workflowRunBlock={awaitingHumanInteraction}
         />
       ) : null}
-      {embedded ? null : (
+      {embedded ||
+      !(
+        workflowRun.retried_from_workflow_run_id ||
+        workflowRun.retried_by_workflow_run_id
+      ) ? null : (
         <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1">
-          <RunTagsEditor workflowRunId={workflowRun.workflow_run_id} />
           {workflowRun.retried_from_workflow_run_id ? (
             <Link
               className="text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
@@ -996,139 +993,114 @@ export function RunView({
           rerun={embedded ? undefined : milestoneRerun}
         />
       ) : null}
-      {fallbackEpisodes && fallbackEpisodes.episodes.length > 0 ? (
-        <ScriptUpdateCard
-          episodes={fallbackEpisodes.episodes}
-          scriptId={blockScriptsPublished?.script_id}
-        />
-      ) : null}
 
       {view === "timeline" ? (
         <div className="flex min-h-0 flex-1 flex-col gap-2">
-          <RunSummaryStrip
-            workflowRun={workflowRun}
-            timeline={currentTimeline}
-            liveElapsed={statusUnavailable ? null : liveElapsed}
-            statusUnavailable={statusUnavailable}
-            trailing={
-              <TimelineBlockSearch
-                targets={searchTargets}
-                onJump={(target) => selectTimelineBlock(target.block)}
+          <div className="flex shrink-0 flex-col gap-3 rounded-lg bg-slate-elevation3 p-3">
+            <RunSummaryStrip
+              workflowRun={workflowRun}
+              timeline={currentTimeline}
+              liveElapsed={statusUnavailable ? null : liveElapsed}
+              statusUnavailable={statusUnavailable}
+              trailing={feedback}
+            />
+            {!embedded &&
+            !statusUnavailable &&
+            finalized &&
+            workflowRun.status === Status.Completed ? (
+              <RunHeaderFiles
+                files={downloadedFiles.filter((file) => !file.retryOnly)}
+                onOpenFile={openOutputFile}
               />
-            }
-          />
-          {!statusUnavailable &&
-          !runIsPlaceholder &&
-          !canceled &&
-          runIsLogicallyFinal(workflowRun) ? (
-            <RunFeedback
-              targetType="workflow_run"
-              targetId={workflowRun.workflow_run_id}
-              variant={failed ? "report" : "thumbs"}
+            ) : null}
+            {failed || runIsRetryWaiting(workflowRun) ? (
+              <RunFailureLine
+                workflowRun={workflowRun}
+                errorCodes={failureErrorCodes}
+                headline={failureHeadline}
+                detail={failureDetail}
+                tips={failureTips}
+              >
+                {recovery}
+              </RunFailureLine>
+            ) : null}
+          </div>
+          {continuedFailures.length > 0 ? (
+            <ContinuedFailuresLine
+              count={continuedFailures.length}
+              firstLabel={continuedFailures[0]!.label}
+              onJump={() => selectTimelineBlock(continuedFailures[0]!)}
             />
           ) : null}
-          {failed || runIsRetryWaiting(workflowRun) ? (
-            <RunFailureLine
-              workflowRun={workflowRun}
-              blockLabel={failedBlock?.label ?? null}
-              errorCodes={failureErrorCodes}
-              headline={failureHeadline}
-              detail={failureDetail}
-              onJump={jumpToFailedBlock}
-              tips={failureTips}
-            >
-              {recovery}
-            </RunFailureLine>
-          ) : null}
-          <ResizableTimelineSplit
-            className="flex-1"
-            top={
-              <div className="min-h-0 overflow-hidden">
-                <WorkflowRunTimeline
-                  workflowRunId={workflowRunId}
-                  hideBorder
-                  hideHeader
-                  activeItem={activeItem}
-                  activeIteration={activeIteration}
-                  onActionItemSelected={(item) => {
-                    // Pin first: the canvas→run sync sees a pin already inside
-                    // this block and leaves it on the action instead of
-                    // bouncing back to the block header.
-                    pinFrame(item.action.action_id);
-                    focusCanvasBlock(item.block);
-                  }}
-                  onBlockItemSelected={selectTimelineBlock}
-                  onThoughtItemSelected={(thought) => {
-                    pinFrame(thought.thought_id);
-                  }}
-                  onLiveStreamSelected={() => {
-                    pinFrame("stream");
-                  }}
-                  onIterationSelected={(loopBlock, iterationIndex) => {
-                    pinFrame(loopBlock.workflow_run_block_id, iterationIndex);
-                  }}
-                />
-              </div>
+          <div className="min-h-0 flex-1 overflow-hidden">
+            <WorkflowRunTimeline
+              workflowRunId={workflowRunId}
+              hideBorder
+              hideHeader
+              revealActiveItem={!selectionIsAutomatic}
+              stoppedBlockId={failureBlockId}
+              activeItem={activeItem}
+              activeIteration={activeIteration}
+              onActionItemSelected={(item) => {
+                // Pin first: the canvas→run sync sees a pin already inside
+                // this block and leaves it on the action instead of
+                // bouncing back to the block header.
+                pinFrame(item.action.action_id);
+                focusCanvasBlock(item.block);
+              }}
+              onBlockItemSelected={selectTimelineBlock}
+              onThoughtItemSelected={(thought) => {
+                pinFrame(thought.thought_id);
+              }}
+              onLiveStreamSelected={() => {
+                pinFrame("stream");
+              }}
+              onIterationSelected={(loopBlock, iterationIndex) => {
+                pinFrame(loopBlock.workflow_run_block_id, iterationIndex);
+              }}
+            />
+          </div>
+          <RunBlockCard
+            activeItem={activeItem}
+            timeline={
+              (pinnedFrameId && pinnedFrameId !== "stream"
+                ? timeline
+                : currentTimeline) ?? []
             }
-            bottom={
-              <div className="flex min-h-0 flex-col overflow-hidden border-t border-border">
-                <WorkflowRunBlockDetail
-                  activeItem={activeItem}
-                  activeIteration={activeIteration}
-                  timeline={
-                    (pinnedFrameId && pinnedFrameId !== "stream"
-                      ? timeline
-                      : currentTimeline) ?? []
-                  }
-                  timelineReady={Boolean(timeline)}
-                  showDownloadedFiles
-                  workflowRunId={workflowRunId}
-                  onThoughtSelect={(thought) => pinFrame(thought.thought_id)}
-                  onViewScreenshot={(workflowRunBlockId) => {
-                    if (embedded) {
-                      setOpenPanes(["browser"], { byUser: true });
-                    } else {
-                      openPane("browser");
-                    }
-                    // Let the pane-open navigation commit before mirroring the
-                    // pin; otherwise the pin's URL writer can drop `browser`.
-                    requestAnimationFrame(() => pinFrame(workflowRunBlockId));
-                  }}
-                  statedFailureBlockId={failed ? failureBlockId : null}
-                  statedFailureHeadline={failed ? failureHeadline : null}
-                />
-              </div>
-            }
+            runFinalized={finalized}
+            definitionBlocks={workflow?.workflow_definition?.blocks}
+            runParameters={runInputs.parameters}
           />
         </div>
       ) : view === "inputs" ? (
         <div className="min-h-0 flex-1 overflow-y-auto">
-          {hasInputs ? (
-            <RunInputsSection
-              parameters={runInputs.parameters}
-              blockPrompts={runInputs.blockPrompts}
-              meta={runInputs.meta}
-            />
-          ) : (
-            <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
-              No inputs for this run
-            </div>
-          )}
+          <RunInputsSection
+            parameters={runInputs.parameters}
+            meta={runInputs.meta}
+            rawInputs={workflowRun.parameters ?? {}}
+          />
         </div>
-      ) : view === "outputs" ? (
+      ) : view === "api" ? (
+        <div className="min-h-0 flex-1 overflow-y-auto">
+          <RunApiWebhooksView
+            workflowRun={workflowRun}
+            statusUnavailable={statusUnavailable}
+            watchedStatuses={watchedStatuses}
+            onWatchedStatusesChange={setWatchedStatuses}
+          />
+        </div>
+      ) : (
         <div className="min-h-0 flex-1 overflow-y-auto">
           {hasOutputs ? (
             <RunOutputsSection
-              workflowRunId={workflowRun.workflow_run_id}
-              workflowTitle={workflowRun.workflow?.title}
               outputs={workflowRun.outputs}
               extractedInformation={extractedInformation}
               files={downloadedFiles}
               errors={runErrors}
               observerOutput={observerOutput}
               webhookFailureReason={webhookFailureReason}
-              summary={outputSummary}
-              onSummary={setOutputSummary}
+              blockTypes={outputBlockTypes}
+              focusedFileUrl={focusedFileUrl}
             />
           ) : (
             <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
@@ -1140,13 +1112,6 @@ export function RunView({
                 : "Outputs appear when the run finishes"}
             </div>
           )}
-        </div>
-      ) : (
-        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-          <WorkflowRunCode
-            workflowRunId={workflowRun.workflow_run_id}
-            showCacheKeyValueSelector
-          />
         </div>
       )}
     </div>

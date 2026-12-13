@@ -1,16 +1,11 @@
 import { AxiosError, AxiosHeaders } from "axios";
 import {
+  focusManager,
   QueryClient,
   QueryClientProvider,
   QueryObserver,
 } from "@tanstack/react-query";
-import {
-  act,
-  cleanup,
-  render,
-  renderHook,
-  waitFor,
-} from "@testing-library/react";
+import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { type ReactNode } from "react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
@@ -19,15 +14,17 @@ import { toast } from "@/components/ui/use-toast";
 import { Status } from "@/api/types";
 import { retryTransientNetworkFailures } from "@/api/QueryClient";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { RunPaneActions } from "@/routes/workflows/studio/runview/RunPaneHeader";
 import { useExecutingBlockRun } from "@/routes/workflows/studio/useExecutingBlockRun";
 import { useStudioRunSignals } from "@/routes/workflows/studio/useStudioRunSignals";
 
 import {
+  MODEL_LABEL_POLL_INTERVAL_MS,
   getRunStatusRefetchInterval,
+  getWatchedRunRefetchInterval,
   POLL_OUTAGE_BUDGET_MS,
   RUN_STATUS_OUTAGE_RETRY_INTERVAL_MS,
   RUN_STATUS_POLL_INTERVAL_MS,
+  useWorkflowRunQueries,
   useWorkflowRunQuery,
 } from "./useWorkflowRunQuery";
 import { useWorkflowRunWithWorkflowQuery } from "./useWorkflowRunWithWorkflowQuery";
@@ -63,7 +60,9 @@ async function outageAcrossFailedPolls(
   polls: number,
 ): Promise<{ gaps: number[]; intervals: Array<number | false> }> {
   const client = new QueryClient({
-    defaultOptions: { queries: { retry: retryTransientNetworkFailures } },
+    defaultOptions: {
+      queries: { retry: retryTransientNetworkFailures, retryDelay: 0 },
+    },
   });
   let succeed = true;
   const observer = new QueryObserver(client, {
@@ -135,6 +134,34 @@ describe("getRunStatusRefetchInterval", () => {
     ).toBe(false);
   });
 
+  test("only a watched run retries a failed first read, and never a missing or forbidden run", () => {
+    const failedFirstRead = {
+      status: "error" as const,
+      data: undefined,
+      dataUpdatedAt: 0,
+      errorUpdatedAt: 1_000_000,
+    };
+    expect(getRunStatusRefetchInterval(failedFirstRead)).toBe(false);
+    expect(
+      getWatchedRunRefetchInterval({
+        ...failedFirstRead,
+        error: httpError(503),
+      }),
+    ).toBe(RUN_STATUS_OUTAGE_RETRY_INTERVAL_MS);
+    expect(
+      getWatchedRunRefetchInterval({
+        ...failedFirstRead,
+        error: httpError(404),
+      }),
+    ).toBe(false);
+    expect(
+      getWatchedRunRefetchInterval({
+        ...failedFirstRead,
+        error: httpError(403),
+      }),
+    ).toBe(false);
+  });
+
   test("polls while the run is not finalized", () => {
     const now = 1_000_000;
     expect(
@@ -155,6 +182,52 @@ describe("getRunStatusRefetchInterval", () => {
         data: { status: Status.Completed },
         dataUpdatedAt: now,
         errorUpdatedAt: 0,
+      }),
+    ).toBe(false);
+  });
+
+  test("a run that just failed is re-read until the model classifier's label lands", () => {
+    const finishedSecondsAgo = (seconds: number) =>
+      new Date(Date.now() - seconds * 1000).toISOString().replace("Z", "");
+    const interval = (data: object) =>
+      getRunStatusRefetchInterval({
+        status: "success",
+        data: data as Parameters<typeof getRunStatusRefetchInterval>[0]["data"],
+        dataUpdatedAt: Date.now(),
+        errorUpdatedAt: 0,
+      });
+    const rule = [
+      { category: "WEBSITE_ERROR", confidence_float: 0.6, reasoning: "" },
+    ];
+    expect(
+      interval({
+        status: Status.Failed,
+        finished_at: finishedSecondsAgo(30),
+        failure_category: rule,
+      }),
+    ).toBe(MODEL_LABEL_POLL_INTERVAL_MS);
+    expect(
+      interval({
+        status: Status.Failed,
+        finished_at: finishedSecondsAgo(30),
+        failure_category: [
+          { category: "AUTH_FAILURE", reason_code: "failure_classifier_v2" },
+          ...rule,
+        ],
+      }),
+    ).toBe(false);
+    expect(
+      interval({
+        status: Status.Failed,
+        finished_at: finishedSecondsAgo(600),
+        failure_category: rule,
+      }),
+    ).toBe(false);
+    expect(
+      interval({
+        status: Status.Canceled,
+        finished_at: finishedSecondsAgo(30),
+        failure_category: null,
       }),
     ).toBe(false);
   });
@@ -294,6 +367,37 @@ describe("run read path", () => {
     });
     expect(get.mock.calls).toHaveLength(1);
   });
+
+  test("watching a final run the pane already read neither re-reads it on mount nor on focus", async () => {
+    const get = vi.fn(() =>
+      Promise.resolve({ data: buildRun(RUN_A_ID, Status.Completed) }),
+    );
+    getClientMock.mockResolvedValue({ get, post: vi.fn() });
+    const client = makeClient();
+    const wrapper = harness(client, "/agents/wpid_1/studio");
+    const pane = renderHook(
+      () => useWorkflowRunQuery({ workflowRunId: RUN_A_ID }),
+      { wrapper },
+    );
+    await waitFor(() =>
+      expect(pane.result.current.data?.workflow_run_id).toBe(RUN_A_ID),
+    );
+
+    const watcher = renderHook(() => useWorkflowRunQueries([RUN_A_ID]), {
+      wrapper,
+    });
+    act(() => {
+      focusManager.setFocused(false);
+      focusManager.setFocused(true);
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(watcher.result.current[0]?.data?.workflow_run_id).toBe(RUN_A_ID);
+    expect(get).toHaveBeenCalledTimes(1);
+    focusManager.setFocused(undefined);
+  });
 });
 
 describe("run identity withholding", () => {
@@ -401,19 +505,6 @@ describe("studio consumers of a retained run payload", () => {
     });
 
     expect(result.current).toBe(false);
-  });
-
-  test("the run pane's actions menu renders nothing", () => {
-    const client = makeClient();
-    seedRetained(client, RUN_B_ID, buildRun(RUN_A_ID, Status.Completed));
-    const Harness = harness(client, `/agents/wpid_1/studio?wr=${RUN_B_ID}`);
-    const { container } = render(
-      <Harness>
-        <RunPaneActions />
-      </Harness>,
-    );
-
-    expect(container.textContent).toBe("");
   });
 });
 

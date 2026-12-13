@@ -1,14 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import { useLogging } from "@/hooks/useLogging";
-import { newWssBaseUrl, getCredentialParam } from "@/util/env";
+import { newWssBaseUrl, getWebSocketProtocols } from "@/util/env";
 import { useCdpInput } from "@/routes/streaming/useCdpInput";
+import { generateClientId } from "@/routes/streaming/webSocketParams";
 import {
   useRecordingMessageChannel,
+  writeCopiedText,
   type Command,
 } from "@/routes/streaming/useRecordingMessageChannel";
 import { toast } from "@/components/ui/use-toast";
 import { InteractiveStreamView } from "@/routes/streaming/InteractiveStreamView";
+import { BrowserSessionConsole } from "./BrowserSessionConsole";
 import {
   useDemonstrationControl,
   useManualSignInControl,
@@ -51,10 +54,6 @@ import type {
 } from "@/routes/streaming/streamState";
 import { useSettingsStore } from "@/store/SettingsStore";
 import { useRecordingLauncherStore } from "@/store/useRecordingLauncherStore";
-import {
-  captureRecordBrowser,
-  getRecordBrowserContext,
-} from "@/util/recordBrowserTelemetry";
 
 type StreamMessage = {
   browser_session_id?: string;
@@ -118,8 +117,8 @@ interface Props {
   enableUrlInput?: boolean;
   // Passing this hands the window frame to the caller (see InteractiveStreamView).
   onFrameWidthChange?: (width: number | null) => void;
-  exfiltrate?: boolean;
-  workflowPermanentId?: string | null;
+  // Opt-in: the server still decides per org and role whether the console is available.
+  showConsole?: boolean;
 }
 
 function BrowserSessionStream({
@@ -134,9 +133,9 @@ function BrowserSessionStream({
   forceCdp = false,
   enableUrlInput = false,
   onFrameWidthChange,
-  exfiltrate,
-  workflowPermanentId,
+  showConsole = false,
 }: Props) {
+  const [clientId] = useState(generateClientId);
   const [streamImgSrc, setStreamImgSrc] = useState<string>("");
   const [streamImgToken, setStreamImgToken] = useState<number>(0);
   const [streamFormat, setStreamFormat] = useState<string>("png");
@@ -162,14 +161,6 @@ function BrowserSessionStream({
 
   const socketRef = useRef<WebSocket | null>(null);
   const streamImgSrcRef = useRef("");
-  const exfiltrateRef = useRef(!!exfiltrate);
-  const recordingFrameCountRef = useRef(0);
-  const recordingFpsSamplesRef = useRef<number[]>([]);
-  const recordingHealthFlushTimerRef = useRef<number | null>(null);
-  const recordingHealthEndedRef = useRef(false);
-  const recordingOwnsControlRef = useRef(false);
-  const previousControlExfiltrateRef = useRef(false);
-  const previousInputReadyRef = useRef(false);
   const onActivityRef = useRef(onActivity);
   const hasFrameRef = useRef(false);
   const pendingFrameRef = useRef<{
@@ -199,7 +190,6 @@ function BrowserSessionStream({
     () => false,
   );
   const [pastedCharacters, showPasted] = usePastedNotice();
-  exfiltrateRef.current = !!exfiltrate;
 
   const scheduleRecordingReconnect = useCallback(() => {
     if (recordingReconnectTimerRef.current) {
@@ -258,6 +248,13 @@ function BrowserSessionStream({
     [],
   );
 
+  // Clipboard goes over the already-open CDP input socket: the message channel attaches a fresh
+  // CDP connection per request, which takes seconds. It stays as the fallback while that socket reconnects.
+  const cdpClipboardRef = useRef<{
+    insertText: (text: string) => boolean;
+    copySelection: () => boolean;
+  } | null>(null);
+
   const onClipboardPaste = useCallback(
     (text: string) => {
       if (!text) {
@@ -275,6 +272,7 @@ function BrowserSessionStream({
         return;
       }
       if (
+        !cdpClipboardRef.current?.insertText(text) &&
         !sendClipboardCommand({ kind: "clipboard-paste", text }, "Paste failed")
       ) {
         return;
@@ -284,8 +282,35 @@ function BrowserSessionStream({
     [sendClipboardCommand, showPasted],
   );
   const onClipboardCopy = useCallback(() => {
-    sendClipboardCommand({ kind: "clipboard-copy" }, "Copy failed");
+    if (!cdpClipboardRef.current?.copySelection()) {
+      sendClipboardCommand({ kind: "clipboard-copy" }, "Copy failed");
+    }
   }, [sendClipboardCommand]);
+  const onPasteFailed = useCallback(() => {
+    toast({
+      variant: "destructive",
+      title: "Paste failed",
+      description: "Failed to paste into browser.",
+    });
+  }, []);
+  const onCopiedText = useCallback((text: string | null) => {
+    if (text === null) {
+      toast({
+        variant: "destructive",
+        title: "Copy failed",
+        description: "Failed to copy selected text.",
+      });
+      return;
+    }
+    writeCopiedText(text);
+  }, []);
+
+  const [consoleOpen, setConsoleOpen] = useState(false);
+  const wasConsoleOpenRef = useRef(false);
+
+  const handleToggleConsole = useCallback(() => {
+    setConsoleOpen((wasOpen) => !wasOpen);
+  }, []);
 
   // The CDP input socket must be wired whenever the stream can be controlled,
   // whether by default interaction or via the take-control button.
@@ -305,7 +330,13 @@ function BrowserSessionStream({
     historyNavigate,
     navigateError,
     pasteClipboard,
+    insertText,
+    copySelection,
+    consoleAvailable,
+    evaluateExpression,
+    selectPopup,
   } = useCdpInput({
+    clientId,
     inputWsUrl,
     interactive: controllable,
     viewportWidth,
@@ -313,9 +344,27 @@ function BrowserSessionStream({
     onClipboardPaste: controllable ? onClipboardPaste : undefined,
     onClipboardPasteError: toastClipboardReadFailed,
     onClipboardCopy: controllable ? onClipboardCopy : undefined,
-    // Recording keeps copy local so the keystroke never lands in the capture.
-    forwardCopyShortcut: !exfiltrate,
+    onCopiedText,
+    onPasteFailed,
+    forwardCopyShortcut: true,
+    onToggleConsole:
+      showConsole && !demonstrating ? handleToggleConsole : undefined,
   });
+  cdpClipboardRef.current = { insertText, copySelection };
+
+  useEffect(() => {
+    if (!consoleAvailable || !showConsole || demonstrating) {
+      setConsoleOpen(false);
+    }
+  }, [consoleAvailable, showConsole, demonstrating]);
+
+  useEffect(() => {
+    const wasOpen = wasConsoleOpenRef.current;
+    wasConsoleOpenRef.current = consoleOpen;
+    if (wasOpen && !consoleOpen && userIsControlling) {
+      containerRef.current?.focus();
+    }
+  }, [consoleOpen, userIsControlling, containerRef]);
   useManualSignInControl(
     controllable ? browserSessionId : undefined,
     setUserIsControlling,
@@ -326,29 +375,17 @@ function BrowserSessionStream({
     setUserIsControlling,
     inputReady,
   );
-  const keepMessageChannelAlive = !!exfiltrate || userIsControlling;
+  const keepMessageChannelAlive = userIsControlling;
   keepMessageChannelAliveRef.current = keepMessageChannelAlive;
 
-  // Outside a recording the channel is open only while the user is in control, so
-  // pasting works without holding a socket per passive viewer. exfiltrate stays
-  // false then, so opening it never sends begin-exfiltration.
-  const recordingChannelActive = exfiltrate !== undefined;
-  const messageChannelEnabled = recordingChannelActive || userIsControlling;
-  const previousRecordingChannelActiveRef = useRef(recordingChannelActive);
-  useEffect(() => {
-    // Closing the socket is what finalizes a recording and clears its retained
-    // identity, so a user still in control after one gets a fresh socket.
-    if (previousRecordingChannelActiveRef.current && !recordingChannelActive) {
-      setRecordingReconnectTrigger((trigger) => trigger + 1);
-    }
-    previousRecordingChannelActiveRef.current = recordingChannelActive;
-  }, [recordingChannelActive]);
+  // The channel is open only while the user is in control, so pasting works
+  // without holding a socket per passive viewer.
+  const messageChannelEnabled = userIsControlling;
   const { isMessageConnected, sendCommand: sendMessageCommand } =
     useRecordingMessageChannel({
+      clientId,
       browserSessionId,
       enabled: messageChannelEnabled,
-      exfiltrate: !!exfiltrate,
-      workflowPermanentId: workflowPermanentId ?? null,
       clipboard: "message",
       reconnectTrigger: recordingReconnectTrigger,
       onConnectionChange: handleRecordingConnectionChange,
@@ -374,84 +411,8 @@ function BrowserSessionStream({
   ]);
 
   useEffect(() => {
-    const recordingStarted =
-      !!exfiltrate && !previousControlExfiltrateRef.current;
-    const recordingEnded = !exfiltrate && previousControlExfiltrateRef.current;
-    const inputBecameReady = inputReady && !previousInputReadyRef.current;
-
-    if (recordingStarted) {
-      recordingOwnsControlRef.current = !userIsControlling;
-      setUserIsControlling(true);
-    } else if (exfiltrate && inputBecameReady) {
-      setUserIsControlling(true);
-    } else if (recordingEnded) {
-      if (recordingOwnsControlRef.current) {
-        setUserIsControlling(false);
-      }
-      recordingOwnsControlRef.current = false;
-    }
-
-    previousControlExfiltrateRef.current = !!exfiltrate;
-    previousInputReadyRef.current = inputReady;
-  }, [exfiltrate, inputReady, setUserIsControlling, userIsControlling]);
-
-  useEffect(() => {
     onActivityRef.current = onActivity;
   }, [onActivity]);
-
-  useEffect(() => {
-    if (!exfiltrate) {
-      recordingHealthEndedRef.current = true;
-      return;
-    }
-
-    if (recordingHealthFlushTimerRef.current !== null) {
-      if (!recordingHealthEndedRef.current) {
-        window.clearTimeout(recordingHealthFlushTimerRef.current);
-      }
-      recordingHealthFlushTimerRef.current = null;
-    }
-    recordingHealthEndedRef.current = false;
-    const recordingContext = getRecordBrowserContext();
-    recordingFrameCountRef.current = 0;
-    recordingFpsSamplesRef.current = [];
-    let sampleStartedAtMs = Date.now();
-    const recordSample = (ensureSample: boolean) => {
-      const now = Date.now();
-      const elapsedSeconds = (now - sampleStartedAtMs) / 1000;
-      if (elapsedSeconds > 0) {
-        recordingFpsSamplesRef.current.push(
-          recordingFrameCountRef.current / elapsedSeconds,
-        );
-      } else if (ensureSample && recordingFpsSamplesRef.current.length === 0) {
-        recordingFpsSamplesRef.current.push(0);
-      }
-      recordingFrameCountRef.current = 0;
-      sampleStartedAtMs = now;
-    };
-    const interval = window.setInterval(() => recordSample(false), 30_000);
-
-    return () => {
-      window.clearInterval(interval);
-      recordSample(true);
-      const samples = [...recordingFpsSamplesRef.current];
-      recordingFpsSamplesRef.current = [];
-      const flushTimer = window.setTimeout(() => {
-        captureRecordBrowser("record_browser.cdp_stream_health", {
-          ...recordingContext,
-          fps_avg:
-            samples.reduce((total, sample) => total + sample, 0) /
-            samples.length,
-          fps_min: Math.min(...samples),
-          sample_count: samples.length,
-        });
-        if (recordingHealthFlushTimerRef.current === flushTimer) {
-          recordingHealthFlushTimerRef.current = null;
-        }
-      }, 0);
-      recordingHealthFlushTimerRef.current = flushTimer;
-    };
-  }, [exfiltrate]);
 
   useEffect(() => startDebugReport(), []);
 
@@ -495,15 +456,15 @@ function BrowserSessionStream({
     };
 
     async function connect() {
-      const credentialParam = await getCredentialParam(credentialGetter);
+      const protocols = await getWebSocketProtocols(credentialGetter);
       if (cancelled) {
         return;
       }
 
-      const url = `${newWssBaseUrl}/stream/browser_sessions/${browserSessionId}?${credentialParam}${forceCdp ? "&force_cdp=true" : ""}`;
+      const url = `${newWssBaseUrl}/stream/browser_sessions/${browserSessionId}${forceCdp ? "?force_cdp=true" : ""}`;
 
       socketRef.current?.close();
-      const socket = new WebSocket(url);
+      const socket = new WebSocket(url, protocols);
       socketRef.current = socket;
 
       const isCurrentSocket = () => !cancelled && socketRef.current === socket;
@@ -555,9 +516,6 @@ function BrowserSessionStream({
             }
           };
           if (message.screenshot) {
-            if (exfiltrateRef.current) {
-              recordingFrameCountRef.current += 1;
-            }
             hasFrameRef.current = true;
             reconnectAttemptsRef.current = 0;
             streamEndedDiagnosticRef.current = null;
@@ -783,7 +741,7 @@ function BrowserSessionStream({
 
   const streamNavigate = demonstrating ? navigateDemonstration : navigate;
   if (isReady) {
-    return (
+    const streamView = (
       <InteractiveStreamView
         streamImgSrc={streamImgSrc}
         streamFormat={streamFormat}
@@ -792,7 +750,7 @@ function BrowserSessionStream({
         setUserIsControlling={setUserIsControlling}
         inputReady={inputReady}
         containerRef={containerRef}
-        showControlButtons={showControlButtons && !exfiltrate && !demonstrating}
+        showControlButtons={showControlButtons && !demonstrating}
         handlers={handlers}
         currentUrl={currentUrl}
         centered={centered}
@@ -808,7 +766,24 @@ function BrowserSessionStream({
         onFrameLoad={markLoad}
         onPasteClipboard={controllable ? pasteClipboard : undefined}
         pastedCharacters={pastedCharacters}
+        selectPopup={selectPopup}
       />
+    );
+    if (!showConsole) {
+      return streamView;
+    }
+    return (
+      <div className="flex h-full w-full flex-col">
+        <div className="min-h-0 w-full flex-1">{streamView}</div>
+        {consoleAvailable && !demonstrating && (
+          <BrowserSessionConsole
+            canRun={userIsControlling}
+            onEvaluate={evaluateExpression}
+            open={consoleOpen}
+            onOpenChange={setConsoleOpen}
+          />
+        )}
+      </div>
     );
   }
 

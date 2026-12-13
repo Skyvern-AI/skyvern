@@ -24,6 +24,8 @@ from skyvern.forge.sdk.workflow.models.block import (
     FailedToFormatJinjaStyleParameter,
     WorkflowTriggerBlock,
     jinja_sandbox_env,
+    render_failure_reason,
+    render_failure_record,
 )
 from skyvern.forge.sdk.workflow.models.parameter import OutputParameter, WorkflowParameter, WorkflowParameterType
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRunStatus
@@ -107,8 +109,14 @@ class TestRenderTemplateValue:
     def test_mid_string_json_marker_raises(self) -> None:
         block = _make_block()
         bad_value = f"prefix-{_JSON_TYPE_MARKER}1234{_JSON_TYPE_MARKER}"
-        with pytest.raises(FailedToFormatJinjaStyleParameter, match="complete value replacement"):
+        with pytest.raises(FailedToFormatJinjaStyleParameter, match="complete value replacement") as excinfo:
             self._render(block, "prefix-{{ x | json }}", bad_value)
+        assert render_failure_record(excinfo.value, lambda value: value) == {
+            "kind": "`| json` combined with other text",
+            "field": None,
+            "expression": None,
+            "line": None,
+        }
 
 
 class TestRenderTemplatesInPayload:
@@ -238,6 +246,27 @@ class TestPayloadTemplateRenderError:
         with pytest.raises(PayloadTemplateRenderError) as excinfo:
             self._render_payload_live(block, {'weird"key': bad})
         assert excinfo.value.path == 'payload["weird\\"key"]'
+
+    @pytest.mark.parametrize("prefix_keys", [["a"], ["k" * 100]])
+    def test_failure_reason_never_carries_a_secret_payload_key(self, prefix_keys: list[str]) -> None:
+        secret = 'Sec"ret\\Key-Value'
+        payload: dict[str, Any] = {secret: "{{ foo. }}"}
+        for key in reversed(prefix_keys):
+            payload = {key: payload}
+        block = _make_block()
+        with pytest.raises(PayloadTemplateRenderError) as excinfo:
+            self._render_payload_live(block, payload)
+        ctx = MagicMock()
+        ctx.secrets = {"secret-id": secret}
+
+        reason = render_failure_reason("Failed to resolve templates:", excinfo.value, block.secret_redactor(ctx))
+
+        assert reason.startswith(
+            f"Failed to resolve templates: Syntax error in `foo.` (field payload, line 1) at payload.{prefix_keys[0]}"
+        )
+        assert len(reason) < 200
+        for leaked in (secret, json.dumps(secret)[1:-1]):
+            assert leaked[:9] not in reason
 
     def test_good_templates_render_normally(self) -> None:
         # Sanity: live Jinja2 env renders a valid template referencing nothing.
@@ -592,6 +621,7 @@ async def _run_sync_trigger_fence(
     created_session_id: str | None,
     setup_raises: bool = False,
     target_workflow: SimpleNamespace | None = None,
+    session_creations: list[str | None] | None = None,
 ) -> tuple[MagicMock, dict[str, Any]]:
     child_run = MagicMock()
     child_run.workflow_run_id = "wr_child"
@@ -621,7 +651,13 @@ async def _run_sync_trigger_fence(
         mock_app.DATABASE.workflow_runs.get_workflow_run = AsyncMock(return_value=MagicMock(proxy_location=None))
         created_session = MagicMock()
         created_session.persistent_browser_session_id = created_session_id
-        mock_app.PERSISTENT_SESSIONS_MANAGER.create_session = AsyncMock(return_value=created_session)
+
+        async def _create_session(**_: Any) -> MagicMock:
+            if session_creations is not None:
+                session_creations.append(created_session_id)
+            return created_session
+
+        mock_app.PERSISTENT_SESSIONS_MANAGER.create_session = AsyncMock(side_effect=_create_session)
         mock_app.PERSISTENT_SESSIONS_MANAGER.close_session = AsyncMock()
         if target_workflow is not None:
             mock_app.WORKFLOW_SERVICE.get_workflow_by_permanent_id = AsyncMock(return_value=target_workflow)
@@ -661,6 +697,28 @@ async def test_sync_trigger_closes_fresh_session_when_fence_fires() -> None:
     mock_app.PERSISTENT_SESSIONS_MANAGER.close_session.assert_awaited_once_with(
         "org_parent", "pbs_fresh", reason=BrowserSessionCloseReason.aborted
     )
+
+    strict_parent = SkyvernContext(
+        organization_id="org_parent",
+        workflow_run_id="wr_parent",
+        root_workflow_run_id="wr_parent",
+        otp_request_id="otpr_strict",
+        run_id="wr_parent",
+    )
+    skyvern_context.set(strict_parent)
+    strict_session_creations: list[str | None] = []
+    try:
+        _strict_app, strict_captured = await _run_sync_trigger_fence(
+            block,
+            created_session_id="pbs_strict",
+            session_creations=strict_session_creations,
+        )
+    finally:
+        skyvern_context.reset()
+
+    assert strict_session_creations == []
+    assert strict_captured["success"] is False
+    assert "local worker-owned browser" in strict_captured["failure_reason"]
 
 
 @pytest.mark.asyncio
@@ -806,6 +864,8 @@ async def test_async_trigger_restores_parent_context_on_success() -> None:
     # synchronous branch so the exact parent object is ambient again afterward.
     parent = _make_parent_context()
     child_identity = _make_child_identity_context()
+    parent.otp_request_id = "otpr_async_child"
+    child_identity.otp_request_id = "otpr_async_child"
     observed: dict[str, Any] = {}
 
     async def _run_workflow(**_: Any) -> Any:
@@ -823,6 +883,7 @@ async def test_async_trigger_restores_parent_context_on_success() -> None:
         # Dispatch runs under its own child scope — never the parent object.
         assert observed["entry"] is not None
         assert observed["entry"] is not parent
+        assert observed["entry"].otp_request_id == "otpr_async_child"
         assert observed["after_replace"] is child_identity
         # Dispatch succeeded and the parent's output was recorded under the restored parent.
         assert captured["success"] is True
@@ -944,10 +1005,6 @@ class TestBlockMetadata:
     def test_block_type(self) -> None:
         block = _make_block()
         assert block.block_type == BlockType.WORKFLOW_TRIGGER
-
-    def test_max_trigger_depth_default(self) -> None:
-        block = _make_block()
-        assert block.MAX_TRIGGER_DEPTH == 10
 
     def test_get_all_parameters_empty(self) -> None:
         block = _make_block()

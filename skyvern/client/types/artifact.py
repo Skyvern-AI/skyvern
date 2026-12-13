@@ -36,6 +36,20 @@ class Artifact(UniversalBaseModel):
     signed_url: typing.Optional[str] = None
     archived: typing.Optional[bool] = None
     organization_id: str
+    action_id: typing.Optional[str] = pydantic.Field(default=None)
+    """
+    The action this screenshot was taken for. Set only on screenshot_action artifacts that belong to an action, and only in the response of GET /v1/runs/{run_id}/artifacts. When one screenshot covers several actions, this is the first of them.
+    """
+
+    action_type: typing.Optional[str] = pydantic.Field(default=None)
+    """
+    The type of the action this screenshot was taken for, such as click or input_text.
+    """
+
+    action_order: typing.Optional[int] = pydantic.Field(default=None)
+    """
+    The order of that action, starting at 0: within its step on the step engine, within its task on Task V3. Sort by created_at for capture order.
+    """
 
     if IS_PYDANTIC_V2:
         model_config: typing.ClassVar[pydantic.ConfigDict] = pydantic.ConfigDict(extra="allow", frozen=True)  # type: ignore # Pydantic v2

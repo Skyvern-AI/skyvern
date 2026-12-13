@@ -4,7 +4,6 @@ import { ProxyLocation } from "@/api/types";
 import { getClient } from "@/api/AxiosClient";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import type { Parameter, WorkflowParameter } from "./types/workflowTypes";
-import { WorkflowApiResponse } from "@/routes/workflows/types/workflowTypes";
 
 type Location = ReturnType<typeof useLocation>;
 
@@ -219,6 +218,10 @@ function normalizeWorkflowParameterFormValue(
   parameter: WorkflowParameter,
   value: unknown,
 ): unknown {
+  // The run API returns a placeholder for a secret input, so a rerun asks for the value again.
+  if (parameter.sensitivity === "secret") {
+    return getDefaultFormValueForParameter(parameter);
+  }
   if (parameter.workflow_parameter_type === "json") {
     return normalizeJsonParameterFormValue(value);
   }
@@ -308,62 +311,6 @@ export const getInitialValues = (
   );
 };
 
-export interface Duration {
-  hour: number;
-  minute: number;
-  second: number;
-}
-
-export const toDuration = (seconds: number): Duration => {
-  let minutes = Math.floor(seconds / 60);
-  let hours = Math.floor(minutes / 60);
-  seconds = seconds % 60;
-  minutes = minutes % 60;
-  hours = hours % 24;
-
-  return {
-    hour: Math.floor(hours),
-    minute: Math.floor(minutes),
-    second: Math.floor(seconds),
-  };
-};
-
-export const formatDuration = (duration: Duration): string => {
-  if (duration.hour) {
-    return `${duration.hour}h ${duration.minute}m ${duration.second}s`;
-  } else if (duration.minute) {
-    return `${duration.minute}m ${duration.second}s`;
-  } else {
-    return `${duration.second}s`;
-  }
-};
-
-export const getOrderedBlockLabels = (workflow?: WorkflowApiResponse) => {
-  if (!workflow) {
-    return [];
-  }
-
-  const blockLabels = workflow.workflow_definition.blocks.map(
-    (block) => block.label,
-  );
-
-  return blockLabels;
-};
-
-export const shouldPollForGeneratedCode = (
-  workflow: WorkflowApiResponse | undefined,
-  isFinalized: boolean | null,
-  hasPublishedCode: boolean,
-) =>
-  !isFinalized &&
-  !hasPublishedCode &&
-  Boolean(
-    workflow?.workflow_definition.blocks.some(
-      (block) =>
-        block.label !== workflow.workflow_definition.finally_block_label,
-    ),
-  );
-
 /**
  * Returns run parameter entries ordered by the workflow definition's parameter array,
  * each paired with its matched workflow-parameter definition (undefined when absent).
@@ -404,30 +351,3 @@ export function getOrderedRunParameters(
 
   return ordered;
 }
-
-export const getCode = (
-  orderedBlockLabels: string[],
-  blockScripts?: {
-    [blockName: string]: string;
-  },
-): string[] => {
-  const blockCode: string[] = [];
-  const startBlockCode = blockScripts?.__start_block__;
-
-  if (startBlockCode) {
-    blockCode.push(startBlockCode);
-  }
-
-  for (const blockLabel of orderedBlockLabels) {
-    const code = blockScripts?.[blockLabel];
-
-    if (!code) {
-      continue;
-    }
-
-    blockCode.push(`${code}
-`);
-  }
-
-  return blockCode;
-};

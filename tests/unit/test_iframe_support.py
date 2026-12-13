@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from skyvern.cli.core.browser_ops import do_frame_list, do_frame_main, do_frame_switch
+from skyvern.cli.core.browser_ops import do_frame_list, do_frame_switch
 
 # ---------------------------------------------------------------------------
 # MCP tool tests
@@ -60,6 +60,7 @@ class TestMCPFrameTools:
         assert result["error"]["code"] == mcp_browser.ErrorCode.NO_ACTIVE_BROWSER
 
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures("public_dns")
     async def test_navigate_clears_working_frame(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """skyvern_navigate must clear _working_frame to prevent stale frame references."""
         from skyvern.cli.core.session_manager import SessionState
@@ -85,6 +86,7 @@ class TestMCPFrameTools:
         assert state._working_frame is None
 
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures("public_dns")
     async def test_navigate_clears_frame_on_failure(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Frame state must be cleared even when navigation fails (partial load may destroy iframes)."""
         from skyvern.cli.core.session_manager import SessionState
@@ -214,13 +216,6 @@ class TestBrowserOps:
         result = await do_frame_switch(page, selector="#iframe")
         page.frame_switch.assert_awaited_once_with(selector="#iframe", name=None, index=None)
         assert result.name == "pay"
-
-    def test_do_frame_main_delegates(self) -> None:
-        page = MagicMock()
-        page.frame_main = MagicMock(return_value={"status": "switched_to_main_frame"})
-
-        do_frame_main(page)
-        page.frame_main.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_do_frame_list_delegates(self) -> None:

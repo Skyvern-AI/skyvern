@@ -6,7 +6,6 @@ import pytest
 
 from skyvern.cli import doctor
 from skyvern.cli.credential_placeholders import (
-    CREDENTIAL_PLACEHOLDERS,
     is_frontend_api_key_placeholder,
     is_placeholder_credential_value,
 )
@@ -119,10 +118,6 @@ def test_llm_config_check_flags_incomplete_openai_compatible_provider(
     assert "OPENAI_COMPATIBLE_API_BASE" in result.detail
 
 
-def test_credential_placeholder_set_is_stable() -> None:
-    assert CREDENTIAL_PLACEHOLDERS == ("", "PLACEHOLDER", "YOUR_API_KEY")
-
-
 @pytest.mark.parametrize(
     ("value", "expected"),
     [
@@ -131,6 +126,7 @@ def test_credential_placeholder_set_is_stable() -> None:
         ("YOUR_API_KEY", True),
         ("__SKYVERN_API_KEY_PLACEHOLDER__", True),
         ("__VITE_API_BASE_URL_PLACEHOLDER__", True),
+        ("__VITE_API_BASE_URL_PLACEHOLDER__-__", True),
         ("real-value", False),
     ],
 )
@@ -175,4 +171,20 @@ async def test_stream_doctor_stops_when_browser_session_has_expired(monkeypatch:
     monkeypatch.setattr("websockets.connect", lambda *args, **kwargs: _StreamConnection())
 
     with pytest.raises(RuntimeError, match="stream ended before a frame arrived: session_expired"):
-        await doctor._wait_for_stream_frame("ws://example.test", timeout_seconds=1)
+        await doctor._wait_for_stream_frame("ws://example.test", timeout_seconds=1, api_key="key")
+
+
+def test_database_check_uses_default_sqlite_database_when_unset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("DATABASE_STRING", raising=False)
+    default_database = tmp_path / ".skyvern" / "data.db"
+    default_database.parent.mkdir()
+    default_database.touch()
+
+    result = doctor._check_database()
+
+    assert result.status == "ok"
+    assert str(default_database) in result.detail

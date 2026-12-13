@@ -12,12 +12,17 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from sqlalchemy.pool import QueuePool
 
-from skyvern.forge.sdk.db._error_handling import db_operation, register_passthrough_exception
+from skyvern.forge.sdk.db._error_handling import (
+    db_operation,
+    register_passthrough_exception,
+    unique_violation_constraint,
+)
 from skyvern.forge.sdk.db._sentinels import _UNSET
 from skyvern.forge.sdk.db.base_repository import BaseRepository
 from skyvern.forge.sdk.db.datetime_utils import naive_utc_now, to_naive_utc
 from skyvern.forge.sdk.db.models import CredentialModel, OrganizationPhoneNumberModel, OrganizationSMSConfigModel
 from skyvern.forge.sdk.encrypt import EncryptMethod, encryptor
+from skyvern.forge.sdk.encrypt.base import DEFAULT_ENCRYPT_METHOD
 from skyvern.forge.sdk.schemas.sms import PHONE_NUMBER_STATUSES, SMS_CONFIG_MODES, OrganizationPhoneNumber, SMSConfig
 from skyvern.forge.sdk.workflow.secret_encryption import encrypt_secret_field_value
 from skyvern.utils.phone_validation import (
@@ -30,6 +35,14 @@ _PHONE_NUMBER_UNIQUE_INDEX = "uq_org_phone_numbers_org_number"
 _PHONE_NUMBER_SQLITE_UNIQUE_ERROR = (
     "UNIQUE constraint failed: organization_phone_numbers.organization_id, organization_phone_numbers.phone_number"
 )
+_MAINTENANCE_ORDER = (
+    OrganizationPhoneNumberModel.maintenance_checked_at.is_(None).desc(),
+    OrganizationPhoneNumberModel.maintenance_checked_at,
+)
+
+
+def _normalize_lifecycle_updates(updates: dict[str, Any]) -> dict[str, Any]:
+    return {key: to_naive_utc(value) if isinstance(value, datetime) else value for key, value in updates.items()}
 
 
 class PhoneNumberAlreadyExists(ValueError):
@@ -55,15 +68,8 @@ register_passthrough_exception(SMSConfigHasActivePhoneNumbers)
 
 
 def _is_phone_number_unique_violation(error: IntegrityError) -> bool:
-    original: BaseException | None = error.orig
-    seen: set[int] = set()
-    while original is not None and id(original) not in seen:
-        seen.add(id(original))
-        diagnostic = getattr(original, "diag", None)
-        constraint_name = getattr(original, "constraint_name", None) or getattr(diagnostic, "constraint_name", None)
-        if constraint_name is not None:
-            return constraint_name == _PHONE_NUMBER_UNIQUE_INDEX
-        original = original.__cause__
+    if unique_violation_constraint(error) == _PHONE_NUMBER_UNIQUE_INDEX:
+        return True
     return str(error.orig) == _PHONE_NUMBER_SQLITE_UNIQUE_ERROR
 
 
@@ -214,14 +220,14 @@ class SMSRepository(BaseRepository):
     ) -> tuple[SMSConfig, str]:
         if mode not in SMS_CONFIG_MODES:
             raise InvalidSMSConfigMode("Invalid SMS config mode")
-        encrypted_webhook_secret = await encryptor.encrypt(webhook_secret, EncryptMethod.AES)
+        encrypted_webhook_secret = await encryptor.encrypt(webhook_secret, DEFAULT_ENCRYPT_METHOD)
         async with self.Session() as session:
             now = naive_utc_now()
             row = OrganizationSMSConfigModel(
                 organization_id=organization_id,
                 mode=mode,
                 encrypted_webhook_secret=encrypted_webhook_secret,
-                webhook_secret_encrypted_method=EncryptMethod.AES.value,
+                webhook_secret_encrypted_method=DEFAULT_ENCRYPT_METHOD.value,
                 daily_ingest_cap=daily_ingest_cap,
                 created_at=now,
                 modified_at=now,
@@ -253,6 +259,38 @@ class SMSRepository(BaseRepository):
                 return SMSConfig.model_validate(winner), winner_secret
             await session.refresh(row)
             return SMSConfig.model_validate(row), webhook_secret
+
+    @db_operation("rotate_manual_sms_config_secret")
+    async def rotate_manual_sms_config_secret(
+        self,
+        sms_config_id: str,
+        organization_id: str,
+        webhook_secret: str,
+        modified_before: datetime | None = None,
+    ) -> SMSConfig | None:
+        """Rotate a manual config's webhook token. Provider-signed modes are excluded in SQL: their secret is
+        still part of the inbound URL their numbers sign, so rotating one would reject its inbound messages."""
+        encrypted_webhook_secret = await encryptor.encrypt(webhook_secret, DEFAULT_ENCRYPT_METHOD)
+        async with self.Session() as session:
+            statement = select(OrganizationSMSConfigModel).where(
+                OrganizationSMSConfigModel.sms_config_id == sms_config_id,
+                OrganizationSMSConfigModel.organization_id == organization_id,
+                OrganizationSMSConfigModel.mode == "manual",
+                OrganizationSMSConfigModel.deleted_at.is_(None),
+            )
+            if modified_before is not None:
+                # A manual config row changes only when it is created, rotated or deleted, so a later modified_at
+                # is a token minted after the cutoff. Checked under the row lock, an owner's rotation cannot slip in.
+                statement = statement.where(OrganizationSMSConfigModel.modified_at < to_naive_utc(modified_before))
+            row = await session.scalar(statement.with_for_update())
+            if row is None:
+                return None
+            row.encrypted_webhook_secret = encrypted_webhook_secret
+            row.webhook_secret_encrypted_method = DEFAULT_ENCRYPT_METHOD.value
+            row.modified_at = naive_utc_now()
+            await session.commit()
+            await session.refresh(row)
+            return SMSConfig.model_validate(row)
 
     @db_operation("get_sms_config_with_secret")
     async def get_sms_config_with_secret(
@@ -314,8 +352,8 @@ class SMSRepository(BaseRepository):
             )
             if row is None:
                 return
-            row.encrypted_signing_token = await encryptor.encrypt(auth_token, EncryptMethod.AES)
-            row.signing_token_encrypted_method = EncryptMethod.AES.value
+            row.encrypted_signing_token = await encryptor.encrypt(auth_token, DEFAULT_ENCRYPT_METHOD)
+            row.signing_token_encrypted_method = DEFAULT_ENCRYPT_METHOD.value
             await session.commit()
 
     @db_operation("get_sms_config_signing_token")
@@ -594,6 +632,20 @@ class SMSRepository(BaseRepository):
             )
             return OrganizationPhoneNumber.model_validate(row) if row is not None else None
 
+    @db_operation("get_phone_number_by_stripe_subscription_id")
+    async def get_phone_number_by_stripe_subscription_id(
+        self,
+        stripe_subscription_id: str,
+    ) -> OrganizationPhoneNumber | None:
+        async with self.Session() as session:
+            row = await session.scalar(
+                select(OrganizationPhoneNumberModel).where(
+                    OrganizationPhoneNumberModel.stripe_subscription_id == stripe_subscription_id,
+                    OrganizationPhoneNumberModel.deleted_at.is_(None),
+                )
+            )
+            return OrganizationPhoneNumber.model_validate(row) if row is not None else None
+
     @db_operation("list_phone_numbers")
     async def list_phone_numbers(
         self,
@@ -612,6 +664,97 @@ class SMSRepository(BaseRepository):
             rows = (await session.scalars(query.order_by(OrganizationPhoneNumberModel.created_at))).all()
             return [OrganizationPhoneNumber.model_validate(row) for row in rows]
 
+    async def _list_managed_phone_numbers(
+        self,
+        *conditions: Any,
+        order_by: tuple[Any, ...],
+        limit: int,
+    ) -> list[OrganizationPhoneNumber]:
+        async with self.Session() as session:
+            rows = (
+                await session.scalars(
+                    select(OrganizationPhoneNumberModel).where(*conditions).order_by(*order_by).limit(limit)
+                )
+            ).all()
+        return [OrganizationPhoneNumber.model_validate(row) for row in rows]
+
+    @db_operation("list_due_quarantined_phone_numbers")
+    async def list_due_quarantined_phone_numbers(self, limit: int = 100) -> list[OrganizationPhoneNumber]:
+        return await self._list_managed_phone_numbers(
+            OrganizationPhoneNumberModel.status.in_(["quarantined", "surrendering"]),
+            OrganizationPhoneNumberModel.quarantined_until <= naive_utc_now(),
+            OrganizationPhoneNumberModel.deleted_at.is_(None),
+            OrganizationPhoneNumberModel.provider == "skyvern",
+            order_by=(
+                *_MAINTENANCE_ORDER,
+                OrganizationPhoneNumberModel.quarantined_until,
+                OrganizationPhoneNumberModel.phone_number_id,
+            ),
+            limit=limit,
+        )
+
+    @db_operation("list_reversal_pending_phone_numbers")
+    async def list_reversal_pending_phone_numbers(self, limit: int = 100) -> list[OrganizationPhoneNumber]:
+        return await self._list_managed_phone_numbers(
+            OrganizationPhoneNumberModel.status == "reversal_pending",
+            OrganizationPhoneNumberModel.deleted_at.is_(None),
+            OrganizationPhoneNumberModel.provider == "skyvern",
+            order_by=(
+                *_MAINTENANCE_ORDER,
+                OrganizationPhoneNumberModel.modified_at,
+                OrganizationPhoneNumberModel.phone_number_id,
+            ),
+            limit=limit,
+        )
+
+    @db_operation("list_incomplete_quarantined_phone_numbers")
+    async def list_incomplete_quarantined_phone_numbers(self, limit: int = 100) -> list[OrganizationPhoneNumber]:
+        return await self._list_managed_phone_numbers(
+            OrganizationPhoneNumberModel.status == "quarantined",
+            OrganizationPhoneNumberModel.quarantined_until.is_(None),
+            OrganizationPhoneNumberModel.deleted_at.is_(None),
+            OrganizationPhoneNumberModel.provider == "skyvern",
+            order_by=(
+                *_MAINTENANCE_ORDER,
+                OrganizationPhoneNumberModel.modified_at,
+                OrganizationPhoneNumberModel.phone_number_id,
+            ),
+            limit=limit,
+        )
+
+    @db_operation("list_active_managed_phone_numbers")
+    async def list_active_managed_phone_numbers(self, limit: int = 100) -> list[OrganizationPhoneNumber]:
+        return await self._list_managed_phone_numbers(
+            OrganizationPhoneNumberModel.status == "active",
+            OrganizationPhoneNumberModel.provider == "skyvern",
+            OrganizationPhoneNumberModel.deleted_at.is_(None),
+            order_by=(*_MAINTENANCE_ORDER, OrganizationPhoneNumberModel.phone_number_id),
+            limit=limit,
+        )
+
+    @db_operation("list_stale_provisioning_phone_numbers")
+    async def list_stale_provisioning_phone_numbers(
+        self,
+        limit: int = 100,
+        stale_after: timedelta = timedelta(minutes=5),
+    ) -> list[OrganizationPhoneNumber]:
+        stale_before = naive_utc_now() - stale_after
+        return await self._list_managed_phone_numbers(
+            OrganizationPhoneNumberModel.status == "provisioning",
+            OrganizationPhoneNumberModel.deleted_at.is_(None),
+            OrganizationPhoneNumberModel.provider == "skyvern",
+            or_(
+                OrganizationPhoneNumberModel.provisioning_claimed_at.is_(None),
+                OrganizationPhoneNumberModel.provisioning_claimed_at < stale_before,
+            ),
+            order_by=(
+                *_MAINTENANCE_ORDER,
+                OrganizationPhoneNumberModel.modified_at,
+                OrganizationPhoneNumberModel.phone_number_id,
+            ),
+            limit=limit,
+        )
+
     @db_operation("update_phone_number")
     async def update_phone_number(
         self,
@@ -628,7 +771,19 @@ class SMSRepository(BaseRepository):
         quarantined_until: datetime | None | object = _UNSET,
         price_cents: int | None | object = _UNSET,
         provider_cost_cents: int | None | object = _UNSET,
+        stripe_subscription_id: str | None | object = _UNSET,
+        stripe_subscription_item_id: str | None | object = _UNSET,
+        stripe_payment_intent_id: str | None | object = _UNSET,
+        stripe_invoice_id: str | None | object = _UNSET,
+        stripe_refund_id: str | None | object = _UNSET,
+        stripe_credit_note_id: str | None | object = _UNSET,
+        purchase_generation: str | None | object = _UNSET,
+        current_period_start: datetime | None | object = _UNSET,
+        current_period_end: datetime | None | object = _UNSET,
         provisioning_claimed_at: datetime | None | object = _UNSET,
+        cancel_at: datetime | None | object = _UNSET,
+        maintenance_checked_at: datetime | None | object = _UNSET,
+        billing_exempt: bool | object = _UNSET,
     ) -> OrganizationPhoneNumber | None:
         if status is not None and status not in PHONE_NUMBER_STATUSES:
             raise InvalidPhoneNumberStatus("Invalid phone number status")
@@ -682,6 +837,22 @@ class SMSRepository(BaseRepository):
                 row.price_cents = cast(int | None, price_cents)
             if provider_cost_cents is not _UNSET:
                 row.provider_cost_cents = cast(int | None, provider_cost_cents)
+            for key, value in (
+                ("stripe_subscription_id", stripe_subscription_id),
+                ("stripe_subscription_item_id", stripe_subscription_item_id),
+                ("stripe_payment_intent_id", stripe_payment_intent_id),
+                ("stripe_invoice_id", stripe_invoice_id),
+                ("stripe_refund_id", stripe_refund_id),
+                ("stripe_credit_note_id", stripe_credit_note_id),
+                ("purchase_generation", purchase_generation),
+                ("current_period_start", current_period_start),
+                ("current_period_end", current_period_end),
+                ("cancel_at", cancel_at),
+                ("maintenance_checked_at", maintenance_checked_at),
+                ("billing_exempt", bool(billing_exempt) if billing_exempt is not _UNSET else _UNSET),
+            ):
+                if value is not _UNSET:
+                    setattr(row, key, _normalize_lifecycle_updates({key: value})[key])
             if provisioning_claimed_at is not _UNSET:
                 row.provisioning_claimed_at = to_naive_utc(cast(datetime | None, provisioning_claimed_at))
             row.modified_at = naive_utc_now()
@@ -709,7 +880,19 @@ class SMSRepository(BaseRepository):
         price_cents: int | None | object = _UNSET,
         provider_cost_cents: int | None | object = _UNSET,
         quarantined_until: datetime | None | object = _UNSET,
+        stripe_subscription_id: str | None | object = _UNSET,
+        stripe_subscription_item_id: str | None | object = _UNSET,
+        stripe_payment_intent_id: str | None | object = _UNSET,
+        stripe_invoice_id: str | None | object = _UNSET,
+        stripe_refund_id: str | None | object = _UNSET,
+        stripe_credit_note_id: str | None | object = _UNSET,
+        purchase_generation: str | None | object = _UNSET,
+        current_period_start: datetime | None | object = _UNSET,
+        current_period_end: datetime | None | object = _UNSET,
         provisioning_claimed_at: datetime | None | object = _UNSET,
+        cancel_at: datetime | None | object = _UNSET,
+        maintenance_checked_at: datetime | None | object = _UNSET,
+        billing_exempt: bool | object = _UNSET,
     ) -> OrganizationPhoneNumber | None:
         """Apply a phone update only while the caller owns its claim token."""
         if status is not None and status not in PHONE_NUMBER_STATUSES:
@@ -722,10 +905,23 @@ class SMSRepository(BaseRepository):
             ("price_cents", price_cents),
             ("provider_cost_cents", provider_cost_cents),
             ("quarantined_until", quarantined_until),
+            ("stripe_subscription_id", stripe_subscription_id),
+            ("stripe_subscription_item_id", stripe_subscription_item_id),
+            ("stripe_payment_intent_id", stripe_payment_intent_id),
+            ("stripe_invoice_id", stripe_invoice_id),
+            ("stripe_refund_id", stripe_refund_id),
+            ("stripe_credit_note_id", stripe_credit_note_id),
+            ("purchase_generation", purchase_generation),
+            ("current_period_start", current_period_start),
+            ("current_period_end", current_period_end),
             ("provisioning_claimed_at", provisioning_claimed_at),
+            ("cancel_at", cancel_at),
+            ("maintenance_checked_at", maintenance_checked_at),
+            ("billing_exempt", billing_exempt),
         ):
             if value is not _UNSET:
-                values[key] = to_naive_utc(value) if isinstance(value, datetime) else value
+                values[key] = value
+        values = _normalize_lifecycle_updates(values)
         async with self.Session() as session:
             row = await session.scalar(
                 update(OrganizationPhoneNumberModel)
@@ -735,6 +931,52 @@ class SMSRepository(BaseRepository):
                     OrganizationPhoneNumberModel.provisioning_claimed_at == to_naive_utc(claim_token),
                     OrganizationPhoneNumberModel.deleted_at.is_(None),
                 )
+                .values(**values)
+                .returning(OrganizationPhoneNumberModel)
+            )
+            await session.commit()
+            if row is None:
+                return None
+            await session.refresh(row)
+            return OrganizationPhoneNumber.model_validate(row)
+
+    @db_operation("update_phone_number_if_expected")
+    async def update_phone_number_if_expected(
+        self,
+        phone_number_id: str,
+        organization_id: str,
+        *,
+        expected_status: str | tuple[str, ...],
+        expected_stripe_subscription_id: str | None | object = _UNSET,
+        expected_purchase_generation: str | None | object = _UNSET,
+        expected_provider_number_sid: str | None | object = _UNSET,
+        **updates: Any,
+    ) -> OrganizationPhoneNumber | None:
+        if "status" in updates and updates["status"] not in PHONE_NUMBER_STATUSES:
+            raise InvalidPhoneNumberStatus("Invalid phone number status")
+        conditions = [
+            OrganizationPhoneNumberModel.phone_number_id == phone_number_id,
+            OrganizationPhoneNumberModel.organization_id == organization_id,
+            OrganizationPhoneNumberModel.deleted_at.is_(None),
+        ]
+        conditions.append(
+            OrganizationPhoneNumberModel.status.in_(expected_status)
+            if isinstance(expected_status, tuple)
+            else OrganizationPhoneNumberModel.status == expected_status
+        )
+        for field, expected in (
+            ("stripe_subscription_id", expected_stripe_subscription_id),
+            ("purchase_generation", expected_purchase_generation),
+            ("provider_number_sid", expected_provider_number_sid),
+        ):
+            if expected is not _UNSET:
+                column = getattr(OrganizationPhoneNumberModel, field)
+                conditions.append(column.is_(None) if expected is None else column == expected)
+        values = {"modified_at": naive_utc_now(), **_normalize_lifecycle_updates(updates)}
+        async with self.Session() as session:
+            row = await session.scalar(
+                update(OrganizationPhoneNumberModel)
+                .where(*conditions)
                 .values(**values)
                 .returning(OrganizationPhoneNumberModel)
             )

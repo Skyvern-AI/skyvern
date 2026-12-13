@@ -1,16 +1,26 @@
 import ipaddress
+import re
 import socket
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
+from enum import StrEnum
 from http import HTTPStatus
 from typing import Annotated, Any
-from urllib.parse import parse_qsl, quote, urljoin, urlparse, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlparse, urlsplit, urlunsplit
 
 import httpx
 from pydantic import AfterValidator, AnyHttpUrl, HttpUrl, ValidationError, ValidationInfo
 
 from skyvern.config import settings
 from skyvern.exceptions import BlockedHost, InvalidUrl, SkyvernHTTPException, UnresolvableHost
-from skyvern.utils.pinned_transport import PinnedIPTransport, is_blocked_ip, normalize_ip
+from skyvern.settings_manager import SettingsManager
+from skyvern.utils.pinned_transport import (
+    PinnedIPTransport,
+    host_header_names_aws_sts,
+    is_aws_sts_host,
+    is_blocked_ip,
+    normalize_ip,
+)
 
 SAFE_REDIRECT_STATUS_CODES = {301, 302, 303, 307, 308}
 BLOCKED_HOST_ALLOWLIST_HINT = "The host is blocked by SSRF protection. Self-hosted deployments can add the host to ALLOWED_HOSTS or set ENABLE_URL_VALIDATION=false."
@@ -22,6 +32,13 @@ MAX_SAFE_REDIRECTS = 10
 _NO_SUCH_HOST_DNS_ERRNOS = frozenset(
     getattr(socket, name) for name in ("EAI_NONAME", "EAI_NODATA") if hasattr(socket, name)
 )
+
+
+class HostVerdict(StrEnum):
+    ALLOW = "allow"
+    DENY = "deny"
+    UNRESOLVABLE = "unresolvable"
+
 
 _BLOCKED_INTERNAL_HOSTNAMES = frozenset({"localhost", "metadata.google.internal", "kubernetes.default.svc"})
 _BLOCKED_INTERNAL_SUFFIXES = (".local", ".localhost", ".internal", ".cluster.local")
@@ -46,8 +63,15 @@ def strip_query_params(url: str) -> str:
 
 
 def redact_url_query(url: str) -> str:
-    """Remove the query string while preserving the other URL components."""
-    parsed = urlsplit(url)
+    """Remove the query string while preserving the other URL components.
+
+    A URL the stdlib refuses to split (an unterminated IPv6 literal, say) is dropped whole: the
+    query is the part that must not be written down, so failing to locate it cannot mean logging it.
+    """
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return "<redacted>"
     if not parsed.query:
         return url
     return urlunsplit(parsed._replace(query=""))
@@ -208,13 +232,21 @@ def is_tls_or_local_browser_address(address: str) -> bool:
 
 
 def validate_browser_host(host: str, *, resolve_dns: bool = False) -> None:
-    if not is_allowed_local_browser_host(host) and is_blocked_host(host, resolve_dns=resolve_dns):
+    if is_allowed_local_browser_host(host):
+        return
+    verdict = classify_host(host, resolve_dns=resolve_dns)
+    if verdict is HostVerdict.UNRESOLVABLE:
+        # UnresolvableHost subclasses BlockedHost, so a caller handling the refusal is unaffected;
+        # the distinct message is what keeps an unreachable browser host from reading as one our
+        # SSRF policy named.
+        raise UnresolvableHost(host=host)
+    if verdict is HostVerdict.DENY:
         raise BlockedHost(host=host)
 
 
-def _is_allowed_host(host: str) -> bool:
+def _is_allowed_host(host: str, *, ignore_kill_switch: bool = False) -> bool:
     # Kill switch: every host-blocking check, including the DNS-pinning path in resolve_fetch_host_ips, starts here.
-    if not settings.ENABLE_URL_VALIDATION:
+    if not settings.ENABLE_URL_VALIDATION and not ignore_kill_switch:
         return True
     normalized = _normalize_host(host)
     ip: ipaddress.IPv4Address | ipaddress.IPv6Address | None
@@ -242,17 +274,26 @@ def _is_internal_hostname(host: str) -> bool:
     return normalized.endswith(".svc")
 
 
-def is_blocked_host(host: str, *, resolve_dns: bool = False) -> bool:
+def classify_host(host: str, *, resolve_dns: bool = False, ignore_kill_switch: bool = False) -> HostVerdict:
+    """Whether ``host`` may be reached, must be refused, or could not be checked at all.
+
+    ``UNRESOLVABLE`` exists so a resolution failure cannot be spelled the same way as a verified
+    public host: the browser resolves the name itself (split-horizon DNS, or a proxy handed the
+    name over HTTP CONNECT / SOCKS remote DNS), so a name the worker cannot resolve can still
+    reach an internal address from the browser's network. It is a refusal, and callers that report
+    the destination to a customer distinguish it so our own resolver's silence is not described as
+    the target being internal.
+    """
     normalized = _normalize_host(host)
     if not normalized:
-        return True
+        return HostVerdict.DENY
 
-    if _is_allowed_host(host):
-        return False
+    if _is_allowed_host(host, ignore_kill_switch=ignore_kill_switch):
+        return HostVerdict.ALLOW
 
     blocked = {b.lower().rstrip(".") for b in settings.BLOCKED_HOSTS}
     if normalized in blocked or _is_internal_hostname(normalized):
-        return True
+        return HostVerdict.DENY
 
     ip: ipaddress.IPv4Address | ipaddress.IPv6Address | None
     try:
@@ -260,32 +301,44 @@ def is_blocked_host(host: str, *, resolve_dns: bool = False) -> bool:
     except ValueError:
         ip = None
     except Exception:
-        return True
+        return HostVerdict.DENY
 
     if ip is not None:
-        return is_blocked_ip(ip)
+        return HostVerdict.DENY if is_blocked_ip(ip) else HostVerdict.ALLOW
 
     if not resolve_dns:
-        return False
+        return HostVerdict.ALLOW
 
     try:
-        resolve_fetch_host_ips(normalized)
+        resolve_fetch_host_ips(normalized, ignore_kill_switch=ignore_kill_switch)
     except UnresolvableHost:
-        # UnresolvableHost subclasses BlockedHost, so it must be caught first. The browser resolves
-        # through the run proxy and may reach hosts the worker cannot; worker resolution failure is
-        # not a policy signal. Literal internal IPs and internal names are refused above, before DNS.
-        return False
+        # UnresolvableHost subclasses BlockedHost, so it must be caught first.
+        return HostVerdict.UNRESOLVABLE
     except BlockedHost:
-        return True
-    return False
+        return HostVerdict.DENY
+    return HostVerdict.ALLOW
 
 
-def resolve_fetch_host_ips(host: str) -> tuple[str, ...]:
+def is_blocked_host(host: str, *, resolve_dns: bool = False, ignore_kill_switch: bool = False) -> bool:
+    # Anything short of an explicit allow is refused, so a destination admitted here was admitted
+    # because the check passed and not because it could not run.
+    return classify_host(host, resolve_dns=resolve_dns, ignore_kill_switch=ignore_kill_switch) is not HostVerdict.ALLOW
+
+
+def validate_fetch_host_header(headers: Mapping[str, str] | None) -> None:
+    if SettingsManager.get_settings().BLOCK_AWS_STS_HOSTS and host_header_names_aws_sts(headers):
+        raise BlockedHost(host="Host", field_name="headers")
+
+
+def resolve_fetch_host_ips(host: str, *, ignore_kill_switch: bool = False) -> tuple[str, ...]:
     normalized = _normalize_host(host)
     if not normalized:
         raise BlockedHost(host=host)
+    # Checked before ALLOWED_HOSTS and the ENABLE_URL_VALIDATION kill switch, which do not govern it.
+    if SettingsManager.get_settings().BLOCK_AWS_STS_HOSTS and is_aws_sts_host(normalized):
+        raise BlockedHost(host=host)
 
-    allowed = _is_allowed_host(host)
+    allowed = _is_allowed_host(host, ignore_kill_switch=ignore_kill_switch)
     if not allowed and (normalized in {b.lower().rstrip(".") for b in settings.BLOCKED_HOSTS}):
         raise BlockedHost(host=host)
     if not allowed and _is_internal_hostname(normalized):
@@ -335,9 +388,10 @@ def host_has_no_address_record(host: str) -> bool:
 
     Deliberately narrower than ``UnresolvableHost``: a timeout or SERVFAIL means the resolver could
     not answer, and reading that as a dead host would misattribute every navigation failure during
-    a resolver outage. Callers use this to attribute a navigation that already failed, never to
-    decide whether one is allowed -- ``is_blocked_host`` ignores worker-side resolution failures
-    for that reason, since the browser resolves through the run proxy.
+    a resolver outage. Callers use this to attribute a navigation that is already being refused or
+    has already failed, never to decide whether one is allowed -- an unresolvable destination is
+    refused by ``classify_host`` either way, and this only separates "the target is gone" from
+    "we could not check it".
     """
     normalized = _normalize_host(host)
     if not normalized:
@@ -512,3 +566,43 @@ def encode_url(url: str) -> str:
     parts[2] = quote(parts[2], safe="/%")
     parts[3] = quote(parts[3], safe="=&/%")
     return urlunsplit(parts)
+
+
+_SENSITIVE_URL_QUERY_RE = re.compile(
+    r"(?:password|passwd|token|secret|api[_-]?key|credential|auth|session|cookie)", re.I
+)
+
+
+def scrub_url_for_code_literal(url: str) -> str:
+    try:
+        parts = urlsplit(url)
+        hostname = parts.hostname
+        port = parts.port
+    except ValueError:
+        return url
+    if not parts.scheme or not parts.netloc or hostname is None:
+        return url
+
+    netloc = hostname
+    if ":" in netloc and not netloc.startswith("["):
+        netloc = f"[{netloc}]"
+    if port is not None:
+        netloc = f"{netloc}:{port}"
+
+    query = urlencode(
+        [
+            (key, "__redacted__" if _SENSITIVE_URL_QUERY_RE.search(key) else value)
+            for key, value in parse_qsl(parts.query, keep_blank_values=True)
+        ],
+        doseq=True,
+    )
+    fragment = parts.fragment
+    fragment_pairs = parse_qsl(fragment, keep_blank_values=True) if "=" in fragment or "&" in fragment else []
+    if fragment_pairs:
+        fragment = urlencode(
+            [(key, "__redacted__" if _SENSITIVE_URL_QUERY_RE.search(key) else value) for key, value in fragment_pairs],
+            doseq=True,
+        )
+    elif fragment and _SENSITIVE_URL_QUERY_RE.search(fragment):
+        fragment = "__redacted__"
+    return urlunsplit((parts.scheme, netloc, parts.path, query, fragment))

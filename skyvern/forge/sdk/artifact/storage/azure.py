@@ -1,23 +1,23 @@
+import hashlib
 import os
-import shutil
 import uuid
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from datetime import datetime, timezone
-from typing import BinaryIO
+from functools import partial
+from typing import Any, BinaryIO
 
 import structlog
 
 from skyvern.config import settings
-from skyvern.constants import BROWSER_DOWNLOADING_SUFFIX, DOWNLOAD_FILE_PREFIX
+from skyvern.constants import BROWSER_CELL_DOWNLOAD_URI_SEGMENT, BROWSER_DOWNLOADING_SUFFIX, DOWNLOAD_FILE_PREFIX
 from skyvern.exceptions import DownloadSaveIncompleteError
 from skyvern.forge import app
 from skyvern.forge.sdk.api.azure import AzureUri, StandardBlobTier
 from skyvern.forge.sdk.api.files import (
     calculate_sha256_for_file,
-    create_named_temporary_file,
+    downloads_to_save,
     get_download_dir,
     get_skyvern_temp_dir,
-    unzip_bytes_to_temp_directory,
-    wait_for_pending_extension_rename,
 )
 from skyvern.forge.sdk.api.real_azure import RealAsyncAzureStorageClient
 from skyvern.forge.sdk.artifact.models import Artifact, ArtifactType, LogEntityType
@@ -25,17 +25,32 @@ from skyvern.forge.sdk.artifact.storage.base import (
     FILE_EXTENTSION_MAP,
     SENSITIVE_SHARE_URL_EXPIRY_HOURS,
     BaseStorage,
+    BrowserProfileSnapshot,
+    StoredObjectVersion,
+    StreamingArtifactStorage,
     _file_infos_from_artifacts,
     _file_infos_from_download_artifacts,
     dedupe_run_scoped_download_artifacts,
     download_checksums_by_uri,
-    is_file_from_retry_attempt,
     key_is_org_scoped,
     presign_with_sensitive_cap,
     resolve_download_attempt_fail_open,
 )
+from skyvern.forge.sdk.artifact.storage.browser_profile_archive import (
+    WORKFLOW_SESSION_ENCRYPTION_PURPOSE,
+    find_profile_object,
+    profile_archive_uris,
+    profile_writer_options,
+    retrieve_remote_profile,
+    store_remote_profile,
+    workflow_session_archive_uris,
+)
 from skyvern.forge.sdk.artifact.storage.run_recording_clips import RUN_RECORDING_PATH_SEGMENT, sync_run_recording_clips
-from skyvern.forge.sdk.artifact.utils import replace_file_extension
+from skyvern.forge.sdk.artifact.utils import (
+    browser_cell_download_artifact_id,
+    is_browser_cell_download_artifact,
+    replace_file_extension,
+)
 from skyvern.forge.sdk.models import Step
 from skyvern.forge.sdk.schemas.ai_suggestions import AISuggestion
 from skyvern.forge.sdk.schemas.files import FileInfo
@@ -63,7 +78,21 @@ async def _get_object_info_safe(storage: "AzureStorage", uri: str) -> dict | Non
         return None
 
 
-class AzureStorage(BaseStorage):
+class _AzureBlobStream:
+    def __init__(self, download: Any) -> None:
+        self._download = download
+        self.content_length: int = download.size
+
+    async def iter_chunks(self, chunk_size: int) -> AsyncIterator[bytes]:
+        # The SDK sets the size of each ranged read; every one is conditioned on the pinned ETag.
+        async for chunk in self._download.chunks():
+            yield chunk
+
+    async def aclose(self) -> None:
+        return None
+
+
+class AzureStorage(BaseStorage, StreamingArtifactStorage):
     _PATH_VERSION = "v1"
 
     def __init__(
@@ -160,7 +189,27 @@ class AzureStorage(BaseStorage):
     async def _get_tags_for_org(self, organization_id: str) -> dict[str, str]:
         return {}
 
+    def can_stream_artifact(self, artifact: Artifact) -> bool:
+        # Content comparison reads pinned whole objects only; the content route serves retrieved bytes.
+        return False
+
+    def can_verify_artifact(self, artifact: Artifact) -> bool:
+        return not artifact.bundle_key
+
+    async def stat_artifact(self, artifact: Artifact) -> StoredObjectVersion | None:
+        props = await self.async_client.get_blob_properties(artifact.uri)
+        return StoredObjectVersion(size=props["size"], etag=props["etag"]) if props else None
+
+    async def open_artifact_stream(
+        self, artifact: Artifact, *, byte_range: tuple[int, int] | None = None, etag: str | None = None
+    ) -> _AzureBlobStream | None:
+        if byte_range is not None or etag is None:
+            return None
+        return _AzureBlobStream(await self.async_client.open_blob_download(artifact.uri, etag))
+
     async def retrieve_artifact(self, artifact: Artifact) -> bytes | None:
+        if is_browser_cell_download_artifact(artifact.artifact_id, artifact.uri):
+            self.assert_managed_file_access(artifact.uri, artifact.organization_id)
         return await self.async_client.download_file(artifact.uri)
 
     async def get_share_link(self, artifact: Artifact) -> str | None:
@@ -172,7 +221,10 @@ class AzureStorage(BaseStorage):
             artifacts,
             presign=self.async_client.create_sas_urls,
             presign_sensitive=lambda uris: self.async_client.create_sas_urls(
-                uris, expiry_hours=SENSITIVE_SHARE_URL_EXPIRY_HOURS
+                uris, expiry_seconds=SENSITIVE_SHARE_URL_EXPIRY_HOURS * 60 * 60
+            ),
+            presign_download=lambda uris: self.async_client.create_sas_urls(
+                uris, attachment_filenames=[None] * len(uris)
             ),
         )
 
@@ -211,93 +263,127 @@ class AzureStorage(BaseStorage):
         path = f"azure://{settings.AZURE_STORAGE_CONTAINER_SCREENSHOTS}/{settings.ENV}/{organization_id}/{file_name}"
         return await self.async_client.download_file(path, log_exception=False)
 
-    async def store_browser_session(self, organization_id: str, workflow_permanent_id: str, directory: str) -> None:
-        # Zip the directory to a temp file
-        temp_zip_file = create_named_temporary_file()
-        zip_file_path = shutil.make_archive(temp_zip_file.name, "zip", directory)
-        browser_session_uri = f"azure://{settings.AZURE_STORAGE_CONTAINER_BROWSER_SESSIONS}/{settings.ENV}/{organization_id}/{workflow_permanent_id}.zip"
+    @staticmethod
+    def _workflow_session_uris(organization_id: str, storage_key: str) -> tuple[str, str]:
+        base = f"azure://{settings.AZURE_STORAGE_CONTAINER_BROWSER_SESSIONS}/{settings.ENV}"
+        return workflow_session_archive_uris(base, organization_id, storage_key)
+
+    async def store_browser_session(
+        self,
+        organization_id: str,
+        workflow_permanent_id: str,
+        directory: str,
+        *,
+        require_encryption: bool = False,
+        strict_traversal: bool = False,
+        source_browser_type: str | None = None,
+    ) -> None:
         tier = await self._get_storage_tier_for_org(organization_id)
         tags = await self._get_tags_for_org(organization_id)
-        LOG.debug(
-            "Storing browser session",
-            organization_id=organization_id,
-            workflow_permanent_id=workflow_permanent_id,
-            zip_file_path=zip_file_path,
-            browser_session_uri=browser_session_uri,
-            storage_tier=tier,
-            tags=tags,
+        await store_remote_profile(
+            self._workflow_session_uris(organization_id, workflow_permanent_id),
+            organization_id,
+            workflow_permanent_id,
+            directory,
+            stat=self.async_client.get_object_info,
+            upload=partial(self.async_client.upload_file_from_path, tier=tier, tags=tags),
+            delete=self.async_client.delete_file,
+            require_encryption=require_encryption,
+            strict_traversal=strict_traversal,
+            purpose=WORKFLOW_SESSION_ENCRYPTION_PURPOSE,
+            **profile_writer_options(source_browser_type),
         )
-        await self.async_client.upload_file_from_path(browser_session_uri, zip_file_path, tier=tier, tags=tags)
 
     async def retrieve_browser_session(self, organization_id: str, workflow_permanent_id: str) -> str | None:
-        browser_session_uri = f"azure://{settings.AZURE_STORAGE_CONTAINER_BROWSER_SESSIONS}/{settings.ENV}/{organization_id}/{workflow_permanent_id}.zip"
-        downloaded_zip_bytes = await self.async_client.download_file(browser_session_uri, log_exception=True)
-        if not downloaded_zip_bytes:
-            return None
-        return unzip_bytes_to_temp_directory(downloaded_zip_bytes, prefix="skyvern_browser_session_")
+        snapshot = await self.retrieve_browser_session_snapshot(organization_id, workflow_permanent_id)
+        return snapshot.directory if snapshot is not None else None
+
+    async def retrieve_browser_session_snapshot(
+        self, organization_id: str, workflow_permanent_id: str, *, allow_sealed_fallback: bool = False
+    ) -> BrowserProfileSnapshot | None:
+        return await retrieve_remote_profile(
+            self._workflow_session_uris(organization_id, workflow_permanent_id),
+            organization_id,
+            workflow_permanent_id,
+            download=self.async_client.download_file,
+            stat=self.async_client.get_object_info,
+            purpose=WORKFLOW_SESSION_ENCRYPTION_PURPOSE,
+            allow_sealed_fallback=allow_sealed_fallback,
+        )
 
     async def delete_browser_session(self, organization_id: str, workflow_permanent_id: str) -> None:
-        browser_session_uri = f"azure://{settings.AZURE_STORAGE_CONTAINER_BROWSER_SESSIONS}/{settings.ENV}/{organization_id}/{workflow_permanent_id}.zip"
-        LOG.info(
-            "Deleting persisted browser session",
-            organization_id=organization_id,
-            workflow_permanent_id=workflow_permanent_id,
-            browser_session_uri=browser_session_uri,
-        )
-        await self.async_client.delete_file(browser_session_uri)
+        for uri in self._workflow_session_uris(organization_id, workflow_permanent_id):
+            await self.async_client.delete_file(uri)
 
-    async def store_browser_profile(self, organization_id: str, profile_id: str, directory: str) -> None:
-        """Store browser profile to Azure."""
-        temp_zip_file = create_named_temporary_file()
-        zip_file_path = shutil.make_archive(temp_zip_file.name, "zip", directory)
-        profile_uri = f"azure://{settings.AZURE_STORAGE_CONTAINER_BROWSER_SESSIONS}/{settings.ENV}/{organization_id}/profiles/{profile_id}.zip"
+    @staticmethod
+    def _profile_uris(organization_id: str, profile_id: str) -> tuple[str, str]:
+        base = f"azure://{settings.AZURE_STORAGE_CONTAINER_BROWSER_SESSIONS}/{settings.ENV}"
+        return profile_archive_uris(base, organization_id, profile_id)
+
+    async def store_browser_profile(
+        self,
+        organization_id: str,
+        profile_id: str,
+        directory: str,
+        *,
+        require_encryption: bool = False,
+        confirm_creation: bool = False,
+        strict_traversal: bool = False,
+        source_browser_type: str | None = None,
+    ) -> None:
         tier = await self._get_storage_tier_for_org(organization_id)
         tags = await self._get_tags_for_org(organization_id)
-        LOG.debug(
-            "Storing browser profile",
-            organization_id=organization_id,
-            profile_id=profile_id,
-            zip_file_path=zip_file_path,
-            profile_uri=profile_uri,
-            storage_tier=tier,
-            tags=tags,
+
+        await store_remote_profile(
+            self._profile_uris(organization_id, profile_id),
+            organization_id,
+            profile_id,
+            directory,
+            stat=self.async_client.get_object_info,
+            upload=partial(self.async_client.upload_file_from_path, tier=tier, tags=tags),
+            delete=self.async_client.delete_file,
+            require_encryption=require_encryption,
+            strict_traversal=strict_traversal,
+            **profile_writer_options(source_browser_type),
+            confirm_creation=confirm_creation,
         )
-        try:
-            await self.async_client.upload_file_from_path(profile_uri, zip_file_path, tier=tier, tags=tags)
-        finally:
-            # make_archive writes temp_zip_file.name + ".zip", a separate file the NamedTemporaryFile
-            # cleanup never removes; drop it so successful profile banks don't leak zips into TEMP_PATH.
-            if os.path.exists(zip_file_path):
-                os.remove(zip_file_path)
 
     async def retrieve_browser_profile(self, organization_id: str, profile_id: str) -> str | None:
-        """Retrieve browser profile from Azure."""
-        profile_uri = f"azure://{settings.AZURE_STORAGE_CONTAINER_BROWSER_SESSIONS}/{settings.ENV}/{organization_id}/profiles/{profile_id}.zip"
-        downloaded_zip_bytes = await self.async_client.download_file(profile_uri, log_exception=True)
-        if not downloaded_zip_bytes:
-            return None
-        return unzip_bytes_to_temp_directory(downloaded_zip_bytes, prefix="skyvern_browser_profile_")
+        snapshot = await self.retrieve_browser_profile_snapshot(organization_id, profile_id)
+        return snapshot.directory if snapshot is not None else None
+
+    async def retrieve_browser_profile_snapshot(
+        self, organization_id: str, profile_id: str, *, copy: bool = False
+    ) -> BrowserProfileSnapshot | None:
+        return await retrieve_remote_profile(
+            self._profile_uris(organization_id, profile_id),
+            organization_id,
+            profile_id,
+            download=self.async_client.download_file,
+            stat=self.async_client.get_object_info,
+        )
+
+    async def _saved_profile_info(self, organization_id: str, profile_id: str) -> dict | None:
+        uri, sealed_uri = self._profile_uris(organization_id, profile_id)
+        saved, _ = await find_profile_object(uri, sealed_uri, self.async_client.get_object_info)
+        return saved
 
     async def browser_profile_exists(self, organization_id: str, profile_id: str) -> bool:
-        """Non-destructive existence check via blob metadata — avoids downloading the whole archive."""
-        profile_uri = f"azure://{settings.AZURE_STORAGE_CONTAINER_BROWSER_SESSIONS}/{settings.ENV}/{organization_id}/profiles/{profile_id}.zip"
-        # Not-found returns None (-> False); transient/authz errors propagate so the has-content
-        # fail-safe treats a flaky read as existing content instead of reseeding a run to fresh and
-        # overwriting its saved archive.
-        return await self.async_client.get_object_info(profile_uri) is not None
+        return await self._saved_profile_info(organization_id, profile_id) is not None
+
+    async def get_browser_profile_etag(
+        self, organization_id: str, profile_id: str, *, encrypted: bool | None = None
+    ) -> str | None:
+        if encrypted is None and not settings.SKYVERN_ENCRYPT_BROWSER_PROFILES:
+            return None
+        info = await self._saved_profile_info(organization_id, profile_id)
+        version = info.get("ETag") if info is not None else None
+        return str(version) if version is not None else None
 
     async def delete_browser_profile(self, organization_id: str, profile_id: str, hard_delete: bool = False) -> None:
-        """Delete a browser profile from Azure. hard_delete does a terminal blob delete (full erasure while
-        the container has no blob versioning/soft-delete). It does NOT purge old versions/snapshots — if
-        versioning is enabled, configure retention/lifecycle there. Delete failures propagate."""
-        profile_uri = f"azure://{settings.AZURE_STORAGE_CONTAINER_BROWSER_SESSIONS}/{settings.ENV}/{organization_id}/profiles/{profile_id}.zip"
-        LOG.info(
-            "Deleting browser profile",
-            organization_id=organization_id,
-            profile_id=profile_id,
-            profile_uri=profile_uri,
-        )
-        await self.async_client.delete_file(profile_uri)
+        # Erase legacy first so a failed deletion cannot expose stale plaintext as the current profile.
+        for uri in self._profile_uris(organization_id, profile_id):
+            await self.async_client.delete_file(uri)
 
     async def list_downloaded_files_in_browser_session(
         self, organization_id: str, browser_session_id: str
@@ -400,18 +486,17 @@ class AzureStorage(BaseStorage):
                 content_length = object_info.get("ContentLength")
 
             # Create FileInfo object
-            filename = os.path.basename(key)
+            filename = metadata.get("original_filename", os.path.basename(key)) if metadata else os.path.basename(key)
             checksum = metadata.get("sha256_checksum") if metadata else None
 
-            # Get SAS URL
-            sas_urls = await self.async_client.create_sas_urls([key])
+            sas_urls = await self.async_client.create_sas_urls([key], attachment_filenames=[filename])
             if not sas_urls:
                 continue
 
             file_info = FileInfo(
                 url=sas_urls[0],
                 checksum=checksum,
-                filename=metadata.get("original_filename", filename) if metadata else filename,
+                filename=filename,
                 file_size=content_length,
                 modified_at=modified_at,
             )
@@ -541,6 +626,7 @@ class AzureStorage(BaseStorage):
         run_id: str | None,
         *,
         attempt_number: int | None = None,
+        files: Mapping[str, str] | None = None,
     ) -> None:
         tier = await self._get_storage_tier_for_org(organization_id)
         tags = await self._get_tags_for_org(organization_id)
@@ -553,6 +639,7 @@ class AzureStorage(BaseStorage):
             tier=tier,
             tags=tags,
             attempt_number=attempt_number,
+            files=files,
         )
 
     async def _save_downloaded_files_from_local(
@@ -563,11 +650,11 @@ class AzureStorage(BaseStorage):
         tier: StandardBlobTier,
         tags: dict[str, str] | None,
         attempt_number: int | None = None,
+        files: Mapping[str, str] | None = None,
     ) -> None:
         """Save files from local download directory to Azure."""
         download_dir = get_download_dir(run_id=run_id)
-        files = os.listdir(download_dir)
-        if not files:
+        if files is None and not os.listdir(download_dir):
             return
         retry_workflow_run_id, attempt_number, retry_attempt_started_at = await resolve_download_attempt_fail_open(
             organization_id, run_id, attempt_number=attempt_number
@@ -584,22 +671,19 @@ class AzureStorage(BaseStorage):
         )
         skipped_files: list[str] = []
         unchanged_file_count = 0
-        for file in files:
-            fpath = os.path.join(download_dir, file)
-            if not os.path.isfile(fpath):
-                continue
-            file = await wait_for_pending_extension_rename(download_dir, file)
-            fpath = os.path.join(download_dir, file)
-            if not os.path.isfile(fpath):
-                continue
-            if retry_attempt and not is_file_from_retry_attempt(fpath, retry_attempt_started_at):
-                continue
-            uri = f"{base_uri}/{file}"
+        entries = await downloads_to_save(download_dir, files, retry_attempt_started_at if retry_attempt else None)
+        for key, fpath in entries:
+            file = os.path.basename(key)
+            uri = f"{base_uri}/{key}"
             checksum = calculate_sha256_for_file(fpath)
             # Cleanup runs repeatedly over a growing download dir; re-sending bytes that are
             # already in the uploads bucket is what outgrows SAVE_DOWNLOADED_FILES_TIMEOUT.
             if already_saved.get(uri) == checksum:
                 unchanged_file_count += 1
+                if run_id is not None:
+                    await app.ARTIFACT_MANAGER.record_unchanged_download(
+                        organization_id=organization_id, run_id=run_id, uri=uri, checksum=checksum, source_path=fpath
+                    )
                 continue
             file_size = _safe_get_file_size(fpath)
             # Azure Blob metadata values must be ASCII; preserve the full
@@ -642,6 +726,7 @@ class AzureStorage(BaseStorage):
                         workflow_run_id=retry_workflow_run_id if retry_attempt else None,
                         checksum=checksum,
                         file_size=file_size,
+                        source_path=fpath,
                     )
                 except Exception:
                     LOG.warning(
@@ -658,7 +743,7 @@ class AzureStorage(BaseStorage):
                 organization_id=organization_id,
                 run_id=run_id,
                 unchanged_file_count=unchanged_file_count,
-                total_file_count=len(files),
+                total_file_count=len(entries),
             )
         if skipped_files:
             raise DownloadSaveIncompleteError(skipped_files)
@@ -714,13 +799,33 @@ class AzureStorage(BaseStorage):
                 run_id=run_id,
             )
         artifacts_by_uri = {artifact.uri: artifact for artifact in download_artifacts or []}
+        file_infos: list[FileInfo] = []
+        for cell_artifact in download_artifacts or []:
+            if cell_artifact.browser_session_id is None or not is_browser_cell_download_artifact(
+                cell_artifact.artifact_id, cell_artifact.uri
+            ):
+                continue
+            self.assert_managed_file_access(cell_artifact.uri, organization_id)
+            cell_filename = cell_artifact.download_filename or os.path.basename(cell_artifact.uri)
+            cell_urls = await self.async_client.create_sas_urls(
+                [cell_artifact.uri], attachment_filenames=[cell_filename]
+            )
+            if cell_urls:
+                file_infos.append(
+                    FileInfo(
+                        url=cell_urls[0],
+                        checksum=cell_artifact.checksum,
+                        filename=cell_filename,
+                        file_size=cell_artifact.file_size,
+                        modified_at=cell_artifact.modified_at,
+                        artifact_id=cell_artifact.artifact_id,
+                    )
+                )
         uri = f"azure://{settings.AZURE_STORAGE_CONTAINER_UPLOADS}/{DOWNLOAD_FILE_PREFIX}/{settings.ENV}/{organization_id}/{run_id}"
         object_keys = await self.async_client.list_files(uri=uri)
-        if len(object_keys) == 0:
-            return []
-
-        file_infos: list[FileInfo] = []
         for key in object_keys:
+            if key.endswith(BROWSER_DOWNLOADING_SUFFIX):
+                continue
             object_uri = f"azure://{settings.AZURE_STORAGE_CONTAINER_UPLOADS}/{key}"
 
             metadata = {}
@@ -736,7 +841,7 @@ class AzureStorage(BaseStorage):
             display_name = metadata.get("original_filename", filename) if metadata else filename
             artifact = artifacts_by_uri.get(object_uri)
 
-            sas_urls = await self.async_client.create_sas_urls([object_uri])
+            sas_urls = await self.async_client.create_sas_urls([object_uri], attachment_filenames=[display_name])
             if not sas_urls:
                 continue
 
@@ -793,7 +898,7 @@ class AzureStorage(BaseStorage):
             uploaded_uri=uploaded_uri,
         )
         # Generate a SAS URL for the uploaded file
-        sas_urls = await self.async_client.create_sas_urls([uploaded_uri])
+        sas_urls = await self.async_client.create_sas_urls([uploaded_uri], attachment_filenames=[None])
         if not sas_urls:
             LOG.error(
                 "Failed to create SAS URL for uploaded file",
@@ -823,6 +928,46 @@ class AzureStorage(BaseStorage):
         if date:
             return f"{base}/{date}/{remote_path}"
         return f"{base}/{remote_path}"
+
+    async def store_observed_session_download(
+        self,
+        *,
+        organization_id: str,
+        browser_session_id: str,
+        download_id: uuid.UUID,
+        filename: str,
+        data: bytes,
+        run_id: str | None,
+        observed_at: datetime,
+        register: Callable[..., Awaitable[None]] | None = None,
+    ) -> str:
+        """Store a file a browser cell downloaded, then register it. Mirrors S3Storage.store_observed_session_download."""
+        if not filename or filename in {".", ".."} or "/" in filename or "\\" in filename:
+            raise ValueError("session download requires a filename")
+        uri = self._build_browser_session_uri(
+            organization_id,
+            browser_session_id,
+            BROWSER_CELL_DOWNLOAD_URI_SEGMENT.strip("/"),
+            f"{download_id}/{filename}",
+        )
+        self.assert_managed_file_access(uri, organization_id)
+        checksum = hashlib.sha256(data).hexdigest()
+        artifact_id = browser_cell_download_artifact_id(uri)
+        await self.async_client.put_file_if_absent(
+            uri, data, checksum, await self._get_storage_tier_for_org(organization_id)
+        )
+        register = register or app.DATABASE.artifacts.register_observed_session_download
+        await register(
+            artifact_id=artifact_id,
+            organization_id=organization_id,
+            browser_session_id=browser_session_id,
+            uri=uri,
+            checksum=checksum,
+            file_size=len(data),
+            run_id=run_id,
+            observed_at=observed_at,
+        )
+        return artifact_id
 
     async def sync_browser_session_file(
         self,
@@ -990,6 +1135,29 @@ class AzureStorage(BaseStorage):
         info = await self.async_client.get_object_info(uri)
         size = info.get("ContentLength") if info else None
         return size if isinstance(size, int) else None
+
+    async def read_managed_file_head(self, uri: str, organization_id: str, length: int) -> bytes | None:
+        self.assert_managed_file_access(uri, organization_id)
+        head = await self.async_client.download_file(uri, log_exception=False, length=length)
+        if head is None:
+            LOG.warning("Azure managed file head read failed", uri=uri)
+        return head
+
+    async def presign_managed_file(
+        self,
+        uri: str,
+        organization_id: str,
+        *,
+        expiry_seconds: int,
+        inline_content_type: str,
+    ) -> str | None:
+        self.assert_managed_file_access(uri, organization_id)
+        urls = await self.async_client.create_sas_urls(
+            [uri],
+            expiry_seconds=expiry_seconds,
+            inline_content_type=inline_content_type,
+        )
+        return urls[0] if urls else None
 
     async def file_exists(self, uri: str) -> bool:
         """Check if a file exists at the given Azure URI."""

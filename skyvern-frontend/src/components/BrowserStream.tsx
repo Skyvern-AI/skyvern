@@ -4,7 +4,6 @@
 import _RFB, { type RfbEvent } from "@novnc/novnc/lib/rfb.js";
 type RFB = _RFB;
 const RFB = (_RFB as typeof _RFB & { default?: typeof _RFB }).default ?? _RFB;
-import { InfoCircledIcon } from "@radix-ui/react-icons";
 import { useEffect, useState, useRef, useCallback } from "react";
 import { useQuery } from "@tanstack/react-query";
 
@@ -15,19 +14,17 @@ import {
   type TaskApiResponse,
   type WorkflowRunStatusApiResponse,
 } from "@/api/types";
-import { RecordingPill } from "@/components/RecordingPill";
-import { Tip } from "@/components/Tip";
 import { toast } from "@/components/ui/use-toast";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import { useLogging } from "@/hooks/useLogging";
 import { statusIsNotFinalized } from "@/routes/tasks/types";
-import { useRecordingStore } from "@/store/useRecordingStore";
 import { useSettingsStore } from "@/store/SettingsStore";
 import {
   useDemonstrationControl,
   useManualSignInControl,
 } from "@/store/useManualSignInStore";
 import { useRecordingLauncherStore } from "@/store/useRecordingLauncherStore";
+import { copyText } from "@/util/copyText";
 import { wssBaseUrl, newWssBaseUrl } from "@/util/env";
 import { installNoVncGestureCrashGuard } from "@/util/novncGestureCrashGuard";
 import { cn } from "@/util/utils";
@@ -42,6 +39,8 @@ import type {
 } from "@/routes/streaming/streamState";
 import {
   VNC_SUPER_L_KEYSYM,
+  decodeVncClipboardText,
+  handleVncClipboardCopyShortcut,
   handleVncClipboardPasteShortcut,
   pasteTextIntoVnc,
   type HeldMetaSides,
@@ -58,7 +57,10 @@ import {
   TakeControlButton,
 } from "@/routes/streaming/StreamControlBar";
 import { useRecordingMessageChannel } from "@/routes/streaming/useRecordingMessageChannel";
-import { useWebSocketParams } from "@/routes/streaming/webSocketParams";
+import {
+  generateClientId,
+  useWebSocketParams,
+} from "@/routes/streaming/webSocketParams";
 
 import "./browser-stream.css";
 
@@ -67,6 +69,7 @@ installNoVncGestureCrashGuard();
 const MESSAGE_RECONNECT_DELAY_MS = 1000;
 const MESSAGE_MAX_RECONNECT_ATTEMPTS = 20;
 const VNC_MAX_RECONNECT_ATTEMPTS = 8;
+export const VNC_CONNECT_HINT_DELAY_MS = 15_000;
 const STREAM_GAVE_UP_DIAGNOSTIC: StreamDiagnostic = {
   title: "Browser stream connection lost",
   detail:
@@ -87,6 +90,30 @@ type BrowserSessionLiveness = Pick<
   "browser_address" | "started_at" | "completed_at"
 >;
 
+// x11vnc polls CLIPBOARD only about every 1.8 s and also sends the X PRIMARY
+// selection, which a plain mouse selection sets: only the first update this soon
+// after the user's own copy counts as that copy, and a selection made in the window still can.
+const VNC_COPY_WINDOW_MS = 3000;
+
+function copyRemoteClipboardText(text: string, rfb: RFB) {
+  void copyText(text).then((copied) => {
+    // copyText's fallback focuses a hidden textarea; give keystrokes back to the page.
+    rfb.focus({ preventScroll: true });
+    toast(
+      copied
+        ? {
+            title: "Copied to Clipboard",
+            description: "The text has been copied to your clipboard.",
+          }
+        : {
+            variant: "destructive",
+            title: "Failed to write to Clipboard",
+            description: "The text could not be copied to your clipboard.",
+          },
+    );
+  });
+}
+
 function getBrowserSessionState(browserSession: BrowserSessionLiveness | null) {
   const hasBrowserSession = Boolean(
     browserSession && !browserSession.completed_at,
@@ -105,12 +132,8 @@ type Props = {
   // The session behind browserSessionId, from a parent that already polls it.
   // The stream then reads this instead of polling the session a second time.
   browserSession?: BrowserSessionLiveness;
-  exfiltrate?: boolean;
   interactive?: boolean;
   showControlButtons?: boolean;
-  // Whether unmounting clears the recording store. The studio passes false: it
-  // remounts this component across CDP<->VNC swaps without the session ending.
-  resetRecordingOnUnmount?: boolean;
   task?: {
     run: TaskApiResponse;
   };
@@ -120,9 +143,6 @@ type Props = {
   resizeTrigger?: number;
   isVisible?: boolean;
   isExecuting?: boolean;
-  // Hide the REC pill overlay when the recording panel is visible beside the
-  // stream (its header already shows the timer + step count).
-  hideRecordingIndicator?: boolean;
   onReadyChange?: (isReady: boolean, browserSessionId: string | null) => void;
   onStreamStateChange?: StreamStateChangeHandler;
   onActivity?: () => void;
@@ -134,34 +154,16 @@ type RfbWithFrameUpdates = RFB & {
   _framebufferUpdate?: () => boolean;
 };
 
-/** VNC encode settings: favor fast frames when the user is driving the browser. */
-function applyVncStreamProfile(
-  rfb: RFB,
-  profile: "interactive" | "passive",
-): void {
-  if (profile === "interactive") {
-    // Low CPU per frame beats max zlib compression for click/type latency.
-    rfb.compressionLevel = 1;
-    rfb.qualityLevel = 7;
-    return;
-  }
-  rfb.compressionLevel = 2;
-  rfb.qualityLevel = 6;
-}
-
 function BrowserStream({
   browserSessionId = undefined,
   browserSession: parentBrowserSession = undefined,
-  exfiltrate = false,
   interactive = true,
   showControlButtons = undefined,
-  resetRecordingOnUnmount = true,
   task = undefined,
   workflow = undefined,
   resizeTrigger,
   isVisible = true,
   isExecuting = false,
-  hideRecordingIndicator = false,
   onReadyChange,
   onStreamStateChange,
   onActivity,
@@ -285,6 +287,11 @@ function BrowserStream({
     right: false,
   });
   const leftCmdSentAsSuperRef = useRef(false);
+  const lastRemoteClipboardRef = useRef("");
+  const copyEventDeadlineRef = useRef(0);
+  const copyFallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null,
+  );
   const observerRef = useRef<MutationObserver | null>(null);
   const vncReconnectAttemptsRef = useRef(0);
   const vncReconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
@@ -297,18 +304,28 @@ function BrowserStream({
   const gaveUpLoggedRef = useRef(false);
   const streamLogFieldsRef = useRef({ browserSessionId, entity, runId });
   streamLogFieldsRef.current = { browserSessionId, entity, runId };
-  const isRecording = useRecordingStore((state) => state.isRecording);
-  const workflowPermanentId = useRecordingStore(
-    (state) => state.workflowPermanentId,
-  );
   const settingsStore = useSettingsStore();
   const credentialGetter = useCredentialGetter();
   const logging = useLogging();
-  const getWebSocketParams = useWebSocketParams();
+  const [clientId] = useState(generateClientId);
+  const getWebSocketParams = useWebSocketParams(clientId);
   const isBrowserSessionAvailable =
     entity !== "browserSession" || hasBrowserSession;
   const isBrowserSessionBackendReady =
     entity !== "browserSession" || isBrowserSessionStarted;
+  const awaitingVnc = isBrowserSessionBackendReady && !isVncConnected;
+  const [vncConnectStuck, setVncConnectStuck] = useState(false);
+  useEffect(() => {
+    if (!awaitingVnc) return;
+    const timer = setTimeout(
+      () => setVncConnectStuck(true),
+      VNC_CONNECT_HINT_DELAY_MS,
+    );
+    return () => {
+      clearTimeout(timer);
+      setVncConnectStuck(false);
+    };
+  }, [awaitingVnc]);
   const handleMessageConnectionChange = useCallback(
     (connected: boolean, event?: CloseEvent) => {
       if (connected) {
@@ -343,6 +360,7 @@ function BrowserStream({
         ? `${wssBaseUrl}/stream/messages/workflow_run/${runId}`
         : undefined;
   const { isMessageConnected, sendCommand } = useRecordingMessageChannel({
+    clientId,
     browserSessionId: runId,
     enabled:
       showStream &&
@@ -351,8 +369,6 @@ function BrowserStream({
       isBrowserSessionAvailable &&
       isBrowserSessionBackendReady &&
       hasVncConnected,
-    exfiltrate,
-    workflowPermanentId,
     clipboard: "vnc",
     socketUrl: legacyMessageSocketUrl,
     reconnectTrigger: messagesDisconnectedTrigger,
@@ -517,11 +533,6 @@ function BrowserStream({
     };
   }, []);
 
-  // The low-latency encode profile is scoped to recording: that's where frame
-  // lag directly delays draft feedback. Other interactive live-browser streams
-  // keep the default profile to avoid a broad bandwidth/CPU bump.
-  const vncInteractive = exfiltrate;
-
   // vnc socket
   useEffect(
     () => {
@@ -542,7 +553,7 @@ function BrowserStream({
           return;
         }
 
-        const wsParams = await getWebSocketParams();
+        const { params: wsParams, protocols } = await getWebSocketParams();
         if (cancelled) {
           return;
         }
@@ -587,10 +598,11 @@ function BrowserStream({
           subtree: true,
         });
 
-        const rfb = new RFB(canvas, vncUrl);
+        const rfb = new RFB(canvas, vncUrl, { wsProtocols: protocols });
 
         rfb.scaleViewport = true;
-        applyVncStreamProfile(rfb, vncInteractive ? "interactive" : "passive");
+        rfb.compressionLevel = 2;
+        rfb.qualityLevel = 6;
 
         const frameUpdateRfb = rfb as RfbWithFrameUpdates;
         // noVNC does not expose a public framebuffer-update event in 1.5.x.
@@ -624,6 +636,32 @@ function BrowserStream({
           setTerminalDiagnostic(null);
           messageReconnectAttemptsRef.current = 0;
           vncReconnectAttemptsRef.current = 0;
+        });
+
+        // The remote clipboard also changes on the agent's copies; only copies
+        // made while the user holds control reach their clipboard, and an agent
+        // copy is never replayed by the repeat-copy fallback.
+        rfb.addEventListener("clipboard", (e: RfbEvent) => {
+          const text = decodeVncClipboardText(e.detail.text ?? "");
+          if (!text) {
+            return;
+          }
+          if (!userCanSendVncInputRef.current) {
+            lastRemoteClipboardRef.current = "";
+            copyEventDeadlineRef.current = 0;
+            return;
+          }
+          // Not a copy; a pending repeat-copy fallback stays armed.
+          if (performance.now() > copyEventDeadlineRef.current) {
+            return;
+          }
+          copyEventDeadlineRef.current = 0;
+          if (copyFallbackTimerRef.current) {
+            clearTimeout(copyFallbackTimerRef.current);
+            copyFallbackTimerRef.current = null;
+          }
+          lastRemoteClipboardRef.current = text;
+          copyRemoteClipboardText(text, rfb);
         });
 
         rfb.addEventListener("disconnect", (e: RfbEvent) => {
@@ -717,17 +755,6 @@ function BrowserStream({
     ],
   );
 
-  // Re-apply encode profile when recording starts without tearing down the socket.
-  useEffect(() => {
-    if (!rfbRef.current) {
-      return;
-    }
-    applyVncStreamProfile(
-      rfbRef.current,
-      vncInteractive ? "interactive" : "passive",
-    );
-  }, [vncInteractive]);
-
   // effect to send a message when the user is controlling, vs not controlling.
   // Waits for VNC: the backend drops control messages until its VNC channel
   // exists, and every VNC (re)connect starts that channel agent-controlled.
@@ -804,10 +831,10 @@ function BrowserStream({
   // interactive), a prior grab must be released or its input keeps flowing.
   // Recording and demonstration modes hold control while their control buttons are hidden.
   useEffect(() => {
-    if (!interactive && !showControlButtons && !isRecording && !demonstrating) {
+    if (!interactive && !showControlButtons && !demonstrating) {
       setUserIsControlling(false);
     }
-  }, [interactive, showControlButtons, isRecording, demonstrating]);
+  }, [interactive, showControlButtons, demonstrating]);
 
   useDemonstrationControl(recordingDemonstration, true, setUserIsControlling);
 
@@ -829,6 +856,8 @@ function BrowserStream({
         return;
       }
       await pasteTextIntoVnc(rfb, text);
+      // A paste sets the remote clipboard without the VNC server echoing it back.
+      lastRemoteClipboardRef.current = text;
       if (rfbRef.current !== rfb) {
         return;
       }
@@ -891,10 +920,49 @@ function BrowserStream({
         return;
       }
 
+      if (
+        (event.ctrlKey || event.metaKey) &&
+        !event.altKey &&
+        event.key.toLowerCase() === "c"
+      ) {
+        // The VNC server only sends the remote clipboard when it changes, so
+        // copying the same text twice brings nothing back: rewrite the last one.
+        // A copy with nothing selected also rewrites it.
+        copyEventDeadlineRef.current = performance.now() + VNC_COPY_WINDOW_MS;
+        if (copyFallbackTimerRef.current) {
+          clearTimeout(copyFallbackTimerRef.current);
+        }
+        copyFallbackTimerRef.current = setTimeout(() => {
+          copyFallbackTimerRef.current = null;
+          copyEventDeadlineRef.current = 0;
+          const rfb = rfbRef.current;
+          if (
+            rfb &&
+            userCanSendVncInputRef.current &&
+            lastRemoteClipboardRef.current
+          ) {
+            copyRemoteClipboardText(lastRemoteClipboardRef.current, rfb);
+          }
+        }, VNC_COPY_WINDOW_MS);
+      }
+
+      if (
+        handleVncClipboardCopyShortcut(
+          event,
+          rfbRef.current,
+          () => heldMetaSidesRef.current,
+        )
+      ) {
+        return;
+      }
+
       void handleVncClipboardPasteShortcut(event, rfbRef.current, {
         getHeldMetaSides: () => heldMetaSidesRef.current,
         onPasteError: toastClipboardReadFailed,
-        onPasted: showPasted,
+        onPasted: (text) => {
+          lastRemoteClipboardRef.current = text;
+          showPasted(text);
+        },
         onEmptyClipboard: toastNothingToPaste,
       });
     };
@@ -941,43 +1009,17 @@ function BrowserStream({
     window.addEventListener("keyup", handleKeyUp, true);
     window.addEventListener("blur", handleBlur);
     return () => {
+      if (copyFallbackTimerRef.current) {
+        clearTimeout(copyFallbackTimerRef.current);
+        copyFallbackTimerRef.current = null;
+      }
+      copyEventDeadlineRef.current = 0;
       canvasContainer.removeEventListener("keydown", handleKeyDown, true);
       canvasContainer.removeEventListener("paste", handlePaste);
       window.removeEventListener("keyup", handleKeyUp, true);
       window.removeEventListener("blur", handleBlur);
     };
   }, [canvasContainer, showPasted, sendTextToVnc]);
-
-  // Read the flag through a ref so the unmount cleanup stays mount-scoped: a
-  // StrictMode double-mount or transport swap must not cancel a live recording.
-  const resetRecordingOnUnmountRef = useRef(resetRecordingOnUnmount);
-  resetRecordingOnUnmountRef.current = resetRecordingOnUnmount;
-  // By default an unmount means the user abandoned the session, and the reset
-  // keeps stale isRecording from leaking into the next mounted workflow as a
-  // stuck recording panel. Surfaces that remount the stream while the session
-  // lives on (transport swaps, per-run streams) opt out and reset at the
-  // session level instead.
-  useEffect(() => {
-    return () => {
-      if (resetRecordingOnUnmountRef.current) {
-        useRecordingStore.getState().reset();
-      }
-    };
-  }, []);
-
-  // effect to ensure 'take-control' is sent on the rising edge of isRecording
-  useEffect(() => {
-    if (!isRecording) {
-      return;
-    }
-
-    if (!isMessageConnected) {
-      return;
-    }
-
-    sendCommand({ kind: "take-control" });
-    setUserIsControlling(true);
-  }, [isRecording, isMessageConnected, sendCommand]);
 
   const streamDiagnostic: StreamDiagnostic =
     !showStream || !runId
@@ -1004,7 +1046,9 @@ function BrowserStream({
               ? {
                   title: "Reaching out to your browser",
                   detail: "Opening up the live stream and message channels...",
-                  hint: "If this sticks around, check VNC support for the session or switch to local browser streaming.",
+                  hint: vncConnectStuck
+                    ? "If this sticks around, check VNC support for the session or switch to local browser streaming."
+                    : undefined,
                   pending: true,
                 }
               : !isCanvasReady
@@ -1056,8 +1100,7 @@ function BrowserStream({
                     hide: userIsControlling,
                   })}
                 />
-                {/* Recording holds control for capture, so it offers no way to cede it. */}
-                {userIsControlling && !isRecording && !demonstrating && (
+                {userIsControlling && !demonstrating && (
                   <StreamControlBar
                     onStop={() => setUserIsControlling(false)}
                     onPaste={pasteIntoVnc}
@@ -1067,25 +1110,7 @@ function BrowserStream({
             )}
           </div>
         )}
-        {isRecording && (
-          <div className="pointer-events-none absolute flex aspect-video w-full items-center justify-center rounded-xl p-2 outline outline-8 outline-offset-[-2px] outline-red-500 animate-in fade-in">
-            {/* The pill duplicates the recording panel's header (timer + step
-                count), so it's hidden while the panel is visible alongside. */}
-            {!hideRecordingIndicator && (
-              <div className="relative h-full w-full">
-                <div className="pointer-events-auto absolute top-[-3rem] flex w-full items-center justify-start gap-2">
-                  <RecordingPill />
-                  <Tip content="Your actions appear in Copilot while you demonstrate the task. Stop when you are ready, or discard from the recording menu.">
-                    <div className="cursor-pointer text-red-500">
-                      <InfoCircledIcon />
-                    </div>
-                  </Tip>
-                </div>
-              </div>
-            )}
-          </div>
-        )}
-        {isExecuting && !isRecording && (
+        {isExecuting && (
           <div className="pointer-events-none absolute flex aspect-video w-full animate-glow items-center justify-center rounded-xl p-2 outline outline-8 outline-offset-[-2px] outline-yellow-500">
             <div className="relative h-full w-full">
               <div className="pointer-events-auto absolute top-[-3rem] flex w-full items-center justify-start gap-2 text-yellow-500">

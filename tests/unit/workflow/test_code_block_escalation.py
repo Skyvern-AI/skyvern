@@ -7,7 +7,13 @@ selector heals even when no step covers the failing line (the common case).
 from __future__ import annotations
 
 import asyncio
+import base64
+import contextlib
+import html
 import json
+import os
+import socket
+import urllib.parse
 from collections.abc import Callable
 from datetime import datetime, timezone
 from enum import Enum, auto
@@ -22,26 +28,26 @@ from structlog.testing import capture_logs
 
 import skyvern.webeye.navigation as navigation_module
 from skyvern.errors.errors import UserDefinedError
-from skyvern.exceptions import NO_ADDRESS_RECORD_NAV_ERROR_CODE
+from skyvern.exceptions import BROWSER_CONNECTION_LOST_ERROR_CODE, NO_ADDRESS_RECORD_NAV_ERROR_CODE
 from skyvern.forge import app
 from skyvern.forge.agent_functions import CodeBlockEngineFailure, CodeBlockEngineResult
 from skyvern.forge.sdk.api.llm.schema_validator import validate_and_fill_extraction_result, validate_schema
-from skyvern.forge.sdk.copilot.code_block_steps import derive_code_block_steps
-from skyvern.forge.sdk.copilot.nav_attribution import (
+from skyvern.forge.sdk.core import skyvern_context
+from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
+from skyvern.forge.sdk.db.repositories.workflow_runs import WorkflowRunsRepository
+from skyvern.forge.sdk.ember.nav_attribution import (
     block_nav_error_codes,
     proxy_owns_nav_codes,
     target_owns_nav_codes,
 )
-from skyvern.forge.sdk.copilot.reached_download_target import (
-    GENERATED_FILE_ARTIFACT_IDS_KEY,
-    REGISTERED_DOWNLOAD_OUTPUT_KEYS,
-)
-from skyvern.forge.sdk.core import skyvern_context
-from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
-from skyvern.forge.sdk.db.repositories.workflow_runs import WorkflowRunsRepository
 from skyvern.forge.sdk.schemas.files import FileInfo
 from skyvern.forge.sdk.schemas.tasks import Task, TaskStatus
-from skyvern.forge.sdk.workflow.context_manager import WorkflowContextManager, WorkflowRunContext
+from skyvern.forge.sdk.workflow.code_block_steps import derive_code_block_steps
+from skyvern.forge.sdk.workflow.context_manager import (
+    RANDOM_SECRET_ID_PREFIX,
+    WorkflowContextManager,
+    WorkflowRunContext,
+)
 from skyvern.forge.sdk.workflow.models.block import (
     _OPERATION_ATTRIBUTION_ALLOWLIST,
     BlockResult,
@@ -50,6 +56,8 @@ from skyvern.forge.sdk.workflow.models.block import (
     CodeBlock,
     CodeBlockStep,
     ErrorCode,
+    _published_capture_formats,
+    code_failure_source_line,
 )
 from skyvern.forge.sdk.workflow.models.parameter import (
     BitwardenCreditCardDataParameter,
@@ -60,21 +68,42 @@ from skyvern.forge.sdk.workflow.models.parameter import (
     WorkflowParameter,
     WorkflowParameterType,
 )
-from skyvern.forge.sdk.workflow.models.workflow import WorkflowRun
-from skyvern.forge.sdk.workflow.service import _merge_workflow_run_errors
+from skyvern.forge.sdk.workflow.models.workflow import WorkflowDefinition, WorkflowRun
+from skyvern.forge.sdk.workflow.reached_download_target import (
+    GENERATED_FILE_ARTIFACT_IDS_KEY,
+    REGISTERED_DOWNLOAD_OUTPUT_KEYS,
+    WITHDRAWN_FILE_ARTIFACT_IDS_KEY,
+    generated_file_artifact_ids,
+    without_generated_file_stamp,
+)
+from skyvern.forge.sdk.workflow.service import WorkflowService
 from skyvern.forge.taskv3.goal_composition import (
+    EXECUTED_CALLS_HEADER,
     CodeProgressRecord,
     GoalDirectives,
     compose_goal,
     render_code_progress_section,
     typed_value_rows,
 )
+from skyvern.forge.taskv3.recovery_capture_tools import CaptureFormat, RecoveryCaptureError, RecoveryCaptureReceipt
 from skyvern.schemas.runs import RunEngine
 from skyvern.schemas.self_heal import HealClassification, HealSkipReason, HealStatus
+from skyvern.services import otp_service
 from skyvern.webeye.actions.action_types import ActionType
-from skyvern.webeye.actions.actions import Action
+from skyvern.webeye.actions.actions import (
+    Action,
+    ActionStatus,
+    ClickAction,
+    GotoUrlAction,
+    KeypressAction,
+    SelectOption,
+    SelectOptionAction,
+)
 from skyvern.webeye.browser_artifacts import BrowserArtifacts
+from skyvern.webeye.browser_runtime_events import BrowserRuntimeLogContext
 from skyvern.webeye.navigation import clear_task_nav_error_code, record_task_nav_error_code
+from skyvern.webeye.real_browser_state import RealBrowserState
+from tests.unit.helpers import merge_block_error_reasons
 
 SECRET_VALUE = "hunter2-super-secret"
 SHORT_SECRET_VALUE = "abc"
@@ -503,7 +532,7 @@ def test_workflow_error_merge_does_not_replace_cross_provenance_task_error() -> 
         "error_type": "USER_DEFINED_ERROR",
     }
     malformed = {**typed, "error_code": "extra", "unexpected": True}
-    result = _merge_workflow_run_errors(
+    result = merge_block_error_reasons(
         [{"error_code": "same", "reasoning": "legacy", "confidence_float": 1.0}],
         [("wrb_code", ["same", "diagnostic"], "failure", {"errors": [typed, malformed]}, "code")],
     )
@@ -523,7 +552,7 @@ def test_workflow_error_merge_upgrades_only_same_block_legacy_entry() -> None:
     }
     second = {**first, "reasoning": "second typed"}
 
-    assert _merge_workflow_run_errors(
+    assert merge_block_error_reasons(
         [],
         [
             ("wrb_1", ["same"], "first legacy", {"errors": [first]}, "code"),
@@ -541,7 +570,7 @@ def test_workflow_error_merge_dedupes_only_within_provenance_and_kind() -> None:
     }
     task = dict(typed)
 
-    assert _merge_workflow_run_errors(
+    assert merge_block_error_reasons(
         [
             {"error_code": "task_same", "reasoning": "first", "confidence_float": 1.0},
             {"error_code": "task_same", "reasoning": "second", "confidence_float": 1.0},
@@ -571,7 +600,7 @@ def test_workflow_error_merge_at_cap_skips_appends_but_allows_later_same_block_u
     }
     task_errors = [{"error_code": f"task_{index}", "reasoning": "task", "confidence_float": 1.0} for index in range(99)]
 
-    errors = _merge_workflow_run_errors(
+    errors = merge_block_error_reasons(
         task_errors,
         [
             ("wrb_upgrade", ["upgrade"], "legacy", None, "code"),
@@ -586,7 +615,7 @@ def test_workflow_error_merge_at_cap_skips_appends_but_allows_later_same_block_u
 
 
 def test_workflow_error_merge_caps_duplicate_legacy_entries_per_row_and_processes_later_blocks() -> None:
-    errors = _merge_workflow_run_errors(
+    errors = merge_block_error_reasons(
         [],
         [
             ("wrb_duplicates", ["duplicate"] * 1000, "first", None, "code"),
@@ -604,7 +633,7 @@ def test_workflow_error_merge_ignores_typed_payload_beyond_per_row_candidate_cap
         "confidence_float": 1.0,
         "error_type": "USER_DEFINED_ERROR",
     }
-    errors = _merge_workflow_run_errors(
+    errors = merge_block_error_reasons(
         [],
         [("wrb_code", ["declared"], "legacy", {"errors": [None] * 150 + [typed]}, "code")],
     )
@@ -619,7 +648,7 @@ def test_workflow_error_merge_upgrades_from_early_typed_payload_after_invalid_ca
         "confidence_float": 1.0,
         "error_type": "USER_DEFINED_ERROR",
     }
-    errors = _merge_workflow_run_errors(
+    errors = merge_block_error_reasons(
         [],
         [("wrb_code", ["declared"], "legacy", {"errors": [None, {"bad": "shape"}, typed]}, "code")],
     )
@@ -628,7 +657,7 @@ def test_workflow_error_merge_upgrades_from_early_typed_payload_after_invalid_ca
 
 
 def test_workflow_error_merge_preserves_ordinary_and_file_parser_failures() -> None:
-    result = _merge_workflow_run_errors(
+    result = merge_block_error_reasons(
         [],
         [
             ("wrb_code", ["code_failed"], "code reason", None, "code"),
@@ -649,7 +678,7 @@ def test_workflow_error_merge_matches_status_and_webhook_top_level_shape() -> No
         "error_type": "USER_DEFINED_ERROR",
     }
     context = _make_context(with_secret=True)
-    errors = _merge_workflow_run_errors(
+    errors = merge_block_error_reasons(
         [],
         [("wrb_code", ["diagnostic", "declared"], "failure", {"errors": [typed]}, "code")],
         mask_reasoning=context.mask_secrets_in_data,
@@ -670,7 +699,7 @@ def test_workflow_error_merge_skips_typed_secret_code_when_masker_is_available()
     }
     context = _make_context(with_secret=True)
 
-    errors = _merge_workflow_run_errors(
+    errors = merge_block_error_reasons(
         [],
         [("wrb_code", [], "generic failure", {"errors": [typed]}, "code")],
         mask_reasoning=context.mask_secrets_in_data,
@@ -682,7 +711,7 @@ def test_workflow_error_merge_skips_typed_secret_code_when_masker_is_available()
 def test_workflow_error_merge_skips_legacy_secret_code_when_masker_is_available() -> None:
     context = _make_context(with_secret=True)
 
-    errors = _merge_workflow_run_errors(
+    errors = merge_block_error_reasons(
         [],
         [("wrb_code", ["first", SECRET_VALUE, "last"], "generic failure", None, "code")],
         mask_reasoning=context.mask_secrets_in_data,
@@ -699,7 +728,7 @@ def test_workflow_error_merge_without_masker_preserves_legacy_and_typed_codes() 
         "error_type": "USER_DEFINED_ERROR",
     }
 
-    errors = _merge_workflow_run_errors(
+    errors = merge_block_error_reasons(
         [],
         [("wrb_legacy", [SECRET_VALUE], "legacy", None, "code"), ("wrb_typed", [], None, {"errors": [typed]}, "code")],
         mask_reasoning=None,
@@ -718,7 +747,7 @@ def test_workflow_error_merge_only_promotes_typed_payloads_from_code_blocks() ->
         "confidence_float": 1.0,
         "error_type": "USER_DEFINED_ERROR",
     }
-    assert _merge_workflow_run_errors(
+    assert merge_block_error_reasons(
         [],
         [("wrb_parser", ["diagnostic"], "failure", {"errors": [typed]}, "file_url_parser")],
     ) == [{"error_code": "diagnostic", "reasoning": "failure", "confidence_float": 1.0}]
@@ -736,7 +765,7 @@ def test_workflow_error_merge_without_context_preserves_masked_content_with_boun
         ]
     )
 
-    errors = _merge_workflow_run_errors(task_errors, [], mask_reasoning=None)
+    errors = merge_block_error_reasons(task_errors, [], mask_reasoning=None)
 
     assert len(errors) == 100
     assert errors[0]["error_code"] == "task_0"
@@ -754,6 +783,9 @@ async def test_workflow_run_block_errors_query_has_stable_multi_block_order() ->
             failure_reason="first reason",
             output=None,
             block_type="code",
+            label="first_block",
+            current_index=0,
+            final_url="https://x.test/first",
         ),
         SimpleNamespace(
             workflow_run_block_id="wrb_2",
@@ -761,6 +793,9 @@ async def test_workflow_run_block_errors_query_has_stable_multi_block_order() ->
             failure_reason="second reason",
             output=None,
             block_type="code",
+            label="second_block",
+            current_index=None,
+            final_url=None,
         ),
     ]
     result = MagicMock()
@@ -771,8 +806,8 @@ async def test_workflow_run_block_errors_query_has_stable_multi_block_order() ->
     repository = WorkflowRunsRepository(session_factory)
 
     assert await repository.get_workflow_run_block_errors("wr_test") == [
-        ("wrb_1", ["first"], "first reason", None, "code"),
-        ("wrb_2", ["second"], "second reason", None, "code"),
+        ("wrb_1", ["first"], "first reason", None, "code", "first_block", 0, "https://x.test/first"),
+        ("wrb_2", ["second"], "second reason", None, "code", "second_block", None, None),
     ]
     query = session.execute.await_args.args[0]
     assert [clause.name for clause in query._order_by_clauses] == ["created_at", "workflow_run_block_id"]
@@ -799,6 +834,7 @@ def _make_context(
         context.include_secrets_in_templates = True
     if with_workflow:
         context.workflow = SimpleNamespace(
+            ai_fallback=True,
             enable_self_healing=False,
             workflow_definition=None,
             created_by=created_by,
@@ -835,7 +871,7 @@ def _install_db_fakes(
     organization: object | None = SimpleNamespace(organization_id="o_test", max_steps_per_run=None),
     downloaded_files: list[FileInfo] | None = None,
     extracted_information: ExtractedInformation | _Unset = _UNSET,
-    copilot_lineage: bool = False,
+    ember_lineage: bool = False,
 ) -> dict[str, Any]:
     created_task = _FakeTask("tsk_escalation", TaskStatus.running)
     updated_after_run = _FakeTask("tsk_escalation", final_status, extracted_information=extracted_information)
@@ -892,7 +928,7 @@ def _install_db_fakes(
     monkeypatch.setattr(app.DATABASE.tasks, "get_task", AsyncMock(side_effect=_get_task))
     monkeypatch.setattr(app.DATABASE.tasks, "get_task_actions", AsyncMock(side_effect=_get_task_actions))
     monkeypatch.setattr(app.DATABASE.organizations, "get_organization", AsyncMock(side_effect=_get_organization))
-    monkeypatch.setattr(app.DATABASE.workflows, "is_workflow_copilot_authored", AsyncMock(return_value=copilot_lineage))
+    monkeypatch.setattr(app.DATABASE.workflows, "is_ember_authored", AsyncMock(return_value=ember_lineage))
     monkeypatch.setattr(
         "skyvern.forge.sdk.workflow.models.block.BaseTaskBlock.get_task_order",
         AsyncMock(side_effect=_get_task_order),
@@ -1058,9 +1094,10 @@ async def _execute_inline_failure_with_download_output(
     context: WorkflowRunContext | None = None,
     format_templates: bool = False,
     capture_failure_output: bool = False,
+    code: str | None = None,
 ) -> tuple[BlockResult, AsyncMock | None, AsyncMock]:
     _install_db_fakes(monkeypatch, final_status=TaskStatus.completed)
-    code = (
+    code = code or (
         f"raise ErrorCode({exception.error_code!r}, {exception.reasoning!r})"
         if type(exception) is ErrorCode
         else "raise RuntimeError('processing failed')"
@@ -1069,7 +1106,7 @@ async def _execute_inline_failure_with_download_output(
     context = context or _make_context()
     fake_page = MagicMock()
     fake_browser_state = SimpleNamespace(
-        get_working_page=AsyncMock(return_value=fake_page), browser_artifacts=BrowserArtifacts()
+        get_working_page=AsyncMock(return_value=fake_page), engine_selection=None, browser_artifacts=BrowserArtifacts()
     )
     _patch_execute_chokepoint_environment(
         monkeypatch,
@@ -1122,7 +1159,7 @@ async def test_rendered_error_code_misuse_returns_and_records_failed_result(monk
     context.values["arguments"] = "code='A', reasoning='why'"
     fake_page = MagicMock()
     fake_browser_state = SimpleNamespace(
-        get_working_page=AsyncMock(return_value=fake_page), browser_artifacts=BrowserArtifacts()
+        get_working_page=AsyncMock(return_value=fake_page), engine_selection=None, browser_artifacts=BrowserArtifacts()
     )
     _patch_execute_chokepoint_environment(
         monkeypatch,
@@ -1150,7 +1187,7 @@ async def test_rendered_error_code_misuse_returns_and_records_failed_result(monk
     assert result.success is False
     recorded_output = record_output.await_args.args[2]
     assert recorded_output["status"] == "failed"
-    record_output.assert_awaited_once_with(context, "wr_test", recorded_output)
+    assert all(call.args[:2] == (context, "wr_test") for call in record_output.await_args_list)
 
 
 @pytest.mark.asyncio
@@ -1276,7 +1313,6 @@ async def test_inline_declared_error_failure_preserves_download_metadata(monkeyp
         "reasoning": "report generation failed",
         "confidence_float": 1.0,
         "error_type": "USER_DEFINED_ERROR",
-        "credential_check": None,
     }
     download_output = {
         "errors": [typed_error],
@@ -1293,11 +1329,10 @@ async def test_inline_declared_error_failure_preserves_download_metadata(monkeyp
         error_code_mapping={"report_unavailable": "The report could not be generated"},
     )
 
-    serialized_error = {key: value for key, value in typed_error.items() if key != "credential_check"}
     assert result.output_parameter_value == download_output
     assert result.output_parameter_value["errors"] == [typed_error]
     assert result.error_codes == ["report_unavailable"]
-    assert failure_output_with_downloads.await_args.kwargs["result"]["errors"] == [serialized_error]
+    assert failure_output_with_downloads.await_args.kwargs["result"]["errors"] == [typed_error]
     record_output.assert_not_awaited()
 
 
@@ -1354,8 +1389,12 @@ async def test_inline_ordinary_exception_failure_still_preserves_download_metada
         download_output=download_output,
     )
 
-    assert result.output_parameter_value == download_output
-    assert failure_output_with_downloads.await_args.kwargs.get("result") is None
+    assert result.output_parameter_value == {
+        **download_output,
+        "code_failure": {"exception_class": "RuntimeError", "message": "processing failed", "line": None},
+    }
+    # What later blocks read is recorded from this result, and it is unchanged by code_failure.
+    assert failure_output_with_downloads.await_args.kwargs["result"] is None
 
 
 @pytest.mark.asyncio
@@ -1378,7 +1417,7 @@ async def test_legacy_workflow_toggle_does_not_enable_heal_when_org_flag_off(
     monkeypatch: pytest.MonkeyPatch, ai_fallback_flag: Callable[[str | None], None]
 ) -> None:
     ai_fallback_flag(None)
-    state = _install_db_fakes(monkeypatch, final_status=TaskStatus.completed, copilot_lineage=True)
+    state = _install_db_fakes(monkeypatch, final_status=TaskStatus.completed, ember_lineage=True)
     block = _make_code_block(steps=[CodeBlockStep(description="download", line_start=1, line_end=1)])
     exc = RuntimeError("rotted selector")
     context = _make_context()
@@ -1413,6 +1452,73 @@ async def test_hand_authored_workflow_runs_the_ai_fallback_on_task_v3(
 
 
 @pytest.mark.asyncio
+async def test_workflow_run_ai_fallback_false_skips_self_heal_when_org_flag_is_on(
+    monkeypatch: pytest.MonkeyPatch, ai_fallback_flag: Callable[[str | None], None]
+) -> None:
+    ai_fallback_flag("o_test")
+    state = _install_db_fakes(monkeypatch, final_status=TaskStatus.completed)
+    monkeypatch.setattr(
+        app.DATABASE.workflow_runs,
+        "get_workflow_run",
+        AsyncMock(
+            return_value=SimpleNamespace(
+                ai_fallback=False,
+                copilot_session_id=None,
+                is_debug_session=False,
+                parent_workflow_run_id=None,
+            )
+        ),
+    )
+    context = _make_context(created_by="user@example.com", edited_by="user@example.com")
+    context.workflow.ai_fallback = True
+    block = _make_code_block(steps=[CodeBlockStep(description="download", line_start=1, line_end=1)])
+    exception = RuntimeError("rotted selector")
+
+    result = await _heal(block, context, exception, _recording_page(exception))
+
+    assert result is None
+    assert state["create_task_kwargs"] is None
+    assert state["recovery_block_kwargs"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("run_ai_fallback", "workflow_ai_fallback", "expected"), [(True, False, True), (None, False, False)]
+)
+async def test_ai_fallback_enabled_prefers_run_setting_then_workflow_default(
+    monkeypatch: pytest.MonkeyPatch,
+    ai_fallback_flag: Callable[[str | None], None],
+    run_ai_fallback: bool | None,
+    workflow_ai_fallback: bool,
+    expected: bool,
+) -> None:
+    ai_fallback_flag("o_test")
+    monkeypatch.setattr(
+        app.DATABASE.workflow_runs,
+        "get_workflow_run",
+        AsyncMock(return_value=SimpleNamespace(ai_fallback=run_ai_fallback)),
+    )
+    context = _make_context(created_by="user@example.com", edited_by="user@example.com")
+    context.workflow.ai_fallback = workflow_ai_fallback
+
+    assert await _make_code_block()._ai_fallback_enabled(context) is expected
+
+
+@pytest.mark.asyncio
+async def test_ai_fallback_enabled_fails_closed_when_run_lookup_raises(
+    monkeypatch: pytest.MonkeyPatch, ai_fallback_flag: Callable[[str | None], None]
+) -> None:
+    ai_fallback_flag("o_test")
+    get_workflow_run = AsyncMock(side_effect=RuntimeError("database unavailable"))
+    monkeypatch.setattr(app.DATABASE.workflow_runs, "get_workflow_run", get_workflow_run)
+    context = _make_context(created_by="user@example.com", edited_by="user@example.com")
+    context.workflow.ai_fallback = True
+
+    assert await _make_code_block()._ai_fallback_enabled(context) is False
+    get_workflow_run.assert_awaited_once_with(workflow_run_id="wr_test", organization_id="o_test")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("flag_on", [True, False])
 @pytest.mark.parametrize("legacy_toggle", [True, False])
 @pytest.mark.parametrize("copilot_authored", [True, False])
@@ -1424,9 +1530,7 @@ async def test_ai_fallback_enabled_follows_only_the_org_flag(
     copilot_authored: bool,
 ) -> None:
     ai_fallback_flag("o_test" if flag_on else None)
-    monkeypatch.setattr(
-        app.DATABASE.workflows, "is_workflow_copilot_authored", AsyncMock(return_value=copilot_authored)
-    )
+    monkeypatch.setattr(app.DATABASE.workflows, "is_ember_authored", AsyncMock(return_value=copilot_authored))
     created_by = "copilot" if copilot_authored else "user@example.com"
     context = _make_context(created_by=created_by, edited_by=created_by)
     context.workflow.enable_self_healing = legacy_toggle
@@ -1461,12 +1565,12 @@ async def test_ai_fallback_enabled_flag_provider_raises_fails_closed(monkeypatch
 async def test_lineage_lookup_failure_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         app.DATABASE.workflows,
-        "is_workflow_copilot_authored",
+        "is_ember_authored",
         AsyncMock(side_effect=RuntimeError("db unavailable")),
     )
     context = _make_context(created_by="user@example.com", edited_by="user@example.com")
 
-    assert await _make_code_block()._workflow_is_copilot_authored(context) is False
+    assert await _make_code_block()._workflow_is_ember_authored(context) is False
 
 
 @pytest.mark.asyncio
@@ -1700,6 +1804,7 @@ async def test_executed_block_lists_its_literal_fill_but_never_a_rendered_parame
     context.values["contact_name"] = "Grace Param"
     fake_browser_state = SimpleNamespace(
         get_working_page=AsyncMock(return_value=MagicMock()),
+        engine_selection=None,
         browser_artifacts=BrowserArtifacts(),
         navigate_to_url=AsyncMock(return_value=None),
     )
@@ -1749,6 +1854,358 @@ async def test_executed_block_lists_its_literal_fill_but_never_a_rendered_parame
         (1, "#contact-email", "ada@example.test")
     ]
     assert "Grace Param" not in render_code_progress_section(record)
+
+
+async def _fallback_payload_after_failing_execute(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    code: str,
+    context: WorkflowRunContext,
+    parameters: list[Parameter] | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    state = _install_db_fakes(monkeypatch, final_status=TaskStatus.failed)
+    block = _make_code_block(code=code)
+    block.parameters = parameters or []
+    fake_browser_state = SimpleNamespace(
+        get_working_page=AsyncMock(return_value=MagicMock()),
+        engine_selection=None,
+        browser_artifacts=BrowserArtifacts(),
+        navigate_to_url=AsyncMock(return_value=None),
+    )
+    _patch_execute_chokepoint_environment(
+        monkeypatch,
+        context=context,
+        fake_browser_state=fake_browser_state,
+        use_codeblock_runner=False,
+        format_templates=True,
+    )
+    monkeypatch.setattr(app.AGENT_FUNCTION, "execute_code_block_override", AsyncMock(return_value=None))
+    monkeypatch.setattr(CodeBlock, "_is_healable_page_failure", MagicMock(return_value=True))
+    monkeypatch.setattr(CodeBlock, "record_output_parameter_value", AsyncMock(return_value=None))
+    FakeRecorder.reset(last_recorded_exception=None)
+    monkeypatch.setattr("skyvern.forge.sdk.workflow.models.block.CodeBlockActionRecording", FakeRecorder)
+
+    with capture_logs() as logs:
+        with skyvern_context.scoped(SkyvernContext(organization_id="o_test", workflow_run_id="wr_test")):
+            await block.execute(
+                workflow_run_id="wr_test",
+                workflow_run_block_id="wrb_test",
+                organization_id="o_test",
+                browser_session_id="pbs_test",
+            )
+
+    assert state["create_task_kwargs"] is not None
+    return state["create_task_kwargs"], logs
+
+
+@pytest.mark.asyncio
+async def test_fallback_receives_the_upstream_value_the_code_reads_without_declaring_it(
+    monkeypatch: pytest.MonkeyPatch, ai_fallback_flag: Callable[[str | None], None]
+) -> None:
+    ai_fallback_flag("o_test")
+    context = _make_context()
+    context.register_block_reference_variable("Upstream", {"id": "row-17", "status": "open"})
+
+    create_kwargs, _ = await _fallback_payload_after_failing_execute(
+        monkeypatch,
+        code="row_id = '{{ Upstream.id }}'\nawait page.click(f'#row-{row_id}')\n",
+        context=context,
+    )
+
+    assert create_kwargs["navigation_payload"] == {"Upstream": {"id": "row-17", "status": "open"}}
+
+
+@pytest.mark.asyncio
+async def test_fallback_never_receives_an_input_read_only_inside_template_tags(
+    monkeypatch: pytest.MonkeyPatch, ai_fallback_flag: Callable[[str | None], None]
+) -> None:
+    ai_fallback_flag("o_test")
+    tax_id = WorkflowParameter(
+        workflow_parameter_id="wp_tax_id",
+        workflow_id="w_test",
+        key="tax_id",
+        workflow_parameter_type=WorkflowParameterType.STRING,
+        created_at=datetime.now(timezone.utc),
+        modified_at=datetime.now(timezone.utc),
+    )
+    context = _make_context()
+    context.parameters[tax_id.key] = tax_id
+    context.values[tax_id.key] = "12-3456789"
+    context.register_block_reference_variable("Upstream", {"id": "row-17"})
+
+    create_kwargs, _ = await _fallback_payload_after_failing_execute(
+        monkeypatch,
+        code=(
+            "{% if tax_id %}flagged = True{% endif %}\n"
+            "{% for tax_id in [1] %}n = {{ tax_id }}\n{% endfor %}"
+            "row_id = '{{ Upstream.id }}'\nawait page.click(f'#row-{row_id}')\n"
+        ),
+        context=context,
+    )
+
+    assert create_kwargs["navigation_payload"] == {"Upstream": {"id": "row-17"}}
+
+
+@pytest.mark.asyncio
+async def test_fallback_inside_a_loop_receives_the_current_item_the_code_reads(
+    monkeypatch: pytest.MonkeyPatch, ai_fallback_flag: Callable[[str | None], None]
+) -> None:
+    ai_fallback_flag("o_test")
+    context = _make_context()
+    context.update_block_metadata("code_1", {"current_item": {"x": "item-3"}, "current_index": 2})
+
+    create_kwargs, _ = await _fallback_payload_after_failing_execute(
+        monkeypatch,
+        code="await page.fill('#search', '{{ current_item.x }}')\n",
+        context=context,
+    )
+
+    assert create_kwargs["navigation_payload"] == {"current_item": {"x": "item-3"}}
+
+
+@pytest.mark.asyncio
+async def test_declared_inputs_keep_their_payload_and_win_over_a_referenced_name(
+    monkeypatch: pytest.MonkeyPatch, ai_fallback_flag: Callable[[str | None], None]
+) -> None:
+    ai_fallback_flag("o_test")
+    region = WorkflowParameter(
+        workflow_parameter_id="wp_region",
+        workflow_id="w_test",
+        key="region",
+        workflow_parameter_type=WorkflowParameterType.STRING,
+        created_at=datetime.now(timezone.utc),
+        modified_at=datetime.now(timezone.utc),
+    )
+    context = _make_context()
+    context.parameters[region.key] = region
+    context.values[region.key] = "eu-west"
+
+    create_kwargs, _ = await _fallback_payload_after_failing_execute(
+        monkeypatch,
+        code="await page.fill('#region', '{{ region }}')\n",
+        context=context,
+        parameters=[region],
+    )
+
+    assert json.dumps(create_kwargs["navigation_payload"]) == json.dumps({"region": "eu-west"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "secret",
+    [
+        pytest.param(f"{RANDOM_SECRET_ID_PREFIX}ab12", id="placeholder_token"),
+        pytest.param("4821", id="four_digit_pin"),
+        pytest.param('pa"ss-word', id="quote"),
+        pytest.param("c:\\vault\\key", id="backslash"),
+        pytest.param("pässwörd-ü", id="non_ascii"),
+    ],
+)
+async def test_fallback_never_receives_a_referenced_value_carrying_a_secret(
+    monkeypatch: pytest.MonkeyPatch, ai_fallback_flag: Callable[[str | None], None], secret: str
+) -> None:
+    # Pin logged values that vary by machine or run, so none can contain the PIN by chance.
+    monkeypatch.setattr("skyvern.webeye.utils.page._monotonic", lambda: 0.0)
+    block_module = "skyvern.forge.sdk.workflow.models.block"
+    monkeypatch.setattr(f"{block_module}.monotonic", lambda: 0.0)
+    monkeypatch.setattr(f"{block_module}.os", SimpleNamespace(**(vars(os) | {"getpid": lambda: 1})))
+    monkeypatch.setattr(f"{block_module}.socket", SimpleNamespace(**(vars(socket) | {"gethostname": lambda: "host"})))
+    ai_fallback_flag("o_test")
+    context = _make_context()
+    if secret.startswith(RANDOM_SECRET_ID_PREFIX):
+        context.secrets[secret] = SECRET_VALUE
+    else:
+        context.secrets["k_secret"] = secret
+    context.register_block_reference_variable("Upstream", {"id": "row-17", "note": f"code {secret} on file"})
+    context.register_block_reference_variable("Other", {"id": "row-18"})
+
+    create_kwargs, logs = await _fallback_payload_after_failing_execute(
+        monkeypatch,
+        code="row_id = '{{ Upstream.id }}'\nother = '{{ Other.id }}'\nawait page.click(f'#row-{row_id}')\n",
+        context=context,
+    )
+
+    assert create_kwargs["navigation_payload"] == {"Other": {"id": "row-18"}}
+    assert any(log.get("event") == "Screenshot request failed" and log.get("elapsed_ms") == 0.0 for log in logs)
+    assert secret not in json.dumps(create_kwargs, default=str, ensure_ascii=False)
+    assert secret not in json.dumps(logs, default=str, ensure_ascii=False)
+
+
+_URL_SECRET = "pa ss/w&rd"
+_HTML_SECRET = 'pa<ss>&"rd'
+_QUOTE_BACKSLASH_SECRET = 'pa"ss\\wd'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("secret", "upstream_value"),
+    [
+        pytest.param(_URL_SECRET, {"link": f"/login?pw={urllib.parse.quote(_URL_SECRET, safe='')}"}, id="url_quoted"),
+        pytest.param(_HTML_SECRET, {"cell": f"<td>{html.escape(_HTML_SECRET)}</td>"}, id="html_escaped"),
+        pytest.param(
+            _QUOTE_BACKSLASH_SECRET,
+            {"raw": json.dumps({"pw": _QUOTE_BACKSLASH_SECRET})},
+            id="double_escaped_in_json_string",
+        ),
+    ],
+)
+async def test_fallback_never_receives_a_referenced_value_carrying_an_encoded_secret(
+    monkeypatch: pytest.MonkeyPatch,
+    ai_fallback_flag: Callable[[str | None], None],
+    secret: str,
+    upstream_value: dict[str, str],
+) -> None:
+    ai_fallback_flag("o_test")
+    context = _make_context()
+    context.secrets["k_secret"] = secret
+    context.register_block_reference_variable("Upstream", {"id": "row-17", **upstream_value})
+    context.register_block_reference_variable("Other", {"id": "row-18"})
+
+    create_kwargs, _ = await _fallback_payload_after_failing_execute(
+        monkeypatch,
+        code="row = '{{ Upstream.id }}'\nother = '{{ Other.id }}'\nawait page.click('#go')\n",
+        context=context,
+    )
+
+    assert create_kwargs["navigation_payload"] == {"Other": {"id": "row-18"}}
+
+
+@pytest.mark.asyncio
+async def test_fallback_never_receives_an_undeclared_credential_parameter(
+    monkeypatch: pytest.MonkeyPatch, ai_fallback_flag: Callable[[str | None], None]
+) -> None:
+    ai_fallback_flag("o_test")
+    credential = _credential_parameter()
+    context = _make_context()
+    context.parameters[credential.key] = credential
+    context.values[credential.key] = {"username": "login_name", "password": "login_pass"}
+
+    create_kwargs, _ = await _fallback_payload_after_failing_execute(
+        monkeypatch,
+        code="await page.fill('#user', '{{ portal_credential.username }}')\n",
+        context=context,
+    )
+
+    assert create_kwargs["navigation_payload"] == {}
+
+
+@pytest.mark.asyncio
+async def test_fallback_leaves_out_an_oversized_referenced_value_instead_of_cutting_it(
+    monkeypatch: pytest.MonkeyPatch, ai_fallback_flag: Callable[[str | None], None]
+) -> None:
+    ai_fallback_flag("o_test")
+    context = _make_context()
+    context.register_block_reference_variable("Upstream", {"id": "row-17", "rows": ["r" * 100] * 1000})
+    context.register_block_reference_variable("Other", {"id": "row-18"})
+
+    create_kwargs, _ = await _fallback_payload_after_failing_execute(
+        monkeypatch,
+        code="row_id = '{{ Upstream.id }}'\nother = '{{ Other.id }}'\nawait page.click(f'#row-{row_id}')\n",
+        context=context,
+    )
+
+    assert create_kwargs["navigation_payload"] == {"Other": {"id": "row-18"}}
+
+
+@pytest.mark.asyncio
+async def test_fallback_drops_referenced_values_past_the_total_budget_and_logs_only_their_names(
+    monkeypatch: pytest.MonkeyPatch, ai_fallback_flag: Callable[[str | None], None]
+) -> None:
+    ai_fallback_flag("o_test")
+    context = _make_context()
+    for label in ("Alpha", "Bravo", "Charlie"):
+        context.register_block_reference_variable(label, {"rows": [f"{label}-row-value"] * 800})
+
+    create_kwargs, logs = await _fallback_payload_after_failing_execute(
+        monkeypatch,
+        code="a = '{{ Alpha.rows }}'\nb = '{{ Bravo.rows }}'\nc = '{{ Charlie.rows }}'\nawait page.click('#go')\n",
+        context=context,
+    )
+
+    payload = create_kwargs["navigation_payload"]
+    assert payload == {label: {"rows": [f"{label}-row-value"] * 800} for label in ("Alpha", "Bravo")}
+    over_budget = [entry for entry in logs if entry.get("roots") == ["Charlie"]]
+    assert over_budget
+    assert "Charlie-row-value" not in json.dumps(logs, default=str)
+
+
+@pytest.mark.asyncio
+async def test_self_heal_payload_carries_the_undeclared_upstream_value_but_no_secret_or_inline_code(
+    monkeypatch: pytest.MonkeyPatch, ai_fallback_flag: Callable[[str | None], None]
+) -> None:
+    ai_fallback_flag("o_test")
+    context = _make_context()
+    context.secrets["k_secret"] = SECRET_VALUE
+    context.register_block_reference_variable("Upstream", {"x": "row-17"})
+    context.register_block_reference_variable("Vault_Note", {"note": f"pw {SECRET_VALUE}"})
+    login_output = {"result": {"otp_code": "123456"}}
+    context.register_block_reference_variable("Login_Step", login_output)
+    monkeypatch.setattr(otp_service, "try_generate_totp_from_credential", lambda *_args, **_kwargs: None)
+
+    def task_with(payload: dict[str, Any]) -> SimpleNamespace:
+        return SimpleNamespace(
+            task_id="tsk_escalation",
+            workflow_run_id="wr_test",
+            organization_id="o_test",
+            navigation_payload=payload,
+            totp_verification_url=None,
+            totp_identifier=None,
+        )
+
+    assert await otp_service.resolve_otp_value(task_with({"Login_Step": login_output}))
+
+    create_kwargs, _ = await _fallback_payload_after_failing_execute(
+        monkeypatch,
+        code=(
+            "row_id = '{{ Upstream.x }}'\nnote = '{{ Vault_Note.note }}'\nlogin = '{{ Login_Step.result }}'\n"
+            "await page.click(f'#row-{row_id}')\n"
+        ),
+        context=context,
+    )
+
+    payload = create_kwargs["navigation_payload"]
+    assert payload == {"Upstream": {"x": "row-17"}}
+    assert await otp_service.resolve_otp_value(task_with(payload)) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("referenced", [False, True], ids=["unreferenced", "referenced"])
+async def test_referenced_values_build_the_run_summary_only_when_the_code_reads_it(
+    monkeypatch: pytest.MonkeyPatch, referenced: bool
+) -> None:
+    summary = MagicMock(return_value={"blocks": []})
+    monkeypatch.setattr(WorkflowRunContext, "build_workflow_run_summary", summary)
+    context = _make_context()
+    context.register_block_reference_variable("Upstream", {"x": "row-17"})
+    block = _make_code_block(code="")
+    block._template_roots = frozenset({"Upstream", "workflow_run_summary"} if referenced else {"Upstream"})
+
+    values = block._referenced_fallback_values(context, [])
+
+    assert summary.called is referenced
+    assert ("workflow_run_summary" in values) is referenced
+
+
+@pytest.mark.asyncio
+async def test_fallback_never_receives_a_real_credential_template_entry(
+    monkeypatch: pytest.MonkeyPatch, ai_fallback_flag: Callable[[str | None], None]
+) -> None:
+    ai_fallback_flag("o_test")
+    context = _make_context()
+    context.include_secrets_in_templates = True
+    monkeypatch.setattr(
+        WorkflowRunContext,
+        "credential_template_entries",
+        lambda *_args, **_kwargs: {"portal_real_password": "unregistered-raw-value"},
+    )
+
+    create_kwargs, _ = await _fallback_payload_after_failing_execute(
+        monkeypatch,
+        code="await page.fill('#password', '{{ portal_real_password }}')\n",
+        context=context,
+    )
+
+    assert create_kwargs["navigation_payload"] == {}
 
 
 @pytest.mark.parametrize("prompt", [None, ""], ids=["absent_goal", "empty_goal"])
@@ -2429,22 +2886,348 @@ async def test_completed_heal_records_extracted_information(
     assert "empty object" not in goal
 
 
+class _FakeCapturePublisher:
+    formats: tuple[CaptureFormat, ...] = ("pdf",)
+    full_page: bool = False
+
+    def __init__(self, *, publishes: bool, withdraws: bool = True) -> None:
+        self.publishes = publishes
+        self.withdraws = withdraws
+        self.published_artifact_ids: list[str] = []
+        self.withdrawn: list[str] = []
+        self.closed = False
+
+    def secret_values(self) -> frozenset[str]:
+        return frozenset()
+
+    async def publish_capture(
+        self, filename: str, png: bytes, *, capture_format: CaptureFormat
+    ) -> RecoveryCaptureReceipt:
+        if not self.publishes:
+            raise RecoveryCaptureError("the file could not be registered")
+        self.published_artifact_ids.append("a_capture")
+        return RecoveryCaptureReceipt(filename=filename, size=len(png))
+
+    def stamp(self, output: dict[str, Any] | list | str | None) -> dict[str, Any] | list | str | None:
+        assert isinstance(output, dict)
+        return {**output, GENERATED_FILE_ARTIFACT_IDS_KEY: list(self.published_artifact_ids)}
+
+    async def unpublish(self) -> None:
+        if not self.withdraws:
+            return
+        self.withdrawn += self.published_artifact_ids
+        self.published_artifact_ids = []
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+_PDF_CAPTURE_CODE = (
+    "await page.click('#missing')\nshot = await page.screenshot()\n"
+    "await publish_file('capture.pdf', report={'blocks': [{'image': shot}]})"
+)
+_PNG_CAPTURE_CODE = "await page.click('#missing')\nawait publish_file('shot.png', data=await page.screenshot())"
+_CAPTURE_FILE = FileInfo(url="https://files.example/capture.pdf", filename="capture.pdf", artifact_id="a_capture")
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("publishes", "code", "scenario", "final_status", "failing_write", "expected_stamp", "expected_withdrawn"),
+    [
+        (None, _PDF_CAPTURE_CODE, None, TaskStatus.completed, None, None, []),
+        (True, _PDF_CAPTURE_CODE, None, TaskStatus.completed, None, ["a_capture"], []),
+        (False, _PDF_CAPTURE_CODE, None, TaskStatus.completed, None, None, []),
+        (True, _PDF_CAPTURE_CODE, None, TaskStatus.failed, None, None, ["a_capture"]),
+        (True, _PDF_CAPTURE_CODE, None, TaskStatus.completed, "row", ["a_capture"], ["a_capture"]),
+        (True, _PDF_CAPTURE_CODE, None, TaskStatus.completed, "output", None, ["a_capture"]),
+        (True, _PDF_CAPTURE_CODE, "withdraw_fails", TaskStatus.failed, None, None, []),
+        (True, _PDF_CAPTURE_CODE, "withdraw_fails", TaskStatus.completed, "output", None, []),
+        (True, _PDF_CAPTURE_CODE, "no_contract", TaskStatus.completed, None, ["a_capture"], []),
+        (True, _PNG_CAPTURE_CODE, None, TaskStatus.completed, None, ["a_capture"], []),
+        (True, f"{_PNG_CAPTURE_CODE}\n{_PDF_CAPTURE_CODE}", None, TaskStatus.completed, None, ["a_capture"], []),
+        (True, "await page.click('#missing')", None, TaskStatus.completed, None, None, []),
+        (
+            True,
+            "await publish_file('shot.png', data=await page.locator('#total').screenshot())",
+            None,
+            TaskStatus.completed,
+            None,
+            None,
+            [],
+        ),
+        (
+            True,
+            "await publish_file('shot.png', data=await page.screenshot(full_page=True))",
+            None,
+            TaskStatus.completed,
+            None,
+            ["a_capture"],
+            [],
+        ),
+        (
+            True,
+            f"{_PNG_CAPTURE_CODE}\nawait publish_file('b.png', data=await page.screenshot(full_page=True))",
+            None,
+            TaskStatus.completed,
+            None,
+            ["a_capture"],
+            [],
+        ),
+        (
+            True,
+            "await publish_file('shot.png', data=await page.screenshot(full_page=wide))",
+            None,
+            TaskStatus.completed,
+            None,
+            ["a_capture"],
+            [],
+        ),
+        (
+            True,
+            "FULL = False\nawait publish_file('shot.png', data=await page.screenshot(full_page=FULL))",
+            None,
+            TaskStatus.completed,
+            None,
+            ["a_capture"],
+            [],
+        ),
+        (
+            True,
+            "await publish_file('shot.png', data=await page.screenshot(full_page=True) if attempt < 3 "
+            "else await page.screenshot())",
+            None,
+            TaskStatus.completed,
+            None,
+            ["a_capture"],
+            [],
+        ),
+        (
+            True,
+            "await publish_file('shot.png', data=await page.screenshot() if attempt < 3 "
+            "else await page.locator('#a').screenshot())",
+            None,
+            TaskStatus.completed,
+            None,
+            None,
+            [],
+        ),
+        (
+            True,
+            "shot: bytes = await page.screenshot(full_page=True)\nawait publish_file('shot.png', data=shot)",
+            None,
+            TaskStatus.completed,
+            None,
+            ["a_capture"],
+            [],
+        ),
+        (
+            True,
+            "await publish_file('shot.png', data=await page.screenshot(mask=[page.locator('#acct')]))",
+            None,
+            TaskStatus.completed,
+            None,
+            None,
+            [],
+        ),
+        (
+            True,
+            "shot = await page.screenshot()\nshot = await page.locator('#a').screenshot()\n"
+            "await publish_file('shot.png', data=shot)",
+            None,
+            TaskStatus.completed,
+            None,
+            None,
+            [],
+        ),
+        (
+            True,
+            "page = page.locator('#a')\nawait publish_file('shot.png', data=await page.screenshot())",
+            None,
+            TaskStatus.completed,
+            None,
+            None,
+            [],
+        ),
+        (
+            True,
+            "shot = await page.screenshot()\ntry:\n    pass\nexcept Exception as shot:\n    pass\n"
+            "await publish_file('shot.png', data=shot)",
+            None,
+            TaskStatus.completed,
+            None,
+            None,
+            [],
+        ),
+        (
+            True,
+            f"{_PNG_CAPTURE_CODE}\npf = publish_file\nawait pf('t.xlsx', sheets={{'a': []}})",
+            None,
+            TaskStatus.completed,
+            None,
+            None,
+            [],
+        ),
+        (
+            True,
+            f"{_PNG_CAPTURE_CODE}\nawait publish_file('t.xlsx', sheets={{'a': []}})",
+            None,
+            TaskStatus.completed,
+            None,
+            None,
+            [],
+        ),
+        (
+            True,
+            "shot = await page.screenshot()\nawait publish_file('r.pdf', report={'blocks': [{'paragraph': len(shot)}]})",
+            None,
+            TaskStatus.completed,
+            None,
+            None,
+            [],
+        ),
+        (
+            True,
+            "shot = await page.screenshot()\n"
+            "await publish_file('r.pdf', report={'blocks': [{'image': shot}, {'table': [['total', '42.50']]}]})",
+            None,
+            TaskStatus.completed,
+            None,
+            None,
+            [],
+        ),
+        (
+            True,
+            "name = 'shot.png'\nawait publish_file(name, data=await page.screenshot())",
+            None,
+            TaskStatus.completed,
+            None,
+            None,
+            [],
+        ),
+        (True, "await publish_file('shot.png', data=b'x')", None, TaskStatus.completed, None, None, []),
+        (True, "await publish_file('t.xlsx', sheets={'a': []})", None, TaskStatus.completed, None, None, []),
+        (True, "await publish_file('t.txt', text='x')", None, TaskStatus.completed, None, None, []),
+        (True, "await publish_file('r.pdf', report=", None, TaskStatus.completed, None, None, []),
+        (True, _PDF_CAPTURE_CODE, "child_run", TaskStatus.completed, None, None, []),
+        (True, _PDF_CAPTURE_CODE, "foreign_download_run", TaskStatus.completed, None, None, []),
+        (True, _PDF_CAPTURE_CODE, "unproven_claim", TaskStatus.completed, None, None, ["a_capture"]),
+    ],
+    ids=[
+        "no_publisher",
+        "same_run_capture",
+        "publish_failed",
+        "failed_heal",
+        "stamp_row_write_raises_after_commit",
+        "output_write_fails_before_stamp",
+        "failed_heal_capture_not_withdrawn",
+        "output_write_fails_and_capture_not_withdrawn",
+        "offered_without_generated_file_contract",
+        "png_publish",
+        "png_then_pdf_publishes",
+        "no_file_published",
+        "element_screenshot_publish",
+        "full_page_screenshot_publish",
+        "mixed_full_page_and_visible_screenshots",
+        "full_page_not_a_literal",
+        "full_page_bound_to_false",
+        "full_page_retry_ladder",
+        "ternary_with_an_element_screenshot",
+        "screenshot_bound_by_an_annotated_assignment",
+        "masked_screenshot_publish",
+        "screenshot_name_reassigned",
+        "page_rebound_to_an_element",
+        "screenshot_name_rebound_by_except",
+        "data_file_published_through_an_alias",
+        "screenshot_with_a_data_file",
+        "report_without_the_screenshot_image",
+        "report_mixing_the_screenshot_with_data",
+        "png_name_not_a_literal",
+        "png_data_not_a_screenshot",
+        "xlsx_publish",
+        "text_publish",
+        "unparseable_code",
+        "child_run",
+        "download_run_not_the_blocks_own",
+        "registered_capture_never_proves_an_unproven_claim",
+    ],
+)
 async def test_completed_heal_drops_the_published_file_key_from_extracted_information(
-    monkeypatch: pytest.MonkeyPatch, ai_fallback_flag: Callable[[str | None], None]
+    monkeypatch: pytest.MonkeyPatch,
+    ai_fallback_flag: Callable[[str | None], None],
+    publishes: bool | None,
+    code: str,
+    scenario: str | None,
+    final_status: TaskStatus,
+    failing_write: str | None,
+    expected_stamp: list[str] | None,
+    expected_withdrawn: list[str],
 ) -> None:
-    """The fallback's answer is not the secure worker's, so it cannot carry the worker's published-file list."""
+    """Only ids the recovery's own publisher registered are stamped on the code row; the model's key never is."""
     ai_fallback_flag("o_test")
-    record = AsyncMock(return_value=None)
-    monkeypatch.setattr(CodeBlock, "record_output_parameter_value", record)
+    recorded_outputs: list[object] = []
+
+    async def _record(self: CodeBlock, context: object, run_id: str, value: object = None) -> None:
+        if failing_write == "output":
+            raise RuntimeError("db down")
+        recorded_outputs.append(value)
+
+    monkeypatch.setattr(CodeBlock, "record_output_parameter_value", _record)
+    run_row = _workflow_run_row(parent_workflow_run_id="wr_parent" if scenario == "child_run" else None)
+
+    async def _get_workflow_run(*, workflow_run_id: str, organization_id: str) -> WorkflowRun | None:
+        return run_row if workflow_run_id == "wr_test" else _workflow_run_row()
+
+    monkeypatch.setattr(app.DATABASE.workflow_runs, "get_workflow_run", _get_workflow_run)
+    publisher = (
+        _FakeCapturePublisher(publishes=publishes, withdraws=scenario != "withdraw_fails")
+        if publishes is not None
+        else None
+    )
+    built: list[dict[str, Any]] = []
+
+    def _build_publisher(**kwargs: Any) -> _FakeCapturePublisher | None:
+        built.append(kwargs)
+        if publisher is not None:
+            publisher.formats = kwargs["formats"]
+        return publisher
+
+    monkeypatch.setattr(app.AGENT_FUNCTION, "build_recovery_capture_publisher", _build_publisher)
+    if scenario == "unproven_claim" or failing_write == "row":
+
+        async def _register(self: CodeBlock, **_: object) -> tuple[list[FileInfo], set[str]]:
+            return [_CAPTURE_FILE], set()
+
+        monkeypatch.setattr(CodeBlock, "_register_downloaded_files", _register)
     state = _install_db_fakes(
         monkeypatch,
-        final_status=TaskStatus.completed,
-        extracted_information={"order_total": "42.50", GENERATED_FILE_ARTIFACT_IDS_KEY: ["a_site"]},
+        final_status=final_status,
+        extracted_information={
+            "order_total": "42.50",
+            GENERATED_FILE_ARTIFACT_IDS_KEY: ["a_site"],
+            WITHDRAWN_FILE_ARTIFACT_IDS_KEY: ["a_site"],
+        },
     )
+    fake_update = app.DATABASE.observer.update_workflow_run_block
+
+    async def _update_workflow_run_block(**kwargs: Any) -> None:
+        await fake_update(**kwargs)
+        if failing_write == "row" and GENERATED_FILE_ARTIFACT_IDS_KEY in (kwargs.get("output") or {}):
+            raise RuntimeError("db down")
+
+    monkeypatch.setattr(app.DATABASE.observer, "update_workflow_run_block", _update_workflow_run_block)
+
+    async def _execute_step(*args: object, **kwargs: Any) -> tuple[None, None, None]:
+        offered = kwargs["recovery_capture_publisher"]
+        if offered is not None:
+            with contextlib.suppress(RecoveryCaptureError):
+                await offered.publish_capture("capture", b"png", capture_format=offered.formats[0])
+        return None, None, None
+
+    monkeypatch.setattr(app.agent, "execute_step", _execute_step)
     block = _make_code_block(
         steps=[CodeBlockStep(description="read the order total", line_start=1, line_end=1)],
         prompt="Read the order total",
+        code=code,
         data_schema={
             "type": "object",
             "properties": {
@@ -2453,19 +3236,98 @@ async def test_completed_heal_drops_the_published_file_key_from_extracted_inform
             },
         },
     )
-    exc = RuntimeError("rotted selector")
+    exception = RuntimeError("rotted selector")
+    context = _make_context()
+    context.workflow.workflow_definition = WorkflowDefinition(
+        parameters=[],
+        blocks=[],
+        completion_contract=(
+            None if scenario == "no_contract" else {"criteria": [{"id": "capture", "kind": "generated_file"}]}
+        ),
+    )
 
-    result = await _heal(block, _make_context(), exc, _recording_page(exc))
+    async def _build_failure() -> BlockResult:
+        return await block.build_block_result(
+            success=False,
+            failure_reason="rotted selector",
+            status=BlockStatus.failed,
+            workflow_run_block_id="wrb_test",
+            organization_id="o_test",
+        )
 
-    assert result is not None and result.success is True
+    async def _resolve() -> BlockResult:
+        with skyvern_context.scoped(SkyvernContext(organization_id="o_test", workflow_run_id="wr_test")):
+            return await block._resolve_failure_with_heal(
+                authored_code=None,
+                code_failure_reason=None,
+                exception=exception,
+                failing_line=1,
+                build_failure_result=_build_failure,
+                classification=HealClassification(healable=True, skip_reason=None),
+                recorder=SimpleNamespace(recording_page=_recording_page(exception), finalize=AsyncMock()),
+                workflow_run_context=context,
+                workflow_run_id="wr_test",
+                workflow_run_block_id="wrb_test",
+                organization_id="o_test",
+                browser_session_id=None,
+                resolved_download_id="wr_parent" if scenario == "foreign_download_run" else None,
+                download_claim_outcome="returned_unproven" if scenario == "unproven_claim" else None,
+            )
+
+    if failing_write is not None:
+        with pytest.raises(RuntimeError, match="db down"):
+            await _resolve()
+        result = None
+    else:
+        result = await _resolve()
+
     code_row_outputs = [
         update["output"]
         for update in state["workflow_run_block_updates"]
-        if update["workflow_run_block_id"] == "wrb_test"
+        if update["workflow_run_block_id"] == "wrb_test" and update["output"] is not None
     ]
-    assert code_row_outputs == [{"order_total": "42.50"}]
-    assert result.output_parameter_value == {"order_total": "42.50"}
-    assert record.await_args.args[2] == {"order_total": "42.50"}
+    stamps = [
+        output[GENERATED_FILE_ARTIFACT_IDS_KEY]
+        for output in code_row_outputs
+        if GENERATED_FILE_ARTIFACT_IDS_KEY in output
+    ]
+    assert stamps == ([expected_stamp] if expected_stamp else [])
+    assert all("a_site" not in json.dumps(output) for output in code_row_outputs)
+    still_registered = set(publisher.published_artifact_ids) if publisher is not None else set()
+    final_stamp = generated_file_artifact_ids(code_row_outputs[-1:])
+    final_withdrawn = generated_file_artifact_ids(code_row_outputs[-1:], WITHDRAWN_FILE_ARTIFACT_IDS_KEY)
+    assert len(still_registered & final_stamp) == (1 if expected_stamp and not expected_withdrawn else 0)
+    assert final_withdrawn == ({"a_capture"} if scenario == "withdraw_fails" else set())
+    assert still_registered == final_stamp | final_withdrawn
+    offered_formats = (
+        _published_capture_formats(code, ())[0]
+        if scenario in (None, "unproven_claim", "withdraw_fails", "no_contract")
+        else ()
+    )
+    assert [kwargs["formats"] for kwargs in built] == ([offered_formats] if offered_formats else [])
+    assert all(kwargs["download_run_id"] == "wr_test" for kwargs in built)
+    assert all(kwargs["full_page"] is ("full_page=" in code and "= False" not in code) for kwargs in built)
+    if publisher is not None:
+        assert publisher.withdrawn == expected_withdrawn
+        assert publisher.closed is bool(offered_formats)
+    recovery_completed = final_status == TaskStatus.completed
+    assert bool(recorded_outputs) is (recovery_completed and failing_write != "output")
+    assert all(without_generated_file_stamp(value) == value for value in recorded_outputs)
+    if expected_stamp is None or failing_write is not None:
+        final_outputs = recorded_outputs if failing_write is None else recorded_outputs[-1:]
+        final_rows = code_row_outputs if failing_write is None else code_row_outputs[-1:]
+        unstamped_rows = [without_generated_file_stamp(output) for output in final_rows]
+        assert "a_capture" not in json.dumps([final_outputs, unstamped_rows], default=str)
+    child_completed = any(update.get("status") == BlockStatus.completed for update in state["recovery_block_updates"])
+    fired_completed = any(episode["status"] == HealStatus.fired_completed for episode in state["heal_episodes"])
+    assert child_completed is fired_completed is recovery_completed
+    if result is not None:
+        assert result.success is (recovery_completed and scenario != "unproven_claim")
+        if result.success:
+            assert result.output_parameter_value == {
+                "order_total": "42.50",
+                **({GENERATED_FILE_ARTIFACT_IDS_KEY: expected_stamp} if expected_stamp else {}),
+            }
 
 
 @pytest.mark.parametrize("extracted", [{"total": "1"}, "oops", 3])
@@ -3503,13 +4365,318 @@ def test_outline_is_source_order_and_never_claims_what_ran(failing_line: int, ex
     )
 
     record = block._code_progress_record(
-        workflow_run_context=_make_context(), failing_line=failing_line, authored_code=code
+        workflow_run_context=_make_context(),
+        failing_line=failing_line,
+        authored_code=code,
+        recorded_actions=[],
+        redaction_parameters={},
     )
 
     assert record == expected
     section = compose_goal(DEFAULT_PROMPT, GoalDirectives(code_progress=record)).removeprefix(DEFAULT_PROMPT).lower()
     for claim in ("completed", "not run", " ran", "already", "done"):
         assert claim not in section
+
+
+def _recorded_call(
+    order: int, line: int | None, description: str, status: ActionStatus, argument: str | None = None
+) -> Action:
+    """A row as the recorder writes it: typed fields hold the target or URL, and an argument is appended to the
+    description."""
+    method, _, target = description.partition(" ")
+    fields = {
+        "status": status,
+        "action_order": order,
+        "description": f"{description} {argument}" if argument else description,
+        "output": {"code_line": line},
+        "response": "Timeout 5000ms exceeded" if status == ActionStatus.failed else None,
+    }
+    if method == "page.goto":
+        return GotoUrlAction(url=target, **fields)
+    return ClickAction(element_id=target, **fields)
+
+
+def _progress_descriptions(
+    recorded: list[Action], *, secrets: dict[str, str] | None = None, parameters: dict[str, str] | None = None
+) -> tuple[list[str], str]:
+    context = _make_context(with_secret=True)
+    context.secrets.update(secrets or {})
+    block = _make_code_block(code='await page.goto("https://example.com")\n')
+    record = block._code_progress_record(
+        workflow_run_context=context,
+        failing_line=None,
+        authored_code=None,
+        recorded_actions=recorded,
+        redaction_parameters=parameters or {},
+    )
+    assert record is not None
+    return (
+        [call.description for call in record.executed_calls],
+        compose_goal(DEFAULT_PROMPT, GoalDirectives(code_progress=record)),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failing_line", [9, None])
+async def test_executed_calls_reach_the_recovery_without_secrets_or_parameter_values(
+    monkeypatch: pytest.MonkeyPatch, ai_fallback_flag: Callable[[str | None], None], failing_line: int | None
+) -> None:
+    ai_fallback_flag("o_test")
+    monkeypatch.setattr(CodeBlock, "record_output_parameter_value", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        app.AGENT_FUNCTION,
+        "redact_codeblock_parameter_values",
+        lambda value, parameters, **_: (
+            json.loads(json.dumps(value).replace("Grace Param", "[redacted]")) if parameters else value
+        ),
+    )
+    state = _install_db_fakes(monkeypatch, final_status=TaskStatus.completed)
+    block = _make_code_block(steps=[CodeBlockStep(description="read the panel", line_start=9, line_end=9)])
+    exc = RuntimeError("rotted selector")
+    recording_page = _recording_page(exc)
+    url_secret = "p@ss/w0rd!X"
+    quoted = urllib.parse.quote(url_secret, safe="")
+    recording_page.recorded_actions = MagicMock(
+        return_value=[
+            _recorded_call(0, None, "locator.click #size-m", ActionStatus.completed),
+            _recorded_call(1, 4, "locator.fill #password", ActionStatus.completed, argument=SECRET_VALUE),
+            _recorded_call(
+                2, 5, "locator.click #promo", ActionStatus.completed, argument=f"{'x' * 180}{SECRET_VALUE[:8]}"
+            ),
+            _recorded_call(3, 6, "locator.click [name='Grace Param']", ActionStatus.completed),
+            _recorded_call(4, 7, f"page.goto https://u:{quoted}@h/login?k={quoted}#f", ActionStatus.completed),
+            _recorded_call(5, 7, "page.goto https://h/login?page=2#top", ActionStatus.completed),
+            _recorded_call(6, 7, f"page.goto https://h/{quoted}", ActionStatus.completed),
+            _recorded_call(7, 7, "locator.click #add", ActionStatus.completed),
+            _recorded_call(8, 8, "locator.click #open-panel", ActionStatus.failed),
+        ]
+    )
+    redaction_parameters = {"contact_name": "Grace Param"}
+    workflow_run_context = _make_context(with_secret=True)
+    workflow_run_context.secrets["k_url_secret"] = url_secret
+
+    with skyvern_context.scoped(SkyvernContext(organization_id="o_test", workflow_run_id="wr_test")):
+        await block._attempt_self_heal(
+            exception=exc,
+            failing_line=failing_line,
+            recording_page=recording_page,
+            workflow_run_context=workflow_run_context,
+            workflow_run_id="wr_test",
+            workflow_run_block_id="wrb_test",
+            organization_id="o_test",
+            browser_session_id=None,
+            browser_state=_browser_state(),
+            page=MagicMock(),
+            redaction_parameters=redaction_parameters,
+            authored_code=None,
+            code_failure_reason=None,
+        )
+
+    record = state["execute_step_kwargs"]["recovery_code_progress"]
+    goal = compose_goal(DEFAULT_PROMPT, GoalDirectives(code_progress=record))
+    assert goal.split("\n\n")[1].split("\n") == [
+        EXECUTED_CALLS_HEADER,
+        '- "locator.click #size-m" returned',
+        '- Line 4: "locator.fill #password" returned',
+        '- Line 5: "locator.click #promo" returned',
+        "- Line 6: \"locator.click [name='[redacted]']\" returned",
+        '- Line 7: "(description withheld)" returned',
+        '- Line 7: "page.goto https://h/login" returned',
+        '- Line 7: "(description withheld)" returned',
+        '- Line 7: "locator.click #add" returned',
+        '- Line 8: "locator.click #open-panel" raised an error',
+    ]
+    assert (record.failed_line, "Code outline" in goal) == (failing_line, failing_line is not None)
+    for leaked in (SECRET_VALUE, SECRET_VALUE[:8], "Grace Param", "*****", "w0rd", url_secret, quoted):
+        assert leaked not in goal
+
+
+def _b64(text: str) -> str:
+    return base64.b64encode(text.encode()).decode()
+
+
+_BOB7 = _b64("bob:7")
+_USER7 = _b64("user:7")
+_JSON7 = _b64('{\n  "a": "7"\n}').rstrip("=")
+_NBSP7 = _b64("user:\u00a07")
+
+
+@pytest.mark.parametrize(
+    ("url", "leaked"),
+    [
+        ("https://u:7@h/p?x=1", "u:7@"),
+        ("https://h/p?token=7", "token=7"),
+        (f"https://h/p#auth={_BOB7}", _BOB7),
+        (f"https://h/p?k=sk-{_USER7}", _USER7),
+        (f"https://h/p?q={'p' * 150}&t={_USER7}", _USER7),
+        (f"https://h/p?j={_JSON7}/foo", _JSON7),
+        (f"https://h/p?v={_NBSP7}", _NBSP7),
+    ],
+)
+def test_a_urls_query_fragment_and_userinfo_never_reach_the_goal(url: str, leaked: str) -> None:
+    descriptions, goal = _progress_descriptions(
+        [_recorded_call(0, 1, f"page.goto {url}", ActionStatus.completed)], secrets={"k_month": "7"}
+    )
+
+    assert descriptions == ["page.goto https://h/p"]
+    assert leaked not in goal
+
+
+def test_a_registered_link_is_screened_whole_before_its_query_is_dropped() -> None:
+    link = "https://example.com/login/SyntheticAuthToken93?next=/dashboard"
+    recorded = [
+        _recorded_call(0, 1, f"page.goto {link}", ActionStatus.completed),
+        _recorded_call(1, 2, "page.goto https://example.com/login/other?next=/dashboard", ActionStatus.completed),
+    ]
+
+    descriptions, goal = _progress_descriptions(recorded, secrets={"k_link": link})
+
+    assert descriptions == ["(description withheld)", "page.goto https://example.com/login/other"]
+    assert "SyntheticAuthToken93" not in goal
+
+
+def test_other_call_arguments_never_reach_the_goal() -> None:
+    recorded = [
+        SelectOptionAction(
+            element_id="#size",
+            option=SelectOption(value="CARD-1234"),
+            description="locator.select_option #size CARD-1234",
+            action_order=0,
+            output={"code_line": 1},
+        ),
+        Action(
+            action_type=ActionType.EXECUTE_JS,
+            description="page.evaluate localStorage.setItem('t', 'abc')",
+            action_order=1,
+            output={"code_line": 2},
+        ),
+        _recorded_call(2, 3, "locator.click #pay", ActionStatus.completed, argument="4111111111111111"),
+        Action(
+            action_type=ActionType.EXTRACT,
+            description="Extract the order total",
+            action_order=3,
+            output={"code_line": 4},
+        ),
+        Action(action_type=ActionType.CLICK, description="locator.click #untyped", action_order=4),
+    ]
+
+    descriptions, goal = _progress_descriptions(recorded)
+
+    assert descriptions == [
+        "locator.select_option #size",
+        "page.evaluate",
+        "locator.click #pay",
+        "extract",
+        "locator.click",
+    ]
+    for leaked in ("CARD-1234", "localStorage", "4111111111111111", "order total"):
+        assert leaked not in goal
+
+
+@pytest.mark.parametrize("url", ["about:blank", "data:text/html,abc", "https://h:99999/p", "/relative/path"])
+def test_a_url_without_a_usable_host_shows_only_the_method(url: str) -> None:
+    descriptions, _ = _progress_descriptions([_recorded_call(0, 1, f"page.goto {url}", ActionStatus.completed)])
+
+    assert descriptions == ["page.goto"]
+
+
+@pytest.mark.parametrize(
+    "encode",
+    [
+        lambda secret: urllib.parse.quote(secret),
+        lambda secret: _b64(f"bob:{secret}"),
+        lambda secret: _b64(f"al:{secret}"),
+        lambda secret: _b64(f"alic:{secret}"),
+        lambda secret: base64.urlsafe_b64encode(f"bob:{secret}".encode()).decode(),
+        lambda secret: base64.urlsafe_b64encode(f"carol:{secret}".encode()).decode(),
+    ],
+)
+@pytest.mark.parametrize("carrier", ['locator.click [href="/a/{}"]', "page.goto https://h/a/{}"])
+def test_a_secret_in_a_selector_or_url_path_is_withheld_but_its_call_stays_listed(
+    carrier: str, encode: Callable[[str], str]
+) -> None:
+    secret = "p@s/w~rd!"
+    encoded = encode(secret)
+    recorded = [_recorded_call(0, 1, carrier.format(encoded), ActionStatus.completed)]
+
+    descriptions, goal = _progress_descriptions(recorded, secrets={"k_pw": secret})
+
+    assert descriptions == ["(description withheld)"]
+    assert encoded not in goal
+
+
+@pytest.mark.parametrize("secret", ["4242", "123", "25"])
+def test_a_short_secret_never_hides_that_a_call_ran(secret: str) -> None:
+    compound = _b64(f"bob:{secret}")
+    recorded = [
+        _recorded_call(0, 1, f"locator.click Add item {secret}", ActionStatus.completed),
+        _recorded_call(1, 2, f"page.goto https://h/#auth={compound}", ActionStatus.completed),
+        _recorded_call(2, 3, "locator.click Open bag", ActionStatus.failed),
+    ]
+
+    descriptions, goal = _progress_descriptions(recorded, secrets={"k_card": secret})
+
+    assert descriptions == ["(description withheld)", "page.goto https://h/", "locator.click Open bag"]
+    assert compound not in goal
+
+
+def test_a_one_character_secret_does_not_withhold_unrelated_calls() -> None:
+    recorded = [
+        _recorded_call(0, 1, "locator.click Next", ActionStatus.completed),
+        _recorded_call(1, 2, "locator.click ProductDescriptionToggle", ActionStatus.completed),
+        _recorded_call(2, 3, "locator.click Open bag", ActionStatus.failed),
+    ]
+
+    descriptions, _ = _progress_descriptions(recorded, secrets={"k_month": "5"})
+
+    assert descriptions == ["locator.click Next", "locator.click ProductDescriptionToggle", "locator.click Open bag"]
+
+
+def test_a_credential_typed_one_key_per_call_is_not_spelled_out_but_named_keys_stay() -> None:
+    block = _make_code_block(code='await page.keyboard.press("1")\n')
+    keys = [
+        (None, "1"),
+        (None, "Digit2"),
+        (None, "KeyA"),
+        (None, "Shift+A"),
+        ("#pin", "+"),
+        (None, "Enter"),
+        ("#pin", "ArrowDown"),
+        (None, "Control+Enter"),
+        (None, "F5"),
+    ]
+    recorded = [
+        KeypressAction(
+            status=ActionStatus.completed,
+            action_order=order,
+            description=" ".join(filter(None, ["locator.press" if target else "keyboard.press", target, key])),
+            keys=[key],
+            output={"code_line": order + 1},
+        )
+        for order, (target, key) in enumerate(keys)
+    ]
+
+    record = block._code_progress_record(
+        workflow_run_context=_make_context(),
+        failing_line=None,
+        authored_code=None,
+        recorded_actions=recorded,
+        redaction_parameters={},
+    )
+
+    assert record is not None
+    assert [call.description for call in record.executed_calls] == [
+        "keyboard.press (key withheld)",
+        "keyboard.press (key withheld)",
+        "keyboard.press (key withheld)",
+        "keyboard.press (key withheld)",
+        "locator.press #pin (key withheld)",
+        "keyboard.press Enter",
+        "locator.press #pin ArrowDown",
+        "keyboard.press Control+Enter",
+        "keyboard.press F5",
+    ]
+    assert [call.line for call in record.executed_calls] == list(range(1, 10))
 
 
 @pytest.mark.asyncio
@@ -3723,7 +4890,7 @@ async def test_legacy_heal_success_skips_failed_write_and_ends_completed(
     context = _make_context()
     fake_page = MagicMock()
     fake_browser_state = SimpleNamespace(
-        get_working_page=AsyncMock(return_value=fake_page), browser_artifacts=BrowserArtifacts()
+        get_working_page=AsyncMock(return_value=fake_page), engine_selection=None, browser_artifacts=BrowserArtifacts()
     )
     _patch_execute_chokepoint_environment(
         monkeypatch,
@@ -3770,6 +4937,124 @@ async def test_legacy_heal_success_skips_failed_write_and_ends_completed(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("engine", ["inline", "secure"])
+@pytest.mark.parametrize("browser_lost", [True, False], ids=["native_context_close", "ordinary_failure"])
+async def test_failure_after_native_browser_loss_stops_the_run_instead_of_healing(
+    monkeypatch: pytest.MonkeyPatch,
+    ai_fallback_flag: Callable[[str | None], None],
+    engine: str,
+    browser_lost: bool,
+) -> None:
+    ai_fallback_flag("o_test")
+    state = _install_db_fakes(monkeypatch, final_status=TaskStatus.completed)
+    block = _make_code_block(
+        steps=[CodeBlockStep(description="open the report", line_start=1, line_end=1)],
+        code="await page.click('#go')",
+    )
+    block.continue_on_failure = True
+    context = _make_context()
+    native_context = MagicMock(browser=MagicMock())
+    browser_state = RealBrowserState(pw=MagicMock(), browser_context=native_context)
+    browser_state.bind_runtime_event_context(BrowserRuntimeLogContext(workflow_run_id="wr_test"))
+    browser_state.get_working_page = AsyncMock(return_value=MagicMock())  # type: ignore[method-assign]
+    _patch_execute_chokepoint_environment(
+        monkeypatch, context=context, fake_browser_state=browser_state, use_codeblock_runner=engine == "secure"
+    )
+    closed = PlaywrightError("Target page, context or browser has been closed")
+
+    def close_in_flight() -> None:
+        if browser_lost:
+            browser_state._on_browser_context_closed(native_context)
+
+    async def run_on_secure_runner(**_: Any) -> CodeBlockEngineResult | None:
+        if engine != "secure":
+            return None
+        close_in_flight()
+        return CodeBlockEngineResult(
+            block_result=None,
+            failure=CodeBlockEngineFailure(
+                error_code="user_code_error",
+                safe_message=None,
+                failure_reason="CodeBlock failed while running user code.",
+                exception_class="playwright._impl._errors.Error",
+                failing_line=1,
+                healability_hint=True,
+            ),
+        )
+
+    class ClickInFlightRecorder(FakeRecorder):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+
+            async def click(*_: Any, **__: Any) -> None:
+                close_in_flight()
+                raise closed
+
+            self.recording_page.click = click
+
+    monkeypatch.setattr(app.AGENT_FUNCTION, "execute_code_block_override", AsyncMock(side_effect=run_on_secure_runner))
+    ClickInFlightRecorder.reset(last_recorded_exception=closed)
+    monkeypatch.setattr("skyvern.forge.sdk.workflow.models.block.CodeBlockActionRecording", ClickInFlightRecorder)
+    monkeypatch.setattr(CodeBlock, "_capture_failure_evidence", AsyncMock(return_value=None))
+    monkeypatch.setattr(CodeBlock, "record_output_parameter_value", AsyncMock(return_value=None))
+
+    async def heal_and_fall_through(**kwargs: Any) -> BlockResult:
+        return await block.build_block_result(
+            success=True,
+            failure_reason=None,
+            output_parameter_value={"task_id": "tsk_escalation", "status": "completed"},
+            status=BlockStatus.completed,
+            workflow_run_block_id=kwargs["workflow_run_block_id"],
+            organization_id=kwargs["organization_id"],
+        )
+
+    heal = AsyncMock(side_effect=heal_and_fall_through)
+    monkeypatch.setattr(block, "_attempt_self_heal", heal)
+    mark_failed = AsyncMock(return_value=MagicMock())
+    monkeypatch.setattr(WorkflowService, "mark_workflow_run_as_failed_if_not_final", mark_failed)
+
+    with skyvern_context.scoped(SkyvernContext(organization_id="o_test", workflow_run_id="wr_test")):
+        result = await block.execute(
+            workflow_run_id="wr_test",
+            workflow_run_block_id="wrb_test",
+            organization_id="o_test",
+            browser_session_id="pbs_test",
+        )
+    _, should_stop = await WorkflowService()._handle_block_result_status(
+        block=block,
+        block_idx=0,
+        blocks_cnt=2,
+        block_result=result,
+        workflow_run=MagicMock(),
+        workflow_run_id="wr_test",
+    )
+
+    persisted_codes = [
+        code
+        for update in state["workflow_run_block_updates"]
+        if update.get("workflow_run_block_id") == "wrb_test"
+        for code in update.get("error_codes") or []
+    ]
+    if browser_lost:
+        heal.assert_not_awaited()
+        assert result.success is False
+        assert result.status == BlockStatus.failed
+        assert result.failure_reason
+        assert result.can_continue_after_failure is False
+        assert BROWSER_CONNECTION_LOST_ERROR_CODE in result.error_codes
+        assert BROWSER_CONNECTION_LOST_ERROR_CODE in persisted_codes
+        assert _statuses_for_block(state, "wrb_test")[-1] == BlockStatus.failed
+        assert ClickInFlightRecorder.instances[0].finalized_success is False
+        assert should_stop is True
+        mark_failed.assert_awaited_once()
+    else:
+        heal.assert_awaited_once()
+        assert result.success is True
+        assert BROWSER_CONNECTION_LOST_ERROR_CODE not in persisted_codes
+        assert should_stop is False
+
+
+@pytest.mark.asyncio
 async def test_heal_output_write_failure_does_not_finalize_completed(
     monkeypatch: pytest.MonkeyPatch, ai_fallback_flag: Callable[[str | None], None]
 ) -> None:
@@ -3779,7 +5064,7 @@ async def test_heal_output_write_failure_does_not_finalize_completed(
     context = _make_context()
     fake_page = MagicMock()
     fake_browser_state = SimpleNamespace(
-        get_working_page=AsyncMock(return_value=fake_page), browser_artifacts=BrowserArtifacts()
+        get_working_page=AsyncMock(return_value=fake_page), engine_selection=None, browser_artifacts=BrowserArtifacts()
     )
     _patch_execute_chokepoint_environment(
         monkeypatch,
@@ -3832,7 +5117,7 @@ async def test_secure_heal_success_skips_failed_write_and_ends_completed(
     context = _make_context()
     fake_page = MagicMock()
     fake_browser_state = SimpleNamespace(
-        get_working_page=AsyncMock(return_value=fake_page), browser_artifacts=BrowserArtifacts()
+        get_working_page=AsyncMock(return_value=fake_page), engine_selection=None, browser_artifacts=BrowserArtifacts()
     )
     _patch_execute_chokepoint_environment(
         monkeypatch,
@@ -3904,7 +5189,7 @@ async def test_legacy_heal_declined_writes_failed_once(
     context = _make_context()
     fake_page = MagicMock()
     fake_browser_state = SimpleNamespace(
-        get_working_page=AsyncMock(return_value=fake_page), browser_artifacts=BrowserArtifacts()
+        get_working_page=AsyncMock(return_value=fake_page), engine_selection=None, browser_artifacts=BrowserArtifacts()
     )
     _patch_execute_chokepoint_environment(
         monkeypatch,
@@ -3944,7 +5229,7 @@ async def test_secure_heal_declined_writes_failed_once(
     context = _make_context()
     fake_page = MagicMock()
     fake_browser_state = SimpleNamespace(
-        get_working_page=AsyncMock(return_value=fake_page), browser_artifacts=BrowserArtifacts()
+        get_working_page=AsyncMock(return_value=fake_page), engine_selection=None, browser_artifacts=BrowserArtifacts()
     )
     _patch_execute_chokepoint_environment(
         monkeypatch,
@@ -4016,7 +5301,7 @@ async def test_secure_failure_records_a_sign_in_form_only_on_the_page_it_failed_
     fake_page = MagicMock()
     fake_page.evaluate = AsyncMock(return_value=True)
     fake_browser_state = SimpleNamespace(
-        get_working_page=AsyncMock(return_value=fake_page), browser_artifacts=BrowserArtifacts()
+        get_working_page=AsyncMock(return_value=fake_page), engine_selection=None, browser_artifacts=BrowserArtifacts()
     )
     _patch_execute_chokepoint_environment(
         monkeypatch, context=_make_context(), fake_browser_state=fake_browser_state, use_codeblock_runner=True
@@ -4117,7 +5402,9 @@ async def test_secure_proxy_transport_failure_skips_the_ai_fallback(
     block = _make_code_block()
     context = _make_context()
     fake_browser_state = SimpleNamespace(
-        get_working_page=AsyncMock(return_value=MagicMock()), browser_artifacts=BrowserArtifacts()
+        get_working_page=AsyncMock(return_value=MagicMock()),
+        engine_selection=None,
+        browser_artifacts=BrowserArtifacts(),
     )
     _patch_execute_chokepoint_environment(
         monkeypatch,
@@ -4184,7 +5471,9 @@ async def test_secure_failure_emits_operation_attribution(
     block = _make_code_block()
     context = _make_context()
     fake_browser_state = SimpleNamespace(
-        get_working_page=AsyncMock(return_value=MagicMock()), browser_artifacts=BrowserArtifacts()
+        get_working_page=AsyncMock(return_value=MagicMock()),
+        engine_selection=None,
+        browser_artifacts=BrowserArtifacts(),
     )
     _patch_execute_chokepoint_environment(
         monkeypatch,
@@ -4253,7 +5542,7 @@ async def test_secure_accepted_typed_failure_preserves_adapter_block_result(monk
     context = _make_context()
     fake_page = MagicMock()
     fake_browser_state = SimpleNamespace(
-        get_working_page=AsyncMock(return_value=fake_page), browser_artifacts=BrowserArtifacts()
+        get_working_page=AsyncMock(return_value=fake_page), engine_selection=None, browser_artifacts=BrowserArtifacts()
     )
     _patch_execute_chokepoint_environment(
         monkeypatch,
@@ -4333,7 +5622,7 @@ async def test_secure_runner_missing_block_result_returns_generic_failure(
     context = _make_context()
     fake_page = MagicMock()
     fake_browser_state = SimpleNamespace(
-        get_working_page=AsyncMock(return_value=fake_page), browser_artifacts=BrowserArtifacts()
+        get_working_page=AsyncMock(return_value=fake_page), engine_selection=None, browser_artifacts=BrowserArtifacts()
     )
     _patch_execute_chokepoint_environment(
         monkeypatch,
@@ -4376,7 +5665,7 @@ async def test_secure_infra_failure_without_metadata_finalizes_failed_and_record
     context = _make_context()
     fake_page = MagicMock()
     fake_browser_state = SimpleNamespace(
-        get_working_page=AsyncMock(return_value=fake_page), browser_artifacts=BrowserArtifacts()
+        get_working_page=AsyncMock(return_value=fake_page), engine_selection=None, browser_artifacts=BrowserArtifacts()
     )
     _patch_execute_chokepoint_environment(
         monkeypatch,
@@ -4697,6 +5986,7 @@ async def test_executed_block_keeps_its_screened_driver_nav_code_through_a_faile
     context = _make_context(with_secret=True)
     fake_browser_state = SimpleNamespace(
         get_working_page=AsyncMock(return_value=MagicMock()),
+        engine_selection=None,
         browser_artifacts=BrowserArtifacts(),
         navigate_to_url=AsyncMock(return_value=None),
     )
@@ -4749,6 +6039,144 @@ async def test_executed_block_keeps_its_screened_driver_nav_code_through_a_faile
     assert [code for code in result.error_codes if code != "user_code_error"] == expected_codes
 
 
+def _session_browser_state() -> SimpleNamespace:
+    return SimpleNamespace(
+        get_working_page=AsyncMock(return_value=MagicMock()),
+        engine_selection=None,
+        browser_artifacts=BrowserArtifacts(),
+        navigate_to_url=AsyncMock(return_value=None),
+    )
+
+
+def _install_secure_runner_failure(monkeypatch: pytest.MonkeyPatch, failure: CodeBlockEngineFailure) -> None:
+    monkeypatch.setattr(
+        app.AGENT_FUNCTION,
+        "execute_code_block_override",
+        AsyncMock(return_value=CodeBlockEngineResult(block_result=None, failure=failure)),
+    )
+
+
+_SITE_PARAMETER_VALUE = "tenant-4471.example.com"
+
+
+def _install_parameter_redaction(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    monkeypatch.setattr(app.AGENT_FUNCTION, "serialize_codeblock_parameters", lambda parameters: {"site": value})
+    monkeypatch.setattr(
+        app.AGENT_FUNCTION,
+        "redact_codeblock_parameter_values",
+        lambda item, parameters: (
+            [entry.replace(value, "[redacted]") for entry in item]
+            if isinstance(item, list)
+            else item.replace(value, "[redacted]")
+            if isinstance(item, str)
+            else item
+        ),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("runner_code", "recovery_nav_code", "final_status", "expected_codes"),
+    [
+        pytest.param(
+            "browser_operation_failed",
+            None,
+            TaskStatus.failed,
+            ["account_locked", "browser_operation_failed"],
+            id="failed_fallback_keeps_the_code_own_code_last",
+        ),
+        pytest.param(
+            "browser_operation_failed",
+            "net::ERR_TUNNEL_CONNECTION_FAILED",
+            TaskStatus.failed,
+            ["account_locked", "net::ERR_TUNNEL_CONNECTION_FAILED", "browser_operation_failed"],
+            id="recovery_nav_code_stays_before_the_code_own_code",
+        ),
+        pytest.param(
+            f"browser_operation_failed:{_SITE_PARAMETER_VALUE}",
+            None,
+            TaskStatus.failed,
+            ["account_locked", "browser_operation_failed:[redacted]"],
+            id="code_own_code_is_redacted",
+        ),
+        pytest.param(
+            "browser_operation_failed", None, TaskStatus.completed, [], id="completed_fallback_reports_no_codes"
+        ),
+        pytest.param(None, None, TaskStatus.failed, ["account_locked"], id="no_code_of_its_own"),
+    ],
+)
+async def test_secure_failed_fallback_keeps_the_block_error_code_on_the_row_and_run_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    ai_fallback_flag: Callable[[str | None], None],
+    runner_code: str | None,
+    recovery_nav_code: str | None,
+    final_status: TaskStatus,
+    expected_codes: list[str],
+) -> None:
+    ai_fallback_flag("o_test")
+    state = _install_db_fakes(monkeypatch, final_status=final_status)
+    state["updated_task"].errors = [{"error_code": "account_locked", "reasoning": "x", "confidence_float": 1.0}]
+    block = _make_code_block(error_code_mapping={"account_locked": "The account is locked"})
+    _patch_execute_chokepoint_environment(
+        monkeypatch, context=_make_context(), fake_browser_state=_session_browser_state(), use_codeblock_runner=True
+    )
+    _install_parameter_redaction(monkeypatch, _SITE_PARAMETER_VALUE)
+    runner_reason = "CodeBlock failed because a browser operation failed at line 2: Timeout 3000ms exceeded."
+    _install_secure_runner_failure(
+        monkeypatch,
+        CodeBlockEngineFailure(
+            error_code=runner_code,
+            safe_message=None,
+            failure_reason=runner_reason,
+            exception_class="playwright._impl._errors.TimeoutError",
+            failing_line=2,
+            healability_hint=True,
+            sign_in_form_visible=False,
+        ),
+    )
+    if recovery_nav_code is not None:
+
+        async def _recovery_navigation_fails(*args: object, task: Task, **kwargs: object) -> None:
+            context = skyvern_context.current()
+            assert context is not None
+            context.task_nav_error_codes[task.task_id] = recovery_nav_code
+
+        monkeypatch.setattr(app.agent, "execute_step", AsyncMock(side_effect=_recovery_navigation_fails))
+    monkeypatch.setattr(CodeBlock, "record_output_parameter_value", AsyncMock(return_value=None))
+    FakeRecorder.reset(last_recorded_exception=None)
+    monkeypatch.setattr("skyvern.forge.sdk.workflow.models.block.CodeBlockActionRecording", FakeRecorder)
+
+    with skyvern_context.scoped(SkyvernContext(organization_id="o_test", workflow_run_id="wr_test")):
+        result = await block.execute(
+            workflow_run_id="wr_test",
+            workflow_run_block_id="wrb_test",
+            organization_id="o_test",
+            browser_session_id="pbs_test",
+        )
+
+    assert result.success is (final_status == TaskStatus.completed)
+    assert result.error_codes == expected_codes
+    row: dict[str, Any] = {}
+    for update in state["workflow_run_block_updates"]:
+        if update.get("workflow_run_block_id") == "wrb_test":
+            row.update({key: value for key, value in update.items() if value is not None})
+    assert (row.get("error_codes") or []) == expected_codes
+    assert all(
+        _SITE_PARAMETER_VALUE not in code
+        for update in state["workflow_run_block_updates"]
+        for code in update.get("error_codes") or []
+    )
+    assert "browser_operation_failed" not in (state["recovery_block_updates"][-1].get("error_codes") or [])
+    if "browser_operation_failed" in expected_codes:
+        assert row["failure_reason"].startswith(runner_reason)
+        errors = merge_block_error_reasons(
+            [], [("wrb_test", row["error_codes"], row["failure_reason"], row.get("output"), "code")]
+        )
+        assert [error for error in errors if error["error_code"] == "browser_operation_failed"] == [
+            {"error_code": "browser_operation_failed", "reasoning": row["failure_reason"], "confidence_float": 1.0}
+        ]
+
+
 _SIGNED_OUT_FAILURE_PAGE = (
     f"Final URL: https://example.com/notauthenticated?session={SECRET_VALUE}\nPage title: Not Authenticated"
 )
@@ -4768,6 +6196,7 @@ async def _execute_signed_out_block(
     )
     fake_browser_state = SimpleNamespace(
         get_working_page=AsyncMock(return_value=MagicMock()),
+        engine_selection=None,
         browser_artifacts=BrowserArtifacts(),
         navigate_to_url=AsyncMock(return_value=None),
     )
@@ -4893,6 +6322,7 @@ async def test_no_persisted_block_row_keeps_a_nav_code_that_is_a_parameter_value
     block = _make_code_block(code="raise RuntimeError('navigation failed')")
     fake_browser_state = SimpleNamespace(
         get_working_page=AsyncMock(return_value=MagicMock()),
+        engine_selection=None,
         browser_artifacts=BrowserArtifacts(),
         navigate_to_url=AsyncMock(return_value=None),
     )
@@ -4902,20 +6332,7 @@ async def test_no_persisted_block_row_keeps_a_nav_code_that_is_a_parameter_value
         fake_browser_state=fake_browser_state,
         use_codeblock_runner=engine == "secure",
     )
-    monkeypatch.setattr(
-        app.AGENT_FUNCTION, "serialize_codeblock_parameters", lambda parameters: {"site": parameter_code}
-    )
-    monkeypatch.setattr(
-        app.AGENT_FUNCTION,
-        "redact_codeblock_parameter_values",
-        lambda value, parameters: (
-            [item.replace(parameter_code, "[redacted]") for item in value]
-            if isinstance(value, list)
-            else value.replace(parameter_code, "[redacted]")
-            if isinstance(value, str)
-            else value
-        ),
-    )
+    _install_parameter_redaction(monkeypatch, parameter_code)
     monkeypatch.setattr(
         app.AGENT_FUNCTION,
         "execute_code_block_override",
@@ -5019,6 +6436,25 @@ async def test_recovery_pins_the_login_key_on_a_block_that_also_carries_a_card(
     # The pin is the login credential alone, but the payload exposes the card too, so the release
     # guard has to be armed for both or the card number can be typed on any site.
     assert state["execute_step_kwargs"]["recovery_release_parameter_keys"] == [credential.key, card.key]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("lineage", "enforced"), [(True, True), (None, True), (False, False)])
+async def test_recovery_enforces_vault_login_sites_as_the_code_block_does(
+    monkeypatch: pytest.MonkeyPatch,
+    ai_fallback_flag: Callable[[str | None], None],
+    lineage: bool | None,
+    enforced: bool,
+) -> None:
+    # The recovery task has no workflow lineage of its own, so the block's decision travels with it.
+    ai_fallback_flag("o_test")
+    state = _install_db_fakes(monkeypatch, final_status=TaskStatus.completed)
+    monkeypatch.setattr(CodeBlock, "_ember_lineage", AsyncMock(return_value=lineage))
+    block = _make_code_block()
+
+    await _heal(block, _make_context(), PlaywrightTimeoutError("timeout"), _recording_page(None))
+
+    assert state["execute_step_kwargs"]["recovery_enforce_vault_sites"] is enforced
 
 
 @pytest.mark.asyncio
@@ -5242,3 +6678,133 @@ async def test_heal_episode_persistence_failure_does_not_change_heal_outcome(
 
     assert result.success is True
     assert any(entry.get("event") == "self-heal episode persistence failed; continuing" for entry in logs)
+
+
+@pytest.mark.asyncio
+async def test_inline_user_exception_records_code_failure_from_the_authored_line(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    context = _make_context(with_secret=True)
+    context.values["step"] = "Policy Info"
+    monkeypatch.setattr("skyvern.forge.sdk.workflow.models.block.user_code_line_from_exception", lambda _: 2)
+
+    result, _, _ = await _execute_inline_failure_with_download_output(
+        monkeypatch,
+        exception=ValueError(f"Could not find the Policy Info input for {SECRET_VALUE}."),
+        download_output=None,
+        context=context,
+        format_templates=True,
+        code=f'step = "{{{{ step }}}}"\nraise ValueError(f"Could not find the {{step}} input for {SECRET_VALUE}.")',
+    )
+
+    assert result.failure_reason is not None
+    code_failure = result.output_parameter_value["code_failure"]
+    assert code_failure == {
+        "exception_class": "ValueError",
+        "message": "Could not find the Policy Info input for *****.",
+        "line": 2,
+        "source_line": 'raise ValueError(f"Could not find the {step} input for *****.")',
+    }
+    assert code_failure["message"] in result.failure_reason
+    assert SECRET_VALUE not in str(result.output_parameter_value)
+
+
+@pytest.mark.asyncio
+async def test_inline_error_code_raise_records_no_code_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    result, _, _ = await _execute_inline_failure_with_download_output(
+        monkeypatch, exception=ErrorCode("UNDECLARED", "the author's withheld text"), download_output=None
+    )
+
+    assert result.success is False
+    assert "code_failure" not in (result.output_parameter_value or {})
+    assert "withheld text" not in str(result.output_parameter_value)
+
+
+@pytest.mark.asyncio
+async def test_secure_deferred_failure_writes_code_failure_and_receives_authored_code(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_db_fakes(monkeypatch, final_status=TaskStatus.completed)
+    block = _make_code_block(prompt=None, code='step = "{{ step }}"\nraise ValueError("missing")')
+    context = _make_context()
+    context.values["step"] = "Policy Info"
+    fake_browser_state = SimpleNamespace(
+        get_working_page=AsyncMock(return_value=MagicMock()),
+        engine_selection=None,
+        browser_artifacts=BrowserArtifacts(),
+    )
+    _patch_execute_chokepoint_environment(
+        monkeypatch, context=context, fake_browser_state=fake_browser_state, use_codeblock_runner=True
+    )
+    code_failure = {"exception_class": "ValueError", "message": "missing", "line": 2, "source_line": "raise"}
+    override = AsyncMock(
+        return_value=CodeBlockEngineResult(
+            block_result=None,
+            failure=CodeBlockEngineFailure(
+                error_code="user_code_error",
+                safe_message=None,
+                failure_reason="CodeBlock failed with ValueError at line 2: missing.",
+                exception_class="builtins.ValueError",
+                failing_line=2,
+                healability_hint=False,
+                code_failure=code_failure,
+            ),
+        )
+    )
+    monkeypatch.setattr(app.AGENT_FUNCTION, "execute_code_block_override", override)
+    FakeRecorder.reset(last_recorded_exception=None)
+    monkeypatch.setattr("skyvern.forge.sdk.workflow.models.block.CodeBlockActionRecording", FakeRecorder)
+    monkeypatch.setattr(CodeBlock, "record_output_parameter_value", AsyncMock(return_value=None))
+
+    result = await block.execute(
+        workflow_run_id="wr_test",
+        workflow_run_block_id="wrb_test",
+        organization_id="o_test",
+        browser_session_id="pbs_test",
+    )
+
+    assert result.success is False
+    assert result.output_parameter_value["code_failure"] == code_failure
+    assert override.await_args.kwargs["authored_code"] == 'step = "__skyvern_slot__0"\nraise ValueError("missing")'
+
+
+def test_code_failure_source_line_masks_a_secret_crossing_the_cap() -> None:
+    context = _make_context(with_secret=True)
+    line = "note = '" + "a" * 290 + SECRET_VALUE + "'"
+
+    source_line = code_failure_source_line(
+        authored_code=f"x = 1\n    {line}  ",
+        executed_code="x = 1\nrendered",
+        line=2,
+        workflow_run_context=context,
+        redaction_parameters={},
+    )
+
+    assert source_line is not None and len(source_line) <= 300
+    assert source_line.startswith("note = 'aaa")
+    assert SECRET_VALUE[:4] not in source_line
+
+
+@pytest.mark.parametrize(
+    ("authored_code", "executed_code", "line"),
+    [
+        pytest.param(None, "x = 1", 1, id="no_authored_code"),
+        pytest.param("x = 1", "x = 1\ny = 2", 1, id="line_counts_differ"),
+        pytest.param("x = 1", "x = 1", 2, id="line_out_of_range"),
+        pytest.param("x = 1", "x = 1", None, id="no_line"),
+        pytest.param('step = "__skyvern_slot__0"', 'step = "Policy Info"', 1, id="line_holds_a_slot"),
+    ],
+)
+def test_code_failure_source_line_is_omitted_without_a_matching_authored_line(
+    authored_code: str | None, executed_code: str, line: int | None
+) -> None:
+    assert (
+        code_failure_source_line(
+            authored_code=authored_code,
+            executed_code=executed_code,
+            line=line,
+            workflow_run_context=_make_context(),
+            redaction_parameters={},
+        )
+        is None
+    )

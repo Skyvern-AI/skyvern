@@ -36,6 +36,11 @@ export const TriggerType = {
   Mcp: "mcp",
   Api: "api",
   Scheduled: "scheduled",
+  Webhook: "webhook",
+  Event: "event",
+  JobRecipeExtract: "job_recipe_extract",
+  JobRecipeApply: "job_recipe_apply",
+  SeoRecipeSubmit: "seo_recipe_submit",
 } as const;
 
 export type TriggerType = (typeof TriggerType)[keyof typeof TriggerType];
@@ -134,6 +139,7 @@ export type StepApiResponse = {
   retry_index: number;
   status: Status;
   step_cost: number;
+  created_by?: string | null;
 };
 
 export type Task = {
@@ -169,6 +175,8 @@ export type FailureCategory = {
   confidence_float: number;
   reasoning: string;
   reason_code?: string | null;
+  error_code?: string | null;
+  anti_bot?: { contribution?: string | null } | null;
 };
 
 export type TaskApiResponse = {
@@ -271,6 +279,7 @@ export type OnePasswordItemApiResponse = {
   vault_id: string;
   vault_name: string;
   category: string;
+  importable?: boolean;
   url?: string | null;
 };
 
@@ -278,6 +287,38 @@ export type OnePasswordItemsApiResponse = {
   configured: boolean;
   source: OnePasswordTokenSource | null;
   items: Array<OnePasswordItemApiResponse>;
+};
+
+export const ONEPASSWORD_CREDENTIALS_REQUEST_LIMIT = 500;
+
+export type OnePasswordCredentialImportRequest = {
+  folder_id?: string;
+  items: Array<{ vault_id: string; item_id: string }>;
+};
+
+export type OnePasswordCredentialImportResult = {
+  vault_id: string;
+  item_id: string;
+  status: "imported" | "updated" | "skipped";
+  reason?: string | null;
+};
+
+export type OnePasswordCredentialImportResponse = {
+  results: Array<OnePasswordCredentialImportResult>;
+};
+
+export type OnePasswordCredentialRefreshResult = {
+  vault_id: string;
+  item_id: string;
+  status: "refreshed" | "stale" | "skipped";
+  reason?: string | null;
+};
+
+export type OnePasswordCredentialRefreshResponse = {
+  refreshed: number;
+  stale: number;
+  skipped: number;
+  results: Array<OnePasswordCredentialRefreshResult>;
 };
 
 export type BitwardenItemApiResponse = {
@@ -388,6 +429,18 @@ export interface GoogleOAuthCredential {
   valid?: boolean | null;
   // Decided by the server: active, send permission granted, and a verified account identity on record.
   gmail_send_ready?: boolean;
+  gmail_organize_upgrade_ready?: boolean;
+  gmail_organize_available?: boolean;
+  account_recorded?: boolean;
+  is_shared?: boolean;
+  can_make_personal?: boolean;
+  can_share?: boolean;
+  // User id of whoever connected a shared account; resolve it to a name through the creator directory.
+  shared_by?: string;
+  // The server's fit for each catalog action, keyed "<integration id>.<action id>". Labels only.
+  action_fit?: Record<string, "yes" | "no" | "unknown">;
+  // True only when the signed-in person connected this account; only they can open the Drive picker.
+  connected_by_you?: boolean;
   created_at: string;
   modified_at: string;
 }
@@ -399,11 +452,15 @@ export interface GoogleOAuthCredentialResponse {
 
 export interface GoogleOAuthCredentialListResponse {
   credentials: GoogleOAuthCredential[];
+  gmail_organize_available?: boolean;
+  action_fit?: Record<string, Record<string, "yes" | "no" | "unknown">>;
+  connected_by_you?: Record<string, boolean>;
+  shared_by?: Record<string, string>;
 }
 
 export interface GoogleOAuthClientConfigSafe {
   client_id: string | null;
-  redirect_hosts: string[];
+  redirect_uris: string[];
   app_origins: string[];
   client_secret_configured: boolean;
   configured: boolean;
@@ -417,8 +474,9 @@ export interface GoogleOAuthClientConfigResponse {
 
 export interface UpdateGoogleOAuthClientConfigRequest {
   client_id: string;
+  confirmed_affected_count?: number;
   client_secret?: string | null;
-  redirect_hosts: string[];
+  redirect_uris: string[];
   app_origins: string[];
 }
 
@@ -427,7 +485,8 @@ export type GoogleOAuthScopeProfile =
   | "gmail"
   | "google_drive"
   | "gmail_send"
-  | "gmail_read_send";
+  | "gmail_read_send"
+  | "gmail_organize";
 
 export interface CreateGoogleOAuthAuthorizeRequest {
   redirect_uri: string;
@@ -437,11 +496,15 @@ export interface CreateGoogleOAuthAuthorizeRequest {
   // Existing credential to re-authenticate in place, preserving its id so
   // workflows referencing it keep working without edits.
   credential_id?: string;
+  set_account?: boolean;
 }
 
 export interface GoogleOAuthAuthorizeResponse {
   authorize_url: string;
   state: string;
+  // The connection this sign-in creates or reconnects. Absent from an older server, which leaves the attempt
+  // unattributed.
+  credential_id?: string;
 }
 
 export interface CreateGoogleOAuthCallbackRequest {
@@ -459,6 +522,7 @@ export interface MicrosoftOAuthCredential {
   scopes_granted?: string[] | string | null;
   scopes?: string[] | string | null;
   valid?: boolean | null;
+  action_fit?: Record<string, "yes" | "no" | "unknown">;
   created_at: string;
   modified_at: string;
 }
@@ -470,13 +534,21 @@ export interface MicrosoftOAuthCredentialResponse {
 
 export interface MicrosoftOAuthCredentialListResponse {
   credentials: MicrosoftOAuthCredential[];
+  action_fit?: Record<string, Record<string, "yes" | "no" | "unknown">>;
 }
+
+export type MicrosoftOAuthScopeProfile =
+  | "outlook_mail"
+  | "outlook_mail_send"
+  | "powerbi_dataset_read";
 
 export interface CreateMicrosoftOAuthAuthorizeRequest {
   redirect_uri: string;
   credential_name?: string;
-  scope_profile?: "outlook_mail";
+  scope_profile?: MicrosoftOAuthScopeProfile;
   app_origin?: string;
+  // Existing credential to re-authenticate in place, preserving its id.
+  credential_id?: string;
 }
 
 export interface MicrosoftOAuthAuthorizeResponse {
@@ -489,6 +561,13 @@ export interface CreateMicrosoftOAuthCallbackRequest {
   state: string;
 }
 
+export interface GoogleDriveFile {
+  id: string;
+  name: string;
+  modified_time: string | null;
+  web_view_link: string | null;
+}
+
 export interface GoogleSpreadsheetSummary {
   id: string;
   name: string;
@@ -499,6 +578,7 @@ export interface GoogleSpreadsheetSummary {
 export interface PagedGoogleSpreadsheets {
   spreadsheets: GoogleSpreadsheetSummary[];
   next_page_token: string | null;
+  incomplete_search?: boolean;
 }
 
 export interface GoogleSheetTab {
@@ -543,19 +623,87 @@ export interface GoogleSheetsReconnectRequiredError {
   missing_scope: string | null;
 }
 
+export interface TwilioCredentialSafe {
+  account_sid: string;
+  api_key_sid: string | null;
+  has_api_key_secret: boolean;
+  has_auth_token: boolean;
+}
+
+export interface TwilioCredentialResponse {
+  credential: TwilioCredentialSafe | null;
+}
+
+export interface TwilioCredentialRequest {
+  account_sid: string;
+  api_key_sid?: string | null;
+  api_key_secret?: string | null;
+  auth_token: string;
+}
+
+export interface TwilioPhoneNumberInfo {
+  sid: string;
+  phone_number: string;
+  friendly_name: string;
+  sms_capable: boolean;
+  current_sms_url: string | null;
+  enabled: boolean;
+  phone_number_id: string | null;
+}
+
+export interface OrganizationPhoneNumber {
+  phone_number_id: string;
+  organization_id: string;
+  sms_config_id: string;
+  phone_number: string;
+  provider: string;
+  credential_id: string | null;
+  price_cents: number | null;
+  billing_exempt: boolean;
+  status:
+    | "active"
+    | "disabled"
+    | "provisioning"
+    | "quarantining"
+    | "reversal_pending"
+    | "quarantined"
+    | "surrendering"
+    | "releasing"
+    | "released";
+  quarantined_until: string | null;
+  cancel_at?: string | null;
+  created_at: string;
+  modified_at: string;
+  deleted_at: string | null;
+}
+
+export interface EnablePhoneNumberRequest {
+  phone_number_sid: string;
+  confirm_takeover?: boolean;
+  credential_id?: string | null;
+}
+
+export interface DisablePhoneNumberRequest {
+  phone_number_id: string;
+}
+
 export interface BitwardenCredential {
   email: string;
   master_password: string;
+  client_id?: string;
+  client_secret?: string;
 }
 
 export interface BitwardenCredentialSafe {
   email: string;
+  client_id?: string | null;
 }
 
 export interface BitwardenOrganizationAuthToken {
   id: string;
   organization_id: string;
-  credential: BitwardenCredentialSafe;
+  // Omitted when the caller cannot read vault provider settings.
+  credential?: BitwardenCredentialSafe;
   created_at: string;
   modified_at: string;
   token_type: string;
@@ -876,6 +1024,9 @@ export type WorkflowRunApiResponse = {
   workflow_run_id: string;
   workflow_title: string | null;
   retried_from_workflow_run_id?: string | null;
+  // Set when the run was started from the editor's per-block Run.
+  debug_session_id?: string | null;
+  ember_session_id?: string | null;
 } & Pick<
   WorkflowRunRetryFields,
   "attempt" | "retry_pending" | "next_attempt_at"
@@ -888,7 +1039,6 @@ export const TaskRunType = {
   OpenaiCua: "openai_cua",
   AnthropicCua: "anthropic_cua",
   UiTars: "ui_tars",
-  YutoriNavigator: "yutori_navigator",
 } as const;
 
 export type TaskRunType = (typeof TaskRunType)[keyof typeof TaskRunType];
@@ -907,6 +1057,7 @@ export type TaskRunListItem = {
   script_run: boolean;
   trigger_type?: TriggerType | null;
   created_by?: string | null;
+  requested_by?: string | null;
   searchable_text: string | null;
 } & Pick<
   WorkflowRunRetryFields,
@@ -954,9 +1105,12 @@ export type WorkflowRunStatusApiResponse = {
   verification_code_polling_started_at?: string | null;
   retried_from_workflow_run_id?: string | null;
   retried_by_workflow_run_id?: string | null;
+  copilot_session_id?: string | null;
+  ember_session_id?: string | null;
 } & WorkflowRunRetryFields;
 
 export type WorkflowRunStatusApiResponseWithWorkflow = {
+  started_by?: { title: string; detail: string | null } | null;
   workflow_id: string;
   workflow_run_id: string;
   status: Status;
@@ -999,6 +1153,8 @@ export type WorkflowRunStatusApiResponseWithWorkflow = {
   verification_code_polling_started_at?: string | null;
   retried_from_workflow_run_id?: string | null;
   retried_by_workflow_run_id?: string | null;
+  copilot_session_id?: string | null;
+  ember_session_id?: string | null;
 } & WorkflowRunRetryFields;
 
 export type TaskGenerationApiResponse = {
@@ -1026,6 +1182,7 @@ export type ActionsApiResponse = {
   created_by: string | null;
   text: string | null;
   screenshot_artifact_id?: string | null;
+  created_at?: string | null;
   // On the base Action, so it survives the timeline's `list[Action]` serialization. Subclass-only
   // fields (url, keys) do not and must not be declared here.
   file_name?: string | null;
@@ -1099,6 +1256,7 @@ export type BrowserProfileUsage = {
 
 export type PasswordCredentialApiResponse = {
   username: string;
+  has_totp?: boolean;
   totp_type: "authenticator" | "email" | "text" | "passkey" | "none";
   totp_identifier?: string | null;
 };
@@ -1125,10 +1283,25 @@ export type CredentialApiResponse = {
     | SecretCredentialResponse;
   credential_type: "password" | "credit_card" | "secret";
   name: string;
+  vault_type?:
+    | "skyvern"
+    | "bitwarden"
+    | "azure_vault"
+    | "gcp"
+    | "aws_secrets_manager"
+    | "custom"
+    | "onepassword"
+    | "bitwarden_connected"
+    | null;
+  vault_id?: string | null;
+  item_id?: string | null;
+  upstream_missing_at?: string | null;
   browser_profile_id?: string | null;
   auto_profile_disabled?: boolean | null;
   pin_saved_session_ip?: boolean | null;
   tested_url?: string | null;
+  // More sites this login signs in on, each covering its whole site.
+  extra_site_urls?: string[] | null;
   user_context?: string | null;
   save_browser_session_intent?: boolean | null;
   run_sequentially?: boolean | null;
@@ -1255,7 +1428,6 @@ export const RunEngine = {
   SkyvernV3: "skyvern-3.0",
   OpenaiCua: "openai-cua",
   AnthropicCua: "anthropic-cua",
-  YutoriNavigator: "yutori-navigator",
 } as const;
 
 export type RunEngine = (typeof RunEngine)[keyof typeof RunEngine];

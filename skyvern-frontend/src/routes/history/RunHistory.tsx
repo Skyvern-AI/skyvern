@@ -1,9 +1,4 @@
-import {
-  ExclamationTriangleIcon,
-  LightningBoltIcon,
-  MixerHorizontalIcon,
-  RocketIcon,
-} from "@radix-ui/react-icons";
+import { ExclamationTriangleIcon, RocketIcon } from "@radix-ui/react-icons";
 
 import {
   Select,
@@ -20,6 +15,8 @@ import {
   WorkflowRunStatusApiResponse,
 } from "@/api/types";
 import { StatusBadge } from "@/components/StatusBadge";
+import { Label } from "@/components/ui/label";
+import { Switch } from "@/components/ui/switch";
 import { WorkflowRunAttemptChip } from "@/components/WorkflowRunAttemptChip";
 import { StatusFilterDropdown } from "@/components/StatusFilterDropdown";
 import { AgentFilterDropdown } from "@/components/AgentFilterDropdown";
@@ -29,14 +26,7 @@ import {
   runTypeGroupToRunTypes,
 } from "@/components/RunTypeFilterDropdown";
 import { TriggerTypeBadge } from "@/components/TriggerTypeBadge";
-import {
-  Pagination,
-  PaginationContent,
-  PaginationItem,
-  PaginationLink,
-  PaginationNext,
-  PaginationPrevious,
-} from "@/components/ui/pagination";
+import { SimplePagination } from "@/components/ui/pagination";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
   Table,
@@ -65,12 +55,6 @@ import {
 } from "@/hooks/useWorkflowTaggingEnabled";
 import { useDebounce } from "use-debounce";
 import { Button } from "@/components/ui/button";
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipProvider,
-  TooltipTrigger,
-} from "@/components/ui/tooltip";
 import { useGlobalWorkflowsQuery } from "@/routes/workflows/hooks/useGlobalWorkflowsQuery";
 import { TableSearchInput } from "@/components/TableSearchInput";
 import { useKeywordSearch } from "@/routes/workflows/hooks/useKeywordSearch";
@@ -78,10 +62,13 @@ import { useParameterExpansion } from "@/routes/workflows/hooks/useParameterExpa
 import { ParameterDisplayInline } from "@/routes/workflows/components/ParameterDisplayInline";
 import { HighlightText } from "@/routes/workflows/components/HighlightText";
 import { WorkflowCreatorLabel } from "@/routes/workflows/components/WorkflowCreatorLabel";
-import { useCreatorColumnEnabled } from "@/store/WorkflowCreatorContext";
+import {
+  EMBER_RUN_CREATOR,
+  useCreatorColumnEnabled,
+} from "@/store/WorkflowCreatorContext";
 import { useOnboardingStateOptional } from "@/store/onboarding/useOnboardingState";
 import { OnboardingEmptyState } from "@/components/onboarding/OnboardingEmptyState";
-import { useFeatureFlagVariantKey } from "posthog-js/react";
+import { usePostHogFeatureFlagVariantKey as useFeatureFlagVariantKey } from "@/hooks/usePostHogFeatureFlag";
 import { EXPERIMENT, isABVariant } from "@/util/onboarding/experimentConfig";
 import { useRunTagsBatchQuery } from "@/routes/tasks/hooks/useRunTagsBatchQuery";
 import { useRunsHealSummaryBatchQuery } from "@/routes/workflows/hooks/useRunsHealSummaryBatchQuery";
@@ -185,6 +172,8 @@ function getRerunPath(run: TaskRunListItem): string | null {
   }
 }
 
+const HIDE_EMBER_TESTS_PARAM = "hide_ember_tests";
+
 function RunHistory() {
   const showCreator = useCreatorColumnEnabled();
   const onboarding = useOnboardingStateOptional();
@@ -214,6 +203,7 @@ function RunHistory() {
   // empty/missing value is simply "no filter", same as every other param here.
   const failureCategory =
     searchParams.get("failure_category")?.trim() || undefined;
+  const hideEmberTests = searchParams.get(HIDE_EMBER_TESTS_PARAM) === "true";
   const runTypeGroups = useMemo(
     () => parseRunTypeParam(searchParams.get("run_type")),
     [searchParams],
@@ -252,6 +242,7 @@ function RunHistory() {
     tags: effectiveTagsParam,
     workflowPermanentIds,
     failureCategory,
+    excludeEmberRuns: hideEmberTests,
     enabled: !holdForTaggingFlag,
   });
   const navigate = useNavigate();
@@ -265,6 +256,7 @@ function RunHistory() {
     tags: effectiveTagsParam,
     workflowPermanentIds,
     failureCategory,
+    excludeEmberRuns: hideEmberTests,
     enabled: !holdForTaggingFlag && runs?.length === itemsPerPage,
   });
 
@@ -338,6 +330,7 @@ function RunHistory() {
       textSearch,
       taggingEnabled,
       failureCategory,
+      hideEmberTests,
     ]),
     anchorResetKey: itemsPerPage,
   });
@@ -362,16 +355,6 @@ function RunHistory() {
     const params = new URLSearchParams(searchParams);
     Object.entries(patch).forEach(([k, v]) => params.set(k, v));
     setSearchParams(params, { replace: true });
-  }
-
-  function handlePreviousPage() {
-    if (page === 1) return;
-    setParamPatch({ page: String(page - 1) });
-  }
-
-  function handleNextPage() {
-    if (isNextDisabled) return;
-    setParamPatch({ page: String(page + 1) });
   }
 
   const displayTableBody = () => {
@@ -427,14 +410,16 @@ function RunHistory() {
       const isRowSelected = isSelected(run.run_id);
       const taggable = taggingEnabled && isWorkflowRun;
 
+      // Without a Created by column (no member directory), the row itself marks an Ember run.
+      const showEmberMarker =
+        !showCreator && run.created_by === EMBER_RUN_CREATOR;
+
       const titleContent =
-        triggerType || run.script_run || run.workflow_deleted ? (
+        triggerType || run.workflow_deleted || showEmberMarker ? (
           <div className="flex items-center gap-2">
             {triggerType && <TriggerTypeBadge triggerType={triggerType} />}
-            {run.script_run && (
-              <Tip content="Ran with code">
-                <LightningBoltIcon className="text-[gold]" />
-              </Tip>
+            {showEmberMarker && (
+              <span className="shrink-0 text-muted-foreground">via Ember</span>
             )}
             {run.workflow_deleted && (
               <Tip content="Source agent deleted">
@@ -482,7 +467,7 @@ function RunHistory() {
             className="max-w-0 truncate"
             title={run.title ?? undefined}
           >
-            <div className="flex min-w-0 items-center gap-2">
+            <div className="flex min-w-0 flex-col gap-1">
               <div className="min-w-0 truncate">{titleContent}</div>
               {taggingEnabled && runTags && runTags.length > 0 ? (
                 <TagChipList
@@ -492,7 +477,6 @@ function RunHistory() {
                   maxVisible={2}
                   hideSystemTags
                   compact
-                  className="shrink-0"
                 />
               ) : null}
             </div>
@@ -520,7 +504,10 @@ function RunHistory() {
           </TableCell>
           {showCreator && (
             <TableCell className="max-w-0">
-              <WorkflowCreatorLabel createdBy={run.created_by} />
+              <WorkflowCreatorLabel
+                createdBy={run.created_by}
+                requestedBy={run.requested_by}
+              />
             </TableCell>
           )}
           <TableCell
@@ -530,46 +517,10 @@ function RunHistory() {
             {basicLocalTimeFormat(run.created_at)}
           </TableCell>
           <TableCell className="text-neutral-600 dark:text-slate-400">
-            {executionTime ?? "-"}
+            {executionTime}
           </TableCell>
           <TableCell>
-            <div className="flex justify-end gap-0.5">
-              <TooltipProvider>
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <span
-                      className="inline-flex"
-                      onClick={(event) => event.stopPropagation()}
-                    >
-                      <Button
-                        size="icon"
-                        variant="ghost"
-                        disabled={!isWorkflowRun}
-                        aria-label={isExpanded ? "Hide inputs" : "Show inputs"}
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          toggleParametersExpanded(run.run_id);
-                        }}
-                        className={cn(
-                          "text-muted-foreground hover:text-foreground",
-                          isExpanded && "text-blue-400",
-                        )}
-                      >
-                        <MixerHorizontalIcon className="h-4 w-4" />
-                      </Button>
-                    </span>
-                  </TooltipTrigger>
-                  <TooltipContent>
-                    {!isWorkflowRun
-                      ? "Inputs preview is only available for agent runs"
-                      : isExpanded
-                        ? "Hide Inputs"
-                        : "Show Inputs"}
-                  </TooltipContent>
-                </Tooltip>
-              </TooltipProvider>
-              {kebab}
-            </div>
+            <div className="flex justify-end gap-0.5">{kebab}</div>
           </TableCell>
         </TableRow>
       );
@@ -586,6 +537,14 @@ function RunHistory() {
             labelSuggestions={runTagSuggestions?.labels ?? []}
             valueSuggestionsByKey={runTagSuggestions?.valuesByKey}
             selectedCount={selectedRuns.length}
+            inputsToggle={
+              isWorkflowRun
+                ? {
+                    expanded: isExpanded,
+                    onToggle: () => toggleParametersExpanded(run.run_id),
+                  }
+                : undefined
+            }
             onNavigate={navigate}
           >
             {mainRow}
@@ -616,7 +575,8 @@ function RunHistory() {
     tagTerms.length > 0 ||
     !!textSearch ||
     agentFilters.length > 0 ||
-    !!failureCategory;
+    !!failureCategory ||
+    hideEmberTests;
   const showOnboardingEmpty =
     !isFetching &&
     runs?.length === 0 &&
@@ -649,8 +609,8 @@ function RunHistory() {
         </div>
       ) : (
         <>
-          <div className="flex items-center justify-between gap-4">
-            <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-4 gap-y-2">
+            <div className="flex flex-wrap items-center gap-2">
               <TableSearchInput
                 value={search}
                 onChange={(value) => {
@@ -674,7 +634,7 @@ function RunHistory() {
                 />
               ) : null}
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <AgentFilterDropdown
                 values={agentFilters}
                 onChange={(filters) => {
@@ -715,10 +675,32 @@ function RunHistory() {
                   setSearchParams(params, { replace: true });
                 }}
               />
+              <div className="flex items-center gap-2 pl-1">
+                <Switch
+                  id="hide-ember-tests"
+                  checked={hideEmberTests}
+                  onCheckedChange={(checked) => {
+                    const params = new URLSearchParams(searchParams);
+                    if (checked) {
+                      params.set(HIDE_EMBER_TESTS_PARAM, "true");
+                    } else {
+                      params.delete(HIDE_EMBER_TESTS_PARAM);
+                    }
+                    params.set("page", "1");
+                    setSearchParams(params, { replace: true });
+                  }}
+                />
+                <Label
+                  htmlFor="hide-ember-tests"
+                  className="cursor-pointer whitespace-nowrap text-sm font-normal"
+                >
+                  Hide Ember tests
+                </Label>
+              </div>
             </div>
           </div>
-          <div className="overflow-hidden rounded-lg border border-border">
-            <Table className="sm:table-fixed">
+          <div>
+            <Table className="min-w-[960px] table-fixed">
               <TableHeader>
                 <TableRow className="group/header">
                   {showCheckbox && (
@@ -741,10 +723,10 @@ function RunHistory() {
                     Status
                   </TableHead>
                   {showCreator && (
-                    <TableHead className="w-[13%]">Created By</TableHead>
+                    <TableHead className="w-[13%]">Created by</TableHead>
                   )}
                   <TableHead className={showCreator ? "w-[21%]" : "w-[27%]"}>
-                    Created At
+                    Created at
                   </TableHead>
                   <TableHead className="w-[8%]">Duration</TableHead>
                   <TableHead className="w-[8%]"></TableHead>
@@ -762,8 +744,8 @@ function RunHistory() {
                 onClearSelection={clearSelection}
               />
             ) : null}
-            <div className="relative px-3 py-3">
-              <div className="absolute left-3 top-1/2 flex -translate-y-1/2 items-center gap-2 text-sm">
+            <div className="relative flex flex-col items-center gap-2 px-3 py-3 sm:block">
+              <div className="flex items-center gap-2 text-sm sm:absolute sm:left-3 sm:top-1/2 sm:-translate-y-1/2">
                 <span className="text-neutral-600 dark:text-slate-400">
                   Items per page
                 </span>
@@ -787,29 +769,14 @@ function RunHistory() {
                   </SelectContent>
                 </Select>
               </div>
-              <Pagination className="pt-0">
-                <PaginationContent>
-                  <PaginationItem>
-                    <PaginationPrevious
-                      className={cn({
-                        "cursor-not-allowed opacity-50": page === 1,
-                      })}
-                      onClick={handlePreviousPage}
-                    />
-                  </PaginationItem>
-                  <PaginationItem>
-                    <PaginationLink>{page}</PaginationLink>
-                  </PaginationItem>
-                  <PaginationItem>
-                    <PaginationNext
-                      className={cn({
-                        "cursor-not-allowed opacity-50": isNextDisabled,
-                      })}
-                      onClick={handleNextPage}
-                    />
-                  </PaginationItem>
-                </PaginationContent>
-              </Pagination>
+              <SimplePagination
+                className="pt-0"
+                page={page}
+                hasNext={!isNextDisabled}
+                onPageChange={(nextPage) =>
+                  setParamPatch({ page: String(nextPage) })
+                }
+              />
             </div>
           </div>
         </>

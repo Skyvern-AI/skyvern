@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import io
 import json
+import re
+import sys
+import threading
 import typing
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -11,12 +14,16 @@ import psycopg.errors
 import pytest
 from fastapi import FastAPI, HTTPException, Response
 from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from sqlalchemy.exc import OperationalError
 from starlette.requests import ClientDisconnect, Request
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from skyvern.forge import api_app, request_logging
+from skyvern.forge import api_app
+from skyvern.forge import app as forge_app
+from skyvern.forge import request_logging
+from skyvern.forge.agent_functions import AgentFunction
 from skyvern.forge.log_redaction import (
     REDACTED,
     SENSITIVE_FIELDS,
@@ -30,6 +37,7 @@ from skyvern.forge.request_logging import (
     RequestLoggingMiddleware,
     _client_ip_from_headers,
     _is_loggable_content_type,
+    _is_run_payload_endpoint,
     _sanitize_body,
     _sanitize_headers,
     _sanitize_response_body,
@@ -40,8 +48,16 @@ from skyvern.forge.request_logging import (
     set_request_organization,
 )
 from skyvern.forge.sdk.core.run_submission_gate import RunSubmissionGate
+from skyvern.forge.sdk.routes import ember as ember_routes
 from skyvern.forge.sdk.schemas.organizations import Organization
 from skyvern.forge.sdk.services.org_auth_service import apply_request_org_context
+
+
+class _NoRequestBodiesAgentFunction(AgentFunction):
+    def should_log_request_bodies(self, organization_id: str) -> bool:
+        assert organization_id == "o_request_log"
+        return False
+
 
 # ---------------------------------------------------------------------------
 # _client_ip_from_headers
@@ -59,6 +75,164 @@ def test_onboarding_bodies_are_opaque_even_when_malformed(method: str, path: str
     assert _sanitize_response_body(request, body, "application/json") == REDACTED
 
 
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        (
+            "/api/v1/clerk-webhook",
+            '{"type":"session.removed","data":{"user":{"email_addresses":[{"email_address":"user@example.com"}]}}}',
+        ),
+        ("/v1/powerbi/dax-assist/suggest", '{"request":"sales for Jane Doe","query":"EVALUATE Sales"}'),
+        ("/api/v1/powerbi/dax-assist/suggest", '{"request":"sales for Jane Doe","query":"EVALUATE Sales"}'),
+        ("/v1/powerbi/dax-assist/preview", '{"query":"EVALUATE Sales","rows":[{"Name":"Jane Doe"}]}'),
+        ("/api/v1/powerbi/dax-assist/preview/", '{"query":"EVALUATE Sales","rows":[{"Name":"Jane Doe"}]}'),
+    ],
+    ids=["identity_provider_webhook", "dax_suggest", "api_dax_suggest", "dax_preview", "api_dax_preview"],
+)
+def test_sensitive_post_bodies_are_opaque(path: str, body: str) -> None:
+    request = Request({"type": "http", "method": "POST", "path": path, "headers": [], "query_string": b""})
+    assert _sanitize_body(request, body.encode(), "application/json") == REDACTED
+    assert _sanitize_response_body(request, body, "application/json") == REDACTED
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "body", "expected"),
+    [
+        (
+            "POST",
+            "/v1/run/workflows",
+            '{"workflow_id":"wpid_1","parameters":{"name":"Jane Doe"}}',
+            {"workflow_id": "wpid_1", "parameters": REDACTED},
+        ),
+        (
+            "POST",
+            "/v1/run/workflows/",
+            '{"run_id":"wr_1","status":"queued","run_request":{"parameters":{"dob":"1990-01-01"},"prompt":"p"}}',
+            {"run_id": "wr_1", "status": "queued", "run_request": {"parameters": REDACTED, "prompt": REDACTED}},
+        ),
+        (
+            "POST",
+            "/api/v1/workflow_run_groups",
+            '{"items":[{"parameters":{"ssn":"123-45-6789"}}],"workflow_id":"wpid_1"}',
+            {"items": [{"parameters": REDACTED}], "workflow_id": "wpid_1"},
+        ),
+        (
+            "POST",
+            "/api/v1/tasks",
+            '{"url":"https://h.invalid","navigation_payload":{"zip":"94105"},"navigation_goal":"apply as Jane"}',
+            {"url": "https://h.invalid", "navigation_payload": REDACTED, "navigation_goal": REDACTED},
+        ),
+        (
+            "PUT",
+            "/v1/workflows/wpid_1/schedules/ws_1",
+            '{"detail":"Missing schedule parameters for workflow wpid_1","parameters":{"a":"b"}}',
+            {"detail": "Missing schedule parameters for workflow wpid_1", "parameters": REDACTED},
+        ),
+        (
+            "POST",
+            "/v1/run/tasks",
+            '{"url":"https://h.invalid/p?email=jane%40x.invalid#f","intention":"type 94105","run_metadata":{"k":"v"}}',
+            {"url": "https://h.invalid/p?[query:email]", "intention": REDACTED, "run_metadata": REDACTED},
+        ),
+        ("POST", "/v1/run/tasks", "prompt=apply as Jane Doe", REDACTED),
+        ("POST", "/v1/run/tasks", '{"items":' * 5000 + "1" + "}" * 5000, REDACTED),
+        ("POST", "/v1/run/tasks", '{"n":' + "1" * 5000 + "}", REDACTED),
+        (
+            "POST",
+            "/v1/run/workflows/blocks",
+            '{"workflow_id":"wpid_1","block_labels":["b1"],"block_outputs":{"upstream":"sample"}}',
+            {"workflow_id": "wpid_1", "block_labels": ["b1"], "block_outputs": REDACTED},
+        ),
+        (
+            "POST",
+            "/api/v1/tasks",
+            '{"title":"sample","data_extraction_goal":"sample","workflow_system_prompt":"sample",'
+            '"complete_criterion":"sample","max_steps":5,"browser_session_id":"sample","msg":"sample"}',
+            {
+                "title": REDACTED,
+                "data_extraction_goal": REDACTED,
+                "workflow_system_prompt": REDACTED,
+                "complete_criterion": REDACTED,
+                "max_steps": 5,
+                "browser_session_id": REDACTED,
+                "msg": REDACTED,
+            },
+        ),
+        (
+            "POST",
+            "/v1/run/tasks",
+            '{"detail":[{"type":"dict_type","loc":["body","parameters"],"msg":"Input should be a valid dictionary",'
+            '"input":"apply as sample","ctx":{"error":"sample"}}]}',
+            {
+                "detail": [
+                    {
+                        "type": "dict_type",
+                        "loc": ["body", "parameters"],
+                        "msg": "Input should be a valid dictionary",
+                        "input": REDACTED,
+                        "ctx": REDACTED,
+                    }
+                ]
+            },
+        ),
+        (
+            "POST",
+            "/v1/run/workflows",
+            '{"run_id":"wr_1","screenshot_urls":["https://h.invalid/s.png?X-Amz-Signature=sample"]}',
+            {"run_id": "wr_1", "screenshot_urls": ["https://h.invalid/s.png?[query:X-Amz-Signature]"]},
+        ),
+        ("POST", "/v1/run/workflows", '{"parameters":{"ssn":"sample"},"parameters":null}', {"parameters": None}),
+        ("POST", "/v1/webhook/trigger/wpid_1", '["sample",{"items":["sample"]}]', [REDACTED, {"items": [REDACTED]}]),
+        *(
+            (
+                "POST",
+                path,
+                '{"run_id":"wr_1","payload":"{\\"ssn\\":\\"sample\\"}"}',
+                {"run_id": "wr_1", "payload": REDACTED},
+            )
+            for path in (
+                "/v1/webhook/trigger/wpid_1",
+                "/v1/sdk/run_action",
+                "/v1/workflows/wpid_1/run",
+                "/v1/workflows/runs/wr_1/retry",
+                "/api/v1/workflows/runs/wr_1/continue",
+                "/v1/scripts/s_1/run",
+                "/v1/runs/wr_1/retry_webhook",
+                "/v1/internal/runs/wr_1/test-webhook",
+                "/v1/internal/test-webhook",
+                "/api/v1/prompts/summarize-output",
+                "/v1/otp-bound/run/tasks",
+                "/v1/otp-bound/run/agents/",
+                "/api/v1/otp-bound/tasks",
+                "/api/v2/otp-bound/tasks/",
+                "/api/v1/otp-bound/workflows/wpid_1/run",
+                "/v1/otp-bound/workflows/runs/wr_1/retry",
+            )
+        ),
+        (
+            "POST",
+            "/v1/otp-bound/run/tasks",
+            '{"url":"https://h.invalid/p?email=jane%40x.invalid","otp_request_id":"sample","prompt":"sample"}',
+            {"url": "https://h.invalid/p?[query:email]", "otp_request_id": REDACTED, "prompt": REDACTED},
+        ),
+        (
+            "POST",
+            "/v1/workflows",
+            '{"title":"t","parameters":{"name":"Jane Doe"}}',
+            {"title": "t", "parameters": {"name": "Jane Doe"}},
+        ),
+    ],
+)
+def test_run_route_bodies_blank_run_values(method: str, path: str, body: str, expected: object) -> None:
+    request = Request({"type": "http", "method": method, "path": path, "headers": [], "query_string": b""})
+    for sanitized in (
+        _sanitize_body(request, body.encode(), "application/json"),
+        _sanitize_response_body(request, body, "application/json"),
+    ):
+        assert (sanitized if expected == REDACTED else json.loads(sanitized)) == expected
+        assert "sample" not in sanitized
+
+
 class TestClientIpFromHeaders:
     def test_extracts_first_hop_from_x_forwarded_for(self) -> None:
         headers = {"x-forwarded-for": "203.0.113.10, 10.0.0.1"}
@@ -68,22 +242,28 @@ class TestClientIpFromHeaders:
         headers = {"x-forwarded-for": "198.51.100.2"}
         assert _client_ip_from_headers(headers) == "198.51.100.2"
 
-    def test_missing_header_returns_none(self) -> None:
-        assert _client_ip_from_headers({}) is None
-
-    def test_empty_header_returns_none(self) -> None:
-        assert _client_ip_from_headers({"x-forwarded-for": ""}) is None
+    @pytest.mark.parametrize("headers", [{}, {"x-forwarded-for": ""}])
+    def test_missing_or_empty_header_returns_none(self, headers: dict[str, str]) -> None:
+        assert _client_ip_from_headers(headers) is None
 
 
 @pytest.mark.parametrize(
     ("user_agent", "expected"),
     [
         ("Zapier", "zapier"),
+        ("zApIeR/1.0", "zapier"),
+        ("curl/8.0 (Zapier/1.0)", "zapier"),
+        ("zapier-evil", "other"),
         ("n8n", "n8n"),
+        ("N8N/1.0", "n8n"),
+        ("not-n8n", "other"),
+        ("curl/8.0 build-xn8nq", "other"),
         ("make.com", "make"),
         ("Make/production", "make"),
         ("Integromat", "make"),
         ("Workato", "workato"),
+        ("wOrKaTo/1.0", "workato"),
+        ("not-workato", "other"),
         ("Mozilla/5.0", "other"),
         ("Power Automate", "other"),
         ("Pipedream", "other"),
@@ -137,8 +317,10 @@ class TestIsSensitiveKey:
             "x-api-key",
             "X-Api-Key",
             "X-Copilot-Credential-Recovery-Token",
+            "X-Ember-Credential-Recovery-Token",
             "credential_recovery_token",
             "resume_token",
+            "inbound_token",
             # Whole header dicts, masked wholesale because their inner key names are
             # caller-chosen and therefore unmatchable.
             "extra_http_headers",
@@ -424,17 +606,17 @@ class TestIsLoggableContentType:
 # ---------------------------------------------------------------------------
 
 
-def _make_request(method: str = "GET", path: str = "/api/v1/test") -> MagicMock:
-    request = MagicMock()
-    request.method = method
-    request.url.path = path
-    return request
+def _make_request(method: str = "GET", path: str = "/api/v1/test") -> Request:
+    return Request({"type": "http", "method": method, "path": path, "headers": [], "query_string": b""})
 
 
-def test_sanitize_headers_removes_posthog_attribution_but_keeps_ordinary_header() -> None:
+def test_sanitize_headers_removes_attribution_and_signature_headers_but_keeps_ordinary_header() -> None:
     assert _sanitize_headers(
         {
             "X-PostHog-Attribution": "encoded-attribution",
+            "Svix-Id": "msg_fake",
+            "Svix-Timestamp": "1700000000",
+            "Svix-Signature": "v1,fake-signature",
             "X-Request-ID": "request-id",
         }
     ) == {"X-Request-ID": "request-id"}
@@ -464,9 +646,20 @@ class TestSanitizeResponseBody:
             assert _sanitize_response_body(request, body, "application/json") == REDACTED
         parse.assert_not_called()
 
-    def test_sensitive_endpoint_fully_redacted(self) -> None:
-        request = _make_request("POST", "/api/v1/credentials")
-        result = _sanitize_response_body(request, '{"token": "abc"}', "application/json")
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "/api/v1/credentials",
+            "/v1/integrations/google/drive/picker-token",
+            "/api/v1/integrations/google/drive/picker-token",
+            "/api/v1/internal/gmail/native/inbox",
+            "/api/v1/internal/gmail/native/organize",
+            "/api/v1/internal/gmail/native/attachment",
+        ],
+    )
+    def test_sensitive_endpoint_fully_redacted(self, path: str) -> None:
+        request = _make_request("POST", path)
+        result = _sanitize_response_body(request, '{"public_canary": "must-not-be-logged"}', "application/json")
         assert result == REDACTED
 
     def test_empty_body(self) -> None:
@@ -538,6 +731,8 @@ class TestSanitizeResponseBody:
         [
             ("POST", "/v1/credentials/totp"),
             ("POST", "/v1/credentials/totp/"),
+            ("POST", "/v1/otp-bound/credentials/totp"),
+            ("POST", "/v1/otp-bound/credentials/totp/"),
             ("POST", "/api/v1/totp"),
             ("POST", "/api/v1/totp/"),
             ("GET", "/v1/credentials/totp"),
@@ -582,9 +777,15 @@ class TestSanitizeBody:
         assert _sanitize_body(request, body.encode(), "application/json") == body
         assert _sanitize_response_body(request, body, "application/json") == body
 
-    def test_sensitive_endpoint_request_fully_redacted(self) -> None:
-        request = _make_request("POST", "/v1/credentials")
-        result = _sanitize_body(request, b'{"password": "hunter2"}', "application/json")
+    @pytest.mark.parametrize(
+        "path", ["/v1/credentials", "/api/v1/internal/gmail/organize", "/api/v1/internal/gmail/native/organize"]
+    )
+    def test_sensitive_endpoint_request_fully_redacted(self, path: str) -> None:
+        request = _make_request("POST", path)
+        body = (
+            b'{"password": "synthetic", "folder": "synthetic", "message_ids": ["synthetic"], "grants": ["synthetic"]}'
+        )
+        result = _sanitize_body(request, body, "application/json")
         assert result == REDACTED
 
     @pytest.mark.parametrize(
@@ -601,48 +802,45 @@ class TestSanitizeBody:
         assert "customer-login" not in result
         assert "otp@example.com" not in result
 
-    @pytest.mark.parametrize(
-        "path",
-        [
-            "/v1/workflow/copilot/chat-post",
-            "/v1/workflow/copilot/question-response",
-            "/v1/workflow/copilot/steer",
-            "/v1/workflow/copilot/credential-response",
-            "/v1/workflow/copilot/convert-yaml-to-blocks",
-        ],
-    )
-    def test_workflow_copilot_request_is_fully_redacted_before_semantic_screening(self, path: str) -> None:
-        request = _make_request("POST", path)
+    def test_every_ember_post_body_is_opaque_and_each_old_route_has_a_twin(self) -> None:
+        routes = [
+            route
+            for route in ember_routes.base_router.routes
+            if isinstance(route, APIRoute) and route.endpoint.__module__ == ember_routes.__name__
+        ]
+        neutral = {"/workflow/suggest-goal", "/workflow/convert-yaml-to-blocks"}
+        old = {
+            (route.path.removeprefix("/workflow/copilot/"), frozenset(route.methods), route.endpoint)
+            for route in routes
+            if route.path.startswith("/workflow/copilot/")
+        }
+        new = {
+            (route.path.removeprefix("/ember/").removeprefix("/workflow/"), frozenset(route.methods), route.endpoint)
+            for route in routes
+            if route.path.startswith("/ember/") or route.path in neutral
+        }
+        assert len(old) == 20
+        assert old == new
+
         literal = b'{"mode":"ask","message":"password InlineSecret123!"}'
-
-        result = _sanitize_body(request, literal, "application/json")
-
-        assert result == REDACTED
-        assert "InlineSecret123" not in result
-
-    @pytest.mark.parametrize(
-        "path",
-        [
-            "/api/v1/google/oauth/config",
-            "/v1/google/oauth/config",
-        ],
-    )
-    def test_google_oauth_config_request_redacted(self, path: str) -> None:
-        request = _make_request("PUT", path)
-        result = _sanitize_body(request, b'{"client_id": "cid", "client_secret": "secret"}', "application/json")
-        assert result == REDACTED
+        for route in routes:
+            if "POST" in route.methods and (
+                route.path.startswith(("/workflow/copilot/", "/ember/")) or route.path in neutral
+            ):
+                result = _sanitize_body(_make_request("POST", "/v1" + route.path), literal, "application/json")
+                assert result == REDACTED, route.path
 
     @pytest.mark.parametrize(
-        "path",
+        ("method", "path", "body"),
         [
-            "/api/v1/google/oauth/callback",
-            "/v1/google/oauth/callback",
+            ("PUT", "/api/v1/google/oauth/config", b'{"client_id": "cid", "client_secret": "secret"}'),
+            ("PUT", "/v1/google/oauth/config", b'{"client_id": "cid", "client_secret": "secret"}'),
+            ("POST", "/api/v1/google/oauth/callback", b'{"code": "4/0Adeu...", "state": "nonce"}'),
+            ("POST", "/v1/google/oauth/callback", b'{"code": "4/0Adeu...", "state": "nonce"}'),
         ],
     )
-    def test_google_oauth_callback_request_redacted(self, path: str) -> None:
-        request = _make_request("POST", path)
-        result = _sanitize_body(request, b'{"code": "4/0Adeu...", "state": "nonce"}', "application/json")
-        assert result == REDACTED
+    def test_google_oauth_request_redacted(self, method: str, path: str, body: bytes) -> None:
+        assert _sanitize_body(_make_request(method, path), body, "application/json") == REDACTED
 
     @pytest.mark.parametrize("path", ["/api/v1/skyplane/authority/session", "/api/v1/skyplane/authority/feedback"])
     def test_skyplane_authority_request_and_response_are_fully_redacted(self, path: str) -> None:
@@ -684,6 +882,8 @@ class TestSanitizeBody:
         [
             ("POST", "/v1/credentials/totp"),
             ("POST", "/v1/credentials/totp/"),
+            ("POST", "/v1/otp-bound/credentials/totp"),
+            ("POST", "/v1/otp-bound/credentials/totp/"),
             ("POST", "/api/v1/totp"),
             ("POST", "/api/v1/totp/"),
             ("GET", "/v1/credentials/totp"),
@@ -743,6 +943,26 @@ def _make_app(unhandled_exception_status: int = 500) -> FastAPI:
                 "https://api.skyvern.com/v1/artifacts/art_response/content?expiry=1800000300&kid=k1&sig=response-secret"
             ),
         }
+
+    @app.post("/_test_request_logging_org")
+    async def create_org_task(error: bool = False) -> dict:
+        set_request_organization("o_request_log")
+        if error:
+            raise HTTPException(status_code=403, detail="response value")
+        return {"accepted": True}
+
+    @app.post("/api/v1/workflows/{workflow_id}/schedules")
+    async def create_invalid_schedule(workflow_id: str) -> JSONResponse:
+        set_request_organization("o_request_log")
+        return JSONResponse(
+            status_code=400,
+            content={"detail": f"Missing schedule parameters for workflow {workflow_id}: SYNTHETIC_MISSING_PARAMETER"},
+        )
+
+    @app.post("/_test_request_logging_org_boom")
+    async def create_org_task_boom() -> dict:
+        set_request_organization("o_request_log")
+        raise ValueError("request failed")
 
     @app.post("/integration-platform")
     async def integration_platform() -> dict:
@@ -819,6 +1039,38 @@ def _make_app(unhandled_exception_status: int = 500) -> FastAPI:
         )
 
     return app
+
+
+@pytest.fixture(scope="module")
+def real_api_app() -> FastAPI:
+    # Tests register routes on this one app, so each route path must be unique within the module.
+    # The first create_api_app() in a process runs setup_logger(), which replaces the interpreter hooks.
+    hooks = (sys.excepthook, threading.excepthook, sys.unraisablehook)
+    app = api_app.create_api_app()
+    sys.excepthook, threading.excepthook, sys.unraisablehook = hooks
+    return app
+
+
+def test_every_route_serving_a_run_handler_is_a_run_route(real_api_app: FastAPI) -> None:
+    def concrete(route: APIRoute, method: str) -> Request:
+        return _make_request(method, re.sub(r"\{[^}]+\}", "x_1", route.path))
+
+    routes = [
+        (route, method)
+        for route in real_api_app.routes
+        if isinstance(route, APIRoute)
+        for method in route.methods & {"POST", "PUT"}
+    ]
+    run_handlers = {route.endpoint for route, method in routes if _is_run_payload_endpoint(concrete(route, method))}
+    uncovered = sorted(
+        f"{method} {route.path}"
+        for route, method in routes
+        if route.endpoint in run_handlers and not _is_run_payload_endpoint(concrete(route, method))
+    )
+    assert uncovered == []
+    assert {"POST /v1/agents/runs/{workflow_run_id}/retry", "POST /v1/agents/{workflow_permanent_id}/schedules"} <= {
+        f"{method} {route.path}" for route, method in routes if route.endpoint in run_handlers
+    }
 
 
 @pytest.fixture
@@ -945,10 +1197,10 @@ class TestMiddlewareLogVolume:
         assert log_mock.error.call_args.kwargs["status_code"] == response.status_code
 
     def test_api_app_logs_unhandled_exception_with_its_500_response(
-        self, log_mock: MagicMock, monkeypatch: pytest.MonkeyPatch
+        self, log_mock: MagicMock, monkeypatch: pytest.MonkeyPatch, real_api_app: FastAPI
     ) -> None:
         monkeypatch.setattr(api_app, "LOG", MagicMock())
-        app = api_app.create_api_app()
+        app = real_api_app
 
         @app.get("/_test_request_logging_boom")
         async def boom() -> None:
@@ -976,7 +1228,7 @@ class TestMiddlewareLogVolume:
         monkeypatch.setattr(
             api_app,
             "start_forge_app",
-            lambda: SimpleNamespace(setup_api_app=configure_api_app),
+            lambda **_kwargs: SimpleNamespace(setup_api_app=configure_api_app),
         )
         app = api_app.create_api_app()
 
@@ -992,7 +1244,7 @@ class TestMiddlewareLogVolume:
         assert log_mock.error.call_args.kwargs["status_code"] == response.status_code
 
     def test_authenticated_request_is_attributed_to_its_organization(
-        self, log_mock: MagicMock, monkeypatch: pytest.MonkeyPatch
+        self, log_mock: MagicMock, monkeypatch: pytest.MonkeyPatch, real_api_app: FastAPI
     ) -> None:
         """Per-org error-rate monitors need customer identity on every api.raw_request row.
 
@@ -1000,7 +1252,7 @@ class TestMiddlewareLogVolume:
         propagate rebound ContextVars back up to the logging middleware that emits the row.
         """
         monkeypatch.setattr(api_app, "LOG", MagicMock())
-        app = api_app.create_api_app()
+        app = real_api_app
 
         @app.post("/_test_request_logging_authed")
         async def authed() -> dict:
@@ -1008,7 +1260,7 @@ class TestMiddlewareLogVolume:
             now = datetime.now(UTC)
             apply_request_org_context(
                 Organization(
-                    organization_id="o_385835488455492960",
+                    organization_id="o_000000000000000000",
                     organization_name="Acme Corp",
                     created_at=now,
                     modified_at=now,
@@ -1020,35 +1272,126 @@ class TestMiddlewareLogVolume:
 
         assert response.status_code == 200
         logged = log_mock.info.call_args.kwargs
-        assert logged["organization_id"] == "o_385835488455492960"
+        assert logged["organization_id"] == "o_000000000000000000"
         assert logged["organization_name"] == "Acme Corp"
         assert type(logged["org_age"]) is int and logged["org_age"] == 0
 
     def test_unhandled_exception_is_attributed_to_its_organization(
-        self, log_mock: MagicMock, monkeypatch: pytest.MonkeyPatch
+        self, log_mock: MagicMock, monkeypatch: pytest.MonkeyPatch, real_api_app: FastAPI
     ) -> None:
         monkeypatch.setattr(api_app, "LOG", MagicMock())
-        app = api_app.create_api_app()
+        app = real_api_app
 
         @app.post("/_test_request_logging_authed_boom")
         async def boom() -> None:
-            set_request_organization("o_385835488455492960", "Acme Corp")
+            set_request_organization("o_000000000000000000", "Acme Corp")
             raise ValueError("kaboom")
 
         response = TestClient(app, raise_server_exceptions=False).post("/_test_request_logging_authed_boom")
 
         assert response.status_code == 500
-        assert log_mock.error.call_args.kwargs["organization_id"] == "o_385835488455492960"
+        assert log_mock.error.call_args.kwargs["organization_id"] == "o_000000000000000000"
 
-    def test_organization_does_not_leak_into_a_later_unauthenticated_request(
+    @pytest.mark.parametrize("allow_bodies", [False, True])
+    @pytest.mark.parametrize("error", [False, True])
+    def test_authenticated_request_bodies_follow_agent_function_policy(
+        self, log_mock: MagicMock, monkeypatch: pytest.MonkeyPatch, allow_bodies: bool, error: bool
+    ) -> None:
+        agent_function = AgentFunction() if allow_bodies else _NoRequestBodiesAgentFunction()
+        monkeypatch.setattr(forge_app, "AGENT_FUNCTION", agent_function)
+
+        response = TestClient(_make_app()).post(
+            "/_test_request_logging_org", params={"error": error}, json={"input": "request value"}
+        )
+
+        expected_status = 403 if error else 200
+        assert response.status_code == expected_status
+        logged = (log_mock.warning if error else log_mock.info).call_args.kwargs
+        assert logged["organization_id"] == "o_request_log"
+        assert {"method", "path", "status_code", "duration_seconds"} <= logged.keys()
+        assert ({"body", "response_body", "error_body"} <= logged.keys()) is allow_bodies
+        if allow_bodies:
+            assert agent_function.should_log_request_bodies("o_request_log") is True
+            assert "request value" in logged["body"]
+            if error:
+                assert logged["error_body"] == logged["response_body"]
+            else:
+                assert "accepted" in logged["response_body"]
+
+    @pytest.mark.parametrize("allow_bodies", [False, True])
+    def test_schedule_validation_error_has_safe_classification(
+        self, log_mock: MagicMock, monkeypatch: pytest.MonkeyPatch, allow_bodies: bool
+    ) -> None:
+        monkeypatch.setattr(
+            forge_app,
+            "AGENT_FUNCTION",
+            AgentFunction() if allow_bodies else _NoRequestBodiesAgentFunction(),
+        )
+
+        response = TestClient(_make_app()).post(
+            "/api/v1/workflows/wpid_test/schedules",
+            json={"SYNTHETIC_REQUEST_SECRET": "SYNTHETIC_REQUEST_VALUE"},
+        )
+
+        assert response.status_code == 400
+        logged = log_mock.warning.call_args.kwargs
+        assert logged["error_code"] == "missing_schedule_parameters"
+        assert ({"body", "response_body", "error_body"} <= logged.keys()) is allow_bodies
+        if allow_bodies:
+            assert "SYNTHETIC_MISSING_PARAMETER" in logged["error_body"]
+        else:
+            assert "SYNTHETIC_MISSING_PARAMETER" not in repr(log_mock.warning.call_args)
+            assert "SYNTHETIC_REQUEST_SECRET" not in repr(log_mock.warning.call_args)
+            assert "SYNTHETIC_REQUEST_VALUE" not in repr(log_mock.warning.call_args)
+
+    @pytest.mark.parametrize(
+        ("status_code", "response_body"),
+        [
+            (400, '{"detail":"Unknown schedule parameters for workflow wpid_test: name"}'),
+            (403, '{"detail":"Missing schedule parameters for workflow wpid_test: name"}'),
+            (400, "not json"),
+            (400, "[]"),
+        ],
+    )
+    def test_schedule_validation_error_code_ignores_other_responses(self, status_code: int, response_body: str) -> None:
+        assert request_logging._schedule_validation_error_code(status_code, response_body) is None
+
+    def test_unhandled_request_body_is_omitted_when_agent_function_disallows_it(
         self, log_mock: MagicMock, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(api_app, "LOG", MagicMock())
-        app = api_app.create_api_app()
+        monkeypatch.setattr(forge_app, "AGENT_FUNCTION", _NoRequestBodiesAgentFunction())
 
-        @app.post("/_test_request_logging_authed")
+        response = TestClient(_make_app(), raise_server_exceptions=False).post(
+            "/_test_request_logging_org_boom", json={"input": "request value"}
+        )
+
+        assert response.status_code == 500
+        logged = log_mock.error.call_args.kwargs
+        assert logged["organization_id"] == "o_request_log"
+        assert "body" not in logged
+        assert {"method", "path", "status_code", "duration_seconds"} <= logged.keys()
+
+    def test_request_without_resolved_organization_keeps_body_logging(
+        self, log_mock: MagicMock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(forge_app, "AGENT_FUNCTION", _NoRequestBodiesAgentFunction())
+
+        response = TestClient(_make_app()).post("/tasks", json={"input": "request value"})
+
+        assert response.status_code == 200
+        logged = log_mock.info.call_args.kwargs
+        assert "organization_id" not in logged
+        assert {"body", "response_body", "error_body"} <= logged.keys()
+
+    def test_organization_does_not_leak_into_a_later_unauthenticated_request(
+        self, log_mock: MagicMock, monkeypatch: pytest.MonkeyPatch, real_api_app: FastAPI
+    ) -> None:
+        monkeypatch.setattr(api_app, "LOG", MagicMock())
+        app = real_api_app
+
+        @app.post("/_test_request_logging_authed_then_anonymous")
         async def authed() -> dict:
-            set_request_organization("o_385835488455492960", "Acme Corp")
+            set_request_organization("o_000000000000000000", "Acme Corp")
             return {"ok": True}
 
         @app.post("/_test_request_logging_anonymous")
@@ -1056,7 +1399,7 @@ class TestMiddlewareLogVolume:
             return {"ok": True}
 
         client = TestClient(app)
-        client.post("/_test_request_logging_authed")
+        client.post("/_test_request_logging_authed_then_anonymous")
         response = client.post("/_test_request_logging_anonymous")
 
         assert response.status_code == 200
@@ -1255,7 +1598,7 @@ class TestMiddlewareLogVolume:
 _LOG_DRIVER_LINE_LIMIT_BYTES = 16 * 1024
 # Deep enough that the traceback alone passes the limit, as production pool-timeout errors do.
 _ROUTE_CALL_DEPTH = 25
-_TEST_ORGANIZATION_ID = "o_385835488455492960"
+_TEST_ORGANIZATION_ID = "o_000000000000000000"
 
 
 def _raise_from_depth(depth: int) -> None:
@@ -1275,6 +1618,40 @@ def _raw_request_lines(stream: io.StringIO) -> list[tuple[str, dict]]:
     return [(line, record) for line, record in records if record.get("msg", "").startswith("api.raw_request")]
 
 
+@pytest.fixture(scope="module")
+def raw_request_app(real_api_app: FastAPI) -> FastAPI:
+    app = real_api_app
+
+    @app.post("/_test_raw_request/raises")
+    async def raises() -> None:
+        set_request_organization(_TEST_ORGANIZATION_ID, "Test Org")
+        _raise_from_depth(_ROUTE_CALL_DEPTH)
+
+    @app.post("/_test_raw_request/database-unavailable")
+    async def database_unavailable() -> None:
+        set_request_organization(_TEST_ORGANIZATION_ID, "Test Org")
+        raise OperationalError(
+            "SELECT 1", {}, psycopg.errors.ConnectionFailure("server closed the connection unexpectedly")
+        )
+
+    @app.post("/_test_raw_request/returns-500")
+    async def returns_500() -> JSONResponse:
+        set_request_organization(_TEST_ORGANIZATION_ID, "Test Org")
+        return JSONResponse(status_code=500, content={"detail": "failed"})
+
+    @app.post("/_test_raw_request/stream-raises")
+    async def stream_raises() -> StreamingResponse:
+        set_request_organization(_TEST_ORGANIZATION_ID, "Test Org")
+
+        async def events() -> typing.AsyncIterator[bytes]:
+            yield b"data: first\n\n"
+            _raise_from_depth(_ROUTE_CALL_DEPTH)
+
+        return StreamingResponse(events(), media_type="text/event-stream")
+
+    return app
+
+
 class TestRenderedRawRequestLine:
     """Each failed request must reach the log collector as one parseable api.raw_request line."""
 
@@ -1289,38 +1666,14 @@ class TestRenderedRawRequestLine:
         ids=["unhandled-exception", "database-unavailable", "handled-500", "exception-after-stream-start"],
     )
     def test_api_app_failure_logs_one_line_the_collector_keeps_whole(
-        self, rendered_log_stream: io.StringIO, path: str, client_status: int, error_type: str | None
+        self,
+        rendered_log_stream: io.StringIO,
+        raw_request_app: FastAPI,
+        path: str,
+        client_status: int,
+        error_type: str | None,
     ) -> None:
-        app = api_app.create_api_app()
-
-        @app.post("/_test_raw_request/raises")
-        async def raises() -> None:
-            set_request_organization(_TEST_ORGANIZATION_ID, "Test Org")
-            _raise_from_depth(_ROUTE_CALL_DEPTH)
-
-        @app.post("/_test_raw_request/database-unavailable")
-        async def database_unavailable() -> None:
-            set_request_organization(_TEST_ORGANIZATION_ID, "Test Org")
-            raise OperationalError(
-                "SELECT 1", {}, psycopg.errors.ConnectionFailure("server closed the connection unexpectedly")
-            )
-
-        @app.post("/_test_raw_request/returns-500")
-        async def returns_500() -> JSONResponse:
-            set_request_organization(_TEST_ORGANIZATION_ID, "Test Org")
-            return JSONResponse(status_code=500, content={"detail": "failed"})
-
-        @app.post("/_test_raw_request/stream-raises")
-        async def stream_raises() -> StreamingResponse:
-            set_request_organization(_TEST_ORGANIZATION_ID, "Test Org")
-
-            async def events() -> typing.AsyncIterator[bytes]:
-                yield b"data: first\n\n"
-                _raise_from_depth(_ROUTE_CALL_DEPTH)
-
-            return StreamingResponse(events(), media_type="text/event-stream")
-
-        response = TestClient(app, raise_server_exceptions=False).post(path)
+        response = TestClient(raw_request_app, raise_server_exceptions=False).post(path)
 
         assert response.status_code == client_status
         [(line, record)] = _raw_request_lines(rendered_log_stream)
@@ -1334,37 +1687,193 @@ class TestRenderedRawRequestLine:
 
 
 class TestClientDisconnectDuringBodyRead:
-    """A client closing the connection mid-body must not surface as an unhandled error."""
+    """Request body admission must stay bounded without breaking replay or disconnect handling."""
 
+    @pytest.mark.parametrize(
+        (
+            "raw_logging_enabled",
+            "path",
+            "headers",
+            "chunks",
+            "expected_status",
+            "expected_body",
+            "expected_receive_count",
+        ),
+        [
+            (True, "/v1/tasks", [(b"content-length", b"5")], [], 413, None, 0),
+            (False, "/v1/tasks", [(b"content-length", b"5")], [], 413, None, 0),
+            (True, "/v1/tasks", [], [b"abc", b"de"], 413, None, 2),
+            (True, "/v1/tasks", [], [b"ab", b"cd"], 200, b"abcd", 2),
+            (True, "/v1/tasks", [], [ClientDisconnect()], 499, None, 1),
+            (
+                False,
+                "/api/v1/skyplane/authority/file-delivery",
+                [(b"content-length", b"5")],
+                [],
+                413,
+                None,
+                0,
+            ),
+            (
+                False,
+                "/v1/recipes/seo/backlinks",
+                [(b"content-length", b"5"), (b"content-type", b"application/json")],
+                [],
+                413,
+                None,
+                0,
+            ),
+        ],
+        ids=[
+            "declared-over-limit",
+            "declared-over-limit-logging-off",
+            "streamed-over-limit",
+            "exact-limit",
+            "disconnect",
+            "skyplane-file-delivery-keeps-global-limit",
+            "seo-json-keeps-global-limit",
+        ],
+    )
     @pytest.mark.asyncio
-    async def test_disconnect_short_circuits_without_error_log(self, log_mock: MagicMock) -> None:
-        request = MagicMock()
-        request.method = "POST"
-        request.url.path = "/v1/tasks"
-        request.body = AsyncMock(side_effect=ClientDisconnect())
-        call_next = AsyncMock()
+    async def test_request_body_limit_and_disconnect_behavior(
+        self,
+        log_mock: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
+        raw_logging_enabled: bool,
+        path: str,
+        headers: list[tuple[bytes, bytes]],
+        chunks: list[bytes | ClientDisconnect],
+        expected_status: int,
+        expected_body: bytes | None,
+        expected_receive_count: int,
+    ) -> None:
+        monkeypatch.setattr(request_logging.settings, "MAX_API_REQUEST_BODY_SIZE", 4, raising=False)
+        monkeypatch.setattr(request_logging.settings, "LOG_RAW_API_REQUESTS", raw_logging_enabled)
+        pending = list(chunks)
+        receive_count = 0
+
+        async def receive() -> dict[str, object]:
+            nonlocal receive_count
+            receive_count += 1
+            item = pending.pop(0)
+            if isinstance(item, ClientDisconnect):
+                raise item
+            return {"type": "http.request", "body": item, "more_body": bool(pending)}
+
+        scope = {
+            "type": "http",
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "https",
+            "path": path,
+            "raw_path": path.encode(),
+            "query_string": b"",
+            "headers": headers,
+            "client": ("test", 1),
+            "server": ("api.test", 443),
+        }
+        request = Request(scope.copy(), receive)
+        downstream_bodies: list[bytes] = []
+
+        async def call_next(received_request: Request) -> StreamingResponse:
+            downstream_bodies.append(await received_request.body())
+            return StreamingResponse(iter([b'{"ok":true}']), media_type="application/json")
 
         response = await log_raw_request_middleware(request, call_next)
 
-        assert response.status_code == 499
-        call_next.assert_not_awaited()
-        log_mock.error.assert_not_called()
-        log_mock.exception.assert_not_called()
+        assert response.status_code == expected_status
+        assert downstream_bodies == ([] if expected_body is None else [expected_body])
+        assert receive_count == expected_receive_count
 
     @pytest.mark.asyncio
-    async def test_disconnect_when_logging_disabled_still_calls_downstream(
-        self, log_mock: MagicMock, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize(
+        ("path", "headers"),
+        [
+            ("/api/v1/triggers/etr_1/events", []),
+            ("/api/v1/ad-attribution/withdraw", []),
+            ("/api/v1/stripe_webhook", []),
+            ("/api/v1/email/inbound/ec_1", []),
+            ("/api/v1/email/sns-inbound", []),
+            ("/api/v1/internal/gmail/inbox", []),
+            ("/api/v1/internal/gmail/attachment", []),
+            ("/api/v1/internal/gmail/native/inbox", []),
+            ("/api/v1/internal/gmail/native/attachment", []),
+            ("/api/v1/internal/gmail/native/organize", []),
+            ("/api/v1/internal/gmail/send", []),
+            ("/api/v1/internal/gmail/organize", []),
+            ("/api/v1/internal/gmail/trigger-read", []),
+            ("/api/v1/clerk-webhook", []),
+            ("/api/v1/email/resend-webhook", []),
+            ("/api/v1/email/unsubscribe", []),
+            ("/v1/browser_sessions/pbs_test/action_logs", []),
+            ("/api/v1/eval/browser-sessions/pbs_test/artifacts", []),
+            ("/api/v1/skyplane/authority/session", []),
+            ("/v1/recipes/seo/backlinks", [(b"content-type", b"multipart/form-data; boundary=test")]),
+        ],
+        ids=[
+            "signed-trigger",
+            "ad-withdrawal",
+            "stripe",
+            "inbound-email",
+            "sns-inbound-email",
+            "gmail-inbox",
+            "gmail-attachment",
+            "gmail-native-inbox",
+            "gmail-native-attachment",
+            "gmail-native-organize",
+            "gmail-send",
+            "gmail-organize",
+            "gmail-trigger-read",
+            "clerk",
+            "resend",
+            "unsubscribe",
+            "action-logs",
+            "eval-ingest",
+            "skyplane",
+            "seo-multipart",
+        ],
+    )
+    async def test_route_owned_body_when_logging_disabled_still_calls_downstream(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        path: str,
+        headers: list[tuple[bytes, bytes]],
     ) -> None:
         monkeypatch.setattr(request_logging.settings, "LOG_RAW_API_REQUESTS", False)
-        request = MagicMock()
-        request.body = AsyncMock(side_effect=ClientDisconnect())
-        sentinel = MagicMock()
-        call_next = AsyncMock(return_value=sentinel)
+        receive_count = 0
+
+        async def receive() -> dict[str, object]:
+            nonlocal receive_count
+            receive_count += 1
+            raise AssertionError("middleware must not consume the route-owned stream")
+
+        request = Request(
+            {
+                "type": "http",
+                "http_version": "1.1",
+                "method": "POST",
+                "scheme": "https",
+                "path": path,
+                "raw_path": path.encode(),
+                "query_string": b"",
+                "headers": headers,
+                "client": ("test", 1),
+                "server": ("api.test", 443),
+            },
+            receive,
+        )
+        sentinel = Response(status_code=204)
+        downstream_requests: list[Request] = []
+
+        async def call_next(received_request: Request) -> Response:
+            downstream_requests.append(received_request)
+            return sentinel
 
         response = await log_raw_request_middleware(request, call_next)
 
         assert response is sentinel
-        request.body.assert_not_awaited()
+        assert downstream_requests == [request]
+        assert receive_count == 0
 
 
 class TestRawRequestLogLevel:
@@ -1396,8 +1905,11 @@ class TestRawRequestLogLevel:
 
 
 @pytest.mark.parametrize("status_code", [200, 403, 500])
-def test_copilot_recovery_capabilities_never_enter_request_logs(
-    log_mock: MagicMock, monkeypatch: pytest.MonkeyPatch, status_code: int
+@pytest.mark.parametrize(
+    "recovery_header", ["X-Ember-Credential-Recovery-Token", "X-Copilot-Credential-Recovery-Token"]
+)
+def test_ember_recovery_capabilities_never_enter_request_logs(
+    log_mock: MagicMock, monkeypatch: pytest.MonkeyPatch, status_code: int, recovery_header: str
 ) -> None:
     monkeypatch.setattr(request_logging.settings, "LOG_RAW_API_REQUESTS_SUCCESSFUL_READS", True)
     app = _make_app()
@@ -1414,14 +1926,14 @@ def test_copilot_recovery_capabilities_never_enter_request_logs(
 
     response = TestClient(app, raise_server_exceptions=False).get(
         "/v1/workflow/copilot/chat-history",
-        headers={"X-Copilot-Credential-Recovery-Token": recovery_proof, "X-Request-ID": "request"},
+        headers={recovery_header: recovery_proof, "X-Request-ID": "request"},
     )
     assert response.status_code == status_code
     logger = log_mock.info if status_code == 200 else log_mock.warning if status_code == 403 else log_mock.error
     logger.assert_called_once()
     fields = logger.call_args.kwargs
     assert fields["headers"]["x-request-id"] == "request"
-    assert "x-copilot-credential-recovery-token" not in fields["headers"]
+    assert recovery_header.lower() not in fields["headers"]
     assert recovery_proof not in str(log_mock.mock_calls)
     assert selection_token not in str(log_mock.mock_calls)
     if status_code == 200:

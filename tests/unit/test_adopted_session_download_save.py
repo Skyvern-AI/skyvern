@@ -841,23 +841,6 @@ async def test_retention_teardown_failure_does_not_replace_cancellation() -> Non
 
 
 @pytest.mark.asyncio
-async def test_retention_teardown_skipped_when_not_armed() -> None:
-    """When retention was never armed, no page-realm wrapper was installed, so teardown must not run."""
-    from skyvern.webeye.actions.handler import _close_eager_capture_then_teardown_retention
-
-    capture = MagicMock()
-    capture.aclose = AsyncMock()
-    page = MagicMock()
-
-    with patch("skyvern.webeye.actions.handler.teardown_blob_url_retention", AsyncMock()) as teardown:
-        await _close_eager_capture_then_teardown_retention(capture, page, retention_armed=False, workflow_run_id="wr")
-
-    capture.aclose.assert_awaited_once()
-    teardown.assert_not_awaited()
-    teardown.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 async def test_read_adopted_session_blob_bytes_prefers_owner_then_fans_out() -> None:
     """The extracted reader returns the first page that owns the blob, owner (download.page) first."""
     download = _download(url=BLOB_URL)
@@ -1128,7 +1111,7 @@ async def test_adopted_session_refetch_saves_query_backslash_via_real_authorizer
     _SKY15916_RECV.clear()
     server = ThreadingHTTPServer(("127.0.0.1", 0), _Sky15916Handler)
     port = server.server_address[1]
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
     monkeypatch.setattr(settings, "ALLOWED_HOSTS", [*settings.ALLOWED_HOSTS, "127.0.0.1"])
     try:
         url = f"http://127.0.0.1:{port}/ELABSTelFileDownload.aspx?TelFile={_SKY15916_WINQ}"

@@ -44,6 +44,10 @@ vi.mock("posthog-js/react", () => ({
   useFeatureFlagVariantKey: () => undefined,
   useFeatureFlagEnabled: () => false,
 }));
+vi.mock("@/hooks/usePostHogFeatureFlag", () => ({
+  usePostHogFeatureFlagVariantKey: () => undefined,
+  usePostHogFeatureFlagEnabled: () => false,
+}));
 
 const runsQueryCalls: Array<Record<string, unknown>> = [];
 
@@ -324,10 +328,19 @@ describe("RunHistory inputs during filtering", () => {
 
     const runRow = screen.getByText("wr_123").closest("tr");
     expect(runRow).not.toBeNull();
-    fireEvent.click(
-      within(runRow as HTMLElement).getByRole("button", {
+    expect(
+      within(runRow as HTMLElement).queryByRole("button", {
         name: "Show inputs",
       }),
+    ).toBeNull();
+    fireEvent.pointerDown(
+      within(runRow as HTMLElement).getByRole("button", {
+        name: "Actions for run wr_123",
+      }),
+      { button: 0, ctrlKey: false },
+    );
+    fireEvent.click(
+      await screen.findByRole("menuitem", { name: /Show inputs/ }),
     );
 
     expect(await screen.findByText("Run Inputs")).toBeTruthy();
@@ -359,7 +372,6 @@ describe("RunHistory inputs during filtering", () => {
       TaskRunType.OpenaiCua,
       TaskRunType.AnthropicCua,
       TaskRunType.UiTars,
-      TaskRunType.YutoriNavigator,
     ]);
 
     fireEvent.click(screen.getByTestId("run-type-filter"));

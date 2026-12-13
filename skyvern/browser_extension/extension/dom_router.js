@@ -1,5 +1,7 @@
 import {
   ERROR_CODES,
+  PAGE_CHANGED_BEFORE_START_MESSAGE,
+  PAGE_CHANGED_WHILE_RUNNING_MESSAGE,
   ProtocolError,
   requireArgs,
   requireTabId,
@@ -15,7 +17,12 @@ function assertWebTab(tab) {
   }
 }
 
-export async function evaluateDom() {
+export async function evaluateDom(tabScope, args) {
+  if (args?.tabId !== undefined) {
+    await tabScope?.debuggerRouter?.assertCanSend(requireTabId(args.tabId), {
+      fenceOnly: true,
+    });
+  }
   throw new ProtocolError(
     ERROR_CODES.OP_NOT_ALLOWED,
     "Direct JavaScript evaluation is unavailable in extension mode. Use skyvern_observe, skyvern_get_html, skyvern_find, or skyvern_get_value to inspect the page. Use skyvern_click or skyvern_type to interact.",
@@ -24,7 +31,7 @@ export async function evaluateDom() {
 
 const FORM_FILL_ERRORS = Object.freeze({
   document_changed:
-    "The selected document changed or the fill expired. Inspect the page before retrying.",
+    "The page's address or document changed, or the fill expired. Inspect the page before retrying.",
   authorization_lost:
     "The fixed fill is no longer authorized for this tab. Inspect its sharing state.",
   password_field:
@@ -46,7 +53,8 @@ const FORM_FILL_ERRORS = Object.freeze({
 const pendingFormFills = new Map();
 
 export async function authorizeDomFill(tabScope, message, sender) {
-  const denied = { authorized: false };
+  const denied = { authorized: false, reason: "authorization_lost" };
+  const documentChanged = { authorized: false, reason: "document_changed" };
   if (
     message === null ||
     typeof message !== "object" ||
@@ -66,32 +74,52 @@ export async function authorizeDomFill(tabScope, message, sender) {
     pending.authorized ||
     (message.phase === "commit") !== (pending.inspected === true) ||
     sender?.id !== chrome.runtime.id ||
-    sender.tab?.id !== pending.tabId ||
+    sender.tab?.id !== pending.tabId
+  )
+    return denied;
+  if (
     sender.frameId !== 0 ||
     typeof sender.documentId !== "string" ||
     sender.url !== pending.url ||
     message.documentToken !== pending.documentToken
   )
-    return denied;
+    return documentChanged;
   try {
     pending.lease.assertCurrent();
     const tab = await tabScope.assertControllableLocked(
       pending.tabId,
       pending.lease,
     );
+    await tabScope.debuggerRouter?.assertCanSend(pending.tabId, {
+      fenceOnly: true,
+    });
     pending.lease.assertCurrent();
     if (
       pendingFormFills.get(message.requestId) !== pending ||
       pending.authorized ||
-      (message.phase === "commit") !== (pending.inspected === true) ||
+      (message.phase === "commit") !== (pending.inspected === true)
+    )
+      return denied;
+    if (
       Date.now() >= pending.expiresAt ||
       (tab.pendingUrl || tab.url) !== pending.url
     )
-      return denied;
+      return documentChanged;
     if (message.phase === "inspect") pending.inspected = true;
     else pending.authorized = true;
     return { authorized: true };
-  } catch {
+  } catch (error) {
+    if (
+      error instanceof ProtocolError &&
+      (error.code === ERROR_CODES.RESTRICTED_URL ||
+        (error.code === ERROR_CODES.COMMAND_TIMEOUT &&
+          [
+            PAGE_CHANGED_BEFORE_START_MESSAGE,
+            PAGE_CHANGED_WHILE_RUNNING_MESSAGE,
+            FORM_FILL_ERRORS.document_changed,
+          ].includes(error.message)))
+    )
+      return documentChanged;
     return denied;
   }
 }
@@ -130,6 +158,7 @@ export async function fillDomInput(tabScope, args) {
     );
   }
   const tabId = requireTabId(values.tabId);
+  await tabScope.debuggerRouter?.assertCanSend(tabId, { fenceOnly: true });
   const requestId = crypto.randomUUID();
   const pending = { tabId, ready: false, authorized: false };
   let deadlineTimer;
@@ -144,6 +173,9 @@ export async function fillDomInput(tabScope, args) {
           );
         }
         const tab = await tabScope.assertControllableLocked(tabId, lease);
+        await tabScope.debuggerRouter?.assertCanSend(tabId, {
+          fenceOnly: true,
+        });
         assertWebTab(tab);
         const url = tab.pendingUrl || tab.url;
         try {
@@ -153,6 +185,9 @@ export async function fillDomInput(tabScope, args) {
             { frameId: 0 },
           );
           lease.assertCurrent();
+          await tabScope.debuggerRouter?.assertCanSend(tabId, {
+            fenceOnly: true,
+          });
           const currentTab = await tabScope.assertControllableLocked(
             tabId,
             lease,
@@ -196,6 +231,9 @@ export async function fillDomInput(tabScope, args) {
           );
           lease.assertCurrent();
           assertWebTab(await tabScope.assertControllableLocked(tabId, lease));
+          await tabScope.debuggerRouter?.assertCanSend(tabId, {
+            fenceOnly: true,
+          });
           if (
             response?.ok !== true ||
             response.textLength !== values.text.length

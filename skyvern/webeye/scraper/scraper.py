@@ -1,7 +1,11 @@
 import asyncio
 import copy
+import inspect
 import json
+import secrets
 from collections import defaultdict
+from collections.abc import Iterator
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
@@ -23,6 +27,7 @@ from skyvern.exceptions import (
     UnknownElementTreeFormat,
 )
 from skyvern.experimentation.wait_utils import empty_page_retry_wait
+from skyvern.forge import app
 from skyvern.forge.sdk.api.crypto import calculate_sha256
 from skyvern.forge.sdk.browser_action_preflight import advance_observation_epoch
 from skyvern.forge.sdk.core import skyvern_context
@@ -36,7 +41,9 @@ from skyvern.forge.sdk.trace import apply_context_attrs, traced, traced_span
 from skyvern.utils.image_resizer import Resolution
 from skyvern.utils.token_counter import approx_count_tokens
 from skyvern.utils.url_validators import strip_query_params
+from skyvern.webeye.action_deadline import bounded_lookup_call
 from skyvern.webeye.browser_state import BLANK_PAGE_URLS, BrowserState
+from skyvern.webeye.document_navigation import DocumentNavigation
 from skyvern.webeye.scraper.scraped_page import (
     CleanupElementTreeFunc,
     ElementTreeBuilder,
@@ -57,6 +64,35 @@ if TYPE_CHECKING:
     from skyvern.webeye.browser_engine import BrowserEngineSelection
 
 LOG = structlog.get_logger()
+MAX_LOGGED_FRAME_COLLISION_PAIRS = 10
+
+# Reads every stamped element's live tag name, role and match count in one pass, open shadow roots
+# included, so a caller can resolve a whole subtree without a round trip per element.
+LIVE_ELEMENT_PROBE_JS = """(attrName) => {
+    // Element ids come from page attributes and can collide with Object.prototype keys.
+    const probes = Object.create(null);
+    const pending = [document.documentElement];
+    while (pending.length) {
+        const node = pending.pop();
+        if (!node) continue;
+        const elementId = node.getAttribute ? node.getAttribute(attrName) : null;
+        if (elementId) {
+            const probe = probes[elementId];
+            if (probe === undefined) {
+                probes[elementId] = {
+                    count: 1,
+                    tagName: node.tagName ? node.tagName.toLowerCase() : "",
+                    role: node.getAttribute("role"),
+                };
+            } else {
+                probe.count += 1;
+            }
+        }
+        for (const child of node.children || []) pending.push(child);
+        if (node.shadowRoot) pending.push(node.shadowRoot);
+    }
+    return probes;
+}"""
 
 
 async def build_scraping_failed_reason(
@@ -189,7 +225,11 @@ JS_FUNCTION_DEFS = load_js_script()
 
 def clean_element_before_hashing(element: dict) -> dict:
     def clean_nested(element: dict) -> dict:
-        element_cleaned = {key: value for key, value in element.items() if key not in {"id", "rect", "frame_index"}}
+        element_cleaned = {
+            key: value
+            for key, value in element.items()
+            if key not in {"id", "rect", "frame_index", "isContentEditable"}
+        }
         if "attributes" in element:
             attributes_cleaned = {key: value for key, value in element["attributes"].items() if key != SKYVERN_ID_ATTR}
             element_cleaned["attributes"] = attributes_cleaned
@@ -240,6 +280,128 @@ def _deepcopy_element_tree(element_tree: list[dict]) -> list[dict]:
     return copy_value(element_tree)
 
 
+# These input types carry page-authored label or constant text in `value`, not user input.
+_INPUT_TYPES_WITH_PAGE_VALUE = frozenset({"button", "submit", "reset", "checkbox", "radio", "image"})
+_TEXT_ENTRY_INPUT_TYPES = frozenset({"text", "email", "search", "tel", "url", "password", "number"})
+# A host wrapping one of these keeps a page constant (a radio or checkbox choice, a hidden id), not a typed value.
+_INPUT_TYPES_WITHOUT_USER_VALUE = _INPUT_TYPES_WITH_PAGE_VALUE | {"hidden"}
+_USER_VALUE_HOST_TYPES = _TEXT_ENTRY_INPUT_TYPES | {
+    "date",
+    "datetime-local",
+    "time",
+    "month",
+    "week",
+    "range",
+    "file",
+    "color",
+}
+# Roles whose value the user sets; widgets with these roles mirror it in the aria value attributes.
+_VALUE_ENTRY_ROLES = frozenset({"textbox", "combobox", "searchbox", "spinbutton", "slider"})
+# Of those, the roles whose text is the typed value; a combobox or slider shows an option label or a thumb instead.
+_TEXT_ENTRY_ROLES = frozenset({"textbox", "searchbox", "spinbutton"})
+# Attributes that mirror a control's current value (the OTP serializer in domUtils treats the same set).
+_VALUE_MIRROR_ATTRIBUTES = ("aria-valuenow", "aria-valuetext", "data-value", "defaultvalue")
+
+
+def _has_text_entry_field(element: dict) -> bool:
+    """Whether the element's own subtree, up to the next custom element, holds a text input or textarea."""
+    seen: set[int] = set()
+    pending: list[Any] = list(element.get("children") or [])
+    while pending:
+        child = pending.pop()
+        if not isinstance(child, dict) or id(child) in seen:
+            continue
+        seen.add(id(child))
+        tag = str(child.get("tagName", "")).lower()
+        attributes = child.get("attributes")
+        input_type = str(attributes.get("type") or "text").lower() if isinstance(attributes, dict) else "text"
+        if tag == "textarea" or (tag == "input" and input_type not in _INPUT_TYPES_WITHOUT_USER_VALUE):
+            return True
+        children = child.get("children")
+        if "-" not in tag and isinstance(children, list):
+            pending.extend(children)
+    return False
+
+
+def _holds_input_value(element: dict, attributes: dict, editable: bool) -> bool:
+    tag = str(element.get("tagName", "")).lower()
+    if tag == "textarea":
+        return True
+    if tag == "input":
+        return str(attributes.get("type") or "text").lower() not in _INPUT_TYPES_WITH_PAGE_VALUE
+    if editable or str(attributes.get("role", "")).lower() in _VALUE_ENTRY_ROLES:
+        return True
+    # A custom element text field can reflect its typed value into `value`; the scraper nests its open shadow root's
+    # field under it. Other `value`s on custom tags are constants.
+    return "-" in tag and (
+        str(attributes.get("type", "")).lower() in _USER_VALUE_HOST_TYPES or _has_text_entry_field(element)
+    )
+
+
+def _input_value_marker(value: Any) -> Any:
+    # An empty value stays empty, and password or OTP values are already masked as "*" * len by domUtils.
+    if isinstance(value, str) and value and value.strip("*"):
+        return f"[REDACTED_INPUT len={len(value)}]"
+    return value
+
+
+def _walk_with_editability(element_tree: list[dict]) -> Iterator[tuple[dict, bool]]:
+    """Yield each element once with whether the browser lets the user edit its text."""
+    seen: set[int] = set()
+    pending: list[tuple[Any, bool]] = [(element, False) for element in reversed(element_tree)]
+    while pending:
+        element, parent_editable = pending.pop()
+        if not isinstance(element, dict) or id(element) in seen:
+            continue
+        seen.add(id(element))
+        attributes = element.get("attributes")
+        own = attributes.get("contenteditable") if isinstance(attributes, dict) else None
+        if element.get("isContentEditable") is True:
+            editable = True
+        elif own is not None:
+            editable = str(own).lower() != "false"
+        else:
+            editable = parent_editable
+        yield element, editable
+        children = element.get("children")
+        if isinstance(children, list):
+            pending.extend((child, editable) for child in reversed(children))
+
+
+def _redact_input_values(element_tree: list[dict]) -> list[dict]:
+    redacted = _deepcopy_element_tree(element_tree)
+    for element, editable in _walk_with_editability(redacted):
+        tag = str(element.get("tagName", "")).lower()
+        attributes = element.get("attributes")
+        if isinstance(attributes, dict):
+            if _holds_input_value(element, attributes, editable):
+                value = attributes.get("value")
+                for key in ("value", *_VALUE_MIRROR_ATTRIBUTES):
+                    if key in attributes:
+                        attributes[key] = _input_value_marker(attributes[key])
+                # The browser's validation message can quote a typed value; the `invalid` flag stays.
+                if isinstance(value, str) and value:
+                    attributes.pop("validationMessage", None)
+            # A custom element can forward an inner field's validation message without exposing its value.
+            if "-" in tag:
+                attributes.pop("validationMessage", None)
+            # An editor turns typed URLs into links.
+            if editable and tag == "a" and "href" in attributes:
+                attributes["href"] = _input_value_marker(attributes["href"])
+        # A textarea's body text is its default value, which UI frameworks keep in sync with the typed value.
+        role = str(attributes.get("role", "")).lower() if isinstance(attributes, dict) else ""
+        if (tag == "textarea" or editable or role in _TEXT_ENTRY_ROLES) and "text" in element:
+            element["text"] = _input_value_marker(element["text"])
+    return redacted
+
+
+def redact_input_values_in_element_trees(element_tree: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Return a redacted deep copy of the tree and its trimmed form, with typed values replaced by a length marker."""
+    redacted = _redact_input_values(element_tree)
+    # Trimming the redacted tree, as the scraper trims the live one, leaves no trimmed element unmasked.
+    return redacted, trim_element_tree(_deepcopy_element_tree(redacted))
+
+
 def hash_element(element: dict) -> str:
     hash_ready_element = clean_element_before_hashing(element)
     # Sort the keys to ensure consistent ordering
@@ -279,9 +441,18 @@ def build_element_dict(
     id_to_frame_dict: dict[str, str] = {}
     id_to_element_hash: dict[str, str] = {}
     hash_to_element_ids: dict[str, list[str]] = {}
+    cross_frame_collision_ids: set[str] = set()
+    colliding_frame_pairs: set[tuple[str, str]] = set()
 
     for element in elements:
         element_id: str = element.get("id", "")
+        previous_frame = id_to_frame_dict.get(element_id)
+        if previous_frame is not None and previous_frame != element["frame"]:
+            cross_frame_collision_ids.add(element_id)
+            colliding_frame_pairs.add((previous_frame, element["frame"]))
+            # Frames arrive breadth-first, parents before children, so the first owner is the likelier target, and a
+            # frame's copy of its own iframe cannot re-point that iframe into its subtree and loop the frame chain.
+            continue
         # get_interactable_element_tree marks each interactable element with a SKYVERN_ID_ATTR attribute
         id_to_css_dict[element_id] = f"[{SKYVERN_ID_ATTR}='{element_id}']"
         id_to_element_dict[element_id] = element
@@ -289,6 +460,17 @@ def build_element_dict(
         element_hash = hash_element(element)
         id_to_element_hash[element_id] = element_hash
         hash_to_element_ids[element_hash] = hash_to_element_ids.get(element_hash, []) + [element_id]
+
+    if cross_frame_collision_ids:
+        iframe_collision_count = len(cross_frame_collision_ids & {element["frame"] for element in elements})
+        # A shared iframe id is the collision that can misroute an element's frame chain.
+        log = LOG.warning if iframe_collision_count else LOG.info
+        log(
+            "Element ids collide across frames; the earlier frame's element is kept",
+            collision_count=len(cross_frame_collision_ids),
+            iframe_collision_count=iframe_collision_count,
+            frame_pairs=sorted(colliding_frame_pairs)[:MAX_LOGGED_FRAME_COLLISION_PAIRS],
+        )
 
     return id_to_css_dict, id_to_element_dict, id_to_frame_dict, id_to_element_hash, hash_to_element_ids
 
@@ -311,6 +493,7 @@ async def scrape_website(
     wait_seconds: float = 0,
     must_included_tags: list[str] | None = None,
     allow_transient_ui_suppression: bool = False,
+    navigation_deadline: float | None = None,
 ) -> ScrapedPage:
     """
     ************************************************************************************************
@@ -348,6 +531,7 @@ async def scrape_website(
             wait_seconds=wait_seconds,
             must_included_tags=must_included_tags,
             allow_transient_ui_suppression=allow_transient_ui_suppression,
+            navigation_deadline=navigation_deadline,
         )
 
     try:
@@ -421,6 +605,7 @@ async def scrape_website(
             scroll=scroll,
             must_included_tags=must_included_tags,
             allow_transient_ui_suppression=allow_transient_ui_suppression,
+            navigation_deadline=navigation_deadline,
         )
 
 
@@ -476,6 +661,88 @@ def _should_use_page_ready_wait() -> bool:
     """Check if the enhanced page-ready wait is enabled via context (set by agent before scraping)."""
     context = skyvern_context.current()
     return bool(context and context.enable_page_ready_wait)
+
+
+# A same-document update keeps the loader id, so only this shows the element tree and the html came from one DOM. It is
+# armed when a tree read starts; the scraper's own id and OTP stamps are not page changes. A page holds one witness, and
+# each acquisition's token names it: a later arm replaces it, and a read with another token is unknown and leaves it be.
+_ARM_DOM_CHANGE_WITNESS = """(token) => {
+    const ignored = (record) =>
+        record.type === "attributes" &&
+        (record.attributeName === "unique_id" || record.attributeName === "data-skyvern-otp-box");
+    window.__scrapeDomWitness?.observer.disconnect();
+    const witness = { token, changed: false, ignored };
+    witness.observer = new MutationObserver((records) => {
+        if (!records.every(ignored)) witness.changed = true;
+    });
+    witness.observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+    window.__scrapeDomWitness = witness;
+}"""
+_READ_DOM_CHANGE_WITNESS = """(token) => {
+    const witness = window.__scrapeDomWitness;
+    if (!witness || witness.token !== token) return null;
+    const pending = witness.observer.takeRecords();
+    witness.observer.disconnect();
+    delete window.__scrapeDomWitness;
+    return !witness.changed && pending.every(witness.ignored);
+}"""
+
+
+def captures_origin(url: str) -> bool:
+    """Whether the agent function opts this page into origin capture. Anything but True, including an error, is no."""
+    try:
+        decision = app.AGENT_FUNCTION.should_capture_scrape_origin(url)
+    except Exception:
+        return False
+    if inspect.iscoroutine(decision):
+        decision.close()
+    return decision is True
+
+
+async def _arm_dom_change_witness(page: Page, engine_selection: "BrowserEngineSelection | None") -> str:
+    token = secrets.token_hex(8)
+    try:
+        await SkyvernFrame.evaluate(
+            frame=page, expression=_ARM_DOM_CHANGE_WITNESS, arg=token, engine_selection=engine_selection
+        )
+    except Exception:
+        LOG.debug("Could not arm the scrape DOM change witness", exc_info=True)
+    return token
+
+
+async def _dom_unchanged_since_armed(page: Page, token: str, engine_selection: "BrowserEngineSelection | None") -> bool:
+    """False when the DOM changed, the witness is gone or another acquisition's, or it cannot be read."""
+    try:
+        result = await SkyvernFrame.evaluate(
+            frame=page, expression=_READ_DOM_CHANGE_WITNESS, arg=token, engine_selection=engine_selection
+        )
+    except Exception:
+        return False
+    return result is True
+
+
+async def _prepare_scrape_frame(
+    browser_state: BrowserState, page: Page, navigation_deadline: float | None, support_empty_page: bool
+) -> tuple[SkyvernFrame, str]:
+    """Get the working page ready for scraping and return its frame with the URL of the document being scraped.
+
+    Settles any in-flight navigation, rejects a dead blank page, injects the helpers, then waits for readiness.
+    Injection evaluates in the page, and evaluate calls are deferred while a cross-document navigation is pending,
+    so the navigation wait must come first. Only callers that pass a deadline (the step's scrape ladder) wait for it.
+    """
+    if navigation_deadline is not None:
+        await browser_state.wait_for_main_frame_navigation(page, navigation_deadline)
+    url = page.url
+    if url in BLANK_PAGE_URLS and not support_empty_page:
+        # A blank working page (about:blank or the ":" download-popup shape) is only scrapeable when
+        # a meaningful child frame renders real content (e.g. an Edge PDF interstitial); otherwise it
+        # is a dead blank and must fail classification so the caller can recover or fail closed.
+        if not page_has_meaningful_child_frame(page):
+            raise ScrapingFailedBlankPage()
+        LOG.info("blank page has meaningful child frames, proceeding with scraping")
+    skyvern_frame = await SkyvernFrame.create_instance(page, engine_selection=browser_state.engine_selection)
+    await _wait_for_scrape_ready(skyvern_frame)
+    return skyvern_frame, url
 
 
 async def _wait_for_scrape_ready(skyvern_frame: SkyvernFrame) -> None:
@@ -566,6 +833,7 @@ async def scrape_web_unsafe(
     wait_seconds: float = 0,
     must_included_tags: list[str] | None = None,
     allow_transient_ui_suppression: bool = False,
+    navigation_deadline: float | None = None,
 ) -> ScrapedPage:
     """
     Asynchronous function that performs web scraping without any built-in error handling. This function is intended
@@ -586,17 +854,7 @@ async def scrape_web_unsafe(
     # We check if the scroll_y_px_old is the same as scroll_y_px to determine if we have reached the end of the page.
     # This also solves the issue where we can't scroll due to a popup.(e.g. geico first popup on the homepage after
     # clicking start my quote)
-    url = page.url
-    if url in BLANK_PAGE_URLS and not support_empty_page:
-        # A blank working page (about:blank or the ":" download-popup shape) is only scrapeable when
-        # a meaningful child frame renders real content (e.g. an Edge PDF interstitial); otherwise it
-        # is a dead blank and must fail classification so the caller can recover or fail closed.
-        if not page_has_meaningful_child_frame(page):
-            raise ScrapingFailedBlankPage()
-        LOG.info("blank page has meaningful child frames, proceeding with scraping")
-
-    skyvern_frame = await SkyvernFrame.create_instance(page, engine_selection=browser_state.engine_selection)
-    await _wait_for_scrape_ready(skyvern_frame)
+    skyvern_frame, url = await _prepare_scrape_frame(browser_state, page, navigation_deadline, support_empty_page)
 
     if wait_seconds > 0:
         LOG.info(f"Waiting for {wait_seconds} seconds before scraping the website.", wait_seconds=wait_seconds)
@@ -604,7 +862,19 @@ async def scrape_web_unsafe(
 
     document_loader_id_before = await get_main_document_loader_id(page)
 
+    # Each tree read decides from the page it reads whether the scrape captures an origin; only the final read counts.
+    witness_token = ""
+    witness_url: str | None = None
+    witness_navigation: DocumentNavigation | None = None
+
     async def read_tree() -> tuple[list[dict], list[dict], dict[str, dict], FlutterSemanticsState]:
+        nonlocal witness_token, witness_url, witness_navigation
+        witness_token, witness_url, witness_navigation = "", None, None
+        read_url = page.url
+        if captures_origin(read_url):
+            witness_navigation = browser_state.committed_document_navigation(page)
+            witness_token = await _arm_dom_change_witness(page, browser_state.engine_selection)
+            witness_url = read_url
         flutter_state = FlutterSemanticsState()
         elements, element_tree, destinations = await get_interactable_element_tree(
             page,
@@ -644,6 +914,29 @@ async def scrape_web_unsafe(
 
     element_tree = await cleanup_element_tree(page, url, _deepcopy_element_tree(element_tree))
     element_tree_trimmed = trim_element_tree(_deepcopy_element_tree(element_tree))
+
+    # The scrape's origin html, read with the final tree before screenshots: their scrolling and Skyvern's own
+    # rendering around them (caret hiding, the cursor overlay) are not part of the DOM state the tree describes. The
+    # public html is still read after the screenshots, where late content has had time to land.
+    source_html: str | None = None
+    source_read_at: datetime | None = None
+    source_read_url: str | None = None
+    source_navigation: DocumentNavigation | None = None
+    dom_unchanged = False
+    if witness_token and witness_url == url:
+        try:
+            source_frame = await SkyvernFrame.create_instance(
+                frame=page, engine_selection=browser_state.engine_selection
+            )
+            source_html = await source_frame.get_content()
+            source_read_at = datetime.now(UTC)
+            source_read_url = page.url
+            dom_unchanged = await _dom_unchanged_since_armed(page, witness_token, browser_state.engine_selection)
+            # Known only when the same commit stood from before the tree was read until after its html was.
+            navigation_now = browser_state.committed_document_navigation(page)
+            source_navigation = witness_navigation if navigation_now == witness_navigation else None
+        except Exception:
+            LOG.debug("Could not read the scrape's origin html", exc_info=True)
 
     screenshots = []
     if take_screenshots:
@@ -771,7 +1064,7 @@ async def scrape_web_unsafe(
             if document_loader_id_before is not None and document_loader_id_before == document_loader_id_after
             else None
         )
-        return ScrapedPage(
+        scraped_page = ScrapedPage(
             elements=elements,
             id_to_css_dict=id_to_css_dict,
             id_to_element_dict=id_to_element_dict,
@@ -790,6 +1083,17 @@ async def scrape_web_unsafe(
             _scrape_exclude=scrape_exclude,
             _document_loader_id=document_loader_id,
         )
+        # Only a capture that stayed on one unchanged document at one URL, from before its tree was read until after
+        # its html was, has an origin: a navigation or DOM update in between pairs one state's tree with another's html.
+        if (
+            source_html is not None
+            and source_read_at is not None
+            and document_loader_id is not None
+            and source_read_url == url
+            and dom_unchanged
+        ):
+            scraped_page.bind_origin(page, source_read_at, source_html, source_navigation)
+        return scraped_page
     except Exception:
         raise
 
@@ -1005,6 +1309,7 @@ class IncrementalScrapePage(ElementTreeBuilder):
         # native analysis timeout; None (default) preserves the stock Playwright timeout identity.
         self.engine_selection = engine_selection
         self.last_used_element_tree_html: str | None = None
+        self._live_element_probes: dict[str, dict] | None = None
 
     def set_element_tree_trimmed(self, element_tree_trimmed: list[dict]) -> None:
         self.element_tree_trimmed = element_tree_trimmed
@@ -1040,6 +1345,7 @@ class IncrementalScrapePage(ElementTreeBuilder):
         self.id_to_css_dict, self.id_to_element_dict, _, _, _ = build_element_dict(incremental_elements)
 
         self.elements = incremental_elements
+        self._live_element_probes = None
 
         incremental_tree = await cleanup_element_tree(frame, frame.url, _deepcopy_element_tree(incremental_tree))
         trimmed_element_tree = trim_element_tree(_deepcopy_element_tree(incremental_tree))
@@ -1094,6 +1400,49 @@ class IncrementalScrapePage(ElementTreeBuilder):
         }"""
         return await SkyvernFrame.evaluate(frame=self.skyvern_frame.get_frame(), expression=js_script)
 
+    async def _get_live_element_probes(self) -> dict[str, dict]:
+        """Live tag name, role and match count of every stamped element in the frame, keyed by element id.
+
+        Read in one pass instead of a locator resolve plus an attribute read per element: an opened
+        dropdown menu can hold hundreds of elements, and each round trip to a remote browser costs
+        a fraction of a second. Cached until the next incremental scrape replaces the element tree.
+        """
+        cached = self._live_element_probes
+        if cached is not None:
+            return cached
+
+        probes: dict[str, dict] = await SkyvernFrame.evaluate(
+            frame=self.skyvern_frame.get_frame(), expression=LIVE_ELEMENT_PROBE_JS, arg=SKYVERN_ID_ATTR
+        )
+        self._live_element_probes = probes
+        return probes
+
+    async def find_option_list_element_id(self, root_element: dict) -> str | None:
+        """Id of the first <ul> or role="listbox" element in the subtree, the root element included."""
+        try:
+            probes = await self._get_live_element_probes()
+        except Exception:
+            # Same outcome the per-element reads had when the page wouldn't answer: no match.
+            LOG.debug("Failed to read the live element tree, no option list element found", exc_info=True)
+            return None
+
+        queue = [root_element]
+        index = 0
+        while index < len(queue):
+            element = queue[index]
+            index += 1
+            element_id: str = element.get("id", "")
+            probe = probes.get(element_id)
+            # An id matching no element, or more than one, is not addressable by its selector.
+            if probe is not None and probe.get("count") == 1:
+                if element.get("tagName") == "ul":
+                    return element_id
+                # The role may change after the scrape, so use the live probe as authoritative.
+                if probe.get("role") == "listbox":
+                    return element_id
+            queue.extend(element.get("children", []))
+        return None
+
     async def __validate_element_by_value(self, value: str, element: dict) -> tuple[Locator | None, bool]:
         """
         Locator: the locator of the matched element. None if no valid element to interact;
@@ -1118,7 +1467,7 @@ class IncrementalScrapePage(ElementTreeBuilder):
             if is_match:
                 if child_locator:
                     return child_locator, True
-                if interactable and parent_locator and await parent_locator.count() > 0:
+                if interactable and parent_locator and await bounded_lookup_call(parent_locator.count) > 0:
                     return parent_locator, True
                 return None, True
 
@@ -1129,7 +1478,7 @@ class IncrementalScrapePage(ElementTreeBuilder):
         if text != value:
             return None, False
 
-        if await parent_locator.count() == 0:
+        if await bounded_lookup_call(parent_locator.count) == 0:
             return None, False
 
         if not interactable:
@@ -1227,6 +1576,9 @@ def trim_element(element: dict) -> dict:
 
         if "frame_index" in queue_ele:
             del queue_ele["frame_index"]
+
+        if "isContentEditable" in queue_ele:
+            del queue_ele["isContentEditable"]
 
         if "id" in queue_ele and not _should_keep_unique_id(queue_ele):
             del queue_ele["id"]

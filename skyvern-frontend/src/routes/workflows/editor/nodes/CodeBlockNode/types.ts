@@ -15,6 +15,7 @@ export type CodeBlockNodeData = NodeBaseData & {
   userOwnedGoal: boolean | null;
   goalNeedsRegeneration: boolean | null;
   codeEditedByHand: boolean | null;
+  totpVerificationUrl: string | null;
   // Editor-only: the Goal as it was before the pending change, so Undo can restore it. Never saved.
   goalBeforeEdit?: GoalBeforeEdit | null;
 };
@@ -52,5 +53,6 @@ export const codeBlockNodeDefaultData: CodeBlockNodeData = {
   userOwnedGoal: null,
   goalNeedsRegeneration: null,
   codeEditedByHand: null,
+  totpVerificationUrl: null,
   model: null,
 } as const;

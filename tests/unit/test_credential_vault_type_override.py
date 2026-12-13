@@ -1,18 +1,20 @@
 """Tests for per-credential vault_type override in CreateCredentialRequest and vault service routing."""
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi import BackgroundTasks, HTTPException
+from sqlalchemy.ext.asyncio import AsyncEngine
 
-from skyvern.config import Settings
+from skyvern.config import Settings, settings
+from skyvern.forge import app
+from skyvern.forge.forge_app import ForgeApp, create_forge_app
+from skyvern.forge.sdk.db.agent_db import AgentDB
 from skyvern.forge.sdk.routes import credentials as credentials_routes
-from skyvern.forge.sdk.routes.credentials import (
-    _delete_temporary_test_login_credential,
-    _get_credential_vault_service,
-)
+from skyvern.forge.sdk.routes.credentials import _delete_temporary_test_login_credential
 from skyvern.forge.sdk.schemas.credentials import (
     CreateCredentialRequest,
     CredentialResponse,
@@ -22,20 +24,40 @@ from skyvern.forge.sdk.schemas.credentials import (
     PasswordCredentialResponse,
     SecretCredential,
     SecretCredentialResponse,
+    TotpType,
 )
+from skyvern.forge.sdk.services.bitwarden import BitwardenService
 from skyvern.forge.sdk.services.credential import custom_credential_vault_service as custom_vault_module
+from skyvern.forge.sdk.services.credential.bitwarden_credential_service import BitwardenCredentialVaultService
+from skyvern.forge.sdk.services.credential.credential_creation_service import (
+    get_credential_vault_service as _get_credential_vault_service,
+)
 from skyvern.forge.sdk.services.credential.credential_vault_service import CredentialVaultService
 from skyvern.forge.sdk.services.credential.custom_credential_vault_service import (
     CONFIGURATION_INVALID_MESSAGE,
     CustomCredentialVaultService,
 )
+from skyvern.forge.sdk.services.credential.skyvern_credential_vault_service import SkyvernCredentialVaultService
+from skyvern.forge.sdk.settings_manager import SettingsManager
 
 
 class TestLocalCredentialVaultSettings:
     """Verify the local filesystem vault is enabled only in local envs by default."""
 
-    def test_oss_credential_vault_type_defaults_to_skyvern(self) -> None:
+    @pytest.mark.parametrize("mode", ("default", "empty-env-optional", "empty-env-strict"))
+    def test_oss_credential_vault_type_defaults_to_skyvern(self, monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
         assert Settings.model_fields["CREDENTIAL_VAULT_TYPE"].default == CredentialVaultType.SKYVERN
+        assert Settings.model_fields["REQUIRE_INJECTED_PLATFORM_SECRETS"].default is False
+        if mode != "default":
+            monkeypatch.setenv("PLATFORM_WORKFLOW_SECRETS_DIR", "")
+        configured = Settings(_env_file=None, REQUIRE_INJECTED_PLATFORM_SECRETS=mode == "empty-env-strict")
+        assert configured.PLATFORM_WORKFLOW_SECRETS_DIR is None
+        strict = Settings(
+            _env_file=None, AWS_CREDENTIAL_VAULT_REGION="us-east-1", REQUIRE_INJECTED_PLATFORM_SECRETS=True
+        )
+        monkeypatch.setattr(SettingsManager, "get_settings", lambda: strict)
+        with pytest.raises(ValueError, match="AWS credential vault requires runtime Secrets Manager access"):
+            create_forge_app()
 
     def test_local_credential_vault_defaults_enabled_for_local_env(self) -> None:
         settings = Settings(_env_file=None, ENV="local", ENABLE_LOCAL_CREDENTIAL_VAULT=None)
@@ -178,8 +200,11 @@ class TestGetCredentialVaultServiceRouting:
         mock_bw = MagicMock(spec=CredentialVaultService)
         mock_settings = MagicMock(CREDENTIAL_VAULT_TYPE=CredentialVaultType.BITWARDEN)
         with (
-            patch("skyvern.forge.sdk.routes.credentials.app") as mock_app,
-            patch("skyvern.forge.sdk.routes.credentials.SettingsManager.get_settings", return_value=mock_settings),
+            patch("skyvern.forge.sdk.services.credential.credential_creation_service.app") as mock_app,
+            patch(
+                "skyvern.forge.sdk.services.credential.credential_creation_service.SettingsManager.get_settings",
+                return_value=mock_settings,
+            ),
         ):
             mock_app.BITWARDEN_CREDENTIAL_VAULT_SERVICE = mock_bw
             result = await _get_credential_vault_service()
@@ -191,8 +216,11 @@ class TestGetCredentialVaultServiceRouting:
         mock_settings = MagicMock(CREDENTIAL_VAULT_TYPE=CredentialVaultType.SKYVERN)
         mock_settings.is_local_credential_vault_enabled.return_value = True
         with (
-            patch("skyvern.forge.sdk.routes.credentials.app") as mock_app,
-            patch("skyvern.forge.sdk.routes.credentials.SettingsManager.get_settings", return_value=mock_settings),
+            patch("skyvern.forge.sdk.services.credential.credential_creation_service.app") as mock_app,
+            patch(
+                "skyvern.forge.sdk.services.credential.credential_creation_service.SettingsManager.get_settings",
+                return_value=mock_settings,
+            ),
         ):
             mock_app.SKYVERN_CREDENTIAL_VAULT_SERVICE = mock_skyvern
             result = await _get_credential_vault_service()
@@ -203,8 +231,11 @@ class TestGetCredentialVaultServiceRouting:
         mock_settings = MagicMock(CREDENTIAL_VAULT_TYPE=CredentialVaultType.SKYVERN)
         mock_settings.is_local_credential_vault_enabled.return_value = False
         with (
-            patch("skyvern.forge.sdk.routes.credentials.app") as mock_app,
-            patch("skyvern.forge.sdk.routes.credentials.SettingsManager.get_settings", return_value=mock_settings),
+            patch("skyvern.forge.sdk.services.credential.credential_creation_service.app") as mock_app,
+            patch(
+                "skyvern.forge.sdk.services.credential.credential_creation_service.SettingsManager.get_settings",
+                return_value=mock_settings,
+            ),
         ):
             mock_app.SKYVERN_CREDENTIAL_VAULT_SERVICE = MagicMock(spec=CredentialVaultService)
             with pytest.raises(HTTPException) as exc_info:
@@ -219,8 +250,11 @@ class TestGetCredentialVaultServiceRouting:
         mock_settings = MagicMock(CREDENTIAL_VAULT_TYPE=CredentialVaultType.BITWARDEN)
         mock_settings.is_local_credential_vault_enabled.return_value = True
         with (
-            patch("skyvern.forge.sdk.routes.credentials.app") as mock_app,
-            patch("skyvern.forge.sdk.routes.credentials.SettingsManager.get_settings", return_value=mock_settings),
+            patch("skyvern.forge.sdk.services.credential.credential_creation_service.app") as mock_app,
+            patch(
+                "skyvern.forge.sdk.services.credential.credential_creation_service.SettingsManager.get_settings",
+                return_value=mock_settings,
+            ),
         ):
             mock_app.BITWARDEN_CREDENTIAL_VAULT_SERVICE = mock_bw
             mock_app.SKYVERN_CREDENTIAL_VAULT_SERVICE = mock_skyvern
@@ -236,8 +270,11 @@ class TestGetCredentialVaultServiceRouting:
         mock_settings = MagicMock(CREDENTIAL_VAULT_TYPE=CredentialVaultType.BITWARDEN)
         mock_settings.is_local_credential_vault_enabled.return_value = False
         with (
-            patch("skyvern.forge.sdk.routes.credentials.app") as mock_app,
-            patch("skyvern.forge.sdk.routes.credentials.SettingsManager.get_settings", return_value=mock_settings),
+            patch("skyvern.forge.sdk.services.credential.credential_creation_service.app") as mock_app,
+            patch(
+                "skyvern.forge.sdk.services.credential.credential_creation_service.SettingsManager.get_settings",
+                return_value=mock_settings,
+            ),
         ):
             mock_app.BITWARDEN_CREDENTIAL_VAULT_SERVICE = mock_bw
             mock_app.SKYVERN_CREDENTIAL_VAULT_SERVICE = mock_skyvern
@@ -252,7 +289,7 @@ class TestGetCredentialVaultServiceRouting:
     async def test_override_custom_ignores_global(self) -> None:
         mock_bw = MagicMock(spec=CredentialVaultService)
         mock_custom = MagicMock(spec=CredentialVaultService)
-        with patch("skyvern.forge.sdk.routes.credentials.app") as mock_app:
+        with patch("skyvern.forge.sdk.services.credential.credential_creation_service.app") as mock_app:
             mock_app.BITWARDEN_CREDENTIAL_VAULT_SERVICE = mock_bw
             mock_app.CUSTOM_CREDENTIAL_VAULT_SERVICE = mock_custom
             result = await _get_credential_vault_service(
@@ -264,7 +301,7 @@ class TestGetCredentialVaultServiceRouting:
     async def test_override_azure_ignores_global(self) -> None:
         mock_bw = MagicMock(spec=CredentialVaultService)
         mock_azure = MagicMock(spec=CredentialVaultService)
-        with patch("skyvern.forge.sdk.routes.credentials.app") as mock_app:
+        with patch("skyvern.forge.sdk.services.credential.credential_creation_service.app") as mock_app:
             mock_app.BITWARDEN_CREDENTIAL_VAULT_SERVICE = mock_bw
             mock_app.AZURE_CREDENTIAL_VAULT_SERVICE = mock_azure
             result = await _get_credential_vault_service(
@@ -276,7 +313,7 @@ class TestGetCredentialVaultServiceRouting:
     async def test_override_gcp_ignores_global(self) -> None:
         mock_bw = MagicMock(spec=CredentialVaultService)
         mock_gcp = MagicMock(spec=CredentialVaultService)
-        with patch("skyvern.forge.sdk.routes.credentials.app") as mock_app:
+        with patch("skyvern.forge.sdk.services.credential.credential_creation_service.app") as mock_app:
             mock_app.BITWARDEN_CREDENTIAL_VAULT_SERVICE = mock_bw
             mock_app.GCP_CREDENTIAL_VAULT_SERVICE = mock_gcp
             result = await _get_credential_vault_service(
@@ -285,8 +322,18 @@ class TestGetCredentialVaultServiceRouting:
             assert result is mock_gcp
 
     @pytest.mark.asyncio
+    async def test_override_onepassword_uses_registered_service(self) -> None:
+        mock_onepassword = MagicMock(spec=CredentialVaultService)
+        with patch("skyvern.forge.sdk.services.credential.credential_creation_service.app") as mock_app:
+            mock_app.ONEPASSWORD_CREDENTIAL_VAULT_SERVICE = mock_onepassword
+            result = await _get_credential_vault_service(
+                vault_type_override=CredentialVaultType.ONEPASSWORD,
+            )
+            assert result is mock_onepassword
+
+    @pytest.mark.asyncio
     async def test_override_gcp_raises_when_not_configured(self) -> None:
-        with patch("skyvern.forge.sdk.routes.credentials.app") as mock_app:
+        with patch("skyvern.forge.sdk.services.credential.credential_creation_service.app") as mock_app:
             mock_app.GCP_CREDENTIAL_VAULT_SERVICE = None
             with pytest.raises(HTTPException) as exc_info:
                 await _get_credential_vault_service(
@@ -297,7 +344,7 @@ class TestGetCredentialVaultServiceRouting:
 
     @pytest.mark.asyncio
     async def test_override_custom_raises_when_not_configured(self) -> None:
-        with patch("skyvern.forge.sdk.routes.credentials.app") as mock_app:
+        with patch("skyvern.forge.sdk.services.credential.credential_creation_service.app") as mock_app:
             mock_app.CUSTOM_CREDENTIAL_VAULT_SERVICE = None
             with pytest.raises(HTTPException) as exc_info:
                 await _get_credential_vault_service(
@@ -311,8 +358,11 @@ class TestGetCredentialVaultServiceRouting:
         mock_custom = MagicMock(spec=CredentialVaultService)
         mock_settings = MagicMock(CREDENTIAL_VAULT_TYPE=CredentialVaultType.CUSTOM)
         with (
-            patch("skyvern.forge.sdk.routes.credentials.app") as mock_app,
-            patch("skyvern.forge.sdk.routes.credentials.SettingsManager.get_settings", return_value=mock_settings),
+            patch("skyvern.forge.sdk.services.credential.credential_creation_service.app") as mock_app,
+            patch(
+                "skyvern.forge.sdk.services.credential.credential_creation_service.SettingsManager.get_settings",
+                return_value=mock_settings,
+            ),
         ):
             mock_app.CUSTOM_CREDENTIAL_VAULT_SERVICE = mock_custom
             result = await _get_credential_vault_service(vault_type_override=None)
@@ -366,7 +416,7 @@ class TestCustomVaultOrganizationPreflight:
         _install_stored_config(monkeypatch, stored_config)
         monkeypatch.setattr(custom_vault_module, "CustomCredentialAPIClient", api_client)
 
-        with patch("skyvern.forge.sdk.routes.credentials.app") as mock_app:
+        with patch("skyvern.forge.sdk.services.credential.credential_creation_service.app") as mock_app:
             mock_app.CUSTOM_CREDENTIAL_VAULT_SERVICE = CustomCredentialVaultService()
             with pytest.raises(HTTPException) as exc_info:
                 await _get_credential_vault_service(
@@ -385,7 +435,7 @@ class TestCustomVaultOrganizationPreflight:
     ) -> None:
         _install_stored_config(monkeypatch, json.dumps({"api_token": "super-secret-token"}))
 
-        with patch("skyvern.forge.sdk.routes.credentials.app") as mock_app:
+        with patch("skyvern.forge.sdk.services.credential.credential_creation_service.app") as mock_app:
             mock_app.CUSTOM_CREDENTIAL_VAULT_SERVICE = CustomCredentialVaultService()
             with pytest.raises(HTTPException) as exc_info:
                 await _get_credential_vault_service(
@@ -406,7 +456,7 @@ class TestCustomVaultOrganizationPreflight:
         )
         service = CustomCredentialVaultService()
 
-        with patch("skyvern.forge.sdk.routes.credentials.app") as mock_app:
+        with patch("skyvern.forge.sdk.services.credential.credential_creation_service.app") as mock_app:
             mock_app.CUSTOM_CREDENTIAL_VAULT_SERVICE = service
             result = await _get_credential_vault_service(
                 vault_type_override=CredentialVaultType.CUSTOM,
@@ -420,8 +470,11 @@ class TestCustomVaultOrganizationPreflight:
         mock_bw = MagicMock(spec=CredentialVaultService)
         mock_settings = MagicMock(CREDENTIAL_VAULT_TYPE=CredentialVaultType.BITWARDEN)
         with (
-            patch("skyvern.forge.sdk.routes.credentials.app") as mock_app,
-            patch("skyvern.forge.sdk.routes.credentials.SettingsManager.get_settings", return_value=mock_settings),
+            patch("skyvern.forge.sdk.services.credential.credential_creation_service.app") as mock_app,
+            patch(
+                "skyvern.forge.sdk.services.credential.credential_creation_service.SettingsManager.get_settings",
+                return_value=mock_settings,
+            ),
         ):
             mock_app.BITWARDEN_CREDENTIAL_VAULT_SERVICE = mock_bw
             result = await _get_credential_vault_service(organization_id="org_test")
@@ -434,7 +487,7 @@ class TestCustomVaultOrganizationPreflight:
         # The TOTP read path relies on this: it needs CustomCredentialNotConfiguredError to reach
         # its own handler rather than being converted at the gate.
         mock_custom = MagicMock(spec=CredentialVaultService)
-        with patch("skyvern.forge.sdk.routes.credentials.app") as mock_app:
+        with patch("skyvern.forge.sdk.services.credential.credential_creation_service.app") as mock_app:
             mock_app.CUSTOM_CREDENTIAL_VAULT_SERVICE = mock_custom
             result = await _get_credential_vault_service(vault_type_override=CredentialVaultType.CUSTOM)
 
@@ -460,7 +513,7 @@ class TestCustomVaultOrganizationPreflight:
             vault_type=CredentialVaultType.CUSTOM,
         )
 
-        with patch("skyvern.forge.sdk.routes.credentials.app") as mock_app:
+        with patch("skyvern.forge.sdk.services.credential.credential_creation_service.app") as mock_app:
             mock_app.CUSTOM_CREDENTIAL_VAULT_SERVICE = service
             mock_app.AGENT_FUNCTION.validate_credential_write = AsyncMock()
             with pytest.raises(HTTPException) as exc_info:
@@ -475,84 +528,171 @@ class TestCustomVaultOrganizationPreflight:
         api_client.assert_not_called()
 
 
+@pytest.mark.asyncio
+async def test_update_onepassword_credential_rejects_before_agent_validation() -> None:
+    existing_credential = SimpleNamespace(
+        credential_id="cred_test",
+        organization_id="org_test",
+        item_id="item_test",
+        vault_type=CredentialVaultType.ONEPASSWORD,
+    )
+    credentials_repository = SimpleNamespace(get_credential=AsyncMock(return_value=existing_credential))
+    agent_functions = SimpleNamespace(
+        should_lock_credential_write=AsyncMock(return_value=False),
+        validate_credential_write=AsyncMock(),
+        prepare_credential_update=AsyncMock(),
+    )
+    data = CreateCredentialRequest(
+        name="Test",
+        credential_type=CredentialType.PASSWORD,
+        credential=NonEmptyPasswordCredential(username="user", password="pass"),
+    )
+    credential_service = SimpleNamespace(
+        update_credential=AsyncMock(side_effect=HTTPException(status_code=405, detail="unsupported"))
+    )
+
+    with patch("skyvern.forge.sdk.routes.credentials.app") as mock_app:
+        mock_app.DATABASE = SimpleNamespace(credentials=credentials_repository)
+        mock_app.AGENT_FUNCTION = agent_functions
+        mock_app.CREDENTIAL_VAULT_SERVICES = {CredentialVaultType.ONEPASSWORD: credential_service}
+        with pytest.raises(HTTPException) as exc_info:
+            await credentials_routes.update_credential(
+                background_tasks=BackgroundTasks(),
+                credential_id="cred_test",
+                data=data,
+                current_org=SimpleNamespace(organization_id="org_test"),
+            )
+
+    assert exc_info.value.status_code == 405
+    agent_functions.should_lock_credential_write.assert_not_awaited()
+    agent_functions.validate_credential_write.assert_not_awaited()
+    agent_functions.prepare_credential_update.assert_not_awaited()
+    credential_service.update_credential.assert_not_awaited()
+
+
 class TestTemporaryTestLoginCredentialCleanup:
     """Verify temporary login-test credentials are deleted through the owning vault service."""
 
     @pytest.mark.asyncio
-    async def test_deletes_temporary_skyvern_credential_through_vault_service(self) -> None:
-        credential = SimpleNamespace(
-            credential_id="cred_temp",
-            organization_id="org_test",
-            name="_test_login_example",
-            vault_type=CredentialVaultType.SKYVERN,
+    @pytest.mark.parametrize(
+        ("temporary_marker", "profile_id", "should_delete"),
+        [
+            pytest.param(True, None, True, id="temporary"),
+            pytest.param(False, None, False, id="permanent"),
+            pytest.param(None, None, False, id="unknown-marker"),
+            pytest.param(True, "bp_linked", False, id="linked"),
+        ],
+    )
+    async def test_deletes_temporary_skyvern_credential_through_vault_service(
+        self,
+        temporary_marker: bool | None,
+        profile_id: str | None,
+        should_delete: bool,
+        sqlite_engine: AsyncEngine,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        db = AgentDB(str(sqlite_engine.url), db_engine=sqlite_engine)
+        credential = await db.credentials.create_credential(
+            "org_test",
+            "_test_login_example",
+            CredentialVaultType.SKYVERN,
+            "synthetic-test-login",
+            CredentialType.PASSWORD,
+            "synthetic@example.invalid",
+            TotpType.NONE,
+            None,
+            None,
         )
-        mock_repository = MagicMock()
-        mock_repository.get_credential = AsyncMock(return_value=credential)
-        mock_service = MagicMock(spec=CredentialVaultService)
-        mock_service.delete_credential = AsyncMock()
-        mock_settings = MagicMock()
-        mock_settings.is_local_credential_vault_enabled.return_value = True
+        await db.credentials.update_credential(
+            credential.credential_id,
+            credential.organization_id,
+            is_test_login_temporary=temporary_marker,
+            browser_profile_id=profile_id,
+        )
+        item_path = tmp_path / f"{credential.item_id}.bin"
+        item_path.touch()
+        monkeypatch.setattr(settings, "LOCAL_CREDENTIAL_VAULT_PATH", str(tmp_path))
+        monkeypatch.setattr(SettingsManager.get_settings(), "ENABLE_LOCAL_CREDENTIAL_VAULT", True)
+        monkeypatch.setattr(app, "DATABASE", db)
+        monkeypatch.setattr(
+            ForgeApp, "SKYVERN_CREDENTIAL_VAULT_SERVICE", SkyvernCredentialVaultService(), raising=False
+        )
 
-        with (
-            patch("skyvern.forge.sdk.routes.credentials.app") as mock_app,
-            patch("skyvern.forge.sdk.routes.credentials.SettingsManager.get_settings", return_value=mock_settings),
-        ):
-            mock_app.DATABASE.credentials = mock_repository
-            mock_app.SKYVERN_CREDENTIAL_VAULT_SERVICE = mock_service
+        await _delete_temporary_test_login_credential(
+            credential_id=credential.credential_id,
+            organization_id=credential.organization_id,
+            reason="test",
+        )
 
-            await _delete_temporary_test_login_credential(
-                credential_id="cred_temp",
-                organization_id="org_test",
-                reason="test",
-            )
-
-        mock_service.delete_credential.assert_awaited_once_with(credential)
+        saved = await db.credentials.get_credential(credential.credential_id, credential.organization_id)
+        assert (saved is None) is should_delete
+        assert item_path.exists() is not should_delete
 
     @pytest.mark.asyncio
-    async def test_defaults_missing_vault_type_to_bitwarden_for_legacy_credentials(self) -> None:
-        credential = SimpleNamespace(
-            credential_id="cred_temp",
-            organization_id="org_test",
-            name="_test_login_example",
-            vault_type=None,
+    async def test_deletes_temporary_bitwarden_credential_through_vault_service(
+        self, sqlite_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        db = AgentDB(str(sqlite_engine.url), db_engine=sqlite_engine)
+        credential = await db.credentials.create_credential(
+            "org_test",
+            "_test_login_example",
+            None,
+            "synthetic-test-login",
+            CredentialType.PASSWORD,
+            "synthetic@example.invalid",
+            TotpType.NONE,
+            None,
+            None,
         )
-        mock_repository = MagicMock()
-        mock_repository.get_credential = AsyncMock(return_value=credential)
-        mock_service = MagicMock(spec=CredentialVaultService)
-        mock_service.delete_credential = AsyncMock()
+        await db.credentials.create_organization_bitwarden_collection(credential.organization_id, "test-collection")
+        await db.credentials.update_credential(
+            credential.credential_id, credential.organization_id, is_test_login_temporary=True
+        )
+        vault_items = {credential.item_id}
 
-        with patch("skyvern.forge.sdk.routes.credentials.app") as mock_app:
-            mock_app.DATABASE.credentials = mock_repository
-            mock_app.BITWARDEN_CREDENTIAL_VAULT_SERVICE = mock_service
+        async def delete_item(item_id: str) -> None:
+            vault_items.remove(item_id)
 
-            await _delete_temporary_test_login_credential(
-                credential_id="cred_temp",
-                organization_id="org_test",
-                reason="test",
-            )
+        monkeypatch.setattr(SettingsManager.get_settings(), "CREDENTIAL_VAULT_TYPE", CredentialVaultType.SKYVERN)
+        monkeypatch.setattr(app, "DATABASE", db)
+        monkeypatch.setattr(
+            ForgeApp, "BITWARDEN_CREDENTIAL_VAULT_SERVICE", BitwardenCredentialVaultService(), raising=False
+        )
+        monkeypatch.setattr(BitwardenService, "delete_credential_item", delete_item)
 
-        mock_service.delete_credential.assert_awaited_once_with(credential)
+        await _delete_temporary_test_login_credential(
+            credential_id=credential.credential_id,
+            organization_id=credential.organization_id,
+            reason="test",
+        )
+
+        assert await db.credentials.get_credential(credential.credential_id, credential.organization_id) is None
+        assert not vault_items
 
     @pytest.mark.asyncio
-    async def test_ignores_non_temporary_credentials(self) -> None:
-        credential = SimpleNamespace(
-            credential_id="cred_regular",
-            organization_id="org_test",
-            name="regular credential",
-            vault_type=CredentialVaultType.SKYVERN,
+    async def test_ignores_non_temporary_credentials(
+        self, sqlite_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        db = AgentDB(str(sqlite_engine.url), db_engine=sqlite_engine)
+        credential = await db.credentials.create_credential(
+            "org_test",
+            "regular credential",
+            CredentialVaultType.SKYVERN,
+            "synthetic-regular",
+            CredentialType.PASSWORD,
+            "synthetic@example.invalid",
+            TotpType.NONE,
+            None,
+            None,
         )
-        mock_repository = MagicMock()
-        mock_repository.get_credential = AsyncMock(return_value=credential)
-        mock_service = MagicMock(spec=CredentialVaultService)
-        mock_service.delete_credential = AsyncMock()
-
-        with patch("skyvern.forge.sdk.routes.credentials.app") as mock_app:
-            mock_app.DATABASE.credentials = mock_repository
-
-            await _delete_temporary_test_login_credential(
-                credential_id="cred_regular",
-                organization_id="org_test",
-                reason="test",
-            )
-
-        mock_service.delete_credential.assert_not_awaited()
+        await db.credentials.update_credential(
+            credential.credential_id, credential.organization_id, is_test_login_temporary=True
+        )
+        monkeypatch.setattr(app, "DATABASE", db)
+        await _delete_temporary_test_login_credential(
+            credential_id=credential.credential_id,
+            organization_id=credential.organization_id,
+            reason="test",
+        )
+        assert await db.credentials.get_credential(credential.credential_id, credential.organization_id) is not None

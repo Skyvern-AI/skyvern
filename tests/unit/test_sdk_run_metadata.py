@@ -625,11 +625,27 @@ async def test_skyvern_launch_local_browser_windows_bypasses_managed_profiles_be
     assert browser.local_user_data_dir_owned is True
 
 
-def test_run_workflow_sends_run_metadata() -> None:
+@pytest.mark.asyncio
+async def test_run_workflow_sends_run_metadata_and_explicit_otp_marker_uses_guarded_route() -> None:
     captured_bodies: list[dict[str, object]] = []
+    captured_paths: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         captured_bodies.append(json.loads(request.content))
+        captured_paths.append(request.url.path)
+        if request.url.path.endswith("/credentials/totp"):
+            now = datetime.now(UTC).isoformat()
+            return httpx.Response(
+                status_code=200,
+                json={
+                    **captured_bodies[-1],
+                    "totp_code_id": "otp_sdk_test",
+                    "code": "synthetic-code",
+                    "organization_id": "o_sdk_test",
+                    "created_at": now,
+                    "modified_at": now,
+                },
+            )
         return httpx.Response(
             status_code=200,
             json={
@@ -650,13 +666,69 @@ def test_run_workflow_sends_run_metadata() -> None:
         agent_id="wpid_123",
         run_metadata={"customer": "acme", "tier": "enterprise"},
     )
+    task_response = client.run_task(prompt="Check sign-in", otp_request_id="otpr_sdk_test")
+    delivered = client.send_totp_code(
+        totp_identifier="otp@example.test",
+        content="synthetic-code",
+        workflow_run_id="wr_123",
+        otp_request_id="otpr_sdk_test",
+    )
+    async_http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    async_client = AsyncSkyvern(
+        base_url="https://api.example.test",
+        api_key="test-key",
+        httpx_client=async_http_client,
+    )
+    try:
+        async_task_response = await async_client.run_task(
+            prompt="Check async sign-in", otp_request_id="otpr_async_task"
+        )
+        async_workflow_response = await async_client.run_workflow(
+            agent_id="wpid_123", otp_request_id="otpr_async_workflow"
+        )
+        async_delivered = await async_client.send_totp_code(
+            totp_identifier="otp@example.test",
+            content="synthetic-code",
+            workflow_run_id="wr_123",
+            otp_request_id="otpr_async_workflow",
+        )
+    finally:
+        await async_http_client.aclose()
 
     assert response.run_id == "wr_123"
+    assert task_response.run_id == "wr_123"
+    assert delivered.totp_code_id == "otp_sdk_test"
+    assert async_task_response.run_id == "wr_123"
+    assert async_workflow_response.run_id == "wr_123"
+    assert async_delivered.totp_code_id == "otp_sdk_test"
+    assert captured_paths == [
+        "/v1/run/agents",
+        "/v1/otp-bound/run/tasks",
+        "/v1/otp-bound/credentials/totp",
+        "/v1/otp-bound/run/tasks",
+        "/v1/otp-bound/run/agents",
+        "/v1/otp-bound/credentials/totp",
+    ]
     assert captured_bodies == [
         {
             "agent_id": "wpid_123",
             "run_metadata": {"customer": "acme", "tier": "enterprise"},
-        }
+        },
+        {"prompt": "Check sign-in", "otp_request_id": "otpr_sdk_test"},
+        {
+            "totp_identifier": "otp@example.test",
+            "workflow_run_id": "wr_123",
+            "otp_request_id": "otpr_sdk_test",
+            "content": "synthetic-code",
+        },
+        {"prompt": "Check async sign-in", "otp_request_id": "otpr_async_task"},
+        {"agent_id": "wpid_123", "otp_request_id": "otpr_async_workflow"},
+        {
+            "totp_identifier": "otp@example.test",
+            "workflow_run_id": "wr_123",
+            "otp_request_id": "otpr_async_workflow",
+            "content": "synthetic-code",
+        },
     ]
 
 
@@ -736,12 +808,22 @@ def test_retry_workflow_run_uses_retry_route() -> None:
         max_steps_override=12,
         user_agent="skyvern-ui",
     )
+    strict_response = client.retry_workflow_run(
+        "wr_original",
+        otp_request_id="otpr_retry_sync",
+        max_steps_override=12,
+        user_agent="skyvern-ui",
+    )
 
     assert response.run_id == "wr_retry"
+    assert strict_response.run_id == "wr_retry"
     assert captured_requests[0].method == "POST"
     assert captured_requests[0].url.path == "/v1/agents/runs/wr_original/retry"
     assert captured_requests[0].headers["x-max-steps-override"] == "12"
     assert captured_requests[0].headers["x-user-agent"] == "skyvern-ui"
+    assert captured_requests[1].method == "POST"
+    assert captured_requests[1].url.path == "/v1/otp-bound/workflows/runs/wr_original/retry"
+    assert captured_requests[1].read() == b'{"otp_request_id":"otpr_retry_sync"}'
 
 
 @pytest.mark.asyncio
@@ -763,12 +845,22 @@ async def test_async_retry_workflow_run_uses_retry_route() -> None:
             max_steps_override=8,
             user_agent="skyvern-ui",
         )
+        strict_response = await client.retry_workflow_run(
+            "wr_original",
+            otp_request_id="otpr_retry_async",
+            max_steps_override=8,
+            user_agent="skyvern-ui",
+        )
 
     assert response.run_id == "wr_retry"
+    assert strict_response.run_id == "wr_retry"
     assert captured_requests[0].method == "POST"
     assert captured_requests[0].url.path == "/v1/agents/runs/wr_original/retry"
     assert captured_requests[0].headers["x-max-steps-override"] == "8"
     assert captured_requests[0].headers["x-user-agent"] == "skyvern-ui"
+    assert captured_requests[1].method == "POST"
+    assert captured_requests[1].url.path == "/v1/otp-bound/workflows/runs/wr_original/retry"
+    assert captured_requests[1].content == b'{"otp_request_id":"otpr_retry_async"}'
 
 
 def test_get_workflow_runs_by_id_uses_workflow_scoped_route() -> None:
@@ -885,3 +977,56 @@ async def test_connect_to_cloud_browser_session_hands_downloads_back_to_the_brow
 
     assert sent == [("Browser.setDownloadBehavior", {"behavior": "default", "eventsEnabled": True})]
     assert detached == []
+
+
+_CREATED_AT_QUERY = {"created_at_start": "2020-01-01T00:00:00Z", "created_at_end": "2020-02-01T00:00:00Z"}
+
+
+def _assert_org_runs_request_carries_created_at(request: httpx.Request) -> None:
+    assert request.method == "GET"
+    assert request.url.path == "/v1/agents/runs"
+    assert request.url.params["search_key"] == "acme"
+    assert request.url.params["created_at_start"] == _CREATED_AT_QUERY["created_at_start"]
+    assert request.url.params["created_at_end"] == _CREATED_AT_QUERY["created_at_end"]
+
+
+def test_get_workflow_runs_accepts_created_at_bounds_as_additional_query_parameters() -> None:
+    # The generated SDK has no typed created_at arguments for the org-wide list; request_options is the
+    # documented way to search past the default window until the SDK is regenerated.
+    captured_requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured_requests.append(request)
+        return httpx.Response(status_code=200, json=[_workflow_run_payload()])
+
+    client = Skyvern(
+        base_url="https://api.example.test",
+        api_key="test-key",
+        httpx_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+
+    runs = client.get_workflow_runs(
+        search_key="acme", request_options={"additional_query_parameters": dict(_CREATED_AT_QUERY)}
+    )
+
+    assert runs[0].workflow_run_id == "wr_123"
+    _assert_org_runs_request_carries_created_at(captured_requests[0])
+
+
+def test_async_get_workflow_runs_accepts_created_at_bounds_as_additional_query_parameters() -> None:
+    captured_requests: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        captured_requests.append(request)
+        return httpx.Response(status_code=200, json=[_workflow_run_payload()])
+
+    async def call() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as httpx_client:
+            client = AsyncSkyvern(base_url="https://api.example.test", api_key="test-key", httpx_client=httpx_client)
+            runs = await client.get_workflow_runs(
+                search_key="acme", request_options={"additional_query_parameters": dict(_CREATED_AT_QUERY)}
+            )
+            assert runs[0].workflow_run_id == "wr_123"
+
+    asyncio.run(call())
+    _assert_org_runs_request_carries_created_at(captured_requests[0])

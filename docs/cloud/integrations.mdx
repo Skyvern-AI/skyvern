@@ -18,27 +18,34 @@ keywords:
   - Workato
 ---
 
-Open **Integrations** in the sidebar to connect outside services to your agents. The page lists everything you have connected at the top, then every integration you can add under **Available**. Search by name, or filter with the category chips (**Workspace**, **Communication**, **Docs**, **Agent Orchestrators**, **Credentials**).
+Open **Integrations** in the sidebar to connect outside services to your agents. Integrations you connect through Google or Microsoft sign-in move to the top, under **Connected**, once they have an account. Every other integration, including a password vault you have configured, stays under **Available**. An integration with no working account appears in **Needs attention**, above **Connected**, and the **Connected** count includes only working accounts. Each section is one list. A row shows the integration's logo, name, category and, where it has one, a status badge. Rows under **Available** carry their button; rows under **Connected** open to the accounts on them. Search by an app's name or description, or by the name of one of its actions or triggers, or filter with the category chips, such as **Workspace**, **Communication** or **Credentials**.
 
 <img src="/images/cloud/cloud-integrations-page.png" alt="Integrations page with the search box, category filters, connected Google Sheets and Gmail cards, and the Available grid" />
 
-Every integration with a **Connect**, **Configure** or **Set up →** button is self-serve: you connect it yourself, with no sales call. The sidebar's **Integrations** group also has shortcuts to **API keys**, **MCP**, **1Password** and **n8n**.
+Every integration with a **Connect**, **Configure** or **Set up →** button is self-serve: you connect it yourself, with no sales call. The sidebar's **Integrations** group also has shortcuts to **API keys**, **MCP**, **1Password**, **Gmail** and **All Integrations**.
 
 | Integration | Category | What it does | Button |
 |---|---|---|---|
 | Google Sheets | Workspace | Read and write sheets in your agents | **Connect** |
-| Google Drive | Workspace | Upload run files to Drive folders | **Connect** |
-| Gmail | Communication | Read verification codes and send email from your agents | **Connect** |
+| Google Drive | Workspace | Upload workflow files and downloaded files to Drive folders | **Connect** |
+| Power BI | Workspace | Run read-only DAX queries against Power BI datasets. New connections are unavailable. | **Request →** |
+| Gmail | Communication | Read emails, including verification codes, send emails, and label, archive, move or mark emails read from your agents | **Connect** |
 | Outlook | Communication | Find verification codes and emails in your inbox | **Connect** |
+| Twilio | Communication | Deliver SMS 2FA codes from your Twilio numbers to runs | **Request access** |
+| Skyvern SMS Number | Communication | Get a dedicated phone number for SMS 2FA codes | **Configure**, or **Request access** where your organization doesn't have it |
+| Email forwarding | Communication | Receive verification emails without connecting a mailbox, on plans that include it | **Manage forwarding** |
 | 1Password | Credentials | Use logins from your 1Password vaults | **Configure** |
 | Bitwarden | Credentials | Use logins from your Bitwarden vault | **Configure** |
 | Azure Key Vault | Credentials | Read secrets from Azure Key Vault | **Configure** |
 | Custom Credential Service | Credentials | Fetch credentials from your own HTTP API | **Configure** |
 | MCP | Agent Orchestrators | Connect Claude, Cursor, Codex and other AI clients | **Set up →** |
 | n8n, Zapier, Make, Workato | Agent Orchestrators | Run Skyvern agents from those platforms | **Learn more** |
-| Google Docs, Notion | Workspace, Docs | Not available yet | **Request →** |
 
-Don't see what you need? Click **Request →** on the **Request another integration** card and name the service.
+Don't see what you need? Click **Request →** on the **Request another integration** row. The **Request an integration** dialog completes app names as you type: press Tab to accept the suggestion, or type any name, then click **Submit request**. Apps Skyvern has not built yet, such as Google Docs and Notion, are suggestions in this dialog rather than rows on the page.
+
+<Note>
+Every Admin and Member can connect a Google or Microsoft account or configure a password vault, unless your organization enables [role-based access control](/cloud/account#roles). With it on, these follow what the person's role has been granted, and by default only the **Admin** role has them. Without the grant, the Google Sheets, Google Drive, Gmail and Outlook rows show **Admin required** in place of **Connect**, and the **Credentials** rows show it in place of **Configure** or **Edit**. The button is disabled; hovering it shows **Organization admin access is required for this action.** A Member can still pick an account they can see in an agent's blocks.
+</Note>
 
 ## Google and Microsoft accounts
 
@@ -46,43 +53,241 @@ Google Sheets, Google Drive, Gmail and Outlook connect through Google or Microso
 
 <Steps>
   <Step title="Click Connect">
-    Click **Connect** on the tile.
+    Click **Connect** on the row.
   </Step>
   <Step title="Name the connection">
-    Enter a name, such as "Finance Gmail". You pick the account by this name in your agent's blocks. For Gmail, choose what agents may do: **Read inbox** (on by default) and **Send email**. Click **Continue to Google** (or **Continue to Microsoft** for Outlook).
+    Enter a name, such as "Finance Gmail", or leave **Name** blank. You pick the account by this name in your agent's blocks. A blank name becomes the integration's name, as in "Gmail", or "Gmail 2" for a second account you add with **Add another Gmail account**. Where a picker lists the account's address, it shows only the address for a name like that. For Gmail, choose what agents may do: **Read inbox** (on by default) and **Send email**. Click **Continue to Google** (or **Continue to Microsoft** for Outlook).
   </Step>
   <Step title="Approve access">
     Sign in and approve every permission on the consent screen. Skyvern sends you back to Integrations, where the account appears under **Connected**.
   </Step>
 </Steps>
 
+A Google account you connect belongs to you: it appears in your account list and in your agents' account pickers, and other members don't see it. An account whose row reads **Shared with organization** is the exception: every member sees it and can pick it, and the row names who connected it, as in **Shared with organization · connected by you**. A newly connected account is never shared; an admin shares one with **Share with organization**, described in [Manage a connected account](#manage-a-connected-account). A run started with an API key, or by a schedule made with one, can use only accounts shared with the organization, even when the key is tied to a member. On a personal account, a block that names the account fails, and its error says how to fix it. Email-based 2FA reads only accounts the run can use, so on a personal account it finds no code and times out.
+
+<a id="who-a-run-acts-for" style={{ scrollMarginTop: "var(--scroll-mt)" }}></a>
+
+Any other run uses a personal Google account only for the person it acts for, and only if that person, signed in to the app, saved the version of the agent the run uses. A save made with an API key, a restored version or a copied agent doesn't count. The run acts for:
+
+- whoever started it in the app;
+- for a schedule, whoever last created or changed the schedule;
+- for an [event trigger](/cloud/studio#triggers), whoever created the trigger or last changed its mapping or rotated its secret.
+
+If the agent was saved by someone else, open it and save it yourself. An Ember test run uses a personal account only when you approve it on the **Couldn't test** card.
+
+Accounts of the earlier **Connected Gmail** and **Connected Google Drive** types no longer work, and the Integrations page no longer lists them. New accounts of these types can't be added: **Connect** on the Gmail and Google Drive rows always uses the steps above. To replace one, click **Connect** on the Gmail or Google Drive row and follow the steps above. Then open each agent that used the old account, pick the new account in its blocks, and save the agent. A Gmail block that still names an old account reads **Saved Gmail account is unavailable. Pick another account.** For each Gmail trigger that reads the old account, note its settings, delete it, and add it again with the new account and those settings. You can't change the account of an existing trigger. The new trigger checks only mail that arrives after it is turned on.
+
+Ember offers these connections in the Studio chat too. When an agent needs Google Sheets, Gmail, Google Drive or Outlook, it shows a card with a **Connect** button that opens Google's or Microsoft's consent window, then lets you pick the account on the card. Each integration gets its own card. The Gmail card asks for read-only mail access, or for permission to organize mail when a step labels, archives, moves or marks emails read. A card for a step that sends Outlook email asks for send access. It lists each of your read-only Outlook accounts with an **Enable sending** link that adds send access to that same account. With role-based access control on, a role without the grant sees **Admin required** on the card's button. [Your first agent with Ember](/cloud/quickstart) shows where the card appears.
+
+Ask Ember in the chat for a new Google Sheet and it creates one. It asks you to pick a connected Google account, creates an empty spreadsheet in that account's My Drive, and puts the sheet's URL in each **Google Sheets Write** block it builds, one block per tab. Ask again for the same title and account in the same chat and it reuses the sheet it already made. With role-based access control on, creating needs the `google_sheet.create` grant; without it nothing is created and Ember tells you the permission is missing. Give Ember the URL of an existing sheet instead and it writes to that sheet and creates nothing. The **Google Sheets Write** block itself never creates a spreadsheet.
+
 What each connection asks for, and where you use it:
 
 | Integration | Access requested | Where you use it |
 |---|---|---|
-| Google Sheets | Read and write spreadsheets, read Drive file metadata | **Google Sheets Read** and **Google Sheets Write** blocks |
-| Google Drive | Full Drive access | **Cloud Storage** block with storage type **Google Drive**; **File Download** block for Drive links |
-| Gmail | **Read inbox**: read-only mail. **Send email**: send mail as the account. | **Email Inbox** block and email-based 2FA on [credentials](/credentials) (read); **Send Email** block with **Send with** set to the account (send) |
-| Outlook | Read mail (`Mail.Read`) | **Email Inbox** block, and email-based 2FA on [credentials](/credentials) |
+| Google Sheets | Read and write spreadsheets, read Drive file metadata | **Google Sheets Read** and **Google Sheets Write** blocks. To start a run from a new row, see [the Sheet guide](#start-a-run-when-a-row-is-added-to-a-google-sheet). |
+| Google Drive | Full Drive access | **Cloud Storage** and **File Download** blocks with **Save files to** set to **Google Drive**; **File Download** for Drive links; the [Google Drive actions](/reference/blocks#google-drive) in the block library's **Apps** group, which list a folder, find a file or folder, create a folder or file, move a file and download Drive files into the run |
+| Gmail | **Read inbox**: read-only mail. **Send email**: send mail as the account. **Organize email**: label, archive, move and mark mail read. | The [Gmail block](/reference/blocks#gmail), the **Email Inbox** block, the [Gmail trigger](/cloud/studio#triggers) and email-based 2FA on [credentials](/credentials) (read); **Send Email** block with **Send from** set to the account (send); the Gmail **Label email**, **Archive email**, **Move email** and **Mark email read** actions in the block library's **Apps** group (organize) |
+| Outlook | Read mail (`Mail.Read`). **Enable sending** adds send mail (`Mail.Send`). | **Email Inbox** block, and email-based 2FA on [credentials](/credentials) (read); the [Outlook block](/reference/blocks#outlook)'s **Send email** action in the block library's **Apps** group (send) |
 
 Block settings are in the [blocks reference](/reference/blocks).
 
+### Gmail
+
+To let agents label, archive, move or mark email read, click **Enable email organization** on the Gmail account's row and approve the extra permission. The row then shows **Organize email**. An account that needs reconnecting, or has no Google account on record, reads **Connect a new Gmail account, then enable email organization.** instead.
+
+<Warning>
+Until Google approves this permission, Google shows an unverified-app warning or blocks the request.
+</Warning>
+
+The organize actions use a personal account only in runs that [act for the person who connected it](#who-a-run-acts-for). They also take only literal text: no parameter references in the account, folder, sender or subject, and no message ID. A label you label or move email to must already exist in Gmail. Field details are in the [blocks reference](/reference/blocks#gmail).
+
+### Outlook
+
+A connected Outlook account can read mail. To let agents send from it, click **Enable sending** on the account row and approve sending with Microsoft. The same account gains send access, with no second row.
+
+An Outlook block sends only from an account connected by the person the run [acts for](#who-a-run-acts-for), so its **Send email** picker lists only accounts you connected. A run that can't send stops before sending, with one of these messages:
+
+| Run | Message |
+|---|---|
+| Started with an API key | Outlook email cannot be sent from this type of run, including API-key runs. Nothing was sent. |
+| The agent or schedule was last saved by someone else | Open and save the workflow or schedule before sending Outlook email. Nothing was sent. |
+| An Ember test run | Outlook email cannot be sent from this test run. Nothing was sent. |
+
 ### Manage a connected account
 
-Each connected card lists its accounts. From there you can:
+Open an integration's row under **Connected** to see its accounts. The badge on the row counts them, as in **Connected · 1 account**. When an account needs you, the badge shows a warning instead, such as **Needs reconnect** or **Needs attention**. From the opened row you can:
 
 - **Add another account**: click **Add another Gmail account** (or the matching name) to connect a second inbox or Google account.
-- **Rename** or **Disconnect**: open the **...** menu on the account row. The name you set is what agent blocks show in their account picker.
-- **Turn on reading or sending** (Gmail): the account row shows **Read inbox** and **Send email**. Click the one that isn't on yet and approve the extra permission. Sending needs the account's address, so an older connection may ask you to reconnect first.
-- **Reconnect** (Google only): if the card shows **Needs reconnect**, the authorization expired or you didn't approve every permission. Click **Reconnect** and approve again. Agents that use the account resume without edits.
+- **Rename** or **Disconnect**: open the **...** menu on the account row. The name you set is what agent blocks show in their account picker. An account you left unnamed, or named after its integration, shows its address there instead. Renaming still needs a name.
+- **Share with organization** (a Google account): the **...** menu shows it only to an organization admin, and only on a personal account that admin connected. After you confirm, every run in the organization can use the account: runs other members start, runs started with an API key or by a schedule made with one, and runs of an agent any member saved last. Those runs may read, send and organize the account's mail and change its Drive and Sheets files. Sharing doesn't reveal the account's sign-in or change who connected it. An admin can't share an account a member connected. To share a team mailbox, an admin connects it and shares it.
+- **Make personal** (a Google account shared with the organization): the **...** menu shows it only to the member who connected the account. **Make this account personal?** warns that runs you didn't start, including runs started with an API key, can no longer use the account. The change applies from the run's next step. Only an admin who connected the account can share it again, so a member who makes their account personal can't undo it.
+- **Turn on reading or sending** (Gmail): the account row shows **Read inbox** and **Send email**. Click the one that isn't on yet and approve the extra permission. **Send email** stays disabled for an account with no address on record; hovering it shows **Reconnect this account before enabling sending.** Reconnect the account first.
+- **Turn on organizing** (Gmail): click **Enable email organization**. See [Gmail](#gmail).
+- **Turn on sending** (Outlook): click **Enable sending**. See [Outlook](#outlook).
+- **Reconnect** (Google and Microsoft accounts connected with the steps above): if the row shows **Needs reconnect**, the authorization expired or, for a Google account, you didn't approve every permission. Click **Reconnect** and sign in with the same account. Skyvern updates the same connection, so agents that use the account work again without edits. Sign in with a different account, or leave a permission unapproved, and the previous connection is left unchanged. For a Google account, Skyvern also asks for any permission the connection is missing. A Google connection with no account on record asks **Set Google account?** first, and records the account you then sign in with as the one agents use. A Microsoft connection with no account on record can't be reconnected. Connect the account again and pick it in your agents' blocks. Earlier **Connected Gmail** and **Connected Google Drive** accounts are no longer listed and can't be reconnected. Replace them as described in [Google and Microsoft accounts](#google-and-microsoft-accounts).
+
+Each account also lists what it may do: **Can:** names the actions its permissions cover, **Missing permission for:** names the ones they don't, and **Show scopes** lists the scopes the account granted. An account whose permissions Skyvern never recorded reads **Permissions not recorded. Reconnect to see them.** The opened row ends with an **Actions and triggers →** link to the integration's own page.
+
+When you pick an account in a block, the picker marks one that can't do the block's action:
+
+| Hint | What to do |
+|---|---|
+| **Needs reconnect** | Reconnect the account on Integrations. |
+| **Missing permission for this action. Reconnect it on Integrations.** | Reconnect and approve every permission, or for Outlook sending, click **Enable sending**. |
+| **Reconnect this Gmail account and allow email organization on Integrations.** | Click **Enable email organization** on the account. |
+| **Can only see files you choose** | The Drive account was granted access only to files picked in Google's file picker. |
+| **Permissions unknown** | Skyvern never recorded the account's permissions. Reconnect it to record them. |
+
+With role-based access control on, these controls follow the same grants. Without them, you still see every control, but it is disabled: **Add another account**, the items in the **...** menu, **Reconnect**, Gmail's **Read inbox**, **Send email** and **Enable email organization**, and Outlook's **Enable sending**. Hovering one says that only organization admins can do it.
 
 <Warning>
 Disconnecting cannot be undone. Agents that use the account fail on their next run until you reconnect it or pick another account in their blocks.
 </Warning>
 
+## Start a run when a row is added to a Google Sheet
+
+A short Apps Script in your sheet sends each new row to an agent's webhook trigger, and the row's values become the run's inputs. The run acts for the trigger's owner, so it can write back to Google Sheets with the owner's own connected account if they [saved the agent last](#who-a-run-acts-for).
+
+<Steps>
+  <Step title="Match the agent's inputs to the sheet">
+    Each column needs a header in row 1 that no other column uses. Give the agent one input per column it needs. Input keys take only letters, digits and underscores, so key a column headed `First name` as `first_name`; the next step links each input to its column. A **float** or **integer** input needs plain digits and a value, so format those columns without thousands separators or currency signs, and fill them in every row.
+  </Step>
+  <Step title="Add a webhook trigger">
+    Open the agent in Studio. In the Editor's **Doc** view, under **Starts when**, click **+ Trigger**, then **Webhook URL**. Under **Fill &lt;agent&gt;'s inputs**, map each input to `/` followed by its column's header, such as `/First name` for a column headed `First name`. In a header, write `/` as `~1` and `~` as `~0`: `Date/Time` becomes `/Date~1Time`. Click **Create trigger**. **Trigger created** shows the **Endpoint** and **Signing secret** once: keep it open for the next step.
+  </Step>
+  <Step title="Store the URL and secret in the sheet's script">
+    In the sheet, open **Extensions** → **Apps Script**. In **Project Settings** → **Script properties**, add `SKYVERN_TRIGGER_URL` with the endpoint and `SKYVERN_TRIGGER_SECRET` with the signing secret. Every editor of the sheet can read these. The secret starts this one agent and nothing else, which is why the guide uses it and not an API key.
+
+    <Warning>
+    Anyone who can edit the sheet can read the secret and send any inputs to the trigger, which starts the agent with the trigger owner's connected accounts. They can also change the script, which runs under the Google account of whoever adds the time-driven trigger. Share the sheet for editing only with people you would let do both.
+    </Warning>
+  </Step>
+  <Step title="Paste the script">
+    Replace the editor's contents with the script below. Set `SHEET_NAME` to your tab and `READY_COLUMN` to the column (1 for A) that is filled last when a row is complete.
+
+    ```javascript
+    /** @OnlyCurrentDoc */
+    const SHEET_NAME = 'Sheet1';
+    const READY_COLUMN = 1;
+
+    function skipExistingRows() {
+      const sheet = SpreadsheetApp.getActive().getSheetByName(SHEET_NAME);
+      const headers = skyvernColumns_(sheet);
+      const status = headers.indexOf('skyvern_status') + 1;
+      const rows = sheet.getLastRow() - 1;
+      if (rows < 1) return;
+      const range = sheet.getRange(2, status, rows);
+      const ready = sheet.getRange(2, READY_COLUMN, rows).getDisplayValues();
+      range.setValues(range.getValues().map(([value], i) => [value || (ready[i][0] ? 'skip' : '')]));
+    }
+
+    function sendNewRows() {
+      const lock = LockService.getScriptLock();
+      if (!lock.tryLock(0)) return;
+      try {
+        const props = PropertiesService.getScriptProperties();
+        const url = props.getProperty('SKYVERN_TRIGGER_URL');
+        const secret = props.getProperty('SKYVERN_TRIGGER_SECRET');
+        const sheet = SpreadsheetApp.getActive().getSheetByName(SHEET_NAME);
+        const headers = skyvernColumns_(sheet);
+        const idColumn = headers.indexOf('skyvern_event_id');
+        const statusColumn = headers.indexOf('skyvern_status');
+        const rows = sheet.getDataRange().getDisplayValues().slice(1);
+        rows.forEach((row, index) => {
+          if (!row[READY_COLUMN - 1] || row[statusColumn]) return;
+          const rowNumber = index + 2;
+          let eventId = row[idColumn];
+          if (!eventId) {
+            eventId = Utilities.getUuid();
+            sheet.getRange(rowNumber, idColumn + 1).setValue(eventId);
+            SpreadsheetApp.flush();
+          }
+          const values = {};
+          headers.forEach((header, column) => {
+            if (header && !header.startsWith('skyvern_')) values[header] = row[column];
+          });
+          const status = sendRow_(url, secret, eventId, JSON.stringify(values));
+          if (status) sheet.getRange(rowNumber, statusColumn + 1).setValue(status);
+        });
+      } finally {
+        lock.releaseLock();
+      }
+    }
+
+    function sendRow_(url, secret, eventId, body) {
+      const timestamp = String(Math.floor(Date.now() / 1000));
+      const bodyBytes = Utilities.newBlob(body).getBytes();
+      const signed = Utilities.newBlob(`v1:${timestamp}:${eventId}:`).getBytes().concat(bodyBytes);
+      const digest = Utilities.computeHmacSha256Signature(signed, Utilities.newBlob(secret).getBytes());
+      const signature = digest.map((b) => ((b + 256) % 256).toString(16).padStart(2, '0')).join('');
+      let response;
+      try {
+        response = UrlFetchApp.fetch(url, {
+          method: 'post',
+          contentType: 'application/json',
+          payload: bodyBytes,
+          muteHttpExceptions: true,
+          headers: {
+            'X-Skyvern-Timestamp': timestamp,
+            'X-Skyvern-Event-Id': eventId,
+            'X-Skyvern-Signature': `v1=${signature}`,
+          },
+        });
+      } catch (error) {
+        return null;
+      }
+      const code = response.getResponseCode();
+      if (code >= 500 || code === 408 || code === 429) return null;
+      let answer = {};
+      try {
+        answer = JSON.parse(response.getContentText());
+      } catch (error) {}
+      if (code === 200 || code === 202) return `${answer.status} ${answer.delivery_id}`;
+      return `error ${code} ${answer.reason_code ?? JSON.stringify(answer.detail ?? response.getContentText())}`;
+    }
+
+    function skyvernColumns_(sheet) {
+      const headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getDisplayValues()[0];
+      ['skyvern_event_id', 'skyvern_status'].forEach((name) => {
+        if (headers.includes(name)) return;
+        headers.push(name);
+        sheet.getRange(1, headers.length).setValue(name);
+      });
+      return headers;
+    }
+    ```
+  </Step>
+  <Step title="Mark the existing rows">
+    Run `skipExistingRows` once from the editor's toolbar and approve the permissions. The `@OnlyCurrentDoc` line on the script's first line limits them to this spreadsheet; without it, Google asks for access to all of your spreadsheets. It adds `skyvern_event_id` and `skyvern_status` at the end of row 1 and writes `skip` in the status of every existing row whose ready column is filled, so those rows start nothing. A row whose ready column is still empty is sent once it is filled.
+  </Step>
+  <Step title="Check every minute">
+    In the Apps Script sidebar, click the clock icon, **Triggers**. Add a trigger for `sendNewRows`, **Time-driven** → **Minutes timer** → **Every minute**.
+  </Step>
+  <Step title="Test it">
+    Add a row. Within a minute its `skyvern_status` reads `accepted` followed by a delivery ID. Under **Starts when**, click the trigger, then **Edit**, then **Deliveries**: **View run →** opens the run.
+  </Step>
+</Steps>
+
+Each minute the script sends every row whose ready column is filled and whose status is empty. It saves an event ID in the row before sending and reuses it on every retry, so a row starts at most one run. It sends the values as they are shown in the sheet, keyed by header, without the two `skyvern_` columns. Skyvern stores every sent column with the delivery, encrypted, so it can be replayed. To send fewer columns, move the others to another tab.
+
+What the status column says, and what to do:
+
+| Status | Meaning | What to do |
+|---|---|---|
+| `accepted …`, or another status and a delivery ID | Skyvern has the row. | Nothing. Follow the run from **Deliveries**. If the delivery reads **Not run** with **Inputs failed validation**, a value couldn't become its input's type, such as `1,234` in a number input. Fix the cell, then clear both `skyvern_event_id` and `skyvern_status`. |
+| Empty, with an event ID | Skyvern didn't answer, or answered with a `5xx`, `408` or `429`. | Nothing. The next minute sends it again. |
+| `error 422 …` | The mapping or inputs were rejected. | Fix the mapping or the agent's inputs, then click **Replay** on the delivery in **Deliveries**. |
+| `error 400 …`, `error 401 …`, `error 404 …`, `error 413 …` | The request was refused: a bad body, a wrong secret, a trigger that is off or deleted, or a row over 256 KB. | Fix the cause, then clear the row's status. |
+| `error 409 …` | The row changed after it was first sent. Skyvern may already have the first version and have started its run. | In **Deliveries**, find the delivery whose **Event** matches the row's `skyvern_event_id`. If it reads **Queued** or **Starting**, wait. If it reads **Run started**, write its status in the row yourself. If it reads **Not run** with **Run submission outcome unknown; verify before replaying**, a run may have started anyway: check the agent's runs from around the delivery's time first. Otherwise, if it reads **Rejected**, **Not run** or **Gave up**, clear both `skyvern_event_id` and `skyvern_status` to send the row again. |
+
+Clearing only the status sends the row again under the same event ID, and Skyvern answers with the existing delivery instead of a new run. To send a row again as a new run, clear both columns. [Event triggers](/developers/event-triggers#responses-and-retries) explains each code.
+
+The trigger answers with a delivery, not a run ID. If you need the run ID back in the sheet, start runs with the [run API](/developers/getting-started/quickstart) instead, which can use only [accounts shared with the organization](#google-and-microsoft-accounts).
+
 ## Password vaults
 
-The four **Credentials** tiles let agents log in with secrets you already keep elsewhere. Click **Configure**, fill in the form, and save. The tile then shows **Status: Active**, or **Status: Inactive** if Skyvern could not use what you entered.
+The four **Credentials** rows let agents log in with secrets you already keep elsewhere. Click **Configure**, fill in the form, and save. The row's badge then reads **Active**, or **Inactive** if Skyvern could not use what you entered.
 
 | Vault | What you enter |
 |---|---|
@@ -91,13 +296,29 @@ The four **Credentials** tiles let agents log in with secrets you already keep e
 | Azure Key Vault | **Tenant ID**, **Client ID** and **Client Secret** of an app registration that can read the vault. |
 | Custom Credential Service | **API Base URL** and **API Token** of your service. Click **Test Connection** before you save. |
 
-To change or remove a vault, click **Edit** on the tile, then update the fields or click **Clear Token** / **Clear Credential** / **Clear Configuration**.
+For 1Password, Skyvern checks the token against 1Password before it saves it. A token that 1Password rejects, or that takes more than ten seconds to check, is not saved: the reason appears under **Service Account Token** and the token you had keeps working.
+
+Once the 1Password row reads **Active**, it also offers **Import from 1Password**, which adds selected vault items to your credential list. See [Import 1Password items as credentials](/credentials#import-1password-items-as-credentials).
+
+Until an Admin turns on [role-based access control](/cloud/account#roles), anyone in your organization can configure all four vaults in the app, including saving or clearing the 1Password **Service Account Token**. A Member signed in to MCP can't save or clear that token, even with role-based access control off. After an Admin turns it on, each role's grants decide.
+
+For Bitwarden, **Email** and **Master Password** are the default. Add a **Personal API key** if Bitwarden asks Skyvern for a verification code (a new-device check or two-step login). Skyvern cannot enter these codes. Without a key, the run stops with a message that explains this.
+
+In the Bitwarden web app, open **Settings > Security > Keys > View API key**. Copy `client_id` (starts with `user.`) and `client_secret` into the form. Organization API keys do not work.
+
+The key plus your master password open the vault without a code or two-step check. Store and share the key like your master password.
+
+With a personal API key, Skyvern signs in to Bitwarden with the same device identifier on each run, so the runs present one device to Bitwarden, not a new device each time. Skyvern uses a new identifier after you rotate the key. After two consecutive sign-in errors with this device identifier during one credential read, Skyvern uses a new device identifier for that read's next sign-in attempt. Rejected credentials, verification prompts, timeouts and errors after sign-in do not count. A connection with only an email and master password is unchanged: each sign-in uses a new device identifier.
+
+To rotate the key, select **Rotate API key** in Bitwarden, then save the new secret in Skyvern. Saving replaces the whole credential, so enter your master password again too. Saving Bitwarden settings with the `skyvern_bitwarden_config_set` MCP tool also replaces the whole credential and removes any saved API key.
+
+To change or remove a vault, click **Edit** on the row, then update the fields or click **Clear Token** / **Clear Credential** / **Clear Configuration**.
 
 How agents pick a vault item at run time, and how to reference items in an agent's inputs, is on [Credentials and 2FA](/credentials).
 
 ## MCP
 
-Click **Set up →** on the **MCP** tile, or **Integrations → MCP** in the sidebar, to open **Connect Skyvern with MCP** at `/integrations/mcp`. Pick your client: **Claude Code**, **Cursor**, **Codex CLI**, **ChatGPT**, **Claude Desktop**, **Windsurf**, **Hermes** or **OpenClaw**. The page shows the recommended setup for that client, with commands you can copy. Browser sign-in (OAuth) methods need no API key. API key methods come pre-filled with your key.
+Click **Set up →** on the **MCP** row, or **Integrations → MCP** in the sidebar, to open **Connect Skyvern with MCP** at `/integrations/mcp`. Pick your client: **Claude Code**, **Cursor**, **Codex CLI**, **ChatGPT**, **Claude Desktop**, **Windsurf**, **Hermes** or **OpenClaw**. The page shows the recommended setup for that client, with commands you can copy. Browser sign-in (OAuth) methods need no API key. API key methods come pre-filled with your key, unless your organization enables [role-based access control](/cloud/account#roles) and withholds **API keys: View** from your role. You then read **An organization admin manages API keys. Use an OAuth method for this client, or ask an admin for a key.**
 
 <img src="/images/cloud/cloud-integrations-mcp.png" alt="Connect Skyvern with MCP with Claude Code selected and the Browser sign-in steps" />
 
@@ -105,33 +326,31 @@ Per-client details, tool scopes and troubleshooting are on [MCP and coding agent
 
 ## Automation platforms
 
-Zapier, Make, n8n and Workato connect from their side: you add Skyvern inside the platform and paste your [API key](/cloud/account#api-keys). The tiles on the Integrations page link to each platform's Skyvern listing.
+Build a workflow in Skyvern before adding its run action in a builder. All four connections use an organization API key from [Settings → API keys](/cloud/account#api-keys), sent in the `x-api-key` header. Save the key in the builder's Skyvern connection, not in a workflow input. Organization keys have full access to your organization; scoped API keys are coming.
 
-All four follow the same pattern:
+For Skyvern Cloud, the API base URL is `https://api.skyvern.com`. For a self-hosted deployment, use its API origin and make sure the builder can reach it. The n8n node exposes a **Base URL** credential field (default: `https://api.skyvern.com`); enter the origin only, without `/api/v1`, because the node adds API paths itself. The Zapier, Make and Workato listings do not show a custom base URL field; contact Skyvern Support to confirm self-hosted support before connecting.
 
-1. **Build the agent in Skyvern first.** The platform's "run an agent" step only lists agents that already exist.
-2. **Run it.** Choose the agent and fill in its inputs. Add a webhook callback URL if you want the platform to hear back when the run finishes, rather than polling.
-3. **Get the result.** Use the platform's "get" step with the run ID: agent run IDs start with `wr_`, task run IDs with `tsk_`.
+### Zapier
+
+[Add Skyvern from the Zapier listing](https://zapier.com/apps/skyvern/integrations), create a connection with your organization API key, then add **Run a Workflow** to your Zap. Use **Get a Workflow** with the returned workflow run ID to retrieve its result. The current Run a Workflow action's workflow and input fields may not load reliably; verify the workflow exists and the connection uses the right key, but setup alone cannot fix an app-side loading issue.
+
+### Make
+
+[Add a Skyvern module from the Make listing](https://www.make.com/en/integrations/skyvern-ai) to your scenario and click **Create a connection**. Enter your organization API key, then choose **Run a Workflow** or **Run a Task**. Use **Get a Workflow** or **Get a Task** with the returned run ID to retrieve the result.
+
+### n8n
+
+The [verified Skyvern node listing](https://n8n.io/integrations/skyvern/) requires a one-time install by an n8n instance owner or admin: open the Nodes panel (+), find Skyvern under **More from the community**, and select **Install**. Everyone on the instance can then add it to workflows. On n8n Cloud, the owner controls verified-node availability in the Cloud Admin Panel; on self-hosted n8n, the admin controls it through environment variables. Create a Skyvern API credential with your organization key and, for self-hosted Skyvern, the API **Base URL**. Choose the **Workflow** or **Task** resource and a dispatch operation, then use the matching Get operation with the returned run ID. For **Get Workflow**, also select the same workflow (or provide its ID) in **Workflow Name or ID**, and enter the returned run ID in **Workflow Run ID**. The node's workflow selector lists at most 100 workflows.
+
+### Workato
+
+[Add the Skyvern connector from the Workato listing](https://www.workato.com/integrations/skyvern) to a recipe and create its connection with your organization API key. Choose **Run a Workflow** or **Create and Run Task**. Workato's **Get Workflow** action looks up a workflow by workflow ID; it does not retrieve a workflow run. Pair **Create and Run Task V2** with **Get Task V2** and its returned `tsk_v2_...` ID; for v1 tasks, use **Get Task** with the task ID.
+
+Workflow run IDs start with `wr_`; v1 task IDs start with `tsk_`, and Task V2 IDs start with `tsk_v2_`. A run may finish after the builder's action returns. Use the matching Get action when that builder provides one, or watch the run in Skyvern history. If a Run action offers a webhook callback URL, you can provide one that Skyvern can reach instead of polling.
 
 <Tip>
 Watch progress in the Skyvern app while you test. Every run started from a platform appears in your run history like any other run. See [Runs and schedules](/cloud/runs).
 </Tip>
-
-### Zapier
-
-Add Skyvern in your Zap and paste your API key. Listing: [zapier.com/apps/skyvern](https://zapier.com/apps/skyvern/integrations).
-
-### Make
-
-Add Skyvern in your scenario and paste your API key. Listing: [make.com/en/integrations/skyvern-ai](https://www.make.com/en/integrations/skyvern-ai).
-
-### n8n
-
-Install the community node [`n8n-nodes-skyvern`](https://www.npmjs.com/package/n8n-nodes-skyvern), add it to your workflow and paste your API key.
-
-### Workato
-
-Add the Skyvern connector to your recipe and paste your API key. Listing: [workato.com/integrations/skyvern](https://www.workato.com/integrations/skyvern).
 
 ## Next
 

@@ -5,20 +5,15 @@ import { useCdpInput } from "./useCdpInput";
 
 const mocks = vi.hoisted(() => ({
   credentialGetter: vi.fn(async () => null),
-  getCredentialParam: vi.fn(async () => "token=Bearer+test-token"),
+  getWebSocketProtocols: vi.fn(async () => ["skyvern.v1", "bearer.test-token"]),
 }));
 
 vi.mock("@/hooks/useCredentialGetter", () => ({
   useCredentialGetter: () => mocks.credentialGetter,
 }));
 
-vi.mock("@/store/useClientIdStore", () => ({
-  useClientIdStore: (selector: (state: { clientId: string }) => unknown) =>
-    selector({ clientId: "client-test" }),
-}));
-
 vi.mock("@/util/env", () => ({
-  getCredentialParam: mocks.getCredentialParam,
+  getWebSocketProtocols: mocks.getWebSocketProtocols,
 }));
 
 type SocketListener = (event: Event) => void;
@@ -60,6 +55,7 @@ class MockWebSocket {
 async function renderInputHook() {
   renderHook(() =>
     useCdpInput({
+      clientId: "client-test",
       inputWsUrl: "wss://input.test",
       interactive: true,
       viewportWidth: 1280,
@@ -77,10 +73,12 @@ async function renderControllingInputHook(
     onClipboardPaste?: (text: string) => void;
     onClipboardCopy?: () => void;
     forwardCopyShortcut?: boolean;
+    onToggleConsole?: () => void;
   } = {},
 ) {
   const { result } = renderHook(() =>
     useCdpInput({
+      clientId: "client-test",
       inputWsUrl: "wss://input.test",
       interactive: true,
       viewportWidth: 1280,
@@ -102,6 +100,7 @@ async function renderControllingInputHook(
 async function renderWheelInputHook() {
   const hook = renderHook(() =>
     useCdpInput({
+      clientId: "client-test",
       inputWsUrl: "wss://input.test",
       interactive: true,
       viewportWidth: 1280,
@@ -144,7 +143,10 @@ function fakeKeyboardEvent(
   key: string,
   code: string,
   modifiers: Partial<
-    Pick<React.KeyboardEvent, "altKey" | "ctrlKey" | "metaKey" | "shiftKey">
+    Pick<
+      React.KeyboardEvent,
+      "altKey" | "ctrlKey" | "metaKey" | "shiftKey" | "repeat"
+    >
   > = {},
 ): React.KeyboardEvent {
   return {
@@ -154,6 +156,7 @@ function fakeKeyboardEvent(
     ctrlKey: modifiers.ctrlKey ?? false,
     metaKey: modifiers.metaKey ?? false,
     shiftKey: modifiers.shiftKey ?? false,
+    repeat: modifiers.repeat ?? false,
     preventDefault: vi.fn(),
   } as unknown as React.KeyboardEvent;
 }
@@ -675,6 +678,7 @@ describe("useCdpInput key handling", () => {
     const { result, rerender } = renderHook(
       ({ paste }: { paste?: (text: string) => void }) =>
         useCdpInput({
+          clientId: "client-test",
           inputWsUrl: "wss://input.test",
           interactive: true,
           viewportWidth: 1280,
@@ -757,6 +761,51 @@ describe("useCdpInput key handling", () => {
       expect.objectContaining({ eventType: "keyUp", code: "KeyV" }),
     ]);
   });
+
+  it("toggles the console on F12 without forwarding keyDown/keyUp when console is available", async () => {
+    const onToggleConsole = vi.fn();
+    const result = await renderControllingInputHook({ onToggleConsole });
+    const socket = MockWebSocket.instances[0]!;
+    act(() => {
+      socket.emitMessage(JSON.stringify({ kind: "console", available: true }));
+    });
+    socket.send.mockClear();
+
+    const keyDown = fakeKeyboardEvent("F12", "F12");
+    const repeatDown = fakeKeyboardEvent("F12", "F12", { repeat: true });
+    const keyUp = fakeKeyboardEvent("F12", "F12");
+
+    act(() => {
+      result.current.handlers.handleKeyDown(keyDown);
+      result.current.handlers.handleKeyDown(repeatDown);
+      result.current.handlers.handleKeyUp(keyUp);
+    });
+
+    expect(onToggleConsole).toHaveBeenCalledTimes(1);
+    expect(keyDown.preventDefault).toHaveBeenCalled();
+    expect(keyUp.preventDefault).toHaveBeenCalled();
+    expect(socket.send).not.toHaveBeenCalled();
+  });
+
+  it("still forwards F12 to the remote page when console is unavailable", async () => {
+    const onToggleConsole = vi.fn();
+    const result = await renderControllingInputHook({ onToggleConsole });
+    const socket = MockWebSocket.instances[0]!;
+    socket.send.mockClear();
+
+    act(() => {
+      result.current.handlers.handleKeyDown(fakeKeyboardEvent("F12", "F12"));
+      result.current.handlers.handleKeyUp(fakeKeyboardEvent("F12", "F12"));
+    });
+
+    expect(onToggleConsole).not.toHaveBeenCalled();
+    expect(
+      socket.send.mock.calls.map((call) => JSON.parse(String(call[0]))),
+    ).toEqual([
+      expect.objectContaining({ eventType: "rawKeyDown", code: "F12" }),
+      expect.objectContaining({ eventType: "keyUp", code: "F12" }),
+    ]);
+  });
 });
 
 describe("useCdpInput navigate", () => {
@@ -775,6 +824,7 @@ describe("useCdpInput navigate", () => {
   it("does not send a navigateEvent when the user has not taken control", async () => {
     const { result } = renderHook(() =>
       useCdpInput({
+        clientId: "client-test",
         inputWsUrl: "wss://input.test",
         interactive: true,
         viewportWidth: 1280,
@@ -797,6 +847,7 @@ describe("useCdpInput navigate", () => {
   it("sends a navigateEvent over the existing input socket once controlling", async () => {
     const { result } = renderHook(() =>
       useCdpInput({
+        clientId: "client-test",
         inputWsUrl: "wss://input.test",
         interactive: true,
         viewportWidth: 1280,
@@ -825,6 +876,7 @@ describe("useCdpInput navigate", () => {
   it("surfaces a navigate-error message the server sends back", async () => {
     const { result } = renderHook(() =>
       useCdpInput({
+        clientId: "client-test",
         inputWsUrl: "wss://input.test",
         interactive: true,
         viewportWidth: 1280,
@@ -849,6 +901,7 @@ describe("useCdpInput navigate", () => {
   it("clears a stale navigateError when control is ceded", async () => {
     const { result } = renderHook(() =>
       useCdpInput({
+        clientId: "client-test",
         inputWsUrl: "wss://input.test",
         interactive: true,
         viewportWidth: 1280,
@@ -879,6 +932,7 @@ describe("useCdpInput navigate", () => {
   it("clears a stale navigateError on reconnect (fresh ready message)", async () => {
     const { result } = renderHook(() =>
       useCdpInput({
+        clientId: "client-test",
         inputWsUrl: "wss://input.test",
         interactive: true,
         viewportWidth: 1280,

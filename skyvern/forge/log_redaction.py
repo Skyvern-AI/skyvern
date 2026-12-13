@@ -19,6 +19,7 @@ import json
 import re
 import typing
 from collections.abc import Mapping
+from urllib.parse import unquote_plus, urlsplit, urlunsplit
 
 from pydantic import BaseModel
 
@@ -40,9 +41,17 @@ SENSITIVE_HEADERS = {
     "set-cookie",
     "x-api-key",
     "x-marketplace-api-key",
+    "sec-websocket-protocol",
     "x-posthog-attribution",
     "x-copilot-credential-recovery-token",
+    "x-ember-credential-recovery-token",
+    "x-skyvern-signature",
+    "x-skyvern-sms-token",
     "stripe-signature",
+    "svix-id",
+    "svix-timestamp",
+    "svix-signature",
+    "x-drive-resource-key",
 }
 
 # Exact field names that are always redacted.  Use a set for O(1) lookup
@@ -54,6 +63,7 @@ SENSITIVE_FIELDS: set[str] = {
     "password",
     "secret",
     "token",
+    "inbound_token",
     "credential_recovery_token",
     "resume_token",
     "api_key",
@@ -107,6 +117,10 @@ _ARTIFACT_CONTENT_URL_QUERY_RE = re.compile(r"(/v1/artifacts/[^/\s\"'<>]+/conten
 # pass `?token=Bearer%20<jwt>` as a query string. The token class spans base64url,
 # standard base64 (`+ / =`) and opaque values (`~`), so a credential is consumed whole.
 _BEARER_TOKEN_RE = re.compile(r"(?i)(token=)(?:Bearer(?:%20|\s+))?[A-Za-z0-9._%~+/=-]+")
+# Streaming auth no longer honors `?apikey=<key>`, but a stale client can still put a live key in a URL.
+_APIKEY_QUERY_RE = re.compile(r"(?i)(\bapikey=)[A-Za-z0-9._%~+/=-]+")
+# Streaming credentials carried as `Sec-WebSocket-Protocol` items: `bearer.<jwt>` / `apikey.<key>`.
+_WS_PROTOCOL_CREDENTIAL_RE = re.compile(r"(?i)\b(bearer|apikey)\.[A-Za-z0-9._~+/=-]+")
 # `Authorization: Bearer <token>` / `Proxy-Authorization: Bearer <token>` header
 # values (including dict-repr forms like `'authorization': 'Bearer ...'`). The whole
 # credential after the scheme is dropped regardless of its shape: in a credential
@@ -176,16 +190,66 @@ def strip_artifact_url_query(value: str) -> str:
     return _ARTIFACT_CONTENT_URL_QUERY_RE.sub(r"\1", value)
 
 
+_MAX_LOGGED_QUERY_NAMES = 20
+
+
+def is_url_log_key(key: object) -> bool:
+    if not isinstance(key, str):
+        return False
+    normalized = key.lower()
+    if normalized not in ("url", "urls", "href") and not normalized.endswith(("_url", "_urls")):
+        return False
+    return not (is_sensitive_key(normalized) or is_proxy_observability_key(normalized))
+
+
+def strip_url_query(value: str) -> str:
+    """Drop URL userinfo and fragment, and replace the query with its key names: ``?[query:k1,k2]``."""
+    if "?" not in value and "#" not in value and "@" not in value:
+        return value
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return REDACTED
+    netloc = parts.netloc.rpartition("@")[2]
+    query = ""
+    if parts.query:
+        names: dict[str, None] = {}
+        for item in parts.query.split("&"):
+            name, has_value, _raw = item.partition("=")
+            if not has_value:
+                continue
+            names[unquote_plus(name)] = None
+            if len(names) >= _MAX_LOGGED_QUERY_NAMES:
+                break
+        query = f"[query:{','.join(names)}]" if names else "[query]"
+    stripped = urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+    return f"{stripped}?{query}" if query else stripped
+
+
+_URL_IN_TEXT_RE = re.compile(r"https?://[^\s\"'<>]+", re.IGNORECASE)
+
+
+def strip_url_queries_in_text(value: str) -> str:
+    if "?" not in value and "#" not in value and "@" not in value:
+        return value
+    return _URL_IN_TEXT_RE.sub(lambda match: strip_url_query(match.group(0)), value)
+
+
 def redact_bearer_tokens_in_text(value: str) -> str:
     """Redact Bearer credentials from a single string.
 
-    Covers `?token=Bearer%20<jwt>` query strings, `Authorization: Bearer <token>`
+    Covers `?token=Bearer%20<jwt>` and `?apikey=<key>` query strings, `bearer.<jwt>` / `apikey.<key>`
+    WebSocket subprotocol items, `Authorization: Bearer <token>`
     (and `Proxy-Authorization`) header values of any token shape, and bare
     `Bearer <token>` runs in exception / free text (guarded against prose).
     """
     lowered = value.lower()
     if "token=" in lowered:
         value = _BEARER_TOKEN_RE.sub(r"\1<redacted>", value)
+    if "apikey=" in lowered:
+        value = _APIKEY_QUERY_RE.sub(r"\1<redacted>", value)
+    if "bearer." in lowered or "apikey." in lowered:
+        value = _WS_PROTOCOL_CREDENTIAL_RE.sub(r"\1.<redacted>", value)
     if "authorization" in lowered:
         value = _AUTH_HEADER_BEARER_RE.sub(r"\1Bearer <redacted>", value)
     if "bearer" in lowered:

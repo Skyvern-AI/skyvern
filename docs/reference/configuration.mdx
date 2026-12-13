@@ -49,15 +49,15 @@ For most deployments, configure a single provider using `LLM_KEY`. Skyvern also 
 
 ## Recommended models
 
-**Best models for production (2026):**
+**Recommended models:**
 
 | Provider | Primary Model | Secondary Model | Notes |
 |----------|--------------|-----------------|-------|
-| **Anthropic** | `ANTHROPIC_CLAUDE4.7_OPUS` | `ANTHROPIC_CLAUDE4.6_SONNET` | Most capable |
-| **OpenAI** | `OPENAI_GPT5_5` | `OPENAI_GPT5_4` | Latest |
+| **Anthropic** | `ANTHROPIC_CLAUDE5_OPUS` | `ANTHROPIC_CLAUDE4.6_SONNET` | Claude Opus 5, the first model `skyvern init` offers |
+| **OpenAI** | `OPENAI_GPT5_5` | `OPENAI_GPT5_4` | GPT-5.5, used when `LLM_KEY` is unset |
 | **xAI** | `XAI_GROK_4_5` | `XAI_GROK_4_5` | Grok 4.5 |
-| **Google** | `GEMINI_3_PRO` | `GEMINI_3.0_FLASH` | Latest |
-| **AWS Bedrock** | `BEDROCK_ANTHROPIC_CLAUDE4.7_OPUS_INFERENCE_PROFILE` | `BEDROCK_ANTHROPIC_CLAUDE4.6_SONNET_INFERENCE_PROFILE` | Latest Claude |
+| **Google** | `GEMINI_3_PRO` | `GEMINI_3.0_FLASH` | Gemini 3.1 Pro |
+| **AWS Bedrock** | `BEDROCK_ANTHROPIC_CLAUDE5_OPUS_INFERENCE_PROFILE` | `BEDROCK_ANTHROPIC_CLAUDE4.6_SONNET_INFERENCE_PROFILE` | Claude Opus 5 |
 
 ---
 
@@ -75,14 +75,23 @@ LLM_KEY=OPENAI_GPT5_5
 
 | LLM_KEY | Notes |
 |---------|-------|
+| **GPT-5.6** | |
+| `OPENAI_GPT5_6_SOL` | |
+| `OPENAI_GPT5_6_TERRA` | |
+| `OPENAI_GPT5_6_LUNA` | |
 | **GPT-5.5** | |
-| `OPENAI_GPT5_5` | Latest flagship, recommended for complex tasks |
+| `OPENAI_GPT5_5` | Used when `LLM_KEY` is unset |
 | **GPT-5 Series** | |
 | `OPENAI_GPT5_4` | |
+| `OPENAI_GPT5_4_MINI` | |
+| `OPENAI_GPT5_4_MINI_FLEX` | Flex service tier, 180-second timeout per call |
+| `OPENAI_GPT5_4_NANO` | |
+| `OPENAI_GPT5_4_NANO_FLEX` | Flex service tier, 180-second timeout per call |
 | `OPENAI_GPT5` | |
 | `OPENAI_GPT5_MINI` | |
-| `OPENAI_GPT5_MINI_FLEX` | Flex service tier, 15min timeout |
+| `OPENAI_GPT5_MINI_FLEX` | Flex service tier, 180-second timeout per call |
 | `OPENAI_GPT5_NANO` | |
+| `OPENAI_GPT5_NANO_FLEX` | Flex service tier, 180-second timeout per call |
 | `OPENAI_GPT5_1` | |
 | `OPENAI_GPT5_2` | |
 | **GPT-4 Series** | |
@@ -132,7 +141,7 @@ LLM_KEY=XAI_GROK_4_5
 # Override the default API endpoint
 XAI_API_BASE=https://api.x.ai/v1
 
-# Supported values: low, medium, high. Unset to use xAI's default.
+# Supported values: low, medium, high. Defaults to medium. Set it empty to use xAI's default.
 XAI_REASONING_EFFORT=medium
 ```
 
@@ -145,22 +154,33 @@ Claude models from [anthropic.com](https://www.anthropic.com/).
 ```bash .env
 ENABLE_ANTHROPIC=true
 ANTHROPIC_API_KEY=sk-ant-...
-LLM_KEY=ANTHROPIC_CLAUDE4.7_OPUS
+LLM_KEY=ANTHROPIC_CLAUDE5_OPUS
 ```
 
 ### Available models
 
 | LLM_KEY | Notes |
 |---------|-------|
+| **Claude 5.5** | |
+| `ANTHROPIC_CLAUDE5.5_OPUS` | |
+| `ANTHROPIC_CLAUDE5.5_SONNET` | |
+| `ANTHROPIC_CLAUDE5_5_HAIKU` | |
+| **Claude 5** | |
+| `ANTHROPIC_CLAUDE5_OPUS` | The first model `skyvern init` offers |
+| **Claude Fable** | |
+| `ANTHROPIC_CLAUDE5.1_FABLE` | |
+| `ANTHROPIC_CLAUDE5_FABLE` | |
+| **Claude 4.8** | |
+| `ANTHROPIC_CLAUDE4.8_OPUS` | |
 | **Claude 4.7** | |
-| `ANTHROPIC_CLAUDE4.7_OPUS` | Latest, most capable |
+| `ANTHROPIC_CLAUDE4.7_OPUS` | |
 | **Claude 4.6** | |
 | `ANTHROPIC_CLAUDE4.6_OPUS` | |
 | `ANTHROPIC_CLAUDE4.6_SONNET` | Recommended for secondary use |
 | **Claude 4.5** | |
 | `ANTHROPIC_CLAUDE4.5_OPUS` | |
 | `ANTHROPIC_CLAUDE4.5_SONNET` | |
-| `ANTHROPIC_CLAUDE4.5_HAIKU` | Fastest |
+| `ANTHROPIC_CLAUDE4.5_HAIKU` | |
 | **Claude 4** | |
 | `ANTHROPIC_CLAUDE4_OPUS` | |
 | `ANTHROPIC_CLAUDE4_SONNET` | |
@@ -214,15 +234,13 @@ LLM_KEY=GEMINI_3_PRO
 | LLM_KEY | Notes |
 |---------|-------|
 | **Gemini 3** | |
-| `GEMINI_3_PRO` | Recommended for primary use |
+| `GEMINI_3_PRO` | Gemini 3.1 Pro, recommended for primary use. `GEMINI_3.1_PRO` is the same model. |
+| `GEMINI_3.6_FLASH` | |
+| `GEMINI_3.5_FLASH` | |
 | `GEMINI_3.0_FLASH` | Recommended for secondary use |
-| `GEMINI_3.1_FLASH_LITE` | Fastest, most cost-efficient |
-| **Gemini 2.5** | |
-| `GEMINI_2.5_PRO` | |
-| `GEMINI_2.5_PRO_PREVIEW` | |
-| `GEMINI_2.5_PRO_EXP_03_25` | Experimental |
-| `GEMINI_2.5_FLASH` | |
-| `GEMINI_2.5_FLASH_PREVIEW` | |
+| `GEMINI_3.5_FLASH_LITE` | |
+| `GEMINI_3.1_FLASH_LITE` | |
+| `GEMINI_3.1_FLASH_LITE_FLEX` | Flex service tier, 180-second timeout per call |
 | **Gemini 2.0** | |
 | `GEMINI_FLASH_2_0` | |
 | `GEMINI_FLASH_2_0_LITE` | |
@@ -264,15 +282,14 @@ For global endpoint access, set `VERTEX_LOCATION=global` and ensure `VERTEX_PROJ
 | LLM_KEY | Notes |
 |---------|-------|
 | **Gemini 3** | |
-| `VERTEX_GEMINI_3_PRO` | Recommended for primary use |
+| `VERTEX_GEMINI_3_PRO` | Gemini 3.1 Pro, recommended for primary use. `VERTEX_GEMINI_3.1_PRO` and `VERTEX_GEMINI_3.0_PRO` are the same model. |
+| `VERTEX_GEMINI_3.6_FLASH` | |
+| `VERTEX_GEMINI_3.5_FLASH` | |
 | `VERTEX_GEMINI_3.0_FLASH` | Recommended for secondary use |
-| `VERTEX_GEMINI_3.1_FLASH_LITE` | Fastest, most cost-efficient |
-| **Gemini 2.5** | |
-| `VERTEX_GEMINI_2.5_PRO` | |
-| `VERTEX_GEMINI_2.5_PRO_PREVIEW` | |
-| `VERTEX_GEMINI_2.5_FLASH` | |
-| `VERTEX_GEMINI_2.5_FLASH_LITE` | |
-| `VERTEX_GEMINI_2.5_FLASH_PREVIEW` | |
+| `VERTEX_GEMINI_3.5_FLASH_LITE` | |
+| `VERTEX_GEMINI_3.1_FLASH_LITE` | |
+| **Gemini 3 Flex** | |
+| `VERTEX_GEMINI_3.1_PRO_FLEX`, `VERTEX_GEMINI_3.6_FLASH_FLEX`, `VERTEX_GEMINI_3.5_FLASH_FLEX`, `VERTEX_GEMINI_3.0_FLASH_FLEX`, `VERTEX_GEMINI_3.5_FLASH_LITE_FLEX`, `VERTEX_GEMINI_3.1_FLASH_LITE_FLEX` | The models above on the Flex service tier, 180-second timeout per call |
 | **Gemini 2.0** | |
 | `VERTEX_GEMINI_FLASH_2_0` | |
 | **Gemini 1.5 Legacy** | |
@@ -287,7 +304,7 @@ Run Anthropic Claude through your AWS account.
 
 ```bash .env
 ENABLE_BEDROCK=true
-LLM_KEY=BEDROCK_ANTHROPIC_CLAUDE4.7_OPUS_INFERENCE_PROFILE
+LLM_KEY=BEDROCK_ANTHROPIC_CLAUDE5_OPUS_INFERENCE_PROFILE
 AWS_REGION=us-west-2
 AWS_ACCESS_KEY_ID=AKIA...
 AWS_SECRET_ACCESS_KEY=...
@@ -298,7 +315,7 @@ AWS_SECRET_ACCESS_KEY=...
 1. Create an IAM user with `AmazonBedrockFullAccess` policy
 2. Generate access keys for the IAM user
 3. In the [Bedrock console](https://console.aws.amazon.com/bedrock/), go to **Model Access**
-4. Enable access to Claude Opus 4.7
+4. Enable access to Claude Opus 5
 
 ### Available models
 
@@ -307,8 +324,19 @@ AWS_SECRET_ACCESS_KEY=...
 | **Amazon Nova (AWS Native)** | |
 | `BEDROCK_AMAZON_NOVA_PRO` | |
 | `BEDROCK_AMAZON_NOVA_LITE` | |
+| **Claude 5.5** | |
+| `BEDROCK_ANTHROPIC_CLAUDE5.5_OPUS_INFERENCE_PROFILE` | Cross-region |
+| `BEDROCK_ANTHROPIC_CLAUDE5.5_SONNET_INFERENCE_PROFILE` | Cross-region |
+| `BEDROCK_ANTHROPIC_CLAUDE5_5_HAIKU_INFERENCE_PROFILE` | Cross-region |
+| **Claude 5** | |
+| `BEDROCK_ANTHROPIC_CLAUDE5_OPUS_INFERENCE_PROFILE` | Cross-region |
+| **Claude Fable** | |
+| `BEDROCK_ANTHROPIC_CLAUDE5.1_FABLE_INFERENCE_PROFILE` | Cross-region |
+| `BEDROCK_ANTHROPIC_CLAUDE5_FABLE_INFERENCE_PROFILE` | Cross-region |
+| **Claude 4.8** | |
+| `BEDROCK_ANTHROPIC_CLAUDE4.8_OPUS_INFERENCE_PROFILE` | Cross-region |
 | **Claude 4.7** | |
-| `BEDROCK_ANTHROPIC_CLAUDE4.7_OPUS_INFERENCE_PROFILE` | Cross-region, latest |
+| `BEDROCK_ANTHROPIC_CLAUDE4.7_OPUS_INFERENCE_PROFILE` | Cross-region |
 | **Claude 4.6** | |
 | `BEDROCK_ANTHROPIC_CLAUDE4.6_OPUS_INFERENCE_PROFILE` | Cross-region |
 | `BEDROCK_ANTHROPIC_CLAUDE4.6_SONNET_INFERENCE_PROFILE` | Cross-region |
@@ -455,7 +483,7 @@ OLLAMA_SUPPORTS_VISION=false
 4. Configure Skyvern to connect
 
 <Warning>
-Most Ollama models don't support vision. Set `OLLAMA_SUPPORTS_VISION=false`. Without vision, Skyvern relies on DOM analysis instead of screenshot analysis, which may reduce accuracy on complex pages.
+Set `OLLAMA_SUPPORTS_VISION=true` only for a model that reads images. It defaults to `false`. Without vision, Skyvern sends the model no screenshots and works from the page's elements alone, which may reduce accuracy on complex pages. Ember also can't read a video you attach to its chat.
 </Warning>
 
 ### Docker networking
@@ -465,7 +493,7 @@ When running Skyvern in Docker and Ollama on the host:
 | Host OS | OLLAMA_SERVER_URL |
 |---------|-------------------|
 | macOS/Windows | `http://host.docker.internal:11434` |
-| Linux | `http://172.17.0.1:11434` (Docker bridge IP) |
+| Linux | `http://host.docker.internal:11434` (the open-source `docker-compose.yml` maps it to the host), or `http://172.17.0.1:11434` (Docker bridge IP) |
 
 ---
 
@@ -483,12 +511,29 @@ LLM_KEY=OPENAI_COMPATIBLE
 
 | Variable | Default | What it does |
 |---|---|---|
+| `OPENAI_COMPATIBLE_SUPPORTS_VISION` | `false` | Whether Skyvern sends screenshots to the model. Set to `true` only if the selected model supports images. |
 | `OPENAI_COMPATIBLE_REASONING_EFFORT` | unset | Reasoning effort sent to the model, for example `low`, `medium` or `high` |
 
 This is useful for:
 - Running local models with a unified API
 - Using LiteLLM as a proxy to switch between providers
 - Connecting to self-hosted inference servers
+
+### Example: DemonRoute
+
+DemonRoute serves models through an OpenAI-compatible endpoint. Point the same variables at its base URL and set the model name to a model ID from DemonRoute's catalog:
+
+```bash .env
+ENABLE_OPENAI_COMPATIBLE=true
+OPENAI_COMPATIBLE_MODEL_NAME=your-model-id
+OPENAI_COMPATIBLE_API_KEY=your-demonroute-api-key
+OPENAI_COMPATIBLE_API_BASE=https://api.demonroute.com/v1
+LLM_KEY=OPENAI_COMPATIBLE
+```
+
+<Note>
+Third-party providers are not tested or endorsed by Skyvern. Skyvern sends page content from your runs to the provider you configure, so review its models and terms before you use it.
+</Note>
 
 ---
 
@@ -530,7 +575,7 @@ Configure a cheaper model for lightweight operations:
 
 ```bash .env
 # Main model for complex decisions
-LLM_KEY=ANTHROPIC_CLAUDE4.7_OPUS
+LLM_KEY=ANTHROPIC_CLAUDE5_OPUS
 # or: OPENAI_GPT5_5
 # or: GEMINI_3_PRO
 
@@ -541,12 +586,12 @@ SECONDARY_LLM_KEY=ANTHROPIC_CLAUDE4.6_SONNET
 ```
 
 <Tip>
-**Recommended primary models (latest):**
-- **Anthropic Claude 4.7 Opus** (`ANTHROPIC_CLAUDE4.7_OPUS`) - Most capable
-- **OpenAI GPT-5.5** (`OPENAI_GPT5_5`) - Latest
-- **Google Gemini 3 Pro** (`GEMINI_3_PRO`) - Latest
+**Recommended primary models:**
+- **Anthropic Claude Opus 5** (`ANTHROPIC_CLAUDE5_OPUS`)
+- **OpenAI GPT-5.5** (`OPENAI_GPT5_5`)
+- **Google Gemini 3.1 Pro** (`GEMINI_3_PRO`)
 
-**Recommended secondary models (latest):**
+**Recommended secondary models:**
 - **Claude 4.6 Sonnet** (`ANTHROPIC_CLAUDE4.6_SONNET`) - Balanced
 - **GPT-5.4** (`OPENAI_GPT5_4`) - Fast reasoning
 - **Gemini 3.0 Flash** (`GEMINI_3.0_FLASH`) - Faster Gemini 3
@@ -560,11 +605,20 @@ For fine-grained control, you can override models for specific operations:
 # Model for data extraction from pages (defaults to LLM_KEY if not set)
 EXTRACTION_LLM_KEY=ANTHROPIC_CLAUDE4.5_SONNET
 
-# Model for generating code/scripts in code blocks (defaults to LLM_KEY if not set)
+# Model a cached script uses to work out the values it types (defaults to SECONDARY_LLM_KEY, then LLM_KEY)
 SCRIPT_GENERATION_LLM_KEY=OPENAI_GPT5
 ```
 
 Most deployments don't need task-specific models. Start with `LLM_KEY` and `SECONDARY_LLM_KEY`.
+
+### Model call settings
+
+| Variable | Default | What it does |
+|---|---|---|
+| `LLM_KEY` | `OPENAI_GPT5_5` (`.env.example` leaves it empty) | Model for every call that has no task-specific key |
+| `LLM_CONFIG_TIMEOUT` | `300` | Seconds to wait for one model call, unless the model sets its own (Flex models use 180) |
+| `LLM_CONFIG_MAX_TOKENS` | `4096` | Largest response from an OpenRouter or Groq model, or from an `LLM_KEY` that matches no model in the tables above |
+| `LLM_CONFIG_SUPPORT_VISION` | `true` | Whether Skyvern sends screenshots to those same models |
 
 ---
 
@@ -575,22 +629,24 @@ Set these in `.env` (or the backend secret on Kubernetes) and restart the server
 | Variable | Default | What it does |
 |---|---|---|
 | `BROWSER_TYPE` | `chromium-headful` | `chromium-headful`, `chromium-headless` or `cdp-connect` |
-| `BROWSER_STREAMING_MODE` | `vnc` (Docker Compose sets `cdp`) | How the app streams the live browser. An existing `.env` value wins. |
+| `BROWSER_STREAMING_MODE` | `vnc` (Docker Compose, `.env.example` and `skyvern init` set `cdp`) | How the app streams the live browser. An existing `.env` value wins. |
 | `BROWSER_LOCALE` | unset | Browser locale, for example `en-US` |
 | `BROWSER_TIMEZONE` | `America/New_York` | IANA timezone |
 | `BROWSER_WIDTH` / `BROWSER_HEIGHT` | `1920` / `1080` | Viewport size |
 | `BROWSER_ACTION_TIMEOUT_MS` | `5000` | Wait for one click or keystroke |
+| `BROWSER_ELEMENT_LOOKUP_TIMEOUT_MS` | `5000` | Wait for one element lookup that Playwright can't bound itself, such as counting matches or walking an iframe chain. Skyvern adds 5 seconds of headroom, then fails the action instead of waiting on a page that stopped answering. |
 | `BROWSER_SCREENSHOT_TIMEOUT_MS` | `20000` | Wait for a screenshot |
 | `BROWSER_LOADING_TIMEOUT_MS` | `60000` | Wait for a page load |
 | `BROWSER_SCRAPING_BUILDING_ELEMENT_TREE_TIMEOUT_MS` | `60000` | Wait for DOM analysis on large pages |
+| `AUTO_COMPLETION_LADDER_BUDGET_SECONDS` | `60` | Budget for the extra values Skyvern types into an autocomplete field when the first one matches nothing, measured from the first attempt. Past it, Skyvern doesn't start another guess (one already running can finish), then clears the field and tries to pick from the full option list instead. `0` removes the limit. |
 | `BROWSER_MAX_PAGES_NUMBER` | `10` | Open tabs per browser. Lower it to save memory. |
 | `BROWSER_LOGS_ENABLED` | `true` | Save the browser console log as an artifact |
-| `BROWSER_POLICY_FILE` | `/etc/chromium/policies/managed/policies.json` | Chrome enterprise policy file |
-| `VIDEO_PATH` | `./video` (`.env.example` sets `./videos`) | Where recordings are written while the browser runs |
-| `MAX_STEPS_PER_RUN` | `10` (`.env.example` sets `50`) | Step limit per run |
+| `VIDEO_PATH` | `./video` (`.env.example` and `skyvern init` set `./videos`) | Where recordings are written while the browser runs |
+| `MAX_STEPS_PER_RUN` | `10` (`.env.example` and `skyvern init` set `50`) | Step limit per run |
 | `MAX_SCRAPING_RETRIES` | `0` | Extra attempts when reading a page fails |
 | `EXTENSIONS_BASE_PATH` | `./extensions` | Folder that holds unpacked Chrome extensions |
 | `EXTENSIONS` | `[]` | Extension folder names inside `EXTENSIONS_BASE_PATH` to load into every browser, as a JSON list: `EXTENSIONS='["my-extension"]'` |
+| `BROWSER_ADDITIONAL_ARGS` | `[]` | Extra Chrome command-line flags for every browser Skyvern launches, as a JSON list: `BROWSER_ADDITIONAL_ARGS='["--lang=de-DE"]'` |
 
 Match `BROWSER_LOCALE` and `BROWSER_TIMEZONE` to the region the site expects. A mismatch can trigger bot detection.
 
@@ -632,36 +688,34 @@ On out-of-memory errors, lower `BROWSER_MAX_PAGES_NUMBER`, shrink the viewport, 
 
 **Connect to a Chrome that is already running.** In Chrome, open `chrome://inspect/#remote-debugging` and turn on remote debugging. Skyvern auto-discovers a local debugging server, or accepts a pasted `ws://.../devtools/browser/...` URL. `skyvern init browser` walks you through it.
 
-If Skyvern runs in Docker and can't reach Chrome's loopback listener, start a separate profile on a reachable address. Since Chrome 136, `--remote-debugging-port` is ignored for the default profile, so always pass `--user-data-dir`:
+For a classic endpoint on port 9222, start Chrome with a separate profile. Since Chrome 136, `--remote-debugging-port` is ignored for the default profile, so always pass `--user-data-dir`:
 
 ```bash
 google-chrome \
   --remote-debugging-port=9222 \
-  --remote-debugging-address=0.0.0.0 \
   --user-data-dir="$HOME/chrome-cdp-profile" \
   --no-first-run \
   --no-default-browser-check
 ```
 
+Chrome listens on `127.0.0.1` only. It ignores `--remote-debugging-address` (checked on Chrome 149, headed and headless), so `0.0.0.0` doesn't open the port to Docker or to other machines. On Linux, Docker reaches the host at `172.17.0.1`, not its loopback, so forward a port on that address to Chrome's. On Windows, use the helper below.
+
 | Skyvern runs on | `BROWSER_REMOTE_DEBUGGING_URL` |
 |---|---|
 | Same host, outside Docker | `http://127.0.0.1:9222` |
-| Docker on macOS or Windows | `http://host.docker.internal:9222/` |
-| Docker on Linux | `http://172.17.0.1:9222/` |
+| Docker on macOS | `http://host.docker.internal:9222/` |
+| Docker on Windows | The `ws://host.docker.internal:9223/devtools/browser/<id>` URL the helper below writes |
+| Docker on Linux | `http://172.17.0.1:<port>/`, where `<port>` is forwarded to Chrome's port 9222 on the host |
 | A browser pool (Browserless, a Playwright grid) | That service's CDP URL, for example `http://browserless:3000/` |
 
 If Chrome rejects the `host.docker.internal` host name, Skyvern retries with the Docker host gateway IPv4 address.
 
-On Windows with Docker Desktop, the `chrome://inspect` listener is loopback only. From an Administrator PowerShell in the Skyvern repo, run `.\scripts\windows_chrome_inspect_cdp.ps1 -UpdateEnv`, then `docker compose up -d --force-recreate skyvern`. The helper proxies `0.0.0.0:9223` to Chrome, adds a firewall rule, and writes `BROWSER_REMOTE_DEBUGGING_URL=ws://host.docker.internal:9223/devtools/browser/<id>` and `BROWSER_REMOTE_DEBUGGING_HOST_HEADER` to `.env`. Click **Allow** if Chrome asks to allow the connection. If Windows Firewall blocks port 9222 for a classic endpoint:
-
-```powershell
-New-NetFirewallRule -DisplayName "Chrome Remote Debug 9222" -Direction Inbound -LocalPort 9222 -Protocol TCP -Action Allow
-```
+On Windows with Docker Desktop, the `chrome://inspect` listener is loopback only. From an Administrator PowerShell in the Skyvern repo, run `.\scripts\windows_chrome_inspect_cdp.ps1 -UpdateEnv`, then `docker compose up -d --force-recreate skyvern`. The helper proxies `0.0.0.0:9223` to Chrome, adds a firewall rule, and writes `BROWSER_REMOTE_DEBUGGING_URL=ws://host.docker.internal:9223/devtools/browser/<id>` and `BROWSER_REMOTE_DEBUGGING_HOST_HEADER` to `.env`. Click **Allow** if Chrome asks to allow the connection.
 
 Check a classic endpoint with `curl http://localhost:9222/json/version`. It returns Chrome's version and a `webSocketDebuggerUrl`.
 
 <Warning>
-`--remote-debugging-address=0.0.0.0` exposes Chrome to the network. Use it only on a trusted network. Outside Docker, bind to `127.0.0.1`.
+A forward on `0.0.0.0`, like the helper's port 9223, exposes Chrome to the network. Remote debugging has no authentication, so anyone who reaches the port controls the browser and its profile. Use it only on a trusted network. Outside Docker, connect to `127.0.0.1:9222` and forward nothing.
 </Warning>
 
 ## Credentials and encryption
@@ -670,10 +724,11 @@ Check a classic endpoint with `curl http://localhost:9222/json/version`. It retu
 
 | Value | Store | Settings |
 |---|---|---|
-| `skyvern` (default) | Encrypted files on the server | `ENABLE_LOCAL_CREDENTIAL_VAULT` (on by default when self-hosted), `LOCAL_CREDENTIAL_VAULT_PATH` (default `~/.skyvern/credential_vault`), `LOCAL_CREDENTIAL_VAULT_KEY` (generated into that folder when unset; set it from a secret store in production) |
+| `skyvern` (default) | Encrypted files on the server | `ENABLE_LOCAL_CREDENTIAL_VAULT` (on by default while `ENV` is `local`, the self-hosted default), `LOCAL_CREDENTIAL_VAULT_PATH` (default `~/.skyvern/credential_vault`), `LOCAL_CREDENTIAL_VAULT_KEY` (generated into that folder when unset; set it from a secret store in production) |
 | `bitwarden` | A Bitwarden or Vaultwarden organization, through a `bw serve` CLI server | See [Bitwarden and Vaultwarden](#bitwarden-and-vaultwarden) |
 | `azure_vault` | Azure Key Vault | `AZURE_CREDENTIAL_VAULT` (vault name). `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`, or leave the secret unset to use Workload Identity. |
 | `gcp` | Google Secret Manager | `GCP_CREDENTIAL_VAULT_PROJECT_ID`, `GCP_CREDENTIAL_VAULT_PREFIX` (default `skyvern-cred-`, unique per deployment) |
+| `aws_secrets_manager` | AWS Secrets Manager, one secret per credential | `AWS_CREDENTIAL_VAULT_REGION` (setting it turns the store on), `AWS_CREDENTIAL_VAULT_PREFIX` (default `skyvern-credentials/`, unique per deployment), `AWS_CREDENTIAL_VAULT_KMS_KEY_ID` (optional; unset uses the `aws/secretsmanager` key). Credentials come from the default AWS chain, such as the ECS task role. The server creates, reads, updates and deletes secrets under the prefix; workers only read them. Deleting a credential deletes its secret with no recovery window. |
 | `custom` | Your own HTTP service | `CUSTOM_CREDENTIAL_API_BASE_URL`, `CUSTOM_CREDENTIAL_API_TOKEN`. The API it must implement is on [Credentials](/credentials). |
 
 ### Bitwarden and Vaultwarden
@@ -688,6 +743,9 @@ Skyvern doesn't call Bitwarden directly. It talks to a Bitwarden CLI server (`bw
 | `BITWARDEN_SERVER` | `http://localhost` | CLI server address, without the port |
 | `BITWARDEN_SERVER_PORT` | `8002` | CLI server port |
 | `BITWARDEN_TIMEOUT_SECONDS` / `BITWARDEN_MAX_RETRIES` | `60` / `3` | Per-operation timeout and retries |
+| `BITWARDEN_LOGIN_TIMEOUT_SECONDS` | `180` | Timeout for the login that opens a CLI session, and for the unlock after an API-key login. A login downloads and decrypts the whole vault, so it gets a longer budget than a read. A value below `BITWARDEN_TIMEOUT_SECONDS` is raised to it. |
+
+`BITWARDEN_TIMEOUT_SECONDS`, `BITWARDEN_MAX_RETRIES` and `BITWARDEN_LOGIN_TIMEOUT_SECONDS` don't apply to requests to the CLI server, which use fixed timeouts. They apply when Skyvern runs the `bw` CLI itself, for example to read a Bitwarden item named in a workflow parameter.
 
 **Self-hosted Vaultwarden.** The open-source `docker-compose.yml` ships two commented-out services: `vaultwarden` (the server, on `127.0.0.1:11002`) and `bitwarden-cli` (built from `bitwarden-cli-server/`). To use them:
 
@@ -706,7 +764,7 @@ Skyvern doesn't call Bitwarden directly. It talks to a Bitwarden CLI server (`bw
 
 ### Encryption at rest
 
-With `ENABLE_ENCRYPTION=true`, Skyvern encrypts stored secrets such as organization tokens and OAuth refresh tokens. The Google integrations require it.
+With `ENABLE_ENCRYPTION=true`, Skyvern encrypts stored secrets such as organization tokens and OAuth refresh tokens. Connecting a Google or Microsoft account requires it, and so does registering an external browser.
 
 | Variable | Default | What it does |
 |---|---|---|
@@ -724,12 +782,21 @@ Never change `ENCRYPTOR_AES_SECRET_KEY`, `ENCRYPTOR_AES_SALT` or `ENCRYPTOR_AES_
 | Variable | Default | What it does |
 |---|---|---|
 | `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR` or `CRITICAL`. Any other value means `INFO`. |
-| `CODE_BLOCK_MODE` | `enabled` | `disabled` rejects [Code blocks](/reference/blocks) in runs |
+| `CODE_BLOCK_MODE` | `enabled` | `enabled`, `disabled` or `entitlement`. On a self-hosted server, `disabled` and `entitlement` both reject [Code blocks](/reference/blocks) in runs. While it is unset, the older `DISABLE_CODE_BLOCK_EXECUTION=true` or `ENABLE_CODE_BLOCK=false` still turns them off. Under Docker Compose, `ENABLE_CODE_BLOCK=false` in `.env` has no effect: `docker-compose.yml` sets `ENABLE_CODE_BLOCK=true`, which wins over `.env`. Set `CODE_BLOCK_MODE=disabled` in `.env` instead. |
 | `TOTP_LIFESPAN_MINUTES` | `10` | How long a 2FA code sent to Skyvern stays usable. Older codes are ignored. |
 | `RUN_HEARTBEAT_TIMEOUT_MINUTES` | `30` | Minutes without a heartbeat from the server process that executes a run. After this time, a server marks the run `failed` and sends its failure webhook, or starts a retry under the workflow's retry policy. This can be the same server after a restart, or another server on the same database. This check applies when the API server executes runs itself (the default). |
 | `ENABLE_URL_VALIDATION` | `false` | `true` makes Skyvern refuse URLs that point at loopback, private-network or cloud-metadata addresses. Off by default. See [URL validation](#url-validation). |
+| `ENABLE_SECRET_ARTIFACT_REDACTION` | `true` | Replaces secret values in what Skyvern stores and sends: a standalone task's artifacts and browser logs, and, for a workflow with **Mask Secrets** on, its run's artifacts, browser logs and the text sent to the model. `false` turns this off for every run. |
+| `SKYVERN_TELEMETRY` | `true` | Sends usage events to Skyvern's product analytics: which API endpoints are called, the URL each task starts on, run statuses, setup steps, setup errors with their message and stack trace, and MCP and CLI tool calls. A tool-call event carries the tool name, whether the call succeeded and the error type; MCP calls add the duration, response size, and request and session IDs. Events are keyed by `ANALYTICS_ID` (default `anonymous`; `skyvern init` sets it to the email you give it, or a random ID), or by your organization ID for MCP calls. Setup and tool-call events also carry your OS, CPU architecture, platform, Python version, Skyvern version and `ENV` value, and MCP events the MCP client's name and version. `false` turns them all off. |
+| `DATABASE_STRING` | A SQLite file, `~/.skyvern/data.db` | Database connection string. `.env.example` sets a local Postgres URL, and `docker-compose.yml` sets the URL of its `postgres` service. |
+| `PORT` | `8000` | Port the API server listens on |
+| `ALLOWED_ORIGINS` | `["*"]` | Origins allowed to call the API from a browser (CORS), as a JSON list |
+| `SECRET_KEY` | `PLACEHOLDER` | Signs the API keys the server issues. Set a long random string before you create API keys: keys signed with an earlier value stop working when it changes. |
+| `SKYVERN_APP_URL` | `http://localhost:8080` | Address of the Skyvern UI, used in the links Skyvern returns and sends, such as a task's `app_url` and the browser-session link in a [Human Interaction](/reference/blocks#human-interaction) email |
+| `SMTP_HOST` / `SMTP_PORT` | `localhost` / `25` | Mail server for the emails a [Human Interaction](/reference/blocks#human-interaction) block sends |
+| `SMTP_USERNAME` / `SMTP_PASSWORD` | `username` / `password` | Login for that mail server |
 
-Set `RUN_HEARTBEAT_TIMEOUT_MINUTES` to `0` to turn off this check. Allowed values are `0` or `2` to `1440`. The check never fails a run that has no execution lease: runs from older versions, scripts, embedded clients, or servers with the check off, and runs that were already stuck before the upgrade. All server processes that share a database must use the same value and keep their clocks synchronized (NTP). When other servers share the database, they fail a server's runs if it stalls for longer than this time. They also fail its runs if it cannot reach the database for longer than this time. A single server keeps its runs and continues them when it resumes. The check does not fail runs that have not started (`created` or `queued`). When a server shuts down, it waits up to 15 seconds for failure webhooks that its reaper has started. A webhook that does not finish in that time is not sent. Webhook receivers should deduplicate deliveries by run ID, attempt, and status.
+Set `RUN_HEARTBEAT_TIMEOUT_MINUTES` to `0` to turn off this check. Allowed values are `0` or `2` to `1440`. The check never fails a run that has no execution lease: runs from older versions, scripts, embedded clients, or servers with the check off, and runs that were already stuck before the upgrade. All server processes that share a database must use the same value and keep their clocks synchronized (NTP). When other servers share the database, they fail a server's runs if it stalls for longer than this time. They also fail its runs if it cannot reach the database for longer than this time. A single server keeps its runs and continues them when it resumes. A run that has not started yet (`created` or `queued`) is failed only when the server that took it stopped before starting it. A queued workflow retry stays with the retry policy. When a server shuts down, it waits up to 15 seconds for failure webhooks that its reaper has started. A webhook that does not finish in that time is not sent. If the server that fails a run stops right after it saves the `failed` status, follow-up work it had not finished yet (the failure webhook, the status shown in the runs list, and the status of the run's child tasks) can be lost while the run stays `failed`. For runs with a retry policy, retry recovery can still restore some retry decisions. Webhook receivers should deduplicate deliveries by run ID, attempt, and status.
 
 ### URL validation
 
@@ -758,7 +825,8 @@ Whoever can start a task chooses the URLs Skyvern fetches. With validation off, 
 |---|---|---|
 | `ARTIFACT_STORAGE_PATH` | `artifacts/` inside the installed `skyvern` package (`/data/artifacts` in Docker) | `local` |
 | `VIDEO_PATH`, `HAR_PATH`, `LOG_PATH` | `./video`, `./har`, `./log` | All. Recordings are written here, then uploaded to the backend. |
-| `PRESIGNED_URL_EXPIRATION` | `86400` (24 hours) | `s3`, `azureblob`, `gcs`. Lifetime of the signed links in run responses (`recording_url`, `screenshot_urls`). |
+| `PRESIGNED_URL_EXPIRATION` | `86400` (24 hours) | `s3`. Lifetime of the signed links in run responses, such as links to downloaded files. Screenshot and recording links last at most 1 hour. On `azureblob` and `gcs`, links last 24 hours (1 hour for screenshots and recordings) and this variable is not used. With `ARTIFACT_CONTENT_HMAC_KEYRING` set, run responses carry links from your server instead, so this variable does not apply to them. |
+| `ARTIFACT_CONTENT_HMAC_KEYRING` | unset | All. JSON keys your server signs its own artifact links with, such as `{"current_kid":"v1","keys":{"v1":{"secret":"<secret>"}}}`. Generate the secret with `openssl rand -base64 32`. With this set, links in run responses point to your server instead of the storage backend, so set `SKYVERN_BASE_URL` to the address your clients use to reach it. The links work without an API key and last 12 hours by default, or 1 hour for screenshots and recordings. |
 | `MAX_UPLOAD_FILE_SIZE` | `31457280` (30 MB) | All |
 
 Each cloud backend uses four buckets (containers on Azure). The defaults are `skyvern-artifacts`, `skyvern-screenshots`, `skyvern-browser-sessions` and `skyvern-uploads`.
@@ -801,7 +869,7 @@ Minimum IAM policy:
   "Statement": [
     {
       "Effect": "Allow",
-      "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:ListBucket"],
+      "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:ListBucket", "s3:AbortMultipartUpload"],
       "Resource": [
         "arn:aws:s3:::acme-skyvern-artifacts",
         "arn:aws:s3:::acme-skyvern-artifacts/*",
@@ -816,6 +884,8 @@ Minimum IAM policy:
   ]
 }
 ```
+
+`s3:AbortMultipartUpload` lets Skyvern clean up a large upload that fails partway.
 
 Expire old artifacts with a lifecycle rule:
 
@@ -877,19 +947,19 @@ aws s3 sync ./artifacts s3://acme-skyvern-artifacts/
 # Azure
 azcopy copy './artifacts/*' 'https://acmeskyvern.blob.core.windows.net/skyvern-artifacts' --recursive
 
-docker compose restart skyvern
+docker compose up -d skyvern
 ```
 
 If artifacts don't appear, check `docker compose logs skyvern | grep -i storage`.
 
 ## Kubernetes
 
-The manifests in [`kubernetes-deployment/`](https://github.com/Skyvern-AI/skyvern/tree/main/kubernetes-deployment) create a `skyvern` namespace with `postgres`, `skyvern-backend` (API and browser, port 8000) and `skyvern-frontend` (UI on 8080, artifacts on 9090), plus a Traefik ingress routing `/api` to the backend, `/artifacts` to 9090 and `/` to the UI. Any ingress controller works; change `ingressClassName`.
+The manifests in [`kubernetes-deployment/`](https://github.com/Skyvern-AI/skyvern/tree/main/kubernetes-deployment) create a `skyvern` namespace with `postgres`, `skyvern-backend` (API and browser, port 8000) and `skyvern-frontend` (UI on 8080, artifacts on 9090), plus a Traefik ingress routing `/api` and `/v1` to the backend, `/artifacts` to 9090 and `/` to the UI. Any ingress controller works; change `ingressClassName`.
 
 | File | Set |
 |---|---|
 | `backend/backend-secrets.yaml` | The same variables as `.env`: LLM provider, `DATABASE_STRING`, `BROWSER_TYPE` |
-| `frontend/frontend-secrets.yaml` | `VITE_API_BASE_URL`, `VITE_WSS_BASE_URL`, `VITE_ARTIFACT_API_BASE_URL`, `ARTIFACT_ALLOWED_ORIGIN` (the UI's origin, not the artifact URL), `VITE_SKYVERN_API_KEY` (empty on first deploy) |
+| `frontend/frontend-secrets.yaml` | `VITE_API_BASE_URL`, `VITE_WSS_BASE_URL`, `VITE_ARTIFACT_API_BASE_URL`, `VITE_SKYVERN_API_KEY` (empty on first deploy), `VITE_ENABLE_LOG_ARTIFACTS`, `VITE_ENABLE_CODE_BLOCK` |
 | `ingress.yaml` | Your host name and TLS |
 
 After `./k8s-deploy.sh`, wait for the backend pod to show `1/1` (migrations take 1–2 minutes), then read the API key and give it to the UI:
@@ -972,9 +1042,9 @@ The manifests have no authentication. Add it at the ingress, or keep the cluster
 
 These are LLM provider errors. For Kubernetes, see the table under [Kubernetes](#kubernetes).
 
-### "To enable svg shape conversion, please set the Secondary LLM key"
+### Icons drawn as SVG are missing from what the model sees
 
-Some operations require a secondary model. Set `SECONDARY_LLM_KEY` in your environment:
+Skyvern uses the secondary model to describe SVG icons, such as an icon-only button, to the main model. Without `SECONDARY_LLM_KEY`, it leaves them out of the page elements it sends, with no error. Set one:
 
 ```bash .env
 SECONDARY_LLM_KEY=OPENAI_GPT5_4
@@ -983,13 +1053,15 @@ SECONDARY_LLM_KEY=OPENAI_GPT5_4
 ### "Context window exceeded"
 
 The page content is too large for the model's context window. Options:
-- Use a model with larger context support (GPT-5.5, Gemini 2.5 Pro, or Claude 4.7 Opus)
+- Use a model with larger context support (GPT-5.5, Gemini 3.1 Pro, or Claude 4.7 Opus)
 - Simplify your prompt to require less page analysis
 - Start from a more specific URL with less content
 
-### "Environment variables LLM_API_KEY are required for LLMProvider ..."
+### "Environment variables ... are required for LLMProvider ..."
 
-The configured `LLM_KEY` doesn't match any enabled provider, so Skyvern treats it as a generic model name and asks for `LLM_API_KEY`. Verify:
+A provider you turned on is missing a variable it needs, such as `OPENAI_API_KEY` with `ENABLE_OPENAI=true`. The message names the missing variable and the model. Set the variable or turn the provider off. While `ENV` is `local` (the default), the server starts anyway, logs `Skipping invalid LLM config`, and that model can't be used.
+
+An `LLM_KEY` that matches no model doesn't raise this error. Skyvern passes it to LiteLLM as the model name, and the call fails there. If calls fail, verify:
 1. The provider is enabled (`ENABLE_OPENAI=true`, etc.)
 2. The `LLM_KEY` value matches a supported model name exactly
 3. Model names are case-sensitive: `OPENAI_GPT5_5` not `openai_gpt5_5`

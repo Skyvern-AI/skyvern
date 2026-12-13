@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import ast
+import asyncio
 import json
 import os
+import threading
 import unicodedata
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import libcst as cst
@@ -18,11 +21,15 @@ from skyvern.core.script_generations.generate_script import _build_file_upload_s
 from skyvern.forge.prompts import prompt_engine
 from skyvern.forge.sdk.api.llm.api_handler_factory import LLMAPIHandlerFactory
 from skyvern.forge.sdk.artifact.models import ArtifactType
+from skyvern.forge.sdk.artifact.storage import unique_pdfs
 from skyvern.forge.sdk.workflow.context_manager import WorkflowRunContext
+from skyvern.forge.sdk.workflow.models import block as block_module
 from skyvern.forge.sdk.workflow.models.block import FileUploadBlock, UnsupportedStorageTypeError
 from skyvern.forge.sdk.workflow.models.parameter import OutputParameter
 from skyvern.forge.sdk.workflow.workflow_definition_converter import block_yaml_to_block
 from skyvern.schemas.workflows import BlockStatus, FileStorageType, FileUploadBlockYAML
+from skyvern.services import script_service
+from tests.unit.helpers import make_pdf
 
 
 def _output_parameter() -> OutputParameter:
@@ -61,6 +68,7 @@ def test_file_upload_block_applies_workflow_system_prompt() -> None:
     block = _file_upload_block("Upload invoices.")
     workflow_run_context = MagicMock()
     workflow_run_context.resolve_effective_workflow_system_prompt.return_value = "Follow accounting policy."
+    workflow_run_context.resolve_block_notes_section.return_value = None
 
     with patch.object(
         FileUploadBlock,
@@ -410,11 +418,13 @@ async def test_prompt_selecting_zero_files_completes_and_records_empty_output(
         "workflow_run_block_id": "workflow-run-block-id",
         "candidate_count": 3,
         "selected_count": 0,
-        "reasoning": "No candidates match.",
+        "reasoning_type": "str",
+        "reasoning_length": len("No candidates match."),
     }
     warning_event = zero_selection_warnings[0]
     for field, value in expected_fields.items():
         assert warning_event[field] == value
+    assert "No candidates match." not in repr(warning_event)
 
 
 @pytest.mark.asyncio
@@ -566,32 +576,77 @@ def test_file_upload_yaml_conversion_preserves_prompt() -> None:
     assert block.prompt == "Only upload invoices."
 
 
-@pytest.mark.parametrize("prompt", ["Only upload invoices.", ""])
-def test_generated_script_emits_prompt_when_set(prompt: str) -> None:
-    statement = _build_file_upload_statement(
-        {
-            "label": "upload",
-            "parameters": [],
-            "storage_type": "s3",
-            "prompt": prompt,
-        }
-    )
+@pytest.mark.parametrize("prompt", ["Only upload invoices.", "", None])
+def test_generated_script_emits_prompt_only_when_set(prompt: str | None) -> None:
+    block: dict[str, Any] = {"label": "upload", "parameters": [], "storage_type": "s3"}
+    if prompt is not None:
+        block["prompt"] = prompt
+    statement = _build_file_upload_statement(block)
     await_expression = statement.body[0].value
     assert isinstance(await_expression, cst.Await)
     assert isinstance(await_expression.expression, cst.Call)
-    prompt_arg = next(
+    prompt_args = [
         arg for arg in await_expression.expression.args if arg.keyword is not None and arg.keyword.value == "prompt"
+    ]
+
+    if prompt is None:
+        assert prompt_args == []
+        return
+    assert isinstance(prompt_args[0].value, cst.SimpleString)
+    assert prompt_args[0].value.evaluated_value == prompt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("current_setting", [True, False])
+async def test_cached_upload_follows_the_workflows_current_save_as_sheet_setting(
+    monkeypatch: pytest.MonkeyPatch, current_setting: bool
+) -> None:
+    script_block = {
+        "label": "upload",
+        "parameters": [],
+        "storage_type": "google_drive",
+        "google_drive_save_as_sheet": not current_setting,
+    }
+    statement = _build_file_upload_statement(script_block)
+    call = statement.body[0].value.expression
+    script_kwargs = {
+        arg.keyword.value: ast.literal_eval(cst.Module(body=[]).code_for_node(arg.value))
+        for arg in call.args
+        if arg.keyword is not None
+    }
+    current_definition = FileUploadBlock(
+        label="upload",
+        output_parameter=_output_parameter(),
+        storage_type=FileStorageType.GOOGLE_DRIVE,
+        google_drive_save_as_sheet=current_setting,
     )
+    executed: list[FileUploadBlock] = []
 
-    assert isinstance(prompt_arg.value, cst.SimpleString)
-    assert prompt_arg.value.evaluated_value == prompt
+    async def record_execution(self: FileUploadBlock, **_: object) -> SimpleNamespace:
+        executed.append(self)
+        return SimpleNamespace(status=BlockStatus.completed, failure_reason=None)
 
+    monkeypatch.setattr(
+        script_service,
+        "_validate_and_get_output_parameter",
+        AsyncMock(
+            return_value=script_service.BlockValidationOutput(
+                context=SimpleNamespace(parent_workflow_run_block_id=None),
+                label="upload",
+                output_parameter=_output_parameter(),
+                input_parameters=[],
+                workflow=SimpleNamespace(workflow_definition=SimpleNamespace(blocks=[current_definition])),
+                workflow_id="w_1",
+                workflow_run_id="wr_1",
+                organization_id="o_1",
+            )
+        ),
+    )
+    monkeypatch.setattr(script_service.FileUploadBlock, "execute_safe", record_execution)
 
-def test_generated_script_omits_absent_prompt() -> None:
-    statement = _build_file_upload_statement({"label": "upload", "parameters": [], "storage_type": "s3"})
-    code = cst.Module(body=[statement]).code
+    await script_service.upload_file(**script_kwargs)
 
-    assert "prompt=" not in code
+    assert [block.google_drive_save_as_sheet for block in executed] == [current_setting]
 
 
 def test_file_upload_selection_prompt_renders_filenames_as_contained_json_data() -> None:
@@ -641,3 +696,140 @@ async def test_upload_ignores_files_from_previous_attempts(tmp_path: Path, attem
     assert (download_dir / "report.pdf").exists()
     if attempt == "lookup_failure":
         assert any(row["log_level"] == "warning" and "attempt" in row["event"] for row in logs)
+
+
+def _write_equal_pdfs(directory: Path) -> None:
+    directory.mkdir()
+    for name in ("invoice.pdf", "invoice (1).pdf"):
+        (directory / name).write_bytes(make_pdf("Invoice 1001"))
+    (directory / "report.csv").write_text("report")
+
+
+@pytest.mark.asyncio
+async def test_prompt_can_select_both_byte_identical_pdf_copies(tmp_path: Path) -> None:
+    download_dir = tmp_path / "downloads"
+    _write_equal_pdfs(download_dir)
+    response = {
+        "reasoning": "Both invoice copies were requested.",
+        "files_to_upload": ["invoice.pdf", "invoice (1).pdf"],
+    }
+
+    execution = await _execute_file_upload(
+        _file_upload_block("Upload invoice.pdf and invoice (1).pdf."), download_dir, llm_response=response
+    )
+
+    assert execution.result.success is True
+    candidates = execution.handler.await_args.kwargs["prompt"]
+    assert "invoice.pdf" in candidates and "invoice (1).pdf" in candidates
+    assert sorted(Path(call.kwargs["file_path"]).name for call in execution.upload.await_args_list) == [
+        "invoice (1).pdf",
+        "invoice.pdf",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_no_prompt_uploads_one_copy_of_byte_identical_pdfs(tmp_path: Path) -> None:
+    download_dir = tmp_path / "downloads"
+    _write_equal_pdfs(download_dir)
+
+    execution = await _execute_file_upload(_file_upload_block(None), download_dir)
+
+    uploaded = sorted(Path(call.kwargs["file_path"]).name for call in execution.upload.await_args_list)
+    assert uploaded in (["invoice (1).pdf", "report.csv"], ["invoice.pdf", "report.csv"])
+    assert sorted(p.name for p in download_dir.iterdir()) == ["invoice (1).pdf", "invoice.pdf", "report.csv"]
+    execution.handler.assert_not_awaited()
+
+
+class _HeldComparison:
+    """Holds the upload scan's first PDF content read until released or ``hold_seconds`` pass, counting reads."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, hold_seconds: float = 2.0) -> None:
+        self.entered, self.release = threading.Event(), threading.Event()
+        self.held = self.finished = False
+        self.reads = 0
+        read, compare = unique_pdfs._PdfDigest.update, block_module.unique_pdf_paths
+
+        def update(digest: unique_pdfs._PdfDigest, chunk: bytes) -> None:
+            self.reads += 1
+            if self.reads == 1:
+                self.held = True
+                self.entered.set()
+                self.release.wait(hold_seconds)
+                self.held = False
+            read(digest, chunk)
+
+        def compare_paths(*args: Any, **kwargs: Any) -> list[str]:
+            try:
+                return compare(*args, **kwargs)
+            finally:
+                self.finished = True
+
+        monkeypatch.setattr(unique_pdfs, "_CHUNK_BYTES", 64)
+        monkeypatch.setattr(unique_pdfs._PdfDigest, "update", update)
+        monkeypatch.setattr(block_module, "unique_pdf_paths", compare_paths)
+
+
+def _uploaded(execution: SimpleNamespace) -> list[str]:
+    return sorted(Path(call.kwargs["file_path"]).name for call in execution.upload.await_args_list)
+
+
+@pytest.mark.asyncio
+async def test_upload_scan_compares_pdf_contents_without_blocking_the_event_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    download_dir = tmp_path / "downloads"
+    _write_equal_pdfs(download_dir)
+    held = _HeldComparison(monkeypatch)
+    upload = asyncio.ensure_future(_execute_file_upload(_file_upload_block(None), download_dir))
+
+    await asyncio.to_thread(held.entered.wait, 5)
+    beats_while_held = 0
+    for _ in range(5):
+        await asyncio.sleep(0)
+        beats_while_held += held.held
+    held.release.set()
+    execution = await upload
+
+    assert beats_while_held == 5
+    assert execution.result.success is True
+    assert _uploaded(execution) in (["invoice (1).pdf", "report.csv"], ["invoice.pdf", "report.csv"])
+
+
+@pytest.mark.asyncio
+async def test_cancelling_an_upload_stops_its_pdf_comparison_before_the_cancellation_returns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    download_dir = tmp_path / "downloads"
+    _write_equal_pdfs(download_dir)
+    held = _HeldComparison(monkeypatch)
+    upload = asyncio.ensure_future(_execute_file_upload(_file_upload_block(None), download_dir))
+
+    await asyncio.to_thread(held.entered.wait, 5)
+    comparing_when_cancelled = held.held
+    upload.cancel()
+    # Let the cancellation reach the upload before the held read finishes, so only the stop can end the comparison.
+    for _ in range(10):
+        await asyncio.sleep(0)
+    held.release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await upload
+
+    assert comparing_when_cancelled
+    assert held.finished, "the comparison thread settles before the cancelled upload returns"
+    assert held.reads <= 2, f"the comparison stopped instead of reading every chunk ({held.reads} reads)"
+
+
+@pytest.mark.asyncio
+async def test_a_pdf_comparison_past_its_deadline_uploads_every_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    download_dir = tmp_path / "downloads"
+    _write_equal_pdfs(download_dir)
+    monkeypatch.setattr(unique_pdfs, "GET_DOWNLOADED_FILES_TIMEOUT", 0.05)
+    held = _HeldComparison(monkeypatch, hold_seconds=0.5)
+
+    execution = await _execute_file_upload(_file_upload_block(None), download_dir)
+
+    assert execution.result.success is True
+    assert _uploaded(execution) == ["invoice (1).pdf", "invoice.pdf", "report.csv"]
+    assert held.finished

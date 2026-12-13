@@ -1,4 +1,4 @@
-import { StrictMode, type ComponentProps } from "react";
+import { type ComponentProps } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   act,
@@ -12,7 +12,7 @@ import { AxiosError, type AxiosResponse } from "axios";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { BrowserStream } from "./BrowserStream";
+import { BrowserStream, VNC_CONNECT_HINT_DELAY_MS } from "./BrowserStream";
 import { BrowserSession } from "@/routes/browserSessions/BrowserSession";
 import { useRecordingLauncherStore } from "@/store/useRecordingLauncherStore";
 
@@ -27,6 +27,8 @@ const mocks = vi.hoisted(() => {
     _framebufferUpdate: () => boolean;
   }> = [];
   const autoConnect = { value: true };
+  const rfbUrls: string[] = [];
+  const wsUrls: string[] = [];
   const apiGet = vi.fn(async () => ({
     data: {
       browser_session_id: "pbs_test",
@@ -49,8 +51,9 @@ const mocks = vi.hoisted(() => {
 
     private listeners: Record<string, RfbListener[]> = {};
 
-    constructor(target: HTMLElement) {
+    constructor(target: HTMLElement, url: string) {
       rfbInstances.push(this);
+      rfbUrls.push(url);
       target.appendChild(document.createElement("canvas"));
       if (autoConnect.value) {
         queueMicrotask(() => this.emit("connect"));
@@ -83,8 +86,9 @@ const mocks = vi.hoisted(() => {
     send = vi.fn();
     close = vi.fn();
 
-    constructor() {
+    constructor(url: string) {
       wsInstances.push(this);
+      wsUrls.push(url);
       queueMicrotask(() => this.onopen?.(new Event("open")));
     }
   }
@@ -94,29 +98,18 @@ const mocks = vi.hoisted(() => {
     setIsUsingABrowser: vi.fn(),
   };
 
-  const recordingStore = {
-    add: vi.fn(),
-    applyInterpretationUpdate: vi.fn(),
-    compressedChunks: [],
-    draftEditDepth: 0,
-    getEventCount: vi.fn(() => 0),
-    getSecondsRecording: vi.fn(() => 0),
-    isRecording: false,
-    pendingEvents: [],
-    reset: vi.fn(),
-    setIsRecording: vi.fn(),
-  };
-
   return {
     MockRFB,
     MockWebSocket,
     apiGet,
     autoConnect,
     rfbInstances,
-    recordingStore,
+    rfbUrls,
     wsInstances,
+    wsUrls,
     settingsStore,
     toast: vi.fn(),
+    copyText: vi.fn(async () => true),
   };
 });
 
@@ -157,9 +150,6 @@ vi.mock(
     }),
   }),
 );
-vi.mock("@/routes/workflows/editor/Workspace", () => ({
-  CopyText: () => null,
-}));
 vi.mock("@/components/ui/toaster", () => ({ Toaster: () => null }));
 vi.mock("@/routes/browserProfiles/SaveSessionAsBrowserProfileDialog", () => ({
   SaveSessionAsBrowserProfileDialog: () => null,
@@ -188,38 +178,17 @@ vi.mock("@/routes/browserSessions/BrowserSessionStream", () => ({
   ),
 }));
 
-vi.mock("@/store/useClientIdStore", () => ({
-  useClientIdStore: (selector: (state: { clientId: string }) => unknown) =>
-    selector({ clientId: "client-test" }),
-}));
-
 vi.mock("@/store/SettingsStore", () => ({
   useSettingsStore: () => mocks.settingsStore,
-}));
-
-vi.mock("@/components/RecordingPill", () => ({
-  RecordingPill: () => null,
 }));
 
 vi.mock("@/components/ui/use-toast", () => ({
   toast: mocks.toast,
 }));
 
-vi.mock("@/store/useRecordingStore", () => {
-  // Honor the selector: BrowserStream reads slices (e.g. state.isRecording) via
-  // useRecordingStore(selector). Ignoring the selector and returning the whole
-  // store makes primitive selectors yield the store object instead of the field
-  // value — truthy where a boolean was expected — spuriously rendering the
-  // recording UI.
-  const useRecordingStore = (
-    selector?: (state: typeof mocks.recordingStore) => unknown,
-  ) => (selector ? selector(mocks.recordingStore) : mocks.recordingStore);
-  useRecordingStore.getState = () => mocks.recordingStore;
-  return {
-    useRecordingStore,
-    countVisibleDraftSteps: (steps: Array<unknown> = []) => steps.length,
-  };
-});
+vi.mock("@/util/copyText", () => ({
+  copyText: mocks.copyText,
+}));
 
 const respondWithRunningSession = mocks.apiGet.getMockImplementation()!;
 
@@ -292,26 +261,6 @@ function renderBrowserStream(
   );
 }
 
-function renderWithRecordingReset(
-  resetRecordingOnUnmount: boolean | undefined,
-  { strict = false }: { strict?: boolean } = {},
-) {
-  const queryClient = new QueryClient({
-    defaultOptions: { queries: { retry: false } },
-  });
-  const tree = (
-    <QueryClientProvider client={queryClient}>
-      <BrowserStream
-        browserSessionId="pbs_test"
-        interactive={false}
-        showControlButtons={true}
-        resetRecordingOnUnmount={resetRecordingOnUnmount}
-      />
-    </QueryClientProvider>
-  );
-  return render(strict ? <StrictMode>{tree}</StrictMode> : tree);
-}
-
 function renderBrowserSession() {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
@@ -354,12 +303,32 @@ describe("BrowserStream", () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     cleanup();
     vi.restoreAllMocks();
     vi.clearAllMocks();
     mocks.apiGet.mockImplementation(respondWithRunningSession);
     mocks.rfbInstances.length = 0;
+    mocks.rfbUrls.length = 0;
     mocks.wsInstances.length = 0;
+    mocks.wsUrls.length = 0;
+  });
+
+  it("gives each mounted stream its own client id, shared by that stream's VNC and message sockets", async () => {
+    renderBrowserStream();
+    renderBrowserStream();
+    await waitFor(() => expect(mocks.wsUrls).toHaveLength(2), {
+      timeout: 10000,
+    });
+
+    const clientIdOf = (url: string) =>
+      new URL(url).searchParams.get("client_id");
+    const vncIds = mocks.rfbUrls.map(clientIdOf);
+    const messageIds = mocks.wsUrls.map(clientIdOf);
+    expect(vncIds).toHaveLength(2);
+    expect(vncIds[0]).toBeTruthy();
+    expect(vncIds[0]).not.toBe(vncIds[1]);
+    expect([...messageIds].sort()).toEqual([...vncIds].sort());
   });
 
   it("releases and restores held left Cmd around VNC paste", async () => {
@@ -426,6 +395,86 @@ describe("BrowserStream", () => {
       "MetaLeft",
       true,
     );
+  });
+
+  it("copies with a remote Ctrl+C and mirrors the remote clipboard only while in control", async () => {
+    const { container } = renderBrowserStream();
+    const takeControlButton = await screen.findByRole(
+      "button",
+      { name: /take control/i },
+      { timeout: 10000 },
+    );
+    const stream = container.querySelector(".browser-stream");
+    const canvas = container.querySelector("canvas");
+    const rfb = mocks.rfbInstances[0]!;
+    const emit = (
+      rfb as unknown as {
+        emit: (type: string, detail?: unknown) => void;
+      }
+    ).emit.bind(rfb);
+
+    // The agent's own copies must not reach the user's clipboard.
+    emit("clipboard", { text: "agent copy" });
+    expect(mocks.copyText).not.toHaveBeenCalled();
+
+    fireEvent.click(takeControlButton);
+    // A mouse selection alone also reaches the stream (X PRIMARY); it is not a copy.
+    emit("clipboard", { text: "selected only" });
+    expect(mocks.copyText).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(canvas!, { key: "Meta", code: "MetaLeft" });
+    fireEvent.keyDown(stream!, { key: "c", metaKey: true });
+
+    expect(rfb.sendKey.mock.calls).toEqual([
+      [0xffeb, "MetaLeft", false],
+      [0xffe3, "ControlLeft", true],
+      [0x0063, "KeyC", true],
+      [0x0063, "KeyC", false],
+      [0xffe3, "ControlLeft", false],
+      [0xffeb, "MetaLeft", true],
+    ]);
+
+    // x11vnc sends UTF-8 bytes, which noVNC hands over one character per byte.
+    emit("clipboard", { text: "CONF-12345 \u00c3\u00a9" });
+    await waitFor(() => {
+      expect(mocks.copyText).toHaveBeenCalledWith("CONF-12345 \u00e9");
+    });
+    await waitFor(() => {
+      expect(mocks.toast).toHaveBeenCalledWith(
+        expect.objectContaining({ title: "Copied to Clipboard" }),
+      );
+    });
+
+    // Copying the same text again changes nothing remotely, so no clipboard
+    // event comes back; the last remote text is written again.
+    mocks.copyText.mockClear();
+    vi.useFakeTimers();
+    fireEvent.keyDown(stream!, { key: "c", metaKey: true });
+    vi.advanceTimersByTime(3000);
+    expect(mocks.copyText).toHaveBeenCalledWith("CONF-12345 \u00e9");
+    // The fallback finished that copy, so a selection right after is not one.
+    mocks.copyText.mockClear();
+    emit("clipboard", { text: "selected after fallback" });
+    expect(mocks.copyText).not.toHaveBeenCalled();
+    vi.useRealTimers();
+
+    // A paste sets the remote clipboard silently; copying that text back must
+    // return it, not the earlier copy.
+    fireEvent.keyDown(stream!, { key: "v", metaKey: true });
+    // The paste records its text only after the clipboard sync delay, right
+    // before it sends V, so the V press is what says the paste has finished.
+    await waitFor(() => {
+      expect(rfb.clipboardPasteFrom).toHaveBeenCalledWith(
+        "https://example.test",
+      );
+      expect(rfb.sendKey).toHaveBeenCalledWith(0x0076, "KeyV", true);
+    });
+    mocks.copyText.mockClear();
+    vi.useFakeTimers();
+    fireEvent.keyDown(stream!, { key: "c", metaKey: true });
+    vi.advanceTimersByTime(3000);
+    expect(mocks.copyText).toHaveBeenCalledWith("https://example.test");
+    vi.useRealTimers();
   });
 
   it("sends Apple left Cmd as Super_L so the remote page sees Meta, not Alt", async () => {
@@ -761,28 +810,6 @@ describe("BrowserStream", () => {
     expect(rfb.sendKey).toHaveBeenCalledWith(0x0076, "KeyV", true);
   });
 
-  it("offers no control bar while recording holds control", async () => {
-    mocks.recordingStore.isRecording = true;
-    try {
-      const { container } = renderBrowserStream();
-      await waitFor(
-        () =>
-          expect(
-            container
-              .querySelector(".browser-stream")
-              ?.classList.contains("user-is-controlling"),
-          ).toBe(true),
-        { timeout: 10000 },
-      );
-      await screen.findByTestId("browser-stream-overlay");
-      expect(
-        screen.queryByRole("button", { name: /stop controlling/i }),
-      ).toBeNull();
-    } finally {
-      mocks.recordingStore.isRecording = false;
-    }
-  });
-
   it("takes control on a click anywhere on the read-only picture, not just the button", async () => {
     const { container } = renderBrowserStream();
     await screen.findByRole(
@@ -960,6 +987,45 @@ describe("BrowserStream", () => {
           "stopped",
           "pbs_test",
         ),
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("shows no VNC hint on a connect that lands before the timeout", async () => {
+    vi.useFakeTimers();
+    try {
+      mocks.autoConnect.value = false;
+      renderBrowserStream();
+      await settled(() =>
+        expect(screen.getByText("Reaching out to your browser")).toBeTruthy(),
+      );
+      await advance(VNC_CONNECT_HINT_DELAY_MS - 1000);
+      expect(screen.queryByText(/check VNC support/)).toBeNull();
+
+      const rfb = mocks.rfbInstances[0] as unknown as {
+        emit: (type: string, detail?: unknown) => void;
+      };
+      act(() => rfb.emit("connect"));
+      await advance(VNC_CONNECT_HINT_DELAY_MS);
+      expect(screen.queryByText(/check VNC support/)).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("shows the VNC hint once a connect is stuck past the timeout", async () => {
+    vi.useFakeTimers();
+    try {
+      mocks.autoConnect.value = false;
+      renderBrowserStream();
+      await settled(() =>
+        expect(screen.getByText("Reaching out to your browser")).toBeTruthy(),
+      );
+      await advance(VNC_CONNECT_HINT_DELAY_MS);
+      await settled(() =>
+        expect(screen.getByText(/check VNC support/)).toBeTruthy(),
       );
     } finally {
       vi.useRealTimers();
@@ -1209,46 +1275,6 @@ describe("BrowserStream", () => {
         "stopped",
         "pbs_test",
       );
-    });
-  });
-
-  describe("recording reset lifecycle", () => {
-    it("resets the recording store on unmount by default", async () => {
-      const { unmount } = renderWithRecordingReset(undefined);
-      await waitFor(() => expect(mocks.rfbInstances).toHaveLength(1));
-
-      expect(mocks.recordingStore.reset).not.toHaveBeenCalled();
-      unmount();
-      expect(mocks.recordingStore.reset).toHaveBeenCalledTimes(1);
-    });
-
-    it("does not reset the recording store on unmount when opted out", async () => {
-      const { unmount } = renderWithRecordingReset(false);
-      await waitFor(() => expect(mocks.rfbInstances).toHaveLength(1));
-
-      unmount();
-      expect(mocks.recordingStore.reset).not.toHaveBeenCalled();
-    });
-
-    // Pins that StrictMode's transient unmount really fires the cleanup in this
-    // environment, so the opt-out test below cannot pass vacuously.
-    it("runs the unmount cleanup on a StrictMode double-mount by default", async () => {
-      renderWithRecordingReset(undefined, { strict: true });
-      await waitFor(() =>
-        expect(mocks.recordingStore.reset).toHaveBeenCalledTimes(1),
-      );
-    });
-
-    // The local repro: StrictMode remounts the fresh VNC stream (mount -> unmount
-    // -> mount) the instant recording starts. The transient unmount must not
-    // clear the recording that just began.
-    it("survives a StrictMode double-mount when opted out", async () => {
-      renderWithRecordingReset(false, { strict: true });
-      await waitFor(() =>
-        expect(mocks.rfbInstances.length).toBeGreaterThanOrEqual(1),
-      );
-
-      expect(mocks.recordingStore.reset).not.toHaveBeenCalled();
     });
   });
 });

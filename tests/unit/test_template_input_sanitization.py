@@ -8,8 +8,8 @@ import pytest
 from jinja2 import Environment
 
 from skyvern.forge.prompts import prompt_engine
-from skyvern.forge.sdk.copilot.block_goal_wrapping import compose_mini_goal, unwrap_goal_fields
 from skyvern.forge.sdk.prompting import _untrusted_filter
+from skyvern.forge.sdk.workflow.block_goal_wrapping import compose_mini_goal, unwrap_goal_fields
 from skyvern.utils.prompt_engine import load_prompt_with_elements_tracked
 from skyvern.utils.strings import escape_code_fences
 
@@ -687,7 +687,7 @@ class TestPageContentTrustBoundary:
             assert _PAGE_DATA_BEGIN not in rendered
 
     @pytest.mark.parametrize("template", ["check-user-goal", "check-user-goal-with-termination"])
-    def test_copilot_wrapped_user_authored_complete_criterion_remains_trusted(self, template: str) -> None:
+    def test_ember_wrapped_user_authored_complete_criterion_remains_trusted(self, template: str) -> None:
         criterion = "The user-authored success state is visible"
         main_goal = "Complete the user-authored workflow"
         unwrapped = unwrap_goal_fields(

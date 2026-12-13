@@ -1,8 +1,55 @@
+import re
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, PrivateAttr
 
 from skyvern.webeye.string_util import remove_whitespace
+
+# The driver's actionability lines, in its own wording. Only these survive from a call log: any other line can quote
+# the value being typed (`fill("...")`, `elementHandle.type("...")`) or page markup.
+_DRIVER_REASONS = (
+    "element is not visible",
+    "element is not enabled",
+    "element is not stable",
+    "element is not editable",
+    "element is outside of the viewport",
+    "element was detached from the DOM",
+    "did not find some options",
+    "option being selected is not enabled",
+)
+
+
+_IN_FLIGHT_REASON = "the driver had started the action when the timeout came, so it may have gone through"
+_ACTION_DONE_REASON = "the action was performed, and the timeout came after it"
+_DRIVER_TIMEOUT = re.compile(r"Timeout \d+ms exceeded")
+
+
+def _without_driver_call_log(message: str) -> str:
+    head, marker, call_log = message.partition("Call log:")
+    if not marker:
+        return message
+    # The lines after the first can list page markup (a strict-mode violation lists every match).
+    head = head.strip().partition("\n")[0].rstrip()
+    # Both progress sentences speak of the timeout; an error that failed outright states neither.
+    timed_out = bool(_DRIVER_TIMEOUT.search(head))
+    reason = None
+    for line in call_log.split("\n"):
+        entry = line.strip().removeprefix("- ")
+        count, times, rest = entry.partition(" × ")
+        if times and count.isdigit():
+            entry = rest
+        # Last wins: a later attempt that got past a blocker, or reached the page, supersedes it.
+        if entry.startswith("element is visible"):
+            reason = None
+        elif entry.startswith(("performing ", 'elementHandle.press("')):
+            reason = _IN_FLIGHT_REASON if timed_out else None
+        elif entry.endswith(" action done"):
+            reason = _ACTION_DONE_REASON if timed_out else None
+        elif entry.endswith("intercepts pointer events"):
+            reason = "another element intercepts pointer events"
+        elif listed := next((r for r in _DRIVER_REASONS if entry.startswith(r)), None):
+            reason = listed
+    return f"{head} The driver last reported: {reason}." if reason else head
 
 
 class ActionResult(BaseModel):
@@ -22,6 +69,8 @@ class ActionResult(BaseModel):
     # when no file was received. Set only by the download flow on the no-file path, and never when a file
     # actually downloaded. Carries no URL, host, header, or body — just the integer status.
     download_failure_status: int | None = None
+    _attributed_download_failure_status: int | None = PrivateAttr(default=None)
+    _target_site_failure_status: int | None = PrivateAttr(default=None)
     # None is used for old data so that we can differentiate between old and new data which only has boolean
     interacted_with_sibling: bool | None = None
     interacted_with_parent: bool | None = None
@@ -40,6 +89,20 @@ class ActionResult(BaseModel):
     # e.g. a ui-select closed template omitting an identifier the row carries). Both stay None unless a selection lands.
     committed_option: str | None = None
     committed_value: str | None = None
+
+    @property
+    def attributed_download_failure_status(self) -> int | None:
+        return self._attributed_download_failure_status
+
+    def mark_download_failure_attributed(self, status: int) -> None:
+        self._attributed_download_failure_status = status
+
+    @property
+    def target_site_failure_status(self) -> int | None:
+        return self._target_site_failure_status
+
+    def mark_target_site_failure(self, status: int | None) -> None:
+        self._target_site_failure_status = status
 
     def __str__(self) -> str:
         results = [f"ActionResult(success={self.success}"]
@@ -120,12 +183,20 @@ class ActionFailure(ActionResult):
             success=False,
             exception_type=type(exception).__name__,
             stop_execution_on_failure=stop_execution_on_failure,
-            exception_message=remove_whitespace(str(exception)),
+            exception_message=remove_whitespace(_without_driver_call_log(str(exception))),
             download_triggered=download_triggered,
             interacted_with_sibling=interacted_with_sibling,
             interacted_with_parent=interacted_with_parent,
             setup_performed=setup_performed,
         )
+
+
+class ActionNotRun(ActionFailure):
+    """The screen cannot do the action as asked, so it was not run. Its message is the tool result, and the rest of
+    the batch still runs, so every tool call in the turn gets an answer."""
+
+    def __init__(self, exception: Exception) -> None:
+        super().__init__(exception, stop_execution_on_failure=False)
 
 
 # TODO: action is aborted. but action chains need to be continued in forge/agent.agent_step
@@ -149,7 +220,7 @@ class ActionAbort(ActionResult):
         )
 
 
-# The tool-result text a tool caller (e.g. Yutori Navigator) must see when an action was skipped
+# The tool-result text a tool caller (e.g. Anthropic CUA) must see when an action was skipped
 # because its target went stale: the action did NOT run, so the model must re-observe and re-plan
 # rather than assume it executed. Generic, carries no customer or DOM text.
 STALE_TARGET_TOOL_RESULT = (

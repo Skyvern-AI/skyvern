@@ -70,6 +70,7 @@ const BLOCK_TYPE_TO_NODE_TYPE: Record<string, string> = {
   login: "login",
   wait: "wait",
   terminate: "terminate",
+  agent_step: "agentStep",
   file_download: "fileDownload",
   code: "codeBlock",
   send_email: "sendEmail",
@@ -88,12 +89,44 @@ const BLOCK_TYPE_TO_NODE_TYPE: Record<string, string> = {
   email_inbox: "emailInbox",
   google_sheets_read: "googleSheetsRead",
   google_sheets_write: "googleSheetsWrite",
+  powerbi_query: "powerBIQuery",
+  integration_action: "integrationAction",
 };
 
 function blockIdentity(block: WorkflowBlock): string {
   const nodeType =
     BLOCK_TYPE_TO_NODE_TYPE[block.block_type] ?? block.block_type;
   return `${nodeType}:${block.label}`;
+}
+
+function nextCommonLabel(
+  byLabel: ReadonlyMap<string, WorkflowBlock>,
+  block: WorkflowBlock,
+  common: ReadonlySet<string>,
+  cache: Map<string, string | null>,
+): string | null {
+  if (cache.has(block.label)) return cache.get(block.label) ?? null;
+  const path = [block.label];
+  const seen = new Set(path);
+  let nextLabel: string | null = null;
+  let cursor = block.next_block_label ?? null;
+  while (cursor && !seen.has(cursor)) {
+    const next = byLabel.get(cursor);
+    if (!next) break;
+    if (common.has(blockIdentity(next))) {
+      nextLabel = next.label;
+      break;
+    }
+    if (cache.has(next.label)) {
+      nextLabel = cache.get(next.label) ?? null;
+      break;
+    }
+    path.push(next.label);
+    seen.add(next.label);
+    cursor = next.next_block_label ?? null;
+  }
+  path.forEach((label) => cache.set(label, nextLabel));
+  return nextLabel;
 }
 
 const ACRONYMS = new Set([
@@ -217,22 +250,65 @@ function redactSecrets(key: string, value: unknown): unknown {
   return value;
 }
 
+// The app never names the service behind connected accounts, so a stored source reads as its account picker's term and
+// a connection id is hidden.
+const GMAIL_SOURCE_TEXT: Record<string, string> = {
+  nango: "Connected Gmail",
+  native: "Google account",
+};
+const POWER_BI_SOURCE_TEXT: Record<string, string> = {
+  nango: "Power BI connection",
+  native: "Native Power BI connection",
+};
+
+// An integration action's connection id is typed by the user, so it stays visible.
+const ACCOUNT_SOURCE_BLOCKS = new Set([
+  "email_inbox",
+  "send_email",
+  "powerbi_query",
+]);
+
+type SourceContext = { block_type?: unknown; email_client?: unknown };
+
+function accountSourceText(key: string, value: unknown, block?: SourceContext) {
+  if (
+    key === "connection_id" &&
+    !isEmptyValue(value) &&
+    ACCOUNT_SOURCE_BLOCKS.has(String(block?.block_type))
+  )
+    return HIDDEN_VALUE;
+  if (key !== "credential_source" || typeof value !== "string") return value;
+  if (block?.email_client === "outlook" && value === "native")
+    return "Microsoft Account";
+  const terms =
+    block?.block_type === "powerbi_query"
+      ? POWER_BI_SOURCE_TEXT
+      : GMAIL_SOURCE_TEXT;
+  return terms[value] ?? value;
+}
+
+/** A field value as the review card shows it: plain text, secrets hidden. */
+export const reviewFieldValue = (
+  key: string,
+  value: unknown,
+  block?: SourceContext,
+) => formatValue(redactSecrets(key, accountSourceText(key, value, block)));
+
 function toReviewChange(
   change: RawFieldChange,
   label = humanizeKey(change.key),
   hidden = false,
+  blocks: { before?: SourceContext; after?: SourceContext } = {},
 ): ReviewFieldChange {
-  const shown = (value: unknown) =>
-    formatValue(
-      hidden && !isEmptyValue(value)
-        ? HIDDEN_VALUE
-        : redactSecrets(change.key, value),
-    );
+  const shown = (value: unknown, block?: SourceContext) =>
+    hidden && !isEmptyValue(value)
+      ? formatValue(HIDDEN_VALUE)
+      : reviewFieldValue(change.key, value, block);
   return {
     key: change.key,
     label,
-    before: shown(change.before),
-    after: shown(change.after),
+    before: shown(change.before, blocks.before),
+    after: shown(change.after, blocks.after),
   };
 }
 
@@ -242,6 +318,7 @@ function clone<T>(value: T): T {
 
 type ConditionalLike = {
   branch_conditions?: Array<{
+    id?: string;
     next_block_label?: string | null;
     criteria?: unknown;
     is_default?: boolean;
@@ -324,8 +401,28 @@ type DiffState = {
   merged: Map<string, BlockReview>;
   before: Map<string, BlockReview>;
   after: Map<string, BlockReview>;
+  beforeBlocks: Map<string, WorkflowBlock>;
+  beforeScopes: Map<string, string | null>;
+  afterScopes: Map<string, string | null>;
+  movedIdentities: Set<string>;
   usedLabels: Set<string>;
 };
+
+function collectScopes(
+  blocks: Array<WorkflowBlock>,
+  scopes: Map<string, string | null>,
+  byIdentity?: Map<string, WorkflowBlock>,
+  parent: string | null = null,
+): void {
+  for (const block of blocks) {
+    const identity = blockIdentity(block);
+    byIdentity?.set(identity, block);
+    scopes.set(identity, parent);
+    if (isNestedLoopWorkflowBlock(block)) {
+      collectScopes(block.loop_blocks, scopes, byIdentity, block.label);
+    }
+  }
+}
 
 function uniqueLabel(label: string, used: Set<string>): string {
   let candidate = label;
@@ -355,7 +452,7 @@ function recordSubtree(
   }
 }
 
-// A removed block can share its label with a block Copilot added (a type
+// A removed block can share its label with a block Ember added (a type
 // change), and the canvas needs unique labels, so a clashing one is renamed.
 function removedCopy(block: WorkflowBlock, state: DiffState): WorkflowBlock {
   const copy = clone(block);
@@ -486,6 +583,21 @@ function matchingBranch(
     : null;
 }
 
+function matchedBranchId(
+  prior: WorkflowBlock,
+  current: WorkflowBlock,
+  priorBranchId: string,
+): string | null {
+  const priorIndex = branchesOf(prior).findIndex(
+    (branch) => branch.id === priorBranchId,
+  );
+  if (priorIndex < 0) return null;
+  const currentIndex = matchingBranch(prior, current, priorIndex);
+  return currentIndex === null
+    ? null
+    : (branchesOf(current)[currentIndex]?.id ?? null);
+}
+
 // Where a branch leads, read as the first block it reaches that both versions
 // share, so a block added at the head of a branch does not read as a re-route.
 function branchRoute(
@@ -553,18 +665,77 @@ function mergeLevel(
   const beforeByIdentity = new Map(
     beforeLevel.map((block) => [blockIdentity(block), block]),
   );
+  const beforeByLabel = new Map(
+    beforeLevel.map((block) => [block.label, block]),
+  );
+  const afterByLabel = new Map(afterLevel.map((block) => [block.label, block]));
   const afterIdentities = new Set(afterLevel.map(blockIdentity));
+  const commonIdentities = new Set(
+    [...afterIdentities].filter((identity) => beforeByIdentity.has(identity)),
+  );
+  const beforeNextCache = new Map<string, string | null>();
+  const afterNextCache = new Map<string, string | null>();
   const beforeOrder = runOrder(beforeLevel, finallyLabels.before);
   const merged = afterLevel.map((block) => {
-    const prior = beforeByIdentity.get(blockIdentity(block));
+    const identity = blockIdentity(block);
+    const priorInLevel = beforeByIdentity.get(identity);
+    const moved = !priorInLevel && state.movedIdentities.has(identity);
+    const prior =
+      priorInLevel ?? (moved ? state.beforeBlocks.get(identity) : undefined);
     if (!prior) {
-      recordSubtree([block], "new", state);
+      const review: BlockReview = {
+        status: "new",
+        changes: [],
+        containsChanges: false,
+      };
+      state.merged.set(block.label, review);
+      state.after.set(block.label, review);
+      if (isNestedLoopWorkflowBlock(block)) {
+        block.loop_blocks = mergeLevel(
+          [],
+          block.loop_blocks,
+          { before: null, after: null },
+          state,
+        );
+      }
       return block;
     }
     const changes = diffBlockFields(prior, block).map((change) =>
-      toReviewChange(change),
+      toReviewChange(change, undefined, false, {
+        before: prior,
+        after: block,
+      }),
     );
-    if (branchesOf(block).length > 0) {
+    if (moved) {
+      changes.push({
+        key: "__scope",
+        label: "Loop scope",
+        before: state.beforeScopes.get(identity) ?? null,
+        after: state.afterScopes.get(identity) ?? null,
+      });
+    } else {
+      const beforeNext = nextCommonLabel(
+        beforeByLabel,
+        prior,
+        commonIdentities,
+        beforeNextCache,
+      );
+      const afterNext = nextCommonLabel(
+        afterByLabel,
+        block,
+        commonIdentities,
+        afterNextCache,
+      );
+      if (beforeNext !== afterNext) {
+        changes.push({
+          key: "__next_common_label",
+          label: "Next step",
+          before: beforeNext,
+          after: afterNext,
+        });
+      }
+    }
+    if (!moved && branchesOf(block).length > 0) {
       const beforeRoutes = branchesOf(prior).map((branch) =>
         branchRoute(
           beforeLevel,
@@ -595,6 +766,23 @@ function mergeLevel(
           after: describeRoutes(block, afterRoutes),
         });
       }
+    }
+    if (
+      isNestedLoopWorkflowBlock(block) &&
+      isNestedLoopWorkflowBlock(prior) &&
+      (prior.loop_blocks.some((child) =>
+        state.movedIdentities.has(blockIdentity(child)),
+      ) ||
+        block.loop_blocks.some((child) =>
+          state.movedIdentities.has(blockIdentity(child)),
+        ))
+    ) {
+      changes.push({
+        key: "__loop_scope",
+        label: "Loop steps",
+        before: prior.loop_blocks.map((child) => child.label).join(", "),
+        after: block.loop_blocks.map((child) => child.label).join(", "),
+      });
     }
     const review: BlockReview = {
       status: changes.length > 0 ? "changed" : "unchanged",
@@ -656,7 +844,11 @@ function mergeLevel(
   };
 
   for (const prior of beforeOrder) {
-    if (afterIdentities.has(blockIdentity(prior))) continue;
+    if (
+      afterIdentities.has(blockIdentity(prior)) ||
+      state.movedIdentities.has(blockIdentity(prior))
+    )
+      continue;
     const removed = removedCopy(prior, state);
     // Its old branch targets are stale; removed blocks from those branches
     // attach again as they are placed.
@@ -784,7 +976,7 @@ const SETTING_LABELS: Record<keyof WorkflowSettings, string> = {
   proxyLocation: "Proxy location",
   browserType: "Browser type",
   runWith: "Run with",
-  aiFallback: "AI fallback (cached scripts)",
+  aiFallback: "AI fallback",
   scriptCacheKey: "Code key",
   codeVersion: "Code version",
   maskSecrets: "Mask secrets",
@@ -888,10 +1080,27 @@ function diffWorkflowVersions(
   );
   const usedLabels = new Set<string>();
   collectLabels(afterBlocks, usedLabels);
+  const beforeBlocksByIdentity = new Map<string, WorkflowBlock>();
+  const beforeScopes = new Map<string, string | null>();
+  const afterScopes = new Map<string, string | null>();
+  collectScopes(beforeBlocks, beforeScopes, beforeBlocksByIdentity);
+  collectScopes(afterBlocks, afterScopes);
+  const movedIdentities = new Set(
+    [...afterScopes]
+      .filter(
+        ([identity, scope]) =>
+          beforeScopes.has(identity) && beforeScopes.get(identity) !== scope,
+      )
+      .map(([identity]) => identity),
+  );
   const state: DiffState = {
     merged: new Map(),
     before: new Map(),
     after: new Map(),
+    beforeBlocks: beforeBlocksByIdentity,
+    beforeScopes,
+    afterScopes,
+    movedIdentities,
     usedLabels,
   };
   const mergedBlocks = mergeLevel(
@@ -1142,4 +1351,5 @@ export {
   diffWorkflowVersions,
   foldUnchangedRuns,
   humanizeKey,
+  matchedBranchId,
 };

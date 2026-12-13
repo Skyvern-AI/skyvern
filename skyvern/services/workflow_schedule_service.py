@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -18,11 +18,14 @@ import structlog
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from skyvern.config import settings
+from skyvern.exceptions import ScheduledDesktopTargetUnavailable
 from skyvern.forge import app
 from skyvern.forge.sdk.api.llm.custom_llm_registry import prepare_org_llm_runtime
+from skyvern.forge.sdk.db._sentinels import _UNSET
 from skyvern.forge.sdk.db.enums import WorkflowRunTriggerType
+from skyvern.forge.sdk.db.repositories.schedules import ScheduleDesktopTargetChanged
 from skyvern.forge.sdk.schemas.workflow_schedules import OneTimeDispatchStatus, WorkflowSchedule
-from skyvern.forge.sdk.workflow.models.workflow import WorkflowRequestBody
+from skyvern.forge.sdk.workflow.models.workflow import WorkflowRequestBody, WorkflowRun
 from skyvern.forge.sdk.workflow.retry_policy import fail_run_without_attempt_row, queue_initial_attempt
 from skyvern.forge.sdk.workflow.schedules import as_utc, compute_previous_fire_time
 from skyvern.services.workflow_service import prepare_workflow
@@ -68,9 +71,20 @@ def due_fire_time(schedule: WorkflowSchedule) -> datetime | None:
 async def claim_schedule_for_dispatch(
     schedule: WorkflowSchedule, workflow_run_id: str, fire_at: datetime
 ) -> WorkflowSchedule | None:
-    """Return the row to dispatch from, or None when a one-time schedule was not claimed for this fire."""
+    """Return the row to dispatch from, or None when the schedule is no longer live and enabled for this fire."""
     if not schedule.is_one_time:
-        return schedule
+        current = await app.DATABASE.schedules.get_workflow_schedule_by_id(
+            schedule.workflow_schedule_id, schedule.organization_id
+        )
+        if current is None or not current.enabled:
+            LOG.info(
+                "Skipping scheduled fire; schedule was disabled or deleted after the scan",
+                workflow_schedule_id=schedule.workflow_schedule_id,
+                organization_id=schedule.organization_id,
+                workflow_run_id=workflow_run_id,
+            )
+            return None
+        return current
     return await app.DATABASE.schedules.claim_one_time_dispatch(
         schedule.workflow_schedule_id, schedule.organization_id, workflow_run_id, fire_at
     )
@@ -96,6 +110,96 @@ async def one_time_dispatch_outcome(claimed: WorkflowSchedule, workflow_run_id: 
         await _record_one_time_dispatch(claimed, workflow_run_id, succeeded=False)
         raise
     await _record_one_time_dispatch(claimed, workflow_run_id, succeeded=True)
+
+
+EMPTY_WORKFLOW_SCHEDULED_RUN_FAILURE_REASON = (
+    "This workflow has no blocks, so the scheduled run had nothing to do. Add at least one block to the workflow "
+    "and check the schedule before its next fire."
+)
+
+
+async def pause_schedule_after_refused_fire(
+    schedule: WorkflowSchedule, reason: str, *, empty_workflow: bool = True
+) -> bool:
+    """Pause a recurring schedule whose fire was refused for a state only the customer can fix.
+
+    A refusal that happens before the run exists leaves the schedule firing forever, so this stops the
+    fires until the customer resumes it. A backend failure leaves the row disabled because the pause
+    outcome is unknown; a later fire retries the pause. A one-time schedule cannot be disabled and has
+    no later fire, so it is left to its dispatch outcome.
+    """
+    if schedule.is_one_time:
+        return False
+    # ponytail: a re-read narrows, but does not close, the window where a customer fixes and resumes the
+    # schedule while this fire is refused; fencing it needs a conditional backend pause.
+    current = await app.DATABASE.schedules.get_workflow_schedule_by_id(
+        schedule.workflow_schedule_id, schedule.organization_id
+    )
+    if current is None:
+        return False
+    if current.enabled and not empty_workflow and current.desktop_machine_id != schedule.desktop_machine_id:
+        LOG.info(
+            "Skipped pausing a schedule after a refused fire; its desktop machine changed",
+            workflow_schedule_id=current.workflow_schedule_id,
+            organization_id=current.organization_id,
+            reason=reason,
+        )
+        return False
+    if current.enabled and empty_workflow:
+        workflow = await app.DATABASE.workflows.get_workflow_by_permanent_id(
+            current.workflow_permanent_id, organization_id=current.organization_id
+        )
+        if workflow is not None and workflow.workflow_definition.blocks:
+            LOG.info(
+                "Skipped pausing a schedule after a refused fire; its workflow now has blocks",
+                workflow_schedule_id=current.workflow_schedule_id,
+                organization_id=current.organization_id,
+                workflow_permanent_id=current.workflow_permanent_id,
+                reason=reason,
+            )
+            return False
+    try:
+        paused = await app.DATABASE.schedules.update_workflow_schedule_enabled(
+            workflow_schedule_id=schedule.workflow_schedule_id,
+            organization_id=schedule.organization_id,
+            enabled=False,
+            expected_desktop_machine_id=_UNSET if empty_workflow else schedule.desktop_machine_id,
+        )
+    except ScheduleDesktopTargetChanged:
+        LOG.info(
+            "Skipped pausing a schedule after a refused fire; its desktop machine changed",
+            workflow_schedule_id=schedule.workflow_schedule_id,
+            organization_id=schedule.organization_id,
+            reason=reason,
+        )
+        return False
+    if paused is None:
+        return False
+    backend_schedule_id = schedule.backend_schedule_id
+    try:
+        backend_schedule_id = backend_schedule_id or app.AGENT_FUNCTION.build_workflow_schedule_id(
+            schedule.workflow_schedule_id
+        )
+        if backend_schedule_id is None:
+            raise RuntimeError("Cannot determine backend schedule ID")
+        await app.AGENT_FUNCTION.set_workflow_schedule_enabled(backend_schedule_id, False)
+    except Exception:
+        LOG.warning(
+            "Could not confirm the execution backend schedule pause after a refused fire",
+            workflow_schedule_id=schedule.workflow_schedule_id,
+            organization_id=schedule.organization_id,
+            backend_schedule_id=backend_schedule_id,
+            exc_info=True,
+        )
+        return False
+    LOG.warning(
+        "Paused a workflow schedule after a refused fire",
+        workflow_schedule_id=schedule.workflow_schedule_id,
+        organization_id=schedule.organization_id,
+        workflow_permanent_id=schedule.workflow_permanent_id,
+        reason=reason,
+    )
+    return True
 
 
 class LocalWorkflowScheduleScheduler:
@@ -242,42 +346,68 @@ class LocalWorkflowScheduleScheduler:
         claimed = await claim_schedule_for_dispatch(schedule, workflow_run_id, due.previous_fire_time)
         if claimed is None:
             LOG.info(
-                "One-time schedule was not claimed for this fire; skipping",
+                "Schedule was not claimed for this fire; skipping",
                 workflow_schedule_id=schedule.workflow_schedule_id,
                 workflow_run_id=workflow_run_id,
             )
             return
 
-        async with one_time_dispatch_outcome(claimed, workflow_run_id):
-            try:
-                workflow_run = await prepare_workflow(
-                    workflow_id=schedule.workflow_permanent_id,
-                    organization=organization,
-                    workflow_request=WorkflowRequestBody(data=claimed.parameters),
-                    request_id=f"schedule:{schedule.workflow_schedule_id}:{due.previous_fire_time.isoformat()}",
-                    trigger_type=WorkflowRunTriggerType.scheduled,
-                    workflow_schedule_id=schedule.workflow_schedule_id,
-                    workflow_run_id=workflow_run_id,
-                )
-            except IntegrityError:
-                LOG.info(
-                    "Scheduled workflow run already exists; skipping duplicate fire",
-                    workflow_schedule_id=schedule.workflow_schedule_id,
-                    workflow_run_id=workflow_run_id,
-                )
-                return
-            except SQLAlchemyError:
-                if await app.DATABASE.schedules.has_schedule_fired_since(
-                    schedule.workflow_schedule_id,
-                    due.previous_fire_time,
-                ):
+        def create() -> Awaitable[WorkflowRun]:
+            return prepare_workflow(
+                workflow_id=schedule.workflow_permanent_id,
+                organization=organization,
+                workflow_request=WorkflowRequestBody(data=claimed.parameters),
+                request_id=f"schedule:{schedule.workflow_schedule_id}:{due.previous_fire_time.isoformat()}",
+                trigger_type=WorkflowRunTriggerType.scheduled,
+                workflow_schedule_id=schedule.workflow_schedule_id,
+                workflow_run_id=workflow_run_id,
+            )
+
+        try:
+            async with one_time_dispatch_outcome(claimed, workflow_run_id):
+                try:
+                    if claimed.desktop_machine_id is not None:
+                        workflow_run = await app.AGENT_FUNCTION.create_scheduled_run_on_desktop_machine(
+                            organization_id=organization.organization_id,
+                            desktop_machine_id=claimed.desktop_machine_id,
+                            workflow_schedule_id=schedule.workflow_schedule_id,
+                            workflow_run_id=workflow_run_id,
+                            create=create,
+                        )
+                    else:
+                        workflow_run = await create()
+                except IntegrityError:
                     LOG.info(
-                        "Scheduled workflow run already persisted; skipping duplicate fire",
+                        "Scheduled workflow run already exists; skipping duplicate fire",
                         workflow_schedule_id=schedule.workflow_schedule_id,
                         workflow_run_id=workflow_run_id,
                     )
                     return
-                raise
+                except SQLAlchemyError:
+                    if await app.DATABASE.schedules.has_schedule_fired_since(
+                        schedule.workflow_schedule_id,
+                        due.previous_fire_time,
+                    ):
+                        LOG.info(
+                            "Scheduled workflow run already persisted; skipping duplicate fire",
+                            workflow_schedule_id=schedule.workflow_schedule_id,
+                            workflow_run_id=workflow_run_id,
+                        )
+                        return
+                    raise
+        except ScheduledDesktopTargetUnavailable as exc:
+            paused = await pause_schedule_after_refused_fire(
+                claimed, "desktop machine unavailable", empty_workflow=False
+            )
+            LOG.warning(
+                "Refused a scheduled fire whose desktop machine is not active",
+                workflow_schedule_id=schedule.workflow_schedule_id,
+                organization_id=schedule.organization_id,
+                workflow_run_id=workflow_run_id,
+                schedule_paused=paused,
+                error=str(exc),
+            )
+            return
 
         # A persisted run counts as a delivered fire. Queue its attempt for sweep recovery;
         # without an attempt row, an initialization failure must make the run terminal.

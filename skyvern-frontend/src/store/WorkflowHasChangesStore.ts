@@ -1,10 +1,8 @@
-import { useRecordedBlocksStore } from "./RecordedBlocksStore";
-import { useRecordingFeedbackStore } from "./RecordingFeedbackStore";
-import { useRecordingStore } from "./useRecordingStore";
 import { useWorkflowParametersStore } from "./WorkflowParametersStore";
 import { getInitialParameters } from "@/routes/workflows/editor/utils";
 import {
   selectEditorMutationLocked,
+  AUTHORING_SAVE_MESSAGE,
   SAVE_STALE_MESSAGE,
   beginSaveTransaction,
   canInitializeWorkflow,
@@ -14,19 +12,22 @@ import {
   markWorkflowSavePersisting,
   markWorkflowSaveSettled,
   refuseMutationDuringYamlCommit,
+  EMBER_CHANGE_PENDING_MESSAGE,
   useWorkflowYamlEditorStore,
   type YamlCommitContext,
   type YamlCommitOwner,
 } from "./WorkflowYamlEditorStore";
 import { applyYamlCommitMetadata } from "./WorkflowTitleStore";
 import { AxiosError } from "axios";
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { create } from "zustand";
+import { useEmberProposalStore } from "@/store/EmberProposalStore";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { stringify as convertToYAML } from "yaml";
 import { usePostHog } from "posthog-js/react";
 
 import { getClient } from "@/api/AxiosClient";
+import { queryClient } from "@/api/QueryClient";
 import { toast } from "@/components/ui/use-toast";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import { useLogging } from "@/hooks/useLogging";
@@ -41,6 +42,7 @@ import type {
   WorkflowApiResponse,
   WorkflowSettings,
 } from "@/routes/workflows/types/workflowTypes";
+
 type SaveData = {
   parameters: Array<ParameterYAML>;
   blocks: Array<BlockYAML>;
@@ -75,8 +77,6 @@ type WorkflowHasChangesStore = {
   saveBlockedReason: string | null;
   saidOkToCodeCacheDeletion: boolean;
   showConfirmCodeCacheDeletion: boolean;
-  pendingRecordingId: string | null;
-  pendingRecordingWorkflowPermanentId: string | null;
   // Reference-counted flag: multiple concurrent internal updates won't
   // accidentally clear each other. Gate on > 0 in consumers.
   internalUpdateCount: number;
@@ -91,13 +91,6 @@ type WorkflowHasChangesStore = {
   setSaveBlockedReason: (reason: string | null) => void;
   setSaidOkToCodeCacheDeletion: (saidOkToCodeCacheDeletion: boolean) => void;
   setShowConfirmCodeCacheDeletion: (show: boolean) => void;
-  setPendingRecording: (
-    recordingId: string,
-    workflowPermanentId: string,
-  ) => void;
-  clearPendingRecording: (recordingId: string) => void;
-  // Clears the marker and deletes the recording, which nothing will attach.
-  discardPendingRecording: (recordingId: string) => void;
   beginInternalUpdate: () => void;
   endInternalUpdate: () => void;
 };
@@ -106,9 +99,7 @@ interface WorkflowSaveOpts {
   status?: string;
 }
 
-const deleteDiscardedRecordingCallbacks = new Set<
-  (recordingId: string) => void
->();
+const PROPOSAL_SAVE_MESSAGE = "Resolve the Ember proposal before saving.";
 
 function assertWorkflowSaveAllowed(
   yamlCommit?: YamlCommitContext,
@@ -123,16 +114,17 @@ function assertWorkflowSaveAllowed(
     });
     throw new YamlCommitError("workflow", blockedReason);
   }
+  // Every save path lands here, so a staged Ember proposal can only become durable through Accept.
+  if (useEmberProposalStore.getState().proposal) {
+    throw new SaveRefusedError(PROPOSAL_SAVE_MESSAGE);
+  }
   const state = useWorkflowYamlEditorStore.getState();
   if (state.authoringInProgress) {
-    throw new YamlCommitError(
-      "workflow",
-      "Finish the current authoring action before saving",
-    );
+    throw new SaveRefusedError(AUTHORING_SAVE_MESSAGE);
   }
   const owner = state.lockKind === "save" ? saveOwner : yamlCommit?.owner;
   if (
-    state.copilotAcceptance ||
+    state.emberAcceptance ||
     (state.commitInProgress && (!owner || !isYamlCommitOwnerCurrent(owner)))
   ) {
     throw new SaveRefusedError(getWorkflowLockMessage());
@@ -176,8 +168,6 @@ const useWorkflowHasChangesStore = create<WorkflowHasChangesStore>(
         })),
       saidOkToCodeCacheDeletion: false,
       showConfirmCodeCacheDeletion: false,
-      pendingRecordingId: null,
-      pendingRecordingWorkflowPermanentId: null,
       internalUpdateCount: 0,
       editorHasBlocks: null,
       getSaveData: () => null,
@@ -217,24 +207,7 @@ const useWorkflowHasChangesStore = create<WorkflowHasChangesStore>(
         cancelInitializationRetry?.();
         cancelInitializationRetry = undefined;
         if (hasChanges) useWorkflowYamlEditorStore.getState().bumpRevision();
-        // Recording attachment is part of the unsaved editor draft. Every caller
-        // that accepts or discards that draft by clearing the dirty flag also
-        // discards its pending attachment handshake.
-        set((state) => {
-          if (!hasChanges && state.pendingRecordingId !== null) {
-            deleteDiscardedRecordingCallbacks
-              .values()
-              .next()
-              .value?.(state.pendingRecordingId);
-          }
-          return hasChanges
-            ? { hasChanges }
-            : {
-                hasChanges,
-                pendingRecordingId: null,
-                pendingRecordingWorkflowPermanentId: null,
-              };
-        });
+        set({ hasChanges });
       },
       setSaveIsPending: (isPending: boolean) => {
         set({ saveIsPending: isPending });
@@ -247,33 +220,6 @@ const useWorkflowHasChangesStore = create<WorkflowHasChangesStore>(
       },
       setShowConfirmCodeCacheDeletion: (show: boolean) => {
         set({ showConfirmCodeCacheDeletion: show });
-      },
-      setPendingRecording: (recordingId, workflowPermanentId) => {
-        set((state) =>
-          state.pendingRecordingId === null ||
-          (state.pendingRecordingId === recordingId &&
-            state.pendingRecordingWorkflowPermanentId === workflowPermanentId)
-            ? {
-                pendingRecordingId: recordingId,
-                pendingRecordingWorkflowPermanentId: workflowPermanentId,
-              }
-            : {},
-        );
-      },
-      clearPendingRecording: (recordingId) => {
-        set((state) =>
-          state.pendingRecordingId === recordingId
-            ? {
-                pendingRecordingId: null,
-                pendingRecordingWorkflowPermanentId: null,
-              }
-            : {},
-        );
-      },
-      discardPendingRecording: (recordingId) => {
-        if (get().pendingRecordingId !== recordingId) return;
-        get().clearPendingRecording(recordingId);
-        deleteDiscardedRecordingCallbacks.values().next().value?.(recordingId);
       },
       beginInternalUpdate: () => {
         set((state) => ({
@@ -334,20 +280,6 @@ const useWorkflowSave = (opts?: WorkflowSaveOpts) => {
   const commitInProgress = useWorkflowYamlEditorStore(
     (state) => state.commitInProgress,
   );
-  useEffect(() => {
-    const deleteRecording = (recordingId: string) => {
-      void getClient(credentialGetter, "sans-api-v1")
-        .then((client) => client.delete(`/browser_recordings/${recordingId}`))
-        .catch(() => undefined);
-    };
-    deleteDiscardedRecordingCallbacks.add(deleteRecording);
-    return () => {
-      deleteDiscardedRecordingCallbacks.delete(deleteRecording);
-    };
-  }, [credentialGetter]);
-
-  const savedRecordingIdRef = useRef<string | null>(null);
-
   const saveWorkflowMutation = useMutation({
     mutationKey: ["saveWorkflow"],
     mutationFn: async (
@@ -356,7 +288,6 @@ const useWorkflowSave = (opts?: WorkflowSaveOpts) => {
         codeCacheDeletionApproved?: boolean;
       },
     ) => {
-      savedRecordingIdRef.current = null;
       const changes = useWorkflowHasChangesStore.getState();
       const codeCacheDeletionApproved =
         override?.codeCacheDeletionApproved ??
@@ -379,8 +310,8 @@ const useWorkflowSave = (opts?: WorkflowSaveOpts) => {
         useWorkflowYamlEditorStore.getState().editorOwner;
       if (!override?.yamlCommit && (!owner || !beginSaveTransaction(owner))) {
         throw new SaveRefusedError(
-          store.copilotAcceptance
-            ? "Wait for the Copilot change to finish"
+          store.emberAcceptance
+            ? EMBER_CHANGE_PENDING_MESSAGE
             : !owner
               ? "The workflow editor is no longer available"
               : undefined,
@@ -424,14 +355,12 @@ const useWorkflowSave = (opts?: WorkflowSaveOpts) => {
             "The workflow editor changed before saving",
           );
         }
-        const requestBody = buildWorkflowSaveRequest(saveData, opts);
+        // Explicit nulls clear only annotations that were present in the loaded version.
+        const requestBody = buildWorkflowSaveRequest(saveData, {
+          ...opts,
+          explicitDocFields: true,
+        });
         const changesState = useWorkflowHasChangesStore.getState();
-        const recordingId =
-          changesState.pendingRecordingWorkflowPermanentId ===
-          saveData.workflow.workflow_permanent_id
-            ? changesState.pendingRecordingId
-            : null;
-        if (recordingId !== null) requestBody.recording_id = recordingId;
 
         const yaml = convertToYAML(requestBody);
         const baseVersion =
@@ -497,55 +426,11 @@ const useWorkflowSave = (opts?: WorkflowSaveOpts) => {
             )
               setHasChanges(false, { fromYamlCommit: true });
           }
-          // The marker was dropped while this PUT owned the recording; a
-          // definite failure leaves nothing else that can attach or delete it.
-          if (
-            (error as AxiosError | null)?.response &&
-            recordingId !== null &&
-            useWorkflowHasChangesStore.getState().pendingRecordingId !==
-              recordingId
-          )
-            deleteDiscardedRecordingCallbacks
-              .values()
-              .next()
-              .value?.(recordingId);
           throw error;
         } finally {
           clearTimeout(noticeTimer);
         }
-        if (!owner || owner.active)
-          useWorkflowHasChangesStore
-            .getState()
-            .recordBaseVersion(response.data);
-        savedRecordingIdRef.current = recordingId;
-        if (recordingId !== null)
-          useWorkflowHasChangesStore
-            .getState()
-            .clearPendingRecording(recordingId);
-        if (
-          !owner ||
-          owner.active ||
-          useWorkflowYamlEditorStore.getState().editorOwner
-            ?.workflowPermanentId === saveData.workflow.workflow_permanent_id
-        )
-          useWorkflowHasChangesStore
-            .getState()
-            .recordPersistedSave(saveData.workflow.workflow_permanent_id);
-        useRecordingFeedbackStore
-          .getState()
-          .retire(saveData.workflow.workflow_permanent_id);
-        const activeOwner = useWorkflowYamlEditorStore.getState().editorOwner;
-        if (
-          owner &&
-          !owner.active &&
-          activeOwner?.active &&
-          activeOwner.workflowPermanentId === owner.workflowPermanentId &&
-          hydrateWorkflowEditor(response.data)
-        ) {
-          if (recordingId !== null)
-            useWorkflowHasChangesStore
-              .getState()
-              .clearPendingRecording(recordingId);
+        const cacheSavedWorkflow = () => {
           // Only the detail GET computes effective_default_engine; the PUT omits it.
           queryClient.setQueryData(
             ["workflow", saveData.workflow.workflow_permanent_id],
@@ -557,6 +442,31 @@ const useWorkflowSave = (opts?: WorkflowSaveOpts) => {
                   : prev?.effective_default_engine,
             }),
           );
+        };
+        if (!owner || owner.active) {
+          cacheSavedWorkflow();
+          useWorkflowHasChangesStore
+            .getState()
+            .recordBaseVersion(response.data);
+        }
+        if (
+          !owner ||
+          owner.active ||
+          useWorkflowYamlEditorStore.getState().editorOwner
+            ?.workflowPermanentId === saveData.workflow.workflow_permanent_id
+        )
+          useWorkflowHasChangesStore
+            .getState()
+            .recordPersistedSave(saveData.workflow.workflow_permanent_id);
+        const activeOwner = useWorkflowYamlEditorStore.getState().editorOwner;
+        if (
+          owner &&
+          !owner.active &&
+          activeOwner?.active &&
+          activeOwner.workflowPermanentId === owner.workflowPermanentId &&
+          hydrateWorkflowEditor(response.data)
+        ) {
+          cacheSavedWorkflow();
           setHasChanges(false, { fromYamlCommit: true });
         }
         if (owner && !override?.yamlCommit) {
@@ -564,18 +474,7 @@ const useWorkflowSave = (opts?: WorkflowSaveOpts) => {
           // write still invalidates that workflow's cache.
           if (owner.active) {
             const state = useWorkflowYamlEditorStore.getState();
-            const recording = useRecordingStore.getState();
-            // Generated blocks wait for this save's lock before editing the graph.
-            const authoringIsDeferred =
-              Boolean(useRecordedBlocksStore.getState().blocks?.length) &&
-              !state.authoringAction &&
-              !recording.isRecording &&
-              !recording.finishRequested &&
-              !recording.isCommitting;
-            if (
-              !isYamlCommitOwnerCurrent(owner) ||
-              (state.authoringInProgress && !authoringIsDeferred)
-            )
+            if (!isYamlCommitOwnerCurrent(owner) || state.authoringInProgress)
               throw new SaveStaleError();
             if (useWorkflowYamlEditorStore.getState().revision !== revision) {
               const error = new SaveStaleError();
@@ -593,6 +492,12 @@ const useWorkflowSave = (opts?: WorkflowSaveOpts) => {
               queryKey: ["workflow", base.workflow.workflow_permanent_id],
             });
             void queryClient.invalidateQueries({ queryKey: ["workflows"] });
+            void queryClient.invalidateQueries({
+              queryKey: [
+                "workflowVersions",
+                base.workflow.workflow_permanent_id,
+              ],
+            });
             void queryClient.invalidateQueries({
               queryKey: ["block-scripts", base.workflow.workflow_permanent_id],
             });
@@ -644,7 +549,6 @@ const useWorkflowSave = (opts?: WorkflowSaveOpts) => {
       postHog.capture("builder.workflow.saved", {
         org_id: saveData.workflow.organization_id,
         workflow_permanent_id: saveData.workflow.workflow_permanent_id,
-        source_recording_id: savedRecordingIdRef.current ?? undefined,
         block_count: saveData.blocks.length,
         block_types: saveData.blocks.map((b) => b.block_type),
         duration_ms: Math.max(0, Date.now() - context.startedAt),
@@ -789,7 +693,7 @@ const useWorkflowSave = (opts?: WorkflowSaveOpts) => {
   return saveWorkflowMutation;
 };
 
-function hydrateWorkflowEditor(workflow: WorkflowApiResponse): boolean {
+export function hydrateWorkflowEditor(workflow: WorkflowApiResponse): boolean {
   const owner = useWorkflowYamlEditorStore.getState().editorOwner;
   const hydrate = useWorkflowHasChangesStore.getState().hydrateSavedSettings;
   if (
@@ -807,7 +711,7 @@ function hydrateWorkflowEditor(workflow: WorkflowApiResponse): boolean {
 function hydrateRestoredWorkflowSave(
   workflow: WorkflowApiResponse,
   owner: YamlCommitOwner,
-): void {
+): boolean {
   const state = useWorkflowYamlEditorStore.getState();
   const pending = state.pendingSaves[owner.workflowPermanentId];
   if (
@@ -816,13 +720,14 @@ function hydrateRestoredWorkflowSave(
     workflow.workflow_permanent_id !== owner.workflowPermanentId ||
     state.editorOwner?.workflowPermanentId !== owner.workflowPermanentId
   )
-    return;
-  if (!hydrateWorkflowEditor(workflow)) return;
+    return false;
+  if (!hydrateWorkflowEditor(workflow)) return false;
   useWorkflowHasChangesStore
     .getState()
     .setHasChanges(false, { fromYamlCommit: true });
   markWorkflowSaveSettled(owner);
   finishSaveTransaction(owner);
+  return true;
 }
 
 export function discardRestoredWorkflowSave(
@@ -843,6 +748,8 @@ export function reloadConflictedWorkflow(workflow: WorkflowApiResponse): void {
 export function usePendingWorkflowSaveRecovery(
   workflow: WorkflowApiResponse,
 ): void {
+  const credentialGetter = useCredentialGetter();
+  const [recoveryTick, setRecoveryTick] = useState(0);
   const pending = useWorkflowYamlEditorStore(
     (state) => state.pendingSaves[workflow.workflow_permanent_id],
   );
@@ -851,14 +758,70 @@ export function usePendingWorkflowSaveRecovery(
   );
   useEffect(() => {
     // Only a reload loses the original PUT response. Live requests retain their reservation.
-    if (
-      !pending?.restored ||
-      !hydrate ||
-      !(workflow.version > pending.restored.baseVersion)
-    )
+    if (!pending?.restored || !hydrate) return;
+    if (workflow.version > pending.restored.baseVersion) {
+      hydrateRestoredWorkflowSave(workflow, pending.owner);
       return;
-    hydrateRestoredWorkflowSave(workflow, pending.owner);
-  }, [workflow, pending, hydrate]);
+    }
+    if (workflow.version !== pending.restored.baseVersion) return;
+    const retryIn =
+      WORKFLOW_SAVE_NOTICE_MS - (Date.now() - pending.restored.timestamp);
+    if (retryIn > 0) {
+      const retry = setTimeout(
+        () => setRecoveryTick((tick) => tick + 1),
+        retryIn,
+      );
+      return () => clearTimeout(retry);
+    }
+    let cancelled = false;
+    void (async () => {
+      try {
+        const client = await getClient(credentialGetter);
+        const { data } = await client.get<WorkflowApiResponse>(
+          `/workflows/${pending.owner.workflowPermanentId}`,
+        );
+        if (cancelled) return;
+        const currentPending =
+          useWorkflowYamlEditorStore.getState().pendingSaves[
+            pending.owner.workflowPermanentId
+          ];
+        if (!currentPending?.restored || currentPending.owner !== pending.owner)
+          return;
+        const restored = currentPending.restored;
+        if (data.version > restored.baseVersion) {
+          if (hydrateRestoredWorkflowSave(data, pending.owner)) {
+            queryClient.setQueryData(
+              ["workflow", data.workflow_permanent_id],
+              (prev?: WorkflowApiResponse) => ({
+                ...data,
+                effective_default_engine:
+                  "effective_default_engine" in data
+                    ? data.effective_default_engine
+                    : prev?.effective_default_engine,
+              }),
+            );
+          }
+          return;
+        }
+        if (
+          data.version === restored.baseVersion &&
+          hydrateRestoredWorkflowSave(data, pending.owner)
+        ) {
+          toast({
+            title: "Previous save was not saved",
+            description:
+              "The workflow was reloaded from the server. Your previous changes were not saved.",
+            variant: "destructive",
+          });
+        }
+      } catch {
+        // Keep the restored save locked until the user retries or reloads.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [workflow, pending, hydrate, recoveryTick, credentialGetter]);
 }
 
 export function reflectYamlDraftDirtiness(
@@ -869,7 +832,7 @@ export function reflectYamlDraftDirtiness(
   const hasChanges = entryHadChanges || draftDirty;
   // A dirty draft re-asserts the flag to invalidate an in-flight save; a clean
   // one that already matches has nothing to write, which also keeps opening
-  // YAML during a Copilot turn from tripping its edit lock.
+  // YAML during an Ember turn from tripping its edit lock.
   if (!draftDirty && changes.hasChanges === hasChanges) return;
   changes.setHasChanges(hasChanges);
 }

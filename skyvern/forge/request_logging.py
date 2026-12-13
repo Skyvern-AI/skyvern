@@ -8,6 +8,7 @@ import time
 import typing
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from enum import StrEnum
 from functools import partial
 
 import structlog
@@ -17,12 +18,18 @@ from starlette.requests import ClientDisconnect
 from starlette.responses import Response
 
 from skyvern.config import settings
+from skyvern.forge import app
 from skyvern.forge.log_redaction import (
     REDACTED,
     SENSITIVE_HEADERS,
+    is_url_log_key,
     redact_sensitive_fields,
     strip_artifact_url_query,
+    strip_url_query,
 )
+from skyvern.forge.payload_limits import RequestBodyTooLarge, read_request_body_limited
+from skyvern.forge.request_privacy import private_logging_scope, private_request_audit, private_request_path
+from skyvern.forge.sdk.core.security import ApiKeyGeneration
 from skyvern.forge.sdk.forge_log import exception_log_fields
 
 if typing.TYPE_CHECKING:  # pragma: no cover - import only for type hints
@@ -36,6 +43,22 @@ if typing.TYPE_CHECKING:  # pragma: no cover - import only for type hints
 LOG = structlog.get_logger()
 
 _SENSITIVE_ENDPOINTS = {
+    # The internal Power BI hops carry a run capability and customer query/result data.
+    "POST /api/v1/internal/powerbi/query",
+    "POST /api/v1/internal/powerbi/native-query",
+    "POST /api/v1/internal/gmail/inbox",
+    "POST /api/v1/internal/gmail/organize",
+    "POST /api/v1/internal/gmail/send",
+    "POST /api/v1/internal/gmail/attachment",
+    "POST /api/v1/internal/gmail/native/inbox",
+    "POST /api/v1/internal/gmail/native/organize",
+    "POST /api/v1/internal/gmail/native/attachment",
+    "POST /api/v1/internal/gmail/trigger-read",
+    "POST /api/v1/internal/integrations/actions/capability",
+    "POST /api/v1/internal/integrations/actions/run",
+    "POST /api/v1/internal/gmail/login-code",
+    # Agent reports can contain credentials before route redaction.
+    "POST /v1/agent_feedback",
     "GET /api/v1/users/me/onboarding",
     "POST /api/v1/users/me/onboarding",
     "POST /api/v1/credentials",
@@ -43,28 +66,46 @@ _SENSITIVE_ENDPOINTS = {
     "POST /v1/credentials/onepassword/create",
     "POST /v1/credentials/azure_credential/create",
     "POST /v1/credentials/totp",
+    "POST /v1/otp-bound/credentials/totp",
     "POST /api/v1/totp",
     "GET /v1/credentials/totp",
     "PUT /v1/google/oauth/config",
     "PUT /api/v1/google/oauth/config",
     "POST /v1/google/oauth/callback",
     "POST /api/v1/google/oauth/callback",
+    "POST /v1/integrations/google/drive/picker-token",
+    "POST /api/v1/integrations/google/drive/picker-token",
     "POST /v1/recipes/jobs/apply",
     "POST /v1/browser_sessions/external",
-    # Copilot messages may contain credentials before the route's semantic
-    # safety screen runs. The request audit keeps endpoint metadata while the
-    # body stays opaque; the route persists only its canonical redacted form.
-    "POST /v1/workflow/copilot/chat-post",
-    "POST /v1/workflow/copilot/question-response",
-    "POST /v1/workflow/copilot/steer",
-    "POST /v1/workflow/copilot/credential-response",
-    "POST /v1/workflow/copilot/demonstration/control",
-    "POST /v1/workflow/copilot/convert-yaml-to-blocks",
+    # Editor-assist bodies carry workflow YAML and code, which can hold secrets.
+    "POST /v1/workflow/suggest-goal",
+    "POST /v1/workflow/convert-yaml-to-blocks",
+    # Plain-language requests, generated DAX and preview rows are customer content.
+    "POST /v1/powerbi/dax-assist/suggest",
+    "POST /v1/powerbi/dax-assist/preview",
+    "POST /api/v1/powerbi/dax-assist/suggest",
+    "POST /api/v1/powerbi/dax-assist/preview",
     # Payment-provider events carry customer billing details (name, email, address, card metadata).
     "POST /api/v1/stripe_webhook",
+    # Identity-provider session events embed the full user record (email, name, linked Google account).
+    "POST /api/v1/clerk-webhook",
+    # Invitations carry the invitee's email address.
+    "POST /v1/organizations/rbac/invitations",
+    "POST /api/v1/organizations/rbac/invitations",
+    "POST /api/v1/internal/gmail/capability",
+    "POST /api/v1/internal/gmail/native/capability",
+    "POST /api/v1/internal/gmail/trigger-capability",
+    "POST /api/v1/internal/drive/get",
+    "POST /api/v1/internal/drive/list",
+    "POST /api/v1/internal/drive/download",
 }
+_SIGNED_TRIGGER_RECEIVER_ENDPOINT = re.compile(r"^POST /(?:api/)?v1/triggers/[^/]+/events$")
+_AD_ATTRIBUTION_WITHDRAWAL_ENDPOINT = re.compile(r"^POST /(?:api/)?v1/ad-attribution/withdraw$")
 _SENSITIVE_ENDPOINT_PATTERNS = (
-    re.compile(r"^(?:POST|PUT) /(?:api/)?v1/credentials(?:/.*)?$"),
+    re.compile(r"^POST /(?:api/)?v1/ad-attribution(?:/withdraw)?$"),
+    re.compile(r"^(?:POST|PUT) /(?:api/)?v1/(?:otp-bound/)?credentials(?:/.*)?$"),
+    re.compile(r"^(?:GET|POST|PUT|DELETE) /(?:api/)?v1/email-forwarding(?:/.*)?$"),
+    re.compile(r"^POST /(?:api/)?v1/email/(?:inbound/[^/]+|sns-inbound)$"),
     # Twilio credentials and inbound SMS codes must stay opaque even with malformed bodies.
     re.compile(r"^(?:POST|PUT|PATCH|DELETE) /(?:api/)?v1/(?:integrations/twilio|sms)(?:/.*)?$"),
     # MCP arguments and results can contain arbitrary secrets, including malformed JSON.
@@ -73,9 +114,87 @@ _SENSITIVE_ENDPOINT_PATTERNS = (
     re.compile(r"^POST /oauth/(?:token|consent|callback)$"),
     # Marketplace service routes return freshly minted client secrets.
     re.compile(r"^POST /(?:api/)?v1/marketplace(?:/.*)?$"),
+    # Signed trigger events contain arbitrary caller-provided payloads.
+    _SIGNED_TRIGGER_RECEIVER_ENDPOINT,
     # Skyplane authority calls carry runtime capabilities, tool arguments, agent feedback text and delivered files.
     re.compile(r"^[^ ]+ /api/v1/skyplane(?:/.*)?$"),
+    # Ember chat bodies can hold pasted credentials before the route's safety screen runs. Old paths stay listed
+    # after their routes go, because a POST that 404s still logs its body.
+    re.compile(r"^POST /v1/(?:workflow/copilot|ember)/.+$"),
 )
+# Run routes carry the run's inputs and outputs, so their bodies are logged fail-closed: only ids, status, error
+# detail, timing and run settings keep their values, URLs keep only query names, and every other value is blanked.
+_RUN_PAYLOAD_ENDPOINT_PATTERNS = (
+    re.compile(r"^POST /(?:api/)?v1/(?:otp-bound/)?run/(?:tasks|agents|workflows)(?:/.*)?$"),
+    re.compile(r"^POST /api/v[12]/(?:otp-bound/)?tasks$"),
+    re.compile(r"^POST /(?:api/)?v1/(?:otp-bound/)?workflows/[^/]+/run$"),
+    re.compile(r"^POST /(?:api/)?v1/(?:otp-bound/)?workflows/runs/[^/]+/(?:retry|continue)$"),
+    re.compile(r"^POST /(?:api/)?v1/sdk/run_action$"),
+    re.compile(r"^POST /(?:api/)?v1/scripts/[^/]+/run$"),
+    re.compile(r"^POST /(?:api/)?v1/workflow_run_groups$"),
+    re.compile(r"^(?:POST|PUT) /(?:api/)?v1/workflows/[^/]+/schedules(?:/.*)?$"),
+    re.compile(r"^POST /(?:api/)?v1/webhook/trigger/[^/]+$"),
+    # Webhook replays return the run's delivered payload, and output summaries take and return run output.
+    re.compile(r"^POST /(?:api/)?v1/(?:runs|tasks)/[^/]+/retry_webhook$"),
+    # The removed /internal/test-webhook stays listed: a POST that 404s still logs its body.
+    re.compile(r"^POST /(?:api/)?v1/internal/(?:runs/[^/]+/)?test-webhook$"),
+    re.compile(r"^POST /(?:api/)?v1/prompts/summarize-output$"),
+)
+_RUN_PAYLOAD_KEPT_KEYS = frozenset(
+    {
+        "status",
+        "status_code",
+        "run_type",
+        "task_type",
+        "engine",
+        "run_with",
+        "browser_type",
+        "proxy_location",
+        "browser_seed_source",
+        "created_at",
+        "modified_at",
+        "queued_at",
+        "started_at",
+        "finished_at",
+        "next_attempt_at",
+        "attempt",
+        "step_count",
+        "latency_ms",
+        "max_steps",
+        "max_screenshot_scrolls",
+        "max_elapsed_time_minutes",
+        "download_timeout",
+        "cron_expression",
+        "timezone",
+        "error_code",
+        "detail",
+        "block_labels",
+    }
+)
+# Keys whose objects and lists are walked; their own scalar values are blanked like any other.
+_RUN_PAYLOAD_CONTAINER_KEYS = frozenset({"items", "run_request", "errors", "attempts", "script_run"})
+# A FastAPI validation error keeps `type`, `loc` and `msg`; the `input` and `ctx` it echoes are blanked.
+_VALIDATION_ERROR_KEPT_KEYS = frozenset({"type", "loc", "msg"})
+_RUN_PAYLOAD_ID_RE = re.compile(r"^[a-z]{1,5}_[0-9]+$")
+_RUN_PAYLOAD_ROOT = object()
+_STRIPE_WEBHOOK_ENDPOINT = "POST /api/v1/stripe_webhook"
+_ROUTE_OWNED_REQUEST_BODY_ENDPOINT_PATTERNS = (
+    re.compile(r"^POST /(?:api/)?v1/email/(?:inbound/[^/]+|sns-inbound)$"),
+    re.compile(
+        r"^POST /api/v1/internal/gmail/(?:inbox|attachment|send|organize|trigger-read|native/(?:inbox|attachment|organize))$"
+    ),
+    re.compile(r"^POST /api/v1/(?:clerk-webhook|email/(?:resend-webhook|unsubscribe))$"),
+    re.compile(r"^POST /api/v1/internal/integrations/actions/run$"),
+    re.compile(r"^POST /v1/browser_sessions/[^/]+/action_logs$"),
+    re.compile(r"^[^ ]+ /api/v1/skyplane/(?!authority/(?:file-delivery|result-delivery)$).+$"),
+    re.compile(r"^POST /api/v1/eval/browser-sessions/[^/]+/artifacts$"),
+)
+_MULTIPART_REQUEST_BODY_ENDPOINTS = frozenset({"POST /v1/recipes/seo/backlinks"})
+# Binary bodies streamed on purpose; buffering them for the log would hold a whole file in memory.
+_STREAMING_RESPONSE_ENDPOINTS = frozenset(
+    {"POST /api/v1/internal/gmail/attachment", "POST /api/v1/internal/gmail/native/attachment"}
+)
+_STREAMING_RESPONSE_ENDPOINTS = _STREAMING_RESPONSE_ENDPOINTS.union({"POST /api/v1/internal/drive/download"})
 _MAX_BODY_LENGTH = 1000
 _READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 # 404/405 are dominated by internet scanners and MCP clients probing GET for an SSE stream;
@@ -85,6 +204,7 @@ _MAX_RESPONSE_READ_BYTES = 1024 * 1024  # 1 MB — skip logging bodies larger th
 _BINARY_PLACEHOLDER = "<binary>"
 _LOGGABLE_CONTENT_TYPES = {"text/", "application/json"}
 _STREAMING_CONTENT_TYPES = ("text/event-stream", "application/x-ndjson")
+_BROWSER_DOWNLOAD_ENDPOINT_RE = re.compile(r"^/v1/browser_sessions/pbs_[0-9]{1,20}/downloads/[A-Za-z0-9_-]{1,100}/?$")
 _ACTION_LOG_ENDPOINT_RE = re.compile(r"^/v1/browser_sessions/[^/]+/action_logs/?$")
 _raw_request_exception_logger: ContextVar[typing.Callable[[int], None] | None] = ContextVar(
     "raw_request_exception_logger", default=None
@@ -92,6 +212,13 @@ _raw_request_exception_logger: ContextVar[typing.Callable[[int], None] | None] =
 _raw_request_stream_success_logger: ContextVar[typing.Callable[[int, str], None] | None] = ContextVar(
     "raw_request_stream_success_logger", default=None
 )
+
+
+class AuthFailureReason(StrEnum):
+    invalid = "invalid"
+    revoked = "revoked"
+    expired = "expired"
+    not_found = "not_found"
 
 
 @dataclass
@@ -104,6 +231,8 @@ class _RequestIdentity:
     principal_resolution_key: tuple[str, bytes | None] | None = None
     principal_resolution_conflict: bool = False
     bearer_identity_status: str | None = None
+    api_key_generation: ApiKeyGeneration | None = None
+    auth_failure_reason: AuthFailureReason | None = None
     principal_resolution_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     load_shed: bool = False
 
@@ -140,6 +269,25 @@ def set_request_organization(
         identity.org_age = org_age
 
 
+def set_request_api_key_generation(generation: ApiKeyGeneration) -> None:
+    identity = _request_identity.get()
+    if identity is not None:
+        identity.api_key_generation = generation
+
+
+def set_request_auth_failure_reason(reason: AuthFailureReason) -> None:
+    identity = _request_identity.get()
+    if identity is not None:
+        identity.auth_failure_reason = reason
+
+
+def clear_request_api_key_telemetry() -> None:
+    identity = _request_identity.get()
+    if identity is not None:
+        identity.api_key_generation = None
+        identity.auth_failure_reason = None
+
+
 def mark_request_load_shed() -> None:
     """Log this request's 503 at warning level: the server shed it on purpose under load, before doing any work."""
     identity = _request_identity.get()
@@ -155,7 +303,12 @@ def set_request_principal(
     identity = _request_identity.get()
     if identity is None:
         return
-    if identity.principal is None:
+    # The bound member key takes precedence over any bearer principal observed earlier in this request.
+    if principal.auth_kind == "member_api_key":
+        identity.principal = principal
+        identity.principal_resolution_key = resolution_key
+        identity.bearer_identity_status = bearer_identity_status
+    elif identity.principal is None:
         identity.principal = principal
         identity.principal_resolution_key = resolution_key
         identity.bearer_identity_status = bearer_identity_status
@@ -176,6 +329,10 @@ def _identity_log_fields() -> dict[str, str | int | bool | None]:
         fields["org_age"] = identity.org_age
     if identity.integration_platform is not None:
         fields["integration_platform"] = identity.integration_platform
+    if identity.api_key_generation is not None:
+        fields["api_key_generation"] = identity.api_key_generation.value
+    if identity.auth_failure_reason is not None:
+        fields["auth_failure_reason"] = identity.auth_failure_reason.value
     if identity.principal is not None:
         # Explicit nulls: "resolved, no user" must stay distinguishable from an unauthenticated request.
         fields["auth_kind"] = identity.principal.auth_kind.value
@@ -188,18 +345,38 @@ def _identity_log_fields() -> dict[str, str | int | bool | None]:
     return fields
 
 
+def _should_log_request_bodies() -> bool:
+    identity = _request_identity.get()
+    if identity is None or identity.organization_id is None:
+        return True
+    return app.AGENT_FUNCTION.should_log_request_bodies(identity.organization_id)
+
+
+def _schedule_validation_error_code(status_code: int, response_body: str) -> str | None:
+    if status_code != 400:
+        return None
+    try:
+        response = json.loads(response_body)
+    except json.JSONDecodeError:
+        return None
+    detail = response.get("detail") if isinstance(response, dict) else None
+    if isinstance(detail, str) and detail.startswith("Missing schedule parameters for workflow "):
+        return "missing_schedule_parameters"
+    return None
+
+
 def integration_platform_from_user_agent(user_agent: str | None) -> str | None:
     if not isinstance(user_agent, str) or not user_agent.strip():
         return None
 
     value = user_agent.casefold()
-    if "zapier" in value:
+    if re.search(r"(?<![\w-])zapier(?![\w-])", value):
         return "zapier"
-    if "n8n" in value:
+    if re.search(r"(?<![\w-])n8n(?![\w-])", value):
         return "n8n"
     if value.startswith("make/") or re.search(r"\bmake\.com\b", value) or "integromat" in value:
         return "make"
-    if "workato" in value:
+    if re.search(r"(?<![\w-])workato(?![\w-])", value):
         return "workato"
     return "other"
 
@@ -231,11 +408,56 @@ def _is_fixture_endpoint(request: Request) -> bool:
 def _is_sensitive_endpoint(request: Request) -> bool:
     endpoint = f"{request.method.upper()} {request.url.path.rstrip('/')}"
     return (
-        _is_fixture_endpoint(request)
+        private_request_path(request.scope) is not None
+        or _is_fixture_endpoint(request)
         or endpoint in _SENSITIVE_ENDPOINTS
         or any(pattern.fullmatch(endpoint) for pattern in _SENSITIVE_ENDPOINT_PATTERNS)
         or (request.method.upper() == "POST" and _ACTION_LOG_ENDPOINT_RE.fullmatch(request.url.path) is not None)
     )
+
+
+def _is_run_payload_endpoint(request: Request) -> bool:
+    # register_agent_route_aliases serves every /workflows route under /agents with the same handler, so the
+    # patterns are matched against the /workflows spelling of the path.
+    path = "/".join("workflows" if segment == "agents" else segment for segment in request.url.path.split("/"))
+    endpoint = f"{request.method.upper()} {path.rstrip('/')}"
+    return any(pattern.fullmatch(endpoint) for pattern in _RUN_PAYLOAD_ENDPOINT_PATTERNS)
+
+
+def _blank_run_payload_fields(key: object, value: typing.Any, parent: object = None) -> typing.Any:
+    if value is None or isinstance(value, bool):
+        return value
+    kept = key in _RUN_PAYLOAD_KEPT_KEYS or (parent == "detail" and key in _VALIDATION_ERROR_KEPT_KEYS)
+    walked = kept or key is _RUN_PAYLOAD_ROOT or key in _RUN_PAYLOAD_CONTAINER_KEYS
+    is_url = is_url_log_key(key)
+    is_id = isinstance(key, str) and key.endswith(("_id", "_ids"))
+    if isinstance(value, dict):
+        if not walked:
+            return REDACTED
+        return {item_key: _blank_run_payload_fields(item_key, item, key) for item_key, item in value.items()}
+    if isinstance(value, list):
+        if not (walked or is_url or is_id):
+            return REDACTED
+        return [_blank_run_payload_fields(key, item, parent) for item in value]
+    if isinstance(value, str):
+        if is_url:
+            return strip_url_query(value)
+        if is_id:
+            return value if _RUN_PAYLOAD_ID_RE.fullmatch(value) else REDACTED
+    return value if kept and isinstance(value, (str, int, float)) else REDACTED
+
+
+def _route_owns_request_body(request: Request) -> bool:
+    endpoint = f"{request.method.upper()} {request.url.path.rstrip('/')}"
+    if (
+        _SIGNED_TRIGGER_RECEIVER_ENDPOINT.fullmatch(endpoint)
+        or _AD_ATTRIBUTION_WITHDRAWAL_ENDPOINT.fullmatch(endpoint)
+        or endpoint == _STRIPE_WEBHOOK_ENDPOINT
+        or any(pattern.fullmatch(endpoint) for pattern in _ROUTE_OWNED_REQUEST_BODY_ENDPOINT_PATTERNS)
+    ):
+        return True
+    media_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
+    return endpoint in _MULTIPART_REQUEST_BODY_ENDPOINTS and media_type == "multipart/form-data"
 
 
 def _sanitize_body(request: Request, body: bytes, content_type: str | None) -> str:
@@ -249,19 +471,29 @@ def _sanitize_body(request: Request, body: bytes, content_type: str | None) -> s
         text = body.decode("utf-8", errors="replace")
     except Exception:
         return _BINARY_PLACEHOLDER
-    text = _redact_loggable_body(text)
+    text = _redact_loggable_body(text, run_payload=_is_run_payload_endpoint(request))
     if len(text) > _MAX_BODY_LENGTH:
         return text[:_MAX_BODY_LENGTH] + "...[truncated]"
     return text
 
 
-def _redact_loggable_body(text: str) -> str:
+def _redact_loggable_body(text: str, *, run_payload: bool = False) -> str:
     try:
         parsed = json.loads(text)
-    except (json.JSONDecodeError, TypeError):
-        return strip_artifact_url_query(text)
-    redacted = redact_sensitive_fields(parsed)
-    return json.dumps(redacted) if redacted != parsed else text
+    except (ValueError, TypeError):
+        # ValueError also covers integers past the interpreter's digit limit, not only malformed JSON.
+        return REDACTED if run_payload else strip_artifact_url_query(text)
+    except RecursionError:
+        return REDACTED
+    try:
+        if run_payload:
+            # Always re-serialize: json.loads keeps only the last of duplicate keys, so the raw text can hold more.
+            return json.dumps(redact_sensitive_fields(_blank_run_payload_fields(_RUN_PAYLOAD_ROOT, parsed)))
+        redacted = redact_sensitive_fields(parsed)
+        return json.dumps(redacted) if redacted != parsed else text
+    except RecursionError:
+        # A body nested past the interpreter's limit must not turn the logged request into a 500.
+        return REDACTED
 
 
 def _is_loggable_content_type(content_type: str | None) -> bool:
@@ -279,7 +511,7 @@ def _sanitize_response_body(request: Request, body_str: str | None, content_type
         return ""
     if not _is_loggable_content_type(content_type):
         return _BINARY_PLACEHOLDER
-    text = _redact_loggable_body(body_str)
+    text = _redact_loggable_body(body_str, run_payload=_is_run_payload_endpoint(request))
     if len(text) > _MAX_BODY_LENGTH:
         return text[:_MAX_BODY_LENGTH] + "...[truncated]"
     return text
@@ -319,6 +551,7 @@ def _log_unhandled_request(
     """Emit the raw-request row after the server error handler selects a response."""
     exc = sys.exc_info()[1]
     try:
+        body_fields = {"body": body} if _should_log_request_bodies() else {}
         # No traceback: the server error handler already logs it, and with one this row can pass the
         # container log driver's 16 KiB line limit and be split into fragments that lose every field.
         LOG.error(
@@ -327,9 +560,9 @@ def _log_unhandled_request(
             path=path,
             status_code=status_code,
             client_ip=client_ip,
-            body=body,
             headers=headers,
             duration_seconds=time.monotonic() - start_time,
+            **body_fields,
             **(exception_log_fields(exc) if exc is not None else {}),
             **_identity_log_fields(),
         )
@@ -359,18 +592,26 @@ def _log_request(
         log_method = LOG.info
 
     try:
+        body_fields = (
+            {
+                "body": body,
+                "response_body": response_body,
+                # backwards-compat: keep error_body for existing Datadog queries
+                "error_body": response_body if status_code >= 400 else None,
+            }
+            if _should_log_request_bodies()
+            else {}
+        )
         log_method(
             "api.raw_request",
             method=method,
             path=path,
             status_code=status_code,
             client_ip=client_ip,
-            body=body,
             headers=headers,
-            response_body=response_body,
-            # backwards-compat: keep error_body for existing Datadog queries
-            error_body=response_body if status_code >= 400 else None,
             duration_seconds=time.monotonic() - start_time,
+            error_code=_schedule_validation_error_code(status_code, response_body),
+            **body_fields,
             **_identity_log_fields(),
         )
     except Exception:
@@ -388,10 +629,9 @@ def log_raw_request_exception(status_code: int) -> None:
 async def log_raw_request_middleware(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
     integration_platform = integration_platform_from_user_agent(request.headers.get("user-agent"))
     _request_identity.set(_RequestIdentity(integration_platform=integration_platform))
-    if not settings.LOG_RAW_API_REQUESTS:
-        return await call_next(request)
 
     start_time = time.monotonic()
+    body_buffered = True
     try:
         if _is_fixture_endpoint(request):
             bounded = bytearray()
@@ -401,8 +641,14 @@ async def log_raw_request_middleware(request: Request, call_next: Callable[[Requ
                         return Response(status_code=413)
                     bounded.extend(chunk)
             body_bytes = bytes(bounded)
+        elif _route_owns_request_body(request):
+            # Route-level body limits must see the unconsumed request stream.
+            body_bytes = b""
+            body_buffered = False
         else:
-            body_bytes = await request.body()
+            body_bytes = await read_request_body_limited(request, settings.MAX_API_REQUEST_BODY_SIZE)
+    except RequestBodyTooLarge:
+        return Response(status_code=413)
     except TimeoutError:
         return Response(status_code=408)
     except ClientDisconnect:
@@ -413,10 +659,14 @@ async def log_raw_request_middleware(request: Request, call_next: Callable[[Requ
         LOG.info("api.client_disconnect", method=request.method, path=request.url.path)
         return Response(status_code=499)
     # ensure downstream handlers can access body again
-    try:
-        request._body = body_bytes  # type: ignore[attr-defined]
-    except Exception:
-        pass
+    if body_buffered:
+        try:
+            request._body = body_bytes  # type: ignore[attr-defined]
+        except Exception:
+            pass
+
+    if not settings.LOG_RAW_API_REQUESTS:
+        return await call_next(request)
 
     url_path = request.url.path
     http_method = request.method
@@ -437,7 +687,15 @@ async def log_raw_request_middleware(request: Request, call_next: Callable[[Requ
 
     response = await call_next(request)
     resp_content_type = response.headers.get("content-type", "")
-    is_streaming_response = any(content_type in resp_content_type for content_type in _STREAMING_CONTENT_TYPES)
+    is_streaming_response = (
+        any(content_type in resp_content_type for content_type in _STREAMING_CONTENT_TYPES)
+        or f"{http_method} {url_path.rstrip('/')}" in _STREAMING_RESPONSE_ENDPOINTS
+        or (
+            http_method == "GET"
+            and response.status_code == 200
+            and _BROWSER_DOWNLOAD_ENDPOINT_RE.fullmatch(url_path) is not None
+        )
+    )
 
     # Skip successful reads before buffering the response body; 4xx/5xx and
     # mutating paths keep logging, and sensitive endpoints always keep
@@ -492,6 +750,15 @@ class RequestLoggingMiddleware(BaseHTTPMiddleware):
             await super().__call__(scope, receive, send)
             return
 
+        if audit_path := private_request_path(scope):
+            with private_logging_scope(audit_path):
+                identity = _request_identity.set(_RequestIdentity())
+                try:
+                    await self._private_request(scope, receive, send, audit_path=audit_path)
+                finally:
+                    _request_identity.reset(identity)
+            return
+
         # BaseHTTPMiddleware raises a started stream's error only after dispatch returns.
         # Keep the client-visible status here so that error is still countable.
         response_status: int | None = None
@@ -515,3 +782,70 @@ class RequestLoggingMiddleware(BaseHTTPMiddleware):
             _raw_request_exception_logger.set(None)
         finally:
             _raw_request_stream_success_logger.set(None)
+
+    async def _private_request(self, scope: Scope, receive: Receive, send: Send, *, audit_path: str) -> None:
+        start = time.monotonic()
+        status: int | None = None
+        complete = False
+        outcome = "complete"
+
+        async def opaque_send(message: Message) -> None:
+            nonlocal status, complete
+            await send(message)
+            if message["type"] == "http.response.start":
+                status = message["status"]
+            elif message["type"] == "http.response.body" and not message.get("more_body", False):
+                complete = True
+
+        try:
+            try:
+                # Passing receive/send directly keeps payload bytes out of the logger's buffers.
+                await self.app(scope, receive, opaque_send)
+            except ClientDisconnect:
+                outcome = "disconnected"
+                if status is None:
+                    try:
+                        await Response(status_code=499)(scope, receive, opaque_send)
+                    except Exception:
+                        pass
+            except Exception:
+                outcome = "stream_failed" if status is not None else "failed"
+                if status is None:
+                    try:
+                        await Response(
+                            b'{"detail":"private_request_failed"}', status_code=500, media_type="application/json"
+                        )(scope, receive, opaque_send)
+                    except Exception:
+                        pass
+                elif not complete:
+                    try:
+                        await send({"type": "http.response.body", "body": b"", "more_body": False})
+                    except Exception:
+                        pass
+        except asyncio.CancelledError:
+            outcome = "cancelled"
+            raise
+        finally:
+            if settings.LOG_RAW_API_REQUESTS:
+                code = status
+                log = (
+                    LOG.error
+                    if outcome != "complete" or (code is not None and code >= 500)
+                    else LOG.warning
+                    if code is not None and code >= 400
+                    else LOG.info
+                )
+                try:
+                    with private_request_audit():
+                        log(
+                            "api.raw_request",
+                            method=scope["method"]
+                            if scope["method"] in {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
+                            else "OTHER",
+                            path=audit_path,
+                            status_code=code,
+                            duration_seconds=time.monotonic() - start,
+                            outcome=outcome,
+                        )
+                except Exception:
+                    pass

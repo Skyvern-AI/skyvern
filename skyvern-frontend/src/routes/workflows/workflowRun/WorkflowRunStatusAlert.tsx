@@ -1,10 +1,6 @@
 import { BellIcon } from "@radix-ui/react-icons";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 
-import {
-  type Status as WorkflowRunStatus,
-  type WorkflowRunRetryFields,
-} from "@/api/types";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -18,7 +14,11 @@ import { ControlTooltip } from "@/routes/workflows/studio/ControlTooltip";
 import { useStudioPaneCompact } from "@/routes/workflows/studio/StudioShellContext";
 import { cn } from "@/util/utils";
 
-import { runIsRetryWaiting } from "./runRetryState";
+import {
+  readNotificationPermission,
+  type PermissionState,
+  type WatchedRunStatuses,
+} from "./useRunStatusNotifications";
 
 const deadStatuses = [
   "completed",
@@ -47,28 +47,18 @@ const statusLabels: Record<WatchableStatus, string> = {
 const MENU_ITEM_CLASS =
   "cursor-pointer rounded py-1.5 pl-7 pr-3 text-xs font-medium text-muted-foreground focus:text-foreground";
 
-type PermissionState = NotificationPermission | "unsupported";
-
-// Insecure contexts and some mobile browsers ship no Notification constructor
-// at all, so every read goes through here rather than touching the global.
-function readNotificationPermission(): PermissionState {
-  return typeof window !== "undefined" && "Notification" in window
-    ? Notification.permission
-    : "unsupported";
-}
-
 interface Props {
-  run: { status: WorkflowRunStatus } & WorkflowRunRetryFields;
-  title?: string;
   visible: boolean;
+  watched: WatchedRunStatuses;
+  onWatchedChange: (next: WatchedRunStatuses) => void;
 }
 
-function WorkflowRunStatusAlert({ run, title, visible }: Props) {
-  const { status, retry_pending } = run;
+function WorkflowRunStatusAlert({ visible, watched, onWatchedChange }: Props) {
   const compact = useStudioPaneCompact();
-  const [statusesWatched, setStatusesWatched] = useState<Set<WatchableStatus>>(
-    new Set(),
-  );
+  const statusesWatched = watched;
+  const setStatusesWatched = (
+    update: (prev: WatchedRunStatuses) => Set<string>,
+  ) => onWatchedChange(update(watched));
   const [permission, setPermission] = useState<PermissionState>(
     readNotificationPermission,
   );
@@ -76,43 +66,6 @@ function WorkflowRunStatusAlert({ run, title, visible }: Props) {
   const hasAllEndingStatuses = deadStatuses.every((s) =>
     statusesWatched.has(s),
   );
-
-  useEffect(() => {
-    if (runIsRetryWaiting(run)) return;
-    if (permission !== "granted") {
-      return;
-    }
-
-    if (!statusesWatched.has(status as WatchableStatus)) {
-      return;
-    }
-
-    const audio = new Audio("/dragon-cry.mp3");
-
-    audio.play().catch((error) => {
-      console.error("Failed to play notification sound:", error);
-    });
-
-    try {
-      const notification = new Notification(
-        `Agent Run Status Change: ${status}`,
-        {
-          body: `The agent run "${title ?? "unknown"}" has changed to status: ${status}`,
-          icon: "/favicon.png",
-          tag: `workflow-${title ?? "unknown"}-${status}`,
-          requireInteraction: false,
-        },
-      );
-
-      notification.onclick = () => {
-        window.focus();
-        notification.close();
-      };
-    } catch (error) {
-      console.error("Failed to create notification:", error);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [status, retry_pending]);
 
   // Re-read on every open so a permission the user changed in browser settings
   // takes effect without a reload.

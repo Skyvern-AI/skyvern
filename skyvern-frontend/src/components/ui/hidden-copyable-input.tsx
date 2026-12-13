@@ -1,9 +1,10 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Button } from "./button";
 import { Input } from "./input";
 import {
   CheckIcon,
   CopyIcon,
+  Cross2Icon,
   EyeOpenIcon,
   EyeClosedIcon,
 } from "@radix-ui/react-icons";
@@ -23,7 +24,7 @@ function HiddenCopyableInput({ value }: Props) {
   const [hidden, setHidden] = useState(true);
   const [revealTooltipOpen, setRevealTooltipOpen] = useState(false);
 
-  const [copied, setCopied] = useState(false);
+  const [copied, setCopied] = useState<"ok" | "failed" | null>(null);
   const [copyTooltipOpen, setCopyTooltipOpen] = useState(false);
 
   const inputValue = hidden ? "**** **** **** ****" : value;
@@ -34,16 +35,23 @@ function HiddenCopyableInput({ value }: Props) {
     setTimeout(() => setRevealTooltipOpen(true), 10);
   };
 
-  const handleCopy = () => {
-    copyText(value).then(() => {
-      setCopied(true);
-      setCopyTooltipOpen(true);
+  const resetTimer = useRef<ReturnType<typeof setTimeout>>();
 
-      setTimeout(() => {
-        setCopyTooltipOpen(false);
-        setTimeout(() => setCopied(false), 200);
-      }, 3000);
-    });
+  const handleCopy = () => {
+    // A pending reset from an earlier copy must not wipe the result of this one.
+    clearTimeout(resetTimer.current);
+    copyText(value)
+      .catch(() => false)
+      .then((ok) => {
+        setCopied(ok ? "ok" : "failed");
+        setCopyTooltipOpen(true);
+        // A failed copy stays shown until the next click, so nobody leaves thinking the secret was copied.
+        if (!ok) return;
+        resetTimer.current = setTimeout(() => {
+          setCopyTooltipOpen(false);
+          resetTimer.current = setTimeout(() => setCopied(null), 200);
+        }, 3000);
+      });
   };
 
   return (
@@ -79,15 +87,21 @@ function HiddenCopyableInput({ value }: Props) {
           >
             <TooltipTrigger asChild>
               <Button size="sm" variant="secondary" onClick={handleCopy}>
-                {copied ? (
+                {copied === "ok" ? (
                   <CheckIcon className="h-4 w-4" />
+                ) : copied === "failed" ? (
+                  <Cross2Icon className="h-4 w-4" />
                 ) : (
                   <CopyIcon className="h-4 w-4" />
                 )}
               </Button>
             </TooltipTrigger>
             <TooltipContent side="top">
-              {copied ? "Copied!" : "Copy"}
+              {copied === "ok"
+                ? "Copied!"
+                : copied === "failed"
+                  ? "Couldn't copy. Reveal it and copy it by hand."
+                  : "Copy"}
             </TooltipContent>
           </Tooltip>
         </div>

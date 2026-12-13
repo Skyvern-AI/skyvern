@@ -22,8 +22,13 @@ from skyvern.forge.failure_classifier import (
     FailureCategory,
     classify_from_failure_reason,
     derive_failure_attribution,
+    failure_category_for_exception_name,
+    partition_failure_categories,
+    with_root_user_errors,
 )
 from skyvern.forge.sdk.api.llm.exceptions import LLMProviderError as ProviderLLMError
+from skyvern.utils.prompt_engine import MaxStepsReasonResponse
+from skyvern.webeye.actions.actions import CompleteVerifyResult
 from skyvern.webeye.scraper.scraper import build_scraping_failed_reason
 
 
@@ -138,12 +143,10 @@ def _categories_for(
     return [result["category"] for result in _classify(reason, exception, fallback_to_unknown=fallback_to_unknown)]
 
 
-def test_none_input_returns_none() -> None:
-    assert classify_from_failure_reason(None) is None
-
-
-def test_empty_string_returns_none() -> None:
-    assert classify_from_failure_reason("") is None
+@pytest.mark.parametrize("failure_reason", [None, ""])
+@pytest.mark.parametrize("fallback_to_unknown", [False, True])
+def test_no_failure_text_returns_none(failure_reason: str | None, fallback_to_unknown: bool) -> None:
+    assert classify_from_failure_reason(failure_reason, fallback_to_unknown=fallback_to_unknown) is None
 
 
 @pytest.mark.parametrize(
@@ -209,6 +212,20 @@ def test_exception_category_matrix() -> None:
         ("credential-exception", "vault error", BitwardenVaultError(), ["CREDENTIAL_ERROR"], []),
         ("llm-exception", "provider down", LLMProviderError(), ["LLM_ERROR"], []),
         ("rate-limit-exception", "too many requests", RateLimitExceeded(), ["LLM_ERROR"], []),
+        (
+            "model-provider-rate-limit",
+            "The model provider rate-limited the request (429 rate_limit_error) after 2 retries.",
+            None,
+            ["LLM_ERROR"],
+            ["ANTI_BOT_DETECTION"],
+        ),
+        (
+            "model-provider-overloaded",
+            "The model provider was overloaded (529 overloaded_error).",
+            None,
+            ["LLM_ERROR"],
+            [],
+        ),
         ("scraping-exception", "page error", ScrapingFailedError(), ["DATA_EXTRACTION_FAILURE"], []),
         ("element-exception", "missing", ElementNotFoundError(), ["ELEMENT_NOT_FOUND"], []),
     ]
@@ -320,7 +337,7 @@ def test_words_that_merely_end_in_rate_are_not_a_site_throttle() -> None:
     [
         pytest.param(
             "navigation block failed. failure reason: "
-            + str(ProviderLLMError("GEMINI_2_5_FLASH", cause=RateLimitError("Rate limit reached for the model"))),
+            + str(ProviderLLMError("GEMINI_3_0_FLASH", cause=RateLimitError("Rate limit reached for the model"))),
             None,
             id="provider-error-text",
         ),
@@ -457,9 +474,27 @@ def test_llm_provider_throttle_is_neither_bot_protection_nor_a_website_error() -
             True,
             id="child-workflow-captcha",
         ),
+        pytest.param(
+            "The loading overlay never cleared and solve_captcha reported no captcha challenge was detected.",
+            False,
+            id="no-captcha-detected",
+        ),
+        pytest.param("solve_captcha timed out twice on the login page.", True, id="solve-captcha-failed"),
+        pytest.param("The form failed because no captcha solution was returned.", True, id="no-captcha-solution"),
+        pytest.param(
+            "The submit failed because no captcha challenge could be completed.", True, id="no-captcha-completed"
+        ),
+        pytest.param(
+            "The form could not be submitted because no captcha could be solved.", True, id="no-captcha-solved"
+        ),
+        pytest.param(
+            "The form was rejected again after solving the reCAPTCHA and retrying once.",
+            True,
+            id="solved-then-rejected",
+        ),
     ],
 )
-def test_antibot_keywords_skip_only_pageless_failures(reason: str, is_antibot: bool) -> None:
+def test_failure_reason_reads_as_antibot(reason: str, is_antibot: bool) -> None:
     names = _categories_for(reason, fallback_to_unknown=True)
 
     assert ("ANTI_BOT_DETECTION" in names) is is_antibot
@@ -485,14 +520,6 @@ def test_unrecognized_with_fallback_returns_unknown() -> None:
 
 def test_unrecognized_without_fallback_returns_none() -> None:
     assert classify_from_failure_reason("The Resume/CV field is required but empty") is None
-
-
-def test_none_input_with_fallback_returns_none() -> None:
-    assert classify_from_failure_reason(None, fallback_to_unknown=True) is None
-
-
-def test_empty_input_with_fallback_returns_none() -> None:
-    assert classify_from_failure_reason("", fallback_to_unknown=True) is None
 
 
 def test_keyword_match_ignores_fallback() -> None:
@@ -716,6 +743,33 @@ def test_a_transport_code_outside_the_driver_message_is_not_a_proxy_error() -> N
     assert "PROXY_ERROR" not in categories
 
 
+def test_the_unreachable_host_marker_counts_only_from_its_own_exception_or_the_driver_message() -> None:
+    error = _driver_nav_failure("net::ERR_TUNNEL_CONNECTION_FAILED")
+    quoted = (
+        f"The page said the site {skyvern_exceptions.UNREACHABLE_HOST_NAV_ERROR_MARKER}. "
+        f"{_workflow_failure_reason(error)}"
+    )
+
+    # A plain navigation failure whose driver message itself leads with the marker.
+    url = "https://slow.example.test/"
+    plain = skyvern_exceptions.FailedToNavigateToUrl(
+        url=url,
+        error_message=(
+            f"slow.example.test {skyvern_exceptions.UNREACHABLE_HOST_NAV_ERROR_MARKER}: "
+            f"Page.goto: net::ERR_TUNNEL_CONNECTION_FAILED at {url}"
+        ),
+        nav_error_code="net::ERR_TUNNEL_CONNECTION_FAILED",
+    )
+
+    # With the exception in hand its type decides; without it, only the driver message can carry the marker.
+    for categories in (
+        _classify(quoted, error, fallback_to_unknown=True),
+        _classify(quoted, fallback_to_unknown=True),
+        _classify(_workflow_failure_reason(plain), plain, fallback_to_unknown=True),
+    ):
+        assert derive_failure_attribution(categories)["failure_category"] == "PROXY_ERROR"
+
+
 @pytest.mark.parametrize(
     "error",
     [
@@ -726,6 +780,16 @@ def test_a_transport_code_outside_the_driver_message_is_not_a_proxy_error() -> N
                 error_message="Page.goto: net::ERR_TUNNEL_CONNECTION_FAILED at https://gone.example.test/",
             ),
             id="target_with_no_dns_record_borrows_the_tunnel_code",
+        ),
+        pytest.param(
+            skyvern_exceptions.UnreachableNavigationHost(
+                url="https://slow.example.test/",
+                host="slow.example.test",
+                upstream_status=599,
+                error_message="Page.goto: net::ERR_TUNNEL_CONNECTION_FAILED at https://slow.example.test/",
+                nav_error_code="net::ERR_TUNNEL_CONNECTION_FAILED",
+            ),
+            id="target_the_proxy_provider_could_not_reach_keeps_the_tunnel_code",
         ),
         pytest.param(_driver_nav_failure("net::ERR_CERT_AUTHORITY_INVALID"), id="site_certificate_chain"),
         pytest.param(_driver_nav_failure("net::ERR_NAME_NOT_RESOLVED"), id="site_dns"),
@@ -778,13 +842,16 @@ async def test_non_timeout_scraping_reason_stays_data_extraction(canvas_app: boo
     assert _categories_for(generic_reason, ScrapingFailed(reason=generic_reason)) == ["DATA_EXTRACTION_FAILURE"]
 
 
-def test_exception_name_classifies_when_instance_absent() -> None:
-    """A bare cause-type name classifies via exception_name — the Temporal activity-failure
-    path only carries the class name across the serialization boundary, not the instance."""
-    result = classify_from_failure_reason(None, exception_name="BitwardenVaultError", fallback_to_unknown=True)
+@pytest.mark.parametrize(
+    ("exception_name", "expected"), [("BitwardenVaultError", "CREDENTIAL_ERROR"), ("ValueError", None)]
+)
+def test_a_bare_exception_name_classifies_when_the_instance_is_absent(
+    exception_name: str, expected: str | None
+) -> None:
+    """The Temporal activity-failure path only carries the class name across the serialization boundary."""
+    result = classify_from_failure_reason(None, exception_name=exception_name)
 
-    assert result is not None
-    assert result[0]["category"] == "CREDENTIAL_ERROR"
+    assert (result[0]["category"] if result else None) == expected
 
 
 def test_exception_name_is_ignored_when_instance_provided() -> None:
@@ -794,10 +861,6 @@ def test_exception_name_is_ignored_when_instance_provided() -> None:
 
     assert result is not None
     assert result[0]["category"] == "ELEMENT_NOT_FOUND"
-
-
-def test_exception_name_alone_returns_none_when_unrecognized() -> None:
-    assert classify_from_failure_reason(None, exception_name="ValueError") is None
 
 
 _LOCATOR_WAIT_TIMEOUT = (
@@ -880,22 +943,20 @@ _ALLOWED_ATTRIBUTION_KEYS = {
 }
 
 
-def test_derive_maps_proxy_error_to_proxy_component() -> None:
-    fc = [{"category": "PROXY_ERROR", "confidence_float": 0.9, "reasoning": "Exception: NoProxyAvailable"}]
+@pytest.mark.parametrize(
+    ("category", "exception_name", "component"),
+    [
+        ("PROXY_ERROR", "NoProxyAvailable", "proxy"),
+        ("BROWSER_ERROR", "TargetClosedError", "browser"),
+        ("LLM_ERROR", "RateLimitError", "llm"),
+    ],
+)
+def test_derive_maps_an_infra_category_to_its_component(category: str, exception_name: str, component: str) -> None:
+    fc = [{"category": category, "confidence_float": 0.9, "reasoning": f"Exception: {exception_name}"}]
     doc = derive_failure_attribution(fc)
-    assert doc["primary_infra_component"] == "proxy"
-    assert doc["failure_category"] == "PROXY_ERROR"
+    assert doc["primary_infra_component"] == component
+    assert doc["failure_category"] == category
     assert doc["evidence_source"] == "exception_type"
-
-
-def test_derive_maps_browser_error_to_browser_component() -> None:
-    fc = [{"category": "BROWSER_ERROR", "confidence_float": 0.9, "reasoning": "Exception: TargetClosedError"}]
-    assert derive_failure_attribution(fc)["primary_infra_component"] == "browser"
-
-
-def test_derive_maps_llm_error_to_llm_component() -> None:
-    fc = [{"category": "LLM_ERROR", "confidence_float": 0.9, "reasoning": "Exception: RateLimitError"}]
-    assert derive_failure_attribution(fc)["primary_infra_component"] == "llm"
 
 
 def test_derive_infrastructure_codeblock_reason_code_maps_to_codeblock() -> None:
@@ -1345,3 +1406,121 @@ def test_browser_lease_producer_reason_codes_round_trip_through_attribution() ->
     assert derive_failure_attribution(_browser_lease_failure_category(expired, workflow_run))["failure_category"] == (
         FailureCategory.BROWSER_SESSION_EXPIRED
     )
+
+
+_UNKNOWN_MODEL_CATEGORY = {
+    "category": "UNKNOWN",
+    "confidence_float": 0.5,
+    "reasoning": "Model returned no recognized failure category",
+}
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        (
+            [{"category": "AUTH_FAILURE", "confidence_float": 0.9}],
+            ([{"category": "AUTH_FAILURE", "confidence_float": 0.9}], []),
+        ),
+        ([{"category": "auth_failure"}], ([_UNKNOWN_MODEL_CATEGORY], ["auth_failure"])),
+        ([{"category": " ANTI_BOT_DETECTION "}], ([_UNKNOWN_MODEL_CATEGORY], [" ANTI_BOT_DETECTION "])),
+        (
+            [{"category": "SITE_UNDER_MAINTENANCE", "confidence_float": 0.9}],
+            ([_UNKNOWN_MODEL_CATEGORY], ["SITE_UNDER_MAINTENANCE"]),
+        ),
+        # Hostile shapes do not raise or become raw persisted categories.
+        ([{"category": ["UNKNOWN"]}, "UNKNOWN", {"reasoning": "no category at all"}], ([_UNKNOWN_MODEL_CATEGORY], [])),
+        ("UNKNOWN", ([], [])),
+        (None, ([], [])),
+    ],
+)
+def test_partition_failure_categories_keeps_only_known_literals(value: object, expected: tuple) -> None:
+    assert partition_failure_categories(value) == expected
+
+
+def test_model_written_categories_are_bounded_without_changing_verification_input() -> None:
+    """Keep categories raw for the TOTP verdict; only the persisted task category is bounded."""
+    invented = {"category": "SITE_UNDER_MAINTENANCE", "confidence_float": 0.9, "reasoning": "Maintenance page"}
+    known = {"category": "ANTI_BOT_DETECTION", "confidence_float": 0.9, "reasoning": "Challenge page"}
+
+    verdict = CompleteVerifyResult.model_validate(
+        {"status": "terminate", "thoughts": "blocked", "failure_categories": [invented, known]}
+    )
+    summary = MaxStepsReasonResponse.model_validate(
+        {"page_info": "", "reasoning": "blocked", "failure_categories": [invented, known]}
+    )
+
+    assert verdict.failure_categories == [invented, known]
+    assert summary.failure_categories == [known]
+    assert summary._rejected_failure_categories == ["SITE_UNDER_MAINTENANCE"]
+
+
+@pytest.mark.parametrize("untrusted_rejected_categories", [None, "not a list", ["ELEMENT_NOT_FOUND", 3]])
+def test_summary_ignores_model_provided_rejected_categories(untrusted_rejected_categories: object) -> None:
+    summary = MaxStepsReasonResponse.model_validate(
+        {
+            "page_info": "",
+            "reasoning": "valid model reasoning",
+            "errors": [],
+            "failure_categories": [{"category": "AUTH_FAILURE", "confidence_float": 0.9}],
+            "rejected_failure_categories": untrusted_rejected_categories,
+        }
+    )
+
+    assert summary.reasoning == "valid model reasoning"
+    assert summary.failure_categories == [{"category": "AUTH_FAILURE", "confidence_float": 0.9}]
+    assert summary._rejected_failure_categories == []
+
+
+_SKYVERN_EXCEPTION_NAMES = sorted(
+    name
+    for name, value in vars(skyvern_exceptions).items()
+    if isinstance(value, type) and issubclass(value, BaseException)
+)
+
+
+@pytest.mark.parametrize(
+    ("exception_name", "expected"),
+    [
+        (WORKER_CONTAINER_RESTARTED_REASON_CODE, ["INFRASTRUCTURE_ERROR"]),
+        ("NoProxyAvailable", ["PROXY_ERROR"]),
+        ("BrowserProxyError", ["PROXY_ERROR"]),
+        ("UnknownErrorWhileCreatingBrowserContext", ["BROWSER_ERROR"]),
+        ("TargetClosedError", ["BROWSER_ERROR"]),
+        ("BrowserSessionStartupTimeout", ["BROWSER_ERROR", "PAGE_LOAD_TIMEOUT"]),
+        ("FailedToNavigateToUrl", ["NAVIGATION_FAILURE"]),
+        ("Http404", ["NAVIGATION_FAILURE"]),
+        ("TimeoutError", ["PAGE_LOAD_TIMEOUT"]),
+        ("socket.timeout", ["PAGE_LOAD_TIMEOUT"]),
+        ("BitwardenGetItemError", ["CREDENTIAL_ERROR"]),
+        ("OnePasswordRateLimitError", ["LLM_ERROR", "AUTH_FAILURE"]),
+        ("ScrapingFailed", ["DATA_EXTRACTION_FAILURE"]),
+        ("scraping_error", ["DATA_EXTRACTION_FAILURE"]),
+        ("ElementNotFoundError", ["ELEMENT_NOT_FOUND"]),
+        ("CaptchaSolveError", ["ANTI_BOT_DETECTION"]),
+        ("HallucinatedParameterError", ["LLM_REASONING_ERROR"]),
+        ("ValueError", ["UNKNOWN"]),
+        # Every exception class in skyvern.exceptions keeps the categories its fixed failure message got.
+        *((name, None) for name in _SKYVERN_EXCEPTION_NAMES),
+    ],
+)
+def test_an_exception_name_alone_maps_to_the_categories_its_fixed_failure_message_gets(
+    exception_name: str, expected: list[str] | None
+) -> None:
+    assert _SKYVERN_EXCEPTION_NAMES
+    mapped = failure_category_for_exception_name(exception_name)
+    if expected is not None:
+        assert [c["category"] for c in mapped] == expected
+    # A finalizer's failure reason only names the exception, so the reason text adds nothing to the name.
+    message = f"Workflow run failed: the workflow activity failed before completion ({exception_name})."
+    from_message = classify_from_failure_reason(message, exception_name=exception_name, fallback_to_unknown=True)
+    fields = ("category", "confidence_float", "reason_code", "evidence_source", "reasoning")
+    assert [{k: c.get(k) for k in fields} for c in mapped] == [{k: c.get(k) for k in fields} for c in from_message]
+
+
+def test_root_user_errors_repeat_the_classifier_primary_not_a_model_label_entry() -> None:
+    label = {"category": "CREDENTIAL_ERROR", "confidence_float": 0.6, "reason_code": "failure_classifier_v2"}
+    rules = [{"category": "MAX_STEPS_EXCEEDED", "confidence_float": 0.9}]
+    merged = with_root_user_errors([label, *rules], [{"error_code": "LOGIN_REJECTED"}])
+    assert merged[-1]["category"] == "MAX_STEPS_EXCEEDED"
+    assert with_root_user_errors([label], [{"error_code": "LOGIN_REJECTED"}]) == [label]

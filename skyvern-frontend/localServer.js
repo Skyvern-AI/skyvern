@@ -17,6 +17,9 @@ const UI_SESSION_NOT_CONFIGURED = "not_configured";
 const UI_SESSION_UPSTREAM_UNREACHABLE = "upstream_unreachable";
 const UI_SESSION_UPSTREAM_REJECTED = "upstream_rejected";
 const UI_SESSION_UPSTREAM_INVALID = "upstream_invalid_response";
+const UI_SESSION_SIGN_IN_REQUIRED = "sign_in_required";
+const UI_SESSION_SIGN_IN_UNAVAILABLE = "sign_in_unavailable";
+const UI_SESSION_OIDC_AUTHORIZATION_HEADER = "x-skyvern-oidc-authorization";
 
 // Reaches the browser, so it names the variable to change but never the upstream address.
 const UI_SESSION_FAILURE_DETAIL = {
@@ -28,11 +31,29 @@ const UI_SESSION_FAILURE_DETAIL = {
     "The Skyvern API rejected the UI server's organization API key. Check that SKYVERN_API_KEY on the UI server matches a valid key for this deployment.",
   [UI_SESSION_UPSTREAM_INVALID]:
     "The Skyvern API returned an unexpected response to the session-token request. Check that SKYVERN_API_BASE_URL points at the Skyvern API and not at a proxy or the UI itself.",
+  [UI_SESSION_SIGN_IN_REQUIRED]: "Sign in before starting a UI session.",
+  [UI_SESSION_SIGN_IN_UNAVAILABLE]:
+    "Could not verify your sign-in. Retry shortly.",
 };
 
 function resolveOrganizationApiKey(env = process.env) {
   const key = env.SKYVERN_API_KEY?.trim() || env.VITE_SKYVERN_API_KEY?.trim();
   return key || null;
+}
+
+function resolveOidcRuntimeConfig(env = process.env) {
+  return {
+    issuer_url: env.OIDC_ISSUER_URL?.trim() || "",
+    client_id: env.OIDC_CLIENT_ID?.trim() || "",
+    scopes: env.OIDC_SCOPES?.trim() || "openid profile",
+  };
+}
+
+function resolvePostHogRuntimeConfig(env = process.env) {
+  return {
+    api_key: env.POSTHOG_KEY?.trim() || "",
+    api_host: env.POSTHOG_HOST?.trim() || "",
+  };
 }
 
 function isLoopbackUrl(value) {
@@ -99,6 +120,8 @@ function resolveLocalServerConfiguration({
   return {
     apiBaseUrl: resolveServerApiBaseUrl(env),
     organizationApiKey: resolveOrganizationApiKey(env),
+    oidcConfig: resolveOidcRuntimeConfig(env),
+    postHogConfig: resolvePostHogRuntimeConfig(env),
   };
 }
 
@@ -110,6 +133,16 @@ function sendJson(response, statusCode, payload) {
     "content-type": "application/json; charset=utf-8",
   });
   response.end(body);
+}
+
+function createRuntimeConfigHandler(config) {
+  return async (request, response) => {
+    if (request.method !== "GET") {
+      sendJson(response, 405, { detail: "Method not allowed" });
+      return;
+    }
+    sendJson(response, 200, config);
+  };
 }
 
 // Distinct label so the nonce key is a one-way derivation and never doubles as the organization key.
@@ -231,6 +264,14 @@ function isUiSessionResponse(value) {
   );
 }
 
+function getBearerAuthorization(request) {
+  const authorization =
+    request.headers[UI_SESSION_OIDC_AUTHORIZATION_HEADER]?.trim();
+  return authorization && /^bearer\s+\S/i.test(authorization)
+    ? authorization
+    : null;
+}
+
 function mintFailure(reason) {
   const error = new Error(reason);
   error.reason = reason;
@@ -244,6 +285,7 @@ function createUiSessionHandler({
   logger = console,
   requestTimeoutMs = UI_SESSION_REQUEST_TIMEOUT_MS,
   nonceManager = createUiSessionNonceManager(organizationApiKey),
+  requireSignIn = false,
 } = {}) {
   let cachedUiSession = null;
   const loggedMintFailures = new Set();
@@ -263,7 +305,7 @@ function createUiSessionHandler({
     );
   };
 
-  const mintUiSession = async () => {
+  const mintUiSession = async (authorization) => {
     const abortController = new AbortController();
     const timeoutId = setTimeout(
       () => abortController.abort(),
@@ -279,12 +321,19 @@ function createUiSessionHandler({
             headers: {
               accept: "application/json",
               "x-api-key": organizationApiKey,
+              ...(authorization ? { authorization } : {}),
             },
             signal: abortController.signal,
           },
         );
       } catch {
         throw mintFailure(UI_SESSION_UPSTREAM_UNREACHABLE);
+      }
+      if (authorization && upstream.status === 401) {
+        throw mintFailure(UI_SESSION_SIGN_IN_REQUIRED);
+      }
+      if (authorization && upstream.status === 503) {
+        throw mintFailure(UI_SESSION_SIGN_IN_UNAVAILABLE);
       }
       if (!upstream.ok) {
         throw mintFailure(UI_SESSION_UPSTREAM_REJECTED);
@@ -343,6 +392,18 @@ function createUiSessionHandler({
     }
     const bypassCache =
       request.headers["x-skyvern-ui-session-refresh"] === "auth-failure";
+    // The nonce only proves a same-origin page load. With OIDC on, every mint must carry proof
+    // that the API can verify, and the shared cache is never used.
+    const authorization = requireSignIn
+      ? getBearerAuthorization(request)
+      : null;
+    if (requireSignIn && !authorization) {
+      sendJson(response, 401, {
+        detail: UI_SESSION_FAILURE_DETAIL[UI_SESSION_SIGN_IN_REQUIRED],
+        reason: UI_SESSION_SIGN_IN_REQUIRED,
+      });
+      return;
+    }
     if (!organizationApiKey) {
       sendJson(response, 503, {
         detail: UI_SESSION_FAILURE_DETAIL[UI_SESSION_NOT_CONFIGURED],
@@ -352,11 +413,31 @@ function createUiSessionHandler({
     }
 
     try {
-      sendJson(response, 200, await getUiSession(bypassCache));
+      sendJson(
+        response,
+        200,
+        authorization
+          ? await mintUiSession(authorization)
+          : await getUiSession(bypassCache),
+      );
     } catch (error) {
       const reason = UI_SESSION_FAILURE_DETAIL[error?.reason]
         ? error.reason
         : UI_SESSION_UPSTREAM_INVALID;
+      if (reason === UI_SESSION_SIGN_IN_REQUIRED) {
+        sendJson(response, 401, {
+          detail: UI_SESSION_FAILURE_DETAIL[reason],
+          reason,
+        });
+        return;
+      }
+      if (reason === UI_SESSION_SIGN_IN_UNAVAILABLE) {
+        sendJson(response, 503, {
+          detail: UI_SESSION_FAILURE_DETAIL[reason],
+          reason,
+        });
+        return;
+      }
       logMintFailureOnce(reason);
       sendJson(response, 502, {
         detail: UI_SESSION_FAILURE_DETAIL[reason],
@@ -370,6 +451,8 @@ function createLocalServer({
   env = process.env,
   apiBaseUrl = resolveServerApiBaseUrl(env),
   organizationApiKey = resolveOrganizationApiKey(env),
+  oidcConfig = resolveOidcRuntimeConfig(env),
+  postHogConfig = resolvePostHogRuntimeConfig(env),
   fetchImpl = fetch,
   logger = console,
   requestTimeoutMs = UI_SESSION_REQUEST_TIMEOUT_MS,
@@ -382,10 +465,21 @@ function createLocalServer({
     logger,
     requestTimeoutMs,
     nonceManager,
+    requireSignIn: Boolean(oidcConfig.issuer_url),
   });
+  const serveOidcRuntimeConfig = createRuntimeConfigHandler(oidcConfig);
+  const servePostHogRuntimeConfig = createRuntimeConfigHandler(postHogConfig);
 
   return createServer(async (request, response) => {
     const requestUrl = new URL(request.url || "/", "http://localhost");
+    if (requestUrl.pathname === "/oidc-config") {
+      await serveOidcRuntimeConfig(request, response);
+      return;
+    }
+    if (requestUrl.pathname === "/posthog-config") {
+      await servePostHogRuntimeConfig(request, response);
+      return;
+    }
     if (requestUrl.pathname === "/ui-session") {
       await serveUiSession(request, response);
       return;
@@ -405,13 +499,19 @@ function createLocalServer({
 }
 
 function startLocalServer() {
-  const { apiBaseUrl, organizationApiKey } = resolveLocalServerConfiguration();
+  const { apiBaseUrl, organizationApiKey, oidcConfig, postHogConfig } =
+    resolveLocalServerConfiguration();
   if (organizationApiKey) {
     console.log("UI session minting is configured");
   } else {
     console.error("UI session minting is disabled: no organization key found");
   }
-  const server = createLocalServer({ apiBaseUrl, organizationApiKey });
+  const server = createLocalServer({
+    apiBaseUrl,
+    organizationApiKey,
+    oidcConfig,
+    postHogConfig,
+  });
   server.listen(8080, async () => {
     console.log("Running at http://localhost:8080");
     try {
@@ -432,10 +532,13 @@ if (isMainModule) {
 
 export {
   createLocalServer,
+  createRuntimeConfigHandler,
   createUiSessionHandler,
   createUiSessionNonceManager,
   issueUiSessionNonceCookie,
   resolveLocalServerConfiguration,
+  resolveOidcRuntimeConfig,
+  resolvePostHogRuntimeConfig,
   resolveOrganizationApiKey,
   resolveServerApiBaseUrl,
   startLocalServer,

@@ -3,22 +3,30 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
+import os
+import socket
 import typing as t
 from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import uvicorn
 from fastapi import WebSocketDisconnect
-from starlette.websockets import WebSocketState
+from starlette.applications import Starlette
+from starlette.routing import WebSocketRoute
+from starlette.websockets import WebSocket, WebSocketState
 
 from skyvern.config import settings
+from skyvern.forge import app
+from skyvern.forge.sdk.cache.local import LocalCache
 from skyvern.forge.sdk.routes.streaming.channels import execution as execution_module
 from skyvern.forge.sdk.routes.streaming.channels import message as message_module
 from skyvern.forge.sdk.routes.streaming.channels.execution import ExecutionChannel, LocalExecutionChannel
 from skyvern.forge.sdk.routes.streaming.channels.message import (
     MessageChannel,
-    MessageInBeginExfiltration,
     MessageInClearAllData,
     MessageInClearCookies,
     MessageInClearHistory,
@@ -26,18 +34,18 @@ from skyvern.forge.sdk.routes.streaming.channels.message import (
     MessageInGoBack,
     MessageInGoForward,
     MessageInNavigate,
-    MessageInRecordingRearmCapture,
     MessageInReload,
     MessageInTakeScreenshot,
     MessageKind,
     MessageOutBrowserUrl,
-    MessageOutExfiltratedEvent,
-    MessageOutRecordingInterpretationUpdate,
+    MessageOutScreenshot,
     loop_stream_messages,
-    message_to_dict,
     reify_channel_message,
 )
-from skyvern.services.browser_recording.types import ActionKind, RecordingDraftStep
+from skyvern.forge.sdk.routes.streaming.channels.vnc import VncChannel
+from skyvern.forge.sdk.streaming.registries import get_message_channel, get_vnc_channel
+from skyvern.forge.sdk.streaming.user_control import user_controls_browser_session
+from skyvern.forge.ws_protocol import FlowControlledWebSocketsProtocol
 
 
 class TestReifyChannelMessage:
@@ -67,26 +75,19 @@ class TestReifyChannelMessage:
         assert isinstance(msg, MessageInReload)
         assert msg.hard is False
 
-    def test_go_back(self) -> None:
-        assert isinstance(reify_channel_message({"kind": "go-back"}), MessageInGoBack)
-
-    def test_go_forward(self) -> None:
-        assert isinstance(reify_channel_message({"kind": "go-forward"}), MessageInGoForward)
-
-    def test_take_screenshot(self) -> None:
-        assert isinstance(
-            reify_channel_message({"kind": "take-screenshot"}),
-            MessageInTakeScreenshot,
-        )
-
-    def test_clear_cookies(self) -> None:
-        assert isinstance(reify_channel_message({"kind": "clear-cookies"}), MessageInClearCookies)
-
-    def test_clear_history(self) -> None:
-        assert isinstance(reify_channel_message({"kind": "clear-history"}), MessageInClearHistory)
-
-    def test_clear_all_data(self) -> None:
-        assert isinstance(reify_channel_message({"kind": "clear-all-data"}), MessageInClearAllData)
+    @pytest.mark.parametrize(
+        ("kind", "message_type"),
+        [
+            ("go-back", MessageInGoBack),
+            ("go-forward", MessageInGoForward),
+            ("take-screenshot", MessageInTakeScreenshot),
+            ("clear-cookies", MessageInClearCookies),
+            ("clear-history", MessageInClearHistory),
+            ("clear-all-data", MessageInClearAllData),
+        ],
+    )
+    def test_payload_free_kinds(self, kind: str, message_type: type) -> None:
+        assert isinstance(reify_channel_message({"kind": kind}), message_type)
 
     def test_clipboard_paste_carries_text(self) -> None:
         msg = reify_channel_message({"kind": "clipboard-paste", "text": "hello"})
@@ -96,101 +97,6 @@ class TestReifyChannelMessage:
     def test_unknown_kind_raises(self) -> None:
         with pytest.raises(ValueError):
             reify_channel_message({"kind": "totally-not-a-real-kind"})
-
-    def test_begin_exfiltration_carries_live_interpretation_context(self) -> None:
-        msg = reify_channel_message(
-            {
-                "kind": "begin-exfiltration",
-                "workflow_permanent_id": "wpid_123",
-                "live_interpretation_enabled": True,
-            }
-        )
-
-        assert isinstance(msg, MessageInBeginExfiltration)
-        assert msg.workflow_permanent_id == "wpid_123"
-        assert msg.live_interpretation_enabled is True
-
-    def test_begin_exfiltration_defaults_no_delta_support(self) -> None:
-        # An existing client that predates deltas omits the field; it must default
-        # false so the backend keeps sending full snapshots (no breakage).
-        msg = reify_channel_message(
-            {
-                "kind": "begin-exfiltration",
-                "workflow_permanent_id": "wpid_123",
-                "live_interpretation_enabled": True,
-            }
-        )
-        assert isinstance(msg, MessageInBeginExfiltration)
-        assert msg.supports_interpretation_deltas is False
-
-    def test_begin_exfiltration_honors_declared_delta_support(self) -> None:
-        msg = reify_channel_message(
-            {
-                "kind": "begin-exfiltration",
-                "workflow_permanent_id": "wpid_123",
-                "live_interpretation_enabled": True,
-                "supports_interpretation_deltas": True,
-            }
-        )
-        assert isinstance(msg, MessageInBeginExfiltration)
-        assert msg.supports_interpretation_deltas is True
-
-    def test_begin_exfiltration_defaults_no_recording_attempt_id(self) -> None:
-        msg = reify_channel_message(
-            {
-                "kind": "begin-exfiltration",
-                "workflow_permanent_id": "wpid_123",
-                "live_interpretation_enabled": True,
-            }
-        )
-        assert isinstance(msg, MessageInBeginExfiltration)
-        assert msg.recording_attempt_id is None
-
-    def test_begin_exfiltration_carries_recording_attempt_id(self) -> None:
-        msg = reify_channel_message(
-            {
-                "kind": "begin-exfiltration",
-                "workflow_permanent_id": "wpid_123",
-                "live_interpretation_enabled": True,
-                "recording_attempt_id": "attempt-abc",
-            }
-        )
-        assert isinstance(msg, MessageInBeginExfiltration)
-        assert msg.recording_attempt_id == "attempt-abc"
-
-    def test_recording_rearm_capture(self) -> None:
-        assert isinstance(
-            reify_channel_message({"kind": "recording-rearm-capture"}),
-            MessageInRecordingRearmCapture,
-        )
-
-
-class TestMessageSerialization:
-    def test_recording_interpretation_update_serializes_pydantic_steps(self) -> None:
-        message = MessageOutRecordingInterpretationUpdate(
-            interpretation_session_id="session-abc",
-            session_revision=2,
-            pending=False,
-            finalized=True,
-            steps=[
-                RecordingDraftStep(
-                    step_id="step-1",
-                    action_kind=ActionKind.CLICK,
-                    block_type="action",
-                    label="click_submit",
-                    title="Click submit",
-                    navigation_goal="Click submit",
-                )
-            ],
-        )
-
-        serialized = message_to_dict(message)
-
-        assert serialized["kind"] == "recording-interpretation-update"
-        assert serialized["interpretation_session_id"] == "session-abc"
-        assert serialized["session_revision"] == 2
-        assert serialized["finalized"] is True
-        assert serialized["steps"][0]["action_kind"] == "click"
 
 
 class TestExecutionChannelHelpers:
@@ -363,6 +269,78 @@ def _make_loop_websocket() -> MagicMock:
     websocket.send_json = AsyncMock()
     websocket.close = AsyncMock()
     return websocket
+
+
+class _SlowClientWebSocket:
+    """A client whose first send blocks until ``release_send`` is set."""
+
+    def __init__(self) -> None:
+        self.client_state = WebSocketState.CONNECTED
+        self.scope: dict[str, object] = {}
+        self.sent: list[dict[str, object]] = []
+        self.send_started = asyncio.Event()
+        self.release_send = asyncio.Event()
+        self.hang_up = asyncio.Event()
+        self.closed = False
+
+    async def send_json(self, data: dict[str, object]) -> None:
+        self.send_started.set()
+        await self.release_send.wait()
+        self.sent.append(data)
+
+    async def receive_json(self) -> dict[str, object]:
+        await self.hang_up.wait()
+        raise WebSocketDisconnect(code=1000)
+
+    async def close(self, code: int = 1000, reason: str | None = None) -> None:
+        self.closed = True
+        self.client_state = WebSocketState.DISCONNECTED
+        self.hang_up.set()
+
+
+@asynccontextmanager
+async def _serve(
+    starlette_app: Starlette, protocol: type[asyncio.Protocol]
+) -> t.AsyncIterator[tuple[int, uvicorn.Server]]:
+    server_socket = socket.socket()
+    server_socket.bind(("127.0.0.1", 0))
+    server_socket.listen()
+    port = server_socket.getsockname()[1]
+    server = uvicorn.Server(
+        uvicorn.Config(
+            starlette_app, host="127.0.0.1", port=port, ws=protocol, access_log=False, log_config=None, lifespan="off"
+        )
+    )
+    server_task = asyncio.create_task(server.serve(sockets=[server_socket]))
+    try:
+        while not server.started:
+            await asyncio.sleep(0.01)
+        yield port, server
+    finally:
+        server.should_exit = True
+        try:
+            await asyncio.wait_for(server_task, timeout=5)
+        finally:
+            server_socket.close()
+
+
+async def _connect_without_reading(port: int) -> socket.socket:
+    loop = asyncio.get_running_loop()
+    client = socket.socket()
+    client.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    client.setblocking(False)
+    await loop.sock_connect(client, ("127.0.0.1", port))
+    key = base64.b64encode(os.urandom(16)).decode()
+    request = (
+        f"GET /stream HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+        f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    )
+    await loop.sock_sendall(client, request.encode())
+    response = b""
+    while not response.endswith(b"\r\n\r\n"):
+        response += await loop.sock_recv(client, 1)
+    assert response.startswith(b"HTTP/1.1 101")
+    return client
 
 
 class TestMessageLoopUrlUpdates:
@@ -619,6 +597,80 @@ class TestMessageLoopPump:
         websocket.close.assert_awaited()
 
     @pytest.mark.asyncio
+    async def test_stalled_send_closes_the_socket(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(message_module, "OUTBOUND_SEND_TIMEOUT_SECONDS", 0.5)
+        stream_ended = asyncio.Event()
+
+        async def stream(websocket: WebSocket) -> None:
+            await websocket.accept()
+            message_channel = MessageChannel(client_id="client-1", organization_id="org-1", websocket=websocket)
+            # One frame, larger than the kernel's socket buffers, with nothing queued behind it.
+            message_channel.send_nowait(messages=[MessageOutScreenshot(data="x" * 8 * 1024 * 1024)])
+            await loop_stream_messages(message_channel)
+            stream_ended.set()
+
+        starlette_app = Starlette(routes=[WebSocketRoute("/stream", stream)])
+        async with _serve(starlette_app, FlowControlledWebSocketsProtocol) as (port, server):
+            client = await _connect_without_reading(port)
+            try:
+                await asyncio.wait_for(stream_ended.wait(), timeout=10)
+                # The server drops the connection by itself, while the client is still open and not reading.
+                async with asyncio.timeout(5):
+                    while server.server_state.connections:
+                        await asyncio.sleep(0.01)
+            finally:
+                client.close()
+
+    @pytest.mark.asyncio
+    async def test_newer_screenshot_replaces_a_pending_one(self) -> None:
+        websocket = _SlowClientWebSocket()
+        message_channel = MessageChannel(client_id="client-1", organization_id="org-1", websocket=websocket)  # type: ignore[arg-type]
+
+        loop_task = asyncio.create_task(loop_stream_messages(message_channel))
+        try:
+            message_channel.send_nowait(messages=[MessageOutScreenshot(data="first")])
+            await asyncio.wait_for(websocket.send_started.wait(), timeout=2)
+            message_channel.send_nowait(
+                messages=[
+                    MessageOutScreenshot(data="stale"),
+                    MessageOutBrowserUrl(url="https://example.com/between"),
+                    MessageOutScreenshot(data="newest"),
+                ]
+            )
+            websocket.release_send.set()
+
+            async def newest_sent() -> None:
+                while not websocket.sent or websocket.sent[-1].get("data") != "newest":
+                    await asyncio.sleep(0)
+
+            await asyncio.wait_for(newest_sent(), timeout=2)
+            assert not websocket.closed
+        finally:
+            websocket.hang_up.set()
+            await asyncio.wait_for(loop_task, timeout=2)
+
+        assert websocket.sent == [
+            {"kind": "screenshot", "data": "first", "mime_type": "image/png"},
+            {"kind": "browser-url", "url": "https://example.com/between"},
+            {"kind": "screenshot", "data": "newest", "mime_type": "image/png"},
+        ]
+
+    @pytest.mark.asyncio
+    async def test_outbound_backlog_over_budget_closes_the_socket(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(message_module, "MAX_OUTBOUND_QUEUE_BYTES", 1024)
+        websocket = _SlowClientWebSocket()
+        message_channel = MessageChannel(client_id="client-1", organization_id="org-1", websocket=websocket)  # type: ignore[arg-type]
+
+        loop_task = asyncio.create_task(loop_stream_messages(message_channel))
+        message_channel.send_nowait(messages=[MessageOutBrowserUrl(url="https://example.com/in-flight")])
+        await asyncio.wait_for(websocket.send_started.wait(), timeout=2)
+        await message_channel.send_copied_text("x" * 2048)
+        await asyncio.wait_for(loop_task, timeout=2)
+
+        assert websocket.closed
+        assert websocket.sent == []
+
+    @pytest.mark.asyncio
     async def test_clipboard_frames_go_through_the_pump(self) -> None:
         # Sole-writer invariant: clipboard sends (called from the VNC task) must
         # enqueue and be written by the pump, never write the websocket directly.
@@ -655,32 +707,105 @@ class TestMessageLoopPump:
         websocket.send_json.assert_any_await({"kind": "copied-text", "text": "hello clipboard"})
 
 
+@pytest.mark.asyncio
+async def test_vnc_take_control_pairs_by_organization_and_session_and_is_released_on_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache = LocalCache()
+    cache.is_shared = True
+    monkeypatch.setattr(app, "CACHE", cache)
+    monkeypatch.setattr(app, "PERSISTENT_SESSIONS_MANAGER", SimpleNamespace(get_session=AsyncMock(return_value=None)))
+    reached: list[tuple[str, str]] = []
+    pasted = asyncio.Event()
+
+    @asynccontextmanager
+    async def record_target(vnc_channel: VncChannel) -> t.AsyncIterator[SimpleNamespace]:
+        target = vnc_channel.browser_session.persistent_browser_session_id  # type: ignore[union-attr]
+
+        async def clear_cookies() -> None:
+            reached.append((target, "clear-cookies"))
+
+        async def paste_text(text: str) -> None:
+            reached.append((target, text))
+            pasted.set()
+
+        yield SimpleNamespace(clear_cookies=clear_cookies, paste_text=paste_text)
+
+    monkeypatch.setattr(execution_module, "execution_channel", record_target)
+
+    def browser_session(session_id: str) -> t.Any:
+        return SimpleNamespace(
+            persistent_browser_session_id=session_id,
+            status="running",
+            runnable_type=None,
+            runnable_id=None,
+            runnable_generation_id=None,
+        )
+
+    def vnc_socket(organization_id: str, session_id: str) -> VncChannel:
+        return VncChannel(
+            client_id="client-1",
+            organization_id=organization_id,
+            vnc_port=6080,
+            x_api_key="sk-fake",
+            websocket=_make_loop_websocket(),
+            initial_interactor="agent",
+            browser_session=browser_session(session_id),
+        )
+
+    def message_socket(organization_id: str, session_id: str, receive_json: t.Callable) -> MessageChannel:
+        websocket = _make_loop_websocket()
+        websocket.receive_json = receive_json
+        return MessageChannel(
+            client_id="client-1",
+            organization_id=organization_id,
+            websocket=websocket,
+            browser_session=browser_session(session_id),
+        )
+
+    viewer_messages = iter(
+        [
+            {"kind": "take-control"},
+            {"kind": "clipboard-paste", "text": "viewer text"},
+            {"kind": "cede-control"},
+            {"kind": "take-control"},
+        ]
+    )
+    states: list[tuple[str, bool]] = []
+
+    async def viewer_receive_json() -> dict[str, object]:
+        states.append((viewer_vnc.interactor, await user_controls_browser_session("org-1", "pbs_vnc")))
+        if (next_message := next(viewer_messages, None)) is not None:
+            return next_message
+        await asyncio.wait_for(pasted.wait(), timeout=2)
+        # The run ending clears the channel's browser_session before the socket closes; the hold must still be released.
+        viewer.browser_session = None
+        raise WebSocketDisconnect(code=1000)
+
+    viewer_vnc = vnc_socket("org-1", "pbs_vnc")
+    viewer = message_socket("org-1", "pbs_vnc", viewer_receive_json)
+    for organization_id, session_id in (("org-2", "pbs_other"), ("org-1", "pbs_second")):
+        commands = [{"kind": "take-control"}, {"kind": "clear-cookies"}, WebSocketDisconnect(code=1000)]
+        other = message_socket(organization_id, session_id, AsyncMock(side_effect=commands))
+        await asyncio.wait_for(loop_stream_messages(other), timeout=2)
+    await vnc_socket("org-2", "pbs_other").close()
+
+    assert reached == []
+    assert viewer_vnc.interactor == "agent"
+    assert get_vnc_channel(viewer_vnc.channel_key) is viewer_vnc
+    assert get_message_channel(viewer.channel_key) is viewer
+
+    await asyncio.wait_for(loop_stream_messages(viewer), timeout=2)
+    await viewer_vnc.close()
+
+    assert states == [("agent", False), ("user", True), ("user", True), ("agent", False), ("user", True)]
+    assert reached == [("pbs_vnc", "viewer text")]
+    assert await user_controls_browser_session("org-1", "pbs_vnc") is False
+
+
 class TestMessageToDictJsonSafety:
     def test_non_finite_floats_become_null(self) -> None:
-        msg = MessageOutExfiltratedEvent(
-            event_name="click",
-            params={"mousePosition": {"xa": 42.0, "xp": float("nan"), "yp": float("inf")}},
-        )
+        data = message_module._replace_non_finite({"mouse": {"xa": 42.0, "xp": float("nan"), "yp": [float("inf")]}})
 
-        data = message_to_dict(msg)
-
-        mouse = data["params"]["mousePosition"]
-        assert mouse["xa"] == 42.0
-        assert mouse["xp"] is None
-        assert mouse["yp"] is None
-        json.dumps(data, allow_nan=False)
-
-    def test_non_finite_floats_in_nested_model_become_null(self) -> None:
-        step = RecordingDraftStep(
-            step_id="s1",
-            action_kind=ActionKind.CLICK,
-            block_type="action",
-            label="click",
-            timestamp_start=float("nan"),
-        )
-        msg = MessageOutRecordingInterpretationUpdate(steps=[step])
-
-        data = message_to_dict(msg)
-
-        assert data["steps"][0]["timestamp_start"] is None
+        assert data == {"mouse": {"xa": 42.0, "xp": None, "yp": [None]}}
         json.dumps(data, allow_nan=False)

@@ -140,16 +140,14 @@ describe("NavigationBlockForm — render parity with inline NavigationNode", () 
     });
     renderWithProviders(<NavigationBlockForm blockId="nav-1" />);
 
-    // V1 layout exposes the URL + Prompt main fields plus the V1-only goal
-    // tip box ("phrase your prompt as a goal..."). The inline NavigationNode
-    // hides that tip in V2 mode, so its presence pins V1 routing without
-    // depending on Accordion-internal content (which Radix collapses by
-    // default and won't surface to getByText).
     expect(screen.getByText("URL")).toBeDefined();
     expect(screen.getByText("Prompt")).toBeDefined();
     expect(screen.getByText("Engine")).toBeDefined();
     expect(screen.getByText("Advanced Settings")).toBeDefined();
-    expect(screen.getByText(/phrase your prompt as a goal/i)).toBeDefined();
+    act(() => screen.getByRole("button", { name: "Prompt help" }).focus());
+    expect(
+      screen.getAllByText(/phrase your prompt as a goal/i).length,
+    ).toBeGreaterThan(0);
   });
 
   test("renders the V2 (simpler) field set when engine is SkyvernV2", () => {
@@ -162,8 +160,7 @@ describe("NavigationBlockForm — render parity with inline NavigationNode", () 
 
     expect(screen.getByText("URL")).toBeDefined();
     expect(screen.getByText("Prompt")).toBeDefined();
-    // V2 collapses the V1 goal-tip away — its absence pins V2 routing.
-    expect(screen.queryByText(/phrase your prompt as a goal/i)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Prompt help" })).toBeNull();
   });
 });
 

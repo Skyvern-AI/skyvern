@@ -52,6 +52,8 @@ const mocks = vi.hoisted(() => ({
     data: WorkflowStartNodeData;
   }>,
   updateNodeData: vi.fn(),
+  capture: vi.fn(),
+  organizationId: "org_test" as string | undefined,
 }));
 
 vi.mock("@xyflow/react", () => ({
@@ -73,6 +75,13 @@ vi.mock("@/routes/workflows/hooks/useCredentialQuery", () => ({
 }));
 vi.mock("@/routes/workflows/hooks/useOnePasswordItemsQuery", () => ({
   useOnePasswordItemsQuery: () => mocks.onePasswordItems,
+}));
+vi.mock("@/hooks/useCurrentOrgId", () => ({
+  useCurrentOrgId: () => mocks.organizationId,
+}));
+vi.mock("posthog-js/react", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("posthog-js/react")>()),
+  usePostHog: () => ({ capture: mocks.capture }),
 }));
 vi.mock("@/routes/credentials/CredentialsModal", () => ({
   CredentialsModal: () => null,
@@ -135,6 +144,7 @@ beforeEach(() => {
       );
     },
   );
+  mocks.organizationId = "org_test";
   useWorkflowParametersStore.setState({ parameters: [] });
 });
 
@@ -189,7 +199,6 @@ function startNode(
       errorCodeMapping: null,
       retryPolicy: null,
       label: "__start_block__",
-      showCode: false,
       ...overrides,
     },
   };
@@ -552,7 +561,7 @@ describe("LoginBlockCredentialSelector browser session reuse", () => {
       fireEvent.click(toggle);
       expect(mocks.nodes[0]!.data[setting]).toBe(true);
       expect(useWorkflowHasChangesStore.getState().hasChanges).toBe(true);
-      expect(useWorkflowTitleStore.getState().copilotMetadataEdits).toEqual({});
+      expect(useWorkflowTitleStore.getState().emberMetadataEdits).toEqual({});
     },
   );
 
@@ -580,7 +589,7 @@ describe("LoginBlockCredentialSelector browser session reuse", () => {
         commitInProgress: guard === "YAML transaction lock",
       });
       useWorkflowTitleStore.setState({
-        copilotMetadataEdits: {
+        emberMetadataEdits: {
           wpid_test: { proposal: "proposal-1", edits: {} },
         },
       });
@@ -605,7 +614,7 @@ describe("LoginBlockCredentialSelector browser session reuse", () => {
       expect(mocks.nodes[0]!.data[setting]).toBe(false);
       expect(useWorkflowHasChangesStore.getState().hasChanges).toBe(false);
       expect(
-        useWorkflowTitleStore.getState().copilotMetadataEdits.wpid_test
+        useWorkflowTitleStore.getState().emberMetadataEdits.wpid_test
           ?.graphEdited,
       ).toBeUndefined();
     },
@@ -667,6 +676,7 @@ describe("LoginBlockCredentialSelector 1Password items", () => {
     vault_id: "op_vault_1",
     vault_name: "Engineering",
     category: "LOGIN",
+    importable: true,
     url: "https://portal.example.invalid/signin",
   };
   const cardItem: OnePasswordItemApiResponse = {
@@ -675,6 +685,7 @@ describe("LoginBlockCredentialSelector 1Password items", () => {
     vault_id: "op_vault_1",
     vault_name: "Engineering",
     category: "CREDIT_CARD",
+    importable: true,
     url: null,
   };
 
@@ -721,6 +732,19 @@ describe("LoginBlockCredentialSelector 1Password items", () => {
       vaultId: "op_vault_1",
       itemId: "op_item_1",
     });
+    expect(mocks.capture).toHaveBeenCalledWith("onepassword.item_picked", {
+      organization_id: "org_test",
+      $groups: { organization: "org_test" },
+    });
+    expect(mocks.capture.mock.calls).toEqual([
+      [
+        "onepassword.item_picked",
+        {
+          organization_id: "org_test",
+          $groups: { organization: "org_test" },
+        },
+      ],
+    ]);
   });
 
   it("renders a saved 1Password selection as the item, not the raw parameter key", async () => {

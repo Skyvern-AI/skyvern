@@ -1,9 +1,11 @@
 import { useEdges, useNodes, useNodesData } from "@xyflow/react";
+import { QuestionMarkCircledIcon } from "@radix-ui/react-icons";
 
 import { RunEngine } from "@/api/types";
 import { RunEngineSelector } from "@/components/EngineSelector";
 import { HelpTooltip } from "@/components/HelpTooltip";
 import { ModelSelector } from "@/components/ModelSelector";
+import { Tip } from "@/components/Tip";
 import { WorkflowBlockInput } from "@/components/WorkflowBlockInput";
 import { WorkflowBlockInputTextarea } from "@/components/WorkflowBlockInputTextarea";
 import {
@@ -24,9 +26,7 @@ import {
   helpTooltips,
   placeholders,
 } from "../../helpContent";
-import { useHasInteractedThisSession } from "../../panels/useHasInteractedThisSession";
 import { type AppNode } from "..";
-import { DisableCache } from "../DisableCache";
 import { IgnoreWorkflowSystemPrompt } from "../IgnoreWorkflowSystemPrompt";
 import { BlockExecutionOptions } from "../components/BlockExecutionOptions";
 import { useSelectedCredentialTotpIdentifier } from "../../hooks/useSelectedCredentialTotpIdentifier";
@@ -100,7 +100,6 @@ function NavigationEditorBody({
         RunEngine.OpenaiCua,
         RunEngine.AnthropicCua,
       ];
-  const hasInteracted = useHasInteractedThisSession();
   const credentialTotpIdentifier = useSelectedCredentialTotpIdentifier(
     data.parameterKeys.length > 0 ? data.parameterKeys[0] : undefined,
   );
@@ -206,13 +205,6 @@ function NavigationEditorBody({
                 />
               </div>
               <Separator />
-              <DisableCache
-                disableCache={data.disableCache}
-                editable={editable}
-                onDisableCacheChange={(disableCache) =>
-                  update({ disableCache })
-                }
-              />
               <IgnoreWorkflowSystemPrompt
                 ignoreWorkflowSystemPrompt={
                   data.ignoreWorkflowSystemPrompt ?? false
@@ -310,9 +302,17 @@ function NavigationEditorBody({
         <div className="space-y-2">
           <div className="flex gap-2">
             <Label className="text-xs text-tertiary-foreground">Prompt</Label>
-            <HelpTooltip
-              content={helpTooltips["navigation"]["navigationGoal"]}
-            />
+            <Tip
+              content={`${helpTooltips["navigation"]["navigationGoal"]}\n\nTry to phrase your prompt as a goal with an explicit completion criteria. While executing, Skyvern will take as many actions as necessary to accomplish the goal. Use words like "Complete" or "Terminate" to help Skyvern identify when it's finished or when it should give up.`}
+            >
+              <button
+                type="button"
+                aria-label="Prompt help"
+                className="rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                <QuestionMarkCircledIcon className="size-4" />
+              </button>
+            </Tip>
           </div>
           <WorkflowBlockInputTextarea
             name="navigationGoal"
@@ -324,17 +324,6 @@ function NavigationEditorBody({
             className="nopan text-xs"
           />
         </div>
-        {!hasInteracted && (
-          <div className="rounded-md border border-neutral-200 bg-neutral-100 p-2 dark:border-slate-700/50 dark:bg-slate-800">
-            <div className="space-y-1 text-xs text-neutral-600 dark:text-slate-400">
-              Tip: Try to phrase your prompt as a goal with an explicit
-              completion criteria. While executing, Skyvern will take as many
-              actions as necessary to accomplish the goal. Use words like
-              "Complete" or "Terminate" to help Skyvern identify when it's
-              finished or when it should give up.
-            </div>
-          </div>
-        )}
         <div className="flex items-center justify-between">
           <div className="flex gap-2">
             <Label className="text-xs font-normal text-tertiary-foreground">
@@ -467,13 +456,6 @@ function NavigationEditorBody({
                 }
                 onIncludeActionHistoryInVerificationChange={(checked) =>
                   update({ includeActionHistoryInVerification: checked })
-                }
-              />
-              <DisableCache
-                disableCache={data.disableCache}
-                editable={editable}
-                onDisableCacheChange={(disableCache) =>
-                  update({ disableCache })
                 }
               />
               <Separator />

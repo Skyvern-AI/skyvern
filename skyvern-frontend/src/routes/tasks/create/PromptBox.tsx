@@ -9,6 +9,7 @@ import { GraphIcon } from "@/components/icons/GraphIcon";
 import { InboxIcon } from "@/components/icons/InboxIcon";
 import { ToastAction } from "@/components/ui/toast";
 import { toast } from "@/components/ui/use-toast";
+import { ATTACHMENT_SIZE_LIMIT_BYTES } from "@/routes/workflows/ember/attachmentLimits";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import { WorkflowApiResponse } from "@/routes/workflows/types/workflowTypes";
 import { useBrowserSessionPrewarm } from "./useBrowserSessionPrewarm";
@@ -39,6 +40,9 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { StartFromCards } from "@/components/StartFromCards";
+import { defaultWorkflowRequest } from "@/routes/workflows/defaultWorkflowRequest";
+import { rememberSopHandoffFile } from "@/routes/workflows/sopHandoff";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { AxiosError, type AxiosResponse } from "axios";
 import {
@@ -70,7 +74,7 @@ import {
   type SettingsTab,
   type TaskRunSettings,
 } from "./taskRunSettings";
-import type { CopilotAttachedFile } from "@/routes/workflows/copilot/workflowCopilotTypes";
+import type { EmberAttachedFile } from "@/routes/workflows/ember/emberTypes";
 import { HomeTelemetry, type AgentCreationAttempt } from "@/util/homeTelemetry";
 import { useAutoplayStore } from "@/store/useAutoplayStore";
 import { SpeechInputButton } from "@/components/SpeechInputButton";
@@ -78,7 +82,9 @@ import { getErrorDetail } from "@/util/getErrorDetail";
 import { cn } from "@/util/utils";
 import { useSpeechToTextField } from "@/hooks/useSpeechToTextField";
 import { useWorkflowStudioEnabled } from "@/hooks/useWorkflowStudioEnabled";
-import { rememberDiscoverCopilotPrompt } from "@/routes/workflows/discoverCopilotHandoff";
+import { useWorkflowDocEditorFlag } from "@/hooks/useWorkflowDocEditorFlag";
+import { openNewAgentInDoc } from "@/store/WorkflowPresentationStore";
+import { rememberDiscoverEmberPrompt } from "@/routes/workflows/discoverEmberHandoff";
 import { workflowEditorPath } from "@/routes/workflows/studioNavigation";
 
 // Most-clicked first; the grid order is the ranking users see.
@@ -160,10 +166,8 @@ type ExamplePromptKey = (typeof exampleCases)[number]["key"];
 type ExampleAttribution = { id: string; edited: boolean };
 
 const UPLOAD_RETENTION_DAYS = 30;
-// Mirrors MAX_ATTACHED_FILES_PER_MESSAGE on the copilot chat request.
+// Mirrors MAX_ATTACHED_FILES_PER_MESSAGE on the Ember chat request.
 const MAX_HOME_ATTACHMENTS = 20;
-// A failed /customer load leaves the flag unknown for the whole session, so stop waiting and show the flag-off controls.
-const HANDOFF_FLAG_WAIT_MS = 3000;
 
 const HOW_IT_WORKS = [
   {
@@ -184,15 +188,15 @@ const HOW_IT_WORKS = [
 ];
 
 type PromptBoxProps = {
-  enableCopilotHandoff?: boolean;
-  /** Hides the toolbar controls until `enableCopilotHandoff` is known (at most HANDOFF_FLAG_WAIT_MS), so they don't swap on load. */
-  handoffFlagLoading?: boolean;
+  enableEmberHandoff?: boolean;
   /** Home-screen variant: no prompt improver and no advanced settings. */
   minimal?: boolean;
   /** Fires once an agent has been created from this prompt box. */
   onAgentCreated?: () => void;
   /** Rendered under the prompt input in the full (non-minimal) layout. */
-  secondaryAction?: ReactNode;
+  secondaryAction?: ReactNode | ((state: { busy: boolean }) => ReactNode);
+  /** True while a sibling creation path (the blank-canvas link) is posting, so the cards wait for it. */
+  siblingBusy?: boolean;
 };
 
 type PromptBoxHandle = {
@@ -275,16 +279,17 @@ function showCreateErrorToast(title: string, error: unknown) {
 
 function PromptBoxImpl(
   {
-    enableCopilotHandoff = false,
-    handoffFlagLoading = false,
+    enableEmberHandoff = false,
     minimal = false,
     onAgentCreated,
     secondaryAction,
+    siblingBusy = false,
   }: PromptBoxProps,
   ref: ForwardedRef<PromptBoxHandle>,
 ) {
   const navigate = useNavigate();
   const studioEnabled = useWorkflowStudioEnabled();
+  const docEditorEnabled = useWorkflowDocEditorFlag();
   const [prompt, setPrompt] = useState<string>("");
   const [exampleAttribution, setExampleAttribution] = useState<
     ExampleAttribution | undefined
@@ -296,7 +301,7 @@ function PromptBoxImpl(
     DEFAULT_TASK_RUN_SETTINGS,
   );
   const prewarmBrowserSession = useBrowserSessionPrewarm(
-    enableCopilotHandoff ? null : taskRunSettings.proxyLocation,
+    enableEmberHandoff ? null : taskRunSettings.proxyLocation,
   );
   useEffect(() => {
     prewarmBrowserSession(prompt);
@@ -306,17 +311,7 @@ function PromptBoxImpl(
     useState<SettingsTab>("run");
   const [showHowItWorks, setShowHowItWorks] = useState(false);
   const [promptTouched, setPromptTouched] = useState(false);
-  const [attachedFiles, setAttachedFiles] = useState<CopilotAttachedFile[]>([]);
-  const [handoffFlagWaitExpired, setHandoffFlagWaitExpired] = useState(false);
-  useEffect(() => {
-    if (!handoffFlagLoading) return;
-    const timer = window.setTimeout(
-      () => setHandoffFlagWaitExpired(true),
-      HANDOFF_FLAG_WAIT_MS,
-    );
-    return () => window.clearTimeout(timer);
-  }, [handoffFlagLoading]);
-  const hideFlagControls = handoffFlagLoading && !handoffFlagWaitExpired;
+  const [attachedFiles, setAttachedFiles] = useState<EmberAttachedFile[]>([]);
   const fileInputRef = useRef<HTMLInputElement>(null);
   // file_id of the sample resume an example uploaded, so a user's own upload is never mistaken for it.
   const exampleFileIdRef = useRef<string>();
@@ -324,6 +319,9 @@ function PromptBoxImpl(
   // react-query isPending only flips on the next render, so a same-frame
   // double-click can slip past it; the ref is the synchronous guard.
   const submitInFlightRef = useRef(false);
+  // Synchronous guard for the start cards: a second activation before the pending state renders
+  // would create a second agent.
+  const cardStartRef = useRef(false);
 
   const updatePrompt = useCallback((value: string) => {
     setPrompt(value);
@@ -393,7 +391,7 @@ function PromptBoxImpl(
         filename: file.name,
         size_bytes: file.size,
         available: true,
-      } satisfies CopilotAttachedFile;
+      } satisfies EmberAttachedFile;
     },
     onSuccess: (attached, source) => {
       if (typeof source === "string") {
@@ -413,7 +411,7 @@ function PromptBoxImpl(
     },
   });
 
-  // Returns the prompt to load. Attachments only reach the copilot handoff path,
+  // Returns the prompt to load. Attachments only reach the Ember handoff path,
   // so the plain task path gets the file's public URL in the prompt instead.
   const withExampleAttachment = (prompt: string, path?: string) => {
     if (!path) {
@@ -422,7 +420,7 @@ function PromptBoxImpl(
       );
       return prompt;
     }
-    if (!enableCopilotHandoff) {
+    if (!enableEmberHandoff) {
       return `${prompt} The attached resume is at ${SAMPLE_RESUME_PUBLIC_URL}; download it from there.`;
     }
     if (attachedFiles.length >= MAX_HOME_ATTACHMENTS) {
@@ -443,35 +441,62 @@ function PromptBoxImpl(
     return prompt;
   };
 
+  const createBlankWorkflow = async (title: string) => {
+    const client = await getClient(credentialGetter);
+    const yaml = convertToYAML(buildBlankWorkflowRequest(title));
+    const result = await client.post<string, AxiosResponse<unknown>>(
+      "/workflows",
+      yaml,
+      { headers: { "Content-Type": "text/plain" } },
+    );
+    if (!hasWorkflowShape(result.data)) {
+      throw new Error(
+        `workflow create returned an unexpected response shape (${describeResponseEnvelope(result)})`,
+      );
+    }
+    return result.data;
+  };
+
+  const openCreatedWorkflow = (
+    workflow: WorkflowApiResponse,
+    search: string,
+  ) => {
+    onAgentCreated?.();
+    queryClient.invalidateQueries({ queryKey: ["workflows"] });
+    navigate(
+      workflowEditorPath(workflow.workflow_permanent_id, studioEnabled, search),
+    );
+  };
+
   const recordTaskMutation = useMutation({
-    mutationFn: async () => {
-      const client = await getClient(credentialGetter);
-      const yaml = convertToYAML(buildBlankWorkflowRequest("Recorded Agent"));
-      const result = await client.post<string, AxiosResponse<unknown>>(
-        "/workflows",
-        yaml,
-        { headers: { "Content-Type": "text/plain" } },
-      );
-      if (!hasWorkflowShape(result.data)) {
-        throw new Error(
-          `workflow create returned an unexpected response shape (${describeResponseEnvelope(result)})`,
-        );
-      }
-      return result.data;
-    },
+    mutationFn: () => createBlankWorkflow("Demonstrated Agent"),
     onSuccess: (workflow) => {
-      onAgentCreated?.();
-      queryClient.invalidateQueries({ queryKey: ["workflows"] });
-      navigate(
-        workflowEditorPath(
-          workflow.workflow_permanent_id,
-          studioEnabled,
-          "?record=1",
-        ),
-      );
+      if (docEditorEnabled) openNewAgentInDoc(workflow.workflow_permanent_id);
+      openCreatedWorkflow(workflow, "?record=1");
     },
     onError: (error: AxiosError) => {
-      showCreateErrorToast("Could not start recording", error);
+      showCreateErrorToast("Could not start demonstration", error);
+    },
+    onSettled: () => {
+      cardStartRef.current = false;
+    },
+  });
+
+  // The editor stages the SOP file in Ember once it opens (`?sop=1`), the same path as the Ember card.
+  const startFromSopMutation = useMutation({
+    mutationFn: async (file: File) => ({
+      file,
+      workflow: await createBlankWorkflow(defaultWorkflowRequest.title),
+    }),
+    onSuccess: ({ file, workflow }) => {
+      rememberSopHandoffFile(workflow.workflow_permanent_id, file);
+      openCreatedWorkflow(workflow, "?sop=1");
+    },
+    onError: (error: AxiosError) => {
+      showCreateErrorToast("Could not start from the SOP", error);
+    },
+    onSettled: () => {
+      cardStartRef.current = false;
     },
   });
 
@@ -483,12 +508,8 @@ function PromptBoxImpl(
       attempt: AgentCreationAttempt;
     }) => {
       const client = await getClient(credentialGetter, "sans-api-v1");
-      const {
-        proxyLocation,
-        publishWorkflow,
-        generateScript,
-        maxStepsOverride,
-      } = taskRunSettings;
+      const { proxyLocation, publishWorkflow, maxStepsOverride } =
+        taskRunSettings;
       // The popover shows whitespace-only values as unchanged, so send them as unset.
       const webhookCallbackUrl = blankToNull(
         taskRunSettings.webhookCallbackUrl,
@@ -506,7 +527,6 @@ function PromptBoxImpl(
         totp_identifier: totpIdentifier,
         max_screenshot_scrolls: maxScreenshotScrolls,
         publish_workflow: publishWorkflow,
-        generate_script: generateScript,
         run_with: "agent",
         ai_fallback: true,
         extracted_information_schema: dataSchema
@@ -602,7 +622,7 @@ function PromptBoxImpl(
     }) => {
       const client = await getClient(credentialGetter);
       const yaml = convertToYAML(
-        // A default title lets Copilot name the agent from this prompt on its first turn.
+        // A default title lets Ember name the agent from this prompt on its first turn.
         buildBlankWorkflowRequest("New Agent", runWith),
       );
       const result = await client.post<string, AxiosResponse<unknown>>(
@@ -632,7 +652,7 @@ function PromptBoxImpl(
       // Only the studio handoff writes the recovery key. The legacy /build path
       // can mount Workspace, but it never consumes this stored discover seed.
       if (studioEnabled) {
-        rememberDiscoverCopilotPrompt(workflow.workflow_permanent_id, prompt);
+        rememberDiscoverEmberPrompt(workflow.workflow_permanent_id, prompt);
       }
       // `?via=discover` is what makes WorkflowEditor fire
       // `copilot.discover.started` with entry_point=discover on mount.
@@ -644,8 +664,8 @@ function PromptBoxImpl(
         ),
         {
           state: {
-            copilotMessage: prompt,
-            copilotAttachedFiles:
+            emberMessage: prompt,
+            emberAttachedFiles:
               attachedFiles.length > 0 ? attachedFiles : undefined,
           },
         },
@@ -664,7 +684,9 @@ function PromptBoxImpl(
     generateWorkflowMutation.isPending ||
     handoffWorkflowMutation.isPending ||
     uploadDocumentMutation.isPending ||
-    recordTaskMutation.isPending;
+    recordTaskMutation.isPending ||
+    startFromSopMutation.isPending;
+  const cardsBusy = isSubmitting || siblingBusy;
 
   const {
     isSupported: isSpeechSupported,
@@ -696,7 +718,7 @@ function PromptBoxImpl(
       source,
       example,
       exampleEdited,
-      handoff: enableCopilotHandoff,
+      handoff: enableEmberHandoff,
       variant: minimal ? "revamp" : "legacy",
     });
     HomeTelemetry.promptSubmitted({
@@ -705,9 +727,9 @@ function PromptBoxImpl(
       example,
       exampleEdited,
       promptLength: prompt.length,
-      handoff: enableCopilotHandoff,
+      handoff: enableEmberHandoff,
     });
-    if (enableCopilotHandoff) {
+    if (enableEmberHandoff) {
       handoffWorkflowMutation.mutate({
         prompt,
         runWith: "agent",
@@ -762,6 +784,7 @@ function PromptBoxImpl(
       </div>
     ) : null;
 
+  // Only the redesigned (minimal) home still offers the "+" menu; the hero shows the cards instead.
   const fileInput = (
     <input
       ref={fileInputRef}
@@ -810,7 +833,7 @@ function PromptBoxImpl(
         </Tooltip>
       </TooltipProvider>
       <DropdownMenuContent align="start">
-        {enableCopilotHandoff ? (
+        {enableEmberHandoff ? (
           <DropdownMenuItem
             disabled={attachedFiles.length >= MAX_HOME_ATTACHMENTS}
             onSelect={() => {
@@ -829,7 +852,7 @@ function PromptBoxImpl(
           }}
         >
           <VideoIcon className="mr-2 size-4" />
-          Record task
+          Demonstrate task
         </DropdownMenuItem>
       </DropdownMenuContent>
     </DropdownMenu>
@@ -867,32 +890,24 @@ function PromptBoxImpl(
               onFocus={() => setPromptTouched(true)}
               cycling={!promptTouched}
             />
-            {enableCopilotHandoff ? (
+            {enableEmberHandoff ? (
               <div className="px-5">{attachmentChips}</div>
             ) : null}
             <div className="flex items-center gap-1.5 px-2.5 pb-2.5 pt-2">
-              {!hideFlagControls && enableCopilotHandoff ? (
-                <>
-                  {renderAddMenu("size-11 md:size-9")}
-                  {fileInput}
-                </>
-              ) : null}
-              {!hideFlagControls ? (
-                <SpeechInputButton
-                  isSupported={isSpeechSupported}
-                  isListening={isSpeechListening}
-                  isHearingSpeech={isSpeechHearing}
-                  disabled={isSubmitting}
-                  onToggle={() => {
-                    HomeTelemetry.voiceToggled();
-                    setPromptTouched(true);
-                    toggleSpeech();
-                  }}
-                  className="size-11 rounded-full border-0 bg-transparent md:size-9"
-                  iconClassName="h-[18px] w-[18px]"
-                />
-              ) : null}
-              {!hideFlagControls && !enableCopilotHandoff ? (
+              <SpeechInputButton
+                isSupported={isSpeechSupported}
+                isListening={isSpeechListening}
+                isHearingSpeech={isSpeechHearing}
+                disabled={isSubmitting}
+                onToggle={() => {
+                  HomeTelemetry.voiceToggled();
+                  setPromptTouched(true);
+                  toggleSpeech();
+                }}
+                className="size-11 rounded-full border-0 bg-transparent md:size-9"
+                iconClassName="h-[18px] w-[18px]"
+              />
+              {!enableEmberHandoff ? (
                 <AdvancedSettingsPopover
                   settings={taskRunSettings}
                   onChange={setTaskRunSettings}
@@ -923,7 +938,7 @@ function PromptBoxImpl(
               </button>
             </div>
           </div>
-          {!enableCopilotHandoff ? (
+          {!enableEmberHandoff ? (
             <ChangedSettingsChips
               settings={taskRunSettings}
               onChange={setTaskRunSettings}
@@ -933,8 +948,43 @@ function PromptBoxImpl(
               }}
             />
           ) : null}
+          <StartFromCards
+            className="mt-3.5"
+            labelClassName="text-center"
+            gridClassName="md:grid-cols-2"
+            uploadSOP={{
+              onFile: (file) => {
+                if (cardStartRef.current || cardsBusy) return;
+                if (file.size > ATTACHMENT_SIZE_LIMIT_BYTES) {
+                  toast({
+                    variant: "destructive",
+                    title: "File too large",
+                    description: `${file.name} exceeds the 30MB limit.`,
+                  });
+                  return;
+                }
+                cardStartRef.current = true;
+                HomeTelemetry.uploadSopSelected();
+                startFromSopMutation.mutate(file);
+              },
+              disabled: cardsBusy,
+            }}
+            recordTask={{
+              onSelect: () => {
+                if (cardStartRef.current || cardsBusy) return;
+                cardStartRef.current = true;
+                HomeTelemetry.recordTaskSelected();
+                recordTaskMutation.mutate();
+              },
+              disabled: cardsBusy,
+            }}
+          />
           {secondaryAction ? (
-            <div className="mt-3 flex md:justify-end">{secondaryAction}</div>
+            <div className="mt-2.5 flex justify-start md:justify-center">
+              {typeof secondaryAction === "function"
+                ? secondaryAction({ busy: isSubmitting })
+                : secondaryAction}
+            </div>
           ) : null}
         </div>
         <section className="mt-9 w-full max-w-[60rem] md:mt-16">

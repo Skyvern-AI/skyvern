@@ -14,48 +14,38 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
-import { useRecordingStore } from "@/store/useRecordingStore";
 
 type Props = {
+  demonstrateDisabledReason?: string | null;
   duplicateDisabledReason?: string | null;
   isDeletable?: boolean;
   isDuplicable?: boolean;
-  isScriptable?: boolean;
   isCanvasLocked?: boolean;
-  showScriptText?: string;
   onDelete?: () => void;
+  onDemonstrate?: () => void;
   onDuplicate?: () => void;
-  onShowScript?: () => void;
 };
 
 function NodeActionMenu({
+  demonstrateDisabledReason = null,
   duplicateDisabledReason = null,
   isDeletable = true,
   isDuplicable = true,
-  isScriptable = false,
   isCanvasLocked = false,
-  showScriptText,
   onDelete,
+  onDemonstrate,
   onDuplicate,
-  onShowScript,
 }: Props) {
-  const recordingStore = useRecordingStore();
-  const isRecording = recordingStore.isRecording;
-  const deleteGated = isRecording || isCanvasLocked;
-  const deleteGateReason = isRecording
-    ? "Finish recording the task to delete blocks"
-    : isCanvasLocked
-      ? "Unlock canvas to delete blocks"
-      : null;
-  const duplicateGated =
-    isRecording || isCanvasLocked || Boolean(duplicateDisabledReason);
-  const duplicateGateReason = isRecording
-    ? "Finish recording the task to duplicate blocks"
-    : isCanvasLocked
-      ? "Unlock canvas to duplicate blocks"
-      : duplicateDisabledReason;
+  const deleteGated = isCanvasLocked;
+  const deleteGateReason = isCanvasLocked
+    ? "Unlock canvas to delete blocks"
+    : null;
+  const duplicateGated = isCanvasLocked || Boolean(duplicateDisabledReason);
+  const duplicateGateReason = isCanvasLocked
+    ? "Unlock canvas to duplicate blocks"
+    : duplicateDisabledReason;
 
-  if (!isDeletable && !isDuplicable && !isScriptable) {
+  if (!isDeletable && !isDuplicable) {
     return null;
   }
 
@@ -77,6 +67,7 @@ function NodeActionMenu({
 
   const deleteItem = isDeletable ? (
     <DropdownMenuItem
+      className="text-destructive-text focus:text-destructive-text"
       disabled={deleteGated}
       onSelect={(event) => {
         if (deleteGated) {
@@ -123,6 +114,33 @@ function NodeActionMenu({
         ) : (
           duplicateItem
         )}
+        {onDemonstrate &&
+          (demonstrateDisabledReason ? (
+            <TooltipProvider delayDuration={200}>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <span className="block">
+                    <DropdownMenuItem
+                      disabled
+                      onSelect={(event) => event.preventDefault()}
+                    >
+                      Demonstrate this block
+                    </DropdownMenuItem>
+                  </span>
+                </TooltipTrigger>
+                <TooltipContent side="left">
+                  {demonstrateDisabledReason}
+                </TooltipContent>
+              </Tooltip>
+            </TooltipProvider>
+          ) : (
+            <DropdownMenuItem onSelect={() => onDemonstrate()}>
+              Demonstrate this block
+            </DropdownMenuItem>
+          ))}
+        {deleteItem && (duplicateItem || onDemonstrate) && (
+          <DropdownMenuSeparator />
+        )}
         {deleteItem && deleteGated && deleteGateReason ? (
           <TooltipProvider delayDuration={200}>
             <Tooltip>
@@ -134,15 +152,6 @@ function NodeActionMenu({
           </TooltipProvider>
         ) : (
           deleteItem
-        )}
-        {isScriptable && onShowScript && (
-          <DropdownMenuItem
-            onSelect={() => {
-              onShowScript();
-            }}
-          >
-            {showScriptText ?? "Show Code"}
-          </DropdownMenuItem>
         )}
       </DropdownMenuContent>
     </DropdownMenu>

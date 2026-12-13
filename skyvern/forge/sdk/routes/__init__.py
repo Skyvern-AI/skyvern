@@ -9,7 +9,9 @@ from skyvern.forge.sdk.routes import browser_sessions  # noqa: F401
 from skyvern.forge.sdk.routes import credentials  # noqa: F401
 from skyvern.forge.sdk.routes import custom_llms  # noqa: F401
 from skyvern.forge.sdk.routes import debug_sessions  # noqa: F401
+from skyvern.forge.sdk.routes import email_forwarding  # noqa: F401
 from skyvern.forge.sdk.routes import feedback  # noqa: F401
+from skyvern.forge.sdk.routes import integrations  # noqa: F401
 from skyvern.forge.sdk.routes import prompts  # noqa: F401
 from skyvern.forge.sdk.routes import run_blocks  # noqa: F401
 from skyvern.forge.sdk.routes import runtime_config  # noqa: F401
@@ -31,4 +33,4 @@ from skyvern.forge.sdk.routes.streaming import vnc  # noqa: F401
 # skyvern[local] starts the embedded API app without that extra, so skip these
 # private routes unless the SDK package is installed.
 if importlib.util.find_spec("agents") is not None:
-    from skyvern.forge.sdk.routes import workflow_copilot  # noqa: F401
+    from skyvern.forge.sdk.routes import ember  # noqa: F401

@@ -9,8 +9,11 @@ from pathlib import Path
 
 import pytest
 
+from skyvern.exceptions import ActionDeadlineExceeded
 from skyvern.forge.taskv3 import provider_downloads
 from skyvern.forge.taskv3.provider_downloads import ProviderDownloadRecovery
+from skyvern.webeye import action_deadline
+from skyvern.webeye.action_deadline import under_action_deadline
 from tests.unit._download_provider_fakes import _FakeBrowserDownloadMonitor, _GatedCleanupObservation
 from tests.unit.scoped_asyncio import ScopedAsyncio
 
@@ -34,11 +37,18 @@ def _release_later(gate: asyncio.Event, delay: float) -> None:
     asyncio.get_running_loop().call_later(delay, gate.set)
 
 
+async def _skip_sleep(delay: float) -> None:
+    return None
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("should_cancel", [_never_cancel, _always_cancel], ids=["deadline", "should_cancel"])
 async def test_recover_returns_only_after_its_cancelled_poll_finished_cleanup(
-    tmp_path: Path, should_cancel: Callable[[], Awaitable[bool]]
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, should_cancel: Callable[[], Awaitable[bool]]
 ) -> None:
+    # A real admission grace spends the probe budget before the first poll, so a runner stalled during it reaches
+    # the deadline before the poll this test is about ever starts.
+    monkeypatch.setattr(provider_downloads, "asyncio", ScopedAsyncio(sleep=_skip_sleep))
     gate = asyncio.Event()
     observation = _GatedCleanupObservation(gate)
     recovery, _monitor = _recovery(tmp_path, observation)
@@ -60,14 +70,38 @@ async def test_outer_cancellation_joins_the_poll_even_when_cancelled_again_durin
 
     task.cancel()
     await asyncio.wait_for(observation.cleanup_started.wait(), 5)
+    assert not task.done()
     task.cancel()
-    await asyncio.sleep(0.05)
-    assert not task.done(), "recover returned while its cancelled poll was still cleaning up"
     gate.set()
 
     with pytest.raises(asyncio.CancelledError):
         await task
-    assert observation.cleanup_finished
+    assert observation.cleanup_finished and observation.poll_finished
+
+
+@pytest.mark.asyncio
+async def test_dispatch_deadline_bounds_provider_cleanup_and_joins_the_poll(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(provider_downloads, "asyncio", ScopedAsyncio())
+    monkeypatch.setattr(provider_downloads, "PROVIDER_POLL_CLEANUP_GRACE_SECONDS", 0.03)
+    monkeypatch.setattr(action_deadline, "ACTION_DEADLINE_HEADROOM_MS", 0)
+    # Keeps the deadline's re-arm from cancelling the poll, so only the join's own cancel can end it.
+    monkeypatch.setattr(action_deadline, "DEADLINE_REARM_INTERVAL_SECONDS", 30.0)
+    gate = asyncio.Event()
+    # Released far past the grace so a CI runner pause (a late-shard full GC can take ~0.3 s) cannot finish the
+    # cleanup inside the grace.
+    _release_later(gate, 5.0)
+    observation = _GatedCleanupObservation(gate)
+    recovery = ProviderDownloadRecovery(observation, tmp_path, None)  # type: ignore[arg-type]
+
+    with pytest.raises(ActionDeadlineExceeded):
+        async with under_action_deadline(budget_ms=20):
+            await recovery.recover(staged=(), timeout=0.05, should_cancel=_never_cancel)
+
+    assert observation.cleanup_started.is_set()
+    assert observation.poll_finished
+    assert not observation.cleanup_finished
 
 
 @pytest.mark.asyncio

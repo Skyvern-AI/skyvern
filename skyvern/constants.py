@@ -5,9 +5,12 @@ from pathlib import Path
 SKYVERN_ID_ATTR: str = "unique_id"
 
 # Values sent in the x-user-agent header by first-party Skyvern clients. Used to distinguish
-# UI- and MCP-triggered runs from API/SDK callers (e.g. for trigger_type classification and routing strategy).
+# UI-, MCP- and CLI-triggered runs from API/SDK callers (e.g. for trigger_type classification and routing strategy).
 SKYVERN_UI_USER_AGENT: str = "skyvern-ui"
 SKYVERN_MCP_USER_AGENT: str = "skyvern-mcp"
+SKYVERN_CLI_USER_AGENT: str = "skyvern-cli"
+# The CLI drives the same tools as the MCP server, so it gets the MCP's run treatment; only attribution tells them apart.
+SKYVERN_AGENT_USER_AGENTS: frozenset[str] = frozenset({SKYVERN_MCP_USER_AGENT, SKYVERN_CLI_USER_AGENT})
 
 SKYVERN_DIR = Path(__file__).parent
 REPO_ROOT_DIR = SKYVERN_DIR.parent
@@ -50,6 +53,13 @@ PROXY_TRANSPORT_NAV_ERRORS = (
     "net::ERR_SOCKS_CONNECTION_FAILED",
     "net::ERR_SOCKS_CONNECTION_HOST_UNREACHABLE",
 )
+# Browser-context draws allowed for one navigation. A generic net::ERR keeps the single historical
+# recovery. A refusal by the proxy hop gets more because that refusal is a property of the draw rather
+# than of the route or the target -- a run minutes or seconds away reaches the same target fine -- so
+# independent draws are the only thing that clears it. Each draw relaunches the browser, which already
+# spaces them by seconds, and only a run that would otherwise have failed outright pays for them.
+NAV_ERROR_MAX_BROWSER_DRAWS = 2
+PROXY_TRANSPORT_NAV_MAX_BROWSER_DRAWS = 4
 PROXY_SENSITIVE_NAV_ERRORS = (
     "net::ERR_NAME_NOT_RESOLVED",
     "net::ERR_NAME_RESOLUTION_FAILED",
@@ -77,6 +87,9 @@ EGRESS_ATTRIBUTABLE_NAV_ERRORS = (
 AUTO_COMPLETION_POTENTIAL_VALUES_COUNT = 3
 DROPDOWN_MENU_MAX_DISTANCE = 100
 BROWSER_DOWNLOADING_SUFFIX = ".crdownload"
+BROWSER_CELL_DOWNLOAD_URI_SEGMENT = "/downloads/cell/"
+BROWSER_CELL_DOWNLOAD_ARTIFACT_ID_PREFIX = "a_0"
+BROWSER_CELL_DOWNLOAD_CDP_PATH = "/devtools/browser/skyvern-cell-downloads"
 MAX_UPLOAD_FILE_COUNT = 300
 AZURE_BLOB_STORAGE_MAX_UPLOAD_FILE_COUNT = 300
 CUSTOMER_STORAGE_UPLOAD_MAX_BYTES = 1 * 1024 * 1024 * 1024  # 1 GB per file (FileUploadBlock)
@@ -150,10 +163,29 @@ class ScrapeType(StrEnum):
 SCRAPE_TYPE_ORDER = [ScrapeType.NORMAL, ScrapeType.NORMAL, ScrapeType.RELOAD]
 DEFAULT_MAX_TOKENS = 100000
 MAX_FILE_PARSE_INPUT_TOKENS = 256_000
+# Parse limits for CSV and Excel inputs: rows and cells of the parsed table (a workbook sheet counts from A1 to its
+# last value, the frame pandas builds) and the decoded bytes read to build it.
+FILE_PARSER_MAX_ROWS = 250_000
+FILE_PARSER_MAX_CELLS = 5_000_000
+FILE_PARSER_MAX_DECODED_BYTES = 200 * 1024 * 1024
 # Safety ceiling on how many pages of a scanned/image-only PDF are OCR'd via the vision-LLM
 # fallback. Each page is a separate LLM call, so this bounds cost; MAX_FILE_PARSE_INPUT_TOKENS
 # still bounds the concatenated text handed to downstream extraction.
 MAX_PDF_OCR_PAGES = 50
+# Scanned pages are rendered for OCR at 300 dpi: at 150 dpi the vision model misread degraded fax text (letters in
+# names, digits in dates) that it read correctly at 300; a provider that prices images by size can charge more. The
+# whole document is rendered again at 150 dpi when its 300 dpi images exceed the parser child's limits or any page
+# image is over the caps below.
+PDF_OCR_RENDER_RESOLUTION = 300
+PDF_OCR_FALLBACK_RENDER_RESOLUTION = 150
+# Anthropic documents 5 MB base64 per image on Bedrock (about 3.75 MB raw) and 8,000 px per side
+# (platform.claude.com/docs/en/build-with-claude/vision, "Request limits"); these keep a margin under both.
+PDF_OCR_MAX_PAGE_IMAGE_BYTES = 3_500_000
+PDF_OCR_MAX_PAGE_IMAGE_EDGE_PX = 7_900
+# OpenAI rejects an image that needs more than 30,000 32 px patches (gpt-6 and gpt-5.6 at the default detail), which
+# an A0 or ARCH E sheet does even at 150 dpi, so a larger page is rendered at the resolution that fits these pixels.
+# 29,000 patches' worth leaves room for the part-patches along the page's edges.
+PDF_OCR_MAX_PAGE_IMAGE_PIXELS = 29_000 * 32 * 32
 # Max concurrent per-page OCR calls when transcribing a scanned PDF.
 PDF_OCR_PAGE_CONCURRENCY = 5
 # Wall-clock ceiling for one blocking file-parse step (validation, text extraction, page
@@ -168,7 +200,11 @@ FILE_PARSER_LLM_CALL_TIMEOUT_SECONDS = 250
 # Wall-clock ceiling for OCR'ing every page of one scanned PDF: MAX_PDF_OCR_PAGES in rounds of PDF_OCR_PAGE_CONCURRENCY,
 # one retry per page, at the ~30 s a slow OCR call takes. It, not the per-call ceiling, bounds a scan whose pages stall.
 PDF_OCR_TOTAL_TIMEOUT_SECONDS = 600
-MAX_IMAGE_MESSAGES = 10
+MAX_IMAGE_BLOCKS = 20
+# A file under the upload cap can still decode to hundreds of megapixels in memory.
+MAX_DECODED_IMAGE_PIXELS = 25_000_000
+# Keep the frame cap as the limiting guard for roughly 4 MP fax pages.
+MAX_TOTAL_DECODED_IMAGE_PIXELS = MAX_IMAGE_BLOCKS * 4_000_000
 SCROLL_AMOUNT_MULTIPLIER = 100
 EXTRACT_ACTION_SCROLL_AMOUNT = 500  # pixels per scroll action from extract-action prompt
 
@@ -190,3 +226,8 @@ DEFAULT_WORKFLOW_TITLES = ("New Workflow", "New Agent")
 
 # What the data-retention scrubber writes over a stored value it removed.
 SCRUBBED_VALUE = "[removed]"
+
+# Rows and other services already hold these bytes, so renaming the code must not change them.
+EMBER_RUN_CREATOR = "copilot"
+EMBER_ANTIBOT_CLIENT = "copilot"
+EMBER_TEST_RUN_UNSUPPORTED_CODE = "copilot_test_run_unsupported"

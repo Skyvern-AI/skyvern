@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { parseHeaderJson } from "./secretHeaders";
+import { blankMaskedHeaderValues, parseHeaderJson } from "./secretHeaders";
 
 describe("parseHeaderJson", () => {
   it("parses object headers and stringifies values", () => {
@@ -20,5 +20,33 @@ describe("parseHeaderJson", () => {
     expect(() => parseHeaderJson("null")).toThrow(
       "Headers must be a JSON object",
     );
+  });
+});
+
+describe("blankMaskedHeaderValues", () => {
+  it("blanks masked values, keeps names, templates, literals and kept masks", () => {
+    expect(
+      blankMaskedHeaderValues(
+        {
+          "x-api-key": "***",
+          "x-org": "***",
+          "x-route": "{{ route }}",
+          "x-plain": "visible",
+        },
+        (name) => name === "x-org",
+      ),
+    ).toEqual({
+      headers: {
+        "x-api-key": "",
+        "x-org": "***",
+        "x-route": "{{ route }}",
+        "x-plain": "visible",
+      },
+      blankedNames: ["x-api-key"],
+    });
+    expect(blankMaskedHeaderValues(null)).toEqual({
+      headers: null,
+      blankedNames: [],
+    });
   });
 });

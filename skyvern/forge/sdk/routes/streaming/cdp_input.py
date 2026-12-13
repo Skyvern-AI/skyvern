@@ -5,11 +5,17 @@ CDP input channel for interactive browser control via Chrome DevTools Protocol.
 import asyncio
 import base64
 import binascii
+import collections
+import contextlib
 import dataclasses
+import hashlib
 import json
+import random
 import time
 import typing as t
+import uuid
 from pathlib import PurePath
+from urllib.parse import urlsplit
 
 import structlog
 from fastapi import WebSocket, WebSocketDisconnect
@@ -17,25 +23,31 @@ from opentelemetry import metrics
 from playwright.async_api import CDPSession
 from websockets.exceptions import ConnectionClosedError, ConnectionClosedOK
 
-from skyvern.exceptions import BlockedNavigationDestination, InvalidUrl
+from skyvern.exceptions import BlockedNavigationDestination, InvalidUrl, UnresolvableNavigationHost
 from skyvern.forge import app
 from skyvern.forge.sdk.routes.routers import base_router, legacy_base_router
 from skyvern.forge.sdk.routes.streaming.auth import auth, require_client_id
+from skyvern.forge.sdk.routes.streaming.channels.vnc import STREAM_AUTHORIZATION_RECHECK_SECONDS
+from skyvern.forge.sdk.routes.streaming.payload_limits import MAX_CLIPBOARD_PASTE_BYTES
 from skyvern.forge.sdk.routes.streaming.screencast import (
     _resolve_working_page,
     release_browser_state,
     wait_for_browser_state,
 )
 from skyvern.forge.sdk.schemas.persistent_browser_sessions import is_final_status
+from skyvern.forge.sdk.services.request_principal import RequestPrincipal, get_request_principal
 from skyvern.forge.sdk.streaming.registries import (
+    ChannelKey,
     add_cdp_input_channel,
     del_cdp_input_channel,
     stream_ref_dec,
     try_stream_ref_inc,
 )
+from skyvern.forge.sdk.streaming.user_control import mark_user_control, release_user_control
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRunStatus
+from skyvern.utils.contained_effects import contained_effect
 from skyvern.utils.url_validators import prepend_scheme_and_validate_url
-from skyvern.webeye.browser_errors import is_target_closed_message
+from skyvern.webeye.browser_errors import is_context_lost_message, is_target_closed_message
 from skyvern.webeye.browser_state import BrowserState
 from skyvern.webeye.navigation import revalidate_redirect_chain, validate_navigation_destination
 
@@ -51,6 +63,7 @@ _INPUT_KIND_LABELS = frozenset(
         "goBackEvent",
         "goForwardEvent",
         "reloadEvent",
+        "insertText",
     }
 )
 _LATENCY_BUCKETS_SECONDS = [0.001, 0.002, 0.005, 0.01, 0.02, 0.03, 0.045, 0.06, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0]
@@ -82,9 +95,128 @@ _MAX_URL_LEN = 2083
 ACTIVE_PAGE_INPUT_REFRESH_INTERVAL = 0.5
 _NAVIGATION_RESET_TIMEOUT_MS = 5_000
 _TARGET_CLOSED_ERROR_TYPES = frozenset({"TargetClosedError", "CdpTargetClosedError"})
-_PIPELINED_INPUT_KINDS = frozenset({"mouseEvent", "wheelEvent", "keyEvent"})
+_PIPELINED_INPUT_KINDS = frozenset({"mouseEvent", "wheelEvent", "keyEvent", "insertText"})
 _MAX_IN_FLIGHT_INPUT_DISPATCHES = 32
-_MAX_FILE_UPLOAD_BYTES = 10 * 1024 * 1024
+_MAX_FILE_UPLOAD_BYTES = 30 * 1024 * 1024
+_MAX_CONSOLE_EXPRESSION_CHARS = 100_000
+_MAX_CONSOLE_REQUEST_ID_CHARS = 64
+_MAX_CONSOLE_RESULT_CHARS = 64_000
+_CONSOLE_EVALUATE_TIMEOUT_MS = 30_000
+_CONSOLE_OBJECT_GROUP = "skyvern-console"
+_COPY_SELECTION_TIMEOUT_SECONDS = 5.0
+_CONSOLE_RATE_LIMIT_WINDOW_SECONDS = 10.0
+_CONSOLE_RATE_LIMIT_MAX_REQUESTS = 20
+_SELECT_POPUP_OBJECT_GROUP = "skyvern-select-popup"
+_SELECT_CALL_TIMEOUT_SECONDS = 5.0
+_SELECT_OPEN_POLLS = 8
+_SELECT_OPEN_POLL_SECONDS = 0.05
+_MAX_SELECT_POPUP_OPTIONS = 2000
+_MAX_SELECT_OPTION_LABEL_CHARS = 200
+
+# Chrome draws an open <select>'s option list in a separate popup widget that Page.startScreencast
+# never captures. The press still opens Chrome's own list; the live view mirrors it, and the pick is
+# sent to that list as trusted arrow keys plus Enter, so the page and the demonstration recorder see a
+# real selection. Same-origin frames and open shadow roots are searched; anything else stays as before.
+_FIND_SELECT_AT_POINT_JS = """(x, y, maxOptions) => {
+  let root = document;
+  let el = null;
+  for (let depth = 0; depth < 16; depth++) {
+    el = root.elementFromPoint(x, y);
+    if (!el) return null;
+    if (el.shadowRoot && el.shadowRoot !== root) {
+      root = el.shadowRoot;
+      continue;
+    }
+    if (el.tagName === "IFRAME" || el.tagName === "FRAME") {
+      let doc = null;
+      try { doc = el.contentDocument; } catch (e) {}
+      if (!doc) return null;
+      const rect = el.getBoundingClientRect();
+      const style = getComputedStyle(el);
+      x -= rect.left + el.clientLeft + parseFloat(style.paddingLeft);
+      y -= rect.top + el.clientTop + parseFloat(style.paddingTop);
+      root = doc;
+      continue;
+    }
+    break;
+  }
+  if (!el || el.tagName !== "SELECT" || el.multiple || el.size > 1 || el.matches(":disabled")) return null;
+  if (el.options.length === 0 || el.options.length > maxOptions) return null;
+  return el;
+}"""
+
+_SELECT_IS_OPEN_JS = """function () {
+  try { return this.matches(":open"); } catch (e) { return this.getRootNode().activeElement === this; }
+}"""
+
+# Chrome's list leaves out options whose computed display is none, on the option or its optgroup (hidden maps to it).
+_SELECT_OPTION_SHOWN_JS = """(option) => {
+  if (getComputedStyle(option).display === "none") return false;
+  const parent = option.parentElement;
+  return !(parent && parent.tagName === "OPTGROUP" && getComputedStyle(parent).display === "none");
+}"""
+
+_DESCRIBE_OPEN_SELECT_JS = (
+    """function (maxLabel) {
+  const isOpen = """
+    + _SELECT_IS_OPEN_JS
+    + """;
+  const isShown = """
+    + _SELECT_OPTION_SHOWN_JS
+    + """;
+  if (!isOpen.call(this)) return null;
+  const rect = this.getBoundingClientRect();
+  let x = rect.left;
+  let y = rect.top;
+  for (let win = this.ownerDocument.defaultView; win && win.frameElement; win = win.parent) {
+    const frame = win.frameElement;
+    const frameRect = frame.getBoundingClientRect();
+    const style = win.parent.getComputedStyle(frame);
+    x += frameRect.left + frame.clientLeft + parseFloat(style.paddingLeft);
+    y += frameRect.top + frame.clientTop + parseFloat(style.paddingTop);
+  }
+  const options = [];
+  Array.from(this.options).forEach((option, index) => {
+    if (!isShown(option)) return;
+    const parent = option.parentElement;
+    options.push({
+      index,
+      label: option.label.slice(0, maxLabel),
+      disabled: option.matches(":disabled"),
+      group: parent && parent.tagName === "OPTGROUP" ? parent.label.slice(0, maxLabel) : null,
+    });
+  });
+  return {
+    selectedIndex: this.selectedIndex,
+    rect: { x, y, width: rect.width, height: rect.height },
+    options,
+  };
+}"""
+)
+
+# Chrome's open list moves between enabled, visible options and starts on the selected one; from a
+# disabled or missing selection the first arrow lands on the nearest option in that direction.
+_SELECT_ARROW_STEPS_JS = (
+    """function (index) {
+  const isOpen = """
+    + _SELECT_IS_OPEN_JS
+    + """;
+  const isShown = """
+    + _SELECT_OPTION_SHOWN_JS
+    + """;
+  if (!isOpen.call(this)) return null;
+  const navigable = [];
+  Array.from(this.options).forEach((option, i) => {
+    if (isShown(option) && !option.matches(":disabled")) navigable.push(i);
+  });
+  const to = navigable.indexOf(index);
+  if (to < 0) return null;
+  const from = navigable.indexOf(this.selectedIndex);
+  if (from >= 0) return to - from;
+  const before = navigable.filter((i) => i < this.selectedIndex).length;
+  return to >= before ? to - before + 1 : to - before;
+}"""
+)
 
 
 def _input_kind_label(kind: object) -> str:
@@ -96,13 +228,21 @@ class CdpInputChannel:
     client_id: str
     organization_id: str
     websocket: WebSocket
+    run_or_session_id: str
     interactor: t.Literal["agent", "user"] = "agent"
+    console_enabled: bool = False
+    console_authorization: t.Callable[[], t.Awaitable[bool]] | None = None
+    principal: RequestPrincipal | None = None
+    console_busy: bool = False
+    console_request_timestamps: collections.deque[float] = dataclasses.field(default_factory=collections.deque)
+    channel_key: ChannelKey = dataclasses.field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
+        self.channel_key = (self.organization_id, self.run_or_session_id, self.client_id)
         add_cdp_input_channel(self)
 
     async def close(self) -> None:
-        del_cdp_input_channel(self.client_id)
+        del_cdp_input_channel(self.channel_key)
 
 
 class ActivePageCdpInputSession:
@@ -305,6 +445,143 @@ def _validate_wheel_event(msg: dict) -> dict | None:
     }
 
 
+def _validate_insert_text(msg: dict) -> dict | None:
+    text = msg.get("text")
+    if not isinstance(text, str) or not text:
+        return None
+    try:
+        size = len(text.encode("utf-8"))
+    except UnicodeEncodeError:
+        # A lone surrogate (half of a split emoji) survives json.loads but not UTF-8.
+        return None
+    return {"text": text} if size <= MAX_CLIPBOARD_PASTE_BYTES else None
+
+
+async def _find_open_select(cdp_session: CDPSession, x: int, y: int) -> tuple[dict, str] | None:
+    found = await cdp_session.send(
+        "Runtime.evaluate",
+        {
+            "expression": f"({_FIND_SELECT_AT_POINT_JS})({x}, {y}, {_MAX_SELECT_POPUP_OPTIONS})",
+            "objectGroup": _SELECT_POPUP_OBJECT_GROUP,
+        },
+    )
+    object_id = found.get("result", {}).get("objectId")
+    if not object_id:
+        return None
+    # macOS draws the list as a native menu that CDP keys cannot reach, so a mirrored pick could not be committed.
+    try:
+        user_agent = (await cdp_session.send("Browser.getVersion")).get("userAgent", "")
+    except Exception:
+        user_agent = ""
+    if "Macintosh" in user_agent:
+        await cdp_session.send("Runtime.releaseObjectGroup", {"objectGroup": _SELECT_POPUP_OBJECT_GROUP})
+        return None
+    # The press is dispatched just before this runs, so Chrome may not have opened the list yet.
+    for _ in range(_SELECT_OPEN_POLLS):
+        described = await cdp_session.send(
+            "Runtime.callFunctionOn",
+            {
+                "functionDeclaration": _DESCRIBE_OPEN_SELECT_JS,
+                "objectId": object_id,
+                "arguments": [{"value": _MAX_SELECT_OPTION_LABEL_CHARS}],
+                "returnByValue": True,
+            },
+        )
+        popup = described.get("result", {}).get("value")
+        if isinstance(popup, dict):
+            return {"kind": "selectPopup", **popup}, object_id
+        await asyncio.sleep(_SELECT_OPEN_POLL_SECONDS)
+    await cdp_session.send("Runtime.releaseObjectGroup", {"objectGroup": _SELECT_POPUP_OBJECT_GROUP})
+    return None
+
+
+async def _press_key(cdp_session: CDPSession, key: str, virtual_key_code: int) -> None:
+    for event_type in ("rawKeyDown", "keyUp"):
+        await cdp_session.send(
+            "Input.dispatchKeyEvent",
+            {"type": event_type, "key": key, "code": key, "windowsVirtualKeyCode": virtual_key_code},
+        )
+
+
+async def _call_on_select(cdp_session: CDPSession, object_id: str, declaration: str, *args: object) -> object:
+    result = await asyncio.wait_for(
+        cdp_session.send(
+            "Runtime.callFunctionOn",
+            {
+                "functionDeclaration": declaration,
+                "objectId": object_id,
+                "arguments": [{"value": arg} for arg in args],
+                "returnByValue": True,
+            },
+        ),
+        _SELECT_CALL_TIMEOUT_SECONDS,
+    )
+    return result.get("result", {}).get("value")
+
+
+async def _close_select_popup(
+    cdp_session: CDPSession, object_id: str, index: object, log_id_key: str, log_id_value: str
+) -> None:
+    """Commits ``index`` in Chrome's open list as trusted keys, or dismisses the list when it is None."""
+    try:
+        if isinstance(index, int) and not isinstance(index, bool) and 0 <= index < _MAX_SELECT_POPUP_OPTIONS:
+            steps = await _call_on_select(cdp_session, object_id, _SELECT_ARROW_STEPS_JS, index)
+            # The count comes from page JS, which the page can override, so it is bounded here.
+            if isinstance(steps, int) and not isinstance(steps, bool) and abs(steps) < _MAX_SELECT_POPUP_OPTIONS:
+                arrow = ("ArrowDown", 40) if steps > 0 else ("ArrowUp", 38)
+                for _ in range(abs(steps)):
+                    await _press_key(cdp_session, *arrow)
+                await _press_key(cdp_session, "Enter", 13)
+        elif await _call_on_select(
+            cdp_session, object_id, f"function () {{ return ({_SELECT_IS_OPEN_JS}).call(this); }}"
+        ):
+            await _press_key(cdp_session, "Escape", 27)
+        await cdp_session.send("Runtime.releaseObjectGroup", {"objectGroup": _SELECT_POPUP_OBJECT_GROUP})
+    except Exception:
+        LOG.warning("CDP input: failed to close select list", **{log_id_key: log_id_value}, exc_info=True)
+
+
+async def _dispatch_copy_selection(
+    cdp_session: CDPSession, log_id_key: str, log_id_value: str, websocket: WebSocket
+) -> None:
+    reply: dict[str, object] = {"kind": "copied-text", "failed": True}
+    try:
+        result = await asyncio.wait_for(
+            cdp_session.send(
+                "Runtime.evaluate",
+                {"expression": "window.getSelection()?.toString() ?? ''", "returnByValue": True},
+            ),
+            timeout=_COPY_SELECTION_TIMEOUT_SECONDS,
+        )
+        text = result.get("result", {}).get("value")
+        if isinstance(text, str):
+            reply = {"kind": "copied-text", "text": text}
+        else:
+            LOG.warning(
+                "CDP input: selection read returned no text",
+                **{log_id_key: log_id_value},
+                has_exception=bool(result.get("exceptionDetails")),
+            )
+    except Exception:
+        LOG.warning("CDP input: failed to read selected text", **{log_id_key: log_id_value}, exc_info=True)
+    with contextlib.suppress(Exception):
+        await websocket.send_json(reply)
+
+
+_CLIPBOARD_FAILURE_REPLIES = {
+    "insertText": {"kind": "paste-failed"},
+    "copySelection": {"kind": "copied-text", "failed": True},
+}
+
+
+async def _reply_clipboard_dropped(websocket: WebSocket, kind: object) -> None:
+    # The client already showed the paste as sent, or is waiting on the copy.
+    reply = _CLIPBOARD_FAILURE_REPLIES.get(kind) if isinstance(kind, str) else None
+    if reply is not None:
+        with contextlib.suppress(Exception):
+            await websocket.send_json(reply)
+
+
 async def _close_ws_safely(websocket: WebSocket, code: int, reason: str = "") -> None:
     try:
         await websocket.close(code=code, reason=reason)
@@ -312,10 +589,75 @@ async def _close_ws_safely(websocket: WebSocket, code: int, reason: str = "") ->
         pass
 
 
+async def _stream_reauthorization_applies(principal: RequestPrincipal | None, organization_id: str) -> bool:
+    return await app.AGENT_FUNCTION.browser_session_stream_enforcement_monitor_required(
+        principal, organization_id
+    ) or await app.AGENT_FUNCTION.browser_session_stream_reauthorization_required(principal, organization_id)
+
+
+async def _reauthorize_stream_periodically(
+    websocket: WebSocket,
+    reauthorize: t.Callable[[], t.Awaitable[bool]],
+    log_context: dict[str, str],
+    should_reauthorize: t.Callable[[], t.Awaitable[bool]] | None = None,
+    interval: float | None = None,
+) -> None:
+    grace = 3 * STREAM_AUTHORIZATION_RECHECK_SECONDS
+    failure_started_at: float | None = None
+    period = delay = STREAM_AUTHORIZATION_RECHECK_SECONDS
+    if interval is not None:
+        # The first check is staggered, so streams opened together are not all checked together.
+        period, delay = interval, random.uniform(0, interval)
+    while True:
+        # Python 3.11 wait_for can swallow cancellation in a nested authorization lookup.
+        if (task := asyncio.current_task()) is not None and task.cancelling():
+            raise asyncio.CancelledError
+        await asyncio.sleep(delay)
+        delay = period
+        if should_reauthorize is not None:
+            try:
+                required = await should_reauthorize()
+            except PermissionError:
+                await _close_ws_safely(websocket, 4403, "browser-session-access-denied")
+                return
+            except Exception:
+                LOG.warning("CDP input: enforcement-state check failed; retrying", **log_context, exc_info=True)
+                continue
+            if not required:
+                continue
+            should_reauthorize = None
+        attempt_started_at = time.monotonic()
+        timeout = grace if failure_started_at is None else max(0.001, grace - (attempt_started_at - failure_started_at))
+        try:
+            # Avoid another wait_for that could swallow cancellation on Python 3.11.
+            async with asyncio.timeout(timeout):
+                authorized = await reauthorize()
+        except asyncio.CancelledError:
+            raise
+        except PermissionError:
+            await _close_ws_safely(websocket, 4403, "browser-session-access-denied")
+            return
+        except Exception:
+            LOG.warning("CDP input: browser-session reauthorization failed", **log_context, exc_info=True)
+            if failure_started_at is None:
+                failure_started_at = attempt_started_at
+            if time.monotonic() - failure_started_at >= grace:
+                await _close_ws_safely(websocket, 4403, "browser-session-access-denied")
+                return
+            # Failed lookups are never retried more slowly than this, or a longer interval would outrun the grace.
+            delay = min(period, STREAM_AUTHORIZATION_RECHECK_SECONDS)
+            continue
+        if not authorized:
+            await _close_ws_safely(websocket, 4403, "browser-session-access-denied")
+            return
+        failure_started_at = None
+
+
 _EVENT_DISPATCH_MAP: dict[str, tuple[t.Callable[[dict], dict | None], str]] = {
     "mouseEvent": (_validate_mouse_event, "Input.dispatchMouseEvent"),
     "keyEvent": (_validate_key_event, "Input.dispatchKeyEvent"),
     "wheelEvent": (_validate_wheel_event, "Input.dispatchMouseEvent"),
+    "insertText": (_validate_insert_text, "Input.insertText"),
 }
 
 
@@ -383,6 +725,13 @@ async def _dispatch_navigate_event(
         # Fail closed before any request reaches the remote browser -- the same choke point
         # every real page.goto in the codebase funnels through (see navigate_with_retry).
         await asyncio.to_thread(validate_navigation_destination, url)
+    except UnresolvableNavigationHost as error:
+        # The guard refuses a host it cannot resolve, but the target having no address record is
+        # the target's state, not a policy refusal: report it as a failed navigation, and keep the
+        # input channel open so the next URL the user types still reaches the browser.
+        LOG.info("CDP input: navigate target has no address record", **{log_id_key: log_id_value}, host=error.host)
+        await websocket.send_json({"kind": "navigate-error", "reason": "failed"})
+        return
     except BlockedNavigationDestination as error:
         LOG.info("CDP input: navigate blocked", **{log_id_key: log_id_value}, reason=error.reason)
         await websocket.send_json({"kind": "navigate-error", "reason": "blocked"})
@@ -408,8 +757,14 @@ async def _dispatch_navigate_event(
         # page.goto follows redirects at the network layer, so a validated public entry point
         # can still land on an internal host -- re-check the followed chain (SKY-13112 pattern).
         await revalidate_redirect_chain(response, validate_navigation_destination)
-    except BlockedNavigationDestination as error:
-        LOG.info("CDP input: navigate blocked via redirect", **{log_id_key: log_id_value}, reason=error.reason)
+    # The browser already fetched every hop here, so a hop our resolver cannot answer for is a
+    # split-horizon view of a live host rather than a dead one: refused on the same terms.
+    except (BlockedNavigationDestination, UnresolvableNavigationHost) as error:
+        LOG.info(
+            "CDP input: navigate blocked via redirect",
+            **{log_id_key: log_id_value},
+            reason=error.error_message,
+        )
         await _reset_page_after_navigation_failure(page, log_id_key, log_id_value)
         await websocket.send_json({"kind": "navigate-error", "reason": "blocked"})
 
@@ -447,14 +802,17 @@ async def _dispatch_history_event(
         # guard resets the page, not the history -- so replaying an entry unvalidated would
         # reopen exactly the SSRF that _dispatch_navigate_event closes.
         await asyncio.to_thread(validate_navigation_destination, url)
-    except BlockedNavigationDestination as error:
+    # An entry whose host no longer has an address record is a dead target, not a policy refusal,
+    # and neither one may close the channel: the user still has the rest of their history.
+    except (BlockedNavigationDestination, UnresolvableNavigationHost) as error:
+        dead_target = isinstance(error, UnresolvableNavigationHost)
         LOG.info(
-            "CDP input: history navigation blocked",
+            "CDP input: history navigation refused",
             **{log_id_key: log_id_value},
             kind=kind,
-            reason=error.reason,
+            reason=error.error_message,
         )
-        await websocket.send_json({"kind": "navigate-error", "reason": "blocked"})
+        await websocket.send_json({"kind": "navigate-error", "reason": "failed" if dead_target else "blocked"})
         return
 
     if kind == "reloadEvent":
@@ -499,6 +857,169 @@ async def _dispatch_file_upload_event(page: object, msg: dict, websocket: WebSoc
     await websocket.send_json({"kind": "file-upload-complete"})
 
 
+def _truncate_console_text(text: str) -> str:
+    if len(text) <= _MAX_CONSOLE_RESULT_CHARS:
+        return text
+    return f"{text[:_MAX_CONSOLE_RESULT_CHARS]}… (truncated from {len(text):,} characters)"
+
+
+def _format_preview_value(prop: dict) -> str:
+    if prop.get("type") == "string":
+        return json.dumps(prop.get("value", ""), ensure_ascii=False)
+    value = prop.get("value")
+    if isinstance(value, str) and value:
+        return value
+    return str(prop.get("subtype") or prop.get("type") or "?")
+
+
+def _format_object_preview(preview: dict, description: str) -> str:
+    properties = [prop for prop in preview.get("properties") or [] if isinstance(prop, dict)]
+    is_array = preview.get("subtype") in {"array", "typedarray"}
+    if is_array:
+        body = ", ".join(_format_preview_value(prop) for prop in properties)
+    else:
+        body = ", ".join(f"{prop.get('name', '')}: {_format_preview_value(prop)}" for prop in properties)
+    if preview.get("overflow"):
+        body = f"{body}, …" if body else "…"
+    opening, closing = ("[", "]") if is_array else ("{", "}")
+    prefix = "" if description == "Object" else f"{description} "
+    return f"{prefix}{opening}{body}{closing}"
+
+
+def _format_console_value(remote_object: dict) -> str:
+    kind = remote_object.get("type")
+    subtype = remote_object.get("subtype")
+    description = remote_object.get("description")
+    if "unserializableValue" in remote_object:
+        return str(remote_object["unserializableValue"])
+    if kind == "undefined":
+        return "undefined"
+    if kind == "string":
+        return json.dumps(remote_object.get("value", ""), ensure_ascii=False)
+    if kind in {"number", "boolean"}:
+        return json.dumps(remote_object.get("value"))
+    if kind == "object" and subtype == "null":
+        return "null"
+    preview = remote_object.get("preview")
+    if kind == "object" and subtype not in {"node", "error"} and isinstance(preview, dict):
+        return _format_object_preview(preview, str(description or "Object"))
+    return str(description or kind or "unknown")
+
+
+def _url_origin(url: str) -> str | None:
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return None
+    if not parts.scheme or not parts.hostname:
+        return parts.scheme or None
+    return f"{parts.scheme}://{parts.hostname}" + (f":{port}" if port else "")
+
+
+async def _evaluate_console_expression(cdp_session: CDPSession, expression: str) -> tuple[str, str]:
+    # Raw Runtime.evaluate runs in the page's main world, so page globals such as jQuery stay in scope;
+    # the driver's page.evaluate defaults to an isolated world where they are undefined.
+    started = time.monotonic()
+    try:
+        response = await asyncio.wait_for(
+            cdp_session.send(
+                "Runtime.evaluate",
+                {
+                    "expression": expression,
+                    "objectGroup": _CONSOLE_OBJECT_GROUP,
+                    "includeCommandLineAPI": True,
+                    "returnByValue": False,
+                    "generatePreview": True,
+                    "userGesture": True,
+                    "awaitPromise": True,
+                    "replMode": True,
+                    "timeout": _CONSOLE_EVALUATE_TIMEOUT_MS,
+                },
+            ),
+            timeout=_CONSOLE_EVALUATE_TIMEOUT_MS / 1000 + 5,
+        )
+    except TimeoutError:
+        return "timeout", f"No result after {_CONSOLE_EVALUATE_TIMEOUT_MS // 1000} seconds."
+    except Exception as error:
+        if _is_navigation_target_loss(error) or is_context_lost_message(str(error)):
+            return "navigated", "The page navigated before the code finished."
+        # Chrome reports a script it stopped at `timeout` as a bare protocol "Internal error".
+        if time.monotonic() - started >= _CONSOLE_EVALUATE_TIMEOUT_MS / 1000:
+            return "timeout", f"Stopped after {_CONSOLE_EVALUATE_TIMEOUT_MS // 1000} seconds."
+        raise
+    finally:
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(
+                cdp_session.send("Runtime.releaseObjectGroup", {"objectGroup": _CONSOLE_OBJECT_GROUP}),
+                timeout=2,
+            )
+
+    if not isinstance(response, dict):
+        return "error", "The browser returned no result."
+    details = response.get("exceptionDetails")
+    if isinstance(details, dict):
+        exception = details.get("exception")
+        if isinstance(exception, dict) and exception.get("description"):
+            message = str(exception["description"])
+        elif isinstance(exception, dict):
+            message = _format_console_value(exception)
+        else:
+            message = str(details.get("text") or "Uncaught error")
+        return "error", _truncate_console_text(message)
+    result = response.get("result")
+    if not isinstance(result, dict):
+        return "error", "The browser returned no result."
+    return "ok", _truncate_console_text(_format_console_value(result))
+
+
+async def _run_console_request(
+    channel: CdpInputChannel,
+    cdp_session: CDPSession,
+    page_url: str,
+    request_id: str,
+    expression: str,
+    log_id_key: str,
+    log_id_value: str,
+) -> None:
+    started = time.monotonic()
+    status = "cancelled"
+    text = ""
+    cancelled = False
+    try:
+        status, text = await _evaluate_console_expression(cdp_session, expression)
+    except asyncio.CancelledError:
+        cancelled = True
+        raise
+    except Exception as error:
+        LOG.warning("Browser console evaluation failed", **{log_id_key: log_id_value}, error_type=type(error).__name__)
+        status, text = "error", "Couldn't run the code in the page."
+    finally:
+        channel.console_busy = False
+        principal = channel.principal
+        # The expression and its result are page and user data: log their size and digest, never their text.
+        with contained_effect("browser console evaluation audit log", **{log_id_key: log_id_value}):
+            LOG.info(
+                "Browser console evaluation",
+                **{log_id_key: log_id_value},
+                organization_id=channel.organization_id,
+                user_id=principal.user_id if principal else None,
+                impersonator_user_id=principal.impersonator_user_id if principal else None,
+                api_key_token_id=principal.api_key_token_id if principal else None,
+                auth_kind=str(principal.auth_kind) if principal else None,
+                page_origin=_url_origin(page_url),
+                expression_chars=len(expression),
+                expression_sha256=hashlib.sha256(expression.encode()).hexdigest(),
+                status=status,
+                duration_ms=round((time.monotonic() - started) * 1000),
+            )
+        if not cancelled:
+            with contextlib.suppress(Exception):
+                await channel.websocket.send_json(
+                    {"kind": "evaluateResult", "id": request_id, "status": status, "text": text, "url": page_url}
+                )
+
+
 async def _dispatch_event(
     cdp_session: CDPSession,
     page: object,
@@ -533,12 +1054,39 @@ async def _run_input_loop(
     input_session: ActivePageCdpInputSession,
     log_id_key: str,
     log_id_value: str,
+    controlled_browser_session_id: str | None = None,
 ) -> None:
     dropped_log_count = 0
     no_active_page_log_count = 0
     dispatch_semaphore = asyncio.Semaphore(_MAX_IN_FLIGHT_INPUT_DISPATCHES)
     dispatch_tasks: set[asyncio.Task[None]] = set()
+    copy_task: asyncio.Task[None] | None = None
     dispatch_failure_close_started = False
+    control_holder = uuid.uuid4().hex
+    open_select: tuple[CDPSession, str] | None = None
+    select_watch: asyncio.Task[None] | None = None
+
+    async def close_open_select(index: object = None) -> None:
+        nonlocal open_select
+        if open_select is None:
+            return
+        select_session, object_id = open_select
+        open_select = None
+        await _close_select_popup(select_session, object_id, index, log_id_key, log_id_value)
+
+    async def watch_for_select_popup(cdp_session: CDPSession, x: int, y: int) -> None:
+        nonlocal open_select
+        try:
+            opened = await _find_open_select(cdp_session, x, y)
+        except Exception:
+            LOG.debug("CDP input: select lookup failed", **{log_id_key: log_id_value}, exc_info=True)
+            return
+        if opened is None:
+            return
+        popup, object_id = opened
+        open_select = (cdp_session, object_id)
+        with contextlib.suppress(Exception):
+            await websocket.send_json(popup)
 
     async def dispatch_pipelined_event(
         cdp_session: CDPSession,
@@ -564,6 +1112,12 @@ async def _run_input_loop(
                     kind=kind,
                     error_type=type(error).__name__,
                 )
+                await _reply_clipboard_dropped(websocket, kind)
+                return
+            if kind == "insertText":
+                # One bad paste must not end the user's control session.
+                LOG.warning("CDP input: failed to paste text", **{log_id_key: log_id_value}, exc_info=True)
+                await _reply_clipboard_dropped(websocket, kind)
                 return
             LOG.warning(
                 "CDP input: failed to dispatch event; closing input channel",
@@ -576,6 +1130,65 @@ async def _run_input_loop(
                 await _close_ws_safely(websocket, code=4411, reason="dispatch_failed")
         finally:
             dispatch_semaphore.release()
+
+    async def start_console_request(msg: dict) -> None:
+        request_id = msg.get("id")
+        if not isinstance(request_id, str) or not request_id or len(request_id) > _MAX_CONSOLE_REQUEST_ID_CHARS:
+            return
+
+        async def reject(status: str, text: str) -> None:
+            await websocket.send_json({"kind": "evaluateResult", "id": request_id, "status": status, "text": text})
+
+        expression = msg.get("expression")
+        if not channel.console_enabled:
+            await reject("unavailable", "The console isn't available for this session.")
+            return
+        if channel.interactor != "user":
+            await reject("rejected", "Take control of the browser to run code.")
+            return
+        if not isinstance(expression, str) or not expression.strip() or len(expression) > _MAX_CONSOLE_EXPRESSION_CHARS:
+            await reject("rejected", f"Enter code of up to {_MAX_CONSOLE_EXPRESSION_CHARS:,} characters.")
+            return
+        if channel.console_busy:
+            await reject("rejected", "Wait for the previous code to finish.")
+            return
+        now = time.monotonic()
+        cutoff = now - _CONSOLE_RATE_LIMIT_WINDOW_SECONDS
+        while channel.console_request_timestamps and channel.console_request_timestamps[0] < cutoff:
+            channel.console_request_timestamps.popleft()
+        if len(channel.console_request_timestamps) >= _CONSOLE_RATE_LIMIT_MAX_REQUESTS:
+            await reject("rejected", "Too many requests. Wait a moment and try again.")
+            return
+        channel.console_request_timestamps.append(now)
+        # Availability was decided at connect, but a role change or flag flip must take effect on an
+        # open socket, so every evaluation asks again.
+        try:
+            still_allowed = channel.console_authorization is not None and await channel.console_authorization()
+        except Exception:
+            LOG.warning("Browser console: authorization re-check failed", **{log_id_key: log_id_value}, exc_info=True)
+            await reject("error", "Couldn't confirm access to the console. Try again.")
+            return
+        if not still_allowed:
+            channel.console_enabled = False
+            await reject("unavailable", "The console isn't available for this session.")
+            await websocket.send_json({"kind": "console", "available": False})
+            return
+        try:
+            cdp_session = await input_session.get_session(force_refresh=True)
+        except Exception:
+            LOG.warning("Browser console: failed to resolve active page", **{log_id_key: log_id_value}, exc_info=True)
+            cdp_session = None
+        if cdp_session is None:
+            await reject("error", "There's no page to run the code in.")
+            return
+
+        channel.console_busy = True
+        page_url = getattr(input_session.page, "url", "") or ""
+        task = asyncio.create_task(
+            _run_console_request(channel, cdp_session, page_url, request_id, expression, log_id_key, log_id_value)
+        )
+        dispatch_tasks.add(task)
+        task.add_done_callback(dispatch_tasks.discard)
 
     try:
         while True:
@@ -596,10 +1209,20 @@ async def _run_input_loop(
             if kind == "take-control":
                 channel.interactor = "user"
                 LOG.info("CDP input: take-control received", **{log_id_key: log_id_value}, client_id=channel.client_id)
+                if controlled_browser_session_id is not None:
+                    await mark_user_control(channel.organization_id, controlled_browser_session_id, control_holder)
                 continue
             if kind == "cede-control":
                 channel.interactor = "agent"
                 LOG.info("CDP input: cede-control received", **{log_id_key: log_id_value}, client_id=channel.client_id)
+                if select_watch is not None:
+                    select_watch.cancel()
+                await close_open_select()
+                if controlled_browser_session_id is not None:
+                    await release_user_control(channel.organization_id, controlled_browser_session_id, control_holder)
+                continue
+            if kind == "evaluate":
+                await start_console_request(msg)
                 continue
 
             if channel.interactor != "user":
@@ -611,6 +1234,11 @@ async def _run_input_loop(
                         kind=kind,
                     )
                     dropped_log_count += 1
+                await _reply_clipboard_dropped(websocket, kind)
+                continue
+
+            if kind in ("selectOption", "selectDismiss"):
+                await close_open_select(msg.get("index") if kind == "selectOption" else None)
                 continue
 
             try:
@@ -629,11 +1257,24 @@ async def _run_input_loop(
                 if no_active_page_log_count < 5:
                     LOG.info("CDP input: no active page; event skipped", **{log_id_key: log_id_value}, kind=kind)
                     no_active_page_log_count += 1
+                await _reply_clipboard_dropped(websocket, kind)
+                continue
+
+            # Off the receive loop: a page with a busy main thread must not stall the input that follows.
+            if kind == "copySelection":
+                # One read at a time; the pending one still answers.
+                if copy_task is None or copy_task.done():
+                    copy_task = asyncio.create_task(
+                        _dispatch_copy_selection(cdp_session, log_id_key, log_id_value, websocket)
+                    )
+                    dispatch_tasks.add(copy_task)
+                    copy_task.add_done_callback(dispatch_tasks.discard)
                 continue
 
             if kind in _PIPELINED_INPUT_KINDS:
                 dispatch = _validate_cdp_dispatch(kind, msg, log_id_key, log_id_value)
                 if dispatch is None:
+                    await _reply_clipboard_dropped(websocket, kind)
                     continue
                 cdp_method, validated = dispatch
                 await dispatch_semaphore.acquire()
@@ -645,6 +1286,16 @@ async def _run_input_loop(
                 )
                 dispatch_tasks.add(task)
                 task.add_done_callback(dispatch_tasks.discard)
+                if kind == "mouseEvent" and validated["type"] == "mousePressed" and validated["button"] == "left":
+                    # A press while a list is open goes to Chrome's list and closes it.
+                    open_select = None
+                    if select_watch is not None:
+                        select_watch.cancel()
+                    select_watch = asyncio.create_task(
+                        watch_for_select_popup(cdp_session, validated["x"], validated["y"])
+                    )
+                    dispatch_tasks.add(select_watch)
+                    select_watch.add_done_callback(dispatch_tasks.discard)
                 # CDPSession.send writes to one transport before awaiting a response, preserving receive order here.
                 await asyncio.sleep(0)
                 if dispatch_failure_close_started:
@@ -674,6 +1325,33 @@ async def _run_input_loop(
             task.cancel()
         if pending_tasks:
             await asyncio.gather(*pending_tasks, return_exceptions=True)
+        # A list left open when the viewer goes away would stay open for the agent and other viewers.
+        if open_select is not None:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(close_open_select(), _SELECT_CALL_TIMEOUT_SECONDS)
+        if controlled_browser_session_id is not None and channel.interactor == "user":
+            await release_user_control(channel.organization_id, controlled_browser_session_id, control_holder)
+
+
+async def _configure_console_channel(
+    channel: CdpInputChannel,
+    websocket: WebSocket,
+    principal: RequestPrincipal | None,
+    organization_id: str,
+    resolve_browser_session_id: t.Callable[[], str | None],
+    **log_context: str,
+) -> None:
+    async def console_authorized() -> bool:
+        return await app.AGENT_FUNCTION.browser_session_console_enabled(
+            principal, organization_id, resolve_browser_session_id()
+        )
+
+    channel.console_authorization = console_authorized
+    try:
+        channel.console_enabled = await console_authorized()
+    except Exception:
+        LOG.warning("Browser console availability check failed", **log_context, exc_info=True)
+    await websocket.send_json({"kind": "console", "available": channel.console_enabled})
 
 
 @legacy_base_router.websocket("/stream/cdp_input/workflow_run/{workflow_run_id}")
@@ -681,10 +1359,13 @@ async def cdp_input_stream(
     websocket: WebSocket,
     workflow_run_id: str,
     client_id: str | None = None,
-    apikey: str | None = None,
-    token: str | None = None,
 ) -> None:
-    organization_id = await auth(apikey=apikey, token=token, websocket=websocket, workflow_run_id=workflow_run_id)
+    organization_id = await auth(
+        websocket=websocket,
+        folder_action="workflow_run.execute",
+        folder_resource={"workflow_run_id": workflow_run_id},
+        workflow_run_id=workflow_run_id,
+    )
     if organization_id is None:
         return
 
@@ -693,15 +1374,19 @@ async def cdp_input_stream(
         return
     assert client_id is not None
 
+    principal = get_request_principal()
     channel = CdpInputChannel(
         client_id=client_id,
         organization_id=organization_id,
         websocket=websocket,
+        run_or_session_id=workflow_run_id,
+        principal=principal,
     )
 
     cdp_session: CDPSession | None = None
     input_session: ActivePageCdpInputSession | None = None
     browser_state: BrowserState | None = None
+    reauthorization_task: asyncio.Task[None] | None = None
     stream_registered = False
     try:
         deadline = time.monotonic() + 120
@@ -740,6 +1425,80 @@ async def cdp_input_stream(
             await websocket.close(code=4408, reason="browser_state_timeout")
             return
 
+        last_browser_session_id: str | None = None
+
+        async def resolve_browser_session_id() -> str | None:
+            persistent_session = await app.PERSISTENT_SESSIONS_MANAGER.get_session_by_runnable_id(
+                runnable_id=workflow_run_id,
+                organization_id=organization_id,
+            )
+            return persistent_session.persistent_browser_session_id if persistent_session is not None else None
+
+        try:
+            last_browser_session_id = await resolve_browser_session_id()
+            if last_browser_session_id is not None and not await app.AGENT_FUNCTION.authorize_browser_session_stream(
+                principal, organization_id, last_browser_session_id
+            ):
+                await _close_ws_safely(websocket, 4403, "browser-session-access-denied")
+                return
+            reauthorization_required = await app.AGENT_FUNCTION.browser_session_stream_reauthorization_required(
+                principal, organization_id
+            )
+            monitor_required = False
+            monitor_hook = getattr(app.AGENT_FUNCTION, "browser_session_stream_enforcement_monitor_required", None)
+            if not reauthorization_required and monitor_hook is not None:
+                monitor_required = await monitor_hook(principal, organization_id)
+            if reauthorization_required or monitor_required:
+
+                async def reauthorize_current_session() -> bool:
+                    nonlocal last_browser_session_id
+                    browser_session_id = await resolve_browser_session_id()
+                    if browser_session_id is None:
+                        if last_browser_session_id is not None:
+                            return False
+                        if isinstance(principal, RequestPrincipal) and principal.api_key_access_mode == "scoped":
+                            return await app.AGENT_FUNCTION.reauthorize_workflow_run_stream(
+                                principal,
+                                organization_id,
+                                workflow_run_id,
+                                "browser_session.connect",
+                                folder_action="workflow_run.execute",
+                            )
+                        return await app.AGENT_FUNCTION.reauthorize_workflow_run_stream(
+                            principal, organization_id, workflow_run_id, "workflow_run.execute"
+                        )
+                    authorized = await app.AGENT_FUNCTION.reauthorize_browser_session_stream(
+                        principal, organization_id, browser_session_id
+                    )
+                    if authorized:
+                        last_browser_session_id = browser_session_id
+                    return authorized
+
+                async def should_reauthorize() -> bool:
+                    return await app.AGENT_FUNCTION.browser_session_stream_reauthorization_required(
+                        principal, organization_id
+                    )
+
+                reauthorization_task = asyncio.create_task(
+                    _reauthorize_stream_periodically(
+                        websocket,
+                        reauthorize_current_session,
+                        {"workflow_run_id": workflow_run_id, "browser_session_id": last_browser_session_id or "none"},
+                        should_reauthorize=should_reauthorize if monitor_required else None,
+                    )
+                )
+        except PermissionError:
+            await _close_ws_safely(websocket, 4403, "browser-session-access-denied")
+            return
+        except Exception:
+            LOG.warning(
+                "CDP input: browser-session authorization failed",
+                workflow_run_id=workflow_run_id,
+                exc_info=True,
+            )
+            await _close_ws_safely(websocket, 1011, "authorization-temporarily-unavailable")
+            return
+
         input_session = ActivePageCdpInputSession(browser_state, workflow_run_id, "workflow_run")
         cdp_session = await input_session.get_session(force_refresh=True)
         if cdp_session is None:
@@ -747,9 +1506,25 @@ async def cdp_input_stream(
             await websocket.close(code=4410, reason="no_working_page")
             return
         LOG.info("CDP input channel ready", workflow_run_id=workflow_run_id, client_id=client_id)
-        await websocket.send_json({"kind": "ready"})
+        await websocket.send_json({"kind": "ready", "clipboard": True})
 
-        await _run_input_loop(websocket, channel, input_session, "workflow_run_id", workflow_run_id)
+        await _configure_console_channel(
+            channel,
+            websocket,
+            principal,
+            organization_id,
+            lambda: last_browser_session_id,
+            workflow_run_id=workflow_run_id,
+        )
+
+        await _run_input_loop(
+            websocket,
+            channel,
+            input_session,
+            "workflow_run_id",
+            workflow_run_id,
+            controlled_browser_session_id=last_browser_session_id,
+        )
 
     except ConnectionClosedOK:
         LOG.info("CDP input: WS closed cleanly", workflow_run_id=workflow_run_id)
@@ -761,13 +1536,18 @@ async def cdp_input_stream(
         LOG.warning("CDP input: unexpected error", workflow_run_id=workflow_run_id, exc_info=True)
     finally:
         try:
-            await _close_input_session_and_release_browser_state(
-                input_session, browser_state, "workflow_run", workflow_run_id
-            )
+            if reauthorization_task is not None:
+                reauthorization_task.cancel()
+                await asyncio.gather(reauthorization_task, return_exceptions=True)
         finally:
-            if stream_registered:
-                await stream_ref_dec(workflow_run_id)
-        await channel.close()
+            try:
+                await _close_input_session_and_release_browser_state(
+                    input_session, browser_state, "workflow_run", workflow_run_id
+                )
+            finally:
+                if stream_registered:
+                    await stream_ref_dec(workflow_run_id)
+            await channel.close()
         LOG.info("CDP input channel closed", workflow_run_id=workflow_run_id, client_id=client_id)
 
 
@@ -776,10 +1556,13 @@ async def cdp_input_browser_session_stream(
     websocket: WebSocket,
     browser_session_id: str,
     client_id: str | None = None,
-    apikey: str | None = None,
-    token: str | None = None,
 ) -> None:
-    organization_id = await auth(apikey=apikey, token=token, websocket=websocket, browser_session_id=browser_session_id)
+    organization_id = await auth(
+        websocket=websocket,
+        folder_action="workflow_run.execute",
+        folder_resource={"browser_session_id": browser_session_id},
+        browser_session_id=browser_session_id,
+    )
     if organization_id is None:
         return
 
@@ -788,15 +1571,63 @@ async def cdp_input_browser_session_stream(
         return
     assert client_id is not None
 
+    principal = get_request_principal()
+    try:
+        if not await app.AGENT_FUNCTION.authorize_browser_session_stream(
+            principal, organization_id, browser_session_id
+        ):
+            await _close_ws_safely(websocket, 4403, "browser-session-access-denied")
+            return
+        reauthorization_required = await app.AGENT_FUNCTION.browser_session_stream_reauthorization_required(
+            principal, organization_id
+        )
+        monitor_hook = getattr(app.AGENT_FUNCTION, "browser_session_stream_enforcement_monitor_required", None)
+        monitor_required = (
+            not reauthorization_required and monitor_hook is not None and await monitor_hook(principal, organization_id)
+        )
+    except PermissionError:
+        await _close_ws_safely(websocket, 4403, "browser-session-access-denied")
+        return
+    except Exception:
+        LOG.warning(
+            "CDP input: browser-session authorization failed", browser_session_id=browser_session_id, exc_info=True
+        )
+        await _close_ws_safely(websocket, 1011, "authorization-temporarily-unavailable")
+        return
+
     channel = CdpInputChannel(
         client_id=client_id,
         organization_id=organization_id,
         websocket=websocket,
+        run_or_session_id=browser_session_id,
+        principal=principal,
     )
 
     input_session: ActivePageCdpInputSession | None = None
     browser_state: BrowserState | None = None
+    reauthorization_task: asyncio.Task[None] | None = None
     try:
+        if reauthorization_required or monitor_required:
+
+            async def reauthorize_current_session() -> bool:
+                return await app.AGENT_FUNCTION.reauthorize_browser_session_stream(
+                    principal, organization_id, browser_session_id
+                )
+
+            async def should_reauthorize() -> bool:
+                return await app.AGENT_FUNCTION.browser_session_stream_reauthorization_required(
+                    principal, organization_id
+                )
+
+            reauthorization_task = asyncio.create_task(
+                _reauthorize_stream_periodically(
+                    websocket,
+                    reauthorize_current_session,
+                    {"browser_session_id": browser_session_id},
+                    should_reauthorize=should_reauthorize if monitor_required else None,
+                )
+            )
+
         session = await app.PERSISTENT_SESSIONS_MANAGER.get_session(
             session_id=browser_session_id,
             organization_id=organization_id,
@@ -829,9 +1660,25 @@ async def cdp_input_browser_session_stream(
             return
 
         LOG.info("CDP input channel ready", browser_session_id=browser_session_id, client_id=client_id)
-        await websocket.send_json({"kind": "ready"})
+        await websocket.send_json({"kind": "ready", "clipboard": True})
 
-        await _run_input_loop(websocket, channel, input_session, "browser_session_id", browser_session_id)
+        await _configure_console_channel(
+            channel,
+            websocket,
+            principal,
+            organization_id,
+            lambda: browser_session_id,
+            browser_session_id=browser_session_id,
+        )
+
+        await _run_input_loop(
+            websocket,
+            channel,
+            input_session,
+            "browser_session_id",
+            browser_session_id,
+            controlled_browser_session_id=browser_session_id,
+        )
 
     except ConnectionClosedOK:
         LOG.info("CDP input: WS closed cleanly", browser_session_id=browser_session_id)
@@ -842,8 +1689,13 @@ async def cdp_input_browser_session_stream(
     except Exception:
         LOG.warning("CDP input: unexpected error", browser_session_id=browser_session_id, exc_info=True)
     finally:
-        await _close_input_session_and_release_browser_state(
-            input_session, browser_state, "browser_session", browser_session_id
-        )
-        await channel.close()
+        try:
+            if reauthorization_task is not None:
+                reauthorization_task.cancel()
+                await asyncio.gather(reauthorization_task, return_exceptions=True)
+        finally:
+            await _close_input_session_and_release_browser_state(
+                input_session, browser_state, "browser_session", browser_session_id
+            )
+            await channel.close()
         LOG.info("CDP input channel closed", browser_session_id=browser_session_id, client_id=client_id)

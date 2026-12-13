@@ -3,11 +3,7 @@
 import { StudioPaneDefaultsProvider } from "../StudioPaneDefaults";
 import { useStudioPanes } from "../useStudioPanes";
 
-import {
-  QueryClient,
-  QueryClientProvider,
-  useQuery,
-} from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   act,
   cleanup,
@@ -24,14 +20,22 @@ import {
   useLocation,
   useSearchParams,
 } from "react-router-dom";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  onTestFinished,
+  test,
+  vi,
+} from "vitest";
 import { type ReactNode } from "react";
 
 import {
   ActionTypes,
-  ArtifactType,
   Status,
   type ActionsApiResponse,
+  type WorkflowRunStatusApiResponseWithWorkflow,
 } from "@/api/types";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { WorkflowPermanentIdContext } from "@/routes/workflows/WorkflowPermanentIdContext";
@@ -40,21 +44,23 @@ import { useRunPaneViewStore } from "@/store/useRunPaneViewStore";
 import { useRunViewStore } from "@/store/RunViewStore";
 import { useStudioBrowserStore } from "@/store/useStudioBrowserStore";
 import { useWorkflowBlockSearchStore } from "@/store/WorkflowBlockSearchStore";
+import { useWorkflowPresentationStore } from "@/store/WorkflowPresentationStore";
+import { useLocateBlockStore } from "../../editor/runValidation/useLocateBlockStore";
 import type {
   WorkflowRunBlock,
   WorkflowRunTimelineItem,
 } from "../../types/workflowRunTypes";
-import { WorkflowCopilotChat } from "../../copilot/WorkflowCopilotChat";
+import { EmberChat } from "../../ember/EmberChat";
 import { StudioPaneCompactContext } from "../StudioShellContext";
-import { RunPaneActions, RunPaneViewToggles } from "./RunPaneHeader";
+import { RunPaneViewToggles } from "./RunPaneHeader";
+import { type RunErrorCode } from "../runProjections";
+import { RunFailureLine } from "./RunFailurePresentation";
 import capturedRun from "../__fixtures__/completed-code-block-run.json";
 import { RunView } from "./RunView";
 
 const mocks = vi.hoisted(() => ({
   workflowRun: undefined as unknown,
   timeline: undefined as unknown,
-  fallbackEpisodes: undefined as unknown,
-  blockScripts: undefined as unknown,
   onboarding: null as null | {
     recoveryGuidanceAssignment: {
       organization_id: string;
@@ -64,13 +70,10 @@ const mocks = vi.hoisted(() => ({
     } | null;
   },
   recoverySurfaceEnabled: false,
-  codeGenerating: false,
   isPlaceholderData: false,
   statusUnavailable: false,
   refetchRunStatus: vi.fn(),
   refreshOnboarding: vi.fn(),
-  fallbackEpisodesQuery: vi.fn(),
-  blockScriptsQuery: vi.fn(),
   posthogCapture: vi.fn(),
 }));
 const { getSpy } = vi.hoisted(() => ({ getSpy: vi.fn() }));
@@ -102,52 +105,14 @@ vi.mock("../../hooks/useRefreshOnboardingOnRunCompletion", () => ({
   useRefreshOnboardingOnRunCompletion: (run: unknown) =>
     mocks.refreshOnboarding(run),
 }));
-vi.mock("../../hooks/useFallbackEpisodesQuery", () => ({
-  useFallbackEpisodesQuery: (options: unknown) => {
-    mocks.fallbackEpisodesQuery(options);
-    return { data: mocks.fallbackEpisodes };
-  },
-}));
-vi.mock("../../hooks/useBlockScriptsQuery", () => ({
-  useBlockScriptsQuery: (options: unknown) => {
-    mocks.blockScriptsQuery(options);
-    return { data: mocks.blockScripts };
-  },
-}));
 vi.mock("@/store/onboarding/useOnboardingState", () => ({
   useOnboardingStateOptional: () => mocks.onboarding,
 }));
 vi.mock("@/hooks/useFeatureFlag", () => ({
   useFeatureFlag: () => mocks.recoverySurfaceEnabled,
 }));
-vi.mock("../../workflowRun/ScriptUpdateCard", () => ({
-  ScriptUpdateCard: ({
-    episodes,
-    scriptId,
-  }: {
-    episodes: unknown[];
-    scriptId?: string | null;
-  }) => (
-    <div
-      data-testid="script-update-card"
-      data-episode-count={episodes.length}
-      data-script-id={scriptId}
-    />
-  ),
-}));
-vi.mock("../../editor/hooks/useIsGeneratingCode", () => ({
-  useIsGeneratingCode: () => mocks.codeGenerating,
-}));
-vi.mock("../../workflowRun/WorkflowRunCode", () => ({
-  WorkflowRunCode: () => <div data-testid="workflow-run-code" />,
-}));
 vi.mock("../../workflowRun/WorkflowRunVerificationCodeForm", () => ({
   WorkflowRunVerificationCodeForm: () => null,
-}));
-vi.mock("@/routes/tasks/components/tagging/RunTagsEditor", () => ({
-  RunTagsEditor: ({ workflowRunId }: { workflowRunId: string }) => (
-    <div data-testid="run-tags-editor" data-workflow-run-id={workflowRunId} />
-  ),
 }));
 // Radix ScrollArea needs ResizeObserver, which jsdom doesn't provide.
 vi.mock("@/components/ui/scroll-area", () => ({
@@ -168,6 +133,7 @@ if (typeof globalThis.ResizeObserver === "undefined") {
   };
 }
 vi.mock("posthog-js/react", () => ({
+  useFeatureFlagEnabled: () => false,
   usePostHog: () => ({ capture: vi.fn() }),
 }));
 vi.mock("posthog-js", () => ({
@@ -364,20 +330,6 @@ function LocationSpy() {
   );
 }
 
-// Subscribes to the failure card's artifact query so a test can wait for its
-// result to reach the DOM instead of for the request to start.
-function ArtifactsQueryProbe({
-  workflowRunBlockId,
-}: {
-  workflowRunBlockId: string;
-}) {
-  const { status } = useQuery({
-    queryKey: ["workflowRunBlock", workflowRunBlockId, "artifacts"],
-    enabled: false,
-  });
-  return <div data-testid="artifacts-query">{status}</div>;
-}
-
 // Stands in for the editor canvas: selecting a block there mirrors the label
 // into ?selected-block= (useSelectedBlockUrlSync).
 function SelectBlockOnCanvas({ label }: { label: string }) {
@@ -395,7 +347,7 @@ function SelectBlockOnCanvas({ label }: { label: string }) {
   );
 }
 
-function ReleaseCopilotRunFocus() {
+function ReleaseEmberRunFocus() {
   const [params, setParams] = useSearchParams();
   return (
     <button
@@ -437,6 +389,17 @@ function SameRunSelectionNavigation() {
       </button>
     </>
   );
+}
+
+// Radix tabs select on mousedown, not click.
+function selectRunTab(
+  name: string,
+  scope: Pick<typeof screen, "getByRole"> = screen,
+) {
+  fireEvent.mouseDown(scope.getByRole("tab", { name }), {
+    button: 0,
+    ctrlKey: false,
+  });
 }
 
 function renderRunView(
@@ -495,17 +458,12 @@ afterEach(() => {
   cleanup();
   mocks.workflowRun = undefined;
   mocks.timeline = undefined;
-  mocks.fallbackEpisodes = undefined;
-  mocks.blockScripts = undefined;
   mocks.onboarding = null;
   mocks.recoverySurfaceEnabled = false;
-  mocks.codeGenerating = false;
   mocks.isPlaceholderData = false;
   mocks.statusUnavailable = false;
   mocks.refetchRunStatus.mockReset();
   mocks.refreshOnboarding.mockReset();
-  mocks.fallbackEpisodesQuery.mockReset();
-  mocks.blockScriptsQuery.mockReset();
   mocks.posthogCapture.mockReset();
 });
 beforeEach(() => {
@@ -592,50 +550,13 @@ describe("RunView legacy run-page parity", () => {
       ),
     );
   });
-
-  test("shows the fallback script update with the published script id", () => {
-    seedCompletedRun({
-      workflow: {
-        workflow_permanent_id: "wpid_1",
-        cache_key: "cache-key",
-        deleted_at: null,
-        workflow_definition: { blocks: [], finally_block_label: null },
-      },
-    });
-    mocks.fallbackEpisodes = {
-      episodes: [
-        {
-          episode_id: "episode_1",
-          new_script_revision_id: "revision_2",
-        },
-      ],
-    };
-    mocks.blockScripts = { script_id: "script_1" };
-
-    renderRunView({}, "/?panes=overview");
-
-    const scriptUpdateCard = screen.getByTestId("script-update-card");
-    expect(scriptUpdateCard.getAttribute("data-episode-count")).toBe("1");
-    expect(scriptUpdateCard.getAttribute("data-script-id")).toBe("script_1");
-    expect(mocks.fallbackEpisodesQuery).toHaveBeenCalledWith({
-      workflowPermanentId: "wpid_1",
-      workflowRunId: "wr_1",
-      enabled: true,
-    });
-  });
 });
 
 describe("RunView view toggles", () => {
-  test("keeps status notification controls for an active run", async () => {
+  test("keeps status notification controls for an active run in the API & webhooks tab", async () => {
     seedRunningRun();
-    renderRunView(
-      {},
-      "/?wr=wr_1",
-      false,
-      <TooltipProvider delayDuration={0}>
-        <RunPaneActions />
-      </TooltipProvider>,
-    );
+    renderRunView({}, "/?wr=wr_1");
+    selectRunTab("API & webhooks");
 
     fireEvent.pointerDown(screen.getByRole("button", { name: "Notify" }), {
       button: 0,
@@ -663,6 +584,24 @@ describe("RunView view toggles", () => {
     ).toBeTruthy();
   });
 
+  test("the API & webhooks tab offers the copy commands and the webhook test inline", () => {
+    seedCompletedRun();
+    renderRunView({}, "/?wr=wr_1");
+    selectRunTab("API & webhooks");
+
+    expect(screen.getByRole("button", { name: "Copy cURL" })).not.toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Copy PowerShell" }),
+    ).not.toBeNull();
+    expect(
+      screen.getByRole("heading", { name: "Test webhook" }),
+    ).not.toBeNull();
+    expect(screen.getByLabelText("Webhook URL")).not.toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    // A finished run has nothing left to notify about.
+    expect(screen.queryByRole("button", { name: "Notify" })).toBeNull();
+  });
+
   test("links to the runs before and after a retry", () => {
     seedCompletedRun({
       retried_from_workflow_run_id: "wr_previous",
@@ -684,29 +623,36 @@ describe("RunView view toggles", () => {
 
   test("opens and replaces the run subview requested by a legacy deep link", async () => {
     seedCompletedRun();
-    const { container } = renderRunView(
+    renderRunView(
       {},
-      "/?panes=overview&view=code&active=wrb_loop&iteration=2",
+      "/?panes=overview&view=outputs&active=wrb_loop&iteration=2",
     );
 
-    expect(within(container).queryByTestId("workflow-run-code")).not.toBeNull();
-    expect(useRunPaneViewStore.getState().view).toBe("code");
+    expect(useRunPaneViewStore.getState().view).toBe("outputs");
     expect(useRunViewStore.getState().pinnedFrameId).toBe("wrb_loop");
     expect(useRunViewStore.getState().activeIteration).toBe(2);
 
-    fireEvent.click(screen.getByRole("button", { name: "Inputs" }));
+    selectRunTab("Inputs");
     await waitFor(() => {
       expect(screen.getByTestId("location-search").textContent).toContain(
         "view=inputs",
       );
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "Timeline" }));
+    selectRunTab("Overview");
     await waitFor(() => {
       expect(screen.getByTestId("location-search").textContent).toContain(
         "view=timeline",
       );
     });
+  });
+
+  test("a link to the removed code view lands on the timeline", () => {
+    seedCompletedRun();
+    act(() => useRunPaneViewStore.getState().setView("outputs"));
+    renderRunView({}, "/?panes=overview&view=code");
+
+    expect(useRunPaneViewStore.getState().view).toBe("timeline");
   });
 
   test("reapplies the requested view when switching runs", () => {
@@ -758,7 +704,7 @@ describe("RunView view toggles", () => {
     seedCompletedRun();
     renderRunView({}, "/?wr=wr_1");
 
-    fireEvent.click(screen.getByRole("button", { name: "Inputs" }));
+    selectRunTab("Inputs");
 
     await waitFor(() => {
       expect(screen.getByTestId("runtime-panes").textContent).toContain(
@@ -817,27 +763,37 @@ describe("RunView view toggles", () => {
       pageSlots,
     );
     expect(overview.queryByTestId("milestone-card")).not.toBeNull();
-    for (const view of ["inputs", "outputs", "code"] as const) {
+    for (const view of ["inputs", "outputs"] as const) {
       act(() => useRunPaneViewStore.getState().setView(view));
       overview.rerenderRunView();
       expect(overview.queryByTestId("milestone-card")).not.toBeNull();
     }
   });
 
-  test("keeps workflow run tags reachable in Studio Overview", () => {
-    seedCompletedRun();
-    const { queryByTestId } = renderRunView();
+  test("lists downloaded files in the header, except on embedded surfaces", () => {
+    seedCompletedRun({
+      downloaded_files: [
+        {
+          url: "https://fixture.invalid/report.pdf",
+          filename: "report.pdf",
+          checksum: "fixture-checksum",
+          file_size: 10,
+          modified_at: null,
+          artifact_id: null,
+        },
+      ],
+      downloaded_file_urls: null,
+    });
+    const studio = renderRunView();
+    expect(
+      within(studio.container).getByRole("button", { name: "report.pdf" }),
+    ).not.toBeNull();
+    studio.unmount();
 
-    expect(queryByTestId("run-tags-editor")?.dataset.workflowRunId).toBe(
-      "wr_1",
-    );
-  });
-
-  test("keeps workflow run tags out of embedded surfaces", () => {
-    seedCompletedRun();
-    const { queryByTestId } = renderRunView({}, "/?embed=true");
-
-    expect(queryByTestId("run-tags-editor")).toBeNull();
+    const embedded = renderRunView({}, "/?embed=true");
+    expect(
+      within(embedded.container).queryByRole("button", { name: "report.pdf" }),
+    ).toBeNull();
   });
 
   test("defaults to the Timeline view with the timeline and step detail", () => {
@@ -845,102 +801,11 @@ describe("RunView view toggles", () => {
     const { container } = renderRunView();
     const scope = within(container);
 
-    expect(scope.getByRole("group", { name: "Run view" })).not.toBeNull();
+    expect(
+      scope.getByRole("tab", { name: "Overview", selected: true }),
+    ).not.toBeNull();
     // The timeline tree is visible by default (loop row present).
     expect(scope.queryAllByText("checkout-loop").length).toBeGreaterThan(0);
-    // Studio opts into label search (legacy run view does not).
-    expect(scope.getByRole("button", { name: "Search blocks" })).not.toBeNull();
-  });
-
-  test("filters the Studio timeline search by top-level block label", () => {
-    seedCompletedRun();
-    const login = buildBlock({
-      workflow_run_block_id: "wrb_login",
-      label: "Login",
-      created_at: "2026-01-01T00:00:00Z",
-    });
-    const extract = buildBlock({
-      workflow_run_block_id: "wrb_extract",
-      label: "Extract rows",
-      created_at: "2026-01-01T00:01:00Z",
-    });
-    const loop = buildBlock({
-      workflow_run_block_id: "wrb_loop",
-      block_type: "for_loop",
-      label: "checkout_loop",
-      created_at: "2026-01-01T00:02:00Z",
-    });
-    const nested = buildBlock({
-      workflow_run_block_id: "wrb_nested",
-      label: "inner_step",
-      parent_workflow_run_block_id: "wrb_loop",
-      created_at: "2026-01-01T00:03:00Z",
-    });
-    mocks.timeline = [
-      buildBlockItem(login),
-      buildBlockItem(extract),
-      buildBlockItem(loop, [buildBlockItem(nested)]),
-      buildBlockItem(
-        buildBlock({
-          workflow_run_block_id: "wrb_unlabeled",
-          label: null,
-          created_at: "2026-01-01T00:04:00Z",
-        }),
-      ),
-    ];
-
-    const { container } = renderRunView();
-    const scope = within(container);
-    fireEvent.click(scope.getByRole("button", { name: "Search blocks" }));
-
-    expect(screen.getAllByRole("option")).toHaveLength(3);
-    fireEvent.change(screen.getByPlaceholderText("Search blocks…"), {
-      target: { value: "ROWS" },
-    });
-
-    const options = screen.getAllByRole("option");
-    expect(options).toHaveLength(1);
-    expect(options[0]?.textContent).toContain("Extract rows");
-  });
-
-  test("selecting a Studio timeline search result pins its block", () => {
-    seedCompletedRun();
-    mocks.timeline = [
-      buildBlockItem(
-        buildBlock({
-          workflow_run_block_id: "wrb_extract",
-          label: "Extract rows",
-        }),
-      ),
-    ];
-
-    const { container } = renderRunView();
-    const scope = within(container);
-    fireEvent.click(scope.getByRole("button", { name: "Search blocks" }));
-    fireEvent.click(screen.getByRole("option", { name: /Extract rows/ }));
-
-    expect(useRunViewStore.getState().pinnedFrameId).toBe("wrb_extract");
-    expect(screen.queryByPlaceholderText("Search blocks…")).toBeNull();
-  });
-
-  test("keeps Escape in the Studio block search", () => {
-    seedCompletedRun();
-    mocks.timeline = [buildBlockItem(buildBlock({ label: "Login" }))];
-    const windowEscape = vi.fn();
-    window.addEventListener("keydown", windowEscape);
-    try {
-      const { container } = renderRunView();
-      const scope = within(container);
-      fireEvent.click(scope.getByRole("button", { name: "Search blocks" }));
-      fireEvent.keyDown(screen.getByPlaceholderText("Search blocks…"), {
-        key: "Escape",
-      });
-
-      expect(screen.queryByPlaceholderText("Search blocks…")).toBeNull();
-      expect(windowEscape).not.toHaveBeenCalled();
-    } finally {
-      window.removeEventListener("keydown", windowEscape);
-    }
   });
 
   test("the Timeline view leads with the summary meta line", () => {
@@ -960,7 +825,7 @@ describe("RunView view toggles", () => {
     const { container } = renderRunView();
     const scope = within(container);
 
-    // status · duration · counts · search on one line — the run id lives in
+    // status · date · duration · credits on one line — the run id lives in
     // the top bar's "View Run" tab, so the strip carries no id chip, and the
     // timeline below renders no title row of its own.
     expect(scope.queryByText("wr_1")).toBeNull();
@@ -969,17 +834,12 @@ describe("RunView view toggles", () => {
     ).toBeGreaterThan(0);
     expect(scope.queryByText("Steps")).toBeNull();
     expect(scope.queryByText("Credits")).toBeNull();
-    // The only "Timeline" left is the pane header's view pill; the list no
-    // longer paints a title row of its own.
-    expect(
-      scope.getAllByText("Timeline").every((node) => node.closest("button")),
-    ).toBe(true);
-    const strip = scope.getByRole("button", { name: "Search blocks" })
-      .parentElement?.parentElement;
-    expect(strip).not.toBeNull();
-    expect(within(strip as HTMLElement).getByText("credits")).toBeTruthy();
-    expect(within(strip as HTMLElement).getByText("5")).toBeTruthy();
-    expect(within(strip as HTMLElement).getByText("block")).toBeTruthy();
+    // The timeline list paints no title row of its own.
+    expect(scope.queryByText("Timeline")).toBeNull();
+    expect(scope.getByText("5 credits")).toBeTruthy();
+    const metaLine = scope.getByText("5 credits").parentElement as HTMLElement;
+    expect(within(metaLine).getByText("1 action")).toBeTruthy();
+    expect(scope.queryByText(/^\d+ blocks?$/)).toBeNull();
   });
 
   test("Inputs view shows the run's input metadata, including TOTP diagnostics", () => {
@@ -991,8 +851,8 @@ describe("RunView view toggles", () => {
     const { container } = renderRunView();
     const scope = within(container);
 
-    fireEvent.click(scope.getByRole("button", { name: "Inputs" }));
-    expect(scope.getByText("Webhook URL")).not.toBeNull();
+    selectRunTab("Inputs", scope);
+    expect(scope.getByText("Webhook")).not.toBeNull();
     expect(scope.getByText("https://example.test/hook")).not.toBeNull();
     expect(scope.getByText("TOTP URL")).not.toBeNull();
     expect(scope.getByText("https://example.test/totp")).not.toBeNull();
@@ -1011,7 +871,7 @@ describe("RunView view toggles", () => {
     expect(scope.queryByText("pbs_1")).toBeNull();
     expect(scope.queryByText("bp_1")).toBeNull();
 
-    fireEvent.click(scope.getByRole("button", { name: "Inputs" }));
+    selectRunTab("Inputs", scope);
     expect(scope.getByText("Browser session")).not.toBeNull();
     expect(
       scope.getByRole("link", { name: "pbs_1" }).getAttribute("href"),
@@ -1030,7 +890,7 @@ describe("RunView view toggles", () => {
     const { container } = renderRunView();
     const scope = within(container);
 
-    fireEvent.click(scope.getByRole("button", { name: "Inputs" }));
+    selectRunTab("Inputs", scope);
     expect(
       scope.getByRole("link", { name: "pbs_only" }).getAttribute("href"),
     ).toBe("/browser-session/pbs_only/stream");
@@ -1049,7 +909,7 @@ describe("RunView view toggles", () => {
     const { container } = renderRunView();
     const scope = within(container);
 
-    fireEvent.click(scope.getByRole("button", { name: "Inputs" }));
+    selectRunTab("Inputs", scope);
     expect(scope.getByText("TOTP URL")).not.toBeNull();
     expect(scope.getByText("https://example.test/totp-v2")).not.toBeNull();
     expect(scope.getByText("TOTP identifier")).not.toBeNull();
@@ -1063,39 +923,10 @@ describe("RunView view toggles", () => {
     const { container } = renderRunView();
     const scope = within(container);
 
-    fireEvent.click(scope.getByRole("button", { name: "Inputs" }));
-    expect(scope.getByText("Webhook URL")).not.toBeNull();
+    selectRunTab("Inputs", scope);
+    expect(scope.getByText("Webhook")).not.toBeNull();
     expect(scope.queryByText("TOTP URL")).toBeNull();
     expect(scope.queryByText("TOTP identifier")).toBeNull();
-  });
-
-  test("the '…' menu's Code item renders the shared WorkflowRunCode surface", async () => {
-    seedCompletedRun();
-    const { container } = renderRunView();
-    const scope = within(container);
-
-    expect(scope.queryByTestId("workflow-run-code")).toBeNull();
-    // The Code view lives in the header's "…" overflow menu, not a toggle.
-    fireEvent.pointerDown(scope.getByRole("button", { name: "More views" }), {
-      button: 0,
-      ctrlKey: false,
-    });
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Code" }));
-    expect(scope.queryByTestId("workflow-run-code")).not.toBeNull();
-    // The menu trigger exposes aria-pressed while Code is the active view,
-    // matching the sibling view toggles.
-    expect(
-      scope.getByRole("button", { name: "More views", pressed: true }),
-    ).not.toBeNull();
-  });
-
-  test("the '…' trigger shows a spinner while cached code is generating", () => {
-    seedCompletedRun();
-    mocks.codeGenerating = true;
-    const { container } = renderRunView();
-    const scope = within(container);
-
-    expect(scope.queryByTestId("code-generating-spinner")).not.toBeNull();
   });
 
   test("Inputs and Outputs stay visible without data and show empty states", () => {
@@ -1103,14 +934,16 @@ describe("RunView view toggles", () => {
     const { container } = renderRunView();
     const scope = within(container);
 
-    fireEvent.click(scope.getByRole("button", { name: "Inputs" }));
-    expect(scope.getByText("No inputs for this run")).not.toBeNull();
+    selectRunTab("Inputs", scope);
+    // Unset settings are hidden rather than shown as dashes.
+    expect(scope.queryByText("Started by")).toBeNull();
+    expect(scope.queryByText("—")).toBeNull();
 
-    fireEvent.click(scope.getByRole("button", { name: "Outputs" }));
+    selectRunTab("Outputs", scope);
     expect(scope.getByText("No output captured for this run")).not.toBeNull();
   });
 
-  test("definition block prompts count as run inputs", () => {
+  test("definition block prompts stay out of the Inputs tab", () => {
     seedCompletedRun({
       workflow: {
         workflow_definition: {
@@ -1128,13 +961,10 @@ describe("RunView view toggles", () => {
     const { container } = renderRunView();
     const scope = within(container);
 
-    fireEvent.click(scope.getByRole("button", { name: "Inputs" }));
+    selectRunTab("Inputs", scope);
 
-    expect(scope.queryByText("navigation block")).not.toBeNull();
-    expect(
-      scope.queryByText("Navigate to the next synthetic step"),
-    ).not.toBeNull();
-    expect(scope.queryByText("No inputs for this run")).toBeNull();
+    expect(scope.queryByText("Block prompts")).toBeNull();
+    expect(scope.queryByText("Navigate to the next synthetic step")).toBeNull();
   });
 });
 
@@ -1170,6 +1000,18 @@ describe("RunView cold-open selection", () => {
     expect(getByTestId("location-search").textContent).toContain("active=");
   });
 
+  test("turning mirroring off (the Doc took the editor) clears the selection from the URL", () => {
+    seedTerminalRunWithActions();
+    const props = { mirrorSelectionToUrl: true };
+    const { getByTestId, rerenderRunView } = renderRunView(props, "/?wr=wr_1");
+    expect(getByTestId("location-search").textContent).toContain("active=");
+
+    props.mirrorSelectionToUrl = false;
+    rerenderRunView();
+
+    expect(getByTestId("location-search").textContent).not.toContain("active=");
+  });
+
   test("a terminal /runs/{wr} short link with no ?active= selects the last item", () => {
     seedTerminalRunWithActions();
     renderRunView({}, "/runs/wr_1");
@@ -1184,13 +1026,13 @@ describe("RunView cold-open selection", () => {
     expect(useRunViewStore.getState().pinnedFrameId).toBe("act_1");
   });
 
-  test("a terminal Copilot-focused run stays unselected through release", () => {
+  test("a terminal Ember-focused run stays unselected through release", () => {
     seedTerminalRunWithActions();
     const view = renderRunView(
       {},
-      "/?wr=wr_1&wrs=copilot",
+      "/?wr=wr_1&wrs=ember",
       false,
-      <ReleaseCopilotRunFocus />,
+      <ReleaseEmberRunFocus />,
     );
 
     expect(useRunViewStore.getState().pinnedFrameId).toBeNull();
@@ -1368,9 +1210,9 @@ describe("RunView live-watch terminal transition", () => {
     expect(useStudioBrowserStore.getState().view).toBe("auto");
   });
 
-  test("a Copilot-focused watched run stays unselected when it finishes", () => {
+  test("an Ember-focused watched run stays unselected when it finishes", () => {
     seedWatchedRun(Status.Running);
-    const view = renderRunView({}, "/?wr=wr_1&wrs=copilot");
+    const view = renderRunView({}, "/?wr=wr_1&wrs=ember");
 
     seedWatchedRun(Status.Completed);
     view.rerenderRunView();
@@ -1381,9 +1223,9 @@ describe("RunView live-watch terminal transition", () => {
     );
   });
 
-  test("an explicit timeline pin still wins during Copilot focus", () => {
+  test("an explicit timeline pin still wins during Ember focus", () => {
     seedWatchedRun(Status.Running);
-    const view = renderRunView({}, "/?wr=wr_1&wrs=copilot");
+    const view = renderRunView({}, "/?wr=wr_1&wrs=ember");
 
     act(() => useRunViewStore.getState().pinFrame("act_1"));
 
@@ -1418,6 +1260,101 @@ describe("RunView live-watch terminal transition", () => {
     view.rerenderRunView();
 
     expect(useRunViewStore.getState().pinnedFrameId).toBe("act_1");
+  });
+});
+
+describe("RunView failed blocks of a run that continued", () => {
+  function seedContinuedLoopFailure(
+    runStatus: Status = Status.Completed,
+    errorCode = "user_code_error",
+    blockRunId = "wr_1",
+  ) {
+    seedCompletedRun({ status: runStatus });
+    const failedRow = buildBlock({
+      workflow_run_block_id: "wrb_row0",
+      workflow_run_id: blockRunId,
+      parent_workflow_run_block_id: "wrb_loop",
+      label: "fill_policy_dates",
+      block_type: "code",
+      status: Status.Failed,
+      continue_on_failure: true,
+      current_index: 0,
+      error_codes: [errorCode],
+      failure_reason: "CodeBlock failed with ValueError at line 4: missing.",
+      output: {
+        code_failure: {
+          exception_class: "ValueError",
+          message: "missing.",
+          line: 4,
+        },
+      },
+      created_at: "2026-06-10T00:00:10Z",
+    });
+    const okRow = buildBlock({
+      workflow_run_block_id: "wrb_row1",
+      workflow_run_id: blockRunId,
+      parent_workflow_run_block_id: "wrb_loop",
+      label: "fill_policy_dates",
+      block_type: "code",
+      status: Status.Completed,
+      current_index: 1,
+      created_at: "2026-06-10T00:00:20Z",
+    });
+    const loop = buildBlock({
+      workflow_run_block_id: "wrb_loop",
+      workflow_run_id: "wr_1",
+      block_type: "for_loop",
+      label: "each_row",
+      status: Status.Failed,
+      continue_on_failure: true,
+      created_at: "2026-06-10T00:00:00Z",
+    });
+    mocks.timeline = [
+      buildBlockItem(loop, [buildBlockItem(failedRow), buildBlockItem(okRow)]),
+    ];
+  }
+
+  test("a completed run names its failed block runs and jumps to the first", () => {
+    seedContinuedLoopFailure();
+    const onFix = vi.fn();
+    const { container, getByTestId, queryByTestId } = renderRunView({
+      onFix,
+      onRetry: vi.fn(),
+    });
+
+    expect(queryByTestId("run-failure-line")).toBeNull();
+    const line = within(getByTestId("run-continued-failures-line"));
+    expect(
+      line.getByText(
+        "Completed. 1 block run failed and the run continued past it.",
+      ),
+    ).not.toBeNull();
+    fireEvent.click(line.getByRole("button", { name: /fill_policy_dates/ }));
+    expect(useRunViewStore.getState().pinnedFrameId).toBe("wrb_row0");
+
+    const card = within(
+      within(container).getByRole("region", { name: "Selected block" }),
+    );
+    expect(card.getByText("fill_policy_dates")).not.toBeNull();
+    // The card never shows a block's failure reason or a Fix.
+    expect(card.queryByText("missing.")).toBeNull();
+    expect(card.queryByRole("button", { name: "Fix with Ember" })).toBeNull();
+    expect(card.queryByRole("tab")).toBeNull();
+  });
+
+  test("a completed run without failed blocks shows no continued-failures line", () => {
+    seedCompletedRun();
+    mocks.timeline = [
+      buildBlockItem(
+        buildBlock({
+          workflow_run_block_id: "wrb_ok",
+          status: Status.Completed,
+        }),
+      ),
+    ];
+    const { queryByTestId } = renderRunView({ onFix: vi.fn() });
+
+    expect(queryByTestId("run-continued-failures-line")).toBeNull();
   });
 });
 
@@ -1467,7 +1404,7 @@ describe("RunView failure presentation", () => {
     expect(
       line.getByText("Login page rejected the credentials"),
     ).not.toBeNull();
-    fireEvent.click(line.getByRole("button", { name: "Fix with Copilot" }));
+    fireEvent.click(line.getByRole("button", { name: "Fix with Ember" }));
     expect(onFix).toHaveBeenCalledTimes(1);
     fireEvent.click(line.getByRole("button", { name: "Retry" }));
     expect(onRetry).toHaveBeenCalledTimes(1);
@@ -1486,7 +1423,7 @@ describe("RunView failure presentation", () => {
     );
     const line = within(getByTestId("run-failure-line"));
 
-    expect(line.queryByRole("button", { name: "Fix with Copilot" })).toBeNull();
+    expect(line.queryByRole("button", { name: "Fix with Ember" })).toBeNull();
     expect(line.queryByRole("button", { name: "Retry" })).toBeNull();
   });
 
@@ -1508,7 +1445,7 @@ describe("RunView failure presentation", () => {
     const { container } = renderRunView({ onFix, onRetry: vi.fn() });
 
     fireEvent.click(
-      within(container).getByRole("button", { name: "Fix with Copilot" }),
+      within(container).getByRole("button", { name: "Fix with Ember" }),
     );
 
     expect(onFix.mock.calls[0]?.[0]).toBe("checkout");
@@ -1524,7 +1461,7 @@ describe("RunView failure presentation", () => {
     const { container } = renderRunView({ onFix: vi.fn(), onRetry: vi.fn() });
 
     expect(
-      within(container).queryByRole("button", { name: "Fix with Copilot" }),
+      within(container).queryByRole("button", { name: "Fix with Ember" }),
     ).toBeNull();
   });
 
@@ -1605,7 +1542,7 @@ describe("RunView failure presentation", () => {
     expect(queryByTestId("run-failure-line")).toBeNull();
   });
 
-  test("the block name jumps to the failing block, whose detail carries the expansion", () => {
+  test("the failure line states the headline and the failing block's card names the block", () => {
     seedFailedCodeRun();
     const { container, getByTestId } = renderRunView({
       onFix: vi.fn(),
@@ -1613,78 +1550,19 @@ describe("RunView failure presentation", () => {
     });
     const line = within(getByTestId("run-failure-line"));
 
-    expect(
-      line.getByText("— The block's code raised NameError"),
-    ).not.toBeNull();
-    // One line at run level: badges and the disclosure live on the block.
-    expect(line.queryByText("Line 6")).toBeNull();
+    expect(line.getByText("The block's code raised an error")).not.toBeNull();
+    expect(line.queryByRole("button", { name: "scrape-prices" })).toBeNull();
+    // The facts and the disclosure live on the block.
     expect(line.queryByText("Technical details")).toBeNull();
 
-    fireEvent.click(line.getByRole("button", { name: "scrape-prices" }));
-
     expect(useRunViewStore.getState().pinnedFrameId).toBe("wrb_code");
     const scope = within(container);
-    expect(scope.getByText("Line 6")).not.toBeNull();
-    expect(scope.getByText("Error code user_code_error")).not.toBeNull();
+    const card = within(scope.getByRole("region", { name: "Selected block" }));
+    expect(card.getByText("scrape-prices")).not.toBeNull();
+    expect(scope.queryByText("Technical details")).toBeNull();
     expect(
-      scope.getByText(/Open the block and fix the line that raised/),
-    ).not.toBeNull();
-    expect(scope.getByText("Technical details")).not.toBeNull();
-  });
-
-  test("the detail expands the line without restating it", () => {
-    seedCompletedRun({
-      status: Status.Failed,
-      failure_reason:
-        "code block failed. failure reason: CodeBlock failed with NameError at line 6: name 'min' is not defined.",
-    });
-    mocks.timeline = [
-      buildBlockItem(
-        buildBlock({
-          workflow_run_block_id: "wrb_code",
-          label: "scrape-prices",
-          block_type: "code",
-          status: Status.Failed,
-          error_codes: ["user_code_error"],
-          failure_reason:
-            "CodeBlock failed with NameError at line 6: name 'min' is not defined.",
-          actions: [
-            buildAction({
-              action_id: "act_fail",
-              action_order: 1,
-              status: Status.Failed,
-            }),
-            buildAction({ action_id: "act_ok", action_order: 0 }),
-          ],
-        }),
-      ),
-    ];
-    const { container } = renderRunView(
-      { onFix: vi.fn(), onRetry: vi.fn() },
-      "/?wr=wr_1",
-    );
-    const scope = within(container);
-
-    // Pinned on the failing block: the title lives on the line only; the
-    // detail keeps guidance, badges and the disclosure.
-    expect(useRunViewStore.getState().pinnedFrameId).toBe("wrb_code");
-    expect(
-      scope.getByText("— The block's code raised NameError"),
-    ).not.toBeNull();
-    expect(scope.queryByText("The block's code raised NameError")).toBeNull();
-    expect(
-      scope.getByText(/Open the block and fix the line that raised/),
-    ).not.toBeNull();
-    expect(scope.getByText("Line 6")).not.toBeNull();
-
-    // Reached through one of its action rows, the block's failure still expands
-    // (SKY-12240 keeps it on every action's Summary) and still skips the title.
-    for (const actionId of ["act_ok", "act_fail"]) {
-      act(() => useRunViewStore.getState().pinFrame(actionId));
-      expect(scope.getByText("Failure")).not.toBeNull();
-      expect(scope.getByText("Line 6")).not.toBeNull();
-      expect(scope.queryByText("The block's code raised NameError")).toBeNull();
-    }
+      scope.getAllByRole("button", { name: "Fix with Ember" }),
+    ).toHaveLength(1);
   });
 
   test("a failed run's deep link lands on the failing block, not the last item", () => {
@@ -1693,17 +1571,63 @@ describe("RunView failure presentation", () => {
     expect(useRunViewStore.getState().pinnedFrameId).toBe("wrb_code");
   });
 
-  test("a failed Copilot-focused run does not auto-pin its failing block", () => {
+  test("landing on a failed run opens only the block it stopped on until the user picks a nested item", () => {
+    const reason = "CodeBlock failed with NameError at line 6";
+    seedFailedCodeRun(reason);
+    mocks.timeline = [
+      buildBlockItem(
+        buildBlock({
+          workflow_run_block_id: "wrb_cleanup",
+          label: "cleanup",
+          status: Status.Completed,
+          actions: [buildAction({ action_id: "act_cleanup", action_order: 0 })],
+        }),
+      ),
+      buildBlockItem(
+        buildBlock({
+          workflow_run_block_id: "wrb_code",
+          label: "scrape-prices",
+          block_type: "code",
+          status: Status.Failed,
+          error_codes: ["user_code_error"],
+          failure_reason: reason,
+          actions: [buildAction({ action_id: "act_code", action_order: 0 })],
+        }),
+      ),
+      buildBlockItem(
+        buildBlock({
+          workflow_run_block_id: "wrb_later",
+          label: "notify",
+          status: Status.Failed,
+          actions: [buildAction({ action_id: "act_later", action_order: 0 })],
+        }),
+      ),
+    ];
+    const { container } = renderRunView({}, "/?wr=wr_1");
+    const scope = within(container);
+
+    expect(useRunViewStore.getState().pinnedFrameId).toBe("wrb_code");
+    const chevrons = () =>
+      scope
+        .getAllByRole("button", { name: /^(Expand|Collapse)$/ })
+        .map((button) => button.getAttribute("aria-label"));
+    expect(chevrons()).toEqual(["Expand", "Collapse", "Expand"]);
+
+    act(() => useRunViewStore.getState().pinFrame("act_cleanup"));
+    expect(chevrons()).toEqual(["Collapse", "Collapse", "Expand"]);
+  });
+
+  test("a failed Ember-focused run does not auto-pin its failing block", () => {
     seedFailedCodeRun();
-    const { getByTestId } = renderRunView({}, "/?wr=wr_1&wrs=copilot");
+    const { getByTestId } = renderRunView({}, "/?wr=wr_1&wrs=ember");
 
     expect(useRunViewStore.getState().pinnedFrameId).toBeNull();
     expect(getByTestId("location-search").textContent).not.toContain("active=");
   });
 
-  test("a Copilot-focused latest failed run does not auto-pin its failing block", () => {
+  test("an Ember-focused latest failed run does not auto-pin its failing block", () => {
     seedFailedCodeRun();
-    const { getByTestId } = renderRunView({}, "/?wrs=copilot");
+    const { getByTestId } = renderRunView({}, "/?wrs=ember");
 
     expect(useRunViewStore.getState().pinnedFrameId).toBeNull();
     expect(getByTestId("location-search").textContent).not.toContain("active=");
@@ -1719,7 +1643,7 @@ describe("RunView failure presentation", () => {
     );
   });
 
-  test("a finally-only failure keeps its strip label and jump", () => {
+  test("a finally-only failure lands on its block", () => {
     seedCompletedRun({
       status: Status.Failed,
       failure_reason: "cleanup failed: Invalid master password",
@@ -1740,137 +1664,166 @@ describe("RunView failure presentation", () => {
 
     const { getByTestId } = renderRunView();
     const line = within(getByTestId("run-failure-line"));
-    fireEvent.click(line.getByRole("button", { name: "cleanup" }));
+    expect(line.queryByRole("button", { name: "cleanup" })).toBeNull();
 
     expect(useRunViewStore.getState().pinnedFrameId).toBe("wrb_cleanup");
   });
 
-  test("the block detail's screenshot action opens the Browser pane and pins the block", async () => {
-    getSpy.mockResolvedValue({
-      data: [
-        {
-          artifact_id: "art_screenshot",
-          artifact_type: ArtifactType.ActionScreenshot,
-          created_at: "2026-08-27T00:00:00Z",
-          modified_at: "2026-08-27T00:00:00Z",
-          organization_id: "org_1",
-          task_id: "task_1",
-          step_id: "step_1",
-          uri: "s3://bucket/screenshot.png",
-        },
-      ],
-    });
-    seedFailedCodeRun(
-      "CodeBlock failed because a browser operation failed at line 4.",
-      "browser_operation_failed",
+  function renderFailureLine(errorCodes: Array<RunErrorCode>) {
+    return render(
+      <RunFailureLine
+        errorCodes={errorCodes}
+        headline="Login page asked for a verification code"
+        detail={null}
+        tips={[]}
+      >
+        {null}
+      </RunFailureLine>,
     );
-    const { container, getByTestId } = renderRunView(
-      {},
-      "/?wr=wr_1&panes=overview",
-    );
-    expect(useRunViewStore.getState().pinnedFrameId).toBe("wrb_code");
+  }
 
-    fireEvent.click(
-      await within(container).findByRole("button", {
-        name: "View block screenshot",
-      }),
-    );
-
-    await waitFor(() =>
-      expect(getByTestId("runtime-panes").textContent).toContain("browser"),
-    );
-    expect(getByTestId("location-search").textContent).toContain(
-      "panes=overview",
-    );
-    await waitFor(() =>
-      expect(useRunViewStore.getState().pinnedFrameId).toBe("wrb_code"),
-    );
-  });
-
-  test("the embedded screenshot action replaces Overview with Browser", async () => {
-    getSpy.mockResolvedValue({
-      data: [
-        {
-          artifact_id: "art_screenshot",
-          artifact_type: ArtifactType.ActionScreenshot,
-          created_at: "2026-08-27T00:00:00Z",
-          modified_at: "2026-08-27T00:00:00Z",
-          organization_id: "org_1",
-          task_id: "task_1",
-          step_id: "step_1",
-          uri: "s3://bucket/screenshot.png",
-        },
-      ],
-    });
-    seedFailedCodeRun(
-      "CodeBlock failed because a browser operation failed at line 4.",
-      "browser_operation_failed",
-    );
-    const { container, getByTestId } = renderRunView(
-      {},
-      "/?wr=wr_1&embed=true&panes=overview",
-    );
-
-    fireEvent.click(
-      await within(container).findByRole("button", {
-        name: "View block screenshot",
-      }),
-    );
-
-    await waitFor(() =>
-      expect(getByTestId("runtime-panes").textContent).toBe("browser"),
-    );
-    expect(getByTestId("location-search").textContent).toContain(
-      "panes=overview",
-    );
-  });
-
-  test("hides the screenshot link when the failed block has no capture", async () => {
-    getSpy.mockResolvedValue({ data: [] });
-    seedCompletedRun({
-      status: Status.Failed,
-      failure_reason:
-        "code block failed. failure reason: CodeBlock failed because a browser operation failed at line 4.",
-    });
-    mocks.timeline = [
-      buildBlockItem(
-        buildBlock({
-          workflow_run_block_id: "wrb_failed",
-          block_type: "code",
-          status: Status.Failed,
-          error_codes: ["browser_operation_failed"],
-          failure_reason:
-            "CodeBlock failed because a browser operation failed at line 4.",
-        }),
-      ),
-    ];
-
-    const { container, getByTestId } = renderRunView(
-      { onFix: vi.fn(), onRetry: vi.fn() },
-      "/?wr=wr_1",
-      false,
-      <ArtifactsQueryProbe workflowRunBlockId="wrb_failed" />,
-    );
-    const line = within(getByTestId("run-failure-line"));
-    const scope = within(container);
-    // The link is also absent while the artifact query is in flight, so wait
-    // for the empty result to reach the DOM, not just for the request to start.
-    await waitFor(() =>
-      expect(getByTestId("artifacts-query").textContent).toBe("success"),
-    );
-
-    // Absent from the a11y tree entirely, disabled included: a link into an
-    // empty Browser pane is worse than no link.
+  test("the failure line shows the run's error codes under the reason", () => {
+    renderFailureLine([{ code: "no_2fa", message: "No 2FA method set up" }]);
+    const line = within(screen.getByTestId("run-failure-line"));
     expect(
-      scope.queryByRole("button", {
-        name: "View block screenshot",
-        hidden: true,
-      }),
-    ).toBeNull();
-    expect(line.getByRole("button", { name: "Retry" })).not.toBeNull();
+      line.getByText("Login page asked for a verification code"),
+    ).toBeTruthy();
+    expect(line.getByText("no_2fa").getAttribute("title")).toBe(
+      "No 2FA method set up",
+    );
   });
 
-  test("a sandbox fault offers a retry instead of a copilot fix", () => {
+  test("the failure line has no second line when the run has no error code", () => {
+    renderFailureLine([]);
+    const line = screen.getByTestId("run-failure-line");
+    expect(line.querySelector("code")).toBeNull();
+    expect(line.querySelectorAll("p")).toHaveLength(1);
+  });
+
+  describe("the failure reason clamp", () => {
+    const longReason =
+      "The login page rejected the stored credential and then asked for a one-time verification code that was never delivered. ".repeat(
+        4,
+      );
+
+    function mockHeadlineOverflow(overflowing: boolean) {
+      const scroll = vi
+        .spyOn(HTMLElement.prototype, "scrollHeight", "get")
+        .mockImplementation(function (this: HTMLElement) {
+          return this.tagName === "P" && overflowing ? 80 : 40;
+        });
+      const client = vi
+        .spyOn(HTMLElement.prototype, "clientHeight", "get")
+        .mockReturnValue(40);
+      onTestFinished(() => {
+        scroll.mockRestore();
+        client.mockRestore();
+      });
+    }
+
+    function failedRun(id: string) {
+      return {
+        workflow_run_id: id,
+        status: Status.Failed,
+        retry_pending: false,
+      } as unknown as WorkflowRunStatusApiResponseWithWorkflow;
+    }
+
+    function renderClampedLine(
+      headline: string,
+      workflowRun?: WorkflowRunStatusApiResponseWithWorkflow,
+    ) {
+      const element = (run?: WorkflowRunStatusApiResponseWithWorkflow) => (
+        <RunFailureLine
+          workflowRun={run}
+          errorCodes={[
+            { code: "no_2fa", message: null },
+            { code: "login_failed", message: null },
+            { code: "session_expired", message: null },
+          ]}
+          headline={headline}
+          detail={null}
+          tips={[]}
+        >
+          <button type="button">Fix with Ember</button>
+          <button type="button">Retry</button>
+        </RunFailureLine>
+      );
+      const result = render(element(workflowRun));
+      return {
+        ...result,
+        rerenderWith: (run?: WorkflowRunStatusApiResponseWithWorkflow) =>
+          result.rerender(element(run)),
+      };
+    }
+
+    function expectCodesAndActions() {
+      const line = within(screen.getByTestId("run-failure-line"));
+      for (const code of ["no_2fa", "login_failed", "session_expired"]) {
+        expect(line.getByText(code)).toBeTruthy();
+      }
+      expect(line.getByRole("button", { name: "Fix with Ember" })).toBeTruthy();
+      expect(line.getByRole("button", { name: "Retry" })).toBeTruthy();
+    }
+
+    test("a reason that fits has no toggle and stays clamped", () => {
+      mockHeadlineOverflow(false);
+      renderClampedLine("Login page asked for a verification code");
+      const line = within(screen.getByTestId("run-failure-line"));
+      expect(line.queryByRole("button", { name: "Show more" })).toBeNull();
+      expect(
+        line
+          .getByText("Login page asked for a verification code")
+          .classList.contains("line-clamp-2"),
+      ).toBe(true);
+      expectCodesAndActions();
+    });
+
+    test("an overflowing reason toggles between two lines and the full text", () => {
+      mockHeadlineOverflow(true);
+      renderClampedLine(longReason.trim());
+      const line = within(screen.getByTestId("run-failure-line"));
+      const headline = line.getByText(longReason.trim());
+      const toggle = line.getByRole("button", { name: "Show more" });
+      expect(toggle.getAttribute("aria-expanded")).toBe("false");
+      expect(headline.classList.contains("line-clamp-2")).toBe(true);
+      expectCodesAndActions();
+
+      fireEvent.click(toggle);
+      const less = line.getByRole("button", { name: "Show less" });
+      expect(less.getAttribute("aria-expanded")).toBe("true");
+      expect(headline.classList.contains("line-clamp-2")).toBe(false);
+      expectCodesAndActions();
+
+      fireEvent.click(less);
+      expect(
+        line
+          .getByRole("button", { name: "Show more" })
+          .getAttribute("aria-expanded"),
+      ).toBe("false");
+      expect(headline.classList.contains("line-clamp-2")).toBe(true);
+    });
+
+    test("the expanded reason stays open on the same run and collapses for another run", () => {
+      mockHeadlineOverflow(true);
+      const { rerenderWith } = renderClampedLine(
+        longReason.trim(),
+        failedRun("wr_a"),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Show more" }));
+
+      rerenderWith(failedRun("wr_a"));
+      expect(screen.getByRole("button", { name: "Show less" })).toBeTruthy();
+
+      rerenderWith(failedRun("wr_b"));
+      expect(screen.getByRole("button", { name: "Show more" })).toBeTruthy();
+      expect(
+        screen.getByText(longReason.trim()).classList.contains("line-clamp-2"),
+      ).toBe(true);
+    });
+  });
+
+  test("a sandbox fault offers a retry instead of an Ember fix", () => {
     seedFailedCodeRun(
       "Secure CodeBlock runner is unavailable. Please retry.",
       "runner_unavailable",
@@ -1880,8 +1833,8 @@ describe("RunView failure presentation", () => {
     const { getByTestId } = renderRunView({ onFix, onRetry });
     const line = within(getByTestId("run-failure-line"));
 
-    expect(line.getByText("— The code sandbox was unreachable")).not.toBeNull();
-    expect(line.queryByRole("button", { name: "Fix with Copilot" })).toBeNull();
+    expect(line.getByText("The code sandbox was unreachable")).not.toBeNull();
+    expect(line.queryByRole("button", { name: "Fix with Ember" })).toBeNull();
 
     const retry = line.getByRole("button", { name: "Retry" });
     expect(retry.className).toContain("bg-cta");
@@ -1889,7 +1842,7 @@ describe("RunView failure presentation", () => {
     expect(onRetry).toHaveBeenCalledTimes(1);
   });
 
-  test("an input reassembly memory limit offers a retry instead of a copilot fix", () => {
+  test("an input reassembly memory limit offers a retry instead of an Ember fix", () => {
     seedFailedCodeRun(
       "CodeBlock inputs exhausted the sandbox memory limit before the block started.",
       "parameter_reassembly_memory_limit_exceeded",
@@ -1897,11 +1850,11 @@ describe("RunView failure presentation", () => {
     const { getByTestId } = renderRunView({ onFix: vi.fn(), onRetry: vi.fn() });
     const line = within(getByTestId("run-failure-line"));
 
-    expect(line.queryByRole("button", { name: "Fix with Copilot" })).toBeNull();
+    expect(line.queryByRole("button", { name: "Fix with Ember" })).toBeNull();
     expect(line.getByRole("button", { name: "Retry" })).not.toBeNull();
   });
 
-  test("a code memory limit still offers a copilot fix", () => {
+  test("a code memory limit still offers an Ember fix", () => {
     seedFailedCodeRun(
       "CodeBlock exceeded the configured memory limit.",
       "memory_limit_exceeded",
@@ -1909,9 +1862,7 @@ describe("RunView failure presentation", () => {
     const { getByTestId } = renderRunView({ onFix: vi.fn(), onRetry: vi.fn() });
     const line = within(getByTestId("run-failure-line"));
 
-    expect(
-      line.getByRole("button", { name: "Fix with Copilot" }),
-    ).not.toBeNull();
+    expect(line.getByRole("button", { name: "Fix with Ember" })).not.toBeNull();
   });
 
   test("a code block that continued on failure does not retitle the line", () => {
@@ -1951,7 +1902,7 @@ describe("RunView failure presentation", () => {
       scope.getByText("Login page rejected the credentials"),
     ).not.toBeNull();
 
-    fireEvent.click(scope.getByRole("button", { name: "Outputs" }));
+    selectRunTab("Outputs", scope);
     expect(queryByTestId("run-failure-line")).toBeNull();
     expect(scope.queryByText("Login page rejected the credentials")).toBeNull();
   });
@@ -1979,9 +1930,7 @@ describe("RunView failure presentation", () => {
     const scope = within(container);
 
     expect(useRunViewStore.getState().pinnedFrameId).toBe("wrb_unlabeled");
-    expect(
-      line.getByRole("button", { name: "Fix with Copilot" }),
-    ).not.toBeNull();
+    expect(line.getByRole("button", { name: "Fix with Ember" })).not.toBeNull();
     expect(line.getByRole("button", { name: "Retry" })).not.toBeNull();
     // The pinned block's own reason is identical to the run's, so it's fully
     // stated on the strip already: the block detail must not repeat it.
@@ -1989,79 +1938,6 @@ describe("RunView failure presentation", () => {
       scope.getAllByText("Login page rejected the credentials"),
     ).toHaveLength(1);
     expect(scope.queryByText("Failure")).toBeNull();
-  });
-
-  test("a block reason that diverges from the run's own headline is never dropped", () => {
-    seedCompletedRun({
-      status: Status.Failed,
-      failure_reason: "Task failed",
-    });
-    mocks.timeline = [
-      buildBlockItem(
-        buildBlock({
-          workflow_run_block_id: "wrb_mismatch",
-          label: "submit-form",
-          status: Status.Failed,
-          failure_reason: "POST returned 401. The token expired.",
-        }),
-      ),
-    ];
-    const { container } = renderRunView(
-      { onFix: vi.fn(), onRetry: vi.fn() },
-      "/?wr=wr_1",
-    );
-    const scope = within(container);
-
-    expect(useRunViewStore.getState().pinnedFrameId).toBe("wrb_mismatch");
-    // The strip states the run's own generic headline ("Task failed"); the
-    // pinned block's more specific reason was never actually shown there,
-    // so the detail panel must still say it in full.
-    expect(
-      scope.getByText("POST returned 401. The token expired."),
-    ).not.toBeNull();
-  });
-
-  test("a non-culprit failed block is never suppressed just because its headline text matches", () => {
-    seedCompletedRun({
-      status: Status.Failed,
-      failure_reason: "Network timeout",
-    });
-    mocks.timeline = [
-      buildBlockItem(
-        buildBlock({
-          workflow_run_block_id: "wrb_early",
-          label: "flaky-request",
-          status: Status.Failed,
-          continue_on_failure: true,
-          failure_reason: "Network timeout",
-        }),
-      ),
-      buildBlockItem(
-        buildBlock({
-          workflow_run_block_id: "wrb_last",
-          label: "final-request",
-          status: Status.Failed,
-          failure_reason: "Network timeout",
-        }),
-      ),
-    ];
-    const { container } = renderRunView(
-      { onFix: vi.fn(), onRetry: vi.fn() },
-      "/?wr=wr_1",
-    );
-
-    // Auto-pin lands on the culprit — the strip's headline is about this
-    // block, so its own identical reason is correctly suppressed.
-    expect(useRunViewStore.getState().pinnedFrameId).toBe("wrb_last");
-    expect(within(container).queryByText("Failure")).toBeNull();
-
-    // Navigating to the earlier continue_on_failure block, whose parsed
-    // headline happens to be the same text, must NOT suppress it: the
-    // strip never actually described this block.
-    act(() => useRunViewStore.getState().pinFrame("wrb_early"));
-    const scope = within(container);
-    expect(scope.getByText("Failure")).not.toBeNull();
-    expect(scope.getByText("Network timeout")).not.toBeNull();
   });
 });
 
@@ -2083,29 +1959,22 @@ describe("RunView live affordances", () => {
     expect(mocks.refetchRunStatus).not.toHaveBeenCalled();
   });
 
-  test("a running run shows the Live chip; clicking hands off to the Browser pane", () => {
+  test("a running run's header is one tabset: no Live chip, Notify, or API menu", () => {
     seedRunningRun();
-    useRunViewStore.getState().pinFrame("act_1");
-    // Park the Browser pane on a pinned replay view: the Live CTA promises
-    // live, so the pinned pill must not swallow the handoff.
-    useStudioBrowserStore.setState({ view: "screenshots" });
-    const { container, getByTestId } = renderRunView(
-      {},
-      "/?wr=wr_1&panes=overview",
-    );
+    const { container } = renderRunView({}, "/?wr=wr_1&panes=overview");
     const scope = within(container);
 
-    fireEvent.click(
-      scope.getByRole("button", { name: "Watch live in the Browser pane" }),
-    );
-
-    // Unpins to the live edge and pins the Browser pane's view intent to live.
-    expect(useRunViewStore.getState().pinnedFrameId).toBeNull();
-    expect(useStudioBrowserStore.getState().view).toBe("live");
-    expect(getByTestId("runtime-panes").textContent).toContain("browser");
-    expect(getByTestId("location-search").textContent).toBe(
-      "?wr=wr_1&panes=overview",
-    );
+    expect(
+      scope
+        .getAllByRole("tab")
+        .map((tab) => tab.textContent)
+        .slice(0, 4),
+    ).toEqual(["Overview", "Inputs", "Outputs", "API & webhooks"]);
+    expect(
+      scope.queryByRole("button", { name: "Watch live in the Browser pane" }),
+    ).toBeNull();
+    expect(scope.queryByRole("button", { name: "Notify" })).toBeNull();
+    expect(scope.queryByRole("button", { name: "API & Webhooks" })).toBeNull();
   });
 
   test("a queued run shows only the queued status pill — no Live chip, no banner", () => {
@@ -2142,24 +2011,14 @@ describe("RunView live affordances", () => {
 describe("RunView iteration selection", () => {
   test("selecting the loop block after an iteration clears the iteration scope", async () => {
     seedForLoopRun();
-    // Seed ?active= so the loop is the selected (and expanded) item on mount,
-    // making its iteration rows visible.
+    // Seed ?active= so the loop is the selected item on mount; selecting a row
+    // doesn't open it, so expand it to show its iteration rows.
     const { container } = renderRunView({}, "/?active=wrb_loop");
     const scope = within(container);
-
-    // The detail header's meta line is the one place the selected iteration
-    // and its value render. Baseline: the loop's own current iteration.
-    const headerMeta = () =>
-      container.querySelector('[data-slot="block-detail-header-meta"]')
-        ?.textContent ?? "";
-    expect(headerMeta()).toContain("Iteration 1");
-    expect(scope.getByText("alpha")).not.toBeNull();
+    fireEvent.click(scope.getByRole("button", { name: "Expand" }));
 
     // Drill into iteration 2 (the timeline row).
     fireEvent.click(scope.getByText("Iteration 2"));
-    expect(headerMeta()).toContain("Iteration 2");
-    expect(scope.getByText("beta")).not.toBeNull();
-    expect(scope.queryByText("alpha")).toBeNull();
     // The iteration scope is shared with the Browser pane via the store.
     expect(useRunViewStore.getState().activeIteration).toBe(1);
     await waitFor(() => {
@@ -2168,11 +2027,13 @@ describe("RunView iteration selection", () => {
       );
     });
 
-    // Click the loop block row (descriptor text is timeline-only). The detail
-    // must fall back to the loop's own iteration instead of staying on 2.
-    fireEvent.click(scope.getByText(/Loop over 2 values/));
-    expect(headerMeta()).toContain("Iteration 1");
-    expect(scope.getByText("alpha")).not.toBeNull();
+    // Click the loop block row. The selection must fall back to the loop's own
+    // iteration instead of staying on 2.
+    const loopRow = scope
+      .getAllByRole("button", { pressed: false })
+      .find((button) => button.textContent?.includes("checkout-loop"));
+    expect(loopRow).toBeDefined();
+    fireEvent.click(loopRow!);
     expect(useRunViewStore.getState().activeIteration).toBeNull();
     await waitFor(() => {
       expect(screen.getByTestId("location-search").textContent).toBe(
@@ -2244,13 +2105,6 @@ describe("RunView timeline → editor jump", () => {
       false,
       <SelectBlockOnCanvas label={label} />,
     );
-    fireEvent.click(getByRole("button", { name: "Search blocks" }));
-    expect(
-      screen.getAllByRole("option").map((option) => option.textContent),
-    ).toEqual(["#1jump-target-block"]);
-    fireEvent.keyDown(screen.getByPlaceholderText("Search blocks…"), {
-      key: "Escape",
-    });
     const historicalGroup = getByRole("button", { name: /Attempt 1/ });
     expect(historicalGroup.getAttribute("aria-expanded")).toBe("false");
     fireEvent.click(historicalGroup);
@@ -2268,6 +2122,28 @@ describe("RunView timeline → editor jump", () => {
     clickBlock(container);
 
     expect(focusBlock).toHaveBeenCalledWith("node-jump");
+  });
+
+  test("with the Doc in the editor pane, clicking a timeline block locates it in the Doc, not the hidden canvas", () => {
+    seedRunWithBlock("jump-target-block");
+    const focusBlock = registerHandle();
+    useWorkflowPresentationStore.setState({
+      enabled: true,
+      presentation: "doc",
+      docMounted: true,
+    });
+    onTestFinished(() => {
+      useWorkflowPresentationStore.setState(
+        useWorkflowPresentationStore.getInitialState(),
+      );
+      useLocateBlockStore.getState().clearLocate();
+    });
+
+    const { container } = renderRunView({}, "/?wr=wr_1&panes=editor,overview");
+    clickBlock(container);
+
+    expect(useLocateBlockStore.getState().request?.nodeId).toBe("node-jump");
+    expect(focusBlock).not.toHaveBeenCalled();
   });
 
   test("clicking an action row jumps the editor to the action's block and keeps the action pinned", () => {
@@ -2289,11 +2165,11 @@ describe("RunView timeline → editor jump", () => {
     };
     const focusBlock = registerHandle();
 
-    // ?active= on the block expands it so its action rows render.
     const { container } = renderRunView(
       {},
       "/?wr=wr_1&active=wrb_jump&panes=editor,overview",
     );
+    fireEvent.click(within(container).getByRole("button", { name: "Expand" }));
     // The row's name is its status glyph label, index, and sr-only action type.
     fireEvent.click(
       within(container).getByRole("button", {
@@ -2317,48 +2193,114 @@ describe("RunView timeline → editor jump", () => {
 });
 
 describe("RunView output signals", () => {
-  test("surfaces run errors, error codes, and rich downloaded files", () => {
-    seedCompletedRun({
-      errors: [
-        {
-          error_code: "E_INVOICE_MISSING",
-          reasoning: "The expected invoice was not available.",
-        },
-        {
-          error_code: "E_PAYMENT_BLOCKED",
-          confidence_float: 0.91,
-        },
-      ],
-      downloaded_files: [
-        {
-          url: "https://example.test/downloads/report.pdf",
-          filename: "report.pdf",
-          checksum: null,
-          file_size: null,
-          modified_at: null,
-          artifact_id: null,
-        },
-      ],
-      downloaded_file_urls: null,
-    });
+  test.each([false, true])(
+    "retries after query replacement with another partial listing=%s",
+    async (partial) => {
+      const initialLocation = window.location.href;
+      const landing = new URL(
+        "/v1/artifacts/s3-download-renewed/content?expiry=4102444800",
+        window.location.origin,
+      ).href;
+      const renewedUrl = landing + "#downloaded";
+      const download = {
+        url: partial
+          ? renewedUrl
+          : "https://fixture.invalid/v1/artifacts/s3-download-fixture/content?expiry=1",
+        filename: "report.pdf",
+        checksum: "fixture-checksum",
+        file_size: 10,
+        modified_at: null,
+        artifact_id: null,
+      };
+      window.history.replaceState(null, "", landing);
+      onTestFinished(() =>
+        window.history.replaceState(null, "", initialLocation),
+      );
+      seedCompletedRun({
+        errors: [
+          {
+            error_code: "E_INVOICE_MISSING",
+            reasoning: "The expected invoice was not available.",
+          },
+          {
+            error_code: "E_PAYMENT_BLOCKED",
+            confidence_float: 0.91,
+          },
+        ],
+        downloaded_files: [download],
+        downloaded_file_urls: null,
+      });
+      const { container, rerenderRunView } = renderRunView();
+      const scope = within(container);
+      mocks.refetchRunStatus
+        .mockImplementationOnce(async () => {
+          seedCompletedRun({
+            downloaded_files: null,
+            downloaded_file_urls: null,
+          });
+          rerenderRunView();
+          return { isError: false, data: mocks.workflowRun };
+        })
+        .mockImplementation(async () => {
+          const listed = partial
+            ? {
+                ...download,
+                url: "https://fixture.invalid/other.pdf",
+                filename: "other.pdf",
+              }
+            : { ...download, url: renewedUrl };
+          seedCompletedRun({
+            downloaded_files: [listed],
+            downloaded_file_urls: [listed.url],
+          });
+          rerenderRunView();
+          return { isError: false, data: mocks.workflowRun };
+        });
 
-    const { container } = renderRunView();
-    const scope = within(container);
+      selectRunTab("Outputs", scope);
 
-    fireEvent.click(scope.getByRole("button", { name: "Outputs" }));
-
-    expect(scope.getByText("Errors")).not.toBeNull();
-    // A field, not an alert: no title prose, and each code renders once.
-    expect(scope.queryByText("Run errors")).toBeNull();
-    expect(scope.getAllByText("E_INVOICE_MISSING")).toHaveLength(1);
-    expect(scope.getByText("E_PAYMENT_BLOCKED")).not.toBeNull();
-    expect(
-      scope.getByText("The expected invoice was not available."),
-    ).not.toBeNull();
-    expect(scope.queryByText("confidence_float")).toBeNull();
-    expect(scope.getByText("Downloaded files")).not.toBeNull();
-    expect(scope.getByText("report.pdf")).not.toBeNull();
-  });
+      expect(scope.getByText("Errors")).not.toBeNull();
+      // A field, not an alert: no title prose, and each code renders once.
+      expect(scope.queryByText("Run errors")).toBeNull();
+      expect(scope.getAllByText("E_INVOICE_MISSING")).toHaveLength(1);
+      expect(scope.getByText("E_PAYMENT_BLOCKED")).not.toBeNull();
+      expect(
+        scope.getByText("The expected invoice was not available."),
+      ).not.toBeNull();
+      expect(scope.queryByText("confidence_float")).toBeNull();
+      expect(scope.getByText("Files")).not.toBeNull();
+      expect(scope.getByText("report.pdf")).not.toBeNull();
+      await act(async () => {
+        fireEvent.click(
+          scope.getByRole("link", { name: "Download report.pdf" }),
+        );
+      });
+      expect(window.location.href).toBe(partial ? renewedUrl : landing);
+      expect(
+        scope.queryByRole("link", { name: "Download report.pdf" }),
+      ).toBeNull();
+      expect(scope.queryByText(/no longer available/)).toBeNull();
+      window.history.replaceState(null, "", landing);
+      fireEvent.click(
+        scope.getByRole("button", { name: "Retry download for report.pdf" }),
+      );
+      await waitFor(() => expect(window.location.href).toBe(renewedUrl));
+      if (partial) {
+        expect(
+          scope.getByRole("link", { name: "Download other.pdf" }),
+        ).not.toBeNull();
+        expect(
+          scope.getByRole("button", { name: "Retry download for report.pdf" }),
+        ).not.toBeNull();
+      } else {
+        expect(
+          scope
+            .getByRole("link", { name: "Download report.pdf" })
+            .getAttribute("href"),
+        ).toBe(renewedUrl);
+      }
+    },
+  );
 
   test("surfaces the full run outputs below extracted information", () => {
     seedCompletedRun({
@@ -2371,10 +2313,23 @@ describe("RunView output signals", () => {
     const { container } = renderRunView();
     const scope = within(container);
 
-    fireEvent.click(scope.getByRole("button", { name: "Outputs" }));
+    selectRunTab("Outputs", scope);
 
     expect(scope.getByText("Extracted information")).not.toBeNull();
-    expect(scope.getByText("Run outputs")).not.toBeNull();
+    expect(scope.getByText("additional")).not.toBeNull();
+  });
+
+  test("the Outputs JSON view keeps a search control", () => {
+    seedCompletedRun({ outputs: { a_output: { b: 1 } } });
+    const { container } = renderRunView();
+    const scope = within(container);
+
+    selectRunTab("Outputs", scope);
+    fireEvent.mouseDown(scope.getByRole("tab", { name: "JSON" }), {
+      button: 0,
+      ctrlKey: false,
+    });
+    expect(scope.getByRole("button", { name: "Search" })).not.toBeNull();
   });
 
   test("shows a code block's returned outputs when there is no extracted information", () => {
@@ -2388,11 +2343,10 @@ describe("RunView output signals", () => {
     const { container } = renderRunView();
     const scope = within(container);
 
-    fireEvent.click(scope.getByRole("button", { name: "Outputs" }));
+    selectRunTab("Outputs", scope);
 
     expect(scope.queryByText("No output captured for this run")).toBeNull();
-    expect(scope.getByText("Run outputs")).not.toBeNull();
-    expect(scope.getAllByText("get_stars_output").length).toBeGreaterThan(0);
+    expect(scope.getByText("get_stars")).not.toBeNull();
     expect(scope.getByText("22600")).not.toBeNull();
   });
 
@@ -2406,7 +2360,7 @@ describe("RunView output signals", () => {
     const { container } = renderRunView();
     const scope = within(container);
 
-    fireEvent.click(scope.getByRole("button", { name: "Outputs" }));
+    selectRunTab("Outputs", scope);
     expect(scope.queryByText("Errors")).toBeNull();
   });
 
@@ -2416,17 +2370,17 @@ describe("RunView output signals", () => {
     const { container } = renderRunView();
     const scope = within(container);
 
-    fireEvent.click(scope.getByRole("button", { name: "Outputs" }));
+    selectRunTab("Outputs", scope);
     expect(scope.getByText("No output captured for this run")).not.toBeNull();
     expect(scope.queryByText("Errors")).toBeNull();
     expect(scope.queryByText("Downloaded files")).toBeNull();
   });
 
-  test("does not substitute persisted Copilot prose for a genuinely omitted output", async () => {
+  test("does not substitute persisted Ember prose for a genuinely omitted output", async () => {
     const corroboratingProse =
-      "Copilot found 22.9k stars, matching the value visible in the source.";
+      "Ember found 22.9k stars, matching the value visible in the source.";
     getSpy.mockImplementation((path: string) => {
-      if (path === "/workflow/copilot/chat-history") {
+      if (path === "/ember/chat-history") {
         return Promise.resolve({
           data: {
             workflow_copilot_chat_id: "chat_1",
@@ -2445,15 +2399,15 @@ describe("RunView output signals", () => {
       return Promise.resolve({ data: [] });
     });
     seedCompletedRun(sealedSavedRunReplayOverrides());
-    const copilotPortal = document.createElement("div");
-    document.body.appendChild(copilotPortal);
+    const emberPortal = document.createElement("div");
+    document.body.appendChild(emberPortal);
 
     const { container } = renderRunView(
       {},
       "/",
       false,
       <WorkflowPermanentIdContext.Provider value="wpid_1">
-        <WorkflowCopilotChat docked portalTarget={copilotPortal} />
+        <EmberChat docked portalTarget={emberPortal} />
       </WorkflowPermanentIdContext.Provider>,
     );
     const runView = within(container);
@@ -2461,13 +2415,13 @@ describe("RunView output signals", () => {
     await waitFor(() =>
       expect(screen.getByText(corroboratingProse)).not.toBeNull(),
     );
-    fireEvent.click(runView.getByRole("button", { name: "Outputs" }));
+    selectRunTab("Outputs", runView);
 
     expect(runView.getByText("No output captured for this run")).not.toBeNull();
     expect(runView.queryByText(corroboratingProse)).toBeNull();
     expect(runView.queryByText("22.9k")).toBeNull();
 
-    copilotPortal.remove();
+    emberPortal.remove();
   });
 });
 

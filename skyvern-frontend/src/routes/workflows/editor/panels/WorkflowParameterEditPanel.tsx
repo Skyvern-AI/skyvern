@@ -13,7 +13,7 @@ import {
 } from "@/components/ui/select";
 import { toast } from "@/components/ui/use-toast";
 import { cn } from "@/util/utils";
-import { CodeIcon, Cross2Icon } from "@radix-ui/react-icons";
+import { CodeIcon, Cross2Icon, ReloadIcon } from "@radix-ui/react-icons";
 import { useEffect, useRef, useState } from "react";
 import { BitwardenItemSelector } from "../../components/BitwardenItemSelector";
 import { CredentialParameterSourceSelector } from "../../components/CredentialParameterSourceSelector";
@@ -22,6 +22,7 @@ import { SourceParameterKeySelector } from "../../components/SourceParameterKeyS
 import { useOnePasswordItemsQuery } from "../../hooks/useOnePasswordItemsQuery";
 import {
   WorkflowEditorParameterType,
+  WorkflowParameterSensitivity,
   WorkflowParameterValueType,
 } from "../../types/workflowTypes";
 import { WorkflowParameterInput } from "../../WorkflowParameterInput";
@@ -33,6 +34,7 @@ import {
   parameterIsAzureVaultCredential,
   AUTO_GENERATED_CREDENTIAL_KEY_PATTERN,
 } from "../types";
+import { CredentialRotationList } from "../nodes/LoginNode/CredentialRotationList";
 import { applySkyvernCredentialEdit } from "../utils";
 import { getDefaultValueForParameterType } from "../workflowEditorUtils";
 import { validateBitwardenLoginCredential } from "./util";
@@ -50,12 +52,18 @@ import {
   ParameterTypeSelection,
 } from "./WorkflowParameterEditPanel.helpers";
 import { useSkyvernCredentialSourceAvailable } from "../../hooks/useSkyvernCredentialSourceAvailable";
+import {
+  RESERVED_PARAMETER_KEYS,
+  validateParameterKey,
+} from "../parameterEdits";
 
 type Props = {
   type: WorkflowEditorParameterType;
   onClose: () => void;
   onSave: (value: ParametersState[number]) => void;
   initialValues?: ParametersState[number];
+  /** The values are a placeholder the caller just created, so this is still an Add. */
+  isNew?: boolean;
 };
 
 const workflowParameterTypeOptions = [
@@ -112,42 +120,6 @@ function getAvailableSourcesForDataType(
         ...customOption,
       ];
   }
-}
-
-/**
- * Validates that a parameter key is a valid Python/Jinja2 identifier.
- * Parameter keys are used in Jinja2 templates, so they must be valid identifiers.
- * Returns an error message if invalid, or null if valid.
- */
-function validateParameterKey(key: string): string | null {
-  if (!key) return null; // Empty key is handled separately
-
-  // Check for whitespace
-  if (/\s/.test(key)) {
-    return "Key cannot contain whitespace characters. Consider using underscores (_) instead.";
-  }
-
-  // Check if it's a valid Python identifier:
-  // - Must start with a letter (a-z, A-Z) or underscore (_)
-  // - Can only contain letters, digits (0-9), and underscores
-  const validIdentifierRegex = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
-  if (!validIdentifierRegex.test(key)) {
-    if (/^[0-9]/.test(key)) {
-      return "Key cannot start with a digit. Input keys must start with a letter or underscore.";
-    }
-    if (key.includes("/")) {
-      return "Key cannot contain '/' characters. Use underscores instead (e.g., 'State_or_Province' instead of 'State/Province').";
-    }
-    if (key.includes("-")) {
-      return "Key cannot contain '-' characters. Use underscores instead (e.g., 'my_parameter' instead of 'my-parameter').";
-    }
-    if (key.includes(".")) {
-      return "Key cannot contain '.' characters. Use underscores instead.";
-    }
-    return "Key must be a valid identifier (only letters, digits, and underscores; cannot start with a digit).";
-  }
-
-  return null;
 }
 
 function BitwardenItemFieldHeader({
@@ -214,25 +186,13 @@ function WorkflowParameterEditPanel({
   onClose,
   onSave,
   initialValues,
+  isNew = false,
 }: Props) {
-  const reservedKeys = [
-    "current_item",
-    "current_value",
-    "current_index",
-    "current_date",
-    "workflow_title",
-    "workflow_id",
-    "workflow_permanent_id",
-    "workflow_run_id",
-    "workflow_run_outputs",
-    "workflow_run_summary",
-  ];
   const skyvernCredentialSourceAvailable =
     useSkyvernCredentialSourceAvailable();
-  const { parsedConfig: customCredentialServiceConfig } =
+  const { isConfigured: hasCustomCredentialService } =
     useCustomCredentialServiceConfig();
-  const hasCustomCredentialService = customCredentialServiceConfig !== null;
-  const isEditMode = !!initialValues;
+  const isEditMode = !!initialValues && !isNew;
   const [key, setKey] = useState(initialValues?.key ?? "");
   const keyValidationError = validateParameterKey(key);
 
@@ -316,6 +276,12 @@ function WorkflowParameterEditPanel({
         },
   );
 
+  const [sensitivity, setSensitivity] = useState<WorkflowParameterSensitivity>(
+    (initialValues?.parameterType === "workflow" &&
+      initialValues.sensitivity) ||
+      "permissive",
+  );
+
   // A Skyvern/custom credential can be left without a default so the workflow runs at-will
   // (the credential is supplied at run time, or the run proceeds unauthenticated). This
   // mirrors the "Use Default Value" opt-in on other input parameters, defaulting to on.
@@ -353,6 +319,16 @@ function WorkflowParameterEditPanel({
   const [credentialId, setCredentialId] = useState(
     isSkyvernCredential ? initialValues.credentialId : "",
   );
+  const [rotationCredentialIds, setRotationCredentialIds] = useState<
+    Array<string>
+  >(
+    isSkyvernCredential && (initialValues.credentialIds?.length ?? 0) >= 2
+      ? (initialValues.credentialIds ?? [])
+      : [],
+  );
+  const skyvernCredentialHasFallback =
+    isSkyvernCredential &&
+    (initialValues.fallbackCredentialIds?.length ?? 0) > 0;
   const [opVaultId, setOpVaultId] = useState(
     isOnePasswordCredential ? initialValues.vaultId : "",
   );
@@ -422,10 +398,7 @@ function WorkflowParameterEditPanel({
   // A rotation pool or fallback config serializes to a block-scoped credential parameter,
   // which cannot be left without a default — force the default on there.
   const skyvernCredentialHasPoolConfig =
-    initialValues?.parameterType === "credential" &&
-    parameterIsSkyvernCredential(initialValues) &&
-    ((initialValues.credentialIds?.length ?? 0) >= 2 ||
-      (initialValues.fallbackCredentialIds?.length ?? 0) > 0);
+    rotationCredentialIds.length >= 2 || skyvernCredentialHasFallback;
 
   // Determine what fields to show based on credential data type and source
   const showBitwardenPasswordFields =
@@ -528,6 +501,9 @@ function WorkflowParameterEditPanel({
                     const isNowCredential = newValue === "credential";
 
                     setParameterType(newValue);
+                    if (newValue !== "string" && sensitivity === "secret") {
+                      setSensitivity("permissive");
+                    }
 
                     // Clear credential-specific state when switching away from credential
                     // to prevent stale data if user switches back
@@ -652,6 +628,37 @@ function WorkflowParameterEditPanel({
                       value={defaultValueState.defaultValue}
                     />
                   )}
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-2">
+                      <Label
+                        htmlFor="workflow-input-sensitivity"
+                        className="text-xs"
+                      >
+                        Sensitivity
+                      </Label>
+                      <HelpTooltip content="Permissive: the value is stored and logged as usual. Redacted: for personal data such as names, phone numbers or birth dates. The AI model still sees the value. Skyvern removes it from stored text such as page HTML, prompts, model responses and logs, and covers it in screenshots and recordings on sites where the run types it. Both are best-effort. Secret (text inputs only): handled like a credential value. The AI model sees a placeholder, the input shows as [REDACTED_SECRET] on the run page and in the API, logs and stored run text are scrubbed of it, the run keeps it unencrypted so it can execute, and blocks that need it, such as typing into a page or a code or HTTP request block, get the real value." />
+                    </div>
+                    <Select
+                      value={sensitivity}
+                      onValueChange={(value) =>
+                        setSensitivity(value as WorkflowParameterSensitivity)
+                      }
+                    >
+                      <SelectTrigger
+                        id="workflow-input-sensitivity"
+                        className="w-full"
+                      >
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="permissive">Permissive</SelectItem>
+                        <SelectItem value="redacted">Redacted</SelectItem>
+                        {parameterType === "string" && (
+                          <SelectItem value="secret">Secret</SelectItem>
+                        )}
+                      </SelectContent>
+                    </Select>
+                  </div>
                 </div>
               )}
             </>
@@ -1051,6 +1058,7 @@ function WorkflowParameterEditPanel({
                       setUseDefaultCredential(next);
                       if (!next) {
                         setCredentialId("");
+                        setRotationCredentialIds([]);
                       }
                     }}
                   />
@@ -1068,10 +1076,53 @@ function WorkflowParameterEditPanel({
                     </Label>
                     <HelpTooltip content="Select a credential from your Skyvern credential store. These are managed credentials you've previously added to Skyvern." />
                   </div>
-                  <CredentialParameterSourceSelector
-                    value={credentialId}
-                    onChange={(value) => setCredentialId(value)}
-                  />
+                  {rotationCredentialIds.length > 0 ? (
+                    <div className="space-y-2">
+                      <CredentialRotationList
+                        credentialIds={rotationCredentialIds}
+                        editable
+                        onChange={(ids) => {
+                          setRotationCredentialIds(ids);
+                          setCredentialId(ids[0] ?? "");
+                        }}
+                      />
+                      <p className="text-[11px] leading-4 text-muted-foreground dark:text-slate-500">
+                        Each run uses one of these accounts. Every block that
+                        uses this parameter signs in as that run&apos;s account.
+                      </p>
+                      <button
+                        type="button"
+                        className="text-xs text-muted-foreground transition-colors hover:text-foreground"
+                        onClick={() => setRotationCredentialIds([])}
+                      >
+                        Use single credential
+                      </button>
+                    </div>
+                  ) : (
+                    <>
+                      <CredentialParameterSourceSelector
+                        value={credentialId}
+                        onChange={(value) => setCredentialId(value)}
+                      />
+                      {skyvernCredentialHasFallback ? (
+                        <p className="text-[11px] leading-4 text-muted-foreground dark:text-slate-500">
+                          Credential rotation can&apos;t be combined with
+                          fallback credentials.
+                        </p>
+                      ) : credentialId ? (
+                        <button
+                          type="button"
+                          className="inline-flex items-center gap-1 text-xs text-muted-foreground transition-colors hover:text-foreground"
+                          onClick={() =>
+                            setRotationCredentialIds([credentialId])
+                          }
+                        >
+                          <ReloadIcon className="size-3" />
+                          Rotate between multiple credentials
+                        </button>
+                      ) : null}
+                    </>
+                  )}
                 </div>
               )}
             </div>
@@ -1147,7 +1198,7 @@ function WorkflowParameterEditPanel({
                   });
                   return;
                 }
-                if (!isEditMode && reservedKeys.includes(key)) {
+                if (!isEditMode && RESERVED_PARAMETER_KEYS.includes(key)) {
                   toast({
                     variant: "destructive",
                     title: "Failed to add input",
@@ -1219,6 +1270,7 @@ function WorkflowParameterEditPanel({
                     defaultValue: defaultValueState.hasDefaultValue
                       ? defaultValue
                       : null,
+                    sensitivity,
                   });
                   return;
                 }
@@ -1265,6 +1317,11 @@ function WorkflowParameterEditPanel({
                         key,
                         credentialId: requireCredential ? credentialId : "",
                         description,
+                        credentialIds:
+                          credentialSource === "skyvern" &&
+                          !skyvernCredentialHasFallback
+                            ? rotationCredentialIds
+                            : undefined,
                       }),
                     );
                     return;

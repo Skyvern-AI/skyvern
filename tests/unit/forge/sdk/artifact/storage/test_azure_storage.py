@@ -1,12 +1,17 @@
+import base64
 import hashlib
 import os
+import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
+from urllib.parse import parse_qs, urlparse
 
+import azure.core.exceptions as azure_exceptions
 import pytest
+from structlog.testing import capture_logs
 
 import skyvern.forge.sdk.artifact.storage.azure as azure_module
 import skyvern.forge.sdk.artifact.storage.base as base_module
@@ -18,9 +23,11 @@ from skyvern.forge.sdk.artifact.models import Artifact, ArtifactType
 from skyvern.forge.sdk.artifact.storage.azure import AzureStorage
 from skyvern.forge.sdk.artifact.storage.base import SENSITIVE_SHARE_URL_EXPIRY_HOURS
 from skyvern.forge.sdk.artifact.storage.recording_test_helpers import fake_prepared_recording
+from skyvern.forge.sdk.artifact.utils import browser_cell_download_artifact_id
 from skyvern.forge.sdk.workflow.context_manager import WorkflowContextManager
 from skyvern.forge.sdk.workflow.service import WorkflowService
 from tests.unit.conftest import FakeWorkflowRunAttemptsRepository
+from tests.unit.helpers import PINNED_READ_CASES, make_pdf, unique_stored_pdf_ids
 
 # Test constants
 TEST_CONTAINER = "test-azure-container"
@@ -221,34 +228,33 @@ class TestAzureStorageBrowserSessionFiles:
         with pytest.raises(PermissionError, match="No permission to access storage URI"):
             azure_storage.assert_managed_file_access(uri, TEST_ORGANIZATION_ID)
 
-    async def test_download_managed_file(self, azure_storage: AzureStorageForTests) -> None:
-        """Test downloading a managed file."""
-        test_data = b"uploaded file content"
-        azure_storage.async_client.download_file.return_value = test_data
-        uri = f"azure://{settings.AZURE_STORAGE_CONTAINER_UPLOADS}/{settings.ENV}/{TEST_ORGANIZATION_ID}/file.pdf"
+    @pytest.mark.parametrize(
+        ("stored", "name"),
+        [(b"uploaded file content", "file.pdf"), (None, "nonexistent/file.txt")],
+    )
+    async def test_download_managed_file(
+        self, azure_storage: AzureStorageForTests, stored: bytes | None, name: str
+    ) -> None:
+        """A managed file is returned as stored, and a non-existent one comes back as None."""
+        azure_storage.async_client.download_file.return_value = stored
+        uri = f"azure://{settings.AZURE_STORAGE_CONTAINER_UPLOADS}/{settings.ENV}/{TEST_ORGANIZATION_ID}/{name}"
 
         downloaded = await azure_storage.download_managed_file(uri, TEST_ORGANIZATION_ID)
 
-        assert downloaded == test_data
+        assert downloaded == stored
         azure_storage.async_client.download_file.assert_called_once_with(uri, log_exception=False)
-
-    async def test_download_managed_file_returns_none(self, azure_storage: AzureStorageForTests) -> None:
-        """Test downloading a non-existent managed file returns None."""
-        azure_storage.async_client.download_file.return_value = None
-        uri = (
-            f"azure://{settings.AZURE_STORAGE_CONTAINER_UPLOADS}/{settings.ENV}/{TEST_ORGANIZATION_ID}/"
-            "nonexistent/file.txt"
-        )
-
-        downloaded = await azure_storage.download_managed_file(uri, TEST_ORGANIZATION_ID)
-
-        assert downloaded is None
 
     async def test_download_managed_file_rejects_other_org(self, azure_storage: AzureStorageForTests) -> None:
         uri = f"azure://{settings.AZURE_STORAGE_CONTAINER_UPLOADS}/{settings.ENV}/o_other/file.pdf"
 
         with pytest.raises(PermissionError, match="No permission to access storage URI"):
             await azure_storage.download_managed_file(uri, TEST_ORGANIZATION_ID)
+        with pytest.raises(PermissionError, match="No permission to access storage URI"):
+            await azure_storage.read_managed_file_head(uri, TEST_ORGANIZATION_ID, 64)
+        with pytest.raises(PermissionError, match="No permission to access storage URI"):
+            await azure_storage.presign_managed_file(
+                uri, TEST_ORGANIZATION_ID, expiry_seconds=60, inline_content_type="image/png"
+            )
 
     async def test_storage_type_property(self, azure_storage: AzureStorageForTests) -> None:
         """Test storage_type returns 'azure'."""
@@ -258,31 +264,32 @@ class TestAzureStorageBrowserSessionFiles:
 class TestAzureStorageBuildUri:
     """Test Azure URI building methods."""
 
-    def test_build_browser_session_uri_with_date(self, azure_storage: AzureStorageForTests) -> None:
-        """Test building URI with date."""
+    @pytest.mark.parametrize(
+        ("artifact_type", "remote_path", "date", "tail"),
+        [
+            ("videos", "file.webm", "2025-01-15", "videos/2025-01-15/file.webm"),
+            ("downloads", "file.pdf", None, "downloads/file.pdf"),
+        ],
+    )
+    def test_build_browser_session_uri(
+        self,
+        azure_storage: AzureStorageForTests,
+        artifact_type: str,
+        remote_path: str,
+        date: str | None,
+        tail: str,
+    ) -> None:
+        """The URI has a date segment only when a date is given."""
         uri = azure_storage._build_browser_session_uri(
             organization_id=TEST_ORGANIZATION_ID,
             browser_session_id=TEST_BROWSER_SESSION_ID,
-            artifact_type="videos",
-            remote_path="file.webm",
-            date="2025-01-15",
+            artifact_type=artifact_type,
+            remote_path=remote_path,
+            date=date,
         )
 
-        expected = f"azure://{TEST_CONTAINER}/v1/{settings.ENV}/{TEST_ORGANIZATION_ID}/browser_sessions/{TEST_BROWSER_SESSION_ID}/videos/2025-01-15/file.webm"
-        assert uri == expected
-
-    def test_build_browser_session_uri_without_date(self, azure_storage: AzureStorageForTests) -> None:
-        """Test building URI without date."""
-        uri = azure_storage._build_browser_session_uri(
-            organization_id=TEST_ORGANIZATION_ID,
-            browser_session_id=TEST_BROWSER_SESSION_ID,
-            artifact_type="downloads",
-            remote_path="file.pdf",
-            date=None,
-        )
-
-        expected = f"azure://{TEST_CONTAINER}/v1/{settings.ENV}/{TEST_ORGANIZATION_ID}/browser_sessions/{TEST_BROWSER_SESSION_ID}/downloads/file.pdf"
-        assert uri == expected
+        prefix = f"azure://{TEST_CONTAINER}/v1/{settings.ENV}/{TEST_ORGANIZATION_ID}/browser_sessions/{TEST_BROWSER_SESSION_ID}"
+        assert uri == f"{prefix}/{tail}"
 
 
 @pytest.mark.asyncio
@@ -317,9 +324,25 @@ async def test_get_downloaded_files_legacy_listing_attributes_and_scopes_attempt
     azure_storage.async_client.list_files = AsyncMock(return_value=[old_key, current_key])
     azure_storage.async_client.get_object_info = AsyncMock(side_effect=get_object_info)
     azure_storage.async_client.create_sas_urls = AsyncMock(
-        side_effect=lambda uris: [f"https://signed.test/{uri.rsplit('/', 1)[-1]}" for uri in uris]
+        side_effect=lambda uris, **_: [f"https://signed.test/{uri.rsplit('/', 1)[-1]}" for uri in uris]
     )
-    rows = AsyncMock(return_value=[old_artifact])
+    cell_uri = (
+        f"azure://{settings.AZURE_STORAGE_CONTAINER_ARTIFACTS}/v1/{settings.ENV}/{TEST_ORGANIZATION_ID}"
+        f"/browser_sessions/{TEST_BROWSER_SESSION_ID}/downloads/cell/{uuid.UUID(int=7)}/report.pdf"
+    )
+    cell_artifact = Artifact(
+        artifact_id=browser_cell_download_artifact_id(cell_uri),
+        artifact_type=ArtifactType.DOWNLOAD,
+        uri=cell_uri,
+        organization_id=TEST_ORGANIZATION_ID,
+        run_id=run_id,
+        workflow_run_id=run_id,
+        browser_session_id=TEST_BROWSER_SESSION_ID,
+        download_filename="named-report.pdf",
+        created_at=attempt_one_modified_at,
+        modified_at=attempt_one_modified_at,
+    )
+    rows = AsyncMock(return_value=[old_artifact, cell_artifact])
     monkeypatch.setattr(
         "skyvern.forge.sdk.artifact.storage.azure.app.DATABASE.artifacts.list_artifacts_for_run_by_type", rows
     )
@@ -327,8 +350,10 @@ async def test_get_downloaded_files_legacy_listing_attributes_and_scopes_attempt
     with patch.object(settings, "ARTIFACT_CONTENT_HMAC_KEYRING", None):
         files = await azure_storage.get_downloaded_files(TEST_ORGANIZATION_ID, run_id)
 
-    assert len(files) == 2
-    old_file, current_file = files
+    assert len(files) == 3
+    cell_file, old_file, current_file = files
+    assert (cell_file.artifact_id, cell_file.filename) == (cell_artifact.artifact_id, "named-report.pdf")
+    assert cell_file.url == "https://signed.test/report.pdf"
     assert old_file.artifact_id == "a_old"
     assert old_file.modified_at == attempt_one_modified_at
     assert current_file.artifact_id is None
@@ -423,15 +448,52 @@ class TestAzureShareLinkSensitiveCap:
         recording = make_artifact(f"azure://{TEST_CONTAINER}/rec.webm", artifact_type=ArtifactType.RECORDING)
         download = make_artifact(f"azure://{TEST_CONTAINER}/file.pdf", artifact_type=ArtifactType.DOWNLOAD)
 
-        async def fake_sas(uris: list[str], expiry_hours: int = 24) -> list[str]:
-            return [f"{uri}?h={expiry_hours}" for uri in uris]
+        async def fake_sas(
+            uris: list[str], expiry_seconds: int = 86400, attachment_filenames: list[str | None] | None = None
+        ) -> list[str]:
+            suffix = "&attachment" if attachment_filenames is not None else ""
+            return [f"{uri}?s={expiry_seconds}{suffix}" for uri in uris]
 
         azure_storage.async_client.create_sas_urls = AsyncMock(side_effect=fake_sas)
         urls = await azure_storage.get_share_links([recording, download])
         assert urls == [
-            f"{recording.uri}?h={SENSITIVE_SHARE_URL_EXPIRY_HOURS}",
-            f"{download.uri}?h=24",
+            f"{recording.uri}?s={SENSITIVE_SHARE_URL_EXPIRY_HOURS * 3600}",
+            f"{download.uri}?s=86400&attachment",
         ]
+
+
+@pytest.mark.asyncio
+async def test_download_sas_urls_sign_an_octet_stream_attachment() -> None:
+    client = RealAsyncAzureStorageClient(account_name="acct", account_key=base64.b64encode(b"k" * 32).decode())
+
+    forced = await client.create_sas_urls(["azure://c/dir/page.html"], attachment_filenames=[None])
+    inline = await client.create_sas_urls(["azure://c/dir/shot.png"])
+
+    assert forced is not None and inline is not None
+    query = parse_qs(urlparse(forced[0]).query)
+    assert query["rscd"] == ["attachment; filename=\"page.html\"; filename*=UTF-8''page.html"]
+    assert query["rsct"] == ["application/octet-stream"]
+    assert "rscd" not in parse_qs(urlparse(inline[0]).query)
+
+
+@pytest.mark.asyncio
+async def test_a_managed_file_sas_expires_at_the_exact_lifetime_under_an_hour(
+    azure_storage: AzureStorageForTests,
+) -> None:
+    azure_storage.async_client = RealAsyncAzureStorageClient(
+        account_name="acct", account_key=base64.b64encode(b"k" * 32).decode()
+    )
+    uri = f"azure://{settings.AZURE_STORAGE_CONTAINER_UPLOADS}/{settings.ENV}/{TEST_ORGANIZATION_ID}/doc/shot.png"
+
+    before = datetime.now(UTC).replace(microsecond=0)
+    url = await azure_storage.presign_managed_file(
+        uri, TEST_ORGANIZATION_ID, expiry_seconds=1799, inline_content_type="image/png"
+    )
+    after = datetime.now(UTC)
+
+    assert url is not None
+    expiry = datetime.strptime(parse_qs(urlparse(url).query)["se"][0], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+    assert before + timedelta(seconds=1799) <= expiry <= after + timedelta(seconds=1799)
 
 
 @pytest.mark.asyncio
@@ -539,3 +601,177 @@ async def test_save_downloaded_files_retry_skips_stale_files_and_versions_fresh_
     assert registered == [fresh_file.name]
     attempt_two_listing = [row.uri.rsplit("/", 1)[-1] for row in rows if row.modified_at >= attempt_started_at]
     assert attempt_two_listing == [fresh_file.name]
+
+
+class _AzureBlobs:
+    """azure-storage-blob fake: blob properties, and chunked downloads that fail once the ETag no longer matches."""
+
+    def __init__(self, contents: list[bytes]) -> None:
+        self.blobs = {f"o_1/a_{i}.pdf": (data, f"etag-{i}") for i, data in enumerate(contents)}
+        self.replaced_after_stat: set[str] = set()
+
+    def get_container_client(self, _container: str) -> SimpleNamespace:
+        return SimpleNamespace(get_blob_client=self._blob)
+
+    def _blob(self, path: str) -> SimpleNamespace:
+        async def get_blob_properties() -> SimpleNamespace:
+            data, etag = self.blobs[path]
+            if path in self.replaced_after_stat:
+                self.blobs[path] = (data, etag + "-new")
+            return SimpleNamespace(size=len(data), etag=etag, content_settings=None, last_modified=None, metadata={})
+
+        async def download_blob(*, etag: str, match_condition: Any) -> SimpleNamespace:
+            data, current = self.blobs[path]
+            if etag != current:
+                raise azure_exceptions.ResourceModifiedError("The condition specified was not met.")
+
+            async def chunks() -> Any:
+                for start in range(0, len(data), 100):
+                    yield data[start : start + 100]
+
+            return SimpleNamespace(size=len(data), chunks=chunks)
+
+        return SimpleNamespace(get_blob_properties=get_blob_properties, download_blob=download_blob)
+
+
+@pytest.mark.parametrize("case, expected", PINNED_READ_CASES)
+@pytest.mark.asyncio
+async def test_azure_downloads_list_each_pdf_content_once_only_from_etag_pinned_reads(
+    monkeypatch: pytest.MonkeyPatch, case: str, expected: list[str]
+) -> None:
+    pdf = make_pdf("Invoice 1001")
+    blobs = _AzureBlobs([pdf, make_pdf("Invoice 1002") if case == "differs" else pdf, make_pdf("Statement 2002")])
+    if case == "replaced":
+        blobs.replaced_after_stat.add("o_1/a_1.pdf")
+    elif case == "missing":
+        del blobs.blobs["o_1/a_1.pdf"]
+    elif case == "oversize":
+        monkeypatch.setattr(settings, "BROWSER_DOWNLOAD_MAX_FILE_SIZE_BYTES", len(pdf) - 1)
+    storage = AzureStorageForTests(container=TEST_CONTAINER)
+    storage.async_client = RealAsyncAzureStorageClient(
+        account_name="acct", account_key=base64.b64encode(b"k" * 32).decode()
+    )
+    monkeypatch.setattr(storage.async_client, "_get_blob_service_client", lambda: blobs)
+    claimed = [pdf, pdf, make_pdf("Statement 2002")]
+
+    assert await unique_stored_pdf_ids(monkeypatch, storage, "azure://c/o_1", claimed) == expected
+
+
+class _BlobsThatRefuseOverwrite:
+    """azure-storage-blob fake with if-absent writes: a second write to a path raises ResourceExistsError."""
+
+    def __init__(self) -> None:
+        self.blobs: dict[str, tuple[bytes, dict[str, str]]] = {}
+
+    def get_container_client(self, _container: str) -> SimpleNamespace:
+        async def exists() -> bool:
+            return True
+
+        async def upload_blob(*, name: str, data: bytes, overwrite: bool, metadata: dict[str, str], **_: Any) -> None:
+            assert overwrite is False
+            if name in self.blobs:
+                raise azure_exceptions.ResourceExistsError("The specified blob already exists.")
+            self.blobs[name] = (data, metadata)
+
+        def get_blob_client(name: str) -> SimpleNamespace:
+            async def get_blob_properties() -> SimpleNamespace:
+                data, metadata = self.blobs[name]
+                return SimpleNamespace(size=len(data), metadata=metadata)
+
+            return SimpleNamespace(get_blob_properties=get_blob_properties)
+
+        return SimpleNamespace(exists=exists, upload_blob=upload_blob, get_blob_client=get_blob_client)
+
+
+@pytest.mark.asyncio
+async def test_a_cell_download_is_stored_once_registered_and_never_overwritten(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cells on Azure record the files their browser downloaded: written if absent, the same bytes again are a no-op, different
+    bytes under the same download id are refused, and a name that could escape its folder never reaches storage."""
+    blobs = _BlobsThatRefuseOverwrite()
+    container = settings.AZURE_STORAGE_CONTAINER_ARTIFACTS  # the container managed-file access is scoped to
+    storage = AzureStorageForTests(container=container)
+    storage.async_client = RealAsyncAzureStorageClient(
+        account_name="acct", account_key=base64.b64encode(b"k" * 32).decode()
+    )
+    monkeypatch.setattr(storage.async_client, "_get_blob_service_client", lambda: blobs)
+    registered: list[dict[str, Any]] = []
+
+    async def register(**values: Any) -> None:
+        registered.append(values)
+
+    download_id = uuid.uuid4()
+    observed_at = datetime.now(UTC)
+
+    async def store(data: bytes, filename: str = "invoice.pdf") -> str:
+        return await storage.store_observed_session_download(
+            organization_id=TEST_ORGANIZATION_ID,
+            browser_session_id=TEST_BROWSER_SESSION_ID,
+            download_id=download_id,
+            filename=filename,
+            data=data,
+            run_id=None,
+            observed_at=observed_at,
+            register=register,
+        )
+
+    artifact_id = await store(b"first")
+    blob_path = (
+        f"v1/{settings.ENV}/{TEST_ORGANIZATION_ID}/browser_sessions/{TEST_BROWSER_SESSION_ID}/downloads/cell/"
+        f"{download_id}/invoice.pdf"
+    )
+    assert blobs.blobs[blob_path] == (b"first", {"sha256_checksum": hashlib.sha256(b"first").hexdigest()})
+    assert registered[-1]["artifact_id"] == artifact_id
+    assert registered[-1]["uri"] == f"azure://{container}/{blob_path}"
+    assert registered[-1]["file_size"] == len(b"first")
+
+    assert await store(b"first") == artifact_id  # a retry of the same capture
+    with pytest.raises(ValueError, match="differs"):
+        await store(b"second")
+    assert blobs.blobs[blob_path][0] == b"first"
+    for bad_name in ("", "..", "a/b.pdf", "a\\b.pdf"):
+        with pytest.raises(ValueError, match="requires a filename"):
+            await store(b"x", bad_name)
+    assert len(registered) == 2
+
+
+@pytest.mark.asyncio
+async def test_managed_file_head_reads_only_the_requested_bytes(monkeypatch: pytest.MonkeyPatch) -> None:
+    data = b"\x89PNG" + b"\x00" * 100_000
+    served: list[int] = []
+
+    async def download_blob(offset: int = 0, length: int | None = None) -> SimpleNamespace:
+        chunk = data[offset : None if length is None else offset + length]
+        served.append(len(chunk))
+
+        async def readall() -> bytes:
+            return chunk
+
+        return SimpleNamespace(readall=readall)
+
+    blobs = SimpleNamespace(
+        get_container_client=lambda _c: SimpleNamespace(
+            get_blob_client=lambda _p: SimpleNamespace(download_blob=download_blob)
+        )
+    )
+    storage = AzureStorageForTests(container=TEST_CONTAINER)
+    storage.async_client = RealAsyncAzureStorageClient(
+        account_name="acct", account_key=base64.b64encode(b"k" * 32).decode()
+    )
+    monkeypatch.setattr(storage.async_client, "_get_blob_service_client", lambda: blobs)
+    uri = f"azure://{settings.AZURE_STORAGE_CONTAINER_UPLOADS}/{settings.ENV}/{TEST_ORGANIZATION_ID}/shot.png"
+
+    head = await storage.read_managed_file_head(uri, TEST_ORGANIZATION_ID, 64)
+
+    assert head == data[:64]
+    assert served == [64]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_managed_file_head_read_logs_one_warning(azure_storage: AzureStorageForTests) -> None:
+    azure_storage.async_client.download_file.return_value = None
+    uri = f"azure://{settings.AZURE_STORAGE_CONTAINER_UPLOADS}/{settings.ENV}/{TEST_ORGANIZATION_ID}/shot.png"
+
+    with capture_logs() as logs:
+        assert await azure_storage.read_managed_file_head(uri, TEST_ORGANIZATION_ID, 64) is None
+
+    assert [(log["log_level"], log["uri"]) for log in logs] == [("warning", uri)]

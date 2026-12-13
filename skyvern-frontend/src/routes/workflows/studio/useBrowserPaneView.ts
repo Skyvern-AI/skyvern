@@ -1,8 +1,11 @@
 import { useCallback, useEffect, useRef } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
+import { useQuery } from "@tanstack/react-query";
+import { getClient } from "@/api/AxiosClient";
+import { useCredentialGetter } from "@/hooks/useCredentialGetter";
+import type { BrowserSession } from "@/routes/workflows/types/browserSessionTypes";
 import { useWorkflowPermanentId } from "@/routes/workflows/WorkflowPermanentIdContext";
 
-import { useRecordingStore } from "@/store/useRecordingStore";
 import { useRecordingLauncherStore } from "@/store/useRecordingLauncherStore";
 import { useRunViewStore } from "@/store/RunViewStore";
 import {
@@ -16,8 +19,13 @@ import {
   resolveReplayAvailability,
   resolveLiveSurface,
   type BrowserPaneView,
+  type LiveSurface,
 } from "./browserPaneView";
-import { SYSTEM_RUN_FOCUS_PARAM, toReadableSearch } from "./panes";
+import {
+  emberBrowserFocusSessionId,
+  SYSTEM_RUN_FOCUS_PARAM,
+  toReadableSearch,
+} from "./panes";
 import { useRunVisuals, type RunVisuals } from "./useRunVisuals";
 import { useStudioInspectedRun } from "./useStudioInspectedRun";
 import { useStudioPanes } from "./useStudioPanes";
@@ -36,7 +44,8 @@ type BrowserPaneViewState = {
   runInDebugSession: boolean;
   // What the Live view shows: the shared debug-session singleton, or the
   // inspected run's own per-run stream (running outside the debug session).
-  liveSurface: "debug" | "run";
+  liveSurface: LiveSurface;
+  emberBrowserFocused: boolean;
   recordingAvailable: boolean;
   screenshotsAvailable: boolean;
   liveAvailable: boolean;
@@ -62,14 +71,12 @@ export function useBrowserPaneView(): BrowserPaneViewState {
   const intent = useStudioBrowserStore((s) => s.view);
   const setViewIntent = useStudioBrowserStore((s) => s.setView);
   const pinNonce = useRunViewStore((s) => s.pinNonce);
-  const isRecording = useRecordingStore((s) => s.isRecording);
   const demonstrationBrowserSessionId = useRecordingLauncherStore(
     (s) => s.demonstrationBrowserSessionId,
   );
   const userDrivingDebugBrowser =
-    isRecording ||
-    (demonstrationBrowserSessionId !== null &&
-      demonstrationBrowserSessionId === debugBrowserSessionId);
+    demonstrationBrowserSessionId !== null &&
+    demonstrationBrowserSessionId === debugBrowserSessionId;
   const recordingDeepLink = searchParams.get("view") === "recording";
 
   // Timeline selection outranks a pinned pill: a step click (?active= change or
@@ -138,17 +145,57 @@ export function useBrowserPaneView(): BrowserPaneViewState {
     visuals.workflowRun?.browser_session_id != null &&
     visuals.workflowRun.browser_session_id === debugBrowserSessionId;
   const blockRunInDebugSession = searchParams.has("bl") && runInDebugSession;
+  const emberTurnActive = useStudioBrowserStore((s) => s.emberTurnActive);
+  const emberFocusSessionId = emberTurnActive
+    ? emberBrowserFocusSessionId(searchParams)
+    : null;
+  const runBrowserSessionId = visuals.workflowRun?.browser_session_id ?? null;
+  const emberOnRunBrowser =
+    emberFocusSessionId != null &&
+    emberFocusSessionId !== debugBrowserSessionId &&
+    emberFocusSessionId === runBrowserSessionId;
+  const runBrowserOpen = useBrowserSessionOpen(
+    emberOnRunBrowser ? runBrowserSessionId : null,
+  );
+  const emberBrowserSurface =
+    emberFocusSessionId == null
+      ? null
+      : emberFocusSessionId === debugBrowserSessionId
+        ? "debug"
+        : emberOnRunBrowser && runBrowserOpen
+          ? "run"
+          : null;
+  const emberBrowserFocused = emberBrowserSurface != null;
+
+  // The URL change to the started run commits in a router transition after the
+  // store update, and the run query withholds the previous run until the new
+  // one loads, so the starting state holds until the started run is loaded.
+  const emberTestStart = useStudioBrowserStore((s) => s.emberTestStart);
+  const setEmberTestStart = useStudioBrowserStore((s) => s.setEmberTestStart);
+  const startedRunLoaded =
+    emberTestStart?.workflowRunId != null &&
+    visuals.workflowRun?.workflow_run_id === emberTestStart.workflowRunId;
+  useEffect(() => {
+    if (startedRunLoaded) setEmberTestStart(null);
+  }, [startedRunLoaded, setEmberTestStart]);
+  const emberTestStarting =
+    emberTurnActive &&
+    emberTestStart != null &&
+    !startedRunLoaded &&
+    !userDrivingDebugBrowser &&
+    (!explicit || searchParams.has(SYSTEM_RUN_FOCUS_PARAM));
 
   const { recordingAvailable, screenshotsAvailable } =
     resolveReplayAvailability(visuals);
 
-  const view = resolveBrowserPaneView({
+  const resolvedView = resolveBrowserPaneView({
     intent,
     recording: userDrivingDebugBrowser,
     scrubbing: visuals.scrubbing,
     inspectingRun: explicit,
     blockRunInDebugSession,
     systemFocused: searchParams.has(SYSTEM_RUN_FOCUS_PARAM),
+    emberBrowserFocused,
     runInDebugSession,
     running: visuals.running,
     hasRecording: visuals.recordingUrls.length > 0,
@@ -159,13 +206,16 @@ export function useBrowserPaneView(): BrowserPaneViewState {
     hasDebugSession: debugBrowserSessionId != null,
     failed: visuals.failed,
   });
+  const view = emberTestStarting ? "live" : resolvedView;
 
-  const liveSurface = resolveLiveSurface({
+  const resolvedLiveSurface = resolveLiveSurface({
     recording: userDrivingDebugBrowser,
+    emberBrowserSurface,
     running: visuals.running,
     runInDebugSession,
     hasRunId: runId != null,
   });
+  const liveSurface = emberTestStarting ? "starting" : resolvedLiveSurface;
 
   return {
     view,
@@ -176,8 +226,32 @@ export function useBrowserPaneView(): BrowserPaneViewState {
     debugBrowserSessionId,
     runInDebugSession,
     liveSurface,
+    emberBrowserFocused,
     recordingAvailable,
     screenshotsAvailable,
-    liveAvailable: visuals.running || debugBrowserSessionId != null,
+    liveAvailable:
+      visuals.running || debugBrowserSessionId != null || emberBrowserFocused,
   };
+}
+
+// Same key as the other session reads, so they share one fetch; polled because a run's browser can close later.
+function useBrowserSessionOpen(browserSessionId: string | null): boolean {
+  const credentialGetter = useCredentialGetter();
+  const { data } = useQuery<BrowserSession>({
+    queryKey: ["browserSession", browserSessionId],
+    queryFn: async () => {
+      const client = await getClient(credentialGetter, "sans-api-v1");
+      return client
+        .get(`/browser_sessions/${browserSessionId}`)
+        .then((response) => response.data);
+    },
+    enabled: browserSessionId != null,
+    staleTime: 0,
+    refetchInterval: 5000,
+  });
+  return (
+    browserSessionId != null &&
+    data?.browser_session_id === browserSessionId &&
+    !data.completed_at
+  );
 }

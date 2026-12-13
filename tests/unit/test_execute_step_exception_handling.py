@@ -27,14 +27,12 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from types import SimpleNamespace
 from typing import Any, Callable
 from unittest.mock import AsyncMock, MagicMock
 from zoneinfo import ZoneInfo
 
 import pytest
 
-from skyvern.config import settings as agent_settings
 from skyvern.exceptions import (
     BrowserSessionAlreadyOccupiedError,
     BrowserSessionClosed,
@@ -62,8 +60,18 @@ from skyvern.forge.sdk.models import Step, StepStatus
 from skyvern.forge.sdk.schemas.persistent_browser_sessions import PersistentBrowserSession
 from skyvern.forge.sdk.schemas.tasks import Task, TaskStatus
 from skyvern.webeye.browser_errors import BrowserTargetClosedError
+from skyvern.webeye.browser_state import BROWSER_CONNECTION_LOST_USER_MESSAGE
 from tests.unit._external_cdp_fakes import external_session_row
-from tests.unit.helpers import make_organization, make_step, make_task
+from tests.unit._task_block_fakes import lost_browser_state, run_bound_browser_state
+from tests.unit.conftest import settle_or_fail
+from tests.unit.helpers import (
+    ParkedOperation,
+    make_organization,
+    make_step,
+    make_task,
+    start_pooled_operation,
+    stop_pooled_operations,
+)
 
 # ``clean_up_task``'s real signature defaults; handlers that omit these kwargs get them.
 _CLEANUP_WEBHOOK_DEFAULT = True
@@ -104,12 +112,14 @@ async def _drive_execute_step(
     *,
     fail_task_result: bool = True,
     browser_session_id: str | None = None,
+    workflow_run_id: str | None = None,
+    agent: ForgeAgent | None = None,
 ) -> ExecuteStepOutcome:
     """Run ``execute_step`` so that ``exc`` is raised at the first in-``try`` await."""
-    agent = ForgeAgent()
+    agent = agent or ForgeAgent()
     now = datetime.now(UTC)
     organization = make_organization(now)
-    task = make_task(now, organization)
+    task = make_task(now, organization, workflow_run_id=workflow_run_id)
     step = make_step(now, task, step_id="step-0", status=StepStatus.running, order=0, output=None)
 
     fail_task_mock = AsyncMock(return_value=fail_task_result)
@@ -452,6 +462,57 @@ async def test_step_unable_to_execute_reraises_without_cleanup(monkeypatch: pyte
 
 
 @pytest.mark.asyncio
+async def test_cancelled_step_stops_only_its_own_pooled_operation_before_cancellation_propagates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cancelled step never reaches clean_up_task, so its background operation must be stopped and
+    awaited on the way out -- while another task's operation in the same process-wide pool keeps running."""
+    agent = ForgeAgent()
+    now = datetime.now(UTC)
+    own = ParkedOperation(make_task(now, make_organization(now)).task_id)
+    other = ParkedOperation("task-other")
+    pool = agent.async_operation_pool
+    settled_at_return: list[bool] = []
+
+    async def drive() -> ExecuteStepOutcome:
+        outcome = await _drive_execute_step(monkeypatch, asyncio.CancelledError(), agent=agent)
+        settled_at_return.append(own.settled.is_set())
+        return outcome
+
+    try:
+        own_handle = await start_pooled_operation(pool, own)
+        other_handle = await start_pooled_operation(pool, other)
+
+        finished, _ = await settle_or_fail(drive())
+        outcome = finished.result()
+
+        assert isinstance(outcome.raised, asyncio.CancelledError)
+        assert settled_at_return == [True], (
+            "the step's pooled operation was still running when its cancellation propagated"
+        )
+        assert own_handle.done()
+        assert pool.get_aio_task(own.task_id, own.type) is None
+        assert not other_handle.done()
+        assert pool.get_aio_task(other.task_id, other.type) is other_handle
+    finally:
+        await stop_pooled_operations(pool, own.task_id, other.task_id)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_step_keeps_its_cancellation_when_stopping_pooled_operations_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agent = ForgeAgent()
+    failing_stop = AsyncMock(side_effect=RuntimeError("pool unavailable"))
+    monkeypatch.setattr(agent.async_operation_pool, "cancel_task", failing_stop, raising=False)
+
+    outcome = await _drive_execute_step(monkeypatch, asyncio.CancelledError(), agent=agent)
+
+    failing_stop.assert_awaited_once()
+    assert isinstance(outcome.raised, asyncio.CancelledError)
+
+
+@pytest.mark.asyncio
 async def test_failed_to_send_webhook_is_swallowed_without_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
     """FailedToSendWebhook is swallowed (step returned); it never fails or cleans up the task."""
     outcome = await _drive_execute_step(monkeypatch, FailedToSendWebhook(task_id="task-123"))
@@ -464,100 +525,50 @@ async def test_failed_to_send_webhook_is_swallowed_without_cleanup(monkeypatch: 
     assert outcome.returned[2] is None
 
 
-# SKY-13472: execute_step recurses into the next step via `return await self.execute_step(...)`.
-# The parent frame's ``detailed_output`` (holding that step's ``scraped_page``) would otherwise stay
-# alive on the stack for the whole recursive subtree, pinning one ``ScrapedPage`` per level. Once
-# ``record_fail_fast_shadow`` and ``handle_completed_step`` have consumed it, nothing else reads it
-# before the child runs, so it is released. These drive one real ``execute_step`` frame to each of
-# the two recursive call sites and, via a spy on the recursive entry, assert the parent's
-# ``scraped_page`` is already cleared when the child begins — while proving the pre-release consumers
-# still saw the real page and the child's return value is forwarded unchanged.
 @pytest.mark.asyncio
-@pytest.mark.parametrize("path", ["retry", "execute_all_steps"], ids=["retry-site", "execute-all-steps-site"])
-async def test_execute_step_releases_scraped_page_before_recursion(monkeypatch: pytest.MonkeyPatch, path: str) -> None:
+@pytest.mark.parametrize(
+    ("workflow_run_id", "expected_final_screenshot"),
+    [("wr-123", False), (None, True)],
+    ids=["workflow-block", "standalone-task"],
+)
+async def test_goto_only_task_takes_final_screenshot_only_outside_a_workflow(
+    monkeypatch: pytest.MonkeyPatch, workflow_run_id: str | None, expected_final_screenshot: bool
+) -> None:
     agent = ForgeAgent()
     now = datetime.now(UTC)
     organization = make_organization(now)
-    task = make_task(now, organization)
-    step = make_step(now, task, step_id="step-0", status=StepStatus.running, order=0, output=None)
-    next_step = make_step(now, task, step_id="step-1", status=StepStatus.running, order=1, output=None)
-
-    scraped_page = object()
-    detailed_output = SimpleNamespace(scraped_page=scraped_page, cua_response=None)
-
-    step_after = make_step(
-        now,
-        task,
-        step_id="step-0",
-        status=StepStatus.failed if path == "retry" else StepStatus.completed,
-        order=0,
-        output=None,
+    task = make_task(
+        now, organization, navigation_goal=None, data_extraction_goal=None, workflow_run_id=workflow_run_id
     )
+    step = make_step(now, task, step_id="step-0", status=StepStatus.running, order=0, output=None)
 
+    page = MagicMock()
+    page.url = task.url
     browser_state = MagicMock()
-    browser_state.get_working_page = AsyncMock(return_value=MagicMock())
+    browser_state.must_get_working_page = AsyncMock(return_value=page)
 
+    monkeypatch.setattr("skyvern.forge.agent.app.DATABASE.workflow_runs.get_workflow_run", AsyncMock(return_value=None))
     monkeypatch.setattr("skyvern.forge.agent.app.DATABASE.tasks.get_task", AsyncMock(return_value=None))
     monkeypatch.setattr("skyvern.forge.agent.app.DATABASE.tasks.update_task", AsyncMock(return_value=task))
     monkeypatch.setattr("skyvern.forge.agent.app.AGENT_FUNCTION.validate_step_execution", AsyncMock(return_value=None))
-    monkeypatch.setattr("skyvern.forge.agent.app.AGENT_FUNCTION.post_step_execution", AsyncMock(return_value=None))
-    monkeypatch.setattr("skyvern.forge.agent.app.ARTIFACT_MANAGER.flush_step_archive", AsyncMock(return_value=None))
-    monkeypatch.setattr(type(agent_settings), "execute_all_steps", lambda self: True)
+    agent.initialize_execution_state = AsyncMock(return_value=(step, browser_state, None))  # type: ignore[method-assign]
+    agent.update_step = AsyncMock(return_value=step)  # type: ignore[method-assign]
+    agent.update_task = AsyncMock(return_value=task)  # type: ignore[method-assign]
+    clean_up_task = AsyncMock(return_value=None)
+    agent.clean_up_task = clean_up_task  # type: ignore[method-assign]
 
-    fail_fast_spy = AsyncMock(return_value=None)
-    monkeypatch.setattr("skyvern.forge.agent.record_fail_fast_shadow", fail_fast_spy)
-
-    agent.initialize_execution_state = AsyncMock(return_value=(step, browser_state, detailed_output))  # type: ignore[method-assign]
-    agent.register_async_operations = AsyncMock(return_value=None)  # type: ignore[method-assign]
-    agent.agent_step = AsyncMock(return_value=(step_after, detailed_output))  # type: ignore[method-assign]
-    agent.update_task_errors_from_detailed_output = AsyncMock(return_value=task)  # type: ignore[method-assign]
-    agent._sync_video_artifact_after_step = AsyncMock(return_value=None)  # type: ignore[method-assign]
-    handle_completed_step = AsyncMock(return_value=(None, None, next_step))
-    handle_failed_step = AsyncMock(return_value=next_step)
-    agent.handle_completed_step = handle_completed_step  # type: ignore[method-assign]
-    agent.handle_failed_step = handle_failed_step  # type: ignore[method-assign]
-
-    snapshots: dict[str, Any] = {}
-    calls = {"n": 0}
-    real_execute_step = agent.execute_step
-
-    async def spy(*args: Any, **kwargs: Any) -> Any:
-        calls["n"] += 1
-        if calls["n"] == 1:
-            return await real_execute_step(*args, **kwargs)
-        snapshots["scraped_page_at_child_entry"] = detailed_output.scraped_page
-        child_step = kwargs["step"] if "step" in kwargs else args[2]
-        return (child_step, None, None)
-
-    agent.execute_step = spy  # type: ignore[method-assign]
-
-    context = SkyvernContext(
-        organization_id=organization.organization_id, task_id=task.task_id, tz_info=ZoneInfo("UTC")
+    skyvern_context.set(
+        SkyvernContext(organization_id=organization.organization_id, task_id=task.task_id, tz_info=ZoneInfo("UTC"))
     )
-    skyvern_context.set(context)
     try:
-        result = await agent.execute_step(
-            organization=organization,
-            task=task,
-            step=step,
-            api_key="api-key",
-            download_baseline_files=[],
+        await agent.execute_step(
+            organization=organization, task=task, step=step, api_key="api-key", download_baseline_files=[]
         )
     finally:
         skyvern_context.reset()
 
-    # The recursion happened, and the child's return value is forwarded verbatim.
-    assert calls["n"] == 2
-    assert result == (next_step, None, None)
-
-    # The parent's scraped_page is already released when the child begins.
-    assert snapshots["scraped_page_at_child_entry"] is None
-    assert detailed_output.scraped_page is None
-
-    # Consumers that run before the release still saw the real page (behavior unchanged).
-    assert fail_fast_spy.await_args.kwargs["scraped_page"] is scraped_page
-    if path == "execute_all_steps":
-        assert handle_completed_step.await_args.kwargs["scraped_page"] is scraped_page
+    assert clean_up_task.await_count == 1
+    assert clean_up_task.await_args.kwargs["need_final_screenshot"] is expected_final_screenshot
 
 
 # These drive the REAL ``fail_task`` and ``clean_up_task``, because mocking exactly those two hides
@@ -860,3 +871,29 @@ async def test_a_lost_registered_browser_fails_the_step_with_the_registrations_f
         assert reason == get_user_facing_exception_message(exc)
     else:
         assert ("is no longer usable" if session == "external_closed" else "no longer reachable") in reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workflow_run_id", [None, "wr_1"], ids=["standalone_task", "workflow_run"])
+@pytest.mark.parametrize("browser_lost", [True, False], ids=["lost", "healthy"])
+async def test_a_mid_run_browser_loss_names_itself_in_the_task_failure_reason(
+    monkeypatch: pytest.MonkeyPatch, workflow_run_id: str | None, browser_lost: bool
+) -> None:
+    """A run that lost its browser says so, instead of reporting the page as merely missing.
+
+    ``initialize_execution_state`` raises the already-gone browser before ``execute_step`` binds its
+    own ``browser_state``, so the handler has to read the latched loss off the run id. Without the
+    distinction the customer cannot tell a lost browser from an ordinary missing page, and retries a
+    run whose earlier submissions may already have gone through.
+    """
+    state = lost_browser_state("wr_1") if browser_lost else run_bound_browser_state("wr_1")[0]
+    monkeypatch.setattr(
+        "skyvern.forge.agent.app.BROWSER_MANAGER",
+        MagicMock(get_for_workflow_run=MagicMock(return_value=state), get_for_task=MagicMock(return_value=state)),
+    )
+    exc = MissingBrowserStatePage(task_id="task-123", workflow_run_id=workflow_run_id)
+
+    outcome = await _drive_execute_step(monkeypatch, exc, workflow_run_id=workflow_run_id)
+
+    reason = outcome.fail_task.await_args.args[2]
+    assert reason == (BROWSER_CONNECTION_LOST_USER_MESSAGE if browser_lost else get_user_facing_exception_message(exc))

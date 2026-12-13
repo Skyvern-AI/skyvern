@@ -1,23 +1,30 @@
 import asyncio
-from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 
-from skyvern.forge.sdk.core import skyvern_context
-from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
+from skyvern.config import settings
+from skyvern.forge.sdk.artifact.storage.local import LocalStorage
+from skyvern.forge.sdk.artifact.storage.s3 import S3Storage
+from skyvern.forge.sdk.encrypt.files import FILE_MAGIC
 from skyvern.schemas.browser_session_close import BrowserSessionCloseReason
-from skyvern.schemas.browser_session_kind import BrowserSessionKind
 from skyvern.webeye import default_persistent_sessions_manager as manager_mod
-from skyvern.webeye import real_browser_manager
 from skyvern.webeye.browser_artifacts import BrowserArtifacts
-from skyvern.webeye.browser_engine import PLAYWRIGHT_SPEC
+from skyvern.webeye.browser_factory import BrowserContextFactory
 from skyvern.webeye.default_persistent_sessions_manager import BrowserSession, DefaultPersistentSessionsManager
 from skyvern.webeye.persistent_sessions_manager import PBS_TASK_RUNNABLE_TYPE
-from skyvern.webeye.real_browser_manager import RealBrowserManager
+from skyvern.webeye.profile_cookie_merge import BANKED_COOKIES_FILENAME
 from skyvern.webeye.real_browser_state import RealBrowserState
-from tests.unit.forge_log_capture import capture_runtime_logs
+from skyvern.webeye.session_cookies import read_persisted_session_cookies
+from tests.unit.forge.sdk.artifact.storage.test_helpers import (
+    ProfileTransport,
+    artifact_root,
+    install_s3_profile_transport,
+)
+from tests.unit.forge.sdk.test_create_browser_profile_from_session_route import _session as _profile_session
+from tests.unit.test_browser_context_factory_marker import _factory_harness, _stub_local_launch
 
 
 class _LaunchBrowserSessionsRepository:
@@ -128,19 +135,45 @@ async def test_close_session_skips_in_memory_export_for_mismatched_org(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "legacy",
+        "encrypted",
+        "encrypted-read-only",
+        "encrypted-failed-seed",
+        "fork",
+        "reuse",
+        "stale-seed",
+        "deleted-seed",
+        "legacy-reuse",
+        "legacy-fork",
+        "legacy-remote-reuse",
+        "legacy-stale-seed",
+        "legacy-deleted-seed",
+        "remote-fork",
+        "remote-reuse",
+        "remote-failed-close",
+    ],
+)
 async def test_close_session_exports_and_closes_for_matching_org(
     manager: DefaultPersistentSessionsManager,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    mode: str,
 ) -> None:
+    if mode != "legacy":
+        await _assert_persistent_profile_export(manager, monkeypatch, tmp_path, mode)
+        return
     browser_state = MagicMock()
     browser_state.close = AsyncMock()
     browser_state.browser_context = MagicMock()
-    browser_state.browser_artifacts = SimpleNamespace(
-        browser_session_dir="/tmp/pbs_owned",
-        video_artifacts=[],
-    )
+    browser_state.profile_read_only = False
+    browser_state.browser_artifacts = BrowserArtifacts(browser_session_dir="/tmp/pbs_owned")
     storage = MagicMock()
     storage.store_browser_profile = AsyncMock()
     persisted_session = MagicMock()
+    persisted_session.generate_browser_profile = True
     persisted_session.should_export_profile.return_value = True
     manager.database.browser_sessions.get_persistent_browser_session.return_value = persisted_session
 
@@ -166,6 +199,7 @@ async def test_close_session_exports_and_closes_for_matching_org(
         organization_id="org_owner",
         profile_id="pbs_owned",
         directory="/tmp/pbs_owned",
+        require_encryption=False,
     )
     browser_state.close.assert_awaited_once()
     assert cached.retirement.reason == "session_ending"
@@ -174,6 +208,132 @@ async def test_close_session_exports_and_closes_for_matching_org(
         "pbs_owned",
         "org_owner",
     )
+
+
+async def _assert_persistent_profile_export(
+    manager: DefaultPersistentSessionsManager, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: str
+) -> None:
+    legacy_seed = mode.startswith("legacy-")
+    mode = mode.removeprefix("legacy-")
+    monkeypatch.setattr(settings, "BROWSER_SESSION_BASE_PATH", str(tmp_path / "storage"))
+    monkeypatch.setattr(settings, "TEMP_PATH", str(tmp_path / "temp"))
+    monkeypatch.setattr(settings, "SKYVERN_ARTIFACT_ENCRYPTION_KEYS", (artifact_root(),))
+    monkeypatch.setattr(settings, "SKYVERN_ENCRYPT_BROWSER_PROFILES", not legacy_seed)
+    working_dir = tmp_path / "profile"
+    working_dir.mkdir()
+    remote = mode.startswith("remote-")
+    storage = S3Storage() if remote else LocalStorage()
+    transport = ProfileTransport()
+    if isinstance(storage, S3Storage):
+        monkeypatch.setattr(settings, "AWS_S3_BUCKET_BROWSER_SESSIONS", "profile-test")
+        install_s3_profile_transport(storage, transport, monkeypatch)
+    cookie = {"name": "session", "value": "persisted", "domain": "fixture.invalid", "path": "/", "expires": -1}
+    context = MagicMock()
+    context.cookies = AsyncMock(return_value=[cookie])
+    playwright = MagicMock()
+    artifacts = BrowserArtifacts(browser_session_dir=str(working_dir))
+    cleanup = None
+    fork = mode in {"fork", "remote-fork"}
+    seeded = fork or remote or mode in {"reuse", "stale-seed", "deleted-seed"}
+    if seeded:
+        (working_dir / "seed").write_text("before")
+        (working_dir / BANKED_COOKIES_FILENAME).write_text("[]")
+        await storage.store_browser_profile("org_owner", "bp_seed", str(working_dir))
+        monkeypatch.setattr(settings, "SKYVERN_ENCRYPT_BROWSER_PROFILES", False)
+        monkeypatch.setattr(settings, "BROWSER_TYPE", "chromium-headless")
+        _factory_harness(monkeypatch, storage=storage)
+        from skyvern.webeye import browser_factory
+
+        monkeypatch.setattr(
+            browser_factory.app.AGENT_FUNCTION, "should_apply_banked_cookies", AsyncMock(return_value=True)
+        )
+        playwright = _stub_local_launch(monkeypatch, tmp_path)
+        playwright.chromium.launch_persistent_context = AsyncMock(return_value=context)
+        _, artifacts, cleanup = await BrowserContextFactory.create_browser_context(
+            playwright,
+            organization_id="org_owner",
+            browser_profile_id="bp_seed",
+            browser_session_id="pbs_owned",
+            _profile_export_fork=fork,
+        )
+        assert artifacts._seed_profile_encrypted is not legacy_seed
+        if legacy_seed and not remote:
+            durable = tmp_path / "storage" / "org_owner" / "profiles" / "bp_seed"
+            assert (Path(artifacts.browser_session_dir or "") == durable) is not fork
+            if mode in {"stale-seed", "deleted-seed"}:
+                # Simulate Chromium closing after the durable profile was deleted or migrated.
+                context.cookies.return_value = []
+
+        if mode == "stale-seed":
+            (working_dir / "seed").write_text("newer")
+            await storage.store_browser_profile(
+                "org_owner", "bp_seed", str(working_dir), require_encryption=legacy_seed
+            )
+        elif mode == "deleted-seed":
+            await storage.delete_browser_profile("org_owner", "bp_seed", hard_delete=True)
+    uploads_before_close = transport.objects.copy()
+
+    async def close_context() -> None:
+        if not legacy_seed:
+            assert transport.objects == uploads_before_close or fork
+        if mode == "remote-failed-close":
+            raise RuntimeError("context close failed")
+        if Path(str(artifacts.browser_session_dir)).is_dir():
+            (Path(str(artifacts.browser_session_dir)) / "closed").touch()
+
+    playwright.stop = AsyncMock()
+    context.close = close_context
+    state = RealBrowserState(
+        pw=playwright, browser_context=context, browser_artifacts=artifacts, browser_cleanup=cleanup
+    )
+    state.profile_read_only = mode == "encrypted-read-only"
+    if mode == "encrypted-failed-seed":
+        artifacts.mark_seed_load_failed()
+    manager._browser_sessions["pbs_owned"] = BrowserSession(browser_state=state, organization_id="org_owner")
+    manager.database.browser_sessions.get_persistent_browser_session.return_value = _profile_session(
+        persistent_browser_session_id="pbs_owned",
+        organization_id="org_owner",
+        browser_profile_id="bp_seed" if seeded else None,
+        profile_read_only=state.profile_read_only,
+        generate_browser_profile=fork or not seeded,
+    )
+    with (
+        patch.object(manager_mod, "app", SimpleNamespace(STORAGE=storage)),
+        patch.object(manager_mod.settings, "BROWSER_STREAMING_MODE", "vnc"),
+    ):
+        await manager.close_session("org_owner", "pbs_owned")
+
+    assert "pbs_owned" not in manager._browser_sessions
+    if seeded:
+        seed = await storage.retrieve_browser_profile_snapshot("org_owner", "bp_seed")
+        assert (seed is None) == (mode == "deleted-seed")
+        exported_ok = fork or mode == "remote-reuse"
+        assert await storage.browser_profile_exists("org_owner", "pbs_owned") is exported_ok
+        if seed:
+            reused = mode == "reuse"
+            assert seed.encrypted is (not legacy_seed or mode == "stale-seed")
+            assert read_persisted_session_cookies(seed.directory) == ([cookie] if reused else [])
+            assert (Path(seed.directory) / "seed").read_text() == ("newer" if mode == "stale-seed" else "before")
+            assert (Path(seed.directory) / "closed").exists() is reused
+            if mode == "reuse":
+                assert not (Path(seed.directory) / BANKED_COOKIES_FILENAME).exists()
+        if exported_ok:
+            assert all(transport.objects[uri] == content for uri, content in uploads_before_close.items())
+            assert all(uri.endswith(".zip.enc") is not legacy_seed for uri in transport.objects)
+            exported = await storage.retrieve_browser_profile_snapshot("org_owner", "pbs_owned")
+            assert exported and exported.encrypted is not legacy_seed
+            assert read_persisted_session_cookies(exported.directory) == [cookie]
+        if mode == "remote-failed-close":
+            assert transport.objects == uploads_before_close
+        return
+    files = list((tmp_path / "storage").rglob("*.enc"))
+    if mode != "encrypted":
+        assert files == []
+        return
+    (sealed,) = files
+    assert sealed.name == "pbs_owned.zip.enc" and sealed.read_bytes().startswith(FILE_MAGIC)
+    restored = await storage.retrieve_browser_profile("org_owner", "pbs_owned")
+    assert read_persisted_session_cookies(restored) == [cookie]
 
 
 @pytest.mark.asyncio
@@ -212,11 +372,10 @@ async def test_cancelled_close_retains_browser_and_port_cleanup(
     browser_state = MagicMock()
     browser_state.close = AsyncMock()
     browser_state.browser_context = MagicMock()
-    browser_state.browser_artifacts = SimpleNamespace(
-        browser_session_dir="/tmp/pbs_cancelled",
-        video_artifacts=[],
-    )
+    browser_state.profile_read_only = False
+    browser_state.browser_artifacts = BrowserArtifacts(browser_session_dir="/tmp/pbs_cancelled")
     persisted_session = MagicMock()
+    persisted_session.generate_browser_profile = False
     persisted_session.should_export_profile.return_value = False
     manager.database.browser_sessions.get_persistent_browser_session.return_value = persisted_session
     manager._browser_sessions["pbs_cancelled"] = BrowserSession(
@@ -232,7 +391,7 @@ async def test_cancelled_close_retains_browser_and_port_cleanup(
         patch.object(manager_mod.settings, "BROWSER_STREAMING_MODE", "vnc"),
     ):
         close_task = asyncio.create_task(manager.close_session("org_owner", "pbs_cancelled"))
-        await persist_started.wait()
+        await asyncio.wait_for(persist_started.wait(), timeout=5)
         close_task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await close_task
@@ -283,119 +442,6 @@ async def test_owning_run_is_active_releases_a_task_that_no_longer_exists(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "browser_type,streaming_mode",
-    [("chromium-headful", "cdp"), ("cdp-connect", "vnc"), ("cdp-connect", "cdp")],
-)
-@pytest.mark.parametrize("stage", ["create", "create_failure", "pre_run_end", "workflow", "task"])
-async def test_standalone_launch_runtime_session_identity(browser_type: str, streaming_mode: str, stage: str) -> None:
-    manager, repository = _launch_manager()
-    browser_manager = RealBrowserManager()
-    driver = MagicMock(stop=AsyncMock())
-    selection = replace(PLAYWRIGHT_SPEC.select(selection_reason="test"), start_driver=AsyncMock(return_value=driver))
-    context = MagicMock()
-    page = MagicMock(context=context, close=AsyncMock())
-    page.is_closed.return_value = False
-    page.url = "https://example.invalid/private-page?token=synthetic"
-    context.pages = [page, MagicMock()]
-    factory = AsyncMock(return_value=(context, BrowserArtifacts(), None))
-    if stage == "create_failure":
-        factory.side_effect = RuntimeError("private launch detail https://example.invalid/private-endpoint")
-    ambient = SkyvernContext(
-        workflow_run_id="unrelated-workflow",
-        task_id="unrelated-task",
-        browser_session_id="unrelated-session",
-        run_id="unrelated-parent",
-    )
-    owner = SkyvernContext(
-        workflow_run_id="workflow-owner" if stage == "workflow" else None,
-        task_id="task-owner",
-        browser_session_id="pbs_local",
-    )
-    agent_function = SimpleNamespace(build_proxy_session_extra_http_headers=lambda _: None)
-    with (
-        patch.object(
-            manager_mod, "app", SimpleNamespace(BROWSER_MANAGER=browser_manager, AGENT_FUNCTION=agent_function)
-        ),
-        patch.object(manager_mod.settings, "BROWSER_TYPE", browser_type),
-        patch.object(manager_mod.settings, "BROWSER_STREAMING_MODE", streaming_mode),
-        patch.object(manager_mod, "_allocate_cdp_port", return_value=9242),
-        patch.object(manager_mod, "_release_cdp_port"),
-        patch.object(manager_mod, "_probe_local_cdp_address", AsyncMock(return_value=None)),
-        patch.object(browser_manager, "get_or_resolve_engine_selection", AsyncMock(return_value=selection)),
-        patch.object(real_browser_manager.BrowserContextFactory, "create_browser_context", factory),
-        patch.object(RealBrowserState, "get_or_create_page", AsyncMock(return_value=page)),
-        capture_runtime_logs() as logs,
-    ):
-        with skyvern_context.scoped(ambient):
-            await manager.create_session(organization_id="org_local", url=page.url, session_kind=BrowserSessionKind.api)
-            await asyncio.gather(*list(manager._background_tasks))
-        if stage != "create_failure":
-            assert repository.session.status == "running"
-            state = await manager.get_browser_state("pbs_local")
-            assert isinstance(state, RealBrowserState)
-            if stage in {"workflow", "task"}:
-                with skyvern_context.scoped(owner):
-                    for _ in range(2):
-                        assert (
-                            await manager.get_browser_state(
-                                "pbs_local",
-                                organization_id="org_local",
-                                acquire=True,
-                                expected_runnable_id=owner.workflow_run_id or owner.task_id,
-                                workflow_run_id=owner.workflow_run_id,
-                                task_id=owner.task_id,
-                            )
-                            is state
-                        )
-            if stage != "create":
-                crash = next(call.args[1] for call in page.on.call_args_list if call.args[0] == "crash")
-                disconnect = next(
-                    call.args[1] for call in context.browser.on.call_args_list if call.args[0] == "disconnected"
-                )
-                close = next(call.args[1] for call in context.on.call_args_list if call.args[0] == "close")
-                with skyvern_context.scoped(ambient):
-                    for _ in range(2):
-                        crash(page)
-                    await asyncio.gather(*list(state._detached_teardown_tasks))
-                    context.browser.is_connected.return_value = False
-                    for _ in range(2):
-                        disconnect(context.browser)
-                        close(context)
-        else:
-            assert await manager.get_browser_state("pbs_local") is None
-
-    events = [entry for entry in logs if entry.get("browser_runtime_event")]
-    acquisitions = [entry for entry in events if entry["browser_runtime_event"] == "acquire_result"]
-    assert [entry["acquire_mode"] for entry in acquisitions] == (
-        ["create", "reuse"] if stage in {"workflow", "task"} else ["create"]
-    )
-    assert acquisitions[0]["outcome"] == ("failure" if stage == "create_failure" else "success")
-    if stage not in {"create", "create_failure"}:
-        assert [entry["browser_runtime_event"] for entry in events[-2:]] == ["page_crash", "runtime_ended"]
-        assert len(events) == len(acquisitions) + 2
-        assert all(entry["expected"] is False for entry in events[-2:])
-    assert [event["browser_session_id"] for event in events] == ["pbs_local"] * len(events)
-    for index, event in enumerate(events):
-        acquired = index > 0 and stage in {"workflow", "task"}
-        assert event["workflow_run_id"] == (owner.workflow_run_id if acquired else None)
-        assert event["task_id"] == (owner.task_id if acquired else None)
-        assert not event.get("run_id")
-        assert not {"url", "error", "exception", "exc_info"} & event.keys()
-        assert "private-" not in str(event) and "private launch detail" not in str(event)
-        assert "unrelated" not in str(event)
-    assert not [entry for entry in ambient.log if entry.get("browser_runtime_event")]
-    assert [entry for entry in owner.log if entry.get("browser_runtime_event")] == (
-        [{key: value for key, value in entry.items() if key != "log_level"} for entry in events[1:]]
-        if stage in {"workflow", "task"}
-        else []
-    )
-    assert factory.await_args.kwargs["browser_session_id"] is None
-    assert factory.await_args.kwargs["_reconcile_persistent_init_scripts"] is False
-    assert factory.await_args.kwargs["cdp_port"] == (None if browser_type == "cdp-connect" else 9242)
-
-
-@pytest.mark.asyncio
 async def test_launch_standalone_browser_publishes_cdp_address() -> None:
     manager, repository = _launch_manager()
     browser_state = MagicMock()
@@ -431,7 +477,8 @@ async def test_launch_standalone_browser_publishes_cdp_address() -> None:
         retry_timeout=0.25,
         timeout=1,
     )
-    assert browser_manager._create_browser_state.await_args.kwargs["cdp_port"] == 9242
+    launch_args = browser_manager._create_browser_state.await_args.kwargs
+    assert (launch_args["cdp_port"], launch_args["browser_session_id"]) == (9242, "pbs_local")
     assert manager._browser_sessions["pbs_local"].cdp_port == 9242
     assert repository.session.status == "running"
     assert repository.session.started_at is not None
@@ -502,6 +549,7 @@ async def test_launch_records_whether_the_requested_profile_loaded_before_the_se
 ) -> None:
     manager, repository = _launch_manager()
     repository.session.browser_profile_id = "bp_saved"
+    repository.session.generate_browser_profile = False
     browser_state = MagicMock()
     browser_state.browser_artifacts = BrowserArtifacts(applied_browser_profile_id=applied_browser_profile_id)
     browser_state.get_or_create_page = AsyncMock(return_value=MagicMock())

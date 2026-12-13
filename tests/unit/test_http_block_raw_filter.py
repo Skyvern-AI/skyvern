@@ -338,6 +338,7 @@ class TestWorkflowRunSummary:
     def test_build_workflow_run_summary_empty_outputs(self) -> None:
         """Test summary with no block outputs."""
         context = MagicMock()
+        context.run_status = None
         context.workflow_run_id = "wr_123"
         context.workflow_run_outputs = {}
 
@@ -354,6 +355,7 @@ class TestWorkflowRunSummary:
     def test_build_workflow_run_summary_merges_extracted_information(self) -> None:
         """Test that output.extracted_information is merged from all blocks."""
         context = MagicMock()
+        context.run_status = None
         context.workflow_run_id = "wr_456"
         context.workflow_run_outputs = {
             "NavigationBlock": {
@@ -381,6 +383,7 @@ class TestWorkflowRunSummary:
     def test_build_workflow_run_summary_aggregates_downloaded_files(self) -> None:
         """Test that downloaded_files are aggregated from all blocks."""
         context = MagicMock()
+        context.run_status = None
         context.workflow_run_id = "wr_789"
         context.workflow_run_outputs = {
             "Block1": {
@@ -405,6 +408,7 @@ class TestWorkflowRunSummary:
     def test_build_workflow_run_summary_aggregates_errors(self) -> None:
         """Test that errors are aggregated from all blocks."""
         context = MagicMock()
+        context.run_status = None
         context.workflow_run_id = "wr_errors"
         context.workflow_run_outputs = {
             "Block1": {
@@ -428,6 +432,7 @@ class TestWorkflowRunSummary:
     def test_build_workflow_run_summary_uses_last_status(self) -> None:
         """Test that the last block's status is used."""
         context = MagicMock()
+        context.run_status = None
         context.workflow_run_id = "wr_status"
         context.workflow_run_outputs = {
             "Block1": {"status": "completed", "errors": []},
@@ -442,6 +447,7 @@ class TestWorkflowRunSummary:
     def test_status_converted_to_string_in_summary(self) -> None:
         """Test that TaskStatus enum is converted to string in summary."""
         context = MagicMock()
+        context.run_status = None
         context.workflow_run_id = "wr_enum"
         context.workflow_run_outputs = {
             "Block1": {"status": TaskStatus.completed, "errors": []},

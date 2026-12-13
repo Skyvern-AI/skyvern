@@ -1,11 +1,14 @@
 import { ProxyLocation, RunEngine } from "@/api/types";
 import {
+  AgentStepApprovedDestinations,
   CodeBlockDataSchema,
   CodeBlockStep,
   CredentialFallbackTrigger,
   CredentialSelectionStrategy,
   EmailBodyFormat,
+  EmailOrganizeAction,
   EmailTransport,
+  WorkflowBlockDocFields,
   WorkflowBlockType,
   WorkflowModel,
   WorkflowRetryPolicy,
@@ -13,7 +16,6 @@ import {
 
 export type WorkflowCreateYAMLRequest = {
   title: string;
-  recording_id?: string | null;
   description?: string | null;
   proxy_location?: ProxyLocation | null;
   webhook_callback_url?: string | null;
@@ -78,6 +80,7 @@ export type WorkflowParameterYAML = ParameterYAMLBase & {
   parameter_type: "workflow";
   workflow_parameter_type: string;
   default_value?: unknown;
+  sensitivity?: "permissive" | "redacted" | "secret";
 };
 
 export type BitwardenLoginCredentialParameterYAML = ParameterYAMLBase & {
@@ -171,6 +174,7 @@ export type BlockYAML =
   | LoginBlockYAML
   | WaitBlockYAML
   | TerminateBlockYAML
+  | AgentStepBlockYAML
   | FileDownloadBlockYAML
   | PDFParserBlockYAML
   | Taskv2BlockYAML
@@ -182,20 +186,26 @@ export type BlockYAML =
   | EmailInboxBlockYAML
   | GoogleSheetsReadBlockYAML
   | GoogleSheetsWriteBlockYAML
+  | PowerBIQueryBlockYAML
   | PdfFillBlockYAML
-  | SplitPdfBlockYAML;
+  | SplitPdfBlockYAML
+  | IntegrationActionBlockYAML;
 
-export type BlockYAMLBase = {
+export type BlockYAMLBase = WorkflowBlockDocFields & {
   block_type: WorkflowBlockType;
   label: string;
   continue_on_failure?: boolean;
   next_loop_on_failure?: boolean;
   next_block_label?: string | null;
   ignore_workflow_system_prompt?: boolean;
+  notes?: string | null;
+  trailing_notes?: string | null;
+  description?: string | null;
 };
 
 export type TaskBlockYAML = BlockYAMLBase & {
   block_type: "task";
+  complete_verification?: boolean;
   url: string | null;
   title?: string;
   navigation_goal: string | null;
@@ -262,6 +272,8 @@ export type DataExportBlockYAML = BlockYAMLBase & {
 
 export type ActionBlockYAML = BlockYAMLBase & {
   block_type: "action";
+  selector?: string | null;
+  ai_fallback?: "fallback" | "proactive";
   url: string | null;
   title?: string;
   navigation_goal: string | null;
@@ -279,6 +291,8 @@ export type ActionBlockYAML = BlockYAMLBase & {
 
 export type NavigationBlockYAML = BlockYAMLBase & {
   block_type: "navigation";
+  complete_verification?: boolean;
+  complete_criterion_is_untrusted?: boolean;
   url: string | null;
   title?: string;
   navigation_goal: string | null;
@@ -319,6 +333,8 @@ export type ExtractionBlockYAML = BlockYAMLBase & {
 
 export type LoginBlockYAML = BlockYAMLBase & {
   block_type: "login";
+  complete_verification?: boolean;
+  skip_saved_profile?: boolean;
   url: string | null;
   title?: string;
   navigation_goal: string | null;
@@ -347,6 +363,18 @@ export type TerminateBlockYAML = BlockYAMLBase & {
   error_code: string | null;
 };
 
+export type AgentStepBlockYAML = BlockYAMLBase & {
+  block_type: "agent_step";
+  prompt: string;
+  data_schema: Record<string, unknown> | string | null;
+  max_turns: number;
+  model?: WorkflowModel | null;
+  tools?: Array<string> | null;
+  approved_destinations?: Record<string, AgentStepApprovedDestinations> | null;
+  allow_open_destinations_after_private_read?: boolean;
+  parameter_keys?: Array<string> | null;
+};
+
 export type FileDownloadBlockYAML = BlockYAMLBase & {
   block_type: "file_download";
   download_target?: "website" | "s3" | "azure" | "google_drive" | "sftp";
@@ -370,6 +398,7 @@ export type FileDownloadBlockYAML = BlockYAMLBase & {
   sftp_private_key_passphrase?: string | null;
   sftp_remote_path?: string | null;
   sftp_host_key?: string | null;
+  sftp_source_path?: string | null;
   continue_on_empty?: boolean;
   url: string | null;
   title?: string;
@@ -398,6 +427,7 @@ export type CodeBlockYAML = BlockYAMLBase & {
   user_owned_goal?: boolean | null;
   goal_needs_regeneration?: boolean | null;
   code_edited_by_hand?: boolean | null;
+  totp_verification_url?: string | null;
 };
 
 export type TextPromptBlockYAML = BlockYAMLBase & {
@@ -433,6 +463,7 @@ export type FileUploadBlockYAML = BlockYAMLBase & {
   azure_blob_container_name?: string | null;
   google_credential_id?: string | null;
   google_drive_folder_id?: string | null;
+  google_drive_save_as_sheet?: boolean;
   sftp_host?: string | null;
   sftp_port?: number | null;
   sftp_username?: string | null;
@@ -464,8 +495,11 @@ export type SendEmailBlockYAML = BlockYAMLBase & {
   file_attachments?: Array<string> | null;
   transport?: EmailTransport | null;
   credential_id?: string | null;
+  credential_source?: "native" | "nango";
+  connection_id?: string | null;
   cc?: Array<string>;
   bcc?: Array<string>;
+  reply_to_message_id?: string | null;
 };
 
 export type FileUrlParserBlockYAML = BlockYAMLBase & {
@@ -549,6 +583,9 @@ export type HttpRequestBlockYAML = BlockYAMLBase & {
   download_filename?: string | null;
   save_response_as_file?: boolean;
   secret_response_paths?: Array<string> | null;
+  max_retries?: number;
+  retry_delay_seconds?: number;
+  retry_non_idempotent?: boolean;
 };
 
 export type PrintPageBlockYAML = BlockYAMLBase & {
@@ -575,6 +612,8 @@ export type EmailInboxBlockYAML = BlockYAMLBase & {
   block_type: "email_inbox";
   email_client: "gmail" | "outlook";
   credential_id: string | null;
+  credential_source?: "native" | "nango";
+  connection_id?: string | null;
   folder: string;
   prompt: string;
   sender: string | null;
@@ -583,6 +622,15 @@ export type EmailInboxBlockYAML = BlockYAMLBase & {
   max_results: number;
   include_body: boolean;
   download_attachments: boolean;
+  message_id?: string | null;
+  trigger_email?: boolean;
+  organize_action?: EmailOrganizeAction | null;
+  organize_label?: string | null;
+  unread_only?: boolean;
+  skip_label?: string | null;
+  received_since_run_start?: boolean;
+  received_after?: string | null;
+  max_wait_seconds?: number | null;
   parameter_keys?: Array<string> | null;
 };
 
@@ -609,6 +657,16 @@ export type GoogleSheetsWriteBlockYAML = BlockYAMLBase & {
   parameter_keys?: Array<string> | null;
 };
 
+export type PowerBIQueryBlockYAML = BlockYAMLBase & {
+  block_type: "powerbi_query";
+  credential_source?: "native" | "nango";
+  connection_id: string;
+  dataset_id: string;
+  query: string;
+  max_rows: number;
+  parameter_keys?: Array<string> | null;
+};
+
 export type PdfFillBlockYAML = BlockYAMLBase & {
   block_type: "pdf_fill";
   file_url: string;
@@ -623,5 +681,14 @@ export type SplitPdfBlockYAML = BlockYAMLBase & {
   file_url: string;
   prompt: string;
   llm_key?: string | null;
+  parameter_keys?: Array<string> | null;
+};
+
+export type IntegrationActionBlockYAML = BlockYAMLBase & {
+  block_type: "integration_action";
+  integration_id: string;
+  action_id: string;
+  connection_id: string | null;
+  inputs: Record<string, unknown>;
   parameter_keys?: Array<string> | null;
 };

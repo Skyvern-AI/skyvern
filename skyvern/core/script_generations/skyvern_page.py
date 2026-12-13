@@ -40,8 +40,9 @@ from skyvern.webeye.actions.action_types import ActionType
 from skyvern.webeye.browser_engine import BrowserEngineSelection
 from skyvern.webeye.dom_inspection import read_locator_selected_state
 from skyvern.webeye.navigation import redact_url_secrets
+from skyvern.webeye.redacted_screen_mask import cover_opened_redacted_values, cover_typed_redacted_values
 from skyvern.webeye.utils.dom import is_post_dispatch_click_timeout
-from skyvern.webeye.utils.page import mask_otp_values_in_html
+from skyvern.webeye.utils.page import apply_secret_visual_mask_to_locator, mask_otp_values_in_html
 
 if TYPE_CHECKING:
     from skyvern.webeye.actions.actions import Action
@@ -208,6 +209,7 @@ class SkyvernPage(Page):
     async def goto(self, url: str, **kwargs: Any) -> None:
         url = await asyncio.to_thread(validate_fetch_url, url)
         timeout = kwargs.pop("timeout", settings.BROWSER_LOADING_TIMEOUT_MS)
+        cover_opened_redacted_values(self.page, url)
         await self.page.goto(url, timeout=timeout, **kwargs)
 
     async def get_actual_value(
@@ -229,6 +231,30 @@ class SkyvernPage(Page):
 
     def _is_secret_reference(self, value: str) -> bool:
         return False
+
+    def _is_card_secret_reference(self, value: str) -> bool:
+        return False
+
+    def _mask_secrets_enabled(self) -> bool:
+        return False
+
+    async def _mask_secret_field(self, locator: Locator, original_value: str, value: str, timeout: float) -> None:
+        await cover_typed_redacted_values(None, locator, value)
+        # A vault card number or CVV is masked whatever the run's Mask Secrets setting: the mask is CSS-only.
+        if (
+            settings.ENABLE_SECRET_VISUAL_MASKING
+            and value != original_value
+            and self._is_card_secret_reference(original_value)
+        ):
+            await apply_secret_visual_mask_to_locator(locator, timeout=timeout)
+        # The step engine's Mask Secrets rule: a field that receives a value the resolver produced (a secret, a TOTP
+        # code, a polled one-time code) or a code digit is masked.
+        elif (
+            settings.ENABLE_SECRET_VISUAL_MASKING
+            and (value != original_value or isinstance(original_value, ResolvedSensitiveValue))
+            and self._mask_secrets_enabled()
+        ):
+            await apply_secret_visual_mask_to_locator(locator, timeout=timeout, skip_password_input=True)
 
     async def _resolve_totp_placeholder_or_raise(
         self,
@@ -285,6 +311,10 @@ class SkyvernPage(Page):
         if digit_index < len(totp_code):
             return ResolvedSensitiveValue(totp_code[digit_index])
         return ""
+
+    def _raise_if_browser_connection_lost(self) -> None:
+        # Only a run-bound page knows its run's browser; a standalone library page has no loss to observe.
+        return None
 
     @staticmethod
     def _track_ai_call() -> None:
@@ -346,6 +376,7 @@ class SkyvernPage(Page):
                         retry_interval=retry_interval,
                     )
                     await asyncio.sleep(retry_interval)
+                    self._raise_if_browser_connection_lost()
                     # Re-acquire locator in case the DOM was replaced entirely
                     locator = self._locator_scope.locator(selector).first
                 else:
@@ -511,6 +542,7 @@ class SkyvernPage(Page):
                 except StaleFrameSelectionError:
                     raise
                 except Exception as e:
+                    self._raise_if_browser_connection_lost()
                     if is_post_dispatch_click_timeout(e, self.engine_selection):
                         LOG.info(
                             "CSS selector click dispatched; navigation-wait timed out — skipping fallback",
@@ -533,6 +565,7 @@ class SkyvernPage(Page):
                         try:
                             await self.page.keyboard.press("Escape")
                             await asyncio.sleep(0.3)
+                            self._raise_if_browser_connection_lost()
                             locator = self._locator_scope.locator(selector).first
                             # The primary click may have dispatched and reached the desired state
                             # before raising, in which case retrying would toggle it back off.
@@ -545,6 +578,7 @@ class SkyvernPage(Page):
                             )
                             return selector
                         except Exception as retry_error:
+                            self._raise_if_browser_connection_lost()
                             if is_post_dispatch_click_timeout(retry_error, self.engine_selection):
                                 LOG.info(
                                     "CSS selector click dispatched after dismissing overlay; "
@@ -723,6 +757,7 @@ class SkyvernPage(Page):
                 raise ValueError("mode='direct' requires a selector.")
             if value is None:
                 raise ValueError("mode='direct' requires a value.")
+            direct_original_value = value
             value = await self._resolve_totp_placeholder_or_raise(
                 value,
                 totp_identifier=totp_identifier,
@@ -730,6 +765,7 @@ class SkyvernPage(Page):
             )
             timeout = kwargs.pop("timeout", settings.BROWSER_ACTION_TIMEOUT_MS)
             locator = self._locator_scope.locator(selector).first
+            await self._mask_secret_field(locator, direct_original_value, value, timeout)
             element = None
             if _direct_fill_release_guard is not None:
                 element = await locator.element_handle(timeout=timeout)
@@ -993,6 +1029,9 @@ class SkyvernPage(Page):
             raise NoTOTPSecretFound()
 
         try:
+            await self._mask_secret_field(
+                self._locator_scope.locator(selector).first, original_value, actual_value, timeout
+            )
             result = await self._do_autocomplete(
                 selector=selector,
                 value=actual_value,
@@ -1011,9 +1050,11 @@ class SkyvernPage(Page):
                 error=redact_sensitive_value(str(e), redaction_value),
             )
             if prompt:
+                # A card placeholder stays unresolved, as in _input_text's fallback.
+                keep_placeholder = resolved_totp_value is not None or self._is_card_secret_reference(original_value)
                 return await self._frame_scoped_ai.ai_input_text(
                     selector=None,
-                    value=value if resolved_totp_value is not None else actual_value,
+                    value=value if keep_placeholder else actual_value,
                     intention=prompt,
                     data=data,
                     timeout=timeout,
@@ -1238,6 +1279,7 @@ class SkyvernPage(Page):
                             totp_identifier=totp_identifier,
                             totp_url=totp_url,
                         )
+                    await self._mask_secret_field(locator, original_value, value, timeout)
                     # Use locator.fill() (programmatic, single-shot) instead of typing
                     # character-by-character.  Sequential typing triggers autocomplete
                     # dropdowns on search bars and typeaheads which destabilise the DOM
@@ -1260,9 +1302,12 @@ class SkyvernPage(Page):
                     selector = None
 
             if intention:
+                # The fallback types the model's answer through the handler, which can tell a vault card number from
+                # page text only by its placeholder. Other values keep the resolved form (e.g. a polled OTP code).
+                keep_placeholder = resolved_totp_value is not None or self._is_card_secret_reference(original_value)
                 return await self._frame_scoped_ai.ai_input_text(
                     selector=selector,
-                    value=original_value if resolved_totp_value is not None else value,
+                    value=original_value if keep_placeholder else value,
                     intention=intention,
                     data=data,
                     totp_identifier=totp_identifier,
@@ -1300,6 +1345,7 @@ class SkyvernPage(Page):
                 totp_identifier=totp_identifier,
                 totp_url=totp_url,
             )
+        await self._mask_secret_field(locator, original_value, value, timeout)
         await locator.fill(value, timeout=timeout)
         return value
 
@@ -1679,7 +1725,7 @@ class SkyvernPage(Page):
         Args:
             prompt: Validation criteria or condition to check
             model: Optional model configuration. Can be either:
-                   - A dict with model configuration (e.g., {"model_name": "gemini-2.5-flash-lite", "max_tokens": 2048})
+                   - A dict with model configuration (e.g., {"model_name": "gemini-3.0-flash", "max_tokens": 2048})
                    - A string with just the model name (e.g., "gpt-4")
 
         Returns:
@@ -1693,13 +1739,13 @@ class SkyvernPage(Page):
             # Validation with specific model (as string)
             is_valid = await page.validate(
                 "Check if the order was placed",
-                model="gemini-2.5-flash-lite"
+                model="gemini-3.0-flash"
             )
 
             # Validation with model config (as dict)
             is_valid = await page.validate(
                 "Check if the payment completed",
-                model={"model_name": "gemini-2.5-flash-lite", "max_tokens": 1024}
+                model={"model_name": "gemini-3.0-flash", "max_tokens": 1024}
             )
             ```
         """
@@ -1917,6 +1963,7 @@ class SkyvernPage(Page):
             return True
 
         for idx, value in sorted(mapping.items()):
+            self._raise_if_browser_connection_lost()
             if idx >= len(form_fields) or value is None:
                 continue
             totp_placeholder = value if isinstance(value, str) and is_unresolved_totp_value(value) else None
@@ -1936,7 +1983,7 @@ class SkyvernPage(Page):
                         field_label=label[:50],
                         field_type=field_type,
                         field_index=idx,
-                        value=str(value)[:50],
+                        value_length=len(str(value)),
                         options_count=len(field.get("options", [])),
                         option_labels=[(o.get("label") or "?")[:30] for o in field.get("options", [])],
                     )
@@ -2039,7 +2086,7 @@ class SkyvernPage(Page):
                         "fill_from_mapping: custom widget detected",
                         field_label=label,
                         widget_type=field_type,
-                        value=str(value)[:50],
+                        value_length=len(str(value)),
                     )
                     if _budget_available():
                         filled = await app.AGENT_FUNCTION.fill_custom_widget(
@@ -2069,6 +2116,7 @@ class SkyvernPage(Page):
                     await asyncio.sleep(0.3)
                     await locator.fill("")
                     search_text = str_value.split(",")[0].strip()[:25]
+                    await cover_typed_redacted_values(None, locator, search_text)
                     await self.page.keyboard.type(search_text, delay=50)
                     await asyncio.sleep(0.5)
                     option = self._locator_scope.locator('[class*="select__option"]:visible').first
@@ -2202,6 +2250,7 @@ class SkyvernPage(Page):
                             break
                     if uploaded:
                         break
+        self._raise_if_browser_connection_lost()
 
     async def validate_mapping(
         self,
@@ -2405,6 +2454,7 @@ class SkyvernPage(Page):
             if page_num > 0:
                 await asyncio.sleep(1)
 
+            self._raise_if_browser_connection_lost()
             form_fields = await self.extract_form_fields()
 
             # Filter to fillable fields — includes standard inputs AND custom widgets
@@ -2602,6 +2652,7 @@ class SkyvernPage(Page):
             except Exception:
                 pass
 
+        self._raise_if_browser_connection_lost()
         elapsed = time.monotonic() - start_time
         LOG.info(
             "fill_multipage_form: completed",
@@ -3684,8 +3735,8 @@ class SkyvernPage(Page):
             schema: Optional JSON schema to structure the response. If provided, the LLM response
                    will be validated against this schema.
             model: Optional model configuration. Can be either:
-                   - A dict with model configuration (e.g., {"model_name": "gemini-2.5-flash-lite", "max_tokens": 2048})
-                   - A string with just the model name (e.g., "gemini-2.5-flash-lite")
+                   - A dict with model configuration (e.g., {"model_name": "gemini-3.0-flash", "max_tokens": 2048})
+                   - A string with just the model name (e.g., "gemini-3.0-flash")
 
         Returns:
             LLM response structured according to the schema if provided, or unstructured response otherwise.
@@ -3941,6 +3992,9 @@ class RunContext:
                 if key not in self.parameters:
                     self.parameters[key] = value
         self.page = page
+        # Parameters the cached-input merge filled from a model answer, with the value it wrote. Each call may refill
+        # them (a loop child asks again per iteration); a key whose value changed since is someone else's and is kept.
+        self.model_filled_parameters: dict[str, str] = {}
         self.trace: list[ActionCall] = []
         # Store actions and results for step output (similar to agent flow)
         self.actions_and_results: list[tuple[Action, list[ActionResult]]] = []

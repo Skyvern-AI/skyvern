@@ -9,10 +9,10 @@ from jwt.exceptions import PyJWTError
 from skyvern.config import settings
 from skyvern.forge import app
 from skyvern.forge.sdk.core import security
+from skyvern.forge.sdk.db.repositories.organizations import OrganizationsRepository
 from skyvern.forge.sdk.schemas.organizations import OrganizationAuthToken, OrganizationAuthTokenType
 
 LOG = structlog.get_logger()
-API_KEY_LIFETIME = timedelta(weeks=5200)
 
 
 def _ui_session_expiration(token: OrganizationAuthToken, org_id: str) -> int | None:
@@ -37,6 +37,15 @@ def _ui_session_expiration(token: OrganizationAuthToken, org_id: str) -> int | N
     return int(expires_at)
 
 
+async def get_valid_org_api_token(
+    organizations: OrganizationsRepository, organization_id: str
+) -> OrganizationAuthToken | None:
+    return await organizations.get_valid_org_auth_token(
+        organization_id=organization_id,
+        token_type=OrganizationAuthTokenType.api.value,
+    )
+
+
 async def create_org_api_token(org_id: str) -> OrganizationAuthToken:
     """Creates an API token for the specified org_id.
 
@@ -54,7 +63,7 @@ async def create_org_api_token(org_id: str) -> OrganizationAuthToken:
     # [START create_org_api_token]
     api_key = security.create_access_token(
         org_id,
-        expires_delta=API_KEY_LIFETIME,
+        expires_delta=security.API_KEY_LIFETIME,
     )
     # generate OrganizationAutoToken
     org_auth_token = await app.DATABASE.organizations.create_org_auth_token(

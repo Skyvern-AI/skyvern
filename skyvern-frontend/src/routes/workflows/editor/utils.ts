@@ -1,5 +1,4 @@
 import { WorkflowApiResponse } from "@/routes/workflows/types/workflowTypes";
-import { WorkflowRunStatusApiResponse } from "@/api/types";
 import {
   isDisplayedInWorkflowEditor,
   WorkflowEditorParameterTypes,
@@ -15,6 +14,8 @@ import {
   parameterIsSkyvernCredential,
   SkyvernCredential,
 } from "./types";
+
+const ROTATION_SELECTION_STRATEGY = "round_robin" as const;
 
 /**
  * A single credential serializes to an editable workflow `credential_id`
@@ -56,11 +57,11 @@ function skyvernCredentialToParameterYAML(
 }
 
 /**
- * The parameter edit panel only exposes key/credential/description, so an edit
- * must carry over the rotation pool and fallback config it can't see — a plain
- * rebuild silently wipes them. When the primary credential changes it is
- * removed from the fallback list (a credential may not be its own fallback)
- * and swapped into the head of the rotation pool.
+ * An edit that leaves credentialIds undefined carries over the rotation pool
+ * and fallback config the panel can't see — a plain rebuild silently wipes
+ * them. When the primary credential changes it is removed from the fallback
+ * list (a credential may not be its own fallback) and swapped into the head of
+ * the rotation pool. A defined credentialIds replaces the pool, primary first.
  */
 function applySkyvernCredentialEdit(
   previous: ParametersState[number] | null | undefined,
@@ -68,6 +69,7 @@ function applySkyvernCredentialEdit(
     key: string;
     credentialId: string;
     description?: string | null;
+    credentialIds?: Array<string>;
   },
 ): SkyvernCredential {
   const base: SkyvernCredential = {
@@ -76,29 +78,44 @@ function applySkyvernCredentialEdit(
     credentialId: edit.credentialId,
     description: edit.description ?? null,
   };
-  if (
-    !previous ||
-    previous.parameterType !== "credential" ||
-    !parameterIsSkyvernCredential(previous)
-  ) {
-    return base;
-  }
   if (!edit.credentialId) {
     // Clearing the credential (at-will, no default) drops rotation/fallback
     // config — those shapes require a primary credential.
     return base;
   }
+  const editedPool =
+    edit.credentialIds && edit.credentialIds.length >= 2
+      ? [
+          edit.credentialId,
+          ...edit.credentialIds.filter((id) => id !== edit.credentialId),
+        ]
+      : null;
+  if (
+    !previous ||
+    previous.parameterType !== "credential" ||
+    !parameterIsSkyvernCredential(previous)
+  ) {
+    return editedPool
+      ? {
+          ...base,
+          credentialIds: editedPool,
+          selectionStrategy: ROTATION_SELECTION_STRATEGY,
+        }
+      : base;
+  }
 
   const previousPool = previous.credentialIds ?? [];
   const rotationPool =
-    previousPool.length >= 2
-      ? [
-          edit.credentialId,
-          ...previousPool.filter(
-            (id) => id !== previous.credentialId && id !== edit.credentialId,
-          ),
-        ]
-      : [];
+    edit.credentialIds !== undefined
+      ? (editedPool ?? [])
+      : previousPool.length >= 2
+        ? [
+            edit.credentialId,
+            ...previousPool.filter(
+              (id) => id !== previous.credentialId && id !== edit.credentialId,
+            ),
+          ]
+        : [];
   const credentialIds = rotationPool.length >= 2 ? rotationPool : null;
 
   const fallbackCredentialIds = (previous.fallbackCredentialIds ?? []).filter(
@@ -110,11 +127,12 @@ function applySkyvernCredentialEdit(
     ...base,
     credentialIds,
     selectionStrategy: credentialIds
-      ? (previous.selectionStrategy ?? null)
+      ? (previous.selectionStrategy ?? ROTATION_SELECTION_STRATEGY)
       : null,
     fallbackCredentialIds: hasFallback ? fallbackCredentialIds : null,
     fallbackTrigger: hasFallback ? (previous.fallbackTrigger ?? null) : null,
-    dataType: previous.dataType,
+    // A pool saves as a credential parameter, never as a credential_id input.
+    dataType: credentialIds ? undefined : previous.dataType,
   };
 }
 
@@ -141,6 +159,9 @@ const getInitialParameters = (workflow: WorkflowApiResponse) => {
           dataType: parameter.workflow_parameter_type,
           defaultValue: parameter.default_value,
           description: parameter.description,
+          ...(parameter.sensitivity
+            ? { sensitivity: parameter.sensitivity }
+            : {}),
         };
       } else if (parameter.parameter_type === WorkflowParameterTypes.Context) {
         return {
@@ -227,65 +248,9 @@ const getInitialParameters = (workflow: WorkflowApiResponse) => {
     .filter(Boolean) as ParametersState;
 };
 
-/**
- * Attempt to construct a valid code key value from the workflow parameters.
- */
-const constructCacheKeyValue = (opts: {
-  codeKey: string;
-  workflow?: WorkflowApiResponse;
-  workflowRun?: WorkflowRunStatusApiResponse;
-}) => {
-  const { workflow, workflowRun } = opts;
-  const codeKey = opts.codeKey;
-
-  if (!workflow) {
-    return "";
-  }
-
-  const workflowParameters = workflowRun
-    ? (workflowRun?.parameters ?? {})
-    : getInitialParameters(workflow)
-        .filter((p) => p.parameterType === "workflow")
-        .reduce(
-          (acc, parameter) => {
-            acc[parameter.key] = parameter.defaultValue;
-            return acc;
-          },
-          {} as Record<string, unknown>,
-        );
-
-  return constructCacheKeyValueFromParameters({
-    codeKey,
-    parameters: workflowParameters,
-  });
-};
-
-const constructCacheKeyValueFromParameters = (opts: {
-  codeKey: string;
-  parameters: Record<string, unknown>;
-}) => {
-  const parameters = opts.parameters;
-  let codeKey = opts.codeKey;
-
-  for (const [name, value] of Object.entries(parameters)) {
-    if (value === null || value === undefined || value === "") {
-      continue;
-    }
-
-    codeKey = codeKey.replace(`{{${name}}}`, value.toString());
-  }
-
-  if (codeKey.includes("{") || codeKey.includes("}")) {
-    return "";
-  }
-
-  return codeKey;
-};
-
 export {
   applySkyvernCredentialEdit,
-  constructCacheKeyValue,
-  constructCacheKeyValueFromParameters,
   getInitialParameters,
+  ROTATION_SELECTION_STRATEGY,
   skyvernCredentialToParameterYAML,
 };

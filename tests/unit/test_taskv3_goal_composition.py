@@ -14,17 +14,23 @@ import pytest
 
 import skyvern.forge.taskv3
 from skyvern.forge.sdk.schemas.tasks import TaskType
-from skyvern.forge.sdk.workflow.models.block import ExtractionBlock
+from skyvern.forge.sdk.workflow.models.block import ExtractionBlock, FileDownloadBlock
 from skyvern.forge.sdk.workflow.page_derived_templates import OPEN, PageDerivedRender
 from skyvern.forge.taskv3.goal_composition import (
+    DOWNLOAD_BLOCK_FACT,
+    EXECUTED_CALLS_HEADER,
+    EXECUTED_CALLS_TOKEN_BUDGET,
+    CodeExecutedCall,
     CodeProgressRecord,
     CodeTypedValue,
     GoalDirectives,
     compose_goal,
+    executed_call_rows,
     present_page_derived,
     render_block_context,
     typed_value_rows,
 )
+from skyvern.utils.token_counter import count_tokens
 from tests.unit._taskv3_block_fakes import make_block as _make_block
 from tests.unit._taskv3_block_fakes import output_param
 from tests.unit.helpers import make_organization, make_task
@@ -314,6 +320,57 @@ def test_the_code_outline_is_one_labelled_section_after_everything_else_and_only
     assert "Code outline" not in compose_goal("Apply", directives)
 
 
+def test_executed_calls_come_before_the_outline_in_start_order_and_mark_the_one_that_raised() -> None:
+    calls = (
+        CodeExecutedCall(line=3, description="locator.click #size-m", failed=False),
+        CodeExecutedCall(line=None, description='locator.click #add "now"', failed=False),
+        CodeExecutedCall(line=7, description="locator.click #open-panel", failed=True),
+    )
+    record = CodeProgressRecord(
+        before=("pick size", "add", "open panel"),
+        failed_step="read panel",
+        failed_line=9,
+        after=(),
+        executed_calls=calls,
+    )
+
+    goal = compose_goal("Apply", GoalDirectives(code_progress=record))
+    calls_section, outline = goal.split("\n\n")[1:]
+    rows = calls_section.removeprefix(EXECUTED_CALLS_HEADER).strip().split("\n")
+
+    assert [calls[i].description.split()[-1].strip('"') in rows[i] for i in range(3)] == [True, True, True]
+    assert rows[0].split()[-1] == rows[1].split()[-1] != rows[2].split()[-1]
+    assert outline.startswith("Code outline")
+
+
+def test_with_no_failing_line_only_the_calls_are_shown() -> None:
+    record = CodeProgressRecord(
+        before=(),
+        failed_step=None,
+        failed_line=None,
+        after=(),
+        executed_calls=(CodeExecutedCall(line=None, description="locator.click #only-call", failed=False),),
+    )
+
+    goal = compose_goal("Apply", GoalDirectives(code_progress=record))
+
+    assert "#only-call" in goal
+    assert "Code outline" not in goal
+
+
+def test_executed_calls_over_the_cap_keep_the_newest_whole_rows_and_count_the_rest_first() -> None:
+    calls = tuple(CodeExecutedCall(line=n, description=f"locator.click #row-{n}", failed=False) for n in range(1, 400))
+    calls += (CodeExecutedCall(line=500, description="locator.click #next", failed=True),)
+
+    rows = executed_call_rows(calls)
+
+    withheld = len(calls) - (len(rows) - 1)
+    assert withheld > 0 and str(withheld) in rows[0]
+    assert "#next" in rows[-1] and f"#row-{withheld}" not in "\n".join(rows)
+    assert f"#row-{withheld + 1}" in rows[1]
+    assert count_tokens("\n".join(rows)) <= EXECUTED_CALLS_TOKEN_BUDGET
+
+
 @pytest.mark.parametrize(
     ("render", "row", "presentation", "qualifier"),
     [
@@ -381,3 +438,17 @@ def test_judging_blocks_extend_a_criterions_accepted_number_forms_to_the_same_ki
     for task in not_judging:
         assert marker not in render_block_context(task, _make_block("blk"))
     assert render_block_context(judging[0], None) == ""
+
+
+def test_only_download_block_framing_states_no_file_has_landed() -> None:
+    # finish states the file count only in its terminal result, so the model needs it before deciding.
+    now = datetime.now(UTC)
+    org = make_organization(now)
+    task = make_task(now, org, workflow_run_id="wr_1")
+    block = FileDownloadBlock(label="dl", output_parameter=output_param("dl"), complete_on_download=True)
+
+    framing = render_block_context(task, block)
+
+    assert DOWNLOAD_BLOCK_FACT in framing
+    assert DOWNLOAD_BLOCK_FACT not in render_block_context(make_task(now, org, workflow_run_id=None), block)
+    assert DOWNLOAD_BLOCK_FACT not in render_block_context(task, _make_block("blk"))

@@ -14,6 +14,8 @@ type Props = {
   targetId: string;
   // "report" is for runs that already failed: one action, no thumbs up.
   variant?: "thumbs" | "report";
+  // null drops the question for compact placements where the thumbs speak for themselves.
+  prompt?: string | null;
   className?: string;
 };
 
@@ -25,13 +27,14 @@ type SubmitBody = {
 
 /**
  * Thumbs for a finished run. The feedback route lives on base_router (/v1),
- * so requests go through the sans-api-v1 client like the copilot routes. Loads the saved rating so a reload shows the
+ * so requests go through the sans-api-v1 client like the Ember routes. Loads the saved rating so a reload shows the
  * user's earlier choice; every tap round-trips through POST /feedback.
  */
 function RunFeedback({
   targetType,
   targetId,
   variant = "thumbs",
+  prompt = "Did this run do what you wanted?",
   className,
 }: Props) {
   const credentialGetter = useCredentialGetter();
@@ -96,7 +99,7 @@ function RunFeedback({
       rating={saved?.rating ?? null}
       reason={saved?.reason ?? null}
       onRate={handleRate}
-      prompt="Did this run do what you wanted?"
+      prompt={prompt ?? undefined}
       supportOption={{ label: "I need help with this" }}
       variant={variant}
       className={className}

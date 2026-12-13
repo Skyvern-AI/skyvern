@@ -46,6 +46,7 @@ class NetworkRequest:
     def __init__(self, page: Page, request_id: str, params: dict[str, Any]) -> None:
         self._page = page
         self.request_id = request_id
+        self.loader_id = params.get("loaderId")
         raw = params.get("request") or {}
         self._url = str(raw.get("url", ""))
         self._method = str(raw.get("method", "GET"))

@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Iterator, Sequence
 from urllib.parse import urljoin, urlsplit
 
 import structlog
+import tldextract
 from pydantic import BaseModel, Field, ValidationError
 
 if TYPE_CHECKING:
@@ -21,6 +22,7 @@ from skyvern.config import settings
 from skyvern.exceptions import (
     BlockedHost,
     FailedToGetTOTPVerificationCode,
+    InvalidUrl,
     NoTOTPVerificationCodeFound,
     SkyvernHTTPException,
     UnresolvableHost,
@@ -32,7 +34,6 @@ from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.aiohttp_helper import DEFAULT_REQUEST_TIMEOUT
 from skyvern.forge.sdk.core.security import generate_skyvern_webhook_signature
 from skyvern.forge.sdk.db.datetime_utils import to_naive_utc
-from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType
 from skyvern.forge.sdk.schemas.organizations import OrganizationAuthToken
 from skyvern.forge.sdk.schemas.totp_codes import OTPType, RawTOTPCode, TOTPCode
 from skyvern.forge.sdk.services.credentials import (
@@ -42,10 +43,11 @@ from skyvern.forge.sdk.services.credentials import (
     parse_totp_config,
     wait_for_fresh_totp_window,
 )
-from skyvern.services.otp_email import EmailOTPVerificationContext
+from skyvern.services.otp_email import EmailOTPVerificationContext, GmailOTPSource, OutlookOTPSource
 from skyvern.utils.url_validators import (
     BLOCKED_HOST_ALLOWLIST_HINT,
     SAFE_REDIRECT_STATUS_CODES,
+    canonical_navigation_host,
     validate_fetch_url_with_resolved_ips,
 )
 
@@ -72,6 +74,177 @@ class RawOTPVerificationContext:
     # False until the stored-code queries return once, so a wait that times out first can say the
     # store went unchecked instead of claiming it was empty.
     store_queried: bool = False
+    # Rows the lookup passed over, by reason. Sets of row ids, so a row skipped on every tick counts once.
+    other_run_row_ids: set[str] = field(default_factory=set)
+    expired_row_ids: set[str] = field(default_factory=set)
+    rejected_row_ids: set[str] = field(default_factory=set)
+    # A strict request reads only codes bound to this run's request, so "nothing stored" would overstate.
+    strict_request: bool = False
+
+
+_OTP_NOUN_BY_TYPE = {
+    OTPType.TOTP: "code",
+    OTPType.MAGIC_LINK: "sign-in link",
+}
+
+
+def _inbox_sources(email_context: EmailOTPVerificationContext) -> list[tuple[str, str]]:
+    builtin_sources = (("Gmail", GmailOTPSource.name), ("Outlook", OutlookOTPSource.name))
+    builtin_names = {source_name for _, source_name in builtin_sources}
+    return [
+        *builtin_sources,
+        *(
+            (context.label, source_name)
+            for source_name, context in email_context.per_source.items()
+            if source_name not in builtin_names and context.label
+        ),
+    ]
+
+
+def _needs_reconnect_fact(label: str, count: int) -> str:
+    if count == 1:
+        return (
+            f"1 {label} inbox connected to this organization needs reconnecting in Integrations, "
+            "and codes sent to it cannot be read until it is reconnected"
+        )
+    return (
+        f"{count} {label} inboxes connected to this organization need reconnecting in "
+        "Integrations, and codes sent to them cannot be read until they are reconnected"
+    )
+
+
+def inbox_reconnect_facts(email_context: EmailOTPVerificationContext) -> str:
+    """Counts and labels only, like ``otp_sources_checked``; empty when no inbox needs reconnecting."""
+    facts = []
+    for label, source_name in _inbox_sources(email_context):
+        source = email_context.per_source.get(source_name)
+        if source is not None and source.needs_reconnect_count:
+            facts.append(_needs_reconnect_fact(label, source.needs_reconnect_count))
+    return "; ".join(facts)
+
+
+def otp_sources_checked(
+    totp_identifier: str,
+    expected_otp_type: OTPType,
+    email_context: EmailOTPVerificationContext,
+    raw_context: RawOTPVerificationContext,
+    *,
+    webhook_checked: bool = False,
+    webhook_fact: str | None = None,
+) -> str:
+    """Counts only: addresses, credential ids, identifiers and codes must never reach this text."""
+    # Leading facts come first because every downstream cap slices a prefix.
+    if webhook_fact:
+        lead_facts = [webhook_fact]
+    else:
+        lead_facts = ["verification webhook returned no code"] if webhook_checked else []
+    if email_context.gmail_restriction_reason:
+        lead_facts.insert(0, email_context.gmail_restriction_reason)
+    inbox_facts: list[str] = []
+    # An identifier without an "@" never reaches the inbox search, so no mailbox fact holds for it.
+    inboxes_apply = "@" in totp_identifier
+    connected_everywhere_empty = inboxes_apply
+    sources: list[tuple[str, str]] = []
+    if inboxes_apply:
+        sources = _inbox_sources(email_context)
+        for label, source_name in sources:
+            source = email_context.per_source.get(source_name)
+            if source is not None and source.rerun_required:
+                connected_everywhere_empty = False
+                lead_facts.append(
+                    f"1 {label} inbox changed after this run started, so only a new run can read codes sent to it"
+                )
+            needs_reconnect = source.needs_reconnect_count if source is not None else 0
+            if needs_reconnect:
+                connected_everywhere_empty = False
+                lead_facts.append(_needs_reconnect_fact(label, needs_reconnect))
+        # Absent inboxes go last, so a downstream prefix cap keeps the facts about inboxes that were searched.
+        absent_inbox_facts: list[str] = []
+        for label, source_name in sources:
+            source = email_context.per_source.get(source_name)
+            if source is None:
+                inbox_facts.append(f"{label} inboxes not checked")
+                connected_everywhere_empty = False
+            elif source.permission_missing:
+                # Not an absent inbox: the step may have one connected that it was never permitted to read.
+                inbox_facts.append(f"{label} not available to this Login step")
+                connected_everywhere_empty = False
+            elif source.credential_ids is None:
+                inbox_facts.append(f"{label} inbox list never loaded")
+                connected_everywhere_empty = False
+            elif not source.credential_ids:
+                if source.credential_list_refresh_failed:
+                    inbox_facts.append(f"{label} inbox list not refreshed")
+                    connected_everywhere_empty = False
+                elif not source.needs_reconnect_count:
+                    absent_inbox_facts.append(f"no {label} inbox connected")
+            else:
+                connected_everywhere_empty = False
+                connected = set(source.credential_ids)
+                inboxes = len(connected)
+                # Counted here rather than pruned on refresh: the message sets also drive dedupe,
+                # and forgetting a key would re-parse a message the caller already paid for.
+                messages = sum(1 for credential_id, _ in source.seen_message_keys if credential_id in connected)
+                unreadable = sum(1 for credential_id, _ in source.unreadable_message_keys if credential_id in connected)
+                capped = source.messages_evicted
+                shown = f"{messages}+" if capped else str(messages)
+                if messages and unreadable:
+                    reached = messages + unreadable
+                    # One count carries both: an appended clause would not survive the shortest
+                    # consumer, and a bare checked count hides the candidates the parser refused.
+                    read_fact = f"{shown} of {reached}{'+' if capped else ''} messages read"
+                elif messages:
+                    read_fact = f"{shown} message{'s' if messages != 1 else ''} checked"
+                elif source.failed_credential_ids:
+                    read_fact = "search failed"
+                elif unreadable:
+                    read_fact = f"{unreadable} message{'s' if unreadable != 1 else ''} could not be read"
+                else:
+                    read_fact = "no messages read"
+                plural = "es" if inboxes != 1 else ""
+                # Coverage shares the clause with the read fact, which on its own would hide an inbox
+                # that failed or was still in flight whenever a sibling inbox answered.
+                searched = len(source.completed_credential_ids & connected)
+                coverage = (
+                    f"{searched} of {inboxes} {label} inbox{plural} searched"
+                    if searched < inboxes
+                    else f"{inboxes} {label} inbox{plural} connected"
+                )
+                inbox_facts.append(f"{coverage}, {read_fact}")
+        inbox_facts += absent_inbox_facts
+    # Rows bound to another run come from a separate lookup, so "found" must count them too.
+    rows = len(raw_context.seen_row_ids | raw_context.other_run_row_ids)
+    noun = _OTP_NOUN_BY_TYPE.get(expected_otp_type, "OTP")
+    store_empty = raw_context.store_queried and not rows
+    if not lead_facts and connected_everywhere_empty and store_empty:
+        labels = [label for label, _ in sources]
+        named = f"{', '.join(labels[:-1])} or {labels[-1]}"
+        return f"No {named} inbox is connected and no {noun} has been stored."
+    if not lead_facts and not raw_context.store_queried and all(fact.endswith("not checked") for fact in inbox_facts):
+        return "No delivery source was checked before the wait ended."
+    if not raw_context.store_queried:
+        row_fact = f"stored {noun}s not checked"
+    elif rows:
+        # "found", not "checked": the reparse budget stops the scan before every row is parsed.
+        row_fact = f"{rows} stored OTP message{'s' if rows != 1 else ''} found"
+    elif raw_context.strict_request:
+        row_fact = f"no eligible {noun} bound to this run's request was found"
+    else:
+        row_fact = f"no {noun} has been stored"
+    # The skipped rows are of every stored type, raw messages included, so they share the found count's noun.
+    skip_facts = [
+        f"{count} stored OTP message{'s' if count != 1 else ''} {reason}"
+        for count, reason in (
+            (len(raw_context.other_run_row_ids), "belonged to another run"),
+            (len(raw_context.expired_row_ids), "had expired"),
+            (
+                len(raw_context.rejected_row_ids),
+                "was already tried" if len(raw_context.rejected_row_ids) == 1 else "were already tried",
+            ),
+        )
+        if count
+    ]
+    return f"Sources checked: {'; '.join([*lead_facts, *inbox_facts, row_fact, *skip_facts])}."
 
 
 @dataclass(frozen=True)
@@ -96,6 +269,22 @@ class WebhookOTPVerificationContext:
     responses: int = 0
     contract_satisfied: bool = False
     statuses: Counter[int] = field(default_factory=Counter)
+    requests_started: int = 0
+    unreachable_requests: int = 0
+    refused_requests: int = 0
+    refusal_detail: str | None = None
+    # Kinds the webhook answered that the caller did not ask for.
+    observed_otp_types: set[OTPType] = field(default_factory=set)
+
+    def record_request_failure(self, error: Exception) -> None:
+        if isinstance(error, TOTPWebhookRedirectRefused):
+            self.refused_requests += 1
+            self.refusal_detail = str(error)
+        elif isinstance(error, BlockedHost) and not isinstance(error, UnresolvableHost):
+            self.refused_requests += 1
+            self.refusal_detail = BLOCKED_HOST_ALLOWLIST_HINT
+        else:
+            self.unreachable_requests += 1
 
     def record(self, status_code: int, *, contract_satisfied: bool) -> None:
         self.responses += 1
@@ -111,6 +300,30 @@ class WebhookOTPVerificationContext:
             f"{status}x{count}" for status, count in sorted(self.statuses.items(), key=lambda kv: (-kv[1], kv[0]))
         )
         return f"webhook_responses={self.responses} http_status={breakdown}"
+
+    def wait_fact(self) -> str:
+        """What the webhook did during a wait that ended without a code; counts and fixed text only."""
+        facts: list[str] = []
+        if self.never_conformed():
+            facts.append(f"2FA verification webhook never returned the documented response ({self.summary()})")
+        elif self.responses:
+            facts.append(
+                f"2FA verification webhook answered {self.responses} time{'s' if self.responses != 1 else ''} "
+                "without a usable code"
+            )
+        if self.refused_requests:
+            facts.append(
+                f"{self.refused_requests} request{'s' if self.refused_requests != 1 else ''} to the 2FA "
+                f"verification webhook blocked ({(self.refusal_detail or '').rstrip('.')})"
+            )
+        if self.unreachable_requests:
+            facts.append(
+                f"2FA verification webhook could not be reached ({self.unreachable_requests} failed "
+                f"request{'s' if self.unreachable_requests != 1 else ''})"
+            )
+        if self.requests_started > self.responses + self.refused_requests + self.unreachable_requests:
+            facts.append("a request to the 2FA verification webhook was still pending when the wait ended")
+        return "; ".join(facts) or "2FA verification webhook was not called before the wait ended"
 
 
 _MFA_PARAMETER_KEY_HINTS = ("mfa", "otp", "verification")
@@ -135,6 +348,7 @@ _CODE_SEPARATOR_PATTERN = re.compile(r"[\s\-]")
 _CODE_CANDIDATE_PATTERN = re.compile(
     r"(?<![A-Za-z0-9])\d{3,4}(?:[ \t]\d{3,4})+(?![A-Za-z0-9])|[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*"
 )
+_DOMAIN_EXTRACT = tldextract.TLDExtract(suffix_list_urls=(), include_psl_private_domains=True)
 # HTML-to-text output can glue a code to the next word ("482913This"), which the tokenizer reads as one token.
 # Six digits minimum keeps a footer year glued to the company name ("2026Example") out of the candidates.
 _GLUED_DIGIT_RUN_PATTERN = re.compile(r"(?<![A-Za-z0-9])([0-9]{6,8})(?=[A-Z][a-z])")
@@ -174,6 +388,8 @@ class OTPValue(BaseModel):
     value: str = Field(..., description="The value of the OTP code.")
     type: OTPType | None = Field(None, description="The type of the OTP code.")
     from_credential_seed: bool = Field(default=False, exclude=True, repr=False)
+    # The credential whose seed generated the code, so a caller can keep the code bound to that credential.
+    credential_parameter_key: str | None = Field(default=None, exclude=True, repr=False)
 
     def get_otp_type(self) -> OTPType:
         if self.type:
@@ -266,6 +482,27 @@ def _verbatim_otp_value(content: str, otp_type: OTPType | None, llm_value: str |
     if len(scored) > 1 and scored[1][0] == scored[0][0]:
         return None
     return scored[0][1]
+
+
+def _registrable_url_domain(url: str, *, host_fallback: bool = True) -> str | None:
+    try:
+        hostname = canonical_navigation_host(url)
+    except InvalidUrl:
+        return None
+    if not hostname:
+        return None
+    extracted = _DOMAIN_EXTRACT(hostname)
+    return extracted.top_domain_under_public_suffix or (hostname.casefold() if host_fallback else None)
+
+
+def _forwarded_magic_link_matches_task_site(otp_value: OTPValue, source: str | None, task_url: str | None) -> bool:
+    if source != "email_forwarding" or otp_value.get_otp_type() != OTPType.MAGIC_LINK:
+        return True
+    if task_url is None:
+        return False
+    link_domain = _registrable_url_domain(otp_value.value)
+    task_domain = _registrable_url_domain(task_url)
+    return link_domain is not None and task_domain is not None and link_domain == task_domain
 
 
 def looks_like_magic_link(content: str) -> bool:
@@ -435,6 +672,12 @@ def describe_webhook_contract_failure(webhook_diagnostics: str | None) -> str:
         f" The endpoint responded to every poll but never returned the expected "
         f"{TOTP_WEBHOOK_EXPECTED_RESPONSE_SHAPE} body ({webhook_diagnostics})."
     )
+
+
+def describe_sources_checked(sources_checked: str | None) -> str:
+    """Failure_reason clause naming the sources a timed-out poll tried. Empty when there is none, so callers can
+    append it unconditionally."""
+    return f" {sources_checked}" if sources_checked else ""
 
 
 def redact_otp_identifier_for_log(totp_identifier: str | None) -> str | None:
@@ -642,7 +885,7 @@ def try_generate_totp_for_credential(
             credential_key=credential_key,
             exc_info=True,
         )
-    return OTPValue(value=code, type=OTPType.TOTP, from_credential_seed=True)
+    return OTPValue(value=code, type=OTPType.TOTP, from_credential_seed=True, credential_parameter_key=credential_key)
 
 
 def is_usable_credential_totp_placeholder(
@@ -872,7 +1115,7 @@ def has_otp_source(
         return True
     has_polling_source = bool((task.totp_verification_url or task.totp_identifier) and task.organization_id)
     if not has_polling_source:
-        # This False withholds the v3 code tool entirely, which is otherwise invisible in logs.
+        # This False makes the v3 code tool answer that no code source is configured.
         _warn_if_scope_suppresses_legacy_credential(task, expected_otp_type, allowed_credential_parameter_keys)
     return has_polling_source
 
@@ -893,9 +1136,13 @@ def _exclude_rejected_otp(
         if normalized is None:
             return None
         otp_value = otp_value.model_copy(update={"value": normalized})
-    if otp_value and rejected_code_hash and hashlib.sha256(otp_value.value.encode()).hexdigest() == rejected_code_hash:
+    if otp_value and _matches_rejected_code(otp_value.value, rejected_code_hash):
         return None
     return otp_value
+
+
+def _matches_rejected_code(value: str, rejected_code_hash: str | None) -> bool:
+    return bool(rejected_code_hash) and hashlib.sha256(value.encode()).hexdigest() == rejected_code_hash
 
 
 async def resolve_otp_value(
@@ -910,6 +1157,9 @@ async def resolve_otp_value(
     *,
     min_remaining_seconds: int = 0,
     surface_magic_link: MagicLinkSurfacing | None = None,
+    email_context: EmailOTPVerificationContext | None = None,
+    raw_context: RawOTPVerificationContext | None = None,
+    webhook_context: WebhookOTPVerificationContext | None = None,
 ) -> OTPValue | None:
     """Resolve the OTP value to use for a verification step.
 
@@ -946,33 +1196,78 @@ async def resolve_otp_value(
         workflow_permanent_id: str | None = None
         # Codes forwarded into the DB share a single totp_identifier across runs with no
         # run_id, so a stale code from a prior run can be handed to this one. Anchoring to
-        # the run's start time disqualifies any code that predates this run.
+        # the run's start time disqualifies any code that predates this run. A strict code is
+        # bound to this run's request instead, and may arrive while the reserved run has not started.
         run_started_at: datetime | None = None
         if task.workflow_run_id:
             workflow_run = await app.DATABASE.workflow_runs.get_workflow_run(task.workflow_run_id)
             if workflow_run:
                 workflow_id = workflow_run.workflow_id
                 workflow_permanent_id = workflow_run.workflow_permanent_id
-                run_started_at = workflow_run.started_at
+                if task.otp_request_id is None:
+                    run_started_at = workflow_run.started_at
         return await poll_otp_value(
             organization_id=task.organization_id,
             task_id=task.task_id,
             workflow_id=workflow_id,
             workflow_run_id=task.workflow_run_id,
             workflow_permanent_id=workflow_permanent_id,
+            otp_request_id=task.otp_request_id,
             totp_verification_url=task.totp_verification_url,
             totp_identifier=task.totp_identifier,
             created_after=created_after or run_started_at,
             rejected_code_hash=rejected_code_hash,
             expected_otp_type=expected_otp_type,
+            task_url=task.url,
             max_wait_seconds=max_wait_seconds,
             poll_started_at=poll_started_at,
             multi_field_expected_digits=multi_field_expected_digits,
             surface_magic_link=surface_magic_link,
+            email_context=email_context,
+            raw_context=raw_context,
+            webhook_context=webhook_context,
         )
 
     _warn_if_scope_suppresses_legacy_credential(task, expected_otp_type, allowed_credential_parameter_keys)
     return None
+
+
+_CODE_WAIT_INBOX_FACTS_TTL_SECONDS = 3600
+
+
+def _code_wait_inbox_facts_key(organization_id: str, workflow_run_id: str) -> str:
+    return f"otp_wait:inbox_reconnect:{organization_id}:{workflow_run_id}"
+
+
+async def _publish_code_wait_inbox_facts(organization_id: str, workflow_run_id: str, facts: str) -> None:
+    try:
+        await app.CACHE.set(
+            _code_wait_inbox_facts_key(organization_id, workflow_run_id),
+            facts,
+            ex=_CODE_WAIT_INBOX_FACTS_TTL_SECONDS,
+        )
+    except Exception:
+        LOG.warning(
+            "Could not publish the code wait's inbox facts",
+            organization_id=organization_id,
+            workflow_run_id=workflow_run_id,
+            exc_info=True,
+        )
+
+
+async def read_code_wait_inbox_facts(organization_id: str, workflow_run_id: str) -> str | None:
+    """The run's latest ``inbox_reconnect_facts`` while it waits for a code; None when there are none or unknown."""
+    try:
+        stored = await app.CACHE.get(_code_wait_inbox_facts_key(organization_id, workflow_run_id))
+    except Exception:
+        LOG.warning(
+            "Could not read the code wait's inbox facts",
+            organization_id=organization_id,
+            workflow_run_id=workflow_run_id,
+            exc_info=True,
+        )
+        return None
+    return stored if isinstance(stored, str) and stored else None
 
 
 async def poll_otp_value(
@@ -981,10 +1276,12 @@ async def poll_otp_value(
     workflow_id: str | None = None,
     workflow_run_id: str | None = None,
     workflow_permanent_id: str | None = None,
+    otp_request_id: str | None = None,
     totp_verification_url: str | None = None,
     totp_identifier: str | None = None,
     created_after: datetime | None = None,
     expected_otp_type: OTPType | None = None,
+    task_url: str | None = None,
     email_context: EmailOTPVerificationContext | None = None,
     raw_context: RawOTPVerificationContext | None = None,
     webhook_context: WebhookOTPVerificationContext | None = None,
@@ -994,6 +1291,7 @@ async def poll_otp_value(
     multi_field_expected_digits: int | None = None,
     *,
     surface_magic_link: MagicLinkSurfacing | None = None,
+    leave_wrong_kind_webhook_value_unclaimed: bool = False,
 ) -> OTPValue | None:
     """Poll until an OTP of ``expected_otp_type`` arrives or the wall-clock budget expires.
 
@@ -1004,6 +1302,17 @@ async def poll_otp_value(
     cancels this early (``asyncio.wait_for``) can pass its own contexts and then read
     ``observed_otp_types`` off them to report which kind of OTP did arrive.
     """
+    if totp_identifier:
+        run_context = (
+            app.WORKFLOW_CONTEXT_MANAGER.workflow_run_contexts.get(workflow_run_id) if workflow_run_id else None
+        )
+        await app.AGENT_FUNCTION.enforce_totp_identifier_credential_use(
+            organization_id,
+            totp_identifier,
+            workflow_run_id=workflow_run_id,
+            requested_by=run_context.requested_by if run_context else None,
+        )
+
     timeout = timedelta(minutes=settings.VERIFICATION_CODE_POLLING_TIMEOUT_MINS)
     if max_wait_seconds is not None:
         timeout = min(timeout, timedelta(seconds=max_wait_seconds))
@@ -1021,19 +1330,45 @@ async def poll_otp_value(
     last_error_reason: str | None = None
     org_token: OrganizationAuthToken | None = None
     email_otp_context = email_context if email_context is not None else EmailOTPVerificationContext()
+    email_otp_context.spam_sender_site = _registrable_url_domain(task_url, host_fallback=False) if task_url else None
     raw_otp_context = raw_context if raw_context is not None else RawOTPVerificationContext()
     webhook_otp_context = webhook_context if webhook_context is not None else WebhookOTPVerificationContext()
     sleep_seconds = min(10.0, timeout.total_seconds())
+    source = "not_polled"
+    # Unset rather than "", so a call's first inbox search or code overwrites a value an earlier slice published.
+    published_inbox_facts: str | None = None
     while True:
         await asyncio.sleep(sleep_seconds)
         now = datetime.utcnow()
         sleep_seconds = min(10.0, max(0.0, (timeout_datetime - now).total_seconds()))
         if now >= timeout_datetime:
+            if totp_identifier and workflow_run_id and otp_request_id is None and raw_otp_context.store_queried:
+                await _record_other_run_codes(
+                    organization_id,
+                    totp_identifier,
+                    workflow_run_id,
+                    raw_otp_context,
+                    include_raw=expected_otp_type is not None,
+                )
+            # The webhook-only poll never reads the store or the inboxes, so the webhook diagnostics cover it.
+            sources_checked = (
+                otp_sources_checked(
+                    totp_identifier,
+                    expected_otp_type or OTPType.TOTP,
+                    email_otp_context,
+                    raw_otp_context,
+                    webhook_checked=webhook_otp_context.responses > 0,
+                )
+                if totp_identifier
+                else None
+            )
             if consecutive_failures > 0 and last_error_reason is not None:
                 LOG.warning(
                     "Polling otp value timed out while webhook was still failing",
                     consecutive_failures=consecutive_failures,
                     last_error_reason=last_error_reason,
+                    otp_poll_source=source,
+                    otp_sources_checked=sources_checked,
                 )
                 raise FailedToGetTOTPVerificationCode(
                     task_id=task_id,
@@ -1052,16 +1387,19 @@ async def poll_otp_value(
                     "Polling otp value timed out; totp_verification_url never returned the documented response",
                     webhook_diagnostics=webhook_diagnostics,
                     expected_response_shape=TOTP_WEBHOOK_EXPECTED_RESPONSE_SHAPE,
+                    otp_poll_source=source,
+                    otp_sources_checked=sources_checked,
                     task_id=task_id,
                     workflow_run_id=workflow_run_id,
                 )
             else:
-                LOG.warning("Polling otp value timed out")
+                LOG.warning("Polling otp value timed out", otp_poll_source=source, otp_sources_checked=sources_checked)
             raise NoTOTPVerificationCodeFound(
                 task_id=task_id,
                 workflow_run_id=workflow_run_id,
                 workflow_id=workflow_id or workflow_permanent_id,
                 webhook_diagnostics=webhook_diagnostics,
+                sources_checked=sources_checked,
             )
         otp_value: OTPValue | None = None
         try:
@@ -1071,12 +1409,11 @@ async def poll_otp_value(
                 if org_token is None:
                     # The org token is only needed for webhook polling. Email
                     # and DB-only polling should not fail on missing webhook auth.
-                    org_token = await app.DATABASE.organizations.get_valid_org_auth_token(
-                        organization_id, OrganizationAuthTokenType.api.value
-                    )
+                    org_token = await app.DATABASE.organizations.get_webhook_signing_api_key(organization_id)
                 if not org_token:
                     LOG.error("Failed to get organization token when trying to get otp value")
                     return None
+                source = "verification_url"
                 otp_value = await _get_otp_value_from_url(
                     organization_id,
                     totp_verification_url,
@@ -1084,13 +1421,47 @@ async def poll_otp_value(
                     task_id=task_id,
                     workflow_run_id=workflow_run_id,
                     workflow_permanent_id=workflow_permanent_id,
+                    otp_request_id=otp_request_id,
                     context=webhook_otp_context,
                     expected_otp_type=expected_otp_type,
                 )
+                wrong_kind = (
+                    otp_value is not None
+                    and expected_otp_type is not None
+                    and otp_value.get_otp_type() != expected_otp_type
+                )
+                if otp_value is not None and wrong_kind:
+                    webhook_otp_context.observed_otp_types.add(otp_value.get_otp_type())
+                if (
+                    otp_request_id is not None
+                    and otp_value is not None
+                    and not (wrong_kind and leave_wrong_kind_webhook_value_unclaimed)
+                ):
+                    # A strict webhook response is not consumable until this exact
+                    # original owner wins the durable insert-and-claim race. Filter a
+                    # code the caller already rejected before recording the response,
+                    # so a later distinct resend can still win for this marker.
+                    otp_value = _exclude_rejected_otp(
+                        otp_value,
+                        rejected_code_hash,
+                        multi_field_expected_digits,
+                        task_id=task_id,
+                    )
+                    if otp_value is not None and not await app.DATABASE.otp.claim_strict_webhook_otp_code(
+                        organization_id=organization_id,
+                        otp_request_id=otp_request_id,
+                        content=otp_value.value,
+                        code=otp_value.value,
+                        otp_type=otp_value.get_otp_type(),
+                        task_id=task_id,
+                        workflow_run_id=workflow_run_id,
+                    ):
+                        otp_value = None
             otp_value = _exclude_rejected_otp(
                 otp_value, rejected_code_hash, multi_field_expected_digits, task_id=task_id
             )
-            if otp_value is None and totp_identifier:
+            if otp_value is None and totp_identifier and otp_request_id is None:
+                source = "connected_email"
                 otp_value = await _get_otp_value_from_email(
                     organization_id=organization_id,
                     totp_identifier=totp_identifier,
@@ -1106,15 +1477,18 @@ async def poll_otp_value(
             if otp_value is None and totp_identifier:
                 # Preserve the historical DB behavior: callers that omit
                 # created_after may still read codes inserted before this poll began.
+                source = "stored_code"
                 otp_value = await _get_otp_value_from_db(
                     organization_id,
                     totp_identifier,
                     task_id=task_id,
                     workflow_id=workflow_id,
                     workflow_run_id=workflow_run_id,
+                    otp_request_id=otp_request_id,
                     created_after=db_created_after,
                     expected_otp_type=expected_otp_type,
                     raw_context=raw_otp_context,
+                    task_url=task_url,
                     rejected_code_hash=rejected_code_hash,
                     multi_field_expected_digits=multi_field_expected_digits,
                     surface_magic_link=surface_magic_link,
@@ -1133,9 +1507,15 @@ async def poll_otp_value(
         consecutive_failures = 0
         last_error_reason = None
         otp_value = _exclude_rejected_otp(otp_value, rejected_code_hash, multi_field_expected_digits, task_id=task_id)
+        if workflow_run_id and (otp_value or email_otp_context.per_source):
+            inbox_facts = "" if otp_value else inbox_reconnect_facts(email_otp_context)
+            if inbox_facts != published_inbox_facts:
+                published_inbox_facts = inbox_facts
+                await _publish_code_wait_inbox_facts(organization_id, workflow_run_id, inbox_facts)
         if otp_value:
             LOG.info(
                 "Got otp value",
+                otp_poll_source=source,
                 task_id=task_id,
                 workflow_run_id=workflow_run_id,
                 workflow_permanent_id=workflow_permanent_id,
@@ -1145,6 +1525,37 @@ async def poll_otp_value(
             return otp_value
 
 
+# The other-run lookup runs after the poll deadline, so it gets a short budget of its own.
+_OTHER_RUN_LOOKUP_TIMEOUT_SECONDS = 2.0
+
+
+async def _record_other_run_codes(
+    organization_id: str,
+    totp_identifier: str,
+    workflow_run_id: str,
+    raw_context: RawOTPVerificationContext,
+    *,
+    include_raw: bool,
+) -> None:
+    """Finds, for the timeout text only, codes another workflow run owns, which the run-scoped reads never return;
+    the window is the code lifespan, because an earlier run's live code is still another run's code. A failed or slow
+    lookup leaves the fact out rather than delaying or changing the timeout."""
+    try:
+        row_ids = await asyncio.wait_for(
+            app.DATABASE.otp.get_other_run_otp_code_ids(
+                organization_id=organization_id,
+                totp_identifier=totp_identifier,
+                workflow_run_id=workflow_run_id,
+                include_raw=include_raw,
+            ),
+            timeout=_OTHER_RUN_LOOKUP_TIMEOUT_SECONDS,
+        )
+    except Exception as e:
+        LOG.warning("Could not count one-time codes bound to other runs", exception_type=type(e).__name__)
+        return
+    raw_context.other_run_row_ids.update(row_ids)
+
+
 async def _get_otp_value_from_url(
     organization_id: str,
     url: str,
@@ -1152,6 +1563,7 @@ async def _get_otp_value_from_url(
     task_id: str | None = None,
     workflow_run_id: str | None = None,
     workflow_permanent_id: str | None = None,
+    otp_request_id: str | None = None,
     context: WebhookOTPVerificationContext | None = None,
     expected_otp_type: OTPType | None = None,
 ) -> OTPValue | None:
@@ -1162,10 +1574,14 @@ async def _get_otp_value_from_url(
         request_data["workflow_run_id"] = workflow_run_id
     if workflow_permanent_id:
         request_data["workflow_permanent_id"] = workflow_permanent_id
+    if otp_request_id:
+        request_data["otp_request_id"] = otp_request_id
     signed_data = generate_skyvern_webhook_signature(
         payload=request_data,
         api_key=api_key,
     )
+    if context is not None:
+        context.requests_started += 1
     try:
         status_code, response_headers, response_body, is_json_response = await _post_totp_verification_url(
             url=url,
@@ -1178,6 +1594,8 @@ async def _get_otp_value_from_url(
             "Failed to get otp value from url",
             exception_type=type(e).__name__,
         )
+        if context is not None:
+            context.record_request_failure(e)
         raise FailedToGetTOTPVerificationCode(
             task_id=task_id,
             workflow_run_id=workflow_run_id,
@@ -1188,7 +1606,10 @@ async def _get_otp_value_from_url(
     if context is not None:
         context.record(
             status_code,
-            contract_satisfied=status_code == 200 and is_json_response and isinstance(response_body, dict),
+            contract_satisfied=status_code == 200
+            and is_json_response
+            and isinstance(response_body, dict)
+            and isinstance(response_body.get("verification_code"), str | None),
         )
     if status_code != 200:
         LOG.warning(
@@ -1229,12 +1650,24 @@ async def _get_otp_value_from_url(
         )
         return None
 
+    if otp_request_id is not None and response_body.get("otp_request_id") != otp_request_id:
+        LOG.warning(
+            "TOTP webhook response did not echo the strict request marker",
+            http_status=status_code,
+            content_type=content_type,
+            response_keys=list(response_body.keys()),
+        )
+        return None
+
     content = response_body.get("verification_code", None)
-    if not content:
+    # A non-string would fail OTPValue validation, and that error text carries the value. A JSON number is
+    # not read as its digits: it cannot carry a code's leading zeros.
+    if not content or not isinstance(content, str):
         LOG.warning(
             "No verification_code found in TOTP webhook response",
             http_status=status_code,
             content_type=content_type,
+            verification_code_type=type(content).__name__,
             response_keys=list(response_body.keys()),
             expected_response_shape=TOTP_WEBHOOK_EXPECTED_RESPONSE_SHAPE,
         )
@@ -1256,6 +1689,8 @@ async def _get_otp_value_from_url(
         if otp_value is not None and expected_otp_type is not None and otp_value.get_otp_type() != expected_otp_type:
             # The enforcement is only a prompt instruction, so a parse can still answer with the
             # other kind of OTP. The expected one may still arrive within the polling budget.
+            if context is not None:
+                context.observed_otp_types.add(otp_value.get_otp_type())
             LOG.warning(
                 "TOTP webhook returned an OTP of another type; continuing to poll",
                 expected_otp_type=expected_otp_type.value,
@@ -1266,6 +1701,8 @@ async def _get_otp_value_from_url(
             return None
 
     if not otp_value:
+        if context is not None and expected_otp_type is OTPType.TOTP and looks_like_magic_link(content):
+            context.observed_otp_types.add(OTPType.MAGIC_LINK)
         LOG.warning(
             "Failed to parse otp login from the totp url",
             content_length=len(content) if isinstance(content, str) else None,
@@ -1326,14 +1763,59 @@ async def _get_otp_value_from_db(
     task_id: str | None = None,
     workflow_id: str | None = None,
     workflow_run_id: str | None = None,
+    otp_request_id: str | None = None,
     created_after: datetime | None = None,
     expected_otp_type: OTPType | None = None,
     raw_context: RawOTPVerificationContext | None = None,
+    task_url: str | None = None,
     rejected_code_hash: str | None = None,
     multi_field_expected_digits: int | None = None,
     *,
     surface_magic_link: MagicLinkSurfacing | None = None,
 ) -> OTPValue | None:
+    context = raw_context or RawOTPVerificationContext()
+    if otp_request_id is not None:
+        context.strict_request = True
+        claimed = await app.DATABASE.otp.claim_otp_code(
+            organization_id=organization_id,
+            totp_identifier=totp_identifier,
+            otp_request_id=otp_request_id,
+            task_id=task_id,
+            workflow_id=workflow_id,
+            workflow_run_id=workflow_run_id,
+            otp_type=expected_otp_type,
+            created_after=created_after,
+        )
+        context.store_queried = True
+        if claimed is None:
+            return None
+        context.seen_row_ids.add(claimed.totp_code_id)
+        claimed_value = _exclude_rejected_otp(
+            OTPValue(value=claimed.code, type=claimed.otp_type),
+            rejected_code_hash,
+            multi_field_expected_digits,
+            task_id=task_id,
+        )
+        if claimed_value is None:
+            if _matches_rejected_code(claimed.code, rejected_code_hash):
+                context.rejected_row_ids.add(claimed.totp_code_id)
+            await app.DATABASE.otp.reject_claimed_otp_code(
+                totp_code_id=claimed.totp_code_id,
+                organization_id=organization_id,
+                task_id=task_id,
+                workflow_run_id=workflow_run_id,
+            )
+            return None
+        if not _forwarded_magic_link_matches_task_site(claimed_value, claimed.source, task_url):
+            await app.DATABASE.otp.reject_claimed_otp_code(
+                totp_code_id=claimed.totp_code_id,
+                organization_id=organization_id,
+                task_id=task_id,
+                workflow_run_id=workflow_run_id,
+            )
+            return None
+        return claimed_value
+
     # Email/SMS deliveries can arrive through /v1/credentials/totp without run
     # scope, so include both exact run matches and unscoped rows in SQL.
     totp_codes = await app.DATABASE.otp.get_otp_codes(
@@ -1343,7 +1825,6 @@ async def _get_otp_value_from_db(
         include_unscoped_workflow_run=workflow_run_id is not None,
         created_after=created_after,
     )
-    context = raw_context or RawOTPVerificationContext()
     raw_rows: list[RawTOTPCode] = []
     if expected_otp_type is not None:
         raw_rows = await app.DATABASE.otp.get_raw_otp_codes(
@@ -1370,13 +1851,15 @@ async def _get_otp_value_from_db(
     attempts = 0
     surfacing = surface_magic_link
     for row, is_raw in candidates:
-        if row.workflow_run_id and workflow_run_id and row.workflow_run_id != workflow_run_id:
-            continue
-        if row.workflow_id and workflow_id and row.workflow_id != workflow_id:
-            continue
-        if row.task_id and row.task_id != task_id:
+        if (
+            (row.workflow_run_id and workflow_run_id and row.workflow_run_id != workflow_run_id)
+            or (row.workflow_id and workflow_id and row.workflow_id != workflow_id)
+            or (row.task_id and row.task_id != task_id)
+        ):
+            context.other_run_row_ids.add(row.totp_code_id)
             continue
         if row.expired_at and row.expired_at < datetime.utcnow():
+            context.expired_row_ids.add(row.totp_code_id)
             continue
         link_to_surface: OTPValue | None = None
         if not is_raw:
@@ -1388,8 +1871,12 @@ async def _get_otp_value_from_db(
                 task_id=task_id,
             )
             if stored_otp_value is None:
+                if _matches_rejected_code(parsed_row.code, rejected_code_hash):
+                    context.rejected_row_ids.add(row.totp_code_id)
                 continue
             if expected_otp_type is None or stored_otp_value.get_otp_type() == expected_otp_type:
+                if not _forwarded_magic_link_matches_task_site(stored_otp_value, parsed_row.source, task_url):
+                    continue
                 return stored_otp_value
             context.observed_otp_types.add(stored_otp_value.get_otp_type())
             if surfacing is not None and parsed_row.code in surfacing.spent_values:
@@ -1401,7 +1888,7 @@ async def _get_otp_value_from_db(
                 task_id=task_id,
                 workflow_run_id=workflow_run_id,
                 expected_otp_type=expected_otp_type,
-            ):
+            ) and _forwarded_magic_link_matches_task_site(stored_otp_value, parsed_row.source, task_url):
                 link_to_surface = stored_otp_value
                 # A bare link has no code in it to find, so the reparse below could only miss.
                 if not parsed_row.content or looks_like_magic_link(parsed_row.content):
@@ -1441,6 +1928,11 @@ async def _get_otp_value_from_db(
             if link_to_surface is not None:
                 return link_to_surface
             continue
+        if not _forwarded_magic_link_matches_task_site(otp_value, row.source, task_url):
+            context.misses.add(cache_key)
+            continue
+        if _matches_rejected_code(otp_value.value, rejected_code_hash):
+            context.rejected_row_ids.add(row.totp_code_id)
         otp_value = _exclude_rejected_otp(otp_value, rejected_code_hash, multi_field_expected_digits, task_id=task_id)
         if otp_value is None:
             context.misses.add(cache_key)

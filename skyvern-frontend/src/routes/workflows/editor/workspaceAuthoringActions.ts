@@ -1,6 +1,13 @@
-import type { WorkflowBlock, WorkflowParameter } from "../types/workflowTypes";
-import type { InsertionPoint } from "@/store/RecordedBlocksStore";
-import type { WorkflowCopilotDemonstrationInsertion } from "@/routes/workflows/copilot/workflowCopilotTypes";
+import { toast } from "@/components/ui/use-toast";
+import { useEmberActionStore } from "@/store/useEmberActionStore";
+import type { EmberDemonstrationInsertion } from "@/routes/workflows/ember/emberTypes";
+
+type InsertionPoint = {
+  previous: string | null;
+  next: string | null;
+  parent?: string;
+  connectingEdgeType: string;
+};
 
 type WorkflowNodeLike = {
   id: string;
@@ -12,11 +19,6 @@ type WorkflowNodeLike = {
 type WorkflowEdgeLike = {
   source: string;
   target: string;
-};
-
-type SopResult = {
-  blocks: Array<WorkflowBlock>;
-  parameters: Array<WorkflowParameter>;
 };
 
 function resolveAppendInsertionPoint(
@@ -38,20 +40,23 @@ function resolveAppendInsertionPoint(
   };
 }
 
+function blockLabelFor(
+  nodes: Array<WorkflowNodeLike>,
+  nodeId: string | null | undefined,
+): string | null {
+  const node = nodes.find((candidate) => candidate.id === nodeId);
+  if (!node || node.type === "start" || node.type === "nodeAdder") return null;
+  const label = node.data?.label;
+  return typeof label === "string" && label.length > 0 ? label : null;
+}
+
 function demonstrationInsertionFromNodes(
   nodes: Array<WorkflowNodeLike>,
   insertionPoint: Pick<InsertionPoint, "previous" | "next" | "parent">,
-): WorkflowCopilotDemonstrationInsertion | null {
-  const labelFor = (nodeId: string | null) => {
-    const node = nodes.find((candidate) => candidate.id === nodeId);
-    if (!node || node.type === "start" || node.type === "nodeAdder")
-      return null;
-    const label = node.data?.label;
-    return typeof label === "string" && label.length > 0 ? label : null;
-  };
+): EmberDemonstrationInsertion | null {
   const insertion = {
-    after_label: labelFor(insertionPoint.previous),
-    before_label: labelFor(insertionPoint.next),
+    after_label: blockLabelFor(nodes, insertionPoint.previous),
+    before_label: blockLabelFor(nodes, insertionPoint.next),
   };
   const parent =
     insertionPoint.parent ??
@@ -61,24 +66,49 @@ function demonstrationInsertionFromNodes(
     : insertion;
 }
 
-function applySopResultAtCurrentAppend({
-  result,
-  getNodes,
-  getEdges,
-  setRecordedBlocks,
-}: {
-  result: SopResult;
-  getNodes: () => Array<WorkflowNodeLike>;
-  getEdges: () => Array<WorkflowEdgeLike>;
-  setRecordedBlocks: (
-    result: SopResult,
-    insertionPoint: InsertionPoint,
-  ) => void;
-}) {
-  setRecordedBlocks(
-    result,
-    resolveAppendInsertionPoint(getNodes(), getEdges()),
-  );
+function sopAttachmentDraft(
+  insertion: EmberDemonstrationInsertion | null = null,
+  containerLabel: string | null = null,
+): string {
+  if (insertion?.after_label)
+    return `Add the steps from the attached SOP after the ${insertion.after_label} block.`;
+  if (insertion?.before_label)
+    return `Add the steps from the attached SOP before the ${insertion.before_label} block.`;
+  if (containerLabel)
+    return `Add the steps from the attached SOP inside the ${containerLabel} block.`;
+  return "Add the steps from the attached SOP to this agent.";
+}
+
+const SOP_EXTENSIONS = [".pdf", ".docx"] as const;
+const SOP_ACCEPT = SOP_EXTENSIONS.join(",");
+const INVALID_SOP_FILE_TOAST = {
+  variant: "destructive",
+  title: "Invalid file type",
+  description: "Please select a PDF or Word (.docx) file",
+} as const;
+
+function isSopFile(file: File): boolean {
+  const name = file.name.toLowerCase();
+  return SOP_EXTENSIONS.some((extension) => name.endsWith(extension));
+}
+
+function stageSopFile(file: File, draft: string) {
+  if (!isSopFile(file)) {
+    toast(INVALID_SOP_FILE_TOAST);
+    return;
+  }
+  // Read at pick time: Ember may have asked a question or started finishing a recording while
+  // the file picker was open.
+  const stage = useEmberActionStore.getState().stageAttachment;
+  if (!stage) {
+    toast({
+      title: "Ember can't take a file right now",
+      description:
+        "Answer its question or wait for it to finish, then try again.",
+    });
+    return;
+  }
+  stage(file, draft);
 }
 
 function resolveWorkspaceAuthoringActionAvailability({
@@ -89,8 +119,6 @@ function resolveWorkspaceAuthoringActionAvailability({
   isComparing,
   isEditingYaml,
   hasFinallyBlock,
-  isRecording,
-  isUploadingSOP,
 }: {
   browserReady: boolean;
   isGlobalWorkflow: boolean;
@@ -99,8 +127,6 @@ function resolveWorkspaceAuthoringActionAvailability({
   isComparing: boolean;
   isEditingYaml: boolean;
   hasFinallyBlock: boolean;
-  isRecording: boolean;
-  isUploadingSOP: boolean;
 }) {
   const unavailableReason = isWorkflowDeleted
     ? "This agent is deleted and view-only"
@@ -112,25 +138,25 @@ function resolveWorkspaceAuthoringActionAvailability({
           ? "Make a copy to edit this agent"
           : hasFinallyBlock
             ? "The finally block must remain last. Add steps above it in the editor."
-            : isRecording
-              ? "Finish recording the current task first"
-              : isUploadingSOP
-                ? "Wait for the SOP upload to finish"
-                : null;
+            : null;
   const recordUnavailableReason =
     unavailableReason ??
     (hasActiveRun ? "Stop the active run before recording a task" : null);
 
   return {
-    canUploadSOP: unavailableReason === null,
     canRecordTask: recordUnavailableReason === null && browserReady,
     unavailableReason: recordUnavailableReason,
   };
 }
 
 export {
-  applySopResultAtCurrentAppend,
+  INVALID_SOP_FILE_TOAST,
+  SOP_ACCEPT,
+  blockLabelFor,
   demonstrationInsertionFromNodes,
+  isSopFile,
   resolveAppendInsertionPoint,
   resolveWorkspaceAuthoringActionAvailability,
+  sopAttachmentDraft,
+  stageSopFile,
 };

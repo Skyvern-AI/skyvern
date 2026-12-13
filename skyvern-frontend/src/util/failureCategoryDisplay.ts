@@ -22,7 +22,7 @@ const FAILURE_CATEGORY_DISPLAY = {
   BROWSER_ERROR: {
     label: "Browser error",
     description:
-      "The browser crashed or the page closed unexpectedly. Retrying usually helps.",
+      "The browser crashed, stopped responding, or closed the page unexpectedly. Retrying usually helps, because a new run gets a fresh browser. If the run uses a browser session or connects to your own browser, start a new session or restart that browser first.",
   },
   BROWSER_SESSION_EXPIRED: {
     label: "Browser session expired",
@@ -103,6 +103,11 @@ const FAILURE_CATEGORY_DISPLAY = {
     label: "Parameter setup failed",
     description:
       "An internal setup step for this run's parameters failed. Retry, or contact support if it persists.",
+  },
+  BUSINESS_OUTCOME: {
+    label: "Stopped for a business reason",
+    description:
+      "The run stopped because of a real condition on the site or in its inputs, such as a record that doesn't exist or a closed posting. Check the failure reason and the run's inputs.",
   },
   UNKNOWN: {
     label: "Unknown failure",

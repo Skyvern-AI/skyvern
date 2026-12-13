@@ -2,16 +2,17 @@ import asyncio
 import copy
 import dataclasses
 import functools
+import inspect
 import json
 import re
 import time
 import warnings
 from asyncio import CancelledError
-from collections.abc import Collection
+from collections.abc import Awaitable, Callable, Collection
 from contextvars import ContextVar, Token
 from json import JSONDecodeError
 from types import MappingProxyType
-from typing import Any, AsyncIterator, Literal, Protocol, runtime_checkable
+from typing import Any, AsyncIterator, Literal, Protocol, TypeVar, cast, runtime_checkable
 
 import litellm
 import structlog
@@ -32,32 +33,40 @@ from opentelemetry import trace as otel_trace
 from pydantic import BaseModel
 
 from skyvern.config import settings
+from skyvern.constants import MAX_IMAGE_BLOCKS
 from skyvern.exceptions import SkyvernContextWindowExceededError
 from skyvern.forge import app
 from skyvern.forge.forge_openai_client import ForgeAsyncHttpxClientWrapper
 from skyvern.forge.sdk.api.llm.api_handler import LLMAPIHandler, dummy_llm_api_handler
 from skyvern.forge.sdk.api.llm.config_registry import LLMConfigRegistry
-from skyvern.forge.sdk.api.llm.copilot_model_usage import (
-    CopilotModelUsageEvent,
-    _emit_direct_copilot_model_usage,
-)
 from skyvern.forge.sdk.api.llm.custom_llm_registry import (
     CUSTOM_LLM_KEY_PREFIX,
     custom_llm_passthrough_parameters,
+    is_custom_llm_blocked,
     is_custom_llm_key,
     is_custom_llm_owned_by_organization,
+    raise_if_custom_llm_blocked,
 )
 from skyvern.forge.sdk.api.llm.exceptions import (
     BaseLLMError,
+    CustomLLMNeedsResaveError,
     DuplicateCustomLLMProviderError,
     InvalidLLMConfigError,
     InvalidLLMResponseFormat,
+    LLMContentFilteredError,
     LLMOutputTruncatedError,
     LLMProviderError,
     LLMProviderErrorRetryableTask,
+    WithheldProviderError,
+    withhold_provider_text,
 )
+from skyvern.forge.sdk.api.llm.litellm_pricing import long_prompt_cost_multiplier
 from skyvern.forge.sdk.api.llm.litellm_transport import configure_litellm_transport
 from skyvern.forge.sdk.api.llm.litellm_usage import use_anthropic_reported_thinking_tokens
+from skyvern.forge.sdk.api.llm.model_usage import (
+    ModelUsageEvent,
+    _emit_direct_ember_model_usage,
+)
 from skyvern.forge.sdk.api.llm.ui_tars_response import UITarsResponse
 from skyvern.forge.sdk.api.llm.utils import (
     is_content_filtered_response,
@@ -72,10 +81,16 @@ from skyvern.forge.sdk.api.llm.utils import (
 from skyvern.forge.sdk.artifact.manager import BulkArtifactCreationRequest
 from skyvern.forge.sdk.artifact.models import ArtifactType
 from skyvern.forge.sdk.core import skyvern_context
+from skyvern.forge.sdk.core.hashing import diagnostic_fingerprint
 from skyvern.forge.sdk.core.skyvern_context import EnrichTreeMode, SkyvernContext
 from skyvern.forge.sdk.db.enums import is_manual_like_workflow_run_trigger_type
 from skyvern.forge.sdk.experimentation.prompt_families import effective_prompt_schema_variant
-from skyvern.forge.sdk.forge_log import _generated_log_value, _model_log_value, is_generated_log_field
+from skyvern.forge.sdk.forge_log import (
+    _generated_log_value,
+    _model_log_value,
+    exception_log_fields,
+    is_generated_log_field,
+)
 from skyvern.forge.sdk.models import SpeculativeLLMMetadata, Step
 from skyvern.forge.sdk.schemas.ai_suggestions import AISuggestion
 from skyvern.forge.sdk.schemas.task_v2 import TaskV2, Thought
@@ -131,7 +146,12 @@ _NOT_LLM_EXHAUSTION: tuple[type[BaseException], ...] = (
     InvalidLLMResponseFormat,
     InvalidLLMConfigError,
 )
-_STATUS_CODED_LLM_ERRORS = (APIStatusError, AnthropicAPIStatusError, litellm.exceptions.APIError)
+_STATUS_CODED_LLM_ERRORS = (
+    APIStatusError,
+    AnthropicAPIStatusError,
+    litellm.exceptions.APIError,
+    WithheldProviderError,
+)
 # A dead upstream can answer HTTP 200 with an empty body, which surfaces as a JSONDecodeError.
 _LLM_TRANSPORT_ERRORS: tuple[type[BaseException], ...] = (
     APIConnectionError,
@@ -343,20 +363,6 @@ _OPENAI_GPT5_6_MODEL_PREFIX = "gpt-5.6-"
 _OPENAI_GPT6_MODEL_PREFIXES = ("gpt-6-", "gpt-6.1-")
 _OPENAI_GPT5_6_LONG_CONTEXT_THRESHOLD = 272_000
 _OPENAI_GPT5_6_FLEX_LONG_CONTEXT_MULTIPLIER = 0.5
-# litellm 1.89.1 drops `*_above_100k_tokens` price keys, so a long Haiku 5.5 prompt prices at the base rate.
-# Every Haiku 5.5 rate above 100k prompt tokens is 5x its base rate.
-_CLAUDE_HAIKU_5_5_MODEL_SUFFIX = "claude-haiku-5-5"
-_CLAUDE_HAIKU_5_5_LONG_PROMPT_THRESHOLD = 100_000
-_CLAUDE_HAIKU_5_5_LONG_PROMPT_MULTIPLIER = 5.0
-
-
-def _long_prompt_cost_multiplier(model_name: str | None, prompt_tokens: int | None) -> float:
-    if model_name and model_name.endswith(_CLAUDE_HAIKU_5_5_MODEL_SUFFIX):
-        if prompt_tokens and prompt_tokens > _CLAUDE_HAIKU_5_5_LONG_PROMPT_THRESHOLD:
-            return _CLAUDE_HAIKU_5_5_LONG_PROMPT_MULTIPLIER
-    return 1.0
-
-
 # Kept in `_hidden_params` rather than on the response: `_hidden_params` is excluded from the
 # model dump persisted as the LLM_RESPONSE artifact, so a tier we derived can never be read back
 # as one the provider sent.
@@ -380,6 +386,8 @@ LLM_REQUEST_COMPLETED_EVENT = "llm.request.completed"
 
 EXTRACT_ACTION_PROMPT_NAME = "extract-actions"
 CHECK_USER_GOAL_PROMPT_NAMES = {"check-user-goal", "check-user-goal-with-termination", "check-user-goal-after-click"}
+# Prompts whose system prompt is identical across calls, so Anthropic can serve it from the prompt cache.
+CACHED_SYSTEM_PROMPT_NAMES = {"failure_classifier_shadow"}
 # In the check-user-goal templates, everything from the first of these sections on changes between calls.
 _CHECK_USER_GOAL_PER_CALL_SECTIONS = (
     "\nAction History:\n",
@@ -399,6 +407,53 @@ VISION_FALLBACK_PROMPT_NAMES = {
     "ui-tars-system-prompt",
     *VISION_REQUIRED_PROMPT_NAMES,
 }
+# Prompts that carry a document's content: OCR of a page image, parsed file text, a PDF to split or fill,
+# and the text prompt block that workflows hand parsed file text to.
+DOCUMENT_CONTENT_PROMPT_NAMES = frozenset(
+    {
+        "extract-information-from-file-text",
+        "extract-text-from-image",
+        "pdf-fill-field-mapping",
+        "pdf-fill-flat-placement",
+        "split-pdf",
+        "text-prompt",
+    }
+)
+UNEXPECTED_LLM_ERROR_MESSAGE = "LLM request failed unexpectedly"
+
+
+def _log_unexpected_llm_error(error: Exception, prompt_name: str | None, /, **fields: Any) -> None:
+    if prompt_name not in DOCUMENT_CONTENT_PROMPT_NAMES:
+        LOG.exception(UNEXPECTED_LLM_ERROR_MESSAGE, **fields)
+        return
+    # A provider rejection can quote the document it was sent, so neither its message nor its traceback is logged.
+    status_code = getattr(error, "status_code", None)
+    LOG.error(
+        UNEXPECTED_LLM_ERROR_MESSAGE,
+        **fields,
+        **exception_log_fields(error),
+        status_code=status_code if isinstance(status_code, int) else None,
+        error_message_fingerprint=diagnostic_fingerprint(str(error)),
+    )
+
+
+_AsyncHandler = TypeVar("_AsyncHandler", bound=Callable[..., Awaitable[Any]])
+
+
+def _withholds_document_provider_text(handler: _AsyncHandler) -> _AsyncHandler:
+    signature = inspect.signature(handler)
+
+    @functools.wraps(handler)
+    async def wrapper(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return await handler(*args, **kwargs)
+        except LLMProviderError as error:
+            if signature.bind_partial(*args, **kwargs).arguments.get("prompt_name") in DOCUMENT_CONTENT_PROMPT_NAMES:
+                withhold_provider_text(error)
+            raise
+
+    return cast(_AsyncHandler, wrapper)
+
 
 # Default thinking budgets (configurable via env vars, can be overridden by THINKING_BUDGET_OPTIMIZATION experiment)
 EXTRACT_ACTION_DEFAULT_THINKING_BUDGET = settings.EXTRACT_ACTION_THINKING_BUDGET
@@ -426,7 +481,8 @@ def _set_llm_context_attrs(
     span.set_attribute("speculative", bool(is_speculative_step))
 
 
-def _current_secret_values_for_redaction() -> set[str]:
+def _current_secret_values_for_redaction() -> set[str] | None:
+    """None when the lookup failed: the call's prompt cannot be scrubbed, so its artifacts are not stored."""
     if not settings.ENABLE_SECRET_ARTIFACT_REDACTION:
         return set()
 
@@ -437,7 +493,20 @@ def _current_secret_values_for_redaction() -> set[str]:
             exclude_runtime_otp=True,
         )
     except Exception:
-        return set()
+        LOG.warning(
+            "Secret lookup failed; not storing this LLM call's artifacts",
+            artifact_types=[
+                "hashed_href_map",
+                "screenshot_llm",
+                "llm_prompt",
+                "llm_request",
+                "llm_response",
+                "llm_response_parsed",
+                "llm_response_rendered",
+            ],
+            exc_info=True,
+        )
+        return None
     return secret_values
 
 
@@ -637,7 +706,7 @@ def _enrich_llm_span(
         span.set_attribute(key, value)
     ctx = skyvern_context.current()
     if ctx is not None and ctx.copilot_session_id is not None:
-        span.set_attribute("copilot.session_id", ctx.copilot_session_id)
+        span.set_attribute("ember.session_id", ctx.copilot_session_id)
     if not mark_completed:
         return
     span.set_attribute("status", "ok")
@@ -838,6 +907,26 @@ def _response_finish_reason(response: object) -> str | None:
     return None
 
 
+def _halved_reasoning_budget_parameters(active_parameters: dict[str, Any]) -> dict[str, Any] | None:
+    """A copy of these parameters with the declared reasoning budget halved.
+
+    None when the request declares no budget, and so has nothing it can hand back to the answer.
+    """
+    extra_body = active_parameters.get("extra_body")
+    if not isinstance(extra_body, dict):
+        return None
+    reasoning = extra_body.get("reasoning")
+    if not isinstance(reasoning, dict):
+        return None
+    budget = reasoning.get("max_tokens")
+    if not isinstance(budget, int) or isinstance(budget, bool) or budget < 2:
+        return None
+    return {
+        **active_parameters,
+        "extra_body": {**extra_body, "reasoning": {**reasoning, "max_tokens": budget // 2}},
+    }
+
+
 def _usage_int_field(value: Any, *field_names: str) -> int | None:
     for field_name in field_names:
         field = value.get(field_name) if isinstance(value, dict) else getattr(value, field_name, None)
@@ -862,14 +951,14 @@ def _cache_creation_tokens(usage: Any) -> int | None:
     return tokens
 
 
-def _copilot_model_usage_event(
+def _ember_model_usage_event(
     response: object,
     *,
     request_model: str,
     provider_name: str | None,
     cost: float | None,
     prompt_name: str | None,
-) -> CopilotModelUsageEvent:
+) -> ModelUsageEvent:
     try:
         response_model = getattr(response, "model", None)
     except Exception:
@@ -890,7 +979,8 @@ def _copilot_model_usage_event(
         output_tokens = None
         cache_read_tokens = None
         cache_creation_tokens = None
-    return CopilotModelUsageEvent(
+    hidden_params = getattr(response, "_hidden_params", None)
+    return ModelUsageEvent(
         request_model=request_model,
         response_model=response_model if isinstance(response_model, str) else None,
         provider_name=provider_name,
@@ -899,11 +989,20 @@ def _copilot_model_usage_event(
         cache_read_tokens=cache_read_tokens,
         cache_creation_tokens=cache_creation_tokens,
         cost=cost,
+        cost_source=(
+            "provider_reported"
+            if isinstance(hidden_params, dict)
+            and hidden_params.get("custom_llm_provider") == "openrouter"
+            and LLMAPIHandlerFactory._extract_reported_usage_cost(response) is not None
+            else "litellm_estimate"
+        )
+        if cost is not None
+        else None,
         prompt_name=prompt_name,
     )
 
 
-def _emit_copilot_model_usage_for_response(
+def _emit_ember_model_usage_for_response(
     response: object,
     *,
     request_model: str,
@@ -912,8 +1011,8 @@ def _emit_copilot_model_usage_for_response(
 ) -> None:
     try:
         provider_name = _response_provider(response)
-        _emit_direct_copilot_model_usage(
-            _copilot_model_usage_event(
+        _emit_direct_ember_model_usage(
+            _ember_model_usage_event(
                 response,
                 request_model=request_model,
                 provider_name=provider_name,
@@ -924,7 +1023,7 @@ def _emit_copilot_model_usage_for_response(
         )
     except Exception:
         try:
-            LOG.warning("Failed to emit Copilot model usage", exc_info=True)
+            LOG.warning("Failed to emit model usage", exc_info=True)
         except Exception:
             pass
 
@@ -943,7 +1042,7 @@ def _get_primary_model_dict(router: Any, main_model_group: str) -> dict[str, Any
 
 
 def _primary_deployment_label(primary_model_dict: dict[str, Any] | None) -> str | None:
-    """Provider label of the primary deployment (e.g. `vertex_ai/gemini-2.5-pro` -> `gemini-2.5-pro`)."""
+    """Provider label of the primary deployment (e.g. `vertex_ai/gemini-3-flash-preview` -> `gemini-3-flash-preview`)."""
     if not primary_model_dict:
         return None
     litellm_params = primary_model_dict.get("litellm_params") or {}
@@ -975,6 +1074,24 @@ class LLMCallStats(BaseModel):
     cached_tokens: int | None = None
     llm_cost: float | None = None
     llm_cost_available: bool = False
+
+
+_Number = TypeVar("_Number", int, float)
+
+
+def _add_optional(a: _Number | None, b: _Number | None) -> _Number | None:
+    return b if a is None else a if b is None else a + b
+
+
+def _combined_call_stats(first: LLMCallStats, second: LLMCallStats) -> LLMCallStats:
+    return LLMCallStats(
+        input_tokens=_add_optional(first.input_tokens, second.input_tokens),
+        output_tokens=_add_optional(first.output_tokens, second.output_tokens),
+        reasoning_tokens=_add_optional(first.reasoning_tokens, second.reasoning_tokens),
+        cached_tokens=_add_optional(first.cached_tokens, second.cached_tokens),
+        llm_cost=_add_optional(first.llm_cost, second.llm_cost),
+        llm_cost_available=first.llm_cost_available and second.llm_cost_available,
+    )
 
 
 def _get_artifact_targets_and_persist_flag(
@@ -1038,9 +1155,9 @@ def _log_vertex_cache_hit_if_needed(
 
 def _normalize_llm_model(model: str | None) -> str | None:
     # LiteLLM's response.model can include a provider prefix
-    # (e.g. "vertex_ai/gemini-2.5-flash", "openai/gpt-4.1-mini") while
+    # (e.g. "vertex_ai/gemini-3-flash-preview", "openai/gpt-4.1-mini") while
     # config-side fallbacks tend to use the bare model name. Strip the
-    # prefix so dbt aggregates the same model under one bucket.
+    # prefix so downstream cost aggregation buckets the same model once.
     if not model:
         return model
     return model.split("/")[-1]
@@ -1053,7 +1170,7 @@ def _assert_step_thought_block_exclusive(
 ) -> None:
     # Each LLM call writes cost to exactly one of: steps.step_cost,
     # observer_thoughts.thought_cost, workflow_run_blocks.llm_cost.
-    # Both the run-level SUM and the int_org_llm_costs dbt model rely on
+    # Both the run-level SUM and the downstream per-org cost rollups rely on
     # this exclusivity to avoid double-counting.
     set_count = sum(1 for x in (step, thought, workflow_run_block_id) if x is not None)
     if set_count > 1:
@@ -1123,9 +1240,11 @@ def _build_litellm_router(llm_config: LLMRouterConfig) -> litellm.Router:
     engines) so both dispatch router/fallback groups identically. Behavior-identical to the
     original inline construction.
     """
-    cache_kwargs: dict[str, int] = {}
+    cache_kwargs: dict[str, int | bool] = {}
     if llm_config.redis_max_connections is not None:
         cache_kwargs["max_connections"] = llm_config.redis_max_connections
+    if llm_config.redis_ssl:
+        cache_kwargs["ssl"] = True
 
     fallback_groups: list[str]
     if not llm_config.fallback_model_group:
@@ -1164,6 +1283,10 @@ def _build_litellm_router(llm_config: LLMRouterConfig) -> litellm.Router:
         set_verbose=(False if settings.is_cloud_environment() else llm_config.set_verbose),
         enable_pre_call_checks=True,
     )
+    if llm_config.redis_host:
+        # Provider exceptions can echo customer input. Keep cooldown timing and status shared.
+        router.cooldown_cache.exception_masker.visible_prefix = 0
+        router.cooldown_cache.exception_masker.visible_suffix = 0
     # LiteLLM's Deployment validation removes str subclasses. Keep source identities
     # on the router that owns these deployments, including across cached-config changes.
     router._skyvern_model_group_provenance = MappingProxyType(
@@ -1182,13 +1305,17 @@ def _build_litellm_router(llm_config: LLMRouterConfig) -> litellm.Router:
 # used by both the step engine and LLMCaller currently has two Router instances (two redis pools,
 # independent cooldown state). Accepted at current v3 volume; unifying the two is a follow-up.
 _LLMCALLER_ROUTER_CACHE: dict[str, litellm.Router] = {}
+# The config each cached router was built from: a config replaced after the router was cached (for example by a
+# registry config transform) gets a new router instead of the stale one.
+_LLMCALLER_ROUTER_CONFIGS: dict[str, LLMRouterConfig] = {}
 
 
 def _get_or_build_cached_router(llm_key: str, llm_config: LLMRouterConfig) -> litellm.Router:
     cached = _LLMCALLER_ROUTER_CACHE.get(llm_key)
-    if cached is None:
+    if cached is None or _LLMCALLER_ROUTER_CONFIGS.get(llm_key) is not llm_config:
         cached = _build_litellm_router(llm_config)
         _LLMCALLER_ROUTER_CACHE[llm_key] = cached
+        _LLMCALLER_ROUTER_CONFIGS[llm_key] = llm_config
     return cached
 
 
@@ -1196,6 +1323,8 @@ class LLMAPIHandlerFactory:
     _custom_handlers: dict[str, LLMAPIHandler] = {}
     _handler_cache: dict[str, tuple[LLMConfig, LLMAPIHandler]] = {}
     _router_handler_cache: dict[str, LLMAPIHandler] = {}
+    # Config each cached router handler was built from; see _LLMCALLER_ROUTER_CONFIGS.
+    _router_handler_configs: dict[str, LLMRouterConfig] = {}
 
     @staticmethod
     def _strip_static_prompt_from_messages(messages: list[dict[str, Any]], static_prompt: str) -> bool:
@@ -1256,6 +1385,15 @@ class LLMAPIHandlerFactory:
         return False
 
     @staticmethod
+    def _system_message(
+        system_prompt: str, prompt_name: str, llm_config: LLMConfig | LLMRouterConfig
+    ) -> dict[str, Any]:
+        block: dict[str, Any] = {"type": "text", "text": system_prompt}
+        if prompt_name in CACHED_SYSTEM_PROMPT_NAMES and uses_only_anthropic_models(llm_config):
+            block["cache_control"] = {"type": "ephemeral"}
+        return {"role": "system", "content": [block]}
+
+    @staticmethod
     def _cache_check_user_goal_prefix_for_anthropic(messages: list[dict[str, Any]]) -> bool:
         user_message = next((message for message in messages if message.get("role") == "user"), None)
         content = user_message.get("content") if user_message else None
@@ -1281,7 +1419,7 @@ class LLMAPIHandlerFactory:
     def _models_equivalent(left: str | None, right: str | None) -> bool:
         """Used only by `llm_api_handler_with_router_and_fallback`. Router model
         groups carry the `vertex-` prefix while LiteLLM responses return the
-        underlying provider label (e.g. `gemini-2.5-pro`). Stripping the prefix
+        underlying provider label (e.g. `gemini-3-flash-preview`). Stripping the prefix
         lets us detect whether the configured primary (the router's
         `main_model_group`) actually served the request without replumbing every
         config/registry reference.
@@ -1437,12 +1575,12 @@ class LLMAPIHandlerFactory:
         return input_tokens, output_tokens, reasoning_tokens, cached_tokens
 
     @staticmethod
-    def _extract_reported_usage_cost(response: ModelResponse | CustomStreamWrapper) -> float | None:
+    def _extract_reported_usage_cost(response: object) -> float | None:
         """Return provider-reported cost from response.usage.cost when present."""
-        if not hasattr(response, "usage") or not response.usage:
+        usage = getattr(response, "usage", None)
+        if not usage:
             return None
 
-        usage = response.usage
         cost = getattr(usage, "cost", None)
         if cost is None and isinstance(usage, dict):
             cost = usage.get("cost")
@@ -1517,7 +1655,7 @@ class LLMAPIHandlerFactory:
         usage = getattr(response, "usage", None)
         prompt_tokens = getattr(usage, "prompt_tokens", 0) if usage else 0
         model_name = requested_model if isinstance(requested_model, str) else None
-        return cost * _long_prompt_cost_multiplier(model_name, prompt_tokens)
+        return cost * long_prompt_cost_multiplier(model_name, prompt_tokens)
 
     @staticmethod
     def _is_openai_direct_gpt5_6_long_context_flex(
@@ -1559,7 +1697,7 @@ class LLMAPIHandlerFactory:
                 )
 
         try:
-            # Gemini router/fallback configs (e.g., gemini-2.5-pro-gpt-5-fallback-router)
+            # Gemini router/fallback configs (e.g., gemini-3-pro-gpt-5-fallback-router)
             # are not recognized by litellm, but they do support reasoning budgets.
             if not supports_reasoning and model_label:
                 model_label_lower = model_label.lower()
@@ -1891,19 +2029,27 @@ class LLMAPIHandlerFactory:
             return None
 
     @staticmethod
-    def _maybe_get_non_flex_handler(default: LLMAPIHandler) -> LLMAPIHandler | None:
-        """Mirror of `_maybe_get_flex_handler` for the inverse direction: swap a flex
-        default for its non-flex twin when `trigger_type` is manual-like."""
+    def resolve_non_flex_llm_key_for_manual_run(llm_key: str | None) -> str | None:
+        """Return a registered non-flex twin for a manual-like run, or None."""
         ctx = skyvern_context.current()
         if ctx is None or not is_manual_like_workflow_run_trigger_type(ctx.trigger_type):
             return None
+        non_flex_key = app.AGENT_FUNCTION.get_non_flex_llm_key(llm_key)
+        if not non_flex_key or not LLMConfigRegistry.is_registered(non_flex_key):
+            return None
+        return non_flex_key
+
+    @staticmethod
+    def _maybe_get_non_flex_handler(default: LLMAPIHandler) -> LLMAPIHandler | None:
+        """Mirror of `_maybe_get_flex_handler` for the inverse direction: swap a flex
+        default for its non-flex twin when `trigger_type` is manual-like."""
         effective_key = (
             getattr(default, "llm_key", None)
             or getattr(getattr(default, "__self__", None), "llm_key", None)
             or settings.LLM_KEY
         )
-        non_flex_key = app.AGENT_FUNCTION.get_non_flex_llm_key(effective_key)
-        if not non_flex_key or not LLMConfigRegistry.is_registered(non_flex_key):
+        non_flex_key = LLMAPIHandlerFactory.resolve_non_flex_llm_key_for_manual_run(effective_key)
+        if not non_flex_key:
             return None
         try:
             non_flex_handler = LLMAPIHandlerFactory.get_llm_api_handler(non_flex_key)
@@ -1973,6 +2119,8 @@ class LLMAPIHandlerFactory:
                 default,
             )
         organization_id = context.organization_id if context is not None else None
+        if is_custom_llm_key(override_llm_key):
+            raise_if_custom_llm_blocked(override_llm_key, organization_id)
         if is_custom_llm_key(override_llm_key) and not _custom_key_belongs_to_run_org(
             override_llm_key, organization_id
         ):
@@ -1995,10 +2143,10 @@ class LLMAPIHandlerFactory:
 
     @staticmethod
     def get_llm_api_handler_with_router(llm_key: str) -> LLMAPIHandler:
-        if llm_key in LLMAPIHandlerFactory._router_handler_cache:
-            return LLMAPIHandlerFactory._router_handler_cache[llm_key]
-
         llm_config = LLMConfigRegistry.get_config(llm_key)
+        cached = LLMAPIHandlerFactory._router_handler_cache.get(llm_key)
+        if cached is not None and LLMAPIHandlerFactory._router_handler_configs.get(llm_key) is llm_config:
+            return cached
         if not isinstance(llm_config, LLMRouterConfig):
             raise InvalidLLMConfigError(llm_key)
 
@@ -2015,6 +2163,7 @@ class LLMAPIHandlerFactory:
             fallback_groups = list(llm_config.fallback_model_group)
 
         @traced(name=LLM_REQUEST_SPAN_NAME, tags=[llm_key])
+        @_withholds_document_provider_text
         async def llm_api_handler_with_router_and_fallback(
             prompt: str,
             prompt_name: str,
@@ -2081,7 +2230,9 @@ class LLMAPIHandlerFactory:
             LLMAPIHandlerFactory._apply_pinned_parameters(parameters, llm_config)
 
             context = skyvern_context.current()
-            secret_values = _current_secret_values_for_redaction()
+            looked_up_secret_values = _current_secret_values_for_redaction()
+            secret_lookup_failed = looked_up_secret_values is None
+            secret_values = looked_up_secret_values or set()
             placeholder_ids = _current_placeholder_ids_for_redaction()
             prompt = _redact_prompt_text(prompt, secret_values, placeholder_ids) or ""
             system_prompt = _redact_prompt_text(system_prompt, secret_values, placeholder_ids)
@@ -2092,6 +2243,10 @@ class LLMAPIHandlerFactory:
             should_persist_llm_artifacts, artifact_targets = _get_artifact_targets_and_persist_flag(
                 step, is_speculative_step, task_v2, thought, ai_suggestion
             )
+            should_persist_llm_artifacts = should_persist_llm_artifacts and not secret_lookup_failed
+            if secret_lookup_failed and step and is_speculative_step:
+                # A stash left by an earlier call on this step must not be stored as this call's record.
+                step.speculative_llm_metadata = None
             _should_bundle = step is not None and not is_speculative_step and context is not None
 
             artifacts: list[BulkArtifactCreationRequest | None] = []
@@ -2152,11 +2307,7 @@ class LLMAPIHandlerFactory:
 
                 # Prepend system message for role separation (e.g., workflow copilot)
                 if system_prompt:
-                    system_message = {
-                        "role": "system",
-                        "content": [{"type": "text", "text": system_prompt}],
-                    }
-                    messages = [system_message] + messages
+                    messages = [LLMAPIHandlerFactory._system_message(system_prompt, prompt_name, llm_config)] + messages
 
                 async def _log_llm_request_artifact(model_label: str, vertex_cache_attached_flag: bool) -> str:
                     llm_request_payload = {
@@ -2334,7 +2485,7 @@ class LLMAPIHandlerFactory:
                                 cache_resource_name,
                                 cache_variant,
                             )
-                            _emit_copilot_model_usage_for_response(
+                            _emit_ember_model_usage_for_response(
                                 response,
                                 request_model=direct_model_used,
                                 prompt_name=prompt_name,
@@ -2351,7 +2502,7 @@ class LLMAPIHandlerFactory:
                             LOG.warning(
                                 "Vertex cache primary call failed, retrying via router",
                                 prompt_name=prompt_name,
-                                error=str(cache_error),
+                                error_type=type(cache_error).__name__,
                                 cache_name=cache_resource_name,
                                 cache_variant=cache_variant,
                             )
@@ -2359,7 +2510,7 @@ class LLMAPIHandlerFactory:
 
                     if response is None:
                         response, llm_request_json = await _call_router_without_cache()
-                        _emit_copilot_model_usage_for_response(
+                        _emit_ember_model_usage_for_response(
                             response,
                             request_model=main_model_group,
                             prompt_name=prompt_name,
@@ -2418,7 +2569,7 @@ class LLMAPIHandlerFactory:
                                 **fallback_params,
                             )
                             LLMAPIHandlerFactory._record_served_service_tier(router, response)
-                            _emit_copilot_model_usage_for_response(
+                            _emit_ember_model_usage_for_response(
                                 response,
                                 request_model=fallback_model,
                                 prompt_name=prompt_name,
@@ -2437,6 +2588,7 @@ class LLMAPIHandlerFactory:
                                 reasoning_tokens=(
                                     (getattr(_fb_detail, "reasoning_tokens", 0) or 0) if _fb_detail else 0
                                 ),
+                                finish_reason=_response_finish_reason(response),
                             )
 
                     # A content_filter response with empty content is a valid ModelResponse,
@@ -2472,7 +2624,7 @@ class LLMAPIHandlerFactory:
                                     **parameters,
                                 )
                                 LLMAPIHandlerFactory._record_served_service_tier(router, response)
-                                _emit_copilot_model_usage_for_response(
+                                _emit_ember_model_usage_for_response(
                                     response,
                                     request_model=fallback_model,
                                     prompt_name=prompt_name,
@@ -2582,8 +2734,9 @@ class LLMAPIHandlerFactory:
                 except Exception as e:
                     duration_seconds = time.perf_counter() - start_time
                     _llm_span.set_attribute("status", "error")
-                    LOG.exception(
-                        "LLM request failed unexpectedly",
+                    _log_unexpected_llm_error(
+                        e,
+                        prompt_name,
                         llm_key=llm_key,
                         model=main_model_group,
                         prompt_name=prompt_name,
@@ -2643,10 +2796,10 @@ class LLMAPIHandlerFactory:
                         cached_tokens = getattr(response.usage, "cache_read_input_tokens", 0) or 0
 
                 # Prefer the actual backing model returned by LiteLLM so we don't persist the
-                # router group name (e.g. "GEMINI_2_5_FLASH_WITH_FALLBACK") when the router
+                # router group name (e.g. "GEMINI_3_0_FLASH_WITH_FALLBACK") when the router
                 # falls back. Mirrors the pattern in llm_api_handler/call.
                 # Phase 1 tradeoff: last_llm_model records the most recent model used in
-                # the step. dbt attributes the full step_cost to it, which is accurate
+                # the step. Downstream cost models attribute the full step_cost to it, which is accurate
                 # only for single-model steps. For multi-model steps (router fallback,
                 # secondary LLM) the attribution is lossy — resolved in Phase 2 by a
                 # per-call tracking table.
@@ -2663,6 +2816,8 @@ class LLMAPIHandlerFactory:
                         incremental_cached_tokens=cached_tokens if cached_tokens > 0 else None,
                         last_llm_model=actual_model,
                     )
+                    if actual_model is not None:
+                        step.last_llm_model = actual_model
                 if thought:
                     await app.DATABASE.observer.update_thought(
                         thought_id=thought.observer_thought_id,
@@ -2805,7 +2960,7 @@ class LLMAPIHandlerFactory:
 
                 enrich_llm_span()
 
-                if step and is_speculative_step:
+                if step and is_speculative_step and not secret_lookup_failed:
                     step.speculative_llm_metadata = SpeculativeLLMMetadata(
                         prompt=llm_prompt_value,
                         llm_request_json=llm_request_json,
@@ -2848,6 +3003,7 @@ class LLMAPIHandlerFactory:
 
         llm_api_handler_with_router_and_fallback.llm_key = llm_key  # type: ignore[attr-defined]
         LLMAPIHandlerFactory._router_handler_cache[llm_key] = llm_api_handler_with_router_and_fallback
+        LLMAPIHandlerFactory._router_handler_configs[llm_key] = llm_config
         return llm_api_handler_with_router_and_fallback
 
     @staticmethod
@@ -2892,6 +3048,7 @@ class LLMAPIHandlerFactory:
             return handler
 
         @traced(name=LLM_REQUEST_SPAN_NAME, tags=[llm_key])
+        @_withholds_document_provider_text
         async def llm_api_handler(
             prompt: str,
             prompt_name: str,
@@ -2959,7 +3116,9 @@ class LLMAPIHandlerFactory:
             LLMAPIHandlerFactory._apply_pinned_parameters(active_parameters, llm_config)
 
             context = skyvern_context.current()
-            secret_values = _current_secret_values_for_redaction()
+            looked_up_secret_values = _current_secret_values_for_redaction()
+            secret_lookup_failed = looked_up_secret_values is None
+            secret_values = looked_up_secret_values or set()
             placeholder_ids = _current_placeholder_ids_for_redaction()
             prompt = _redact_prompt_text(prompt, secret_values, placeholder_ids) or ""
             system_prompt = _redact_prompt_text(system_prompt, secret_values, placeholder_ids)
@@ -2970,6 +3129,10 @@ class LLMAPIHandlerFactory:
             should_persist_llm_artifacts, artifact_targets = _get_artifact_targets_and_persist_flag(
                 step, is_speculative_step, task_v2, thought, ai_suggestion
             )
+            should_persist_llm_artifacts = should_persist_llm_artifacts and not secret_lookup_failed
+            if secret_lookup_failed and step and is_speculative_step:
+                # A stash left by an earlier call on this step must not be stored as this call's record.
+                step.speculative_llm_metadata = None
             _should_bundle = step is not None and not is_speculative_step and context is not None
 
             artifacts: list[BulkArtifactCreationRequest | None] = []
@@ -3033,11 +3196,7 @@ class LLMAPIHandlerFactory:
 
                 # Prepend system message for role separation (e.g., workflow copilot)
                 if system_prompt:
-                    system_message = {
-                        "role": "system",
-                        "content": [{"type": "text", "text": system_prompt}],
-                    }
-                    messages = [system_message] + messages
+                    messages = [LLMAPIHandlerFactory._system_message(system_prompt, prompt_name, llm_config)] + messages
 
                 # Inject context caching system message when available
                 # IMPORTANT: Only inject for extract-actions prompt to avoid contaminating other prompts
@@ -3179,7 +3338,7 @@ class LLMAPIHandlerFactory:
                         **active_parameters,
                     )
                     llm_duration_seconds = time.perf_counter() - t_llm_request
-                    _emit_copilot_model_usage_for_response(
+                    _emit_ember_model_usage_for_response(
                         response,
                         request_model=model_name,
                         prompt_name=prompt_name,
@@ -3270,8 +3429,9 @@ class LLMAPIHandlerFactory:
                 except Exception as e:
                     duration_seconds = time.perf_counter() - start_time
                     _llm_span.set_attribute("status", "error")
-                    LOG.exception(
-                        "LLM request failed unexpectedly",
+                    _log_unexpected_llm_error(
+                        e,
+                        prompt_name,
                         llm_key=llm_key,
                         model=model_name,
                         prompt_name=prompt_name,
@@ -3344,6 +3504,8 @@ class LLMAPIHandlerFactory:
                         incremental_cached_tokens=cached_tokens if cached_tokens > 0 else None,
                         last_llm_model=actual_model,
                     )
+                    if actual_model is not None:
+                        step.last_llm_model = actual_model
                 if thought:
                     await app.DATABASE.observer.update_thought(
                         thought_id=thought.observer_thought_id,
@@ -3480,7 +3642,7 @@ class LLMAPIHandlerFactory:
 
                 enrich_llm_span()
 
-                if step and is_speculative_step:
+                if step and is_speculative_step and not secret_lookup_failed:
                     step.speculative_llm_metadata = SpeculativeLLMMetadata(
                         prompt=llm_prompt_value,
                         llm_request_json=llm_request_json,
@@ -3667,11 +3829,23 @@ def _custom_key_belongs_to_run_org(llm_key: str, organization_id: str | None) ->
     return is_custom_llm_owned_by_organization(custom_llm_id, organization_id)
 
 
+def _blocked_custom_llm_handler(llm_key: str) -> LLMAPIHandler:
+    async def blocked_custom_llm_handler(*args: Any, **kwargs: Any) -> Any:
+        raise CustomLLMNeedsResaveError(llm_key)
+
+    blocked_custom_llm_handler.llm_key = llm_key  # type: ignore[attr-defined]
+    return blocked_custom_llm_handler
+
+
 def _resolve_org_default_llm_handler(
     llm_key: str,
     organization_id: str | None,
     fallback: LLMAPIHandler,
 ) -> LLMAPIHandler:
+    # Callers resolve the org default before applying an explicit model, so a blocked default
+    # fails only if it is actually called.
+    if is_custom_llm_key(llm_key) and is_custom_llm_blocked(llm_key, organization_id):
+        return _blocked_custom_llm_handler(llm_key)
     try:
         if is_custom_llm_key(llm_key) and not _custom_key_belongs_to_run_org(llm_key, organization_id):
             LOG.warning(
@@ -3722,6 +3896,27 @@ def get_org_aware_primary_llm_api_handler(default: LLMAPIHandler | None = None) 
         default,
         app.LLM_API_HANDLER,
     )
+
+
+# Pruning half the image window at once keeps the cached prefix intact for that many steps between misses.
+ANTHROPIC_HISTORY_IMAGE_PRUNE_BATCH = MAX_IMAGE_BLOCKS // 2
+
+
+def _mark_rolling_cache_breakpoint(messages: list[dict[str, Any]]) -> None:
+    # Each step resends the whole conversation, so a breakpoint on the newest block lets the next step read
+    # everything before it from the cache. Messages that already carry markers are left to their own placement.
+    if not messages or any(
+        isinstance(block, dict) and "cache_control" in block
+        for message in messages
+        if isinstance(message.get("content"), list)
+        for block in message["content"]
+    ):
+        return
+    content = messages[-1].get("content")
+    if isinstance(content, str) and content:
+        messages[-1]["content"] = [{"type": "text", "text": content, "cache_control": {"type": "ephemeral"}}]
+    elif isinstance(content, list) and content and isinstance(content[-1], dict):
+        content[-1]["cache_control"] = {"type": "ephemeral"}
 
 
 class LLMCaller:
@@ -3850,7 +4045,7 @@ class LLMCaller:
                 )
             # Router configs reach the provider through litellm.Router and never these branches, so
             # this check has to sit below the router case exactly as it does in dispatch.
-            if any(marker in (self.llm_key or "") for marker in ("ANTHROPIC", "UI_TARS", "YUTORI")):
+            if any(marker in (self.llm_key or "") for marker in ("ANTHROPIC", "UI_TARS")):
                 return False
             return supports_tool_choice(model=self.llm_config.model_name)
         except Exception:
@@ -3867,6 +4062,7 @@ class LLMCaller:
         )
 
     @traced(name=LLM_REQUEST_SPAN_NAME)
+    @_withholds_document_provider_text
     async def call(
         self,
         prompt: str | None = None,
@@ -3927,7 +4123,9 @@ class LLMCaller:
                 )
 
         context = skyvern_context.current()
-        secret_values = _current_secret_values_for_redaction()
+        looked_up_secret_values = _current_secret_values_for_redaction()
+        secret_lookup_failed = looked_up_secret_values is None
+        secret_values = looked_up_secret_values or set()
         placeholder_ids = _current_placeholder_ids_for_redaction()
         original_prompt = prompt
         prompt = _redact_prompt_text(prompt, secret_values, placeholder_ids)
@@ -3935,6 +4133,10 @@ class LLMCaller:
         should_persist_llm_artifacts, artifact_targets = _get_artifact_targets_and_persist_flag(
             step, is_speculative_step, task_v2, thought, ai_suggestion
         )
+        should_persist_llm_artifacts = should_persist_llm_artifacts and not secret_lookup_failed
+        if secret_lookup_failed and step and is_speculative_step:
+            # A stash left by an earlier call on this step must not be stored as this call's record.
+            step.speculative_llm_metadata = None
         _should_bundle = step is not None and not is_speculative_step and context is not None
 
         artifacts: list[BulkArtifactCreationRequest | None] = []
@@ -4023,6 +4225,7 @@ class LLMCaller:
                 message_pattern = "anthropic"
 
             if use_message_history:
+                image_prune_batch = ANTHROPIC_HISTORY_IMAGE_PRUNE_BATCH if message_pattern == "anthropic" else 1
                 redacted_message_history = _redact_message_text_content(
                     self.message_history, secret_values, placeholder_ids
                 )
@@ -4031,13 +4234,17 @@ class LLMCaller:
                     screenshots,
                     redacted_message_history,
                     message_pattern=message_pattern,
+                    image_prune_batch=image_prune_batch,
                 )
                 message_history_after_success = await llm_messages_builder_with_history(
                     original_prompt,
                     screenshots,
                     self.message_history,
                     message_pattern=message_pattern,
+                    image_prune_batch=image_prune_batch,
                 )
+                if message_pattern == "anthropic":
+                    _mark_rolling_cache_breakpoint(messages)
             else:
                 messages = await llm_messages_builder_with_history(
                     prompt,
@@ -4048,6 +4255,7 @@ class LLMCaller:
             llm_request_payload = {
                 "model": self.llm_key if openrouter_model_name and self.openai_client else self.llm_config.model_name,
                 "messages": messages,
+                **({"tools": tools} if tools else {}),
                 # we're not using active_parameters here because it may contain sensitive information
                 **parameters,
             }
@@ -4066,14 +4274,25 @@ class LLMCaller:
 
             t_llm_request = time.perf_counter()
             llm_duration_seconds = 0.0
+            refused_call_stats: LLMCallStats | None = None
+            truncated_call_stats: LLMCallStats | None = None
             try:
                 # `timeout` may already live in active_parameters via litellm_params (flex configs
                 # carry their own); passing it explicitly too collides on kwarg unpacking.
                 response = await self._dispatch_llm_call(
                     messages=messages,
                     tools=tools,
+                    prompt_name=prompt_name,
                     **active_parameters,
                 )
+                if _response_finish_reason(response) == "content_filter":
+                    response, refused_call_stats = await self._retry_refused_call_on_fallback(
+                        response, messages, tools, active_parameters, prompt_name
+                    )
+                if isinstance(response, ModelResponse) and is_truncated_response(response):
+                    response, truncated_call_stats = await self._retry_truncated_call_with_less_reasoning(
+                        response, messages, tools, active_parameters, prompt_name
+                    )
                 llm_duration_seconds = time.perf_counter() - t_llm_request
                 if use_message_history and message_history_after_success is not None:
                     # only update message_history when the request is successful
@@ -4147,6 +4366,9 @@ class LLMCaller:
                 if not caller_owns_exhaustion_receipt:
                     self.emit_retry_chain_exhausted(e, prompt_name)
                 raise LLMProviderErrorRetryableTask(self.llm_key, cause=e) from e
+            except LLMContentFilteredError:
+                _llm_span.set_attribute("status", "error")
+                raise
             except LLMProviderError as e:
                 # Already classified (retryable or not) by the dispatch path; re-wrapping it below
                 # would erase that and log it as an unexpected failure.
@@ -4158,7 +4380,7 @@ class LLMCaller:
                 raise
             except Exception as e:
                 _llm_span.set_attribute("status", "error")
-                LOG.exception("LLM request failed unexpectedly", llm_key=self.llm_key)
+                _log_unexpected_llm_error(e, prompt_name, llm_key=self.llm_key)
                 if not caller_owns_exhaustion_receipt:
                     self.emit_retry_chain_exhausted(e, prompt_name)
                 raise LLMProviderError(self.llm_key, cause=e) from e
@@ -4172,12 +4394,16 @@ class LLMCaller:
             try:
                 call_stats = await self.get_call_stats(response)
             finally:
-                _emit_copilot_model_usage_for_response(
+                _emit_ember_model_usage_for_response(
                     response,
                     request_model=self.llm_config.model_name,
                     prompt_name=prompt_name,
                     cost=call_stats.llm_cost if call_stats.llm_cost_available else None,
                 )
+            if refused_call_stats is not None:
+                call_stats = _combined_call_stats(call_stats, refused_call_stats)
+            if truncated_call_stats is not None:
+                call_stats = _combined_call_stats(call_stats, truncated_call_stats)
 
             llm_response_json = _safe_model_dump_json(response)
             if should_persist_llm_artifacts:
@@ -4205,6 +4431,8 @@ class LLMCaller:
                     incremental_cached_tokens=call_stats.cached_tokens,
                     last_llm_model=actual_model,
                 )
+                if actual_model is not None:
+                    step.last_llm_model = actual_model
             if thought:
                 await app.DATABASE.observer.update_thought(
                     thought_id=thought.observer_thought_id,
@@ -4344,7 +4572,7 @@ class LLMCaller:
 
             enrich_llm_span()
 
-            if step and is_speculative_step:
+            if step and is_speculative_step and not secret_lookup_failed:
                 step.speculative_llm_metadata = SpeculativeLLMMetadata(
                     prompt=llm_prompt_value,
                     llm_request_json=llm_request_json,
@@ -4388,12 +4616,127 @@ class LLMCaller:
             return get_resize_target_dimension(window_dimension)
         return self.screenshot_resize_target_dimension
 
+    async def _retry_refused_call_on_fallback(
+        self,
+        response: ModelResponse | CustomStreamWrapper | AnthropicMessage | UITarsResponse,
+        messages: list[dict[str, Any]],
+        tools: list | None,
+        active_parameters: dict[str, Any],
+        prompt_name: str | None,
+    ) -> tuple[ModelResponse | CustomStreamWrapper | AnthropicMessage | UITarsResponse, LLMCallStats]:
+        """A refusal or content-filter block arrives as a valid response, so the router's exception-driven fallback
+        never sees it. Send it once to the route's content-filter group, or else its first fallback group, as a
+        failed call would go, and fail if that refuses."""
+        refused_on = self.llm_config.model_name
+        fallback_group: str | None = None
+        if self._router is not None and isinstance(self.llm_config, LLMRouterConfig):
+            main_group = self.llm_config.main_model_group
+            refused_on = LLMAPIHandlerFactory._served_model_group(self._router, response) or main_group
+            content_filter_group = self.llm_config.content_filter_fallback_model_group
+            fallbacks = self.llm_config.fallback_model_group
+            if content_filter_group not in (None, refused_on):
+                fallback_group = content_filter_group
+            elif refused_on == main_group and fallbacks:
+                fallback_group = fallbacks if isinstance(fallbacks, str) else fallbacks[0]
+        refused_stats = await self._log_refused_response(response, prompt_name, refused_on, fallback_group)
+        if fallback_group is None:
+            raise LLMContentFilteredError(self.llm_key, [refused_on])
+        fallback_response = await self._dispatch_llm_call(
+            messages=messages,
+            tools=tools,
+            router_model_group=fallback_group,
+            prompt_name=prompt_name,
+            **active_parameters,
+        )
+        if _response_finish_reason(fallback_response) == "content_filter":
+            await self._log_refused_response(fallback_response, prompt_name, fallback_group, None)
+            raise LLMContentFilteredError(self.llm_key, [refused_on, fallback_group])
+        return fallback_response, refused_stats
+
+    async def _retry_truncated_call_with_less_reasoning(
+        self,
+        response: ModelResponse,
+        messages: list[dict[str, Any]],
+        tools: list | None,
+        active_parameters: dict[str, Any],
+        prompt_name: str | None,
+    ) -> tuple[ModelResponse | CustomStreamWrapper | AnthropicMessage | UITarsResponse, LLMCallStats | None]:
+        """A model that spent its whole completion budget reasoning stops at finish_reason=length with no
+        content, which arrives as a valid response the router's exception-driven fallback never sees. Send it
+        once more with the declared reasoning budget halved, so the answer has room (SKY-18857). A step retry
+        is no substitute: it re-sends the same budget and truncates the same way."""
+        retry_parameters = _halved_reasoning_budget_parameters(active_parameters)
+        usage = getattr(response, "usage", None)
+        usage_detail = getattr(usage, "completion_tokens_details", None)
+        LOG.warning(
+            "LLM spent its whole completion budget on reasoning and returned no content",
+            llm_key=self.llm_key,
+            prompt_name=prompt_name,
+            model=getattr(response, "model", None) or self.llm_config.model_name,
+            prompt_tokens=getattr(usage, "prompt_tokens", None),
+            completion_tokens=getattr(usage, "completion_tokens", None),
+            reasoning_tokens=getattr(usage_detail, "reasoning_tokens", None),
+            # Splits the two labels upstreams give the same answer-less reply, so the share arriving
+            # as `stop` is readable without the exception text.
+            finish_reason=_response_finish_reason(response),
+            # False means the request declared no reasoning budget to lower, so this call fails as it
+            # did before. Read with retried_reasoning_budget to tell a recovery from a bare report.
+            retried=retry_parameters is not None,
+            retried_reasoning_budget=(
+                retry_parameters["extra_body"]["reasoning"]["max_tokens"] if retry_parameters else None
+            ),
+        )
+        if retry_parameters is None:
+            return response, None
+        truncated_stats = await self._log_discarded_response_stats(response, prompt_name)
+        return (
+            await self._dispatch_llm_call(messages=messages, tools=tools, prompt_name=prompt_name, **retry_parameters),
+            truncated_stats,
+        )
+
+    async def _log_discarded_response_stats(
+        self,
+        response: ModelResponse | CustomStreamWrapper | AnthropicMessage | UITarsResponse,
+        prompt_name: str | None,
+    ) -> LLMCallStats:
+        """Usage for a response this call is throwing away; its tokens were still spent and still bill."""
+        stats = await self.get_call_stats(response)
+        _emit_ember_model_usage_for_response(
+            response,
+            request_model=self.llm_config.model_name,
+            prompt_name=prompt_name,
+            cost=stats.llm_cost if stats.llm_cost_available else None,
+        )
+        return stats
+
+    async def _log_refused_response(
+        self,
+        response: ModelResponse | CustomStreamWrapper | AnthropicMessage | UITarsResponse,
+        prompt_name: str | None,
+        refused_on: str,
+        fallback_group: str | None,
+    ) -> LLMCallStats:
+        stats = await self._log_discarded_response_stats(response, prompt_name)
+        LOG.warning(
+            "LLM response refused or blocked by content filter",
+            llm_key=self.llm_key,
+            prompt_name=prompt_name,
+            filtered_model_group=refused_on,
+            fallback_model_group=fallback_group,
+            input_tokens=stats.input_tokens,
+            output_tokens=stats.output_tokens,
+            llm_cost=stats.llm_cost,
+        )
+        return stats
+
     @traced(name="skyvern.llm.dispatch")
     async def _dispatch_llm_call(
         self,
         messages: list[dict[str, Any]],
         tools: list | None = None,
         timeout: float = settings.LLM_CONFIG_TIMEOUT,
+        router_model_group: str | None = None,
+        prompt_name: str | None = None,
         **active_parameters: dict[str, Any],
     ) -> ModelResponse | CustomStreamWrapper | AnthropicMessage | UITarsResponse:
         await _validate_custom_llm_api_base(self.original_llm_key, self.llm_config)
@@ -4514,7 +4857,7 @@ class LLMCaller:
             # timeout kwarg: the router's own precedence lets per-deployment timeouts apply
             # (see _build_litellm_router). Direct configs fall through to acompletion below.
             return await self._router.acompletion(
-                model=self._router_model_group,
+                model=router_model_group or self._router_model_group,
                 messages=messages,
                 tools=tools,
                 drop_params=True,
@@ -4522,15 +4865,11 @@ class LLMCaller:
             )
 
         if self.llm_key and "ANTHROPIC" in self.llm_key:
-            return await self._call_anthropic(messages, tools, timeout, **active_parameters)
+            return await self._call_anthropic(messages, tools, timeout, prompt_name=prompt_name, **active_parameters)
 
         # Route UI-TARS models to custom handler instead of LiteLLM
         if self.llm_key and "UI_TARS" in self.llm_key:
             return await self._call_ui_tars(messages, tools, timeout, **active_parameters)
-
-        # Route Yutori Navigator models to Yutori SDK
-        if self.llm_key and "YUTORI" in self.llm_key:
-            return await self._call_yutori_navigator(messages, timeout, **active_parameters)
 
         return await litellm.acompletion(
             model=self.llm_config.model_name,
@@ -4546,6 +4885,7 @@ class LLMCaller:
         messages: list[dict[str, Any]],
         tools: list | None = None,
         timeout: float = settings.LLM_CONFIG_TIMEOUT,
+        prompt_name: str | None = None,
         **active_parameters: dict[str, Any],
     ) -> AnthropicMessage:
         max_tokens = active_parameters.get("max_completion_tokens") or active_parameters.get("max_tokens") or 4096
@@ -4579,7 +4919,12 @@ class LLMCaller:
         LOG.info(
             "Anthropic response",
             model_name=model_name,
-            response=response,
+            prompt_name=prompt_name,
+            response_type=type(response).__name__,
+            response_id=response.id,
+            content_length=sum(len(block.text) for block in response.content if block.type == "text"),
+            stop_reason=response.stop_reason,
+            token_usage={"input_tokens": response.usage.input_tokens, "output_tokens": response.usage.output_tokens},
             betas=betas,
             tools=tools,
             timeout=timeout,
@@ -4640,48 +4985,6 @@ class LLMCaller:
         )
         return response
 
-    async def _call_yutori_navigator(
-        self,
-        messages: list[dict[str, Any]],
-        timeout: float = settings.LLM_CONFIG_TIMEOUT,
-        **active_parameters: dict[str, Any],
-    ) -> ModelResponse:
-        """Call the Yutori Navigator API via the Yutori SDK client."""
-        from yutori.navigator import estimate_messages_size_bytes, trimmed_messages_to_fit
-
-        if not app.YUTORI_CLIENT:
-            raise ValueError("YUTORI_CLIENT not initialized. Ensure ENABLE_YUTORI=true and YUTORI_API_KEY is set.")
-
-        # Trim old screenshots if payload exceeds size limit
-        max_bytes = 9_500_000
-        if estimate_messages_size_bytes(messages) > max_bytes:
-            messages, _, removed = trimmed_messages_to_fit(messages, max_bytes=max_bytes)
-            if removed:
-                LOG.info("Trimmed old screenshots for payload size", removed=removed)
-
-        model_name = self.llm_config.model_name
-        tool_set = settings.YUTORI_TOOL_SET or None
-        max_tokens = active_parameters.get("max_completion_tokens") or active_parameters.get("max_tokens") or 4096
-
-        LOG.info(
-            "Yutori Navigator request",
-            model_name=model_name,
-            tool_set=tool_set,
-            messages_length=len(messages),
-        )
-
-        completion = await app.YUTORI_CLIENT.chat.completions.create(
-            model=model_name,
-            messages=messages,
-            max_completion_tokens=max_tokens,
-            tool_set=tool_set,
-            timeout=timeout,
-        )
-
-        # Convert to litellm ModelResponse for standard cost/stats tracking
-        response_dict = completion.model_dump()
-        return litellm.ModelResponse(**response_dict)
-
     async def get_call_stats(
         self, response: ModelResponse | CustomStreamWrapper | AnthropicMessage | UITarsResponse
     ) -> LLMCallStats:
@@ -4738,7 +5041,7 @@ class LLMCaller:
                         cache_read_input_tokens=cached_tokens,
                         cache_creation_input_tokens=cache_creation_tokens,
                     )
-                    llm_cost = (input_cost + output_cost) * _long_prompt_cost_multiplier(model, prompt_tokens)
+                    llm_cost = (input_cost + output_cost) * long_prompt_cost_multiplier(model, prompt_tokens)
             except Exception as exc:
                 # LiteLLM 1.89.1 wraps its missing-model ValueError in a plain Exception.
                 if isinstance(exc.__context__, ValueError) and str(exc.__context__).startswith(

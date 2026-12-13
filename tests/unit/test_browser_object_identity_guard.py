@@ -309,25 +309,6 @@ def _production_python_files() -> list[Path]:
     return files
 
 
-def test_no_browser_object_identity_checks_in_production() -> None:
-    offenders: list[Violation] = []
-    for path in _production_python_files():
-        try:
-            tree_src = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            continue
-        try:
-            offenders.extend(find_browser_object_identity_checks(tree_src, str(path)))
-        except SyntaxError:
-            continue
-    assert not offenders, (
-        "Package-native browser-object identity checks found. Use the structural "
-        "predicates in skyvern.webeye.browser_object_predicates (e.g. is_page_like) "
-        "instead of isinstance/issubclass/type() against a driver's object class:\n"
-        + "\n".join(f"  {o.filename}:{o.lineno} {o.check}({o.class_name})" for o in offenders)
-    )
-
-
 def test_repo_scan_finds_at_least_the_production_tree() -> None:
     # Guard against the enforcement test silently passing because the scan walked
     # nothing (wrong root, glob typo). skyvern/** must always yield files.

@@ -4,7 +4,6 @@ import json
 import logging
 import os
 import re
-import signal
 import subprocess
 import sys
 import threading
@@ -63,13 +62,14 @@ import sys
 import time
 
 descendant_code = (
-    "import pathlib, signal, sys, time; "
-    "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
-    "pathlib.Path(sys.argv[1]).touch(); "
-    "time.sleep(0.5); pathlib.Path(sys.argv[2]).touch()"
+    "import pathlib, signal, sys, time\\n"
+    "signal.signal(signal.SIGTERM, signal.SIG_IGN)\\n"
+    "pathlib.Path(sys.argv[1]).touch()\\n"
+    "while not pathlib.Path(sys.argv[2]).exists(): time.sleep(0.005)\\n"
+    "pathlib.Path(sys.argv[3]).touch()"
 )
 subprocess.Popen(
-    [sys.executable, "-c", descendant_code, sys.argv[1], sys.argv[2]],
+    [sys.executable, "-c", descendant_code, *sys.argv[1:]],
     stdin=subprocess.DEVNULL,
     stdout=subprocess.DEVNULL,
     stderr=subprocess.DEVNULL,
@@ -323,6 +323,45 @@ print(json.dumps({"config_imported_before_intent": config_imported_before_intent
     assert json.loads(result.stdout) == {"config_imported_before_intent": False, "port": 8765}
 
 
+def test_run_commands_import_preserves_project_cloud_env_before_settings(tmp_path) -> None:
+    project_env = tmp_path / ".skyvern" / ".env"
+    project_env.parent.mkdir(parents=True)
+    project_env.write_text("SKYVERN_API_KEY=project-test-key\nSKYVERN_BASE_URL=http://project-test\n")
+
+    script = """
+import json
+import sys
+import skyvern.cli.run_commands
+config_imported_before_intent = "skyvern.config" in sys.modules
+from skyvern._cli_bootstrap import prepare_cli_runtime
+from skyvern.utils.env_paths import EnvIntent
+prepare_cli_runtime(intent=EnvIntent.CLOUD)
+from skyvern.config import settings
+print(json.dumps({
+    "config_imported_before_intent": config_imported_before_intent,
+    "api_key": settings.SKYVERN_API_KEY,
+    "base_url": settings.SKYVERN_BASE_URL,
+}))
+"""
+    env = {**os.environ, "HOME": str(tmp_path / "home")}
+    for key in ("SKYVERN_API_KEY", "SKYVERN_BASE_URL", "SKYVERN_ENV_INTENT", "SKYVERN_ENV_FILE"):
+        env.pop(key, None)
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=tmp_path,
+        env=env,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+
+    assert json.loads(result.stdout) == {
+        "config_imported_before_intent": False,
+        "api_key": "project-test-key",
+        "base_url": "http://project-test",
+    }
+
+
 def test_run_mcp_prepares_cloud_env_before_starting_mcp(tmp_path, monkeypatch) -> None:
     from skyvern import _cli_bootstrap
     from skyvern.cli import run_commands
@@ -518,31 +557,39 @@ def test_run_mcp_serves_without_waiting_for_sweep_and_stops_blocking_child(tmp_p
     events: list[str] = []
     children: list[subprocess.Popen[bytes]] = []
     threads: list[threading.Thread] = []
-    run_started_at: list[float] = []
     sweep_in_flight_at_serve: list[bool] = []
+    served = threading.Event()
     real_popen = subprocess.Popen
-    budget_seconds = 0.3
     descendant_ready = tmp_path / "descendant-ready"
+    release_descendant = tmp_path / "release-descendant"
     late_mutation = tmp_path / "late-mutation"
 
     def start_blocking_child(*_args: object, **kwargs: object) -> subprocess.Popen[bytes]:
         child = real_popen(
-            [sys.executable, "-c", _BLOCKING_SWEEP_WITH_DESCENDANT, str(descendant_ready), str(late_mutation)],
+            [
+                sys.executable,
+                "-c",
+                _BLOCKING_SWEEP_WITH_DESCENDANT,
+                str(descendant_ready),
+                str(release_descendant),
+                str(late_mutation),
+            ],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=kwargs["stderr"],
             start_new_session=bool(kwargs.get("start_new_session", False)),
         )
         children.append(child)
-        deadline = time.monotonic() + 1
-        while not descendant_ready.exists() and child.poll() is None and time.monotonic() < deadline:
+        while not descendant_ready.exists() and child.poll() is None:
             time.sleep(0.005)
         assert descendant_ready.exists()
+        # Holds the sweep open until the server runs; the timeout only ends a run where serving waits for the sweep.
+        served.wait(timeout=30)
         return child
 
     def run_mcp_server() -> None:
-        run_started_at.append(time.monotonic())
         sweep_in_flight_at_serve.append(bool(threads) and threads[0].is_alive())
+        served.set()
         events.append("run")
 
     trigger = local_browser_profile.sweep_local_browser_profiles_once_in_background
@@ -555,25 +602,25 @@ def test_run_mcp_serves_without_waiting_for_sweep_and_stops_blocking_child(tmp_p
 
     run_commands = _patch_minimal_run_mcp_dependencies(monkeypatch, events, run_mcp_server)
     monkeypatch.setattr(subprocess, "Popen", start_blocking_child)
-    monkeypatch.setattr(local_browser_profile, "PROFILE_SWEEP_STARTUP_BUDGET_SECONDS", budget_seconds)
+    monkeypatch.setattr(local_browser_profile, "PROFILE_SWEEP_STARTUP_BUDGET_SECONDS", 0.3)
     monkeypatch.setattr(local_browser_profile, "_sweep_triggered", False)
     monkeypatch.setattr(local_browser_profile, "sweep_local_browser_profiles_once_in_background", capture_thread)
 
-    started_at = time.monotonic()
     try:
         with capture_logs() as logs:
             run_commands.run_mcp()
             assert not threads[0].is_alive()
-            assert children[0].poll() is not None
+            assert children[0].wait(timeout=30) < 0
     finally:
+        served.set()
+        release_descendant.touch()
         for child in children:
             if child.poll() is None:
-                os.killpg(child.pid, signal.SIGKILL)
+                child.kill()
                 child.wait()
         for thread in threads:
             thread.join(timeout=5)
 
-    assert run_started_at[0] - started_at < budget_seconds
     assert sweep_in_flight_at_serve == [True]
     assert events == ["prepare", "run", "cleanup"]
     assert any(log.get("event") == "local_browser_profile_sweep_timed_out" for log in logs)
@@ -589,7 +636,7 @@ def test_run_mcp_serves_without_waiting_for_sweep_and_stops_blocking_child(tmp_p
         "skyvern.cli.schedule_command",
         "skyvern.cli.config_command",
         "skyvern.cli.block",
-        "skyvern.cli.setup_commands",
+        # mcp_commands imports setup_commands at module scope, so its case covers setup_commands' import chain too.
         "skyvern.cli.mcp_commands",
         "skyvern.cli.init_command",
         "skyvern.cli.quickstart",

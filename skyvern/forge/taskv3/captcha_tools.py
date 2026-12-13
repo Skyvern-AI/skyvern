@@ -20,8 +20,12 @@ on the tool-call record; ``tool_status`` alone cannot tell a working detector fr
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import re
+from collections.abc import Callable
+from contextlib import AbstractContextManager
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -29,20 +33,32 @@ import structlog
 
 from skyvern.config import settings
 from skyvern.forge import app
+from skyvern.forge.antibot_evidence import prompt_evidence_str
 from skyvern.forge.sdk.schemas.tasks import Task
 from skyvern.forge.taskv3 import input_dispatch
 from skyvern.forge.taskv3.loop import REF_SELECTOR_RE, ToolResult, ToolSpec, current_tool_call_seq
+from skyvern.forge.taskv3.run_arms import (
+    CAPTCHA_NO_TARGET_FLAG,
+    GPT6_MIGRATION_FLAG,
+    INVISIBLE_CAPTCHA_ABSENT_FLAG,
+    run_arm_enabled,
+)
 from skyvern.forge.taskv3.tools import PageProvider, _invalid_selector_result, _normalize_selector
 from skyvern.webeye.utils.captcha_solver import (
+    _HCAPTCHA_MARKER_SELECTOR,
     CAPTCHA_IMAGE_TAGS,
     MAX_IMAGE_CAPTCHA_READS,
     ChallengeStatus,
+    _recaptcha_token_populated,
     resolve_captcha_image,
     solve_challenge,
 )
-from skyvern.webeye.utils.challenge_signature import CHALLENGE_VENDOR_FRAME_URL
+from skyvern.webeye.utils.challenge_signature import CHALLENGE_VENDOR_FRAME_URL, is_passive_recaptcha_badge
+from skyvern.webeye.utils.challenge_solve_record import ChallengeSolveRecord
 
 LOG = structlog.get_logger()
+
+_EnterRecording = Callable[[AbstractContextManager[ChallengeSolveRecord]], ChallengeSolveRecord]
 
 # The ladder clamps its bounded arms to _LADDER_BUDGET_SECONDS (110s), but its DOM-checkbox arm relies on
 # Playwright's own click timeouts rather than that budget; this ceiling is the hard stop above both, well
@@ -55,6 +71,15 @@ _SOLVE_CAPTCHA_CEILING_SECONDS = 120
 # solve attempts per task, reset by any successful solve — so a task with several real captchas is not
 # disabled by earlier failures. Mirrors v1's consecutive-timeout circuit breaker intent.
 _MAX_SOLVE_ATTEMPTS = 3
+# An extension check with nothing on screen to act on spends no cap, so a detector that misses a real widget could
+# loop; past this many per task the check is recorded as no_target_spent, which spends the cap but keeps the text.
+_MAX_NO_TARGET_REPORTS = 2
+
+
+@dataclass
+class CaptchaToolCounts:
+    no_target: int = 0
+
 
 _PAGE_UNAVAILABLE = "browser page unavailable; cannot attempt a captcha solve right now"
 
@@ -95,6 +120,45 @@ _ABSENT = (
     "Re-observe before calling solve_captcha again."
 )
 
+# Google documents a reCAPTCHA response as valid for two minutes and for a single verification.
+_RECAPTCHA_RESPONSE_LIFETIME = (
+    " The page's reCAPTCHA response field holds a value. Google documents responses as expiring 2 minutes "
+    "after issuance and usable for one server-side verification. This observation does not establish issuance time, "
+    "freshness, consumption, or site acceptance."
+)
+_RECAPTCHA_RESPONSE_PROBE_TIMEOUT_SECONDS = 1.0
+# GPT-6 migration arm only.
+_UNSOLVED_SUBMIT_HINT = (
+    " If no submit on this page has been blocked by a challenge yet, an invisible or idle captcha frame often passes "
+    "on its own: continue the task, and submit only if the goal asks for it; if a submit is then blocked by a visible "
+    "challenge, solve again."
+)
+
+
+def _measured_vendor_frame_on_page(page: Any) -> bool:
+    """Read after the solve, like the solver's frame reading, which leaves passive reCAPTCHA badges out."""
+    try:
+        return any(
+            frame.parent_frame is not None
+            and CHALLENGE_VENDOR_FRAME_URL.search(frame.url or "")
+            and not is_passive_recaptcha_badge(frame.url)
+            for frame in page.frames
+        )
+    except Exception:
+        return False
+
+
+async def _recaptcha_response_present(page: Any) -> bool | None:
+    """Whether the page's reCAPTCHA response field holds a value; None when it cannot be read, or on an hCaptcha
+    page, which fills the same field for compatibility under its own token rules."""
+    try:
+        async with asyncio.timeout(_RECAPTCHA_RESPONSE_PROBE_TIMEOUT_SECONDS):
+            if await page.locator(_HCAPTCHA_MARKER_SELECTOR).count():
+                return None
+            return await _recaptcha_token_populated(page)
+    except Exception:
+        return None
+
 
 async def _describe_element(locator: Any) -> str:
     info = await locator.evaluate(_DESCRIBE_ELEMENT_JS)
@@ -109,9 +173,11 @@ def build_captcha_tools(
     page_provider: PageProvider,
     *,
     organization_id: str | None,
+    counts: CaptchaToolCounts | None = None,
 ) -> tuple[list[ToolSpec], str]:
     """Return (tools, system-prompt guidance) for captcha handling. Always offered: a captcha can appear
     mid-run on any page, so there is no build-time source to gate on (unlike verification codes)."""
+    counts = counts if counts is not None else CaptchaToolCounts()
     failed_attempts = 0
     # Image reads keep their own failure streak: nothing that stops an image read (a switched-off or down solver, a
     # timeout, an unreadable image) may spend the widget ladder's cap, and widget failures must not block image reads.
@@ -130,7 +196,7 @@ def build_captcha_tools(
             error_class="ambiguous_selector",
         )
 
-    async def _read_image_text(page: Any, selector: str) -> ToolResult:
+    async def _read_image_text(page: Any, selector: str, recording: _EnterRecording) -> ToolResult:
         nonlocal next_image_token
         if listed := _LISTED_IMAGE_RE.match(selector):
             entry = listed_images.get(int(listed.group(1)))
@@ -160,7 +226,7 @@ def build_captcha_tools(
                     f"{selector!r} is a <{tag}>, not an image; pick the captcha image from the listing.",
                     error_class="other",
                 )
-            return await _read_target(page, handle)
+            return await _read_target(page, handle, recording)
         if REF_SELECTOR_RE.match(selector):
             return ToolResult.error(
                 "image_selector takes a CSS selector or a listed image=N; an observe ref names a control, not an "
@@ -215,9 +281,9 @@ def build_captcha_tools(
                 "captcha image itself.",
                 error_class="other",
             )
-        return await _read_target(page, target)
+        return await _read_target(page, target, recording)
 
-    async def _read_target(page: Any, target: Any) -> ToolResult:
+    async def _read_target(page: Any, target: Any, recording: _EnterRecording) -> ToolResult:
         nonlocal image_failures, image_reads
         if not await app.AGENT_FUNCTION.image_captcha_ocr_enabled(organization_id=organization_id, url=page.url):
             return ToolResult.error(
@@ -232,12 +298,17 @@ def build_captcha_tools(
                 ok_class="attempts_exhausted",
             )
         image_reads += 1
+        record = recording(
+            app.AGENT_FUNCTION.challenge_solve_recording("v3", page=page, task=task, organization_id=organization_id)
+        )
         # Named in the result so a read of the wrong image (the only img before a form opens is often a logo) is
         # visible to the model rather than silently typed.
         described = await _describe_element(target)
         png = await target.screenshot(timeout=settings.BROWSER_SCREENSHOT_TIMEOUT_MS)
         text = await app.AGENT_FUNCTION.read_image_captcha_text(png, organization_id=organization_id, url=page.url)
+        record.image_text_read = bool(text)
         if not text:
+            record.unsolved = True
             image_failures += 1
             return ToolResult.error(
                 "the solver could not read the captcha image; read it yourself from a screenshot, or load a new "
@@ -265,8 +336,11 @@ def build_captcha_tools(
         if page is None:
             return ToolResult.error(_PAGE_UNAVAILABLE, error_class="page_unavailable")
         try:
-            async with asyncio.timeout(_SOLVE_CAPTCHA_CEILING_SECONDS):
-                return await _read_image_text(page, image_selector)
+            # The read's record is opened past the guards but closed out here, after the ceiling has turned its
+            # cancellation into TimeoutError, so the record sees the same timeout or cancellation the caller does.
+            with contextlib.ExitStack() as recording:
+                async with asyncio.timeout(_SOLVE_CAPTCHA_CEILING_SECONDS):
+                    return await _read_image_text(page, image_selector, recording.enter_context)
         except TimeoutError:
             image_failures += 1
             return ToolResult.error(
@@ -281,6 +355,9 @@ def build_captcha_tools(
                 "reading the captcha image failed unexpectedly; re-observe the page and continue.",
                 error_class="solve_raised",
             )
+
+    def _levers_on() -> bool:
+        return run_arm_enabled(GPT6_MIGRATION_FLAG, settings.TASK_V3_GPT6_MIGRATION)
 
     async def _solve_captcha(args: dict[str, Any]) -> ToolResult:
         nonlocal failed_attempts
@@ -310,27 +387,35 @@ def build_captcha_tools(
         except Exception:
             vendor_frame_present = None
 
-        def record(receipt: dict[str, str | None]) -> None:
+        def record(receipt: dict[str, str | None], recaptcha_response_present: bool | None = None) -> None:
             # Prefixed: `arm` and `status` are already facets other lines write with other meanings.
             fields = {f"solve_{key}": value for key, value in receipt.items()}
             LOG.info(
                 "taskv3 captcha solve outcome",
                 **fields,
                 vendor_frame_present=vendor_frame_present,
+                recaptcha_response_present=recaptcha_response_present,
                 tool_call_seq=current_tool_call_seq(),
             )
 
+        no_target_arm = run_arm_enabled(CAPTCHA_NO_TARGET_FLAG, settings.TASK_V3_CAPTCHA_NO_TARGET)
         try:
-            async with asyncio.timeout(_SOLVE_CAPTCHA_CEILING_SECONDS):
-                outcome = await solve_challenge(
-                    page,
-                    organization_id=organization_id,
-                    workflow_run_id=task.workflow_run_id,
-                    browser_session_id=task.browser_session_id,
-                    probe_child_frames=True,
-                    click=functools.partial(input_dispatch.click, page),
-                    click_handle=functools.partial(input_dispatch.click_handle, page),
-                )
+            with app.AGENT_FUNCTION.challenge_solve_recording(
+                "v3", page=page, task=task, organization_id=organization_id
+            ) as solve_record:
+                async with asyncio.timeout(_SOLVE_CAPTCHA_CEILING_SECONDS):
+                    outcome = await solve_challenge(
+                        page,
+                        organization_id=organization_id,
+                        workflow_run_id=task.workflow_run_id,
+                        browser_session_id=task.browser_session_id,
+                        probe_child_frames=True,
+                        click=functools.partial(input_dispatch.click, page),
+                        click_handle=functools.partial(input_dispatch.click_handle, page),
+                        report_no_target=no_target_arm and counts.no_target < _MAX_NO_TARGET_REPORTS,
+                        describe_no_target=no_target_arm,
+                    )
+                solve_record.challenge = outcome
         except TimeoutError:
             failed_attempts += 1
             record({"status": "timed_out"})
@@ -346,14 +431,36 @@ def build_captcha_tools(
             return ToolResult.error(
                 "captcha solve failed unexpectedly; re-observe the page and continue.", error_class="solve_raised"
             )
-        record(outcome.receipt())
+        response_present = await _recaptcha_response_present(page) if outcome.status is ChallengeStatus.SOLVED else None
+        record(outcome.receipt(), response_present)
+        # When the run can report its own error codes, the model reads the recorded solve outcomes at finish.
+        evidence = prompt_evidence_str(task) if task.error_code_mapping else None
+        recorded = f"\nRecorded challenge solves for this task: {evidence}" if evidence else ""
 
         if outcome.status in (ChallengeStatus.UNSOLVED, ChallengeStatus.UNSUPPORTED):
-            failed_attempts += 1
-            unsolved = (
-                "a captcha challenge is present but could not be solved this attempt; wait briefly and "
-                "re-check, or report the captcha as blocking if it persists."
-            )
+            # A call where no solver acted on a challenge is a no-op, like absent, and does not spend the cap.
+            if outcome.acted:
+                failed_attempts += 1
+            no_target = "extension:no_target" in outcome.attempts
+            nothing_on_screen = no_target or "extension:no_target_spent" in outcome.attempts
+            counts.no_target += no_target
+            unsolved = outcome.facts("solve_captcha") + recorded
+            # Not after a solver acted on a vendor's frame, clicked a checkbox in the page or ran a vendor handler: a
+            # visible challenge that failed is not passed by submitting. Not after a challenge found with nothing on
+            # screen either: the page may still need verification before its first submit.
+            if (
+                _levers_on()
+                and not nothing_on_screen
+                and (
+                    not outcome.acted
+                    or (
+                        vendor_frame_present is False
+                        and not outcome.page_checkbox_clicked
+                        and outcome.handler_vendor is None
+                    )
+                )
+            ):
+                unsolved += _UNSOLVED_SUBMIT_HINT
             # Three literal returns rather than one with a computed class: the error-class census reads literals.
             if outcome.status is ChallengeStatus.UNSUPPORTED:
                 return ToolResult.error(unsolved, error_class="challenge_unsupported")
@@ -364,22 +471,48 @@ def build_captcha_tools(
         if outcome.status is ChallengeStatus.SOLVED:
             # A real solve is progress; clear the failure streak so a later genuine captcha isn't disabled.
             failed_attempts = 0
+            lifetime = _RECAPTCHA_RESPONSE_LIFETIME if response_present else ""
             return ToolResult.ok(
-                "captcha solved; re-observe the page and continue (e.g. retry submit).",
+                "captcha solved; re-observe the page and continue (e.g. retry submit)." + lifetime + recorded,
                 ok_class="solved",
             )
-        # Absent: no challenge is presented, including a widget the page loaded but never showed. No solver
-        # arm ran, so this cheap structural no-op does not count toward the failure cap.
-        return ToolResult.ok(
-            _ABSENT
-            + (
-                " This detects widget captchas only: an image of distorted characters is not detected here -- "
-                "pass image_selector='img' to list the page's images and read the captcha one."
-                if reads_images
-                else ""
-            ),
-            ok_class="absent",
+        image_hint = (
+            " This detects widget captchas only: an image of distorted characters is not detected here -- "
+            "pass image_selector='img' to list the page's images and read the captcha one."
+            if reads_images
+            else ""
         )
+        # No solver arm ran, so neither of these cheap structural no-ops counts toward the failure cap.
+        if outcome.check_incomplete:
+            # The solver read no rendered vendor frame and measured them all, so it can say none is on screen. That is
+            # a measurement next to the unfinished look, not a verdict that no challenge exists.
+            offscreen = ""
+            if (
+                _measured_vendor_frame_on_page(page)
+                and outcome.frames is not None
+                and not outcome.frames.rendered
+                and not outcome.frames.unmeasured
+            ):
+                # Logged on both arms so the A/B compares the same calls.
+                reported = run_arm_enabled(INVISIBLE_CAPTCHA_ABSENT_FLAG, settings.TASK_V3_INVISIBLE_CAPTCHA_ABSENT)
+                LOG.info(
+                    "taskv3 captcha vendor frames off screen", reported=reported, tool_call_seq=current_tool_call_seq()
+                )
+                if reported:
+                    offscreen = (
+                        " The page has frames whose address names a captcha vendor; none of them is shown on screen "
+                        "larger than a placeholder."
+                    )
+            return ToolResult.ok(
+                outcome.facts("solve_captcha")
+                + offscreen
+                + " Re-observe before calling solve_captcha again."
+                + image_hint
+                + (_UNSOLVED_SUBMIT_HINT if _levers_on() else ""),
+                ok_class="check_incomplete",
+            )
+        # Absent: no challenge is presented, including a widget the page loaded but never showed.
+        return ToolResult.ok(_ABSENT + image_hint, ok_class="absent")
 
     image_parameter = {
         "image_selector": {

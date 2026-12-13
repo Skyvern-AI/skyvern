@@ -5,15 +5,18 @@ import builtins
 import datetime
 import hashlib
 import html
+import os
 import re
+import threading
+import time
 import unicodedata
 from bisect import bisect_left, bisect_right
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from enum import StrEnum
 from itertools import islice
-from typing import TYPE_CHECKING, Any, Callable, Collection, Iterable, Iterator, Literal, TypedDict
+from typing import TYPE_CHECKING, Any, Callable, Collection, Iterable, Iterator, Literal, Protocol, TypedDict
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
@@ -21,9 +24,15 @@ import structlog
 from pydantic import AnyHttpUrl, TypeAdapter, ValidationError
 
 from skyvern.config import settings
+from skyvern.forge.sdk.core.escaped_secrets import (
+    ESCAPE_MARKERS,
+    EscapedSecret,
+    escaped_secret,
+    shows_escaped_secret,
+)
 from skyvern.schemas.run_enums import RunEngine
 from skyvern.webeye.actions.action_types import ActionType
-from skyvern.webeye.browser_health import BrowserHealth, BrowserOperation
+from skyvern.webeye.browser_health import BrowserHealth, BrowserOperation, FrameKind
 
 if TYPE_CHECKING:
     from playwright.async_api import FileChooser, Frame, Page
@@ -40,6 +49,32 @@ if TYPE_CHECKING:
     # must not pull a service module at import time. String annotation below.
     from skyvern.services.script_reviewer_v3.budget import RunBudget
     from skyvern.webeye.actions.actions import Action
+    from skyvern.webeye.utils.challenge_solve_record import ChallengeSolveReceipt
+
+
+@dataclass
+class ExternalOTPUse:
+    """Externally delivered one-time codes already entered in this task, kept apart from ``multi_field_totp``.
+
+    Clearing, remounts, replans, URL changes, ``reset_attempt`` and cache restores rebuild that binding; none
+    of them makes an entered code enterable again. Entering, and pressing the group's submit control, are
+    recorded separately; whether the site accepted a code is never inferred.
+    """
+
+    expected_digits: int
+    # Fingerprints of codes whose whole value reached the group, or was sent without a confirmed read-back.
+    used_code_hashes: frozenset[str] = field(default_factory=frozenset, repr=False)
+    current_code_hash: str | None = field(default=None, repr=False)
+    # Codes whose bound submit control or Enter was pressed (or may have been, if the press failed late).
+    submitted_code_hashes: frozenset[str] = field(default_factory=frozenset, repr=False)
+    # time.monotonic() limit, fixed when the current code was entered, for a step that can only repeat it.
+    deadline: float | None = None
+    # Start of a dispatched press on the group's resend control; authorizes one fetch.
+    resend_requested_at: datetime.datetime | None = None
+    resend_attempted: bool = False
+    # Latched once the task is to end here, so a failed terminate action cannot reopen code entry.
+    terminal_reasoning: str | None = None
+    terminal_error_code: str | None = None
 
 
 @dataclass
@@ -443,6 +478,8 @@ MAX_DIALOG_MESSAGE_CHARS = 500
 
 # Visible stand-in for a value scrubbed from the model's view via hide_from_model.
 MODEL_HIDDEN_PLACEHOLDER = "[withheld: sign-in link]"
+# What the model gets instead of a whole text that still shows a hidden password once its escapes are undone.
+MODEL_WITHHELD_ESCAPED_TEXT = "[withheld: this text showed a saved password in an escaped form]"
 
 
 # An apostrophe is legal inside a URL, so it is part of the span; a prose quote is trimmed with the
@@ -647,6 +684,26 @@ class PendingFileChooserListener:
             self.handler = None
 
 
+@dataclass(slots=True)
+class EgressConnectOutcomes:
+    """For one host, the time.monotonic() of the latest CONNECT the upstream proxy answered with a target connect
+    timeout, and of the latest CONNECT to it that ended any other way."""
+
+    target_timeout_at: float | None = None
+    other_at: float | None = None
+
+
+@dataclass(slots=True)
+class EgressConnectRecord:
+    """Per host, what the run's own egress proxy last saw its upstream answer to a CONNECT, least recently touched host
+    first, and the newest time.monotonic() of any host dropped to keep it bounded."""
+
+    hosts: dict[str, EgressConnectOutcomes] = field(default_factory=dict)
+    evicted_through: float | None = None
+    # Which upstream exit the hosts above were seen through. A launch that draws another exit starts a new record.
+    exit_key: tuple[str | int | None, ...] | None = None
+
+
 def compute_org_age(created_at: datetime.datetime | None, *, now: datetime.datetime | None = None) -> int | None:
     """Whole days since the organization was created, or None for a missing or invalid timestamp."""
     if not isinstance(created_at, datetime.datetime):
@@ -655,6 +712,38 @@ def compute_org_age(created_at: datetime.datetime | None, *, now: datetime.datet
     created = created_at if created_at.tzinfo else created_at.replace(tzinfo=datetime.timezone.utc)
     reference = reference if reference.tzinfo else reference.replace(tzinfo=datetime.timezone.utc)
     return max(0, (reference - created).days)
+
+
+def _file_identity(path: str) -> tuple[int, int, int, int]:
+    stat = os.stat(path)
+    return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+
+
+def _receipt_digest(path: str, identity: tuple[int, int, int, int], stop: threading.Event) -> str | None:
+    """SHA-256 of ``path`` while it still has ``identity`` from before the read to after it; None once stopped."""
+    digest = hashlib.sha256()
+    try:
+        with open(path, "rb") as file:
+            opened = os.fstat(file.fileno())
+            if (opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns) != identity:
+                return None
+            while not stop.is_set() and (chunk := file.read(1024 * 1024)):
+                digest.update(chunk)
+        if stop.is_set() or _file_identity(path) != identity:
+            return None
+    except OSError:
+        return None
+    return digest.hexdigest()
+
+
+class PageReloadRequest(Protocol):
+    """One producer's request to reload one page document, which may stop standing before it is carried out."""
+
+    def pin(self) -> Page | None:
+        """The page to reload, or None once it is gone."""
+
+    async def still_wanted(self, page: Page) -> bool:
+        """Whether the reload still stands; awaited right before it is dispatched."""
 
 
 @dataclass
@@ -669,9 +758,12 @@ class SkyvernContext:
     org_age: int | None = None
     task_id: str | None = None
     step_id: str | None = None
+    engine: RunEngine | None = None
     workflow_id: str | None = None
     workflow_permanent_id: str | None = None
     workflow_run_id: str | None = None
+    otp_request_id: str | None = None
+    requested_by: str | None = None
     root_workflow_run_id: str | None = None
     task_v2_id: str | None = None
     max_steps_override: int | None = None
@@ -697,7 +789,7 @@ class SkyvernContext:
     # Set only by the in-process copilot block-test path, on that run's own context. A dispatched
     # run's context is rebuilt on the worker and never carries it, so runner selection can tell the
     # two apart instead of inferring it from a process-wide capability.
-    copilot_inline_execution: bool = False
+    ember_inline_execution: bool = False
     # The CodeBlock arm the rollout assigned this run to ("secure_runner" / "legacy_in_process"),
     # stamped only on an authoritative flag/pin verdict so log lines can be grouped by arm for an
     # unbiased secure-vs-legacy comparison. Left None when no genuine assignment was made (no browser
@@ -707,12 +799,26 @@ class SkyvernContext:
     # keyed by task id. Keyed rather than last-one-wins because one browser state serves every block
     # in a run: a later block that fails without navigating must not inherit an earlier block's code.
     task_nav_error_codes: dict[str, str] = field(default_factory=dict)
+    download_failure_reasons: dict[str, list[str]] = field(default_factory=dict)
+    download_failure_reasons_by_key: dict[str, dict[str, list[str]]] = field(default_factory=dict, repr=False)
+    # The browser reports every refused CONNECT as the same tunnel failure; this keeps the upstream's own answers.
+    egress_connect_outcomes: EgressConnectRecord = field(default_factory=EgressConnectRecord)
     navigation_goal: str | None = None
     navigation_payload: dict[str, Any] | list | str | None = None
     complete_criterion_is_untrusted: bool = False
     download_suffix: str | None = None
+    # Explicit download_timeout of the task block or task now running; the browser download listener
+    # reads it when a download starts, so it also covers the initial navigation and a relaunched browser.
+    download_timeout: float | None = None
+    residential_download_interrupted_task_ids: set[str] = field(default_factory=builtins.set)
+    download_completed_task_ids: set[str] = field(default_factory=builtins.set)
     # Keep source names with exact CDP targets; finalization must not infer provenance from affixes.
     download_suffix_applied_files: dict[str, tuple[str, str]] = field(default_factory=dict, repr=False)
+    # Files Skyvern finished writing or renaming under a configured download name, by resolved path: org, run, the
+    # file's identity and the SHA-256 of the bytes named. Any later change to the file voids the receipt.
+    configured_downloads: dict[str, tuple[str | None, str, tuple[int, int, int, int], str]] = field(
+        default_factory=dict, repr=False
+    )
     totp_codes: dict[str, str | None] = field(default_factory=dict)
     # Polled codes placed in totp_codes that no plan has typed yet. Only the single-field polling
     # path records one, so every other producer keeps the historical discard-after-planning behavior.
@@ -726,6 +832,7 @@ class SkyvernContext:
         field(default_factory=dict, repr=False)
     )
     multi_field_totp_rejected_candidates: dict[str, set[str]] = field(default_factory=dict, repr=False)
+    external_otp_uses: dict[str, ExternalOTPUse] = field(default_factory=dict)
     active_credential_parameter_key: str | None = None
     log: list[dict] = field(default_factory=list)
     hashed_href_map: dict[str, str] = field(default_factory=dict)
@@ -738,11 +845,13 @@ class SkyvernContext:
     runtime_secret_values: set[str] = field(default_factory=builtins.set)
     # Copilot credential values this request filled or scrubbed with. Its log lines and span exceptions
     # scrub them at any length, while other sessions' values reach its log lines only above a length floor.
-    copilot_scrub_values: set[str] = field(default_factory=builtins.set, repr=False)
+    ember_scrub_values: set[str] = field(default_factory=builtins.set, repr=False)
     # Subset of runtime_secret_values that must also never reach the model's own view of tool
     # output (e.g. a magic sign-in link), as opposed to values the model needs to read (e.g. a TOTP
     # code) that are only scrubbed from artifacts/logs.
     model_hidden_values: set[str] = field(default_factory=builtins.set)
+    # Values also hidden wherever a text writes them with escapes (a saved login's passwords on a confined run).
+    model_hidden_escaped: dict[str, EscapedSecret] = field(default_factory=dict, repr=False)
     # Signed payload URLs the v3 loop minted opaque tokens for (token -> real URL, mirroring
     # OpaqueUrlRefs.refs). Applied to every model-facing tool result by hide_from_model so a resolved
     # ref never re-enters the transcript verbatim. Keyed by membership, never URL shape. Replaced whole
@@ -750,6 +859,8 @@ class SkyvernContext:
     # this like workflow_block_engine_lock or one task's refs stomp another's mid-flight.
     opaque_url_refs: dict[str, str] = field(default_factory=dict)
     refresh_working_page: bool = False
+    # A reload one producer asked for and owns, separate from the shared flag above; never serialized or shown.
+    page_reload_request: PageReloadRequest | None = field(default=None, repr=False, compare=False)
     # Empty-page recovery: the step whose plan was replaced by an internal-recovery
     # ClosePageAction, and a per-task consecutive-attempt counter that caps recovery at 3.
     empty_page_recovery_step_id: str | None = None
@@ -775,9 +886,8 @@ class SkyvernContext:
     vertex_cache_key: str | None = None  # Logical cache key (includes variant + llm key)
     vertex_cache_variant: str | None = None  # Variant identifier used when creating the cache
     prompt_caching_settings: dict[str, bool] | None = None
-    # SKY-9718 Layer 1 — gates apply_lean_recipe in prompt_engine + agent.
-    # PostHog flag ENABLE_LEAN_ELEMENT_TREE, evaluated once per run at scrape time
-    # and read sync from prompt-build sites.
+    # Set by the agent step before it builds its prompt; prompt-build sites read it to apply the lean
+    # element-tree transforms. Paths that never run an agent step keep rendering the full tree.
     enable_lean_element_tree: bool = False
     # PRESERVE_TRANSIENT_UI_CAPTURE experiment arm, resolved per run. Tri-state: True=treatment
     # (suppress a scroll that would dismiss an open transient popup), False=control (shadow-detect
@@ -853,9 +963,12 @@ class SkyvernContext:
     script_revision_id: str | None = None
     action_order: int = 0
     prompt: str | None = None
+    # Workflow block label of the cached block now running; step notes are keyed by it.
+    cached_block_label: str | None = None
     parent_workflow_run_block_id: str | None = None
     workflow_run_block_id: str | None = None
     loop_metadata: dict[str, Any] | None = None
+    active_loop_label: str | None = None
     loop_internal_state: dict[str, Any] | None = None
     loop_output_values: list[list[dict[str, Any]]] | None = None
     script_run_parameters: dict[str, Any] = field(default_factory=dict)
@@ -1000,6 +1113,10 @@ class SkyvernContext:
     # (no solver identity — a pre-entry check can't know it without running the detector); a url
     # change re-opens it. None means not latched. Opaque comparison string only; never log it.
     captcha_solve_latch_key: str | None = None
+    # Challenge-solve calls recorded per run id in this run's context; the solve ledger's attempt number.
+    challenge_solve_attempts: dict[str, int] = field(default_factory=dict)
+    # The latest finished solve calls' receipts, oldest first, capped by the solve ledger.
+    challenge_solve_receipts: list[ChallengeSolveReceipt] = field(default_factory=list)
 
     # Browser dialogs captured since the last agent prompt build, surfaced into the
     # next extract-action prompt so the LLM can react to validation rejections.
@@ -1117,6 +1234,23 @@ class SkyvernContext:
         self.multi_field_totp_mask_values.pop(task_id, None)
         self.multi_field_totp_prompt_values.pop(task_id, None)
         self.multi_field_totp_rejected_candidates.pop(task_id, None)
+        self.external_otp_uses.pop(task_id, None)
+
+    def note_external_otp_input(
+        self, task_id: str, code_hash: str, expected_digits: int, budget_seconds: float
+    ) -> None:
+        use = self.external_otp_uses.setdefault(task_id, ExternalOTPUse(expected_digits=expected_digits))
+        if use.current_code_hash != code_hash:
+            use.current_code_hash = code_hash
+            use.expected_digits = expected_digits
+            use.deadline = time.monotonic() + budget_seconds
+        use.used_code_hashes = use.used_code_hashes | {code_hash}
+
+    def external_otp_code_used(self, task_id: str, code: str | None) -> bool:
+        use = self.external_otp_uses.get(task_id)
+        return (
+            code is not None and use is not None and hashlib.sha256(code.encode()).hexdigest() in use.used_code_hashes
+        )
 
     def clear_multi_field_totp_state(self, task_id: str, *, restore_unverified_external: bool = False) -> None:
         attempt = self.multi_field_totp.pop(task_id, None)
@@ -1132,6 +1266,7 @@ class SkyvernContext:
             and attempt.filled_code_hash is not None
             and not attempt.fill_verified
             and cached_code
+            and not self.external_otp_code_used(task_id, cached_code)
         ):
             self.totp_codes[task_id] = cached_code
 
@@ -1143,15 +1278,31 @@ class SkyvernContext:
             if hide_from_model:
                 self.model_hidden_values.add(value)
 
+    def hide_from_model_in_any_escape(self, value: str) -> None:
+        """Hide ``value`` from the model as it is and wherever a text writes it with escapes, and withhold a whole
+        text whose decoding still shows it (`escaped_secrets`)."""
+        self.register_secret_value(value, hide_from_model=True)
+        if value and value not in self.model_hidden_escaped:
+            self.model_hidden_escaped[value] = escaped_secret(value)
+
     def hide_from_model(self, text: str) -> str:
         """Return ``text`` with everything that must not reach the model's view of tool output replaced
         by a model-safe surrogate: first each model_hidden_values entry by MODEL_HIDDEN_PLACEHOLDER
         (longest value first so a substring value can't fragment a longer one), then each known payload
-        signed-URL by its opaque token (by PROVENANCE, not shape). Same object when nothing matches."""
+        signed-URL by its opaque token (by PROVENANCE, not shape), then each escaped form of a
+        model_hidden_escaped value. Same object when nothing matches."""
         for value in sorted(self.model_hidden_values, key=len, reverse=True):
             if value and value in text:
                 text = text.replace(value, MODEL_HIDDEN_PLACEHOLDER)
-        return mask_opaque_urls_in_text(text, self.opaque_url_refs)
+        text = mask_opaque_urls_in_text(text, self.opaque_url_refs)
+        if self.model_hidden_escaped and any(marker in text for marker in ESCAPE_MARKERS):
+            for secret in self.model_hidden_escaped.values():
+                if secret.pattern.search(text):
+                    text = secret.pattern.sub(MODEL_HIDDEN_PLACEHOLDER, text)
+            if shows_escaped_secret(text, self.model_hidden_escaped.values()):
+                LOG.info("Withheld a text whose decoding still shows a hidden value", withheld_chars=len(text))
+                return MODEL_WITHHELD_ESCAPED_TEXT
+        return text
 
     def record_dialog_message(self, dialog_type: str, dialog_message: str) -> None:
         """Buffer a dialog with FIFO cap; identical entries bump a count instead of duplicating."""
@@ -1528,6 +1679,72 @@ class SkyvernContext:
     def cleanup_downloads_recorded(self, task_id: str) -> bool:
         return task_id in self.cleanup_downloads_recorded_task_ids
 
+    async def record_configured_download(self, path: str, workflow_run_id: str) -> None:
+        # The file, owner and identity are fixed before the first await; the worker only reads, and only this task
+        # publishes, so a cancelled, replaced or re-owned recording grants nothing.
+        resolved = os.path.realpath(path)
+        self.configured_downloads.pop(resolved, None)
+        organization_id = self.organization_id
+        try:
+            identity = _file_identity(resolved)
+        except OSError:
+            return
+        stop = threading.Event()
+        worker = asyncio.ensure_future(asyncio.to_thread(_receipt_digest, resolved, identity, stop))
+        try:
+            digest = await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            stop.set()
+            while not worker.done():
+                with suppress(asyncio.CancelledError):
+                    await asyncio.wait({worker})
+            raise
+        try:
+            unchanged = _file_identity(resolved) == identity
+        except OSError:
+            unchanged = False
+        if digest is not None and unchanged and self.organization_id == organization_id:
+            self.configured_downloads[resolved] = (organization_id, workflow_run_id, identity, digest)
+
+    def configured_download_digest(self, path: str, organization_id: str, workflow_run_id: str | None) -> str | None:
+        resolved = os.path.realpath(path)
+        recorded = self.configured_downloads.get(resolved)
+        if recorded is None or recorded[:2] != (organization_id, workflow_run_id):
+            return None
+        try:
+            unchanged = _file_identity(resolved) == recorded[2]
+        except OSError:
+            unchanged = False
+        if not unchanged:
+            # Consumed: restored bytes or an equal replacement were never named by Skyvern.
+            self.configured_downloads.pop(resolved, None)
+            return None
+        return recorded[3]
+
+    def record_download_failure(self, task_id: str, reason: str, failure_key: str | None = None) -> None:
+        if failure_key is not None:
+            self.download_failure_reasons_by_key.setdefault(task_id, {}).setdefault(failure_key, []).append(reason)
+            return
+        reasons = self.download_failure_reasons.setdefault(task_id, [])
+        if reason not in reasons:
+            reasons.append(reason)
+
+    def resolve_download_failure(self, task_id: str, failure_key: str) -> None:
+        reasons = self.download_failure_reasons_by_key.get(task_id)
+        if reasons is not None:
+            outstanding = reasons.get(failure_key)
+            if outstanding:
+                outstanding.pop()
+                if not outstanding:
+                    reasons.pop(failure_key, None)
+            if not reasons:
+                self.download_failure_reasons_by_key.pop(task_id, None)
+
+    def consume_download_failures(self, task_id: str) -> list[str]:
+        reasons = self.download_failure_reasons.pop(task_id, [])
+        keyed_reasons = self.download_failure_reasons_by_key.pop(task_id, {})
+        return list(dict.fromkeys([*reasons, *(reason for values in keyed_reasons.values() for reason in values)]))
+
     def flush_feature_flags(self) -> None:
         if not self.feature_flag_entries:
             return
@@ -1618,12 +1835,12 @@ def ensure_context() -> SkyvernContext:
     return context
 
 
-def record_browser_timeout(operation: BrowserOperation) -> None:
+def record_browser_timeout(operation: BrowserOperation, *, frame_kind: FrameKind | None = None) -> None:
     """Note that a browser-protocol operation went unanswered. Outside a run there is nothing to
     tally against, and callers are hot paths, so a missing context is silently a no-op."""
     context = current()
     if context is not None:
-        context.browser_health.record_timeout(operation)
+        context.browser_health.record_timeout(operation, frame_kind=frame_kind)
 
 
 def record_browser_success() -> None:

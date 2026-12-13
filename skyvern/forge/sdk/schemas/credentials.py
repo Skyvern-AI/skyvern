@@ -1,11 +1,12 @@
 from datetime import datetime
 from enum import StrEnum
-from typing import Self
+from typing import Annotated, Any, Literal, Self
 
 from fastapi import status
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 
 from skyvern.exceptions import SkyvernHTTPException
+from skyvern.forge.sdk.credential_site_policy import MAX_EXTRA_SITE_URLS, MAX_SITE_URL_LENGTH, LoginSite
 from skyvern.forge.sdk.schemas.organizations import OnePasswordTokenSource
 from skyvern.schemas.proxy_location import ProxyLocationInput
 from skyvern.schemas.proxy_pinning import parse_proxy_location_input, validate_proxy_session_id
@@ -17,7 +18,10 @@ class CredentialVaultType(StrEnum):
     BITWARDEN = "bitwarden"
     AZURE_VAULT = "azure_vault"
     GCP = "gcp"
+    AWS_SECRETS_MANAGER = "aws_secrets_manager"
     CUSTOM = "custom"
+    ONEPASSWORD = "onepassword"
+    BITWARDEN_CONNECTED = "bitwarden_connected"
 
 
 class CredentialType(StrEnum):
@@ -217,6 +221,17 @@ class SecretCredential(BaseModel):
     secret_label: str | None = Field(default=None, description="Optional label describing the secret")
 
 
+class VaultPasskey(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    rp_id: str
+    credential_id: str
+    private_key: SecretStr = Field(repr=False, exclude=True)
+    user_handle: str | None
+    counter: int
+    discoverable: bool
+
+
 class CredentialItem(BaseModel):
     """Model representing a credential item in the system."""
 
@@ -230,6 +245,20 @@ class CredentialItem(BaseModel):
         default_factory=list,
         description="Sites the vault item itself names, as saved by the user who stored it",
     )
+    # Set only by a vault whose items scope each site by match mode; a fill or release must then match one.
+    login_sites: list[LoginSite] | None = Field(default=None, exclude=True)
+    passkeys: list[VaultPasskey] = Field(default_factory=list, exclude=True, repr=False)
+
+    def named_login_sites(self) -> list[LoginSite]:
+        """Its scoped sites, else the whole site of each login URI."""
+        if self.login_sites is not None:
+            return self.login_sites
+        return [LoginSite(uri, whole_site=True) for uri in self.login_uris]
+
+    def __getstate__(self) -> dict[Any, Any]:
+        state = super().__getstate__()
+        state["__dict__"] = {**state["__dict__"], "passkeys": []}
+        return state
 
 
 class CreateCredentialRequest(BaseModel):
@@ -299,6 +328,11 @@ class CredentialResponse(BaseModel):
         default=None,
         description="Which vault stores this credential (e.g., 'skyvern', 'bitwarden', 'azure_vault', 'custom')",
     )
+    vault_id: str | None = Field(default=None, description="1Password vault ID for linked credentials")
+    item_id: str | None = Field(default=None, description="1Password item ID for linked credentials")
+    upstream_missing_at: datetime | None = Field(
+        default=None, description="When the linked 1Password item was last found missing upstream"
+    )
     browser_profile_id: str | None = Field(default=None, description="Browser profile ID linked to this credential")
     auto_profile_disabled: bool | None = Field(
         default=None,
@@ -309,6 +343,9 @@ class CredentialResponse(BaseModel):
         description="Whether sign-ins reusing this credential's saved profile keep the same IP",
     )
     tested_url: str | None = Field(default=None, description="Login page URL used during the credential test")
+    extra_site_urls: list[str] = Field(
+        default_factory=list, description="More sites this login may sign in on, each covering its whole site"
+    )
     user_context: str | None = Field(
         default=None,
         description="User-provided context describing the login sequence (e.g., 'click SSO button first')",
@@ -347,6 +384,7 @@ class OnePasswordItemOverview(BaseModel):
     vault_id: str = Field(..., description="The ID of the vault containing the item")
     vault_name: str = Field(..., description="The name of the vault containing the item")
     category: str = Field(..., description="The 1Password item category")
+    importable: bool = Field(..., description="Whether this item can be imported as a credential")
     url: str | None = Field(default=None, description="The primary website URL associated with the item, if any")
 
 
@@ -356,6 +394,58 @@ class OnePasswordItemsResponse(BaseModel):
     configured: bool = Field(..., description="Whether a 1Password service account token is configured")
     items: list[OnePasswordItemOverview] = Field(..., description="The available 1Password item metadata")
     source: OnePasswordTokenSource | None = None
+
+
+ONEPASSWORD_CREDENTIALS_REQUEST_LIMIT = 500
+
+
+class OnePasswordCredentialSelection(BaseModel):
+    vault_id: str = Field(..., min_length=1)
+    item_id: str = Field(..., min_length=1)
+
+
+class ImportOnePasswordCredentialsRequest(BaseModel):
+    folder_id: str | None = Field(default=None, min_length=1)
+    items: list[OnePasswordCredentialSelection] = Field(..., min_length=1)
+
+    @field_validator("items")
+    @classmethod
+    def enforce_item_limit(cls, items: list[OnePasswordCredentialSelection]) -> list[OnePasswordCredentialSelection]:
+        if len(items) > ONEPASSWORD_CREDENTIALS_REQUEST_LIMIT:
+            raise ValueError(
+                f"Import at most {ONEPASSWORD_CREDENTIALS_REQUEST_LIMIT} 1Password items per request; "
+                "split the request into smaller batches"
+            )
+        return items
+
+
+class OnePasswordCredentialImportResult(BaseModel):
+    vault_id: str
+    item_id: str
+    status: Literal["imported", "updated", "skipped"]
+    reason: str | None = None
+
+
+class ImportOnePasswordCredentialsResponse(BaseModel):
+    results: list[OnePasswordCredentialImportResult]
+
+
+class RefreshOnePasswordCredentialsRequest(BaseModel):
+    folder_id: str | None = Field(default=None, min_length=1)
+
+
+class OnePasswordCredentialRefreshResult(BaseModel):
+    vault_id: str
+    item_id: str
+    status: Literal["refreshed", "stale", "skipped"]
+    reason: str | None = None
+
+
+class RefreshOnePasswordCredentialsResponse(BaseModel):
+    refreshed: int
+    stale: int
+    skipped: int
+    results: list[OnePasswordCredentialRefreshResult]
 
 
 class BitwardenItemOverview(BaseModel):
@@ -369,6 +459,8 @@ class BitwardenItemOverview(BaseModel):
     )
     credential_type: CredentialType = Field(..., description="The item's credential type")
     url: str | None = Field(default=None, description="The primary website URL associated with the item, if any")
+    urls: list[str] = Field(default_factory=list, exclude=True, description="Every website URL saved on the item")
+    sites: list[LoginSite] = Field(default_factory=list, exclude=True, description="The sites the item is saved for")
 
 
 class BitwardenItemsResponse(BaseModel):
@@ -390,6 +482,12 @@ class Credential(BaseModel):
     name: str = Field(..., description="Name of the credential", examples=["Skyvern Login"])
     vault_type: CredentialVaultType | None = Field(..., description="Where the secret is stored")
     item_id: str = Field(..., description="ID of the associated credential item", examples=["item_1234567890"])
+    vault_id: str | None = Field(
+        default=None, description="ID of the credential's vault, when the provider requires it"
+    )
+    upstream_missing_at: datetime | None = Field(
+        default=None, description="When the linked 1Password item was last found missing upstream"
+    )
     credential_type: CredentialType = Field(..., description="Type of the credential. Eg password, credit card, etc.")
     username: str | None = Field(..., description="For password credentials: the username")
     totp_type: TotpType = Field(
@@ -419,6 +517,9 @@ class Credential(BaseModel):
         description="Whether sign-ins reusing this credential's saved profile keep the same IP",
     )
     tested_url: str | None = Field(default=None, description="Login page URL used during the credential test")
+    extra_site_urls: list[str] = Field(
+        default_factory=list, description="More sites this login may sign in on, each covering its whole site"
+    )
     user_context: str | None = Field(
         default=None,
         description="User-provided context describing the login sequence (e.g., 'click SSO button first')",
@@ -432,6 +533,8 @@ class Credential(BaseModel):
         default=None,
         description="ID of the credential folder this credential belongs to, if any",
     )
+    is_test_login_temporary: bool | None = Field(default=None, exclude=True)
+    is_passkey_setup_pending: bool | None = Field(default=None, exclude=True)
     proxy_location: ProxyLocationInput = Field(
         default=None,
         description="Optional proxy location used for the credential's pinned proxy identity.",
@@ -456,6 +559,11 @@ class Credential(BaseModel):
     def validate_proxy_session_id_field(cls, value: str | None) -> str | None:
         return validate_proxy_session_id(value)
 
+    @field_validator("extra_site_urls", mode="before")
+    @classmethod
+    def default_extra_site_urls(cls, value: list[str] | None) -> list[str]:
+        return [] if value is None else value
+
 
 def credential_auto_profile_disabled(credential: Credential) -> bool:
     """Opt-out is explicit-True only; False and legacy NULL keep automatic behavior."""
@@ -475,6 +583,17 @@ class UpdateCredentialRequest(BaseModel):
         default=None,
         description="Optional login page URL associated with this credential",
         examples=["https://example.com/login"],
+    )
+    extra_site_urls: list[Annotated[str, Field(max_length=MAX_SITE_URL_LENGTH)]] | None = Field(
+        default=None,
+        max_length=MAX_EXTRA_SITE_URLS,
+        description="Replaces the login's extra sites; each covers its whole site",
+        examples=[["https://example.org/login"]],
+    )
+    expected_site_urls: list[Annotated[str, Field(max_length=MAX_SITE_URL_LENGTH)]] | None = Field(
+        default=None,
+        max_length=MAX_EXTRA_SITE_URLS + 1,
+        description="The login's saved sites (tested URL first) the edit was made from; a mismatch is refused",
     )
     user_context: str | None = Field(
         default=None,

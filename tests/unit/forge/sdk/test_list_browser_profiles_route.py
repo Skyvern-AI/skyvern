@@ -4,18 +4,19 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import AsyncMock
 
 import pytest
-from fastapi import FastAPI, Request
+from fastapi import Request
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 
 from skyvern.exceptions import SkyvernHTTPException
 from skyvern.forge import app as forge_app
-from skyvern.forge.sdk.routes import routers as routers_module
 from skyvern.forge.sdk.schemas.browser_profiles import BrowserProfile
 from skyvern.forge.sdk.services import org_auth_service
+from tests.unit.shared_route_app import shared_route_app
 
 ORG_ID = "org_oss"
 
@@ -38,6 +39,8 @@ def _build_client(monkeypatch: pytest.MonkeyPatch) -> tuple[TestClient, AsyncMoc
     async def _fake_org() -> SimpleNamespace:
         return SimpleNamespace(organization_id=ORG_ID)
 
+    monkeypatch.setattr(forge_app.AGENT_FUNCTION, "credential_folders_restricted", AsyncMock(return_value=False))
+    monkeypatch.setattr(forge_app.AGENT_FUNCTION, "browser_profile_source_rules_apply", AsyncMock(return_value=False))
     list_browser_profiles = AsyncMock()
     monkeypatch.setattr(
         forge_app.DATABASE.browser_sessions,
@@ -45,9 +48,8 @@ def _build_client(monkeypatch: pytest.MonkeyPatch) -> tuple[TestClient, AsyncMoc
         list_browser_profiles,
     )
 
-    fastapi_app = FastAPI()
+    fastapi_app = shared_route_app(monkeypatch)
     fastapi_app.dependency_overrides[org_auth_service.get_current_org] = _fake_org
-    fastapi_app.include_router(routers_module.base_router, prefix="/v1")
 
     @fastapi_app.exception_handler(SkyvernHTTPException)
     async def _handle_skyvern_http_exception(request: Request, exc: SkyvernHTTPException) -> JSONResponse:
@@ -56,23 +58,55 @@ def _build_client(monkeypatch: pytest.MonkeyPatch) -> tuple[TestClient, AsyncMoc
     return TestClient(fastapi_app), list_browser_profiles
 
 
-def test_list_browser_profiles_default_pagination(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("source_rules_apply", "hidden_by_source", "page_size", "expected_ids"),
+    [(False, set(), 10, ["bp_1", "bp_2"]), (True, {"bp_1"}, 2, ["bp_2", "bp_3"])],
+    ids=["no_source_rules", "source_hidden_before_paging"],
+)
+def test_list_browser_profiles_default_pagination(
+    monkeypatch: pytest.MonkeyPatch,
+    source_rules_apply: bool,
+    hidden_by_source: set[str],
+    page_size: int,
+    expected_ids: list[str],
+) -> None:
     client, list_browser_profiles = _build_client(monkeypatch)
-    list_browser_profiles.return_value = [_profile("bp_1"), _profile("bp_2")]
+    stored = [_profile(f"bp_{index}") for index in range(1, 3 if not source_rules_apply else 31)]
+    checked: set[str] = set()
 
-    response = client.get("/v1/browser_profiles")
+    async def paged(**kwargs: object) -> list[BrowserProfile]:
+        size = cast(int, kwargs["page_size"])
+        offset = (cast(int, kwargs["page"]) - 1) * size
+        return stored[offset : offset + size]
+
+    async def hidden(_principal: object, _organization_id: str, profile_ids: set[str]) -> set[str]:
+        checked.update(profile_ids)
+        return profile_ids & hidden_by_source
+
+    list_browser_profiles.side_effect = paged
+    monkeypatch.setattr(
+        forge_app.AGENT_FUNCTION, "browser_profile_source_rules_apply", AsyncMock(return_value=source_rules_apply)
+    )
+    monkeypatch.setattr(forge_app.AGENT_FUNCTION, "hidden_browser_profile_ids", hidden)
+
+    response = client.get(f"/v1/browser_profiles?page_size={page_size}")
 
     assert response.status_code == 200
     body = response.json()
-    assert [p["browser_profile_id"] for p in body] == ["bp_1", "bp_2"]
-    list_browser_profiles.assert_awaited_once_with(
-        organization_id=ORG_ID,
-        include_deleted=False,
-        page=1,
-        page_size=10,
-        search_key=None,
-        managed=None,
-    )
+    assert [p["browser_profile_id"] for p in body] == expected_ids
+    if not source_rules_apply:
+        list_browser_profiles.assert_awaited_once_with(
+            organization_id=ORG_ID,
+            include_deleted=False,
+            page=1,
+            page_size=10,
+            search_key=None,
+            managed=None,
+            exclude_search_profile_ids=set(),
+        )
+    else:
+        # Only the rows needed to fill the page are checked, not every saved profile in the organization.
+        assert len(checked) < len(stored)
 
 
 def test_list_browser_profiles_explicit_pagination(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -89,6 +123,7 @@ def test_list_browser_profiles_explicit_pagination(monkeypatch: pytest.MonkeyPat
         page_size=10,
         search_key=None,
         managed=None,
+        exclude_search_profile_ids=set(),
     )
 
 
@@ -124,6 +159,7 @@ def test_list_browser_profiles_alias_trailing_slash(monkeypatch: pytest.MonkeyPa
         page_size=5,
         search_key=None,
         managed=None,
+        exclude_search_profile_ids=set(),
     )
 
 
@@ -143,6 +179,7 @@ def test_list_browser_profiles_search_key_hit_on_name(monkeypatch: pytest.Monkey
         page_size=10,
         search_key="production",
         managed=None,
+        exclude_search_profile_ids=set(),
     )
 
 
@@ -162,6 +199,7 @@ def test_list_browser_profiles_search_key_hit_on_description(monkeypatch: pytest
         page_size=10,
         search_key="staging_login",
         managed=None,
+        exclude_search_profile_ids=set(),
     )
 
 
@@ -180,6 +218,7 @@ def test_list_browser_profiles_search_key_miss(monkeypatch: pytest.MonkeyPatch) 
         page_size=10,
         search_key="no_such_profile",
         managed=None,
+        exclude_search_profile_ids=set(),
     )
 
 
@@ -197,6 +236,7 @@ def test_list_browser_profiles_search_key_with_pagination(monkeypatch: pytest.Mo
         page_size=5,
         search_key="prod",
         managed=None,
+        exclude_search_profile_ids=set(),
     )
 
 
@@ -214,4 +254,5 @@ def test_list_browser_profiles_search_key_with_include_deleted(monkeypatch: pyte
         page_size=10,
         search_key="archived",
         managed=None,
+        exclude_search_profile_ids=set(),
     )

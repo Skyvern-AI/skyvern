@@ -4,9 +4,10 @@ from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from typing import Literal, overload
 
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
+from skyvern.forge.sdk.core import security
 from skyvern.forge.sdk.core.organization_age_cache import remember_organization_created_at
 from skyvern.forge.sdk.db._error_handling import db_operation
 from skyvern.forge.sdk.db.base_alchemy_db import read_retry
@@ -23,9 +24,10 @@ from skyvern.forge.sdk.db.models import (
 from skyvern.forge.sdk.db.utils import (
     convert_to_organization,
     convert_to_organization_auth_token,
+    rows_with_secret,
 )
 from skyvern.forge.sdk.encrypt import encryptor
-from skyvern.forge.sdk.encrypt.base import EncryptMethod
+from skyvern.forge.sdk.encrypt.base import DEFAULT_ENCRYPT_METHOD, EncryptMethod
 from skyvern.forge.sdk.schemas.organizations import (
     AzureClientSecretCredential,
     AzureOrganizationAuthToken,
@@ -341,18 +343,39 @@ class OrganizationsRepository(BaseRepository):
         | None
     ):
         async with self.Session() as session:
-            if token := (
-                await session.scalars(
-                    select(OrganizationAuthTokenModel)
-                    .filter_by(organization_id=organization_id)
-                    .filter_by(token_type=token_type)
-                    .filter_by(valid=True)
-                    .order_by(OrganizationAuthTokenModel.created_at.desc())
+            query = (
+                select(OrganizationAuthTokenModel)
+                .filter_by(organization_id=organization_id)
+                .filter_by(token_type=token_type)
+                .filter_by(valid=True)
+                .order_by(OrganizationAuthTokenModel.created_at.desc())
+            )
+            if token_type == OrganizationAuthTokenType.api.value:
+                query = query.filter(
+                    or_(
+                        OrganizationAuthTokenModel.expires_at.is_(None),
+                        OrganizationAuthTokenModel.expires_at > func.now(),
+                    )
                 )
-            ).first():
+            if token := (await session.scalars(query)).first():
                 return await convert_to_organization_auth_token(token, token_type)
             else:
                 return None
+
+    async def get_webhook_signing_api_key(self, organization_id: str) -> OrganizationAuthToken | None:
+        async with self.Session() as session:
+            token = (
+                await session.scalars(
+                    select(OrganizationAuthTokenModel)
+                    .filter_by(organization_id=organization_id)
+                    .filter_by(token_type=OrganizationAuthTokenType.api.value)
+                    .filter_by(valid=True)
+                    .order_by(OrganizationAuthTokenModel.created_at.desc())
+                )
+            ).first()
+            if token is None:
+                return None
+            return await convert_to_organization_auth_token(token, OrganizationAuthTokenType.api)
 
     @db_operation("replace_org_auth_token")
     async def replace_org_auth_token(
@@ -380,14 +403,16 @@ class OrganizationsRepository(BaseRepository):
             if not isinstance(token, TwilioCredential):
                 raise TypeError("Expected TwilioCredential for this token_type")
             if encrypted_method is None:
-                encrypted_method = EncryptMethod.AES
-            elif encrypted_method != EncryptMethod.AES:
-                raise ValueError("Twilio credentials must use AES encryption")
+                encrypted_method = DEFAULT_ENCRYPT_METHOD
+            elif encrypted_method != DEFAULT_ENCRYPT_METHOD:
+                raise ValueError(f"Twilio credentials must use {DEFAULT_ENCRYPT_METHOD.value} encryption")
             plaintext_token = token.model_dump_json()
         else:
             if not isinstance(token, str):
                 raise TypeError("Expected str token for this token_type")
             plaintext_token = token
+
+        lifecycle = security.api_key_lifecycle(plaintext_token) if token_type is OrganizationAuthTokenType.api else None
 
         encrypted_token = ""
         if encrypted_method is not None:
@@ -410,6 +435,8 @@ class OrganizationsRepository(BaseRepository):
                 token=plaintext_token,
                 encrypted_token=encrypted_token,
                 encrypted_method=encrypted_method.value if encrypted_method is not None else "",
+                expires_at=lifecycle[0] if lifecycle is not None else None,
+                key_lookup_digest=lifecycle[1] if lifecycle is not None else None,
             )
             session.add(auth_token)
             await session.commit()
@@ -434,6 +461,20 @@ class OrganizationsRepository(BaseRepository):
                 )
             ).all()
             return [await convert_to_organization_auth_token(token, token_type) for token in tokens]
+
+    @db_operation("get_org_api_auth_token_by_id")
+    async def get_org_api_auth_token_by_id(self, organization_id: str, token_id: str) -> OrganizationAuthToken | None:
+        """The API key with this id whether or not it is still valid; the caller checks valid and expires_at."""
+        async with self.Session() as session:
+            token = await session.scalar(
+                select(OrganizationAuthTokenModel)
+                .filter_by(organization_id=organization_id)
+                .filter_by(token_type=OrganizationAuthTokenType.api)
+                .filter_by(id=token_id)
+            )
+            if token is None:
+                return None
+            return await convert_to_organization_auth_token(token, OrganizationAuthTokenType.api)
 
     @db_operation("delete_org_auth_tokens")
     async def delete_org_auth_tokens(
@@ -476,28 +517,22 @@ class OrganizationsRepository(BaseRepository):
         token_type: OrganizationAuthTokenType,
         token: str,
         valid: bool | None = True,
-        encrypted_method: EncryptMethod | None = None,
     ) -> OrganizationAuthToken | None:
-        encrypted_token = ""
-        if encrypted_method is not None:
-            encrypted_token = await encryptor.encrypt(token, encrypted_method)
-
         async with self.Session() as session:
             query = (
                 select(OrganizationAuthTokenModel)
                 .filter_by(organization_id=organization_id)
                 .filter_by(token_type=token_type)
             )
-            if encrypted_token:
-                query = query.filter_by(encrypted_token=encrypted_token)
-            else:
-                query = query.filter_by(token=token)
             if valid is not None:
                 query = query.filter_by(valid=valid)
-            if token_obj := (await session.scalars(query)).first():
-                return await convert_to_organization_auth_token(token_obj, token_type)
-            else:
-                return None
+            # Twin rows can share a token; a fixed order keeps every pod resolving the same row ID.
+            query = query.order_by(OrganizationAuthTokenModel.created_at.desc(), OrganizationAuthTokenModel.id)
+            candidates = (await session.scalars(query)).all()
+            # Ciphertext is randomized, so the presented token can only be matched by decrypting each candidate.
+            for row in await rows_with_secret(candidates, token):
+                return await convert_to_organization_auth_token(row, token_type)
+            return None
 
     @db_operation("create_org_auth_token")
     async def create_org_auth_token(
@@ -522,6 +557,8 @@ class OrganizationsRepository(BaseRepository):
                 raise TypeError("Expected str token for this token_type")
             plaintext_token = token
 
+        lifecycle = security.api_key_lifecycle(plaintext_token) if token_type is OrganizationAuthTokenType.api else None
+
         encrypted_token = ""
 
         if encrypted_method is not None:
@@ -535,6 +572,8 @@ class OrganizationsRepository(BaseRepository):
                 token=plaintext_token,
                 encrypted_token=encrypted_token,
                 encrypted_method=encrypted_method.value if encrypted_method is not None else "",
+                expires_at=lifecycle[0] if lifecycle is not None else None,
+                key_lookup_digest=lifecycle[1] if lifecycle is not None else None,
             )
             session.add(auth_token)
             await session.commit()

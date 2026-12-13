@@ -102,6 +102,7 @@ class RawSkyvern:
         webhook_url: typing.Optional[str] = OMIT,
         totp_identifier: typing.Optional[str] = OMIT,
         totp_url: typing.Optional[str] = OMIT,
+        otp_request_id: typing.Optional[str] = OMIT,
         browser_session_id: typing.Optional[str] = OMIT,
         model: typing.Optional[typing.Dict[str, typing.Optional[typing.Any]]] = OMIT,
         extra_http_headers: typing.Optional[typing.Dict[str, typing.Optional[str]]] = OMIT,
@@ -234,7 +235,7 @@ class RawSkyvern:
             Successfully run task
         """
         _response = self._client_wrapper.httpx_client.request(
-            "v1/run/tasks",
+            "v1/otp-bound/run/tasks" if otp_request_id is not OMIT and otp_request_id is not None else "v1/run/tasks",
             method="POST",
             json={
                 "prompt": prompt,
@@ -254,6 +255,7 @@ class RawSkyvern:
                 "webhook_url": webhook_url,
                 "totp_identifier": totp_identifier,
                 "totp_url": totp_url,
+                "otp_request_id": otp_request_id,
                 "browser_session_id": browser_session_id,
                 "model": model,
                 "extra_http_headers": extra_http_headers,
@@ -322,6 +324,7 @@ class RawSkyvern:
         totp_url: typing.Optional[str] = OMIT,
         totp_identifier: typing.Optional[str] = OMIT,
         browser_session_id: typing.Optional[str] = OMIT,
+        otp_request_id: typing.Optional[str] = OMIT,
         browser_profile_id: typing.Optional[str] = OMIT,
         max_screenshot_scrolls: typing.Optional[int] = OMIT,
         max_elapsed_time_minutes: typing.Optional[int] = OMIT,
@@ -440,7 +443,7 @@ class RawSkyvern:
             Successfully ran agent
         """
         _response = self._client_wrapper.httpx_client.request(
-            "v1/run/agents",
+            "v1/otp-bound/run/agents" if otp_request_id is not OMIT and otp_request_id is not None else "v1/run/agents",
             method="POST",
             params={
                 "template": template,
@@ -455,6 +458,7 @@ class RawSkyvern:
                 "webhook_url": webhook_url,
                 "totp_url": totp_url,
                 "totp_identifier": totp_identifier,
+                "otp_request_id": otp_request_id,
                 "browser_session_id": browser_session_id,
                 "browser_profile_id": browser_profile_id,
                 "max_screenshot_scrolls": max_screenshot_scrolls,
@@ -2612,6 +2616,7 @@ class RawSkyvern:
         status: typing.Optional[typing.Union[RunStatus, typing.Sequence[RunStatus]]] = None,
         search_key: typing.Optional[str] = None,
         run_type: typing.Optional[typing.Union[RunType, typing.Sequence[RunType]]] = None,
+        exclude_ember_runs: typing.Optional[bool] = None,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> HttpResponse[typing.List[TaskRunListItem]]:
         """
@@ -2627,6 +2632,9 @@ class RawSkyvern:
             Case-insensitive substring search (min 3 chars for trigram index).
 
         run_type : typing.Optional[typing.Union[RunType, typing.Sequence[RunType]]]
+
+        exclude_ember_runs : typing.Optional[bool]
+            Leave out the test runs that Ember starts while it builds an agent. They are listed by default.
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
@@ -2645,6 +2653,7 @@ class RawSkyvern:
                 "status": status,
                 "search_key": search_key,
                 "run_type": run_type,
+                "exclude_ember_runs": exclude_ember_runs,
             },
             request_options=request_options,
         )
@@ -3201,6 +3210,7 @@ class RawSkyvern:
         browser_type: typing.Optional[PersistentBrowserType] = OMIT,
         browser_profile_id: typing.Optional[str] = OMIT,
         generate_browser_profile: typing.Optional[bool] = OMIT,
+        enable_external_downloads: typing.Optional[bool] = OMIT,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> HttpResponse[BrowserSessionResponse]:
         """
@@ -3266,6 +3276,9 @@ class RawSkyvern:
         generate_browser_profile : typing.Optional[bool]
             When true, the session's browser profile (cookies, localStorage, etc.) is saved to storage when the session ends so it can be turned into a reusable browser profile. Defaults to false to avoid storing profiles for sessions that never need them. Sessions started with a browser_profile_id always persist their profile regardless of this flag.
 
+        enable_external_downloads : typing.Optional[bool]
+            Enable explicit file retrieval for a standalone Anchor session. Defaults to false.
+
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
 
@@ -3288,6 +3301,7 @@ class RawSkyvern:
                 "browser_type": browser_type,
                 "browser_profile_id": browser_profile_id,
                 "generate_browser_profile": generate_browser_profile,
+                "enable_external_downloads": enable_external_downloads,
             },
             headers={
                 "content-type": "application/json",
@@ -3352,7 +3366,7 @@ class RawSkyvern:
         Parameters
         ----------
         browser_session_id : str
-            The ID of the browser session to close. completed_at will be set when the browser session is closed. browser_session_id starts with `pbs_`
+            The ID of the browser session to close. completed_at, recordings, downloads and the browser profile are written when the session's cleanup finishes, which can be after this call returns. browser_session_id starts with `pbs_`
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
@@ -3594,7 +3608,7 @@ class RawSkyvern:
         request_options: typing.Optional[RequestOptions] = None,
     ) -> HttpResponse[BrowserSessionResponse]:
         """
-        Update a live browser session. Currently supports toggling generate_browser_profile, which is read when the session ends to decide whether to save its browser profile.
+        Update a live browser session. Currently supports toggling generate_browser_profile, which is read when the session ends to decide whether to save its browser profile. A session hosted by an external browser provider fixes it at creation and returns 409.
 
         Parameters
         ----------
@@ -3602,7 +3616,7 @@ class RawSkyvern:
             The ID of the browser session. browser_session_id starts with `pbs_`
 
         generate_browser_profile : bool
-            Enable or disable saving this session's browser profile when it ends. Can be toggled while the session is still alive; the value is read at session teardown.
+            Enable or disable saving this session's browser profile when it ends. Can be toggled while the session is still alive, except on a session hosted by an external browser provider, where it is fixed when the session is created (409); the value is read at session teardown.
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
@@ -3691,6 +3705,7 @@ class RawSkyvern:
         task_id: typing.Optional[str] = OMIT,
         workflow_id: typing.Optional[str] = OMIT,
         workflow_run_id: typing.Optional[str] = OMIT,
+        otp_request_id: typing.Optional[str] = OMIT,
         source: typing.Optional[str] = OMIT,
         expired_at: typing.Optional[dt.datetime] = OMIT,
         type: typing.Optional[OtpType] = OMIT,
@@ -3716,6 +3731,9 @@ class RawSkyvern:
         workflow_run_id : typing.Optional[str]
             The workflow run id that the TOTP code is for. It can be the workflow run id of the workflow run that the TOTP code is for.
 
+        otp_request_id : typing.Optional[str]
+            Explicit request marker for strict run-bound OTP delivery. When present, the guarded delivery endpoint is used.
+
         source : typing.Optional[str]
             An optional field. The source of the TOTP code. e.g. email, sms, etc.
 
@@ -3734,13 +3752,16 @@ class RawSkyvern:
             Successful Response
         """
         _response = self._client_wrapper.httpx_client.request(
-            "v1/credentials/totp",
+            "v1/otp-bound/credentials/totp"
+            if otp_request_id is not OMIT and otp_request_id is not None
+            else "v1/credentials/totp",
             method="POST",
             json={
                 "totp_identifier": totp_identifier,
                 "task_id": task_id,
                 "workflow_id": workflow_id,
                 "workflow_run_id": workflow_run_id,
+                "otp_request_id": otp_request_id,
                 "source": source,
                 "content": content,
                 "expired_at": expired_at,
@@ -5383,6 +5404,7 @@ class RawSkyvern:
         self,
         workflow_run_id: str,
         *,
+        otp_request_id: typing.Optional[str] = None,
         max_steps_override: typing.Optional[int] = None,
         user_agent: typing.Optional[str] = None,
         request_options: typing.Optional[RequestOptions] = None,
@@ -5394,6 +5416,9 @@ class RawSkyvern:
         ----------
         workflow_run_id : str
             The id of the workflow run to retry.
+
+        otp_request_id : typing.Optional[str]
+            A fresh explicit marker for a strict OTP-bound retry. Omission preserves legacy retry behavior.
 
         max_steps_override : typing.Optional[int]
 
@@ -5408,8 +5433,13 @@ class RawSkyvern:
             Successfully retried workflow run
         """
         _response = self._client_wrapper.httpx_client.request(
-            f"v1/agents/runs/{jsonable_encoder(workflow_run_id)}/retry",
+            (
+                f"v1/otp-bound/workflows/runs/{jsonable_encoder(workflow_run_id)}/retry"
+                if otp_request_id is not None
+                else f"v1/agents/runs/{jsonable_encoder(workflow_run_id)}/retry"
+            ),
             method="POST",
+            json={"otp_request_id": otp_request_id} if otp_request_id is not None else None,
             headers={
                 "x-max-steps-override": str(max_steps_override) if max_steps_override is not None else None,
                 "x-user-agent": str(user_agent) if user_agent is not None else None,
@@ -5472,6 +5502,8 @@ class RawSkyvern:
         status: typing.Optional[typing.Union[WorkflowRunStatus, typing.Sequence[WorkflowRunStatus]]] = None,
         search_key: typing.Optional[str] = None,
         error_code: typing.Optional[str] = None,
+        created_at_start: typing.Optional[dt.datetime] = None,
+        created_at_end: typing.Optional[dt.datetime] = None,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> HttpResponse[typing.List[WorkflowRun]]:
         """
@@ -5521,6 +5553,12 @@ class RawSkyvern:
         error_code : typing.Optional[str]
             Exact-match filter on the error_code field inside each task's errors JSON array. A run matches if any of its tasks contains an error with a matching error_code. Error codes are user-defined strings set during workflow execution.
 
+        created_at_start : typing.Optional[dt.datetime]
+            Only include runs created at or after this time. Pass a timezone-aware datetime: a naive one is sent with the local timezone of the machine making the call, not as UTC. Supplying it replaces the 30-day default window of a free-text search_key.
+
+        created_at_end : typing.Optional[dt.datetime]
+            Only include runs created strictly before this time. Pass a timezone-aware datetime: a naive one is sent with the local timezone of the machine making the call, not as UTC. Without created_at_start, a free-text search_key covers the 30 days before this time.
+
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
 
@@ -5538,6 +5576,8 @@ class RawSkyvern:
                 "status": status,
                 "search_key": search_key,
                 "error_code": error_code,
+                "created_at_start": serialize_datetime(created_at_start) if created_at_start is not None else None,
+                "created_at_end": serialize_datetime(created_at_end) if created_at_end is not None else None,
             },
             request_options=request_options,
         )
@@ -5804,6 +5844,7 @@ class AsyncRawSkyvern:
         webhook_url: typing.Optional[str] = OMIT,
         totp_identifier: typing.Optional[str] = OMIT,
         totp_url: typing.Optional[str] = OMIT,
+        otp_request_id: typing.Optional[str] = OMIT,
         browser_session_id: typing.Optional[str] = OMIT,
         model: typing.Optional[typing.Dict[str, typing.Optional[typing.Any]]] = OMIT,
         extra_http_headers: typing.Optional[typing.Dict[str, typing.Optional[str]]] = OMIT,
@@ -5936,7 +5977,7 @@ class AsyncRawSkyvern:
             Successfully run task
         """
         _response = await self._client_wrapper.httpx_client.request(
-            "v1/run/tasks",
+            "v1/otp-bound/run/tasks" if otp_request_id is not OMIT and otp_request_id is not None else "v1/run/tasks",
             method="POST",
             json={
                 "prompt": prompt,
@@ -5956,6 +5997,7 @@ class AsyncRawSkyvern:
                 "webhook_url": webhook_url,
                 "totp_identifier": totp_identifier,
                 "totp_url": totp_url,
+                "otp_request_id": otp_request_id,
                 "browser_session_id": browser_session_id,
                 "model": model,
                 "extra_http_headers": extra_http_headers,
@@ -6024,6 +6066,7 @@ class AsyncRawSkyvern:
         totp_url: typing.Optional[str] = OMIT,
         totp_identifier: typing.Optional[str] = OMIT,
         browser_session_id: typing.Optional[str] = OMIT,
+        otp_request_id: typing.Optional[str] = OMIT,
         browser_profile_id: typing.Optional[str] = OMIT,
         max_screenshot_scrolls: typing.Optional[int] = OMIT,
         max_elapsed_time_minutes: typing.Optional[int] = OMIT,
@@ -6142,7 +6185,7 @@ class AsyncRawSkyvern:
             Successfully ran agent
         """
         _response = await self._client_wrapper.httpx_client.request(
-            "v1/run/agents",
+            "v1/otp-bound/run/agents" if otp_request_id is not OMIT and otp_request_id is not None else "v1/run/agents",
             method="POST",
             params={
                 "template": template,
@@ -6157,6 +6200,7 @@ class AsyncRawSkyvern:
                 "webhook_url": webhook_url,
                 "totp_url": totp_url,
                 "totp_identifier": totp_identifier,
+                "otp_request_id": otp_request_id,
                 "browser_session_id": browser_session_id,
                 "browser_profile_id": browser_profile_id,
                 "max_screenshot_scrolls": max_screenshot_scrolls,
@@ -8314,6 +8358,7 @@ class AsyncRawSkyvern:
         status: typing.Optional[typing.Union[RunStatus, typing.Sequence[RunStatus]]] = None,
         search_key: typing.Optional[str] = None,
         run_type: typing.Optional[typing.Union[RunType, typing.Sequence[RunType]]] = None,
+        exclude_ember_runs: typing.Optional[bool] = None,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> AsyncHttpResponse[typing.List[TaskRunListItem]]:
         """
@@ -8329,6 +8374,9 @@ class AsyncRawSkyvern:
             Case-insensitive substring search (min 3 chars for trigram index).
 
         run_type : typing.Optional[typing.Union[RunType, typing.Sequence[RunType]]]
+
+        exclude_ember_runs : typing.Optional[bool]
+            Leave out the test runs that Ember starts while it builds an agent. They are listed by default.
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
@@ -8347,6 +8395,7 @@ class AsyncRawSkyvern:
                 "status": status,
                 "search_key": search_key,
                 "run_type": run_type,
+                "exclude_ember_runs": exclude_ember_runs,
             },
             request_options=request_options,
         )
@@ -8903,6 +8952,7 @@ class AsyncRawSkyvern:
         browser_type: typing.Optional[PersistentBrowserType] = OMIT,
         browser_profile_id: typing.Optional[str] = OMIT,
         generate_browser_profile: typing.Optional[bool] = OMIT,
+        enable_external_downloads: typing.Optional[bool] = OMIT,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> AsyncHttpResponse[BrowserSessionResponse]:
         """
@@ -8968,6 +9018,9 @@ class AsyncRawSkyvern:
         generate_browser_profile : typing.Optional[bool]
             When true, the session's browser profile (cookies, localStorage, etc.) is saved to storage when the session ends so it can be turned into a reusable browser profile. Defaults to false to avoid storing profiles for sessions that never need them. Sessions started with a browser_profile_id always persist their profile regardless of this flag.
 
+        enable_external_downloads : typing.Optional[bool]
+            Enable explicit file retrieval for a standalone Anchor session. Defaults to false.
+
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
 
@@ -8990,6 +9043,7 @@ class AsyncRawSkyvern:
                 "browser_type": browser_type,
                 "browser_profile_id": browser_profile_id,
                 "generate_browser_profile": generate_browser_profile,
+                "enable_external_downloads": enable_external_downloads,
             },
             headers={
                 "content-type": "application/json",
@@ -9054,7 +9108,7 @@ class AsyncRawSkyvern:
         Parameters
         ----------
         browser_session_id : str
-            The ID of the browser session to close. completed_at will be set when the browser session is closed. browser_session_id starts with `pbs_`
+            The ID of the browser session to close. completed_at, recordings, downloads and the browser profile are written when the session's cleanup finishes, which can be after this call returns. browser_session_id starts with `pbs_`
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
@@ -9296,7 +9350,7 @@ class AsyncRawSkyvern:
         request_options: typing.Optional[RequestOptions] = None,
     ) -> AsyncHttpResponse[BrowserSessionResponse]:
         """
-        Update a live browser session. Currently supports toggling generate_browser_profile, which is read when the session ends to decide whether to save its browser profile.
+        Update a live browser session. Currently supports toggling generate_browser_profile, which is read when the session ends to decide whether to save its browser profile. A session hosted by an external browser provider fixes it at creation and returns 409.
 
         Parameters
         ----------
@@ -9304,7 +9358,7 @@ class AsyncRawSkyvern:
             The ID of the browser session. browser_session_id starts with `pbs_`
 
         generate_browser_profile : bool
-            Enable or disable saving this session's browser profile when it ends. Can be toggled while the session is still alive; the value is read at session teardown.
+            Enable or disable saving this session's browser profile when it ends. Can be toggled while the session is still alive, except on a session hosted by an external browser provider, where it is fixed when the session is created (409); the value is read at session teardown.
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
@@ -9393,6 +9447,7 @@ class AsyncRawSkyvern:
         task_id: typing.Optional[str] = OMIT,
         workflow_id: typing.Optional[str] = OMIT,
         workflow_run_id: typing.Optional[str] = OMIT,
+        otp_request_id: typing.Optional[str] = OMIT,
         source: typing.Optional[str] = OMIT,
         expired_at: typing.Optional[dt.datetime] = OMIT,
         type: typing.Optional[OtpType] = OMIT,
@@ -9418,6 +9473,9 @@ class AsyncRawSkyvern:
         workflow_run_id : typing.Optional[str]
             The workflow run id that the TOTP code is for. It can be the workflow run id of the workflow run that the TOTP code is for.
 
+        otp_request_id : typing.Optional[str]
+            Explicit request marker for strict run-bound OTP delivery. When present, the guarded delivery endpoint is used.
+
         source : typing.Optional[str]
             An optional field. The source of the TOTP code. e.g. email, sms, etc.
 
@@ -9436,13 +9494,16 @@ class AsyncRawSkyvern:
             Successful Response
         """
         _response = await self._client_wrapper.httpx_client.request(
-            "v1/credentials/totp",
+            "v1/otp-bound/credentials/totp"
+            if otp_request_id is not OMIT and otp_request_id is not None
+            else "v1/credentials/totp",
             method="POST",
             json={
                 "totp_identifier": totp_identifier,
                 "task_id": task_id,
                 "workflow_id": workflow_id,
                 "workflow_run_id": workflow_run_id,
+                "otp_request_id": otp_request_id,
                 "source": source,
                 "content": content,
                 "expired_at": expired_at,
@@ -11085,6 +11146,7 @@ class AsyncRawSkyvern:
         self,
         workflow_run_id: str,
         *,
+        otp_request_id: typing.Optional[str] = None,
         max_steps_override: typing.Optional[int] = None,
         user_agent: typing.Optional[str] = None,
         request_options: typing.Optional[RequestOptions] = None,
@@ -11096,6 +11158,9 @@ class AsyncRawSkyvern:
         ----------
         workflow_run_id : str
             The id of the workflow run to retry.
+
+        otp_request_id : typing.Optional[str]
+            A fresh explicit marker for a strict OTP-bound retry. Omission preserves legacy retry behavior.
 
         max_steps_override : typing.Optional[int]
 
@@ -11110,8 +11175,13 @@ class AsyncRawSkyvern:
             Successfully retried workflow run
         """
         _response = await self._client_wrapper.httpx_client.request(
-            f"v1/agents/runs/{jsonable_encoder(workflow_run_id)}/retry",
+            (
+                f"v1/otp-bound/workflows/runs/{jsonable_encoder(workflow_run_id)}/retry"
+                if otp_request_id is not None
+                else f"v1/agents/runs/{jsonable_encoder(workflow_run_id)}/retry"
+            ),
             method="POST",
+            json={"otp_request_id": otp_request_id} if otp_request_id is not None else None,
             headers={
                 "x-max-steps-override": str(max_steps_override) if max_steps_override is not None else None,
                 "x-user-agent": str(user_agent) if user_agent is not None else None,
@@ -11174,6 +11244,8 @@ class AsyncRawSkyvern:
         status: typing.Optional[typing.Union[WorkflowRunStatus, typing.Sequence[WorkflowRunStatus]]] = None,
         search_key: typing.Optional[str] = None,
         error_code: typing.Optional[str] = None,
+        created_at_start: typing.Optional[dt.datetime] = None,
+        created_at_end: typing.Optional[dt.datetime] = None,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> AsyncHttpResponse[typing.List[WorkflowRun]]:
         """
@@ -11223,6 +11295,12 @@ class AsyncRawSkyvern:
         error_code : typing.Optional[str]
             Exact-match filter on the error_code field inside each task's errors JSON array. A run matches if any of its tasks contains an error with a matching error_code. Error codes are user-defined strings set during workflow execution.
 
+        created_at_start : typing.Optional[dt.datetime]
+            Only include runs created at or after this time. Pass a timezone-aware datetime: a naive one is sent with the local timezone of the machine making the call, not as UTC. Supplying it replaces the 30-day default window of a free-text search_key.
+
+        created_at_end : typing.Optional[dt.datetime]
+            Only include runs created strictly before this time. Pass a timezone-aware datetime: a naive one is sent with the local timezone of the machine making the call, not as UTC. Without created_at_start, a free-text search_key covers the 30 days before this time.
+
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
 
@@ -11240,6 +11318,8 @@ class AsyncRawSkyvern:
                 "status": status,
                 "search_key": search_key,
                 "error_code": error_code,
+                "created_at_start": serialize_datetime(created_at_start) if created_at_start is not None else None,
+                "created_at_end": serialize_datetime(created_at_end) if created_at_end is not None else None,
             },
             request_options=request_options,
         )

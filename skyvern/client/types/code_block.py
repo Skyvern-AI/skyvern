@@ -37,6 +37,7 @@ class CodeBlock(UniversalBaseModel):
     """
     JSON schema of the object this block's return produces; keys match the return keys; null when the block returns nothing
     """
+    totp_verification_url: typing.Optional[str] = None
 
     if IS_PYDANTIC_V2:
         model_config: typing.ClassVar[pydantic.ConfigDict] = pydantic.ConfigDict(extra="allow", frozen=True)  # type: ignore # Pydantic v2

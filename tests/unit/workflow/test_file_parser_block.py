@@ -8,31 +8,65 @@ token truncation, and error handling for DOCX files.
 from __future__ import annotations
 
 import asyncio
+import gc
+import gzip
 import json
+import math
 import os
 import re
+import struct
 import tempfile
 import time
+import weakref
 import zipfile
-from collections.abc import Awaitable
-from contextlib import suppress
+import zlib
+from collections.abc import Awaitable, Iterator
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
+from io import BytesIO
 from pathlib import Path
 from typing import Any, get_args
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import docx
+import grpc
 import libcst as cst
+import openpyxl
 import pandas as pd
 import pytest
 import structlog
+from PIL import Image, ImageDraw
+from pypdf import PdfReader, apply_configuration
+from pypdf.errors import LimitReachedError, PdfReadError
 
+import skyvern.forge.sdk.utils.capped_subprocess as capped_subprocess_module
+import skyvern.forge.sdk.utils.pdf_parser as pdf_parser_module
 import skyvern.forge.sdk.workflow.models.block as block_module
+from skyvern.config import settings
 from skyvern.core.script_generations.generate_script import _build_file_url_parser_statement
+from skyvern.exceptions import PDFParsingError
+from skyvern.file_parser.client import IsolatedFileParserError, parse_file_remotely
+from skyvern.file_parser.parser import ParserFailure, ParserLimits, TableLimits, parse_file
+from skyvern.file_parser.proto import file_parser_pb2_grpc
+from skyvern.file_parser.service import FileParserService
+from skyvern.file_parser.transport import GRPC_OPTIONS
 from skyvern.forge import app
+from skyvern.forge.failure_classifier import classify_from_failure_reason
 from skyvern.forge.forge_app_initializer import start_forge_app
-from skyvern.forge.sdk.api.llm.exceptions import InvalidLLMResponseFormat
-from skyvern.forge.sdk.utils.pdf_parser import extract_pdf_file, scrambled_text_layer_reason
+from skyvern.forge.sdk.api.llm.exceptions import (
+    InvalidLLMResponseFormat,
+    LLMProviderErrorRetryableTask,
+    withhold_provider_text,
+)
+from skyvern.forge.sdk.utils.capped_subprocess import MEMORY_CAP_ENFORCED, CappedSubprocessError
+from skyvern.forge.sdk.utils.capped_subprocess_child import MIN_MEMORY_BUDGET_BYTES
+from skyvern.forge.sdk.utils.pdf_parser import (
+    extract_pdf_file,
+    extract_upright_pdf_words,
+    render_pdf_pages_as_images,
+    scrambled_text_layer_reason,
+    validate_pdf_file,
+)
 from skyvern.forge.sdk.workflow.context_manager import WorkflowRunContext
 from skyvern.forge.sdk.workflow.exceptions import FileParseTimeout, InvalidFileType, WorksheetNotFound
 from skyvern.forge.sdk.workflow.models.block import BlockType, FileParserBlock, PDFParserBlock
@@ -75,6 +109,7 @@ def _make_pdf_parser_block(file_url: str) -> PDFParserBlock:
 
 def _mock_workflow_run_context() -> MagicMock:
     ctx = MagicMock()
+    ctx.resolve_block_notes_section.return_value = None
     ctx.has_parameter.return_value = False
     ctx.has_value.return_value = False
     ctx.register_output_parameter_value_post_execution = AsyncMock()
@@ -222,16 +257,105 @@ class TestValidateFileType:
 
 @pytest.mark.asyncio
 class TestFileParserBlockAutoDetectExecution:
-    async def test_docx_downloaded_from_extensionless_url_is_parsed(
+    async def test_configured_service_bypasses_local_parsers(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        path = _create_docx(tmp_path / "downloaded", paragraphs=["Hello", "World"])
-        block = _make_file_parser_block("https://example.com/download?id=123", FileType.AUTO_DETECT)
+        path = tmp_path / "downloaded"
+        path.write_bytes(b"synthetic")
+        block = _make_file_parser_block("https://example.com/download", FileType.AUTO_DETECT)
+        remote_parse = AsyncMock(
+            return_value=block_module.IsolatedParserResult(
+                file_type="csv",
+                detection_source="magic",
+                kind="json",
+                metadata={},
+                content=[{"name": "alpha"}],
+            )
+        )
+        monkeypatch.setattr(settings, "FILE_PARSER_SERVICE_TARGET", "file-parser.test.svc:7820")
+        monkeypatch.setattr(block_module, "parse_file_remotely", remote_parse)
+        monkeypatch.setattr(
+            FileParserBlock, "_detect_file_type_from_url", MagicMock(side_effect=AssertionError("local detect"))
+        )
+        monkeypatch.setattr(
+            FileParserBlock, "validate_file_type", MagicMock(side_effect=AssertionError("local validate"))
+        )
 
         result = await _execute_with_downloaded_file(block, path, monkeypatch)
 
         assert result.success is True
+        assert result.output_parameter_value == [{"name": "alpha"}]
+        assert block.file_type == FileType.CSV
+
+        image_block = _make_file_parser_block("https://example.com/pages.tiff", FileType.AUTO_DETECT)
+        remote_parse.return_value = block_module.IsolatedParserResult(
+            file_type="image",
+            detection_source="magic",
+            kind="images",
+            metadata={"total_pages": 2},
+            images=[b"synthetic-page-1", b"synthetic-page-2"],
+        )
+        received_images: list[bytes | list[bytes]] = []
+
+        async def ocr_images(
+            _self: FileParserBlock,
+            image_bytes: bytes | list[bytes],
+            workflow_run_block_id: str | None = None,
+            organization_id: str | None = None,
+        ) -> str:
+            received_images.append(image_bytes)
+            return "synthetic pages"
+
+        monkeypatch.setattr(FileParserBlock, "_ocr_image_bytes", ocr_images)
+        image_result = await _execute_with_downloaded_file(image_block, path, monkeypatch)
+
+        assert image_result.success is True
+        assert image_result.output_parameter_value == {"value": "synthetic pages"}
+        assert received_images == [[b"synthetic-page-1", b"synthetic-page-2"]]
+
+    @pytest.mark.parametrize(
+        ("url_source", "numeric_url"),
+        [
+            ("parameter", False),
+            ("block_output_parameter", False),
+            ("rendered_block_output", False),
+            ("block_output_parameter", True),
+            ("rendered_block_output", True),
+        ],
+    )
+    async def test_docx_from_a_parameterized_url_is_parsed_without_logging_the_resolved_value(
+        self, url_source: str, numeric_url: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        path = _create_docx(tmp_path / "downloaded", paragraphs=["Hello", "World"])
+        file_url = "https://files.example.test/fake-path-token/download?fake_key=fake-query-value"
+        block_output = {"downloaded_files": [{"url": 42 if numeric_url else file_url}]}
+        workflow_run_context = _mock_workflow_run_context()
+        if url_source == "rendered_block_output":
+            block = _make_file_parser_block(json.dumps(block_output), FileType.AUTO_DETECT)
+        else:
+            block = _make_file_parser_block("file_url_parameter", FileType.AUTO_DETECT)
+            workflow_run_context.has_parameter.return_value = True
+            workflow_run_context.has_value.return_value = True
+            workflow_run_context.get_value.return_value = file_url if url_source == "parameter" else block_output
+
+        with structlog.testing.capture_logs() as logs:
+            result = await _execute_with_downloaded_file(block, path, monkeypatch, workflow_run_context)
+
+        if numeric_url:
+            assert isinstance(result, BlockResult)
+            extracted = next(entry for entry in logs if entry["event"].startswith("FileParserBlock Extracted"))
+            assert extracted["extracted_url"] == "[invalid URL]"
+            return
+        assert result.success is True
         assert result.output_parameter_value == {"value": "Hello\nWorld"}
+        resolution_logs = [entry for entry in logs if "file url" in entry["event"].lower()]
+        assert resolution_logs
+        assert "fake-path-token" not in repr(resolution_logs)
+        assert "fake-query-value" not in repr(resolution_logs)
+        if url_source == "parameter":
+            parameterized = next(entry for entry in resolution_logs if entry["event"].endswith("parameter value"))
+            assert parameterized["file_parameter_value_type"] == "str"
+            assert parameterized["file_parameter_value_length"] == len(file_url)
 
     async def test_legacy_doc_reports_conversion_guidance(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -272,6 +396,309 @@ class TestFileParserBlockAutoDetectExecution:
         assert result.success is False
         assert "not a valid auto-detect file" in result.failure_reason
         assert "not a valid csv file" not in result.failure_reason
+
+    @pytest.mark.parametrize("parser_path", ["block", "shared_parser", "isolated_service"])
+    @pytest.mark.parametrize(
+        ("case", "parsed_rows", "exceeded_unit"),
+        [
+            ("csv_in_budget", 3, None),
+            ("csv_over_rows", None, "rows"),
+            ("csv_over_cells", None, "cells"),
+            ("csv_duplicate_headers", None, "cells"),
+            ("csv_long_header", None, "bytes"),
+            ("csv_control_characters", None, "bytes"),
+            ("csv_duplicate_long_headers", 3, None),
+            ("csv_ragged_rows", None, "bytes"),
+            ("csv_over_bytes", None, "bytes"),
+            ("csv_blank_over_bytes", None, "bytes"),
+            ("xlsx_in_budget", 3, None),
+            ("xlsx_over_rows", None, "rows"),
+            ("xlsx_sparse_far_cell", None, "cells"),
+            ("xlsx_over_decoded_bytes", None, "bytes"),
+            ("xlsx_sparse_target_worksheet", None, "cells"),
+            ("xlsx_oversized_first_sheet", 1, None),
+            ("xlsx_huge_first_sheet", 1, None),
+            ("xlsx_repeated_shared_string", None, "bytes"),
+            ("xlsx_repeated_non_ascii_shared_string", None, "bytes"),
+            ("xlsx_many_short_cells", None, "bytes"),
+            ("xlsx_small_int_cells", 300, None),
+            ("ods_workbook", 1, None),
+            ("xls_in_budget", 2, None),
+            ("xls_sparse_far_cell", None, "cells"),
+            ("xls_sparse_other_sheet", 1, None),
+            ("xls_beyond_memory_cap", None, "memory"),
+            ("xls_repeated_shared_string", None, "bytes"),
+            ("xls_repeated_non_ascii_shared_string", None, "bytes"),
+        ],
+    )
+    async def test_parse_limits_bound_csv_and_excel_inputs(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        case: str,
+        parsed_rows: int | None,
+        exceeded_unit: str | None,
+        parser_path: str,
+    ) -> None:
+        if exceeded_unit == "memory" and parser_path == "shared_parser":
+            pytest.skip("parse_file runs in-process here; the block and the parser service run it under a memory cap")
+        path, worksheet = _write_parse_budget_case(case, tmp_path)
+        # Many short cells: small JSON, but rows the worker rebuilds that outgrow the decoded-size limit.
+        raised = case in ("xlsx_many_short_cells", "xlsx_small_int_cells")
+        max_rows, max_cells = (10_000, 100_000) if raised else (3, 12)
+        file_type = FileType.EXCEL if path.suffix == ".ods" else FileType.AUTO_DETECT
+        failure: str | None = None
+        rows: list[dict[str, Any]] = []
+        if parser_path == "block":
+            monkeypatch.setattr(settings, "FILE_PARSER_MAX_ROWS", max_rows)
+            monkeypatch.setattr(settings, "FILE_PARSER_MAX_CELLS", max_cells)
+            monkeypatch.setattr(settings, "FILE_PARSER_MAX_DECODED_BYTES", 64 * 1024)
+            monkeypatch.setattr(settings, "PDFPLUMBER_MAX_MEMORY_BYTES", 256 * 1024 * 1024)
+            block = _make_file_parser_block(f"https://example.com/{path.name}", file_type)
+            block.worksheet = worksheet
+            result = await _execute_with_downloaded_file(block, path, monkeypatch)
+            failure = None if result.success else result.failure_reason
+            rows = result.output_parameter_value if result.success else []
+        elif parser_path == "isolated_service":
+            server = grpc.aio.server(options=GRPC_OPTIONS)
+            service = FileParserService(tmp_path, table_limits=TableLimits(max_rows, max_cells, 64 * 1024))
+            file_parser_pb2_grpc.add_FileParserServicer_to_server(service, server)
+            port = server.add_insecure_port("127.0.0.1:0")
+            await server.start()
+            try:
+                remote = await parse_file_remotely(
+                    f"127.0.0.1:{port}",
+                    path,
+                    file_name=path.name,
+                    configured_file_type=file_type.value,
+                    worksheet=worksheet,
+                    force_ocr=False,
+                    output_dir=tmp_path / "remote-output",
+                    timeout_seconds=30,
+                    max_input_bytes=512 * 1024 * 1024,
+                    max_output_bytes=1024**3,
+                    max_tokens=256_000,
+                    max_pdf_ocr_pages=50,
+                    pdf_memory_bytes=512 * 1024 * 1024,
+                    pdf_result_bytes=256 * 1024 * 1024,
+                )
+                rows = remote.content if isinstance(remote.content, list) else []
+            except IsolatedFileParserError as e:
+                failure = str(e)
+            finally:
+                await server.stop(None)
+        else:
+            limits = ParserLimits(
+                max_input_bytes=512 * 1024 * 1024,
+                max_output_bytes=1024**3,
+                max_tokens=256_000,
+                max_pdf_ocr_pages=50,
+                pdf_memory_bytes=512 * 1024 * 1024,
+                pdf_result_bytes=256 * 1024 * 1024,
+                timeout_seconds=30,
+                max_page_image_bytes=3_500_000,
+                max_page_image_edge_px=7_900,
+                max_table_rows=max_rows,
+                max_table_cells=max_cells,
+                max_table_decoded_bytes=64 * 1024,
+            )
+            try:
+                parsed = parse_file(
+                    path,
+                    file_name=path.name,
+                    configured_file_type=file_type.value,
+                    worksheet=worksheet,
+                    force_ocr=False,
+                    limits=limits,
+                    scratch_dir=tmp_path,
+                )
+                rows = json.loads(parsed.parts[0].data or b"[]")
+            except ParserFailure as e:
+                failure = str(e)
+
+        if exceeded_unit == "memory":
+            assert failure is not None and "too large or complex" in failure
+        elif exceeded_unit is not None:
+            assert failure is not None and "exceeds the parse limit" in failure
+            assert exceeded_unit in failure.partition("exceeds the parse limit")[2]
+        else:
+            assert failure is None, failure
+            assert len(rows) == parsed_rows
+
+
+_ODS_ONE_ROW_CONTENT = (
+    '<?xml version="1.0" encoding="UTF-8"?>'
+    '<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" '
+    'xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" '
+    'xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" office:version="1.2">'
+    '<office:body><office:spreadsheet><table:table table:name="Sheet1">'
+    '<table:table-row><table:table-cell office:value-type="string"><text:p>name</text:p></table:table-cell>'
+    "</table:table-row>"
+    '<table:table-row><table:table-cell office:value-type="string"><text:p>a</text:p></table:table-cell>'
+    "</table:table-row>"
+    "</table:table></office:spreadsheet></office:body></office:document-content>"
+)
+_ODS_MANIFEST = (
+    '<?xml version="1.0" encoding="UTF-8"?>'
+    '<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" manifest:version="1.2">'
+    '<manifest:file-entry manifest:full-path="/" manifest:media-type="application/vnd.oasis.opendocument.spreadsheet"/>'
+    '<manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/>'
+    "</manifest:manifest>"
+)
+
+
+def _build_xls(*sheets: list[tuple[int, int, float | str]]) -> bytes:
+    """A BIFF8 workbook, one sheet of NUMBER cells per argument, inside a minimal OLE container with a 4096-byte stream."""
+
+    def record(kind: int, data: bytes = b"") -> bytes:
+        return struct.pack("<HH", kind, len(data)) + data
+
+    def bof(substream: int) -> bytes:
+        return record(0x0809, struct.pack("<HHHHII", 0x0600, substream, 0x0DBB, 0x07CC, 0, 0x06))
+
+    def workbook_globals(sheet_offsets: list[int]) -> bytes:
+        bound_sheets = b"".join(
+            record(0x0085, struct.pack("<IBBBB", offset, 0, 0, 6, 0) + f"Sheet{index}".encode())
+            for index, offset in enumerate(sheet_offsets, 1)
+        )
+        return bof(0x0005) + shared_strings + bound_sheets + record(0x000A)
+
+    strings = sorted({v for cells in sheets for _, _, v in cells if isinstance(v, str)})
+    shared_strings = b""
+    if strings:
+        entries = b"".join(struct.pack("<HB", len(text), 0) + text.encode("latin-1") for text in strings)
+        references = sum(isinstance(v, str) for cells in sheets for _, _, v in cells)
+        shared_strings = record(0x00FC, struct.pack("<II", references, len(strings)) + entries)
+
+    def cell(r: int, c: int, v: float | str) -> bytes:
+        if isinstance(v, str):
+            return record(0x00FD, struct.pack("<HHHI", r, c, 0, strings.index(v)))
+        return record(0x0203, struct.pack("<HHHd", r, c, 0, v))
+
+    bodies = [bof(0x0010) + b"".join(cell(r, c, v) for r, c, v in cells) + record(0x000A) for cells in sheets]
+    offsets = [len(workbook_globals([0] * len(sheets)))]
+    for body in bodies[:-1]:
+        offsets.append(offsets[-1] + len(body))
+    stream = (workbook_globals(offsets) + b"".join(bodies)).ljust(4096, b"\0")
+    stream = stream.ljust(-(-len(stream) // 512) * 512, b"\0")
+    stream_sectors = len(stream) // 512
+    free, end_of_chain = 0xFFFFFFFF, 0xFFFFFFFE
+    header = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\0" * 16
+    header += struct.pack("<HHHHH6sIIIIIII", 0x3E, 3, 0xFFFE, 9, 6, b"\0" * 6, 0, 1, 1, 0, 4096, end_of_chain, 0)
+    header += struct.pack("<II", end_of_chain, 0) + struct.pack("<I108I", 0, *([free] * 108))
+    chain = [*range(3, 2 + stream_sectors), end_of_chain]
+    fat = struct.pack("<128I", 0xFFFFFFFD, end_of_chain, *chain, *([free] * (126 - stream_sectors)))
+
+    def directory_entry(name: str, kind: int, child: int, start: int, size: int) -> bytes:
+        raw = name.encode("utf-16-le") + b"\0\0"
+        fields = struct.pack(
+            "<HBBIII16sIQQIII", len(raw), kind, 1, free, free, child, b"\0" * 16, 0, 0, 0, start, size, 0
+        )
+        return raw.ljust(64, b"\0") + fields
+
+    directory = directory_entry("Root Entry", 5, 1, end_of_chain, 0) + directory_entry(
+        "Workbook", 2, free, 2, len(stream)
+    )
+    return header + fat + directory.ljust(512, b"\0") + stream
+
+
+def _write_parse_budget_case(case: str, directory: Path) -> tuple[Path, str | None]:
+    if case.startswith("csv_"):
+        path = directory / f"{case}.csv"
+        if case == "csv_in_budget":
+            path.write_text("name,city\n" + "".join(f"n{i},c{i}\n" for i in range(3)))
+        elif case == "csv_over_rows":
+            path.write_text("name,city\n" + "".join(f"n{i},c{i}\n" for i in range(4)))
+        elif case == "csv_blank_over_bytes":
+            path.write_text(" " * 70_000)
+        elif case == "csv_ragged_rows":
+            # Extra fields land under a None key, which the JSON output writes as an added "null" key; this file's
+            # output is just over the 64 KiB limit only once that key and the array separators are counted.
+            path.write_text("h\n" + ("a," + "x" * 21_830 + "\n") * 3)
+        elif case == "csv_duplicate_long_headers":
+            path.write_text(",".join(["h" * 6000] * 4) + "\n" + "1,2,3,4\n" * 3)
+        elif case == "csv_control_characters":
+            # U+0001 is one byte in UTF-8 but six ("\\u0001") in the JSON the parser returns.
+            path.write_text("notes\n" + ("\x01" * 4000 + "\n") * 3)
+        elif case == "csv_long_header":
+            path.write_text("h" * 30_000 + "\n" + "x\n" * 3)
+        elif case == "csv_duplicate_headers":
+            path.write_text(",".join(["h"] * 7) + "\n" + ("1,2,3,4,5,6,7\n" * 2))
+        elif case == "csv_over_cells":
+            path.write_text(",".join(f"h{i}" for i in range(7)) + "\n" + ("1,2,3,4,5,6,7\n" * 2))
+        else:
+            path.write_text("name,notes\nn0," + "x" * 70_000 + "\n")
+        return path, None
+
+    if case.startswith("xls_"):
+        path = directory / f"{case}.xls"
+        far_cells = [(1, 0, 2.0), (1, 19, 3.0)]
+        small_cells = [(0, 1, 1.0), (1, 0, 2.0), (1, 1, 3.0), (2, 0, 4.0), (2, 1, 5.0)]
+        if case == "xls_beyond_memory_cap":
+            path.write_bytes(_build_xls([(0, 0, 1.0), (65535, 255, 2.0)]))
+        elif case in ("xls_repeated_shared_string", "xls_repeated_non_ascii_shared_string"):
+            long_text = "x" * 8000 if case == "xls_repeated_shared_string" else "\u00e9" * 5000
+            header = [(0, c, float(c)) for c in range(3)]
+            path.write_bytes(_build_xls(header + [(r, c, long_text) for r in range(1, 4) for c in range(3)]))
+        elif case == "xls_sparse_other_sheet":
+            path.write_bytes(_build_xls([(0, 0, 1.0), (1, 0, 2.0)], [(0, 0, 1.0)] + far_cells))
+        else:
+            path.write_bytes(_build_xls([(0, 0, 1.0)] + (small_cells if case == "xls_in_budget" else far_cells)))
+        return path, None
+
+    if case == "ods_workbook":
+        path = directory / f"{case}.ods"
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("mimetype", "application/vnd.oasis.opendocument.spreadsheet")
+            archive.writestr("content.xml", _ODS_ONE_ROW_CONTENT)
+            archive.writestr("META-INF/manifest.xml", _ODS_MANIFEST)
+        return path, None
+
+    path = directory / f"{case}.xlsx"
+    if case == "xlsx_in_budget":
+        pd.DataFrame({"name": ["a", "b", "c"], "city": ["d", "e", "f"]}).to_excel(path, index=False)
+    elif case == "xlsx_over_rows":
+        pd.DataFrame({"name": ["a", "b", "c", "d"], "city": ["e", "f", "g", "h"]}).to_excel(path, index=False)
+    elif case == "xlsx_small_int_cells":
+        pd.DataFrame({"a": [1] * 300, "b": [2] * 300, "c": [3] * 300}).to_excel(path, index=False)
+    elif case == "xlsx_many_short_cells":
+        pd.DataFrame({"a": [1] * 400, "b": [2] * 400, "c": [3] * 400}).to_excel(path, index=False)
+    elif case == "xlsx_repeated_shared_string":
+        pd.DataFrame({"notes": ["x" * 20_000] * 3, "copy": ["x" * 20_000] * 3}).to_excel(path, index=False)
+    elif case == "xlsx_repeated_non_ascii_shared_string":
+        cjk = "\u6f22" * 5000
+        pd.DataFrame({"notes": [cjk] * 3, "copy": [cjk] * 3}).to_excel(path, index=False)
+    elif case == "xlsx_over_decoded_bytes":
+        pd.DataFrame({"notes": ["x" * 30_000, "y" * 30_000, "z" * 30_000]}).to_excel(path, index=False)
+    else:
+        workbook = openpyxl.Workbook()
+        sheet = workbook.active
+        if case == "xlsx_huge_first_sheet":
+            sheet["A1"] = "name"
+            sheet.cell(row=200_000, column=200, value="far")
+            data_sheet = workbook.create_sheet("Data")
+            data_sheet["A1"] = "name"
+            data_sheet["A2"] = "a"
+            workbook.save(path)
+            return path, "Data"
+        if case == "xlsx_oversized_first_sheet":
+            sheet["A1"] = "name"
+            sheet.cell(row=2, column=20, value="far")
+            data_sheet = workbook.create_sheet("Data")
+            data_sheet["A1"] = "name"
+            data_sheet["A2"] = "a"
+            workbook.save(path)
+            return path, "Data"
+        if case == "xlsx_sparse_target_worksheet":
+            sheet.title = "Summary"
+            sheet["A1"] = "name"
+            sheet["A2"] = "a"
+            sheet = workbook.create_sheet("Data")
+        sheet["A1"] = "name"
+        sheet.cell(row=2, column=20, value="far")
+        workbook.save(path)
+        return path, "Data" if case == "xlsx_sparse_target_worksheet" else None
+    return path, None
 
 
 @pytest.mark.asyncio
@@ -468,9 +895,6 @@ class TestExtractFileUrlFromBlockOutput:
 
     def test_list_returns_none(self) -> None:
         assert self._extract([{"url": "https://example.com/file.pdf"}]) is None
-
-    def test_integer_returns_none(self) -> None:
-        assert self._extract(42) is None
 
 
 @pytest.mark.asyncio
@@ -727,6 +1151,7 @@ class TestPDFParserSchemaValidation:
     @staticmethod
     def _patch_execute_dependencies(mp: pytest.MonkeyPatch, block: PDFParserBlock, handler: AsyncMock) -> AsyncMock:
         workflow_run_context = MagicMock()
+        workflow_run_context.resolve_block_notes_section.return_value = None
         workflow_run_context.has_parameter.return_value = False
         record_output_parameter_value = AsyncMock()
 
@@ -909,19 +1334,84 @@ class TestOcrPdfPages:
         assert "text for good-1" in result and "text for good-3" in result
         assert "--- Page 2 ---" not in result
 
-    async def test_all_pages_failed_raises(self) -> None:
-        """A total OCR outage (every page errors) propagates instead of returning empty text."""
+    async def test_all_pages_failed_raises_without_the_provider_text(self) -> None:
+        """A total OCR outage fails the pass instead of returning empty text, and names only the error type."""
         block = _make_file_parser_block("https://example.com/scan.pdf", FileType.PDF)
 
         async def fake_handler(**kwargs: Any) -> dict[str, str]:
-            raise RuntimeError("vision model outage")
+            raise ValueError("vision model outage quoting the page")
 
         with pytest.MonkeyPatch.context() as mp:
             handler = AsyncMock(side_effect=fake_handler)
             self._patch_handler(mp, handler)
 
-            with pytest.raises(RuntimeError, match="vision model outage"):
+            with pytest.raises(RuntimeError, match=r"any of the PDF's 3 pages \(ValueError\)") as raised:
                 await block._ocr_pdf_pages([b"p1", b"p2", b"p3"])
+
+        assert "quoting the page" not in str(raised.value)
+        assert raised.value.__cause__ is None and raised.value.__suppress_context__
+
+    @pytest.mark.parametrize("failed_page", [None, b"p2"], ids=["all_cancelled", "cancelled_and_failed"])
+    async def test_a_cancelled_page_in_a_total_outage_propagates_cancellation(self, failed_page: bytes | None) -> None:
+        """A cancelled pass must stay a cancellation so the block is not recorded as failed."""
+        block = _make_file_parser_block("https://example.com/scan.pdf", FileType.PDF)
+
+        async def fake_handler(**kwargs: Any) -> dict[str, str]:
+            (image,) = kwargs["screenshots"]
+            if image == failed_page:
+                raise RuntimeError("vision model outage")
+            raise asyncio.CancelledError()
+
+        with pytest.MonkeyPatch.context() as mp:
+            handler = AsyncMock(side_effect=fake_handler)
+            self._patch_handler(mp, handler)
+
+            with pytest.raises(asyncio.CancelledError):
+                await block._ocr_pdf_pages([b"p1", b"p2"])
+
+    @pytest.mark.parametrize("outage", ["rate_limited", "rate_limited_withheld", "failed_validation"])
+    async def test_a_total_outage_reason_classifies_as_the_provider_text_did(self, outage: str) -> None:
+        """Failure attribution reads the reason text, so dropping the provider's words must not change its category."""
+        block = _make_file_parser_block("https://example.com/scan.pdf", FileType.PDF)
+        provider_text = "Rate limit reached for the request quoting the page"
+
+        class RateLimitError(Exception):
+            pass
+
+        cause = RateLimitError(provider_text)
+        provider_error = LLMProviderErrorRetryableTask("synthetic-llm", cause=cause)
+
+        previous_reason = str(provider_error)
+        if outage == "rate_limited_withheld":
+            # What the LLM handler raises for a document prompt.
+            provider_error.__cause__ = cause
+            withhold_provider_text(provider_error)
+
+        async def fake_handler(**kwargs: Any) -> Any:
+            if outage == "failed_validation":
+                return {"extracted_text": None}
+            if outage == "rate_limited_withheld":
+                raise provider_error
+            raise provider_error from cause
+
+        with pytest.MonkeyPatch.context() as mp:
+            handler = AsyncMock(side_effect=fake_handler)
+            self._patch_handler(mp, handler)
+            with pytest.raises(RuntimeError) as raised:
+                await block._ocr_pdf_pages([b"p1", b"p2"])
+
+        if outage != "failed_validation":
+            expected_category: str | None = "LLM_ERROR"
+        else:
+            previous_reason = "OCR response must include extracted_text as a string; got null."
+            expected_category = None
+        reason = str(raised.value)
+        assert "quoting the page" not in reason
+        categories = classify_from_failure_reason(reason)
+        assert categories == classify_from_failure_reason(previous_reason)
+        assert (categories[0]["category"] if categories else None) == expected_category
+        if outage == "failed_validation":
+            assert previous_reason in reason
 
     @pytest.mark.parametrize(
         ("call_timeout", "pass_timeout", "expected_reason"),
@@ -1071,32 +1561,127 @@ _ITEMISED_INVOICE_LINES = _INVOICE_LINES + tuple(
 )
 
 
-def _build_pdf(lines: tuple[str, ...], remap: dict[int, int] | None = None) -> bytes:
-    """Build a one-page PDF, optionally giving its font a ToUnicode map that lies.
+def _lzw_literals(data: bytes) -> bytes:
+    """LZW-encode ``data`` as bare 9-bit literals, clearing the table often enough that the code width never grows."""
+    codes = [code for index, byte in enumerate(data) for code in ((256, byte) if index % 100 == 0 else (byte,))]
+    bits = "".join(f"{code:09b}" for code in (*codes, 257))
+    bits += "0" * (-len(bits) % 8)
+    return int(bits, 2).to_bytes(len(bits) // 8, "big")
 
-    The page always draws ordinary ASCII character codes, so with ``remap`` set only the
-    ToUnicode map is wrong — which is what makes a subset font's text layer extract as
-    plausible-looking garbage instead of failing outright.
+
+def _run_length_literals(data: bytes) -> bytes:
+    """Run-length-encode ``data`` as literal runs only."""
+    runs = (data[start : start + 128] for start in range(0, len(data), 128))
+    return b"".join(bytes([len(run) - 1]) + run for run in runs) + b"\x80"
+
+
+def _build_pdf(
+    lines: tuple[str, ...],
+    remap: dict[int, int] | None = None,
+    font_entries: bytes = b"",
+    flate_content: bool = False,
+    lzw_content: bool = False,
+    run_length_content: bool = False,
+    gzip_content: bool = False,
+    jbig2_content: bool = False,
+    png_predictor: tuple[int, int] | None = None,
+    flate_xref_stream: bool = False,
+    content_copies: int = 1,
+    cid_widths: bytes | None = None,
+    cid_to_unicode_range: str | None = None,
+    cid_to_unicode_char: str | None = None,
+    content_length: int | None = None,
+    page_tree_depth: int = 1,
+) -> bytes:
+    """Build a one-page PDF that always draws plain ASCII codes, so ``remap`` alone makes the ToUnicode map lie.
+
+    The other options each shape one structure a limit test needs: Flate, LZW, run-length, gzip-wrapped Flate or JBIG2
+    content (at most one; gzip reaches pypdf's recovery loop, JBIG2 stays undecoded), a PNG predictor as
+    (Colors, Columns) on Flate content, a Flate xref stream, repeated /Contents, a CID font with its /W array and
+    ToUnicode bfrange or bfchar, a replaced content /Length, and the page nested page_tree_depth levels deep. Options
+    that would silently override or ignore each other raise ValueError.
     """
-    content = ("BT /F1 12 Tf 72 720 Td 16 TL\n" + "".join(f"({line}) Tj T*\n" for line in lines) + "ET").encode()
-    font = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica"
+    if sum([flate_content, lzw_content, run_length_content, gzip_content, jbig2_content]) > 1:
+        raise ValueError("the content encodings are mutually exclusive")
+    if png_predictor is not None and not flate_content:
+        raise ValueError("png_predictor needs flate_content")
+    if cid_widths is not None and (remap or font_entries):
+        raise ValueError("remap and font_entries are ignored by a CID font, which defines its own ToUnicode")
+    if cid_widths is None and (cid_to_unicode_range is not None or cid_to_unicode_char is not None):
+        raise ValueError("cid_to_unicode_range and cid_to_unicode_char need cid_widths")
+    if cid_widths is None:
+        shown = "".join(f"({line}) Tj T*\n" for line in lines)
+    else:
+        shown = "".join("<" + "".join(f"{ord(char):04X}" for char in line) + "> Tj T*\n" for line in lines)
+    content = ("BT /F1 12 Tf 72 720 Td 16 TL\n" + shown + "ET").encode()
+    content_filter = b""
+    if flate_content:
+        if png_predictor is not None:
+            colors, columns = png_predictor
+            row_length = colors * columns
+            content += b" " * (-len(content) % row_length)
+            content = b"".join(
+                b"\x00" + content[start : start + row_length] for start in range(0, len(content), row_length)
+            )
+            content_filter = b" /DecodeParms << /Predictor 12 /Colors %d /Columns %d >>" % (colors, columns)
+        content = zlib.compress(content)
+        content_filter += b" /Filter /FlateDecode"
+    elif gzip_content:
+        content = gzip.compress(content)
+        content_filter = b" /Filter /FlateDecode"
+    elif lzw_content:
+        content = _lzw_literals(content)
+        content_filter = b" /Filter /LZWDecode"
+    elif run_length_content:
+        content = _run_length_literals(content)
+        content_filter = b" /Filter /RunLengthDecode"
+    elif jbig2_content:
+        content_filter = b" /Filter /JBIG2Decode"
+    to_unicode: str | None = None
+    if remap:
+        entries = "\n".join(f"<{code:02X}> <{unicode_point:04X}>" for code, unicode_point in sorted(remap.items()))
+        to_unicode = (
+            f"1 begincodespacerange\n<00> <FF>\nendcodespacerange\n{len(remap)} beginbfchar\n{entries}\nendbfchar\n"
+        )
+    if cid_widths is None:
+        font = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica" + font_entries
+    else:
+        to_unicode = (
+            "1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n"
+            f"1 beginbfrange\n{cid_to_unicode_range or '<0000> <00FF> <0000>'}\nendbfrange\n"
+        )
+        if cid_to_unicode_char:
+            to_unicode += f"1 beginbfchar\n{cid_to_unicode_char}\nendbfchar\n"
+        font = (
+            b"<< /Type /Font /Subtype /Type0 /BaseFont /Helvetica /Encoding /Identity-H /DescendantFonts "
+            b"[<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Helvetica "
+            b"/CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /W %s >>]" % cid_widths
+        )
+    contents = b"5 0 R" if content_copies == 1 else b"[%s]" % b" ".join([b"5 0 R"] * content_copies)
     objects = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
         b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
-        b"/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
-        font + (b" /ToUnicode 6 0 R >>" if remap else b" >>"),
-        b"<< /Length %d >>\nstream\n" % len(content) + content + b"\nendstream",
+        b"/Resources << /Font << /F1 4 0 R >> >> /Contents %s >>" % contents,
+        font + (b" /ToUnicode 6 0 R >>" if to_unicode else b" >>"),
+        b"<< /Length %d%s >>\nstream\n" % (len(content) if content_length is None else content_length, content_filter)
+        + content
+        + b"\nendstream",
     ]
-    if remap:
-        entries = "\n".join(f"<{code:02X}> <{unicode_point:04X}>" for code, unicode_point in sorted(remap.items()))
+    if to_unicode:
         cmap = (
             "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CMapName /Broken def\n"
-            "/CMapType 2 def\n1 begincodespacerange\n<00> <FF>\nendcodespacerange\n"
-            f"{len(remap)} beginbfchar\n{entries}\nendbfchar\nendcmap\n"
+            f"/CMapType 2 def\n{to_unicode}endcmap\n"
             "CMapName currentdict /CMap defineresource pop\nend\nend"
         ).encode()
         objects.append(b"<< /Length %d >>\nstream\n" % len(cmap) + cmap + b"\nendstream")
+    if page_tree_depth > 1:
+        chain = [2, *range(len(objects) + 1, len(objects) + page_tree_depth)]
+        objects[1] = b"<< /Type /Pages /Kids [%d 0 R] /Count 1 >>" % chain[1]
+        objects[2] = objects[2].replace(b"/Parent 2 0 R", b"/Parent %d 0 R" % chain[-1])
+        for level in range(1, page_tree_depth):
+            kid = chain[level + 1] if level + 1 < page_tree_depth else 3
+            objects.append(b"<< /Type /Pages /Parent %d 0 R /Kids [%d 0 R] /Count 1 >>" % (chain[level - 1], kid))
 
     out = bytearray(b"%PDF-1.4\n")
     offsets = []
@@ -1104,9 +1689,21 @@ def _build_pdf(lines: tuple[str, ...], remap: dict[int, int] | None = None) -> b
         offsets.append(len(out))
         out += b"%d 0 obj\n" % number + payload + b"\nendobj\n"
     xref_at = len(out)
-    out += b"xref\n0 %d\n" % (len(objects) + 1) + b"0000000000 65535 f \n"
-    out += b"".join(b"%010d 00000 n \n" % offset for offset in offsets)
-    out += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objects) + 1, xref_at)
+    if flate_xref_stream:
+        rows = struct.pack(">BIH", 0, 0, 65535)
+        rows += b"".join(struct.pack(">BIH", 1, offset, 0) for offset in (*offsets, xref_at))
+        xref_data = zlib.compress(rows)
+        out += b"%d 0 obj\n<< /Type /XRef /Size %d /W [1 4 2] /Root 1 0 R /Filter /FlateDecode /Length %d >>\n" % (
+            len(objects) + 1,
+            len(objects) + 2,
+            len(xref_data),
+        )
+        out += b"stream\n" + xref_data + b"\nendstream\nendobj\n"
+    else:
+        out += b"xref\n0 %d\n" % (len(objects) + 1) + b"0000000000 65535 f \n"
+        out += b"".join(b"%010d 00000 n \n" % offset for offset in offsets)
+        out += b"trailer\n<< /Size %d /Root 1 0 R >>\n" % (len(objects) + 1)
+    out += b"startxref\n%d\n%%%%EOF\n" % xref_at
     return bytes(out)
 
 
@@ -1248,6 +1845,182 @@ class TestScrambledTextLayerDetection:
         assert scrambled_text_layer_reason(scrambled) is not None
 
 
+@contextmanager
+def _fails_at_a_pypdf_limit() -> Iterator[None]:
+    """Expect the no-fallback error, raised from the pypdf error; a failed pdfplumber fallback raises with no cause."""
+    with pytest.raises(PDFParsingError) as excinfo:
+        yield
+    assert excinfo.value.__cause__ is not None
+
+
+class TestPypdfLimitFallback:
+    """Only pypdf's structural limits may fall back to pdfplumber, whose pdfminer has no decompressed-size limit."""
+
+    def test_decompression_limit_fails_without_falling_back(self, tmp_path: Path) -> None:
+        pdf_path = tmp_path / "invoice.pdf"
+        pdf_path.write_bytes(_build_pdf(_INVOICE_LINES, flate_content=True))
+
+        with apply_configuration(zlib_maximum_output_length=64), _fails_at_a_pypdf_limit():
+            extract_pdf_file(str(pdf_path))
+
+    def test_lzw_limit_fails_without_falling_back(self, tmp_path: Path) -> None:
+        pdf_path = tmp_path / "invoice.pdf"
+        pdf_path.write_bytes(_build_pdf(_INVOICE_LINES, lzw_content=True))
+        assert "17 Aug 26" in PdfReader(str(pdf_path)).pages[0].extract_text()
+
+        with apply_configuration(lzw_maximum_output_length=64), _fails_at_a_pypdf_limit():
+            extract_pdf_file(str(pdf_path))
+
+    def test_validation_fails_without_falling_back_when_the_xref_stream_hits_the_limit(self, tmp_path: Path) -> None:
+        pdf_path = tmp_path / "invoice.pdf"
+        pdf_path.write_bytes(_build_pdf(_INVOICE_LINES, flate_xref_stream=True))
+
+        with apply_configuration(zlib_maximum_output_length=16), _fails_at_a_pypdf_limit():
+            validate_pdf_file(str(pdf_path))
+
+    def test_content_array_over_the_cap_fails_without_falling_back(self, tmp_path: Path) -> None:
+        pdf_path = tmp_path / "invoice.pdf"
+        pdf_path.write_bytes(_build_pdf(_INVOICE_LINES, content_copies=2))
+
+        # Each copy is under the cap; only the array's total is over it.
+        with apply_configuration(array_based_stream_maximum_output_length=400), _fails_at_a_pypdf_limit():
+            extract_pdf_file(str(pdf_path))
+
+    @pytest.mark.parametrize(
+        "pdf_options",
+        [
+            pytest.param({"cid_widths": b"[0 65536 500]"}, id="cid_width_range"),
+            pytest.param(
+                {"cid_widths": b"[0 [500]]", "cid_to_unicode_range": "<000000> <0186A0> <000000>"},
+                id="to_unicode_range",
+            ),
+        ],
+    )
+    def test_range_pdfminer_would_expand_fails_without_falling_back(
+        self, tmp_path: Path, pdf_options: dict[str, Any]
+    ) -> None:
+        pdf_path = tmp_path / "invoice.pdf"
+        pdf_path.write_bytes(_build_pdf(_INVOICE_LINES, **pdf_options))
+
+        with _fails_at_a_pypdf_limit():
+            extract_pdf_file(str(pdf_path))
+
+    @pytest.mark.parametrize(
+        ("pdf_options", "limits"),
+        [
+            pytest.param({}, {"maximum_declared_stream_length": 100}, id="declared_stream_length"),
+            pytest.param(
+                {"content_length": -1}, {"maximum_declared_stream_length": 100}, id="stream_read_to_endstream"
+            ),
+            pytest.param(
+                {"content_length": 5}, {"maximum_declared_stream_length": 100}, id="stream_length_understated"
+            ),
+            pytest.param({}, {"page_tree_maximum_entries": 0}, id="page_tree_entries"),
+            pytest.param({}, {"array_maximum_element_count": 0}, id="array_elements"),
+            pytest.param({}, {"dictionary_maximum_element_count": 0}, id="dictionary_entries"),
+            pytest.param({}, {"stream_parsing_work_maximum_count": 0}, id="content_stream_tokens"),
+            pytest.param({"cid_widths": b"[0 65535 500 65536 131071 500]"}, {}, id="cid_width_entries"),
+            pytest.param({"gzip_content": True}, {"zlib_maximum_output_length": 64}, id="flate_recovery_output"),
+            pytest.param(
+                {"run_length_content": True}, {"run_length_maximum_output_length": 64}, id="run_length_output"
+            ),
+            # pdfminer sizes a buffer by Columns without any limit.
+            pytest.param(
+                {"flate_content": True, "png_predictor": (1, 17)}, {"flate_maximum_columns": 16}, id="predictor_columns"
+            ),
+            pytest.param(
+                {"flate_content": True, "png_predictor": (17, 1)},
+                {"flate_maximum_row_length": 16},
+                id="predictor_colors_over_row_limit",
+            ),
+            pytest.param(
+                {
+                    "cid_widths": b"[0 [500]]",
+                    "cid_to_unicode_range": "<000000000000000041> <000000000000000042> <0041>",
+                },
+                {},
+                id="to_unicode_code_length",
+            ),
+            # The parent stops at the depth limit, so the size cap is hit by the pypdf retry in the capped child.
+            pytest.param(
+                {
+                    "page_tree_depth": 150,
+                    "cid_widths": b"[0 [500]]",
+                    "cid_to_unicode_range": "<000000000000000041> <000000000000000042> <0041>",
+                },
+                {},
+                id="to_unicode_code_length_in_deep_page_tree",
+            ),
+        ],
+    )
+    def test_other_size_cap_pdfminer_lacks_fails_without_falling_back(
+        self, tmp_path: Path, pdf_options: dict[str, Any], limits: dict[str, Any]
+    ) -> None:
+        pdf_path = tmp_path / "invoice.pdf"
+        pdf_path.write_bytes(_build_pdf(_INVOICE_LINES, **pdf_options))
+
+        with apply_configuration(**limits), _fails_at_a_pypdf_limit():
+            extract_pdf_file(str(pdf_path))
+
+    @pytest.mark.parametrize(
+        ("pdf_options", "limits"),
+        [
+            pytest.param(
+                {"font_entries": b" /FirstChar 0 /LastChar 299 /Widths [%s]" % b" ".join([b"500"] * 300)},
+                {},
+                id="simple_font_with_300_widths",
+            ),
+            pytest.param({"cid_widths": b"[40 30 500]"}, {}, id="inverted_cid_width_range"),
+            pytest.param({"font_entries": b" /Extra " + b"0" * 100}, {}, id="oversized_number_token"),
+            pytest.param(
+                {"cid_widths": b"[0 [500]]", "cid_to_unicode_char": "<000000000000000041> <0041>"},
+                {},
+                id="oversized_bfchar_code",
+            ),
+            pytest.param(
+                {"cid_widths": b"[0 [500]]", "cid_to_unicode_char": "<0100> <" + "0041" * 300 + ">"},
+                {},
+                id="oversized_bfchar_string",
+            ),
+            # Past pdfminer's recursion limit, so only the pypdf retry in the capped child reads it.
+            pytest.param({"page_tree_depth": 1200}, {}, id="page_tree_depth"),
+            pytest.param({"flate_content": True, "png_predictor": (17, 1)}, {}, id="predictor_colors"),
+            pytest.param(
+                {"flate_content": True, "png_predictor": (1, 17)},
+                {"flate_maximum_row_length": 16},
+                id="predictor_row_length",
+            ),
+        ],
+    )
+    def test_structural_limit_still_falls_back_to_pdfplumber(
+        self, tmp_path: Path, pdf_options: dict[str, Any], limits: dict[str, Any]
+    ) -> None:
+        pdf_path = tmp_path / "invoice.pdf"
+        pdf_path.write_bytes(_build_pdf(_INVOICE_LINES, **pdf_options))
+
+        with apply_configuration(**limits):
+            # pypdf re-raises a limit hit while reading a dictionary value as PdfReadError.
+            with pytest.raises((LimitReachedError, PdfReadError)):
+                PdfReader(str(pdf_path)).pages[0].extract_text()
+
+            assert "17 Aug 26" in extract_pdf_file(str(pdf_path))
+            assert validate_pdf_file(str(pdf_path))
+
+    def test_jbig2_buffer_limit_still_falls_back_to_pdfplumber(self, tmp_path: Path) -> None:
+        # pdfminer passes a JBIG2 stream through undecoded, so only pypdf's jbig2dec call can hit the limit.
+        jbig2dec = tmp_path / "jbig2dec"
+        jbig2dec.write_text("#!/bin/sh\necho 'FATAL ERROR failed to allocate image data buffer' >&2\nexit 1\n")
+        jbig2dec.chmod(0o755)
+        pdf_path = tmp_path / "invoice.pdf"
+        pdf_path.write_bytes(_build_pdf(_INVOICE_LINES, jbig2_content=True))
+
+        with apply_configuration(jbig2dec_binary=str(jbig2dec)):
+            with pytest.raises((LimitReachedError, PdfReadError)):
+                PdfReader(str(pdf_path)).pages[0].extract_text()
+
+            assert "17 Aug 26" in extract_pdf_file(str(pdf_path))
+
+
 class TestForceOcrOnTheCachedScriptPath:
     """A cached run must honor force OCR, or the fix only holds while the block runs via the agent."""
 
@@ -1286,7 +2059,7 @@ class TestForceOcrOnTheCachedScriptPath:
         assert "force_ocr" not in without_force_ocr
 
 
-BLOCKING_PARSE_SECONDS = 0.3
+BLOCKING_PARSE_SECONDS = 0.1
 TICK_INTERVAL_SECONDS = 0.01
 
 
@@ -1407,8 +2180,8 @@ class TestParsingDoesNotBlockEventLoop:
 
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr(
-                "skyvern.forge.sdk.workflow.models.block.pd.read_excel",
-                _blocking(pd.DataFrame([{"name": "Alice"}])),
+                "skyvern.forge.sdk.workflow.models.block.run_in_capped_subprocess",
+                _blocking({"data": b'[{"name": "Alice"}]'}),
             )
             rows, ticks = await _count_event_loop_ticks_during(block._parse_excel_file("/tmp/large.xlsx"))
 
@@ -1496,6 +2269,245 @@ class TestParsingDoesNotBlockEventLoop:
             )
 
         assert ticks > 0
+
+
+def _build_inflating_pdf(inflated_mib: int) -> bytes:
+    """One text page, no xref table, and an object stream inflating to inflated_mib MiB of zeros.
+    Past pypdf's 75 MB decompression limit pypdf cannot find the catalog, so the pdfplumber fallback gets the file."""
+    compressor = zlib.compressobj(9)
+    zeros = b"\x00" * (16 << 20)
+    stream = compressor.compress(b"10 0 ") + b"".join(compressor.compress(zeros) for _ in range(inflated_mib // 16))
+    stream += compressor.flush()
+    content = b"BT /F1 12 Tf 72 720 Td (Invoice Total 1234.56 GBP) Tj ET"
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> "
+        b"/Contents 5 0 R >>",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        b"<< /Length %d >>\nstream\n" % len(content) + content + b"\nendstream",
+        b"<< /Type /ObjStm /N 1 /First 5 /Filter /FlateDecode /Length %d >>\nstream\n" % len(stream)
+        + stream
+        + b"\nendstream",
+    ]
+    out = bytearray(b"%PDF-1.7\n")
+    for number, payload in enumerate(objects, start=1):
+        out += b"%d 0 obj\n" % number + payload + b"\nendobj\n"
+    out += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objects) + 1, len(out))
+    return bytes(out)
+
+
+def _build_letter_pdf(pages: int, lines: tuple[str, ...] = _INVOICE_LINES) -> bytes:
+    """A Letter-size PDF with the same few lines of text on each page."""
+    content = ("BT /F1 12 Tf 72 720 Td 16 TL\n" + "".join(f"({line}) Tj T*\n" for line in lines) + "ET").encode()
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [%s] /Count %d >>" % (b" ".join(b"%d 0 R" % (5 + i) for i in range(pages)), pages),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        b"<< /Length %d >>\nstream\n" % len(content) + content + b"\nendstream",
+    ]
+    objects += [
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+        b"/Resources << /Font << /F1 3 0 R >> >> /Contents 4 0 R >>"
+    ] * pages
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for number, payload in enumerate(objects, start=1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n" % number + payload + b"\nendobj\n"
+    xref_at = len(out)
+    out += b"xref\n0 %d\n" % (len(objects) + 1) + b"0000000000 65535 f \n"
+    out += b"".join(b"%010d 00000 n \n" % offset for offset in offsets)
+    out += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objects) + 1, xref_at)
+    return bytes(out)
+
+
+class _RejectingPdfReader:
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        raise ValueError("pypdf rejected the file")
+
+
+@pytest.fixture(scope="module")
+def inflating_pdf(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    path = tmp_path_factory.mktemp("inflating") / "inflating.pdf"
+    path.write_bytes(_build_inflating_pdf(128))
+    return path
+
+
+class TestPdfplumberFallbackIsContained:
+    """pdfplumber's parser has no decoded-size limit, so a hostile PDF must fail alone, not OOM-kill the pod."""
+
+    def test_fallback_that_outlives_the_parse_budget_fails_the_pdf(
+        self, inflating_pdf: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(pdf_parser_module, "FILE_PARSE_STEP_TIMEOUT_SECONDS", 1)
+
+        with pytest.raises(PDFParsingError, match="did not finish within 1 second"):
+            extract_pdf_file(str(inflating_pdf))
+
+    @pytest.mark.skipif(
+        not MEMORY_CAP_ENFORCED, reason="only Linux enforces RLIMIT_AS; elsewhere the child is uncapped"
+    )
+    def test_fallback_that_outgrows_its_memory_cap_fails_the_pdf(
+        self, inflating_pdf: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(settings, "PDFPLUMBER_MAX_MEMORY_BYTES", 16 * 1024 * 1024)
+
+        with pytest.raises(PDFParsingError, match="ran out of memory"):
+            extract_pdf_file(str(inflating_pdf))
+
+    def test_words_past_the_word_cap_fail_the_lookup_instead_of_filling_the_pod(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Every glyph here is its own word, so a small file decodes to many times its pickled size in the parent."""
+        crowded_pdf = tmp_path / "crowded.pdf"
+        crowded_pdf.write_bytes(_build_letter_pdf(1, ("a " * 30,) * 20))
+        monkeypatch.setattr(pdf_parser_module, "_UPRIGHT_WORDS_RESULT", pdf_parser_module._ResultLimit(16 * 1024, 6))
+
+        with pytest.raises(CappedSubprocessError) as excinfo:
+            extract_upright_pdf_words(str(crowded_pdf), {0})
+
+        assert excinfo.value.kind == "result_too_large"
+
+    def test_fallback_in_a_pod_without_free_memory_fails_the_pdf_before_parsing(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cgroup = tmp_path / "cgroup"
+        cgroup.mkdir()
+        (cgroup / "memory.max").write_text(str(6144 * 1024 * 1024))
+        (cgroup / "memory.current").write_text(str(6000 * 1024 * 1024))
+        letter_pdf = tmp_path / "letter.pdf"
+        letter_pdf.write_bytes(_build_letter_pdf(1))
+        monkeypatch.setattr(capped_subprocess_module, "MEMORY_CAP_ENFORCED", True)
+        monkeypatch.setattr(capped_subprocess_module, "CGROUP_DIR", str(cgroup))
+        monkeypatch.setattr(pdf_parser_module, "PdfReader", _RejectingPdfReader)
+
+        with pytest.raises(PDFParsingError, match="not enough free memory"):
+            extract_pdf_file(str(letter_pdf))
+
+    def test_page_images_past_the_result_cap_fail_the_render(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        letter_pdf = tmp_path / "letter.pdf"
+        letter_pdf.write_bytes(_build_letter_pdf(3))
+        monkeypatch.setattr(settings, "PDFPLUMBER_MAX_RESULT_BYTES", 16 * 1024)
+
+        with pytest.raises(CappedSubprocessError, match="limit on page images"):
+            render_pdf_pages_as_images(str(letter_pdf))
+
+    @pytest.mark.skipif(
+        not MEMORY_CAP_ENFORCED, reason="only Linux enforces RLIMIT_AS; elsewhere the child is uncapped"
+    )
+    @pytest.mark.parametrize(
+        ("memory_ceiling", "letter_pages"),
+        [
+            pytest.param(None, 10, id="default ceiling"),
+            pytest.param(MIN_MEMORY_BUDGET_BYTES, 1, id="budget floor"),
+        ],
+    )
+    def test_ordinary_pdfs_fit_the_memory_budget(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, memory_ceiling: int | None, letter_pages: int
+    ) -> None:
+        if memory_ceiling is not None:
+            monkeypatch.setattr(settings, "PDFPLUMBER_MAX_MEMORY_BYTES", memory_ceiling)
+        text_pdf = tmp_path / "invoice.pdf"
+        text_pdf.write_bytes(_build_pdf(_ITEMISED_INVOICE_LINES))
+        letter_pdf = tmp_path / "letter.pdf"
+        letter_pdf.write_bytes(_build_letter_pdf(letter_pages))
+        monkeypatch.setattr(pdf_parser_module, "PdfReader", _RejectingPdfReader)
+
+        with structlog.testing.capture_logs() as logs:
+            text = extract_pdf_file(str(text_pdf))
+            images = render_pdf_pages_as_images(str(letter_pdf))
+
+        assert "Invoice Total: 1234.56 GBP" in text
+        assert len(images) == letter_pages and all(image.startswith(b"\x89PNG") for image in images)
+        finished = {
+            log["target"].rpartition(".")[2]: log for log in logs if log["event"] == "Capped subprocess finished"
+        }
+        assert set(finished) == {"page_texts", "page_images"}
+        for log in finished.values():
+            assert log["memory_budget_bytes"] <= (memory_ceiling or settings.PDFPLUMBER_MAX_MEMORY_BYTES)
+            assert 0 <= log["rss_growth_sampled_bytes"] < log["memory_budget_bytes"]
+
+
+class TestPdfplumberFallbackTokenLimit:
+    def test_pages_the_character_stop_skipped_are_still_read_up_to_the_token_limit(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A long run of one symbol is a few tokens, so the first pass stops at its character limit with the token
+        cap not yet reached and the pages that fit must be read in a second pass."""
+        symbols_pdf = tmp_path / "symbols.pdf"
+        symbols_pdf.write_bytes(_build_letter_pdf(3, ("=" * 60,) * 3))
+        monkeypatch.setattr(pdf_parser_module, "PdfReader", _RejectingPdfReader)
+
+        text = extract_pdf_file(str(symbols_pdf), max_tokens=14)
+
+        # Each page is 3 lines and 6 tokens: two pages fit under 14 tokens, the third does not.
+        assert text.count("=" * 60) == 6
+
+    def test_text_past_the_character_limit_is_cut_at_a_page_boundary(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        symbols_pdf = tmp_path / "symbols.pdf"
+        symbols_pdf.write_bytes(_build_letter_pdf(6, ("=" * 60,) * 3))
+        monkeypatch.setattr(pdf_parser_module, "PdfReader", _RejectingPdfReader)
+        monkeypatch.setattr(pdf_parser_module, "_TEXT_CHAR_LIMIT", 500)
+
+        with structlog.testing.capture_logs() as logs:
+            text = extract_pdf_file(str(symbols_pdf), max_tokens=40)
+
+        # Pages are 182 characters, so the read goes on to the third page, which takes it past 500.
+        assert text.count("=" * 60) == 9
+        assert any("exceeds the size limit" in log["event"] for log in logs)
+
+    def test_a_second_pass_that_fails_keeps_the_pages_the_first_pass_read(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        symbols_pdf = tmp_path / "symbols.pdf"
+        symbols_pdf.write_bytes(_build_letter_pdf(6, ("=" * 60,) * 3))
+        monkeypatch.setattr(pdf_parser_module, "PdfReader", _RejectingPdfReader)
+        run_in_capped_subprocess = pdf_parser_module.run_in_capped_subprocess
+        passes: list[int] = []
+
+        def time_out_on_the_second_pass(*args: Any, **kwargs: Any) -> Any:
+            passes.append(1)
+            if len(passes) == 2:
+                raise CappedSubprocessError("did not finish within 1 second and was stopped", kind="timeout")
+            return run_in_capped_subprocess(*args, **kwargs)
+
+        monkeypatch.setattr(pdf_parser_module, "run_in_capped_subprocess", time_out_on_the_second_pass)
+
+        with structlog.testing.capture_logs() as logs:
+            text = extract_pdf_file(str(symbols_pdf), max_tokens=40)
+
+        assert text.count("=" * 60) == 6
+        (warning,) = (log for log in logs if "failed, keeping the pages already read" in log["event"])
+        assert warning["failure"] == "timeout"
+
+    def test_the_page_that_crosses_the_result_cap_is_cut_instead_of_failing_the_parse(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        symbols_pdf = tmp_path / "symbols.pdf"
+        symbols_pdf.write_bytes(_build_letter_pdf(6, ("=" * 60,) * 3))
+        monkeypatch.setattr(pdf_parser_module, "PdfReader", _RejectingPdfReader)
+        monkeypatch.setattr(pdf_parser_module, "_TEXT_RESULT", pdf_parser_module._ResultLimit(2048, 6))
+
+        text = extract_pdf_file(str(symbols_pdf), max_tokens=0)
+
+        # The child keeps 1024 of the 2048 bytes for the text and counts 198 for each page, so the sixth is cut.
+        assert text.count("=" * 60) == 15
+
+    def test_a_first_page_that_does_not_fit_the_result_cap_fails_the_parse(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        symbols_pdf = tmp_path / "symbols.pdf"
+        symbols_pdf.write_bytes(_build_letter_pdf(2, ("=" * 60,) * 3))
+        monkeypatch.setattr(pdf_parser_module, "PdfReader", _RejectingPdfReader)
+        monkeypatch.setattr(pdf_parser_module, "_TEXT_RESULT", pdf_parser_module._ResultLimit(300, 6))
+
+        with pytest.raises(PDFParsingError, match="a result may hold"):
+            extract_pdf_file(str(symbols_pdf), max_tokens=0)
 
 
 @pytest.mark.asyncio
@@ -1662,7 +2674,7 @@ class TestFileParserTelemetryLogs:
     @staticmethod
     def _patch_extraction(mp: pytest.MonkeyPatch, handler: AsyncMock) -> None:
         # A real key, so `llm_key` assertions discriminate: an AsyncMock's auto-attribute is not a
-        # str, so `_handler_llm_key` would return None and a null assertion would prove nothing.
+        # str, so `handler_llm_key` would return None and a null assertion would prove nothing.
         handler.llm_key = "test-llm-key"
         mp.setattr(FileParserBlock, "_resolve_file_parser_handler", AsyncMock(return_value=handler))
         mp.setattr(
@@ -2783,12 +3795,6 @@ class TestFileParserBlock:
         yield temp_file
         os.unlink(temp_file)
 
-    def test_file_type_enum_values(self):
-        """Test that FileType enum has the expected values."""
-        assert FileType.CSV == "csv"
-        assert FileType.EXCEL == "excel"
-        assert FileType.PDF == "pdf"
-
     def test_file_parser_block_initialization(self, file_parser_block):
         """Test that FileParserBlock initializes correctly."""
         assert file_parser_block.label == "test_parser"
@@ -2996,3 +4002,200 @@ class TestFileParserBlock:
         assert result[2]["Region"] == "nan"
         assert result[2]["Sales"] == 3000.0
         assert result[2]["Timestamp"] == "2018-01-03T00:00:00"
+
+
+@pytest.mark.asyncio
+class TestScannedPdfOcrResolution:
+    @staticmethod
+    def _scanned_letter_page() -> Image.Image:
+        # A US-letter page with no text layer: a 200 dpi bitmap of typed lines, under the page image caps at 300 dpi.
+        page = Image.new("L", (1700, 2200), 255)
+        draw = ImageDraw.Draw(page)
+        for y in range(100, 2100, 40):
+            draw.text((100, y), "SYNTHETIC FAX LINE 0123456789 " * 3, fill=0)
+        return page
+
+    @classmethod
+    def _scanned_letter_pdf(cls, path: Path) -> Path:
+        cls._scanned_letter_page().save(path, format="PDF", resolution=200.0)
+        return path
+
+    @classmethod
+    async def _ocr_image_widths(cls, pdf_path: Path) -> list[int]:
+        return [width for width, _height in await cls._ocr_image_sizes(pdf_path)]
+
+    @staticmethod
+    async def _ocr_image_sizes(pdf_path: Path) -> list[tuple[int, int]]:
+        block = _make_file_parser_block("https://example.com/fax.pdf", FileType.PDF)
+        handler = AsyncMock(return_value={"extracted_text": "Patient: SYNTHETIC"})
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(
+                "skyvern.forge.sdk.workflow.models.block.LLMAPIHandlerFactory.get_override_llm_api_handler",
+                lambda *a, **kw: handler,
+            )
+            mp.setattr("skyvern.forge.sdk.workflow.models.block.prompt_engine.load_prompt", MagicMock(return_value="p"))
+            text = await block._parse_pdf_file(str(pdf_path))
+        assert "SYNTHETIC" in text
+        return [Image.open(BytesIO(call.kwargs["screenshots"][0])).size for call in handler.await_args_list]
+
+    async def test_scanned_pages_reach_ocr_at_300_dpi(self, tmp_path: Path) -> None:
+        widths = await self._ocr_image_widths(self._scanned_letter_pdf(tmp_path / "fax.pdf"))
+        assert widths == [2550]
+
+    async def test_a_page_over_the_image_byte_cap_sends_the_document_to_150_dpi(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pdf_path = self._scanned_letter_pdf(tmp_path / "fax.pdf")
+        low, high = (len(render_pdf_pages_as_images(str(pdf_path), resolution=dpi)[0]) for dpi in (150, 300))
+        monkeypatch.setattr(block_module, "PDF_OCR_MAX_PAGE_IMAGE_BYTES", (low + high) // 2)
+
+        assert await self._ocr_image_widths(pdf_path) == [1275]
+
+    async def test_an_a0_page_is_sent_within_the_openai_image_patch_limit(self, tmp_path: Path) -> None:
+        # 331 x 468 px at 10 dpi is an A0 page (33.1 x 46.8 in): 4,965 x 7,020 px at 150 dpi needs 34,320 32 px
+        # patches, and OpenAI rejects an image over 30,000 with a 400.
+        pdf_path = tmp_path / "a0.pdf"
+        Image.new("L", (331, 468), 255).save(pdf_path, format="PDF", resolution=10.0)
+
+        [(width, height)] = await self._ocr_image_sizes(pdf_path)
+        assert 28_000 < math.ceil(width / 32) * math.ceil(height / 32) <= 30_000
+
+    async def test_a_page_over_the_image_pixel_cap_sends_the_document_to_150_dpi(self, tmp_path: Path) -> None:
+        # A 10 x 27 in page renders to about 3,000 x 8,100 px at 300 dpi, over the 7,900 px edge cap but small in bytes.
+        pdf_path = tmp_path / "tall.pdf"
+        Image.new("L", (100, 270), 255).save(pdf_path, format="PDF", resolution=10.0)
+
+        assert await self._ocr_image_widths(pdf_path) == [1500]
+
+    async def test_a_second_page_alone_over_the_byte_cap_sends_the_document_to_150_dpi(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        scanned = self._scanned_letter_pdf(tmp_path / "scanned.pdf")
+        blank = Image.new("L", (1700, 2200), 255)
+        pdf_path = tmp_path / "fax.pdf"
+        blank.save(pdf_path, format="PDF", resolution=200.0, save_all=True, append_images=[self._scanned_letter_page()])
+        low, high = (len(render_pdf_pages_as_images(str(scanned), resolution=dpi)[0]) for dpi in (150, 300))
+        blank_high = len(render_pdf_pages_as_images(str(pdf_path), resolution=300)[0])
+        assert blank_high < low
+        monkeypatch.setattr(block_module, "PDF_OCR_MAX_PAGE_IMAGE_BYTES", (low + high) // 2)
+
+        assert await self._ocr_image_widths(pdf_path) == [1275, 1275]
+
+    async def test_the_higher_resolution_images_are_released_before_the_fallback_render(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class _PageImages(list):
+            pass
+
+        wide = BytesIO()
+        Image.new("L", (8000, 1), 255).save(wide, format="PNG")
+        first_render: list[weakref.ref[_PageImages]] = []
+        released_before_fallback: list[bool] = []
+
+        async def render(_self: FileParserBlock, _file_path: str, resolution: int, _budget: float) -> list[bytes]:
+            if resolution == 300:
+                images = _PageImages([wide.getvalue()])
+                first_render.append(weakref.ref(images))
+                return images
+            gc.collect()
+            released_before_fallback.append(first_render[0]() is None)
+            return []
+
+        monkeypatch.setattr(FileParserBlock, "_render_pdf_pages", render)
+        block = _make_file_parser_block("https://example.com/fax.pdf", FileType.PDF)
+
+        assert await block._render_pdf_pages_for_ocr(str(tmp_path / "fax.pdf")) == []
+        assert released_before_fallback == [True]
+
+    async def test_the_fallback_render_child_and_its_wait_get_only_what_the_first_render_left(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        clock = [1000.0]
+        child_timeouts: list[float] = []
+        step_timeouts: list[float | None] = []
+
+        def capped_child(*_args: Any, timeout_seconds: float, **_kwargs: Any) -> tuple[list[bytes], int]:
+            child_timeouts.append(timeout_seconds)
+            if len(child_timeouts) == 1:
+                clock[0] += 200.0
+                raise CappedSubprocessError("page images over the result limit", kind="result_too_large")
+            return [], 0
+
+        run_blocking_parse_step = block_module._run_blocking_parse_step
+
+        async def recording_step(*args: Any, step_timeout_seconds: float | None = None, **kwargs: Any) -> Any:
+            step_timeouts.append(step_timeout_seconds)
+            return await run_blocking_parse_step(*args, step_timeout_seconds=step_timeout_seconds, **kwargs)
+
+        monkeypatch.setattr(block_module, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(pdf_parser_module, "run_in_capped_subprocess", capped_child)
+        monkeypatch.setattr(block_module, "_run_blocking_parse_step", recording_step)
+        block = _make_file_parser_block("https://example.com/fax.pdf", FileType.PDF)
+
+        assert await block._render_pdf_pages_for_ocr(str(tmp_path / "fax.pdf")) == []
+        assert step_timeouts == [300.0, 100.0]
+        assert child_timeouts == [pytest.approx(300.0, abs=5), pytest.approx(100.0, abs=5)]
+
+    async def test_pages_too_large_at_300_dpi_are_read_at_150(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pdf_path = self._scanned_letter_pdf(tmp_path / "fax.pdf")
+        low, high = (len(render_pdf_pages_as_images(str(pdf_path), resolution=dpi)[0]) for dpi in (150, 300))
+        monkeypatch.setattr(settings, "PDFPLUMBER_MAX_RESULT_BYTES", (low + high) // 2)
+
+        assert await self._ocr_image_widths(pdf_path) == [1275]
+
+    @pytest.mark.parametrize("over_cap_page", [False, True], ids=["child_failure", "page_over_image_cap"])
+    @pytest.mark.parametrize(("first_attempt_seconds", "fallback_budgets"), [(200.0, [100.0]), (300.0, [])])
+    async def test_the_lower_resolution_retry_gets_only_what_the_first_render_left(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        first_attempt_seconds: float,
+        fallback_budgets: list[float],
+        over_cap_page: bool,
+    ) -> None:
+        clock = [1000.0]
+        budgets: list[tuple[int, float]] = []
+        wide = BytesIO()
+        Image.new("L", (8000, 1), 255).save(wide, format="PNG")
+
+        def slow_then_too_large(*_args: Any, resolution: int, timeout_seconds: float, **_kwargs: Any) -> list[bytes]:
+            budgets.append((resolution, timeout_seconds))
+            if resolution == 300:
+                clock[0] += first_attempt_seconds
+                if over_cap_page:
+                    return [wide.getvalue()]
+                raise CappedSubprocessError("page images over the result limit", kind="result_too_large")
+            return []
+
+        monkeypatch.setattr(block_module, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(block_module, "render_pdf_pages_as_images", slow_then_too_large)
+        block = _make_file_parser_block("https://example.com/fax.pdf", FileType.PDF)
+
+        if fallback_budgets:
+            assert await block._render_pdf_pages_for_ocr(str(tmp_path / "fax.pdf")) == []
+        elif over_cap_page:
+            # With no time left for a second render, the 300 dpi images are used as they are.
+            assert await block._render_pdf_pages_for_ocr(str(tmp_path / "fax.pdf")) == [wide.getvalue()]
+        else:
+            with pytest.raises(CappedSubprocessError):
+                await block._render_pdf_pages_for_ocr(str(tmp_path / "fax.pdf"))
+        assert budgets == [(300, 300.0)] + [(150, budget) for budget in fallback_budgets]
+
+    async def test_a_render_already_at_the_fallback_resolution_is_not_retried(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        resolutions: list[int] = []
+
+        def too_large(*_args: Any, resolution: int, **_kwargs: Any) -> list[bytes]:
+            resolutions.append(resolution)
+            raise CappedSubprocessError("page images over the result limit", kind="result_too_large")
+
+        monkeypatch.setattr(block_module, "PDF_OCR_RENDER_RESOLUTION", 150)
+        monkeypatch.setattr(block_module, "render_pdf_pages_as_images", too_large)
+        block = _make_file_parser_block("https://example.com/fax.pdf", FileType.PDF)
+
+        with pytest.raises(CappedSubprocessError):
+            await block._render_pdf_pages_for_ocr(str(tmp_path / "fax.pdf"))
+        assert resolutions == [150]

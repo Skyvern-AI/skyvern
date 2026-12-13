@@ -1,3 +1,4 @@
+import hashlib
 import inspect
 import logging
 import math
@@ -15,6 +16,7 @@ from functools import lru_cache
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Callable, Iterator, SupportsIndex, TypeGuard, overload
+from urllib.parse import urlsplit, urlunsplit
 from weakref import WeakSet
 
 import structlog
@@ -27,9 +29,17 @@ from skyvern.forge.log_redaction import (
     REDACTED,
     is_proxy_observability_key,
     is_sensitive_key,
+    is_url_log_key,
     redact_bearer_tokens_in_text,
     redact_proxy_observability_value,
     redact_sensitive_fields,
+    strip_url_queries_in_text,
+    strip_url_query,
+)
+from skyvern.forge.request_privacy import (
+    PrivateRequestLogFilter,
+    redact_private_foreign_event,
+    redact_private_log_event,
 )
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.organization_age_cache import cached_org_age
@@ -1031,21 +1041,48 @@ def _short_value_scrubber(values: frozenset[str], placeholder: str) -> Callable[
     return scrub
 
 
+# The fallback below cannot import, because this processor also runs while the interpreter is tearing
+# down and `sys.meta_path` is gone. Mirrors secret_scrub.REDACTED_SECRET_PLACEHOLDER, which a test pins.
+_FALLBACK_REDACTED_SECRET_PLACEHOLDER = "[REDACTED_SECRET]"
+_SecretScrubSymbols = tuple[
+    str,
+    Callable[[str], list[str]],
+    Callable[[], tuple[list[str], frozenset[str]]],
+    Callable[[frozenset[str]], Callable[[str], str] | None],
+]
+_secret_scrub_symbols_cache: _SecretScrubSymbols | None = None
+
+
+def _secret_scrub_symbols() -> _SecretScrubSymbols:
+    """Resolve the scrub registry's holder and helpers once, then serve them from this cache.
+
+    Logging starts before the application exists, so the import stays deferred; it never initializes
+    the app or logs from a processor. Caching it keeps a record emitted during interpreter exit — when
+    no import can succeed — on the same scrubbing path as every other record.
+    """
+    global _secret_scrub_symbols_cache  # noqa: PLW0603
+    if _secret_scrub_symbols_cache is None:
+        from skyvern.utils.redacted_input_values import redacted_value_text_scrubber
+        from skyvern.utils.secret_scrub import REDACTED_SECRET_PLACEHOLDER, encoded_secret_variants, log_scrub_values
+
+        _secret_scrub_symbols_cache = (
+            REDACTED_SECRET_PLACEHOLDER,
+            encoded_secret_variants,
+            log_scrub_values,
+            redacted_value_text_scrubber,
+        )
+    return _secret_scrub_symbols_cache
+
+
 def _registered_secret_scrubber(
     *, logging_envelope: bool = False, protocol_level: str | None = None
 ) -> Callable[[Any, int], Any] | None:
-    # Logging starts before the application exists. Import only the holder and the
-    # existing scrub helpers; never initialize the app or log from this processor.
-    from skyvern.forge.sdk.copilot.secret_scrub import (
-        REDACTED_SECRET_PLACEHOLDER,
-        encoded_secret_variants,
-        log_scrub_values,
-    )
-
-    copilot_values, short_values = log_scrub_values()
-    copilot_variants = set(copilot_values)
+    placeholder, encoded_secret_variants, log_scrub_values, redacted_value_text_scrubber = _secret_scrub_symbols()
+    redacted_scrub: Callable[[str], str] | None = None
+    ember_values, short_values = log_scrub_values()
+    ember_variants = set(ember_values)
     # The line's own values are already replaced as text by then, so this pass needs no exclusion for them.
-    short_scrub = _short_value_scrubber(short_values, REDACTED_SECRET_PLACEHOLDER)
+    short_scrub = _short_value_scrubber(short_values, placeholder)
     registered: set[str] = set()
     context = skyvern_context.current()
     if context is not None:
@@ -1063,49 +1100,53 @@ def _registered_secret_scrubber(
                 registered.update(
                     manager.get_secret_values_for_run(workflow_run_id, respect_artifact_redaction_flag=False)
                 )
-                run_context = manager.workflow_run_contexts.get(workflow_run_id)
+                run_context = manager.redaction_inputs_for_run(workflow_run_id)
                 if run_context is not None:
                     # Artifact collection filters short credentials. Diagnostic
                     # logs must protect every nonempty registered string instead.
                     registered.update(
                         value for value in run_context.secrets.values() if isinstance(value, str) and value
                     )
+                    redacted_scrub = redacted_value_text_scrubber(run_context.redacted_values)
     run_variants: set[str] = set()
     for value in registered:
         if isinstance(value, str) and value:
             run_variants.update(encoded_secret_variants(value))
-    if not copilot_variants and not run_variants and short_scrub is None:
+    if not ember_variants and not run_variants and short_scrub is None and redacted_scrub is None:
         return None
-    secrets = sorted(copilot_variants | run_variants, key=len, reverse=True)
+    secrets = sorted(ember_variants | run_variants, key=len, reverse=True)
     seen: set[int] = set()
     remaining = 10_000
 
-    def scrub(node: Any, depth: int = 0, *, preserve_keys: bool = False) -> Any:
+    def scrub(node: Any, depth: int = 0, *, preserve_keys: bool = False, is_key: bool = False) -> Any:
         nonlocal remaining
         remaining -= 1
         if remaining < 0:
             raise ValueError("Log redaction node limit exceeded")
         if depth > 20:
-            return REDACTED_SECRET_PLACEHOLDER
+            return placeholder
         if isinstance(node, str):
             for secret in secrets:
-                node = node.replace(secret, REDACTED_SECRET_PLACEHOLDER)
-            return node if short_scrub is None else short_scrub(node)
+                node = node.replace(secret, placeholder)
+            if short_scrub is not None:
+                node = short_scrub(node)
+            # A redacted input matches loosely, so a field name is left alone: a common word would rename it.
+            return node if redacted_scrub is None or is_key else redacted_scrub(node)
         if node is None or isinstance(node, bool):
             return node
         if isinstance(node, (int, float, Decimal)):
             # A Copilot value replaces only a number that is the value, since a short one among a duration's
             # digits is chance. The run's own secrets replace any number that contains them.
             forms = _number_log_forms(node)
-            if not forms.isdisjoint(copilot_variants) or any(
-                secret in form for form in forms for secret in run_variants
-            ):
-                return REDACTED_SECRET_PLACEHOLDER
+            if not forms.isdisjoint(ember_variants) or any(secret in form for form in forms for secret in run_variants):
+                return placeholder
+            if redacted_scrub is not None and any(redacted_scrub(form) == placeholder for form in forms):
+                return placeholder
             return node
 
         marker = id(node)
         if marker in seen:
-            return REDACTED_SECRET_PLACEHOLDER
+            return placeholder
         seen.add(marker)
         if isinstance(node, Mapping):
             result = {}
@@ -1119,7 +1160,9 @@ def _registered_secret_scrubber(
                     and key in ("event", "msg", "level", *INTERNAL_ATTRIBUTION_ENVELOPE_KEYS)
                 )
                 generated_field = depth == 0 and is_generated_log_field(key, item)
-                output_key = key if preserve_keys or protocol_field or generated_field else scrub(key, depth + 1)
+                output_key = (
+                    key if preserve_keys or protocol_field or generated_field else scrub(key, depth + 1, is_key=True)
+                )
                 if generated_field:
                     result[output_key] = (
                         item.scrub_caller_text(lambda text: scrub(text, depth + 1))
@@ -1167,16 +1210,18 @@ def redact_registered_log_payload(body: Any, attributes: Mapping[str, Any]) -> t
 
 
 def redact_registered_secrets(logger: logging.Logger, method_name: str, event_dict: EventDict) -> EventDict:
-    """Copy and scrub normalized diagnostics using existing registrations, regardless of artifact policy."""
-    from skyvern.forge.sdk.copilot.secret_scrub import REDACTED_SECRET_PLACEHOLDER
+    """Copy and scrub normalized diagnostics using existing registrations, regardless of artifact policy.
 
-    # Only a known logging method establishes severity provenance. Caller data
-    # under a nested "level" key (or an unexpected root value) is still scrubbed.
+    Total by construction: a record emitted while the interpreter tears down still reaches a handler,
+    and anything this processor lets escape turns that one record into logging's ~26-line
+    ``--- Logging error ---`` dump on stderr.
+    """
     protocol_level = None
-    if method_name in ("debug", "info", "warning", "warn", "error", "exception", "critical", "fatal", "notset"):
-        protocol_level = structlog.stdlib.add_log_level(logger, method_name, {})["level"]
-
     try:
+        # Only a known logging method establishes severity provenance. Caller data
+        # under a nested "level" key (or an unexpected root value) is still scrubbed.
+        if method_name in ("debug", "info", "warning", "warn", "error", "exception", "critical", "fatal", "notset"):
+            protocol_level = structlog.stdlib.add_log_level(logger, method_name, {})["level"]
         scrub = _registered_secret_scrubber(logging_envelope=True, protocol_level=protocol_level)
         return event_dict if scrub is None else scrub(event_dict, 0)
     except Exception:
@@ -1185,7 +1230,7 @@ def redact_registered_secrets(logger: logging.Logger, method_name: str, event_di
         # "event" even when a caller also supplied "msg". Severity comes only from
         # the logging method, never from the failed traversal's data.
         message_keys = [key for key in ("event", "msg") if key in event_dict] or ["event"]
-        fallback = dict.fromkeys(message_keys, REDACTED_SECRET_PLACEHOLDER)
+        fallback = dict.fromkeys(message_keys, _FALLBACK_REDACTED_SECRET_PLACEHOLDER)
         if "level" in event_dict and protocol_level is not None:
             fallback["level"] = protocol_level
         return fallback
@@ -1214,6 +1259,32 @@ def redact_bearer_tokens(logger: logging.Logger, method_name: str, event_dict: E
             event_dict[key] = value.scrub_caller_text(redact_bearer_tokens_in_text)
         elif isinstance(value, str):
             event_dict[key] = redact_bearer_tokens_in_text(value)
+    return event_dict
+
+
+# Free-text fields that carry a failing request's URL: Playwright and aiohttp errors and rendered tracebacks.
+_URL_TEXT_LOG_KEYS = frozenset({"error", "exception", "error_message", "failure_reason"})
+# Rendered from run parameters, so it can hold any value a cache-key template names; a short hash still groups lines.
+_HASHED_LOG_KEYS = frozenset({"cache_key_value"})
+
+
+def strip_url_query_strings(logger: logging.Logger, method_name: str, event_dict: EventDict) -> EventDict:
+    """Keep only query key names in top-level URL fields and in URLs inside error text, and hash cache-key values;
+    runs before ``skyvern_logs_processor``, so the emitted line and the run's context.log carry the same text."""
+    for key, value in list(event_dict.items()):
+        try:
+            if key in _HASHED_LOG_KEYS and isinstance(value, str):
+                event_dict[key] = "sha256:" + hashlib.sha256(value.encode()).hexdigest()[:12]
+            elif key in _URL_TEXT_LOG_KEYS and isinstance(value, str):
+                event_dict[key] = strip_url_queries_in_text(value)
+            elif not is_url_log_key(key):
+                continue
+            elif isinstance(value, str):
+                event_dict[key] = strip_url_query(value)
+            elif isinstance(value, (list, tuple)):
+                event_dict[key] = [strip_url_query(item) if isinstance(item, str) else item for item in value]
+        except Exception:
+            event_dict[key] = REDACTED
     return event_dict
 
 
@@ -1255,6 +1326,16 @@ def _compact_action(action: Any) -> Any:
     }
 
 
+def _result_summary(results: Any) -> dict[str, Any]:
+    summary: dict[str, Any] = {
+        "count": len(results),
+        "success": all(getattr(r, "success", False) for r in results),
+    }
+    if exception_types := [t for r in results if (t := getattr(r, "exception_type", None))]:
+        summary["exception_types"] = exception_types
+    return summary
+
+
 def compact_action_objects(logger: logging.Logger, method_name: str, event_dict: EventDict) -> EventDict:
     """Compact verbose Action / ActionResult kwargs to a few key fields.
 
@@ -1264,10 +1345,10 @@ def compact_action_objects(logger: logging.Logger, method_name: str, event_dict:
     queryable there; logs only need enough to correlate.
 
     ``actions=`` is handled the same way for the same reason: a batch of ten renders ten full
-    reprs. It happens to keep a signed ``file_url`` out of that one shape, but this is a LOG VOLUME
-    control and NOT a redaction control — it inspects two fixed keys and nothing else, so no part of
-    it should be relied on to keep credentials out of logs. Credential redaction across the logging
-    stack is a separate concern with its own ticket.
+    reprs. For the action and result keys it handles, the compaction also keeps typed text and
+    extracted data out of the line; it inspects only those fixed keys, so a call site that logs an
+    action under another key must log ids and types itself. Credential redaction is the job of
+    ``redact_sensitive_event_fields`` and ``redact_registered_secrets``.
     """
     action = event_dict.get("action")
     if action is not None and not isinstance(action, (str, int, float, bool, dict, list, type(None))):
@@ -1283,13 +1364,28 @@ def compact_action_objects(logger: logging.Logger, method_name: str, event_dict:
         except Exception:
             pass
 
+    # Each Action carries typed text and each ActionResult its data, extracted values included.
+    actions_and_results = event_dict.get("actions_and_results")
+    if isinstance(actions_and_results, (list, tuple)) and actions_and_results:
+        try:
+            event_dict["actions_and_results"] = [
+                {"action": _compact_action(action), **_result_summary(results)}
+                for action, results in actions_and_results
+            ]
+        except Exception:
+            pass
+
+    action_results = event_dict.get("action_results")
+    if isinstance(action_results, (list, tuple)) and action_results:
+        try:
+            event_dict["action_results"] = _result_summary(action_results)
+        except Exception:
+            pass
+
     action_result = event_dict.get("action_result")
     if isinstance(action_result, list) and action_result:
         try:
-            event_dict["action_result"] = {
-                "count": len(action_result),
-                "success": all(getattr(r, "success", False) for r in action_result),
-            }
+            event_dict["action_result"] = _result_summary(action_result)
         except Exception:
             pass
 
@@ -1435,8 +1531,6 @@ def _generate_exception_hash(exc_type: type, tb: TracebackType) -> str:
     Excludes dynamic data like error messages to ensure the same
     error from the same location always produces the same hash.
     """
-    import hashlib  # noqa: PLC0415
-
     hasher = hashlib.sha256()
 
     hasher.update(f"{exc_type.__module__}.{exc_type.__name__}".encode())
@@ -1642,6 +1736,47 @@ def _install_interpreter_traceback_hooks() -> None:
         sys.unraisablehook = unraisablehook
 
 
+_OUTBOUND_URL = re.compile(r"https?://[^\s\"'<>]+", re.IGNORECASE)
+_OPAQUE_PATH_SEGMENT = re.compile(
+    r"(?i)(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{16,}|(?=[a-z0-9_-]*[0-9])[a-z0-9_-]{24,})"
+)
+_sensitive_url_path_prefixes: set[str] = set()
+
+
+def register_sensitive_url_path_prefix(prefix: str) -> None:
+    if not prefix.startswith("/") or not prefix.endswith("/") or "?" in prefix or "#" in prefix:
+        raise ValueError("Sensitive URL path prefix must be an absolute path ending in /")
+    _sensitive_url_path_prefixes.add(prefix)
+
+
+class _OutboundURLLogFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.name != "httpx" and not record.name.startswith("httpcore"):
+            return True
+        try:
+            message = record.getMessage()
+
+            def redact(match: re.Match[str]) -> str:
+                url = urlsplit(match.group())
+                path = url.path
+                indexes = [(path.find(prefix), prefix) for prefix in _sensitive_url_path_prefixes if prefix in path]
+                if indexes:
+                    index, prefix = min(indexes)
+                    return urlunsplit((url.scheme, url.netloc, path[: index + len(prefix)] + "[REDACTED]", "", ""))
+                path = "/".join(
+                    "[REDACTED]" if _OPAQUE_PATH_SEGMENT.fullmatch(part) else part for part in path.split("/")
+                )
+                return urlunsplit((url.scheme, url.netloc, path, "[REDACTED]" if url.query else "", url.fragment))
+
+            record.msg, record.args = _OUTBOUND_URL.sub(redact, message), ()
+        except Exception:  # noqa: BLE001 - fail closed when rendering or parsing fails.
+            record.msg, record.args = "outbound log suppressed (unrenderable)", ()
+        return True
+
+
+_OUTBOUND_URL_LOG_FILTER = _OutboundURLLogFilter()
+
+
 def setup_logger() -> None:
     """
     Setup the logger with the specified format
@@ -1694,6 +1829,7 @@ def setup_logger() -> None:
         wrapper_class=structlog.make_filtering_bound_logger(LOG_LEVEL_VAL),
         logger_factory=structlog.stdlib.LoggerFactory(),
         processors=[
+            redact_private_log_event,
             _add_log_level,
             _LogTimeStamper(fmt="iso"),
             _add_entrypoint,
@@ -1705,6 +1841,8 @@ def setup_logger() -> None:
             # Models and containers must be normalized before value scrubbing;
             # capture only copied, scrubbed values for later artifact serialization.
             redact_registered_secrets,
+            strip_url_query_strings,
+            redact_private_log_event,
             skyvern_logs_processor,
             sample_logs_processor,
             structlog.stdlib.ProcessorFormatter.wrap_for_formatter,
@@ -1718,6 +1856,8 @@ def setup_logger() -> None:
     )
 
     handler = logging.StreamHandler()
+    handler.addFilter(_OUTBOUND_URL_LOG_FILTER)
+    handler.addFilter(PrivateRequestLogFilter())
     handler.setFormatter(
         structlog.stdlib.ProcessorFormatter(
             foreign_pre_chain=[
@@ -1725,9 +1865,11 @@ def setup_logger() -> None:
                 # and never becomes a queryable attribute. Modules that run in images
                 # without structlog installed have no other route to structured fields.
                 structlog.stdlib.ExtraAdder(),
+                redact_private_foreign_event,
                 add_error_processor,
                 structlog.processors.format_exc_info,
                 redact_sensitive_event_fields,
+                strip_url_query_strings,
             ]
             + foreign_msg_chain,
             processors=[
@@ -1747,12 +1889,25 @@ def setup_logger() -> None:
                 redact_bearer_tokens,
                 redact_registered_secrets,
                 redact_codeblock_parameters,
+                redact_private_log_event,
                 *([escape_reserved_log_keys] if settings.JSON_LOGGING else []),
                 renderer,
             ],
         )
     )
     root_logger = logging.getLogger()
+    for name in (
+        "httpx",
+        "httpcore",
+        "httpcore.connection",
+        "httpcore.http11",
+        "httpcore.http2",
+        "httpcore.proxy",
+        "httpcore.socks",
+    ):
+        logger = logging.getLogger(name)
+        if _OUTBOUND_URL_LOG_FILTER not in logger.filters:
+            logger.addFilter(_OUTBOUND_URL_LOG_FILTER)
     root_logger.handlers.clear()
     root_logger.addHandler(handler)
     # Root at WARNING so third-party loggers (temporalio, grpc, litellm, …)
@@ -1784,6 +1939,11 @@ def setup_logger() -> None:
     logging.getLogger("LiteLLM").setLevel(logging.CRITICAL)
     logging.getLogger("LiteLLM Router").setLevel(logging.CRITICAL)
     logging.getLogger("LiteLLM Proxy").setLevel(logging.CRITICAL)
+
+    # pypdf reports recoverable per-font and per-object decode problems while it keeps parsing, some at
+    # ERROR (one "Advanced encoding ... not implemented yet" per font per page); lower this locally only
+    # to debug one PDF's extraction.
+    logging.getLogger("pypdf").setLevel(logging.CRITICAL)
 
     # The OTLP gRPC exporter logs a WARNING per retry and an ERROR per dropped batch when its
     # endpoint is unreachable; raise its threshold via OTEL_EXPORTER_LOG_LEVEL (default WARNING) to

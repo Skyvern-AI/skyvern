@@ -10,11 +10,13 @@ import pytest
 
 from skyvern.forge import app
 from skyvern.forge.sdk.schemas.files import FileInfo
+from skyvern.forge.sdk.services import google_oauth_service
+from skyvern.forge.sdk.workflow.context_manager import WorkflowRunContext
 from skyvern.forge.sdk.workflow.models.block import Block
 from skyvern.forge.sdk.workflow.models.email_inbox_block import EmailInboxBlock
 from skyvern.forge.sdk.workflow.models.parameter import OutputParameter
 from skyvern.forge.sdk.workflow.workflow_definition_converter import block_yaml_to_block
-from skyvern.schemas.emails import EmailAttachment, EmailMessage
+from skyvern.schemas.emails import TRIGGER_EMAIL_NATIVE_ONLY_REASON, EmailAttachment, EmailMessage
 from skyvern.schemas.workflows import BlockResult, BlockStatus, EmailInboxBlockYAML, WorkflowDefinitionYAML
 from skyvern.services import email
 
@@ -22,9 +24,14 @@ _NOW = datetime.now(UTC)
 
 
 class _FakeContextForTest:
+    reject_platform_smtp_template_references = WorkflowRunContext.reject_platform_smtp_template_references
+    agent_unmasked_platform_secret_ids = staticmethod(set)
+    login_identifier_secret_ids: frozenset[str] = frozenset()
+
     def __init__(self, organization_id: str) -> None:
         self.values: dict[str, Any] = {}
         self.secrets: dict[str, Any] = {}
+        self.parameters: dict[str, Any] = {}
         self.include_secrets_in_templates = False
         self.workflow_title = "wf-title"
         self.workflow_id = "wf-id"
@@ -40,6 +47,12 @@ class _FakeContextForTest:
 
     def build_workflow_run_summary(self) -> str:
         return ""
+
+    def get_gmail_hop_token(self, label: str) -> str | None:
+        return None
+
+    def get_gmail_hop_refusal(self, label: str) -> str | None:
+        return None
 
 
 def _make_output_parameter(label: str = "read_email") -> OutputParameter:
@@ -82,6 +95,8 @@ async def _execute_block_for_test(
             output_parameter_value=kwargs.get("output_parameter_value"),
             status=kwargs.get("status", BlockStatus.failed),
             workflow_run_block_id=kwargs.get("workflow_run_block_id"),
+            error_codes=kwargs.get("error_codes") or [],
+            can_continue_after_failure=kwargs.get("can_continue_after_failure") is not False,
         )
 
     with (
@@ -138,6 +153,81 @@ async def test_execute_reads_gmail_messages(monkeypatch: pytest.MonkeyPatch) -> 
     assert list_messages.await_args.kwargs["email_client"] == "gmail"
     assert list_messages.await_args.kwargs["folder"] == "INBOX"
     assert list_messages.await_args.kwargs["include_attachments"] is False
+
+
+@pytest.mark.asyncio
+async def test_a_connected_gmail_id_in_credential_id_names_the_field_that_can_use_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(app.AGENT_FUNCTION, "get_google_workspace_credentials", AsyncMock(return_value=None))
+
+    misplaced = await _execute_block_for_test(_make_block(folder="INBOX", credential_id="ngc_abc"))
+    unknown = await _execute_block_for_test(_make_block(folder="INBOX", credential_id="goac_gone"))
+
+    assert "credential_source to nango" in (misplaced.failure_reason or "")
+    assert "connection_id" in (misplaced.failure_reason or "")
+    assert "'goac_gone'" in (unknown.failure_reason or "") and "Google account" in (unknown.failure_reason or "")
+
+    accessed: list[str] = []
+
+    async def read(*args: Any, **kwargs: Any) -> None:
+        accessed.append("read")
+
+    monkeypatch.setattr(app.AGENT_FUNCTION, "get_google_workspace_credentials", read)
+    monkeypatch.setattr(app.AGENT_FUNCTION, "google_gmail_organize_available", AsyncMock(return_value=True))
+    result = await _execute_block_for_test(_make_block(organize_action="archive"))
+    assert not result.success
+    assert result.output_parameter_value["code"] == "integration_unavailable"
+    assert accessed == []
+
+    monkeypatch.setattr(app.AGENT_FUNCTION, "google_gmail_organize_available", AsyncMock(return_value=False))
+    unavailable_oss = await _execute_block_for_test(_make_block(organize_action="archive"))
+    assert not unavailable_oss.success and "not available in this deployment" in (unavailable_oss.failure_reason or "")
+    assert accessed == []
+
+    monkeypatch.setattr(_FakeContextForTest, "get_gmail_hop_refusal", lambda *_: "organize_scope_required")
+    missing_scope = await _execute_block_for_test(_make_block(organize_action="archive"))
+    assert not missing_scope.success and "allow email organization" in (missing_scope.failure_reason or "")
+    assert accessed == []
+
+    monkeypatch.setattr(_FakeContextForTest, "get_gmail_hop_refusal", lambda *_: "organize_unavailable")
+    unavailable = await _execute_block_for_test(_make_block(organize_action="archive"))
+    assert not unavailable.success and "not available in this deployment" in (unavailable.failure_reason or "")
+    assert accessed == []
+
+    monkeypatch.setattr(_FakeContextForTest, "get_gmail_hop_refusal", lambda *_: "run_not_supported")
+    result = await _execute_block_for_test(
+        _make_block(credential_source="nango", connection_id="ngc_test", organize_action="archive")
+    )
+    assert not result.success
+    assert "This run cannot use Connected Gmail" in (result.failure_reason or "")
+    assert "Nothing was changed" in (result.failure_reason or "")
+    assert accessed == []
+
+    trigger_on_nango = await _execute_block_for_test(
+        _make_block(credential_source="nango", connection_id="ngc_test", organize_action="archive", trigger_email=True)
+    )
+    assert not trigger_on_nango.success
+    assert trigger_on_nango.failure_reason == TRIGGER_EMAIL_NATIVE_ONLY_REASON
+
+    monkeypatch.setattr(
+        google_oauth_service,
+        "describe_credential_failure",
+        AsyncMock(return_value="credential_id 'cred_test' can't be used by this run."),
+    )
+    personal = await _execute_block_for_test(_make_block(organize_action="archive"))
+    assert not personal.success
+    assert "credential_id 'cred_test' can't be used by this run." in (personal.failure_reason or "")
+    assert "Nothing was changed" in (personal.failure_reason or "")
+    assert accessed == []
+
+    monkeypatch.setattr(_FakeContextForTest, "get_gmail_hop_refusal", lambda *_: "account_unavailable")
+    someone_elses = await _execute_block_for_test(_make_block(organize_action="archive"))
+    assert not someone_elses.success
+    assert someone_elses.output_parameter_value["code"] == "organize_failed"
+    assert "cred_test" in (someone_elses.failure_reason or "")
+    assert "Nothing was changed." in (someone_elses.failure_reason or "")
+    assert accessed == []
 
 
 @pytest.mark.asyncio
@@ -376,7 +466,7 @@ async def test_downloads_matched_attachments_without_email_body_and_registers_fi
         "file_path": str(download_dir / "_invoice_1-0003-0002.pdf"),
         "url": file_info.url,
     }
-    save_downloaded_files.assert_awaited_once_with(organization_id="org_1", run_id="wr_test")
+    save_downloaded_files.assert_awaited_once_with(organization_id="org_1", run_id="wr_test", files=None)
 
 
 @pytest.mark.asyncio
@@ -651,3 +741,50 @@ async def test_attachment_reconnect_required_fails_block_without_provider_messag
         "code": "reconnect_required",
         "error": "Reconnect the Gmail account to download attachments",
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("include_body", "download_attachments", "format"),
+    [(True, False, "full"), (False, True, "full"), (False, False, "metadata")],
+)
+async def test_fetch_gmail_by_message_id(
+    monkeypatch: pytest.MonkeyPatch, include_body: bool, download_attachments: bool, format: str
+) -> None:
+    monkeypatch.setattr(
+        app.AGENT_FUNCTION, "get_google_workspace_credentials", AsyncMock(return_value=SimpleNamespace(token="AT"))
+    )
+    get_message = AsyncMock(return_value={"id": "msg_1", "threadId": "thread_1", "payload": {}})
+    monkeypatch.setattr("skyvern.forge.sdk.workflow.models.email_inbox_block.get_json", get_message)
+    list_messages = AsyncMock()
+    monkeypatch.setattr(email, "list_folder_messages", list_messages)
+
+    result = await _execute_block_for_test(
+        _make_block(message_id="msg/1", include_body=include_body, download_attachments=download_attachments)
+    )
+
+    assert result.success is True
+    assert result.output_parameter_value["folder"] is None
+    assert [item["id"] for item in result.output_parameter_value["emails"]] == ["msg_1"]
+    assert get_message.await_args.args[1].endswith("/messages/msg%2F1")
+    assert get_message.await_args.kwargs["params"] == {"format": format}
+    list_messages.assert_not_awaited()
+
+    empty = await _execute_block_for_test(_make_block(message_id=" "))
+    assert empty.success is False and empty.error_codes == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("message_id", ["msg_1", " "])
+@pytest.mark.parametrize("overrides", [{"email_client": "outlook"}, {"credential_source": "nango"}])
+async def test_fetch_by_id_rejects_unsupported_connections(overrides: dict[str, str], message_id: str) -> None:
+    result = await _execute_block_for_test(_make_block(message_id=message_id, **overrides))
+    assert result.success is False
+    assert result.failure_reason == "Fetching by message ID requires a native Gmail connection"
+    assert result.error_codes == []
+
+
+def test_fetch_id_yaml_conversion() -> None:
+    yaml = EmailInboxBlockYAML(label="read_email", email_client="gmail", message_id="{{ message_id }}")
+    block = block_yaml_to_block(yaml, {"read_email_output": _make_output_parameter()})
+    assert block.message_id == "{{ message_id }}"

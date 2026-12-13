@@ -11,7 +11,7 @@ import structlog
 from skyvern.config import settings
 from skyvern.forge import app
 from skyvern.forge.sdk.artifact.models import ArtifactType
-from skyvern.forge.sdk.executor.run_liveness import run_lease_lost
+from skyvern.forge.sdk.executor.run_liveness import run_lease_final_write_blocked, run_write_authority
 from skyvern.forge.sdk.models import StepStatus
 from skyvern.forge.sdk.schemas.tasks import TaskStatus
 from skyvern.forge.sdk.workflow.models.code_block_recorder import (
@@ -19,12 +19,15 @@ from skyvern.forge.sdk.workflow.models.code_block_recorder import (
     PendingAction,
     PlaywrightInputDefaults,
     RecordingPage,
+    recorded_action_class,
     recorded_action_from_payload,
 )
 from skyvern.forge.sdk.workflow.models.credential_release import CredentialReleaseGuard
 from skyvern.schemas.steps import AgentStepOutput
+from skyvern.webeye.action_deadline import cancellation_pending
 from skyvern.webeye.actions.actions import Action, ActionStatus, ActionType
 from skyvern.webeye.browser_diagnostics import schedule_control_endpoint_diagnostics
+from skyvern.webeye.utils.page import ScreenshotMode, SkyvernFrame, screenshot_failure_outcome
 
 if TYPE_CHECKING:
     from playwright.async_api import Page
@@ -34,6 +37,7 @@ if TYPE_CHECKING:
     from skyvern.forge.sdk.schemas.workflow_runs import WorkflowRunBlock
     from skyvern.forge.sdk.workflow.context_manager import WorkflowRunContext
     from skyvern.forge.sdk.workflow.models.block import CodeBlock
+    from skyvern.webeye.browser_engine import BrowserEngineSelection
 
 LOG = structlog.get_logger()
 
@@ -88,6 +92,34 @@ def _withhold_values(payload: dict[str, Any]) -> dict[str, Any]:
     return {field: withhold(value) for field, value in payload.items()}
 
 
+def redact_recorded_action_payload(
+    payload: dict[str, Any], workflow_run_context: WorkflowRunContext, redaction_parameters: dict[str, Any]
+) -> dict[str, Any]:
+    masked = workflow_run_context.mask_secrets_in_data([payload])[0]
+    if not isinstance(masked, dict):
+        return _withhold_values(payload)
+    action_class = recorded_action_class(payload.get("action_type"))
+    # The parameter redactor rewrites dict keys, so a value contained in a schema field name would mangle that field.
+    # Declared field names pass as a list beside their values, keeping the redactor's whole-payload size budget.
+    trusted = [key for key in masked if key in action_class.model_fields]
+    extras = {key: value for key, value in masked.items() if key not in action_class.model_fields}
+    redacted = app.AGENT_FUNCTION.redact_codeblock_parameter_values(
+        [trusted, [masked[key] for key in trusted], extras], redaction_parameters
+    )
+    if not (
+        isinstance(redacted, list)
+        and len(redacted) == 3
+        and isinstance(redacted[1], list)
+        and len(redacted[1]) == len(trusted)
+        and isinstance(redacted[2], dict)
+    ):
+        return _withhold_values(payload)
+    rebuilt = {**redacted[2], **dict(zip(trusted, redacted[1]))}
+    # A matching bool/number becomes a string placeholder, which typed Action fields reject.
+    # Null it recursively so subclass defaults cannot silently restore user-controlled values.
+    return _null_redacted_scalars(payload, rebuilt)
+
+
 def _page_closed(page: Page) -> bool | None:
     # Separates "page was already gone" from "page was alive but hung" — a screenshot TimeoutError
     # alone cannot tell them apart. Must not raise: the caller is an except handler whose remaining
@@ -114,9 +146,11 @@ class CodeBlockActionRecording:
         credential_release_guard: CredentialReleaseGuard | None = None,
         strategy_aware_typing: bool = False,
         playwright_input_defaults: PlaywrightInputDefaults | None = None,
+        engine_selection: BrowserEngineSelection | None = None,
     ) -> None:
         self._code_block = code_block
         self._page = page
+        self._engine_selection = engine_selection
         self._workflow_run_id = workflow_run_id
         self._workflow_run_block_id = workflow_run_block_id
         self._organization_id = organization_id
@@ -244,7 +278,12 @@ class CodeBlockActionRecording:
         if not self._recording_enabled:
             return
         metadata = self._remember_action_metadata(action)
-        # page.screenshot() shares the CDP channel with the user's page calls, so it must run synchronously
+        if cancellation_pending():
+            # The shared capture refuses to start once the block is being cancelled, and the bare CancelledError
+            # it raises would replace the in-flight one that names the failing tab.
+            await self._persist_action(action, metadata)
+            return
+        # The capture shares the CDP channel with the user's page calls, so it must run synchronously
         # in the user-await chain (a backgrounded capture races the next action and clips a mid-nav frame);
         # only the page-free S3 upload is deferred off the critical path.
         capture_started = False
@@ -255,12 +294,24 @@ class CodeBlockActionRecording:
                 )
             run_block = self._workflow_run_block
             capture_started = True
-            screenshot = await self._page.screenshot(timeout=settings.CODE_BLOCK_RECORDING_SCREENSHOT_TIMEOUT_MS)
-        except Exception:
+            # animations="allow": disabling them fast-forwards finite transitions and fires their end events
+            # on the user's page between two of its statements.
+            screenshot = await SkyvernFrame.take_scrolling_screenshot(
+                page=self._page,
+                timeout=settings.CODE_BLOCK_RECORDING_SCREENSHOT_TIMEOUT_MS,
+                mode=ScreenshotMode.LITE,
+                scrolling_number=0,
+                engine_selection=self._engine_selection,
+                animations="allow",
+                record_health=False,
+            )
+        except Exception as e:
+            # A fixed label, never the exception's class name: user code can raise a class named after a parameter.
             LOG.warning(
                 "Code block screenshot capture failed",
                 workflow_run_block_id=self._workflow_run_block_id,
                 page_closed=_page_closed(self._page),
+                outcome=screenshot_failure_outcome(e, self._engine_selection),
             )
             # Only a failed capture says anything about the browser; a database error above
             # would otherwise emit probe fields describing a browser that is perfectly fine.
@@ -296,11 +347,8 @@ class CodeBlockActionRecording:
             return
         try:
             payload = action.model_dump(mode="json", warnings=False)
-            masked = self._workflow_run_context.mask_secrets_in_data([payload])[0]
-            masked = app.AGENT_FUNCTION.redact_codeblock_parameter_values(masked, self._redaction_parameters)
-            # A matching bool/number becomes a string placeholder, which typed Action fields reject.
-            # Null it recursively so subclass defaults cannot silently restore user-controlled values.
-            masked = _null_redacted_scalars(payload, masked) if isinstance(masked, dict) else _withhold_values(payload)
+            payload["action_type"] = metadata["action_type"]
+            masked = redact_recorded_action_payload(payload, self._workflow_run_context, self._redaction_parameters)
             response = masked.get("response")
             if isinstance(response, str):
                 masked["response"] = response[:RECORDED_FAILURE_RESPONSE_MAX_CHARS]
@@ -349,14 +397,14 @@ class CodeBlockActionRecording:
         self._finalized = True
         try:
             status = TaskStatus.completed if success else TaskStatus.failed
-            lease_lost = await run_lease_lost(self._workflow_run_id)
+            final_write_blocked = await run_lease_final_write_blocked(self._workflow_run_id)
             task = await app.DATABASE.tasks.update_task(
                 task_id=self._task.task_id,
                 organization_id=self._organization_id,
                 status=status,
-                keep_final_status=lease_lost,
+                keep_final_status=final_write_blocked,
             )
-            if self._step is not None and (not lease_lost or task.status == status):
+            if self._step is not None and (not final_write_blocked or task.status == status):
                 await app.DATABASE.tasks.update_step(
                     task_id=self._task.task_id,
                     step_id=self._step.step_id,
@@ -364,6 +412,7 @@ class CodeBlockActionRecording:
                     output=AgentStepOutput(action_results=[]) if success else None,
                     is_last=True,
                     organization_id=self._organization_id,
+                    write_authority_for_run=run_write_authority,
                 )
         except Exception:
             LOG.warning(
@@ -375,7 +424,12 @@ class CodeBlockActionRecording:
         # Billing counts the action rows persist() wrote, so this must stay after persist on every
         # success path; best-effort like the rest of recording — never change the block outcome.
         try:
-            await app.AGENT_FUNCTION.post_code_block_execution(self._task, self._step)
+            succeeded_labels = self._workflow_run_context.succeeded_code_block_labels
+            is_first_successful_execution = self._code_block.label not in succeeded_labels
+            succeeded_labels.add(self._code_block.label)
+            await app.AGENT_FUNCTION.post_code_block_execution(
+                self._task, self._step, is_first_successful_execution=is_first_successful_execution
+            )
         except Exception:
             LOG.warning(
                 "Code block billing hook failed",

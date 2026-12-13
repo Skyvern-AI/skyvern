@@ -2,34 +2,27 @@
 
 from __future__ import annotations
 
-from typing import Any, AsyncGenerator
+from contextlib import nullcontext
+from types import SimpleNamespace
 
 import pytest
 import pytest_asyncio
-from sqlalchemy.ext.asyncio import create_async_engine
 
+from skyvern.forge import app
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.db.agent_db import AgentDB
-from skyvern.forge.sdk.db.models import Base
+from skyvern.forge.sdk.ember.canonical_ownership import workflow_content_fingerprint
+from skyvern.forge.sdk.ember.tools.workflow_update import proposal_workflow_fingerprint
+from skyvern.forge.sdk.routes import agent_protocol
+from skyvern.forge.sdk.services.request_principal import AuthKind, RequestPrincipal
 from skyvern.forge.sdk.workflow.models.workflow import (
+    EMBER_TEST_WORKFLOW_CREATOR,
     MIXED_RUN_DEFINITION_DIGEST,
+    WORKFLOW_HUMAN_SAVE,
     WorkflowRunStatus,
     workflow_definition_sha256,
 )
-
-
-@pytest_asyncio.fixture
-async def db_engine() -> AsyncGenerator[Any]:
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-    yield engine
-    await engine.dispose()
-
-
-@pytest_asyncio.fixture
-async def agent_db(db_engine: Any) -> AsyncGenerator[AgentDB]:
-    yield AgentDB(database_string="sqlite+aiosqlite:///:memory:", debug_enabled=True, db_engine=db_engine)
+from tests.unit.conftest import as_requester
 
 
 @pytest_asyncio.fixture
@@ -53,7 +46,9 @@ async def test_create_workflow_without_attribution_defaults_to_none(agent_db: Ag
 
 
 @pytest.mark.asyncio
-async def test_create_workflow_stamps_attribution_when_passed(agent_db: AgentDB, org_id: str) -> None:
+async def test_create_workflow_stamps_attribution_when_passed(
+    agent_db: AgentDB, org_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     workflow = await agent_db.workflows.create_workflow(
         title="copilot-create",
         workflow_definition={"parameters": [], "blocks": []},
@@ -63,6 +58,128 @@ async def test_create_workflow_stamps_attribution_when_passed(agent_db: AgentDB,
     )
     assert workflow.created_by == "copilot"
     assert workflow.edited_by == "copilot"
+
+    member_key = RequestPrincipal(
+        org_id, AuthKind.member_api_key, user_id="user_member", org_role="org:member", api_key_token_id="tok_1"
+    )
+    with as_requester(member_key):
+        key_version = await agent_db.workflows.create_workflow(
+            title="key-save",
+            workflow_definition={"parameters": [], "blocks": []},
+            organization_id=org_id,
+            workflow_permanent_id=workflow.workflow_permanent_id,
+            version=2,
+            edited_by="user_member",
+        )
+    key_row = await agent_db.workflows.get_workflow(key_version.workflow_id, organization_id=org_id)
+    assert key_row is not None and key_row.requested_by == "member_api_key:tok_1"
+    # A background version has unknown provenance, even when its predecessor was key-saved.
+    background_version = await agent_db.workflows.create_workflow(
+        title="background-save",
+        workflow_definition={"parameters": [], "blocks": []},
+        organization_id=org_id,
+        workflow_permanent_id=workflow.workflow_permanent_id,
+        version=3,
+    )
+    await agent_db.workflows.update_workflow(
+        workflow_id=background_version.workflow_id,
+        organization_id=org_id,
+        workflow_definition={"parameters": [], "blocks": []},
+    )
+    background_row = await agent_db.workflows.get_workflow(background_version.workflow_id, organization_id=org_id)
+    assert background_row is not None and background_row.requested_by is None
+    with as_requester(RequestPrincipal(org_id, AuthKind.ui_session, user_id="user_member", org_role="org:member")):
+        await agent_db.workflows.update_workflow(
+            workflow_id=background_version.workflow_id,
+            organization_id=org_id,
+            workflow_definition={"parameters": [], "blocks": []},
+            edited_by="user_member",
+        )
+    person_row = await agent_db.workflows.get_workflow(background_version.workflow_id, organization_id=org_id)
+    assert person_row is not None and person_row.requested_by == f"{WORKFLOW_HUMAN_SAVE}user_member"
+    # A person's rename does not vouch for a definition saved by someone else.
+    unknown = await agent_db.workflows.create_workflow(
+        title="unknown", workflow_definition={"parameters": [], "blocks": []}, organization_id=org_id
+    )
+    with as_requester(RequestPrincipal(org_id, AuthKind.ui_session, user_id="user_member", org_role="org:member")):
+        await agent_db.workflows.update_workflow_and_reconcile_definition_params(
+            workflow_id=unknown.workflow_id, organization_id=org_id, title="renamed"
+        )
+    renamed = await agent_db.workflows.get_workflow(unknown.workflow_id, organization_id=org_id)
+    assert renamed is not None and renamed.requested_by is None
+    # A copy cannot carry a person's marker, a key's save always records the key, and only a member of this
+    # organization signed in interactively gets a person's marker.
+    scoped_key = RequestPrincipal(
+        org_id,
+        AuthKind.scoped_api_key_and_bearer,
+        user_id="user_member",
+        api_key_token_id="tok_2",
+        api_key_access_mode="scoped",
+    )
+    cases: list[tuple[RequestPrincipal | None, str | None, str | None]] = [
+        (None, f"{WORKFLOW_HUMAN_SAVE}user_member", None),
+        (member_key, f"{WORKFLOW_HUMAN_SAVE}user_member", "member_api_key:tok_1"),
+        (scoped_key, None, "scoped_api_key:tok_2:user_member"),
+        (RequestPrincipal("o_other", AuthKind.ui_session, user_id="user_member"), None, None),
+        (RequestPrincipal(org_id, AuthKind.ui_session, user_id=f"{org_id}_user"), None, None),
+        (RequestPrincipal(org_id, AuthKind.ui_session), None, None),
+    ]
+    for principal, supplied, expected in cases:
+        kwargs: dict[str, str] = {} if supplied is None else {"requested_by": supplied}
+        with as_requester(principal) if principal else nullcontext():
+            saved = await agent_db.workflows.create_workflow(
+                title="provenance",
+                workflow_definition={"parameters": [], "blocks": []},
+                organization_id=org_id,
+                **kwargs,
+            )
+        row = await agent_db.workflows.get_workflow(saved.workflow_id, organization_id=org_id)
+        assert row is not None and row.requested_by == expected, principal
+
+    async def no_default_engine(*args: object, **kwargs: object) -> None:
+        return None
+
+    monkeypatch.setattr(app, "DATABASE", agent_db)
+    monkeypatch.setattr(app, "WORKFLOW_SERVICE", agent_db.workflows)
+    monkeypatch.setattr(agent_protocol, "effective_default_engine", no_default_engine)
+    person = RequestPrincipal(org_id, AuthKind.ui_session, user_id="user_member")
+    other = RequestPrincipal(org_id, AuthKind.ui_session, user_id="user_other")
+    for principal, version, expected, other_person in [
+        (person, 1, False, False),
+        (person, 2, False, False),
+        (person, 3, True, False),
+        (other, 3, False, True),
+        (None, 3, None, None),
+        (RequestPrincipal(org_id, AuthKind.api_key), 3, None, None),
+        (RequestPrincipal(org_id, AuthKind.api_key_and_bearer, user_id="user_member"), 3, None, None),
+        (member_key, 3, None, None),
+        (scoped_key, 3, None, None),
+    ]:
+        with as_requester(principal) if principal else nullcontext():
+            result = await agent_protocol.get_workflow(
+                workflow.workflow_permanent_id,
+                version=version,
+                current_org=SimpleNamespace(organization_id=org_id),
+                template=False,
+            )
+        assert result.viewer_has_saved is expected
+        assert result.saved_by_another_person is other_person
+        dumped = result.model_dump(mode="json")
+        assert "requested_by" not in dumped
+        if expected is None:
+            assert "viewer_has_saved" not in dumped
+            assert "saved_by_another_person" not in dumped
+        else:
+            assert dumped["viewer_has_saved"] is expected
+            assert dumped["saved_by_another_person"] is other_person
+    canonical = person_row.model_dump(mode="json")
+    assert "viewer_has_saved" not in canonical
+    assert "saved_by_another_person" not in canonical
+    old_fingerprint = workflow_content_fingerprint(canonical)
+    assert proposal_workflow_fingerprint(person_row) == old_fingerprint
+    with_hints = person_row.model_copy(update={"viewer_has_saved": False, "saved_by_another_person": True})
+    assert workflow_content_fingerprint(with_hints.model_dump(mode="json")) == old_fingerprint
+    assert proposal_workflow_fingerprint(with_hints) == old_fingerprint
 
 
 @pytest.mark.asyncio
@@ -193,7 +310,7 @@ async def test_create_workflow_run_ignores_ambient_context(agent_db: AgentDB, or
 
 
 @pytest.mark.asyncio
-async def test_copilot_authorship_resolves_from_edited_by_alone(agent_db: AgentDB, org_id: str) -> None:
+async def test_ember_authorship_resolves_from_edited_by_alone(agent_db: AgentDB, org_id: str) -> None:
     """Copilot lineage survives without a created_by='copilot' stamp: the copilot writes
     edited_by unconditionally, while created_by keeps the user who created the workflow."""
     workflow = await agent_db.workflows.create_workflow(
@@ -204,22 +321,7 @@ async def test_copilot_authorship_resolves_from_edited_by_alone(agent_db: AgentD
         edited_by="copilot",
     )
     assert workflow.created_by == f"{org_id}_user"
-    assert await agent_db.workflows.is_workflow_copilot_authored(
-        workflow_permanent_id=workflow.workflow_permanent_id,
-        organization_id=org_id,
-    )
-
-
-@pytest.mark.asyncio
-async def test_workflow_never_touched_by_copilot_is_not_copilot_authored(agent_db: AgentDB, org_id: str) -> None:
-    workflow = await agent_db.workflows.create_workflow(
-        title="user-only",
-        workflow_definition={"parameters": [], "blocks": []},
-        organization_id=org_id,
-        created_by=f"{org_id}_user",
-        edited_by=f"{org_id}_user",
-    )
-    assert not await agent_db.workflows.is_workflow_copilot_authored(
+    assert await agent_db.workflows.is_ember_authored(
         workflow_permanent_id=workflow.workflow_permanent_id,
         organization_id=org_id,
     )
@@ -324,3 +426,38 @@ async def test_a_run_created_before_digests_is_never_stamped_by_a_later_attempt(
     )
 
     assert retried is not None and retried.workflow_definition_sha256 is None
+
+
+@pytest.mark.asyncio
+async def test_own_profile_link_skips_live_ember_test_version(agent_db: AgentDB, org_id: str) -> None:
+    saved = await agent_db.workflows.create_workflow(
+        title="saved",
+        workflow_definition={"parameters": [], "blocks": []},
+        organization_id=org_id,
+    )
+    test_copy = await agent_db.workflows.create_workflow(
+        title="copilot-test",
+        workflow_definition={"parameters": [], "blocks": []},
+        organization_id=org_id,
+        workflow_permanent_id=saved.workflow_permanent_id,
+        version=2,
+        created_by=EMBER_TEST_WORKFLOW_CREATOR,
+    )
+    assert test_copy.deleted_at is None
+    assert test_copy.browser_profile_id is None
+    before = await agent_db.workflows.get_workflow(test_copy.workflow_id, organization_id=org_id)
+    assert before is not None
+
+    linked = await agent_db.workflows.link_workflow_browser_profile_if_unset(
+        workflow_permanent_id=saved.workflow_permanent_id,
+        organization_id=org_id,
+        browser_profile_id="bp_own",
+    )
+
+    assert linked is True
+    saved_after = await agent_db.workflows.get_workflow(saved.workflow_id, organization_id=org_id)
+    test_after = await agent_db.workflows.get_workflow(test_copy.workflow_id, organization_id=org_id)
+    assert saved_after is not None and test_after is not None
+    assert saved_after.browser_profile_id == "bp_own"
+    assert test_after.browser_profile_id is None
+    assert test_after.modified_at == before.modified_at

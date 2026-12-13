@@ -1,7 +1,10 @@
 import base64
 import binascii
+import json
+import uuid
+from collections.abc import Collection
 from dataclasses import dataclass
-from datetime import timezone
+from datetime import datetime, timezone
 from email.utils import getaddresses, parseaddr, parsedate_to_datetime
 from typing import Any
 from urllib.parse import quote
@@ -14,8 +17,12 @@ from skyvern.services.email.gmail_client import (
     GmailAPIError,
     decode,
     get_json,
+    matching_label_id,
     payload_text,
+    raw_message_passes,
+    received_after_query,
 )
+from skyvern.services.email.response_limits import EMAIL_MAX_RETAINED_BODY_BYTES, body_bytes
 from skyvern.services.email.types import EmailAttachment, EmailMessage
 
 GMAIL_SEND_URL = "https://gmail.googleapis.com/upload/gmail/v1/users/me/messages/send"
@@ -83,8 +90,15 @@ def _quote_gmail_value(value: str) -> str | None:
     return f'"{sanitized}"'
 
 
-def _build_folder_query(sender: str | None, subject: str | None, newer_than_days: int | None) -> str:
-    query_parts: list[str] = []
+def _build_folder_query(
+    sender: str | None,
+    subject: str | None,
+    newer_than_days: int | None,
+    *,
+    unread_only: bool = False,
+    received_after: datetime | None = None,
+) -> str:
+    query_parts: list[str] = ["is:unread"] if unread_only else []
     if sender:
         quoted_sender = _quote_gmail_value(sender)
         if quoted_sender:
@@ -95,7 +109,17 @@ def _build_folder_query(sender: str | None, subject: str | None, newer_than_days
             query_parts.append(f"subject:{quoted_subject}")
     if newer_than_days is not None:
         query_parts.append(f"newer_than:{max(1, newer_than_days)}d")
+    if received_after is not None:
+        query_parts.append(received_after_query(received_after))
     return " ".join(query_parts)
+
+
+async def skip_label_id(client: httpx.AsyncClient, access_token: str, skip_label: str) -> str:
+    labels = await get_json(client, f"{GMAIL_API_BASE}/users/me/labels", access_token=access_token)
+    label_id = matching_label_id(labels, skip_label.strip())
+    if label_id is None:
+        raise GmailAPIError(status=404, code="label_not_found", message=f"Gmail label not found: {skip_label}")
+    return label_id
 
 
 def _payload_text_by_mime(payload: dict[str, Any], mime_types: set[str]) -> list[str]:
@@ -220,20 +244,29 @@ async def list_folder_messages(
     sender: str | None = None,
     subject: str | None = None,
     newer_than_days: int | None = None,
+    unread_only: bool = False,
+    skip_label: str | None = None,
+    received_after: datetime | None = None,
     max_results: int = 25,
     include_body: bool = True,
     include_attachments: bool = False,
+    exclude_ids: Collection[str] = (),
     client: httpx.AsyncClient | None = None,
 ) -> list[EmailMessage]:
     async def _list(client_: httpx.AsyncClient) -> list[EmailMessage]:
         label_id = await _resolve_label_id(client_, access_token, label)
+        skipped_label_id = await skip_label_id(client_, access_token, skip_label) if skip_label else None
         max_results_clamped = _clamp_max_results(max_results)
+        # ponytail: a client-side filter judges only the newest 100 listed; the help text asks for a time bound.
+        filters_client_side = skipped_label_id is not None or received_after is not None or bool(exclude_ids)
         params: dict[str, Any] = {
             "labelIds": label_id,
-            "maxResults": max_results_clamped,
+            "maxResults": 100 if filters_client_side else max_results_clamped,
             "includeSpamTrash": "true" if label_id in {"SPAM", "TRASH"} else "false",
         }
-        query = _build_folder_query(sender, subject, newer_than_days)
+        query = _build_folder_query(
+            sender, subject, newer_than_days, unread_only=unread_only, received_after=received_after
+        )
         if query:
             params["q"] = query
         payload = await get_json(
@@ -243,18 +276,47 @@ async def list_folder_messages(
             params=params,
         )
         messages: list[EmailMessage] = []
-        for ref in (payload.get("messages") or [])[:max_results_clamped]:
+        retained_body_bytes = 0
+        for ref in (payload.get("messages") or [])[:100]:
+            if len(messages) >= max_results_clamped:
+                break
             message_id = ref.get("id") if isinstance(ref, dict) else None
-            if not isinstance(message_id, str):
+            if not isinstance(message_id, str) or message_id in exclude_ids:
                 continue
-            message = await get_json(
-                client_,
-                f"{GMAIL_API_BASE}/users/me/messages/{quote(message_id, safe='')}",
-                access_token=access_token,
-                params={"format": "full" if include_body or include_attachments else "metadata"},
-            )
+            try:
+                message = await get_json(
+                    client_,
+                    f"{GMAIL_API_BASE}/users/me/messages/{quote(message_id, safe='')}",
+                    access_token=access_token,
+                    params={"format": "full" if include_body or include_attachments else "metadata"},
+                )
+            except GmailAPIError as exc:
+                if exc.code != "message_too_large":
+                    raise
+                if skipped_label_id is not None or received_after is not None:
+                    metadata = await get_json(
+                        client_,
+                        f"{GMAIL_API_BASE}/users/me/messages/{quote(message_id, safe='')}",
+                        access_token=access_token,
+                        params={"format": "metadata"},
+                    )
+                    if not raw_message_passes(metadata, skip_label_id=skipped_label_id, received_after=received_after):
+                        continue
+                # Same marker the connected-account read uses, so the block lists it as skipped.
+                messages.append(EmailMessage(id=message_id, attachment_list_error="message_too_large"))
+                continue
+            if not raw_message_passes(message, skip_label_id=skipped_label_id, received_after=received_after):
+                continue
             normalized = _message_from_gmail(message, include_body, include_attachments=include_attachments)
             if normalized:
+                retained_body_bytes += body_bytes(normalized)
+                if retained_body_bytes > EMAIL_MAX_RETAINED_BODY_BYTES:
+                    raise GmailAPIError(
+                        status=413,
+                        code="inbox_too_large",
+                        message="The matching emails are too large to read together; lower max_results or "
+                        "narrow the sender, subject or date filters",
+                    )
                 messages.append(normalized)
         return messages
 
@@ -287,8 +349,16 @@ async def download_attachment(
                 client_,
                 f"{GMAIL_API_BASE}/users/me/messages/{quote(message_id, safe='')}/attachments/{quote(attachment_id, safe='')}",
                 access_token=access_token,
+                # base64 of the largest allowed file, plus room for the JSON envelope around it.
+                max_response_bytes=(
+                    4 * ((max_size_bytes + 2) // 3) + 64 * 1024 if max_size_bytes is not None else None
+                ),
             )
         except GmailAPIError as exc:
+            if exc.code == "message_too_large":
+                raise GmailAPIError(
+                    status=413, code="file_size_limit", message="Gmail attachment exceeds the download limit"
+                ) from None
             if exc.status == 401 and exc.code != "reconnect_required":
                 raise GmailAPIError(
                     status=exc.status,
@@ -356,16 +426,29 @@ def _accepted_message_id(response: httpx.Response) -> str | None:
 
 
 async def send_raw_message(
-    access_token: str, mime_bytes: bytes, client: httpx.AsyncClient | None = None
+    access_token: str, mime_bytes: bytes, client: httpx.AsyncClient | None = None, *, thread_id: str | None = None
 ) -> GmailSendResult:
     """Send one RFC 822 message with exactly one HTTP attempt."""
 
     async def _post(client_: httpx.AsyncClient) -> httpx.Response:
+        content = mime_bytes
+        content_type = "message/rfc822"
+        if thread_id:
+            boundary = f"skyvern_{uuid.uuid4().hex}"
+            metadata = json.dumps({"threadId": thread_id}).encode("utf-8")
+            content = (
+                f"--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n".encode()
+                + metadata
+                + f"\r\n--{boundary}\r\nContent-Type: message/rfc822\r\n\r\n".encode()
+                + mime_bytes
+                + f"\r\n--{boundary}--\r\n".encode()
+            )
+            content_type = f'multipart/related; boundary="{boundary}"'
         return await client_.post(
             GMAIL_SEND_URL,
-            params={"uploadType": "media"},
-            content=mime_bytes,
-            headers={"Authorization": f"Bearer {access_token}", "Content-Type": "message/rfc822"},
+            params={"uploadType": "multipart" if thread_id else "media"},
+            content=content,
+            headers={"Authorization": f"Bearer {access_token}", "Content-Type": content_type},
             timeout=GMAIL_SEND_TIMEOUT_SECONDS,
         )
 

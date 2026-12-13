@@ -17,15 +17,25 @@ from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta, timezone
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, AsyncIterator, Awaitable, Callable, List, NamedTuple, TypedDict, TypeGuard, cast
+from typing import Any, AsyncIterator, Awaitable, Callable, List, Literal, NamedTuple, TypedDict, TypeGuard, cast
 
 import structlog
 from cachetools import TTLCache
 from fuzzysearch import find_near_matches
 from opentelemetry import trace as otel_trace
 from playwright._impl._errors import Error as PlaywrightError
-from playwright.async_api import BrowserContext, Download, FileChooser, Frame, Locator, Page, Request, Response
-from pydantic import BaseModel, field_validator
+from playwright.async_api import (
+    BrowserContext,
+    Download,
+    ElementHandle,
+    FileChooser,
+    Frame,
+    Locator,
+    Page,
+    Request,
+    Response,
+)
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from skyvern.config import settings
 from skyvern.constants import (
@@ -42,6 +52,8 @@ from skyvern.constants import (
 from skyvern.core.script_generations.fuzzy_matcher import match_option_exact_or_stem
 from skyvern.errors.errors import UserDefinedError, filter_to_user_defined_codes
 from skyvern.exceptions import (
+    BROWSER_CONNECTION_LOST_ERROR_CODE,
+    ActionDeadlineExceeded,
     ActionExecutionTimeout,
     BlockedHost,
     CaptchaSolveError,
@@ -56,6 +68,7 @@ from skyvern.exceptions import (
     FailedToTakeScreenshot,
     FailToClick,
     FailToHover,
+    FailToOpenLink,
     FailToSelectByIndex,
     FailToSelectByLabel,
     FailToSelectByValue,
@@ -64,11 +77,13 @@ from skyvern.exceptions import (
     IllegitComplete,
     ImaginaryFileUrl,
     ImaginarySecretValue,
+    InputElementCoveredByUntypeableElement,
     InputToInvisibleElement,
     InputToReadonlyElement,
     InteractWithDisabledElement,
     InteractWithDropdownContainer,
     InvalidElementForTextInput,
+    MissingBrowserState,
     MissingElement,
     MissingElementDict,
     MissingElementInCSSMap,
@@ -85,16 +100,18 @@ from skyvern.exceptions import (
     OptionIndexOutOfBound,
     PhoneNumberInputBrowserInteractionFailed,
     PhoneNumberInputBrowserValidityMismatch,
+    PhoneNumberInputCountryCodeMismatch,
     PhoneNumberInputMismatch,
     ScreenshotTargetClosed,
+    ScrollMadeNoProgress,
     SecretInputMismatch,
     SkyvernException,
     SkyvernHTTPException,
     SkyvernPageAnalysisTimeout,
-    UnresolvableHost,
 )
 from skyvern.experimentation.wait_utils import get_or_create_wait_config, get_wait_time
 from skyvern.forge import app
+from skyvern.forge.antibot_evidence import prompt_evidence_str
 from skyvern.forge.prompts import prompt_engine
 from skyvern.forge.sdk.api.files import (
     GuardedFileFetchHopResult,
@@ -117,12 +134,16 @@ from skyvern.forge.sdk.api.llm.api_handler_factory import (
 )
 from skyvern.forge.sdk.api.llm.exceptions import BaseLLMError, LLMProviderError
 from skyvern.forge.sdk.api.llm.schema_validator import extraction_shape_matches, validate_and_fill_extraction_result
-from skyvern.forge.sdk.artifact.storage.base import get_download_retry_started_at, is_file_from_retry_attempt
+from skyvern.forge.sdk.api.llm.utils import llm_response_log_metadata
+from skyvern.forge.sdk.artifact.storage.base import (
+    get_download_retry_started_at,
+    is_file_from_retry_attempt,
+    scope_session_downloads,
+)
+from skyvern.forge.sdk.artifact.storage.unique_pdfs import starts_like_pdf
 from skyvern.forge.sdk.browser_action_preflight import preflight_action, preflight_derived_action
 from skyvern.forge.sdk.cache import extraction_cache, extraction_shadow
-from skyvern.forge.sdk.copilot.block_goal_wrapping import unwrap_goal_fields
 from skyvern.forge.sdk.core import skyvern_context
-from skyvern.forge.sdk.core.hashing import diagnostic_fingerprint
 from skyvern.forge.sdk.core.http_request_authorization import RedirectHopAuthorizer, deny_unenrolled_redirect_hop
 from skyvern.forge.sdk.core.skyvern_context import (
     MultiFieldTotpAttempt,
@@ -138,6 +159,7 @@ from skyvern.forge.sdk.experimentation.llm_prompt_config import (
 )
 from skyvern.forge.sdk.experimentation.providers import BaseExperimentationProvider
 from skyvern.forge.sdk.experimentation.slim_llm_output import get_slim_output_template_value
+from skyvern.forge.sdk.experimentation.task_v1_gpt6_migration import task_v1_gpt6_migration_enabled
 from skyvern.forge.sdk.models import Step
 from skyvern.forge.sdk.schemas.tasks import Task
 from skyvern.forge.sdk.services.bitwarden import BitwardenConstants
@@ -151,13 +173,9 @@ from skyvern.forge.sdk.services.credentials import (
 )
 from skyvern.forge.sdk.settings_manager import SettingsManager
 from skyvern.forge.sdk.trace import apply_context_attrs, traced, traced_span
+from skyvern.forge.sdk.workflow.block_goal_wrapping import unwrap_goal_fields
 from skyvern.services import service_utils
 from skyvern.services.action_service import get_action_history
-from skyvern.services.credential_verdict_service import (
-    CredentialVerdictContext,
-    confirm_credential_verdicts,
-    needs_credential_confirmation,
-)
 from skyvern.services.run_cancellation import RunCancellation, read_run_cancellation
 from skyvern.utils.contained_effects import contained_effect
 from skyvern.utils.date_values import canonical_iso_date as _canonical_iso_date
@@ -170,6 +188,7 @@ from skyvern.utils.prompt_engine import (
 )
 from skyvern.utils.prompt_truncation import truncate_extraction_schema, truncate_previous_extracted_information
 from skyvern.utils.url_validators import redacted_url_origin, signed_url_ttl_remaining_seconds, validate_fetch_url
+from skyvern.webeye.action_deadline import under_action_deadline
 from skyvern.webeye.actions import action_phase, actions, handler_utils
 from skyvern.webeye.actions.action_phase import ActionPhase
 from skyvern.webeye.actions.action_types import ActionType
@@ -206,6 +225,7 @@ from skyvern.webeye.actions.responses import (
     STALE_TARGET_TOOL_RESULT,
     ActionAbort,
     ActionFailure,
+    ActionNotRun,
     ActionResult,
     ActionSuccess,
     StaleActionAbort,
@@ -219,30 +239,49 @@ from skyvern.webeye.browser_factory import (
     resolve_artifact_path,
     was_download_cancelled_by_skyvern,
 )
-from skyvern.webeye.browser_state import BLANK_PAGE_URLS, BrowserState
+from skyvern.webeye.browser_object_predicates import is_page_like
+from skyvern.webeye.browser_state import BLANK_PAGE_URLS, BrowserState, get_browser_connection_loss
 from skyvern.webeye.cdp_download_interceptor import (
     BROWSER_DOWNLOAD_EVENT_ADMISSION_GRACE_SECONDS,
     DOWNLOAD_MIME_TYPES,
     MAX_FILE_SIZE_BYTES,
     begin_requested_download_for_context,
-    download_filename_from_suffix,
     extract_filename,
     false_click_download_attribution_is_quiescent,
     finish_requested_download_for_context,
     has_download_interceptor_for_context,
-    is_download_response,
+    has_download_response_headers,
     normalize_download_filename,
     publish_download_bytes_for_context,
     redacted_exception_origin,
     settle_browser_downloads_for_context,
 )
+from skyvern.webeye.computer_surface import BrowserComputerSurface, ComputerSurface, HeldKeysNotSupported
+from skyvern.webeye.dom_inspection import (
+    is_static_listbox_option_snapshot,
+    read_static_listbox_option_snapshot,
+)
+from skyvern.webeye.frame_documents import (
+    FrameDocumentNotSaved,
+    FrameDocumentRecorder,
+    download_target_path,
+    ensure_frame_document_recorder,
+    looks_like_pdf,
+    record_configured_target,
+    save_unshown_document,
+)
 from skyvern.webeye.main_world_eval import evaluate_in_main_world
 from skyvern.webeye.navigation import (
+    ClickedPopupNavigation,
+    SelfGetNavigation,
+    SelfGetNavigationTarget,
     clear_task_nav_error_code,
+    read_download_navigation_target,
     record_task_nav_error_code,
     revalidate_redirect_chain,
 )
-from skyvern.webeye.real_browser_state import is_external_browser_state
+from skyvern.webeye.real_browser_state import RealBrowserState, is_external_browser_state
+from skyvern.webeye.redacted_screen_mask import cover_opened_redacted_values, cover_typed_redacted_values
 from skyvern.webeye.scraper.scraped_page import (
     CleanupElementTreeFunc,
     ElementTreeBuilder,
@@ -265,12 +304,16 @@ from skyvern.webeye.utils.dom import (
     InteractiveElement,
     SkyvernElement,
     SkyvernOptionType,
+    bounded_lookup_call,
     is_element_detached_error,
+    is_engine_timeout_error,
     is_incompatible_text_input_error,
     is_post_dispatch_click_timeout,
     resolve_locator,
 )
+from skyvern.webeye.utils.flutter_semantics import FLUTTER_TEXT_FIELD_JS, FRAME_SETTLE_TIMEOUT_SECONDS, TWO_FRAMES_JS
 from skyvern.webeye.utils.page import (
+    ElementScrollMetrics,
     SkyvernFrame,
     _all_page_frames,
     _blob_url_origin,
@@ -340,6 +383,10 @@ DOWNLOAD_OBSERVED_BUT_EMPTY_FOLLOWUP_MESSAGE = (
     "A file download was observed but no file could be saved from it. "
     "If the goal still requires this file, keep trying to download it rather than reporting the goal complete."
 )
+DOWNLOAD_TIMEOUT_FAILURE_MESSAGE = (
+    "This download started but did not finish within the download timeout, so no file was saved. "
+    "The file may be too large or the site may have stalled; try a smaller export or a different download link."
+)
 # Arming/tearing down blob URL retention is best-effort and must never stall a download action.
 _BLOB_RETENTION_ARMING_TIMEOUT_SECONDS = 5.0
 SENSITIVE_CLIPBOARD_CLEAR_FAILED_FOLLOWUP_MESSAGE = (
@@ -350,10 +397,10 @@ _PASTE_TEXT_CLIPBOARD_LOCK = asyncio.Lock()
 
 _MULTI_FIELD_TOTP_OPERATION_TIMEOUT_MS = 2000
 _MULTI_FIELD_TOTP_OPERATION_TIMEOUT_SECONDS = _MULTI_FIELD_TOTP_OPERATION_TIMEOUT_MS / 1000
+_DESKTOP_DRAG_STEPS = 5
 
 FIX_TEL_INPUT_DIGIT_DROP_FLAG = "FIX_TEL_INPUT_DIGIT_DROP"
 COLLAPSE_SELECT_FANOUT_FLAG = "COLLAPSE_SELECT_FANOUT"
-COLLAPSE_CUSTOM_SELECT_FANOUT_FLAG = "COLLAPSE_CUSTOM_SELECT_FANOUT"
 COLLAPSE_AUTOCOMPLETE_FANOUT_FLAG = "COLLAPSE_AUTOCOMPLETE_FANOUT"
 COLLAPSE_XP_ASSIGNMENT_FLAG = "COLLAPSE_XP_ASSIGNMENT"
 # Nested dispatch replaces contexts, so run-stickiness is process-local and keyed by run ID.
@@ -409,6 +456,12 @@ class CustomSelectFamilyOutcome(StrEnum):
 # calendar stepped one month per click) while stopping a walk that cannot finish inside the action
 # execution deadline — the deadline cancels the action, which skips every recovery below.
 DATEPICKER_WALK_BUDGET_SECONDS = 300.0
+# A click that reveals a whole document (a modal holding a long filing, say) can add thousands of
+# elements; rescraping and resolving them one by one once ran into the 20-minute action cap.
+# under_action_deadline adds its headroom, so the scan ends about 35 s in.
+DROPDOWN_SCAN_BUDGET_MS = 30_000
+# Checked after the rescrape; it skips the menu search over a reveal no menu could be.
+DROPDOWN_SCAN_MAX_NEW_ELEMENTS = 5000
 DOWNLOAD_EVENT_ACTIVE_DIR_GRACE_SECONDS = 60
 DOWNLOAD_IN_FLIGHT_EXTENSION_MAX_SECONDS = 120
 DOWNLOAD_IN_FLIGHT_POLL_INTERVAL_SECONDS = 1.0
@@ -603,6 +656,14 @@ def _is_totp_sentinel(value: Any) -> bool:
     return value in {BitwardenConstants.TOTP, OnePasswordConstants.TOTP, AzureVaultConstants.TOTP}
 
 
+def _is_card_secret_parameter(task: Task, parameter: str | None, *, resolved_to_a_secret: bool) -> bool:
+    """A card secret always resolves to a value other than its id, so a parameter that resolved to
+    itself is never one -- checking that first keeps a plain page value off the card-masking path."""
+    if not resolved_to_a_secret:
+        return False
+    return app.WORKFLOW_CONTEXT_MANAGER.is_card_secret_text(task.workflow_run_id, parameter)
+
+
 async def _apply_secret_visual_mask_if_needed(
     skyvern_element: SkyvernElement,
     *,
@@ -610,23 +671,28 @@ async def _apply_secret_visual_mask_if_needed(
     is_secret_value: bool,
     is_totp_value: bool,
     is_totp_sequence: bool = False,
+    is_card_secret: bool = False,
 ) -> None:
-    if not settings.ENABLE_SECRET_VISUAL_MASKING or not app.WORKFLOW_CONTEXT_MANAGER.mask_secrets_enabled_for_run(
-        workflow_run_id
-    ):
+    if not settings.ENABLE_SECRET_VISUAL_MASKING:
         return
-    if is_secret_value or is_totp_value or is_totp_sequence:
+    # A card number or CVV stays masked even when the workflow never opted in: the mask is CSS-only,
+    # so it cannot change what the page submits, and plaintext card data is legible for as long as
+    # the run's screenshots and recording are retained.
+    if not is_card_secret and not app.WORKFLOW_CONTEXT_MANAGER.mask_secrets_enabled_for_run(workflow_run_id):
+        return
+    if is_secret_value or is_totp_value or is_totp_sequence or is_card_secret:
         await skyvern_element.apply_secret_visual_mask()
 
 
 async def _apply_active_element_secret_visual_mask_if_needed(
-    page: Page, text: str | None, workflow_run_id: str | None
+    page: Page, text: str | None, workflow_run_id: str | None, *, is_card_secret: bool = False
 ) -> None:
-    if (
-        not settings.ENABLE_SECRET_VISUAL_MASKING
-        or not text
-        or not app.WORKFLOW_CONTEXT_MANAGER.mask_secrets_enabled_for_run(workflow_run_id)
-    ):
+    if not settings.ENABLE_SECRET_VISUAL_MASKING or not text:
+        return
+    if is_card_secret:
+        await apply_secret_visual_mask_to_active_element(page)
+        return
+    if not app.WORKFLOW_CONTEXT_MANAGER.mask_secrets_enabled_for_run(workflow_run_id):
         return
     try:
         secret_values = app.WORKFLOW_CONTEXT_MANAGER.get_secret_values_for_run(
@@ -638,6 +704,48 @@ async def _apply_active_element_secret_visual_mask_if_needed(
         return
     if isinstance(secret_values, set) and text in secret_values:
         await apply_secret_visual_mask_to_active_element(page)
+
+
+# The input a non-browser computer surface performs itself.
+_NON_BROWSER_SURFACE_INPUT_TYPES = frozenset(
+    {
+        ActionType.CLICK,
+        ActionType.INPUT_TEXT,
+        ActionType.WAIT,
+        ActionType.SCROLL,
+        ActionType.KEYPRESS,
+        ActionType.MOVE,
+        ActionType.DRAG,
+        ActionType.LEFT_MOUSE,
+    }
+)
+# What a non-browser computer surface can do: its own input, plus actions that only end or report the step.
+_NON_BROWSER_SURFACE_ACTION_TYPES = _NON_BROWSER_SURFACE_INPUT_TYPES | {
+    ActionType.NULL_ACTION,
+    ActionType.COMPLETE,
+    ActionType.TERMINATE,
+    ActionType.EXTRACT,
+}
+
+
+def secret_derived_input(workflow_run_id: str | None, parameter: str, value: str) -> bool:
+    """Whether typed text came from a run secret: a resolved placeholder, alone or embedded, or a secret or fetched
+    code the model typed literally. Uses the unfloored registries, not the redaction set. Fails closed."""
+    if value != parameter:
+        return True
+    try:
+        manager = app.WORKFLOW_CONTEXT_MANAGER
+        if manager.is_secret_text(workflow_run_id, parameter):
+            return True
+        literals = set(manager.secret_values_for_drop_check(workflow_run_id))
+        if (context := skyvern_context.current()) is not None:
+            literals |= context.runtime_secret_values
+        if workflow_run_id is not None and (run_context := manager.workflow_run_contexts.get(workflow_run_id)):
+            literals |= run_context.runtime_otp_values
+    except Exception:
+        LOG.warning("Failed to resolve secret provenance for unmaskable input", exc_info=True)
+        return True
+    return any(literal and literal in value for literal in literals)
 
 
 def _normalize_select_shadow_text(text: Any | None) -> str:
@@ -804,10 +912,14 @@ def _truncate_select_shadow_field(text: str | None) -> str | None:
     return text[:SELECT_SHADOW_MATCH_FIELD_MAX_CHARS] + "…"
 
 
-def _normalized_select_shadow_field(text: str | None) -> str | None:
-    if text is None:
+def _select_shadow_length(text: str | None) -> int | None:
+    return None if text is None else len(text)
+
+
+def _select_shadow_equal(left: str | None, right: str | None) -> bool | None:
+    if left is None or right is None:
         return None
-    return _truncate_select_shadow_field(_normalize_select_shadow_text(text))
+    return _normalize_select_shadow_text(left) == _normalize_select_shadow_text(right)
 
 
 def _collapse_select_shadow_field(text: str | None) -> str | None:
@@ -904,18 +1016,18 @@ async def _verify_autocomplete_option_identity(
             LOG.info(
                 "Autocomplete option index differed from deterministic candidate; accepting label match",
                 expected_index=matched_index,
-                expected_label=matched_label,
+                expected_label_length=len(str(matched_label or "")),
                 actual_index=actual_index,
-                actual_label=actual_label,
+                actual_label_length=len(str(actual_label or "")),
             )
         return True
 
     LOG.info(
         "Autocomplete option identity did not match deterministic candidate",
         expected_index=matched_index,
-        expected_label=matched_label,
+        expected_label_length=len(str(matched_label or "")),
         actual_index=actual_index,
-        actual_label=actual_label,
+        actual_label_length=len(str(actual_label or "")),
     )
     return False
 
@@ -936,8 +1048,8 @@ async def _verify_autocomplete_input_readback(
     LOG.info(
         "Autocomplete read-back did not match deterministic option",
         expected_index=matched_index,
-        expected_label=matched_label,
-        actual_value=actual_value,
+        expected_label_length=len(str(matched_label or "")),
+        actual_value_length=len(str(actual_value or "")),
     )
     return False
 
@@ -1223,18 +1335,20 @@ def _log_select_shadow_match(
         if matched_index is not None and result.agrees is not True:
             matched_candidate = candidates[matched_index] if matched_index < len(candidates) else {}
             disagreement_fields = {
-                "target_value": _truncate_select_shadow_field(target_value),
+                "target_value_length": len(str(target_value or "")),
                 "matched_index": matched_index,
-                "matched_label": _truncate_select_shadow_field(matched_candidate.get("label")),
-                "matched_value": _truncate_select_shadow_field(matched_candidate.get("value")),
+                "matched_label_length": _select_shadow_length(matched_candidate.get("label")),
+                "matched_value_length": _select_shadow_length(matched_candidate.get("value")),
                 "matched_element_id": matched_candidate.get("element_id"),
                 "llm_index": result.llm_index,
-                "llm_value": _truncate_select_shadow_field(result.llm_value),
+                "llm_value_length": _select_shadow_length(result.llm_value),
                 "llm_element_id": result.llm_element_id,
-                "normalized_target_value": _normalized_select_shadow_field(target_value),
-                "normalized_matched_label": _normalized_select_shadow_field(matched_candidate.get("label")),
-                "normalized_matched_value": _normalized_select_shadow_field(matched_candidate.get("value")),
-                "normalized_llm_value": _normalized_select_shadow_field(result.llm_value),
+                "llm_value_equals_matched_label_normalized": _select_shadow_equal(
+                    result.llm_value, matched_candidate.get("label")
+                ),
+                "llm_value_equals_matched_value_normalized": _select_shadow_equal(
+                    result.llm_value, matched_candidate.get("value")
+                ),
             }
             disagreement_fields = {key: value for key, value in disagreement_fields.items() if value is not None}
         LOG.info(
@@ -1248,29 +1362,6 @@ def _log_select_shadow_match(
         )
     except Exception:
         LOG.debug("select_shadow_match failed", exc_info=True)
-
-
-def _download_target_path(download_dir: Path, suggested_filename: str | None) -> Path:
-    filename = Path(suggested_filename or "download").name
-    stem, suffix = os.path.splitext(filename)
-    context = skyvern_context.current()
-    download_suffix = context.download_suffix if context else None
-    if download_suffix:
-        # Name the file by the block-configured download_suffix so the watcher syncs the
-        # request-based name instead of the site's suggested name.
-        existing = {p.name for p in download_dir.iterdir()} if download_dir.exists() else set()
-        target_name = download_filename_from_suffix(download_suffix, suffix, existing, original_filename=filename)
-        if context:
-            context.download_suffix_applied_files[target_name] = (filename, download_suffix)
-        LOG.info(
-            "download_suffix_target_named",
-            context_task_id=context.task_id if context else None,
-            context_download_suffix_fp=diagnostic_fingerprint(download_suffix),
-            suggested_filename_fp=diagnostic_fingerprint(suggested_filename),
-            desired_name_fp=diagnostic_fingerprint(target_name),
-        )
-        return download_dir / target_name
-    return download_dir / f"{uuid.uuid4()}-{stem or 'download'}{suffix}"
 
 
 def _blob_download_candidate_pages(download: Download, page: Page) -> list[Page]:
@@ -1494,6 +1585,146 @@ async def _adopted_session_download_binding(
         )
 
 
+# One budget for the whole adopted-session iframe recovery, so a hung server cannot out-wait the download loop.
+_ADOPTED_BLOB_PDF_RECOVERY_TIMEOUT_SECONDS = 30.0
+
+
+_BLOB_IFRAME_SRC_TITLE_JS = (
+    "() => Array.from(document.querySelectorAll('iframe')).map((f) => [f.src || '', f.title || ''])"
+)
+
+
+def _strip_url_fragment(url: str) -> str:
+    return url.split("#", 1)[0]
+
+
+async def _blob_iframe_src_titles(page: Page) -> dict[str, str]:
+    """Map each blob: <iframe> src (fragment-stripped) to its title attribute, across every frame."""
+    mapping: dict[str, str] = {}
+    main_frame = page.main_frame
+    for frame in _all_page_frames(page):
+        target: Page | Frame = page if frame is main_frame else frame
+        try:
+            pairs = await SkyvernFrame.evaluate(frame=target, expression=_BLOB_IFRAME_SRC_TITLE_JS)
+        except Exception:
+            continue
+        if not isinstance(pairs, list):
+            continue
+        for pair in pairs:
+            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                continue
+            src, title = pair
+            if isinstance(src, str) and src.startswith("blob:"):
+                mapping.setdefault(_strip_url_fragment(src), title if isinstance(title, str) else "")
+    return mapping
+
+
+async def _read_blob_pdf_bytes(page: Page, blob_url: str, workflow_run_id: str | None) -> bytes | None:
+    """Read a blob: URL and return its bytes only when they are a non-empty PDF, else None."""
+    data = await SkyvernFrame.read_blob_url_bytes(
+        page=page,
+        blob_url=blob_url,
+        workflow_run_id=workflow_run_id,
+        max_size_bytes=MAX_FILE_SIZE_BYTES,
+        probe=True,
+    )
+    if data and looks_like_pdf(data):
+        return data
+    return None
+
+
+async def _recover_adopted_session_blob_pdf_iframe(
+    page: Page, download: Download, workflow_run_id: str | None
+) -> bytes | None:
+    """Best-effort recovery of a statement PDF from a live same-origin blob: <iframe> when the download's own bytes are lost.
+
+    An adopted/persistent session can fire a client-side blob download whose bytes are unrecoverable
+    (empty ``save_as`` and an unfetchable download URL) while the statement is still displayed in a
+    same-origin ``blob:`` PDF iframe — a different, still-live object readable from the document that
+    minted it. Candidates come from the iframe ``src`` attribute, not ``frame.url``: Chromium's built-in
+    PDF viewer reports the framed document's URL as ``about:blank`` while the element keeps its blob src.
+
+    Matching the download's suggested filename against exactly one iframe title basename is a
+    conservative correlation, not proof that the iframe holds the requested document — a stale iframe
+    left from an earlier same-named document could still match. It is chosen because it is far safer
+    than trusting whatever single PDF happens to be on screen. No suggested filename, no match, or
+    several equally-titled matches all fail closed (return None) — an ambiguous or unmatched viewer is
+    never saved. The matched candidate is scoped to the download's blob origin, capped at
+    ``MAX_FILE_SIZE_BYTES``, and must carry PDF magic. Because this is a best-effort backstop, any
+    page/frame access error during candidate discovery or reading also fails closed.
+    """
+    download_origin = _blob_url_origin(download.url)
+    if download_origin is None:
+        return None
+
+    suggested = os.path.basename(download.suggested_filename or "").strip().lower()
+    if not suggested:
+        # Non-sensitive: reason + booleans/counts only, never filename/title/blob URL/domain.
+        LOG.info(
+            "Adopted-session blob PDF iframe recovery skipped",
+            workflow_run_id=workflow_run_id,
+            reason="missing_suggested_filename",
+        )
+        return None
+
+    try:
+        src_titles = await _blob_iframe_src_titles(page)
+        same_origin_candidates = [src for src in src_titles if _blob_url_origin(src) == download_origin]
+        named = [
+            src for src in same_origin_candidates if os.path.basename(src_titles[src]).strip().lower() == suggested
+        ]
+
+        if len(named) == 1:
+            # Freshness gate: the candidate blob must be a live key in this action window's retention
+            # Map, proving it was minted through the pre-click wrapper. A lingering iframe reusing a
+            # common filename would otherwise pass the title/PDF gates and save the wrong document.
+            freshness = await probe_blob_action_freshness(page, named[0], workflow_run_id=workflow_run_id)
+            if not freshness.retained:
+                LOG.info(
+                    "Adopted-session blob PDF iframe recovery skipped",
+                    workflow_run_id=workflow_run_id,
+                    reason="not_action_fresh" if freshness.state_observed else "retention_state_unobservable",
+                )
+                return None
+            # The single filename match must itself be a real PDF; otherwise fail closed rather than
+            # fall back to any other on-screen blob iframe.
+            return await _read_blob_pdf_bytes(page, named[0], workflow_run_id)
+
+        if len(named) > 1:
+            LOG.warning(
+                "Adopted-session blob PDF iframe recovery skipped",
+                workflow_run_id=workflow_run_id,
+                reason="duplicate_filename_match",
+                candidate_count=len(same_origin_candidates),
+                match_count=len(named),
+            )
+        elif not same_origin_candidates:
+            LOG.info(
+                "Adopted-session blob PDF iframe recovery skipped",
+                workflow_run_id=workflow_run_id,
+                reason="no_same_origin_blob_iframe",
+                candidate_count=0,
+            )
+        else:
+            LOG.info(
+                "Adopted-session blob PDF iframe recovery skipped",
+                workflow_run_id=workflow_run_id,
+                reason="no_filename_title_match",
+                candidate_count=len(same_origin_candidates),
+            )
+        return None
+    except Exception as exc:
+        # Best-effort backstop: a page/frame torn down mid-discovery (e.g. remote session closing)
+        # must fail closed, not raise. CancelledError (BaseException) still propagates.
+        LOG.warning(
+            "Adopted-session blob PDF iframe recovery skipped",
+            workflow_run_id=workflow_run_id,
+            reason="recovery_error",
+            error_type=type(exc).__name__,
+        )
+        return None
+
+
 async def _save_adopted_session_download(
     download: Download,
     page: Page,
@@ -1511,7 +1742,7 @@ async def _save_adopted_session_download(
     A provider-owned remote non-blob event is signal-only and returns None; blob and default behavior
     are unchanged.
     """
-    download_target = _download_target_path(download_dir, download.suggested_filename)
+    download_target = download_target_path(download_dir, download.suggested_filename)
     if download_binding == DownloadBinding.SESSION_DIR and not download.url.startswith("blob:"):
         # Signal-only for a provider-owned remote binding: the run connection holds no bytes to save_as
         # and a URL replay would run through the wrong identity, so defer to the provider destination.
@@ -1526,6 +1757,7 @@ async def _save_adopted_session_download(
     # (matching _persist_captured_download's empty-file handling and the CDP interceptor).
     if download.url.startswith("blob:") and eager_blob_bytes:
         download_target.write_bytes(eager_blob_bytes)
+        await record_configured_target(download_target)
         return download_target
     if download.url.startswith("blob:") and eager_blob_bytes == b"":
         LOG.warning(
@@ -1561,19 +1793,20 @@ async def _save_adopted_session_download(
         if blob_bytes is None:
             # The download event's own blob is unreadable (owner torn down / remote-CDP), but the
             # statement is often still displayed in a live same-origin blob: PDF iframe whose bytes
-            # are recoverable. Bounded by the same budget as blocked-inline-PDF recovery.
+            # are recoverable.
             recovered_bytes: bytes | None = None
             try:
-                async with asyncio.timeout(_BLOCKED_INLINE_PDF_RECOVERY_TIMEOUT_SECONDS):
+                async with asyncio.timeout(_ADOPTED_BLOB_PDF_RECOVERY_TIMEOUT_SECONDS):
                     recovered_bytes = await _recover_adopted_session_blob_pdf_iframe(page, download, workflow_run_id)
             except asyncio.TimeoutError:
                 LOG.warning(
                     "Adopted-session blob PDF iframe recovery exceeded its budget; treating as no recovery",
                     workflow_run_id=workflow_run_id,
-                    recovery_budget_seconds=_BLOCKED_INLINE_PDF_RECOVERY_TIMEOUT_SECONDS,
+                    recovery_budget_seconds=_ADOPTED_BLOB_PDF_RECOVERY_TIMEOUT_SECONDS,
                 )
             if recovered_bytes is not None:
                 download_target.write_bytes(recovered_bytes)
+                await record_configured_target(download_target)
                 LOG.info(
                     "Recovered adopted-session statement from a live blob: PDF iframe",
                     download_dir=str(download_dir),
@@ -1590,6 +1823,7 @@ async def _save_adopted_session_download(
             )
             return None
         download_target.write_bytes(blob_bytes)
+        await record_configured_target(download_target)
         return download_target
 
     try:
@@ -1609,6 +1843,7 @@ async def _save_adopted_session_download(
             )
             return None
         download_target.write_bytes(body)
+        await record_configured_target(download_target)
         return download_target
     except (SkyvernHTTPException, HttpException) as exc:
         LOG.error(
@@ -1642,6 +1877,15 @@ _false_click_download_eligible: ContextVar[bool] = ContextVar("false_click_downl
 # them. Fails toward retention -- a missed suppression stays committed, degrading to base-equivalent
 # retention rather than releasing a genuinely-owned claim.
 _browser_dispatch_committed: ContextVar[bool] = ContextVar("browser_dispatch_committed", default=False)
+# Set by the step executor around a click or Enter on a one-time code group's submit or resend control: the
+# action may reach the page once, so no fallback runs after a click that might already have landed.
+otp_single_dispatch: ContextVar[bool] = ContextVar("otp_single_dispatch", default=False)
+# What such an action did to the page: "dispatched" once the click or key press returned, "unknown" from the
+# first await that may reach the page until then, None when it is known not to have reached the page.
+otp_dispatch_effect: ContextVar[str | None] = ContextVar("otp_dispatch_effect", default=None)
+# When set, a successful click returns its own result, and a list it opens stays open for an explicit later
+# action instead of entering the sequential dropdown selection.
+single_target_click: ContextVar[bool] = ContextVar("single_target_click", default=False)
 
 
 def _suppress_redundant_desired_click() -> list[ActionResult]:
@@ -2038,6 +2282,7 @@ async def _persist_captured_download(
                 return _CapturedDownloadPersistence(None, "path_unavailable")
             await download.save_as(target)
             if target.is_file() and target.stat().st_size:
+                await record_configured_target(target)
                 return _CapturedDownloadPersistence(target, "saved")
             target.unlink(missing_ok=True)
             return _CapturedDownloadPersistence(None, "empty")
@@ -2105,150 +2350,6 @@ _INLINE_IFRAME_SRC_JS = "() => Array.from(document.querySelectorAll('iframe')).m
 # in well under a second; 30s is generous headroom for a slow-but-alive server while a hung one can
 # no longer out-wait the download loop this recovery backstops.
 _BLOCKED_INLINE_PDF_RECOVERY_TIMEOUT_SECONDS = 30.0
-
-
-def _looks_like_pdf(data: bytes) -> bool:
-    # A real PDF starts with %PDF-, optionally after a single exact UTF-8 BOM. Match the whole
-    # 3-byte BOM sequence (not individual BOM bytes) and anchor at the start so HTML/JSON error
-    # pages that merely mention the marker further down are rejected.
-    header = data[3:] if data[:3] == b"\xef\xbb\xbf" else data
-    return header[:5] == b"%PDF-"
-
-
-_BLOB_IFRAME_SRC_TITLE_JS = (
-    "() => Array.from(document.querySelectorAll('iframe')).map((f) => [f.src || '', f.title || ''])"
-)
-
-
-def _strip_url_fragment(url: str) -> str:
-    return url.split("#", 1)[0]
-
-
-async def _blob_iframe_src_titles(page: Page) -> dict[str, str]:
-    """Map each blob: <iframe> src (fragment-stripped) to its title attribute, across every frame."""
-    mapping: dict[str, str] = {}
-    main_frame = page.main_frame
-    for frame in _all_page_frames(page):
-        target: Page | Frame = page if frame is main_frame else frame
-        try:
-            pairs = await SkyvernFrame.evaluate(frame=target, expression=_BLOB_IFRAME_SRC_TITLE_JS)
-        except Exception:
-            continue
-        if not isinstance(pairs, list):
-            continue
-        for pair in pairs:
-            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
-                continue
-            src, title = pair
-            if isinstance(src, str) and src.startswith("blob:"):
-                mapping.setdefault(_strip_url_fragment(src), title if isinstance(title, str) else "")
-    return mapping
-
-
-async def _read_blob_pdf_bytes(page: Page, blob_url: str, workflow_run_id: str | None) -> bytes | None:
-    """Read a blob: URL and return its bytes only when they are a non-empty PDF, else None."""
-    data = await SkyvernFrame.read_blob_url_bytes(
-        page=page,
-        blob_url=blob_url,
-        workflow_run_id=workflow_run_id,
-        max_size_bytes=MAX_FILE_SIZE_BYTES,
-        probe=True,
-    )
-    if data and _looks_like_pdf(data):
-        return data
-    return None
-
-
-async def _recover_adopted_session_blob_pdf_iframe(
-    page: Page, download: Download, workflow_run_id: str | None
-) -> bytes | None:
-    """Best-effort recovery of a statement PDF from a live same-origin blob: <iframe> when the download's own bytes are lost.
-
-    An adopted/persistent session can fire a client-side blob download whose bytes are unrecoverable
-    (empty ``save_as`` and an unfetchable download URL) while the statement is still displayed in a
-    same-origin ``blob:`` PDF iframe — a different, still-live object readable from the document that
-    minted it. Candidates come from the iframe ``src`` attribute, not ``frame.url``: Chromium's built-in
-    PDF viewer reports the framed document's URL as ``about:blank`` while the element keeps its blob src.
-
-    Matching the download's suggested filename against exactly one iframe title basename is a
-    conservative correlation, not proof that the iframe holds the requested document — a stale iframe
-    left from an earlier same-named document could still match. It is chosen because it is far safer
-    than trusting whatever single PDF happens to be on screen. No suggested filename, no match, or
-    several equally-titled matches all fail closed (return None) — an ambiguous or unmatched viewer is
-    never saved. The matched candidate is scoped to the download's blob origin, capped at
-    ``MAX_FILE_SIZE_BYTES``, and must carry PDF magic. Because this is a best-effort backstop, any
-    page/frame access error during candidate discovery or reading also fails closed.
-    """
-    download_origin = _blob_url_origin(download.url)
-    if download_origin is None:
-        return None
-
-    suggested = os.path.basename(download.suggested_filename or "").strip().lower()
-    if not suggested:
-        # Non-sensitive: reason + booleans/counts only, never filename/title/blob URL/domain.
-        LOG.info(
-            "Adopted-session blob PDF iframe recovery skipped",
-            workflow_run_id=workflow_run_id,
-            reason="missing_suggested_filename",
-        )
-        return None
-
-    try:
-        src_titles = await _blob_iframe_src_titles(page)
-        same_origin_candidates = [src for src in src_titles if _blob_url_origin(src) == download_origin]
-        named = [
-            src for src in same_origin_candidates if os.path.basename(src_titles[src]).strip().lower() == suggested
-        ]
-
-        if len(named) == 1:
-            # Freshness gate: the candidate blob must be a live key in this action window's retention
-            # Map, proving it was minted through the pre-click wrapper. A lingering iframe reusing a
-            # common filename would otherwise pass the title/PDF gates and save the wrong document.
-            freshness = await probe_blob_action_freshness(page, named[0], workflow_run_id=workflow_run_id)
-            if not freshness.retained:
-                LOG.info(
-                    "Adopted-session blob PDF iframe recovery skipped",
-                    workflow_run_id=workflow_run_id,
-                    reason="not_action_fresh" if freshness.state_observed else "retention_state_unobservable",
-                )
-                return None
-            # The single filename match must itself be a real PDF; otherwise fail closed rather than
-            # fall back to any other on-screen blob iframe.
-            return await _read_blob_pdf_bytes(page, named[0], workflow_run_id)
-
-        if len(named) > 1:
-            LOG.warning(
-                "Adopted-session blob PDF iframe recovery skipped",
-                workflow_run_id=workflow_run_id,
-                reason="duplicate_filename_match",
-                candidate_count=len(same_origin_candidates),
-                match_count=len(named),
-            )
-        elif not same_origin_candidates:
-            LOG.info(
-                "Adopted-session blob PDF iframe recovery skipped",
-                workflow_run_id=workflow_run_id,
-                reason="no_same_origin_blob_iframe",
-                candidate_count=0,
-            )
-        else:
-            LOG.info(
-                "Adopted-session blob PDF iframe recovery skipped",
-                workflow_run_id=workflow_run_id,
-                reason="no_filename_title_match",
-                candidate_count=len(same_origin_candidates),
-            )
-        return None
-    except Exception as exc:
-        # Best-effort backstop: a page/frame torn down mid-discovery (e.g. remote session closing)
-        # must fail closed, not raise. CancelledError (BaseException) still propagates.
-        LOG.warning(
-            "Adopted-session blob PDF iframe recovery skipped",
-            workflow_run_id=workflow_run_id,
-            reason="recovery_error",
-            error_type=type(exc).__name__,
-        )
-        return None
 
 
 async def _collect_inline_iframe_src_candidates(page: Page) -> list[str]:
@@ -2328,7 +2429,7 @@ async def _recover_blocked_inline_pdf_download(
                 exc_info=True,
             )
             continue
-        if not data or not _looks_like_pdf(data):
+        if not data or not looks_like_pdf(data):
             continue
         if pdf_candidate is not None:
             # A second distinct candidate src is a PDF: the action window is ambiguous, fail closed.
@@ -2356,10 +2457,11 @@ async def _recover_blocked_inline_pdf_download(
     )
     if handled_by_interceptor:
         return intercepted_target
-    target = _download_target_path(download_dir, base_name)
+    target = download_target_path(download_dir, base_name)
     try:
         download_dir.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
+        await record_configured_target(target)
     except OSError:
         LOG.warning(
             "Failed to persist recovered blocked-iframe PDF",
@@ -2427,6 +2529,15 @@ async def _recover_download_page(
     timeout_seconds: float,
     recovery_site: str,
 ) -> Page | None:
+    connection_loss = get_browser_connection_loss(browser_state)
+    if connection_loss is not None:
+        raise MissingBrowserState(
+            task_id=task.task_id,
+            workflow_run_id=task.workflow_run_id,
+            diagnostic=connection_loss,
+            detected_at=datetime.now(UTC),
+            failure_reason=BROWSER_CONNECTION_LOST_ERROR_CODE,
+        )
     LOG.warning(
         "Working page closed during download action; recreating it before continuing",
         workflow_run_id=task.workflow_run_id,
@@ -2499,6 +2610,9 @@ async def _recover_download_page(
                     recovery_site=recovery_site,
                     exc_info=True,
                 )
+        # A connection lost while recovery was in flight ends the action, so the caller never starts waiting.
+        if get_browser_connection_loss(browser_state) is not None:
+            raise
         return None
     return recovered_page
 
@@ -2596,6 +2710,15 @@ def _deduplicate_new_downloaded_file_paths(
             continue
 
         if checksum in seen_checksums:
+            if starts_like_pdf(fp) is not False:
+                # A PDF capture, or one whose first bytes cannot be read, stays on disk; outputs list verified content once.
+                LOG.info(
+                    "Keeping duplicate PDF download from single action",
+                    file=os.path.basename(fp),
+                    duplicate_of=os.path.basename(seen_checksums[checksum]),
+                    checksum=checksum,
+                )
+                continue
             LOG.info(
                 "Removing duplicate downloaded file from single action",
                 file=os.path.basename(fp),
@@ -2645,36 +2768,10 @@ class CustomSingleSelectResult:
         if not isinstance(self.action_result, ActionSuccess):
             return True
 
-        if await self.dropdown_menu.get_locator().count() == 0:
+        if await bounded_lookup_call(self.dropdown_menu.get_locator().count) == 0:
             return True
 
         return not await self.skyvern_frame.get_element_visible(self.dropdown_menu.get_locator())
-
-
-def is_ul_or_listbox_element_factory(
-    incremental_scraped: IncrementalScrapePage, task: Task, step: Step
-) -> Callable[[dict], Awaitable[bool]]:
-    async def wrapper(element_dict: dict) -> bool:
-        element_id: str = element_dict.get("id", "")
-        try:
-            element = await SkyvernElement.create_from_incremental(incremental_scraped, element_id)
-        except Exception:
-            LOG.debug(
-                "Failed to element in the incremental page",
-                element_id=element_id,
-                exc_info=True,
-            )
-            return False
-
-        if element.get_tag_name() == "ul":
-            return True
-
-        if await element.get_attr("role") == "listbox":
-            return True
-
-        return False
-
-    return wrapper
 
 
 CheckFilterOutElementIDFunc = Callable[[dict, Page | Frame], Awaitable[bool]]
@@ -2688,7 +2785,7 @@ def check_existed_but_not_option_element_in_dom_factory(
         if not element_id:
             return False
         try:
-            locator = frame.locator(f"[{SKYVERN_ID_ATTR}={element_id}]")
+            locator = frame.locator(f'[{SKYVERN_ID_ATTR}="{element_id}"]')
             current_element = SkyvernElement(
                 locator=locator,
                 frame=frame,
@@ -2780,6 +2877,7 @@ async def check_phone_number_format(
     scraped_page: ScrapedPage,
     task: Task,
     step: Step,
+    field_current_value: str | None = None,
 ) -> str:
     # check the phone number format
     LOG.info(
@@ -2805,22 +2903,37 @@ async def check_phone_number_format(
     )
 
     check_phone_number_format_response = CheckPhoneNumberFormatResponse.model_validate(json_response)
+    recommended_phone_number = check_phone_number_format_response.recommended_phone_number
     if (
         not check_phone_number_format_response.is_phone_number_input
         or check_phone_number_format_response.is_current_format_correct
-        or not check_phone_number_format_response.recommended_phone_number
+        or not recommended_phone_number
     ):
+        return value
+
+    # A country picker next to an international field selects the same dial code the field holds, so
+    # dropping the dial code here leaves the picker to infer a country from the national digits.
+    if _recommendation_drops_dial_code(value, recommended_phone_number) and _tel_field_carries_dial_code(
+        field_value=field_current_value,
+        placeholder=await skyvern_element.get_attr("placeholder"),
+        autocomplete=await skyvern_element.get_attr("autocomplete"),
+    ):
+        LOG.info(
+            "Keeping the country calling code of an international phone input, ignoring the recommended number",
+            element_id=skyvern_element.get_id(),
+            source_digit_count=len(_phone_digits(value)),
+            recommended_digit_count=len(_phone_digits(recommended_phone_number)),
+        )
         return value
 
     LOG.info(
         "The current phone number format is incorrect, using the recommended phone number",
         element_id=skyvern_element.get_id(),
         source_digit_count=len(_phone_digits(value)),
-        recommended_digit_count=len(_phone_digits(check_phone_number_format_response.recommended_phone_number)),
-        digit_count_changed=len(_phone_digits(value))
-        != len(_phone_digits(check_phone_number_format_response.recommended_phone_number)),
+        recommended_digit_count=len(_phone_digits(recommended_phone_number)),
+        digit_count_changed=len(_phone_digits(value)) != len(_phone_digits(recommended_phone_number)),
     )
-    return check_phone_number_format_response.recommended_phone_number
+    return recommended_phone_number
 
 
 def _phone_digits(value: str | None) -> str:
@@ -2830,7 +2943,7 @@ def _phone_digits(value: str | None) -> str:
 def _input_target_log_fields(*, is_tel: bool, text: str) -> dict[str, str | int]:
     if is_tel:
         return {"target_digit_count": len(_phone_digits(text))}
-    return {"target_value": text}
+    return {"target_value_length": len(text)}
 
 
 def _browser_error_log_fields(exc: Exception, *, is_tel: bool) -> dict[str, str]:
@@ -2855,6 +2968,92 @@ def _phone_readback_digits_match(
 
 def _has_explicit_nanp_country_code(value: str | None) -> bool:
     return re.match(r"\+1|1[ \-.(]", (value or "").strip()) is not None
+
+
+_DIAL_CODE_PREFIX_RE = re.compile(r"^\s*\+\s*\d")
+# Shorter digit strings are more likely an extension or a local number than an international number
+# whose leading digits a widget could read as a country calling code.
+_MIN_INTERNATIONAL_PHONE_DIGITS = 8
+_NATIONAL_ONLY_AUTOCOMPLETE_TOKENS = frozenset({"tel-national", "tel-local", "tel-area-code", "tel-extension"})
+
+
+def _has_explicit_dial_code(value: str | None) -> bool:
+    return _DIAL_CODE_PREFIX_RE.match(value or "") is not None
+
+
+def _is_international_phone_form(value: str | None) -> bool:
+    # A leading "+" makes the digits that follow a country calling code plus the number. Unlike
+    # _has_explicit_dial_code this accepts a bare "+", which is a field's own international form
+    # before any digits are in it.
+    return (value or "").lstrip().startswith("+")
+
+
+def _tel_field_carries_dial_code(*, field_value: str | None, placeholder: str | None, autocomplete: str | None) -> bool:
+    """Whether this field takes the international number, so a paired country picker only mirrors it."""
+    autocomplete_tokens = (autocomplete or "").lower().split()
+    if _NATIONAL_ONLY_AUTOCOMPLETE_TOKENS.intersection(autocomplete_tokens):
+        return False
+    # A placeholder needs a dial code in it to be about phone format at all ("+ Add phone" is not); an
+    # example number in a national box can still read as one, which keeps a code the site may not want
+    # over dropping one it does. A value of bare "+" is what such a field holds before anything is typed.
+    return (
+        "tel" in autocomplete_tokens
+        or _has_explicit_dial_code(placeholder)
+        or _is_international_phone_form(field_value)
+    )
+
+
+def _recommendation_drops_dial_code(value: str, recommended: str) -> bool:
+    if not _has_explicit_dial_code(value) or _is_international_phone_form(recommended):
+        return False
+    value_digits = _phone_digits(value)
+    recommended_digits = _phone_digits(recommended)
+    return (
+        bool(recommended_digits)
+        and len(recommended_digits) < len(value_digits)
+        and (
+            value_digits.endswith(recommended_digits)
+            or (
+                recommended_digits.startswith("0")
+                and len(recommended_digits) > 1
+                and value_digits.endswith(recommended_digits[1:])
+            )
+        )
+    )
+
+
+def _tel_country_code_mismatch(
+    *, expected_value: str, actual_value: str | None, dial_code_withheld: bool = False
+) -> PhoneNumberInputCountryCodeMismatch | None:
+    """A field rendering its value in international form while reading digits of the number itself as the
+    country calling code. ``dial_code_withheld`` says the digits typed are a number whose own calling code
+    was taken off, which is the only evidence that a "+" in front of them is the wrong country: digits
+    that were never written with a "+" can equally be an international number given without one.
+    """
+    if not _is_international_phone_form(actual_value):
+        return None
+    expected_digits = _phone_digits(expected_value)
+    actual_digits = _phone_digits(actual_value)
+    if not actual_digits:
+        return None
+    if _has_explicit_dial_code(expected_value):
+        # A national trunk zero promoted to a false calling code also hides the lost dial code.
+        actual_without_trunk_prefix = (
+            actual_digits[1:] if actual_digits.startswith("0") and len(actual_digits) > 1 else actual_digits
+        )
+        if not (
+            len(actual_digits) < len(expected_digits)
+            and (expected_digits.endswith(actual_digits) or expected_digits.endswith(actual_without_trunk_prefix))
+        ):
+            return None
+    elif not dial_code_withheld or actual_digits != expected_digits:
+        return None
+    elif len(actual_digits) < _MIN_INTERNATIONAL_PHONE_DIGITS:
+        return None
+    return PhoneNumberInputCountryCodeMismatch(
+        expected_digit_count=len(expected_digits),
+        actual_digit_count=len(actual_digits),
+    )
 
 
 def _nanp_national_digits(value: str | None) -> str | None:
@@ -3007,7 +3206,7 @@ async def _resolve_collapse_xp_assignment(
 
 async def _resolve_collapse_gate(
     task: Task,
-    family_flag: str,
+    family_flag: str | None,
     log_label: str,
     *,
     consult_assignment: bool = True,
@@ -3029,7 +3228,7 @@ async def _resolve_collapse_gate(
             "workflow_permanent_id": workflow_permanent_id or "",
             "script_mode": "true" if script_mode_run else "false",
         }
-        family_enabled = bool(
+        family_enabled = family_flag is None or bool(
             await experimentation_provider.is_feature_enabled_cached(
                 family_flag,
                 organization_id,
@@ -3073,14 +3272,6 @@ async def _is_collapse_select_fanout_enabled(task: Task) -> bool:
     return gate.family_enabled
 
 
-async def _is_collapse_custom_select_fanout_enabled(task: Task) -> bool:
-    return await _is_collapse_fanout_enabled(
-        task,
-        COLLAPSE_CUSTOM_SELECT_FANOUT_FLAG,
-        "collapse-custom-select-fanout",
-    )
-
-
 async def _is_collapse_autocomplete_fanout_enabled(task: Task) -> bool:
     return await _is_collapse_fanout_enabled(
         task,
@@ -3103,6 +3294,7 @@ async def verify_phone_input_digits(
     locator: Locator,
     expected_value: str,
     allow_nanp_country_prefix: bool = False,
+    dial_code_withheld: bool = False,
     pattern: str | None = None,
     maxlength: str | None = None,
     engine_selection: BrowserEngineSelection | None = None,
@@ -3126,6 +3318,11 @@ async def verify_phone_input_digits(
             expected_digit_count=len(expected_digits),
             actual_digit_count=len(actual_digits),
         )
+    country_code_mismatch = _tel_country_code_mismatch(
+        expected_value=expected_value, actual_value=actual_value, dial_code_withheld=dial_code_withheld
+    )
+    if country_code_mismatch is not None:
+        raise country_code_mismatch
     LOG.info(
         "Phone input read-back verified",
         expected_digit_count=len(expected_digits),
@@ -3140,6 +3337,7 @@ async def _verify_tel_input_after_fill(
     tag_name: str,
     expected_value: str,
     allow_nanp_country_prefix: bool,
+    dial_code_withheld: bool = False,
     pattern: str | None = None,
     maxlength: str | None = None,
     engine_selection: BrowserEngineSelection | None = None,
@@ -3149,6 +3347,7 @@ async def _verify_tel_input_after_fill(
         locator=skyvern_element.get_locator(),
         expected_value=expected_value,
         allow_nanp_country_prefix=allow_nanp_country_prefix,
+        dial_code_withheld=dial_code_withheld,
         pattern=pattern,
         maxlength=maxlength,
         engine_selection=engine_selection,
@@ -3203,7 +3402,10 @@ async def _fill_nanp_tel_with_readback(
                 skyvern_element=skyvern_element,
                 tag_name=tag_name,
                 expected_value=national_digits,
+                # An E.164 retry exists only for a number written with its own "+1", so typing the
+                # national digits is both what permits a rendered "+1" and what withheld that code.
                 allow_nanp_country_prefix=e164_fallback is not None,
+                dial_code_withheld=e164_fallback is not None,
                 pattern=pattern,
                 maxlength=maxlength,
                 engine_selection=engine_selection,
@@ -3250,7 +3452,14 @@ async def _fill_nanp_tel_with_readback(
     return None
 
 
-async def _log_tel_fallback_fill_digit_counts(
+class TelFallbackReadback(NamedTuple):
+    expected_digit_count: int
+    actual_digit_count: int | None
+    country_code_mismatch: PhoneNumberInputCountryCodeMismatch | None = None
+    digits_match: bool = False
+
+
+async def _read_back_tel_fallback_fill(
     *,
     skyvern_element: SkyvernElement,
     tag_name: str,
@@ -3258,9 +3467,10 @@ async def _log_tel_fallback_fill_digit_counts(
     task_id: str | None,
     step_id: str | None,
     engine_selection: BrowserEngineSelection | None = None,
-) -> tuple[int, int | None]:
-    # Observability only: the LLM-fallback tel fill has no raising read-back, so a digit drop there is
-    # otherwise invisible. Count-only (values may be secrets) and never fails the action.
+) -> TelFallbackReadback:
+    # The LLM-fallback tel fill has no raising read-back, so a digit drop there is otherwise invisible.
+    # Counts are logged for every fill (values may be secrets); only a wrong international reading of
+    # the number is reported back as a failure.
     expected_digit_count = len(_phone_digits(expected_value))
     try:
         actual_value = await get_input_value(
@@ -3269,6 +3479,28 @@ async def _log_tel_fallback_fill_digit_counts(
             engine_selection=engine_selection,
         )
         actual_digit_count = len(_phone_digits(actual_value))
+        expected_digits = _phone_digits(expected_value)
+        actual_digits = _phone_digits(actual_value)
+        field_asserts_nanp = (
+            len(expected_digits) == 10
+            and actual_digits == f"1{expected_digits}"
+            and (actual_value or "").strip().startswith("+1")
+            and _tel_constraints_accept(
+                actual_value or "",
+                pattern=await skyvern_element.get_attr("pattern"),
+                maxlength=await skyvern_element.get_attr("maxlength"),
+            )
+        )
+        # `(0)` explicitly marks an optional national trunk prefix; all other digits must match.
+        optional_trunk_digits = _phone_digits(re.sub(r"\(\s*0\s*\)", "", expected_value))
+        digits_match = (
+            _phone_readback_digits_match(
+                expected_digits,
+                actual_digits,
+                allow_nanp_country_prefix=field_asserts_nanp,
+            )
+            or actual_digits == optional_trunk_digits
+        )
         LOG.info(
             "Tel fallback fill digit counts",
             expected_digit_count=expected_digit_count,
@@ -3278,7 +3510,17 @@ async def _log_tel_fallback_fill_digit_counts(
             task_id=task_id,
             step_id=step_id,
         )
-        return expected_digit_count, actual_digit_count
+        country_code_mismatch = _tel_country_code_mismatch(expected_value=expected_value, actual_value=actual_value)
+        if country_code_mismatch is not None:
+            LOG.warning(
+                "Phone input country calling code mismatch",
+                element_id=skyvern_element.get_id(),
+                expected_digit_count=expected_digit_count,
+                actual_digit_count=actual_digit_count,
+                task_id=task_id,
+                step_id=step_id,
+            )
+        return TelFallbackReadback(expected_digit_count, actual_digit_count, country_code_mismatch, digits_match)
     except Exception as exc:
         LOG.warning(
             "Failed to read back tel fallback fill",
@@ -3286,7 +3528,39 @@ async def _log_tel_fallback_fill_digit_counts(
             step_id=step_id,
             error_type=type(exc).__name__,
         )
-        return expected_digit_count, None
+        return TelFallbackReadback(expected_digit_count, None, digits_match=False)
+
+
+async def _tel_fill_recovers_with_source_number(
+    *,
+    skyvern_element: SkyvernElement,
+    tag_name: str,
+    source_value: str,
+    task_id: str | None,
+    step_id: str | None,
+    engine_selection: BrowserEngineSelection | None = None,
+) -> bool:
+    """Re-enter the number as the task gave it, once a recommended format left the field under another
+    country calling code. The field renders a "+", so it takes the number whole."""
+    try:
+        await skyvern_element.input_clear()
+        await skyvern_element.input_fill(text=source_value)
+    except Exception as exc:
+        LOG.warning(
+            "Failed to re-enter the phone number with its country calling code",
+            element_id=skyvern_element.get_id(),
+            error_type=type(exc).__name__,
+        )
+        return False
+    readback = await _read_back_tel_fallback_fill(
+        skyvern_element=skyvern_element,
+        tag_name=tag_name,
+        expected_value=source_value,
+        task_id=task_id,
+        step_id=step_id,
+        engine_selection=engine_selection,
+    )
+    return readback.digits_match and readback.country_code_mismatch is None
 
 
 _CARD_NUMBER_MIN_DIGITS = 13
@@ -3544,11 +3818,82 @@ def _secret_readback_matches(expected: str, actual_value: str | None) -> bool:
 def _is_navigation_teardown_error(exc: BaseException, engine_selection: BrowserEngineSelection | None) -> bool:
     # A read-back that races a form auto-submit sees the execution context torn down by navigation; the value
     # was accepted and submitted, so the caller treats it as success rather than a mismatch. Only THIS run's
-    # engine errors qualify, and the message set matches the incremental handler's navigation tolerance.
+    # engine errors qualify; recovery can also report that the old element's context no longer exists.
     if not _is_selected_engine_error(exc, engine_selection):
         return False
     message = str(exc).lower()
-    return "execution context was destroyed" in message or "navigation" in message or "target closed" in message
+    return any(
+        marker in message
+        for marker in ("execution context was destroyed", "cannot find context", "navigation", "target closed")
+    )
+
+
+async def _is_flutter_text_field(
+    skyvern_element: SkyvernElement, engine_selection: BrowserEngineSelection | None
+) -> bool:
+    deadline = asyncio.get_running_loop().time() + 2
+    try:
+        return (
+            await SkyvernFrame.evaluate(
+                frame=skyvern_element.get_frame(),
+                expression=FLUTTER_TEXT_FIELD_JS,
+                arg=await skyvern_element.get_element_handler(timeout=2000),
+                engine_selection=engine_selection,
+                deadline=deadline,
+            )
+            is True
+        )
+    except Exception:
+        return False
+
+
+async def _two_frames_passed(
+    skyvern_element: SkyvernElement,
+    engine_selection: BrowserEngineSelection | None,
+    element_handle: ElementHandle | None = None,
+) -> bool:
+    # A supplied handle keeps the wait in the document that accepted the write, even if the locator now resolves anew.
+    deadline = asyncio.get_running_loop().time() + FRAME_SETTLE_TIMEOUT_SECONDS
+    try:
+        frames = await SkyvernFrame.evaluate(
+            frame=skyvern_element.get_frame(),
+            expression=TWO_FRAMES_JS,
+            arg=element_handle
+            if element_handle is not None
+            else await skyvern_element.get_element_handler(timeout=FRAME_SETTLE_TIMEOUT_SECONDS * 1000),
+            engine_selection=engine_selection,
+            deadline=deadline,
+        )
+    except SkyvernPageAnalysisTimeout as error:
+        # Recovery may exhaust its deadline after the document disappeared. Preserve the selected engine's
+        # teardown error so the post-write caller can distinguish a submission from a same-document no-frame wait.
+        cause = error.__context__
+        while cause is not None:
+            if _is_navigation_teardown_error(cause, engine_selection):
+                raise cause
+            cause = cause.__context__
+        return False
+    except Exception as error:
+        # The field did not resolve within the bound.
+        if _is_selected_engine_timeout(error, engine_selection):
+            return False
+        raise
+    return frames is True
+
+
+async def _clear_unverified_secret(skyvern_element: SkyvernElement) -> None:
+    # The ActionFailure only skips this step's submit, so a field left holding the unverified value lets a
+    # later step send a wrong credential toward an account lockout, and a non-password field's value reaches
+    # prompts through the scraper (a scramble is a reordering, so exact-value redaction misses it). Clearing
+    # is best effort: the mismatch stands whether or not it lands.
+    try:
+        await skyvern_element.input_clear()
+    except Exception as exc:
+        LOG.warning(
+            "Could not clear the credential field after a read-back mismatch",
+            element_id=skyvern_element.get_id(),
+            error_type=type(exc).__name__,
+        )
 
 
 async def _fill_secret_with_readback(
@@ -3583,6 +3928,23 @@ async def _fill_secret_with_readback(
     readback_expected = text
     date_recovered = False
     await skyvern_element.refresh_locator_if_stale()
+    deferred_editing = await _is_flutter_text_field(skyvern_element, engine_selection)
+    if deferred_editing:
+        # The field starts editing in the first frame after it is focused and writes its own copy of the value over
+        # the input then, so the write waits for that frame.
+        await skyvern_element.focus()
+        if not await _two_frames_passed(skyvern_element, engine_selection):
+            LOG.warning(
+                "Credential field drew no frame after it was focused; nothing was entered",
+                element_id=skyvern_element.get_id(),
+            )
+            return ActionFailure(SecretInputMismatch())
+    # Keep the original document's handle: a locator can resolve into a replacement, even at the same URL.
+    written_element = (
+        await skyvern_element.get_element_handler(timeout=FRAME_SETTLE_TIMEOUT_SECONDS * 1000)
+        if deferred_editing
+        else None
+    )
     if sequential_first:
         await skyvern_element.input_sequentially(text=text)
     else:
@@ -3599,6 +3961,11 @@ async def _fill_secret_with_readback(
                 raise
             readback_expected = canonical
             date_recovered = True
+        # The sequential transport emits the keyboard events a JS-gated form tracks edits with; an atomic fill
+        # emits none, so without this the login form keeps its submit disabled over a correctly filled field.
+        # A deferred-editing field is excluded: `blur` ends its editing session, which it drives itself.
+        if not deferred_editing:
+            await skyvern_element.commit_input_value()
 
     if _secret_input_cannot_round_trip(readback_expected, maxlength=maxlength):
         LOG.info(
@@ -3611,6 +3978,11 @@ async def _fill_secret_with_readback(
         # Returns (value, navigated). A read-back that races a form auto-submit sees the context torn down;
         # navigated=True means the value was submitted, so the caller stops and treats it as success.
         try:
+            # The field's next frame can still overwrite the write, so a value read before it confirms nothing.
+            if written_element is not None and not await _two_frames_passed(
+                skyvern_element, engine_selection, written_element
+            ):
+                return None, False
             value = await get_input_value(
                 tag_name=tag_name, locator=skyvern_element.get_locator(), engine_selection=engine_selection
             )
@@ -3652,6 +4024,7 @@ async def _fill_secret_with_readback(
     await skyvern_element.input_clear()
     if date_recovered:
         await skyvern_element.input_fill(text=readback_expected)
+        await skyvern_element.commit_input_value()
     else:
         await skyvern_element.input_sequentially(text=text)
     actual_value, navigated = await _read_back()
@@ -3668,6 +4041,7 @@ async def _fill_secret_with_readback(
         "Secret input read-back mismatch after retry",
         element_id=skyvern_element.get_id(),
     )
+    await _clear_unverified_secret(skyvern_element)
     return ActionFailure(SecretInputMismatch())
 
 
@@ -4241,8 +4615,8 @@ async def _normal_select_readback_contradicts(
         LOG.info(
             "Failed to read normal select option after deterministic selection; keeping select_option success",
             expected_index=matched_index,
-            expected_label=matched_label,
-            expected_value=matched_value,
+            expected_label_length=len(str(matched_label or "")),
+            expected_value_length=len(str(matched_value or "")),
             exc_info=True,
         )
         return False
@@ -4251,8 +4625,8 @@ async def _normal_select_readback_contradicts(
         LOG.info(
             "Normal select read-back returned unexpected payload; keeping select_option success",
             expected_index=matched_index,
-            expected_label=matched_label,
-            expected_value=matched_value,
+            expected_label_length=len(str(matched_label or "")),
+            expected_value_length=len(str(matched_value or "")),
             actual_selection=selection,
         )
         return False
@@ -4276,11 +4650,13 @@ async def _normal_select_readback_contradicts(
     LOG.info(
         "Normal select read-back did not match deterministic option",
         expected_index=matched_index,
-        expected_label=expected_label,
-        expected_value=expected_value,
+        expected_label_length=len(str(expected_label or "")),
+        expected_value_length=len(str(expected_value or "")),
         actual_index=actual_index,
-        actual_label=actual_label,
-        actual_value=actual_value,
+        actual_label_length=len(str(actual_label or "")),
+        actual_value_length=len(str(actual_value or "")),
+        labels_equal_normalized=" ".join(str(actual_label or "").split()).casefold()
+        == str(expected_label or "").casefold(),
     )
     return True
 
@@ -4330,14 +4706,14 @@ class AutoCompletionResult(BaseModel):
     action_result: ActionResult = ActionSuccess()
 
 
-# Upstream HTTP statuses that count as download-failure evidence; adjacent 5xx (501/505/507/...) are excluded.
+# Common XHR/fetch statuses retained for diagnostics; Document responses accept every HTTP 5xx for attribution.
 _OBSERVED_DOWNLOAD_FAILURE_STATUSES = frozenset({500, 502, 503, 504})
 # Hard cap on the per-action set of xhr/fetch requests eligible for passive status observation. Bounds
 # retained request-object references under a request storm; at the cap we stop tracking new requests
 # (logging once) instead of growing without limit.
 _MAX_STATUS_OBSERVATION_REQUESTS = 64
-# Grace after seal_in_flight_requests() during which a newly initiated xhr/fetch can still enter status
-# observation. Bounds the observation window to the action plus a JS-initiated second hop, so an unrelated
+# Grace after seal_in_flight_requests() during which a newly initiated xhr/fetch or Document can still enter
+# status observation. Bounds the observation window to the action plus a JS-initiated second hop, so an unrelated
 # heartbeat/poll fired minutes into the long download-wait loop can never stamp download_failure_status.
 _STATUS_OBSERVATION_POST_SEAL_GRACE_SECONDS = 2.0
 
@@ -4351,28 +4727,45 @@ class ScopedXhrDownloadCapture:
 
     Automatically attaches to new pages opened during the action window
     (e.g. target="_blank" links) so XHR responses on child tabs are captured.
+
+    Without a download directory, listens only for the click's bound document
+    request on the acting page.
     """
 
     def __init__(
         self,
         page: Page,
-        download_dir: Path,
+        download_dir: Path | None,
         timeout_seconds: float = BROWSER_DOWNLOAD_TIMEOUT,
         monotonic: Callable[[], float] = time.monotonic,
+        target_frame: Page | Frame | None = None,
     ) -> None:
         self._page = page
         self._download_dir = download_dir
         self._timeout_seconds = timeout_seconds
         self._monotonic = monotonic
+        self._attributable_frames = {page.main_frame}
+        if target_frame is not None:
+            self._attributable_frames.add(target_frame.main_frame if is_page_like(target_frame) else target_frame)
         self._saved: set[str] = set()
         self._extra_pages: list[Page] = []
         self._capture_responses = False
         self._active = False
         self._accept_new_requests = False
-        # Passive, site-agnostic status observation: records only a server 5xx integer status for any
-        # xhr/fetch request initiated during this download action's window. No URL, host, header, body,
-        # or other request detail is ever retained.
+        # XHR/fetch status remains diagnostic; only a 5xx Document response in the main or action-target
+        # frame is attributable without initiator instrumentation.
         self._observed_download_failure_status: int | None = None
+        self._attributed_download_failure_status: int | None = None
+        self.download_navigation_target: tuple[Frame | None, str, str] | None = None
+        self._clicked_popup: ClickedPopupNavigation | None = None
+        self._self_get_navigation: SelfGetNavigation | None = None
+        self._latest_target_request: Request | None = None
+        self._latest_main_document_request: Request | None = None
+        self.target_site_failure_status: int | None = None
+        self._target_started = asyncio.Event()
+        self._target_admit_until = float("inf")
+        self._target_response = asyncio.Event()
+        self._target_commit_wake: asyncio.Event | None = None
         # Response-body drain count is separate from request-lifecycle tracking for the bounded wait extension.
         self._in_flight = 0
         self._response_tasks: set[asyncio.Task[None]] = set()
@@ -4384,10 +4777,9 @@ class ScopedXhrDownloadCapture:
         # flight before this action (never seen by _on_request) is excluded. Bounded by
         # _MAX_STATUS_OBSERVATION_REQUESTS; never gates wait extension.
         self._status_observation_requests: set[Request] = set()
-        # Child pages whose bootstrap provenance was established while inside the observation window.
-        # A bootstrap hop on such a page stays observation-eligible after the deadline (proven
-        # action-owned); a child page first seen at/after the deadline is admitted for wait extension
-        # but never grants observation provenance, so its 5xx cannot become action-caused evidence.
+        # Child pages whose bootstrap provenance and main frame were established inside the observation
+        # window. A bootstrap hop on such a page stays observation-eligible after the deadline (proven
+        # action-owned); a child page first seen at/after the deadline never grants either attribution.
         self._status_observation_child_pages: set[Page] = set()
         self._status_observation_capped = False
         # Monotonic deadline for admitting NEW requests into status observation. None until seal, meaning
@@ -4408,14 +4800,222 @@ class ScopedXhrDownloadCapture:
     def observed_download_failure_status(self) -> int | None:
         return self._observed_download_failure_status
 
+    @property
+    def attributed_download_failure_status(self) -> int | None:
+        return self._attributed_download_failure_status
+
     def _within_status_observation_window(self) -> bool:
         deadline = self._status_observation_deadline
         if deadline is None:
             return True
         return self._monotonic() < deadline
 
+    def track_navigation_target(self, frame: Frame | None, url: str, method: str) -> None:
+        if frame is None:
+            self._clicked_popup = ClickedPopupNavigation(self._page, url, method)
+        else:
+            self.download_navigation_target = (frame, url, method)
+
+    @contextlib.asynccontextmanager
+    async def watch_self_get(
+        self,
+        target: SelfGetNavigationTarget,
+        deadline: float | None = None,
+        *,
+        dispatched: Callable[[Exception], bool] | None = None,
+    ) -> AsyncIterator[None]:
+        """`dispatched` names the dispatch errors raised after the click landed, such as a navigation wait that timed
+        out. The witness still settles for those before the error propagates, and keeps only a response that arrived."""
+        observer = SelfGetNavigation(target)
+        confirmed = False
+
+        async def confirm() -> bool:
+            if self._self_get_navigation is not observer:
+                return False
+            now = asyncio.get_running_loop().time()
+            settled = now + BROWSER_DOWNLOAD_EVENT_ADMISSION_GRACE_SECONDS
+            if deadline is not None:
+                settled = min(deadline, settled)
+            if not await observer.confirmed(settled):
+                return False
+            if self._latest_target_request is None:
+                return True
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout_at(settled):
+                    await self._target_response.wait()
+            return await observer.confirmed(settled)
+
+        try:
+            with contextlib.suppress(Exception):
+                await observer.arm(self._page)
+                self._self_get_navigation = observer
+            try:
+                yield
+            except Exception as error:
+                if dispatched is not None and dispatched(error):
+                    confirmed = await confirm() and self._target_response.is_set()
+                raise
+            confirmed = await confirm()
+        finally:
+            if self._self_get_navigation is observer:
+                self._self_get_navigation = None
+                if not confirmed:
+                    self._latest_target_request = self.target_site_failure_status = None
+            await observer.close()
+
+    def self_get_quiet(self) -> bool:
+        return self._self_get_navigation is not None and self._self_get_navigation.quiet()
+
+    def seal_navigation_target(self) -> None:
+        self.download_navigation_target = None
+        if self._clicked_popup is not None:
+            self._clicked_popup.seal()
+
+    def target_failure(self) -> tuple[Request, int] | None:
+        if self._active and self._clicked_popup is not None:
+            return self._clicked_popup.failure()
+        request, status = self._latest_target_request, self.target_site_failure_status
+        if self._active and request is not None and status is not None and request.frame.is_detached() is not True:
+            return request, status
+        return None
+
+    def site_failure_status(self, task: Task, action: Action, state: BrowserState | None) -> int | None:
+        request, status = self._latest_target_request, self.target_site_failure_status
+        if isinstance(state, RealBrowserState) and request is not None and status is not None:
+            evidence = state.site_request_error(self._page, request, status, frame=request.frame)
+            return state.record_action_site_error(task.task_id, task.started_at, action, evidence)
+        return status
+
+    async def settle_popup(self) -> None:
+        if self._clicked_popup is not None:
+            await self._clicked_popup.settle()
+
+    async def settle_navigation_target(self, *, input_ack_only: bool, deadline: float) -> None:
+        now = asyncio.get_running_loop().time()
+        admit_until = min(deadline, now + BROWSER_DOWNLOAD_EVENT_ADMISSION_GRACE_SECONDS) if input_ack_only else now
+        if self._clicked_popup is not None:
+            await self._clicked_popup.settle(admit_until=admit_until, deadline=deadline)
+            return
+        if input_ack_only and self.download_navigation_target is not None:
+            self._target_admit_until = admit_until
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout_at(admit_until):
+                    await self._target_started.wait()
+        self.seal_navigation_target()
+        if self._latest_target_request is not None:
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout_at(deadline):
+                    await self._target_response.wait()
+
+    async def settle_child_action_commit(self, frame: Frame, deadline: float) -> None:
+        evidence = self.target_failure()
+        if evidence is None or evidence[0].frame is not frame or not 500 <= evidence[1] < 600:
+            return
+        request, status = evidence
+        generation = self._target_response
+        wake = self._target_commit_wake = asyncio.Event()
+        try:
+            await RealBrowserState.wait_for_child_action_commit(
+                self._page,
+                frame,
+                request,
+                deadline=min(
+                    deadline, asyncio.get_running_loop().time() + BROWSER_DOWNLOAD_EVENT_ADMISSION_GRACE_SECONDS
+                ),
+                wake=wake,
+                still_retained=lambda: (
+                    self._active
+                    and self._target_response is generation
+                    and self._latest_target_request is request
+                    and self.target_site_failure_status == status
+                ),
+            )
+        finally:
+            self._target_commit_wake = None
+
+    def reset_navigation_target(self) -> None:
+        self.finish_navigation_target(keep_popup=False)
+        self._latest_target_request = self.target_site_failure_status = None
+        self._target_started.clear()
+        self._target_admit_until = float("inf")
+        self._target_response = asyncio.Event()
+
+    def finish_navigation_target(self, *, keep_popup: bool = True) -> None:
+        if self._target_commit_wake is not None:
+            self._target_commit_wake.set()
+        self.download_navigation_target = None
+        if self._self_get_navigation is not None:
+            self._self_get_navigation = None
+            self._latest_target_request = self.target_site_failure_status = None
+        if popup := self._clicked_popup:
+            if keep_popup and (evidence := popup.failure()) is not None:
+                self._latest_target_request, self.target_site_failure_status = evidence
+            popup.close()
+            self._clicked_popup = None
+
+    def record_goto_response(self, response: Response) -> None:
+        # The driver confirms which request goto made. A later main-frame navigation can supersede it
+        # before goto returns, even when both requests asked for the same URL.
+        with contextlib.suppress(Exception):
+            request = response.request
+            if request.resource_type != "document":
+                return
+            latest = self._latest_main_document_request
+            if request.frame == self._page.main_frame and latest is not None and latest is not request:
+                return
+            status = response.status
+            self._latest_target_request = request
+            self.target_site_failure_status = status if 500 <= status < 600 else None
+
     def _on_request(self, request: Request) -> None:
-        if not self._active or request.resource_type not in ("xhr", "fetch"):
+        if not self._active:
+            return
+
+        resource_type = request.resource_type
+        if resource_type == "document":
+            previous = request.redirected_from
+            with contextlib.suppress(Exception):
+                if (previous is None and request.frame == self._page.main_frame) or (
+                    previous is not None and previous is self._latest_main_document_request
+                ):
+                    self._latest_main_document_request = request
+                if previous is not None and previous is self._latest_target_request:
+                    self._latest_target_request = request
+                    self.target_site_failure_status = None
+                elif (
+                    previous is None
+                    and self._self_get_navigation is not None
+                    and self._self_get_navigation.observe_root(request)
+                ):
+                    self._latest_target_request = request
+                    self.target_site_failure_status = None
+                    self._target_started.set()
+                elif previous is None and self.download_navigation_target is not None:
+                    if self.download_navigation_target == (request.frame, request.url, request.method) and (
+                        asyncio.get_running_loop().time() < self._target_admit_until
+                    ):
+                        self.download_navigation_target = None
+                        self._latest_target_request = request
+                        self.target_site_failure_status = None
+                        self._target_started.set()
+                elif previous is None and self._latest_target_request is not None:
+                    if request.frame == self._latest_target_request.frame:
+                        self._latest_target_request = None
+                        self.target_site_failure_status = None
+                        self._target_response.set()
+            if self._download_dir is None:
+                return
+            # A Document request is evidence only if it began during this action window; it never extends
+            # the download wait, and its redirects retain the initiating request's observation scope.
+            if request.redirected_from is None and not self._within_status_observation_window():
+                return
+            self._maybe_observe_request(
+                request,
+                child_page_has_bootstrap_allowance=False,
+                bootstrap_provenance_in_window=False,
+            )
+            return
+        if self._download_dir is None or resource_type not in ("xhr", "fetch"):
             return
 
         redirected_from_admitted_request = request.redirected_from in self._admitted_requests
@@ -4510,15 +5110,19 @@ class ScopedXhrDownloadCapture:
     def _is_xhr_download(self, headers: dict[str, str], status: int) -> bool:
         """Check if an XHR response carries a downloadable file body.
 
-        Reuses ``is_download_response`` for attachment cases. For inline
+        Uses the shared response-header classifier for attachment cases. For inline
         responses, additionally accepts download MIME + explicit filename
-        (the case ``is_download_response`` intentionally rejects for the
-        global CDP path to avoid false positives on PDF previews).
+        (the case the global CDP path intentionally rejects to avoid false positives
+        on PDF previews).
         """
-        if is_download_response(headers, status, resource_type="XHR"):
-            return True
-        if status >= 400:
+        if status >= 300:
             return False
+        return self._has_xhr_download_response_headers(headers)
+
+    @staticmethod
+    def _has_xhr_download_response_headers(headers: dict[str, str]) -> bool:
+        if has_download_response_headers(headers, resource_type="XHR"):
+            return True
         content_type = headers.get("content-type", "").split(";")[0].strip().lower()
         content_disposition = headers.get("content-disposition", "")
         if content_type not in DOWNLOAD_MIME_TYPES:
@@ -4536,20 +5140,35 @@ class ScopedXhrDownloadCapture:
         task.add_done_callback(self._on_response_done)
 
     def _observe_download_failure_status(self, response: Response) -> None:
-        """Record a server 5xx status for an xhr/fetch request initiated during this download action's window.
+        """Record scoped xhr/fetch failures for diagnostics and frame-scoped Document 5xx attribution.
 
         Runs on Playwright's event loop for every response while the capture is attached, including the
-        CDP-interceptor lane where response-body capture is off. Observation is scoped by window
-        membership (_status_observation_requests), NOT by wait-extension admission: a JS-initiated second
-        hop that starts after seal is still observed, while a request already in flight before this action
-        (never seen by _on_request) is excluded so it cannot become action-caused evidence. Stores only
-        the integer status — no URL, host, or header — and never raises into the event loop.
+        CDP-interceptor lane where response-body capture is off. XHR/fetch status remains diagnostic;
+        Document status is attributable only in the main or action-target frame. No URL, header, or body
+        data is retained, and this callback never raises into the event loop.
         """
         try:
-            if response.request not in self._status_observation_requests:
-                return
+            request = response.request
             status = response.status
-            if not isinstance(status, int) or status not in _OBSERVED_DOWNLOAD_FAILURE_STATUSES:
+            if not isinstance(status, int):
+                return
+            if request is self._latest_target_request:
+                self.target_site_failure_status = status if 500 <= status < 600 else None
+                if not 300 <= status < 400:
+                    self._target_response.set()
+            if request not in self._status_observation_requests:
+                return
+
+            resource_type = response.request.resource_type
+            if resource_type == "document":
+                if not 500 <= status < 600:
+                    return
+                self._observed_download_failure_status = status
+                if response.request.frame in self._attributable_frames:
+                    self._attributed_download_failure_status = status
+                return
+
+            if resource_type not in ("xhr", "fetch") or status not in _OBSERVED_DOWNLOAD_FAILURE_STATUSES:
                 return
             self._observed_download_failure_status = status
         except Exception:
@@ -4567,6 +5186,8 @@ class ScopedXhrDownloadCapture:
             LOG.warning("Unhandled XHR download response capture failure", exc_info=exception)
 
     async def _on_response(self, response: Response) -> None:
+        if self._download_dir is None:
+            return
         try:
             if response.request not in self._admitted_requests:
                 return
@@ -4662,9 +5283,15 @@ class ScopedXhrDownloadCapture:
         page.remove_listener("requestfinished", self._on_request_finished)
         page.remove_listener("requestfailed", self._on_request_finished)
 
-    def enable(self) -> None:
-        self._capture_responses = not getattr(self._page.context, "_skyvern_cdp_download_active", False)
+    def enable(self, *, capture_responses: bool = True) -> None:
         self._active = True
+        if self._download_dir is None:
+            self._page.on("request", self._on_request)
+            self._page.on("response", self._observe_download_failure_status)
+            return
+        self._capture_responses = capture_responses and not getattr(
+            self._page.context, "_skyvern_cdp_download_active", False
+        )
         self._accept_new_requests = True
         self._attach_page(self._page)
         self._page.context.on("page", self._on_new_page)
@@ -4672,8 +5299,13 @@ class ScopedXhrDownloadCapture:
     def disable(self) -> None:
         if not self._active:
             return
+        self.finish_navigation_target(keep_popup=False)
         self._active = False
         self._accept_new_requests = False
+        if self._download_dir is None:
+            self._page.remove_listener("request", self._on_request)
+            self._page.remove_listener("response", self._observe_download_failure_status)
+            return
         self._detach_page(self._page)
         self._page.context.remove_listener("page", self._on_new_page)
         for page in self._extra_pages:
@@ -4687,6 +5319,7 @@ class ScopedXhrDownloadCapture:
         self._status_observation_requests.clear()
         self._status_observation_child_pages.clear()
         self._status_observation_deadline = None
+        self._latest_main_document_request = None
 
 
 # Terminate and complete are how a task ends, so a navigation failure before one of them is the
@@ -4768,7 +5401,17 @@ class ActionHandler:
         *,
         file_download_false_click_eligible: bool = False,
         allow_stale_refresh: bool = False,
+        computer_surface: ComputerSurface | None = None,
     ) -> list[ActionResult]:
+        if (
+            computer_surface is not None
+            and not isinstance(computer_surface, BrowserComputerSurface)
+            and action.action_type not in _NON_BROWSER_SURFACE_ACTION_TYPES
+        ):
+            # Any other action would act on the hosted page instead of the surface's screen.
+            refused = ActionFailure(SkyvernException(f"This surface cannot perform a {action.action_type} action."))
+            refused.skip_remaining_actions = True
+            return [refused]
         context = skyvern_context.current()
         prior_reservations: tuple[tuple[Page, ...], tuple[Page, ...]] = ((), ())
         if context is not None:
@@ -4790,7 +5433,10 @@ class ActionHandler:
                 action,
                 file_download_false_click_eligible=file_download_false_click_eligible,
                 allow_stale_refresh=allow_stale_refresh,
+                computer_surface=computer_surface,
             )
+            if _browser_dispatch_committed.get():
+                app.AGENT_FUNCTION.note_page_action(page, action)
         except BaseException as exit_error:
             if context is not None:
                 if isinstance(exit_error, Exception):
@@ -4825,6 +5471,7 @@ class ActionHandler:
         *,
         file_download_false_click_eligible: bool = False,
         allow_stale_refresh: bool = False,
+        computer_surface: ComputerSurface | None = None,
     ) -> list[ActionResult]:
         # task_id, step_id auto-attached by @traced from SkyvernContext
         _action_span = otel_trace.get_current_span()
@@ -4845,6 +5492,10 @@ class ActionHandler:
         # exceptional-exit fallback below stamps this execution, not the previous one.
         action.finished_at = None
         browser_state = app.BROWSER_MANAGER.get_for_task(task.task_id, workflow_run_id=task.workflow_run_id)
+        cell_downloads = (
+            browser_state is not None
+            and browser_state.browser_artifacts.download_binding is DownloadBinding.CELL_SESSION
+        )
         # Ownership transfer: this action's incoming page is now accepted navigation state, so retire any
         # stale task-scoped popup claim for that exact Page left by an earlier action that never got a durable
         # download credit. Identity-based, before any action-specific branch so it covers the false-click,
@@ -4911,6 +5562,7 @@ class ActionHandler:
                             page=page,
                             action=action,
                             allow_stale_refresh=allow_stale_refresh,
+                            computer_surface=computer_surface,
                         )
                 finally:
                     if false_click_eligible_token is not None:
@@ -5034,7 +5686,7 @@ class ActionHandler:
                             # Persistence and every side effect it needs (run id, download dir, storage
                             # listing, creation, persist, finalize) stay grace-gated; at grace=0 we skip all
                             # of it and only the popup cleanup/restore below runs.
-                            if not persist_false_click_download:
+                            if not persist_false_click_download or cell_downloads:
                                 return
                             context = skyvern_context.current()
                             run_id = resolve_run_download_id(context, task.workflow_run_id or task.task_id)
@@ -5044,10 +5696,14 @@ class ActionHandler:
                             async def list_false_click_files(extra: Path | None = None) -> list[str]:
                                 files = list_files_in_directory(download_dir, attempt_started_at=attempt_started_at)
                                 if task.browser_session_id:
-                                    files += await app.STORAGE.list_downloaded_files_in_browser_session(
+                                    session_files, _ = await scope_session_downloads(
                                         organization_id=task.organization_id,
                                         browser_session_id=task.browser_session_id,
+                                        run_id=run_id,
+                                        attempt_started_at=attempt_started_at,
+                                        storage=app.STORAGE,
                                     )
+                                    files += session_files
                                 if (
                                     extra
                                     and extra.is_file()
@@ -5071,7 +5727,7 @@ class ActionHandler:
                                 download_dir.mkdir(parents=True, exist_ok=True)
                             persisted = await _persist_captured_download(
                                 false_click_download,
-                                target=_download_target_path(download_dir, false_click_download.suggested_filename)
+                                target=download_target_path(download_dir, false_click_download.suggested_filename)
                                 if eager_save
                                 else None,
                                 timeout=task.download_timeout or BROWSER_DOWNLOAD_MAX_WAIT_TIME,
@@ -5117,6 +5773,7 @@ class ActionHandler:
                                     page=page,
                                     action=action,
                                     allow_stale_refresh=allow_stale_refresh,
+                                    computer_surface=computer_surface,
                                 )
                             except asyncio.CancelledError:
                                 raise
@@ -5201,6 +5858,11 @@ class ActionHandler:
                         attempt_started_at=false_click_attempt_started_at,
                     )
             action.finished_at = naive_utc_now()
+            # _handle_action stamped the status from the results it returned, but the download
+            # lifecycle above can still downgrade the terminal result (a settled false-click close
+            # here, a replaced result on the download path). Re-derive before the row is written so
+            # the persisted status can never disagree with the result the run reports.
+            action.status = _terminal_action_status(results)
             persisted_action = await app.DATABASE.workflow_params.create_action(
                 action=skyvern_context.action_for_multi_field_totp_persistence(
                     action, app.WORKFLOW_CONTEXT_MANAGER.get_one_time_codes_for_run(action.workflow_run_id)
@@ -5215,7 +5877,7 @@ class ActionHandler:
         attempt_started_at = await get_download_retry_started_at(task.organization_id, run_id)
         download_event: asyncio.Future[Download] = asyncio.get_running_loop().create_future()
         eager_blob_capture = _EagerAdoptedBlobCapture(
-            enabled=bool(task.browser_session_id),
+            enabled=bool(task.browser_session_id) and not cell_downloads,
             clicked_page=page,
             workflow_run_id=task.workflow_run_id,
         )
@@ -5244,8 +5906,8 @@ class ActionHandler:
                     task.task_id,
                     popup_page,
                     baseline_files=list_files_in_directory(download_dir, attempt_started_at=attempt_started_at)
-                    + session_download_baseline,
-                    session_observed=bool(task.browser_session_id),
+                    + (session_download_baseline or []),
+                    session_observed=session_observed,
                     # Augment the per-page session baseline so the action-finally resnapshot (which re-records
                     # this same popup) can union a later, more conservative session view over this one.
                     session_baseline_files=session_download_baseline,
@@ -5254,19 +5916,30 @@ class ActionHandler:
         def _download_signal_identity(file: str) -> str:
             return _normalize_download_identity(file)
 
-        async def _list_download_signal_files(*, capture_session_into: list[str] | None = None) -> list[str]:
+        async def _list_session_downloads(*, include_partial: bool = False) -> list[str] | None:
+            if not task.browser_session_id:
+                return []
+            try:
+                scoped, _ = await scope_session_downloads(
+                    organization_id=task.organization_id,
+                    browser_session_id=task.browser_session_id,
+                    run_id=run_id,
+                    attempt_started_at=attempt_started_at,
+                    cell_session=cell_downloads,
+                    include_partials=include_partial,
+                    raise_on_lookup_error=cell_downloads,
+                    storage=app.STORAGE,
+                )
+            except Exception:
+                if not cell_downloads:
+                    raise
+                return None
+            return scoped
+
+        async def _list_download_signal_files() -> list[str]:
             files = list_files_in_directory(download_dir, attempt_started_at=attempt_started_at)
-            if task.browser_session_id:
-                downloading_files_in_browser_session = await app.STORAGE.list_downloading_files_in_browser_session(
-                    organization_id=task.organization_id, browser_session_id=task.browser_session_id
-                )
-                downloaded_files_in_browser_session = await app.STORAGE.list_downloaded_files_in_browser_session(
-                    organization_id=task.organization_id, browser_session_id=task.browser_session_id
-                )
-                session_files = downloaded_files_in_browser_session + downloading_files_in_browser_session
-                if capture_session_into is not None:
-                    capture_session_into.extend(session_files)
-                files = files + session_files
+            if session_download_baseline is not None:
+                files += (await _list_session_downloads(include_partial=True)) or []
             return files
 
         async def _list_final_download_files() -> list[str]:
@@ -5275,10 +5948,8 @@ class ActionHandler:
                 for file in list_files_in_directory(download_dir, attempt_started_at=attempt_started_at)
                 if not file.endswith(BROWSER_DOWNLOADING_SUFFIX)
             ]
-            if task.browser_session_id:
-                files += await app.STORAGE.list_downloaded_files_in_browser_session(
-                    organization_id=task.organization_id, browser_session_id=task.browser_session_id
-                )
+            if session_download_baseline is not None:
+                files += (await _list_session_downloads()) or []
             return files
 
         # Provider-owned downloads (vendor remote sessions) are observed per action. The source is
@@ -5296,7 +5967,7 @@ class ActionHandler:
             )
             try:
                 action_download_observation = await provider_source.begin_observation(
-                    deadline=time.monotonic() + baseline_budget_seconds
+                    deadline=time.monotonic() + baseline_budget_seconds, destination_dir=download_dir
                 )
             except asyncio.CancelledError:
                 raise
@@ -5348,14 +6019,13 @@ class ActionHandler:
         if browser_state:
             initial_page_count = len(await browser_state.list_valid_pages())
 
-        # The per-claim session baseline is the SESSION portion of the single authoritative pre-click read
-        # below -- captured in one listing, never a second one. Pre-click, so it can never include this
-        # action's own download (round-14 invariant); if the read fails, the whole action fails on the
-        # authoritative baseline (as before this PR) rather than minting false durable credit.
-        session_download_baseline: list[str] = []
+        # Read the session once before clicking. An unavailable Cell baseline cannot support a delta,
+        # including later popup recovery. Local files still have their own baseline.
+        local_download_baseline = list_files_in_directory(download_dir, attempt_started_at=attempt_started_at)
+        session_download_baseline = await _list_session_downloads(include_partial=True)
+        session_observed = bool(task.browser_session_id) and session_download_baseline is not None
         signal_file_identities_before = {
-            _download_signal_identity(file)
-            for file in await _list_download_signal_files(capture_session_into=session_download_baseline)
+            _download_signal_identity(file) for file in local_download_baseline + (session_download_baseline or [])
         }
         list_files_before = list(signal_file_identities_before)
         sampler = _DownloadProgressSampler(download_dir, attempt_started_at, signal_file_identities_before)
@@ -5364,6 +6034,11 @@ class ActionHandler:
             num_downloaded_files_before=len(list_files_before),
             download_dir=download_dir,
         )
+        frame_documents: FrameDocumentRecorder | None = None
+        with contextlib.suppress(Exception):
+            frame_documents = ensure_frame_document_recorder(page.context)
+        frame_documents_marker = frame_documents.mark() if frame_documents is not None else 0
+        frame_document_not_saved: str | None = None
         # Baseline of inline iframe srcs before the action, so a blocked-inline-PDF recovery can
         # admit only frames that appeared in this action's window (see _recover_blocked_inline_pdf_download).
         inline_iframe_srcs_before = await _collect_inline_iframe_src_candidates(page)
@@ -5372,12 +6047,26 @@ class ActionHandler:
         staging_dir = Path(
             tempfile.mkdtemp(prefix="xhr_staging_", dir=get_run_temp_dir(task.organization_id, run_id or task.task_id))
         )
+        download_target_frame: Page | Frame | None = None
+        if isinstance(action, WebAction) and action.element_id:
+            target_frame_id = scraped_page.id_to_frame_dict.get(action.element_id)
+            target_css = scraped_page.id_to_css_dict.get(action.element_id)
+            if target_frame_id and target_frame_id != "main.frame" and target_css:
+                try:
+                    _, download_target_frame = await resolve_locator(scraped_page, page, target_frame_id, target_css)
+                except Exception:
+                    LOG.debug(
+                        "Could not resolve download action target frame for HTTP failure attribution",
+                        element_id=action.element_id,
+                        exc_info=True,
+                    )
         xhr_capture = ScopedXhrDownloadCapture(
             page,
             staging_dir,
             timeout_seconds=float(task.download_timeout)
             if task.download_timeout is not None
             else BROWSER_DOWNLOAD_TIMEOUT,
+            target_frame=download_target_frame,
         )
         download_triggered = False
         working_page_recovery_attempted = False
@@ -5395,7 +6084,9 @@ class ActionHandler:
         # sessions and any context bound to a CDPDownloadInterceptor (which includes pooled sessions).
         # A page that mints a PDF blob and synchronously revokes it drops the object URL before the
         # interceptor's post-event in-page read; retention defers the revoke so the read can recover it.
-        retention_armed = bool(task.browser_session_id) or has_download_interceptor_for_context(page.context)
+        retention_armed = not cell_downloads and (
+            bool(task.browser_session_id) or has_download_interceptor_for_context(page.context)
+        )
         try:
             if retention_armed:
                 # Install before the interaction so the createObjectURL/revokeObjectURL patch is in place
@@ -5409,7 +6100,10 @@ class ActionHandler:
                         "Failed to install blob URL retention before download action",
                         workflow_run_id=task.workflow_run_id,
                     )
-            xhr_capture.enable()
+            if cell_downloads:
+                xhr_capture.enable(capture_responses=False)
+            else:
+                xhr_capture.enable()
             with traced_span(_tracer, "skyvern.agent.action.handle_inner") as _hi_span:
                 apply_context_attrs(_hi_span)
                 results = await ActionHandler._handle_action(
@@ -5419,6 +6113,8 @@ class ActionHandler:
                     page=page,
                     action=action,
                     allow_stale_refresh=allow_stale_refresh,
+                    computer_surface=computer_surface,
+                    download_capture=xhr_capture if isinstance(action, ClickAction) else None,
                 )
             # The execution window ends when the inner action completes: the download wait
             # below (up to BROWSER_DOWNLOAD_TIMEOUT) is settle observation, excluded to match
@@ -5523,6 +6219,7 @@ class ActionHandler:
 
                             if (
                                 task.browser_session_id
+                                and not cell_downloads
                                 and captured_download is not None
                                 and not download_event_fallback_attempted
                             ):
@@ -5644,7 +6341,7 @@ class ActionHandler:
                                 download_event_fallback_attempted = True
                                 persisted = await _persist_captured_download(
                                     captured_download,
-                                    target=_download_target_path(download_dir, captured_download.suggested_filename),
+                                    target=download_target_path(download_dir, captured_download.suggested_filename),
                                     timeout=task.download_timeout or BROWSER_DOWNLOAD_MAX_WAIT_TIME,
                                 )
                                 if persisted.outcome == "empty":
@@ -5741,12 +6438,37 @@ class ActionHandler:
                     working_page_replaced_after_close = True
                     page = recovered_page
 
-            # A download-intent click can render the target PDF inline in a frame the browser refuses
-            # to display, so no download event ever fires. If the bytes are still same-origin
-            # retrievable, recover them and rejoin the normal finalize path. Skipped after page
-            # replacement because the iframe baseline belongs to the destroyed document; candidates in
-            # the reloaded document are not attributable to this action.
-            if not download_triggered and not working_page_replaced_after_close:
+            # The click can leave the PDF in a frame, of this tab or one it opened, that the browser neither shows
+            # nor downloads; skipped after page replacement, which destroyed the click's documents.
+            if not download_triggered and not working_page_replaced_after_close and frame_documents is not None:
+                try:
+                    saved_document = await save_unshown_document(
+                        frame_documents, frame_documents_marker, page, download_dir, accept_bytes=looks_like_pdf
+                    )
+                except FrameDocumentNotSaved as exc:
+                    frame_document_not_saved = str(exc)
+                    LOG.info(
+                        "Unshown frame document was not saved",
+                        workflow_run_id=task.workflow_run_id,
+                        reason=frame_document_not_saved,
+                    )
+                else:
+                    if saved_document is not None:
+                        download_triggered = True
+                        LOG.info(
+                            "Saved a PDF a frame received and did not show",
+                            workflow_run_id=task.workflow_run_id,
+                            media=saved_document.media,
+                            download_target=str(saved_document.path),
+                        )
+
+            # A frame a page policy blocks before any request leaves the recorder nothing, but its src is still in the
+            # DOM and the bytes may still be fetched; a download that reached the click's tabs is the file instead.
+            if (
+                not download_triggered
+                and not working_page_replaced_after_close
+                and not (frame_documents and frame_documents.downloads_since(frame_documents_marker, page))
+            ):
                 recovered_path = None
                 try:
                     # One whole-operation budget over every candidate fetch: a hung same-origin
@@ -5767,6 +6489,7 @@ class ActionHandler:
                     )
                 if recovered_path is not None:
                     download_triggered = True
+                    frame_document_not_saved = None
 
             if not download_triggered:
                 # No file arrived. Any passively observed server 5xx is stamped once in the finally
@@ -5781,7 +6504,9 @@ class ActionHandler:
                     results[-1].download_triggered = False
                     if isinstance(results[-1], ActionSuccess):
                         results[-1].needs_followup = True
-                        results[-1].followup_message = DOWNLOAD_NOT_TRIGGERED_FOLLOWUP_MESSAGE
+                        results[-1].followup_message = DOWNLOAD_NOT_TRIGGERED_FOLLOWUP_MESSAGE + (
+                            f" Also, {frame_document_not_saved}." if frame_document_not_saved else ""
+                        )
                 if working_page_replaced_after_close:
                     results[-1].skip_remaining_actions = True
                 action.download_triggered = False
@@ -5797,37 +6522,54 @@ class ActionHandler:
             results[-1].download_triggered = True
             action.download_triggered = True
 
-            async with asyncio.timeout(_download_completion_timeout):
-                async with settle_browser_downloads_for_context(page.context):
-                    if action_download_observation is not None:
-                        # Mirror the mid-wait rule at finalize: poll the provider only when no local
-                        # artifact already accounts for this action. A file the CDP/local/session path
-                        # already saved must not be duplicated by a second, collision-suffixed provider
-                        # copy here. The listing is done only when a provider is attached, so the
-                        # legacy no-provider path issues no extra directory read.
-                        local_signal_accounts_for_action = bool(
-                            {_download_signal_identity(file) for file in await _list_download_signal_files()}
-                            - signal_file_identities_before
-                        )
-                        if not local_signal_accounts_for_action:
-                            await _provider_poll_and_measure(
-                                action_download_observation,
-                                provider_poll_phase,
-                                destination_dir=download_dir,
-                                deadline=download_wait_deadline,
-                                list_signal_files=_list_download_signal_files,
-                                signal_identity=_download_signal_identity,
-                                identities_before=signal_file_identities_before,
-                                poll_failure_log="Final provider download poll failed",
-                                measure=False,
+            try:
+                async with asyncio.timeout(_download_completion_timeout):
+                    async with settle_browser_downloads_for_context(page.context):
+                        if action_download_observation is not None:
+                            # Mirror the mid-wait rule at finalize: poll the provider only when no local
+                            # artifact already accounts for this action. A file the CDP/local/session path
+                            # already saved must not be duplicated by a second, collision-suffixed provider
+                            # copy here. The listing is done only when a provider is attached, so the
+                            # legacy no-provider path issues no extra directory read.
+                            local_signal_accounts_for_action = bool(
+                                {_download_signal_identity(file) for file in await _list_download_signal_files()}
+                                - signal_file_identities_before
                             )
-                    downloaded_file_names, new_file_paths = await _finalize_download_artifacts(
-                        download_dir=download_dir,
-                        task=task,
-                        list_files_before=list_files_before,
-                        list_observed_download_files=_list_final_download_files,
-                        attempt_started_at=attempt_started_at,
-                    )
+                            if not local_signal_accounts_for_action:
+                                await _provider_poll_and_measure(
+                                    action_download_observation,
+                                    provider_poll_phase,
+                                    destination_dir=download_dir,
+                                    deadline=download_wait_deadline,
+                                    list_signal_files=_list_download_signal_files,
+                                    signal_identity=_download_signal_identity,
+                                    identities_before=signal_file_identities_before,
+                                    poll_failure_log="Final provider download poll failed",
+                                    measure=False,
+                                )
+                        downloaded_file_names, new_file_paths = await _finalize_download_artifacts(
+                            download_dir=download_dir,
+                            task=task,
+                            list_files_before=list_files_before,
+                            list_observed_download_files=_list_final_download_files,
+                            attempt_started_at=attempt_started_at,
+                        )
+            except asyncio.TimeoutError:
+                # The settle budget and the budget inside the finalize wait are both the task's download
+                # timeout, and this one starts first, so the inner wait's own graceful timeout can never
+                # fire here. Without this the budget's TimeoutError leaves the download path entirely and
+                # the step runner's catch-all reports it as an unexpected exception.
+                LOG.warning(
+                    "Download did not finish within the download timeout; no file was saved",
+                    workflow_run_id=task.workflow_run_id,
+                    download_dir=download_dir,
+                    timeout_seconds=_download_completion_timeout,
+                )
+                results[-1] = ActionFailure(
+                    Exception(DOWNLOAD_TIMEOUT_FAILURE_MESSAGE),
+                    download_triggered=True,
+                )
+                return results
             if downloaded_file_names:
                 results[-1].downloaded_files = action.downloaded_files = downloaded_file_names
                 successful_download_bytes = 0
@@ -5931,7 +6673,7 @@ class ActionHandler:
                 download_dir=download_dir,
                 attempt_started_at=attempt_started_at,
                 session_baseline_files=session_download_baseline,
-                session_observed=bool(task.browser_session_id),
+                session_observed=session_observed,
             )
             if explicit_delta.context_replaced:
                 with contained_effect("record download popup context replacement"):
@@ -5955,6 +6697,7 @@ class ActionHandler:
                     _remove_popup_listener(page, _register_download_popup)
                 except Exception:
                     LOG.warning("Failed to remove download popup registrar", exc_info=True)
+            site_status = xhr_capture.site_failure_status(task, action, browser_state)
             xhr_capture.disable()
             try:
                 await xhr_capture.drain(timeout_seconds=0)
@@ -5976,6 +6719,10 @@ class ActionHandler:
                 observed_failure_status = xhr_capture.observed_download_failure_status
                 if observed_failure_status is not None:
                     results[-1].download_failure_status = observed_failure_status
+                if (attributed_failure_status := xhr_capture.attributed_download_failure_status) is not None:
+                    results[-1].mark_download_failure_attributed(attributed_failure_status)
+                if site_status is not None:
+                    results[-1].mark_target_site_failure(site_status)
             if browser_state is not None and download_triggered:
                 # get the page count after download
                 pages_after_download = await browser_state.list_valid_pages()
@@ -6014,11 +6761,18 @@ class ActionHandler:
             download_error = finish_requested_download_for_context(page.context, requested_download_token)
             if download_error is not None and "results" in locals() and results:
                 preserved_download_failure_status = results[-1].download_failure_status
+                preserved_attributed_failure_status = results[-1].attributed_download_failure_status
+                preserved_site_status = results[-1].target_site_failure_status
                 results[-1] = ActionFailure(
                     Exception(download_error["reasoning"]),
                     download_triggered=download_triggered,
                 )
                 results[-1].download_failure_status = preserved_download_failure_status
+                if preserved_attributed_failure_status is not None:
+                    results[-1].mark_download_failure_attributed(preserved_attributed_failure_status)
+                results[-1].mark_target_site_failure(preserved_site_status)
+            if "results" in locals() and results:
+                action.status = _terminal_action_status(results)
             persisted_action = await app.DATABASE.workflow_params.create_action(
                 action=skyvern_context.action_for_multi_field_totp_persistence(
                     action, app.WORKFLOW_CONTEXT_MANAGER.get_one_time_codes_for_run(action.workflow_run_id)
@@ -6034,6 +6788,8 @@ class ActionHandler:
         page: Page,
         action: Action,
         allow_stale_refresh: bool = False,
+        computer_surface: ComputerSurface | None = None,
+        download_capture: ScopedXhrDownloadCapture | None = None,
     ) -> list[ActionResult]:
         action.tel_input_outcome = None
         await app.AGENT_FUNCTION.wait_for_challenge_solver(page=page)
@@ -6104,8 +6860,16 @@ class ActionHandler:
                     # Setup can interact before returning or raising; exceptions must retain ownership.
                     # Only a normal, explicitly effect-free setup exit clears this commitment.
                     _browser_dispatch_committed.set(True)
+                    app.AGENT_FUNCTION.note_page_action(page, action)
+                    # Hooks on input actions drive the hosted page, so a non-browser surface skips them; hooks on
+                    # actions that end the step are checks and still run, failing closed if they need a browser.
+                    browser_hooks = (
+                        computer_surface is None
+                        or isinstance(computer_surface, BrowserComputerSurface)
+                        or action.action_type not in _NON_BROWSER_SURFACE_INPUT_TYPES
+                    )
                     # do setup before action handler
-                    if setup := ActionHandler._setup_action_types.get(action.action_type):
+                    if browser_hooks and (setup := ActionHandler._setup_action_types.get(action.action_type)):
                         action_phase.mark_action_phase(ActionPhase.SETUP)
                         results = await setup(action, page, scraped_page, task, step)
                         actions_result.extend(results)
@@ -6119,12 +6883,37 @@ class ActionHandler:
                     # do the handler
                     handler = ActionHandler._handled_action_types[action.action_type]
                     action_phase.mark_action_phase(ActionPhase.HANDLER)
-                    results = await handler(action, page, scraped_page, task, step)
+                    if download_capture is not None and handler is handle_click_action:
+                        results = await cast(Callable[..., Awaitable[list[ActionResult]]], handler)(
+                            cast(ClickAction, action),
+                            page,
+                            scraped_page,
+                            task,
+                            step,
+                            computer_surface=computer_surface,
+                            download_capture=download_capture,
+                        )
+                    elif computer_surface is not None and action.action_type in (
+                        ActionType.CLICK,
+                        ActionType.INPUT_TEXT,
+                        ActionType.WAIT,
+                        ActionType.SCROLL,
+                        ActionType.KEYPRESS,
+                        ActionType.MOVE,
+                        ActionType.DRAG,
+                        ActionType.LEFT_MOUSE,
+                    ):
+                        results = await cast(Callable[..., Awaitable[list[ActionResult]]], handler)(
+                            action, page, scraped_page, task, step, computer_surface=computer_surface
+                        )
+                    else:
+                        results = await handler(action, page, scraped_page, task, step)
+                    await _add_native_select_click_hint(action, scraped_page, task, results)
                     actions_result.extend(results)
                     await app.AGENT_FUNCTION.wait_for_challenge_solver(page=page)
                     # do the teardown
                     teardown = ActionHandler._teardown_action_types.get(action.action_type)
-                    if teardown:
+                    if browser_hooks and teardown:
                         action_phase.mark_action_phase(ActionPhase.TEARDOWN)
                         results = await teardown(action, page, scraped_page, task, step)
                         actions_result.extend(results)
@@ -6220,6 +7009,10 @@ class ActionHandler:
                     tool_result_content = STALE_TARGET_TOOL_RESULT
                 else:
                     tool_result_content = "Tool executed successfully"
+            elif (
+                actions_result and isinstance(actions_result[-1], ActionNotRun) and actions_result[-1].exception_message
+            ):
+                tool_result_content = actions_result[-1].exception_message
             else:
                 tool_result_content = "Tool execution failed"
                 # either actions_result is empty or the last action is a failure
@@ -6263,6 +7056,10 @@ async def _is_paste_text_action_enabled(task: Task) -> bool:
             exc_info=True,
         )
         return False
+
+
+async def _has_static_option_role(element: SkyvernElement) -> bool:
+    return (await element.get_attr("role", mode="static") or "").strip().casefold() == "option"
 
 
 def check_for_invalid_web_action(
@@ -6343,8 +7140,10 @@ async def _batched_target_stale_beyond_remap(
         return False  # only the main frame has a scrape-stable identity to reason about
     try:
         locator, frame_content = await resolve_locator(scraped_page, page, frame, css)
-        if await locator.count() == 1:
+        if await bounded_lookup_call(locator.count) == 1:
             return False  # the exact injected node is still live -> not stale
+    except SkyvernPageAnalysisTimeout:
+        raise
     except Exception:
         return False  # cannot confirm staleness -> decline; legacy dispatch stays authoritative
     return True
@@ -6405,8 +7204,10 @@ async def _refresh_stale_web_action_before_dispatch(
         return None
     try:
         locator, frame_content = await resolve_locator(scraped_page, page, frame, css)
-        if await locator.count() == 1:
+        if await bounded_lookup_call(locator.count) == 1:
             return None  # the exact injected node is still live -> not stale -> dispatch unchanged
+    except SkyvernPageAnalysisTimeout:
+        raise
     except Exception:
         return None  # cannot confirm liveness / marker survival -> decline; legacy path authoritative
 
@@ -6551,9 +7352,66 @@ async def _is_single_select_option_highlight(element: SkyvernElement) -> bool:
     if (await element.get_attr("role", mode="dynamic") or "").strip().casefold() != "option":
         return False
     multiselectable = element.get_locator().locator("xpath=ancestor-or-self::*[@aria-multiselectable][1]")
-    if await multiselectable.count() == 0:
+    if await bounded_lookup_call(multiselectable.count) == 0:
         return True
     return (await multiselectable.get_attribute("aria-multiselectable") or "").strip().casefold() != "true"
+
+
+async def _is_static_listbox_option(element: SkyvernElement) -> bool:
+    try:
+        snapshot = await read_static_listbox_option_snapshot(element.get_frame(), await element.get_element_handler())
+    except Exception:
+        LOG.debug("Static listbox option snapshot read failed; treating as not static", element_id=element.get_id())
+        return False
+    is_static = is_static_listbox_option_snapshot(snapshot)
+    if (
+        isinstance(snapshot, dict)
+        and snapshot.get("isOption") is True
+        and snapshot.get("inListbox") is True
+        and not is_static
+    ):
+        LOG.info("Option is not a static listbox option", element_id=element.get_id(), snapshot=snapshot)
+    return is_static
+
+
+def _static_listbox_replan_failure(action: actions.ClickAction, message: str) -> ActionFailure:
+    result = ActionFailure(FailToClick(action.element_id, msg=message))
+    result.skip_remaining_actions = True
+    return result
+
+
+async def _resolve_static_listbox_container_target(
+    action: actions.ClickAction, element: SkyvernElement, dom: DomUtil
+) -> SkyvernElement | ActionFailure | None:
+    try:
+        options = await element.get_locator().locator('[role="option"]').all()
+        if not options:
+            return None
+        for option in options:
+            # A hidden option means the container is collapsed; its click may be what expands it.
+            if not await option.is_visible():
+                return None
+            snapshot = await read_static_listbox_option_snapshot(
+                element.get_frame(), await option.element_handle(timeout=settings.BROWSER_ACTION_TIMEOUT_MS)
+            )
+            if not is_static_listbox_option_snapshot(snapshot):
+                return None
+        if len(options) != 1:
+            return _static_listbox_replan_failure(
+                action,
+                "This static listbox already exposes multiple options. Click the intended option directly; "
+                "clicking the container may select an arbitrary option.",
+            )
+        option_id = await options[0].get_attribute(SKYVERN_ID_ATTR)
+        target = await dom.safe_get_skyvern_element_by_id(option_id) if option_id else None
+        if target is None or not await _is_static_listbox_option(target) or await target.is_disabled(dynamic=True):
+            return _static_listbox_replan_failure(action, "The static listbox option is unavailable; rescrape it.")
+        return target
+    except SkyvernPageAnalysisTimeout:
+        raise
+    except Exception:
+        LOG.debug("Static listbox container inspection failed", element_id=element.get_id())
+        return None
 
 
 class _GridRowSelection(StrEnum):
@@ -6844,7 +7702,7 @@ async def _drive_grid_row_selection(
     click does not achieve the desired selection. Never loops, force-clicks, or mutates the DOM."""
     cell_locator = element.get_locator().locator('xpath=ancestor-or-self::*[@role="gridcell" or self::td][1]').first
     try:
-        if await cell_locator.count() == 0:
+        if await bounded_lookup_call(cell_locator.count) == 0:
             return None
         if await SkyvernElement._label_click_forwards_to_descendant(cell_locator, fail_closed=True):
             LOG.warning(
@@ -6860,6 +7718,8 @@ async def _drive_grid_row_selection(
             )
             return None
         await cell_locator.click(timeout=settings.BROWSER_ACTION_TIMEOUT_MS, position=point)
+    except SkyvernPageAnalysisTimeout:
+        raise
     except Exception:
         LOG.warning(
             "Grid row-selection click failed, continuing the normal click", element_id=element.get_id(), exc_info=True
@@ -6901,7 +7761,9 @@ class _EffectiveClickState(NamedTuple):
     control_type: str | None
 
 
-async def _resolve_live_click_state(element: SkyvernElement) -> _EffectiveClickState:
+async def _resolve_live_click_state(
+    element: SkyvernElement, *, trust_static_listbox: bool = False
+) -> _EffectiveClickState:
     """Read one generic, live selected/checked state and control type snapshot.
     ``checked`` is None when no boolean observable is readable (unknown control, malformed value,
     or a detached/unreadable element), so the caller falls open to an ordinary click. Native radio
@@ -6924,11 +7786,15 @@ async def _resolve_live_click_state(element: SkyvernElement) -> _EffectiveClickS
             if parsed is None:
                 continue
             if aria_attr == "aria-selected" and parsed and await _is_single_select_option_highlight(element):
-                # A single-select option's aria-selected="true" is a keyboard highlight, not committed
-                # state, so leave it unreadable and let the physical click commit the selection.
-                return _EffectiveClickState(checked=None, control_type=None)
+                if not (trust_static_listbox and await _is_static_listbox_option(element)):
+                    # A single-select option's aria-selected="true" is a keyboard highlight, not committed
+                    # state, so leave it unreadable and let the physical click commit the selection.
+                    return _EffectiveClickState(checked=None, control_type=None)
+                LOG.info("Trusting aria-selected on a static listbox option", element_id=element.get_id())
             return _EffectiveClickState(checked=parsed, control_type=None)
         return _EffectiveClickState(checked=None, control_type=None)
+    except SkyvernPageAnalysisTimeout:
+        raise
     except Exception:
         LOG.debug("Failed to read live selected state; continuing with an ordinary click", element_id=element.get_id())
         return _EffectiveClickState(checked=None, control_type=None)
@@ -6940,7 +7806,7 @@ async def _resolve_live_selected_state(element: SkyvernElement) -> bool | None:
 
 async def _get_associated_checkbox_label_locator(element: SkyvernElement) -> Locator | None:
     ancestor_label_locator = element.get_locator().locator("xpath=ancestor::label[1]")
-    if await ancestor_label_locator.count() > 0:
+    if await bounded_lookup_call(ancestor_label_locator.count) > 0:
         return ancestor_label_locator
 
     input_id = await element.get_attr("id", mode="dynamic")
@@ -6948,7 +7814,7 @@ async def _get_associated_checkbox_label_locator(element: SkyvernElement) -> Loc
         return None
 
     explicit_label_locator = element.get_frame().locator(f"label[for={json.dumps(input_id)}]")
-    if await explicit_label_locator.count() > 0:
+    if await bounded_lookup_call(explicit_label_locator.count) > 0:
         return explicit_label_locator.first
 
     return None
@@ -6960,18 +7826,79 @@ class NativeSetOutcome(StrEnum):
     UNKNOWN = "unknown"
 
 
+_INPUT_NEEDS_OWN_LABEL_JS = r"""
+(label, [input, shouldCheck]) => {
+    if (input.checked === shouldCheck) return false;
+    const offscreen = (r) => r.top < 0 || r.left < 0 || r.bottom > window.innerHeight || r.right > window.innerWidth;
+    let rect = input.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0 || getComputedStyle(input).visibility !== "visible") return true;
+    if (offscreen(rect)) {
+        input.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+        rect = input.getBoundingClientRect();
+        if (offscreen(rect)) return true;
+    }
+    const hit = input.getRootNode().elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+    return !!hit && hit !== input && !input.contains(hit) && label.contains(hit);
+}
+"""
+
+
+_LABEL_CONTROLS_INPUT_JS = "(label, input) => label.control === input"
+
+
+async def _label_evaluate_is_true(
+    label_locator: Locator, expression: str, arg: ElementHandle | list[ElementHandle | bool]
+) -> bool:
+    return (
+        await bounded_lookup_call(
+            lambda: label_locator.evaluate(expression, arg, timeout=settings.BROWSER_ELEMENT_LOOKUP_TIMEOUT_MS)
+        )
+        is True
+    )
+
+
 async def _set_native_checkbox_state(element: SkyvernElement, should_check: bool) -> NativeSetOutcome:
     """Drive a native checkbox/radio input to ``should_check`` and verify the resulting state.
-    Sets through the input, falling back to a visible associated label when the input is
-    hidden/non-actionable (skipping a label that forwards its click to an interactive descendant)."""
+    Clicks the input's own label first when the input is hidden, off-screen or covered by that label.
+    Otherwise sets through the input and falls back to a visible label that controls the input and does not
+    forward its click to an interactive descendant."""
     locator = element.get_locator()
+    start_state: bool | None = None
     try:
-        if await locator.is_checked(timeout=settings.BROWSER_ACTION_TIMEOUT_MS) == should_check:
+        start_state = await locator.is_checked(timeout=settings.BROWSER_ACTION_TIMEOUT_MS)
+        if start_state == should_check:
             return NativeSetOutcome.VERIFIED
     except Exception:
         # Keep moving: check()/uncheck() are state-setting operations for actionable inputs,
         # and the label fallback below verifies the final state for hidden inputs.
         LOG.warning("Failed to read checkbox state before setting it", element_id=element.get_id(), exc_info=True)
+
+    # A label click toggles, so it may go first only from a known start state.
+    label_tried = False
+    if start_state is not None:
+        covering_label: Locator | None = None
+        try:
+            label_locator = await _get_associated_checkbox_label_locator(element)
+            if label_locator is not None and await _label_evaluate_is_true(
+                label_locator,
+                _INPUT_NEEDS_OWN_LABEL_JS,
+                [await element.get_element_handler(timeout=settings.BROWSER_ELEMENT_LOOKUP_TIMEOUT_MS), should_check],
+            ):
+                covering_label = label_locator
+        except SkyvernPageAnalysisTimeout:
+            raise
+        except Exception:
+            LOG.warning(
+                "Failed to check whether the checkbox needs its own label",
+                element_id=element.get_id(),
+                should_check=should_check,
+                exc_info=True,
+            )
+        if covering_label is not None:
+            outcome = await _set_native_checkbox_via_label(element, locator, covering_label, should_check)
+            if outcome is not NativeSetOutcome.MISMATCH:
+                return outcome
+            label_tried = True
 
     input_set_failed = False
     try:
@@ -6985,6 +7912,7 @@ async def _set_native_checkbox_state(element: SkyvernElement, should_check: bool
             "Failed to set checkbox state through input, trying associated label",
             element_id=element.get_id(),
             should_check=should_check,
+            label_tried=label_tried,
             exc_info=True,
         )
 
@@ -7000,14 +7928,30 @@ async def _set_native_checkbox_state(element: SkyvernElement, should_check: bool
         return NativeSetOutcome.UNKNOWN
     if verified_state == should_check:
         return NativeSetOutcome.VERIFIED
-    if not input_set_failed:
+    if not input_set_failed or label_tried:
         return NativeSetOutcome.MISMATCH
 
     label_locator = await _get_associated_checkbox_label_locator(element)
     if label_locator is None:
         return NativeSetOutcome.MISMATCH
+    return await _set_native_checkbox_via_label(element, locator, label_locator, should_check)
 
+
+async def _set_native_checkbox_via_label(
+    element: SkyvernElement, locator: Locator, label_locator: Locator, should_check: bool
+) -> NativeSetOutcome:
     try:
+        if not await _label_evaluate_is_true(
+            label_locator,
+            _LABEL_CONTROLS_INPUT_JS,
+            await element.get_element_handler(timeout=settings.BROWSER_ELEMENT_LOOKUP_TIMEOUT_MS),
+        ):
+            LOG.warning(
+                "Associated checkbox label controls another element",
+                element_id=element.get_id(),
+                should_check=should_check,
+            )
+            return NativeSetOutcome.MISMATCH
         if not await label_locator.is_visible():
             return NativeSetOutcome.MISMATCH
         if await SkyvernElement._label_click_forwards_to_descendant(label_locator, fail_closed=True):
@@ -7017,6 +7961,8 @@ async def _set_native_checkbox_state(element: SkyvernElement, should_check: bool
                 should_check=should_check,
             )
             return NativeSetOutcome.MISMATCH
+    except SkyvernPageAnalysisTimeout:
+        raise
     except Exception:
         LOG.warning(
             "Failed to inspect associated checkbox label before setting state",
@@ -7134,7 +8080,8 @@ def _unverified_native_set_failure(action: actions.ClickAction) -> ActionFailure
         FailToClick(
             action.element_id,
             msg="Could not verify the control state after setting it; not clicking again because a second click could toggle it back",
-        )
+        ),
+        setup_performed=True,
     )
 
 
@@ -7272,7 +8219,12 @@ async def _input_type_or_none(element: SkyvernElement) -> str | None:
 
 
 async def _apply_desired_click_state(
-    action: actions.ClickAction, element: SkyvernElement, desired_state: bool, dom: DomUtil
+    action: actions.ClickAction,
+    element: SkyvernElement,
+    desired_state: bool,
+    dom: DomUtil,
+    *,
+    trust_static_listbox: bool = False,
 ) -> list[ActionResult] | None:
     """Drive a selectable control to an explicit terminal state idempotently. Returns
     [ActionAbort()] to suppress the physical click -- when the control already matches the desired
@@ -7288,7 +8240,7 @@ async def _apply_desired_click_state(
         element_type = await _input_type_or_none(element)
     if element_type == "checkbox":
         return await _apply_checkbox_desired_click_state(action, element, desired_state)
-    state = await _resolve_live_click_state(element)
+    state = await _resolve_live_click_state(element, trust_static_listbox=trust_static_listbox)
     if state.checked is None:
         LOG.info("No readable selected state, continuing the normal click", action=action)
         return None
@@ -7329,10 +8281,20 @@ async def handle_click_action(
     scraped_page: ScrapedPage,
     task: Task,
     step: Step,
+    *,
+    computer_surface: ComputerSurface | None = None,
+    download_capture: ScopedXhrDownloadCapture | None = None,
 ) -> list[ActionResult]:
     # Get wait config once for this handler
     wait_config = await get_or_create_wait_config(task.task_id, task.workflow_run_id, task.organization_id)
 
+    # Before any page or DOM access: a desktop surface's frame has neither.
+    if computer_surface is not None and action.x is not None and action.y is not None:
+        # A desktop's click command carries no held key, so a held-key click there would run as a plain click.
+        if action.held_keys and not isinstance(computer_surface, BrowserComputerSurface):
+            return [ActionNotRun(HeldKeysNotSupported(action.held_keys))]
+        await computer_surface.click(action.x, action.y, action.button, action.repeat)
+        return [ActionSuccess()]
     dom = DomUtil(scraped_page=scraped_page, page=page)
     original_url = page.url
     if action.x is not None and action.y is not None:
@@ -7381,6 +8343,7 @@ async def handle_click_action(
     action_phase.mark_action_phase(ActionPhase.RESOLVE_ELEMENT)
     skyvern_element = await dom.get_skyvern_element_by_id(action.element_id)
     action_phase.mark_action_phase(ActionPhase.PRE_CLICK_CHECKS)
+    static_listbox_fix = await _has_static_option_role(skyvern_element)
 
     # Wait after getting element to allow any dynamic changes
     await asyncio.sleep(get_wait_time(wait_config, "post_click_delay", default=0.3))
@@ -7391,7 +8354,11 @@ async def handle_click_action(
     # single ordinary click for a custom-control mismatch or an unreadable state.
     if action.click_context is not None and action.click_context.desired_state is not None:
         desired_state_result = await _apply_desired_click_state(
-            action, skyvern_element, action.click_context.desired_state, dom
+            action,
+            skyvern_element,
+            action.click_context.desired_state,
+            dom,
+            trust_static_listbox=static_listbox_fix and action.repeat == 1,
         )
         if desired_state_result is not None:
             return desired_state_result
@@ -7405,12 +8372,17 @@ async def handle_click_action(
         )
         if child is not None:
             skyvern_element = child
+            static_listbox_fix = await _has_static_option_role(skyvern_element)
             # Retarget moved the click to the descendant that will actually receive it, so re-run
             # the same guard on the child: the pre-retarget pass observed the (unreadable) wrapper
             # and fell open, and without this the retargeted child could still be re-toggled.
             if action.click_context is not None and action.click_context.desired_state is not None:
                 desired_state_result = await _apply_desired_click_state(
-                    action, skyvern_element, action.click_context.desired_state, dom
+                    action,
+                    skyvern_element,
+                    action.click_context.desired_state,
+                    dom,
+                    trust_static_listbox=static_listbox_fix and action.repeat == 1,
                 )
                 if desired_state_result is not None:
                     return desired_state_result
@@ -7421,6 +8393,47 @@ async def handle_click_action(
                 element_id=skyvern_element.get_id(),
             )
             return [ActionFailure(InteractWithDisabledElement(skyvern_element.get_id()))]
+
+    if (await skyvern_element.get_attr("role", mode="static") or "").strip().casefold() == "listbox":
+        target = await _resolve_static_listbox_container_target(action, skyvern_element, dom)
+        if isinstance(target, ActionFailure):
+            return [target]
+        if target is not None:
+            skyvern_element = target
+            action.element_id = target.get_id()
+            # Keep the persisted selector on the option that is clicked; scripts replay get_xpath().
+            action.xpath = None
+            action.skyvern_element_data = {
+                **target.get_element_dict(),
+                "page_url": (action.skyvern_element_data or {}).get("page_url"),
+            }
+            action.skyvern_element_hash = dom.scraped_page.id_to_element_hash.get(action.element_id)
+            static_listbox_fix = True
+            if action.click_context is not None and action.click_context.desired_state is not None:
+                desired_state_result = await _apply_desired_click_state(
+                    action,
+                    target,
+                    action.click_context.desired_state,
+                    dom,
+                    trust_static_listbox=action.repeat == 1,
+                )
+                if desired_state_result is not None:
+                    return desired_state_result
+
+    if (
+        static_listbox_fix
+        and action.repeat == 1
+        and (action.click_context is None or action.click_context.desired_state is None)
+        and await _is_static_listbox_option(skyvern_element)
+        and (await _resolve_live_click_state(skyvern_element, trust_static_listbox=True)).checked is True
+    ):
+        return [
+            _static_listbox_replan_failure(
+                action,
+                "This option is already selected. Set click_context.desired_state=true to keep it selected "
+                "or false to deselect it.",
+            )
+        ]
 
     # Skip scroll_into_view when a SCROLL action just completed on THIS element.
     # The scroll may have positioned the page or a container at the bottom to enable
@@ -7446,7 +8459,9 @@ async def handle_click_action(
             )
 
     if action.download:
-        results = await handle_click_to_download_file_action(action, page, scraped_page, task, step)
+        results = await handle_click_to_download_file_action(
+            action, page, scraped_page, task, step, download_capture=download_capture
+        )
 
     elif action.file_url:
         upload_file_action = UploadFileAction(
@@ -7481,6 +8496,11 @@ async def handle_click_action(
                 remove_download_probe = _register_false_click_download_probe(page, false_click_download_observed)
 
             has_onclick_attr = await skyvern_element.has_attr("onclick", mode="static")
+            bypass_static_listbox_option = (
+                static_listbox_fix
+                and await _has_static_option_role(skyvern_element)
+                and await _is_static_listbox_option(skyvern_element)
+            )
             action_phase.mark_action_phase(ActionPhase.CLICK)
             results = await chain_click(
                 task,
@@ -7491,6 +8511,7 @@ async def handle_click_action(
                 timeout=settings.BROWSER_ACTION_TIMEOUT_MS,
                 incremental_scraped=incremental_scraped,
                 skyvern_frame=skyvern_frame,
+                download_capture=download_capture,
             )
             action_phase.mark_action_phase(ActionPhase.POST_CLICK)
             if page.url != original_url:
@@ -7530,6 +8551,20 @@ async def handle_click_action(
                             element_id=skyvern_element.get_id(),
                         )
                         return results
+
+                if bypass_static_listbox_option:
+                    LOG.info(
+                        "Static listbox option click; bypassing the dropdown sequential-click rescrape",
+                        element_id=skyvern_element.get_id(),
+                    )
+                    return results
+
+                if single_target_click.get():
+                    LOG.info(
+                        "Single-target click; bypassing the dropdown sequential-click rescrape",
+                        element_id=skyvern_element.get_id(),
+                    )
+                    return results
 
                 if sequential_click_result := await handle_sequential_click_with_submit_bypass(
                     action=action,
@@ -7584,7 +8619,7 @@ async def _build_after_click_verify_prompt(
     # SKY-9718 Layer 1: sequential-click after-dropdown verifier path. Keep
     # Skyvern IDs (default html_need_skyvern_attrs=True) because
     # `new_elements_ids` is threaded and the LLM compares those IDs to what's
-    # rendered. Gate lean on the PostHog flag.
+    # rendered.
     _ctx = skyvern_context.current()
     lean_enabled = bool(_ctx and _ctx.enable_lean_element_tree)
     slim_output = await get_slim_output_template_value("check-user-goal")
@@ -7659,6 +8694,25 @@ async def handle_sequential_click_with_submit_bypass(
     )
 
 
+async def _scan_elements_revealed_by_click(scraped_page: ScrapedPage) -> tuple[ScrapedPage, set[str], list[str]] | None:
+    scraped_page_after_open = await scraped_page.generate_scraped_page_without_screenshots()
+    new_element_ids = set(scraped_page_after_open.id_to_css_dict.keys()) - set(scraped_page.id_to_css_dict.keys())
+    candidate_ids = [
+        element_id
+        for element_id in new_element_ids
+        if scraped_page_after_open.id_to_element_dict.get(element_id, {}).get("interactable", False)
+    ]
+    if len(candidate_ids) > DROPDOWN_SCAN_MAX_NEW_ELEMENTS:
+        LOG.warning(
+            "Click revealed more interactable elements than any menu holds; exiting the sequential click logic",
+            new_interactable_elements=len(candidate_ids),
+            limit=DROPDOWN_SCAN_MAX_NEW_ELEMENTS,
+        )
+        return None
+
+    return scraped_page_after_open, new_element_ids, candidate_ids
+
+
 @traced(name="skyvern.agent.action.click_dropdown_sequential")
 async def handle_sequential_click_for_dropdown(
     action: actions.ClickAction,
@@ -7693,15 +8747,30 @@ async def handle_sequential_click_for_dropdown(
         return None
 
     LOG.info("Detected new element after clicking", action=action, sampling=True)
-    scraped_page_after_open = await scraped_page.generate_scraped_page_without_screenshots()
-    new_element_ids = set(scraped_page_after_open.id_to_css_dict.keys()) - set(scraped_page.id_to_css_dict.keys())
-
-    dom_after_open = DomUtil(scraped_page=scraped_page_after_open, page=page)
-    new_interactable_element_ids = [
-        element_id
-        for element_id in new_element_ids
-        if (await dom_after_open.get_skyvern_element_by_id(element_id)).is_interactable()
-    ]
+    scan_started = time.monotonic()
+    try:
+        # Used as an overall cap on the rescrape, which issues many driver calls.
+        async with under_action_deadline(budget_ms=DROPDOWN_SCAN_BUDGET_MS):
+            scanned = await _scan_elements_revealed_by_click(scraped_page)
+    except ActionDeadlineExceeded as exc:
+        # Also reached by a timeout inside the rescrape itself; the error says which.
+        LOG.warning(
+            "Post-click dropdown scan timed out; treating the click as not opening a menu",
+            budget_ms=DROPDOWN_SCAN_BUDGET_MS,
+            error=str(exc),
+            element_id=anchor_element.get_id(),
+        )
+        return None
+    if scanned is None:
+        return None
+    scraped_page_after_open, new_element_ids, new_interactable_element_ids = scanned
+    LOG.info(
+        "Post-click dropdown scan finished",
+        duration_seconds=round(time.monotonic() - scan_started, 2),
+        new_elements=len(new_element_ids),
+        new_interactable_elements=len(new_interactable_element_ids),
+        sampling=True,
+    )
 
     if len(new_interactable_element_ids) == 0:
         LOG.info("No new interactable elements found, exiting the sequential click logic")
@@ -7799,11 +8868,13 @@ async def handle_click_to_download_file_action(
     scraped_page: ScrapedPage,
     task: Task,
     step: Step,
+    *,
+    download_capture: ScopedXhrDownloadCapture | None = None,
 ) -> list[ActionResult]:
     dom = DomUtil(scraped_page=scraped_page, page=page)
     skyvern_element = await dom.get_skyvern_element_by_id(action.element_id)
 
-    results = await chain_click(task, scraped_page, page, action, skyvern_element)
+    results = await chain_click(task, scraped_page, page, action, skyvern_element, download_capture=download_capture)
     try:
         await page.wait_for_load_state(timeout=settings.BROWSER_LOADING_TIMEOUT_MS)
     except Exception:
@@ -8030,6 +9101,12 @@ def _record_multi_field_totp_fill(
     if verified:
         state.observed_max_filled = state.expected_digits
     state.filled_code_hash = hashlib.sha256(code.encode()).hexdigest()
+    context = skyvern_context.current()
+    if state.code_source == "external" and context is not None and context.task_id:
+        # Recorded here, before any cleanup, restore or result handling, so no later failure undoes it.
+        context.note_external_otp_input(
+            context.task_id, state.filled_code_hash, state.expected_digits, settings.BROWSER_LOADING_TIMEOUT_MS / 1000
+        )
     state.filled_at = time.time()
     state.filled_url = filled_url
     state.filled_loader_id = filled_loader_id
@@ -8392,6 +9469,10 @@ async def _fill_multi_field_totp_group(
                 result.data = {"totp_group_filled": True, "verified": False, "totp_submission_observed": True}
                 return result
 
+        if state.code_source == "external" and stream_completed and state.observed_max_filled == state.expected_digits:
+            # Every digit already reached the boxes; typing them again box by box would enter the code twice.
+            return delivered_unverified_or_failure("keyboard_stream_delivered_unconfirmed")
+
         code_refresh_error = await refresh_code_if_expiring()
         if code_refresh_error is not None:
             strategy = "per_box_fill_code_refresh_failed"
@@ -8471,6 +9552,14 @@ async def _fill_multi_field_totp_group(
                 code_source=state.code_source,
                 verified=verified,
             )
+
+
+def _external_otp_reentry_refused() -> ActionFailure:
+    # Not stopping: the batch's other actions (a first Verify, the next page's steps) still run.
+    return ActionFailure(
+        SkyvernException("This one-time code was already entered and is not entered again."),
+        stop_execution_on_failure=False,
+    )
 
 
 def _normalize_dropdown_match_text(value: str) -> str:
@@ -8861,6 +9950,59 @@ def _emit_tel_input_outcome(
         action.tel_input_outcome = None
 
 
+async def _press_autocomplete_commit_tab(*, skyvern_element: SkyvernElement, action: actions.Action) -> None:
+    if not await skyvern_element.is_visible() or await skyvern_element.is_raw_input() or action.skip_auto_complete_tab:
+        return
+    LOG.debug(
+        "Trigger input-selection hack, pressing Tab to choose one",
+        action=action,
+    )
+    await skyvern_element.press_key("Tab")
+
+
+async def _autocomplete_left_field_empty(
+    *,
+    skyvern_element: SkyvernElement,
+    tag_name: str,
+    engine_selection: BrowserEngineSelection | None,
+    expected_value: str,
+    is_secret_value: bool,
+) -> bool:
+    try:
+        value = await get_input_value(
+            tag_name=tag_name,
+            locator=skyvern_element.get_locator(),
+            engine_selection=engine_selection,
+            # This runs on the already-slow exhausted-ladder path, so it must not inherit
+            # Playwright's 30s default wait on a control the commit may have detached.
+            read_timeout_ms=settings.BROWSER_ACTION_TIMEOUT_MS,
+        )
+    except Exception:
+        # A node that cannot be read -- detached, renavigated, or type-incompatible -- is no evidence
+        # of an empty field, and treating it as one would fail actions whose value did land.
+        LOG.info(
+            "Could not read the auto-completion field back, not treating it as empty",
+            element_id=skyvern_element.get_id(),
+            exc_info=True,
+        )
+        return False
+    if value is None:
+        return False
+    if value.strip():
+        return False
+
+    committed, _ = await _custom_select_scope_confirms_committed(
+        readback_scope_element=skyvern_element,
+        anchor_is_combobox_input=tag_name == InteractiveElement.INPUT,
+        matched_element_id=skyvern_element.get_id(),
+        matched_label="<secret>" if is_secret_value else expected_value,
+        expected_label=_normalize_select_shadow_text(expected_value),
+        allow_aria_selected_option_tokens=False,
+        allow_single_value_scope=tag_name == InteractiveElement.INPUT,
+    )
+    return not committed
+
+
 @traced(name="skyvern.agent.action.input_text")
 async def handle_input_text_action(
     action: actions.InputTextAction,
@@ -8868,6 +10010,8 @@ async def handle_input_text_action(
     scraped_page: ScrapedPage,
     task: Task,
     step: Step,
+    *,
+    computer_surface: ComputerSurface | None = None,
 ) -> list[ActionResult]:
     action.tel_input_outcome = None
     return await _handle_input_text_action(
@@ -8876,6 +10020,7 @@ async def handle_input_text_action(
         scraped_page=scraped_page,
         task=task,
         step=step,
+        computer_surface=computer_surface,
     )
 
 
@@ -8901,6 +10046,8 @@ async def _handle_input_text_action(
     scraped_page: ScrapedPage,
     task: Task,
     step: Step,
+    *,
+    computer_surface: ComputerSurface | None = None,
 ) -> list[ActionResult]:
     initial_action_target_id = action.element_id
     context = skyvern_context.current()
@@ -8956,6 +10103,12 @@ async def _handle_input_text_action(
         code = await _resolve_multi_field_totp_code(task, attempt)
         if isinstance(code, ActionFailure):
             return [code]
+        if (
+            attempt.code_source == "external"
+            and context is not None
+            and context.external_otp_code_used(task.task_id, code)
+        ):
+            return [_external_otp_reentry_refused()]
         resolved_hint = code
     if not action.element_id:
         # This is a CUA type action
@@ -8978,11 +10131,34 @@ async def _handle_input_text_action(
             _register_runtime_otp_value_best_effort(task.workflow_run_id, cua_text)
         elif is_unresolved_totp_value(cua_text):
             return [ActionFailure(NoTOTPSecretFound())]
-        await _apply_active_element_secret_visual_mask_if_needed(page, cua_text, task.workflow_run_id)
-        await EventStrategyFactory.type_text(page, None, cua_text)
+        # Only a browser page can mask its focused field; elsewhere the next frame would show the value.
+        if (
+            computer_surface is not None
+            and not isinstance(computer_surface, BrowserComputerSurface)
+            and secret_derived_input(task.workflow_run_id, action.text, cua_text)
+        ):
+            refused = ActionFailure(
+                SkyvernException("This surface cannot mask a secret value, so it was not typed."),
+                stop_execution_on_failure=True,
+            )
+            # Later actions in the batch, such as a submit click, must not act on the field left empty.
+            refused.skip_remaining_actions = True
+            return [refused]
+        await _apply_active_element_secret_visual_mask_if_needed(
+            page,
+            cua_text,
+            task.workflow_run_id,
+            is_card_secret=_is_card_secret_parameter(task, action.text, resolved_to_a_secret=cua_text != action.text),
+        )
+        if computer_surface is not None:
+            await computer_surface.type_text(cua_text)
+        else:
+            await cover_typed_redacted_values(page, None, cua_text)
+            await EventStrategyFactory.type_text(page, None, cua_text)
         return [ActionSuccess()]
 
     totp_secret: str | None = None
+    is_card_secret = False
     is_multi_field_totp = bool(action.totp_timing_info and action.totp_timing_info.get("is_totp_sequence"))
     if not is_multi_field_totp:
         text_result = (
@@ -9011,6 +10187,7 @@ async def _handle_input_text_action(
             text = text_result
         current_text_target = text_result
         is_secret_value = is_totp_candidate or resolved_hint is not None or is_totp_value or text != action.text
+        is_card_secret = _is_card_secret_parameter(task, action.text, resolved_to_a_secret=is_secret_value)
 
     if is_multi_field_totp:
         action.set_has_mini_agent()
@@ -9021,6 +10198,9 @@ async def _handle_input_text_action(
         code = await _resolve_multi_field_totp_code(task, attempt)
         if isinstance(code, ActionFailure):
             return [code]
+        if attempt.code_source == "external" and context.external_otp_code_used(task.task_id, code):
+            LOG.info("Refused to enter a one-time code again", task_id=task.task_id)
+            return [_external_otp_reentry_refused()]
         return [await _fill_multi_field_totp_group(page, scraped_page, task, attempt, code)]
 
     dom = DomUtil(scraped_page, page)
@@ -9084,6 +10264,14 @@ async def _handle_input_text_action(
             return [ActionFailure(PhoneNumberInputBrowserInteractionFailed())]
         raise
     if not is_totp_value and current_text == current_text_target:
+        # The field can hold the value yet have lost its mask to a re-render or an autofill.
+        await _apply_secret_visual_mask_if_needed(
+            skyvern_element,
+            workflow_run_id=task.workflow_run_id,
+            is_secret_value=is_secret_value,
+            is_totp_value=is_totp_value,
+            is_card_secret=is_card_secret,
+        )
         if tel_outcome is not None:
             tel_outcome.actual_digit_count = len(_phone_digits(current_text))
             tel_outcome.browser_valid = await _probe_tel_browser_validity(skyvern_element.get_locator())
@@ -9129,7 +10317,7 @@ async def _handle_input_text_action(
             action=action,
         )
         action.set_has_mini_agent()
-        return await handle_select_option_action(
+        select_results = await handle_select_option_action(
             select_action,
             page,
             scraped_page,
@@ -9137,6 +10325,16 @@ async def _handle_input_text_action(
             step,
             entry_action_type="input_text_converted",
         )
+        if is_secret_value or is_card_secret or secret_derived_input(task.workflow_run_id, action.text, select_text):
+            # The select ran on the resolved plaintext, which results echo into step output and the next prompt.
+            for result in select_results:
+                result.committed_option = result.committed_value = result.followup_message = None
+                if result.exception_message:
+                    # Failure messages may quote the value in a normalized or truncated form, so replace them whole.
+                    result.exception_message = (
+                        f"{result.exception_type or 'Error'}: details hidden because the typed value is a secret."
+                    )
+        return select_results
 
     select_action = SelectOptionAction(
         reasoning=action.reasoning,
@@ -9148,6 +10346,9 @@ async def _handle_input_text_action(
 
     incremental_element: list[dict] = []
     auto_complete_hacky_flag: bool = False
+    # Set when the auto-completion ladder ran every attempt and committed no option, so the plain
+    # fill below is typing text that matched nothing in the control's list.
+    autocomplete_ladder_unresolved: bool = False
     # Set when the typeahead prefilter (below) types the target into the field. If that pre-input
     # selection does not commit, the terminal fill must clear first so the typed-but-uncommitted value
     # is not doubled. `prefilter_attempted` stays set even when the typing raises mid-dispatch (leaving a
@@ -9378,9 +10579,9 @@ async def _handle_input_text_action(
                             "Find a blocking element to the current element, going to blur the blocking element first",
                             blocking_element=blocking_element.get_locator(),
                         )
-                        if await blocking_element.get_locator().count():
+                        if await bounded_lookup_call(blocking_element.get_locator().count):
                             await blocking_element.press_key("Escape")
-                        if await blocking_element.get_locator().count():
+                        if await bounded_lookup_call(blocking_element.get_locator().count):
                             await blocking_element.blur()
 
                 if try_to_quit_dropdown and await skyvern_element.is_visible():
@@ -9427,6 +10628,7 @@ async def _handle_input_text_action(
                 scraped_page=scraped_page,
                 task=task,
                 step=step,
+                field_current_value=current_text,
             )
         except Exception as exc:
             LOG.warning(
@@ -9439,6 +10641,7 @@ async def _handle_input_text_action(
         is_secret_value=is_secret_value,
         is_totp_value=is_totp_value,
         is_totp_sequence=is_multi_field_totp,
+        is_card_secret=is_card_secret,
     )
 
     # TODO: some elements are supported to use `locator.press_sequentially()` to fill in the data
@@ -9494,6 +10697,7 @@ async def _handle_input_text_action(
                         scraped_page=scraped_page,
                         task=task,
                         step=step,
+                        field_current_value=current_text,
                     )
                 except Exception as exc:
                     LOG.warning(
@@ -9514,7 +10718,7 @@ async def _handle_input_text_action(
                 return [ActionFailure(PhoneNumberInputBrowserInteractionFailed())]
             raise
         if tel_outcome is not None and is_tel:
-            expected_digit_count, actual_digit_count = await _log_tel_fallback_fill_digit_counts(
+            readback = await _read_back_tel_fallback_fill(
                 skyvern_element=skyvern_element,
                 tag_name=tag_name,
                 expected_value=tel_source_text or text,
@@ -9523,8 +10727,23 @@ async def _handle_input_text_action(
                 engine_selection=engine_selection,
             )
             tel_outcome.attempt_count = max(tel_outcome.attempt_count, 1)
-            tel_outcome.actual_digit_count = actual_digit_count
+            tel_outcome.actual_digit_count = readback.actual_digit_count
             tel_outcome.browser_valid = await _probe_tel_browser_validity(skyvern_element.get_locator())
+            if readback.country_code_mismatch is not None:
+                # The recommended format is what lost the calling code, so the number as given is a
+                # retry the field has not seen yet.
+                if tel_source_text is None or _phone_digits(tel_source_text) == _phone_digits(text):
+                    return [ActionFailure(readback.country_code_mismatch)]
+                if not await _tel_fill_recovers_with_source_number(
+                    skyvern_element=skyvern_element,
+                    tag_name=tag_name,
+                    source_value=tel_source_text,
+                    task_id=task.task_id,
+                    step_id=step.step_id,
+                    engine_selection=engine_selection,
+                ):
+                    return [ActionFailure(readback.country_code_mismatch)]
+                tel_outcome.attempt_count += 1
         return [ActionSuccess()]
 
     # `Locator.clear()` on a spin button could cause the cursor moving away, and never be back
@@ -9572,6 +10791,26 @@ async def _handle_input_text_action(
             dom=dom, incremental_page=incremental_scraped
         )
         if blocking_element and exist and await blocking_element.is_editable():
+            # is_editable() answers for a <label>'s control, so a pop-up's radio label covering the
+            # field reports editable while every fill routed through it is rejected by type. Refuse
+            # only on a positive read, so an unreadable blocker keeps the long-standing retarget.
+            if await blocking_element.accepts_text_fill() is False:
+                blocking_tag_name = blocking_element.get_tag_name().lower()
+                LOG.info(
+                    "The element is covered by a blocking element that can't take text; not typing into it",
+                    element_id=skyvern_element.get_id(),
+                    blocking_element_id=blocking_element.get_id(),
+                    blocking_tag_name=blocking_tag_name,
+                )
+                return [
+                    ActionFailure(
+                        InputElementCoveredByUntypeableElement(
+                            element_id=skyvern_element.get_id(),
+                            blocking_element_id=blocking_element.get_id(),
+                            blocking_tag_name=blocking_tag_name,
+                        )
+                    )
+                ]
             LOG.warning(
                 "Find a blocking element to the current element, going to input on the blocking element",
             )
@@ -9589,6 +10828,7 @@ async def _handle_input_text_action(
                 is_secret_value=is_secret_value,
                 is_totp_value=is_totp_value,
                 is_totp_sequence=is_multi_field_totp,
+                is_card_secret=is_card_secret,
             )
     except Exception:
         LOG.info(
@@ -9670,6 +10910,7 @@ async def _handle_input_text_action(
                         scraped_page=scraped_page,
                         task=task,
                         step=step,
+                        field_current_value=current_text,
                     )
                 except Exception as exc:
                     LOG.warning(
@@ -9729,7 +10970,7 @@ async def _handle_input_text_action(
             except Exception:
                 LOG.warning(
                     "Failed to check the date format, using the original text to fill in the date input",
-                    text=text,
+                    text_length=len(str(text)),
                     action=action,
                     exc_info=True,
                 )
@@ -9758,6 +10999,9 @@ async def _handle_input_text_action(
                 ):
                     auto_complete_hacky_flag = False
                     return [result]
+                # A search bar legitimately keeps free text with nothing selected, so only a
+                # non-search-bar control can have been left blank by the exhausted ladder.
+                autocomplete_ladder_unresolved = not input_or_select_context.is_search_bar
 
         # Only the bare-digit NANP path uses the verified fallback ladder; other tel shapes remain
         # observational to preserve flag-off behavior.
@@ -9920,7 +11164,7 @@ async def _handle_input_text_action(
                     if isinstance(truncation_failure, ActionFailure):
                         return [truncation_failure]
                 if tel_outcome is not None and is_tel and not verify_tel_input_after_fill:
-                    expected_digit_count, actual_digit_count = await _log_tel_fallback_fill_digit_counts(
+                    readback = await _read_back_tel_fallback_fill(
                         skyvern_element=skyvern_element,
                         tag_name=tag_name,
                         expected_value=tel_source_text or text,
@@ -9929,8 +11173,21 @@ async def _handle_input_text_action(
                         engine_selection=engine_selection,
                     )
                     tel_outcome.attempt_count = max(tel_outcome.attempt_count, 1)
-                    tel_outcome.actual_digit_count = actual_digit_count
+                    tel_outcome.actual_digit_count = readback.actual_digit_count
                     tel_outcome.browser_valid = await _probe_tel_browser_validity(skyvern_element.get_locator())
+                    if readback.country_code_mismatch is not None:
+                        if tel_source_text is None or _phone_digits(tel_source_text) == _phone_digits(text):
+                            return [ActionFailure(readback.country_code_mismatch)]
+                        if not await _tel_fill_recovers_with_source_number(
+                            skyvern_element=skyvern_element,
+                            tag_name=tag_name,
+                            source_value=tel_source_text,
+                            task_id=task.task_id,
+                            step_id=step.step_id,
+                            engine_selection=engine_selection,
+                        ):
+                            return [ActionFailure(readback.country_code_mismatch)]
+                        tel_outcome.attempt_count += 1
 
             incremental_cleanup = clean_and_remove_element_tree_factory(
                 task=task,
@@ -9982,7 +11239,7 @@ async def _handle_input_text_action(
                                 if restored
                                 else "its previous text could not be put back"
                             ),
-                            target_value=text,
+                            target_value="<secret>" if is_secret_value else text,
                         )
                     )
                 ]
@@ -10130,6 +11387,34 @@ async def _handle_input_text_action(
             # Always stop listening
             await incremental_scraped.stop_listen_dom_increment()
 
+        if autocomplete_ladder_unresolved:
+            # Commit here rather than in the outer finally: the Tab is what blurs the control, and an
+            # autocomplete that rejects unmatched text clears itself on blur. Only a read-back taken
+            # after the commit can confirm that a matching value was committed.
+            if auto_complete_hacky_flag:
+                auto_complete_hacky_flag = False
+            await _press_autocomplete_commit_tab(skyvern_element=skyvern_element, action=action)
+            if await _autocomplete_left_field_empty(
+                skyvern_element=skyvern_element,
+                tag_name=tag_name,
+                engine_selection=engine_selection,
+                expected_value=text,
+                is_secret_value=is_secret_value,
+            ):
+                LOG.info(
+                    "Auto completion committed no matching option, reporting a failed action",
+                    element_id=skyvern_element.get_id(),
+                )
+                failure = ActionFailure(
+                    NoSuitableAutoCompleteOption(
+                        reasoning="the auto-completion options matched no attempted value and no matching option was committed",
+                        target_value="<secret>" if is_secret_value else text,
+                    )
+                )
+                # Prevent a duplicate-element action such as Submit from following this failure.
+                failure.skip_remaining_actions = True
+                return [failure]
+
         return [ActionSuccess()]
     except (SkyvernPageAnalysisTimeout, InvalidElementForTextInput):
         raise
@@ -10156,17 +11441,8 @@ async def _handle_input_text_action(
             tel_outcome.browser_valid = await _probe_tel_browser_validity(skyvern_element.get_locator())
 
         # HACK: force to finish missing auto completion input
-        if (
-            auto_complete_hacky_flag
-            and await skyvern_element.is_visible()
-            and not await skyvern_element.is_raw_input()
-            and not action.skip_auto_complete_tab
-        ):
-            LOG.debug(
-                "Trigger input-selection hack, pressing Tab to choose one",
-                action=action,
-            )
-            await skyvern_element.press_key("Tab")
+        if auto_complete_hacky_flag:
+            await _press_autocomplete_commit_tab(skyvern_element=skyvern_element, action=action)
 
 
 _URL_RECOVERY_EDIT_DISTANCE_FRACTION = 0.1
@@ -10299,7 +11575,17 @@ async def handle_upload_file_action(
 
     locator = skyvern_element.locator
 
-    file_path = await handler_utils.download_file(file_url, action.model_dump(), task.organization_id)
+    try:
+        file_path = await handler_utils.download_file(file_url, action.model_dump(), task.organization_id)
+    except handler_utils.UploadFileDownloadError as exc:
+        context = skyvern_context.current()
+        if (
+            context is not None
+            and context.pending_file_chooser is not None
+            and context.pending_file_chooser.page is page
+        ):
+            context.cleanup_pending_file_chooser()
+        return [ActionFailure(Exception(f"Failed to download file from {action.file_url}: {exc}"))]
     is_file_input = await skyvern_element.is_file_input()
 
     if not is_file_input:
@@ -10761,7 +12047,7 @@ async def handle_select_option_action(
         ):
             LOG.info(
                 "Optional custom-select found no matching option; recording an optional miss and skipping the step",
-                target_value=action.option.label or action.option.value,
+                target_value_length=len(str(action.option.label or action.option.value or "")),
             )
             results.append(ActionAbort())
             return results
@@ -10798,7 +12084,7 @@ async def handle_select_option_action(
     LOG.info(
         "Try to select by value in custom select",
         element_id=skyvern_element.get_id(),
-        value=suggested_value,
+        value_length=len(str(suggested_value)) if suggested_value is not None else None,
     )
     try:
         await incremental_scraped.start_listen_dom_increment(await skyvern_element.get_element_handler())
@@ -10888,8 +12174,13 @@ async def handle_wait_action(
     scraped_page: ScrapedPage,
     task: Task,
     step: Step,
+    *,
+    computer_surface: ComputerSurface | None = None,
 ) -> list[ActionResult]:
-    await asyncio.sleep(action.seconds)
+    if computer_surface is not None:
+        await computer_surface.wait(action.seconds)
+    else:
+        await asyncio.sleep(action.seconds)
     return [ActionFailure(exception=Exception("Wait action is treated as a failure"))]
 
 
@@ -10946,39 +12237,21 @@ async def handle_terminate_action(
         skyvern_errors = [error for error in action.errors if error.is_skyvern_defined]
         try:
             extracted_errors = await extract_user_defined_errors(
-                task=task,
-                step=step,
-                scraped_page=scraped_page,
-                reasoning=action.reasoning,
-                confirm_credentials=False,
+                task=task, step=step, scraped_page=scraped_page, reasoning=action.reasoning
             )
-        except Exception:
+        except Exception as exc:
             LOG.warning(
                 "extract_user_defined_errors failed, using errors from action reasoning",
                 task_id=task.task_id,
                 step_id=step.step_id,
-                action_errors=action.errors,
-                exc_info=True,
+                action_error_count=len(action.errors),
+                error_type=type(exc).__name__,
             )
         else:
             skyvern_codes = {error.error_code for error in skyvern_errors}
             action.errors = skyvern_errors + [
                 error for error in extracted_errors if error.error_code not in skyvern_codes
             ]
-    # Gate the merged set once: a system-attached verdict and the extraction pass can describe the same
-    # rejection, but must not independently reach the model or leave conflicting outcomes.
-    if any(needs_credential_confirmation(error) for error in action.errors):
-        action.errors = await confirm_credential_verdicts(
-            task=task,
-            step=step,
-            errors=action.errors,
-            context=CredentialVerdictContext(
-                current_url=scraped_page.url,
-                elements=scraped_page.build_element_tree(fmt=ElementTreeFormat.HTML),
-                screenshots=scraped_page.screenshots,
-                agent_reasoning=action.reasoning,
-            ),
-        )
     return [ActionSuccess()]
 
 
@@ -10995,21 +12268,6 @@ async def handle_complete_action(
     # attribution (periodic vs handler-forced) lives on the child
     # complete_verify span as `verification.trigger`.
     _span = otel_trace.get_current_span()
-    if action.errors:
-        credential_context = None
-        if any(needs_credential_confirmation(error) for error in action.errors):
-            credential_context = CredentialVerdictContext(
-                current_url=scraped_page.url,
-                elements=scraped_page.build_element_tree(fmt=ElementTreeFormat.HTML),
-                screenshots=scraped_page.screenshots,
-                agent_reasoning=action.reasoning,
-            )
-        action.errors = await confirm_credential_verdicts(
-            task=task,
-            step=step,
-            errors=action.errors,
-            context=credential_context,
-        )
     if action.verified or not task.navigation_goal:
         _span.set_attribute("verification_path", "already_verified")
         return [ActionSuccess()]
@@ -11106,6 +12364,34 @@ async def handle_extract_action(
         return [ActionFailure(exception=Exception("No data extraction goal"))]
 
 
+class ScrollContainerOutcome(BaseModel):
+    """What ``scrollNearestScrollableContainer()`` in domUtils.js did.
+
+    The metrics are absent for the "page" and "none" modes, where no container was scrolled.
+    """
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    mode: Literal["container", "page", "none"]
+    scrolled: bool = False
+    scroll_top: float | None = Field(default=None, alias="scrollTop")
+    client_height: float | None = Field(default=None, alias="clientHeight")
+    scroll_height: float | None = Field(default=None, alias="scrollHeight")
+
+    def boundary(self, direction: str) -> str | None:
+        """The end the content is pinned against, or None when it stalled somewhere in between."""
+        if self.scroll_top is None or self.client_height is None or self.scroll_height is None:
+            return None
+        if direction == "up":
+            return "top" if self.scroll_top <= 0 else None
+        metrics = ElementScrollMetrics(
+            scroll_top=self.scroll_top,
+            client_height=self.client_height,
+            scroll_height=self.scroll_height,
+        )
+        return "bottom" if metrics.at_bottom else None
+
+
 @traced(name="skyvern.agent.action.scroll")
 async def handle_scroll_action(
     action: actions.ScrollAction,
@@ -11113,24 +12399,28 @@ async def handle_scroll_action(
     scraped_page: ScrapedPage,
     task: Task,
     step: Step,
+    *,
+    computer_surface: ComputerSurface | None = None,
 ) -> list[ActionResult]:
     if action.scroll_x is None or action.scroll_y is None:
         return [ActionFailure(Exception("ScrollAction is missing scroll_x/scroll_y coordinates"))]
     if action.element_id:
         # Element-based scrolling from extract-action prompt. Uses
         # scrollNearestScrollableContainer() from domUtils.js which walks the DOM to find
-        # the nearest scrollable ancestor or sibling container relative to the element.
-        # Returns: truthy value if scrolled (true for sub-container, "page" for page-level),
-        # false if nothing was scrollable.
+        # the nearest scrollable container relative to the element — the element itself, a
+        # viewport inside it, an ancestor, or an ancestor's sibling — and reports whether
+        # that container's scroll position actually moved.
         scroll_direction = "down" if action.scroll_y >= 0 else "up"
-        scroll_result = False
+        scroll_result = ScrollContainerOutcome(mode="none")
         dom = DomUtil(scraped_page=scraped_page, page=page)
         skyvern_element = await dom.safe_get_skyvern_element_by_id(action.element_id)
         if skyvern_element:
             try:
-                scroll_result = await skyvern_element.locator.evaluate(
-                    "(el, direction) => scrollNearestScrollableContainer(el, direction)",
-                    scroll_direction,
+                scroll_result = ScrollContainerOutcome.model_validate(
+                    await skyvern_element.locator.evaluate(
+                        "(el, direction) => scrollNearestScrollableContainer(el, direction)",
+                        scroll_direction,
+                    )
                 )
             except Exception:
                 LOG.warning(
@@ -11141,7 +12431,28 @@ async def handle_scroll_action(
         else:
             LOG.warning("Could not resolve element for scroll action", element_id=action.element_id)
 
-        if scroll_result == "page":
+        if scroll_result.mode == "container" and not scroll_result.scrolled:
+            # The container was found but would not move, so the scrape after this action shows
+            # the same content. Reporting success here is what let a run spend its whole runtime
+            # re-scrolling an exhausted container; the planner needs to see that it is stuck.
+            LOG.info(
+                "Container scroll revealed no new content",
+                element_id=action.element_id,
+                direction=scroll_direction,
+                scroll_top=scroll_result.scroll_top,
+            )
+            return [
+                ActionFailure(
+                    ScrollMadeNoProgress(
+                        element_id=action.element_id,
+                        direction=scroll_direction,
+                        boundary=scroll_result.boundary(scroll_direction),
+                    ),
+                    stop_execution_on_failure=False,
+                )
+            ]
+
+        if scroll_result.mode == "page":
             # No scrollable sub-container found, but the page itself is scrollable.
             # Use incremental mouse.wheel events at the center of the viewport to
             # simulate natural user scrolling. This fires native wheel/scroll events
@@ -11161,8 +12472,13 @@ async def handle_scroll_action(
             # Dynamically compute iterations based on remaining scrollable distance
             # so we reach the bottom even on very long T&C pages.
             scroll_info = await page.evaluate(
-                "() => ({ scrollHeight: document.documentElement.scrollHeight,"
-                " scrollTop: window.pageYOffset, innerHeight: window.innerHeight })"
+                "() => { let node = document.elementFromPoint(window.innerWidth / 2, window.innerHeight / 2);"
+                " while (node && node !== document.body && node !== document.documentElement) {"
+                " const style = window.getComputedStyle(node);"
+                " if ((style.overflowY === 'auto' || style.overflowY === 'scroll') && node.scrollHeight > node.clientHeight) break;"
+                " node = node.parentElement; }"
+                " return { scrollHeight: document.documentElement.scrollHeight, scrollTop: window.pageYOffset,"
+                " innerHeight: window.innerHeight, centerScrollTop: node && node !== document.body && node !== document.documentElement ? node.scrollTop : null }; }"
             )
             if scroll_direction == "down":
                 remaining = scroll_info["scrollHeight"] - scroll_info["scrollTop"] - scroll_info["innerHeight"]
@@ -11186,6 +12502,42 @@ async def handle_scroll_action(
             # Wait for page JS to process scroll events (e.g. enabling buttons)
             await page.wait_for_timeout(500)
 
+            settled_scroll = await page.evaluate(
+                "() => { let node = document.elementFromPoint(window.innerWidth / 2, window.innerHeight / 2);"
+                " while (node && node !== document.body && node !== document.documentElement) {"
+                " const style = window.getComputedStyle(node);"
+                " if ((style.overflowY === 'auto' || style.overflowY === 'scroll') && node.scrollHeight > node.clientHeight) break;"
+                " node = node.parentElement; }"
+                " return { scrollTop: window.pageYOffset,"
+                " centerScrollTop: node && node !== document.body && node !== document.documentElement ? node.scrollTop : null }; }"
+            )
+            settled_scroll_top = settled_scroll["scrollTop"]
+            center_container_moved = (
+                scroll_info["centerScrollTop"] is not None
+                and settled_scroll["centerScrollTop"] is not None
+                and settled_scroll["centerScrollTop"] != scroll_info["centerScrollTop"]
+            )
+            if settled_scroll_top == scroll_info["scrollTop"] and not center_container_moved:
+                LOG.info(
+                    "Page-level scroll revealed no new content",
+                    element_id=action.element_id,
+                    direction=scroll_direction,
+                    scroll_top=settled_scroll_top,
+                )
+                # A page that still had room but would not move is scroll-locked (an open modal
+                # or dropdown), which is a different thing to tell the planner than "at the end".
+                at_boundary = remaining <= 1
+                return [
+                    ActionFailure(
+                        ScrollMadeNoProgress(
+                            element_id=action.element_id,
+                            direction=scroll_direction,
+                            boundary=("bottom" if scroll_direction == "down" else "top") if at_boundary else None,
+                        ),
+                        stop_execution_on_failure=False,
+                    )
+                ]
+
             # Record which element was just deliberately scrolled. The click handler
             # checks this to skip scroll_into_view() for the SAME element, which
             # would use element.scrollIntoView() to center it — undoing the
@@ -11195,8 +12547,11 @@ async def handle_scroll_action(
                 "(id) => { window.__skyvernScrolledElementId = id; }",
                 action.element_id,
             )
+            if settled_scroll_top == scroll_info["scrollTop"]:
+                # The center-point wheel was consumed by an overlay rather than the page.
+                return [ActionSuccess(data={"container_scroll": True})]
             return [ActionSuccess(data={"page_level_scroll": True})]
-        elif scroll_result:
+        elif scroll_result.mode == "container":
             # Sub-container was scrolled successfully. Record the element ID so
             # the click handler skips scroll_into_view() for this element — same
             # protection as page-level scrolls. Without this, element.scrollIntoView()
@@ -11212,9 +12567,18 @@ async def handle_scroll_action(
                 "Could not find scrollable container near element, falling back to mouse wheel",
                 element_id=action.element_id,
             )
+            # No progress verdict on this path: the wheel lands wherever the cursor already is,
+            # so an unrelated container under it can absorb the scroll and the window offset
+            # alone cannot tell a real move from a no-op.
             await EventStrategyFactory.scroll_by(page, action.scroll_x, action.scroll_y)
+    elif computer_surface is not None:
+        # Coordinate-based scrolling from CUA/UI-TARS agents. Zero is a real coordinate; only a missing pair means
+        # the current cursor (the browser surface keeps its own handling of zero).
+        has_point = action.x is not None and action.y is not None
+        await computer_surface.scroll(
+            action.x if has_point else None, action.y if has_point else None, action.scroll_x, action.scroll_y
+        )
     elif action.x and action.y:
-        # Coordinate-based scrolling from CUA/UI-TARS agents
         await EventStrategyFactory.move_cursor(page, action.x, action.y)
         await EventStrategyFactory.scroll_by(page, action.scroll_x, action.scroll_y)
     else:
@@ -11229,8 +12593,17 @@ async def handle_keypress_action(
     scraped_page: ScrapedPage,
     task: Task,
     step: Step,
+    *,
+    computer_surface: ComputerSurface | None = None,
 ) -> list[ActionResult]:
-    await handler_utils.keypress(page, action.keys, hold=action.hold, duration=action.duration, repeat=action.repeat)
+    otp_dispatch_effect.set("unknown")
+    if computer_surface is not None:
+        await computer_surface.key(action.keys, hold=action.hold, duration=action.duration, repeat=action.repeat)
+    else:
+        await handler_utils.keypress(
+            page, action.keys, hold=action.hold, duration=action.duration, repeat=action.repeat
+        )
+    otp_dispatch_effect.set("dispatched")
     return [ActionSuccess()]
 
 
@@ -11393,6 +12766,7 @@ async def handle_paste_text_action(
         except Exception as e:
             LOG.info("paste_text: clipboard write unavailable on this page", exc_info=True)
             return [ActionFailure(e)]
+        await cover_typed_redacted_values(page, None, paste_text)
         try:
             await handler_utils.keypress(page, ["ControlOrMeta", "v"])
         finally:
@@ -11417,10 +12791,15 @@ async def handle_move_action(
     scraped_page: ScrapedPage,
     task: Task,
     step: Step,
+    *,
+    computer_surface: ComputerSurface | None = None,
 ) -> list[ActionResult]:
     if action.x is None or action.y is None:
         return [ActionFailure(Exception("MoveAction is missing x/y coordinates"))]
-    await EventStrategyFactory.move_cursor(page, action.x, action.y)
+    if computer_surface is not None:
+        await computer_surface.move(action.x, action.y)
+    else:
+        await EventStrategyFactory.move_cursor(page, action.x, action.y)
     return [ActionSuccess()]
 
 
@@ -11431,8 +12810,30 @@ async def handle_drag_action(
     scraped_page: ScrapedPage,
     task: Task,
     step: Step,
+    *,
+    computer_surface: ComputerSurface | None = None,
 ) -> list[ActionResult]:
-    await handler_utils.drag(page, action.start_x, action.start_y, action.path)
+    if computer_surface is not None:
+        path = action.path
+        start_x, start_y = action.start_x, action.start_y
+        if (
+            len(path) == 1
+            and start_x is not None
+            and start_y is not None
+            and not isinstance(computer_surface, BrowserComputerSurface)
+        ):
+            # Native toolkits start a drag only after the pointer moves while pressed, so one jump to the end is a click.
+            end_x, end_y = path[0]
+            path = [
+                (
+                    start_x + (end_x - start_x) * i // _DESKTOP_DRAG_STEPS,
+                    start_y + (end_y - start_y) * i // _DESKTOP_DRAG_STEPS,
+                )
+                for i in range(1, _DESKTOP_DRAG_STEPS + 1)
+            ]
+        await computer_surface.drag(start_x, start_y, path)
+    else:
+        await handler_utils.drag(page, action.start_x, action.start_y, action.path)
     return [ActionSuccess()]
 
 
@@ -11460,8 +12861,13 @@ async def handle_left_mouse_action(
     scraped_page: ScrapedPage,
     task: Task,
     step: Step,
+    *,
+    computer_surface: ComputerSurface | None = None,
 ) -> list[ActionResult]:
-    await handler_utils.left_mouse(page, action.x, action.y, action.direction)
+    if computer_surface is not None:
+        await computer_surface.left_mouse(action.x, action.y, action.direction)
+    else:
+        await handler_utils.left_mouse(page, action.x, action.y, action.direction)
     return [ActionSuccess()]
 
 
@@ -11474,6 +12880,7 @@ async def handle_goto_url_action(
     step: Step,
 ) -> list[ActionResult]:
     validated_url = await asyncio.to_thread(validate_fetch_url, action.url)
+    cover_opened_redacted_values(page, validated_url)
     try:
         response = await page.goto(validated_url, timeout=settings.BROWSER_LOADING_TIMEOUT_MS)
         await revalidate_redirect_chain(response, validate_fetch_url, page.goto)
@@ -11485,6 +12892,10 @@ async def handle_goto_url_action(
     # next step re-scrapes before any later actions run against the new DOM.
     result = ActionSuccess()
     result.skip_remaining_actions = True
+    state = scraped_page._browser_state
+    if isinstance(state, RealBrowserState):
+        evidence = state._site_error_for_response(page, response)
+        result.mark_target_site_failure(state.record_action_site_error(task.task_id, task.started_at, action, evidence))
     return [result]
 
 
@@ -11829,10 +13240,6 @@ def _get_click_count(action: ClickAction | UploadFileAction) -> int:
     return 1
 
 
-def _is_policy_blocked_host(error: Exception) -> bool:
-    return isinstance(error, BlockedHost) and not isinstance(error, UnresolvableHost)
-
-
 async def _locator_click(
     locator: Locator,
     click_count: int,
@@ -11857,7 +13264,10 @@ async def chain_click(
     timeout: int = settings.BROWSER_ACTION_TIMEOUT_MS,
     incremental_scraped: IncrementalScrapePage | None = None,
     skyvern_frame: SkyvernFrame | None = None,
+    *,
+    download_capture: ScopedXhrDownloadCapture | None = None,
 ) -> List[ActionResult]:
+    deadline = asyncio.get_running_loop().time() + timeout / 1000
     # Add a defensive page handler here in case a click action opens a file chooser.
     # This automatically dismisses the dialog
     # File choosers are impossible to close if you don't expect one. Instead of dealing with it, close it!
@@ -11875,7 +13285,17 @@ async def chain_click(
     file = pending_upload_files or []
     if not file and action.file_url:
         file_url = get_actual_value_of_parameter_if_secret_with_task(task, action.file_url)
-        file = await handler_utils.download_file(file_url, action.model_dump(), task.organization_id)
+        try:
+            file = await handler_utils.download_file(file_url, action.model_dump(), task.organization_id)
+        except handler_utils.UploadFileDownloadError as exc:
+            context = skyvern_context.current()
+            if (
+                context is not None
+                and context.pending_file_chooser is not None
+                and context.pending_file_chooser.page is page
+            ):
+                context.cleanup_pending_file_chooser()
+            return [ActionFailure(Exception(f"Failed to download file from {action.file_url}: {exc}"))]
 
     is_filechooser_trigger = False
     is_upload_action = bool(action.file_url)
@@ -11913,8 +13333,88 @@ async def chain_click(
     engine_selection = resolve_engine_selection_for_task(task, app.BROWSER_MANAGER)
     # Tracks the return value so the finally block can inspect click success.
     action_results: list[ActionResult] = []
+    target_capture = download_capture if click_count == 1 and not is_upload_action else None
+    click_capture = None
+    if target_capture is None and isinstance(action, ClickAction) and click_count == 1 and not is_upload_action:
+        click_capture = target_capture = ScopedXhrDownloadCapture(page, None)
+        click_capture.enable()
+
+    async def dispatch(
+        element: SkyvernElement,
+        click: Callable[..., Awaitable[None]],
+        *args: Any,
+        target_locator: Locator | None = None,
+        input_ack_only: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        self_get = None
+        named_link_frame = None
+        if target_capture is not None:
+            target_capture.reset_navigation_target()
+            with contextlib.suppress(Exception):
+                source = element.get_frame()
+                if target := await read_download_navigation_target(
+                    target_locator if target_locator is not None else element.locator,
+                    page,
+                    source,
+                    allow_new_tab=True,
+                ):
+                    if isinstance(target, SelfGetNavigationTarget):
+                        RealBrowserState.observe_action_frame(page, target.destination or target.frame)
+                        self_get = target
+                    else:
+                        if target[0] is not None:
+                            RealBrowserState.observe_action_frame(page, target[0])
+                        target_capture.track_navigation_target(*target)
+                        frame, _, method = target
+                        source_frame = page.main_frame if source is page else source
+                        if (
+                            click_capture is target_capture
+                            and not input_ack_only
+                            and method == "GET"
+                            and isinstance(frame, Frame)
+                            and frame not in (page.main_frame, source_frame, source_frame.parent_frame)
+                            and frame.name
+                        ):
+                            named_link_frame = frame
+        try:
+            if self_get is not None and target_capture is not None:
+                async with target_capture.watch_self_get(
+                    self_get,
+                    deadline,
+                    dispatched=lambda error: is_post_dispatch_click_timeout(error, engine_selection),
+                ):
+                    await click(*args, **kwargs)
+            else:
+                await click(*args, **kwargs)
+            if target_capture is not None:
+                await target_capture.settle_navigation_target(input_ack_only=input_ack_only, deadline=deadline)
+                if named_link_frame is not None:
+                    await target_capture.settle_child_action_commit(named_link_frame, deadline)
+        finally:
+            if target_capture is not None:
+                target_capture.seal_navigation_target()
+
+    async def click_at(x: float, y: float) -> None:
+        await dispatch(skyvern_element, page.mouse.click, x, y, input_ack_only=True)
+
+    async def dispatch_locator(element: SkyvernElement, locator: Locator, *, origin: bool = False) -> None:
+        await dispatch(
+            element,
+            _locator_click,
+            locator,
+            click_count,
+            timeout=timeout,
+            position={"x": 0, "y": 0} if origin else None,
+            target_locator=locator,
+        )
+
+    # Marked before the first await that may reach the page, so a cancellation mid-click keeps the press.
+    otp_dispatch_effect.set("unknown")
     try:
-        if not await skyvern_element.navigate_to_a_href(page=page):
+        if not await skyvern_element.navigate_to_a_href(
+            page=page, on_response=target_capture.record_goto_response if target_capture is not None else None
+        ):
             if resolved_href := await skyvern_element.resolve_http_href(page):
                 await asyncio.to_thread(validate_fetch_url, resolved_href)
             if click_count == 1:
@@ -11922,15 +13422,28 @@ async def chain_click(
                 # dispatch their own click sequence (explicit mouse.down/up).
                 # Multi-click variants (dblclick / triple-click) still go through
                 # _locator_click because they rely on Playwright's click_count arg.
-                await EventStrategyFactory.click_element(page, locator, timeout=timeout)
+                await dispatch(skyvern_element, EventStrategyFactory.click_element, page, locator, timeout=timeout)
             else:
                 await EventStrategyFactory.move_to_element(page, locator)
                 await _locator_click(locator, click_count, timeout=timeout)
             LOG.info("Chain click: main element click succeeded", action=action, locator=locator, sampling=True)
+        otp_dispatch_effect.set("dispatched")
         action_results = [ActionSuccess()]
         return action_results
 
     except Exception as e:
+        if otp_single_dispatch.get():
+            # Only an actionability timeout is known to precede the click; anything else may follow
+            # it. A failed link hop is the other known-before case: it dispatched nothing at all.
+            post_dispatch = is_post_dispatch_click_timeout(e, engine_selection)
+            if post_dispatch:
+                otp_dispatch_effect.set("dispatched")
+            elif isinstance(e, FailToOpenLink) or is_engine_timeout_error(e, engine_selection):
+                otp_dispatch_effect.set(None)
+            action_results = (
+                [ActionSuccess()] if post_dispatch else [ActionFailure(FailToClick(action.element_id, msg=str(e)))]
+            )
+            return action_results
         if is_post_dispatch_click_timeout(e, engine_selection):
             LOG.info(
                 "Chain click: physical click dispatched; navigation-wait timed out — skipping fallback",
@@ -11940,9 +13453,10 @@ async def chain_click(
             action_results = [ActionSuccess()]
             return action_results
 
-        # The browser resolves through the run proxy and may reach hosts the worker cannot;
-        # worker resolution failure is not a policy signal.
-        if _is_policy_blocked_host(e):
+        if target_capture is not None:
+            target_capture.reset_navigation_target()
+        # A refused or unresolvable href cannot be made safe by dispatching a click fallback.
+        if isinstance(e, BlockedHost):
             action_results = [ActionFailure(FailToClick(action.element_id, msg=str(e)))]
             return action_results
 
@@ -11957,7 +13471,7 @@ async def chain_click(
                     locator=locator,
                 )
                 if bound_element := await skyvern_element.find_label_for(dom=dom):
-                    await _locator_click(bound_element.get_locator(), click_count, timeout=timeout)
+                    await dispatch_locator(bound_element, bound_element.get_locator())
                     action_results.append(ActionSuccess())
                     return action_results
             except Exception as e:
@@ -11983,7 +13497,7 @@ async def chain_click(
                 if bound_element := await skyvern_element.find_element_in_label_children(
                     dom=dom, element_type=InteractiveElement.INPUT
                 ):
-                    await _locator_click(bound_element.get_locator(), click_count, timeout=timeout)
+                    await dispatch_locator(bound_element, bound_element.get_locator())
                     action_results.append(ActionSuccess())
                     return action_results
             except Exception as e:
@@ -12009,7 +13523,7 @@ async def chain_click(
                 )
                 if bound_locator := await skyvern_element.find_bound_label_by_attr_id():
                     # click on (0, 0) to avoid playwright clicking on the wrong element by accident
-                    await _locator_click(bound_locator, click_count, timeout=timeout, position={"x": 0, "y": 0})
+                    await dispatch_locator(skyvern_element, bound_locator, origin=True)
                     action_results.append(ActionSuccess())
                     return action_results
             except Exception as e:
@@ -12034,7 +13548,7 @@ async def chain_click(
                 )
                 if bound_locator := await skyvern_element.find_bound_label_by_direct_parent():
                     # click on (0, 0) to avoid playwright clicking on the wrong element by accident
-                    await _locator_click(bound_locator, click_count, timeout=timeout, position={"x": 0, "y": 0})
+                    await dispatch_locator(skyvern_element, bound_locator, origin=True)
                     action_results.append(ActionSuccess())
                     return action_results
             except Exception as e:
@@ -12095,12 +13609,19 @@ async def chain_click(
                     and action.y is None
                     and skyvern_element.get_tag_name() == InteractiveElement.A
                 ):
+                    if (href_capture := target_capture) is None:
+                        click_capture = href_capture = ScopedXhrDownloadCapture(page, None)
+                    with contextlib.suppress(Exception):
+                        frame = skyvern_element.get_frame()
+                        if not is_page_like(frame):
+                            RealBrowserState.observe_action_frame(page, cast(Frame, frame))
                     try:
-                        navigated_href = await skyvern_element.try_navigate_via_href(page=page)
+                        navigated_href = await skyvern_element.try_navigate_via_href(
+                            page=page, on_response=href_capture.record_goto_response
+                        )
                     except BlockedHost as e:
-                        if _is_policy_blocked_host(e):
-                            action_results = [ActionFailure(FailToClick(action.element_id, msg=str(e)))]
-                            return action_results
+                        action_results = [ActionFailure(FailToClick(action.element_id, msg=str(e)))]
+                        return action_results
                     else:
                         if navigated_href:
                             LOG.info(
@@ -12135,7 +13656,9 @@ async def chain_click(
             if not skip_coordinate_click:
                 try:
                     skyvern_element = await dom.resolve_effective_click_target(composite_source)
-                    await skyvern_element.coordinate_click(page=page, click_count=click_count)
+                    await skyvern_element.coordinate_click(
+                        page=page, click_count=click_count, click_at=click_at if target_capture is not None else None
+                    )
                 except Exception as e:
                     coordinate_error = e
 
@@ -12185,7 +13708,7 @@ async def chain_click(
             )
             try:
                 skyvern_element = await dom.resolve_effective_click_target(composite_source)
-                await skyvern_element.click_in_javascript()
+                await dispatch(skyvern_element, skyvern_element.click_in_javascript, input_ack_only=True)
             except Exception as e:
                 action_results.append(ActionFailure(FailToClick(action.element_id, anchor="self_js", msg=str(e))))
                 return action_results
@@ -12224,7 +13747,7 @@ async def chain_click(
                     locator=locator,
                 )
 
-                await blocking_element.get_locator().click(timeout=timeout)
+                await dispatch(blocking_element, blocking_element.get_locator().click, timeout=timeout)
                 action_results.append(ActionSuccess())
                 return action_results
         except Exception as e:
@@ -12252,7 +13775,7 @@ async def chain_click(
             locator=locator,
         )
         try:
-            await skyvern_element.click_in_javascript()
+            await dispatch(skyvern_element, skyvern_element.click_in_javascript, input_ack_only=True)
             if await _did_page_respond(incremental_scraped, skyvern_frame):
                 action_results.append(ActionSuccess())
                 return action_results
@@ -12270,6 +13793,15 @@ async def chain_click(
             return action_results
 
     finally:
+        if target_capture is not None:
+            target_capture.finish_navigation_target()
+        if click_capture is not None:
+            try:
+                if action_results:
+                    state = getattr(scraped_page, "_browser_state", None)
+                    action_results[-1].mark_target_site_failure(click_capture.site_failure_status(task, action, state))
+            finally:
+                click_capture.disable()
         click_succeeded = any(isinstance(r, ActionSuccess) for r in action_results)
 
         if is_filechooser_trigger:
@@ -12344,6 +13876,7 @@ async def choose_auto_completion_dropdown(
     is_location_input: bool = False,
     collapse_autocomplete_fanout_enabled: bool = False,
     action: InputTextAction | None = None,
+    allow_full_page_rescrape: bool = True,
     *,
     is_secret_value: bool,
 ) -> AutoCompletionResult:
@@ -12378,7 +13911,7 @@ async def choose_auto_completion_dropdown(
             if not element_id:
                 continue
             locator = current_frame.locator(f'[{SKYVERN_ID_ATTR}="{element_id}"]')
-            cnt = await locator.count()
+            cnt = await bounded_lookup_call(locator.count)
             if cnt == 0:
                 continue
 
@@ -12418,7 +13951,7 @@ async def choose_auto_completion_dropdown(
                     matched_element_id = matched_candidate.get("element_id") or ""
                     matched_label = matched_candidate.get("label") or ""
                     matched_locator = current_frame.locator(f'[{SKYVERN_ID_ATTR}="{matched_element_id}"]')
-                    if matched_element_id and matched_label and await matched_locator.count() > 0:
+                    if matched_element_id and matched_label and await bounded_lookup_call(matched_locator.count) > 0:
                         option_identity_matches = await _verify_autocomplete_option_identity(
                             skyvern_frame=skyvern_frame,
                             locator=matched_locator,
@@ -12430,7 +13963,7 @@ async def choose_auto_completion_dropdown(
                                 "Autocomplete deterministic option identity failed, resetting input before LLM fallback",
                                 element_id=matched_element_id,
                                 matched_index=matched_index,
-                                matched_label=matched_label,
+                                matched_label_length=len(str(matched_label or "")),
                             )
                             (
                                 incremental_scraped,
@@ -12456,9 +13989,9 @@ async def choose_auto_completion_dropdown(
                             LOG.info(
                                 "Autocomplete deterministic fast path: exact/stem option found, skipping LLM",
                                 element_id=matched_element_id,
-                                input_value=text,
+                                input_value_length=len(str(text)),
                                 matched_index=matched_index,
-                                matched_label=matched_label,
+                                matched_label_length=len(str(matched_label or "")),
                             )
                             try:
                                 await matched_locator.click(timeout=settings.BROWSER_ACTION_TIMEOUT_MS)
@@ -12475,14 +14008,14 @@ async def choose_auto_completion_dropdown(
                                     "Autocomplete deterministic read-back failed, resetting input before LLM fallback",
                                     element_id=matched_element_id,
                                     matched_index=matched_index,
-                                    matched_label=matched_label,
+                                    matched_label_length=len(str(matched_label or "")),
                                 )
                             except Exception:
                                 LOG.info(
                                     "Autocomplete deterministic fast-path click/read-back failed, falling through to LLM",
                                     element_id=matched_element_id,
                                     matched_index=matched_index,
-                                    matched_label=matched_label,
+                                    matched_label_length=len(str(matched_label or "")),
                                     exc_info=True,
                                 )
                             (
@@ -12513,7 +14046,7 @@ async def choose_auto_completion_dropdown(
                             "Autocomplete deterministic option detached before click, resetting input before LLM fallback",
                             element_id=matched_element_id,
                             matched_index=matched_index,
-                            matched_label=matched_label,
+                            matched_label_length=len(str(matched_label or "")),
                         )
                         (
                             incremental_scraped,
@@ -12547,11 +14080,11 @@ async def choose_auto_completion_dropdown(
                 input_normalized = " ".join(text.lower().split())
                 if fast_path_element_id and input_normalized and input_normalized in option_text:
                     fast_path_locator = current_frame.locator(f'[{SKYVERN_ID_ATTR}="{fast_path_element_id}"]')
-                    if await fast_path_locator.count() > 0:
+                    if await bounded_lookup_call(fast_path_locator.count) > 0:
                         LOG.info(
                             "Location auto-completion fast path: single option found, skipping LLM",
                             element_id=fast_path_element_id,
-                            input_value=text,
+                            input_value_length=len(str(text)),
                         )
                         try:
                             await fast_path_locator.click(timeout=settings.BROWSER_ACTION_TIMEOUT_MS)
@@ -12567,6 +14100,9 @@ async def choose_auto_completion_dropdown(
             if not html:
                 html = incremental_scraped.build_html_tree(cleaned_incremental_element)
         else:
+            if not allow_full_page_rescrape:
+                raise NoIncrementalElementFoundForAutoCompletion(element_id=skyvern_element.get_id(), text=text)
+
             scraped_page_after_open = await scraped_page.generate_scraped_page_without_screenshots()
             new_element_ids = set(scraped_page_after_open.id_to_css_dict.keys()) - set(
                 scraped_page.id_to_css_dict.keys()
@@ -12626,7 +14162,7 @@ async def choose_auto_completion_dropdown(
         if json_response.get("direct_searching", False):
             LOG.info(
                 "Decided to directly search with the current value",
-                value=text,
+                value_length=len(str(text)),
             )
             await skyvern_element.press_key("Enter")
             clear_input = False
@@ -12634,7 +14170,10 @@ async def choose_auto_completion_dropdown(
 
         if not element_id:
             reasoning = json_response.get("reasoning")
-            raise NoSuitableAutoCompleteOption(reasoning=reasoning, target_value=text)
+            raise NoSuitableAutoCompleteOption(
+                reasoning=reasoning,
+                target_value="<secret>" if is_secret_value else text,
+            )
 
         if relevance_float < relevance_threshold:
             LOG.info(
@@ -12656,7 +14195,7 @@ async def choose_auto_completion_dropdown(
         )
 
         locator = current_frame.locator(f'[{SKYVERN_ID_ATTR}="{element_id}"]')
-        if await locator.count() == 0:
+        if await bounded_lookup_call(locator.count) == 0:
             raise MissingElement(element_id=element_id)
 
         # Use SkyvernElement.click() so we get the full fallback chain
@@ -12686,12 +14225,14 @@ async def choose_auto_completion_dropdown(
         clear_input = False
         return result
 
+    except SkyvernPageAnalysisTimeout:
+        raise
     except Exception as e:
         LOG.info(
             "Failed to choose the auto completion dropdown",
             sampling=True,
             exc_info=True,
-            input_value=text,
+            input_value_length=len(str(text)),
         )
         result.action_result = ActionFailure(exception=e)
         return result
@@ -12737,6 +14278,7 @@ async def input_or_auto_complete_input(
     collapse_autocomplete_fanout_enabled: bool = False,
     *,
     is_secret_value: bool,
+    monotonic: Callable[[], float] = time.monotonic,
 ) -> ActionResult | None:
     action_phase.mark_action_phase(ActionPhase.AUTOCOMPLETE)
     LOG.info(
@@ -12755,6 +14297,26 @@ async def input_or_auto_complete_input(
     current_value = text
     result = AutoCompletionResult()
 
+    ladder_started_at = monotonic()
+    retry_budget_seconds = settings.AUTO_COMPLETION_LADDER_BUDGET_SECONDS
+    # Per-attempt value and duration. An attempt is silent for its whole runtime -- no log, no span --
+    # so without this a ladder that spends minutes is indistinguishable from one that spends seconds.
+    attempt_timings: list[dict[str, str | float]] = []
+
+    def _elapsed_seconds() -> float:
+        return monotonic() - ladder_started_at
+
+    def _retry_budget_exhausted() -> bool:
+        return retry_budget_seconds > 0 and _elapsed_seconds() >= retry_budget_seconds
+
+    def _record_attempt(value: str, started_at: float) -> None:
+        attempt_timings.append(
+            {
+                "value": "<secret>" if is_secret_value else value,
+                "seconds": round(monotonic() - started_at, 1),
+            }
+        )
+
     while current_attemp < MAX_AUTO_COMPLETE_ATTEMP:
         current_attemp += 1
         whole_new_elements: list[dict] = []
@@ -12763,9 +14325,10 @@ async def input_or_auto_complete_input(
         LOG.info(
             "Try the potential value for auto completion",
             sampling=True,
-            input_value=current_value,
+            input_value_length=len(str(current_value)),
         )
         is_location = input_or_select_context.is_location_input or False
+        attempt_started_at = monotonic()
         result = await choose_auto_completion_dropdown(
             context=input_or_select_context,
             page=page,
@@ -12781,16 +14344,21 @@ async def input_or_auto_complete_input(
             action=action,
             is_secret_value=is_secret_value,
         )
+        _record_attempt(current_value, attempt_started_at)
         if isinstance(result.action_result, ActionSuccess):
             return result.action_result
 
         if input_or_select_context.is_search_bar:
             LOG.info(
                 "Stop generating potential values for the auto-completion since it's a search bar",
-                context=input_or_select_context,
+                **llm_response_log_metadata(input_or_select_context.model_dump()),
             )
             return None
 
+        initial_probe_found_no_options = (
+            isinstance(result.action_result, ActionFailure)
+            and result.action_result.exception_type == NoIncrementalElementFoundForAutoCompletion.__name__
+        )
         tried_values.append(current_value)
         whole_new_elements.extend(result.incremental_elements)
 
@@ -12800,41 +14368,64 @@ async def input_or_auto_complete_input(
             else input_or_select_context.intention
         )
 
-        prompt = prompt_engine.load_prompt(
-            "auto-completion-potential-answers",
-            potential_value_count=AUTO_COMPLETION_POTENTIAL_VALUES_COUNT,
-            field_information=field_information,
-            current_value=current_value,
-            navigation_goal=task.navigation_goal,
-            navigation_payload_str=json.dumps(task.navigation_payload),
-            local_datetime=datetime.now(skyvern_context.ensure_context().tz_info).isoformat(),
-        )
+        values: list[dict] = []
+        if _retry_budget_exhausted():
+            # Guesses the ladder cannot afford to type are not worth asking an LLM for; the
+            # discovery fallback below opens the unfiltered control instead.
+            LOG.info(
+                "Auto completion retry budget already spent by the first probe, skipping the potential-value fanout",
+                element_id=skyvern_element.get_id(),
+                elapsed_seconds=round(_elapsed_seconds(), 1),
+                budget_seconds=retry_budget_seconds,
+                attempt_seconds=[attempt["seconds"] for attempt in attempt_timings],
+            )
+        else:
+            prompt = prompt_engine.load_prompt(
+                "auto-completion-potential-answers",
+                potential_value_count=AUTO_COMPLETION_POTENTIAL_VALUES_COUNT,
+                field_information=field_information,
+                current_value=current_value,
+                navigation_goal=task.navigation_goal,
+                navigation_payload_str=json.dumps(task.navigation_payload),
+                local_datetime=datetime.now(skyvern_context.ensure_context().tz_info).isoformat(),
+            )
 
-        LOG.info(
-            "Ask LLM to give potential values based on the current value",
-            current_value=current_value,
-            potential_value_count=AUTO_COMPLETION_POTENTIAL_VALUES_COUNT,
-        )
-        if collapse_autocomplete_fanout_enabled and action is not None:
-            action.set_has_mini_agent()
-        json_respone = await get_org_aware_secondary_llm_api_handler(default=app.SECONDARY_LLM_API_HANDLER)(
-            prompt=prompt, step=step, prompt_name="auto-completion-potential-answers"
-        )
-        values: list[dict] = json_respone.get("potential_values", [])
+            LOG.info(
+                "Ask LLM to give potential values based on the current value",
+                current_value_length=len(str(current_value)),
+                potential_value_count=AUTO_COMPLETION_POTENTIAL_VALUES_COUNT,
+            )
+            if collapse_autocomplete_fanout_enabled and action is not None:
+                action.set_has_mini_agent()
+            json_respone = await get_org_aware_secondary_llm_api_handler(default=app.SECONDARY_LLM_API_HANDLER)(
+                prompt=prompt, step=step, prompt_name="auto-completion-potential-answers"
+            )
+            values = json_respone.get("potential_values", [])
 
-        for each_value in values:
+        for value_index, each_value in enumerate(values):
             value: str = each_value.get("value", "")
             if not value:
                 LOG.info(
                     "Empty potential value, skip this attempt",
-                    value=each_value,
+                    value_index=value_index,
                 )
                 continue
+            if _retry_budget_exhausted():
+                LOG.info(
+                    "Auto completion retry budget exhausted, skipping the remaining potential values",
+                    element_id=skyvern_element.get_id(),
+                    elapsed_seconds=round(_elapsed_seconds(), 1),
+                    budget_seconds=retry_budget_seconds,
+                    attempt_seconds=[attempt["seconds"] for attempt in attempt_timings],
+                    skipped_value_count=len(values) - value_index,
+                )
+                break
             LOG.info(
                 "Try the potential value for auto completion",
                 sampling=True,
-                input_value=value,
+                input_value_length=len(str(value)),
             )
+            attempt_started_at = monotonic()
             result = await choose_auto_completion_dropdown(
                 context=input_or_select_context,
                 page=page,
@@ -12848,8 +14439,10 @@ async def input_or_auto_complete_input(
                 is_location_input=is_location,
                 collapse_autocomplete_fanout_enabled=collapse_autocomplete_fanout_enabled,
                 action=action,
+                allow_full_page_rescrape=not initial_probe_found_no_options,
                 is_secret_value=is_secret_value,
             )
+            _record_attempt(value, attempt_started_at)
             if isinstance(result.action_result, ActionSuccess):
                 return result.action_result
 
@@ -12860,7 +14453,7 @@ async def input_or_auto_complete_input(
         if current_attemp < MAX_AUTO_COMPLETE_ATTEMP:
             LOG.info(
                 "Ask LLM to tweak the current value based on tried input values",
-                current_value=current_value,
+                current_value_length=len(str(current_value)),
                 current_attemp=current_attemp,
             )
             cleaned_new_elements = remove_duplicated_HTML_element(whole_new_elements)
@@ -12884,8 +14477,8 @@ async def input_or_auto_complete_input(
             LOG.info(
                 "Ask LLM tweaked the current value with a new value",
                 field_information=input_or_select_context.field,
-                current_value=current_value,
-                new_value=new_current_value,
+                current_value_length=len(str(current_value)),
+                new_value_length=len(str(new_current_value)),
             )
             current_value = new_current_value
 
@@ -12894,7 +14487,7 @@ async def input_or_auto_complete_input(
             LOG.info(
                 "Auto completion attempts exhausted, trying discover-all-options fallback",
                 element_id=skyvern_element.get_id(),
-                original_text=text,
+                original_text_length=len(str(text or "")),
             )
             fallback_result = await discover_and_select_from_full_dropdown(
                 context=input_or_select_context,
@@ -12912,7 +14505,9 @@ async def input_or_auto_complete_input(
         LOG.info(
             "Auto completion didn't finish, this might leave the input value to be empty.",
             sampling=True,
-            context=input_or_select_context,
+            **llm_response_log_metadata(input_or_select_context.model_dump()),
+            attempt_seconds=[attempt["seconds"] for attempt in attempt_timings],
+            total_seconds=round(_elapsed_seconds(), 1),
         )
         return None
 
@@ -13043,7 +14638,7 @@ async def discover_and_select_from_full_dropdown(
         LOG.info(
             "Discover fallback: asking LLM to pick from actual options",
             element_id=skyvern_element.get_id(),
-            original_text=original_text,
+            original_text_length=len(str(original_text)),
         )
         json_response = await get_org_aware_secondary_llm_api_handler(default=app.AUTO_COMPLETION_LLM_API_HANDLER)(
             prompt=prompt, step=step, prompt_name="auto-completion-choose-option"
@@ -13066,7 +14661,7 @@ async def discover_and_select_from_full_dropdown(
             "Discover fallback: found suitable option, typing discovered value to trigger auto-completion",
             element_id=element_id,
             relevance_float=relevance_float,
-            discovered_value=discovered_value,
+            discovered_value_length=len(str(discovered_value)),
         )
 
         if not discovered_value:
@@ -13089,14 +14684,14 @@ async def discover_and_select_from_full_dropdown(
             await skyvern_element.press_key("Enter")
             LOG.info(
                 "Discover fallback: selected option via keyboard",
-                discovered_value=discovered_value,
+                discovered_value_length=len(str(discovered_value)),
             )
             return ActionSuccess()
         except Exception:
             LOG.info(
                 "Discover fallback: keyboard selection failed",
                 exc_info=True,
-                discovered_value=discovered_value,
+                discovered_value_length=len(str(discovered_value)),
             )
             return None
 
@@ -13104,7 +14699,7 @@ async def discover_and_select_from_full_dropdown(
         LOG.warning(
             "Discover fallback failed",
             exc_info=True,
-            original_text=original_text,
+            original_text_length=len(str(original_text)),
         )
         return None
     finally:
@@ -13135,7 +14730,7 @@ async def sequentially_select_from_dropdown(
     if not force_select and input_or_select_context.is_search_bar:
         LOG.info(
             "Exit custom selection mode since it's a non-force search bar",
-            context=input_or_select_context,
+            **llm_response_log_metadata(input_or_select_context.model_dump()),
         )
         return None
 
@@ -13810,9 +15405,11 @@ async def _evaluate_element_scoped(
 
 async def _read_custom_select_matched_state(element: SkyvernElement) -> dict | None:
     try:
-        if await element.get_locator().count() != 1:
+        if await bounded_lookup_call(element.get_locator().count) != 1:
             return None
         state = await _evaluate_element_scoped(element, _CUSTOM_SELECT_MATCHED_STATE_JS)
+    except SkyvernPageAnalysisTimeout:
+        raise
     except Exception:
         LOG.info(
             "Failed to read custom-select matched element state",
@@ -13888,7 +15485,7 @@ async def _custom_select_scope_confirms_committed(
         LOG.info(
             "Failed to read custom-select committed label",
             matched_element_id=matched_element_id,
-            matched_label=matched_label,
+            matched_label_length=len(str(matched_label or "")),
             exc_info=True,
         )
         return False, "none"
@@ -13976,6 +15573,7 @@ def _log_custom_select_verification_outcome(
     verification_reason: str,
     recovery_attempted: bool,
     recovery_succeeded: bool,
+    readback_scope_remapped: bool = False,
 ) -> None:
     render_settle_source, render_settle_elapsed_ms = _custom_select_settle_summary(settles)
     LOG.info(
@@ -13989,6 +15587,7 @@ def _log_custom_select_verification_outcome(
         verification_reason=verification_reason,
         recovery_attempted=recovery_attempted,
         recovery_succeeded=recovery_succeeded,
+        readback_scope_remapped=readback_scope_remapped,
     )
 
 
@@ -14036,9 +15635,9 @@ async def _resolve_custom_select_readback_scope_element(
     except Exception:
         LOG.info(
             "Failed to resolve custom-select read-back scope element; continuing with matched-element read-back",
-            target_value=target_value,
+            target_value_length=len(str(target_value or "")),
             matched_element_id=matched_element_id,
-            matched_label=matched_label,
+            matched_label_length=len(str(matched_label or "")),
             exc_info=True,
         )
         return None
@@ -14072,6 +15671,44 @@ def _terminal_custom_select_failure(
     action_failure.skip_remaining_actions = True
     action_failure.data = {"_terminal_custom_select_failure": True}
     return action_failure, matched_label
+
+
+NATIVE_SELECT_CLICK_FOLLOWUP_MESSAGE = (
+    "Clicking a native <select> element only focuses it and does not choose an option. "
+    "To set this field, use SELECT_OPTION on this element with the label of the option you want."
+)
+
+
+async def _add_native_select_click_hint(
+    action: Action, scraped_page: ScrapedPage, task: Task, results: list[ActionResult]
+) -> None:
+    # A model that plans "open the dropdown, then pick" re-clicks a native <select> every step: the click never
+    # shows an option list it can act on, and a bare success reads as progress.
+    if (
+        action.action_type != ActionType.CLICK
+        or not results
+        or not results[-1].success
+        or results[-1].followup_message is not None
+    ):
+        return
+    element = scraped_page.id_to_element_dict.get(action.element_id or "")
+    if not element or str(element.get("tagName") or "").lower() != "select":
+        return
+    if await task_v1_gpt6_migration_enabled(task):
+        results[-1].followup_message = NATIVE_SELECT_CLICK_FOLLOWUP_MESSAGE
+
+
+def _verified_custom_select_success(verified_label: str | None) -> ActionSuccess:
+    # Without the verified option in its result, a model that cannot read the closed control reopens the dropdown.
+    committed_label = _collapse_select_shadow_field(verified_label)
+    if not committed_label:
+        return ActionSuccess()
+    result = ActionSuccess(committed_option=committed_label, committed_value=committed_label)
+    result.followup_message = (
+        f'The dropdown option "{committed_label}" was selected and verified as the field\'s value. '
+        "Do not reopen this dropdown to select it again; continue with the next part of the goal."
+    )
+    return result
 
 
 def _is_terminal_custom_select_failure(action_result: ActionResult | None) -> bool:
@@ -14180,8 +15817,8 @@ async def _select_deterministic_custom_option(
     script_mode_run = bool(context and context.script_mode)
     gate = await _resolve_collapse_gate(
         task,
-        COLLAPSE_CUSTOM_SELECT_FANOUT_FLAG,
-        "collapse-custom-select-fanout",
+        family_flag=None,
+        log_label="collapse-custom-select-fanout",
     )
     if gate.gate_error and not post_failed_click_commit_recovery:
         emit(CustomSelectFamilyOutcome.llm_fallback_gate_error)
@@ -14301,7 +15938,7 @@ async def _select_deterministic_custom_option(
             if pre_click_anchor_value is None:
                 LOG.info(
                     "Anchor value unreadable before deterministic click; falling back to LLM path",
-                    target_value=target_value,
+                    target_value_length=len(target_value) if target_value is not None else None,
                     matched_element_id=element_id,
                 )
                 emit(CustomSelectFamilyOutcome.llm_fallback_pre_click_error)
@@ -14326,18 +15963,18 @@ async def _select_deterministic_custom_option(
         if not click_attempted or isinstance(exc, InteractWithDisabledElement):
             LOG.info(
                 "Deterministic custom-select failed; falling back to LLM path",
-                target_value=target_value,
+                target_value_length=len(target_value) if target_value is not None else None,
                 matched_element_id=element_id,
-                matched_label=matched_label,
+                matched_label_length=len(str(matched_label or "")),
                 exc_info=True,
             )
             emit(CustomSelectFamilyOutcome.llm_fallback_pre_click_error)
             return None
         LOG.info(
             "Deterministic custom-select failed after click; returning failure to avoid replaying over mutated widget",
-            target_value=target_value,
+            target_value_length=len(target_value) if target_value is not None else None,
             matched_element_id=element_id,
-            matched_label=matched_label,
+            matched_label_length=len(str(matched_label or "")),
             exc_info=True,
         )
         emit(CustomSelectFamilyOutcome.terminal_post_click_exception)
@@ -14359,16 +15996,16 @@ async def _select_deterministic_custom_option(
                 emit(CustomSelectFamilyOutcome.llm_fallback_reset_verified)
             LOG.info(
                 "Deterministic custom-select read-back inconclusive on combobox input; routing to LLM fallback",
-                target_value=target_value,
+                target_value_length=len(target_value) if target_value is not None else None,
                 matched_element_id=element_id,
-                matched_label=matched_label,
+                matched_label_length=len(str(matched_label or "")),
             )
             return None
         LOG.info(
             "Deterministic custom-select combobox reset failed; returning failure to avoid replaying over mutated widget",
-            target_value=target_value,
+            target_value_length=len(target_value) if target_value is not None else None,
             matched_element_id=element_id,
-            matched_label=matched_label,
+            matched_label_length=len(str(matched_label or "")),
         )
         emit(CustomSelectFamilyOutcome.terminal_unverified_reset)
         return _terminal_custom_select_failure(target_value=target_value, matched_label=matched_label)
@@ -14376,18 +16013,18 @@ async def _select_deterministic_custom_option(
     if not matched_option_is_choice_input:
         LOG.info(
             "Deterministic custom-select read-back inconclusive on non-choice-input option; returning terminal failure",
-            target_value=target_value,
+            target_value_length=len(target_value) if target_value is not None else None,
             matched_element_id=element_id,
-            matched_label=matched_label,
+            matched_label_length=len(str(matched_label or "")),
         )
         emit(CustomSelectFamilyOutcome.terminal_unverified_click)
         return _terminal_custom_select_failure(target_value=target_value, matched_label=matched_label)
 
     LOG.info(
         "Deterministic custom-select read-back failed after click; returning failure to avoid replaying over mutated widget",
-        target_value=target_value,
+        target_value_length=len(target_value) if target_value is not None else None,
         matched_element_id=element_id,
-        matched_label=matched_label,
+        matched_label_length=len(str(matched_label or "")),
     )
     emit(CustomSelectFamilyOutcome.terminal_unverified_toggle)
     return _terminal_custom_select_failure(target_value=target_value, matched_label=matched_label)
@@ -14686,7 +16323,9 @@ async def select_from_emerging_elements(
         engine_selection=engine_selection,
     )
     if deterministic_result is not None:
-        action_result, _matched_label = deterministic_result
+        action_result, matched_label = deterministic_result
+        if isinstance(action_result, ActionSuccess):
+            return _verified_custom_select_success(matched_label)
         return action_result
 
     prompt = prompt_engine.load_prompt(
@@ -14710,8 +16349,7 @@ async def select_from_emerging_elements(
     LOG.info(
         "LLM response for the matched element",
         sampling=True,
-        matched_value=value,
-        response=json_response,
+        **llm_response_log_metadata(json_response),
     )
 
     # Check the no-match shape before ``ActionType`` coercion — coercing an empty
@@ -14773,6 +16411,7 @@ async def select_from_emerging_elements(
             workflow_run_id=task.workflow_run_id,
             is_secret_value=is_dropdown_secret_value,
             is_totp_value=is_dropdown_totp_value,
+            is_card_secret=_is_card_secret_parameter(task, value, resolved_to_a_secret=is_dropdown_secret_value),
         )
         current_text = await get_input_value(
             input_element.get_tag_name(),
@@ -14847,6 +16486,18 @@ async def select_from_emerging_elements(
             target_value=options.target_value or requested_value or "",
             matched_label=requested_value,
         )[0]
+    readback_scope_remapped = False
+    if not verified and (
+        remapped_scope_id := await _custom_select_readback_scope_id(scraped_page_after_open, current_element_id, task)
+    ):
+        readback_scope_remapped = True
+        verified, verification_branch = await _remapped_scope_confirms_committed(
+            dom=dom_after_open,
+            anchor_id=current_element_id,
+            scope_id=remapped_scope_id,
+            matched_label=requested_value,
+            engine_selection=engine_selection,
+        )
     _log_custom_select_verification_outcome(
         "Custom-select commit verification outcome",
         phase="initial_click",
@@ -14856,9 +16507,10 @@ async def select_from_emerging_elements(
         verification_reason="verified" if verified else "not_committed",
         recovery_attempted=not verified,
         recovery_succeeded=False,
+        readback_scope_remapped=readback_scope_remapped,
     )
     if verified:
-        return ActionSuccess()
+        return _verified_custom_select_success(requested_value)
 
     recovery_settles: list[_CustomSelectRenderSettle] = []
     recovery_reason = "not_committed"
@@ -14879,7 +16531,7 @@ async def select_from_emerging_elements(
                 recovery_attempted=False,
                 recovery_succeeded=False,
             )
-            return ActionSuccess()
+            return _verified_custom_select_success(requested_value)
         ownership = _custom_select_anchor_ownership(original_anchor)
         if ownership is None:
             raise ValueError("Custom-select recovery ownership is missing")
@@ -14963,7 +16615,7 @@ async def select_from_emerging_elements(
         recovery_succeeded=recovery_committed,
     )
     if recovery_committed and recovery_result is not None:
-        return recovery_result[0]
+        return _verified_custom_select_success(recovered_label)
     return _terminal_custom_select_failure(
         target_value=requested_value or "",
         matched_label=requested_value,
@@ -15022,8 +16674,6 @@ async def select_from_dropdown(
         potential_scrollable_element = await try_to_find_potential_scrollable_element(
             skyvern_element=dropdown_menu_element,
             incremental_scraped=incremental_scraped,
-            step=step,
-            task=task,
         )
 
         if await skyvern_frame.get_element_scrollable(await potential_scrollable_element.get_element_handler()):
@@ -15151,8 +16801,7 @@ async def select_from_dropdown(
         LOG.info(
             "LLM response for the matched element",
             sampling=True,
-            matched_value=value,
-            response=json_response,
+            **llm_response_log_metadata(json_response),
         )
 
         # Check the no-match shape before ``ActionType`` coercion — coercing an empty
@@ -15212,6 +16861,9 @@ async def select_from_dropdown(
                     workflow_run_id=task.workflow_run_id,
                     is_secret_value=is_dropdown_secret_value,
                     is_totp_value=is_dropdown_totp_value,
+                    is_card_secret=_is_card_secret_parameter(
+                        task, value, resolved_to_a_secret=is_dropdown_secret_value
+                    ),
                 )
                 current_text = await get_input_value(
                     input_element.get_tag_name(),
@@ -15293,7 +16945,7 @@ async def select_from_dropdown(
         # but only one option is clickable on the page
         LOG.debug(
             "Searching option with the same value in incremental elements",
-            value=value,
+            value_length=len(str(value)),
             elements=incremental_scraped.element_tree,
         )
         locator = await incremental_scraped.select_one_element_by_value(value=value)
@@ -15306,7 +16958,7 @@ async def select_from_dropdown(
         try:
             LOG.info(
                 "Find an alternative option with the same value. Try to select the option.",
-                value=value,
+                value_length=len(str(value)),
             )
             await EventStrategyFactory.move_to_element(page, locator)
             await locator.click(timeout=timeout)
@@ -15325,6 +16977,67 @@ async def select_from_dropdown(
 
 def _no_element_matched_failure(value: str, reason: str) -> ActionFailure:
     return ActionFailure(NoElementMatchedForTargetOption(target=value, reason=reason))
+
+
+async def _custom_select_readback_scope_id(scraped_page: ScrapedPage, anchor_id: str, task: Task) -> str | None:
+    if not await task_v1_gpt6_migration_enabled(task):
+        return None
+    return _combobox_sharing_listbox_id(scraped_page, anchor_id)
+
+
+async def _remapped_scope_confirms_committed(
+    *,
+    dom: DomUtil,
+    anchor_id: str,
+    scope_id: str,
+    matched_label: str | None,
+    engine_selection: BrowserEngineSelection | None,
+) -> tuple[bool, str]:
+    # Only a widget that reports closed (aria-expanded="false" on the input, its nearest expandable ancestor,
+    # or the button) and whose input's live value equals the chosen label counts.
+    expected_label = _normalize_select_shadow_text(matched_label)
+    if not expected_label:
+        return False, "none"
+    try:
+        scope_element = await dom.get_skyvern_element_by_id(scope_id)
+        anchor_element = await dom.get_skyvern_element_by_id(anchor_id)
+        input_expanded = await scope_element.get_locator().evaluate(
+            "el => el.closest('[aria-expanded]')?.getAttribute('aria-expanded') ?? null"
+        )
+        anchor_expanded = await anchor_element.get_locator().get_attribute("aria-expanded")
+        if "true" in (input_expanded, anchor_expanded) or "false" not in (input_expanded, anchor_expanded):
+            return False, "none"
+        actual_value = await get_input_value(
+            scope_element.get_tag_name(), scope_element.get_locator(), engine_selection=engine_selection
+        )
+    except Exception:
+        LOG.info("Failed to read remapped custom-select combobox input value", exc_info=True)
+        return False, "none"
+    if _normalize_select_shadow_text(actual_value) == expected_label:
+        return True, "remapped_input_value_exact"
+    return False, "none"
+
+
+def _combobox_sharing_listbox_id(scraped_page: ScrapedPage, anchor_id: str) -> str | None:
+    # A separate open-list button never shows the chosen option; the combobox input that controls the
+    # same listbox holds the committed value, so read-back has to look there. aria-controls ids are scoped
+    # to a document or shadow tree, so only inputs in the anchor's own frame and shadow root count.
+    anchor = scraped_page.id_to_element_dict.get(anchor_id) or {}
+    listbox_id = (anchor.get("attributes") or {}).get("aria-controls")
+    if not listbox_id or str(anchor.get("tagName") or "").lower() == "input":
+        return None
+    anchor_frame = scraped_page.id_to_frame_dict.get(anchor_id)
+    matches = [
+        element_id
+        for element_id, element in scraped_page.id_to_element_dict.items()
+        if element_id != anchor_id
+        and scraped_page.id_to_frame_dict.get(element_id) == anchor_frame
+        and element.get("shadowHost") == anchor.get("shadowHost")
+        and str(element.get("tagName") or "").lower() == "input"
+        and (element.get("attributes") or {}).get("role") == "combobox"
+        and (element.get("attributes") or {}).get("aria-controls") == listbox_id
+    ]
+    return matches[0] if len(matches) == 1 else None
 
 
 @traced(name="skyvern.agent.dropdown.select_by_value")
@@ -15368,8 +17081,6 @@ async def select_from_dropdown_by_value(
     potential_scrollable_element = await try_to_find_potential_scrollable_element(
         skyvern_element=dropdown_menu_element,
         incremental_scraped=incremental_scraped,
-        task=task,
-        step=step,
     )
     if not await skyvern_frame.get_element_scrollable(await potential_scrollable_element.get_element_handler()):
         return _no_element_matched_failure(
@@ -15485,8 +17196,8 @@ async def locate_dropdown_menu(
             )
             continue
 
-        ul_or_listbox_element_id = await head_element.find_children_element_id_by_callback(
-            cb=is_ul_or_listbox_element_factory(incremental_scraped=incremental_scraped, task=task, step=step),
+        ul_or_listbox_element_id = await incremental_scraped.find_option_list_element_id(
+            head_element.get_element_dict()
         )
 
         if ul_or_listbox_element_id:
@@ -15558,17 +17269,13 @@ async def locate_dropdown_menu(
 async def try_to_find_potential_scrollable_element(
     skyvern_element: SkyvernElement,
     incremental_scraped: IncrementalScrapePage,
-    task: Task,
-    step: Step,
 ) -> SkyvernElement:
     """
     check any <ul> or <role="listbox"> element in the chidlren.
     if yes, return the found element,
     else, return the orginal one
     """
-    found_element_id = await skyvern_element.find_children_element_id_by_callback(
-        cb=is_ul_or_listbox_element_factory(incremental_scraped=incremental_scraped, task=task, step=step),
-    )
+    found_element_id = await incremental_scraped.find_option_list_element_id(skyvern_element.get_element_dict())
     if found_element_id and found_element_id != skyvern_element.get_id():
         LOG.debug(
             "Found 'ul or listbox' element in children list",
@@ -15752,7 +17459,7 @@ async def normal_select(
     )
     LOG.debug(
         "Parsed input/select context",
-        context=input_or_select_context,
+        **llm_response_log_metadata(input_or_select_context.model_dump()),
     )
 
     select_options_result = await skyvern_element.refresh_select_options()
@@ -15800,9 +17507,9 @@ async def normal_select(
             LOG.info(
                 "Deterministic normal-select failed; falling back to LLM path",
                 action=action,
-                target_value=target_value,
+                target_value_length=len(str(target_value or "")),
                 matched_index=resolution.matched_index,
-                matched_label=resolution.matched_label,
+                matched_label_length=len(str(resolution.matched_label or "")),
             )
 
     if collapse_select_fanout_enabled:
@@ -16217,6 +17924,8 @@ async def extract_information_for_navigation_goal(
         )
         # Preserve cache_key so the downstream store() can still warm the cache
         # for subsequent identical calls even when lookup() fails transiently.
+    if not scraped_page_refreshed.browser_backed:
+        cache_key, lookup_result = None, None
 
     if lookup_result is not None and lookup_result.hit and isinstance(lookup_result.value, (dict, list, str)):
         LOG.info(
@@ -16596,7 +18305,7 @@ async def _get_input_or_select_context(
             original_response_type=type(json_response).__name__,
             original_response_length=len(json_response) if json_response else 0,
             first_item_type=type(json_response[0]).__name__ if json_response else None,
-            first_item_keys=list(json_response[0].keys())
+            first_item_keys_count=len(json_response[0])
             if json_response and isinstance(json_response[0], dict)
             else None,
         )
@@ -16606,12 +18315,14 @@ async def _get_input_or_select_context(
     input_or_select_context = InputOrSelectContext.model_validate(json_response)
     LOG.debug(
         "Parsed input/select context",
-        context=input_or_select_context,
+        **llm_response_log_metadata(input_or_select_context.model_dump()),
     )
     return input_or_select_context
 
 
-def _match_user_defined_error_from_reasoning(task: Task, step: Step, reasoning: str) -> list[UserDefinedError]:
+def _match_user_defined_error_from_reasoning(
+    task: Task, step: Step, reasoning: str, codes_only: bool = False
+) -> list[UserDefinedError]:
     # If the LLM returns no structured errors but its terminate reasoning
     # explicitly mentions a configured code or description, preserve that
     # machine-readable code for task/run/webhook error aggregation.
@@ -16623,7 +18334,9 @@ def _match_user_defined_error_from_reasoning(task: Task, step: Step, reasoning: 
         code_matches = (
             "_" in error_code and re.search(rf"\b{re.escape(error_code.lower())}\b", normalized_reasoning) is not None
         )
-        description_matches = isinstance(error_description, str) and error_description.lower() in normalized_reasoning
+        description_matches = (
+            not codes_only and isinstance(error_description, str) and error_description.lower() in normalized_reasoning
+        )
         if code_matches or description_matches:
             matched_errors.append(
                 UserDefinedError(
@@ -16632,6 +18345,9 @@ def _match_user_defined_error_from_reasoning(task: Task, step: Step, reasoning: 
                     confidence_float=1.0,
                 )
             )
+    if codes_only and len(matched_errors) > 1:
+        # Naming several codes is weighing them, not concluding one.
+        return []
     if matched_errors:
         if len(matched_errors) > 1:
             LOG.warning(
@@ -16646,24 +18362,19 @@ def _match_user_defined_error_from_reasoning(task: Task, step: Step, reasoning: 
 
 
 async def extract_user_defined_errors(
-    task: Task,
-    step: Step,
-    scraped_page: ScrapedPage,
-    reasoning: str | None = None,
-    *,
-    confirm_credentials: bool = True,
+    task: Task, step: Step, scraped_page: ScrapedPage, reasoning: str | None = None
 ) -> list[UserDefinedError]:
     action_history = await get_action_history(task=task, current_step=step)
     scraped_page_refreshed = await scraped_page.refresh(draw_boxes=False)
-    elements = scraped_page_refreshed.build_element_tree(fmt=ElementTreeFormat.HTML)
     prompt = prompt_engine.load_prompt(
         "surface-user-defined-errors",
         navigation_goal=task.navigation_goal,
         navigation_payload_str=json.dumps(task.navigation_payload),
-        elements=elements,
+        elements=scraped_page_refreshed.build_element_tree(fmt=ElementTreeFormat.HTML),
         current_url=scraped_page_refreshed.url,
         action_history=json.dumps(action_history),
         error_code_mapping_str=json.dumps(task.error_code_mapping) if task.error_code_mapping else "{}",
+        antibot_evidence_str=prompt_evidence_str(task),
         local_datetime=datetime.now(skyvern_context.ensure_context().tz_info).isoformat(),
         reasoning=reasoning,
     )
@@ -16680,22 +18391,9 @@ async def extract_user_defined_errors(
             "Dropped LLM-returned error codes not in user error_code_mapping",
             task_id=task.task_id,
             step_id=step.step_id,
-            dropped_codes=dropped,
-            allowed_codes=sorted((task.error_code_mapping or {}).keys()),
+            dropped_count=len(dropped),
+            allowed_codes_count=len(task.error_code_mapping or {}),
         )
     if not kept and reasoning:
-        kept = _match_user_defined_error_from_reasoning(task=task, step=step, reasoning=reasoning)
-    if not confirm_credentials:
-        return kept
-    return await confirm_credential_verdicts(
-        task=task,
-        step=step,
-        errors=kept,
-        context=CredentialVerdictContext(
-            current_url=scraped_page_refreshed.url,
-            elements=elements,
-            screenshots=scraped_page_refreshed.screenshots,
-            action_history=json.dumps(action_history),
-            agent_reasoning=reasoning,
-        ),
-    )
+        return _match_user_defined_error_from_reasoning(task=task, step=step, reasoning=reasoning)
+    return kept

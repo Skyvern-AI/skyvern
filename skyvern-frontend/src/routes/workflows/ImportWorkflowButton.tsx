@@ -441,7 +441,7 @@ function ImportWorkflowButton({
                     ? "The following file may create a duplicate:"
                     : "The following files may create duplicates:"}
                 </p>
-                <ul className="space-y-2 rounded-md border border-amber-500/50 bg-amber-500/10 p-3 text-sm">
+                <ul className="max-h-[300px] space-y-2 overflow-y-auto rounded-md border border-amber-500/50 bg-amber-500/10 p-3 text-sm">
                   {pendingDuplicates.map((dup) => (
                     <li key={dup.id}>
                       <div>
