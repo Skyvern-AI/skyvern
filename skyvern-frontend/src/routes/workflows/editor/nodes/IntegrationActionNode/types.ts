@@ -76,7 +76,8 @@ export type IntegrationCatalogEntryWithActions = IntegrationCatalogEntry & {
   name: string;
   logo?: string;
   description?: string;
-  oauthProvider?: "google" | "microsoft";
+  // "google", "microsoft", or a provider id the shared OAuth connection routes serve.
+  oauthProvider?: string;
   requiredScopes?: string[];
   capabilityScopes?: string[];
   credentialBackend?: string;
