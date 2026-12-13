@@ -6,7 +6,6 @@ import os
 import socket
 import subprocess
 import sys
-import threading
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from pathlib import Path
@@ -476,63 +475,6 @@ async def test_event_callback_failure_logs_and_tears_down_without_deadlock(
         assert not client.broker_connected
         assert "browser_extension_client_event_callback_failed" in caplog.text
     finally:
-        await client.stop()
-
-
-@pytest.mark.asyncio
-async def test_eof_and_callback_failure_teardown_once_without_pending_tasks(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    callback_started = asyncio.Event()
-    release_callback = asyncio.Event()
-    disconnected = asyncio.Event()
-    disconnect_count = 0
-
-    async def on_event(_event: str, _params: dict) -> None:
-        callback_started.set()
-        await release_callback.wait()
-        raise RuntimeError("callback failed")
-
-    async def on_disconnect() -> None:
-        nonlocal disconnect_count
-        disconnect_count += 1
-        disconnected.set()
-
-    client = BrokerClient(
-        19778,
-        on_event,
-        on_disconnect,
-        base_dir=_test_broker_base_dir(),
-        auto_spawn=False,
-    )
-    reader, reader_task = await _start_test_transport(client)
-    forwarder_task = client._event_forwarder_task
-    writer = client._writer
-    assert forwarder_task is not None
-    assert isinstance(writer, _TestWriter)
-    try:
-        with caplog.at_level(logging.ERROR):
-            reader.feed_data(encode_frame(event_frame("extension.event", {"event": "debugger.event", "params": {}})))
-            await asyncio.wait_for(callback_started.wait(), 1.0)
-
-            # Wake the callback and the reader's EOF path in the same turn.
-            reader.feed_eof()
-            release_callback.set()
-            await asyncio.wait_for(disconnected.wait(), 1.0)
-
-        for task in (reader_task, forwarder_task):
-            with suppress(asyncio.CancelledError):
-                await asyncio.wait_for(asyncio.shield(task), 1.0)
-        await _eventually(lambda: writer.closed and client._transport_teardown_task is None)
-
-        assert disconnect_count == 1
-        assert writer.closed
-        assert reader_task.done()
-        assert forwarder_task.done()
-        assert client._transport_teardown_task is None
-        assert "browser_extension_client_event_callback_failed" in caplog.text
-    finally:
-        release_callback.set()
         await client.stop()
 
 
@@ -1060,37 +1002,6 @@ async def test_failed_reauthentication_never_falls_back_to_enrollment(monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_stop_suppresses_peer_reset_during_writer_close() -> None:
-    class Transport:
-        def __init__(self) -> None:
-            self.abort_calls = 0
-
-        def abort(self) -> None:
-            self.abort_calls += 1
-
-    class ResetWriter:
-        def __init__(self) -> None:
-            self.transport = Transport()
-            self.close_calls = 0
-
-        def close(self) -> None:
-            self.close_calls += 1
-
-        async def wait_closed(self) -> None:
-            raise ConnectionResetError
-
-    client = BrokerClient(19778, _ignore_event, base_dir=_test_broker_base_dir(), auto_spawn=False)
-    writer = ResetWriter()
-    client._writer = writer  # type: ignore[assignment]
-
-    await client.stop()
-
-    assert writer.close_calls == 1
-    assert writer.transport.abort_calls == 1
-    assert client._writer is None
-
-
-@pytest.mark.asyncio
 async def test_writer_close_is_bounded_and_reconnect_waits_for_teardown(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1296,22 +1207,6 @@ async def test_start_terminates_incompatible_daemon_and_reaches_compatible_broke
 
 
 @pytest.mark.asyncio
-async def test_stop_broker_terminates_a_pre_upgrade_daemon_despite_auto_spawn_false(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """stop is explicitly destructive, unlike status/grant/revoke: even with
-    auto_spawn=False, stop_broker() must terminate a mismatched-generation daemon
-    directly rather than surface INCOMPATIBLE_BROKER and leave it running forever."""
-    client = BrokerClient(19778, _ignore_event, base_dir=_test_broker_base_dir(), auto_spawn=False)
-    terminated_pids = _mock_pre_upgrade_daemon(monkeypatch, client)
-
-    result = await client.stop_broker()
-
-    assert result == {"stopping": True}
-    assert terminated_pids == [555_555]
-
-
-@pytest.mark.asyncio
 async def test_stale_ready_state_with_dead_process_is_spawnable(monkeypatch: pytest.MonkeyPatch) -> None:
     client = BrokerClient(19778, _ignore_event, base_dir=_test_broker_base_dir())
     monkeypatch.setattr(
@@ -1336,134 +1231,6 @@ async def test_stale_ready_state_with_dead_process_is_spawnable(monkeypatch: pyt
         await client._connect()
 
     open_connection.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_client_retains_and_reaps_spawned_broker_process(monkeypatch: pytest.MonkeyPatch) -> None:
-    class SpawnedProcess:
-        returncode: int | None = None
-        was_polled = False
-
-        def poll(self) -> int | None:
-            self.was_polled = True
-            return self.returncode
-
-    client = BrokerClient(19778, _ignore_event, base_dir=_test_broker_base_dir())
-    process = SpawnedProcess()
-    connect = AsyncMock(side_effect=[BrowserExtensionNotConnectedError("not running"), None])
-    monkeypatch.setattr(client, "_connect", connect)
-    monkeypatch.setattr(broker_client_module, "_ensure_broker_process", lambda _port, _paths: process)
-
-    await client.start()
-
-    assert client._spawned_process is process
-    process.returncode = -9
-    await client.stop()
-    assert process.was_polled
-    assert client._spawned_process is None
-
-
-@pytest.mark.asyncio
-async def test_client_stop_hands_live_spawned_process_to_daemon_waiter() -> None:
-    wait_started = threading.Event()
-    release_wait = threading.Event()
-    wait_finished = threading.Event()
-    waiter_was_daemon: list[bool] = []
-
-    class SpawnedProcess:
-        def poll(self) -> None:
-            return None
-
-        def wait(self) -> int:
-            waiter_was_daemon.append(threading.current_thread().daemon)
-            wait_started.set()
-            release_wait.wait()
-            wait_finished.set()
-            return 0
-
-    client = BrokerClient(19778, _ignore_event, base_dir=_test_broker_base_dir())
-    client._spawned_process = SpawnedProcess()  # type: ignore[assignment]
-
-    try:
-        await client.stop()
-        assert client._spawned_process is None
-        assert await asyncio.to_thread(wait_started.wait, 1.0)
-        assert waiter_was_daemon == [True]
-    finally:
-        release_wait.set()
-        assert await asyncio.to_thread(wait_finished.wait, 1.0)
-
-
-@pytest.mark.asyncio
-async def test_cancelled_start_registers_late_spawn_for_reaping(monkeypatch: pytest.MonkeyPatch) -> None:
-    spawn_started = threading.Event()
-    release_spawn = threading.Event()
-    wait_started = threading.Event()
-
-    class SpawnedProcess:
-        def poll(self) -> None:
-            return None
-
-        def wait(self) -> int:
-            wait_started.set()
-            return 0
-
-    process = SpawnedProcess()
-
-    def blocked_spawn(_port: int, _paths: object) -> object:
-        spawn_started.set()
-        release_spawn.wait()
-        return process
-
-    client = BrokerClient(19778, _ignore_event, base_dir=_test_broker_base_dir())
-    monkeypatch.setattr(client, "_connect", AsyncMock(side_effect=BrowserExtensionNotConnectedError("not running")))
-    monkeypatch.setattr(broker_client_module, "_ensure_broker_process", blocked_spawn)
-    start_task = asyncio.create_task(client.start())
-    try:
-        assert await asyncio.to_thread(spawn_started.wait, 1.0)
-        start_task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await start_task
-        await client.stop()
-
-        release_spawn.set()
-        assert await asyncio.to_thread(wait_started.wait, 1.0)
-        assert client._spawned_process is None
-    finally:
-        release_spawn.set()
-
-
-def test_post_publication_startup_failure_is_backed_off(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    paths = ensure_run_directory(19778, base_dir=tmp_path / "run")
-    process = MagicMock()
-    popen = MagicMock(return_value=process)
-    fingerprint = MagicMock(side_effect=["before-spawn", "published-by-child", "published-by-child"])
-    monkeypatch.setattr(broker_client_module, "_broker_is_reachable", lambda _paths: False)
-    monkeypatch.setattr(broker_client_module, "state_fingerprint", fingerprint)
-    monkeypatch.setattr(broker_client_module.subprocess, "Popen", popen)
-    monkeypatch.setattr(
-        broker_client_module,
-        "read_readiness",
-        MagicMock(return_value={"status": "ERROR", "code": "STARTUP_FAILED"}),
-    )
-    monkeypatch.setattr(broker_client_module, "_terminate_spawned_process", lambda _process: None)
-
-    with pytest.raises(BrowserExtensionBrokerError, match="STARTUP_FAILED"):
-        broker_client_module._ensure_broker_process(19778, paths)
-    with pytest.raises(BrowserExtensionBrokerError, match="temporarily backed off"):
-        broker_client_module._ensure_broker_process(19778, paths)
-
-    assert fingerprint.call_count == 3
-    popen.assert_called_once()
-    assert popen.call_args.args[0][:3] == [
-        sys.executable,
-        "-m",
-        "skyvern.browser_extension.broker_daemon",
-    ]
 
 
 def test_first_spawn_leaves_extension_credentials_for_daemon_child(

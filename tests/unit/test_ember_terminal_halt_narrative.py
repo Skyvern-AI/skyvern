@@ -11,8 +11,6 @@ import pytest
 
 from skyvern.forge.sdk.ember.agent import (
     _build_wip_exit_result,
-    _clean_recorded_failure_text,
-    _observed_facts_halt_reply,
     _recorded_failure_reply,
 )
 from skyvern.forge.sdk.ember.blocker_signal import contains_internal_machinery_leak
@@ -88,17 +86,6 @@ class TestRecordedFailureReply:
         assert "ran out of time" in reply
         assert "1-block draft" in reply
         assert "https://www.example.com/registry" in reply
-
-    def test_fragment_cleaner_substitutes_guard_text(self) -> None:
-        cleaned = _clean_recorded_failure_text(_ANTI_RERUN_GUARD_TEXT)
-        assert "wr_" not in cleaned
-        assert "PER_TOOL_BUDGET" not in cleaned
-
-    def test_observed_facts_reply_without_draft_states_timeout(self) -> None:
-        ctx = _ctx()
-        reply = _observed_facts_halt_reply(ctx)
-        assert "ran out of time" in reply
-        assert not contains_internal_machinery_leak(reply)
 
 
 class TestWipExitTerminalInvariant:

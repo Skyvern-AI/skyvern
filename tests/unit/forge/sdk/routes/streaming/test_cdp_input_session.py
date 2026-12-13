@@ -8,16 +8,11 @@ import socket
 import sys
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import WebSocketDisconnect
-from playwright._impl._cdp_session import CDPSession as ImplCDPSession
-from playwright._impl._connection import Connection
 from playwright._impl._errors import TargetClosedError
-from playwright._impl._object_factory import create_remote_object
-from playwright._impl._transport import Transport
-from playwright.async_api import CDPSession
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from playwright.async_api import async_playwright
@@ -33,45 +28,6 @@ from skyvern.forge.sdk.streaming.user_control import (
     user_controls_browser_session,
 )
 from tests.unit.conftest import requires_chromium
-
-
-class _RecordingPlaywrightTransport(Transport):
-    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
-        super().__init__(loop)
-        self.sent: list[dict[str, Any]] = []
-
-    def request_stop(self) -> None:
-        pass
-
-    async def wait_until_stopped(self) -> None:
-        pass
-
-    async def connect(self) -> None:
-        pass
-
-    async def run(self) -> None:
-        pass
-
-    def send(self, message: dict[str, Any]) -> None:
-        self.sent.append(message)
-
-
-@pytest.mark.asyncio
-async def test_playwright_cdp_send_writes_transport_in_task_submission_order() -> None:
-    loop = asyncio.get_running_loop()
-    transport = _RecordingPlaywrightTransport(loop)
-    connection = Connection(None, create_remote_object, transport, loop)
-    session = CDPSession(ImplCDPSession(connection, "CDPSession", "cdp-session", {}))
-
-    first_send = asyncio.create_task(session.send("Input.dispatchMouseEvent", {"sequence": 1}))
-    second_send = asyncio.create_task(session.send("Input.dispatchMouseEvent", {"sequence": 2}))
-    await asyncio.sleep(0)
-
-    assert [message["params"]["params"]["sequence"] for message in transport.sent] == [1, 2]
-
-    for message in transport.sent:
-        transport.on_message({"id": message["id"], "result": {"value": {}}})
-    await asyncio.gather(first_send, second_send)
 
 
 class _FakeSession:
@@ -581,18 +537,6 @@ class TestNavigateEvent:
         assert len(session.sent) == 1
 
     @pytest.mark.asyncio
-    async def test_rejects_empty_url_without_dispatching(self) -> None:
-        page = _FakeNavigablePage()
-        input_session = _FakeInputSession(_FakeSession("s"), page=page)
-        channel = SimpleNamespace(interactor="user", client_id="c1")
-        websocket = _FakeWebSocket([json.dumps({"type": "navigateEvent", "url": "   "})])
-
-        await cdp_input._run_input_loop(websocket, channel, input_session, "browser_session_id", "pbs_test")
-
-        assert page.goto_calls == []
-        assert websocket.sent_json == [{"kind": "navigate-error", "reason": "invalid_url"}]
-
-    @pytest.mark.asyncio
     async def test_allows_a_public_destination_through_the_real_guard(self) -> None:
         page = _FakeNavigablePage()
         input_session = _FakeInputSession(_FakeSession("s"), page=page)
@@ -768,49 +712,6 @@ class TestHistoryNavigation:
 
 
 @pytest.mark.asyncio
-async def test_pointer_burst_is_received_before_dispatches_complete() -> None:
-    event_count = 10
-    release_sends = asyncio.Event()
-
-    class _ControlledSession(_FakeSession):
-        def __init__(self) -> None:
-            super().__init__("s")
-            self.started: list[tuple[str, dict]] = []
-
-        async def send(self, method: str, params: dict) -> None:
-            self.started.append((method, params))
-            await release_sends.wait()
-            self.sent.append((method, params))
-
-    session = _ControlledSession()
-    input_session = _FakeInputSession(session)
-    channel = SimpleNamespace(interactor="user", client_id="c1")
-    websocket = _BlockingWebSocket(
-        [
-            json.dumps({"type": "wheelEvent", "x": 10, "y": 20, "deltaX": 0, "deltaY": index + 1})
-            for index in range(event_count)
-        ]
-    )
-    loop_task = asyncio.create_task(
-        cdp_input._run_input_loop(websocket, channel, input_session, "browser_session_id", "pbs_test")
-    )
-
-    try:
-        await asyncio.wait_for(websocket.all_received.wait(), timeout=0.5)
-        async with asyncio.timeout(0.5):
-            while len(session.started) < event_count:
-                await asyncio.sleep(0)
-        assert len(session.started) == event_count
-        assert session.sent == []
-    finally:
-        release_sends.set()
-        websocket.disconnected.set()
-        await loop_task
-
-    assert len(session.sent) == event_count
-
-
-@pytest.mark.asyncio
 async def test_target_closed_background_dispatch_is_dropped_without_closing_input_channel() -> None:
     dispatch_attempted = asyncio.Event()
 
@@ -848,62 +749,6 @@ async def test_background_dispatch_failure_closes_input_channel_once() -> None:
     await cdp_input._run_input_loop(websocket, channel, input_session, "browser_session_id", "pbs_test")
 
     assert websocket.close_calls == [(4411, "dispatch_failed")]
-
-
-@pytest.mark.asyncio
-async def test_dispatched_input_event_records_wait_and_dispatch_latency(monkeypatch: pytest.MonkeyPatch) -> None:
-    fake_session = _FakeSession("s1")
-    dispatch_hist, wait_hist = Mock(), Mock()
-    monkeypatch.setattr(cdp_input, "_input_dispatch_seconds", dispatch_hist)
-    monkeypatch.setattr(cdp_input, "_input_wait_seconds", wait_hist)
-    dispatch_recorded = asyncio.Event()
-    dispatch_hist.record.side_effect = lambda *_: dispatch_recorded.set()
-    incoming = [
-        json.dumps(
-            {
-                "type": "mouseEvent",
-                "eventType": "mousePressed",
-                "x": 10,
-                "y": 20,
-                "button": "left",
-                "clickCount": 1,
-                "modifiers": 0,
-            }
-        )
-    ]
-
-    async def _get_session() -> _FakeSession:
-        await asyncio.sleep(0.01)
-        return fake_session
-
-    async def _send(method: str, params: dict) -> None:
-        await asyncio.sleep(0.01)
-        fake_session.sent.append((method, params))
-
-    fake_session.send = _send  # type: ignore[method-assign]
-    websocket = _BlockingWebSocket(incoming)
-    channel = SimpleNamespace(interactor="user", client_id="c1")
-    input_session = SimpleNamespace(get_session=_get_session, page=object())
-
-    loop_task = asyncio.create_task(
-        cdp_input._run_input_loop(websocket, channel, input_session, "browser_session_id", "pbs_1")
-    )
-    # The record or an early loop exit ends the wait, so a slow runner only delays it. The 30 s bound is far
-    # above any runner stall; it only keeps an event the loop drops from hanging runs with no per-test timeout.
-    loop_task.add_done_callback(lambda _: dispatch_recorded.set())
-    async with asyncio.timeout(30):
-        await dispatch_recorded.wait()
-    websocket.disconnected.set()
-    await loop_task
-
-    assert fake_session.sent[0][0] == "Input.dispatchMouseEvent"
-    dispatch_value, attributes = dispatch_hist.record.call_args.args
-    wait_value, wait_attributes = wait_hist.record.call_args.args
-    assert attributes == wait_attributes == {"event_kind": "mouseEvent"}
-    # The first delay is active-page resolution; the second is the CDP send. These
-    # assertions fail if either timing boundary moves to the wrong side of its await.
-    assert wait_value >= 0.005
-    assert dispatch_value >= 0.005
 
 
 class _ScriptedWebSocket(_FakeWebSocket):

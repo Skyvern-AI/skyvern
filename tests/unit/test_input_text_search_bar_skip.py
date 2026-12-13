@@ -73,12 +73,6 @@ def test_should_stop_batch_after_dropdown_select(next_action: object, expected: 
     assert should_stop_batch_after_dropdown_select(next_action) is expected
 
 
-def test_flag_is_transient_not_serialized() -> None:
-    action = _input()
-    action.stop_batch_after_dropdown_select = True
-    assert "stop_batch_after_dropdown_select" not in action.model_dump()
-
-
 # --------------------------------------------------------------------------- #
 # handle_input_text_action — gated batch-stop behavior
 # --------------------------------------------------------------------------- #

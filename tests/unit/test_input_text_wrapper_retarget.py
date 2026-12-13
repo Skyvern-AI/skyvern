@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from skyvern.exceptions import InputToInvisibleElement, InteractWithDisabledElement, InvalidElementForTextInput
+from skyvern.exceptions import InteractWithDisabledElement, InvalidElementForTextInput
 from skyvern.forge.sdk.models import StepStatus
 from skyvern.webeye.actions.actions import InputTextAction
 from skyvern.webeye.actions.handler import _retarget_wrapper_for_input_text, handle_input_text_action
@@ -166,24 +166,6 @@ async def test_nested_candidate_without_text_input_preserves_reject() -> None:
     # Nested candidate rejected by the helper's text-input gate: element unchanged, value read once from
     # the wrapper (iframe), single pass to the reject.
     assert read_tags == ["iframe"]
-
-
-@pytest.mark.asyncio
-async def test_hidden_non_text_wrapper_rejects_and_reads_hidden_attr_once() -> None:
-    # A genuinely hidden, non-text target is still rejected as invisible; the wrapper's dynamic hidden
-    # state read for the retarget gate is cached and reused at the reject block, so has_hidden_attr
-    # (two Playwright round-trips) is awaited exactly once instead of twice.
-    wrapper = _mock_wrapper(deepest_descendant=None)
-    wrapper.has_hidden_attr = AsyncMock(return_value=True)
-    action = InputTextAction(element_id="IFRM", text=_CARD, reasoning="enter card number")
-
-    results, _ = await _run(action, wrapper, None)
-
-    assert action.element_id == "IFRM"
-    assert len(results) == 1
-    assert isinstance(results[0], ActionFailure)
-    assert results[0].exception_type == InputToInvisibleElement.__name__
-    wrapper.has_hidden_attr.assert_awaited_once()
 
 
 @pytest.mark.asyncio

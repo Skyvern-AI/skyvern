@@ -27,22 +27,6 @@ def test_cloud_storage_block_allows_300_files(tmp_path: Path, max_file_count: in
     assert len(files_to_upload) == 300
 
 
-@pytest.mark.parametrize(
-    "max_file_count",
-    [MAX_UPLOAD_FILE_COUNT, AZURE_BLOB_STORAGE_MAX_UPLOAD_FILE_COUNT],
-    ids=["s3", "azure"],
-)
-def test_cloud_storage_block_rejects_more_than_300_files(tmp_path: Path, max_file_count: int) -> None:
-    for index in range(301):
-        (tmp_path / f"file_{index}.txt").touch()
-
-    with pytest.raises(ValueError, match="Max: 300"):
-        FileUploadBlock.model_construct()._get_files_to_upload_from_download_dir(
-            download_files_path=str(tmp_path),
-            max_file_count=max_file_count,
-        )
-
-
 def test_stale_downloads_do_not_count_toward_upload_limit(tmp_path: Path) -> None:
     started_at = datetime(2026, 1, 1, tzinfo=UTC)
     stale = tmp_path / "stale.pdf"

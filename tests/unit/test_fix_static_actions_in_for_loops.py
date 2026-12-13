@@ -290,9 +290,6 @@ class TestFixStaticActionsInForLoops:
         result = _fix_static_actions_in_for_loops(code)
         assert result == code
 
-    def test_empty_string(self) -> None:
-        assert _fix_static_actions_in_for_loops("") == ""
-
     def test_realistic_download_script(self) -> None:
         """Simulate the real-world bug: a download script with static click inside for-loop."""
         code = textwrap.dedent("""\

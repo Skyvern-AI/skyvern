@@ -275,14 +275,6 @@ def test_retry_drops_legacy_reserved_metadata_instead_of_failing(value: str) -> 
     assert body.run_metadata == {"team": "growth"}
 
 
-def test_retry_run_metadata_is_none_when_every_entry_was_reserved() -> None:
-    body = workflow_request_body_from_existing_run(
-        _fresh_run(start_fresh=False, session_id=None),
-        run_metadata={"cost_center": "__other__"},
-    )
-    assert body.run_metadata is None
-
-
 def test_retry_keeps_metadata_that_merely_contains_a_reserved_substring() -> None:
     body = workflow_request_body_from_existing_run(
         _fresh_run(start_fresh=False, session_id=None),

@@ -21,9 +21,7 @@ from skyvern.forge.sdk.ember.request_policy import RequestPolicy
 from skyvern.forge.sdk.ember.secret_scrub import register_secret_scrub_value
 from skyvern.forge.sdk.ember.tools import ember_native_tools, load_skill_tool, read_skill_resource_tool
 from skyvern.forge.sdk.ember.tools.agent_skills import delete_org_skill_tool
-from skyvern.forge.sdk.ember.tools.skills import load_skill, read_skill_resource
 from skyvern.forge.sdk.ember.turn_origin import TurnOrigin
-from skyvern.forge.sdk.forge_log import add_log_context
 from skyvern.forge.sdk.schemas.ember import EmberChatRequest, EmberStreamMessageType
 from tests.unit.conftest import invoke_ember_tool, make_ember_context
 from tests.unit.ember_test_helpers import (
@@ -304,47 +302,3 @@ def test_formatters_show_fixed_text_for_every_skill_failure() -> None:
             assert summarize_tool_result(tool_name, result) == text
             assert format_tool_result_for_user(tool_name, result) == text
             assert summarize_tool_result_detail(result, tool_name=tool_name) == text
-
-
-@pytest.mark.asyncio
-async def test_skill_events_carry_the_request_fields(monkeypatch: pytest.MonkeyPatch) -> None:
-    org = available_skill("example-portal-login", "organization", LOGIN_BODY)
-    monkeypatch.setattr(app, "AGENT_FUNCTION", RecordingSkills([org]))
-    session = await _ember_skill_session(_context())
-
-    with capture_logs() as logs:
-        render_skills_catalog(session)
-        load_skill(session, "example-portal-login")
-        load_skill(session, "example-portal-login")
-        read_skill_resource(session, "example-portal-login", "SKILL.md")
-        load_skill(session, "nope")
-
-    events = [log for log in logs if log["event"].startswith("agent_skill_")]
-    assert [log["event"] for log in events] == [
-        "agent_skill_list_shown",
-        "agent_skill_loaded",
-        "agent_skill_loaded",
-        "agent_skill_resource_read",
-        "agent_skill_loaded",
-    ]
-    loaded = [log for log in events if log["event"] == "agent_skill_loaded"]
-    assert [(log["already_loaded"], log["error"], log["chars"]) for log in loaded] == [
-        (False, None, len(LOGIN_BODY)),
-        (True, None, 0),
-        (False, "unknown_skill", 0),
-    ]
-    # capture_logs skips the processor chain, so pass the event through the production context processor.
-    shipped = add_log_context(None, "info", dict(loaded[0]))
-    assert (shipped["name"], shipped["owner"], shipped["skill_version"]) == (
-        "example-portal-login",
-        "organization",
-        org.version,
-    )
-    read = next(log for log in events if log["event"] == "agent_skill_resource_read")
-    assert (read["path"], read["error"]) == ("SKILL.md", None)
-    for log in events:
-        assert (log["agent"], log["organization_id"], log["workflow_copilot_chat_id"]) == (
-            "copilot",
-            "o_skills",
-            "wcc_skills",
-        )

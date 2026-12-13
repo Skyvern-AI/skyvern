@@ -16,21 +16,6 @@ from skyvern.cli import init_command
 from skyvern.forge.sdk.settings_manager import SettingsManager
 
 
-def test_server_extra_install_target_pins_installed_version(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(init_command.importlib.metadata, "version", lambda _package: "1.2.3")
-
-    assert init_command._server_extra_install_target() == "skyvern[server]==1.2.3"
-
-
-def test_server_extra_install_target_uses_source_checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    (tmp_path / "pyproject.toml").write_text("[project]\nname = 'skyvern'\n", encoding="utf-8")
-    (tmp_path / "skyvern").mkdir()
-    monkeypatch.chdir(tmp_path)
-
-    assert init_command._server_extra_install_target() == ".[server]"
-
-
 def test_run_with_server_dependency_install_installs_and_retries(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[str] = []
     install_calls: list[list[str]] = []

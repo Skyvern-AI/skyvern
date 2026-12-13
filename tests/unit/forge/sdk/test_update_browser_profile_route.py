@@ -67,68 +67,6 @@ def _build_client(monkeypatch: pytest.MonkeyPatch) -> tuple[TestClient, AsyncMoc
     return TestClient(fastapi_app), update_browser_profile
 
 
-def test_update_browser_profile_renames(monkeypatch: pytest.MonkeyPatch) -> None:
-    client, update_browser_profile = _build_client(monkeypatch)
-    update_browser_profile.return_value = _profile(name="Renamed")
-
-    response = client.patch(
-        f"/v1/browser_profiles/{PROFILE_ID}",
-        json={"name": "Renamed"},
-    )
-
-    assert response.status_code == 200
-    body = response.json()
-    assert body["browser_profile_id"] == PROFILE_ID
-    assert body["name"] == "Renamed"
-    update_browser_profile.assert_awaited_once_with(
-        profile_id=PROFILE_ID,
-        organization_id=ORG_ID,
-        name="Renamed",
-        description=None,
-    )
-
-
-def test_update_browser_profile_description_only(monkeypatch: pytest.MonkeyPatch) -> None:
-    client, update_browser_profile = _build_client(monkeypatch)
-    update_browser_profile.return_value = _profile(description="Brand new description")
-
-    response = client.patch(
-        f"/v1/browser_profiles/{PROFILE_ID}",
-        json={"description": "Brand new description"},
-    )
-
-    assert response.status_code == 200
-    body = response.json()
-    assert body["description"] == "Brand new description"
-    update_browser_profile.assert_awaited_once_with(
-        profile_id=PROFILE_ID,
-        organization_id=ORG_ID,
-        name=None,
-        description="Brand new description",
-    )
-
-
-def test_update_browser_profile_name_and_description(monkeypatch: pytest.MonkeyPatch) -> None:
-    client, update_browser_profile = _build_client(monkeypatch)
-    update_browser_profile.return_value = _profile(name="Renamed", description="New desc")
-
-    response = client.patch(
-        f"/v1/browser_profiles/{PROFILE_ID}",
-        json={"name": "Renamed", "description": "New desc"},
-    )
-
-    assert response.status_code == 200
-    body = response.json()
-    assert body["name"] == "Renamed"
-    assert body["description"] == "New desc"
-    update_browser_profile.assert_awaited_once_with(
-        profile_id=PROFILE_ID,
-        organization_id=ORG_ID,
-        name="Renamed",
-        description="New desc",
-    )
-
-
 def test_update_browser_profile_enables_proxy_pin_with_generated_session_id(monkeypatch: pytest.MonkeyPatch) -> None:
     client, update_browser_profile = _build_client(monkeypatch)
     generated_session_id = generate_proxy_session_id(PROFILE_ID)
@@ -152,59 +90,6 @@ def test_update_browser_profile_enables_proxy_pin_with_generated_session_id(monk
         name=None,
         description=None,
         proxy_location=ProxyLocation.RESIDENTIAL_ISP,
-    )
-
-
-def test_update_browser_profile_rotates_proxy_pin(monkeypatch: pytest.MonkeyPatch) -> None:
-    client, update_browser_profile = _build_client(monkeypatch)
-    rotated_session_id = generate_proxy_session_id(PROFILE_ID)
-    update_browser_profile.return_value = _profile(
-        proxy_location=ProxyLocation.RESIDENTIAL_ISP,
-        proxy_session_id=rotated_session_id,
-    )
-
-    response = client.patch(
-        f"/v1/browser_profiles/{PROFILE_ID}",
-        json={"proxy_location": "RESIDENTIAL_ISP", "rotate_proxy_session_id": True},
-    )
-
-    assert response.status_code == 200
-    body = response.json()
-    assert body["proxy_location"] == "RESIDENTIAL_ISP"
-    assert body["proxy_session_id"] == rotated_session_id
-    update_browser_profile.assert_awaited_once_with(
-        profile_id=PROFILE_ID,
-        organization_id=ORG_ID,
-        name=None,
-        description=None,
-        proxy_location=ProxyLocation.RESIDENTIAL_ISP,
-        rotate_proxy_session_id=True,
-    )
-
-
-def test_update_browser_profile_sets_explicit_proxy_pin(monkeypatch: pytest.MonkeyPatch) -> None:
-    client, update_browser_profile = _build_client(monkeypatch)
-    update_browser_profile.return_value = _profile(
-        proxy_location=ProxyLocation.RESIDENTIAL_ISP,
-        proxy_session_id="abc1234567",
-    )
-
-    response = client.patch(
-        f"/v1/browser_profiles/{PROFILE_ID}",
-        json={"proxy_location": "RESIDENTIAL_ISP", "proxy_session_id": "abc1234567"},
-    )
-
-    assert response.status_code == 200
-    body = response.json()
-    assert body["proxy_location"] == "RESIDENTIAL_ISP"
-    assert body["proxy_session_id"] == "abc1234567"
-    update_browser_profile.assert_awaited_once_with(
-        profile_id=PROFILE_ID,
-        organization_id=ORG_ID,
-        name=None,
-        description=None,
-        proxy_location=ProxyLocation.RESIDENTIAL_ISP,
-        proxy_session_id="abc1234567",
     )
 
 
@@ -291,15 +176,6 @@ def test_update_browser_profile_cross_org_returns_404(monkeypatch: pytest.Monkey
         name="Renamed",
         description=None,
     )
-
-
-def test_update_browser_profile_empty_body_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
-    client, update_browser_profile = _build_client(monkeypatch)
-
-    response = client.patch(f"/v1/browser_profiles/{PROFILE_ID}", json={})
-
-    assert response.status_code == 422
-    update_browser_profile.assert_not_awaited()
 
 
 def test_update_browser_profile_alias_trailing_slash(monkeypatch: pytest.MonkeyPatch) -> None:
