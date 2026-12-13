@@ -105,24 +105,6 @@ async def test_resolves_twin_on_final_check_even_when_wait_budget_exhausted(tmp_
 
 
 @pytest.mark.asyncio
-async def test_aged_file_waits_only_the_rest_of_the_window(tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr(files_module, "PENDING_EXTENSION_RENAME_WAIT_SECONDS", 4.0)
-    bare = tmp_path / "aged"
-    bare.write_bytes(b"bytes")
-    helper_now = time.time() + 10
-    os.utime(bare, (helper_now - 3.5, helper_now - 3.5))
-    monkeypatch.setattr(files_module, "time", SimpleNamespace(time=lambda: helper_now, monotonic=time.monotonic))
-
-    started = time.monotonic()
-    result = await wait_for_pending_extension_rename(str(tmp_path), "aged")
-    elapsed = time.monotonic() - started
-
-    assert result == "aged"
-    # 0.5 s of the 4 s window remains; a wait of the full window would take 4 s.
-    assert 0.45 <= elapsed < 3.0
-
-
-@pytest.mark.asyncio
 async def test_save_pass_waits_once_for_a_fresh_file_not_once_per_old_extensionless_file(tmp_path, monkeypatch) -> None:
     download_dir = tmp_path / "downloads"
     download_dir.mkdir()

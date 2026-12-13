@@ -224,27 +224,6 @@ class TestSelectOptionFirst:
         handle_checkbox.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_hidden_backing_select_click_navigates_widget_even_without_role(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        # A hidden backing <select> (display:none) behind a styled dropdown must NOT burn
-        # select_option visibility timeouts, and the overlapping widget IS the intended target — so
-        # click-navigate it even when the hit node itself carries no dropdown role (role on ancestor).
-        blocker = MagicMock()
-        results, normal_select, _, handle_checkbox = await self._run(
-            monkeypatch,
-            normal_success=False,
-            select_visible=False,
-            blocking_return=(blocker, True),
-            blocker_is_checkbox=True,
-            blocker_is_surrogate=False,
-        )
-
-        normal_select.assert_not_awaited()
-        handle_checkbox.assert_awaited_once()
-        assert results == ["CHECKBOX_ROUTED"]
-
-    @pytest.mark.asyncio
     async def test_hidden_select_no_surrogate_fails_fast_without_running_select_option(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

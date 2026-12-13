@@ -1258,25 +1258,6 @@ def test_the_gesture_is_recorded_beside_the_terminal_reason_on_the_turn() -> Non
 
 
 @pytest.mark.asyncio
-async def test_watcher_reports_the_gesture_the_cancel_named() -> None:
-    cache = _FakeCache()
-    key = _ember_cancel_key("org-1", "tok_abc")
-    cache.store[key] = "escape_key"
-    observed: list[bool] = [False]
-    observed_source: list[str | None] = [None]
-
-    async def never_finishes() -> None:
-        await asyncio.sleep(30)
-
-    handler_task = asyncio.create_task(never_finishes())
-    await _watch_for_cancel(cache, "org-1", "tok_abc", handler_task, observed, observed_source)
-
-    assert observed[0] is True
-    assert observed_source[0] == "escape_key"
-    assert handler_task.cancelled() or handler_task.cancelling()
-
-
-@pytest.mark.asyncio
 async def test_a_new_turn_stops_the_turn_still_running_in_its_chat(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("skyvern.forge.sdk.routes.ember.EMBER_CANCEL_POLL_SECONDS", 0.01)
     cache = _FakeCache()

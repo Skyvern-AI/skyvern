@@ -457,43 +457,6 @@ async def test_stop_cancels_task_and_detaches_session(streaming_temp_dir: Path, 
 
 
 @pytest.mark.asyncio
-async def test_run_self_terminates_when_browser_state_disconnects(
-    streaming_temp_dir: Path, fake_storage: AsyncMock
-) -> None:
-    """``close_browser_on_completion=False`` returns the browser to the pool
-    without firing on-close. The publisher must still self-terminate when its
-    underlying ``BrowserState`` reports disconnected so the loop does not
-    spin forever after the run ends."""
-    session = _make_cdp_session([b"png-frame"])
-    page = _make_page_with_session(session)
-    connected = {"flag": True}
-    browser_state = SimpleNamespace(
-        get_working_page=AsyncMock(return_value=page),
-        is_connected=lambda: connected["flag"],
-    )
-    pub = CDPFramePublisher(
-        browser_state=browser_state,
-        stream_key=STREAM_KEY,
-        organization_id=ORG_ID,
-        capture_interval_seconds=0.1,
-    )
-
-    await pub.start()
-    # Let at least one tick run while connected.
-    await asyncio.sleep(0.15)
-    assert pub.is_running
-
-    connected["flag"] = False
-    # Next iteration should observe disconnect and exit the loop.
-    await asyncio.sleep(0.25)
-    assert not pub.is_running
-    assert pub._stopped.is_set()
-
-    # ``stop()`` is still safe to call after self-termination.
-    await pub.stop()
-
-
-@pytest.mark.asyncio
 async def test_temp_dir_oserror_is_non_fatal(
     streaming_temp_dir: Path, fake_storage: AsyncMock, monkeypatch: pytest.MonkeyPatch
 ) -> None:

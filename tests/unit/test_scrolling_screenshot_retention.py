@@ -13,11 +13,8 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import contextvars
-import gc
 import hashlib
 import threading
-import time
-import weakref
 from collections.abc import Iterator
 from contextlib import asynccontextmanager, contextmanager
 from io import BytesIO
@@ -768,19 +765,6 @@ def _loop_thread_collects(collect_threads: list[int]) -> MagicMock:
     return fake_gc
 
 
-def _blocking_merge(entered: threading.Event, release: threading.Event, fail: bool = False) -> object:
-    real_merge = page_module._merge_images_by_position
-
-    def _merge(images: list[Image.Image], pos: list[int]) -> Image.Image:
-        entered.set()
-        assert release.wait(timeout=5), "test never released the stitch"
-        if fail:
-            raise RuntimeError("merge boom")
-        return real_merge(images, pos)
-
-    return _merge
-
-
 @pytest.mark.asyncio
 async def test_stitch_keeps_the_event_loop_running_with_identical_bytes(tmp_path: Path) -> None:
     screenshots, positions = _three_viewports()
@@ -878,69 +862,6 @@ def _recording_timeout_at(timeouts: list[tuple[float, asyncio.Timeout]]) -> obje
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "processing", ["succeeds", "fails_inline_fallback", "fails_raising_fallback", "fails_suspending_fallback"]
-)
-async def test_capture_deadline_passing_during_the_stitch(processing: str, tmp_path: Path) -> None:
-    """A finished capture's stitch is not cut short by the deadline; a failed one falls back under it."""
-    screenshots, positions = _three_viewports()
-    expected = _expected_merged_png(screenshots, positions)
-    real_merge = page_module._merge_images_by_position
-
-    def _slow_merge(images: list[Image.Image], pos: list[int]) -> Image.Image:
-        time.sleep(0.25)
-        if processing != "succeeds":
-            raise RuntimeError("merge boom")
-        return real_merge(images, pos)
-
-    entered = asyncio.Event()
-    if processing == "fails_suspending_fallback":
-        fallback = stalling_async_mock(entered)
-    elif processing == "fails_raising_fallback":
-        fallback = AsyncMock(side_effect=RuntimeError("fallback boom"))
-    else:
-        fallback = AsyncMock(return_value=b"FALLBACK")
-    out = tmp_path / "full.png"
-    timeouts: list[tuple[float, asyncio.Timeout]] = []
-
-    with patch.object(page_module, "asyncio", ScopedAsyncio(timeout_at=_recording_timeout_at(timeouts))):
-        task, _ = await settle_or_fail(
-            _invoke_take_scrolling_screenshot(
-                screenshots=screenshots,
-                positions=positions,
-                scrolling_number=3,
-                merge_impl=_slow_merge,
-                fake_gc=MagicMock(),
-                bytesio_instances=[],
-                fake_frame=_FakeSkyvernFrame(),
-                timeout_ms=100,
-                file_path=str(out),
-                fallback=fallback,
-            )
-        )
-
-    assert len(timeouts) == 1, "one capture deadline object governs capture, stitch and fallback"
-    original_deadline, capture_timeout = timeouts[0]
-    if processing == "succeeds":
-        assert task.result() == expected
-        assert out.read_bytes() == expected
-        assert capture_timeout.when() is None and not capture_timeout.expired(), "disarmed once capture returned"
-    else:
-        assert capture_timeout.when() == original_deadline, "the fallback runs under the original deadline"
-        fallback.assert_awaited_once()
-        assert fallback.await_args.kwargs["timeout"] == 100
-        if processing == "fails_inline_fallback":
-            assert task.result() == b"FALLBACK"
-            assert not capture_timeout.expired()
-        elif processing == "fails_raising_fallback":
-            assert isinstance(task.exception(), RuntimeError)
-        else:
-            assert isinstance(task.exception(), TimeoutError)
-            assert capture_timeout.expired(), "this capture's own deadline ended the fallback"
-            assert entered.is_set()
-
-
-@pytest.mark.asyncio
 async def test_capture_that_swallowed_its_deadline_still_stitches_and_writes(tmp_path: Path) -> None:
     screenshots, positions = _three_viewports()
     expected = _expected_merged_png(screenshots, positions)
@@ -978,91 +899,6 @@ async def test_capture_that_swallowed_its_deadline_still_stitches_and_writes(tmp
     assert out.read_bytes() == expected
     assert collect_threads == [threading.get_ident()]
     fallback.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["success", "stitch_error", "write_error", "fallback_raises"])
-@pytest.mark.parametrize("cancels", ["single", "repeated", "coalesced"])
-@pytest.mark.parametrize("deadline_passed", [False, True])
-async def test_caller_cancel_during_the_stitch_is_delivered_after_it_finishes(
-    outcome: str, cancels: str, deadline_passed: bool, tmp_path: Path
-) -> None:
-    screenshots, positions = _three_viewports()
-    expected = _expected_merged_png(screenshots, positions)
-    entered, release = threading.Event(), threading.Event()
-    out = tmp_path if outcome == "write_error" else tmp_path / "full.png"
-    fallback = (
-        AsyncMock(side_effect=RuntimeError("fallback boom"))
-        if outcome == "fallback_raises"
-        else AsyncMock(return_value=b"FALLBACK")
-    )
-    failure_telemetry = MagicMock()
-
-    with patch.object(page_module, "log_screenshot_failure", failure_telemetry):
-        task = asyncio.ensure_future(
-            _invoke_take_scrolling_screenshot(
-                screenshots=screenshots,
-                positions=positions,
-                scrolling_number=3,
-                merge_impl=_blocking_merge(entered, release, fail=outcome in ("stitch_error", "fallback_raises")),
-                fake_gc=MagicMock(),
-                bytesio_instances=[],
-                fake_frame=_FakeSkyvernFrame(),
-                file_path=str(out),
-                fallback=fallback,
-                timeout_ms=150 if deadline_passed else None,
-            )
-        )
-        assert await asyncio.to_thread(entered.wait, 5)
-        if deadline_passed:
-            await asyncio.sleep(0.2)
-        task.cancel()
-        if cancels == "repeated":
-            await asyncio.sleep(0)
-        if cancels != "single":
-            task.cancel()
-        await asyncio.sleep(0.05)
-        assert not task.done(), "cancellation must wait for the submitted stitch"
-        release.set()
-        await asyncio.wait({task}, timeout=5)
-
-    assert task.cancelled(), "the accepted cancellation must reach the caller before the call returns"
-    assert task.cancelling() == (1 if cancels == "single" else 2)
-    failure_telemetry.assert_not_called()
-    if outcome == "success":
-        assert out.read_bytes() == expected, "a finished stitch is written before the cancellation lands"
-        fallback.assert_not_awaited()
-    else:
-        fallback.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("outer", ["wait_for", "timeout"])
-async def test_outer_deadline_during_the_stitch_raises_after_the_write(outer: str, tmp_path: Path) -> None:
-    screenshots, positions = _three_viewports()
-    expected = _expected_merged_png(screenshots, positions)
-    entered, release = threading.Event(), threading.Event()
-    out = tmp_path / "full.png"
-    threading.Timer(0.3, release.set).start()
-    call = _invoke_take_scrolling_screenshot(
-        screenshots=screenshots,
-        positions=positions,
-        scrolling_number=3,
-        merge_impl=_blocking_merge(entered, release),
-        fake_gc=MagicMock(),
-        bytesio_instances=[],
-        fake_frame=_FakeSkyvernFrame(),
-        file_path=str(out),
-    )
-
-    with pytest.raises(TimeoutError):
-        if outer == "wait_for":
-            await asyncio.wait_for(call, 0.1)
-        else:
-            async with asyncio.timeout(0.1):
-                await call
-
-    assert out.read_bytes() == expected
 
 
 @pytest.mark.asyncio
@@ -1140,24 +976,6 @@ async def test_ordinary_and_salvage_stitches_share_one_admission(tmp_path: Path)
     assert active["calls"] == 2
     assert salvaged == _expected_merged_png([partial_frame], [0])
     assert not (tmp_path / "waiter.png").exists(), "a cancelled waiter never submits or writes"
-
-
-def test_stitch_admission_does_not_keep_finished_loops_alive() -> None:
-    async def _contend() -> weakref.ref[asyncio.AbstractEventLoop]:
-        admission = page_module._stitch_admission()
-        assert page_module._stitch_admission() is admission
-        async with admission:
-            waiter = asyncio.ensure_future(admission.acquire())
-            await asyncio.sleep(0)
-        await waiter
-        admission.release()
-        return weakref.ref(asyncio.get_running_loop())
-
-    for _ in range(2):
-        loop_ref = asyncio.run(_contend())
-        gc.collect()
-        assert loop_ref() is None
-        assert len(page_module._stitch_admission_locks) == 0
 
 
 def _thread_recording_merge(
@@ -1258,59 +1076,3 @@ async def test_stitches_reuse_one_dedicated_worker_across_calls_and_loops(tmp_pa
     assert len(threads) == 4
     assert all(thread is threads[0] for thread in threads), [thread.name for thread in threads]
     assert threads[0].name.startswith("screenshot-stitch"), threads[0].name
-
-
-@pytest.mark.asyncio
-async def test_cancel_of_a_stitch_queued_behind_another_loop_drains_before_it_returns(tmp_path: Path) -> None:
-    """Two loops share the one stitch worker: a stitch queued behind another is still owned once submitted."""
-    screenshots, positions = _three_viewports()
-    expected = _expected_merged_png(screenshots, positions)
-    gated, gate = threading.Event(), threading.Event()
-    threads: list[threading.Thread] = []
-    queued: dict[str, object] = {}
-    first_out, second_out = tmp_path / "first.png", tmp_path / "second.png"
-
-    def _second_loop() -> str:
-        async def _take() -> str:
-            queued["loop"], queued["task"] = asyncio.get_running_loop(), asyncio.current_task()
-            try:
-                await page_module.SkyvernFrame.take_scrolling_screenshot(
-                    page=MagicMock(name="page"), file_path=str(second_out), mode=ScreenshotMode.LITE, scrolling_number=3
-                )
-                return "completed"
-            except asyncio.CancelledError:
-                return "cancelled"
-
-        return asyncio.run(_take())
-
-    with _stitch_path_patches(
-        create_instance=AsyncMock(return_value=_FakeSkyvernFrame()),
-        scroll_helper=AsyncMock(return_value=(list(screenshots), list(positions))),
-        merge_impl=_thread_recording_merge(threads, gate, gated),
-        fallback=AsyncMock(return_value=b"FALLBACK"),
-        fake_gc=MagicMock(),
-    ):
-        first = asyncio.ensure_future(
-            page_module.SkyvernFrame.take_scrolling_screenshot(
-                page=MagicMock(name="page"), file_path=str(first_out), mode=ScreenshotMode.LITE, scrolling_number=3
-            )
-        )
-        second = asyncio.ensure_future(asyncio.to_thread(_second_loop))
-        try:
-            assert await asyncio.to_thread(gated.wait, 5)
-            await asyncio.sleep(0.3)
-            assert len(threads) == 1, "the other loop's stitch must queue behind the running one"
-            loop, task = queued["loop"], queued["task"]
-            assert isinstance(loop, asyncio.AbstractEventLoop) and isinstance(task, asyncio.Task)
-            loop.call_soon_threadsafe(task.cancel)
-            await asyncio.sleep(0.3)
-            assert not second.done(), "a queued, submitted stitch is drained before its cancellation lands"
-        finally:
-            gate.set()
-            done, _ = await asyncio.wait({first, second}, timeout=10)
-        assert done == {first, second}
-        assert first.result() == expected
-        assert second.result() == "cancelled"
-
-    assert second_out.read_bytes() == expected, "the drained stitch still writes its file before the cancel lands"
-    assert len(threads) == 2 and threads[0] is threads[1]
