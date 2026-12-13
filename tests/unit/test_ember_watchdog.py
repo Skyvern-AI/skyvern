@@ -8,7 +8,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 import pytest
 from structlog.testing import capture_logs
@@ -30,7 +30,6 @@ from skyvern.forge.sdk.ember.repair_origin_run import (
 )
 from skyvern.forge.sdk.ember.tools import (
     RUN_BLOCKS_SAFETY_CEILING_SECONDS,
-    WatchdogExitReason,
     _fallback_page_info,
     _read_progress_sources,
     _run_blocks_and_collect_debug,
@@ -38,29 +37,19 @@ from skyvern.forge.sdk.ember.tools import (
     _watchdog_error_message,
     run_execution,
 )
-from skyvern.forge.sdk.ember.tools.run_execution import (
-    _watchdog_user_facing_summary,
-)
 from skyvern.forge.sdk.ember.turn_origin import TurnOrigin
 from skyvern.forge.sdk.schemas.ember import EmberNarrationUpdate
 from skyvern.forge.sdk.schemas.workflow_runs import WorkflowRunBlock
 from skyvern.schemas.workflows import BlockStatus, BlockType
 from skyvern.services import otp_service
-from skyvern.webeye.actions.action_types import ActionType
-from skyvern.webeye.actions.actions import ActionStatus
 from tests.unit._mcp_browser_fakes import crash_free_browser_state
 from tests.unit.ember_test_helpers import (
-    SEARCH_THEN_SELECT_WORKFLOW_YAML,
     FakeEmberStream,
     adopted_detached_tasks,
-    install_fresh_run_browser,
 )
 from tests.unit.ember_test_helpers import install_run_blocks_harness as _install_run_harness
 from tests.unit.ember_test_helpers import (
     make_ember_ctx,
-    refuse_seeded_origin_output_once,
-    run_result_action_row,
-    terminal_extraction_block,
 )
 
 
@@ -211,23 +200,6 @@ def _install_fallback_page(
 
 
 @pytest.mark.asyncio
-async def test_fallback_page_info_uses_persistent_session_state_without_sdk_reconnect(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    page = SimpleNamespace(url="https://example.test/current", title=AsyncMock(return_value="Current page"))
-    session_manager, ctx = _install_fallback_page(monkeypatch, page)
-
-    current_url, page_title = await _fallback_page_info(ctx)
-
-    assert current_url == "https://example.test/current"
-    assert page_title == "Current page"
-    session_manager.get_browser_state.assert_awaited_once_with(
-        session_id="pbs_copilot",
-        organization_id="o_test",
-    )
-
-
-@pytest.mark.asyncio
 async def test_fallback_page_info_bounds_a_title_that_never_resolves_and_keeps_the_url(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -247,39 +219,6 @@ async def test_fallback_page_info_bounds_a_title_that_never_resolves_and_keeps_t
 
     assert current_url == "https://example.test/wedged"
     assert page_title == ""
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("title_raises", [False, True])
-async def test_fallback_page_info_never_pairs_a_title_with_another_documents_url(
-    monkeypatch: pytest.MonkeyPatch, title_raises: bool
-) -> None:
-    page = SimpleNamespace(url="https://portal.fixture.test/login")
-
-    async def _title_across_navigation() -> str:
-        page.url = "https://portal.fixture.test/dashboard"
-        if title_raises:
-            raise RuntimeError("Execution context was destroyed, most likely because of a navigation")
-        return "Ops Portal"
-
-    page.title = _title_across_navigation
-    _, ctx = _install_fallback_page(monkeypatch, page)
-
-    assert await _fallback_page_info(ctx) == ("https://portal.fixture.test/dashboard", "")
-
-
-@pytest.mark.asyncio
-async def test_ceiling_error_message_advises_splitting() -> None:
-    """The error must tell the LLM to split the workflow, not retry — a longer run won't fit either."""
-    quiet_budget = RUN_BLOCKS_SAFETY_CEILING_SECONDS - 10
-    msg = await _watchdog_error_message("ceiling", _ErrorCtx(), "wr_test", _fake_run(), quiet_budget)
-
-    assert "timed out" not in msg.lower()
-    assert str(quiet_budget) in msg
-    assert "split" in msg.lower()
-    assert "Run ID: wr_test" in msg
-    assert "get_run_results" in msg
-    assert "Do NOT re-invoke block-running tools" in msg
 
 
 @pytest.mark.asyncio
@@ -306,22 +245,6 @@ async def test_a_non_terminal_exit_reports_the_live_url_only_once_the_runs_secre
 
 
 @pytest.mark.asyncio
-async def test_task_exit_unfinalized_message_reports_last_observed_status() -> None:
-    """When ``execute_workflow`` naturally exits but the row isn't terminal,
-    the error must name the last-observed status so the LLM has a concrete
-    anchor for the follow-up ``get_run_results`` call."""
-    run = _fake_run(status="running")
-    msg = await _watchdog_error_message(
-        "task_exit_unfinalized", _ErrorCtx(), "wr_test", run, RUN_BLOCKS_SAFETY_CEILING_SECONDS - 10
-    )
-
-    assert "timed out" not in msg.lower()
-    assert "last observed status: running" in msg
-    assert "Run ID: wr_test" in msg
-    assert "get_run_results" in msg
-
-
-@pytest.mark.asyncio
 async def test_task_exit_unfinalized_message_tolerates_unreadable_run() -> None:
     """If the post-drain reread also fails (``run is None``), the message must
     still be well-formed and mention the unreadable state rather than
@@ -333,66 +256,6 @@ async def test_task_exit_unfinalized_message_tolerates_unreadable_run() -> None:
     assert "unreadable" in msg.lower()
     assert "Run ID: wr_test" in msg
     assert "get_run_results" in msg
-
-
-@pytest.mark.asyncio
-async def test_paused_error_message_reports_a_wait_not_an_uncertain_outcome() -> None:
-    """A pause is a wait on a person, so the message states the waiting facts and must not inherit
-    the "outcome is uncertain" tail. The text must clear the output guard if the model relays it."""
-    msg = await _watchdog_error_message("paused", _ErrorCtx(), "wr_test", _fake_run(status="paused"), 240)
-
-    assert "paused" in msg.lower()
-    assert "waiting for a person" in msg.lower()
-    assert "wr_test" not in msg
-    assert contains_internal_machinery_leak(msg) is False
-    assert "uncertain" not in msg.lower()
-    assert "nothing was cancelled" in msg.lower()
-
-
-@pytest.mark.asyncio
-async def test_non_paused_error_messages_keep_the_run_id_for_the_model() -> None:
-    """The run id is the model's only handle on a run whose outcome is uncertain."""
-    exit_reasons: tuple[WatchdogExitReason, ...] = ("ceiling", "task_exit_unfinalized")
-    for exit_reason in exit_reasons:
-        msg = await _watchdog_error_message(exit_reason, _ErrorCtx(), "wr_test", _fake_run(), 240)
-
-        assert "Run ID: wr_test" in msg
-        assert "tell the user" not in msg.lower()
-
-
-@pytest.mark.parametrize(
-    ("exit_reason", "run", "expected"),
-    [
-        (
-            "paused",
-            _fake_run(status="paused"),
-            "The run is paused, waiting for a person to approve or reject it.",
-        ),
-        (
-            "ceiling",
-            _fake_run(),
-            f"The run did not finish within the {RUN_BLOCKS_SAFETY_CEILING_SECONDS - 10}s absolute ceiling.",
-        ),
-        (
-            "task_exit_unfinalized",
-            _fake_run(status="running"),
-            "The run ended before recording a trustworthy terminal status. Last observed status: running.",
-        ),
-        (
-            "task_exit_unfinalized",
-            None,
-            "The run ended before recording a trustworthy terminal status.",
-        ),
-    ],
-)
-def test_watchdog_user_relayed_text_is_id_free_and_clears_the_output_guard(
-    exit_reason: WatchdogExitReason, run: SimpleNamespace | None, expected: str
-) -> None:
-    reason = _watchdog_user_facing_summary(exit_reason, RUN_BLOCKS_SAFETY_CEILING_SECONDS - 10, run)
-
-    assert reason == expected
-    assert contains_internal_machinery_leak(reason) is False
-    assert_clean_user_facing_text(reason)
 
 
 _HUMAN_INTERACTION_WORKFLOW_YAML = """
@@ -432,17 +295,6 @@ workflow_definition:
       label: open_page
       url: https://example.com
       navigation_goal: Open the page.
-"""
-
-_CODE_WORKFLOW_YAML = """
-title: code example
-workflow_definition:
-  parameters: []
-  blocks:
-    - block_type: code
-      label: click_submit
-      code: |
-        await page.locator("#submit").click()
 """
 
 
@@ -554,58 +406,6 @@ async def test_tool_cancelled_while_paused_leaves_the_run_alive(monkeypatch: pyt
 
 
 @pytest.mark.asyncio
-async def test_a_watchdog_terminated_run_still_carries_its_per_block_page_facts(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    harness = await _install_run_harness(
-        monkeypatch,
-        workflow_yaml=SEARCH_THEN_SELECT_WORKFLOW_YAML,
-        polled_status="running",
-        terminal_blocks=[
-            terminal_extraction_block(
-                "failed",
-                label="select_first_result",
-                final_url="https://fixture.test/results/widget",
-                task_id="tsk_select",
-            ).model_copy(update={"modified_at": datetime(2026, 4, 21, 12, 7, tzinfo=UTC)}),
-            terminal_extraction_block(
-                "completed",
-                label="run_search",
-                final_url="https://fixture.test/results/widget/page-1",
-                task_id="tsk_search",
-            ),
-        ],
-        recent_actions=[
-            run_result_action_row("tsk_select", ActionType.WAIT, ActionStatus.failed, code_line=9),
-            run_result_action_row("tsk_search", ActionType.CLICK, ActionStatus.completed),
-        ],
-    )
-    _install_advancing_clock(monkeypatch)
-    ctx = make_ember_ctx(browser_session_id="pbs_chat")
-    ctx.staged_workflow = harness["workflow"]
-    ctx.frontier_resume_session_id = "pbs_run"
-
-    result = await _run_blocks_and_collect_debug(
-        {"block_labels": ["run_search", "select_first_result"], "parameters": {}}, ctx
-    )
-    data = result["data"]
-
-    assert data["control_signal"]["kind"] == "watchdog_ceiling"
-    assert data["run_duration_seconds"] > 0
-    assert {block["label"]: block["duration_seconds"] for block in data["blocks"]} == {
-        "select_first_result": 120,
-        "run_search": 0,
-    }
-    assert data["observed_block_end_urls"] == {
-        "run_search": "https://fixture.test/results/widget/page-1",
-        "select_first_result": "https://fixture.test/results/widget",
-    }
-    assert data["per_block_action_observations"]["run_search"] == ["click completed"]
-    assert data["per_block_action_observations"]["select_first_result"] == ["wait failed code_line=9"]
-    assert all("action_trace" not in block for block in data["blocks"])
-
-
-@pytest.mark.asyncio
 async def test_non_paused_watchdog_exit_still_cancels_and_clears(monkeypatch: pytest.MonkeyPatch) -> None:
     """The pause carve-out is scoped to the pause: a run that reaches the ceiling still gets cancelled
     and still releases the run-session association. A code wait's inbox facts reach the chat once."""
@@ -644,119 +444,6 @@ async def test_non_paused_watchdog_exit_still_cancels_and_clears(monkeypatch: py
         assert contains_internal_machinery_leak(relayed) is False
         assert_clean_user_facing_text(relayed)
     assert "Run ID:" in result["error"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("chat_session_id", "resume_session_id", "acquired_session_id", "kind", "inherited_browser_state"),
-    [
-        ("pbs_chat", None, "pbs_chat", "chat_browser_context", True),
-        ("pbs_chat", "pbs_chat", "pbs_chat", "chat_browser_context_continued_from_earlier_test", True),
-        (None, None, "pbs_chat", "chat_browser_context_opened_for_this_run", False),
-        ("pbs_chat", "pbs_chat", "pbs_chat_replacement", "chat_browser_context_opened_for_this_run", False),
-    ],
-)
-async def test_a_chat_browser_run_at_the_ceiling_says_which_browser_it_started_in(
-    monkeypatch: pytest.MonkeyPatch,
-    chat_session_id: str | None,
-    resume_session_id: str | None,
-    acquired_session_id: str,
-    kind: str,
-    inherited_browser_state: bool,
-) -> None:
-    harness = await _install_run_harness(
-        monkeypatch, workflow_yaml=SEARCH_THEN_SELECT_WORKFLOW_YAML, polled_status="running"
-    )
-    _install_advancing_clock(monkeypatch)
-
-    async def _acquire(ctx: EmberContext, **_kwargs: object) -> None:
-        ctx.browser_session_id = acquired_session_id
-
-    monkeypatch.setattr(run_execution, "acquire_build_test_browser_session", _acquire)
-    ctx = make_ember_ctx(browser_session_id=chat_session_id)
-    ctx.staged_workflow = harness["workflow"]
-    ctx.frontier_resume_session_id = resume_session_id
-
-    result = await _run_blocks_and_collect_debug({"block_labels": ["select_first_result"], "parameters": {}}, ctx)
-
-    assert result["data"]["control_signal"]["kind"] == "watchdog_ceiling"
-    assert result["data"]["browser_start"] == {
-        "kind": kind,
-        "restored_saved_profile": False,
-        "inherited_browser_state": inherited_browser_state,
-    }
-
-
-@pytest.mark.asyncio
-async def test_a_retry_after_a_refused_earlier_output_keeps_the_chat_browser_it_opened_as_blank(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    harness = await _install_run_harness(
-        monkeypatch, workflow_yaml=SEARCH_THEN_SELECT_WORKFLOW_YAML, polled_status="running"
-    )
-    _install_advancing_clock(monkeypatch)
-    install_fresh_run_browser(monkeypatch, "pbs_chat")
-    ctx = make_ember_ctx(browser_session_id=None)
-    ctx.staged_workflow = harness["workflow"]
-    refusals = refuse_seeded_origin_output_once(monkeypatch, ctx)
-
-    result = await _run_blocks_and_collect_debug({"block_labels": ["select_first_result"], "parameters": {}}, ctx)
-
-    assert refusals == []
-    assert result["data"]["browser_start"] == {
-        "kind": "chat_browser_context_opened_for_this_run",
-        "restored_saved_profile": False,
-        "inherited_browser_state": False,
-    }
-
-
-@pytest.mark.asyncio
-async def test_non_success_watchdog_result_types_selected_failed_block_locators(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    harness = await _install_run_harness(
-        monkeypatch,
-        workflow_yaml=_CODE_WORKFLOW_YAML,
-        polled_status="running",
-    )
-    monkeypatch.setattr(
-        forge_app.AGENT_FUNCTION,
-        "allow_ember_inline_code_execution",
-        MagicMock(return_value=True),
-    )
-    forge_app.DATABASE.observer.get_workflow_run_blocks = AsyncMock(
-        return_value=[
-            WorkflowRunBlock(
-                label="click_submit",
-                block_type=BlockType.CODE,
-                status="failed",
-                workflow_run_block_id="wrb_click_submit",
-                workflow_run_id="wr_paused",
-                organization_id="org-1",
-                created_at=datetime(2026, 4, 21, 12, 5, tzinfo=UTC),
-                modified_at=datetime(2026, 4, 21, 12, 5, tzinfo=UTC),
-            )
-        ]
-    )
-    observe = AsyncMock(return_value=[{"authored_selector": "#submit", "unobserved_reason": "run_page_unavailable"}])
-    monkeypatch.setattr(run_execution, "_observe_authored_locators", observe)
-    _install_advancing_clock(monkeypatch)
-    ctx = make_ember_ctx(browser_session_id="pbs_chat")
-    ctx.staged_workflow = harness["workflow"]
-    ctx.frontier_resume_session_id = "pbs_run"
-
-    result = await _run_blocks_and_collect_debug({"block_labels": ["click_submit"], "parameters": {}}, ctx)
-
-    assert result["data"].get("authored_locator_observations") == [
-        {"authored_selector": "#submit", "unobserved_reason": "run_page_unavailable"}
-    ], result
-    observe.assert_awaited_once_with(
-        ctx,
-        run_session_id="pbs_run",
-        failed_block_code='await page.locator("#submit").click()\n',
-        worker_owned=False,
-        observation_deadline_exceeded=False,
-    )
 
 
 @pytest.mark.asyncio

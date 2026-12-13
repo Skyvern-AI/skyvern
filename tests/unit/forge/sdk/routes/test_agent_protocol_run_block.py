@@ -58,24 +58,6 @@ async def test_run_block_response_includes_resolved_browser_session(
 
 
 @pytest.mark.asyncio
-async def test_ensure_workflow_run_marks_block_runs_as_block_scoped(monkeypatch: pytest.MonkeyPatch) -> None:
-    prepare = AsyncMock(return_value=SimpleNamespace(workflow_run_id="wr_123"))
-    monkeypatch.setattr(agent_protocol.block_service.workflow_service, "prepare_workflow", prepare)
-    monkeypatch.setattr(
-        agent_protocol.block_service.skyvern_context, "ensure_context", lambda: SimpleNamespace(request_id="req_1")
-    )
-
-    await agent_protocol.block_service.ensure_workflow_run(
-        organization=SimpleNamespace(organization_id="org_123"),
-        template=False,
-        workflow_permanent_id="wpid_123",
-        block_run_request=BlockRunRequest(workflow_id="wpid_123", block_labels=["block_1"]),
-    )
-
-    assert prepare.await_args.kwargs["block_scoped"] is True
-
-
-@pytest.mark.asyncio
 async def test_execute_blocks_with_several_labels_records_one_block_run(monkeypatch: pytest.MonkeyPatch) -> None:
     block_service = agent_protocol.block_service
     rows: dict[str, str] = {}

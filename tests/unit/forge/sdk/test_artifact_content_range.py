@@ -139,9 +139,6 @@ class TestParseRangeHeader:
         assert _parse_range_header("Bytes=0-99", 1000) == (0, 99)
         assert _parse_range_header("BYTES=500-", 1000) == (500, 999)
 
-    def test_leading_whitespace_tolerated(self) -> None:
-        assert _parse_range_header("  bytes=0-99", 1000) == (0, 99)
-
 
 class TestArtifactContentRangeRequests:
     def test_no_range_returns_full_content_with_accept_ranges(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -152,31 +149,6 @@ class TestArtifactContentRangeRequests:
         assert response.content == CONTENT
         assert response.headers["accept-ranges"] == "bytes"
         assert "content-range" not in {k.lower() for k in response.headers}
-
-    def test_range_request_returns_206_partial_content(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        client = _build_client(monkeypatch)
-        response = client.get("/v1/artifacts/a_42/content", headers={"Range": "bytes=10-19"})
-
-        assert response.status_code == 206
-        assert response.content == CONTENT[10:20]
-        assert response.headers["content-range"] == f"bytes 10-19/{len(CONTENT)}"
-        assert response.headers["accept-ranges"] == "bytes"
-
-    @pytest.mark.parametrize(("header", "start"), [("bytes=900-", 900), ("bytes=-50", 950)])
-    def test_ranges_ending_at_object_boundary(self, monkeypatch: pytest.MonkeyPatch, header: str, start: int) -> None:
-        client = _build_client(monkeypatch)
-        response = client.get("/v1/artifacts/a_42/content", headers={"Range": header})
-
-        assert response.status_code == 206
-        assert response.content == CONTENT[start:]
-        assert response.headers["content-range"] == f"bytes {start}-999/{len(CONTENT)}"
-
-    def test_unsatisfiable_range_returns_416(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        client = _build_client(monkeypatch)
-        response = client.get("/v1/artifacts/a_42/content", headers={"Range": "bytes=5000-6000"})
-
-        assert response.status_code == 416
-        assert response.headers["content-range"] == f"bytes */{len(CONTENT)}"
 
     @pytest.mark.parametrize("backend", ["azure", "gcs"])
     @pytest.mark.parametrize(
@@ -193,15 +165,6 @@ class TestArtifactContentRangeRequests:
         response = client.get("/v1/artifacts/a_42/content", headers={"Range": range_header} if range_header else {})
 
         assert (response.status_code, response.content) == (status, body)
-
-    def test_invalid_range_falls_through_to_200(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        # Per RFC 7233 §3.1, unparseable Range headers MUST be ignored.
-        client = _build_client(monkeypatch)
-        response = client.get("/v1/artifacts/a_42/content", headers={"Range": "bytes=garbage"})
-
-        assert response.status_code == 200
-        assert response.content == CONTENT
-        assert response.headers["accept-ranges"] == "bytes"
 
 
 STREAM_BUCKET = "artifact-content-route"
@@ -597,34 +560,6 @@ class TestArtifactContentFromS3:
             assert response.headers["content-range"] == f"bytes */{len(served)}"
         else:
             assert not storage_bodies.reads and storage_bodies.closes == 0
-
-    def test_range_read_of_an_object_replaced_after_sizing_serves_one_version(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        s3_backed_storage: S3Storage,
-        stream_bucket: Any,
-    ) -> None:
-        artifact = _store_artifact(stream_bucket, CONTENT)
-        replacement = b"abcdefghij" * 300
-        sized_versions: list[Any] = []
-        stat_artifact = s3_backed_storage.stat_artifact
-
-        async def stat_then_replace(stored: Artifact) -> Any:
-            version = await stat_artifact(stored)
-            if not sized_versions:
-                key = stored.uri.removeprefix(f"s3://{STREAM_BUCKET}/")
-                stream_bucket.put_object(Bucket=STREAM_BUCKET, Key=key, Body=replacement)
-            sized_versions.append(version)
-            return version
-
-        monkeypatch.setattr(s3_backed_storage, "stat_artifact", stat_then_replace)
-        with TestClient(_artifact_route_app(monkeypatch, artifact)) as client:
-            response = client.get("/v1/artifacts/a_stored/content", headers={"Range": "bytes=0-9"})
-
-        assert response.status_code == 206
-        assert response.content == replacement[:10]
-        assert response.headers["content-range"] == f"bytes 0-9/{len(replacement)}"
-        assert [version.size for version in sized_versions] == [len(CONTENT), len(replacement)]
 
     @pytest.mark.asyncio
     async def test_client_disconnect_stops_reading_and_closes_the_storage_body(

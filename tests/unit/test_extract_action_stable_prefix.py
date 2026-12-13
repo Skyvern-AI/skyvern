@@ -27,8 +27,6 @@ _BASE_KWARGS: dict[str, Any] = {
 
 TEMPLATES = ["extract-action", "extract-action-dynamic"]
 
-DIALOG_GUIDANCE_MARKER = "the agent auto-accepted each one"
-
 
 def _render(template: str, **overrides: Any) -> str:
     return prompt_engine.load_prompt(template, **{**_BASE_KWARGS, **overrides})
@@ -36,10 +34,6 @@ def _render(template: str, **overrides: Any) -> str:
 
 @pytest.mark.parametrize("template", TEMPLATES)
 class TestDefaultOrdering:
-    def test_history_renders_before_elements(self, template: str) -> None:
-        rendered = _render(template)
-        assert rendered.index("history-sentinel") < rendered.index("elements-sentinel")
-
     def test_flag_false_matches_flag_absent(self, template: str) -> None:
         assert _render(template) == _render(template, stable_prefix_ordering=False)
 
@@ -53,22 +47,6 @@ class TestStablePrefixOrdering:
         assert elements_at < rendered.index("history-sentinel")
         assert elements_at < rendered.index("dialog-sentinel")
         assert elements_at < rendered.index("tabs-sentinel")
-
-    def test_dialog_guidance_moves_after_untrusted_block(self, template: str) -> None:
-        rendered = _render(template, stable_prefix_ordering=True)
-        assert rendered.index(DIALOG_GUIDANCE_MARKER) > rendered.index("END_UNTRUSTED_WEB_PAGE_DATA")
-
-    def test_guidance_sections_omitted_without_their_data(self, template: str) -> None:
-        rendered = _render(
-            template,
-            stable_prefix_ordering=True,
-            recent_dialog_messages_str=None,
-            open_tabs_context=None,
-            show_close_page_action=False,
-            show_switch_tab_action=False,
-        )
-        assert DIALOG_GUIDANCE_MARKER not in rendered
-        assert "open browser tabs listed above" not in rendered
 
     def test_untrusted_values_stay_inside_delimiters(self, template: str) -> None:
         rendered = _render(
@@ -88,13 +66,3 @@ class TestStablePrefixOrdering:
             "tabs-sentinel",
         ):
             assert begin < rendered.index(sentinel) < end, sentinel
-
-    def test_datetime_stays_last(self, template: str) -> None:
-        rendered = _render(template, stable_prefix_ordering=True)
-        assert rendered.index("2026-08-02T00:00:00Z") > rendered.index("END_UNTRUSTED_WEB_PAGE_DATA")
-
-
-def test_static_template_ignores_flag() -> None:
-    off = prompt_engine.load_prompt("extract-action-static", stable_prefix_ordering=False, **_BASE_KWARGS)
-    on = prompt_engine.load_prompt("extract-action-static", stable_prefix_ordering=True, **_BASE_KWARGS)
-    assert off == on

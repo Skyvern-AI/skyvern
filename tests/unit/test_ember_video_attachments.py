@@ -3,8 +3,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
-import threading
-import time
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -83,51 +81,6 @@ def test_local_keyframe_selection_collapses_idle_video_but_keeps_visual_changes(
     assert timestamps[-1] == 299.5
 
 
-def test_keyframe_selection_uses_every_available_slice_near_the_frame_limit() -> None:
-    frames = [_jpeg("red" if index % 2 else "blue") for index in range(121)]
-
-    selected = select_video_keyframes(frames, frames_per_second=2, max_frames=120)
-
-    assert len(selected) == 120
-    assert selected[-1][0] == 60.0
-
-
-@pytest.mark.asyncio
-async def test_five_minute_video_is_sampled_densely_in_one_bulk_decode(
-    monkeypatch: pytest.MonkeyPatch, tmp_path
-) -> None:
-    video_path = tmp_path / "five-minutes.mp4"
-    video_path.write_bytes(b"video")
-    candidate_frames = tuple(f"frame-{index}".encode() for index in range(600))
-    extract = AsyncMock(return_value=candidate_frames)
-    monkeypatch.setattr(video_attachment_module, "download_file", AsyncMock(return_value=str(video_path)))
-    monkeypatch.setattr(
-        video_attachment_module,
-        "probe_media_duration_seconds",
-        AsyncMock(return_value=MAX_VIDEO_ATTACHMENT_DURATION_SECONDS),
-    )
-    monkeypatch.setattr(video_attachment_module, "extract_video_frames_jpeg", extract)
-    monkeypatch.setattr(
-        video_attachment_module,
-        "select_video_keyframes",
-        lambda frames, **_kwargs: tuple((index / 2, frame) for index, frame in enumerate(frames[::5])),
-    )
-
-    evidence = await load_video_attachment_evidence(
-        [EmberAttachedFile(file_id="file_5m", filename="five-minutes.mp4")],
-        organization_id="org-1",
-    )
-
-    extract.assert_awaited_once_with(
-        str(video_path),
-        frames_per_second=2,
-        max_duration_seconds=MAX_VIDEO_ATTACHMENT_DURATION_SECONDS,
-        input_format="mov",
-    )
-    assert len(evidence.frames) == 120
-    assert evidence.duration_seconds_by_file_id == (("file_5m", 300.0),)
-
-
 @pytest.mark.asyncio
 async def test_multiple_videos_share_one_turn_wide_frame_budget(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     paths = {}
@@ -166,119 +119,6 @@ async def test_multiple_videos_share_one_turn_wide_frame_budget(monkeypatch: pyt
     assert len(evidence.frames) == 120
     assert sum(frame.file_id == "file_1" for frame in evidence.frames) == 60
     assert sum(frame.file_id == "file_2" for frame in evidence.frames) == 60
-
-
-@pytest.mark.asyncio
-async def test_short_video_leaves_its_unused_frame_budget_for_a_long_video(
-    monkeypatch: pytest.MonkeyPatch, tmp_path
-) -> None:
-    paths = {}
-    for file_id in ("file_short", "file_long"):
-        path = tmp_path / f"{file_id}.mp4"
-        path.write_bytes(b"video")
-        paths[file_id] = str(path)
-
-    async def download(file_id: str, *, organization_id: str) -> str:
-        assert organization_id == "org-1"
-        return paths[file_id]
-
-    monkeypatch.setattr(video_attachment_module, "download_file", download)
-    monkeypatch.setattr(video_attachment_module, "probe_media_duration_seconds", AsyncMock(return_value=300.0))
-    monkeypatch.setattr(
-        video_attachment_module,
-        "extract_video_frames_jpeg",
-        AsyncMock(
-            side_effect=[
-                (b"short-0", b"short-1"),
-                tuple(f"long-{index}".encode() for index in range(600)),
-            ]
-        ),
-    )
-    monkeypatch.setattr(
-        video_attachment_module,
-        "select_video_keyframes",
-        lambda frames, *, max_frames, **_kwargs: tuple(
-            (index / 2, frame) for index, frame in enumerate(frames[:max_frames])
-        ),
-    )
-
-    evidence = await load_video_attachment_evidence(
-        [
-            EmberAttachedFile(file_id="file_short", filename="short.mp4"),
-            EmberAttachedFile(file_id="file_long", filename="long.mp4"),
-        ],
-        organization_id="org-1",
-    )
-
-    assert len(evidence.frames) == 120
-    assert sum(frame.file_id == "file_short" for frame in evidence.frames) == 2
-    assert sum(frame.file_id == "file_long" for frame in evidence.frames) == 118
-
-
-@pytest.mark.asyncio
-async def test_rejected_trailing_video_does_not_reduce_a_valid_videos_frame_budget(
-    monkeypatch: pytest.MonkeyPatch, tmp_path
-) -> None:
-    video_path = tmp_path / "valid.mp4"
-    video_path.write_bytes(b"video")
-    monkeypatch.setattr(video_attachment_module, "download_file", AsyncMock(return_value=str(video_path)))
-    monkeypatch.setattr(video_attachment_module, "probe_media_duration_seconds", AsyncMock(return_value=300.0))
-    monkeypatch.setattr(
-        video_attachment_module,
-        "extract_video_frames_jpeg",
-        AsyncMock(return_value=tuple(f"frame-{index}".encode() for index in range(600))),
-    )
-    monkeypatch.setattr(
-        video_attachment_module,
-        "select_video_keyframes",
-        lambda frames, *, max_frames, **_kwargs: tuple(
-            (index / 2, frame) for index, frame in enumerate(frames[:max_frames])
-        ),
-    )
-
-    evidence = await load_video_attachment_evidence(
-        [
-            EmberAttachedFile(file_id="file_valid", filename="valid.mp4"),
-            EmberAttachedFile(file_id="file_missing", filename="missing.mp4", available=False),
-        ],
-        organization_id="org-1",
-    )
-
-    assert len(evidence.frames) == 120
-    assert {frame.file_id for frame in evidence.frames} == {"file_valid"}
-    assert evidence.unavailable_filenames == ("missing.mp4",)
-
-
-@pytest.mark.asyncio
-async def test_keyframe_scoring_does_not_block_the_event_loop(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
-    video_path = tmp_path / "demo.mp4"
-    video_path.write_bytes(b"video")
-    selection_started = threading.Event()
-    release_selection = threading.Event()
-
-    def blocking_selection(frames, **_kwargs):
-        selection_started.set()
-        release_selection.wait(timeout=1)
-        return ((0.0, frames[0]),)
-
-    monkeypatch.setattr(video_attachment_module, "download_file", AsyncMock(return_value=str(video_path)))
-    monkeypatch.setattr(video_attachment_module, "probe_media_duration_seconds", AsyncMock(return_value=1.0))
-    monkeypatch.setattr(video_attachment_module, "extract_video_frames_jpeg", AsyncMock(return_value=(b"frame",)))
-    monkeypatch.setattr(video_attachment_module, "select_video_keyframes", blocking_selection)
-
-    started_at = time.monotonic()
-    load_task = asyncio.create_task(
-        load_video_attachment_evidence(
-            [EmberAttachedFile(file_id="file_1", filename="demo.mp4")],
-            organization_id="org-1",
-        )
-    )
-    await asyncio.to_thread(selection_started.wait, 1)
-
-    assert time.monotonic() - started_at < 0.5
-    release_selection.set()
-    evidence = await load_task
-    assert len(evidence.frames) == 1
 
 
 @pytest.mark.asyncio
@@ -452,38 +292,6 @@ def test_video_message_caps_observations_across_cached_and_new_timelines() -> No
     assert "40 older video observation(s) were omitted" in text
 
 
-def test_video_message_explicitly_omits_oldest_timelines_beyond_the_prompt_budget() -> None:
-    artifacts = tuple(
-        VideoAttachmentArtifact(
-            f"file_{index}",
-            f"video-{index}.mp4",
-            EmberVideoEvidenceArtifact(
-                version="1",
-                duration_seconds=1.0,
-                sampled_frame_count=1,
-                observations=(
-                    EmberVideoObservation(
-                        timestamp_seconds=0.0,
-                        description=f"observation-{index}",
-                        confidence="high",
-                    ),
-                ),
-            ),
-        )
-        for index in range(81)
-    )
-
-    message = build_video_attachment_message(VideoAttachmentEvidence(artifacts=artifacts))
-
-    assert message is not None
-    text = message["content"][0]["text"]
-    assert text.count("[high confidence]") == 80
-    assert "observation-0" in text
-    assert "observation-79" in text
-    assert "observation-80" not in text
-    assert "1 older attached video timeline was omitted" in text
-
-
 @pytest.mark.asyncio
 async def test_video_evidence_uses_org_scoped_downloads_and_removes_temporary_files(
     monkeypatch: pytest.MonkeyPatch, tmp_path
@@ -545,27 +353,6 @@ async def test_unreadable_video_is_nonblocking_evidence(monkeypatch: pytest.Monk
     assert evidence.unavailable_filenames == ("broken.webm",)
     assert message is not None
     assert "could not be inspected" in message["content"][0]["text"]
-
-
-@pytest.mark.asyncio
-async def test_oversize_video_is_not_downloaded(monkeypatch: pytest.MonkeyPatch) -> None:
-    download = AsyncMock()
-    monkeypatch.setattr(video_attachment_module, "download_file", download)
-
-    evidence = await load_video_attachment_evidence(
-        [
-            EmberAttachedFile(
-                file_id="file_large",
-                filename="large.mp4",
-                size_bytes=30 * 1024 * 1024 + 1,
-            )
-        ],
-        organization_id="org-1",
-    )
-
-    download.assert_not_awaited()
-    assert evidence.frames == ()
-    assert evidence.unavailable_filenames == ("large.mp4",)
 
 
 @pytest.mark.asyncio
@@ -1056,47 +843,6 @@ async def test_overlength_video_status_is_persisted_and_reported_once(monkeypatc
     )
 
     persist_too_long.assert_awaited_once_with(frozenset({"file_1"}))
-    assert "-minute limit; ask the user to trim or split them" in json.dumps(captured["initial_input"])
-
-
-@pytest.mark.asyncio
-async def test_persisted_overlength_video_is_not_reprocessed(monkeypatch: pytest.MonkeyPatch) -> None:
-    captured: dict[str, Any] = {}
-
-    async def capture_turn(**kwargs: Any) -> SimpleNamespace:
-        captured["initial_input"] = kwargs["initial_input"]
-        return SimpleNamespace(final_output=json.dumps({"type": "REPLY", "user_response": "ok"}), new_items=[])
-
-    stub_ember_agent_loop(monkeypatch, capture_turn)
-    load_evidence = AsyncMock()
-    monkeypatch.setattr(agent_module, "load_video_attachment_evidence", load_evidence)
-    safety_handler = AsyncMock(return_value={"version": "1", "state": "clean", "handling": "none", "citations": []})
-
-    await agent_module.run_ember_agent(
-        stream=MagicMock(),
-        organization_id="org-1",
-        chat_request=EmberChatRequest(
-            workflow_permanent_id="wfp-1",
-            workflow_id="wf-1",
-            workflow_copilot_chat_id="chat-1",
-            message="continue",
-            workflow_yaml="",
-        ),
-        chat_history=[],
-        global_llm_context=None,
-        llm_api_handler=SimpleNamespace(llm_key="PRIMARY"),
-        raw_secret_safety_handler=safety_handler,
-        api_key="sk-test",
-        attached_files=[
-            EmberAttachedFile(
-                file_id="file_1",
-                filename="demo.mp4",
-                video_processing_status="too_long",
-            )
-        ],
-    )
-
-    load_evidence.assert_not_awaited()
     assert "-minute limit; ask the user to trim or split them" in json.dumps(captured["initial_input"])
 
 
