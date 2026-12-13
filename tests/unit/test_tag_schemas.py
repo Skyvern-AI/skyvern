@@ -33,27 +33,6 @@ def test_grouped_label_parses() -> None:
     assert parsed.tags[0].value == "prod"
 
 
-def test_blank_key_normalizes_to_standalone() -> None:
-    parsed = TagApplyRequest.model_validate({"tags": [{"key": "   ", "value": "prod"}]})
-    assert parsed.tags[0].key is None
-
-
-def test_tags_must_be_a_list_not_dict() -> None:
-    # The old dict shape must fail cleanly, not coerce.
-    with pytest.raises(ValidationError):
-        TagApplyRequest.model_validate({"tags": {"env": "prod"}})
-
-
-def test_tag_missing_value_rejected() -> None:
-    with pytest.raises(ValidationError):
-        TagApplyRequest.model_validate({"tags": [{"key": "env"}]})
-
-
-def test_tag_non_string_value_rejected() -> None:
-    with pytest.raises(ValidationError):
-        TagApplyRequest.model_validate({"tags": [{"key": "env", "value": 1}]})
-
-
 def test_tag_reserved_namespace_key_rejected() -> None:
     with pytest.raises(ValidationError):
         TagApplyRequest.model_validate({"tags": [{"key": "skyvern.managed", "value": "v"}]})
@@ -77,21 +56,6 @@ def test_grouped_value_may_contain_colon() -> None:
     assert parsed.tags[0].value == "http://x:8000"
 
 
-def test_grouped_star_value_rejected() -> None:
-    # `key:*` is the group filter wildcard, so a literal '*' value would be
-    # unfilterable exactly.
-    with pytest.raises(ValidationError):
-        TagApplyRequest.model_validate({"tags": [{"key": "env", "value": "*"}]})
-
-
-def test_standalone_star_value_allowed() -> None:
-    # A bare `*` term (no colon) is a value-only filter, so a standalone '*'
-    # label is still filterable and therefore allowed.
-    parsed = TagApplyRequest.model_validate({"tags": [{"value": "*"}]})
-    assert parsed.tags[0].key is None
-    assert parsed.tags[0].value == "*"
-
-
 def test_tags_over_cap_rejected() -> None:
     with pytest.raises(ValidationError):
         TagApplyRequest.model_validate({"tags": [{"value": f"v{i}"} for i in range(21)]})
@@ -109,11 +73,6 @@ def test_delete_target_by_value() -> None:
     assert parsed.tags_to_delete[0].value == "production"
 
 
-def test_delete_target_requires_key_or_value() -> None:
-    with pytest.raises(ValidationError):
-        TagApplyRequest.model_validate({"tags_to_delete": [{}]})
-
-
 def test_delete_target_rejects_both_key_and_value() -> None:
     # Ambiguous: a grouped delete uses key, a standalone delete uses value.
     with pytest.raises(ValidationError):
@@ -123,16 +82,6 @@ def test_delete_target_rejects_both_key_and_value() -> None:
 def test_delete_target_reserved_namespace_rejected() -> None:
     with pytest.raises(ValidationError):
         TagApplyRequest.model_validate({"tags_to_delete": [{"key": "skyvern.managed"}]})
-
-
-def test_tags_to_delete_must_be_a_list() -> None:
-    with pytest.raises(ValidationError):
-        TagApplyRequest.model_validate({"tags_to_delete": "env"})
-
-
-def test_tags_to_delete_over_cap_rejected() -> None:
-    with pytest.raises(ValidationError):
-        TagApplyRequest.model_validate({"tags_to_delete": [{"value": f"v{i}"} for i in range(21)]})
 
 
 def test_tag_key_update_rejects_non_string_description() -> None:

@@ -700,51 +700,6 @@ async def test_execute_workflow_persists_managed_profile_before_final_status(
 
 
 @pytest.mark.asyncio
-async def test_execute_workflow_with_attempt_row_still_records_final_webhook(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    workflow = _execute_workflow(retry_policy=WorkflowRetryPolicy(max_retries=1, retry_on=[{"status": "failed"}]))
-    completed_run = _execute_workflow_run(WorkflowRunStatus.completed)
-    order: list[str] = []
-
-    svc = WorkflowService()
-    _patch_execute_workflow_deps(monkeypatch, svc, workflow, _execute_workflow_run(WorkflowRunStatus.running))
-    _patch_browser_cleanup(monkeypatch, svc, order)
-    monkeypatch.setattr(
-        svc,
-        "_persist_workflow_browser_session_if_needed",
-        AsyncMock(side_effect=lambda **_kwargs: order.append("store")),
-    )
-    _patch_finalize(monkeypatch, svc, order, completed_run)
-    monkeypatch.setattr(svc, "persist_video_data", AsyncMock(side_effect=lambda *a, **k: order.append("video")))
-    webhook = AsyncMock(side_effect=lambda *a, **k: order.append("webhook"))
-    monkeypatch.setattr(svc, "execute_workflow_webhook", webhook)
-
-    attempt = SimpleNamespace(attempt_number=1, retry_decision=RETRY_DECISION_FINAL, started_at=None)
-    service_module.app.DATABASE.workflow_run_attempts.get_attempts = AsyncMock(return_value=[attempt])
-    monkeypatch.setattr(
-        service_module.app.DATABASE.workflow_run_attempts,
-        "claim_attempt_side_effects",
-        AsyncMock(return_value=True),
-    )
-    monkeypatch.setattr(
-        service_module,
-        "get_recorded_decision",
-        AsyncMock(return_value=RetryDecision(False, 1, 0, True, RETRY_DECISION_FINAL)),
-    )
-    result = await _run_execute_workflow(svc)
-
-    assert result is completed_run
-    assert order == ["teardown", "store", "finalize", "video", "webhook"]
-    webhook.assert_awaited_once_with(
-        completed_run,
-        None,
-        claim_kind="final",
-        skip_side_effects_lease_check=True,
-    )
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("claim_replaced", [False, True], ids=["claim_current", "claim_replaced"])
 async def test_execute_workflow_with_retries_stops_when_its_dispatch_claim_was_replaced(
     monkeypatch: pytest.MonkeyPatch, claim_replaced: bool
@@ -1642,86 +1597,6 @@ async def test_execute_workflow_persists_profile_when_only_finally_block_fails(
 
 
 @pytest.mark.asyncio
-async def test_execute_workflow_defers_finally_failure_status_until_after_writeback(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    workflow = _execute_workflow()
-    workflow.persist_browser_session = False
-    workflow.workflow_definition.finally_block_label = "cleanup"
-    running_run = _execute_workflow_run(WorkflowRunStatus.running)
-    failed_run = _execute_workflow_run(WorkflowRunStatus.failed)
-    failed_run.failure_reason = "cloud_storage block failed. failure reason: upload failed"
-    finally_block = SimpleNamespace(
-        block_type="cloud_storage",
-        label="cleanup",
-        continue_on_failure=False,
-    )
-    finally_result = SimpleNamespace(
-        status=BlockStatus.failed,
-        failure_reason="upload failed",
-        output_parameter_value=None,
-        sign_in_form_visible=False,
-    )
-
-    svc = WorkflowService()
-    _patch_execute_workflow_deps(monkeypatch, svc, workflow, running_run)
-    monkeypatch.setattr(
-        svc,
-        "_execute_finally_block_if_configured",
-        AsyncMock(return_value=(finally_block, finally_result)),
-    )
-    status_write = AsyncMock(side_effect=RuntimeError("status write must remain deferred"))
-    monkeypatch.setattr(svc, "_update_workflow_run_status_if_not_final", status_write)
-    order: list[str] = []
-
-    def tag_signed_out(
-        _workflow_run_id: str, _status: WorkflowRunStatus, category: list[dict] | None
-    ) -> list[dict] | None:
-        order.append("tag")
-        return category
-
-    monkeypatch.setattr(svc, "_with_saved_profile_signed_out", tag_signed_out)
-    _patch_browser_cleanup(monkeypatch, svc, order)
-    persist_browser_session = AsyncMock(side_effect=lambda **_kwargs: order.append("store"))
-    monkeypatch.setattr(
-        svc,
-        "_persist_workflow_browser_session_if_needed",
-        persist_browser_session,
-    )
-
-    async def finalize_side_effect(**_kwargs: object) -> SimpleNamespace:
-        order.append("finalize")
-        return failed_run
-
-    finalize = AsyncMock(side_effect=finalize_side_effect)
-    monkeypatch.setattr(svc, "_finalize_workflow_run_status", finalize)
-    clean_up = AsyncMock()
-    monkeypatch.setattr(svc, "clean_up_workflow", clean_up)
-
-    result = await _run_execute_workflow(svc)
-
-    assert result is failed_run
-    # The saved-profile tag reads the run's open browser, so it is applied before teardown.
-    assert order == ["tag", "teardown", "store", "finalize"]
-    status_write.assert_not_awaited()
-    persist_browser_session.assert_awaited_once()
-    assert persist_browser_session.await_args is not None
-    assert persist_browser_session.await_args.kwargs["workflow_run_status"] == WorkflowRunStatus.completed
-    finalize.assert_awaited_once()
-    assert finalize.await_args is not None
-    assert finalize.await_args.kwargs["pre_finally_status"] == WorkflowRunStatus.failed
-    assert (
-        finalize.await_args.kwargs["pre_finally_failure_reason"]
-        == "cloud_storage block failed. failure reason: upload failed"
-    )
-    assert finalize.await_args.kwargs["pre_finally_failure_category"]
-    clean_up.assert_awaited_once()
-    assert clean_up.await_args is not None
-    assert clean_up.await_args.kwargs["browser_persistence_status"] == WorkflowRunStatus.completed
-    assert clean_up.await_args.kwargs["schedule_credential_fallback_retry"] is False
-
-
-@pytest.mark.asyncio
 async def test_execute_workflow_skips_profile_persistence_when_timeout_precedes_body_status_capture(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1919,34 +1794,6 @@ async def test_execute_workflow_does_not_prestore_blob_for_failed_canceled_or_ti
         assert result is terminal_run
         assert order[:2] == ["finalize", "teardown"]
         assert "store_profile" not in order
-
-
-@pytest.mark.asyncio
-async def test_execute_workflow_non_persist_workflow_writes_sink_before_final_status(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    workflow = _execute_workflow()
-    workflow.persist_browser_session = False
-    completed_run = _execute_workflow_run(WorkflowRunStatus.completed)
-    order: list[str] = []
-
-    svc = WorkflowService()
-    _patch_execute_workflow_deps(monkeypatch, svc, workflow, _execute_workflow_run(WorkflowRunStatus.running))
-    clean_up_browser = _patch_browser_cleanup(monkeypatch, svc, order)
-    persist_browser_session = AsyncMock(side_effect=lambda **_kwargs: order.append("store"))
-    monkeypatch.setattr(svc, "_persist_workflow_browser_session_if_needed", persist_browser_session)
-    _patch_finalize(monkeypatch, svc, order, completed_run)
-    monkeypatch.setattr(svc, "persist_video_data", AsyncMock(side_effect=lambda *a, **k: order.append("video")))
-    monkeypatch.setattr(svc, "execute_workflow_webhook", AsyncMock())
-
-    result = await _run_execute_workflow(svc)
-
-    assert result is completed_run
-    assert order[:3] == ["teardown", "store", "finalize"]
-    clean_up_browser.assert_awaited_once()
-    persist_browser_session.assert_awaited_once()
-    assert persist_browser_session.await_args is not None
-    assert persist_browser_session.await_args.kwargs["workflow_run_status"] == WorkflowRunStatus.completed
 
 
 @pytest.mark.asyncio

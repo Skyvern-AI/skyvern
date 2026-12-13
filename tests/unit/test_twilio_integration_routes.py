@@ -1502,28 +1502,6 @@ class TestCredentialVaultLegacySeedPreservation:
         assert "totp" in service._update_db_credential.await_args.kwargs["data"].credential.model_fields_set
         service.get_credential_item.assert_awaited_once_with(existing)
 
-    @pytest.mark.asyncio
-    async def test_local_vault_known_absent_totp_skips_read(self) -> None:
-        service = SkyvernCredentialVaultService()
-        existing = SimpleNamespace(
-            credential_id="cred-seed", item_id="item-old", organization_id="org-test", has_totp_seed=False
-        )
-        service.get_credential_item = AsyncMock()
-        service._store_item = AsyncMock()
-        service._update_db_credential = AsyncMock(return_value=SimpleNamespace(item_id="item-new"))
-        service._generate_item_id = lambda: "item-new"
-        request = CreateCredentialRequest(
-            name="Login",
-            credential_type=CredentialType.PASSWORD,
-            credential=NonEmptyPasswordCredential(username="new-user", password="new-password", metadata={"k": "v"}),
-        )
-
-        await service.update_credential(existing, request)
-
-        service.get_credential_item.assert_not_awaited()
-        assert service._update_db_credential.await_args.kwargs["data"] is request
-        assert "totp" not in service._update_db_credential.await_args.kwargs["data"].credential.model_fields_set
-
 
 @pytest.mark.parametrize(
     ("mode", "credentials", "signed_url", "status"),

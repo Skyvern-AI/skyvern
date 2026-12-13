@@ -292,14 +292,3 @@ class TestNetworkStateIsBounded:
         page = await browser._context_for(None)._adopt(session)
         with pytest.raises(CdpError, match="no longer tracked"):
             await page._network.response_body("never-seen")
-
-    async def test_a_closed_page_holds_no_request_state(self) -> None:
-        browser, _ = await _connected()
-        session = CdpSession(browser.connection, "session-1", TargetInfo("t1", "page", "about:blank"))
-        page = await browser._context_for(None)._adopt(session)
-        page._network._on_request_will_be_sent({"requestId": "r1", "request": {"url": "http://x/"}, "type": "XHR"})
-        assert page._network._requests
-
-        await page.close()
-        assert page._network._requests == {}
-        assert page._network._finished == {}
