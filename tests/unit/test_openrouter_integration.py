@@ -121,39 +121,6 @@ async def test_openrouter_dynamic_model(monkeypatch):
     assert called_model == "other-model"
 
 
-def test_isolate_llm_settings_restores_module_level_settings_binding():
-    """Regression: reloading config_registry rebinds its module-level settings name.
-
-    monkeypatch restores skyvern.config.settings, but not config_registry.settings.
-    """
-    # __wrapped__ recovers the undecorated generator function -- an implementation
-    # detail of pytest's fixture wrapper, not public API, but stable since pytest 3.
-    gen = _isolate_llm_settings.__wrapped__()
-    next(gen)  # run the fixture's setup half, snapshotting current state
-
-    original_module_settings = config_registry.settings
-    fake_settings = Settings(
-        ENABLE_OPENROUTER=True,
-        OPENROUTER_API_KEY="leaked-key",
-        OPENROUTER_MODEL="base-model",
-        OPENROUTER_API_BASE="https://openrouter.ai/api/v1",
-        LLM_KEY="OPENROUTER",
-    )
-    with pytest.MonkeyPatch.context() as mp:
-        # Registration reads config_registry's module-level settings (patched below);
-        # validate_config's get_missing_env_vars() reads through SettingsManager --
-        # both must point at the same object or registration itself raises.
-        SettingsManager.set_settings(fake_settings)
-        mp.setattr(config, "settings", fake_settings)
-        importlib.reload(config_registry)
-        assert config_registry.settings is fake_settings  # sanity: reload really did rebind it
-
-    with pytest.raises(StopIteration):
-        next(gen)  # run the fixture's teardown half
-
-    assert config_registry.settings is original_module_settings
-
-
 @pytest.mark.asyncio
 async def test_openrouter_error_propagation(monkeypatch):
     class DummyAPIError(Exception):

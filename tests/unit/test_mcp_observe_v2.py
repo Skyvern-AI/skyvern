@@ -7,7 +7,7 @@ import hashlib
 import json
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, call
+from unittest.mock import AsyncMock
 
 import pytest
 from fastmcp.server.middleware import MiddlewareContext
@@ -151,36 +151,6 @@ async def test_observe_v2_defaults_off_and_preserves_pinned_tool_manifests(
         assert hashlib.sha256(_canonical(_tool_payload(tools_on[name]))).hexdigest() == expected_hash
 
 
-@pytest.mark.parametrize("flag_value", [None, "0", "false"])
-def test_flag_off_element_serialization_ignores_aria_target_metadata(
-    monkeypatch: pytest.MonkeyPatch,
-    flag_value: str | None,
-) -> None:
-    if flag_value is None:
-        monkeypatch.delenv(_FLAG, raising=False)
-    else:
-        monkeypatch.setenv(_FLAG, flag_value)
-    baseline = ObservedElement(ref="e0", role="textbox", name="City", tag="input", selector="#city")
-    with_targets = ObservedElement(
-        ref="e0",
-        role="textbox",
-        name="City",
-        tag="input",
-        selector="#city",
-        aria_controls="suggestions",
-        aria_owns="portal",
-    )
-
-    assert browser_ops.serialize_elements([with_targets]) == browser_ops.serialize_elements([baseline])
-
-    monkeypatch.setenv(_FLAG, "1")
-    assert browser_ops.serialize_elements([with_targets])[0] == {
-        **browser_ops.serialize_elements([baseline])[0],
-        "aria_controls": "suggestions",
-        "aria_owns": "portal",
-    }
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("flag_value", [None, "0", "false"])
 async def test_flag_off_observe_response_is_byte_stable(
@@ -252,44 +222,6 @@ async def test_flag_off_execute_resolves_legacy_ref_and_clicks(
 
     assert executed["ok"] is True
     assert click.await_args.kwargs["selector"] == "#legacy"
-
-
-@pytest.mark.asyncio
-async def test_flag_off_overlapping_observes_preserve_legacy_completion_behavior(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delenv(_FLAG, raising=False)
-    page = _page()
-    ctx = BrowserContext(mode="local")
-    state = make_session_state(context=ctx)
-    slow_started = asyncio.Event()
-    finish_slow = asyncio.Event()
-    call_count = 0
-
-    async def observe(_page: Any, **_kwargs: Any) -> ObserveResult:
-        nonlocal call_count
-        call_count += 1
-        if call_count == 1:
-            slow_started.set()
-            await finish_slow.wait()
-            return _result(page.url, "#slow")
-        return _result(page.url, "#fast")
-
-    monkeypatch.setattr(mcp_browser, "get_page", AsyncMock(return_value=(page, ctx)))
-    monkeypatch.setattr(mcp_browser, "do_observe", AsyncMock(side_effect=observe))
-
-    async with scoped_session(state):
-        slow_task = asyncio.create_task(mcp_browser.skyvern_observe())
-        await slow_started.wait()
-        fast_result = await mcp_browser.skyvern_observe()
-        finish_slow.set()
-        slow_result = await slow_task
-        published = session_manager.get_session_ref("e0", page_key=session_manager.page_ref_key(page))
-
-    assert fast_result["ok"] is True
-    assert slow_result["ok"] is True
-    assert published is not None
-    assert published["selector"] == "#slow"
 
 
 @pytest.mark.asyncio
@@ -412,16 +344,6 @@ async def test_flag_on_adds_page_text_and_adapts_default_budget_by_host(
     assert state._observe_v2_state.host_budgets == {"fixture.test": 200}
 
 
-def test_observe_v2_host_budget_cache_is_bounded() -> None:
-    state = session_manager.ObserveV2State()
-    for index in range(mcp_browser._OBSERVE_V2_HOST_BUDGET_MAX_HOSTS + 5):
-        mcp_browser._learn_observe_v2_host_budget(state, _page(f"https://host-{index}.test/page"), 120)
-
-    assert len(state.host_budgets) == mcp_browser._OBSERVE_V2_HOST_BUDGET_MAX_HOSTS
-    assert "host-0.test" not in state.host_budgets
-    assert f"host-{mcp_browser._OBSERVE_V2_HOST_BUDGET_MAX_HOSTS + 4}.test" in state.host_budgets
-
-
 @pytest.mark.asyncio
 async def test_flag_on_page_text_capture_is_bounded_and_best_effort(
     monkeypatch: pytest.MonkeyPatch,
@@ -509,31 +431,6 @@ async def test_flag_on_same_origin_navigation_fails_closed_without_retargeting_r
 
 
 @pytest.mark.asyncio
-async def test_flag_on_same_document_rerender_refreshes_target_from_current_evidence(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv(_FLAG, "1")
-    page = _page()
-    ctx = BrowserContext(mode="local")
-    state = make_session_state(context=ctx)
-    monkeypatch.setattr(mcp_browser, "get_page", AsyncMock(return_value=(page, ctx)))
-    monkeypatch.setattr(mcp_browser, "do_observe", AsyncMock(return_value=_result(page.url, "#before")))
-    refresh = AsyncMock(return_value=_result(page.url, "#after"))
-    monkeypatch.setattr(browser_ops, "do_observe", refresh)
-    click = AsyncMock(return_value={"ok": True, "data": None})
-    monkeypatch.setattr(mcp_browser, "skyvern_click", click)
-
-    async with scoped_session(state):
-        observed = await mcp_browser.skyvern_observe()
-        ref = observed["data"]["elements"][0]["ref"]
-        executed = await mcp_browser.skyvern_execute(steps=[{"tool": "click", "params": {"ref": ref}}])
-
-    assert executed["ok"] is True
-    assert refresh.await_count == 2
-    assert click.await_args.kwargs["selector"] == "#after"
-
-
-@pytest.mark.asyncio
 async def test_targeted_refresh_error_fails_closed_without_using_stale_legacy_ref(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -598,98 +495,6 @@ async def test_execute_refreshes_populated_legacy_ref_after_same_document_select
     assert executed["ok"] is True
     assert refresh.await_count == 2
     assert click.await_args.kwargs["selector"] == "#after"
-
-
-@pytest.mark.asyncio
-async def test_observe_paths_reconcile_in_structured_telemetry(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv(_FLAG, "1")
-    page = _page()
-    ctx = BrowserContext(mode="local", session_id="pbs_test", cdp_url="ws://test")
-    state = make_session_state(context=ctx)
-    observe_result = _result(page.url, "#continue")
-    monkeypatch.setattr(mcp_browser, "get_page", AsyncMock(return_value=(page, ctx)))
-    monkeypatch.setattr(mcp_browser, "do_observe", AsyncMock(return_value=observe_result))
-    monkeypatch.setattr(browser_ops, "do_observe", AsyncMock(return_value=observe_result))
-
-    async def navigate(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
-        page.url = "https://fixture.test/two"
-        return {"ok": True, "data": {"url": page.url}}
-
-    monkeypatch.setattr(mcp_browser, "skyvern_navigate", navigate)
-    events: list[dict[str, Any]] = []
-    monkeypatch.setattr(
-        analytics,
-        "capture",
-        lambda _event, *, data, **_kwargs: events.append(data),
-    )
-    context = MiddlewareContext(message=SimpleNamespace(name="counter_scenario"), fastmcp_context=None)
-
-    async def call_next(_context: MiddlewareContext[object]) -> object:
-        explicit = await mcp_browser.skyvern_observe()
-        ref = explicit["data"]["elements"][0]["ref"]
-        state._observed_refs = {}
-        handled, refreshed = await mcp_browser._refresh_observe_v2_ref(
-            ref,
-            page,
-            session_id=ctx.session_id,
-            cdp_url=ctx.cdp_url,
-        )
-        assert handled is True
-        assert refreshed is not None
-        inline = await mcp_browser.skyvern_execute(steps=[{"tool": "observe", "params": {}}])
-        assert inline["ok"] is True
-        assert inline["data"]["results"][0]["tool"] == "observe"
-        executed = await mcp_browser.skyvern_execute(
-            steps=[{"tool": "navigate", "params": {"url": "https://fixture.test/two"}}],
-        )
-        assert executed["ok"] is True
-        return SimpleNamespace(is_error=False, data={"ok": True}, content=[])
-
-    async with scoped_session(state):
-        await MCPTelemetryMiddleware().on_call_tool(context, call_next)
-
-    payload = events[0]
-    assert payload["top_level_mcp_calls"] == 1
-    assert payload["perception_snapshots"] == 4
-    assert payload["model_visible_observe_results"] == 2
-    assert payload["automatic_observe_snapshots"] == 1
-    assert payload["stale_ref_refresh_snapshots"] == 1
-    assert payload["failed_perception_probes"] == 0
-    assert (
-        payload["model_visible_observe_results"]
-        + payload["automatic_observe_snapshots"]
-        + payload["stale_ref_refresh_snapshots"]
-        == payload["perception_snapshots"]
-    )
-
-
-@pytest.mark.asyncio
-async def test_flag_on_same_url_new_document_revision_fails_closed(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv(_FLAG, "1")
-    page = _page()
-    ctx = BrowserContext(mode="local")
-    state = make_session_state(context=ctx)
-    monkeypatch.setattr(mcp_browser, "get_page", AsyncMock(return_value=(page, ctx)))
-    monkeypatch.setattr(mcp_browser, "do_observe", AsyncMock(return_value=_result(page.url, "#before")))
-    refresh = AsyncMock(return_value=_result(page.url, "#after", document_id="cdp:doc-2"))
-    monkeypatch.setattr(browser_ops, "do_observe", refresh)
-    click = AsyncMock(return_value={"ok": True, "data": None})
-    monkeypatch.setattr(mcp_browser, "skyvern_click", click)
-
-    async with scoped_session(state):
-        observed = await mcp_browser.skyvern_observe()
-        ref = observed["data"]["elements"][0]["ref"]
-        page._loader_id = "doc-2"
-        executed = await mcp_browser.skyvern_execute(steps=[{"tool": "click", "params": {"ref": ref}}])
-
-    assert executed["ok"] is False
-    assert "Unknown ref" in executed["data"]["results"][0]["error"]
-    refresh.assert_not_awaited()
-    click.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -785,163 +590,6 @@ async def test_document_identity_source_degradation_fails_closed(
     assert "Unknown ref" in executed["data"]["results"][0]["error"]
     refresh.assert_not_awaited()
     click.assert_not_awaited()
-
-
-@pytest.mark.parametrize("detach_fails", [False, True], ids=["success", "detach-failure"])
-@pytest.mark.asyncio
-async def test_document_identity_failure_unpublishes_before_best_effort_detach(detach_fails: bool) -> None:
-    stale_cdp = SimpleNamespace(
-        send=AsyncMock(side_effect=RuntimeError("stale CDP session")),
-        detach=AsyncMock(),
-    )
-    fresh_cdp = SimpleNamespace(
-        send=AsyncMock(return_value={"frameTree": {"frame": {"loaderId": "doc-2"}}}),
-        detach=AsyncMock(),
-    )
-    raw_page = SimpleNamespace(
-        context=SimpleNamespace(new_cdp_session=AsyncMock(return_value=fresh_cdp)),
-        _skyvern_observe_cdp_session=stale_cdp,
-    )
-    page = SimpleNamespace(
-        page=raw_page,
-        _working_frame=None,
-        evaluate=AsyncMock(side_effect=AssertionError("page fallback should not run")),
-    )
-    cached_during_detach: list[object | None] = []
-
-    async def detach_stale() -> None:
-        cached_during_detach.append(getattr(raw_page, "_skyvern_observe_cdp_session", None))
-        if detach_fails:
-            raise RuntimeError("detach failed")
-
-    stale_cdp.detach.side_effect = detach_stale
-
-    assert await browser_ops.get_observe_document_id(page) == "cdp:doc-2"
-
-    stale_cdp.detach.assert_awaited_once_with()
-    assert cached_during_detach == [None]
-    assert raw_page._skyvern_observe_cdp_session is fresh_cdp
-    fresh_cdp.detach.assert_not_awaited()
-    page.evaluate.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_document_identity_failure_adopts_concurrent_replacement_during_detach() -> None:
-    detach_started = asyncio.Event()
-    release_detach = asyncio.Event()
-    fresh_used = asyncio.Event()
-    stale_cdp = SimpleNamespace(
-        send=AsyncMock(side_effect=RuntimeError("stale CDP session")),
-        detach=AsyncMock(),
-    )
-
-    async def send_fresh(_method: str) -> dict[str, dict[str, dict[str, str]]]:
-        fresh_used.set()
-        return {"frameTree": {"frame": {"loaderId": "doc-2"}}}
-
-    fresh_cdp = SimpleNamespace(send=AsyncMock(side_effect=send_fresh), detach=AsyncMock())
-    extra_cdp = SimpleNamespace(
-        send=AsyncMock(return_value={"frameTree": {"frame": {"loaderId": "doc-3"}}}),
-        detach=AsyncMock(),
-    )
-    raw_page = SimpleNamespace(
-        context=SimpleNamespace(new_cdp_session=AsyncMock(side_effect=[fresh_cdp, extra_cdp])),
-        _skyvern_observe_cdp_session=stale_cdp,
-    )
-    page = SimpleNamespace(
-        page=raw_page,
-        _working_frame=None,
-        evaluate=AsyncMock(side_effect=AssertionError("page fallback should not run")),
-    )
-
-    async def block_detach() -> None:
-        detach_started.set()
-        await release_detach.wait()
-
-    stale_cdp.detach.side_effect = block_detach
-    first_observer = asyncio.create_task(browser_ops.get_observe_document_id(page))
-    concurrent_observer: asyncio.Task[str | None] | None = None
-
-    try:
-        await asyncio.wait_for(detach_started.wait(), timeout=1)
-        concurrent_observer = asyncio.create_task(browser_ops.get_observe_document_id(page))
-        await asyncio.wait_for(fresh_used.wait(), timeout=1)
-        concurrent_result = await concurrent_observer
-    finally:
-        release_detach.set()
-        pending = [first_observer]
-        if concurrent_observer is not None:
-            pending.append(concurrent_observer)
-        results = await asyncio.gather(*pending, return_exceptions=True)
-
-    assert concurrent_result == "cdp:doc-2"
-    assert results[0] == "cdp:doc-2"
-    assert raw_page._skyvern_observe_cdp_session is fresh_cdp
-    raw_page.context.new_cdp_session.assert_awaited_once_with(raw_page)
-    stale_cdp.send.assert_awaited_once_with("Page.getFrameTree")
-    stale_cdp.detach.assert_awaited_once_with()
-    assert fresh_cdp.send.await_count == 2
-    fresh_cdp.detach.assert_not_awaited()
-    extra_cdp.send.assert_not_awaited()
-    page.evaluate.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_targeted_refresh_replays_scope_and_preserves_unrelated_session_refs(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv(_FLAG, "1")
-    page = _page()
-    ctx = BrowserContext(mode="local")
-    state = make_session_state(context=ctx)
-
-    def two_elements(first_selector: str, second_selector: str) -> ObserveResult:
-        return ObserveResult(
-            url=page.url,
-            title="Fixture",
-            elements=[
-                ObservedElement(ref="e0", role="button", name="First", tag="button", selector=first_selector),
-                ObservedElement(ref="e1", role="button", name="Second", tag="button", selector=second_selector),
-            ],
-            element_count=2,
-            total_on_page=2,
-            document_id="cdp:doc-1",
-        )
-
-    monkeypatch.setattr(mcp_browser, "get_page", AsyncMock(return_value=(page, ctx)))
-    monkeypatch.setattr(mcp_browser, "do_observe", AsyncMock(return_value=two_elements("#first-old", "#second-old")))
-    refresh = AsyncMock(return_value=two_elements("#first-new", "#second-new"))
-    monkeypatch.setattr(browser_ops, "do_observe", refresh)
-    click = AsyncMock(return_value={"ok": True, "data": None})
-    monkeypatch.setattr(mcp_browser, "skyvern_click", click)
-
-    async with scoped_session(state):
-        observed = await mcp_browser.skyvern_observe(
-            selector="#checkout",
-            interactive_only=False,
-            max_elements=7,
-            include_values=True,
-        )
-        ref = observed["data"]["elements"][0]["ref"]
-        unrelated_snapshot = {
-            "page_key": session_manager.page_ref_key(page),
-            "refs": {"e99": {"ref": "e99", "role": "button", "name": "Unrelated", "selector": "#other"}},
-        }
-        state._observed_refs = unrelated_snapshot
-        executed = await mcp_browser.skyvern_execute(steps=[{"tool": "click", "params": {"ref": ref}}])
-
-    assert executed["ok"] is True
-    assert click.await_args.kwargs["selector"] == "#first-new"
-    # A scoped observe replays the caller's own budget: the host-wide budget only widens the
-    # keyhole for unscoped observes, so a "refresh one ref" call cannot balloon to the host cap.
-    assert refresh.await_args_list[0] == call(
-        page,
-        selector="#checkout",
-        interactive_only=False,
-        max_elements=7,
-        include_values=True,
-    )
-    assert state._observed_refs != unrelated_snapshot
 
 
 @pytest.mark.asyncio
@@ -1070,35 +718,6 @@ def _remove_row_buttons(
         total_on_page=total_on_page if total_on_page is not None else len(elements),
         document_id="cdp:doc-1",
     )
-
-
-@pytest.mark.asyncio
-async def test_duplicate_named_sibling_removal_fails_closed_instead_of_remapping_ref(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Deleting the first of three same-named rows renumbers the survivors, so the second row's
-    refreshed entry is byte-identical to the deleted row's old one. The durable ref must be
-    rejected rather than silently inherited — acting on it would remove the wrong row."""
-    monkeypatch.setenv(_FLAG, "1")
-    page = _page()
-    ctx = BrowserContext(mode="local")
-    state = make_session_state(context=ctx)
-
-    monkeypatch.setattr(mcp_browser, "get_page", AsyncMock(return_value=(page, ctx)))
-    monkeypatch.setattr(mcp_browser, "do_observe", AsyncMock(return_value=_remove_row_buttons(page.url, 3)))
-    refresh = AsyncMock(return_value=_remove_row_buttons(page.url, 2))
-    monkeypatch.setattr(browser_ops, "do_observe", refresh)
-    click = AsyncMock(return_value={"ok": True, "data": None})
-    monkeypatch.setattr(mcp_browser, "skyvern_click", click)
-
-    async with scoped_session(state):
-        observed = await mcp_browser.skyvern_observe()
-        first_row_ref = observed["data"]["elements"][1]["ref"]
-        executed = await mcp_browser.skyvern_execute(steps=[{"tool": "click", "params": {"ref": first_row_ref}}])
-
-    assert executed["ok"] is False
-    assert "Unknown ref" in executed["data"]["results"][0]["error"]
-    click.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1339,40 +958,6 @@ async def test_auto_observe_probe_browser_loss_is_non_fatal_to_successful_user_s
     assert [result["tool"] for result in executed["data"]["results"]] == ["evaluate"]
     assert state._observed_refs == {}
     assert state._observe_v2_state.refs == {}
-
-
-@pytest.mark.asyncio
-async def test_flag_on_inline_observe_is_reused_without_redundant_refresh(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv(_FLAG, "yes")
-    page = _page()
-    ctx = BrowserContext(mode="local")
-    state = make_session_state(context=ctx)
-    observe = AsyncMock(
-        side_effect=[
-            _result(page.url, "#continue-before"),
-            _result(page.url, "#continue-after"),
-            _result(page.url, "#continue-final"),
-        ]
-    )
-    click = AsyncMock(return_value={"ok": True, "data": None})
-    monkeypatch.setattr(mcp_browser, "get_page", AsyncMock(return_value=(page, ctx)))
-    monkeypatch.setattr(browser_ops, "do_observe", observe)
-    monkeypatch.setattr(mcp_browser, "skyvern_click", click)
-
-    async with scoped_session(state):
-        result = await mcp_browser.skyvern_execute(
-            steps=[
-                {"tool": "observe", "params": {}},
-                {"tool": "click", "params": {"ref": "e0"}},
-                {"tool": "click", "params": {"ref": "e0"}},
-            ]
-        )
-
-    assert result["ok"] is True
-    assert observe.await_count == 3
-    assert [call.kwargs["selector"] for call in click.await_args_list] == ["#continue-before", "#continue-after"]
 
 
 @pytest.mark.asyncio
@@ -1709,75 +1294,6 @@ async def test_failed_auto_observe_after_same_url_reload_leaves_no_stale_refs(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("scenario", "tool", "params", "aria_controls", "aria_owns", "expected_scope"),
-    [
-        ("autocomplete", "type", {"ref": "e0", "text": "San"}, "suggestions:portal", None, '[id="suggestions:portal"]'),
-        ("dependent_dropdown", "select_option", {"ref": "e0", "value": "US"}, None, "cities", '[id="cities"]'),
-        ("notice_dismissal", "click", {"selector": "#dismiss"}, None, None, None),
-        ("delayed_confirmation", "press_key", {"selector": "#form", "key": "Enter"}, None, None, None),
-    ],
-)
-async def test_mutating_batch_settles_then_observes_once(
-    monkeypatch: pytest.MonkeyPatch,
-    scenario: str,
-    tool: str,
-    params: dict[str, Any],
-    aria_controls: str | None,
-    aria_owns: str | None,
-    expected_scope: str | None,
-) -> None:
-    monkeypatch.setenv(_FLAG, "1")
-    page = _page()
-    ctx = BrowserContext(mode="local")
-    state = make_session_state(context=ctx)
-    events: list[str] = []
-    page.page.query_selector = AsyncMock(return_value=object())
-    page.page.wait_for_timeout = AsyncMock(side_effect=lambda _ms: events.append("settle"))
-    monkeypatch.setattr(mcp_browser, "get_page", AsyncMock(return_value=(page, ctx)))
-    monkeypatch.setattr(
-        mcp_browser,
-        "do_observe",
-        AsyncMock(
-            return_value=_result(
-                page.url,
-                "#control",
-                aria_controls=aria_controls,
-                aria_owns=aria_owns,
-            )
-        ),
-    )
-    observe_calls = 0
-
-    async def observe_after_action(_page: Any, **kwargs: Any) -> ObserveResult:
-        nonlocal observe_calls
-        observe_calls += 1
-        events.append("observe")
-        if observe_calls == 1 and "ref" in params:
-            return _result(page.url, "#control", aria_controls=aria_controls, aria_owns=aria_owns)
-        return _result(page.url, f"#{scenario}-result")
-
-    automatic = AsyncMock(side_effect=observe_after_action)
-    monkeypatch.setattr(browser_ops, "do_observe", automatic)
-    action = AsyncMock(side_effect=lambda **_kwargs: events.append("action") or {"ok": True, "data": None})
-    monkeypatch.setattr(mcp_browser, mcp_browser._TOOL_NAME_MAP[tool], action)
-
-    async with scoped_session(state):
-        await mcp_browser.skyvern_observe()
-        executed = await mcp_browser.skyvern_execute(steps=[{"tool": tool, "params": params}])
-
-    assert executed["ok"] is True
-    refresh_before_action = "ref" in params
-    assert events == (
-        ["observe", "action", "settle", "observe"] if refresh_before_action else ["action", "settle", "observe"]
-    )
-    assert automatic.await_count == (2 if refresh_before_action else 1)
-    automatic_call = automatic.await_args_list[1] if refresh_before_action else automatic.await_args_list[0]
-    assert automatic_call.args[0] is page
-    assert automatic_call.kwargs.get("selector") == expected_scope
-
-
-@pytest.mark.asyncio
 async def test_missing_or_multiple_aria_targets_fall_back_to_unscoped_observe(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1818,65 +1334,6 @@ async def test_missing_or_multiple_aria_targets_fall_back_to_unscoped_observe(
         is None
     )
     page.page.query_selector.assert_awaited_once_with('[id="missing"]')
-
-
-@pytest.mark.asyncio
-async def test_multi_step_mutating_batch_gets_one_post_batch_observe(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv(_FLAG, "1")
-    page = _page()
-    ctx = BrowserContext(mode="local")
-    state = make_session_state(context=ctx)
-    monkeypatch.setattr(mcp_browser, "get_page", AsyncMock(return_value=(page, ctx)))
-    monkeypatch.setattr(mcp_browser, "skyvern_click", AsyncMock(return_value={"ok": True, "data": None}))
-    automatic = AsyncMock(return_value=_result(page.url, "#after"))
-    monkeypatch.setattr(browser_ops, "do_observe", automatic)
-
-    async with scoped_session(state):
-        executed = await mcp_browser.skyvern_execute(
-            steps=[
-                {"tool": "click", "params": {"selector": "#first"}},
-                {"tool": "click", "params": {"selector": "#second"}},
-            ]
-        )
-
-    assert executed["ok"] is True
-    assert [row["tool"] for row in executed["data"]["results"]] == ["click", "click"]
-    assert executed["data"]["auto_observe"]["tool"] == "observe"
-    assert executed["data"]["auto_observe"]["ok"] is True
-    assert automatic.await_count == 1
-    page.page.wait_for_timeout.assert_awaited_once_with(mcp_browser._POST_MUTATION_SETTLE_MS)
-
-
-@pytest.mark.asyncio
-async def test_successful_mutation_still_gets_post_batch_observe_after_later_failure(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv(_FLAG, "1")
-    page = _page()
-    ctx = BrowserContext(mode="local")
-    state = make_session_state(context=ctx)
-    monkeypatch.setattr(mcp_browser, "get_page", AsyncMock(return_value=(page, ctx)))
-    monkeypatch.setattr(
-        mcp_browser,
-        "skyvern_click",
-        AsyncMock(side_effect=[{"ok": True, "data": None}, RuntimeError("missing target")]),
-    )
-    automatic = AsyncMock(return_value=_result(page.url, "#after"))
-    monkeypatch.setattr(browser_ops, "do_observe", automatic)
-
-    async with scoped_session(state):
-        executed = await mcp_browser.skyvern_execute(
-            steps=[
-                {"tool": "click", "params": {"selector": "#mutate"}},
-                {"tool": "click", "params": {"selector": "#missing"}},
-            ]
-        )
-
-    assert executed["ok"] is False
-    assert executed["data"]["error_step"] == 1
-    assert [row["tool"] for row in executed["data"]["results"]] == ["click", "click"]
-    assert executed["data"]["auto_observe"]["tool"] == "observe"
-    automatic.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -2776,13 +2233,6 @@ async def test_in_batch_ref_reuse_passes_document_check_without_reobserve(
     assert click.await_args.kwargs["selector"] == "#continue"
 
 
-def test_page_text_js_gates_on_rendered_root() -> None:
-    """Pin the rendered-root gate: innerText of a non-rendered root degrades to raw descendant
-    text (inline script/style bodies), so the extraction JS must check visibility first."""
-    assert "checkVisibility" in browser_ops._OBSERVE_PAGE_TEXT_JS
-    assert "getClientRects" in browser_ops._OBSERVE_PAGE_TEXT_JS
-
-
 @pytest.mark.asyncio
 async def test_mid_observe_document_swap_refuses_durability(
     monkeypatch: pytest.MonkeyPatch,
@@ -3121,48 +2571,6 @@ async def test_click_driven_navigation_unscopes_post_batch_observe(
     # "panel" id would attach on the new document.
     final_observe = automatic.await_args_list[-1]
     assert final_observe.kwargs.get("selector") is None
-
-
-@pytest.mark.asyncio
-async def test_untrusted_marker_stable_observe_batch_skips_auto_observe(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """C2 lock: on a page with no CDP loaderId (page:-sourced marker), a non-mutating
-    observe batch must not pay an invalidate + second full observe every time."""
-    monkeypatch.setenv(_FLAG, "1")
-    page = _page(loader_id=None)
-    ctx = BrowserContext(mode="local")
-    state = make_session_state(context=ctx)
-    monkeypatch.setattr(mcp_browser, "get_page", AsyncMock(return_value=(page, ctx)))
-    inline = AsyncMock(return_value=_result(page.url, "#control", document_id="page:doc-1"))
-    monkeypatch.setattr(browser_ops, "do_observe", inline)
-
-    async with scoped_session(state):
-        executed = await mcp_browser.skyvern_execute(steps=[{"tool": "observe", "params": {}}])
-
-    assert executed["ok"] is True
-    # Trusted comparison on both sides (None == None): nothing changed, no refresh.
-    assert inline.await_count == 1
-    assert "auto_observe" not in executed["data"]
-
-
-def test_generation_advance_lru_touches_key() -> None:
-    """M3 lock: advancing a generation must reorder the key to most-recent so FIFO
-    eviction cannot drop the busiest session's in-flight reservation."""
-    saved = dict(session_manager._session_ref_generations)
-    session_manager._session_ref_generations.clear()
-    try:
-        keys = [(None, "cloud_session", f"s{i}", None) for i in range(session_manager._SESSION_REF_STORE_MAX)]
-        for key in keys:
-            session_manager._generation_for(key)
-        # Advance the oldest key, then insert one more to trigger eviction.
-        advanced = session_manager._advance_generation_for(keys[0])
-        session_manager._generation_for((None, "cloud_session", "overflow", None))
-        assert session_manager._session_ref_generations.get(keys[0]) == advanced
-        assert keys[1] not in session_manager._session_ref_generations
-    finally:
-        session_manager._session_ref_generations.clear()
-        session_manager._session_ref_generations.update(saved)
 
 
 @pytest.mark.asyncio

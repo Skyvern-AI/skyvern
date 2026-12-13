@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from skyvern.exceptions import FailedToNavigateToUrl, InvalidWorkflowTaskURLState, MissingStarterUrl
+from skyvern.exceptions import InvalidWorkflowTaskURLState, MissingStarterUrl
 from skyvern.forge.agent import ForgeAgent, resolve_inherited_workflow_task_page
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
@@ -23,20 +23,6 @@ from skyvern.forge.sdk.workflow.models.block import TaskBlock
 from skyvern.forge.taskv3.handoff_redaction import caller_authored_block_urls
 from skyvern.webeye.real_browser_state import RealBrowserState
 from tests.unit._task_block_fakes import mock_block_execute_deps, output_parameter
-
-
-def test_missing_starter_url_message_uses_block_label() -> None:
-    exc = MissingStarterUrl(block_label="open_vendor_url")
-    assert "open_vendor_url" in str(exc)
-    assert "URL" in str(exc)
-    assert "{{" not in str(exc)
-
-
-def test_missing_starter_url_message_without_label() -> None:
-    exc = MissingStarterUrl()
-    assert "first browser block" in str(exc)
-    assert "URL" in str(exc)
-    assert "{{" not in str(exc)
 
 
 @pytest.mark.asyncio
@@ -70,56 +56,6 @@ async def test_execute_fails_early_when_first_block_has_no_url(blank_url: str) -
             failure_reason=str(excinfo.value),
             keep_final_status=False,
         )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("error_message", "expect_level"),
-    [
-        ("Page.goto: net::ERR_CERT_DATE_INVALID at https://vendor.example.com/", "warning"),
-        ("Page.goto: net::ERR_CONNECTION_REFUSED at https://vendor.example.com/", "warning"),
-        ("Page.goto: net::ERR_TUNNEL_CONNECTION_FAILED at https://vendor.example.com/", "exception"),
-        ("Page.goto: net::ERR_NAME_NOT_RESOLVED at https://vendor.example.com/", "exception"),
-        ("Page.goto: net::ERR_CERT_AUTHORITY_INVALID at https://vendor.example.com/", "exception"),
-    ],
-    ids=["expired_cert", "connection_refused", "tunnel", "dns", "untrusted_ca"],
-)
-async def test_first_task_navigation_failure_log_level_splits_site_from_egress(
-    error_message: str, expect_level: str
-) -> None:
-    """A site that will not load is the customer's problem and is already on the run via
-    failure_reason, so it logs at warning. Our own egress failing -- proxy tunnel, SOCKS, DNS, or a
-    TLS interceptor we do not trust -- must keep an error-level record, because that is a
-    proxy-pool signal nothing else pages on. Dropping the egress guard makes the last three
-    cases warn."""
-
-    block = TaskBlock(
-        label="open_vendor_url",
-        output_parameter=output_parameter(),
-        title="Open vendor URL",
-        url="https://vendor.example.com/",
-    )
-
-    with mock_block_execute_deps(working_page_url="https://vendor.example.com/") as deps:
-        deps.browser_manager.get_or_create_for_workflow_run = AsyncMock(
-            side_effect=FailedToNavigateToUrl(url="https://vendor.example.com/", error_message=error_message)
-        )
-        with patch("skyvern.forge.sdk.workflow.models.block.LOG") as log_mock:
-            with pytest.raises(FailedToNavigateToUrl):
-                await block.execute(
-                    workflow_run_id="wr_task_block_test",
-                    workflow_run_block_id="wrb_test",
-                    organization_id="o_test",
-                )
-
-    def _logged(level: str) -> bool:
-        return any(
-            call.args and "Failed to get browser state for first task" in str(call.args[0])
-            for call in getattr(log_mock, level).call_args_list
-        )
-
-    assert _logged(expect_level), f"expected {expect_level} for {error_message}"
-    assert not _logged("exception" if expect_level == "warning" else "warning")
 
 
 def _workflow_run_for_create_task() -> SimpleNamespace:

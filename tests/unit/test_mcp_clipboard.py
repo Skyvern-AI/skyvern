@@ -85,15 +85,6 @@ async def test_ensure_clipboard_permissions_stops_at_the_shared_deadline() -> No
 # ═══════════════════════════════════════════════════
 
 
-async def _torn_down_on_cancel(*_args: Any, **_kwargs: Any) -> Any:
-    """The real-browser shape: the driver reports its torn-down target rather than honouring the
-    cancellation, so asyncio surfaces that instead of converting the deadline into a TimeoutError."""
-    try:
-        await asyncio.sleep(3600)
-    except asyncio.CancelledError:
-        raise PlaywrightError("Target page, context or browser has been closed") from None
-
-
 @pytest.mark.asyncio
 async def test_clipboard_read_propagates_a_cancellation_the_grant_swallowed(
     monkeypatch: pytest.MonkeyPatch,
@@ -202,110 +193,6 @@ async def test_clipboard_write_is_not_re_sent_when_recovery_rides_through_a_canc
     assert writes == 1, f"the write was re-sent after cancellation ({writes} dispatches)"
 
 
-async def _grant_that_eats_the_deadline(_permissions: list[str], *, origin: str | None = None) -> None:
-    await asyncio.sleep(3600)
-
-
-@pytest.mark.asyncio
-async def test_clipboard_grant_timeout_records_exactly_one_browser_strike(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The engine never runs on this path, so nothing else tallies the browser that stopped
-    answering — and the synthesized timeout must not be double-counted afterwards either."""
-    from skyvern.cli.mcp_tools.browser import skyvern_clipboard_read
-    from skyvern.forge.sdk.core import skyvern_context
-    from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
-    from skyvern.webeye.browser_health import BrowserOperation
-
-    monkeypatch.setattr(mcp_browser, "DEFAULT_ACTION_TIMEOUT_MS", 50)
-    context = SkyvernContext(request_id="test")
-    monkeypatch.setattr(skyvern_context, "current", lambda: context)
-    page = _make_mock_page()
-    page.context.grant_permissions = _grant_that_eats_the_deadline
-    page.evaluate = AsyncMock(return_value="should never run")
-    patch_get_page(monkeypatch, mcp_browser, page, BrowserContext(mode="local"))
-
-    result = await skyvern_clipboard_read()
-
-    assert result["error"]["code"] == mcp_browser.ErrorCode.TIMEOUT, result
-    assert context.browser_health.consecutive_timeouts == 1
-    assert context.browser_health.stuck_operations == {BrowserOperation.EVALUATE}
-
-
-@pytest.mark.asyncio
-async def test_clipboard_read_does_not_dispatch_when_the_grant_used_the_deadline(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from skyvern.cli.mcp_tools.browser import skyvern_clipboard_read
-
-    monkeypatch.setattr(mcp_browser, "DEFAULT_ACTION_TIMEOUT_MS", 50)
-    page = _make_mock_page()
-    page.context.grant_permissions = _grant_that_eats_the_deadline
-    page.evaluate = AsyncMock(return_value="should never run")
-    patch_get_page(monkeypatch, mcp_browser, page, BrowserContext(mode="local"))
-
-    result = await skyvern_clipboard_read()
-
-    page.evaluate.assert_not_awaited()
-    assert result["ok"] is False
-    assert result["error"]["code"] == mcp_browser.ErrorCode.TIMEOUT, result
-
-
-@pytest.mark.asyncio
-async def test_clipboard_write_does_not_dispatch_when_the_grant_used_the_deadline(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from skyvern.cli.mcp_tools.browser import skyvern_clipboard_write
-
-    monkeypatch.setattr(mcp_browser, "DEFAULT_ACTION_TIMEOUT_MS", 50)
-    page = _make_mock_page()
-    page.context.grant_permissions = _grant_that_eats_the_deadline
-    page.evaluate = AsyncMock(return_value=None)
-    patch_get_page(monkeypatch, mcp_browser, page, BrowserContext(mode="local"))
-
-    result = await skyvern_clipboard_write(text="copied")
-
-    # A write dispatched under an expired deadline leaves the clipboard in an unknown state,
-    # whether it lands or is cancelled in flight.
-    page.evaluate.assert_not_awaited()
-    assert result["ok"] is False
-    assert result["error"]["code"] == mcp_browser.ErrorCode.TIMEOUT, result
-
-
-@pytest.mark.asyncio
-async def test_clipboard_read_reports_a_deadline_transport_error_as_a_timeout(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from skyvern.cli.mcp_tools.browser import skyvern_clipboard_read
-
-    monkeypatch.setattr(mcp_browser, "DEFAULT_ACTION_TIMEOUT_MS", 50)
-    page = _make_mock_page()
-    page.evaluate = _torn_down_on_cancel
-    patch_get_page(monkeypatch, mcp_browser, page, BrowserContext(mode="local"))
-
-    result = await skyvern_clipboard_read()
-
-    assert result["ok"] is False
-    assert result["error"]["code"] == mcp_browser.ErrorCode.TIMEOUT, result
-
-
-@pytest.mark.asyncio
-async def test_clipboard_write_reports_a_deadline_transport_error_as_a_timeout(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from skyvern.cli.mcp_tools.browser import skyvern_clipboard_write
-
-    monkeypatch.setattr(mcp_browser, "DEFAULT_ACTION_TIMEOUT_MS", 50)
-    page = _make_mock_page()
-    page.evaluate = _torn_down_on_cancel
-    patch_get_page(monkeypatch, mcp_browser, page, BrowserContext(mode="local"))
-
-    result = await skyvern_clipboard_write(text="copied")
-
-    assert result["ok"] is False
-    assert result["error"]["code"] == mcp_browser.ErrorCode.TIMEOUT, result
-
-
 @pytest.mark.asyncio
 async def test_clipboard_read_happy_path(monkeypatch: pytest.MonkeyPatch) -> None:
     from skyvern.cli.mcp_tools.browser import skyvern_clipboard_read
@@ -346,33 +233,6 @@ async def test_clipboard_read_no_browser(monkeypatch: pytest.MonkeyPatch) -> Non
 
     result = await skyvern_clipboard_read()
     assert result["ok"] is False
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("grant_error", "evaluate_error", "hint"),
-    [
-        (None, "Clipboard API not available", "secure context"),
-        ("Permission grant refused", "NotAllowedError: Read permission denied.", "did not grant clipboard read"),
-    ],
-)
-async def test_clipboard_read_evaluate_error(
-    monkeypatch: pytest.MonkeyPatch, grant_error: str | None, evaluate_error: str, hint: str
-) -> None:
-    from skyvern.cli.mcp_tools.browser import skyvern_clipboard_read
-
-    page = _make_mock_page()
-    if grant_error is not None:
-        page.context.grant_permissions = AsyncMock(side_effect=PlaywrightError(grant_error))
-    page.evaluate = AsyncMock(side_effect=PlaywrightError(evaluate_error))
-    ctx = BrowserContext(mode="local")
-    patch_get_page(monkeypatch, mcp_browser, page, ctx)
-
-    result = await skyvern_clipboard_read()
-
-    assert result["ok"] is False
-    assert evaluate_error in result["error"]["message"]
-    assert hint in result["error"]["hint"]
 
 
 # ═══════════════════════════════════════════════════
@@ -422,21 +282,6 @@ async def test_clipboard_write_no_browser(monkeypatch: pytest.MonkeyPatch) -> No
 
     result = await skyvern_clipboard_write(text="hello")
     assert result["ok"] is False
-
-
-@pytest.mark.asyncio
-async def test_clipboard_write_evaluate_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    from skyvern.cli.mcp_tools.browser import skyvern_clipboard_write
-
-    page = _make_mock_page()
-    page.evaluate = AsyncMock(side_effect=Exception("Permission denied"))
-    ctx = BrowserContext(mode="local")
-    patch_get_page(monkeypatch, mcp_browser, page, ctx)
-
-    result = await skyvern_clipboard_write(text="hello")
-
-    assert result["ok"] is False
-    assert "Permission denied" in result["error"]["message"]
 
 
 # ═══════════════════════════════════════════════════

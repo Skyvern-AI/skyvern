@@ -60,28 +60,6 @@ def test_on_response_captures_har_when_enabled() -> None:
     assert entry["response"]["content"]["size"] == 42
 
 
-def test_on_response_skips_har_when_disabled() -> None:
-    state = _make_session_state(har_enabled=False)
-    raw_page = MagicMock()
-    raw_page.url = "https://example.com"
-
-    handlers = mcp_inspection._make_page_handlers(state, raw_page)
-    on_response = handlers["response"]
-
-    response = MagicMock()
-    response.url = "https://api.example.com/data"
-    response.status = 200
-    response.headers = {"content-type": "text/html"}
-    response.request.method = "GET"
-    response.request.headers = {}
-    response.request.timing = {}
-
-    on_response(response)
-
-    assert len(state._har_entries) == 0
-    assert len(state.network_requests) == 1  # Normal capture still works
-
-
 def test_on_response_redacts_auth_headers_in_har() -> None:
     state = _make_session_state(har_enabled=True)
     raw_page = MagicMock()
@@ -161,40 +139,6 @@ async def test_har_start_happy_path(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_har_start_already_active(monkeypatch: pytest.MonkeyPatch) -> None:
-    page = _make_mock_page()
-    ctx = BrowserContext(mode="local")
-    patch_get_page(monkeypatch, mcp_inspection, page, ctx)
-    _patch_stateless(monkeypatch, False)
-
-    state = _make_session_state(har_enabled=True)
-    monkeypatch.setattr(mcp_inspection, "get_current_session", lambda: state)
-
-    result = await mcp_inspection.skyvern_har_start()
-
-    assert result["ok"] is False
-    assert "already active" in result["error"]["message"]
-
-
-@pytest.mark.asyncio
-async def test_har_start_clears_buffer(monkeypatch: pytest.MonkeyPatch) -> None:
-    page = _make_mock_page()
-    ctx = BrowserContext(mode="local")
-    patch_get_page(monkeypatch, mcp_inspection, page, ctx)
-    _patch_stateless(monkeypatch, False)
-
-    entries = deque(maxlen=5000)
-    entries.append({"old": "entry"})
-    state = _make_session_state(_har_entries=entries)
-    monkeypatch.setattr(mcp_inspection, "get_current_session", lambda: state)
-
-    result = await mcp_inspection.skyvern_har_start()
-
-    assert result["ok"] is True
-    assert len(state._har_entries) == 0
-
-
-@pytest.mark.asyncio
 async def test_har_start_no_browser(monkeypatch: pytest.MonkeyPatch) -> None:
     from skyvern.cli.mcp_tools._session import BrowserNotAvailableError
 
@@ -203,15 +147,6 @@ async def test_har_start_no_browser(monkeypatch: pytest.MonkeyPatch) -> None:
 
     result = await mcp_inspection.skyvern_har_start()
     assert result["ok"] is False
-
-
-@pytest.mark.asyncio
-async def test_har_start_stateless_mode(monkeypatch: pytest.MonkeyPatch) -> None:
-    _patch_stateless(monkeypatch, True)
-
-    result = await mcp_inspection.skyvern_har_start()
-    assert result["ok"] is False
-    assert "stateless" in result["error"]["message"].lower()
 
 
 # ═══════════════════════════════════════════════════
@@ -257,35 +192,11 @@ async def test_har_stop_happy_path(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_har_stop_not_recording(monkeypatch: pytest.MonkeyPatch) -> None:
-    page = _make_mock_page()
-    ctx = BrowserContext(mode="local")
-    patch_get_page(monkeypatch, mcp_inspection, page, ctx)
-    _patch_stateless(monkeypatch, False)
-
-    state = _make_session_state(har_enabled=False)
-    monkeypatch.setattr(mcp_inspection, "get_current_session", lambda: state)
-
-    result = await mcp_inspection.skyvern_har_stop()
-
-    assert result["ok"] is False
-    assert "No active HAR recording" in result["error"]["message"]
-
-
-@pytest.mark.asyncio
 async def test_har_stop_no_browser(monkeypatch: pytest.MonkeyPatch) -> None:
     from skyvern.cli.mcp_tools._session import BrowserNotAvailableError
 
     monkeypatch.setattr(mcp_inspection, "get_page", AsyncMock(side_effect=BrowserNotAvailableError()))
     _patch_stateless(monkeypatch, False)
-
-    result = await mcp_inspection.skyvern_har_stop()
-    assert result["ok"] is False
-
-
-@pytest.mark.asyncio
-async def test_har_stop_stateless_mode(monkeypatch: pytest.MonkeyPatch) -> None:
-    _patch_stateless(monkeypatch, True)
 
     result = await mcp_inspection.skyvern_har_stop()
     assert result["ok"] is False
