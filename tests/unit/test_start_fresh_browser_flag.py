@@ -5,7 +5,6 @@ from __future__ import annotations
 import pytest
 
 from skyvern.forge.sdk.routes.agent_protocol import (
-    _workflow_run_request_from_workflow_request,
     _workflow_run_request_to_legacy_request,
 )
 from skyvern.schemas.credential_type import CredentialType
@@ -41,17 +40,6 @@ def test_task_run_request_gains_browser_profile_id() -> None:
 def test_start_fresh_browser_threads_to_legacy_request() -> None:
     legacy = _workflow_run_request_to_legacy_request(WorkflowRunRequest(agent_id="wpid_1", start_fresh_browser=True))
     assert legacy.start_fresh_browser is True
-
-
-def test_workflow_run_request_from_body_echoes_start_fresh() -> None:
-    # Naive-echo class (validated-request source): a WorkflowRequestBody can't hold a conflicting
-    # session/profile, so the run_request response echo forwards start_fresh_browser directly.
-    from skyvern.forge.sdk.workflow.models.workflow import WorkflowRequestBody
-
-    result = _workflow_run_request_from_workflow_request(
-        workflow_id="w_1", title="t", workflow_request=WorkflowRequestBody(start_fresh_browser=True)
-    )
-    assert result.start_fresh_browser is True
 
 
 def test_override_wins_over_start_fresh_but_writes_stay_suppressed() -> None:

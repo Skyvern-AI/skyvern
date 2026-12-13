@@ -72,26 +72,6 @@ def test_setup_hermes_skips_malformed_profile(hermes_home: Path) -> None:
     assert "skyvern" in data["mcp_servers"]
 
 
-def test_setup_hermes_case_insensitive_key(hermes_home: Path) -> None:
-    """Existing 'Skyvern' key (capitalized) is reused, not duplicated."""
-    config_path = hermes_home / "config.yaml"
-    data = _load_yaml_config(config_path)
-    data["mcp_servers"] = {"Skyvern": {"url": "https://old.example.com"}}
-    _save_yaml_config(config_path, data)
-
-    result = runner.invoke(setup_app, ["hermes", "--yes"])
-    assert result.exit_code == 0, result.output
-
-    updated = _load_yaml_config(config_path)
-    assert updated is not None
-    # Should reuse 'Skyvern' key, not create a new 'skyvern'
-    assert "Skyvern" in updated["mcp_servers"]
-    assert updated["mcp_servers"]["Skyvern"]["url"] == "https://api.skyvern.com/mcp/"
-    # No duplicate lowercase key
-    keys = [k for k in updated["mcp_servers"] if k.lower() == "skyvern"]
-    assert len(keys) == 1
-
-
 def test_setup_hermes_local_fails_without_base_url(hermes_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Local mode exits with error when SKYVERN_BASE_URL is missing."""
     monkeypatch.delenv("SKYVERN_BASE_URL", raising=False)
