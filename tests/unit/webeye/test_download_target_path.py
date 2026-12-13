@@ -192,3 +192,13 @@ def test_download_target_path_prefixes_the_site_name(tmp_path: Path) -> None:
     assert target.name == "ACME_Q4 Report.pdf"
     assert target.parent == tmp_path
     assert context.download_suffix_applied_files == {target.name: ("Q4 Report.pdf", f"ACME_{ORIGINAL_FILENAME_MARKER}")}
+
+
+def test_download_target_path_does_not_infer_prior_naming_from_site_affixes(tmp_path: Path) -> None:
+    context = SkyvernContext(download_suffix=f"ACME_{ORIGINAL_FILENAME_MARKER}")
+    with skyvern_context.scoped(context):
+        target = download_target_path(tmp_path, "ACME_report.pdf")
+    assert target.name == "ACME_ACME_report.pdf"
+    assert context.download_suffix_applied_files == {
+        target.name: ("ACME_report.pdf", f"ACME_{ORIGINAL_FILENAME_MARKER}")
+    }

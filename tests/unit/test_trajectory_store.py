@@ -21,6 +21,34 @@ def test_append_and_get_trajectory() -> None:
     assert trajectory_store.get_trajectory(api_key_hash="hash-a", session_id="unknown") == ([], False, False)
 
 
+def test_entry_count_overflow_drops_oldest_and_stays_truncated(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(trajectory_store, "MAX_ENTRIES", 2)
+
+    for index in range(3):
+        trajectory_store.append_trajectory_entry(
+            api_key_hash="hash-a",
+            session_id="session-1",
+            entry={"index": index},
+        )
+
+    assert trajectory_store.get_trajectory(api_key_hash="hash-a", session_id="session-1") == (
+        [{"index": 1}, {"index": 2}],
+        True,
+        True,
+    )
+
+    trajectory_store.append_trajectory_entry(
+        api_key_hash="hash-a",
+        session_id="session-1",
+        entry={"index": 3},
+    )
+    assert trajectory_store.get_trajectory(api_key_hash="hash-a", session_id="session-1") == (
+        [{"index": 2}, {"index": 3}],
+        True,
+        True,
+    )
+
+
 def test_byte_overflow_drops_oldest(monkeypatch: pytest.MonkeyPatch) -> None:
     first = {"value": "first"}
     second = {"value": "second"}
@@ -34,6 +62,97 @@ def test_byte_overflow_drops_oldest(monkeypatch: pytest.MonkeyPatch) -> None:
     trajectory_store.append_trajectory_entry(api_key_hash="hash-a", session_id="session-1", entry=second)
 
     assert trajectory_store.get_trajectory(api_key_hash="hash-a", session_id="session-1") == ([second], True, True)
+
+
+def test_single_oversize_entry_is_dropped_and_sets_truncated(monkeypatch: pytest.MonkeyPatch) -> None:
+    small = {"value": "ok"}
+    oversized = {"value": "x" * 100}
+    monkeypatch.setattr(trajectory_store, "MAX_BYTES", trajectory_store._json_size([small]))
+
+    trajectory_store.append_trajectory_entry(api_key_hash=None, session_id="session-1", entry=oversized)
+    assert trajectory_store.get_trajectory(api_key_hash=None, session_id="session-1") == ([], True, True)
+
+    trajectory_store.append_trajectory_entry(api_key_hash=None, session_id="session-1", entry=small)
+    assert trajectory_store.get_trajectory(api_key_hash=None, session_id="session-1") == ([small], True, True)
+
+
+def test_single_oversize_entry_preserves_existing_history(monkeypatch: pytest.MonkeyPatch) -> None:
+    history = [{"value": "first"}, {"value": "second"}]
+    oversized = {"value": "x" * 100}
+    monkeypatch.setattr(trajectory_store, "MAX_BYTES", trajectory_store._json_size(history))
+
+    for entry in history:
+        trajectory_store.append_trajectory_entry(api_key_hash="hash-a", session_id="session-1", entry=entry)
+    trajectory_store.append_trajectory_entry(api_key_hash="hash-a", session_id="session-1", entry=oversized)
+
+    assert trajectory_store.get_trajectory(api_key_hash="hash-a", session_id="session-1") == (history, True, True)
+
+
+def test_entries_are_copied_on_append_and_get() -> None:
+    entry = {"nested": {"values": [1]}}
+    trajectory_store.append_trajectory_entry(api_key_hash="hash-a", session_id="session-1", entry=entry)
+
+    entry["nested"]["values"].append(2)
+    returned, _, found = trajectory_store.get_trajectory(api_key_hash="hash-a", session_id="session-1")
+    assert found is True
+    assert returned == [{"nested": {"values": [1]}}]
+
+    returned[0]["nested"]["values"].append(3)
+    assert trajectory_store.get_trajectory(api_key_hash="hash-a", session_id="session-1") == (
+        [{"nested": {"values": [1]}}],
+        False,
+        True,
+    )
+
+
+def test_serialization_error_preserves_existing_history() -> None:
+    entry = {"value": "kept"}
+    trajectory_store.append_trajectory_entry(api_key_hash="hash-a", session_id="session-1", entry=entry)
+
+    with pytest.raises(TypeError):
+        trajectory_store.append_trajectory_entry(
+            api_key_hash="hash-a",
+            session_id="session-1",
+            entry={"value": object()},
+        )
+
+    assert trajectory_store.get_trajectory(api_key_hash="hash-a", session_id="session-1") == ([entry], False, True)
+
+
+def test_ttl_uses_last_touch_and_sweeps_on_append_and_get(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = [100.0]
+    monkeypatch.setattr(trajectory_store, "TTL_SECONDS", 10)
+    monkeypatch.setattr(trajectory_store.time, "monotonic", lambda: now[0])
+
+    trajectory_store.append_trajectory_entry(api_key_hash="hash-a", session_id="active", entry={"value": 1})
+    trajectory_store.append_trajectory_entry(api_key_hash="hash-a", session_id="stale", entry={"value": 2})
+
+    now[0] = 109.0
+    assert trajectory_store.get_trajectory(api_key_hash="hash-a", session_id="active") == (
+        [{"value": 1}],
+        False,
+        True,
+    )
+
+    now[0] = 111.0
+    trajectory_store.append_trajectory_entry(api_key_hash="hash-a", session_id="fresh", entry={"value": 3})
+    assert ("hash-a", "stale") not in trajectory_store._trajectories
+    assert trajectory_store.get_trajectory(api_key_hash="hash-a", session_id="active") == (
+        [{"value": 1}],
+        False,
+        True,
+    )
+
+    now[0] = 122.0
+    assert trajectory_store.get_trajectory(api_key_hash="hash-a", session_id="active") == ([], False, False)
+
+
+def test_delete_trajectory() -> None:
+    trajectory_store.append_trajectory_entry(api_key_hash="hash-a", session_id="session-1", entry={"value": 1})
+
+    trajectory_store.delete_trajectory(api_key_hash="hash-a", session_id="session-1")
+
+    assert trajectory_store.get_trajectory(api_key_hash="hash-a", session_id="session-1") == ([], False, False)
 
 
 def test_same_session_id_is_isolated_by_api_key_hash() -> None:

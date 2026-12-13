@@ -35,6 +35,22 @@ def agent_db(mock_session):
 
 
 @pytest.mark.asyncio
+async def test_sync_task_run_status_updates_matching_row(agent_db, mock_session):
+    """sync_task_run_status should UPDATE task_runs where run_id matches."""
+    await agent_db.tasks.sync_task_run_status(
+        organization_id="org_1",
+        run_id="wr_123",
+        status="failed",
+    )
+    mock_session.execute.assert_called_once()
+    call_args = mock_session.execute.call_args
+    # The SQL should be an UPDATE on task_runs
+    sql_text = str(call_args[0][0])
+    assert "task_runs" in sql_text
+    assert "status" in sql_text
+
+
+@pytest.mark.asyncio
 async def test_sync_task_run_status_no_raise_on_error(agent_db, mock_session):
     """sync_task_run_status should swallow exceptions (best-effort)."""
     mock_session.execute.side_effect = Exception("DB error")

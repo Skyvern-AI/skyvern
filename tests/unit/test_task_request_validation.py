@@ -292,6 +292,12 @@ def test_data_extraction_goal_over_limit_raises() -> None:
     assert f"{EXTRACTION_GOAL_MAX_TOKENS:,}" in exc_info.value.message
 
 
+def test_extraction_goal_max_tokens_constant() -> None:
+    from skyvern.utils.prompt_truncation import EXTRACTION_GOAL_MAX_TOKENS
+
+    assert EXTRACTION_GOAL_MAX_TOKENS == 150_000
+
+
 def test_task_run_request_rejects_start_fresh_with_session() -> None:
     import pydantic
 

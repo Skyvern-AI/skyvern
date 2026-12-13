@@ -5,6 +5,7 @@ browser manager. Publisher lifecycle is driven through ``BrowserState.close()``;
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -219,6 +220,59 @@ async def test_ready_finalizer_cannot_run_before_streams_are_drained(
     release.assert_awaited_once_with(
         session_id="pbs_not_drained",
         organization_id="org_not_drained",
+        expected_runnable_id=workflow_run_id,
+        expected_runnable_generation_id=None,
+        expected_browser_state=browser_state,
+    )
+
+
+@pytest.mark.asyncio
+async def test_concurrent_ready_finalizers_run_owner_release_exactly_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workflow_run_id = "wr_exactly_once"
+    finalizer_entered = asyncio.Event()
+    allow_finalizer = asyncio.Event()
+
+    async def slow_close(**_: object) -> None:
+        finalizer_entered.set()
+        await allow_finalizer.wait()
+
+    browser_state = SimpleNamespace(close=AsyncMock(side_effect=slow_close))
+    release = AsyncMock(return_value=True)
+    fake_manager = SimpleNamespace(pages={workflow_run_id: browser_state}, evict_page=Mock())
+    fake_app = SimpleNamespace(
+        BROWSER_MANAGER=fake_manager,
+        PERSISTENT_SESSIONS_MANAGER=SimpleNamespace(release_browser_session=release),
+    )
+    import skyvern.forge as forge_module
+
+    monkeypatch.setattr(forge_module, "app", fake_app)
+    registries.mark_stream_closing(workflow_run_id)
+    assert (
+        registries.set_deferred_close_params(
+            workflow_run_id,
+            False,
+            release_driver=False,
+            browser_session_id="pbs_once",
+            organization_id="org_once",
+            expected_runnable_id=workflow_run_id,
+            expected_browser_state=browser_state,
+        )
+        is False
+    )
+
+    first = asyncio.create_task(registries.finalize_stream_teardown(workflow_run_id))
+    await finalizer_entered.wait()
+    second = asyncio.create_task(registries.finalize_stream_teardown(workflow_run_id))
+    await asyncio.sleep(0)
+    allow_finalizer.set()
+    await asyncio.gather(first, second)
+
+    browser_state.close.assert_awaited_once_with(close_browser_on_completion=False, release_driver=False)
+    release.assert_awaited_once_with(
+        session_id="pbs_once",
+        organization_id="org_once",
         expected_runnable_id=workflow_run_id,
         expected_runnable_generation_id=None,
         expected_browser_state=browser_state,

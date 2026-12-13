@@ -95,6 +95,20 @@ class TestWorkflowTriggerStatement:
 
         assert "use_parent_browser_session" in code
 
+    def test_trigger_without_parent_browser_session_omits_it(self) -> None:
+        """When use_parent_browser_session is False, it should be omitted."""
+        block = {
+            "block_type": "workflow_trigger",
+            "label": "no_shared_browser",
+            "workflow_permanent_id": "wpid_no_browser",
+            "use_parent_browser_session": False,
+        }
+
+        result = _build_workflow_trigger_statement(block)
+        code = cst.Module(body=[result]).code
+
+        assert "use_parent_browser_session" not in code
+
     def test_trigger_with_explicit_browser_session_id(self) -> None:
         """Verify explicit browser_session_id is included."""
         block = {
@@ -157,6 +171,35 @@ class TestWorkflowTriggerInsideForLoop:
         assert "skyvern.trigger_workflow" in code
         assert "Unknown block type" not in code
         assert "wpid_child_workflow" in code
+
+    def test_forloop_with_trigger_and_extraction_generates_both(self) -> None:
+        """A ForLoop with both a trigger and extraction block should include both in the body."""
+        forloop_block = {
+            "block_type": "for_loop",
+            "label": "multi_block_loop",
+            "loop_variable_reference": "{{ items }}",
+            "loop_blocks": [
+                {
+                    "block_type": "workflow_trigger",
+                    "label": "trigger_step",
+                    "workflow_permanent_id": "wpid_target",
+                    "wait_for_completion": True,
+                },
+                {
+                    "block_type": "extraction",
+                    "label": "extract_step",
+                    "data_extraction_goal": "Get result",
+                    "task_id": "task_001",
+                },
+            ],
+        }
+
+        result = _build_for_loop_statement("multi_block_loop", forloop_block)
+        code = cst.Module(body=[result]).code
+
+        # Both blocks should appear in the loop body
+        assert "skyvern.trigger_workflow" in code
+        assert "extract_step" in code
 
     def test_forloop_with_trigger_compiles(self) -> None:
         """Full compilation test: ForLoop + trigger block generates valid Python."""

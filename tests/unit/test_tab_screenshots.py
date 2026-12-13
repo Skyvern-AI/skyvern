@@ -46,9 +46,38 @@ async def test_persists_one_frame_per_open_tab() -> None:
 
 
 @pytest.mark.asyncio
+async def test_captures_single_tab_by_default() -> None:
+    persist = AsyncMock()
+    browser_state = _fake_browser_state([_fake_tab()])
+
+    assert await capture_open_tab_screenshots(browser_state, persist=persist) == 1
+    assert persist.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_skip_single_tab_returns_zero() -> None:
+    # task_v2 passes skip_single_tab=True: the lone active tab is already captured at completion.
+    persist = AsyncMock()
+    browser_state = _fake_browser_state([_fake_tab()])
+
+    assert await capture_open_tab_screenshots(browser_state, persist=persist, skip_single_tab=True) == 0
+    assert persist.await_count == 0
+
+
+@pytest.mark.asyncio
 async def test_no_open_tabs_returns_zero() -> None:
     persist = AsyncMock()
     browser_state = _fake_browser_state([])
 
     assert await capture_open_tab_screenshots(browser_state, persist=persist) == 0
     assert persist.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_best_effort_skips_failing_tab(stub_screenshot: AsyncMock) -> None:
+    stub_screenshot.side_effect = [[b"a"], RuntimeError("screenshot fail"), [b"c"]]
+    persist = AsyncMock()
+    browser_state = _fake_browser_state([_fake_tab() for _ in range(3)])
+
+    assert await capture_open_tab_screenshots(browser_state, persist=persist) == 2
+    assert persist.await_count == 2

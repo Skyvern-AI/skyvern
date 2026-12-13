@@ -11,6 +11,49 @@ screenshot = import_with_stubs("skyvern.forge.sdk.routes.streaming.screenshot")
 
 
 @pytest.mark.asyncio
+async def test_run_local_screencast_happy_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    websocket = object()
+    browser_state = object()
+    wait_for_running = AsyncMock(return_value=None)
+    check_finalized = AsyncMock(return_value=False)
+    get_current_status = AsyncMock(return_value="completed")
+    wait_for_browser_state_mock = AsyncMock(return_value=browser_state)
+    start_screencast_loop_mock = AsyncMock()
+    send_status_mock = AsyncMock()
+    monkeypatch.setattr(screenshot, "wait_for_browser_state", wait_for_browser_state_mock)
+    monkeypatch.setattr(screenshot, "start_screencast_loop", start_screencast_loop_mock)
+    monkeypatch.setattr(screenshot, "_send_status", send_status_mock)
+
+    await screenshot._run_local_screencast(
+        websocket=websocket,
+        entity_id="task_123",
+        entity_type="task",
+        wait_for_running=wait_for_running,
+        check_finalized=check_finalized,
+        get_current_status=get_current_status,
+        organization_id="org_123",
+        get_workflow_run_id=lambda: "wr_123",
+    )
+
+    wait_for_running.assert_awaited_once()
+    wait_for_browser_state_mock.assert_awaited_once_with(
+        "task_123", "task", workflow_run_id="wr_123", organization_id="org_123"
+    )
+    start_screencast_loop_mock.assert_awaited_once_with(
+        websocket=websocket,
+        browser_state=browser_state,
+        entity_id="task_123",
+        entity_type="task",
+        check_finalized=check_finalized,
+        workflow_run_id="wr_123",
+        organization_id="org_123",
+        on_frame_sent=None,
+    )
+    get_current_status.assert_awaited_once()
+    send_status_mock.assert_awaited_once_with(websocket, "task_id", "task_123", "completed")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("current_status", "expected_status"),
     [
@@ -83,6 +126,39 @@ async def test_expired_browser_session_is_distinct_from_stream_launch_timeout(
     await screenshot._local_screencast_for_browser_session(websocket, "pbs_123", "org_123")
 
     wait_for_browser_state_mock.assert_not_awaited()
+    send_status_mock.assert_awaited_once_with(
+        websocket,
+        "browser_session_id",
+        "pbs_123",
+        "session_expired",
+    )
+
+
+@pytest.mark.asyncio
+async def test_browser_session_expiring_while_waiting_for_browser_state_is_distinct(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    websocket = object()
+    get_session = AsyncMock(
+        side_effect=[
+            SimpleNamespace(status="running", runnable_type=None, runnable_id=None),
+            SimpleNamespace(status="timeout", runnable_type=None, runnable_id=None),
+        ]
+    )
+    send_status_mock = AsyncMock()
+    monkeypatch.setattr(
+        screenshot,
+        "app",
+        SimpleNamespace(
+            PERSISTENT_SESSIONS_MANAGER=SimpleNamespace(get_session=get_session),
+        ),
+    )
+    monkeypatch.setattr(screenshot, "wait_for_browser_state", AsyncMock(return_value=None))
+    monkeypatch.setattr(screenshot, "_send_status", send_status_mock)
+    monkeypatch.setattr(screenshot, "release_browser_state", AsyncMock())
+
+    await screenshot._local_screencast_for_browser_session(websocket, "pbs_123", "org_123")
+
     send_status_mock.assert_awaited_once_with(
         websocket,
         "browser_session_id",

@@ -208,6 +208,27 @@ async def test_normal_select_disagreement_logs_option_lengths_not_text(
     assert not any(isinstance(value, str) and ("’" in value) for value in event.values())
 
 
+@pytest.mark.asyncio
+async def test_normal_select_shadow_match_keeps_blank_placeholder_index_alignment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    logs = await _run_normal_select_with_shadow_log(
+        monkeypatch,
+        target_label="Years",
+        llm_response={"index": 1, "value": "years"},
+        options=[
+            {"optionIndex": 0, "text": "", "value": ""},
+            {"optionIndex": 1, "text": "Years", "value": "years"},
+        ],
+    )
+
+    assert len(logs) == 1
+    assert logs[0]["option_count"] == 2
+    assert logs[0]["match_tier"] == "exact"
+    assert logs[0]["match_found"] is True
+    assert logs[0]["match_agrees_with_llm"] is True
+
+
 def test_shadow_match_disabled_skips_candidate_work(monkeypatch: pytest.MonkeyPatch) -> None:
     get_candidates = Mock(side_effect=AssertionError("should not build shadow candidates"))
     agreement = Mock()
@@ -242,6 +263,22 @@ def test_shadow_match_candidate_errors_do_not_escape_live_path(monkeypatch: pyte
     agreement.assert_not_called()
 
 
+@pytest.mark.asyncio
+async def test_non_string_llm_values_are_coerced_not_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    logs = await _run_normal_select_with_shadow_log(
+        monkeypatch,
+        target_label="Years",
+        llm_response={"index": 1, "value": 2024},
+    )
+
+    assert len(logs) == 1
+    event = logs[0]
+    assert event["match_agrees_with_llm"] is False
+    assert event["llm_value_length"] == len("2024")
+
+
 def test_select_shadow_agreement_coerces_malformed_llm_fields() -> None:
     agreement = handler.SelectShadowAgreement(
         agrees=None,
@@ -255,6 +292,13 @@ def test_select_shadow_agreement_coerces_malformed_llm_fields() -> None:
 
     non_numeric_index = handler.SelectShadowAgreement(agrees=None, llm_index="not-a-number")
     assert non_numeric_index.llm_index is None
+
+
+def test_select_shadow_match_normalizes_curly_apostrophes() -> None:
+    matched_index, tier = handler.classify_option_match("Worker’s Compensation", ["Workers Compensation"])
+
+    assert matched_index == 0
+    assert tier == "exact"
 
 
 @pytest.mark.parametrize(
@@ -291,6 +335,17 @@ def test_element_choice_shadow_agreement_uses_available_value_and_id_signals(
     assert agreement.agrees is expected_agrees
 
 
+def test_element_choice_shadow_agreement_uses_exact_normalizer() -> None:
+    agreement = handler._select_shadow_agrees_with_element_choice(
+        [{"label": "Worker’s   Compensation", "value": None, "element_id": "matched-id"}],
+        0,
+        llm_element_id="other-id",
+        llm_value="  WORKER'S\tCOMPENSATION ",
+    )
+
+    assert agreement.agrees is True
+
+
 @pytest.mark.parametrize(
     ("matched_index", "llm_index", "llm_value", "expected_agrees"),
     [
@@ -322,6 +377,99 @@ def test_native_choice_shadow_agreement_uses_available_value_and_index_signals(
     )
 
     assert agreement.agrees is expected_agrees
+
+
+def test_custom_select_same_value_different_element_id_logs_agreement(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(handler.settings, "SKYVERN_SELECT_SHADOW_MATCH", True)
+
+    with structlog.testing.capture_logs() as logs:
+        handler._log_select_shadow_match(
+            prompt_name="custom-select/dropdown",
+            target_value="Workers' Compensation",
+            get_candidates=lambda: [{"label": "Worker’s   Compensation", "value": None, "element_id": "el-A"}],
+            agreement=lambda candidates, matched_index: handler._select_shadow_agrees_with_element_choice(
+                candidates,
+                matched_index,
+                llm_element_id="el-B",
+                llm_value="workers compensation",
+            ),
+        )
+
+    (event,) = (entry for entry in logs if entry.get("event") == "select_shadow_match")
+    assert event["match_tier"] == "exact"
+    assert event["match_found"] is True
+    assert event["match_agrees_with_llm"] is True
+    assert "matched_element_id" not in event
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("llm_value", "expected_agrees"),
+    [
+        pytest.param("  committed   value  ", True, id="normalized-value-match"),
+        pytest.param("Different Value", False, id="value-mismatch"),
+    ],
+)
+async def test_auto_completion_call_path_forwards_committed_value_to_shadow_match(
+    monkeypatch: pytest.MonkeyPatch,
+    llm_value: str,
+    expected_agrees: bool,
+) -> None:
+    frame = MagicMock()
+    skyvern_frame = MagicMock(safe_wait_for_animation_end=AsyncMock())
+    incremental_scraped = MagicMock(
+        start_listen_dom_increment=AsyncMock(),
+        stop_listen_dom_increment=AsyncMock(),
+        get_incremental_element_tree=AsyncMock(return_value=[_SHADOW_OPTION]),
+    )
+    incremental_scraped.build_html_tree.return_value = "<div>Committed Value</div>"
+    skyvern_element = MagicMock(
+        get_frame=Mock(return_value=frame),
+        get_element_handler=AsyncMock(return_value=MagicMock()),
+        press_fill=AsyncMock(),
+        press_key=AsyncMock(),
+        is_visible=AsyncMock(return_value=True),
+        input_clear=AsyncMock(),
+    )
+    monkeypatch.setattr(handler.SkyvernFrame, "create_instance", AsyncMock(return_value=skyvern_frame))
+    monkeypatch.setattr(handler, "IncrementalScrapePage", Mock(return_value=incremental_scraped))
+    monkeypatch.setattr(handler, "get_slim_output_template_value", AsyncMock(return_value=""))
+    monkeypatch.setattr(handler.prompt_engine, "load_prompt", Mock(return_value="prompt"))
+    monkeypatch.setattr(
+        handler.app,
+        "AUTO_COMPLETION_LLM_API_HANDLER",
+        AsyncMock(
+            return_value={
+                "id": "different-id",
+                "value": llm_value,
+                "direct_searching": True,
+            }
+        ),
+    )
+    monkeypatch.setattr(handler.settings, "SKYVERN_SELECT_SHADOW_MATCH", True)
+
+    with skyvern_context.scoped(SkyvernContext(tz_info=ZoneInfo("UTC"))):
+        with structlog.testing.capture_logs() as logs:
+            await handler.choose_auto_completion_dropdown(
+                context=InputOrSelectContext(field="Field", is_search_bar=False),
+                page=MagicMock(),
+                scraped_page=MagicMock(),
+                dom=MagicMock(),
+                text="Committed Value",
+                skyvern_element=skyvern_element,
+                step=SimpleNamespace(step_id="step-1"),
+                task=_shadow_task(),
+                is_secret_value=False,
+            )
+
+    events = [log for log in logs if log.get("event") == "select_shadow_match"]
+    assert len(events) == 1
+    event = events[0]
+    assert event["prompt_name"] == "auto-completion-choose-option"
+    assert event["match_agrees_with_llm"] is expected_agrees
+    if not expected_agrees:
+        assert event["matched_label_length"] == len("committed value")
+        assert event["llm_value_equals_matched_label_normalized"] is False
 
 
 @pytest.mark.asyncio
@@ -532,6 +680,42 @@ async def test_custom_select_verify_strict_posture_controls_aria_selected_tokens
     assert scope_confirms.await_args.kwargs["allow_single_value_scope"] is expected_allow_single_value_scope
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("committed_state", "expected"),
+    [
+        ({"matched": True, "branch": "scope_input_value"}, (True, "scope_input_value")),
+        ({"matched": True, "branch": "scope_single_value"}, (True, "scope_single_value")),
+        ({"matched": False, "branch": "none"}, (False, "none")),
+    ],
+)
+async def test_custom_select_verify_preserves_scope_branch(
+    monkeypatch: pytest.MonkeyPatch,
+    committed_state: dict[str, object],
+    expected: tuple[bool, str],
+) -> None:
+    matched_element = MagicMock()
+    matched_element.get_locator.return_value.count = AsyncMock(return_value=1)
+
+    async def evaluate_element_scoped(_element: object, expression: str, _arg: object = None) -> object:
+        if expression == handler._CUSTOM_SELECT_MATCHED_STATE_JS:
+            return None
+        return committed_state
+
+    monkeypatch.setattr(handler, "_evaluate_element_scoped", AsyncMock(side_effect=evaluate_element_scoped))
+
+    result = await handler._verify_custom_select_option(
+        matched_element=matched_element,
+        readback_scope_element=MagicMock(),
+        anchor_is_combobox_input=True,
+        matched_element_id="choice-1",
+        matched_label="Choice",
+        use_strict_verification=True,
+    )
+
+    assert result == expected
+
+
 _OUTCOME_TASK = SimpleNamespace(
     workflow_run_id="wr",
     task_id="task",
@@ -650,6 +834,17 @@ async def _run_outcome_case(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("entry_action_type", ["select_option", "input_text", "input_text_converted"])
+async def test_outcome_event_emitted_once_per_opportunity(
+    monkeypatch: pytest.MonkeyPatch, entry_action_type: str
+) -> None:
+    _, event, _, _, _ = await _run_outcome_case(monkeypatch, "control", entry_action_type=entry_action_type)
+    assert event is not None
+    assert event["outcome"] == "llm_fallback_control"
+    assert event["entry_action_type"] == entry_action_type
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     (
         "entry_action_type",
@@ -685,6 +880,28 @@ async def test_deterministic_custom_select_verification_is_entry_scoped(
     scope_confirms = handler._custom_select_scope_confirms_committed
     assert isinstance(scope_confirms, AsyncMock)
     assert scope_confirms.await_args.kwargs["allow_single_value_scope"] is expected_allow_single_value_scope
+
+
+@pytest.mark.asyncio
+async def test_executable_entry_constant_disables_input_text_single_value_scope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(handler, "_EXECUTABLE_CUSTOM_SELECT_ENTRIES", ("select_option",))
+
+    await _run_outcome_case(
+        monkeypatch,
+        "verified",
+        assigned=True,
+        entry_action_type="input_text",
+        anchor_is_input=True,
+    )
+
+    scope_confirms = handler._custom_select_scope_confirms_committed
+    assert isinstance(scope_confirms, AsyncMock)
+    assert scope_confirms.await_args.kwargs["allow_single_value_scope"] is False
+    verify = handler._verify_custom_select_option_with_settle
+    assert isinstance(verify, AsyncMock)
+    assert verify.await_args.kwargs["use_strict_verification"] is False
 
 
 @pytest.mark.asyncio
@@ -738,6 +955,49 @@ async def test_nonexecutable_entry_does_not_single_value_preconfirm(
     assert event is not None
     assert event["outcome"] == "llm_fallback_execution_disabled"
     get_skyvern_element.return_value.click.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_executable_entry_constant_disables_input_text_single_value_preconfirm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(handler, "_EXECUTABLE_CUSTOM_SELECT_ENTRIES", ("select_option",))
+
+    result, event, _, _, get_skyvern_element = await _run_outcome_case(
+        monkeypatch,
+        "precommit_single_value",
+        assigned=True,
+        execute=False,
+        entry_action_type="input_text",
+        anchor_is_input=True,
+    )
+
+    assert result is None
+    assert event is not None
+    assert event["outcome"] == "llm_fallback_execution_disabled"
+    get_skyvern_element.return_value.click.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_click_route_without_target_emits_nothing_and_returns_none(monkeypatch: pytest.MonkeyPatch) -> None:
+    gate = AsyncMock()
+    monkeypatch.setattr(handler, "_resolve_collapse_gate", gate)
+
+    with structlog.testing.capture_logs() as logs:
+        result = await handler._select_deterministic_custom_option(
+            target_value=None,
+            get_option_candidates=Mock(),
+            field_context={},
+            page=MagicMock(),
+            get_skyvern_element=AsyncMock(),
+            task=_OUTCOME_TASK,
+            execute=True,
+            entry_action_type="click",
+        )
+
+    assert result is None
+    assert [log for log in logs if log.get("event") == "custom_select_family_outcome"] == []
+    gate.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1016,6 +1276,28 @@ async def test_outcome_event_key_allowlist_and_enum(monkeypatch: pytest.MonkeyPa
     assert (event["anchor_is_combobox_input"], event["verify_branch"]) == (False, None)
     assert set(event) == expected_keys
     assert {outcome.value for outcome in handler.CustomSelectFamilyOutcome} == expected_outcomes
+
+
+@pytest.mark.asyncio
+async def test_outcome_event_gate_error_fields(monkeypatch: pytest.MonkeyPatch) -> None:
+    _, event, _, _, _ = await _run_outcome_case(monkeypatch, "gate_error")
+    assert event is not None
+    assert event["outcome"] == "llm_fallback_gate_error"
+    assert (event["option_count"], event["eligible"], event["match_tier"]) == (None, False, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("case", "assigned"),
+    [(case, assigned) for case in ("walker_error", "matcher_error") for assigned in (False, True)],
+)
+async def test_outcome_event_eval_error_emits_on_all_arms(
+    monkeypatch: pytest.MonkeyPatch, case: str, assigned: bool
+) -> None:
+    result, event, _, _, _ = await _run_outcome_case(monkeypatch, case, assigned=assigned)
+    assert event is not None
+    assert result is None
+    assert event["outcome"] == "llm_fallback_eval_error"
 
 
 @pytest.mark.asyncio

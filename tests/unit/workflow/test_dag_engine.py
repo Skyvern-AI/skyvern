@@ -14,6 +14,7 @@ from skyvern.forge.sdk.workflow.models.block import (
     ForLoopBlock,
     JinjaBranchCriteria,
     NavigationBlock,
+    PromptBranchCriteria,
 )
 from skyvern.forge.sdk.workflow.models.parameter import OutputParameter
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowDefinition
@@ -222,6 +223,38 @@ async def test_evaluate_conditional_block_records_branch_metadata(monkeypatch: p
     assert call_args.kwargs["executed_branch_next_block"] == "next"
     # executed_branch_id should be a UUID string
     assert isinstance(call_args.kwargs["executed_branch_id"], str)
+
+
+@pytest.mark.asyncio
+async def test_prompt_branch_uses_batched_evaluation(monkeypatch: pytest.MonkeyPatch) -> None:
+    output_param = _output_parameter("conditional_output_prompt")
+    prompt_branch = BranchCondition(
+        criteria=PromptBranchCriteria(expression="Check if urgent"), next_block_label="next"
+    )
+    default_branch = BranchCondition(is_default=True, next_block_label=None)
+    block = ConditionalBlock(
+        label="cond_prompt",
+        output_parameter=output_param,
+        branch_conditions=[prompt_branch, default_branch],
+    )
+
+    ctx = DummyContext(workflow_run_id="run-2")
+    monkeypatch.setattr(app.WORKFLOW_CONTEXT_MANAGER, "get_workflow_run_context", lambda workflow_run_id: ctx)
+    # Return tuple: (results, rendered_expressions, extraction_goal, llm_response)
+    prompt_eval_mock = AsyncMock(return_value=([True], ["Check if urgent"], "test prompt", None))
+    monkeypatch.setattr(ConditionalBlock, "_evaluate_prompt_branches", prompt_eval_mock)
+
+    result = await block.execute(
+        workflow_run_id="run-2",
+        workflow_run_block_id="wrb-2",
+        organization_id="org-2",
+    )
+
+    assert result.status == BlockStatus.completed
+    metadata = result.output_parameter_value
+    assert metadata["branch_taken"] == "next"
+    assert metadata["criteria_type"] == "prompt"
+    prompt_eval_mock.assert_awaited_once()
 
 
 def test_build_workflow_graph_stores_conditional_own_next_block_label() -> None:

@@ -414,6 +414,36 @@ class TestExecuteWithZipAndLocalPaths:
         record_output.assert_awaited_once()
         assert record_output.await_args.args[2] == result.output_parameter_value
 
+    async def test_execute_explicit_zip_with_schema_outputs_file_list_without_llm(self, tmp_path: Path) -> None:
+        zip_path = _create_zip(tmp_path / "explicit.zip", {"nested/data.csv": b"name,age\nAlice,30"})
+        block = _make_file_parser_block("https://example.com/explicit.zip", FileType.ZIP)
+        block.json_schema = {"type": "object"}
+
+        with pytest.MonkeyPatch.context() as mp:
+            record_output = self._patch_execute_dependencies(mp, tmp_path)
+            mp.setattr("skyvern.forge.sdk.api.files.download_file", AsyncMock(return_value=str(zip_path)))
+            handler = AsyncMock()
+            mp.setattr(
+                "skyvern.forge.sdk.workflow.models.block.LLMAPIHandlerFactory.get_override_llm_api_handler",
+                lambda *a, **kw: handler,
+            )
+
+            result = await block.execute("wr_test", "wrb_explicit", organization_id="org-1")
+
+        assert result.success is True
+        assert result.output_parameter_value == [
+            {
+                "file_name": "nested/data.csv",
+                "file_path": str(
+                    tmp_path / "downloads" / "wr_test" / "unzipped" / "explicit_wrb_explicit" / "nested" / "data.csv"
+                ),
+                "file_size": len(b"name,age\nAlice,30"),
+            }
+        ]
+        handler.assert_not_awaited()
+        record_output.assert_awaited_once()
+        assert record_output.await_args.args[2] == result.output_parameter_value
+
     async def test_execute_auto_detected_zip_with_schema_outputs_file_list_without_llm(self, tmp_path: Path) -> None:
         zip_path = _create_zip(tmp_path / "download", {"report.pdf": b"not parsed"})
         block = _make_file_parser_block("https://example.com/download?id=123")

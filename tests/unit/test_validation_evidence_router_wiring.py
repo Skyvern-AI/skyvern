@@ -32,6 +32,7 @@ from skyvern.forge.validation_evidence_router import (
     ValidationRouterResult,
 )
 from skyvern.schemas.llm import LLMConfig, LLMRouterConfig, LLMRouterModelConfig
+from skyvern.utils.strings import UNTRUSTED_WEB_PAGE_DATA_BEGIN
 from tests.unit.helpers import make_organization, make_step, make_task
 
 
@@ -132,6 +133,46 @@ def _stub_router_result(
         rationale="stub",
         mode=mode,
     )
+
+
+@pytest.mark.parametrize(
+    ("model_family", "uses_anthropic_cache"),
+    [("anthropic", True), ("gpt", False), ("gemini", False)],
+)
+@pytest.mark.asyncio
+async def test_extract_action_prompt_uses_resolved_anthropic_handler(
+    patched_agent: ForgeAgent,
+    monkeypatch: pytest.MonkeyPatch,
+    model_family: str,
+    uses_anthropic_cache: bool,
+) -> None:
+    llm_key = f"TEST_PROMPT_CACHE_{model_family.upper()}"
+    monkeypatch.setitem(LLMConfigRegistry._configs, llm_key, _test_llm_config(model_family))
+    monkeypatch.setattr(
+        agent_module.LLMAPIHandlerFactory,
+        "get_override_llm_api_handler",
+        MagicMock(return_value=SimpleNamespace(llm_key=llm_key)),
+    )
+    now = datetime.now(UTC)
+    task = make_task(now, make_organization(now), task_type=TaskType.general)
+    step = make_step(now, task, step_id="step-1", status=StepStatus.created, order=0, output=None)
+    context = SkyvernContext(tz_info=None)
+
+    with skyvern_context.scoped(context):
+        result = await patched_agent._build_extract_action_prompt(
+            task,
+            step,
+            _make_browser_state(),
+            _make_scraped_page(),
+        )
+
+    assert (context.cached_static_prompt is not None) is uses_anthropic_cache
+    assert result.use_caching is uses_anthropic_cache
+    if uses_anthropic_cache:
+        assert context.cached_static_prompt is not None and context.cached_task_prompt
+        assert result.prompt.startswith(
+            f"{context.cached_static_prompt.rstrip()}\n\n{context.cached_task_prompt}{UNTRUSTED_WEB_PAGE_DATA_BEGIN}"
+        )
 
 
 @pytest.mark.asyncio

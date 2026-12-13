@@ -261,6 +261,76 @@ def test_setup_openclaw_accepts_json5_config(
     assert entry["connectionTimeoutMs"] == 120000
 
 
+def test_setup_openclaw_does_not_warn_for_plain_json_urls(
+    openclaw_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config_path = openclaw_home / "openclaw.json"
+    config_path.parent.mkdir(parents=True)
+    config_path.write_text(
+        json.dumps(
+            {
+                "mcp": {
+                    "servers": {
+                        "skyvern": {
+                            "url": "https://api.skyvern.com/mcp/",
+                            "transport": "streamable-http",
+                            "headers": {"x-api-key": "old-key"},
+                            "description": "Sam's plain JSON config",
+                        }
+                    }
+                }
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    printed: list[str] = []
+
+    def fake_print(*args: object, **kwargs: object) -> None:
+        printed.append(" ".join(str(arg) for arg in args))
+
+    monkeypatch.setattr("skyvern.cli.setup_commands.console.print", fake_print)
+
+    result = runner.invoke(
+        setup_app,
+        ["openclaw", "--yes", "--api-key", "new-key-1234567890", "--url", "https://alt.skyvern.example/mcp/"],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert not any("rewrites the file as standard JSON" in message for message in printed)
+
+
+def test_looks_like_json5_source_ignores_standard_json_urls() -> None:
+    raw = json.dumps({"url": "https://api.skyvern.com/mcp/"})
+    assert _looks_like_json5_source(raw) is False
+
+
+def test_looks_like_json5_source_detects_comments() -> None:
+    raw = '{\n  // comment\n  "url": "https://api.skyvern.com/mcp/"\n}'
+    assert _looks_like_json5_source(raw) is True
+
+
+def test_looks_like_json5_source_detects_trailing_commas() -> None:
+    raw = '{\n  "mcp": {\n    "servers": {},\n  }\n}'
+    assert _looks_like_json5_source(raw) is True
+
+
+def test_looks_like_json5_source_detects_unquoted_keys() -> None:
+    raw = "{ mcp: { servers: {} } }"
+    assert _looks_like_json5_source(raw) is True
+
+
+def test_looks_like_json5_source_detects_single_quoted_strings() -> None:
+    raw = "{ key: 'value' }"
+    assert _looks_like_json5_source(raw) is True
+
+
+def test_looks_like_json5_source_ignores_apostrophes_in_standard_json_strings() -> None:
+    raw = json.dumps({"description": "Sam's plain JSON config"})
+    assert _looks_like_json5_source(raw) is False
+
+
 def test_looks_like_json5_source_ignores_escaped_quotes_inside_strings() -> None:
     raw = json.dumps({"description": 'He said "look at https://api.skyvern.com" and left'})
     assert _looks_like_json5_source(raw) is False

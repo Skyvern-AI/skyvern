@@ -48,6 +48,10 @@ def test_field_defaults_false_on_block_and_yaml() -> None:
     assert ValidationBlockYAML(label="v", complete_criterion="x").without_page_information is False
 
 
+def test_field_settable_true() -> None:
+    assert _validation_block(True).without_page_information is True
+
+
 @pytest.mark.parametrize("flag", [True, False])
 def test_converter_threads_flag_from_yaml(flag: bool) -> None:
     block_yaml = ValidationBlockYAML(label="v", complete_criterion="x", without_page_information=flag)

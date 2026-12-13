@@ -160,6 +160,20 @@ class TestWorkflowLevelErrorCodeMappingInheritance:
 
         assert block.error_code_mapping == {"ACME_MISSING": "not found"}
 
+    def test_entries_past_the_aggregate_entry_cap_are_dropped(self) -> None:
+        # Per-entry rules bound one string; only a running total bounds what a mapping can become.
+        # CodeBlock already enforces this at render; BaseTaskBlock did not.
+        from skyvern.schemas.workflows import ERROR_CODE_MAPPING_MAX_ENTRIES
+
+        mapping = {f"CODE_{index}": "description" for index in range(ERROR_CODE_MAPPING_MAX_ENTRIES + 10)}
+        block = _make_task_block(error_code_mapping=mapping)
+        ctx = _make_workflow_run_context(workflow_error_code_mapping=None)
+
+        block.format_potential_template_parameters(ctx)
+
+        assert block.error_code_mapping is not None
+        assert len(block.error_code_mapping) == ERROR_CODE_MAPPING_MAX_ENTRIES
+
     def test_entries_past_the_aggregate_byte_cap_are_dropped(self) -> None:
         # Each entry is inside the per-entry character limit; together they are far past the byte cap,
         # and this mapping is JSON-dumped into the prompt.

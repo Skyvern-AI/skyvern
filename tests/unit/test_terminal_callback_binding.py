@@ -81,9 +81,34 @@ class _MutableAction:
 # --- re-projection of the effective terminal action (AC2) -------------------------------------
 
 
+def test_project_maps_the_two_terminal_actions() -> None:
+    assert project_terminal_transition(ActionType.COMPLETE) is TerminalTransitionKind.COMPLETE
+    assert project_terminal_transition(ActionType.TERMINATE) is TerminalTransitionKind.TERMINATE
+
+
+def test_project_normalizes_string_action_types() -> None:
+    assert project_terminal_transition("complete") is TerminalTransitionKind.COMPLETE
+    assert project_terminal_transition("terminate") is TerminalTransitionKind.TERMINATE
+
+
+@pytest.mark.parametrize(
+    "action_type",
+    [ActionType.CLICK, ActionType.INPUT_TEXT, ActionType.GOTO_URL, ActionType.EXTRACT, "extract", "", "not_a_type"],
+)
+def test_project_returns_none_for_non_terminal_actions(action_type: ActionType | str) -> None:
+    assert project_terminal_transition(action_type) is None
+
+
 @pytest.mark.parametrize("action_type", [None, 7, object()])
 def test_project_fails_closed_on_unusable_action_types(action_type: object) -> None:
     assert project_terminal_transition(action_type) is None
+
+
+def test_project_reflects_an_in_place_complete_to_terminate_conversion() -> None:
+    action = _MutableAction(ActionType.COMPLETE)
+    assert project_terminal_transition(action.action_type) is TerminalTransitionKind.COMPLETE
+    action.action_type = ActionType.TERMINATE
+    assert project_terminal_transition(action.action_type) is TerminalTransitionKind.TERMINATE
 
 
 # --- the authorized transition gates both the terminal write and the callback (AC1) -----------
@@ -98,6 +123,14 @@ def test_authorization_binds_to_the_effective_action_and_run() -> None:
     assert transition.effective is TerminalTransitionKind.COMPLETE
     assert transition.run_id == RUN
     assert transition.transition_id.startswith("txn_")
+
+
+def test_a_terminate_authorization_carries_the_terminate_effect() -> None:
+    broker = bound_broker()
+
+    transition = authorize(broker, action_type=ActionType.TERMINATE)
+
+    assert transition.effective is TerminalTransitionKind.TERMINATE
 
 
 def test_authorized_transition_resolves_the_bound_callback() -> None:
@@ -166,6 +199,14 @@ def test_callback_destination_is_exactly_the_bound_configuration() -> None:
     transition = authorize(broker)
 
     assert broker.resolve_callback(transition, run_id=RUN) == CALLBACK_URL
+
+
+def test_a_run_without_a_callback_resolves_to_none_rather_than_erroring() -> None:
+    broker = bound_broker(callback_url=None)
+
+    transition = authorize(broker)
+
+    assert broker.resolve_callback(transition, run_id=RUN) is None
 
 
 # --- blocked / stale / replayed / wrong-run / unmediated produce neither write nor callback (AC6)

@@ -70,6 +70,14 @@ async def _capture_router_call(
 
 
 @pytest.mark.asyncio
+async def test_resolver_uses_code_constant_confidence_floor(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured, payload_calls = await _capture_router_call(monkeypatch, mode_value="enforce")
+    assert captured.get("mode") is ValidationRouterMode.ENFORCE
+    assert captured.get("min_confidence") == DEFAULT_VALIDATION_ROUTER_MIN_CONFIDENCE
+    payload_calls.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("mode_value", "expected_mode"),
     [

@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
+import time
 from collections.abc import Callable, Iterator
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -34,6 +36,7 @@ from skyvern.forge.sdk.experimentation.workflow_block_engine import (
     WORKFLOW_TASK_V3_AB_NEW_WORKFLOWS_FLAG,
     WOULD_BE_CODE_PROPERTY,
     WorkflowBlockEngineRouteReason,
+    _as_utc,
     code_mode_displaced,
     effective_default_engine,
     resolve_workflow_block_engine_arm,
@@ -51,6 +54,7 @@ from skyvern.forge.sdk.workflow.models.block import (
     ConditionalBlock,
     ExtractionBlock,
     FileDownloadBlock,
+    ForLoopBlock,
     HumanInteractionBlock,
     JinjaBranchCriteria,
     NavigationBlock,
@@ -61,6 +65,7 @@ from skyvern.forge.sdk.workflow.models.block import (
     ValidationBlock,
     WhileLoopBlock,
     _evaluate_prompt_branch_conditions_batch,
+    get_all_blocks,
     pinned_v1_block_count,
     run_is_eligible_for_v3_ab,
     takes_default_engine,
@@ -86,6 +91,7 @@ from skyvern.schemas.workflows import (
     WorkflowDefinitionYAML,
     WorkflowStatus,
 )
+from skyvern.services import script_service
 from skyvern.webeye.cdp_download_interceptor import CDPDownloadInterceptor, begin_replay_candidate_hold
 from skyvern.webeye.navigation import StartUrlSiteError
 from tests.unit._task_block_fakes import mock_block_execute_deps, output_parameter
@@ -132,6 +138,24 @@ def v3_default_cutoff(monkeypatch: pytest.MonkeyPatch, _no_ambient_v3_default_cu
     cutoff = datetime(2026, 9, 15, tzinfo=UTC)
     monkeypatch.setattr(settings, "TASK_V3_DEFAULT_ENGINE_WORKFLOW_CUTOFF", cutoff)
     return cutoff
+
+
+def test_mixed_eligibility_run_download_block_is_eligible(scoped_context: SkyvernContext) -> None:
+    eligible_1 = _make_block(TaskBlock, label="t1")
+    eligible_2 = _make_block(NavigationBlock, label="t2", navigation_goal="Apply to the job")
+    download_block = _make_block(ActionBlock, label="dl", complete_on_download=True)
+    blocks: list[BaseTaskBlock] = [eligible_1, eligible_2, download_block]
+
+    assert run_is_eligible_for_v3_ab(blocks) is True
+
+
+def test_mixed_eligibility_run_file_download_block_is_eligible(scoped_context: SkyvernContext) -> None:
+    eligible_1 = _make_block(TaskBlock, label="t1")
+    eligible_2 = _make_block(NavigationBlock, label="t2", navigation_goal="Apply to the job")
+    file_download_block = _make_block(FileDownloadBlock, label="fd")
+    blocks: list[BaseTaskBlock] = [eligible_1, eligible_2, file_download_block]
+
+    assert run_is_eligible_for_v3_ab(blocks) is True
 
 
 def test_mixed_eligibility_run_download_gated_validation_block_is_not_eligible(
@@ -205,6 +229,44 @@ def _mixed_v3_and_stored_v1_blocks() -> list[BaseTaskBlock]:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("treatment", "expected"),
+    [
+        (True, [RunEngine.skyvern_v3, RunEngine.skyvern_v3, RunEngine.skyvern_v3]),
+        (False, [RunEngine.skyvern_v1, RunEngine.skyvern_v1, RunEngine.skyvern_v3]),
+    ],
+    ids=["treatment_routes_unpinned_blocks_to_v3", "control_keeps_stored_engines"],
+)
+async def test_mixed_definition_with_an_explicit_v3_block_follows_the_arm(
+    scoped_context: SkyvernContext, treatment: bool, expected: list[RunEngine]
+) -> None:
+    blocks = _mixed_v3_and_stored_v1_blocks()
+    reason = v3_ab_ineligibility_reason(blocks)
+    assert reason is None
+
+    provider = FakeExperimentationProvider({WORKFLOW_TASK_V3_AB_FLAG: treatment})
+    await resolve_arm(scoped_context, provider, workflow_run_id="wr_mixed", ineligibility_reason=reason)
+
+    assert [block.resolve_engine("wr_mixed") for block in blocks] == expected
+
+
+@pytest.mark.asyncio
+async def test_all_eligible_run_resolves_every_block_to_treatment(scoped_context: SkyvernContext) -> None:
+    blocks: list[BaseTaskBlock] = [
+        _make_block(TaskBlock, label="t1"),
+        _make_block(NavigationBlock, label="t2", navigation_goal="Apply to the job"),
+        _make_block(ActionBlock, label="t3"),
+    ]
+    assert run_is_eligible_for_v3_ab(blocks) is True
+
+    provider = FakeExperimentationProvider({WORKFLOW_TASK_V3_AB_FLAG: True})
+    await resolve_arm(scoped_context, provider, workflow_run_id="wr_treatment", ineligibility_reason=None)
+
+    for block in blocks:
+        assert block.resolve_engine("wr_treatment") == RunEngine.skyvern_v3
+
+
+@pytest.mark.asyncio
 async def test_arm_resolved_once_per_run_survives_mid_run_flag_flip(scoped_context: SkyvernContext) -> None:
     provider = FakeExperimentationProvider({WORKFLOW_TASK_V3_AB_FLAG: True})
     await resolve_arm(scoped_context, provider, workflow_run_id="wr_once", ineligibility_reason=None)
@@ -234,6 +296,18 @@ async def test_different_run_id_on_same_context_reresolves_instead_of_inheriting
     assert workflow_block_engine_override("wr_B") is None
     # The pin moved to B: A must not read as still-treatment via a stale resolution.
     assert workflow_block_engine_override("wr_A") is None
+
+
+@pytest.mark.asyncio
+async def test_unresolved_run_id_reads_control_without_resolving(scoped_context: SkyvernContext) -> None:
+    provider = FakeExperimentationProvider({WORKFLOW_TASK_V3_AB_FLAG: True})
+    await resolve_arm(scoped_context, provider, workflow_run_id="wr_A", ineligibility_reason=None)
+    assert workflow_block_engine_override("wr_A") == RunEngine.skyvern_v3
+
+    # wr_B was never resolved (task_v2 / cached-script helper paths never call the resolver for
+    # their run), so the reader must not fall back to A's pin or to a bare "is anything pinned".
+    assert workflow_block_engine_override("wr_B") is None
+    assert all(distinct_id == "wr_A" for _, distinct_id, _ in provider.calls)
 
 
 @pytest.mark.asyncio
@@ -277,6 +351,16 @@ async def test_resolver_matches_execute_step_flag_contract(scoped_context: Skyve
 
 
 @pytest.mark.asyncio
+async def test_disable_flag_wins_over_ab_flag(scoped_context: SkyvernContext) -> None:
+    provider = FakeExperimentationProvider({WORKFLOW_TASK_V3_AB_FLAG: True, DISABLE_TASK_V3_FLAG: True})
+    await resolve_arm(scoped_context, provider, workflow_run_id="wr_disabled", ineligibility_reason=None)
+
+    assert scoped_context.workflow_block_engine_override is None
+    block = _make_block(TaskBlock, label="disabled_block")
+    assert block.resolve_engine("wr_disabled") == RunEngine.skyvern_v1
+
+
+@pytest.mark.asyncio
 async def test_provider_exception_fails_closed_to_control(scoped_context: SkyvernContext) -> None:
     provider = FakeExperimentationProvider(raise_error=True)
     resolution = await resolve_arm(scoped_context, provider, workflow_run_id="wr_err", ineligibility_reason=None)
@@ -317,6 +401,102 @@ async def test_a_failing_ab_evaluation_is_labelled_flag_error_not_bucketed_contr
 
 
 @pytest.mark.asyncio
+async def test_an_ab_flag_local_evaluation_cannot_answer_is_control_but_not_a_bucket(
+    scoped_context: SkyvernContext,
+) -> None:
+    # The third A/B answer: None from local evaluation is neither a failure nor a bucket. A key the
+    # snapshot has no row for, or a condition local evaluation cannot answer, leaves the run on
+    # control without it ever having been randomized -- and the runbook builds this rule's control
+    # cell out of flag_bucket_control, so labelling it that way pours never-randomized runs into
+    # every per-arm comparison, the same defect flag_error exists to prevent. The arm is unchanged.
+    provider = FakeExperimentationProvider(
+        {WORKFLOW_TASK_V3_AB_FLAG: True}, unresolvable_flags={WORKFLOW_TASK_V3_AB_FLAG}
+    )
+    resolution = await resolve_arm(
+        scoped_context, provider, workflow_run_id="wr_ab_undefined", ineligibility_reason=None
+    )
+
+    assert scoped_context.workflow_block_engine_override is None
+    assert resolution.log["route_reason"] == WorkflowBlockEngineRouteReason.flag_undefined
+
+
+@pytest.mark.asyncio
+async def test_noop_provider_never_queried_and_leaves_engine_unchanged(scoped_context: SkyvernContext) -> None:
+    provider = NoOpExperimentationProvider()
+    spy = AsyncMock(wraps=provider._is_feature_enabled)
+    with patch(WORKFLOW_BLOCK_ENGINE_APP_TARGET) as mock_app, patch.object(provider, "_is_feature_enabled", spy):
+        mock_app.EXPERIMENTATION_PROVIDER = provider
+        stub_workflow_block_engine_app(mock_app)
+        await resolve_workflow_block_engine_arm(
+            scoped_context,
+            workflow_run_id="wr_noop",
+            organization_id="org_1",
+            workflow_permanent_id="wpid_1",
+            workflow_status=WorkflowStatus.published,
+            trigger_type=WorkflowRunTriggerType.api,
+            ineligibility_reason=None,
+            takes_default_engine=True,
+        )
+
+    spy.assert_not_called()
+    assert scoped_context.workflow_block_engine_override is None
+    block = _make_block(TaskBlock, label="noop_block")
+    assert block.resolve_engine("wr_noop") == RunEngine.skyvern_v1
+
+
+def test_non_task_blocks_ignored_but_nested_loop_task_blocks_considered() -> None:
+    code_block = CodeBlock(label="code", output_parameter=_make_output_parameter("code"), code="pass")
+    eligible = _make_block(TaskBlock, label="ok")
+
+    flat_without_loop = get_all_blocks([code_block, eligible])
+    assert run_is_eligible_for_v3_ab(flat_without_loop) is True
+
+    ineligible_nested = _make_block(TaskBlock, label="nested_pinned", engine=RunEngine.openai_cua)
+    loop = ForLoopBlock(
+        label="loop",
+        output_parameter=_make_output_parameter("loop"),
+        loop_blocks=[ineligible_nested],
+    )
+
+    flat_with_loop = get_all_blocks([code_block, eligible, loop])
+    assert ineligible_nested in flat_with_loop
+    assert run_is_eligible_for_v3_ab(flat_with_loop) is False
+
+
+def test_inert_blocks_do_not_disqualify_an_otherwise_eligible_run() -> None:
+    # Nearly every workflow starts with a Go-to-URL block; treating it (or a trailing
+    # HumanInteractionBlock) as a disqualifier would kill nearly all experiment traffic.
+    url_block = _make_block(UrlBlock, label="goto", url="https://example.com")
+    human_block = _make_block(HumanInteractionBlock, label="human")
+    eligible = _make_block(TaskBlock, label="ok")
+
+    assert run_is_eligible_for_v3_ab([url_block, human_block, eligible]) is True
+
+
+def test_run_with_only_inert_or_non_task_blocks_is_not_eligible() -> None:
+    code_block = CodeBlock(label="code", output_parameter=_make_output_parameter("code"), code="pass")
+    url_block = _make_block(UrlBlock, label="goto", url="https://example.com")
+    human_block = _make_block(HumanInteractionBlock, label="human")
+
+    assert run_is_eligible_for_v3_ab([code_block, url_block, human_block]) is False
+
+
+@pytest.mark.asyncio
+async def test_inert_blocks_resolve_to_v1_in_a_treated_run(scoped_context: SkyvernContext) -> None:
+    # Eligibility skips GOTO_URL/HumanInteraction as engine-inert, so resolve_engine must skip
+    # them too -- otherwise their workflow_run_blocks rows claim an engine that never ran.
+    provider = FakeExperimentationProvider({WORKFLOW_TASK_V3_AB_FLAG: True})
+    await resolve_arm(scoped_context, provider, workflow_run_id="wr_inert", ineligibility_reason=None)
+    assert scoped_context.workflow_block_engine_override == RunEngine.skyvern_v3
+
+    url_block = _make_block(UrlBlock, label="goto", url="https://example.com")
+    human_block = _make_block(HumanInteractionBlock, label="human")
+
+    assert url_block.resolve_engine("wr_inert") == RunEngine.skyvern_v1
+    assert human_block.resolve_engine("wr_inert") == RunEngine.skyvern_v1
+
+
+@pytest.mark.asyncio
 async def test_exclude_from_engine_ab_block_is_never_rerouted(scoped_context: SkyvernContext) -> None:
     provider = FakeExperimentationProvider({WORKFLOW_TASK_V3_AB_FLAG: True})
     await resolve_arm(scoped_context, provider, workflow_run_id="wr_excluded", ineligibility_reason=None)
@@ -325,6 +505,25 @@ async def test_exclude_from_engine_ab_block_is_never_rerouted(scoped_context: Sk
     excluded_block = _make_block(ActionBlock, label="excluded")
     excluded_block._exclude_from_engine_ab = True
     assert excluded_block.resolve_engine("wr_excluded") == RunEngine.skyvern_v1
+
+
+@pytest.mark.asyncio
+async def test_execute_safe_persists_the_resolved_engine(scoped_context: SkyvernContext) -> None:
+    scoped_context.workflow_block_engine_resolved_run_id = "wr_persist"
+    scoped_context.workflow_block_engine_override = RunEngine.skyvern_v3
+    block = _make_block(TaskBlock, label="persist_block")
+
+    with (
+        patch("skyvern.forge.sdk.workflow.models.block.app") as mock_app,
+        patch.object(BaseTaskBlock, "execute", new_callable=AsyncMock, return_value=_block_result()),
+        patch.object(Block, "_generate_workflow_run_block_description", new_callable=AsyncMock),
+    ):
+        _setup_mocks(mock_app)
+
+        await block.execute_safe(workflow_run_id="wr_persist")
+
+    persisted_engine = mock_app.DATABASE.observer.create_workflow_run_block.await_args.kwargs["engine"]
+    assert persisted_engine == RunEngine.skyvern_v3
 
 
 @pytest.mark.asyncio
@@ -548,6 +747,22 @@ async def _persisted_engine_from_execute_workflow_blocks(
     return captured["engine"]
 
 
+@pytest.mark.asyncio
+async def test_execute_workflow_blocks_pins_the_context_execute_safe_reads_from(
+    scoped_context: SkyvernContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If resolve_workflow_block_engine_arm pinned the arm on a different SkyvernContext object
+    than the one execute_safe's resolve_engine() reads back from, this fails: the persisted engine
+    would be skyvern_v1 instead of skyvern_v3.
+    """
+    provider = FakeExperimentationProvider({WORKFLOW_TASK_V3_AB_FLAG: True})
+
+    engine = await _persisted_engine_from_execute_workflow_blocks(monkeypatch, provider)
+
+    assert engine == RunEngine.skyvern_v3
+
+
 @pytest.mark.parametrize(
     ("workflow_status", "expected_engine"),
     [
@@ -611,6 +826,35 @@ async def test_execute_workflow_blocks_hands_the_resolver_the_runs_trigger_type(
         billing_tier=BillingTier.SELF_SERVE,
         first_version_created_at=v3_default_cutoff.replace(tzinfo=None) + timedelta(days=1),
         trigger_type=trigger_type,
+    )
+
+    assert engine == expected_engine
+
+
+@pytest.mark.parametrize(
+    ("created_by", "expected_engine"),
+    [
+        (EMBER_TEST_WORKFLOW_CREATOR, RunEngine.skyvern_v3),
+        ("some-user-id", RunEngine.skyvern_v1),
+    ],
+)
+@pytest.mark.asyncio
+async def test_execute_workflow_blocks_routes_a_ember_test_copy_like_the_workflow_it_copies(
+    scoped_context: SkyvernContext,
+    monkeypatch: pytest.MonkeyPatch,
+    created_by: str,
+    expected_engine: RunEngine,
+) -> None:
+    monkeypatch.setattr(settings, "TASK_V3_CHOSEN_ENGINE_CUTOFF", CHOSEN_ENGINE_CUTOFF)
+    provider = FakeExperimentationProvider({WORKFLOW_TASK_V3_AB_FLAG: False})
+
+    engine = await _persisted_engine_from_execute_workflow_blocks(
+        monkeypatch,
+        provider,
+        workflow_status=WorkflowStatus.auto_generated,
+        billing_tier=BillingTier.ENTERPRISE,
+        first_version_created_at=_AFTER,
+        created_by=created_by,
     )
 
     assert engine == expected_engine
@@ -781,6 +1025,35 @@ def test_v3_ab_ineligibility_reason_maps_each_disqualifier(
     assert run_is_eligible_for_v3_ab(blocks) is (expected_reason is None)
 
 
+@pytest.mark.asyncio
+async def test_resolver_logs_the_ineligibility_reason(scoped_context: SkyvernContext) -> None:
+    provider = FakeExperimentationProvider({WORKFLOW_TASK_V3_AB_FLAG: True})
+    with (
+        patch(WORKFLOW_BLOCK_ENGINE_APP_TARGET) as mock_app,
+        patch("skyvern.forge.sdk.experimentation.workflow_block_engine.LOG") as mock_log,
+    ):
+        mock_app.EXPERIMENTATION_PROVIDER = provider
+        stub_workflow_block_engine_app(mock_app)
+        await resolve_workflow_block_engine_arm(
+            scoped_context,
+            workflow_run_id="wr_logged",
+            organization_id="org_1",
+            workflow_permanent_id="wpid_1",
+            workflow_status=WorkflowStatus.published,
+            trigger_type=WorkflowRunTriggerType.api,
+            ineligibility_reason=V3AbIneligibleReason.pinned_engine,
+            takes_default_engine=True,
+        )
+
+    assert scoped_context.workflow_block_engine_override is None
+    resolved_call = mock_log.info.call_args
+    assert resolved_call.args[0] == "Resolved workflow-block engine arm"
+    assert resolved_call.kwargs["arm"] == "control"
+    assert resolved_call.kwargs["ineligibility_reason"] == V3AbIneligibleReason.pinned_engine
+    # The provider is never even queried for an ineligible run -- nothing to bucket.
+    assert provider.calls == []
+
+
 def _branch_eval_stub(captured_engines: list[RunEngine], workflow_run_id: str) -> Any:
     async def _capture_engine(self: ExtractionBlock, *args: Any, **kwargs: Any) -> BlockResult:
         # The label prefix is the telemetry handle that lets reads slice branch-eval outcomes
@@ -795,6 +1068,35 @@ def _branch_eval_stub(captured_engines: list[RunEngine], workflow_run_id: str) -
         )
 
     return _capture_engine
+
+
+@pytest.mark.asyncio
+async def test_branch_eval_synthetic_block_honors_v3_override(scoped_context: SkyvernContext) -> None:
+    """The prompt-branch batch evaluator's synthetic ExtractionBlock honors the run-level engine
+    override like an authored block: a treated run evaluates branch conditions on its arm."""
+    scoped_context.workflow_block_engine_resolved_run_id = "wr_branch_eval_v3"
+    scoped_context.workflow_block_engine_override = RunEngine.skyvern_v3
+
+    captured_engines: list[RunEngine] = []
+    branch = BranchCondition(
+        criteria=PromptBranchCriteria(expression="user selected premium plan"), next_block_label="x"
+    )
+    evaluation_context = BranchEvaluationContext(workflow_run_context=None, template_renderer=lambda expr: expr)
+    evaluation_context.build_llm_safe_context_snapshot = MagicMock(return_value={})  # type: ignore[method-assign]
+
+    with patch.object(ExtractionBlock, "execute", _branch_eval_stub(captured_engines, "wr_branch_eval_v3")):
+        await _evaluate_prompt_branch_conditions_batch(
+            log_label="cond",
+            branches=[branch],
+            evaluation_context=evaluation_context,
+            workflow_run_id="wr_branch_eval_v3",
+            workflow_run_block_id="wrb",
+            organization_id="org_1",
+            browser_session_id=None,
+            workflow_id="wf_1",
+        )
+
+    assert captured_engines == [RunEngine.skyvern_v3]
 
 
 @pytest.mark.asyncio
@@ -836,6 +1138,98 @@ async def test_branch_eval_synthetic_block_gets_no_extraction_report_framing(sco
 
 
 @pytest.mark.asyncio
+async def test_branch_eval_synthetic_block_defaults_to_v1_without_override(scoped_context: SkyvernContext) -> None:
+    """With no run-level override pinned at all, the synthetic ExtractionBlock resolves to
+    skyvern_v1 -- control runs stay on v1."""
+    scoped_context.workflow_block_engine_resolved_run_id = "wr_branch_eval_control"
+    scoped_context.workflow_block_engine_override = None
+
+    captured_engines: list[RunEngine] = []
+    branch = BranchCondition(
+        criteria=PromptBranchCriteria(expression="user selected premium plan"), next_block_label="x"
+    )
+    evaluation_context = BranchEvaluationContext(workflow_run_context=None, template_renderer=lambda expr: expr)
+    evaluation_context.build_llm_safe_context_snapshot = MagicMock(return_value={})  # type: ignore[method-assign]
+
+    with patch.object(ExtractionBlock, "execute", _branch_eval_stub(captured_engines, "wr_branch_eval_control")):
+        await _evaluate_prompt_branch_conditions_batch(
+            log_label="cond",
+            branches=[branch],
+            evaluation_context=evaluation_context,
+            workflow_run_id="wr_branch_eval_control",
+            workflow_run_block_id="wrb",
+            organization_id="org_1",
+            browser_session_id=None,
+            workflow_id="wf_1",
+        )
+
+    assert captured_engines == [RunEngine.skyvern_v1]
+
+
+@pytest.mark.asyncio
+async def test_script_create_site_stamps_the_script_run_marker(scoped_context: SkyvernContext) -> None:
+    """A cached-script block never resolves an engine, so `engine IS NULL` alone cannot separate
+    a script-executed block from an agent-executed one whose engine was never written. The script
+    create-site stamps `script_run` at creation, making (engine NULL, script_run NULL) a genuine
+    anomaly instead of an ordinary script run.
+    """
+    scoped_context.workflow_run_id = "wr_script_marker"
+    scoped_context.organization_id = "o_test"
+
+    with patch("skyvern.services.script_service.app") as mock_app:
+        mock_app.DATABASE.observer.create_workflow_run_block = AsyncMock(
+            return_value=SimpleNamespace(workflow_run_block_id="wrb_script_marker")
+        )
+        mock_app.DATABASE.observer.update_workflow_run_block = AsyncMock()
+        mock_app.DATABASE.tasks.create_task = AsyncMock(
+            return_value=SimpleNamespace(task_id="tsk_script_marker", workflow_run_id="wr_script_marker")
+        )
+        mock_app.DATABASE.tasks.create_step = AsyncMock(return_value=SimpleNamespace(step_id="stp_script_marker"))
+        mock_app.BROWSER_MANAGER.get_for_workflow_run.return_value = None
+        mock_app.WORKFLOW_CONTEXT_MANAGER.get_workflow_run_context.return_value.cancel_failure_evidence_capture = (
+            AsyncMock()
+        )
+        mock_app.AGENT_FUNCTION.is_recipe_step_attempt = AsyncMock(return_value=False)
+        mock_app.AGENT_FUNCTION.validate_step_execution = AsyncMock()
+        mock_app.DATABASE.tasks.update_step = AsyncMock(return_value=SimpleNamespace(step_id="stp_script_marker"))
+
+        block_id, task_id, step_id = await script_service._create_workflow_block_run_and_task(
+            block_type=BlockType.NAVIGATION,
+            label="nav",
+        )
+
+    # Everything after the create call is wrapped in a try/except that collapses to
+    # (None, None, None); asserting the ids proves the whole path ran rather than bailing early.
+    assert (block_id, task_id, step_id) == ("wrb_script_marker", "tsk_script_marker", "stp_script_marker")
+    create_kwargs = mock_app.DATABASE.observer.create_workflow_run_block.await_args.kwargs
+    assert create_kwargs["ai_fallback_triggered"] is False
+    assert create_kwargs.get("engine") is None
+
+
+@pytest.mark.asyncio
+async def test_agent_create_site_leaves_the_script_run_marker_unset(scoped_context: SkyvernContext) -> None:
+    """The other half of the discriminator: an agent-executed block must NOT carry the marker,
+    or `script_run IS NOT NULL` stops meaning "script-executed". A forward guard on the agent
+    create-site, which this change deliberately leaves alone -- it passes with or without it."""
+    scoped_context.workflow_block_engine_resolved_run_id = "wr_agent_marker"
+    scoped_context.workflow_block_engine_override = RunEngine.skyvern_v3
+    block = _make_block(TaskBlock, label="agent_marker_block")
+
+    with (
+        patch("skyvern.forge.sdk.workflow.models.block.app") as mock_app,
+        patch.object(BaseTaskBlock, "execute", new_callable=AsyncMock, return_value=_block_result()),
+        patch.object(Block, "_generate_workflow_run_block_description", new_callable=AsyncMock),
+    ):
+        _setup_mocks(mock_app)
+
+        await block.execute_safe(workflow_run_id="wr_agent_marker")
+
+    create_kwargs = mock_app.DATABASE.observer.create_workflow_run_block.await_args.kwargs
+    assert create_kwargs["engine"] == RunEngine.skyvern_v3
+    assert create_kwargs.get("ai_fallback_triggered") is None
+
+
+@pytest.mark.asyncio
 async def test_arm_offers_the_billing_tier_to_the_ab_flag_but_not_the_kill_switch(
     scoped_context: SkyvernContext,
 ) -> None:
@@ -866,6 +1260,37 @@ async def test_arm_offers_the_billing_tier_to_the_ab_flag_but_not_the_kill_switc
 
 
 @pytest.mark.asyncio
+async def test_a_run_that_never_reaches_the_ab_pays_for_no_tier_lookup(scoped_context: SkyvernContext) -> None:
+    # An ineligible run reads no flag, so a tier read would be pure cost on a path that cannot use
+    # it, and a logged tier would claim the run was bucketed on one. The same holds for a run the
+    # kill switch stops: a Redis or pooler incident is exactly when that switch gets flipped, and
+    # this resolver holds a lock while it runs.
+    provider = FakeExperimentationProvider({WORKFLOW_TASK_V3_AB_FLAG: True})
+    for reason, run_id in ((V3AbIneligibleReason.unsupported_block, "wr_inelig"), (None, "wr_killed")):
+        provider.flags[DISABLE_TASK_V3_FLAG] = reason is None
+        tier = AsyncMock(return_value=BillingTier.ENTERPRISE)
+        with (
+            patch(WORKFLOW_BLOCK_ENGINE_APP_TARGET) as mock_app,
+            patch("skyvern.forge.sdk.experimentation.workflow_block_engine.LOG") as mock_log,
+        ):
+            mock_app.EXPERIMENTATION_PROVIDER = provider
+            mock_app.AGENT_FUNCTION.resolve_billing_tier = tier
+            await resolve_workflow_block_engine_arm(
+                scoped_context,
+                workflow_run_id=run_id,
+                organization_id="org_1",
+                workflow_permanent_id="wpid_1",
+                workflow_status=WorkflowStatus.published,
+                trigger_type=WorkflowRunTriggerType.api,
+                ineligibility_reason=reason,
+                takes_default_engine=True,
+            )
+        tier.assert_not_awaited()
+        assert mock_log.info.call_args.kwargs["billing_tier"] is None
+        assert scoped_context.workflow_block_engine_override is None
+
+
+@pytest.mark.asyncio
 async def test_a_failing_billing_tier_lookup_cannot_decide_the_arm(scoped_context: SkyvernContext) -> None:
     # The resolver's catch-all turns any exception inside it into control, so a tier read that
     # escaped would let a billing-lookup outage move every run of the experiment onto v1 -- a
@@ -888,6 +1313,32 @@ async def test_a_failing_billing_tier_lookup_cannot_decide_the_arm(scoped_contex
     assert scoped_context.workflow_block_engine_override == RunEngine.skyvern_v3
     by_flag = {flag: properties or {} for flag, _distinct_id, properties in provider.calls}
     assert by_flag[WORKFLOW_TASK_V3_AB_FLAG][BILLING_TIER_PROPERTY] == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_new_self_serve_workflow_defaults_to_v3_without_consulting_the_ab_flag(
+    scoped_context: SkyvernContext,
+    v3_default_cutoff: datetime,
+) -> None:
+    # The whole point of the rule: the percentage knob is bypassed, so a flag sitting at 0% (or a
+    # bucket that landed on control) cannot take a new self-serve workflow back to v1.
+    provider = FakeExperimentationProvider({WORKFLOW_TASK_V3_AB_FLAG: False})
+    run_id = "wr_new_self_serve_enrolled"
+    resolution = await resolve_arm(
+        scoped_context,
+        provider,
+        workflow_run_id=run_id,
+        ineligibility_reason=None,
+        billing_tier=BillingTier.SELF_SERVE,
+        first_version_created_at=v3_default_cutoff.replace(tzinfo=None) + timedelta(seconds=1),
+    )
+
+    assert scoped_context.workflow_block_engine_override == RunEngine.skyvern_v3
+    assert _make_block(TaskBlock, label="new_wf").resolve_engine(run_id) == RunEngine.skyvern_v3
+    # Only the kill switch is read: no rollout flag and no percentage knob gate an eligible run.
+    assert consulted_flags(provider) == [DISABLE_TASK_V3_FLAG]
+    assert resolution.log["route_reason"] == WorkflowBlockEngineRouteReason.new_self_serve_workflow_default
+    assert resolution.log["billing_tier"] == BillingTier.SELF_SERVE.value
 
 
 @pytest.mark.asyncio
@@ -920,6 +1371,175 @@ async def test_a_new_version_of_an_older_workflow_is_not_a_new_workflow(
 
 
 @pytest.mark.asyncio
+async def test_a_per_call_auto_generated_workflow_is_never_a_new_workflow(
+    scoped_context: SkyvernContext, v3_default_cutoff: datetime
+) -> None:
+    # /v1/run/tasks/login, /v1/run/tasks/download_files, the two credential test-login endpoints and
+    # the SDK run endpoint each mint a fresh workflow_permanent_id per call and run it while it is
+    # still auto_generated, holding a v3-eligible block. Every one of those is born after any cutoff,
+    # so without this exclusion setting the cutoff moves all of that standing API traffic onto v3 at
+    # once instead of only the workflows customers keep.
+    provider = FakeExperimentationProvider({WORKFLOW_TASK_V3_AB_FLAG: False})
+    resolution = await resolve_arm(
+        scoped_context,
+        provider,
+        workflow_run_id="wr_auto_generated",
+        ineligibility_reason=None,
+        billing_tier=BillingTier.SELF_SERVE,
+        first_version_created_at=v3_default_cutoff.replace(tzinfo=None) + timedelta(days=1),
+        workflow_status=WorkflowStatus.auto_generated,
+    )
+
+    assert scoped_context.workflow_block_engine_override is None
+    assert WORKFLOW_TASK_V3_AB_FLAG in consulted_flags(provider)
+    assert resolution.log["route_reason"] == WorkflowBlockEngineRouteReason.flag_bucket_control
+    # A status the rule cannot use must not pay for the workflow read either.
+    resolution.birth_reads.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "trigger_type",
+    [WorkflowRunTriggerType.job_recipe_apply, WorkflowRunTriggerType.job_recipe_extract],
+)
+@pytest.mark.asyncio
+async def test_a_per_call_recipe_run_is_never_a_new_workflow(
+    scoped_context: SkyvernContext,
+    v3_default_cutoff: datetime,
+    trigger_type: WorkflowRunTriggerType,
+) -> None:
+    # The job-recipe endpoints also mint a fresh workflow_permanent_id per request and run it in that
+    # same request, but the definition they build carries no status and so is born published: the
+    # auto_generated exclusion cannot see it, and every one of those ids is born after any cutoff.
+    # One run per permanent id also means an enrolled recipe call has no control run of the same
+    # workflow to be matched against, so the trigger kind is what keeps this standing API traffic
+    # randomized by the A/B instead of force-routed.
+    provider = FakeExperimentationProvider({WORKFLOW_TASK_V3_AB_FLAG: False})
+    resolution = await resolve_arm(
+        scoped_context,
+        provider,
+        workflow_run_id=f"wr_{trigger_type.value}",
+        ineligibility_reason=None,
+        billing_tier=BillingTier.SELF_SERVE,
+        first_version_created_at=v3_default_cutoff.replace(tzinfo=None) + timedelta(days=1),
+        workflow_status=WorkflowStatus.published,
+        trigger_type=trigger_type,
+    )
+
+    assert scoped_context.workflow_block_engine_override is None
+    assert WORKFLOW_TASK_V3_AB_FLAG in consulted_flags(provider)
+    assert resolution.log["route_reason"] == WorkflowBlockEngineRouteReason.flag_bucket_control
+    # A trigger the rule cannot use must not pay for the workflow read either.
+    resolution.birth_reads.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_workflow_born_auto_generated_and_kept_by_the_customer_is_a_new_workflow(
+    scoped_context: SkyvernContext, v3_default_cutoff: datetime
+) -> None:
+    # POST /workflows/create-from-prompt -- the prompt box, the product's main new-workflow path --
+    # writes version 1 as auto_generated whenever publish_workflow is false, which is its default, and
+    # then drops the customer into the editor on that same workflow_permanent_id; an editor save
+    # writes the next version as published. Excluding on the BIRTH version's status would therefore
+    # exclude every prompt-created workflow forever, including the ones a customer edits and re-runs
+    # for months, and the rule's whole stated purpose would be defeated for the path that creates most
+    # of its population. The exclusion is about the version this run executes, not about how the id
+    # was born.
+    provider = FakeExperimentationProvider({WORKFLOW_TASK_V3_AB_FLAG: False})
+    resolution = await resolve_arm(
+        scoped_context,
+        provider,
+        workflow_run_id="wr_prompt_created_kept",
+        ineligibility_reason=None,
+        billing_tier=BillingTier.SELF_SERVE,
+        first_version_created_at=v3_default_cutoff.replace(tzinfo=None) + timedelta(days=1),
+        first_version_status=WorkflowStatus.auto_generated,
+        workflow_status=WorkflowStatus.published,
+    )
+
+    assert scoped_context.workflow_block_engine_override == RunEngine.skyvern_v3
+    assert resolution.log["route_reason"] == WorkflowBlockEngineRouteReason.new_self_serve_workflow_default
+    assert WORKFLOW_TASK_V3_AB_FLAG not in consulted_flags(provider)
+
+
+@pytest.mark.parametrize(
+    ("first_version_created_at", "expect_v3_default"),
+    [
+        (datetime(2026, 9, 14, 23, 59, 59), False),
+        # Naive rows come from datetime.utcnow(): the cutoff is aware, so a resolver that compared
+        # them directly would raise and lose every enrolment. At-or-after includes the instant itself.
+        (datetime(2026, 9, 15, 0, 0, 0), True),
+        (datetime(2026, 9, 15, 0, 0, 1), True),
+        (datetime(2026, 9, 15, 0, 0, 1, tzinfo=UTC), True),
+        # 2026-09-14 21:00 at UTC-4 is 2026-09-15 01:00 UTC, i.e. after the cutoff despite the date.
+        (datetime(2026, 9, 14, 21, 0, 0, tzinfo=timezone(timedelta(hours=-4))), True),
+    ],
+)
+@pytest.mark.asyncio
+async def test_cutoff_compares_aware_and_naive_first_version_timestamps_in_utc(
+    scoped_context: SkyvernContext,
+    v3_default_cutoff: datetime,
+    first_version_created_at: datetime,
+    expect_v3_default: bool,
+) -> None:
+    provider = FakeExperimentationProvider({WORKFLOW_TASK_V3_AB_FLAG: False})
+    resolution = await resolve_arm(
+        scoped_context,
+        provider,
+        workflow_run_id=f"wr_cutoff_{first_version_created_at.isoformat()}",
+        ineligibility_reason=None,
+        billing_tier=BillingTier.SELF_SERVE,
+        first_version_created_at=first_version_created_at,
+    )
+
+    expected_override = RunEngine.skyvern_v3 if expect_v3_default else None
+    assert scoped_context.workflow_block_engine_override == expected_override
+    expected_reason = (
+        WorkflowBlockEngineRouteReason.new_self_serve_workflow_default
+        if expect_v3_default
+        else WorkflowBlockEngineRouteReason.flag_bucket_control
+    )
+    assert resolution.log["route_reason"] == expected_reason
+
+
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="TZ cannot be changed in-process on this platform")
+def test_a_naive_created_at_is_read_as_utc_not_as_local_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    # "Naive means UTC" and the classic astimezone() spelling that means "naive means local" are the
+    # same function on a UTC machine, which CI and every container is -- so neither the cases above
+    # nor any assertion made under the ambient zone can tell them apart. workflows.created_at is
+    # datetime.utcnow(), so reading it as local time misclassifies every workflow born within the
+    # process's TZ offset of the cutoff, silently enrolling or excluding runs that have no control arm.
+    monkeypatch.setenv("TZ", "America/New_York")
+    time.tzset()
+    try:
+        assert _as_utc(datetime(2026, 9, 15, 12)) == datetime(2026, 9, 15, 12, tzinfo=UTC)
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+
+
+@pytest.mark.parametrize("billing_tier", [BillingTier.ENTERPRISE, BillingTier.UNKNOWN])
+@pytest.mark.asyncio
+async def test_only_the_self_serve_tier_gets_the_new_workflow_default(
+    scoped_context: SkyvernContext, v3_default_cutoff: datetime, billing_tier: BillingTier
+) -> None:
+    # UNKNOWN is a failed lookup, so it must fall through with enterprise rather than be force-routed.
+    provider = FakeExperimentationProvider({WORKFLOW_TASK_V3_AB_FLAG: True})
+    resolution = await resolve_arm(
+        scoped_context,
+        provider,
+        workflow_run_id=f"wr_tier_{billing_tier.value}",
+        ineligibility_reason=None,
+        billing_tier=billing_tier,
+        first_version_created_at=v3_default_cutoff.replace(tzinfo=None) + timedelta(days=1),
+    )
+
+    assert WORKFLOW_TASK_V3_AB_FLAG in [flag for flag, _distinct_id, _properties in provider.calls]
+    assert resolution.log["route_reason"] == WorkflowBlockEngineRouteReason.flag_bucket_treatment
+    # A tier the rule cannot use must not pay for the workflow read either.
+    resolution.birth_reads.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_kill_switch_wins_over_the_new_workflow_default(
     scoped_context: SkyvernContext, v3_default_cutoff: datetime
 ) -> None:
@@ -935,6 +1555,46 @@ async def test_kill_switch_wins_over_the_new_workflow_default(
 
     assert scoped_context.workflow_block_engine_override is None
     assert resolution.log["route_reason"] == WorkflowBlockEngineRouteReason.disabled
+    resolution.birth_reads.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_no_cutoff_leaves_every_workflow_on_the_flag_path(scoped_context: SkyvernContext) -> None:
+    # Deliberately does not request v3_default_cutoff: the autouse pin holds the setting at None.
+    provider = FakeExperimentationProvider({WORKFLOW_TASK_V3_AB_FLAG: False})
+    resolution = await resolve_arm(
+        scoped_context,
+        provider,
+        workflow_run_id="wr_no_cutoff",
+        ineligibility_reason=None,
+        billing_tier=BillingTier.SELF_SERVE,
+        first_version_created_at=datetime(2030, 1, 1),
+    )
+
+    assert scoped_context.workflow_block_engine_override is None
+    assert resolution.log["route_reason"] == WorkflowBlockEngineRouteReason.flag_bucket_control
+    resolution.birth_reads.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_ineligible_run_is_never_defaulted_to_v3(
+    scoped_context: SkyvernContext, v3_default_cutoff: datetime
+) -> None:
+    # Run-level eligibility is about whether the run can be rerouted at all, so the rule changes the
+    # arm decision only: an unsupported or pinned block still executes as authored.
+    provider = FakeExperimentationProvider({WORKFLOW_TASK_V3_AB_FLAG: True})
+    resolution = await resolve_arm(
+        scoped_context,
+        provider,
+        workflow_run_id="wr_new_but_ineligible",
+        ineligibility_reason=V3AbIneligibleReason.unsupported_block,
+        billing_tier=BillingTier.SELF_SERVE,
+        first_version_created_at=v3_default_cutoff.replace(tzinfo=None) + timedelta(days=1),
+    )
+
+    assert scoped_context.workflow_block_engine_override is None
+    assert provider.calls == []
+    assert resolution.log["route_reason"] == WorkflowBlockEngineRouteReason.ineligible
     resolution.birth_reads.assert_not_awaited()
 
 
@@ -1349,6 +2009,26 @@ def test_an_unset_engine_is_left_out_of_the_stored_definition_so_an_older_image_
         OlderImageTaskBlock.model_validate({"engine": None})
 
 
+@pytest.mark.asyncio
+async def test_both_cutoff_rules_share_one_birth_read(
+    scoped_context: SkyvernContext, monkeypatch: pytest.MonkeyPatch, v3_default_cutoff: datetime
+) -> None:
+    # Born between the two cutoffs: the chosen-engine rule reads the birth and declines, then the
+    # self-serve rule needs the same timestamp.
+    monkeypatch.setattr(settings, "TASK_V3_CHOSEN_ENGINE_CUTOFF", CHOSEN_ENGINE_CUTOFF)
+    resolution = await resolve_arm(
+        scoped_context,
+        FakeExperimentationProvider(),
+        workflow_run_id="wr_between",
+        ineligibility_reason=None,
+        billing_tier=BillingTier.SELF_SERVE,
+        first_version_created_at=CHOSEN_ENGINE_CUTOFF - timedelta(days=1),
+    )
+
+    assert resolution.log["route_reason"] == _R.new_self_serve_workflow_default
+    assert resolution.birth_reads.await_count == 1
+
+
 @pytest.mark.parametrize(
     ("cutoff", "born_at", "expected"),
     [
@@ -1454,6 +2134,7 @@ def test_a_pinned_skyvern_v1_survives_the_stored_definition_and_counts_as_a_chan
 
 
 _PIN_ADDED_EVENT = "Workflow version adds a skyvern-1.0 engine pin"
+_WAREHOUSE_PIN_PATTERN = '"engine":"skyvern-1.0","engine_pinned":true'
 
 
 def _nav(label: str, engine: str | None = None, pinned: bool = False) -> dict[str, Any]:
@@ -1672,6 +2353,26 @@ async def test_a_failing_pin_read_never_runs_on_the_save_task_or_fails_the_save(
     assert len(read_tasks) == 2 and save_task not in read_tasks
     assert _pin_added_logs(mock_log) == []
     assert any(call.kwargs.get("workflow_permanent_id") == "wpid_test" for call in mock_log.warning.call_args_list)
+
+
+@pytest.mark.parametrize(
+    ("blocks", "expected_pins"),
+    [
+        pytest.param([_v1_pin("a")], 1, id="pinned_v1"),
+        pytest.param([_nav("a", "skyvern-1.0")], 0, id="unpinned_v1"),
+        pytest.param([_nav("a", "skyvern-3.0", pinned=True)], 0, id="pinned_v3"),
+        pytest.param([_for_loop(_v1_pin("inner"))], 1, id="pinned_v1_in_for_loop"),
+        pytest.param([_v1_pin("a"), _nav("b"), _v1_pin("c")], 2, id="two_pins"),
+    ],
+)
+def test_the_warehouse_pin_regex_counts_what_the_service_counts(
+    blocks: list[dict[str, Any]], expected_pins: int
+) -> None:
+    definition = _definition(blocks)
+    stored = json.dumps(definition.model_dump(mode="json"), separators=(",", ":"), sort_keys=True)
+
+    assert pinned_v1_block_count(get_all_blocks(definition.blocks)) == expected_pins
+    assert stored.count(_WAREHOUSE_PIN_PATTERN) == expected_pins
 
 
 @pytest.mark.parametrize(

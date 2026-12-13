@@ -199,6 +199,20 @@ async def test_declared_error_code_skips_self_heal(monkeypatch: pytest.MonkeyPat
 
 
 @pytest.mark.asyncio
+async def test_ordinary_exception_still_eligible_for_self_heal(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An ordinary exception (or an undeclared ErrorCode) still reaches self-heal resolution."""
+    heal_mock = AsyncMock(return_value=None)
+    block = CodeBlock(
+        label="ordinary_failure_block",
+        code="raise Exception('boom')",
+        output_parameter=_output_parameter("ordinary_output"),
+    )
+    await _run_code_block(monkeypatch, block, self_heal_mock=heal_mock)
+
+    heal_mock.assert_called_once()
+
+
+@pytest.mark.asyncio
 async def test_ordinary_exception_failure_reason_names_the_cause(monkeypatch: pytest.MonkeyPatch) -> None:
     """SKY-14294: an undeclared raise is the one signal the run has about why it failed."""
     block = CodeBlock(
@@ -210,3 +224,30 @@ async def test_ordinary_exception_failure_reason_names_the_cause(monkeypatch: py
 
     assert result.success is False
     assert result.failure_reason == "Failed to execute code block. Reason: Exception: no submit button on the page"
+
+
+@pytest.mark.asyncio
+async def test_multiple_manifest_entries_resolve_independently(monkeypatch: pytest.MonkeyPatch) -> None:
+    """AC3: a manifest with multiple entries lets different branches raise different declared codes."""
+    manifest = {
+        "LOGIN_FAILED": "the login form could not be located",
+        "CAPTCHA_BLOCKED": "a captcha challenge blocked progress",
+    }
+    login_block = CodeBlock(
+        label="branch_a",
+        code="raise ErrorCode('LOGIN_FAILED', 'no login form')",
+        output_parameter=_output_parameter("branch_a_output"),
+        error_code_mapping=manifest,
+    )
+    captcha_block = CodeBlock(
+        label="branch_b",
+        code="raise ErrorCode('CAPTCHA_BLOCKED', 'captcha shown')",
+        output_parameter=_output_parameter("branch_b_output"),
+        error_code_mapping=manifest,
+    )
+
+    login_result = await _run_code_block(monkeypatch, login_block)
+    captcha_result = await _run_code_block(monkeypatch, captcha_block)
+
+    assert login_result.error_codes == ["LOGIN_FAILED"]
+    assert captcha_result.error_codes == ["CAPTCHA_BLOCKED"]

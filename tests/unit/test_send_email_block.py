@@ -464,6 +464,23 @@ def test_send_custom_smtp_falls_back_when_starttls_fails_on_first_address() -> N
     healthy.send_message.assert_called_once()
 
 
+def test_send_custom_smtp_surfaces_last_error_when_all_addresses_fail() -> None:
+    with patch(
+        "smtplib.SMTP",
+        side_effect=[OSError("[Errno 51] Network is unreachable"), OSError("[Errno 61] Connection refused")],
+    ):
+        with pytest.raises(CustomSMTPConnectionFailed) as exc_info:
+            _send_via_custom_smtp(
+                host="smtp.example.com",
+                port=587,
+                connect_hosts=("2001:db8::25", "203.0.113.7"),
+                username=None,
+                password=None,
+                message=_message(),
+            )
+    assert "Connection refused" in str(exc_info.value)
+
+
 def test_send_custom_smtp_starttls_path_verifies_tls_logs_in_and_sends() -> None:
     client = MagicMock()
     with (
@@ -519,6 +536,14 @@ def test_send_custom_smtp_port_465_pins_ip_and_verifies_hostname_tls() -> None:
         _send_custom("smtp.example.com", 465, None, None, connect_host="203.0.113.7")
     assert smtp_ssl_cls.call_args.args == ("203.0.113.7", 465)
     assert smtp_ssl_cls.call_args.kwargs["server_hostname"] == "smtp.example.com"
+
+
+def test_send_custom_smtp_without_credentials_skips_login() -> None:
+    client = MagicMock()
+    with patch("smtplib.SMTP", return_value=client):
+        _send_custom("smtp.example.com", 587, None, None)
+    client.login.assert_not_called()
+    client.send_message.assert_called_once()
 
 
 def test_send_custom_smtp_connection_error_is_user_actionable_with_detail() -> None:
@@ -624,6 +649,24 @@ def test_generated_script_emits_custom_smtp_fields() -> None:
     assert "custom_smtp_port=465" in compact
     assert "custom_smtp_username='user@example.com'" in compact
     assert "custom_smtp_password='skyvern_enc:aesgcm-v1:abc'" in compact
+
+
+def test_generated_script_omits_absent_custom_smtp_fields() -> None:
+    block = {
+        "label": "notify",
+        "sender": "me@example.com",
+        "recipients": ["ops@example.com"],
+        "subject": "s",
+        "body": "b",
+        "file_attachments": [],
+        "custom_smtp_host": None,
+        "custom_smtp_port": None,
+        "custom_smtp_username": "",
+        "custom_smtp_password": None,
+    }
+    compact = cst.Module(body=[_build_send_email_statement(block)]).code.replace(" ", "").replace("\n", "")
+    assert "custom_smtp_" not in compact
+    assert "label='notify'" in compact
 
 
 def test_api_shaped_yaml_without_smtp_fields_converts_and_provisions() -> None:
@@ -745,12 +788,22 @@ def test_human_interaction_yaml_needs_only_a_label_and_recipients() -> None:
     assert yaml.body == "Your interaction is required for a workflow run!"
 
 
+def test_human_interaction_yaml_still_requires_recipients() -> None:
+    with pytest.raises(ValueError):
+        HumanInteractionBlockYAML(label="human_decision")
+
+
 @pytest.mark.asyncio
 async def test_send_with_no_recipients_raises_before_transport() -> None:
     with patch("skyvern.forge.sdk.api.email._send") as transport:
         with pytest.raises(ValueError, match="empty"):
             await send(sender="sender@example.com", subject="subject", recipients=[], body="body")
     transport.assert_not_called()
+
+
+def test_validate_recipients_rejects_an_empty_list() -> None:
+    with pytest.raises(ValueError, match="empty"):
+        validate_recipients([])
 
 
 @pytest.mark.parametrize("recipients", [[], ["", " , ; "]])
@@ -1404,6 +1457,16 @@ def test_generated_script_emits_body_format_only_when_html() -> None:
 
 
 @pytest.mark.asyncio
+async def test_subject_carries_only_what_the_user_wrote(offline_address_validation: None) -> None:
+    context = _workflow_run_context({})
+
+    block = _send_email_block(subject="  Your order shipped  ")
+    block.format_potential_template_parameters(context)
+
+    assert (await block._build_email_message(context, "wr_1"))["Subject"] == "Your order shipped"
+
+
+@pytest.mark.asyncio
 async def test_subject_renders_the_run_id_where_the_user_placed_it(offline_address_validation: None) -> None:
     context = _workflow_run_context({})
 
@@ -1974,6 +2037,18 @@ async def test_a_connected_gmail_id_in_credential_id_names_the_field_that_can_se
 
     assert _outcome(result) == ("failed", "configuration", False)
     assert "credential_source to nango" in (result.failure_reason or "")
+    assert gmail_env.requests == []
+
+
+@pytest.mark.asyncio
+async def test_gmail_send_template_refusal_names_its_cause(gmail_env: GmailEnv) -> None:
+    result = await _run_gmail(_gmail_block(subject="Weekly report {{ missing_block.output.total }}"))
+
+    assert _outcome(result) == ("failed", "template_error", False)
+    assert result.failure_reason.startswith("A template in the email could not be rendered.")
+    assert "Missing reference in `missing_block.output.total` (field subject, line 1)" in result.failure_reason
+    assert "Weekly report" not in result.failure_reason
+    assert result.output_parameter_value["render_failure"]["kind"] == "Missing reference"
     assert gmail_env.requests == []
 
 

@@ -39,6 +39,8 @@ from skyvern.forge.sdk.prompting import PromptEngine
 GOLDEN_DIR = Path(__file__).parent / "golden_prompts"
 TEMPLATE_DIR = Path(__file__).parent.parent.parent / "skyvern" / "forge" / "prompts" / "skyvern"
 
+TERSE_MARKER = "Maximum 15 words"
+
 
 @pytest.fixture
 def prompt_engine() -> PromptEngine:
@@ -178,6 +180,30 @@ def test_control_render_is_byte_identical_to_golden(prompt_engine: PromptEngine,
     assert prompt_engine.load_prompt(template_name, slim_output=None, **kwargs) == golden
 
 
+@pytest.mark.parametrize("template_name", _TEMPLATE_CASES)
+@pytest.mark.parametrize("variant", ["safe", "terse"])
+def test_slim_render_drops_dead_fields_and_keeps_consumed_fields(
+    prompt_engine: PromptEngine, template_name: str, variant: str
+) -> None:
+    kwargs, drops, keeps, _ = _TEMPLATE_CASES[template_name]
+    control = prompt_engine.load_prompt(template_name, **kwargs)
+    slim = prompt_engine.load_prompt(template_name, slim_output=variant, **kwargs)
+    for field in drops:
+        assert field in control, f"{field} missing from {template_name} control render"
+        assert field not in slim, f"{field} should be dropped from {template_name} when slim_output={variant}"
+    for field in keeps:
+        assert field in slim, f"{field} must be kept in {template_name} when slim_output={variant}"
+    assert len(slim) < len(control)
+
+
+@pytest.mark.parametrize("template_name", _TEMPLATE_CASES)
+def test_terse_marker_only_in_terse_renders(prompt_engine: PromptEngine, template_name: str) -> None:
+    kwargs, _, _, has_terse = _TEMPLATE_CASES[template_name]
+    assert TERSE_MARKER not in prompt_engine.load_prompt(template_name, **kwargs)
+    assert TERSE_MARKER not in prompt_engine.load_prompt(template_name, slim_output="safe", **kwargs)
+    assert (TERSE_MARKER in prompt_engine.load_prompt(template_name, slim_output="terse", **kwargs)) == has_terse
+
+
 @pytest.mark.parametrize("variant", [None, "safe", "terse"])
 def test_extract_action_static_is_verbatim_prefix_in_every_variant(
     prompt_engine: PromptEngine, variant: str | None
@@ -256,6 +282,58 @@ def test_effective_prompt_schema_variant() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "flag_variant,expected_template_value",
+    [(SLIM_VARIANT_SAFE, "safe"), (SLIM_VARIANT_TERSE, "terse"), ("control", None), (None, None), ("garbage", None)],
+)
+async def test_resolver_maps_flag_variant_to_template_value(
+    monkeypatch: pytest.MonkeyPatch, run_context: SkyvernContext, flag_variant: Any, expected_template_value: Any
+) -> None:
+    provider = _mock_provider(monkeypatch, flag_variant)
+    assert await get_slim_output_template_value("extract-action") == expected_template_value
+    provider.get_value_cached.assert_awaited_once_with(
+        "SLIM_LLM_OUTPUT_PROMPTS",
+        "wr_123",
+        properties={"organization_id": "org_456", "workflow_permanent_id": None},
+    )
+
+
+@pytest.mark.asyncio
+async def test_resolver_resolves_once_per_run(monkeypatch: pytest.MonkeyPatch, run_context: SkyvernContext) -> None:
+    provider = _mock_provider(monkeypatch, SLIM_VARIANT_SAFE)
+    assert await get_slim_output_template_value("extract-action") == "safe"
+    assert await get_slim_output_template_value("extract-action-static") == "safe"
+    assert await get_slim_output_template_value("extract-action-dynamic") == "safe"
+    assert provider.get_value_cached.await_count == 1
+    assert run_context.slim_output_variant_assigned == SLIM_VARIANT_SAFE
+    assert run_context.slim_output_variant_resolved is True
+
+
+@pytest.mark.asyncio
+async def test_resolver_excludes_families_outside_allowlist(
+    monkeypatch: pytest.MonkeyPatch, run_context: SkyvernContext
+) -> None:
+    _mock_provider(monkeypatch, SLIM_VARIANT_SAFE)
+    assert await get_slim_output_template_value("auto-completion-choose-option") is None
+    assert await get_slim_output_template_value("parse-input-or-select-context") is None
+    # check-user-goal is intentionally excluded — its templates must render control
+    # even under a treatment run.
+    assert await get_slim_output_template_value("check-user-goal") is None
+    assert await get_slim_output_template_value("check-user-goal-with-termination") is None
+    # The assignment is still recorded for telemetry even though these render control.
+    assert run_context.slim_output_variant_assigned == SLIM_VARIANT_SAFE
+
+
+@pytest.mark.asyncio
+async def test_resolver_returns_none_for_unknown_template(
+    monkeypatch: pytest.MonkeyPatch, run_context: SkyvernContext
+) -> None:
+    _mock_provider(monkeypatch, SLIM_VARIANT_SAFE)
+    assert await get_slim_output_template_value("decisive-criterion-validate") is None
+    assert await get_slim_output_template_value("single-click-action") is None
+
+
+@pytest.mark.asyncio
 async def test_resolver_pins_run_to_control_on_flag_error(
     monkeypatch: pytest.MonkeyPatch, run_context: SkyvernContext
 ) -> None:
@@ -303,6 +381,33 @@ async def test_concurrent_first_use_resolves_exactly_once(
     assert results == ["safe", "safe", "safe"]
     assert provider.get_value_cached.await_count == 1
     assert run_context.slim_output_variant_assigned == SLIM_VARIANT_SAFE
+
+
+@pytest.mark.asyncio
+async def test_concurrent_first_use_with_flag_error_pins_all_callers_to_control(
+    monkeypatch: pytest.MonkeyPatch, run_context: SkyvernContext
+) -> None:
+    import asyncio
+
+    provider = MagicMock()
+
+    async def _slow_failure(*args: Any, **kwargs: Any) -> str:
+        await asyncio.sleep(0.02)
+        raise RuntimeError("posthog down")
+
+    provider.get_value_cached = AsyncMock(side_effect=_slow_failure)
+    mock_app = MagicMock()
+    mock_app.EXPERIMENTATION_PROVIDER = provider
+    monkeypatch.setattr(slim_llm_output, "app", mock_app)
+
+    results = await asyncio.gather(
+        get_slim_output_template_value("extract-action"),
+        get_slim_output_template_value("extract-action-static"),
+    )
+    assert results == [None, None]
+    assert provider.get_value_cached.await_count == 1
+    assert run_context.slim_output_variant_assigned is None
+    assert run_context.slim_output_variant_resolved is True
 
 
 @pytest.mark.asyncio

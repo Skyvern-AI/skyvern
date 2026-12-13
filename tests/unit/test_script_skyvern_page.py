@@ -9,6 +9,7 @@ and wait() (accepts both seconds= and timeout_ms= parameter styles).
 
 import asyncio
 import contextlib
+import inspect
 import os
 import time
 from contextvars import ContextVar
@@ -983,6 +984,37 @@ async def test_fill_value_none_no_prompt_still_skips(mock_scraped_page, mock_ai)
         script_page._input_text.assert_not_called()
 
 
+@pytest.mark.asyncio
+async def test_fill_value_none_proactive_unchanged(mock_scraped_page, mock_ai):
+    """
+    When fill() is called with value=None and ai='proactive', it should
+    proceed as before (not return early, delegate to _input_text).
+    """
+    mock_page = create_mock_page()
+
+    with patch(
+        "skyvern.core.script_generations.skyvern_page.Page.__init__",
+        return_value=None,
+    ):
+        script_page = ScriptSkyvernPage(
+            scraped_page=mock_scraped_page,
+            page=mock_page,
+            ai=mock_ai,
+        )
+
+        script_page._input_text = AsyncMock(return_value="ai_value")
+
+        result = await script_page.fill(
+            selector="#email",
+            value=None,
+            prompt="Fill the email",
+            ai="proactive",
+        )
+
+        assert result == "ai_value"
+        script_page._input_text.assert_called_once()
+
+
 class _FillablePageStub(_PageStub):
     """A page with one field that records what the script does to it, in order."""
 
@@ -1287,6 +1319,37 @@ async def test_fill_autocomplete_value_none_no_prompt_still_skips(mock_scraped_p
 
         assert result == ""
         script_page._ai.ai_input_text.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_fill_autocomplete_value_none_proactive_unchanged(mock_scraped_page, mock_ai):
+    """
+    When fill_autocomplete() is called with value=None and ai='proactive', it should
+    proceed as before (delegate to ai_input_text).
+    """
+    mock_page = create_mock_page()
+
+    with patch(
+        "skyvern.core.script_generations.skyvern_page.Page.__init__",
+        return_value=None,
+    ):
+        script_page = ScriptSkyvernPage(
+            scraped_page=mock_scraped_page,
+            page=mock_page,
+            ai=mock_ai,
+        )
+
+        script_page._ai.ai_input_text = AsyncMock(return_value="ai_value")
+
+        result = await script_page.fill_autocomplete(
+            selector="#city",
+            value=None,
+            prompt="Fill the city",
+            ai="proactive",
+        )
+
+        assert result == "ai_value"
+        script_page._ai.ai_input_text.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -1927,6 +1990,21 @@ class TestWaitMethod:
         elapsed = time.monotonic() - t0
         assert elapsed < 0.1, f"Expected immediate return, got {elapsed:.3f}s"
 
+    def test_wait_signature_allows_timeout_ms(self):
+        """The inner wait function must accept timeout_ms via **kwargs without TypeError.
+
+        This is the core regression test: the old signature was wait(self, seconds: float, **kwargs)
+        where seconds was required. Calling wait(timeout_ms=5000) raised TypeError because
+        seconds had no default. The fix makes seconds optional (default None).
+        """
+        fn = _get_wait_inner_fn()
+        sig = inspect.signature(fn)
+        seconds_param = sig.parameters.get("seconds")
+        assert seconds_param is not None, "wait() should have a 'seconds' parameter"
+        assert seconds_param.default is None, (
+            f"seconds should default to None so timeout_ms can be used instead, got default={seconds_param.default}"
+        )
+
 
 class TestActionSubclassPersistence:
     """Regression for SKY-9513: cached script execution must persist the correct
@@ -2451,6 +2529,35 @@ async def test_fill_multipage_form_raises_when_zero_fields_mapped_with_data(mock
 
             fill_mock.assert_not_called()
             click_mock.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_fill_multipage_form_does_not_raise_when_data_is_empty(mock_scraped_page, mock_ai):
+    """Empty data can legitimately produce an empty multi-page mapping."""
+    mock_page = create_mock_page()
+
+    with patch(
+        "skyvern.core.script_generations.skyvern_page.Page.__init__",
+        return_value=None,
+    ):
+        script_page = ScriptSkyvernPage(
+            scraped_page=mock_scraped_page,
+            page=mock_page,
+            ai=mock_ai,
+        )
+
+        form_fields = [{"label": "search", "type": "text", "tag": "input", "selector": "#q"}]
+
+        with (
+            patch.object(script_page, "extract_form_fields", new=AsyncMock(return_value=form_fields)),
+            patch.object(script_page, "dynamic_field_map", new=AsyncMock(return_value={})),
+            patch.object(script_page, "fill_from_mapping", new=AsyncMock()) as fill_mock,
+            patch.object(script_page, "click", new=AsyncMock(side_effect=Exception)),
+        ):
+            pages_filled = await script_page.fill_multipage_form({})
+
+            assert pages_filled == 1
+            fill_mock.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -3008,6 +3115,41 @@ async def test_selector_fallback_default_runs_element_prep(mock_scraped_page, mo
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["click", "fill", "type"])
+async def test_selector_fallback_prep_opt_out_uses_playwright_actionability(
+    mock_scraped_page,
+    mock_ai,
+    action: str,
+):
+    locator = _RecordingLocator()
+    skyvern_page = _skyvern_page_with_locator(mock_ai, locator)
+
+    if action == "click":
+        result = await skyvern_page.click("#target", _skip_element_prep=True)
+    elif action == "fill":
+        result = await skyvern_page.fill("#target", "Noor", _skip_element_prep=True)
+    else:
+        result = await skyvern_page.type("#target", "Noor", _skip_element_prep=True)
+
+    assert result in ("#target", "Noor")
+    assert not any(recorded[0] == "wait_for" for recorded in locator.calls)
+    assert ("scroll_into_view_if_needed", None) not in locator.calls
+
+
+@pytest.mark.asyncio
+async def test_selector_click_prep_opt_out_preserves_direct_timeout_failure(mock_ai):
+    locator = _RecordingLocator(click_error=PlaywrightTimeoutError("Timeout 5000ms exceeded."))
+    skyvern_page = _skyvern_page_with_locator(mock_ai, locator)
+
+    with patch("skyvern.core.script_generations.skyvern_page.asyncio.sleep", new_callable=AsyncMock):
+        with pytest.raises(PlaywrightTimeoutError):
+            await skyvern_page.click("#target", _skip_element_prep=True, timeout=5000)
+
+    # A single click means the escape-dismiss retry never ran.
+    assert [recorded for recorded in locator.calls if recorded[0] == "click"] == [("click", None)]
+
+
+@pytest.mark.asyncio
 async def test_selector_click_prep_opt_out_keeps_escape_retry_for_interception(mock_ai):
     locator = _RecordingLocator(
         click_error=PlaywrightTimeoutError("<div class='overlay'></div> intercepts pointer events")
@@ -3042,6 +3184,44 @@ async def test_create_threads_browser_state_engine_selection():
         script_page = await ScriptSkyvernPage.create()
 
     assert script_page.engine_selection is engine_selection
+
+
+def test_direct_constructor_defaults_engine_selection_to_none(mock_scraped_page, mock_ai):
+    with patch("skyvern.core.script_generations.skyvern_page.Page.__init__", return_value=None):
+        script_page = ScriptSkyvernPage(
+            scraped_page=mock_scraped_page,
+            page=create_mock_page(),
+            ai=mock_ai,
+        )
+
+    assert script_page.engine_selection is None
+
+
+@pytest.mark.asyncio
+async def test_selector_click_prep_opt_out_uses_selected_native_timeout_for_escape_gate(mock_ai):
+    locator = _RecordingLocator(click_error=_SelectedEngineTimeout("Timeout"))
+    skyvern_page = _skyvern_page_with_locator(mock_ai, locator, _selected_engine())
+
+    with patch("skyvern.core.script_generations.skyvern_page.asyncio.sleep", new_callable=AsyncMock):
+        with pytest.raises(_SelectedEngineTimeout):
+            await skyvern_page.click("#target", _skip_element_prep=True, timeout=5000)
+
+    assert [recorded for recorded in locator.calls if recorded[0] == "click"] == [("click", None)]
+
+
+@pytest.mark.asyncio
+async def test_selector_click_prep_opt_out_foreign_timeout_keeps_escape_retry(mock_ai):
+    locator = _RecordingLocator(click_error=PlaywrightTimeoutError("Timeout"))
+    skyvern_page = _skyvern_page_with_locator(mock_ai, locator, _selected_engine())
+
+    with patch("skyvern.core.script_generations.skyvern_page.asyncio.sleep", new_callable=AsyncMock):
+        with pytest.raises(PlaywrightTimeoutError):
+            await skyvern_page.click("#target", _skip_element_prep=True, timeout=5000)
+
+    assert [recorded for recorded in locator.calls if recorded[0] == "click"] == [
+        ("click", None),
+        ("click", None),
+    ]
 
 
 @pytest.mark.asyncio
@@ -3743,6 +3923,52 @@ class TestAiClickRunsRegisteredClickSetup:
         page_ai._record_element_fallback_episode.assert_awaited_once()
         assert page_ai._record_element_fallback_episode.await_args.kwargs["setup_performed"] is True
 
+    @pytest.mark.asyncio
+    async def test_ordinary_click_records_an_episode_without_setup_semantics(self):
+        page_ai, _locator = self._build_page_ai()
+        with self._patched(setup_result=[], handle_result=[ActionSuccess()]):
+            await page_ai.ai_click(selector="#btn", intention="submit")
+
+        page_ai._record_element_fallback_episode.assert_awaited_once()
+        assert page_ai._record_element_fallback_episode.await_args.kwargs["setup_performed"] is False
+
+    @pytest.mark.asyncio
+    async def test_noop_setup_discards_the_v3_parent_episode(self):
+        # Class-B parent-row hygiene: v3 created the episode row before falling through. A true
+        # desired-state no-op records nothing, so that row would linger with no agent data.
+        page_ai, _locator = self._build_page_ai()
+        page_ai._maybe_run_v3_midrun = AsyncMock(return_value=("ep_1", False))
+        delete_spy = AsyncMock()
+        with self._patched(setup_result=[ActionAbort()], handle_result=[ActionSuccess()]):
+            with patch(f"{self._MODULE}.app.DATABASE.scripts.delete_fallback_episode", new=delete_spy):
+                await page_ai.ai_click(selector="#btn", intention="toggle owner")
+
+        page_ai._record_element_fallback_episode.assert_not_awaited()
+        delete_spy.assert_awaited_once_with(episode_id="ep_1", organization_id="org_1")
+
+    @pytest.mark.asyncio
+    async def test_noop_setup_without_a_v3_parent_episode_deletes_nothing(self):
+        page_ai, _locator = self._build_page_ai()
+        delete_spy = AsyncMock()
+        with self._patched(setup_result=[ActionAbort()], handle_result=[ActionSuccess()]):
+            with patch(f"{self._MODULE}.app.DATABASE.scripts.delete_fallback_episode", new=delete_spy):
+                await page_ai.ai_click(selector="#btn", intention="toggle owner")
+
+        delete_spy.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_performed_setup_keeps_the_v3_parent_episode(self):
+        # The recorder updates the existing row instead; deleting it would drop the repair signal.
+        page_ai, _locator = self._build_page_ai()
+        page_ai._maybe_run_v3_midrun = AsyncMock(return_value=("ep_1", False))
+        delete_spy = AsyncMock()
+        with self._patched(setup_result=[ActionAbort(setup_performed=True)], handle_result=[ActionSuccess()]):
+            with patch(f"{self._MODULE}.app.DATABASE.scripts.delete_fallback_episode", new=delete_spy):
+                await page_ai.ai_click(selector="#btn", intention="check the agreement box")
+
+        delete_spy.assert_not_awaited()
+        assert page_ai._record_element_fallback_episode.await_args.kwargs["v3_parent_episode_id"] == "ep_1"
+
     @pytest.mark.parametrize("handle_result", [[ActionAbort()], [ActionAbort(desired_state_reached=True)]])
     @pytest.mark.asyncio
     async def test_handle_click_action_desired_state_noop_discards_the_v3_parent_episode(self, handle_result):
@@ -3946,6 +4172,19 @@ class TestCachedClickDesiredState:
 
         assert result == "#toggle"
         assert self._clicks(locator) == [("click", None)]
+
+    @pytest.mark.asyncio
+    async def test_legacy_call_without_desired_state_never_reads_state(self, mock_ai):
+        # Existing cached scripts carry no desired_state; they must keep their edge-triggered click
+        # without paying for a live read.
+        locator = _RecordingLocator(selected_states=[True])
+        skyvern_page = _skyvern_page_with_locator(mock_ai, locator)
+
+        result = await skyvern_page.click("#toggle", prompt="toggle it")
+
+        assert result == "#toggle"
+        assert self._clicks(locator) == [("click", None)]
+        assert ("evaluate", None) not in locator.calls
 
     @pytest.mark.asyncio
     async def test_desired_state_never_reaches_playwright(self, mock_ai):

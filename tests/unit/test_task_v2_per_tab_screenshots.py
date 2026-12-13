@@ -61,6 +61,17 @@ async def test_captures_one_artifact_per_open_tab(artifact_manager: AsyncMock) -
 
 
 @pytest.mark.asyncio
+async def test_enumerates_without_closing_tabs(artifact_manager: AsyncMock) -> None:
+    # The whole point of the feature is to prove tabs are still open, so enumeration must use
+    # max_pages=0 to avoid list_valid_pages' close-oldest behavior.
+    browser_state = _fake_browser_state(AsyncMock(return_value=[_fake_page()]))
+
+    await _persist_completion_tab_screenshots(browser_state, _fake_thought())
+
+    browser_state.list_valid_pages.assert_awaited_once_with(max_pages=0)
+
+
+@pytest.mark.asyncio
 async def test_respects_max_cap(artifact_manager: AsyncMock, monkeypatch: pytest.MonkeyPatch) -> None:
     # Patch the live SettingsManager instance the capture helper reads — not task_v2_service.settings,
     # which diverges once any test imports cloud (set_settings swaps in a separate cloud_settings).
@@ -85,6 +96,20 @@ async def test_enumeration_failure_returns_zero(artifact_manager: AsyncMock) -> 
 
 
 @pytest.mark.asyncio
+async def test_single_tab_failure_does_not_abort_others(
+    artifact_manager: AsyncMock, stub_screenshot: AsyncMock
+) -> None:
+    pages = [_fake_page() for _ in range(3)]
+    browser_state = _fake_browser_state(AsyncMock(return_value=pages))
+    stub_screenshot.side_effect = [[b"a"], RuntimeError("screenshot fail"), [b"c"]]
+
+    captured = await _persist_completion_tab_screenshots(browser_state, _fake_thought())
+
+    assert captured == 2
+    assert artifact_manager.await_count == 2
+
+
+@pytest.mark.asyncio
 async def test_bring_to_front_failure_still_captures(artifact_manager: AsyncMock) -> None:
     pages = [_fake_page(), _fake_page()]
     pages[0].bring_to_front = AsyncMock(side_effect=RuntimeError("no front"))
@@ -95,6 +120,17 @@ async def test_bring_to_front_failure_still_captures(artifact_manager: AsyncMock
     # A tab that cannot be fronted is still screenshottable in Chromium, so nothing is dropped.
     assert captured == 2
     assert artifact_manager.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_single_tab_is_skipped(artifact_manager: AsyncMock) -> None:
+    # The lone active tab is already persisted by the completion check; re-capturing it is waste.
+    browser_state = _fake_browser_state(AsyncMock(return_value=[_fake_page()]))
+
+    captured = await _persist_completion_tab_screenshots(browser_state, _fake_thought())
+
+    assert captured == 0
+    artifact_manager.assert_not_awaited()
 
 
 @pytest.mark.asyncio

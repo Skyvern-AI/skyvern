@@ -178,6 +178,26 @@ async def _submit(env: GroupEnv, request: WorkflowRunGroupCreateRequest | None =
     return response.workflow_run_group_id
 
 
+@pytest.mark.asyncio
+async def test_submit_preallocates_ids_without_child_rows_then_dispatches_one(env: GroupEnv) -> None:
+    items = [{"key": f"acct-{i}", "parameters": {"login": "cred_1"}} for i in range(25)]
+    response = await group_service.submit_workflow_run_group(env.organization, _request(items=items))
+
+    run_ids = [item.workflow_run_id for item in response.items]
+    assert len(set(run_ids)) == 25
+    assert response.workflow_id == "wf_1"
+    assert await count_rows(env, WorkflowRunModel) == 0
+
+    await group_service.advance_workflow_run_group(response.workflow_run_group_id)
+
+    assert env.executor.executed == [run_ids[0]]
+    child = await env.database.workflow_runs.get_workflow_run(run_ids[0])
+    assert child is not None and child.workflow_id == "wf_1" and child.start_fresh_browser is True
+    assert await count_rows(env, WorkflowRunModel) == 1
+    group = await group_service.get_workflow_run_group(response.workflow_run_group_id, ORG)
+    assert [item.workflow_run_id for item in group.items] == run_ids
+
+
 async def _run_ids(env: GroupEnv, group_id: str) -> list[str]:
     return [item.workflow_run_id for item in await env.database.workflow_run_groups.get_items(group_id)]
 
@@ -788,6 +808,15 @@ async def test_terminal_child_advances_the_group_through_the_run_terminal_hook(
         await env.spawned.pop()
 
     assert env.executor.executed == run_ids[:2]
+
+
+def test_browser_session_inputs_are_rejected() -> None:
+    base = {"workflow_id": WPID, "submission_key": "k", "items": [{"key": "a", "parameters": {}}]}
+    for field_name in ("browser_session_id", "browser_address", "browser_profile_id"):
+        with pytest.raises(ValidationError):
+            WorkflowRunGroupCreateRequest.model_validate({**base, field_name: "x"})
+        with pytest.raises(ValidationError):
+            WorkflowRunGroupCreateRequest.model_validate({**base, "items": [{"key": "a", field_name: "x"}]})
 
 
 @pytest.mark.asyncio
