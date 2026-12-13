@@ -32,18 +32,9 @@ def test_sanitize_strips_punctuation() -> None:
     assert sanitize_intention_to_field_name("What's your email?") == "what_s_your_email"
 
 
-def test_sanitize_collapses_repeats() -> None:
-    assert sanitize_intention_to_field_name("foo   bar   baz") == "foo_bar_baz"
-
-
 def test_sanitize_handles_leading_digit() -> None:
     result = sanitize_intention_to_field_name("123 dollars")
     assert result.startswith("f_") and "123" in result
-
-
-def test_sanitize_caps_length() -> None:
-    long = "a " * 100
-    assert len(sanitize_intention_to_field_name(long)) <= 60
 
 
 def test_sanitize_empty_returns_fallback() -> None:

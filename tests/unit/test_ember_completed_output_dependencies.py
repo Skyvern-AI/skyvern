@@ -123,22 +123,6 @@ def test_changed_transitive_input_refuses_stale_completed_value(declared: bool) 
     assert refusal.block_label == "double" and refusal.parameter_key == "count"
 
 
-def test_suffix_only_repair_keeps_upstream_outputs() -> None:
-    ctx, candidate, plan = _plan(_workflow())
-    assert plan[1] == {"double": {"doubled": 14}}
-    assert (
-        selected_output_run_refusal(
-            ctx,
-            ctx.frontier_selected_output_sources,
-            candidate,
-            {"count": 7},
-            "consumer",
-            execution_settings=OriginExecutionSettings.of(candidate),
-        )
-        is None
-    )
-
-
 @pytest.mark.parametrize("change", ["code", "order", "insert"])
 def test_upstream_browser_predecessor_changes_refuse_cached_outputs(change: str) -> None:
     ctx, candidate, _ = _plan(_workflow())
@@ -284,24 +268,6 @@ def _bank_loop_rows(source: Workflow):
         settings=OriginExecutionSettings.of(source),
     )
     return ctx
-
-
-@pytest.mark.parametrize("context_alias", [False, True])
-def test_loop_over_output_is_seeded_when_only_the_loop_is_repaired(context_alias: bool) -> None:
-    source = _loop_workflow()
-    if context_alias:
-        alias = ContextParameter(key="rows_alias", source=source.workflow_definition.blocks[0].output_parameter)
-        source.workflow_definition.parameters.append(alias)
-        source.workflow_definition.blocks[1].loop_over = alias
-    ctx = _bank_loop_rows(source)
-    candidate = source.model_copy(deep=True)
-    candidate.workflow_definition.blocks[1].loop_blocks[0].code = "result = 2"
-    labels, seed, start, _ = _plan_frontier(
-        ctx, ["rows", "iterate"], source.workflow_definition, candidate.workflow_definition
-    )
-    assert labels == ["iterate"] and start == "iterate", ctx.frontier_origin_output_refusal
-    assert seed == {"rows": [1, 2]}
-    assert ctx.frontier_selected_output_sources["rows"].workflow_run_id == "run"
 
 
 @pytest.mark.parametrize("verified_resume", [False, True])

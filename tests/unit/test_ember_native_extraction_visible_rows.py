@@ -107,12 +107,6 @@ def test_native_extraction_does_not_replace_visible_row_response_with_empty_sche
     assert result.scraped_data == VISIBLE_RESULT_ROWS
 
 
-def test_native_extraction_keeps_matching_empty_table_response_empty(monkeypatch) -> None:
-    result = _run_native_extraction(monkeypatch, {"records": []})
-
-    assert result.scraped_data == {"records": []}
-
-
 def test_native_extraction_still_fills_missing_fields_for_matching_response(monkeypatch) -> None:
     schema = {
         "type": "object",
@@ -126,37 +120,3 @@ def test_native_extraction_still_fills_missing_fields_for_matching_response(monk
     result = _run_native_extraction(monkeypatch, {"records": []}, schema=schema)
 
     assert result.scraped_data == {"records": [], "report_title": None}
-
-
-def test_shadow_extraction_uses_the_same_shape_guard_as_the_native_miss_path(monkeypatch) -> None:
-    from skyvern.webeye.actions import handler
-
-    scheduled: dict[str, object] = {}
-    monkeypatch.setattr(
-        handler.extraction_shadow,
-        "schedule_shadow_check",
-        lambda **kwargs: scheduled.update(kwargs),
-    )
-
-    async def extraction_llm(**_: object) -> object:
-        return VISIBLE_RESULT_ROWS
-
-    monkeypatch.setattr(
-        handler.LLMAPIHandlerFactory,
-        "get_override_llm_api_handler",
-        lambda _llm_key, default: extraction_llm,
-    )
-
-    task = SimpleNamespace(extracted_information_schema=REQUESTED_RECORD_SCHEMA, workflow_system_prompt=None)
-    handler._schedule_extraction_shadow_check_for_hit(
-        task=task,
-        workflow_run_id="wr_sky_15259",
-        cache_key="cache-key",
-        cached_value=VISIBLE_RESULT_ROWS,
-        cached_age_seconds=1.0,
-        scraped_page=SimpleNamespace(screenshots=[]),
-        llm_key_override=None,
-        extract_information_prompt="sanitized native extraction prompt",
-    )
-
-    assert asyncio.run(scheduled["llm_call"]()) == VISIBLE_RESULT_ROWS

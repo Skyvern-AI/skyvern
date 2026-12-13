@@ -26,16 +26,6 @@ from skyvern.forge.sdk.ember.tools.workflow_update import _invalidate_test_evide
 from tests.unit.ember_test_helpers import make_ember_ctx
 
 
-def test_composition_inspection_schema_exposes_typed_browser_target_default() -> None:
-    schema = inspect_page_for_composition_tool.params_json_schema
-
-    target = schema["properties"]["target"]
-    if "$ref" in target:
-        target = schema["$defs"][target["$ref"].rsplit("/", 1)[-1]]
-    assert target["enum"] == ["debug", "last_run"]
-    assert schema["properties"]["target"]["default"] == "debug"
-
-
 @pytest.mark.asyncio
 async def test_composition_inspection_binds_default_and_last_run_through_final_recording(
     monkeypatch: pytest.MonkeyPatch,

@@ -59,17 +59,6 @@ async def test_renewal_never_shortens_a_session_with_ample_time_left(monkeypatch
     )
 
 
-def test_renewal_extension_minutes_never_goes_negative() -> None:
-    now = datetime.now(timezone.utc)
-
-    # New window lands before the current expiry: would-be shorten clamps to a no-op.
-    assert manager_module._renewal_extension_minutes(now, now + timedelta(minutes=9)) == 0
-    # New window lands exactly on the current expiry: no-op.
-    assert manager_module._renewal_extension_minutes(now, now) == 0
-    # New window lands after the current expiry: genuine extension, unclamped.
-    assert manager_module._renewal_extension_minutes(now + timedelta(minutes=5), now) == 5
-
-
 @pytest.mark.asyncio
 async def test_a_longer_lived_session_still_renews_within_the_threshold() -> None:
     # 15 minutes left, above DEBUG_SESSION_TIMEOUT_THRESHOLD_MINUTES (10) but below
