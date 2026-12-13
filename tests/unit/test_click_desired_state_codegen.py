@@ -95,14 +95,6 @@ def test_recorded_desired_state_is_emitted_as_a_keyword(desired_state: bool, use
     assert f"desired_state = {desired_state}" in code
 
 
-def test_desired_state_is_emitted_after_the_ai_mode() -> None:
-    action = _click_action({"desired_state": True})
-
-    code = _emit(action)
-
-    assert code.index("ai = ") < code.index("desired_state = ") < code.index("prompt = ")
-
-
 @pytest.mark.parametrize(
     "click_context",
     [

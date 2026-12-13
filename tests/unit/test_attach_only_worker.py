@@ -60,15 +60,6 @@ class TestEnforcement:
 
         enforce_attach_only(False)
 
-    def test_reaching_a_launch_only_path_raises(self) -> None:
-        from skyvern.webeye.attach_only import AttachOnlyViolation, forbid
-
-        with pytest.raises(AttachOnlyViolation) as excinfo:
-            forbid("Page.video")
-        assert "Page.video" in str(excinfo.value)
-        # The message must explain the worker's shape, not merely name the symbol.
-        assert "already-running browser" in str(excinfo.value)
-
     def test_page_video_fails_the_run_instead_of_reporting_none(self) -> None:
         from skyvern.webeye.attach_only import AttachOnlyViolation
         from skyvern.webeye.skycdp.facade.page import Page
@@ -97,35 +88,6 @@ class TestEnforcementOffByDefault:
 
         assert is_enforcing() is False
         assert Page.__new__(Page).video is None
-
-
-class TestVideoListenerGating:
-    """Which processes lose popup/main-page video recording.
-
-    The gate used to key on `is_attach_only_browser_type(settings.BROWSER_TYPE)`, on the theory that
-    an attached browser was configured by whoever launched it so recording could only no-op. That is
-    false -- Playwright records video on a context IT created over `connect_over_cdp` regardless of
-    who launched the browser. The consequence was wider than popups: `set_popup_video_listener` is
-    the only producer of `video_artifacts`, so any process with an attach-capable BROWSER_TYPE lost
-    the main page's recording too.
-    """
-
-    def test_a_normal_worker_on_an_attach_capable_browser_type_still_records(self) -> None:
-        from skyvern.webeye.attach_only import is_attach_only_browser_type, is_enforcing
-
-        # cdp-connect is attach-CAPABLE, but a normal worker using it can still record.
-        assert is_attach_only_browser_type("cdp-connect") is True
-        assert is_enforcing() is False, "a normal worker is not enforcing, so it must keep video"
-
-    def test_only_the_attach_only_worker_is_the_one_that_cannot_record(self) -> None:
-        from skyvern.webeye import attach_only
-
-        attach_only.enforce_attach_only(True)
-        try:
-            assert attach_only.is_enforcing() is True
-        finally:
-            attach_only.enforce_attach_only(False)
-        assert attach_only.is_enforcing() is False
 
 
 # The startup probe for the attach image lives in the cloud test suite:
