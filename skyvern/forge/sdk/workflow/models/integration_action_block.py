@@ -182,17 +182,22 @@ class IntegrationActionBlock(Block):
         inputs = dict(self.inputs)
         # Values an agent wrote are text, never templates.
         if "inputs" not in self._prerendered_fields:
+
+            def render(value: Any) -> Any:
+                if _templated(value):
+                    return self.format_block_parameter_template_from_workflow_run_context(value, workflow_run_context)
+                return value
+
             try:
                 inputs = {
-                    name: self.format_block_parameter_template_from_workflow_run_context(value, workflow_run_context)
+                    name: render(value)
                     if _templated(value)
-                    else [
-                        self.format_block_parameter_template_from_workflow_run_context(item, workflow_run_context)
-                        if _templated(item)
-                        else item
-                        for item in value
-                    ]
+                    else [render(item) for item in value]
                     if action.runs_via == "runner:google_drive_download" and name == "items" and isinstance(value, list)
+                    # An object input such as {"Vendor": "{{ invoice.vendor }}"} renders its top-level values;
+                    # nested ones go as written.
+                    else {key: render(item) for key, item in value.items()}
+                    if isinstance(value, dict)
                     else value
                     for name, value in inputs.items()
                 }
