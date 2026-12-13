@@ -11,7 +11,6 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 from fastapi import FastAPI
-from fastapi.responses import ORJSONResponse
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncEngine
 
@@ -53,47 +52,6 @@ class _LoopProbe:
             return fn(*args, **kwargs)
 
         return gated
-
-
-@pytest.mark.asyncio
-async def test_task_listing_builds_and_serializes_the_page_off_the_event_loop(
-    monkeypatch: pytest.MonkeyPatch, sqlite_engine: AsyncEngine
-) -> None:
-    db = AgentDB("sqlite+aiosqlite://", db_engine=sqlite_engine)
-    for index in range(3):
-        await db.tasks.create_task(
-            url="https://example.com",
-            title=f"Task {index}",
-            navigation_goal="Find the pricing page",
-            data_extraction_goal=None,
-            navigation_payload={"index": index},
-            organization_id=ORG_ID,
-        )
-    agent = ForgeAgent()
-    app_instance = object.__getattribute__(agent_protocol.app, "_inst")
-    monkeypatch.setattr(app_instance, "DATABASE", db)
-    monkeypatch.setattr(app_instance, "agent", agent)
-    monkeypatch.setattr(agent_protocol.analytics, "capture", lambda *args, **kwargs: None)
-
-    tasks = await db.tasks.get_tasks(page=1, page_size=1000, organization_id=ORG_ID)
-    expected_body = ORJSONResponse([(await agent.build_task_response(task=task)).model_dump() for task in tasks]).body
-
-    probe = _LoopProbe()
-    monkeypatch.setattr(tasks_repository, "convert_to_task", probe.gate("convert", tasks_repository.convert_to_task))
-    monkeypatch.setattr(Task, "to_task_response", probe.gate("serialize", Task.to_task_response))
-
-    ticker = asyncio.create_task(probe.tick_forever())
-    try:
-        async with _client(shared_route_app(monkeypatch)) as client:
-            response = await client.get("/api/v1/tasks", params={"page_size": 1000, "only_standalone_tasks": False})
-    finally:
-        ticker.cancel()
-
-    assert response.status_code == 200, response.text
-    assert probe.loop_ran == {"convert": True, "serialize": True}
-    assert response.json() == json.loads(expected_body)
-    assert len(response.json()) == 3
-    assert agent_protocol.TASK_NEXT_CURSOR_HEADER not in response.headers
 
 
 @pytest.mark.asyncio

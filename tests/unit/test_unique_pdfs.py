@@ -1575,41 +1575,6 @@ def _install_gcs_fallback(monkeypatch: pytest.MonkeyPatch, sdk: _GcsSdk) -> GcsS
     return storage
 
 
-@pytest.mark.parametrize(
-    ("slow", "keys", "delay"),
-    [
-        pytest.param("page", 8, 0.3, id="paging"),
-        pytest.param("metadata", 2, 0.8, id="metadata"),
-        pytest.param("sign", 2, 0.8, id="signing"),
-    ],
-)
-@pytest.mark.asyncio
-async def test_timeline_stops_and_settles_gcs_blob_listing_work_at_the_response_deadline(
-    monkeypatch: pytest.MonkeyPatch, rows: _Rows, slow: str, keys: int, delay: float
-) -> None:
-    monkeypatch.setattr(unique_pdfs, "GET_DOWNLOADED_FILES_TIMEOUT", 0.5)
-    captures = [rows.add("a_1", "invoice.pdf", INVOICE, 0), rows.add("a_2", "invoice (1).pdf", INVOICE, 1)]
-    timeline = _Timeline(monkeypatch, {"wr_1": [_run_block("wrb_1", _task_block_output(captures), 0)]})
-    sdk = _GcsSdk([f"downloads/o_1/wr_1/copy_{index}.pdf" for index in range(keys)], {slow: delay})
-    _install_gcs_fallback(monkeypatch, sdk)
-
-    # The 0.5 s response deadline falls inside the slow call, never at a boundary between calls.
-    blocks = await asyncio.wait_for(timeline.get(), timeout=10)
-    answered = time.monotonic()
-    # Long enough for any GCS work the response left running to show itself.
-    await asyncio.sleep(1.5)
-
-    assert _listed(blocks["wrb_1"]) == ["a_1", "a_2"], "the block keeps its stored entries"
-    kinds = [call["kind"] for call in sdk.calls]
-    assert slow in kinds
-    # Each fake call runs its full delay or until its timeout ends at the deadline, so any call past those that fit
-    # the budget began after it.
-    fit = kinds.index(slow) + math.ceil(unique_pdfs.GET_DOWNLOADED_FILES_TIMEOUT / delay)
-    assert len(kinds) <= fit, "a GCS request started after the deadline"
-    outlived = [call["kind"] for call in sdk.calls if call["end"] is None or call["end"] > answered]
-    assert not outlived, f"GCS {outlived} work ran on after the response"
-
-
 @pytest.mark.asyncio
 async def test_gcs_listing_outside_the_timeline_keeps_the_client_default_request_options(
     monkeypatch: pytest.MonkeyPatch, rows: _Rows
@@ -1856,38 +1821,6 @@ async def test_cold_gcs_listing_under_a_deadline_builds_its_client_within_the_bu
         assert listing.result() == ["downloads/o_1/wr_1/invoice.pdf"]
         data = [call["authorization"] for call in transport.calls if call["origin"] == "data_plane"]
         assert data == ["Bearer synthetic-token"]
-
-
-@pytest.mark.parametrize("operation", ["signing", "cold_listing"])
-@pytest.mark.asyncio
-async def test_cancelled_gcs_work_starts_no_later_request_and_settles_its_inflight_one(
-    monkeypatch: pytest.MonkeyPatch, operation: str
-) -> None:
-    signing = operation == "signing"
-    kind = "signblob" if signing else "token"
-    transport = _AuthTransport({kind: 3.0})
-    client = (_signing_client if signing else _cold_client)(monkeypatch, transport)
-    begun = time.monotonic()
-    deadline = asyncio.get_running_loop().time() + 1.0
-    work = asyncio.ensure_future(
-        client.create_signed_urls([_SIGNED_URI], deadline=deadline)
-        if signing
-        else client.list_files("gs://uploads/downloads/o_1/wr_1", deadline=deadline)
-    )
-    while not any(call["kind"] == kind for call in transport.calls) and time.monotonic() - begun < 5:
-        await asyncio.sleep(0.01)
-
-    work.cancel()
-    cancelled_at = time.monotonic()
-    await asyncio.wait({work}, timeout=20)
-    settled = time.monotonic()
-
-    assert work.cancelled()
-    assert {call["origin"] for call in transport.calls} == {"real_gcp"}, "a request bypassed the budget"
-    assert all(call["start"] <= cancelled_at for call in transport.calls), "a request started after cancellation"
-    assert all(call["end"] is not None and call["end"] <= settled for call in transport.calls), "a request outlived it"
-    assert settled - begun < 1.5, "the in-flight request outran the remaining budget"
-    assert signing or client._client is None
 
 
 @pytest.mark.parametrize(

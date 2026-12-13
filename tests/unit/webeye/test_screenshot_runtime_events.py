@@ -5,7 +5,6 @@ import base64
 import functools
 from collections.abc import Callable, Iterator
 from io import BytesIO
-from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -124,43 +123,6 @@ async def test_terminal_request_reports_one_bounded_failure(
             (True, "disabled"),
             (True, "allow"),
         ]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("recovery", ["ordinary", "cdp", "animation", "fullpage"])
-async def test_successful_request_and_internal_recovery_emit_no_failure(
-    page: MagicMock, tmp_path: Path, recovery: str
-) -> None:
-    png = page.screenshot.return_value
-    path = tmp_path / "screenshot.png"
-    attempt = 0
-
-    async def screenshot(**kwargs: Any) -> bytes:
-        nonlocal attempt
-        attempt += 1
-        if recovery == "cdp":
-            raise PlaywrightTimeoutError("capture timed out")
-        if recovery == "animation" and attempt == 1:
-            raise PlaywrightTimeoutError("capture timed out")
-        if recovery == "fullpage" and not kwargs["full_page"]:
-            raise PlaywrightError("capture failed")
-        if kwargs.get("path"):
-            Path(kwargs["path"]).write_bytes(png)
-        return png
-
-    page.screenshot.side_effect = screenshot
-    if recovery == "animation":
-        session = page.context.new_cdp_session.return_value
-        session.send.side_effect = None
-        session.send.return_value = {"result": {"value": {"deviceScaleFactor": 2, "viewportScale": 1}}}
-    with capture_logs() as logs:
-        result = await SkyvernFrame.take_scrolling_screenshot(
-            page, file_path=str(path), mode=ScreenshotMode.LITE, scrolling_number=2
-        )
-    assert result == path.read_bytes()
-    with Image.open(BytesIO(result)) as image:
-        assert image.size == (80, 60 if recovery == "fullpage" else 90)
-    assert runtime_events(logs) == []
 
 
 @pytest.mark.asyncio

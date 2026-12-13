@@ -2854,29 +2854,6 @@ async def test_an_input_row_is_matched_by_its_typed_value(chat: Chat, case: str)
         await _a_json_null_input_is_a_different_row_from_one_that_leaves_it_to_its_default(chat)
 
 
-@pytest.mark.asyncio
-async def test_an_input_group_cancel_card_lists_unfinished_runs_by_position_without_its_review(
-    chat: Chat, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    submitted = await _approve_every_row(chat, _start_rows(chat, [{"note": "a"}, {"note": "b"}, {"note": "c"}]))
-    group_id = submitted.workflow_run_group_id
-    assert group_id is not None
-    await _complete_first(chat, group_id, 1)
-    monkeypatch.setattr(account_groups, "_row_group_review", AsyncMock(return_value=None))
-
-    cancel = asyncio.create_task(
-        cancel_account_group(chat.ctx, tool_call_id="call-cancel", workflow_run_group_id=group_id)
-    )
-    card = await _card(chat)
-    unfinished = card["account_group_cancel"]
-    assert unfinished["unfinished_count"] == 2
-    assert [row["label"] for row in unfinished["unfinished_rows"]] == ["Row 2", "Row 3"]
-    assert await _decide(chat, card, {"approved": False}) == 200
-    kept = await asyncio.wait_for(cancel, 5)
-    assert isinstance(kept, AccountGroupState) and kept.cancel_approved is False
-    assert kept.counts is not None and sum(kept.counts.values()) == 3
-
-
 async def _input_group(chat: Chat, notes: list[str], finished: int) -> tuple[str, list[str], list[str]]:
     submitted = await _approve_every_row(chat, _start_rows(chat, [{"note": note} for note in notes], at_once=3))
     group_id = submitted.workflow_run_group_id

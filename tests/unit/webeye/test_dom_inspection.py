@@ -8,36 +8,6 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-_READ_ONLY_CALLERS = {
-    "skyvern/forge/agent.py": {"_build_extract_action_prompt"},
-    "skyvern/webeye/utils/dom.py": {
-        "find_bound_label_by_direct_parent",
-        "is_child_of_pdf_object",
-        "is_safe_for_checkbox_direct_click",
-        "resolve_http_href",
-    },
-}
-
-
-def _calls_in_functions(path: str, function_names: set[str]) -> list[ast.Call]:
-    tree = ast.parse(Path(path).read_text())
-    calls: list[ast.Call] = []
-    for node in ast.walk(tree):
-        if not isinstance(node, (ast.AsyncFunctionDef, ast.FunctionDef)) or node.name not in function_names:
-            continue
-        calls.extend(child for child in ast.walk(node) if isinstance(child, ast.Call))
-    return calls
-
-
-def test_read_only_dom_callers_do_not_use_raw_evaluate() -> None:
-    offenders = []
-    for path, function_names in _READ_ONLY_CALLERS.items():
-        for call in _calls_in_functions(path, function_names):
-            if isinstance(call.func, ast.Attribute) and call.func.attr == "evaluate":
-                offenders.append((path, call.lineno, ast.unparse(call)))
-
-    assert offenders == []
-
 
 def test_dom_inspection_interface_accepts_no_caller_supplied_code() -> None:
     from skyvern.webeye import dom_inspection

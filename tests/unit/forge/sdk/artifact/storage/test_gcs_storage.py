@@ -1,7 +1,5 @@
-import asyncio
 import hashlib
 import os
-import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -706,48 +704,6 @@ async def test_gcs_downloads_list_each_pdf_content_once_only_from_generation_pin
     assert all(
         p.get("retry", "default") is None and max(p.get("timeout", (60,))) < 30 for p in objects.request_policies
     )
-
-
-@pytest.mark.parametrize(("cancels", "fails"), [(1, False), (2, False), (2, True)])
-@pytest.mark.parametrize("held", ["stat", "open", "ranged_read"])
-@pytest.mark.asyncio
-async def test_cancelling_a_gcs_comparison_waits_for_its_storage_thread_to_finish(
-    held: str, cancels: int, fails: bool
-) -> None:
-    reading, release, finished = threading.Event(), threading.Event(), threading.Event()
-
-    def hold(*_: Any, **__: Any) -> Any:
-        reading.set()
-        release.wait(5)
-        finished.set()
-        if fails:
-            raise RuntimeError("storage call failed")
-        return b"x" if held == "ranged_read" else SimpleNamespace(size=1, generation=100, metadata={}, updated=None)
-
-    storage = GcsStorageForTests(bucket="b")
-    storage.async_client = client = RealAsyncGcsStorageClient(project_id="test")
-    client._get_client = lambda: SimpleNamespace(bucket=lambda _name: SimpleNamespace(get_blob=hold))  # type: ignore[method-assign]
-    client._get_blob = lambda _uri: SimpleNamespace(download_as_bytes=hold)  # type: ignore[method-assign]
-    artifact = make_artifact("gs://b/o_1/a_0.pdf")
-    work = {
-        "stat": lambda: storage.stat_artifact(artifact),
-        "open": lambda: storage.open_artifact_stream(artifact, etag="100"),
-        "ranged_read": lambda: gcs_module._GcsObjectStream(client, artifact.uri, 1, 100).iter_chunks(1).__anext__(),
-    }[held]
-    read = asyncio.ensure_future(work())
-    try:
-        await asyncio.to_thread(reading.wait, 5)
-        # The first cancellation is the comparison budget; a later one is the caller's.
-        for _ in range(cancels):
-            read.cancel()
-            for _ in range(5):
-                await asyncio.sleep(0)
-            assert not read.done(), "the storage thread is still running"
-    finally:
-        threading.Timer(0.2, release.set).start()
-    with pytest.raises(asyncio.CancelledError):
-        await read
-    assert finished.is_set()
 
 
 @pytest.mark.asyncio

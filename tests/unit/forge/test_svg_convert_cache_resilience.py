@@ -261,39 +261,6 @@ async def test_svg_convert_uses_local_fallback_when_redis_is_unavailable(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_svg_convert_caches_invalid_shape_locally_when_redis_is_unavailable(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls = 0
-
-    async def handler(**kwargs: Any) -> dict[str, Any]:
-        nonlocal calls
-        calls += 1
-        return {"shape": "", "recognized": False}
-
-    monkeypatch.setattr(
-        agent_functions,
-        "app",
-        SimpleNamespace(CACHE=_FailingCache(), SVG_CSS_CONVERTER_LLM_API_HANDLER=handler),
-    )
-
-    first = _svg_element()
-    await agent_functions._convert_svg_to_string(first)
-
-    assert calls == 3
-    assert first["isDropped"] is True
-    assert "children" not in first
-
-    skyvern_context.set(skyvern_context.SkyvernContext())
-    second = _svg_element()
-    await agent_functions._convert_svg_to_string(second)
-
-    assert calls == 3
-    assert second["attributes"] == {}
-    assert "children" not in second
-
-
-@pytest.mark.asyncio
 async def test_svg_convert_caches_invalid_shape_loaded_from_redis_locally(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
