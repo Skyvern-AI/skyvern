@@ -25,6 +25,15 @@ const googleQuery = vi.hoisted(() => ({
   scopes: [] as string[],
 }));
 
+vi.mock("@/hooks/useOAuthConnections", async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  useOAuthConnections: () => ({
+    connections: [],
+    isLoading: false,
+    isFetching: false,
+    error: null,
+  }),
+}));
 vi.mock("@tanstack/react-query", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@tanstack/react-query")>();
   const queryClient = new actual.QueryClient();

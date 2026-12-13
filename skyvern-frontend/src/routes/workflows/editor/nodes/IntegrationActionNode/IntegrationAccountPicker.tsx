@@ -23,6 +23,11 @@ import {
 } from "@/hooks/useGoogleOAuthCredentials";
 import { useIntegrationAppNames } from "@/hooks/useIntegrationCatalogQuery";
 import {
+  isOAuthConnectionActive,
+  oauthConnectionLabel,
+  useOAuthConnections,
+} from "@/hooks/useOAuthConnections";
+import {
   getMicrosoftOAuthCredentialScopesGranted,
   getMicrosoftOAuthCredentialScopesRequested,
   isMicrosoftOAuthCredentialActive,
@@ -78,7 +83,16 @@ const GMAIL_ORGANIZE_ACTIONS = new Set([
 ]);
 const RECONNECT_PREFIX = "__reconnect__:";
 
-// Fit comes from the server's account_fit; the editor never recomputes it.
+// Google and Microsoft accounts have their own credential stores; every other provider uses the shared connections.
+function isConnectionProvider(
+  provider: string | undefined,
+): provider is string {
+  return (
+    provider !== undefined && provider !== "google" && provider !== "microsoft"
+  );
+}
+
+// Google/Microsoft fit comes from the server's account_fit; shared-route providers have one fixed scope set.
 function useOAuthAccounts(
   provider: IntegrationCatalogEntryWithActions["oauthProvider"],
   actionKey: string,
@@ -99,7 +113,30 @@ function useOAuthAccounts(
     includeEmail: true,
     outlookSendOnly: updatesEnabled && actionKey === "outlook.send_email",
   });
+  const connections = useOAuthConnections(
+    provider,
+    isConnectionProvider(provider),
+  );
   const appNames = useIntegrationAppNames();
+  if (isConnectionProvider(provider)) {
+    return {
+      isLoading: connections.isLoading,
+      isFetching: connections.isFetching,
+      isError: Boolean(connections.error),
+      // An admin's list includes colleagues' personal accounts, which a run refuses; offer only usable ones.
+      accounts: connections.connections
+        .filter(
+          (connection) =>
+            connection.shared_with_organization || connection.connected_by_you,
+        )
+        .map((connection) => ({
+          id: connection.id,
+          label: oauthConnectionLabel(connection),
+          active: isOAuthConnectionActive(connection),
+          fit: "yes",
+        })),
+    };
+  }
   if (provider === "google") {
     return {
       isLoading: google.isLoading,
@@ -382,7 +419,11 @@ function OAuthAccountPicker({
       return;
     }
     if (entry.oauthProvider !== "google") {
-      window.open("/integrations", "_blank", "noopener,noreferrer");
+      const page =
+        entry.oauthProvider === "microsoft"
+          ? "/integrations"
+          : `/integrations/${encodeURIComponent(entry.id)}`;
+      window.open(page, "_blank", "noopener,noreferrer");
       return;
     }
     const account = accounts.find((item) => item.id === credentialId);
