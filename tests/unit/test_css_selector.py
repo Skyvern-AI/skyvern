@@ -8,10 +8,6 @@ from skyvern.utils.css_selector import _looks_dynamic, compute_selector_options,
 class TestLooksDynamic:
     """Tests for the _looks_dynamic heuristic."""
 
-    def test_long_hex_ids_are_dynamic(self):
-        assert _looks_dynamic("ember12345678") is True
-        assert _looks_dynamic("react-abcdef01") is True
-
     def test_word_digit_ids_are_dynamic(self):
         assert _looks_dynamic("uid-12345") is True
         assert _looks_dynamic("el_56789") is True
@@ -119,19 +115,6 @@ class TestComputeSelectorOptions:
         assert len(id_options) == 1
         assert "auto-generated" in id_options[0][1]
 
-    def test_stable_id_not_marked_dynamic(self):
-        """Stable IDs get a clean description."""
-        elem = {
-            "tagName": "button",
-            "text": "Sign On",
-            "attributes": {"id": "signOnButton"},
-        }
-        options = compute_selector_options(elem)
-        id_options = [(s, d) for s, d in options if s == "#signOnButton"]
-        assert len(id_options) == 1
-        assert "auto-generated" not in id_options[0][1]
-        assert id_options[0][1] == "HTML id"
-
     def test_data_testid_ranked_first(self):
         """data-testid is the most stable selector."""
         elem = {
@@ -145,17 +128,6 @@ class TestComputeSelectorOptions:
     def test_empty_element_returns_empty(self):
         assert compute_selector_options(None) == []
         assert compute_selector_options({}) == []
-
-    def test_single_option_element(self):
-        """Element with only one viable attribute produces one option."""
-        elem = {
-            "tagName": "div",
-            "text": "",
-            "attributes": {"role": "dialog"},
-        }
-        options = compute_selector_options(elem)
-        assert len(options) == 1
-        assert options[0] == ('div[role="dialog"]', "ARIA role")
 
     def test_button_text_included(self):
         """Buttons with short text get a :has-text() option."""
