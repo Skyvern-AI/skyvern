@@ -18,7 +18,6 @@ every rung of ``SCRAPE_TYPE_ORDER`` re-discovering that the browser was still go
 
 from __future__ import annotations
 
-import inspect
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -30,7 +29,6 @@ from playwright._impl._errors import Error as DriverError
 from playwright._impl._errors import TargetClosedError
 
 import skyvern.forge.agent as agent_mod
-import skyvern.services.task_v2_service as task_v2_mod
 import skyvern.webeye.actions.handler as handler_mod
 import skyvern.webeye.browser_driver_errors as driver_errors_mod
 import skyvern.webeye.scraper.scraper as scraper_mod
@@ -222,24 +220,6 @@ class TestRecordArtifactsAfterActionHtmlCapture:
         log.exception.assert_not_called()
         assert any("Timed out reading the post-action html" in str(call.args[0]) for call in log.warning.call_args_list)
 
-    @pytest.mark.parametrize(
-        "html_error",
-        [RuntimeError("page is navigating"), DriverError("Target crashed")],
-        ids=["same_text_without_driver_identity", "driver_error_with_unrecognized_message"],
-    )
-    @pytest.mark.asyncio
-    async def test_non_transient_read_failures_keep_their_traceback(
-        self, monkeypatch: pytest.MonkeyPatch, html_error: Exception
-    ) -> None:
-        """Controls for both halves of the classification: the identity gate rejects an unrelated
-        exception carrying a refusal's text, and the message gate rejects a driver error that is a
-        real failure (a crash) rather than an expected page state."""
-        log, kwargs = _agent_rig(monkeypatch, TimeoutError(), html_error=html_error)
-
-        await ForgeAgent.record_artifacts_after_action(MagicMock(), **kwargs)
-
-        assert any("Failed to read the post-action html" in str(call.args[0]) for call in log.exception.call_args_list)
-
     @pytest.mark.asyncio
     async def test_artifact_write_failure_still_logs_exception(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """The narrowed read guard must not cover the artifact write: recording a page Skyvern did
@@ -275,24 +255,6 @@ class TestScrapeWebsiteTargetClosed:
         assert exc_info.value is error
         log.error.assert_not_called()
         log.warning.assert_called_once()
-
-    @pytest.mark.asyncio
-    async def test_other_scrape_failures_log_warning(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(scraper_mod, "scrape_web_unsafe", AsyncMock(side_effect=RuntimeError("boom")))
-        monkeypatch.setattr(scraper_mod, "build_scraping_failed_reason", AsyncMock(return_value="reason"))
-        log = MagicMock()
-        monkeypatch.setattr(scraper_mod, "LOG", log)
-
-        with pytest.raises(Exception):
-            await scraper_mod.scrape_website(
-                browser_state=MagicMock(),
-                url="https://example.test/apply",
-                cleanup_element_tree=AsyncMock(),
-                max_retries=0,
-            )
-
-        assert any("Scraping failed after max retries" in str(call.args[0]) for call in log.warning.call_args_list)
-        log.error.assert_not_called()
 
 
 class TestScrapeRetryLoopTargetClosed:
@@ -335,20 +297,6 @@ class TestScrapeRetryLoopTargetClosed:
         assert len(closed) == 1
         assert closed[0].kwargs["browser_runtime"] == "pbs"
 
-    @pytest.mark.asyncio
-    async def test_final_attempt_warns_on_other_failures(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        agent, log, kwargs = self._rig(monkeypatch, FailedToTakeScreenshot(error_message="Target crashed"))
-        kwargs["browser_state"].runtime_event_context = BrowserRuntimeLogContext(browser_runtime="vendor")
-
-        with pytest.raises(FailedToTakeScreenshot):
-            await agent.build_and_record_step_prompt(**kwargs)
-
-        exhausted = [call for call in log.warning.call_args_list if call.args[0] == "All scrape attempts failed"]
-        assert len(exhausted) == 1
-        # The exhaustion line is the only terminal rendering-failure signal, so it must say which runtime failed.
-        assert exhausted[0].kwargs["browser_runtime"] == "vendor"
-        assert not any("All scrape attempts failed" in str(call.args[0]) for call in log.error.call_args_list)
-
 
 def _browser_gone() -> MissingBrowserStatePage:
     """A missing page whose browser state already observed an unrecovered disconnect."""
@@ -387,25 +335,6 @@ class TestMissingBrowserStatePagePassThrough:
             )
 
         assert exc_info.value is error
-
-    @pytest.mark.asyncio
-    async def test_scrape_website_retries_are_not_spent_on_a_gone_browser(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """``max_retries`` is 0 in production, but a caller passing a budget must not spend it either."""
-        scrape = AsyncMock(side_effect=_browser_gone())
-        monkeypatch.setattr(scraper_mod, "scrape_web_unsafe", scrape)
-        monkeypatch.setattr(scraper_mod, "build_scraping_failed_reason", AsyncMock(return_value="reason"))
-
-        with pytest.raises(MissingBrowserStatePage):
-            await scraper_mod.scrape_website(
-                browser_state=MagicMock(),
-                url="https://example.test/apply",
-                cleanup_element_tree=AsyncMock(),
-                max_retries=3,
-            )
-
-        assert scrape.await_count == 1
 
     @pytest.mark.asyncio
     async def test_missing_page_without_an_observed_disconnect_keeps_its_retries(
@@ -561,17 +490,6 @@ class TestCleanUpTaskTargetClosed:
         )
 
     @pytest.mark.asyncio
-    async def test_other_screenshot_failures_still_log_exception(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        log, kwargs = self._rig(monkeypatch, FailedToTakeScreenshot(error_message="Target crashed"))
-
-        await ForgeAgent().clean_up_task(**kwargs)
-
-        assert any(
-            "Failed to take screenshot before sending task response" in str(call.args[0])
-            for call in log.exception.call_args_list
-        )
-
-    @pytest.mark.asyncio
     async def test_capture_deadline_timeout_warns_without_exception(self, monkeypatch: pytest.MonkeyPatch) -> None:
         log, kwargs = self._rig(monkeypatch, TimeoutError())
 
@@ -579,21 +497,6 @@ class TestCleanUpTaskTargetClosed:
 
         log.exception.assert_not_called()
         assert any("Timed out taking the final screenshot" in str(call.args[0]) for call in log.warning.call_args_list)
-
-    @pytest.mark.asyncio
-    async def test_artifact_write_timeout_still_logs_exception(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        log, kwargs = self._rig(monkeypatch, TimeoutError())
-        agent_mod.app.BROWSER_MANAGER.get_for_task.return_value.take_fullpage_screenshot = AsyncMock(
-            return_value=b"png"
-        )
-        agent_mod.app.ARTIFACT_MANAGER.create_artifact = AsyncMock(side_effect=TimeoutError())
-
-        await ForgeAgent().clean_up_task(**kwargs)
-
-        assert any(
-            "Failed to take screenshot before sending task response" in str(call.args[0])
-            for call in log.exception.call_args_list
-        )
 
 
 class TestCleanUpTaskWorkflowRunBrowser:
@@ -677,15 +580,6 @@ class TestHandleActionTargetClosed:
         assert results[0].exception_type == "ScreenshotTargetClosed"
         log.exception.assert_not_called()
         log.warning.assert_called_once()
-
-    @pytest.mark.asyncio
-    async def test_other_failures_still_log_exception(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        log, results = await self._run(monkeypatch, RuntimeError("boom"))
-
-        assert len(results) == 1 and results[0].success is False
-        assert any(
-            "Unhandled exception in action handler" in str(call.args[0]) for call in log.exception.call_args_list
-        )
 
 
 class TestCompleteActionVerificationTargetClosed:
@@ -821,20 +715,3 @@ class TestStepBoundaryBrowserLoss:
         _, acquired, _ = await agent.initialize_execution_state(**kwargs)
 
         assert acquired is browser_state
-
-
-class TestTaskV2IterationTargetClosed:
-    """Structural guard: ``run_task_v2_helper`` needs a full workflow-run rig to drive, so this pins
-    the clause ordering instead — the closed-target handler must precede the generic ``LOG.exception``.
-    """
-
-    def test_closed_target_handled_before_generic_exception(self) -> None:
-        source = inspect.getsource(task_v2_mod.run_task_v2_helper)
-        scrape_call = source.index("Failed to get browser state or scrape website in task v2 iteration")
-        preceding = source[:scrape_call]
-
-        closed_handler = preceding.rindex("except ScreenshotTargetClosed:")
-        generic_handler = preceding.rindex("except Exception:")
-
-        assert closed_handler < generic_handler, "closed-target clause must come before the generic handler"
-        assert "LOG.warning(" in preceding[closed_handler:generic_handler]

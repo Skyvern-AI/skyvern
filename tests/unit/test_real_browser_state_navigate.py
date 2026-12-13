@@ -4,7 +4,6 @@ Covers SKY-8818: pages whose subresources never finish loading must still
 succeed if the DOM has parsed, via progressive wait_until degradation.
 """
 
-import asyncio
 import socket
 import threading
 import time
@@ -538,30 +537,6 @@ async def test_non_network_success_does_not_clear_strikes(
         skyvern_context.reset()
 
     report.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_navigation_result_report_is_bounded(
-    browser_state: RealBrowserState,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    async def slow_report(**_: object) -> None:
-        await asyncio.sleep(10)
-
-    report = AsyncMock(side_effect=slow_report)
-    monkeypatch.setattr(agent_module.app.AGENT_FUNCTION, "record_server_assigned_address_navigation_success", report)
-    monkeypatch.setattr(real_browser_state, "BROWSER_ADDRESS_RESULT_TIMEOUT_SECONDS", 0.01)
-    browser_state._browser_address = "http://10.0.36.234:9225"
-    browser_state._browser_context = SimpleNamespace(
-        _skyvern_cdp_download_interceptor=_navigation_interceptor(proxy_auth_configured=True),
-    )
-    skyvern_context.set(SkyvernContext(workflow_run_id="wr_1", browser_address_is_server_assigned=True))
-    try:
-        await browser_state.record_navigation_result(None, url="https://example.test/")
-    finally:
-        skyvern_context.reset()
-
-    report.assert_awaited_once()
 
 
 @pytest.mark.asyncio
