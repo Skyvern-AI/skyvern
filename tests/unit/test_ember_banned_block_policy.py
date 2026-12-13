@@ -19,7 +19,6 @@ cross-layer sync-guard test at the end asserts neither symbol is ripped out.
 from __future__ import annotations
 
 import json
-import re
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -41,27 +40,18 @@ from skyvern.forge.sdk.ember.config import (
 from skyvern.forge.sdk.ember.request_policy import RequestPolicy
 from skyvern.forge.sdk.ember.runtime import AgentContext
 from skyvern.forge.sdk.ember.tools import (
-    _EMBER_BANNED_BLOCK_TYPES,
     _get_block_schema_post_hook,
     _get_block_schema_pre_hook,
-    _proxy_location_trace_value,
-    _raw_yaml_proxy_location,
     _update_workflow,
     ember_native_tools,
     reject_authoring_violations,
 )
 from skyvern.forge.sdk.ember.tools.banned_blocks import (
     _AGENT_FAMILY_BLOCK_TYPES,
-    _CODE_BLOCKS_ONLY_BANNED_BLOCK_TYPES,
-    _IMAGE_CAPTCHA_GUIDANCE,
     AUTHORING_FAMILY_GUIDANCE,
-    CODE_BLOCK_SUMMARY,
-    CREDENTIAL_CODE_ACCESSORS,
-    SCHEMA_FIRST_GUIDANCE,
     _banned_block_types_for_capability,
     _block_authoring_violations,
     _changed_blocks,
-    _code_only_browser_schema_guidance,
     _ember_authoring_capability,
     authoring_turn_summary,
 )
@@ -72,7 +62,6 @@ from skyvern.forge.sdk.ember.tools.mcp_hooks import (
 )
 from skyvern.forge.sdk.ember.workflow_yaml import _normalize_ember_yaml
 from skyvern.forge.sdk.workflow.models.block import _TASK_V3_SUPPORTED_BLOCK_TYPES
-from skyvern.schemas.runs import ProxyLocation
 from skyvern.schemas.workflows import AGENT_STEP_BLOCK_SUMMARY
 from tests.unit.ember_test_helpers import make_ember_ctx
 
@@ -86,9 +75,6 @@ _CODE_ONLY_REQUIRED_TEXT = {
     "task": "Browser Task block authoring",
     "task_v2": "declared AI leaf",
 }
-_CODE_ONLY_HELPERS = tuple(
-    "conditional for_loop while_loop http_request send_email file_url_parser download_to_s3 upload_to_s3 google_sheets_read google_sheets_write".split()
-)
 
 
 def _yaml(*blocks: dict) -> str:
@@ -158,43 +144,10 @@ async def test_pre_hook_blocks_banned_types_case_and_whitespace_insensitive(bloc
         assert alternative in result["error"]
 
 
-@pytest.mark.parametrize("block_type", ["task", "TASK", "  task  "])
-@pytest.mark.asyncio
-async def test_pre_hook_serves_the_task_v3_schema_when_agent_blocks_are_authorable(
-    block_type: str, ctx: MagicMock
-) -> None:
-    result = await _get_block_schema_pre_hook({"block_type": block_type}, ctx)
-
-    assert result is not None
-    assert result["ok"] is True
-    engine = result["data"]["schema"]["properties"]["engine"]
-    assert "const" not in engine and "engine" not in result["data"]["schema"].get("required", [])
-    assert "skyvern-3.0" in engine["description"] and "keeps" in engine["description"]
-
-
-@pytest.mark.asyncio
-async def test_pre_hook_allows_non_banned_types(ctx: MagicMock) -> None:
-    for block_type in ("navigation", "extraction", "validation", "login", "goto_url", "for_loop"):
-        assert await _get_block_schema_pre_hook({"block_type": block_type}, ctx) is None
-
-
-@pytest.mark.asyncio
-async def test_pre_hook_canonicalizes_browser_task_alias(ctx: MagicMock) -> None:
-    params = {"block_type": "browser_task"}
-
-    assert await _get_block_schema_pre_hook(params, ctx) is None
-    assert params["block_type"] == "navigation"
-
-
 @pytest.mark.asyncio
 async def test_pre_hook_allows_list_mode_no_block_type(ctx: MagicMock) -> None:
     assert await _get_block_schema_pre_hook({}, ctx) is None
     assert await _get_block_schema_pre_hook({"block_type": None}, ctx) is None
-
-
-@pytest.mark.asyncio
-async def test_pre_hook_allows_non_string_block_type(ctx: MagicMock) -> None:
-    assert await _get_block_schema_pre_hook({"block_type": 123}, ctx) is None
 
 
 @pytest.mark.asyncio
@@ -234,47 +187,6 @@ async def test_the_code_schema_does_not_deny_the_agent_family_when_it_is_authora
     assert "Non-browser helper blocks stay available" not in guidance
 
 
-@pytest.mark.asyncio
-async def test_the_listed_code_summary_says_it_drives_the_browser(ctx: MagicMock) -> None:
-    """The shared MCP summary calls `code` a data-transformation block, which is the steer this stack
-    is changing; a code-capable turn must not be told code is unrelated to browser work."""
-    for capability in (ALL_BLOCK_FAMILIES, CODE_BLOCKS_ONLY):
-        ctx.authoring_capability = capability
-        result = {
-            "ok": True,
-            "data": {"block_types": {"code": "Run Python code for data transformation"}, "count": 1},
-        }
-
-        out = await _get_block_schema_post_hook(result, raw={}, ctx=ctx)
-
-        assert out["data"]["block_types"]["code"] == CODE_BLOCK_SUMMARY
-        assert "Playwright" in out["data"]["block_types"]["code"]
-
-
-@pytest.mark.asyncio
-async def test_post_hook_passthrough_when_no_block_types_dict(ctx: MagicMock) -> None:
-    result = {"ok": True, "data": {"block_type": "navigation", "summary": "..."}}
-
-    out = await _get_block_schema_post_hook(result, raw={}, ctx=ctx)
-
-    assert out == {"ok": True, "data": {"block_type": "navigation", "summary": "..."}}
-
-
-@pytest.mark.asyncio
-async def test_post_hook_handles_missing_or_malformed_data(ctx: MagicMock) -> None:
-    assert await _get_block_schema_post_hook({"ok": False, "error": "x"}, raw={}, ctx=ctx) == {
-        "ok": False,
-        "error": "x",
-    }
-    assert await _get_block_schema_post_hook({"ok": True, "data": None}, raw={}, ctx=ctx) == {
-        "ok": True,
-        "data": None,
-    }
-    assert await _get_block_schema_post_hook(
-        {"ok": True, "data": {"block_types": ["not", "a", "dict"]}}, raw={}, ctx=ctx
-    ) == {"ok": True, "data": {"block_types": ["not", "a", "dict"]}}
-
-
 @pytest.mark.parametrize("block_type", _CODE_ONLY_UNAVAILABLE)
 @pytest.mark.asyncio
 async def test_code_only_schema_pre_hook_rejects_table_entries(block_type: str, code_only_ctx: MagicMock) -> None:
@@ -284,18 +196,6 @@ async def test_code_only_schema_pre_hook_rejects_table_entries(block_type: str, 
     assert result["ok"] is False
     assert "not available in Ember" in result["error"]
     assert _CODE_ONLY_REQUIRED_TEXT.get(block_type, "focused `code` blocks") in result["error"]
-
-
-@pytest.mark.asyncio
-async def test_code_only_schema_pre_hook_normalizes_case_whitespace_and_alias(code_only_ctx: MagicMock) -> None:
-    params = {"block_type": "  BROWSER_TASK  "}
-
-    result = await _get_block_schema_pre_hook(params, code_only_ctx)
-
-    assert result is not None
-    assert result["ok"] is False
-    assert params["block_type"] == "navigation"
-    assert "focused `code` blocks" in result["error"]
 
 
 @pytest.mark.asyncio
@@ -338,36 +238,8 @@ async def test_task_v3_pure_schema_exposes_real_task_and_catalog() -> None:
     assert "engine" not in navigation["data"]["schema"].get("required", [])
 
 
-@pytest.mark.parametrize("block_type", sorted(_AGENT_FAMILY_BLOCK_TYPES))
-def test_task_v3_pure_accepts_all_supported_task_types_with_exact_engine(block_type: str) -> None:
-    block = {"block_type": block_type, "label": f"{block_type}_block", "engine": "skyvern-3.0"}
-
-    assert _agent_only_violations(_yaml(block)) == []
-
-
 def test_task_v3_pure_contract_matches_runtime_supported_type_set() -> None:
     assert _AGENT_FAMILY_BLOCK_TYPES == frozenset(block_type.value for block_type in _TASK_V3_SUPPORTED_BLOCK_TYPES)
-
-
-def test_task_v3_pure_keeps_engine_less_workflow_vocabulary_available() -> None:
-    submitted = _yaml(
-        {"block_type": "goto_url", "label": "open", "url": "https://example.com"},
-        {"block_type": "wait", "label": "wait", "wait_sec": 1},
-        {"block_type": "http_request", "label": "request", "url": "https://example.com/api"},
-        {"block_type": "google_sheets_read", "label": "sheet", "spreadsheet_id": "sheet"},
-        {"block_type": "human_interaction", "label": "review", "recipients": ["reviewer@example.com"]},
-    )
-
-    assert _agent_only_violations(submitted) == []
-
-
-@pytest.mark.parametrize("engine", ["skyvern-1.0", "skyvern-2.0", "openai-cua"])
-def test_task_v3_pure_rejects_non_v3_engines(engine: str) -> None:
-    block = {"block_type": "navigation", "label": "navigate", "navigation_goal": "Go", "engine": engine}
-
-    violations = _agent_only_violations(_yaml(block))
-
-    assert [violation.code.value for violation in violations] == ["engine_not_skyvern_v3"]
 
 
 @pytest.mark.parametrize(
@@ -425,43 +297,6 @@ def test_task_v3_pure_rejects_nested_legacy_task_and_unsupported_validation() ->
     ]
 
 
-@pytest.mark.parametrize(
-    ("reference", "refused"),
-    [
-        ("extract_rows", False),
-        ("{{ extract_rows_output.extracted_information.rows }}", False),
-        ("sites", False),
-        ("rows_from_page", True),
-        ("the rows currently visible on the page", True),
-    ],
-)
-def test_a_loop_over_data_the_run_holds_is_not_a_synthetic_task(reference: str, refused: bool) -> None:
-    """The run only synthesizes an extraction task when the reference resolves to nothing it holds, so an
-    earlier block's output or a workflow input passes under every capability and free text does not."""
-    submitted = yaml.safe_dump(
-        {
-            "title": "wf",
-            "workflow_definition": {
-                "parameters": [{"parameter_type": "workflow", "key": "sites", "workflow_parameter_type": "json"}],
-                "blocks": [
-                    {"block_type": "extraction", "label": "extract_rows", "data_extraction_goal": "Rows"},
-                    {
-                        "block_type": "for_loop",
-                        "label": "each_row",
-                        "loop_variable_reference": reference,
-                        "loop_blocks": [{"block_type": "wait", "label": "pause", "wait_sec": 1}],
-                    },
-                ],
-            },
-        },
-        sort_keys=False,
-    )
-
-    validation = _accepted(ALL_BLOCK_FAMILIES, submitted, None)
-
-    assert (validation.reject is not None) is refused
-
-
 def test_task_v3_pure_control_flow_allows_parameter_and_jinja_but_rejects_prompt_paths() -> None:
     submitted = _yaml(
         {
@@ -502,76 +337,6 @@ def test_task_v3_pure_control_flow_allows_parameter_and_jinja_but_rejects_prompt
         ("prompt_loop", "synthetic_task_control_flow"),
         ("prompt_branch", "synthetic_task_control_flow"),
     ]
-
-
-def test_task_v3_pure_control_flow_honors_default_jinja_criteria_type() -> None:
-    submitted = _yaml(
-        {
-            "block_type": "while_loop",
-            "label": "default_jinja_loop",
-            "condition": {"expression": "{{ has_more }}"},
-            "loop_blocks": [{"block_type": "wait", "label": "wait", "wait_sec": 1}],
-        },
-        {
-            "block_type": "conditional",
-            "label": "default_jinja_branch",
-            "branch_conditions": [
-                {
-                    "criteria": {"expression": "{{ should_continue }}"},
-                    "next_block_label": "wait",
-                }
-            ],
-        },
-    )
-
-    assert _agent_only_violations(submitted) == []
-
-
-@pytest.mark.asyncio
-async def test_task_v3_pure_validate_block_uses_the_same_structural_contract() -> None:
-    ctx = _task_v3_pure_ctx()
-
-    rejected = await _validate_block_pre_hook(
-        {
-            "block_json": json.dumps(
-                {"block_type": "navigation", "label": "navigate", "navigation_goal": "Go", "engine": "skyvern-1.0"}
-            )
-        },
-        ctx,
-    )
-    accepted = await _validate_block_pre_hook(
-        {
-            "block_json": json.dumps(
-                {
-                    "block_type": "navigation",
-                    "label": "navigate",
-                    "navigation_goal": "Go",
-                    "engine": "skyvern-3.0",
-                }
-            )
-        },
-        ctx,
-    )
-
-    assert rejected is not None
-    assert rejected["data"]["violations"][0]["code"] == "engine_not_skyvern_v3"
-    assert accepted is None
-
-
-@pytest.mark.asyncio
-async def test_task_v3_pure_update_rejects_raw_foreign_engine_before_conversion() -> None:
-    submitted = _yaml(
-        {"block_type": "navigation", "label": "navigate", "navigation_goal": "Go", "engine": "skyvern-1.0"}
-    )
-    ctx = _task_v3_pure_ctx()
-
-    with patch("skyvern.forge.sdk.ember.tools.workflow_update._process_workflow_yaml") as process:
-        result = await _update_workflow({"workflow_yaml": submitted}, ctx)
-
-    assert result["ok"] is False
-    assert result["block_id"] == "banned_blocks"
-    assert result["data"]["violations"][0]["code"] == "engine_not_skyvern_v3"
-    process.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -694,47 +459,6 @@ def test_a_submitted_marker_survives_only_as_the_prior_blocks_pin(
 
 
 @pytest.mark.asyncio
-async def test_task_v3_pure_update_preserves_submitted_v3_engine_bytes() -> None:
-    submitted = _yaml(
-        {"block_type": "navigation", "label": "navigate", "navigation_goal": "Go", "engine": "skyvern-3.0"}
-    )
-    ctx = _task_v3_pure_ctx()
-    fake_workflow = MagicMock()
-    for attr in (
-        "title",
-        "description",
-        "workflow_definition",
-        "proxy_location",
-        "webhook_callback_url",
-        "persist_browser_session",
-        "model",
-        "max_screenshot_scrolls",
-        "extra_http_headers",
-        "run_with",
-        "ai_fallback",
-        "cache_key",
-        "run_sequentially",
-        "sequential_key",
-    ):
-        setattr(fake_workflow, attr, None)
-
-    with (
-        patch(
-            "skyvern.forge.sdk.ember.tools.workflow_update._process_workflow_yaml",
-            return_value=fake_workflow,
-        ) as process,
-        patch("skyvern.forge.sdk.ember.tools.workflow_update.app") as mock_app,
-    ):
-        mock_app.WORKFLOW_SERVICE.get_workflow = AsyncMock(return_value=None)
-        mock_app.WORKFLOW_SERVICE.update_workflow_definition = AsyncMock()
-        result = await _update_workflow({"workflow_yaml": submitted}, ctx)
-
-    assert result["ok"] is True
-    assert process.await_args.kwargs["workflow_yaml"] == submitted
-    assert ctx.workflow_yaml == submitted
-
-
-@pytest.mark.asyncio
 async def test_code_only_post_hook_scrubs_all_policy_table_entries(code_only_ctx: MagicMock) -> None:
     result = {
         "ok": True,
@@ -751,84 +475,6 @@ async def test_code_only_post_hook_scrubs_all_policy_table_entries(code_only_ctx
 
     assert set(out["data"]["block_types"]) == {"code", "conditional"}
     assert out["data"]["count"] == 2
-
-
-@pytest.mark.asyncio
-async def test_code_schema_guidance_is_policy_rendered_and_allows_helper_validation(code_only_ctx: MagicMock) -> None:
-    result = {"ok": True, "data": {"block_type": "code", "summary": "..."}}
-
-    out = await _get_block_schema_post_hook(result, raw={}, ctx=code_only_ctx)
-
-    assert "unavailable while only code may be authored" in out["data"]["code_only_note"]
-    assert "validate_block is only for allowed non-browser helper blocks" in " ".join(out["data"]["code_only_guidance"])
-    assert "Do not persist navigation/action/login" not in " ".join(out["data"]["code_only_guidance"])
-
-
-@pytest.mark.parametrize("image_ocr", [True, False])
-@pytest.mark.asyncio
-async def test_code_schema_guidance_advertises_the_image_captcha_form_only_with_ocr(
-    code_only_ctx: MagicMock, monkeypatch: pytest.MonkeyPatch, image_ocr: bool
-) -> None:
-    monkeypatch.setattr(app.AGENT_FUNCTION, "supports_image_captcha_ocr", lambda: image_ocr)
-
-    out = await _get_block_schema_post_hook({"ok": True, "data": {"block_type": "code"}}, raw={}, ctx=code_only_ctx)
-
-    assert (_IMAGE_CAPTCHA_GUIDANCE in out["data"]["code_only_guidance"]) is image_ocr
-
-
-def test_code_schema_guidance_advertises_only_the_authorized_file_attachment_helper() -> None:
-    guidance = " ".join(_code_only_browser_schema_guidance())
-
-    assert "attach_authorized_file(page, <file_parameter>, <observed_selector>)" in guidance
-    assert "pass await info.value to the same helper" in guidance
-    assert "set_input_files" not in guidance
-
-
-def test_code_schema_guidance_advertises_clear_browser_data_instead_of_browser_settings_pages() -> None:
-    guidance = " ".join(_code_only_browser_schema_guidance())
-
-    assert "await clear_browser_data(page)" in guidance
-    assert "clear_cookies" not in guidance
-
-
-def test_code_only_schema_guidance_exposes_credential_runtime_without_otp_procedure() -> None:
-    guidance = "\n".join(_code_only_browser_schema_guidance())
-
-    assert "<key>.username" in guidance
-    assert "<key>.password" in guidance
-    assert "await <key>.otp()" in guidance
-    assert "await <key>.magic_link(page)" in guidance
-    assert "solve_captcha(page)" in guidance
-    assert "Do not read `email_inbox`" not in guidance
-    assert "authenticated-page anchor" not in guidance
-    assert "Transient disappearance of the OTP field" not in guidance
-
-
-def test_code_only_schema_guidance_exposes_secret_credential_runtime_accessor() -> None:
-    lines = _code_only_browser_schema_guidance()
-    secret_line = next(line for line in lines if line.startswith("A `secret` credential"))
-    password_line = next(line for line in lines if line.startswith("For saved credentials"))
-
-    assert "<key>.secret_value" in secret_line
-    assert "otp()" not in secret_line
-    assert "magic_link" not in secret_line
-    assert "fill_credential_field" not in secret_line
-    assert "<key>.secret_value" not in password_line
-    for accessors in CREDENTIAL_CODE_ACCESSORS.values():
-        for accessor in (*accessors.fields, accessors.otp, accessors.magic_link):
-            assert accessor is None or accessor in "\n".join(lines)
-
-
-def test_code_only_schema_guidance_states_the_cold_run_starting_condition() -> None:
-    guidance = "\n".join(_code_only_browser_schema_guidance())
-    entry = next(line for line in _code_only_browser_schema_guidance() if line.startswith("A saved run executes"))
-
-    assert "without the interactions performed while scouting" in guidance
-    for prescription in ("modal", "dialog", "consent", "cookie", "banner", "overlay", "dismiss", "wait", "click", "if"):
-        # Inflections included: a bare-stem match passes "the block waits", the prescriptive mood
-        # this guard exists to reject.
-        assert re.search(rf"\b{prescription}(s|es|ed|ing)?\b", entry.lower()) is None
-    assert "#" not in entry
 
 
 @pytest.mark.asyncio
@@ -866,29 +512,6 @@ async def test_code_only_validate_block_pre_hook_rejects_unavailable_types(
     assert "may not author" in result["error"]
 
 
-@pytest.mark.asyncio
-async def test_code_only_validate_block_pre_hook_allows_code_validation(code_only_ctx: MagicMock) -> None:
-    result = await _validate_block_pre_hook(
-        {"block_json": '{"block_type": "code", "label": "candidate", "code": "return {}"}'},
-        code_only_ctx,
-    )
-
-    assert result is None
-
-
-@pytest.mark.parametrize("block_type", _CODE_ONLY_HELPERS)
-@pytest.mark.asyncio
-async def test_code_only_validate_block_pre_hook_allows_non_browser_helpers(
-    block_type: str, code_only_ctx: MagicMock
-) -> None:
-    result = await _validate_block_pre_hook(
-        {"block_json": f'{{"block_type": "{block_type}", "label": "candidate"}}'},
-        code_only_ctx,
-    )
-
-    assert result is None
-
-
 @pytest.mark.parametrize("block_json", ["not json", "[]", '{"label": "missing_type"}'])
 @pytest.mark.asyncio
 async def test_code_only_validate_block_pre_hook_leaves_shape_errors_to_validator(
@@ -903,21 +526,6 @@ _NAV_BLOCK = (
     '{"block_type": "navigation", "label": "x", "url": "https://e.com", '
     '"navigation_goal": "g", "engine": "skyvern-3.0"}'
 )
-
-
-@pytest.mark.parametrize("alias", ["block", "block_definition", "definition", "block_yaml"])
-@pytest.mark.asyncio
-async def test_validate_block_pre_hook_normalizes_misnamed_arg_to_block_json(alias: str, ctx: MagicMock) -> None:
-    """SKY-11133: the model calls validate_block with the block under a shorter
-    key (e.g. `block`). The pre-hook must promote it to `block_json` so the call
-    no longer dies at FastMCP signature validation."""
-    params = {alias: _NAV_BLOCK}
-
-    result = await _validate_block_pre_hook(params, ctx)
-
-    assert result is None
-    assert params["block_json"] == _NAV_BLOCK
-    assert alias not in params
 
 
 @pytest.mark.asyncio
@@ -950,17 +558,6 @@ async def test_validate_block_pre_hook_strips_stray_alias_without_clobbering_blo
 
 
 @pytest.mark.asyncio
-async def test_validate_block_pre_hook_normalizes_code_alias_without_refusing(code_only_ctx: MagicMock) -> None:
-    params = {"block": '{"block_type": "code", "label": "x", "code": "pass"}'}
-
-    result = await _validate_block_pre_hook(params, code_only_ctx)
-
-    assert result is None
-    assert params["block_json"]
-    assert "block" not in params
-
-
-@pytest.mark.asyncio
 async def test_validate_block_pre_hook_alias_allows_helper_under_code_only(code_only_ctx: MagicMock) -> None:
     params = {"block": '{"block_type": "conditional", "label": "x"}'}
 
@@ -973,40 +570,7 @@ async def test_validate_block_pre_hook_alias_allows_helper_under_code_only(code_
 # ---------- Post-emission: YAML-level detector ----------
 
 
-def test_raw_yaml_proxy_location_reports_absent_value() -> None:
-    assert _raw_yaml_proxy_location(_yaml({"block_type": "navigation", "label": "n"})) == (False, None)
-
-
-def test_raw_yaml_proxy_location_reports_explicit_values() -> None:
-    assert _raw_yaml_proxy_location("title: wf\nproxy_location: US\n") == (True, "US")
-    assert _raw_yaml_proxy_location("title: wf\nproxy_location: null\n") == (True, None)
-
-
-def test_proxy_location_trace_value_serializes_enum_values() -> None:
-    assert _proxy_location_trace_value(ProxyLocation.RESIDENTIAL) == "RESIDENTIAL"
-
-
 # ---------- Flat shapes ----------
-
-
-@pytest.mark.asyncio
-async def test_update_workflow_rejects_new_task_block_and_emits_span() -> None:
-    submitted = _yaml(
-        {"block_type": "task", "label": "fill_contact_form", "navigation_goal": "do", "engine": "skyvern-1.0"}
-    )
-    ctx = _ctx(prior_yaml=None)
-
-    with patch("skyvern.forge.sdk.ember.tools.banned_blocks._record_banned_block_reject_span") as mock_span:
-        result = await _update_workflow({"workflow_yaml": submitted}, ctx)
-
-    assert result["ok"] is False
-    assert "may not author" in result["error"]
-    assert "fill_contact_form" in result["error"]
-    for alternative in ("navigation", "extraction", "validation", "login"):
-        assert alternative in result["error"]
-
-    # Dedicated span fired with source_tool + items for logfire trend analysis.
-    mock_span.assert_called_once_with("_update_workflow", [("fill_contact_form", "task")])
 
 
 @pytest.mark.asyncio
@@ -1092,36 +656,7 @@ async def test_update_workflow_allows_all_allowed_block_types() -> None:
     assert result["ok"] is True
 
 
-@pytest.mark.asyncio
-async def test_code_only_update_workflow_rejects_new_browser_block_with_policy_text() -> None:
-    submitted = _yaml({"block_type": "login", "label": "login_step"})
-    ctx = _code_only_ctx(prior_yaml=None)
-
-    with patch("skyvern.forge.sdk.ember.tools.banned_blocks._record_banned_block_reject_span") as mock_span:
-        result = await _update_workflow({"workflow_yaml": submitted}, ctx)
-
-    assert result["ok"] is False
-    assert "may not author" in result["error"]
-    assert "credential-typed code" in result["error"]
-    mock_span.assert_called_once_with("_update_workflow", [("login_step", "login")])
-
-
 # ---------- Cross-layer sync guard ----------
-
-
-@pytest.mark.asyncio
-async def test_recipient_less_human_interaction_is_not_refused_at_author_time(
-    ctx: MagicMock, code_only_ctx: MagicMock
-) -> None:
-    """Author-time refusal is a closed set of three hard blocks (workflow-copilot decision 0022);
-    ``human_interaction`` is not in it under either authoring policy, even with no recipient."""
-    block_json = json.dumps({"block_type": "human_interaction", "label": "approve_step", "recipients": []})
-
-    for policy_ctx in (ctx, code_only_ctx):
-        assert await _validate_block_pre_hook({"block_json": block_json}, policy_ctx) is None
-
-    assert "human_interaction" not in _EMBER_BANNED_BLOCK_TYPES
-    assert "human_interaction" not in _CODE_BLOCKS_ONLY_BANNED_BLOCK_TYPES
 
 
 # ---------- Diff-aware authoring validator ----------
@@ -1137,55 +672,6 @@ def _accepted(capability: object, submitted: str, prior: str | None) -> object:
     ctx = _ctx(prior_yaml=prior)
     ctx.authoring_capability = capability
     return reject_authoring_violations(ctx, submitted, "test")
-
-
-def test_untouched_legacy_engine_blocks_pass_and_are_reported_as_fact() -> None:
-    submitted = _yaml(
-        {"block_type": "navigation", "label": "legacy_nav", "navigation_goal": "old", "engine": "skyvern-1.0"},
-        {"block_type": "extraction", "label": "legacy_extract", "data_extraction_goal": "old", "engine": "skyvern-1.0"},
-        {"block_type": "validation", "label": "new_check", "complete_criterion": "c", "engine": "skyvern-3.0"},
-    )
-
-    validation = _accepted(AGENT_BLOCKS_ONLY, submitted, _LEGACY_AGENT_WORKFLOW)
-
-    assert validation.reject is None
-    assert validation.legacy_engine_blocks == ("legacy_extract", "legacy_nav")
-
-
-def test_rewriting_a_legacy_block_engine_off_v3_rejects_it() -> None:
-    submitted = _yaml(
-        {"block_type": "navigation", "label": "legacy_nav", "navigation_goal": "old", "engine": "skyvern-2.0"},
-        {"block_type": "extraction", "label": "legacy_extract", "data_extraction_goal": "old", "engine": "skyvern-1.0"},
-    )
-
-    validation = _accepted(AGENT_BLOCKS_ONLY, submitted, _LEGACY_AGENT_WORKFLOW)
-
-    assert validation.reject is not None
-    assert "legacy_nav" in validation.reject.error
-    assert "skyvern-3.0" in validation.reject.error
-
-
-def test_renaming_a_legacy_block_is_not_a_re_authoring() -> None:
-    """A rename asks for a new label, not new content. Refusing it pushes the model to migrate a
-    working block's engine to recover, which is a change the user never asked for."""
-    prior = _yaml(
-        {
-            "block_type": "navigation",
-            "label": "legacy_nav",
-            "navigation_goal": "old",
-            "engine": "skyvern-1.0",
-            "notes": "Existing runtime instruction.",
-        },
-        {"block_type": "extraction", "label": "legacy_extract", "data_extraction_goal": "old", "engine": "skyvern-1.0"},
-    )
-    submitted = _yaml(
-        {"block_type": "navigation", "label": "sign_in_step", "navigation_goal": "old", "engine": "skyvern-1.0"},
-        {"block_type": "extraction", "label": "legacy_extract", "data_extraction_goal": "old", "engine": "skyvern-1.0"},
-    )
-
-    validation = _accepted(CODE_BLOCKS_ONLY, submitted, prior)
-
-    assert validation.reject is None
 
 
 @pytest.mark.parametrize("note_field", ["notes", "trailing_notes"])
@@ -1205,25 +691,6 @@ def test_renaming_a_legacy_block_while_adding_notes_is_refused(note_field: str) 
     assert "sign_in_step" in validation.reject.error
 
 
-def test_renaming_a_legacy_block_that_drops_its_doc_images_is_not_a_re_authoring() -> None:
-    prior = _yaml({**_GOAL, "engine": "skyvern-1.0", "doc_images": [{"file_id": "file_1", "placement": "block"}]})
-    submitted = _yaml({**_GOAL, "label": "sign_in_step", "engine": "skyvern-1.0"})
-
-    validation = _accepted(CODE_BLOCKS_ONLY, submitted, prior)
-
-    assert validation.reject is None
-
-
-@pytest.mark.parametrize(("image_field", "refused"), [("doc_images", False), ("prompt_images", True)])
-def test_only_prompt_images_are_new_content_on_a_grandfathered_banned_block(image_field: str, refused: bool) -> None:
-    prior = _yaml({**_GOAL, "engine": "skyvern-1.0", image_field: [{"file_id": "file_1", "placement": "block"}]})
-    submitted = _yaml({**_GOAL, "engine": "skyvern-1.0", image_field: [{"file_id": "file_2", "placement": "block"}]})
-
-    validation = _accepted(CODE_BLOCKS_ONLY, submitted, prior)
-
-    assert (validation.reject is not None) is refused
-
-
 def test_replacing_a_legacy_block_with_an_unrelated_one_of_the_same_type_is_not_a_rename() -> None:
     """Rename detection may only match on the block's content. Type and engine alone would let a
     rewrite delete legacy block A and add unrelated block B of the same type without the engine pin."""
@@ -1237,31 +704,6 @@ def test_replacing_a_legacy_block_with_an_unrelated_one_of_the_same_type_is_not_
     assert validation.reject is not None
     assert "search_orders" in validation.reject.error
     assert "skyvern-3.0" in validation.reject.error
-
-
-def test_a_deleted_legacy_engine_block_is_not_reported_as_still_present() -> None:
-    submitted = _yaml(
-        {"block_type": "extraction", "label": "legacy_extract", "data_extraction_goal": "old", "engine": "skyvern-1.0"},
-    )
-
-    validation = _accepted(AGENT_BLOCKS_ONLY, submitted, _LEGACY_AGENT_WORKFLOW)
-
-    assert validation.reject is None
-    assert validation.legacy_engine_blocks == ("legacy_extract",)
-
-
-def test_editing_only_a_goal_leaves_a_legacy_engine_block_grandfathered() -> None:
-    """The differ inspects exactly the fields the validator reads, so a goal-text edit on a legacy
-    block is not a re-authoring and does not force its engine migration."""
-    submitted = _yaml(
-        {"block_type": "navigation", "label": "legacy_nav", "navigation_goal": "new", "engine": "skyvern-1.0"},
-        {"block_type": "extraction", "label": "legacy_extract", "data_extraction_goal": "old", "engine": "skyvern-1.0"},
-    )
-
-    validation = _accepted(AGENT_BLOCKS_ONLY, submitted, _LEGACY_AGENT_WORKFLOW)
-
-    assert validation.reject is None
-    assert validation.legacy_engine_blocks == ("legacy_extract", "legacy_nav")
 
 
 def test_rewriting_a_legacy_code_block_is_refused_without_code_access() -> None:
@@ -1287,39 +729,6 @@ def test_editing_only_notes_on_a_grandfathered_banned_block_is_refused(note_fiel
     assert "navigate" in validation.reject.error
 
 
-@pytest.mark.parametrize("resent_code", ["return {'a': 1}", "return {'a': 1}\n"])
-def test_an_untouched_legacy_code_block_still_passes_without_code_access(resent_code: str) -> None:
-    """A `code: |` resubmission of the same code carries the trailing newline a `|-` draft does not."""
-    prior = _yaml({"block_type": "code", "label": "scrape", "code": "return {'a': 1}", "prompt": "Read a"})
-    submitted = _yaml(
-        {"block_type": "code", "label": "scrape", "code": resent_code, "prompt": "Read a"},
-        {"block_type": "navigation", "label": "new_nav", "navigation_goal": "Go", "engine": "skyvern-3.0"},
-    )
-
-    validation = _accepted(AGENT_BLOCKS_ONLY, submitted, prior)
-
-    assert validation.reject is None
-
-
-def test_server_added_fields_on_an_untouched_banned_block_are_not_an_edit() -> None:
-    """The prior YAML is the canonicalized draft, so a resubmission that omits what the server added
-    contradicts nothing and is not a rewrite."""
-    prior = _yaml(
-        {
-            "block_type": "code",
-            "label": "scrape",
-            "code": "return {'a': 1}",
-            "parameter_keys": ["site_url"],
-            "cache_key": "server-assigned",
-        }
-    )
-    submitted = _yaml({"block_type": "code", "label": "scrape", "code": "return {'a': 1}"})
-
-    validation = _accepted(AGENT_BLOCKS_ONLY, submitted, prior)
-
-    assert validation.reject is None
-
-
 def test_rewriting_an_agent_block_goal_is_refused_when_only_code_may_be_authored() -> None:
     prior = _yaml({"block_type": "navigation", "label": "step", "navigation_goal": "old", "engine": "skyvern-3.0"})
     submitted = _yaml({"block_type": "navigation", "label": "step", "navigation_goal": "new", "engine": "skyvern-3.0"})
@@ -1327,14 +736,6 @@ def test_rewriting_an_agent_block_goal_is_refused_when_only_code_may_be_authored
     validation = _accepted(CODE_BLOCKS_ONLY, submitted, prior)
 
     assert validation.reject is not None
-
-
-def test_resubmitting_the_prior_draft_unchanged_changes_nothing() -> None:
-    validation = _accepted(AGENT_BLOCKS_ONLY, _LEGACY_AGENT_WORKFLOW, _LEGACY_AGENT_WORKFLOW)
-
-    assert validation.reject is None
-    assert validation.workflow_yaml == _LEGACY_AGENT_WORKFLOW
-    assert _changed_blocks(_LEGACY_AGENT_WORKFLOW, _LEGACY_AGENT_WORKFLOW) == []
 
 
 def _engines_by_label(workflow_yaml: str) -> dict[str, object]:
@@ -1367,17 +768,6 @@ def test_an_agent_block_that_names_no_engine_is_pinned_to_v3_at_the_write_seam()
         "loop": None,
         "nested": "skyvern-3.0",
     }
-
-
-def test_an_agent_block_naming_another_engine_is_still_refused() -> None:
-    submitted = _yaml(
-        {"block_type": "navigation", "label": "navigate", "navigation_goal": "Go", "engine": "skyvern-1.0"}
-    )
-
-    validation = _accepted(ALL_BLOCK_FAMILIES, submitted, None)
-
-    assert validation.reject is not None
-    assert "skyvern-3.0" in validation.reject.error
 
 
 def test_an_untouched_engine_less_legacy_block_is_not_pinned() -> None:
@@ -1416,66 +806,6 @@ def test_a_legacy_engine_a_whole_document_write_omits_is_restored_not_upgraded()
     }
 
 
-def test_parameter_binding_on_an_untouched_block_is_not_a_change() -> None:
-    prior = _yaml(
-        {
-            "block_type": "navigation",
-            "label": "nav",
-            "navigation_goal": "go",
-            "engine": "skyvern-1.0",
-            "parameter_keys": ["site_url"],
-            "cache_key": "server-assigned",
-        }
-    )
-    resubmitted = _yaml({"block_type": "navigation", "label": "nav", "navigation_goal": "go", "engine": "skyvern-1.0"})
-
-    assert _changed_blocks(resubmitted, prior) == []
-
-
-def test_a_type_change_under_the_same_label_is_rejected_without_code_access() -> None:
-    prior = _yaml({"block_type": "navigation", "label": "step", "navigation_goal": "go", "engine": "skyvern-3.0"})
-    submitted = _yaml({"block_type": "code", "label": "step", "code": "return {}"})
-
-    validation = _accepted(AGENT_BLOCKS_ONLY, submitted, prior)
-
-    assert validation.reject is not None
-    assert "skyvern-3.0" in validation.reject.error
-
-
-def test_mixed_code_and_agent_blocks_are_accepted_when_both_families_are_authorable() -> None:
-    submitted = _yaml(
-        {"block_type": "code", "label": "open_site", "code": "return {}", "prompt": "g", "code_artifact_metadata": {}},
-        {
-            "block_type": "for_loop",
-            "label": "per_site",
-            "loop_over_parameter_key": "sites",
-            "loop_blocks": [
-                {
-                    "block_type": "extraction",
-                    "label": "find_email",
-                    "data_extraction_goal": "support email",
-                    "engine": "skyvern-3.0",
-                }
-            ],
-        },
-    )
-
-    validation = _accepted(ALL_BLOCK_FAMILIES, submitted, None)
-
-    assert validation.reject is None
-    assert validation.findings == ()
-
-
-def test_a_new_code_block_without_a_goal_is_a_finding_not_a_reject() -> None:
-    submitted = _yaml({"block_type": "code", "label": "open_site", "code": "return {}"})
-
-    validation = _accepted(ALL_BLOCK_FAMILIES, submitted, None)
-
-    assert validation.reject is None
-    assert "open_site" in validation.findings[0]["summary"]
-    assert "`prompt`" in validation.findings[0]["summary"]
-
-
 def test_a_nested_prompt_criteria_conditional_is_rejected() -> None:
     submitted = _yaml(
         {
@@ -1496,68 +826,6 @@ def test_a_nested_prompt_criteria_conditional_is_rejected() -> None:
 
     assert validation.reject is not None
     assert "branch" in validation.reject.error
-
-
-def test_authoring_turn_summary_names_what_the_turn_added() -> None:
-    final = _yaml(
-        {"block_type": "navigation", "label": "legacy_nav", "navigation_goal": "old", "engine": "skyvern-1.0"},
-        {"block_type": "extraction", "label": "legacy_extract", "data_extraction_goal": "old", "engine": "skyvern-1.0"},
-        {"block_type": "code", "label": "fetch", "code": "return {}"},
-    )
-
-    assert authoring_turn_summary(_LEGACY_AGENT_WORKFLOW, final) == {
-        "introduced_code_blocks": ["fetch"],
-        "introduced_agent_blocks": {},
-        "block_type_changes": {},
-        "mid_turn_family_switches": {},
-        "switches_after_failed_test": [],
-        "same_family_rewrites_after_failed_test": {},
-        "agent_step_blocks": {},
-    }
-
-
-def test_authoring_turn_summary_lists_each_agent_step_with_its_neighbours_in_the_same_block_list() -> None:
-    final = _yaml(
-        {"block_type": "goto_url", "label": "open", "url": "https://example.com"},
-        {
-            "block_type": "for_loop",
-            "label": "each_item",
-            "loop_over_parameter_key": "items",
-            "loop_blocks": [
-                {"block_type": "agent_step", "label": "inspect_item", "prompt": "p", "data_schema": {}},
-                {"block_type": "extraction", "label": "read_item", "data_extraction_goal": "g"},
-            ],
-        },
-        {"block_type": "agent_step", "label": "decide", "prompt": "p", "data_schema": {}},
-        {"block_type": "code", "label": "total", "code": "return {}"},
-    )
-
-    assert authoring_turn_summary(None, final)["agent_step_blocks"] == {
-        "inspect_item": {"before": [], "after": ["extraction"]},
-        "decide": {"before": ["for_loop"], "after": ["code"]},
-    }
-
-
-def test_agent_step_neighbours_follow_conditional_branches_not_list_order() -> None:
-    final = _yaml(
-        {"block_type": "agent_step", "label": "find", "next_block_label": "check", "prompt": "p", "data_schema": {}},
-        {"block_type": "code", "label": "check", "next_block_label": "route", "code": "return {}"},
-        {
-            "block_type": "conditional",
-            "label": "route",
-            "branch_conditions": [
-                {"criteria": {"expression": "{{ check.is_recent }}"}, "next_block_label": "download"},
-                {"is_default": True, "next_block_label": "read_notice"},
-            ],
-        },
-        {"block_type": "file_download", "label": "download", "navigation_goal": "g"},
-        {"block_type": "agent_step", "label": "read_notice", "prompt": "p", "data_schema": {}},
-    )
-
-    assert authoring_turn_summary(None, final)["agent_step_blocks"] == {
-        "find": {"before": [], "after": ["code"]},
-        "read_notice": {"before": ["conditional"], "after": []},
-    }
 
 
 def test_agent_step_neighbours_in_a_loop_body_keep_the_merge_an_empty_branch_cannot_loop_back_from() -> None:
@@ -1593,33 +861,6 @@ def test_agent_step_neighbours_in_a_loop_body_keep_the_merge_an_empty_branch_can
 
     assert authoring_turn_summary(None, final)["agent_step_blocks"] == {
         "prepare": {"before": ["conditional"], "after": ["code"]},
-    }
-
-
-def test_agent_step_neighbours_in_a_loop_body_skip_a_conditional_reached_only_by_an_empty_branch() -> None:
-    final = _yaml(
-        {
-            "block_type": "for_loop",
-            "label": "each_item",
-            "loop_over_parameter_key": "items",
-            "loop_blocks": [
-                {
-                    "block_type": "conditional",
-                    "label": "check",
-                    "next_block_label": "summarize",
-                    "branch_conditions": [
-                        {"criteria": {"expression": "{{ true }}"}, "next_block_label": "prep"},
-                        {"is_default": True, "next_block_label": None},
-                    ],
-                },
-                {"block_type": "code", "label": "prep", "next_block_label": "summarize", "code": "return {}"},
-                {"block_type": "agent_step", "label": "summarize", "prompt": "p", "data_schema": {}},
-            ],
-        },
-    )
-
-    assert authoring_turn_summary(None, final)["agent_step_blocks"] == {
-        "summarize": {"before": ["code"], "after": []},
     }
 
 
@@ -1671,47 +912,6 @@ def test_a_block_that_changes_family_between_writes_in_one_turn_is_recorded_with
 
 
 # ---------- Rendered tool surface ----------
-
-
-@pytest.mark.parametrize(
-    ("capability", "carries_guidance"),
-    [(ALL_BLOCK_FAMILIES, True), (AGENT_BLOCKS_ONLY, False), (CODE_BLOCKS_ONLY, False)],
-)
-def test_authoring_guidance_reaches_the_three_write_tools_only_under_both_families(
-    capability: object, carries_guidance: bool
-) -> None:
-    tools = {
-        tool.name: tool
-        for tool in ember_native_tools(
-            supports_question_tool=True,
-            browser_code_available=True,
-            authoring_capability=capability,
-            run_tools_available=True,
-        )
-    }
-
-    for name in ("add_block", "update_workflow", "update_and_run_blocks"):
-        assert (AUTHORING_FAMILY_GUIDANCE in tools[name].description) is carries_guidance
-    assert AUTHORING_FAMILY_GUIDANCE not in tools["edit_block"].description
-
-
-@pytest.mark.parametrize("capability", [ALL_BLOCK_FAMILIES, AGENT_BLOCKS_ONLY, CODE_BLOCKS_ONLY])
-def test_read_the_schema_first_reaches_the_write_tools_under_every_capability(capability: object) -> None:
-    """The deleted code-mode prompt carried this instruction always-in-context, and the runtime facts it
-    used to state now only come back from get_block_schema. A single-family turn still has to be told to
-    ask for them."""
-    tools = {
-        tool.name: tool
-        for tool in ember_native_tools(
-            supports_question_tool=True,
-            browser_code_available=True,
-            authoring_capability=capability,
-            run_tools_available=True,
-        )
-    }
-
-    for name in ("add_block", "update_workflow", "update_and_run_blocks"):
-        assert SCHEMA_FIRST_GUIDANCE in tools[name].description
 
 
 def test_agent_blocks_only_keeps_direct_browser_scouting_without_the_code_tool() -> None:

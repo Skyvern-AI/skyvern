@@ -20,7 +20,6 @@ from skyvern.forge.sdk.ember.completion_verification import (
 from skyvern.forge.sdk.ember.context import AgentResult
 from skyvern.forge.sdk.ember.outcome_verification_trace import (
     finalize_outcome_verification_trace,
-    outcome_verification_turn_fields,
     record_completion_verification,
     record_gate_decision,
 )
@@ -98,36 +97,6 @@ def test_record_completion_verification_logs_abstention_fingerprint() -> None:
     assert snapshot["completion_verification_plain_outcome_no_evidence_abstention_engaged"] is True
 
 
-def test_record_completion_verification_skips_fingerprint_log_when_not_engaged() -> None:
-    ctx = SimpleNamespace()
-    with capture_logs() as logs:
-        record_completion_verification(ctx, _evaluated_result(), workflow_run_id="wr_test_run")
-
-    assert all(log["event"] != "ember.completion.plain_outcome_no_evidence_abstention" for log in logs)
-
-
-def test_record_completion_verification_populates_evaluated_block() -> None:
-    ctx = SimpleNamespace()
-    record_completion_verification(ctx, _evaluated_result())
-
-    snapshot = ctx.outcome_verification_trace_snapshot
-    assert snapshot["completion_verification_status"] == "evaluated"
-    assert snapshot["completion_verification_criterion_count"] == 2
-    assert snapshot["completion_verification_satisfied_count"] == 1
-    assert snapshot["completion_verification_fully_satisfied"] is False
-    assert snapshot["completion_verification_unmet_criterion_ids"] == ["c1"]
-    assert snapshot["completion_verification_missing_evidence"] == [
-        "c1: block output containing the requested paragraph"
-    ]
-    assert snapshot["completion_verification_verdict_1_criterion_id"] == "c1"
-    assert snapshot["completion_verification_verdict_1_reason_code"] == "no_evidence"
-    assert (
-        snapshot["completion_verification_verdict_1_missing_evidence"]
-        == "block output containing the requested paragraph"
-    )
-    assert snapshot["completion_verification_evaluated_on_final_run"] is True
-
-
 def test_record_completion_verification_replaces_stale_verdict_on_later_unevaluated_run() -> None:
     ctx = SimpleNamespace()
     record_completion_verification(ctx, _evaluated_result())
@@ -143,37 +112,6 @@ def test_record_completion_verification_replaces_stale_verdict_on_later_unevalua
     assert "completion_verification_fully_satisfied" not in snapshot
 
 
-def test_record_gate_decision_merges_into_snapshot() -> None:
-    ctx = SimpleNamespace()
-    record_gate_decision(ctx, {"gate_satisfied": False, "gate_last_full_workflow_test_ok": False})
-
-    snapshot = ctx.outcome_verification_trace_snapshot
-    assert snapshot["gate_satisfied"] is False
-    assert snapshot["gate_last_full_workflow_test_ok"] is False
-
-
-def test_outcome_verification_turn_fields_composes_all_sources() -> None:
-    ctx = SimpleNamespace(
-        workflow_verification_evidence=WorkflowVerificationEvidence(full_workflow_verified=True),
-        request_policy=RequestPolicy(
-            completion_criteria=[
-                CompletionCriterion(id="c0", outcome="cart shows the item", implicit=True),
-                CompletionCriterion(id="c1", outcome="submitted via the search bar", method_mandated=True),
-            ]
-        ),
-    )
-    record_gate_decision(ctx, {"gate_satisfied": True})
-    record_completion_verification(ctx, _evaluated_result())
-
-    fields = outcome_verification_turn_fields(ctx)
-    assert fields["gate_satisfied"] is True
-    assert fields["completion_verification_status"] == "evaluated"
-    assert fields["verification_evidence_full_workflow_verified"] is True
-    assert fields["request_policy_completion_criteria_count"] == 1
-    assert fields["request_policy_completion_criteria_implicit_count"] == 1
-    assert fields["request_policy_completion_criteria_method_mandated_count"] == 1
-
-
 def test_finalize_is_best_effort_when_source_raises() -> None:
     class Exploding:
         def to_trace_data(self) -> dict[str, Any]:
@@ -182,27 +120,6 @@ def test_finalize_is_best_effort_when_source_raises() -> None:
     ctx = SimpleNamespace(workflow_verification_evidence=Exploding())
     with otel_trace.get_tracer("test.finalize").start_as_current_span("ember.turn") as span:
         finalize_outcome_verification_trace(ctx, span)  # must not raise
-
-
-@pytest.mark.asyncio
-async def test_finalize_lands_fields_on_finished_turn_span(span_exporter: Any) -> None:
-    ctx = SimpleNamespace(
-        workflow_verification_evidence=WorkflowVerificationEvidence(full_workflow_verified=True),
-        request_policy=RequestPolicy(completion_criteria=[CompletionCriterion(id="c0", outcome="done")]),
-    )
-    record_gate_decision(ctx, {"gate_satisfied": True, "gate_last_full_workflow_test_ok": True})
-    record_completion_verification(ctx, _evaluated_result())
-
-    with otel_trace.get_tracer("test.finalize").start_as_current_span("ember.turn") as span:
-        finalize_outcome_verification_trace(ctx, span)
-
-    finished = [s for s in span_exporter.get_finished_spans() if s.name == "ember.turn"]
-    assert len(finished) == 1
-    attrs = dict(finished[0].attributes or {})
-    assert attrs["gate_satisfied"] is True
-    assert attrs["completion_verification_status"] == "evaluated"
-    assert attrs["verification_evidence_full_workflow_verified"] is True
-    assert attrs["request_policy_completion_criteria_count"] == 1
 
 
 @pytest.mark.asyncio

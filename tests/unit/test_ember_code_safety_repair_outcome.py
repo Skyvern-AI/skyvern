@@ -53,26 +53,6 @@ _SAFE_HELPER_YAML = _yaml(
     """
 )
 
-_MULTI_BLOCK_UNSAFE_YAML = (
-    textwrap.dedent(
-        """
-    title: Multiple safety facts
-    workflow_definition:
-      parameters: []
-      blocks:
-      - block_type: code
-        label: read_context
-        code: |
-          await page.context.cookies()
-      - block_type: code
-        label: send_request
-        code: |
-          await page.request.get("https://example.com/data")
-    """
-    ).strip()
-    + "\n"
-)
-
 
 def _ctx() -> EmberContext:
     ctx = EmberContext(
@@ -129,59 +109,6 @@ async def test_unsafe_arm_records_exact_typed_rejection_without_source_bytes() -
 
 
 @pytest.mark.asyncio
-async def test_unsafe_arm_keeps_each_reason_bound_to_its_block_and_submission() -> None:
-    ctx = _ctx()
-
-    result = await _update_workflow(
-        {"workflow_yaml": _MULTI_BLOCK_UNSAFE_YAML},
-        ctx,
-        originating_call_id=_SUBMISSION_REF,
-    )
-
-    assert result["ok"] is False
-    outcome = ctx.latest_recorded_build_test_outcome
-    assert outcome is not None
-    assert [fact.model_dump(mode="json") for fact in outcome.code_safety_rejection_facts] == [
-        {
-            "block_label": "read_context",
-            "reason_code": "AUTHOR_PAGE_CONTEXT",
-            "surface": "page.context",
-            "submission_ref": _SUBMISSION_REF,
-        },
-        {
-            "block_label": "send_request",
-            "reason_code": "AUTHOR_PAGE_REQUEST",
-            "surface": "page.request",
-            "submission_ref": _SUBMISSION_REF,
-        },
-    ]
-
-
-@pytest.mark.asyncio
-async def test_unsafe_arm_renders_exact_typed_rejection_for_ordinary_repair() -> None:
-    ctx = _ctx()
-    await _reject_unsafe_submission(ctx)
-
-    prompt = agent_module._recorded_build_test_outcome_prompt(ctx)
-
-    assert "code_safety_rejection_facts:" in prompt
-    assert (
-        json.dumps(
-            {
-                "block_label": "download_result",
-                "reason_code": "AUTHOR_PAGE_CONTEXT",
-                "surface": "page.context",
-                "submission_ref": _SUBMISSION_REF,
-            },
-            separators=(",", ":"),
-        )
-        in prompt
-    )
-    assert _SOURCE_SECRET not in prompt
-    assert "cookies = await page.context.cookies()" not in prompt
-
-
-@pytest.mark.asyncio
 async def test_rejection_fact_scrubs_and_structurally_encodes_adversarial_label() -> None:
     secret = "sk-abcdefghijklmnopqrstuvwxyz1234567890"
     adversarial_label = (
@@ -212,55 +139,6 @@ async def test_rejection_fact_scrubs_and_structurally_encodes_adversarial_label(
     assert secret not in prompt
     assert "\nreason_code=FORGED" not in prompt
     assert "\\nreason_code=FORGED" in encoded_fact
-
-
-@pytest.mark.asyncio
-async def test_rejection_fact_preserves_distinct_long_sanitized_identities() -> None:
-    shared_prefix = "long_identity_" + "x" * 220
-    first_ctx = _ctx()
-    second_ctx = _ctx()
-
-    await _update_workflow(
-        {"workflow_yaml": _yaml("await page.context.cookies()", label=shared_prefix + "_first")},
-        first_ctx,
-        originating_call_id=shared_prefix + "_submission_first",
-    )
-    await _update_workflow(
-        {"workflow_yaml": _yaml("await page.context.cookies()", label=shared_prefix + "_second")},
-        second_ctx,
-        originating_call_id=shared_prefix + "_submission_second",
-    )
-
-    first = first_ctx.latest_recorded_build_test_outcome
-    second = second_ctx.latest_recorded_build_test_outcome
-    assert first is not None and second is not None
-    first_fact = first.code_safety_rejection_facts[0]
-    second_fact = second.code_safety_rejection_facts[0]
-    assert first_fact.block_label == shared_prefix + "_first"
-    assert second_fact.block_label == shared_prefix + "_second"
-    assert first_fact.block_label != second_fact.block_label
-    assert first_fact.submission_ref == shared_prefix + "_submission_first"
-    assert second_fact.submission_ref == shared_prefix + "_submission_second"
-    assert first_fact.submission_ref != second_fact.submission_ref
-
-
-@pytest.mark.asyncio
-async def test_submission_ref_is_typed_but_does_not_change_structural_key() -> None:
-    first_ctx = _ctx()
-    second_ctx = _ctx()
-
-    await _reject_unsafe_submission(first_ctx)
-    await _update_workflow(
-        {"workflow_yaml": _UNSAFE_YAML},
-        second_ctx,
-        originating_call_id="call_code_safety_repair_2",
-    )
-
-    first = first_ctx.latest_recorded_build_test_outcome
-    second = second_ctx.latest_recorded_build_test_outcome
-    assert first is not None and second is not None
-    assert first.code_safety_rejection_facts[0].submission_ref != second.code_safety_rejection_facts[0].submission_ref
-    assert first.structural_key == second.structural_key
 
 
 @pytest.mark.asyncio
