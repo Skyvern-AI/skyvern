@@ -927,7 +927,7 @@ async def test_anthropic_call_stats_uses_pricing_or_fallback(
             + 20 * rates["cache_creation_input_token_cost"]
         )
     else:
-        expected_cost = (3.0 * 100 + 15.0 * 10 + 0.3 * 50) / 1_000_000
+        expected_cost = (3.0 * 100 + 15.0 * 10 + 0.3 * 50 + 3.75 * 20) / 1_000_000
     if pricing_case == "lookup_error":
         monkeypatch.setattr(litellm, "get_model_info", MagicMock(side_effect=RuntimeError("pricing lookup failed")))
 
@@ -935,6 +935,7 @@ async def test_anthropic_call_stats_uses_pricing_or_fallback(
 
     assert stats.llm_cost == pytest.approx(expected_cost)
     assert stats.llm_cost_available is True
+    assert (stats.input_tokens, stats.cached_tokens) == (170, 50)
 
 
 @pytest.mark.asyncio
