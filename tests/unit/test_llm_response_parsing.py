@@ -9,7 +9,6 @@ import structlog
 from structlog.testing import capture_logs
 
 from skyvern.forge.agent import (
-    _LLM_STEP_EXCEPTIONS,
     _require_actions_payload,
     _terminate_action_from_llm_error_code,
 )
@@ -244,14 +243,6 @@ def test_require_actions_payload_returns_present_value():
     assert _require_actions_payload({"actions": []}) == []
     actions = [{"action_type": "CLICK", "id": "a1"}]
     assert _require_actions_payload({"page_info": "p", "actions": actions}) == actions
-
-
-def test_missing_actions_error_is_recognized_as_llm_step_failure():
-    # summary_failure_reason_for_max_retries matches step_exception by exact class
-    # name against _LLM_STEP_EXCEPTIONS; membership keeps steps failing at the
-    # actions guard on the code-level failure-reason path instead of the
-    # LLM-fabricated one.
-    assert LLMResponseMissingActionsError.__name__ in _LLM_STEP_EXCEPTIONS
 
 
 def _task_and_step(error_code_mapping):

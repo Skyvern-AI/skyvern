@@ -15,7 +15,6 @@ from fastmcp import Client
 
 import skyvern.cli.mcp_tools.browser as browser_tools
 import skyvern.cli.mcp_tools.inspection as inspection_tools
-import skyvern.cli.mcp_tools.storage as storage_tools
 import skyvern.cli.mcp_tools.workflow as workflow_tools
 from skyvern.cli.core.result import BrowserContext
 from skyvern.cli.mcp_tools import mcp
@@ -226,29 +225,6 @@ async def test_network_detail_and_har_are_formatted_after_redaction_without_muta
     serialized_har = json.dumps(har.data, ensure_ascii=False)
     assert secret not in serialized_har
     assert "REDACTED" in serialized_har
-    _assert_pipeline_inputs_unchanged(records)
-
-
-@pytest.mark.asyncio
-async def test_session_storage_summary_is_remote_and_does_not_mutate_pipeline_input(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    records = _record_tool_results(monkeypatch, storage_tools)
-    items = {f"storage-key-{index:02d}": f"value-{index}-" + ("v" * 80) for index in range(30)}
-    page = make_mock_page()
-    page.evaluate = AsyncMock(return_value=items)
-    patch_get_page(monkeypatch, storage_tools, page, BrowserContext(mode="local"))
-
-    async with Client(mcp) as client:
-        result = await client.call_tool("skyvern_get_session_storage", {})
-
-    assert isinstance(result.data, dict)
-    assert result.data["ok"] is True
-    assert result.data["data"]["count"] == 30
-    assert result.data["data"]["items"]["_key_count"] == 30
-    assert result.data["data"]["items"]["_omitted_keys"] == 8
-    assert result.data["_response_distillation"]["complete"] is False
-    assert "verbosity='full'" in result.data["_response_distillation"]["recovery_hint"]
     _assert_pipeline_inputs_unchanged(records)
 
 

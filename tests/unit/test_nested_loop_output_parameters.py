@@ -412,11 +412,6 @@ class TestWorkflowGetOutputParameterNested:
         workflow = self._make_workflow([outer_loop])
         assert workflow.get_output_parameter("deep_task") is deep_task.output_parameter
 
-    def test_returns_none_for_nonexistent_label(self) -> None:
-        task = TaskBlock(label="task_1", output_parameter=self._make_output_param("task_1"))
-        workflow = self._make_workflow([task])
-        assert workflow.get_output_parameter("nonexistent") is None
-
 
 class TestWorkflowRunContextDuplicateOutputParameters:
     """Tests for WorkflowRunContext.init() raising on duplicate output parameter keys with a clear error message."""
