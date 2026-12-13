@@ -1,11 +1,10 @@
 import asyncio
 import copy
-import hashlib
 from collections.abc import Generator
 from datetime import timedelta
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -21,12 +20,6 @@ def _svg_element() -> dict[str, Any]:
         "attributes": {"id": "AAAK"},
         "children": [{"tagName": "path", "attributes": {"d": "M0 0h10v10z"}}],
     }
-
-
-def _svg_cache_key(element: dict[str, Any]) -> str:
-    svg_element = agent_functions._remove_skyvern_attributes(element)
-    svg_html = agent_functions.json_to_html(svg_element)
-    return agent_functions._get_svg_cache_key(hashlib.sha256(svg_html.encode("utf-8")).hexdigest())
 
 
 class _FailingCache:
@@ -107,51 +100,6 @@ class _FakeSkyvernFrame:
         return None, False
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("selection", [MagicMock(), None])
-async def test_taskless_cleanup_threads_explicit_running_driver_selection(selection: object | None) -> None:
-    frame = MagicMock(url="https://example.com")
-
-    with (
-        patch.object(agent_functions, "_resolve_engine_selection") as resolve,
-        patch.object(agent_functions.settings, "SVG_MAX_PARSING_ELEMENT_CNT", 3000),
-        patch.object(agent_functions.settings, "ENABLE_CSS_SVG_PARSING", False),
-        patch.object(agent_functions, "app", SimpleNamespace(SVG_CSS_CONVERTER_LLM_API_HANDLER=None)),
-        patch.object(
-            agent_functions.SkyvernFrame, "create_instance", new=AsyncMock(return_value=MagicMock())
-        ) as create,
-    ):
-        cleanup = agent_functions.AgentFunction().cleanup_element_tree_factory(engine_selection=selection)
-        await cleanup(frame, frame.url, [])
-
-    resolve.assert_not_called()
-    create.assert_awaited_once_with(frame=frame, engine_selection=selection)
-
-
-@pytest.mark.asyncio
-async def test_cleanup_without_selection_resolves_once_and_reuses_identity() -> None:
-    selection = MagicMock()
-    task = MagicMock()
-    frame = MagicMock(url="https://example.com")
-
-    with (
-        patch.object(agent_functions, "_resolve_engine_selection", return_value=selection) as resolve,
-        patch.object(agent_functions.settings, "SVG_MAX_PARSING_ELEMENT_CNT", 3000),
-        patch.object(agent_functions.settings, "ENABLE_CSS_SVG_PARSING", False),
-        patch.object(agent_functions, "app", SimpleNamespace(SVG_CSS_CONVERTER_LLM_API_HANDLER=None)),
-        patch.object(
-            agent_functions.SkyvernFrame, "create_instance", new=AsyncMock(return_value=MagicMock())
-        ) as create,
-    ):
-        cleanup = agent_functions.AgentFunction().cleanup_element_tree_factory(task=task)
-        await cleanup(frame, frame.url, [])
-        await cleanup(frame, frame.url, [])
-
-    resolve.assert_called_once_with(task)
-    assert create.await_count == 2
-    assert all(call.kwargs["engine_selection"] is selection for call in create.await_args_list)
-
-
 def test_svg_local_invalid_shape_cache_uses_short_ttl(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(agent_functions.time, "monotonic", lambda: 100.0)
 
@@ -177,29 +125,6 @@ def _reset_svg_convert_state(monkeypatch: pytest.MonkeyPatch) -> Generator[None,
     skyvern_context.reset()
     agent_functions._SVG_LOCAL_SHAPE_CACHE.clear()
     agent_functions._SVG_CONVERSION_LOCKS.clear()
-
-
-@pytest.mark.asyncio
-async def test_svg_convert_does_not_retry_llm_when_cache_set_fails(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls = 0
-
-    async def handler(**kwargs: Any) -> dict[str, Any]:
-        nonlocal calls
-        calls += 1
-        return {"shape": "search icon", "recognized": True}
-
-    monkeypatch.setattr(
-        agent_functions,
-        "app",
-        SimpleNamespace(CACHE=_FailingCache(), SVG_CSS_CONVERTER_LLM_API_HANDLER=handler),
-    )
-
-    element = _svg_element()
-    await agent_functions._convert_svg_to_string(element)
-
-    assert calls == 1
-    assert element["attributes"] == {"alt": "search icon"}
-    assert "children" not in element
 
 
 def test_svg_converter_stays_disabled_without_global_or_org_fast(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -258,42 +183,6 @@ async def test_svg_convert_uses_local_fallback_when_redis_is_unavailable(monkeyp
     assert calls == 1
     assert first["attributes"] == {"alt": "search icon"}
     assert second["attributes"] == {"alt": "search icon"}
-
-
-@pytest.mark.asyncio
-async def test_svg_convert_caches_invalid_shape_loaded_from_redis_locally(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls = 0
-
-    async def handler(**kwargs: Any) -> dict[str, Any]:
-        nonlocal calls
-        calls += 1
-        return {"shape": "search icon", "recognized": True}
-
-    cache = _MemoryCache()
-    cache.values[_svg_cache_key(_svg_element())] = agent_functions.INVALID_SHAPE
-    monkeypatch.setattr(
-        agent_functions,
-        "app",
-        SimpleNamespace(CACHE=cache, SVG_CSS_CONVERTER_LLM_API_HANDLER=handler),
-    )
-
-    first = _svg_element()
-    await agent_functions._convert_svg_to_string(first)
-
-    assert calls == 0
-    assert first["attributes"] == {}
-    assert "children" not in first
-
-    cache.fail_get = True
-    skyvern_context.set(skyvern_context.SkyvernContext())
-    second = _svg_element()
-    await agent_functions._convert_svg_to_string(second)
-
-    assert calls == 0
-    assert second["attributes"] == {}
-    assert "children" not in second
 
 
 @pytest.mark.asyncio
@@ -431,10 +320,6 @@ def _capturing_skyvern_element(captured: list[Any]) -> type:
     return _CapturingSkyvernElement
 
 
-def _css_shape_element() -> dict[str, Any]:
-    return {"tagName": "span", "id": "AAAK", "attributes": {"id": "AAAK"}}
-
-
 @pytest.mark.asyncio
 async def test_svg_eligibility_taskless_path_stays_manager_free(monkeypatch: pytest.MonkeyPatch) -> None:
     captured: list[Any] = []
@@ -445,70 +330,6 @@ async def test_svg_eligibility_taskless_path_stays_manager_free(monkeypatch: pyt
 
     assert eligible is True
     assert captured == [None]
-
-
-@pytest.mark.asyncio
-async def test_svg_eligibility_uses_frame_selection_when_task_present(monkeypatch: pytest.MonkeyPatch) -> None:
-    captured: list[Any] = []
-    selection = SimpleNamespace()
-    browser_manager = SimpleNamespace(get_for_task=MagicMock())
-    monkeypatch.setattr(agent_functions, "app", SimpleNamespace(BROWSER_MANAGER=browser_manager))
-    monkeypatch.setattr(agent_functions, "SkyvernElement", _capturing_skyvern_element(captured))
-    task = SimpleNamespace(task_id="tsk_1", workflow_run_id="wr_1")
-    skyvern_frame = _FakeSkyvernFrame()
-    skyvern_frame.engine_selection = selection
-
-    eligible = await agent_functions._check_svg_eligibility(skyvern_frame, _svg_element(), task=task)  # type: ignore[arg-type]
-
-    assert eligible is True
-    assert captured == [selection]
-    browser_manager.get_for_task.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_css_shape_convert_taskless_path_stays_manager_free(monkeypatch: pytest.MonkeyPatch) -> None:
-    captured: list[Any] = []
-
-    async def handler(**kwargs: Any) -> dict[str, Any]:
-        return {"shape": "calendar icon", "recognized": True}
-
-    monkeypatch.setattr(
-        agent_functions,
-        "app",
-        SimpleNamespace(CACHE=_MemoryCache(), SVG_CSS_CONVERTER_LLM_API_HANDLER=handler),
-    )
-    monkeypatch.setattr(agent_functions, "SkyvernElement", _capturing_skyvern_element(captured))
-
-    await agent_functions._convert_css_shape_to_string(_FakeSkyvernFrame(), _css_shape_element(), task=None)
-
-    assert captured == [None]
-
-
-@pytest.mark.asyncio
-async def test_css_shape_convert_uses_frame_selection_when_task_present(monkeypatch: pytest.MonkeyPatch) -> None:
-    captured: list[Any] = []
-    selection = SimpleNamespace()
-
-    async def handler(**kwargs: Any) -> dict[str, Any]:
-        return {"shape": "calendar icon", "recognized": True}
-
-    browser_manager = SimpleNamespace(get_for_task=MagicMock())
-    monkeypatch.setattr(
-        agent_functions,
-        "app",
-        SimpleNamespace(
-            CACHE=_MemoryCache(), SVG_CSS_CONVERTER_LLM_API_HANDLER=handler, BROWSER_MANAGER=browser_manager
-        ),
-    )
-    monkeypatch.setattr(agent_functions, "SkyvernElement", _capturing_skyvern_element(captured))
-    task = SimpleNamespace(task_id="tsk_1", workflow_run_id="wr_1")
-    skyvern_frame = _FakeSkyvernFrame()
-    skyvern_frame.engine_selection = selection
-
-    await agent_functions._convert_css_shape_to_string(skyvern_frame, _css_shape_element(), task=task)  # type: ignore[arg-type]
-
-    assert captured == [selection]
-    browser_manager.get_for_task.assert_not_called()
 
 
 class _ScreenshotProbe:

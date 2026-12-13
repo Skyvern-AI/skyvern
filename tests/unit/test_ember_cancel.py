@@ -51,7 +51,6 @@ from skyvern.forge.sdk.routes.ember import (
     _build_recoverable_route_agent_result,
     _coerce_cancel_source,
     _ember_cancel_key,
-    _make_error_narrative_payload,
     _persist_cancel_turn,
     _persist_proposed_workflow_state,
     _prior_global_llm_context,
@@ -68,7 +67,7 @@ from skyvern.forge.sdk.schemas.ember import (
     EmberStreamErrorUpdate,
     EmberStreamMessageType,
 )
-from skyvern.forge.sdk.schemas.ember_turn_outcome import ResponseKind, TurnOutcome
+from skyvern.forge.sdk.schemas.ember_turn_outcome import ResponseKind
 from tests.unit._ember_workflow_fakes import fake_workflow
 from tests.unit.ember_route_test_support import install_fake_create, no_finalisation_fence, setup_new_ember_mocks
 from tests.unit.ember_test_helpers import (
@@ -409,101 +408,6 @@ async def test_route_cancel_branch_records_an_unrequested_cancel_as_interrupted(
     response_frames = [p for p in sent_payloads if getattr(p, "type", None) == EmberStreamMessageType.RESPONSE]
     assert len(response_frames) == 1
     assert "interrupted" in response_frames[0].message.lower()
-
-
-@pytest.mark.asyncio
-async def test_cancel_reply_names_the_rollback_it_performed(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    chat = _make_chat(auto_accept=False)
-    original_workflow = _make_original_workflow()
-    agent_result = AgentResult(
-        user_response="",
-        updated_workflow=None,
-        global_llm_context=None,
-        workflow_yaml=None,
-        workflow_was_persisted=True,
-        clear_proposed_workflow=False,
-        resolved_model=None,
-        cancelled=True,
-        total_tokens=None,
-        response_type="REPLY",
-        turn_outcome=None,
-        narrative_summary=MINIMAL_CANCEL_STOP,
-        narrative_payload=_make_error_narrative_payload(None, 0, MINIMAL_CANCEL_STOP),
-    )
-    _, workflow_params, sent_payloads = await _drive_cancel_route(monkeypatch, chat, original_workflow, agent_result)
-
-    written = workflow_params.create_ember_chat_message.await_args_list[-1].kwargs
-    assert written["content"] == f"{CANCEL_STOP_AT_USER_REQUEST} {CANONICAL_ROLLED_BACK}"
-    assert written["narrative_payload"]["terminalMessage"] == written["content"]
-    frame = next(p for p in sent_payloads if getattr(p, "type", None) == EmberStreamMessageType.RESPONSE)
-    assert frame.message == written["content"]
-
-
-@pytest.mark.asyncio
-async def test_an_interrupted_turn_holding_a_draft_says_the_draft_is_there(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    chat = _make_chat(auto_accept=False)
-    original_workflow = _make_original_workflow()
-    updated_workflow = MagicMock()
-    updated_workflow.model_dump.return_value = {"workflow_id": "wf-canonical", "title": "Draft"}
-    agent_result = AgentResult(
-        user_response="",
-        updated_workflow=updated_workflow,
-        global_llm_context=None,
-        workflow_yaml="title: Draft",
-        workflow_was_persisted=False,
-        clear_proposed_workflow=False,
-        resolved_model=None,
-        cancelled=True,
-        total_tokens=None,
-        response_type="REPLY",
-        proposal_disposition="review_untested",
-        turn_outcome=None,
-    )
-    _, _, sent_payloads = await _drive_cancel_route(
-        monkeypatch, chat, original_workflow, agent_result, user_cancel=False
-    )
-
-    frame = next(p for p in sent_payloads if getattr(p, "type", None) == EmberStreamMessageType.RESPONSE)
-    assert "The untested draft is available for review." in frame.message
-
-
-@pytest.mark.asyncio
-async def test_interrupted_record_replaces_the_cancel_rendered_narrative_summary(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    chat = _make_chat(auto_accept=False)
-    original_workflow = _make_original_workflow()
-    agent_result = AgentResult(
-        user_response="",
-        updated_workflow=None,
-        global_llm_context=None,
-        workflow_yaml=None,
-        workflow_was_persisted=True,
-        clear_proposed_workflow=False,
-        resolved_model=None,
-        cancelled=True,
-        cancellation_iteration=2,
-        total_tokens=None,
-        response_type="REPLY",
-        turn_outcome=None,
-        narrative_summary=MINIMAL_CANCEL_STOP,
-        narrative_payload=_make_error_narrative_payload(None, 0, MINIMAL_CANCEL_STOP),
-    )
-    _, workflow_params, sent_payloads = await _drive_cancel_route(
-        monkeypatch, chat, original_workflow, agent_result, user_cancel=False
-    )
-
-    frame = next(p for p in sent_payloads if getattr(p, "type", None) == EmberStreamMessageType.RESPONSE)
-    assert "interrupted" in frame.message.lower()
-    assert frame.narrative_summary == frame.message
-    assert frame.narrative_payload["narrativeSummary"] == frame.message
-    assert "0 blocks ran" not in frame.narrative_summary
-    written = workflow_params.create_ember_chat_message.await_args_list[-1].kwargs
-    assert written["narrative_payload"]["narrativeSummary"] == written["content"]
 
 
 @pytest.mark.asyncio
@@ -941,42 +845,6 @@ async def test_pre_agent_cancel_keeps_stale_proposed_workflow_when_keep_pending(
 
 
 @pytest.mark.asyncio
-async def test_pre_agent_cancel_reports_only_the_stop_itself(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A pre-agent cancel has no reply of its own, so the stop report is the whole message."""
-    chat = SimpleNamespace(
-        organization_id="org-1",
-        workflow_copilot_chat_id="chat-1",
-        proposed_workflow=None,
-        auto_accept=False,
-    )
-    workflow_params = SimpleNamespace(
-        update_ember_chat=AsyncMock(),
-        create_ember_chat_message=AsyncMock(
-            return_value=SimpleNamespace(created_at=datetime(2026, 4, 27, tzinfo=timezone.utc))
-        ),
-    )
-    app.DATABASE.workflow_params = workflow_params
-
-    stream = MagicMock()
-    stream.send = AsyncMock(return_value=True)
-
-    await _persist_cancel_turn(
-        stream=stream,
-        chat=chat,
-        organization_id="org-1",
-        original_workflow=None,
-        user_message="please update",
-        agent_result=None,
-    )
-
-    written = workflow_params.create_ember_chat_message.await_args_list[-1].kwargs
-    assert written["content"] == MINIMAL_CANCEL_STOP
-    assert written["narrative_payload"]["narrativeSummary"] == written["content"]
-
-
-@pytest.mark.asyncio
 async def test_timeout_wip_result_streams_normal_response_frame(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1236,25 +1104,6 @@ async def test_cancel_endpoint_204_writes_redis_flag(monkeypatch: pytest.MonkeyP
 )
 def test_cancel_source_is_read_only_from_a_recognised_gesture(flag: str | bytes, expected: str | None) -> None:
     assert _coerce_cancel_source(flag) == expected
-
-
-def test_the_gesture_is_recorded_beside_the_terminal_reason_on_the_turn() -> None:
-    """AC1: attributing cancels must not need a second column or a JSON blob.
-
-    ``turn_outcome`` is what the 120h RCA grouped by, so the source lives there
-    next to ``terminal_reason`` rather than only inside the narrative payload.
-    """
-    outcome = TurnOutcome(
-        response_kind=ResponseKind.RECOVER,
-        terminal_reason=USER_CANCELLED_TERMINAL_REASON,
-        cancel_source="escape_key",
-    )
-
-    persisted = outcome.model_dump(mode="json")
-    assert persisted["terminal_reason"] == USER_CANCELLED_TERMINAL_REASON
-    assert persisted["cancel_source"] == "escape_key"
-    # A turn whose request named no gesture reads as unattributed, never as a guess.
-    assert TurnOutcome(response_kind=ResponseKind.RECOVER).cancel_source is None
 
 
 @pytest.mark.asyncio

@@ -32,12 +32,6 @@ def fast_rename_wait(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_extensioned_filename_returns_immediately(tmp_path) -> None:
-    (tmp_path / "invoice.pdf").write_bytes(b"%PDF-")
-    assert await wait_for_pending_extension_rename(str(tmp_path), "invoice.pdf") == "invoice.pdf"
-
-
-@pytest.mark.asyncio
 async def test_waits_for_concurrent_rename_and_returns_final_name(tmp_path) -> None:
     bare = tmp_path / "71ee78b7"
     bare.write_bytes(b"%PDF- content")

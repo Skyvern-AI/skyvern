@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import os
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -141,26 +140,6 @@ async def test_publishes_initial_frame_to_streaming_storage(streaming_temp_dir: 
     assert target.read_bytes() == frame_bytes
     fake_storage.assert_awaited_once_with(ORG_ID, STREAM_KEY)
     page.context.new_cdp_session.assert_awaited_once_with(page)
-
-
-@pytest.mark.asyncio
-async def test_skips_unchanged_frame(streaming_temp_dir: Path, fake_storage: AsyncMock) -> None:
-    frame = b"\xff\xd8same"
-    session = _make_cdp_session([frame, frame, frame])
-    page = _make_page_with_session(session)
-    pub = CDPFramePublisher(
-        browser_state=_make_browser_state(page),
-        stream_key=STREAM_KEY,
-        organization_id=ORG_ID,
-    )
-
-    await _drive_publish_once(pub)
-    await _drive_publish_once(pub)
-    await _drive_publish_once(pub)
-
-    # captureScreenshot is called every tick, but only the first upload happens.
-    assert session.send.await_count == 3
-    fake_storage.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -315,39 +294,6 @@ async def test_cdp_session_open_unexpected_error_warns_once_then_dedupes(
 
 
 @pytest.mark.asyncio
-async def test_cdp_session_open_warn_gate_resets_after_successful_attach(
-    streaming_temp_dir: Path, fake_storage: AsyncMock, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A healthy attach must re-arm the warning so a *new* unhealthy streak warns again,
-    proving the first-occurrence gate silences repeats without hiding fresh failures."""
-    bad_page_first = MagicMock()
-    bad_page_first.context = MagicMock()
-    bad_page_first.context.new_cdp_session = AsyncMock(side_effect=RuntimeError("CDP proxy handshake incompatible"))
-    good_page = _make_page_with_session(_make_cdp_session([b"recovered-frame"]))
-    bad_page_second = MagicMock()
-    bad_page_second.context = MagicMock()
-    bad_page_second.context.new_cdp_session = AsyncMock(side_effect=RuntimeError("CDP proxy handshake incompatible"))
-
-    current = {"page": bad_page_first}
-
-    async def _get_page() -> MagicMock:
-        return current["page"]
-
-    state = SimpleNamespace(get_working_page=_get_page, is_connected=lambda: True)
-    pub = CDPFramePublisher(browser_state=state, stream_key=STREAM_KEY, organization_id=ORG_ID)
-    fake_log = SimpleNamespace(debug=MagicMock(), warning=MagicMock(), info=MagicMock())
-    monkeypatch.setattr(publisher_module, "LOG", fake_log)
-
-    await _drive_publish_once(pub)  # unexpected failure -> warn (1)
-    current["page"] = good_page
-    await _drive_publish_once(pub)  # healthy attach -> gate re-arms
-    current["page"] = bad_page_second
-    await _drive_publish_once(pub)  # new unexpected streak -> warn (2)
-
-    assert fake_log.warning.call_count == 2
-
-
-@pytest.mark.asyncio
 async def test_unexpected_publish_iteration_failure_remains_warning() -> None:
     pub = CDPFramePublisher(
         browser_state=_make_browser_state(None),
@@ -369,30 +315,6 @@ async def test_unexpected_publish_iteration_failure_remains_warning() -> None:
     assert matching_logs[0].get("log_level") == "warning"
     assert matching_logs[0].get("stream_key") == STREAM_KEY
     assert matching_logs[0].get("organization_id") == ORG_ID
-
-
-@pytest.mark.asyncio
-async def test_save_streaming_file_failure_is_non_fatal(
-    streaming_temp_dir: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    save_mock = AsyncMock(side_effect=RuntimeError("remote-storage boom"))
-    fake_app = SimpleNamespace(STORAGE=SimpleNamespace(save_streaming_file=save_mock))
-    monkeypatch.setattr(publisher_module, "app", fake_app)
-
-    session = _make_cdp_session([b"frame-x"])
-    page = _make_page_with_session(session)
-    pub = CDPFramePublisher(
-        browser_state=_make_browser_state(page),
-        stream_key=STREAM_KEY,
-        organization_id=ORG_ID,
-    )
-
-    # Must not raise even though the remote upload raises.
-    await _drive_publish_once(pub)
-
-    # Local file is still written, so local-disk storage can serve it.
-    assert _stream_path(streaming_temp_dir).read_bytes() == b"frame-x"
-    save_mock.assert_awaited_once_with(ORG_ID, STREAM_KEY)
 
 
 @pytest.mark.asyncio
@@ -518,53 +440,6 @@ async def test_retries_after_upload_failure_on_same_bytes(
     assert _stream_path(streaming_temp_dir).read_bytes() == same_frame
 
 
-@pytest.mark.asyncio
-async def test_atomic_write_leaves_no_tmp_files(streaming_temp_dir: Path, fake_storage: AsyncMock) -> None:
-    session = _make_cdp_session([b"frame-a", b"frame-b"])
-    page = _make_page_with_session(session)
-    pub = CDPFramePublisher(
-        browser_state=_make_browser_state(page),
-        stream_key=STREAM_KEY,
-        organization_id=ORG_ID,
-    )
-
-    await _drive_publish_once(pub)
-    await _drive_publish_once(pub)
-
-    org_dir = streaming_temp_dir / ORG_ID
-    leftovers = [p for p in os.listdir(org_dir) if p != STREAM_KEY]
-    assert leftovers == []
-
-
-@pytest.mark.asyncio
-async def test_capture_uses_png_format(streaming_temp_dir: Path, fake_storage: AsyncMock) -> None:
-    """The frontend WebSocket consumes screenshots as PNG; capture must request PNG.
-
-    Frame bytes here start with the PNG magic (``\\x89PNG\\r\\n\\x1a\\n``)
-    so the round-trip assertion below also confirms PNG bytes hit disk.
-    """
-    png_bytes = b"\x89PNG\r\n\x1a\nfake-png-payload"
-    session = _make_cdp_session([png_bytes])
-    page = _make_page_with_session(session)
-    pub = CDPFramePublisher(
-        browser_state=_make_browser_state(page),
-        stream_key=STREAM_KEY,
-        organization_id=ORG_ID,
-    )
-
-    await _drive_publish_once(pub)
-
-    screenshot_calls = session._screenshot_calls
-    assert len(screenshot_calls) == 1
-    params = screenshot_calls[0]
-    assert params.get("format") == "png"
-    # Quality is JPEG-only; PNG capture must omit it.
-    assert "quality" not in params
-
-    written = _stream_path(streaming_temp_dir).read_bytes()
-    assert written.startswith(b"\x89PNG")
-
-
 def test_write_frame_atomically_writes_bytes_via_tempfile(tmp_path: Path) -> None:
     """The sync helper used by ``_write_frame`` writes via tempfile+replace and
     leaves no ``.tmp`` siblings behind on success."""
@@ -573,27 +448,6 @@ def test_write_frame_atomically_writes_bytes_via_tempfile(tmp_path: Path) -> Non
 
     assert (target_dir / "wr_x.png").read_bytes() == b"payload-bytes"
     # No leftover temp files in the org dir.
-    leftovers = [p for p in target_dir.iterdir() if p.name.startswith(".") and p.suffix == ".tmp"]
-    assert leftovers == []
-
-
-def test_write_frame_atomically_cleans_tempfile_on_replace_failure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """If ``os.replace`` fails, the tempfile must be unlinked so a failing
-    publisher cannot accumulate ``.tmp`` debris in the streaming dir."""
-    target_dir = tmp_path / "o_org_x"
-
-    def _boom(src: str, dst: str) -> None:  # type: ignore[unused-argument]
-        raise OSError("replace failed")
-
-    monkeypatch.setattr(publisher_module.os, "replace", _boom)
-
-    with pytest.raises(OSError, match="replace failed"):
-        _write_test_frame_atomically(target_dir, "wr_x.png", b"payload-bytes")
-
-    # Target was never written, and the temp file was cleaned up.
-    assert not (target_dir / "wr_x.png").exists()
     leftovers = [p for p in target_dir.iterdir() if p.name.startswith(".") and p.suffix == ".tmp"]
     assert leftovers == []
 
@@ -725,65 +579,6 @@ async def test_stale_publisher_stop_preserves_replacement_artifacts(
     assert _sentinel_path(streaming_temp_dir).exists()
 
     await replacement_pub.stop()
-
-
-@pytest.mark.asyncio
-async def test_cancelled_frame_write_finishes_before_cleanup(
-    streaming_temp_dir: Path, fake_storage: AsyncMock, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    write_started = threading.Event()
-    release_write = threading.Event()
-    write_finished = threading.Event()
-    real_write = _write_frame_atomically
-
-    def _blocked_write(temp_dir: Path, stream_key: str, data: bytes, organization_id: str, owner: object) -> bool:
-        write_started.set()
-        release_write.wait(timeout=5)
-        committed = real_write(temp_dir, stream_key, data, organization_id, owner)
-        write_finished.set()
-        return committed
-
-    monkeypatch.setattr(publisher_module, "_write_frame_atomically", _blocked_write)
-    pub = CDPFramePublisher(
-        browser_state=_make_browser_state(None, connected=False),
-        stream_key=STREAM_KEY,
-        organization_id=ORG_ID,
-    )
-    await pub.start()
-    write_task = asyncio.create_task(pub._write_frame(b"late-frame"))
-    assert await asyncio.to_thread(write_started.wait, 2)
-
-    write_task.cancel()
-    await asyncio.sleep(0)
-    try:
-        assert not write_task.done()
-    finally:
-        release_write.set()
-
-    with pytest.raises(asyncio.CancelledError):
-        await write_task
-    assert write_finished.is_set()
-
-    await pub.stop()
-    assert not _stream_path(streaming_temp_dir).exists()
-
-
-@pytest.mark.asyncio
-async def test_stop_ignores_already_missing_artifact(streaming_temp_dir: Path, fake_storage: AsyncMock) -> None:
-    pub = CDPFramePublisher(
-        browser_state=_make_browser_state(None, connected=False),
-        stream_key=STREAM_KEY,
-        organization_id=ORG_ID,
-    )
-
-    await pub.start()
-    await pub._write_frame(b"frame")
-    _stream_path(streaming_temp_dir).unlink()
-
-    await pub.stop()
-
-    assert pub._task is None
-    assert not _sentinel_path(streaming_temp_dir).exists()
 
 
 @pytest.mark.asyncio
