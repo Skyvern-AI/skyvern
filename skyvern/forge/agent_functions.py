@@ -2078,6 +2078,10 @@ class AgentFunction:
     def get_cloud_integration_entries(self) -> list[IntegrationEntry]:
         return []
 
+    def get_cloud_oauth_providers(self) -> frozenset[str]:
+        """OAuth provider ids that cloud entries name in `oauth_provider`, besides Google and Microsoft."""
+        return frozenset()
+
     def get_cloud_integration_action_runners(self) -> Mapping[str, ActionRunner]:
         """Runners for the ``runner:<name>`` actions of the cloud entries, by name. A built-in runner name wins."""
         return {}

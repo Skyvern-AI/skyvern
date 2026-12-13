@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import structlog
 from fastapi import HTTPException
@@ -26,6 +26,7 @@ from skyvern.forge.sdk.ember.tools.credentials import (
 from skyvern.forge.sdk.integrations.catalog import (
     IntegrationAccount,
     IntegrationEntry,
+    OAuthProvider,
     action_credential_backends,
     connect_via,
     ember_payload,
@@ -193,7 +194,7 @@ async def _request_connection(
                 **unavailable,
             },
         }
-    if entry.status != "live" or entry.oauth_provider is None:
+    if entry.status != "live" or entry.oauth_provider not in ("google", "microsoft"):
         return {
             "ok": True,
             "data": {"status": "not_offered", "integration_status": entry.status, "kind": entry.kind, **unavailable},
@@ -223,7 +224,8 @@ async def _request_connection(
     card: ConnectionCardPayload = {
         "integrationId": entry.id,
         "integrationName": entry.name,
-        "provider": entry.oauth_provider,
+        # Narrowed to google or microsoft by the live-entry check above.
+        "provider": cast(OAuthProvider, entry.oauth_provider),
         "scopeProfile": (
             google_oauth_service.GOOGLE_OAUTH_SCOPE_PROFILE_GMAIL_ORGANIZE
             if native_gmail_organize

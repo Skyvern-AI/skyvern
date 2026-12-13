@@ -53,6 +53,7 @@ IntegrationCategory = Literal[
     "Agent Orchestrators",
     "Credentials",
 ]
+# Our own OAuth in this package. Cloud code adds its providers through AGENT_FUNCTION.get_cloud_oauth_providers().
 OAuthProvider = Literal["google", "microsoft"]
 CredentialBackend = Literal["native", "nango"]
 DriveHopOperation = Literal["get", "list", "download"]
@@ -125,7 +126,8 @@ class IntegrationEntry(BaseModel):
     status: IntegrationStatus
     kind: IntegrationKind
     logo: str
-    oauth_provider: OAuthProvider | None = None
+    # A built-in OAuthProvider, or a provider id that cloud code supplies.
+    oauth_provider: str | None = None
     oauth_scope_profile: str | None = None
     required_scopes: list[str] | None = None
     capability_scopes: list[str] | None = None
@@ -301,16 +303,21 @@ def _organize_action(action_id: str, action: EmailOrganizeAction, name: str, des
     )
 
 
+def oauth_account_providers() -> frozenset[str]:
+    return OAUTH_ACCOUNT_PROVIDERS | app.AGENT_FUNCTION.get_cloud_oauth_providers()
+
+
 def listed_oauth_accounts(integrations: Sequence[Any]) -> list[dict[str, Any]]:
     # Older captures listed the accounts themselves as rows; current results nest them per entry.
     rows: list[dict[str, Any]] = []
     seen: set[str] = set()
+    providers = oauth_account_providers()
     for item in integrations:
         if not isinstance(item, dict):
             continue
         nested = item.get("accounts") if "accounts" in item else [item]
         for account in nested if isinstance(nested, list) else []:
-            if not isinstance(account, dict) or account.get("provider") not in OAUTH_ACCOUNT_PROVIDERS:
+            if not isinstance(account, dict) or account.get("provider") not in providers:
                 continue
             connection_id = account.get("connection_id")
             if not isinstance(connection_id, str) or connection_id in seen:
