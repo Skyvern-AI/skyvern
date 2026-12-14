@@ -1,12 +1,13 @@
 ---
 title: Integrations
-description: Connect Google Sheets, Google Drive, Gmail, Outlook, password vaults and MCP clients to Skyvern, and run your agents from Zapier, Make, n8n or Workato.
+description: Connect Google Sheets, Google Drive, Gmail, Outlook, Asana, password vaults and MCP clients to Skyvern, and run your agents from Zapier, Make, n8n or Workato.
 keywords:
   - integrations
   - Google Sheets
   - Google Drive
   - Gmail
   - Outlook
+  - Asana
   - 1Password
   - Bitwarden
   - Azure Key Vault
@@ -28,6 +29,7 @@ Every integration with a **Connect**, **Configure** or **Set up →** button is 
 |---|---|---|---|
 | Google Sheets | Workspace | Read and write sheets in your agents | **Connect** |
 | Google Drive | Workspace | Upload workflow files and downloaded files to Drive folders | **Connect** |
+| Asana | Workspace | Find, read, create, update and comment on tasks, and attach run files | **Connect** |
 | Power BI | Workspace | Run read-only DAX queries against Power BI datasets. New connections are unavailable. | **Request →** |
 | Gmail | Communication | Read emails, including verification codes, send emails, and label, archive, move or mark emails read from your agents | **Connect** |
 | Outlook | Communication | Find verification codes and emails in your inbox | **Connect** |
@@ -140,6 +142,25 @@ With role-based access control on, these controls follow the same grants. Withou
 <Warning>
 Disconnecting cannot be undone. Agents that use the account fail on their next run until you reconnect it or pick another account in their blocks.
 </Warning>
+
+## Asana
+
+Click **Connect** on the Asana row, name the connection, and approve Skyvern in Asana's consent window. Asana may ask you to pick the workspaces Skyvern can reach. If your Asana admin blocks third-party apps, Asana says so and nothing is connected; ask the admin to allow Skyvern.
+
+A connected Asana account acts as the person who connected it. Until it is shared, only runs that [act for](#who-a-run-acts-for) that person can use it: a block in any other run stops and says to ask the account's owner, or an admin, to share it with the organization. The person who connected it, or an admin, can click **Share with organization** on the account in the Asana app page, and **Make personal** to take it back. For agents a team relies on, connect a dedicated Asana user (for example "Skyvern bot") and share that account, so runs keep working when people change roles. A run started with an API key, or by a schedule made with one, can use only Asana accounts shared with the organization, and connecting an Asana account needs someone signed in to the app.
+
+Asana's actions are in the block library's **Apps** group:
+
+| Action | What it does |
+|---|---|
+| **Find tasks** | Lists tasks in a section or project, or searches a workspace by text (searching a whole workspace needs a paid Asana plan). When more than one is set, a section is used over a project, and a project over a workspace |
+| **Get a task** | Reads a task's fields, custom fields and attachments. Custom fields come back by name, so a later block can use `{{ block_label.custom_fields.Vendor }}` |
+| **Create a task** | Creates a task in a project, optionally in a section |
+| **Update a task** | Completes or reopens a task, sets its fields, or moves it to a section. An empty field leaves that field unchanged, so this action can't clear an assignee or due date |
+| **Comment on a task** | Adds a comment as the connected account |
+| **Attach a run file to a task** | Uploads a file Skyvern holds, by its file ID, up to 25 MB |
+
+The Workspace, Project and Section fields list the connected account's choices. Every field that takes an Asana task or project also accepts a link copied from Asana; pick a section from the list or enter its ID. Custom fields are set by name, as text, a number or a single-choice option; a choice is matched by its name first, then by its option ID. Asana actions run only as blocks: the agent step can't use them.
 
 ## Start a run when a row is added to a Google Sheet
 
