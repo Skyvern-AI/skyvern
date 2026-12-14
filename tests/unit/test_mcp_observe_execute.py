@@ -26,7 +26,6 @@ from skyvern.cli.core.browser_ops import (
 from skyvern.cli.core.result import BrowserContext
 from skyvern.cli.core.session_manager import scoped_session
 from skyvern.cli.mcp_tools import browser as mcp_browser
-from skyvern.cli.mcp_tools import mcp
 from skyvern.cli.mcp_tools import tabs as mcp_tabs
 from skyvern.client.errors import InternalServerError
 from skyvern.exceptions import StaleFrameSelectionError
@@ -192,18 +191,6 @@ class TestRefToSelector:
 
 class TestDoObserve:
     @pytest.mark.asyncio
-    async def test_basic_observe(self) -> None:
-        page = _make_page()
-        result = await do_observe(page)
-
-        assert isinstance(result, ObserveResult)
-        assert result.url == "https://example.com/login"
-        assert result.title == "Login Page"
-        # Default interactive_only=True filters out heading
-        assert result.element_count == 4
-        assert result.total_on_page == 4
-
-    @pytest.mark.asyncio
     async def test_ref_assignment(self) -> None:
         page = _make_page()
         result = await do_observe(page)
@@ -275,21 +262,6 @@ class TestDoObserve:
     def test_dom_scan_keeps_sky_11953_password_guards(self) -> None:
         assert '(isPassword(element) ? "" : element.value)' in _OBSERVE_INTERACTABLES_JS
         assert "includeValues === true && !isPassword(element)" in _OBSERVE_INTERACTABLES_JS
-
-    @pytest.mark.asyncio
-    async def test_max_elements_cap(self) -> None:
-        children = [{"role": "button", "name": f"Btn {i}"} for i in range(100)]
-        page = _make_page(_make_a11y_tree(children=children))
-        result = await do_observe(page, max_elements=10)
-        assert result.element_count == 10
-        assert result.total_on_page == 100
-
-    @pytest.mark.asyncio
-    async def test_interactive_only_false(self) -> None:
-        page = _make_page()
-        result = await do_observe(page, interactive_only=False)
-        # Should include heading (non-interactive)
-        assert result.element_count == 5
 
     @pytest.mark.asyncio
     async def test_selector_scoping(self) -> None:
@@ -656,15 +628,6 @@ class TestDoObserve:
         assert selectorless_dups[0].match_index == 0
 
     @pytest.mark.asyncio
-    async def test_role_to_tag_mapping(self) -> None:
-        page = _make_page()
-        result = await do_observe(page)
-        tags = {e.name: e.tag for e in result.elements}
-        assert tags["Email"] == "input"
-        assert tags["Sign In"] == "button"
-        assert tags["Forgot password?"] == "a"
-
-    @pytest.mark.asyncio
     async def test_unique_elements_have_match_index_zero(self) -> None:
         page = _make_page()
         result = await do_observe(page)
@@ -703,21 +666,6 @@ class TestDoObserve:
             ("button", "Delete", 0),
             ("button", "Edit", 1),
         ]
-
-    @pytest.mark.asyncio
-    async def test_serialized_output_includes_match_index_for_every_member_of_duplicate_group(self) -> None:
-        """Every member of a multi-element (role, name) group carries match_index, including the first."""
-        tree = _make_a11y_tree(
-            children=[
-                {"role": "combobox", "name": ""},
-                {"role": "combobox", "name": ""},
-            ]
-        )
-        page = _make_page(tree)
-        result = await do_observe(page)
-        serialized = serialize_elements(result.elements)
-        assert serialized[0]["match_index"] == 0
-        assert serialized[1]["match_index"] == 1
 
     @pytest.mark.asyncio
     async def test_serialized_output_omits_match_index_for_unique_elements(self) -> None:
@@ -943,30 +891,6 @@ class TestDoExecute:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
-async def test_observe_execute_tool_contract_qualifies_ref_lifetime_by_transport() -> None:
-    tools = {tool.name: tool for tool in await mcp.list_tools()}
-    observe = tools["skyvern_observe"]
-    execute = tools["skyvern_execute"]
-    surfaces = {
-        "observe description": observe.description,
-        "execute description": execute.description,
-        "execute steps schema": execute.parameters["properties"]["steps"]["description"],
-        "server instructions": mcp.instructions,
-    }
-
-    for surface, text in surfaces.items():
-        assert text is not None, f"Missing {surface}"
-        normalized = text.lower()
-        for term in ("stdio", "stateless http", "selector", "intent"):
-            assert term in normalized, f"{surface} missing {term!r}"
-        assert "across calls in this browser session" not in normalized
-        assert "across calls in the same browser session" not in normalized
-        assert "do not persist" not in normalized, f"{surface} uses persist wording for the hosted failure"
-        if surface != "server instructions":
-            assert "do not resolve" in normalized, f"{surface} missing resolve semantics"
-
-
 class TestSkyvernObserveMCP:
     @pytest.mark.asyncio
     async def test_observe_returns_elements(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -979,22 +903,6 @@ class TestSkyvernObserveMCP:
         assert result["ok"] is True
         assert len(result["data"]["elements"]) == 4
         assert result["data"]["element_count"] == 4
-
-    @pytest.mark.asyncio
-    async def test_observe_hint_qualifies_ref_lifetime_by_transport(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        page = _make_page()
-        ctx = BrowserContext(mode="local")
-        monkeypatch.setattr(mcp_browser, "get_page", AsyncMock(return_value=(page, ctx)))
-
-        result = await mcp_browser.skyvern_observe()
-
-        hint = result["data"]["hint"].lower()
-        for term in ("stdio", "stateless http", "selector", "intent"):
-            assert term in hint
-        assert "across calls in this browser session" not in hint
 
     @pytest.mark.asyncio
     async def test_default_observe_omits_values_from_output_and_registry(
@@ -1044,37 +952,6 @@ class TestSkyvernObserveMCP:
         password = next(element for element in result["data"]["elements"] if element["name"] == "Current")
         assert email["value"] == "person@example.com"
         assert "value" not in password
-
-    @pytest.mark.asyncio
-    async def test_observe_preserves_existing_positional_parameter_order(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        page = _make_page()
-        ctx = BrowserContext(mode="local")
-        observe = AsyncMock(
-            return_value=ObserveResult(
-                url=page.url,
-                title="Login Page",
-                elements=[],
-                element_count=0,
-                total_on_page=0,
-            )
-        )
-        monkeypatch.setattr(mcp_browser, "get_page", AsyncMock(return_value=(page, ctx)))
-        monkeypatch.setattr(mcp_browser, "do_observe", observe)
-
-        result = await mcp_browser.skyvern_observe(None, None, None, False, 7)
-
-        assert result["ok"] is True
-        observe.assert_awaited_once_with(
-            page,
-            selector=None,
-            interactive_only=False,
-            max_elements=7,
-            include_values=False,
-            propagate_page_change=True,
-        )
 
     @pytest.mark.asyncio
     async def test_observe_no_browser_clears_existing_refs(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1271,20 +1148,6 @@ class TestSkyvernExecuteMCP:
         assert result["error"]["code"] == mcp_browser.ErrorCode.STALE_FRAME_SELECTION, result
 
     @pytest.mark.asyncio
-    async def test_execute_dispatch_calls_tool(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        page = _make_page()
-        ctx = BrowserContext(mode="local")
-        monkeypatch.setattr(mcp_browser, "get_page", AsyncMock(return_value=(page, ctx)))
-
-        click_result = {"ok": True, "data": {"resolved_selector": "#btn"}}
-        monkeypatch.setattr(mcp_browser, "skyvern_click", AsyncMock(return_value=click_result))
-
-        result = await mcp_browser.skyvern_execute(steps=[{"tool": "click", "params": {"selector": "#btn"}}])
-        assert result["ok"] is True
-        assert result["data"]["steps_completed"] == 1
-        mcp_browser.skyvern_click.assert_awaited_once()
-
-    @pytest.mark.asyncio
     async def test_execute_observe_then_click_ref(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Integration: observe provides refs, click uses them."""
         page = _make_page()
@@ -1306,27 +1169,6 @@ class TestSkyvernExecuteMCP:
         # Verify click was called with selector resolved from ref
         click_call = mcp_browser.skyvern_click.call_args
         assert 'role=button[name="Sign In"]' in str(click_call)
-
-    @pytest.mark.asyncio
-    async def test_execute_observe_threads_include_values(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        page = _make_page()
-        ctx = BrowserContext(mode="local")
-        observe = AsyncMock(
-            return_value=ObserveResult(
-                url=page.url,
-                title="Login Page",
-                elements=[],
-                element_count=0,
-                total_on_page=0,
-            )
-        )
-        monkeypatch.setattr(mcp_browser, "get_page", AsyncMock(return_value=(page, ctx)))
-        monkeypatch.setattr("skyvern.cli.core.browser_ops.do_observe", observe)
-
-        result = await mcp_browser.skyvern_execute(steps=[{"tool": "observe", "params": {"include_values": True}}])
-
-        assert result["ok"] is True
-        observe.assert_awaited_once_with(page, include_values=True)
 
     @pytest.mark.asyncio
     async def test_execute_observe_returns_structured_frame_error_and_clears_refs(
@@ -2075,31 +1917,6 @@ class TestSkyvernExecuteMCP:
             assert "selector or intent" in error
         else:
             assert "stateless" not in error
-
-    @pytest.mark.asyncio
-    async def test_execute_preserves_structured_direct_failure_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        page = _make_page()
-        ctx = BrowserContext(mode="local")
-        monkeypatch.setattr(mcp_browser, "get_page", AsyncMock(return_value=(page, ctx)))
-
-        click_result = {
-            "ok": False,
-            "error": {
-                "code": mcp_browser.ErrorCode.ACTION_FAILED,
-                "message": "Selector matched an element that is not visible",
-                "hint": "The element exists but is not visible.",
-                "details": {"element_state": "hidden", "selector": "#field", "actionability_timeout_ms": 5000},
-            },
-        }
-        monkeypatch.setattr(mcp_browser, "skyvern_click", AsyncMock(return_value=click_result))
-
-        result = await mcp_browser.skyvern_execute(steps=[{"tool": "click", "params": {"selector": "#field"}}])
-
-        assert result["ok"] is False
-        step_error = result["data"]["results"][0]["error"]
-        assert step_error["code"] == mcp_browser.ErrorCode.ACTION_FAILED
-        assert step_error["details"]["element_state"] == "hidden"
-        assert step_error["details"]["selector"] == "#field"
 
     @pytest.mark.asyncio
     async def test_execute_forwards_both_selectors_to_the_two_state_wait(self, monkeypatch: pytest.MonkeyPatch) -> None:

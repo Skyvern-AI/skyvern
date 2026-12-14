@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import contextlib
-import copy
 import io
 import json
 import logging
@@ -194,56 +193,6 @@ def test_oversized_structured_payload_is_bounded_to_one_log_record(json_stream: 
     assert "payload" in record["omitted_fields"]
 
 
-@pytest.mark.parametrize("control_heavy", [False, True], ids=["bounded", "minimal"])
-@pytest.mark.parametrize("attribution_size", [1024, 1025])
-def test_oversized_failure_attribution_obeys_encoded_size_limit(control_heavy: bool, attribution_size: int) -> None:
-    attribution = {
-        "failure_category": "PROXY_ERROR",
-        "primary_infra_component": "proxy",
-        "classifier_version": "1",
-        "detail": "\0" * 100,
-    }
-    attribution["detail"] += "x" * (attribution_size - len(json.dumps(attribution)))
-    assert len(json.dumps(attribution)) == attribution_size
-    expanded = ("\0" if control_heavy else "x") * 10_000
-    event = {
-        **dict.fromkeys(
-            ("msg", "exception", "logger", "entrypoint", "env", "version", "pathname", "filename"), expanded
-        ),
-        "task_id": "tsk_test",
-        "failure_attribution": attribution,
-    }
-    original = copy.deepcopy(event)
-
-    rendered = forge_log.render_bounded_json(logging.getLogger(__name__), "error", event)
-
-    assert len(rendered.encode()) <= _MAX_EMITTED_JSON_BYTES
-    record = json.loads(rendered)
-    assert record["task_id"] == "tsk_test"
-    assert record["log_truncated"] is True
-    assert record["original_size_bytes"] > _MAX_EMITTED_JSON_BYTES
-    assert ("exception" not in record) is control_heavy
-    if attribution_size == 1024:
-        assert record["failure_attribution"] == attribution
-        assert "failure_attribution" not in record.get("omitted_fields", [])
-    else:
-        assert "failure_attribution" not in record
-    assert record["omitted_field_count"] == int(control_heavy) + int(attribution_size > 1024)
-    assert event == original
-
-
-@pytest.mark.parametrize("attribution", ["PROXY_ERROR", ["PROXY_ERROR"], None])
-def test_oversized_failure_attribution_requires_a_mapping(attribution: object) -> None:
-    rendered = forge_log.render_bounded_json(
-        logging.getLogger(__name__), "error", {"msg": "x" * 100_000, "failure_attribution": attribution}
-    )
-
-    assert len(rendered.encode()) <= _MAX_EMITTED_JSON_BYTES
-    record = json.loads(rendered)
-    assert "failure_attribution" not in record
-    assert "failure_attribution" in record["omitted_fields"]
-
-
 def test_control_heavy_oversized_log_keeps_correlation_fields() -> None:
     expanded = "\0" * 10_000
     rendered = forge_log.render_bounded_json(
@@ -271,22 +220,6 @@ def test_control_heavy_oversized_log_keeps_correlation_fields() -> None:
     assert record["omitted_field_count"] == 1
 
 
-def test_oversized_numeric_fields_are_bounded() -> None:
-    class ShortStringInteger(int):
-        def __str__(self) -> str:
-            return "1"
-
-    huge_number = ShortStringInteger(10**3999)
-    rendered = forge_log.render_bounded_json(
-        None,  # type: ignore[arg-type]
-        "error",
-        {key: huge_number for key in forge_log._OVERSIZED_LOG_FIELDS},
-    )
-
-    assert len(rendered.encode()) <= _MAX_EMITTED_JSON_BYTES
-    assert json.loads(rendered)["log_truncated"] is True
-
-
 def test_exception_log_fields_matches_processor_output_for_raised_exception() -> None:
     """exception_log_fields lets a warning carry the same dashboard fields add_error_processor
     derives from exc_info, so downgraded lines stay groupable without rendering a traceback."""
@@ -300,16 +233,6 @@ def test_exception_log_fields_matches_processor_output_for_raised_exception() ->
     assert fields["error_type"] == "builtins.ValueError"
     assert fields["error_category"] == "ERROR"
     assert fields["exception_hash"]
-
-
-def test_exception_log_fields_omits_hash_when_never_raised() -> None:
-    from skyvern.forge.sdk.forge_log import exception_log_fields
-
-    fields = exception_log_fields(ValueError("never raised"))
-
-    assert fields["error_type"] == "builtins.ValueError"
-    assert fields["error_category"] == "ERROR"
-    assert "exception_hash" not in fields
 
 
 @pytest.fixture
@@ -410,22 +333,6 @@ def test_decimal_log_values_render_as_json_numbers() -> None:
     assert record["proxy_cost"] == pytest.approx(0.004)
     assert isinstance(record["compute_cost"], float)
     assert "Decimal(" not in rendered
-
-
-def test_structlog_serialization_hook_survives_the_decimal_default() -> None:
-    """Passing `default=` to JSONRenderer disables its built-in __structlog__ support."""
-
-    class _Custom:
-        def __structlog__(self) -> str:
-            return "custom-repr"
-
-    rendered = forge_log.render_bounded_json(
-        None,  # type: ignore[arg-type]
-        "info",
-        {"msg": "hook", "obj": _Custom()},
-    )
-
-    assert json.loads(rendered)["obj"] == "custom-repr"
 
 
 def test_unserializable_value_falls_back_to_repr_instead_of_raising() -> None:

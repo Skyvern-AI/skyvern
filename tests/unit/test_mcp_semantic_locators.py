@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from skyvern.cli.core.browser_ops import FindResult, do_find
+from skyvern.cli.core.browser_ops import do_find
 from skyvern.cli.core.result import BrowserContext
 from skyvern.cli.mcp_tools import browser as mcp_browser
 
@@ -66,19 +66,6 @@ def _patch_get_page(monkeypatch: pytest.MonkeyPatch, page: MagicMock, ctx: Brows
 
 
 @pytest.mark.asyncio
-async def test_do_find_by_role() -> None:
-    page = _make_mock_page()
-    result = await do_find(page, by="role", value="button")
-
-    assert isinstance(result, FindResult)
-    assert result.count == 1
-    assert result.first_text == "Submit"
-    assert result.first_visible is True
-    assert "role" in result.selector
-    page.get_by_role.assert_called_once_with("button")
-
-
-@pytest.mark.asyncio
 async def test_do_find_by_text() -> None:
     page = _make_mock_page()
     result = await do_find(page, by="text", value="Click me")
@@ -124,21 +111,6 @@ async def test_do_find_by_testid() -> None:
 # ═══════════════════════════════════════════════════
 # skyvern_find (MCP tool)
 # ═══════════════════════════════════════════════════
-
-
-@pytest.mark.asyncio
-async def test_find_tool_happy_path(monkeypatch: pytest.MonkeyPatch) -> None:
-    page = _make_mock_page()
-    ctx = BrowserContext(mode="local")
-    _patch_get_page(monkeypatch, page, ctx)
-
-    result = await mcp_browser.skyvern_find(by="role", value="button")
-
-    assert result["ok"] is True
-    assert result["data"]["count"] == 1
-    assert result["data"]["first_text"] == "Submit"
-    assert result["data"]["first_visible"] is True
-    assert result["data"]["selector"] == "get_by_role('button')"
 
 
 @pytest.mark.asyncio

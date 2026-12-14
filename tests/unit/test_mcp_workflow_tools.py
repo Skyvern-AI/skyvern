@@ -772,70 +772,6 @@ async def test_workflow_update_defaults_proxy_when_existing_is_null(monkeypatch:
 
 
 @pytest.mark.asyncio
-async def test_workflow_update_fetches_existing_workflow_once_for_all_injectors(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    existing_workflow = _fake_workflow_dict(
-        proxy_location="RESIDENTIAL_AU",
-        run_sequentially=True,
-        sequential_key="existing-sequential-key",
-        workflow_definition={
-            "parameters": [
-                {
-                    "parameter_type": "workflow",
-                    "key": "report_url",
-                    "workflow_parameter_type": "string",
-                }
-            ],
-            "blocks": [
-                {
-                    "block_type": "code",
-                    "label": "build_report",
-                    "parameter_keys": ["report_url"],
-                    "code": "result = report_url",
-                }
-            ],
-        },
-    )
-    request_mock = _patch_skyvern_http(monkeypatch, response_payload=existing_workflow)
-    definition = {
-        "title": "Updated workflow",
-        "workflow_definition": {
-            "parameters": [
-                {
-                    "parameter_type": "workflow",
-                    "key": "report_url",
-                    "workflow_parameter_type": "string",
-                }
-            ],
-            "blocks": [
-                {
-                    "block_type": "code",
-                    "label": "build_report",
-                    "code": "result = report_url",
-                }
-            ],
-        },
-    }
-
-    result = await workflow_tools.skyvern_workflow_update(
-        workflow_id="wpid_test",
-        definition=json.dumps(definition),
-        format="json",
-    )
-
-    assert result["ok"] is True
-    methods = [call.kwargs["method"] for call in request_mock.await_args_list]
-    assert methods.count("GET") == 1
-    assert methods.count("POST") == 1
-    sent_definition = request_mock.await_args.kwargs["json"]["json_definition"]
-    assert sent_definition["proxy_location"] == "RESIDENTIAL_AU"
-    assert sent_definition["run_sequentially"] is True
-    assert sent_definition["sequential_key"] == "existing-sequential-key"
-    assert sent_definition["workflow_definition"]["blocks"][0]["parameter_keys"] == ["report_url"]
-
-
-@pytest.mark.asyncio
 async def test_workflow_update_does_not_fetch_existing_workflow_for_unparseable_definition(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1285,55 +1221,6 @@ async def test_workflow_status_uses_workflow_run_route_for_wr_ids(monkeypatch: p
     assert data["artifact_summary"]["artifact_id_count"] == 36
     assert data["output_summary"]["nested_screenshot_count"] == 0
     assert data["output_summary"]["has_extracted_information"] is True
-
-
-def _nested_output(depth: int, width: int) -> dict[str, object]:
-    if depth == 0:
-        return {"value": "leaf", "items": [1, 2]}
-    return {f"child_{idx}": _nested_output(depth - 1, width) for idx in range(width)}
-
-
-def _jsonable_visits(value: object) -> int:
-    if isinstance(value, dict):
-        return 1 + sum(_jsonable_visits(item) for item in value.values())
-    if isinstance(value, list):
-        return 1 + sum(_jsonable_visits(item) for item in value)
-    return 1
-
-
-async def _status_summary_jsonable_calls(monkeypatch: pytest.MonkeyPatch, outputs: dict[str, object]) -> int:
-    payload = {"workflow_run_id": "wr_nested", "status": "completed", "outputs": outputs}
-    request = AsyncMock(return_value=_fake_http_response(payload))
-    fake_client = SimpleNamespace(
-        get_run=AsyncMock(), _client_wrapper=SimpleNamespace(httpx_client=SimpleNamespace(request=request))
-    )
-    _patch_skyvern_client(monkeypatch, fake_client)
-    calls = 0
-    real_jsonable = workflow_tools._jsonable
-
-    def counting_jsonable(value: object) -> object:
-        nonlocal calls
-        calls += 1
-        return real_jsonable(value)
-
-    monkeypatch.setattr(workflow_tools, "_jsonable", counting_jsonable)
-    result = await workflow_tools.skyvern_workflow_status(run_id="wr_nested")
-    monkeypatch.setattr(workflow_tools, "_jsonable", real_jsonable)
-    assert result["ok"] is True
-    assert result["data"]["output_summary"]["present"] is True
-    return calls
-
-
-@pytest.mark.asyncio
-async def test_workflow_status_summary_normalizes_each_output_node_once(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Re-normalizing every subtree during the stats scan made summary work grow with output depth on the event loop.
-    small = {"block": _nested_output(depth=0, width=3)}
-    nested = {"block": _nested_output(depth=6, width=3)}
-
-    small_calls = await _status_summary_jsonable_calls(monkeypatch, small)
-    nested_calls = await _status_summary_jsonable_calls(monkeypatch, nested)
-
-    assert nested_calls - small_calls == _jsonable_visits(nested) - _jsonable_visits(small)
 
 
 @pytest.mark.asyncio

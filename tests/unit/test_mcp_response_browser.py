@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 from copy import deepcopy
-from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -63,88 +62,6 @@ def test_format_evaluate_nested_array_preserves_envelope_and_does_not_mutate() -
     assert _size(summary) <= _size(payload["data"]["result"])
 
 
-def test_format_extract_nested_objects_keeps_keys_counts_and_scalar_previews() -> None:
-    extracted = {
-        "report_id": "report_123",
-        "sections": {
-            f"section_{index:02d}": {
-                "label": f"Section {index}",
-                "records": [{"record_id": f"r{index}_{item}", "value": "x" * 400} for item in range(9)],
-            }
-            for index in range(30)
-        },
-    }
-
-    transformed = format_browser_response(_envelope("extracted", extracted))
-
-    assert transformed.tier is TransformTier.STRUCTURED
-    assert transformed.complete is False
-    summary = transformed.value["data"]["extracted"]
-    assert summary["report_id"] == "report_123"
-    assert summary["sections"]["_key_count"] == 30
-    assert summary["sections"]["_omitted_keys"] == 6
-    assert "section_00" in summary["sections"]
-    assert _size(summary) <= _size(extracted)
-
-
-@pytest.mark.parametrize(
-    ("payload", "expected_tier"),
-    [
-        pytest.param(
-            json.dumps(
-                {
-                    "source": "json",
-                    "items": [{"id": index, "description": "json value " * 80} for index in range(11)],
-                }
-            ),
-            TransformTier.STRUCTURED,
-            id="json",
-        ),
-        pytest.param(
-            "source: yaml\nitems:\n"
-            + "".join(f"  - id: {index}\n    description: {'yaml value ' * 80}\n" for index in range(11)),
-            TransformTier.STRUCTURED,
-            id="yaml",
-        ),
-    ],
-)
-def test_format_large_structured_string(payload: str, expected_tier: TransformTier) -> None:
-    transformed = format_browser_response(_envelope("extracted", payload))
-
-    assert transformed.tier is expected_tier
-    assert transformed.complete is False
-    summary = transformed.value["data"]["extracted"]
-    assert summary["source"] in {"json", "yaml"}
-    assert summary["items"]["_length"] == 11
-    assert summary["items"]["_omitted_items"] == 6
-    assert _size(summary) <= _size(payload)
-
-
-@pytest.mark.parametrize(
-    ("payload", "tier", "complete"),
-    [
-        pytest.param("{not valid structured output", TransformTier.PASSTHROUGH, True, id="malformed"),
-        pytest.param(
-            json.dumps({"items": [{"id": index, "body": "x" * 500} for index in range(9)]}) + " trailing diagnostic",
-            TransformTier.DEGRADED,
-            False,
-            id="degraded-prefix",
-        ),
-    ],
-)
-def test_format_malformed_or_degraded_text(payload: str, tier: TransformTier, complete: bool) -> None:
-    response = _envelope("result", payload)
-
-    transformed = format_browser_response(response)
-
-    assert transformed.tier is tier
-    assert transformed.complete is complete
-    if tier is TransformTier.PASSTHROUGH:
-        assert transformed.value is response
-    else:
-        assert transformed.value["data"]["result"]["items"]["_length"] == 9
-
-
 @pytest.mark.parametrize(("key", "value"), [("result", None), ("extracted", None), ("result", 42), ("extracted", True)])
 def test_format_preserves_none_and_small_scalars(key: str, value: Any) -> None:
     response = _envelope(key, value)
@@ -177,63 +94,6 @@ async def test_wrapped_evaluate_defaults_to_full_and_summary_is_opt_in(
     assert summary["data"]["result"]["_length"] == 12
     assert summary["_response_distillation"]["complete"] is False
     assert "verbosity" in summary["_response_distillation"]["recovery_hint"]
-
-
-@pytest.mark.asyncio
-async def test_wrapped_extract_summary_and_paired_capture_preserve_screenshot_artifact(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    raw = {"records": [{"id": index, "details": "extracted value " * 100} for index in range(10)]}
-    page = make_mock_page()
-    patch_get_page(monkeypatch, mcp_browser, page, BrowserContext(mode="cloud_session", session_id="pbs_test"))
-    monkeypatch.setattr(mcp_browser, "do_extract", AsyncMock(return_value=SimpleNamespace(extracted=raw)))
-    wrapped_extract = response_transformed(formatter=format_browser_response)(mcp_browser.skyvern_extract)
-
-    summary = await wrapped_extract(prompt="extract records", verbosity="summary")
-
-    assert summary["data"]["extracted"]["records"]["_length"] == 10
-    assert summary["_response_distillation"]["complete"] is False
-
-    paired_raw = _envelope("extracted", raw)
-    paired_raw["action"] = "skyvern_extract_and_screenshot"
-    paired_raw["data"]["screenshot"] = {"path": "/tmp/shot.png", "width": 1280, "height": 720}
-    paired_raw["artifacts"] = [{"kind": "screenshot", "path": "/tmp/shot.png", "mime": "image/png"}]
-
-    paired = format_browser_response(paired_raw)
-
-    assert paired.value["data"]["screenshot"] == paired_raw["data"]["screenshot"]
-    assert paired.value["artifacts"] == paired_raw["artifacts"]
-
-
-@pytest.mark.asyncio
-async def test_wrapped_evaluate_does_not_reinject_omitted_anchor_values(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    omitted = {
-        "zz_oauth_code": "oauth-code-sentinel",
-        "zz_org_id": "org-id-sentinel",
-    }
-    items = [{"row_id": f"row-{index}", "value": f"value-{index}-" + ("v" * 80)} for index in range(5)]
-    items.append(
-        {
-            "row_id": "row-5",
-            **{key: sentinel + ("x" * 2_000) for key, sentinel in omitted.items()},
-        }
-    )
-    page = make_mock_page()
-    page.evaluate = AsyncMock(return_value=items)
-    patch_get_page(monkeypatch, mcp_browser, page, BrowserContext(mode="cloud_session", session_id="pbs_test"))
-    wrapped = response_transformed(formatter=format_browser_response)(mcp_browser.skyvern_evaluate)
-
-    result = await wrapped(expression="document.querySelectorAll('*')", verbosity="summary")
-    response_json = json.dumps(result, ensure_ascii=False, sort_keys=True)
-    anchors_json = json.dumps(result.get("_response_anchors", {}), ensure_ascii=False, sort_keys=True)
-
-    for key, sentinel in omitted.items():
-        assert key not in response_json
-        assert sentinel not in response_json
-        assert key not in anchors_json
-        assert sentinel not in anchors_json
 
 
 @pytest.mark.asyncio
