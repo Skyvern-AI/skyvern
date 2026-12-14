@@ -130,6 +130,7 @@ export * from "./PersistentBrowserType.js";
 export * from "./PrintPageBlock.js";
 export * from "./PrintPageBlockParametersItem.js";
 export * from "./PrintPageBlockYaml.js";
+export * from "./PrintPageCaptureFormat.js";
 export * from "./PromptAction.js";
 export * from "./PromptBranchCriteria.js";
 export * from "./ProxyLocation.js";
