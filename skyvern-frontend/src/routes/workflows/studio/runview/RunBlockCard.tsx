@@ -61,6 +61,13 @@ type CardSelection = {
   action: ActionsApiResponse | null;
 };
 
+// The negative margins keep the 44px hover zone out of the header's layout, so the row and title size as before.
+const CORNER_ZONE_CLASS =
+  "group/corner -mb-2 -ml-2 -mr-3 -mt-3 flex shrink-0 p-2";
+// Shown only on corner hover or keyboard focus; always shown where there is no hover (touch).
+const CORNER_LINK_CLASS =
+  "opacity-0 transition-opacity focus-visible:opacity-100 group-hover/corner:opacity-100 [@media(hover:none)]:opacity-100";
+
 function resolveCardSelection(
   activeItem: WorkflowRunOverviewActiveElement,
   timeline: Array<WorkflowRunTimelineItem>,
@@ -448,31 +455,41 @@ function RunBlockCard({
             ) : null}
           </div>
           {childRunId ? (
-            <ControlTooltip content="Triggered run">
-              <Link
-                to={`/runs/${childRunId}`}
-                aria-label="Triggered run"
-                target="_blank"
-                rel="noreferrer"
-                onClick={(event) => event.stopPropagation()}
-                className={cn(PANE_HEADER_ICON_BUTTON_CLASS, "-mr-1 -mt-1")}
-              >
-                <ExternalLinkIcon className="h-3.5 w-3.5" />
-              </Link>
-            </ControlTooltip>
+            <div className={CORNER_ZONE_CLASS}>
+              <ControlTooltip content="Triggered run">
+                <Link
+                  to={`/runs/${childRunId}`}
+                  aria-label="Triggered run"
+                  target="_blank"
+                  rel="noreferrer"
+                  onClick={(event) => event.stopPropagation()}
+                  className={cn(
+                    PANE_HEADER_ICON_BUTTON_CLASS,
+                    CORNER_LINK_CLASS,
+                  )}
+                >
+                  <ExternalLinkIcon className="h-3.5 w-3.5" />
+                </Link>
+              </ControlTooltip>
+            </div>
           ) : diagnosticsTaskId ? (
-            <ControlTooltip content="Diagnostics">
-              <Link
-                to={getDiagnosticsPath(diagnosticsTaskId, block, action)}
-                aria-label="Diagnostics"
-                target="_blank"
-                rel="noreferrer"
-                onClick={(event) => event.stopPropagation()}
-                className={cn(PANE_HEADER_ICON_BUTTON_CLASS, "-mr-1 -mt-1")}
-              >
-                <ExternalLinkIcon className="h-3.5 w-3.5" />
-              </Link>
-            </ControlTooltip>
+            <div className={CORNER_ZONE_CLASS}>
+              <ControlTooltip content="Diagnostics">
+                <Link
+                  to={getDiagnosticsPath(diagnosticsTaskId, block, action)}
+                  aria-label="Diagnostics"
+                  target="_blank"
+                  rel="noreferrer"
+                  onClick={(event) => event.stopPropagation()}
+                  className={cn(
+                    PANE_HEADER_ICON_BUTTON_CLASS,
+                    CORNER_LINK_CLASS,
+                  )}
+                >
+                  <ExternalLinkIcon className="h-3.5 w-3.5" />
+                </Link>
+              </ControlTooltip>
+            </div>
           ) : null}
         </div>
         {panels.length > 0 ? (
