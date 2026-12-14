@@ -14753,8 +14753,9 @@ def _send_via_custom_smtp(
 
 
 GMAIL_MAX_ATTACHMENT_TOTAL_MB = 25
-OUTLOOK_MAX_ATTACHMENT_TOTAL_MB = 3
-# Microsoft Graph refuses a write request over 4 MB, and sendMail carries the whole message base64-encoded.
+OUTLOOK_MAX_ATTACHMENT_TOTAL_MB = 2
+# Microsoft Graph refuses a write request over 4 MB, and sendMail base64-encodes the whole message, whose attachments
+# are already base64-encoded inside it, so about 2.2 MB of attachments fit.
 OUTLOOK_MAX_REQUEST_BYTES = 4 * 1024 * 1024
 _SMTP_ACCEPTED_OUTPUT = {"transport": EmailTransport.SMTP.value, "outcome": GmailSendOutcome.ACCEPTED.value}
 _SMTP_FAILED_OUTPUT = {"transport": EmailTransport.SMTP.value, "outcome": GmailSendOutcome.FAILED.value}
