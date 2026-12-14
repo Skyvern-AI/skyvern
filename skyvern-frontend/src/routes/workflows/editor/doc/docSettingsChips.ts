@@ -196,7 +196,10 @@ function serializedTypeFields(
   if (node.type === "loop") return { loopKind: node.data.loopKind };
   if (node.type === "navigation" && node.data.engine === RunEngine.SkyvernV2)
     return { engine: node.data.engine };
-  if (node.type === "sendEmail") return { transport: node.data.transport };
+  if (node.type === "sendEmail")
+    return node.data.transport === "smtp"
+      ? { transport: node.data.transport }
+      : { transport: node.data.transport, fileAttachments: "" };
   if (node.type === "fileDownload")
     return { downloadTarget: node.data.downloadTarget };
   return {};
@@ -327,9 +330,15 @@ export function docKeySettings(
     // is not a credential (a dangling reference, a plain input) is left out, since the Doc cannot tell what it is.
     const values = spec.keys.map((key) => {
       const raw = saved[key];
+      const entryLabels = spec.entryLabels;
       return spec.credentialsOnly && Array.isArray(raw)
         ? { raw, kept: raw.slice(0, 1) }
-        : { raw, kept: raw };
+        : entryLabels && Array.isArray(raw)
+          ? {
+              raw,
+              kept: raw.map((entry) => entryLabels[String(entry)] ?? entry),
+            }
+          : { raw, kept: raw };
     });
     if (
       spec.credentialsOnly &&

@@ -236,6 +236,11 @@ describe("send email attachments", () => {
     ["an empty field", "", []],
     ["a blank field", "   ", []],
     ["stray commas", "a.pdf, , b.pdf,", ["a.pdf", "b.pdf"]],
+    [
+      "a template with a comma",
+      '{{ files | join(",") }}, b.pdf',
+      ['{{ files | join(",") }}', "b.pdf"],
+    ],
   ])("%s saves only the real entries", (_, fileAttachments, expected) => {
     const node = createNode({ id: "n1" }, "sendEmail", "Notify");
     const edited = { ...node, data: { ...node.data, fileAttachments } };

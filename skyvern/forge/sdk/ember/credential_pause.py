@@ -1377,6 +1377,7 @@ async def _run_credential_pause(
         ctx.credential_pause_used = True
 
     def settle(outcome: str, site_answer: SiteAnswer | None = None) -> None:
+        LOG.info("ember_credential_pause_settled", outcome=outcome, update_ask=update_ask)
         # An update card asks to fix a credential already chosen, so the turn keeps its pick card's state
         # unless the user signed in themselves, which answers the turn's ask the way a pick card does.
         # Outcome and anchor change together, so a card cancelled mid-wait leaves the earlier card's receipt intact.

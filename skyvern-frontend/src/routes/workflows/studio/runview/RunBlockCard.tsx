@@ -38,6 +38,9 @@ import {
   isAction,
   isObserverThought,
   isWorkflowRunBlock,
+  readSendEmailOutput,
+  sendEmailOutcomeSummary,
+  type SendEmailOutput,
   type WorkflowRunBlock,
   type WorkflowRunTimelineItem,
 } from "../../types/workflowRunTypes";
@@ -338,6 +341,33 @@ function triggeredRunId(block: WorkflowRunBlock): string | null {
 
 type CardPanel = "summary" | "prompt";
 
+function SentEmailSummary({ sent }: { sent: SendEmailOutput }) {
+  const rows: Array<[string, string]> = [
+    ["To", sent.to.join(", ")],
+    ["Cc", sent.cc.join(", ")],
+    ["Bcc", sent.bcc.join(", ")],
+    ["Subject", sent.subject ?? ""],
+    ["Attachments", sent.attachments.join(", ")],
+  ];
+  return (
+    <div className="space-y-1.5 text-sm">
+      <p className="font-medium text-foreground">
+        {sendEmailOutcomeSummary(sent)}
+      </p>
+      <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
+        {rows
+          .filter(([, value]) => value)
+          .map(([label, value]) => (
+            <Fragment key={label}>
+              <dt className="text-muted-foreground">{label}</dt>
+              <dd className="min-w-0 [overflow-wrap:anywhere]">{value}</dd>
+            </Fragment>
+          ))}
+      </dl>
+    </div>
+  );
+}
+
 function RunBlockCard({
   activeItem,
   timeline,
@@ -367,8 +397,12 @@ function RunBlockCard({
   const childRunId = triggeredRunId(block);
   const prompt = resolvePrompt(block, definitionBlocks);
   const hasPrompt = prompt.fields.length > 0 || prompt.url !== null;
+  const sent =
+    block.block_type === "send_email"
+      ? readSendEmailOutput(block.output)
+      : null;
   const panels: Array<{ id: CardPanel; label: string; icon: ReactNode }> = [];
-  if (block.description) {
+  if (block.description || sent) {
     panels.push({
       id: "summary",
       label: "Summary",
@@ -460,11 +494,14 @@ function RunBlockCard({
             ))}
           </div>
         ) : null}
-        {shownPanel === "summary" && block.description ? (
-          <div id={panelId} className="mt-2.5">
-            <ClampedText resetKey={block.description}>
-              {block.description}
-            </ClampedText>
+        {shownPanel === "summary" ? (
+          <div id={panelId} className="mt-2.5 space-y-2">
+            {sent ? <SentEmailSummary sent={sent} /> : null}
+            {block.description ? (
+              <ClampedText resetKey={block.description}>
+                {block.description}
+              </ClampedText>
+            ) : null}
           </div>
         ) : null}
         {shownPanel === "prompt" ? (

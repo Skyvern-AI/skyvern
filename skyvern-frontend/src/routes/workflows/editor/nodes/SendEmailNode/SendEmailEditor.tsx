@@ -1,3 +1,4 @@
+import { PlusIcon } from "@radix-ui/react-icons";
 import { useNodesData } from "@xyflow/react";
 import { useContext } from "react";
 
@@ -9,6 +10,11 @@ import {
   AccordionTrigger,
 } from "@/components/ui/accordion";
 import { Label } from "@/components/ui/label";
+import {
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+} from "@/components/ui/popover";
 import {
   Select,
   SelectContent,
@@ -34,7 +40,9 @@ import {
 } from "../../constants";
 import { helpTooltips } from "../../helpContent";
 import { useIsFirstBlockInWorkflow } from "../../hooks/useIsFirstNodeInWorkflow";
+import { splitEmailList } from "../../workflowEditorUtils";
 import { EmailBodyFormatSelect } from "../components/EmailBodyFormatSelect";
+import { WorkflowBlockParameterSelect } from "../WorkflowBlockParameterSelect";
 import { type SendEmailNode, type SendEmailNodeData } from "./types";
 import { useUpdate } from "../../useUpdate";
 
@@ -66,6 +74,10 @@ function SendEmailEditorBody({
 // the server declares them again for an SMTP block that does not name them.
 // The Gmail trigger passes the whole email as the `email` input; `id` is its Gmail message ID.
 const TRIGGER_EMAIL_ID = "{{ email.id }}";
+
+// An Outlook send is one Microsoft Graph request, which Microsoft caps at 4 MB.
+const connectedAttachmentsHelp = (transport: EmailTransport) =>
+  `Attach the files this run downloaded, plus any files or folders from this run, uploaded files or file URLs under Other files, up to ${transport === "outlook" ? 3 : 25} MB in all.`;
 
 const PLATFORM_SMTP_SECRET_FIELDS = [
   ["smtpHostSecretParameterKey", "smtp_host"],
@@ -116,19 +128,11 @@ function SendEmailFields({
   const isReply = isGmail && Boolean(replyToMessageId?.trim());
   const hasCustomReply = isReply && replyToMessageId !== TRIGGER_EMAIL_ID;
 
-  // The SMTP settings stay in the node while Gmail is selected, so switching back
-  // restores them; a Gmail block is saved without them.
+  // Each sender's settings stay in the node while the other is selected, so switching back
+  // restores them; saving keeps only the selected sender's fields.
   const changeTransport = (next: EmailTransport) => {
     if (next !== "gmail") {
-      update({
-        transport: next,
-        credentialId: "",
-        credentialSource: "native",
-        connectionId: "",
-        replyToMessageId: "",
-        cc: "",
-        bcc: "",
-      });
+      update({ transport: next });
       return;
     }
     const namedPlatformSecrets = PLATFORM_SMTP_SECRET_FIELDS.filter(
@@ -274,6 +278,28 @@ function SendEmailFields({
       />
     </div>
   );
+  const attachmentEntries = splitEmailList(fileAttachments);
+  const attachDownloads = attachmentEntries.includes(
+    SKYVERN_DOWNLOAD_DIRECTORY,
+  );
+  // Only the downloads entry is dropped and the rest stays as typed: the input skips its next prop sync after a
+  // keystroke, so a value that did not change with the keystroke (a trailing ", ") would hide the next "+" pick.
+  const otherFiles = attachDownloads
+    ? fileAttachments
+        .replace(
+          new RegExp(`(^|,)\\s*${SKYVERN_DOWNLOAD_DIRECTORY}\\s*(?=,|$)`),
+          "",
+        )
+        .replace(/^\s*,\s*/, "")
+    : fileAttachments;
+  const updateAttachments = (attach: boolean, other: string) =>
+    update({
+      fileAttachments: attach
+        ? [SKYVERN_DOWNLOAD_DIRECTORY, other]
+            .filter((part) => part.trim())
+            .join(", ")
+        : other,
+    });
   const attachmentsField = (
     <div className="space-y-2">
       <div className="flex gap-2">
@@ -283,34 +309,74 @@ function SendEmailFields({
         <HelpTooltip
           content={
             isConnectedEmail
-              ? "Comma-separated files to attach: file paths from this run, uploaded files or file URLs. Folders and the download directory are not attached."
+              ? connectedAttachmentsHelp(transport)
               : helpTooltips["sendEmail"]["fileAttachments"]
           }
         />
       </div>
-      {isConnectedEmail ? (
-        <WorkflowBlockInput
-          name="fileAttachments"
-          nodeId={blockId}
-          value={
-            fileAttachments === SKYVERN_DOWNLOAD_DIRECTORY
-              ? ""
-              : fileAttachments
-          }
-          onChange={(value) => update({ fileAttachments: value })}
-          className="nopan text-xs"
+      <div className="flex items-center justify-between gap-2">
+        <Label
+          htmlFor={`${blockId}-attach-downloads`}
+          className="text-xs text-tertiary-foreground"
+        >
+          Attach files this run downloaded
+        </Label>
+        <Switch
+          id={`${blockId}-attach-downloads`}
+          checked={attachDownloads}
+          disabled={!editable}
+          onCheckedChange={(checked) => updateAttachments(checked, otherFiles)}
         />
-      ) : (
-        <WorkflowBlockInput
-          name="fileAttachments"
-          nodeId={blockId}
-          value={fileAttachments}
-          onChange={(value) => update({ fileAttachments: value })}
-          disabled
-          hideParameterSelect
-          className="nopan text-xs"
-        />
-      )}
+      </div>
+      <div className="space-y-2">
+        <Label
+          htmlFor={`${blockId}-other-files`}
+          className="text-xs text-tertiary-foreground"
+        >
+          Other files
+        </Label>
+        <div className="flex items-start gap-1">
+          <div className="min-w-0 flex-1">
+            <WorkflowBlockInput
+              id={`${blockId}-other-files`}
+              name="fileAttachments"
+              nodeId={blockId}
+              value={otherFiles}
+              onChange={(value) => updateAttachments(attachDownloads, value)}
+              disabled={!editable}
+              hideParameterSelect
+              className="nopan text-xs"
+            />
+          </div>
+          {editable ? (
+            // The input's own picker appends with no separator; each file here is a comma-separated entry.
+            <Popover>
+              <PopoverTrigger asChild>
+                <button
+                  type="button"
+                  aria-label="Add a file from a value"
+                  className="mt-1.5 rounded p-1 hover:bg-muted"
+                >
+                  <PlusIcon className="size-4" />
+                </button>
+              </PopoverTrigger>
+              <PopoverContent className="w-fit max-w-sm">
+                <WorkflowBlockParameterSelect
+                  nodeId={blockId}
+                  onAdd={(parameterKey) =>
+                    updateAttachments(
+                      attachDownloads,
+                      otherFiles.trim()
+                        ? `${otherFiles.replace(/[\s,]+$/, "")}, {{${parameterKey}}}`
+                        : `{{${parameterKey}}}`,
+                    )
+                  }
+                />
+              </PopoverContent>
+            </Popover>
+          ) : null}
+        </div>
+      </div>
     </div>
   );
 
@@ -319,7 +385,8 @@ function SendEmailFields({
       cc.trim(),
       bcc.trim(),
       bodyFormat === "html",
-      fileAttachments !== SKYVERN_DOWNLOAD_DIRECTORY && fileAttachments.trim(),
+      attachDownloads,
+      otherFiles.trim(),
       isReply,
     ].filter(Boolean).length;
     return (

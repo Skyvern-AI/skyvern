@@ -693,7 +693,7 @@ describe("integration action input fields", () => {
     const rich = render(driveView(true));
     expect(screen.getByText("Send fields")).toBeTruthy();
     expect(screen.queryByLabelText(/Not ready/)).toBeNull();
-    expect(screen.queryByLabelText("required")).toBeNull();
+    expect(screen.getAllByLabelText("required")).toHaveLength(1);
     expect(screen.queryByText("Required")).toBeNull();
     rich.unmount();
 
@@ -761,7 +761,11 @@ describe("integration action input fields", () => {
       inputs: {},
       storedAsEmailBlock: true,
       storedEmailAction: outlookAction,
-      storedEmailData: { ...sendEmailNodeDefaultData, transport: "outlook" },
+      storedEmailData: {
+        ...sendEmailNodeDefaultData,
+        transport: "outlook",
+        fileAttachments: "",
+      },
     });
     function OutlookEditorHarness() {
       const [, setVersion] = useState(0);

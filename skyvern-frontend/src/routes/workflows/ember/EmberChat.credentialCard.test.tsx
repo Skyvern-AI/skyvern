@@ -9,7 +9,15 @@ import {
   within,
 } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
 import { EmberChat, canonicalRecoveriesByWorkflow } from "./EmberChat";
 
 import { useEmberHeaderStore } from "@/store/useEmberHeaderStore";
@@ -2573,33 +2581,220 @@ describe("EmberChat — credential card wiring", () => {
     },
   );
 
-  it("connect CTA opens the modal, then a created credential POSTs connected", async () => {
-    await renderChat();
-    await submit("build me a workflow");
-    await waitFor(() => expect(postStreaming).toHaveBeenCalledTimes(1));
-    await act(async () => {
-      streamCalls[0]!.onMessage(turnStart());
-      streamCalls[0]!.onMessage(credentialFrame());
-    });
-    await act(async () => {
-      fireEvent.click(
-        screen.getByRole("button", { name: "Connect credential" }),
-      );
-    });
-    const createBtn = await screen.findByTestId("mock-create-credential");
-    // A sign-in pause forces the password credential form regardless of any
-    // lingering ?type= param.
-    expect(modalOverrideType.current).toBe("password");
-    await act(async () => {
-      fireEvent.click(createBtn);
-    });
-    await waitFor(() => expect(credentialResponsePosts()).toHaveLength(1));
-    expect(credentialResponsePosts()[0]![1]).toMatchObject({
-      action: "connected",
-      credential_id: "new-cred-1",
-    });
-    expect(postStreaming).toHaveBeenCalledTimes(1);
-  });
+  it.each([
+    { label: "is connected", status: null, detail: null },
+    {
+      label: "expired (410)",
+      status: 410,
+      detail: "Credential pause has expired",
+      sent: "Use the credential new-cred-1 — continue.",
+    },
+    {
+      label: "already resolved (409) with typed text queued",
+      status: 409,
+      detail: "Credential pause already resolved",
+      typedFirst: "also check the footer",
+      timedOutTurn: true,
+      sent: "also check the footer\nUse the credential new-cred-1 — continue.",
+    },
+    {
+      label: "is gone after its turn ended (404)",
+      status: 404,
+      detail: "No active credential pause for this turn",
+      endTurnFirst: true,
+      sent: "Use the credential new-cred-1 — continue.",
+    },
+    {
+      label: "is gone after its turn ended (404) and its message is removed",
+      status: 404,
+      detail: "No active credential pause for this turn",
+      endTurnFirst: true,
+      takeBack: "Remove queued message",
+    },
+    {
+      label: "already resolved (409) and its message is taken back to edit",
+      status: 409,
+      detail: "Credential pause already resolved",
+      timedOutTurn: true,
+      takeBack: "Edit queued message",
+    },
+    {
+      label: "was replaced by a newer card (403)",
+      status: 403,
+      detail: "Invalid credential resume token",
+      sent: "Use the credential new-cred-1 — continue.",
+    },
+    {
+      label: "missing its login (404)",
+      status: 404,
+      detail: "Credential new-cred-1 not found",
+      toasts: true,
+    },
+    {
+      label: "already answered (409)",
+      status: 409,
+      detail: "Credential pause already resolved",
+      answeredFirst: true,
+    },
+  ])(
+    "a login saved from the card's form when the pause $label",
+    async ({
+      status,
+      detail,
+      sent,
+      typedFirst,
+      toasts,
+      answeredFirst,
+      endTurnFirst,
+      timedOutTurn,
+      takeBack,
+    }) => {
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      const toastShown = document.createElement("output");
+      document.body.append(toastShown);
+      toastFn.mockImplementation(({ title }: { title: string }) => {
+        toastShown.append(title);
+      });
+      onTestFinished(() => {
+        toastShown.remove();
+        toastFn.mockReset();
+      });
+      if (status !== null) {
+        sansApiPost.mockRejectedValueOnce(
+          Object.assign(
+            new Error(`Request failed with status code ${status}`),
+            {
+              isAxiosError: true,
+              response: { status, data: { detail } },
+            },
+          ),
+        );
+      }
+      await renderChat();
+      await submit("build me a workflow");
+      await waitFor(() => expect(postStreaming).toHaveBeenCalledTimes(1));
+      await act(async () => {
+        streamCalls[0]!.onMessage(turnStart());
+        streamCalls[0]!.onMessage(credentialFrame());
+      });
+      await act(async () => {
+        fireEvent.click(
+          screen.getByRole("button", { name: "Connect credential" }),
+        );
+      });
+      const createBtn = await screen.findByTestId("mock-create-credential");
+      // A sign-in pause forces the password credential form regardless of any
+      // lingering ?type= param.
+      expect(modalOverrideType.current).toBe("password");
+      if (typedFirst) await submit(typedFirst);
+      if (answeredFirst) {
+        await act(async () => {
+          streamCalls[0]!.onMessage({
+            type: "credential_pause_resolved",
+            turn_id: "turn-1",
+            workflow_copilot_chat_id: "chat-1",
+            resume_token: "rt-abc",
+            outcome: "connected",
+            credential_id: "cred-hn",
+            name: "HN Login",
+            timestamp: new Date().toISOString(),
+          });
+        });
+      }
+      if (endTurnFirst) {
+        historyResponse.data.pending_credential_requests = [credentialFrame()];
+        await act(async () => {
+          streamCalls[0]!.reject(new Error("stream disconnected"));
+        });
+        await screen.findByRole(
+          "button",
+          { name: "Connect credential" },
+          { timeout: 5000 },
+        );
+      }
+      await act(async () => {
+        fireEvent.click(createBtn);
+      });
+      await waitFor(() => expect(credentialResponsePosts()).toHaveLength(1));
+      expect(credentialResponsePosts()[0]![1]).toMatchObject({
+        action: "connected",
+        credential_id: "new-cred-1",
+      });
+      const takeBackQueuedMessage = async () => {
+        await act(async () => {
+          fireEvent.click(screen.getByRole("button", { name: takeBack }));
+        });
+      };
+      if (endTurnFirst) {
+        expect(await screen.findByText("Saved as New Login")).toBeTruthy();
+        expect(screen.getByText("Message queued")).toBeTruthy();
+        expect(streamCalls).toHaveLength(1);
+        if (takeBack) await takeBackQueuedMessage();
+        const listAndHistory = apiGet.getMockImplementation()!;
+        apiGet.mockImplementation((path: string) =>
+          path === "/workflows/wpid_1"
+            ? Promise.resolve({ data: saveData.workflow })
+            : listAndHistory(path),
+        );
+        historyResponse.data.pending_credential_requests = [];
+        historyResponse.data.chat_history = [
+          {
+            sender: "ai",
+            content: "Let me know which credential to use.",
+            created_at: new Date().toISOString(),
+            narrative_payload: { turnId: "turn-1", terminal: "response" },
+            turn_outcome: {
+              copilot_turn_id: "turn-1",
+              terminal_reason: "completed",
+            },
+          },
+        ];
+      } else {
+        if (takeBack) await takeBackQueuedMessage();
+        const ended = terminalDeclinedResponse("turn-1");
+        await act(async () => {
+          streamCalls[0]!.onMessage(
+            timedOutTurn
+              ? {
+                  ...ended,
+                  narrative_payload: {
+                    ...ended.narrative_payload,
+                    credentialPause: { outcome: "timeout" },
+                  },
+                }
+              : ended,
+          );
+          streamCalls[0]!.resolve();
+        });
+      }
+      if (takeBack) {
+        expect(
+          (await screen.findAllByText("Sign-in request timed out")).length,
+        ).toBeGreaterThan(0);
+        expect(screen.queryByText("Saved as New Login")).toBeNull();
+      } else if (timedOutTurn) {
+        expect(
+          (await screen.findAllByText("Saved as New Login")).length,
+        ).toBeGreaterThan(0);
+      }
+      if (sent) {
+        await waitFor(() => expect(streamCalls).toHaveLength(2), {
+          timeout: 10000,
+        });
+        expect(streamCalls[1]!.body.message).toBe(sent);
+        expect(screen.getByText(/Use the credential new-cred-1/)).toBeTruthy();
+      } else {
+        await act(async () => {});
+        expect(streamCalls).toHaveLength(1);
+      }
+      expect(
+        toastShown.textContent?.includes(
+          "Couldn't send your credential response",
+        ),
+      ).toBe(Boolean(toasts));
+    },
+    15000,
+  );
 
   it("Escape closes the open login picker without stopping the turn", async () => {
     realPopover.current = true;
@@ -2843,7 +3038,7 @@ describe("EmberChat — credential card wiring", () => {
       fireEvent.click(createBtn);
     });
     // A fresh turn is sent (exactly one) referencing the connected credential by id (the
-    // deterministic _explicit_credential_ids path), not by name.
+    // deterministic _credential_ids path), not by name.
     await waitFor(() => expect(postStreaming).toHaveBeenCalledTimes(2));
     expect(streamCalls[1]!.body.message).toContain("new-cred-1");
     expect(streamCalls[1]!.body.message).toContain("continue");

@@ -316,3 +316,61 @@ export function hasEvaluations(
     Array.isArray((output as ConditionalBlockOutput).evaluations)
   );
 }
+
+const SEND_TRANSPORTS = ["gmail", "outlook", "smtp"] as const;
+const SEND_OUTCOMES = ["accepted", "failed", "unknown"] as const;
+
+export type SendEmailOutput = {
+  transport: (typeof SEND_TRANSPORTS)[number];
+  outcome: (typeof SEND_OUTCOMES)[number];
+  replayed: boolean;
+  to: string[];
+  cc: string[];
+  bcc: string[];
+  subject: string | null;
+  attachments: string[];
+};
+
+function stringList(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === "string")
+    : [];
+}
+
+export function readSendEmailOutput(output: unknown): SendEmailOutput | null {
+  if (typeof output !== "object" || output === null) {
+    return null;
+  }
+  const candidate = output as Record<string, unknown>;
+  const transport = SEND_TRANSPORTS.find((t) => t === candidate.transport);
+  const outcome = SEND_OUTCOMES.find((o) => o === candidate.outcome);
+  if (!transport || !outcome) {
+    return null;
+  }
+  return {
+    transport,
+    outcome,
+    replayed: candidate.replayed === true,
+    to: stringList(candidate.to),
+    cc: stringList(candidate.cc),
+    bcc: stringList(candidate.bcc),
+    subject: typeof candidate.subject === "string" ? candidate.subject : null,
+    attachments: stringList(candidate.attachments),
+  };
+}
+
+const acceptedTitles: Record<SendEmailOutput["transport"], string> = {
+  gmail: "Gmail accepted the message",
+  outlook: "Outlook accepted the message",
+  smtp: "The mail server accepted the message",
+};
+
+export function sendEmailOutcomeSummary(output: SendEmailOutput): string {
+  const title =
+    output.outcome === "accepted"
+      ? acceptedTitles[output.transport]
+      : output.outcome === "failed"
+        ? "Not sent"
+        : "Outcome unknown";
+  return output.replayed ? `${title} (not sent again)` : title;
+}

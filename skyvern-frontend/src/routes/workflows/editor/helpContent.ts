@@ -192,7 +192,7 @@ export const helpTooltips = {
   sendEmail: {
     ...baseHelpTooltipContent,
     fileAttachments:
-      "Since we're in beta this section isn't fully customizable yet, contact us if you'd like to integrate it into your workflow.",
+      "Attach the files this run downloaded, plus any files or folders from this run, uploaded files or file URLs under Other files.",
   },
   upload: {
     ...baseHelpTooltipContent,
