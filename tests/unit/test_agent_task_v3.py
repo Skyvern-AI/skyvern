@@ -181,7 +181,6 @@ async def _run_execute_task_v3(
     post_step_side_effect: BaseException | None = None,
     action_rounds: list[list[RoundAction]] | None = None,
     action_round_texts: list[str | None] | None = None,
-    screenshot_raises: bool = False,
     screenshot_side_effect: Callable[..., Awaitable[bytes]] | None = None,
     # Records what the post-action capture path does, in order: "settle" per page settle,
     # "screenshot" per capture. Also stubs SkyvernFrame so the settle needs no real frame.
@@ -224,6 +223,7 @@ async def _run_execute_task_v3(
     # Off by default: the block-end DOM adds one get_working_page call after the loop.
     block_end_dom: bool = False,
     clean_up_task: AsyncMock | None = None,
+    prebuilt_browser_state: MagicMock | None = None,
     turn_dom_rate: float = 0.0,
     # Off by default: the start-page capture reads the page and screenshots before the loop starts.
     start_screenshot: bool = False,
@@ -240,6 +240,8 @@ async def _run_execute_task_v3(
     step = make_step(now, task, step_id="step-v3", status=StepStatus.created, order=0, output=None)
 
     browser_state, _, page = make_browser_state()
+    if prebuilt_browser_state is not None:
+        browser_state = prebuilt_browser_state
     # What setup's navigation RECORDED: the response's own URL beside the status it came back with,
     # which after a redirect is not the URL it asked for.
     browser_state.last_navigation_status = navigation_status
@@ -260,14 +262,12 @@ async def _run_execute_task_v3(
         browser_state.get_working_page = AsyncMock(side_effect=real_browser_state.get_working_page)
     browser_state.take_post_action_screenshot = AsyncMock(
         return_value=b"png-bytes",
-        side_effect=RuntimeError("screenshot boom") if screenshot_raises else screenshot_side_effect,
+        side_effect=screenshot_side_effect,
     )
     if capture_order is not None:
 
         async def _record_capture(**_kwargs: Any) -> bytes:
             capture_order.append("screenshot")
-            if screenshot_raises:
-                raise RuntimeError("screenshot boom")
             return b"png-bytes"
 
         browser_state.take_post_action_screenshot = AsyncMock(side_effect=_record_capture)
@@ -2372,27 +2372,126 @@ async def _persisted_click_intentions(
 
 
 @pytest.mark.asyncio
-async def test_execute_task_v3_persists_action_row_when_screenshot_fails(monkeypatch: pytest.MonkeyPatch) -> None:
-    # A screenshot-capture failure must not lose the action row: it persists with a null screenshot FK.
-    from skyvern.forge import agent as agent_mod
+@pytest.mark.parametrize(
+    (
+        "decision_capture_error",
+        "decision_write_error",
+        "probe_error",
+        "cleanup_lookup",
+        "expected_final_captures",
+        "expected_probes",
+    ),
+    [
+        (TimeoutError(), None, TimeoutError(), "same", 0, 1),
+        (TimeoutError(), None, None, "same", 1, 1),
+        (TimeoutError(), None, RuntimeError("probe boom"), "same", 1, 1),
+        (RuntimeError("decision screenshot boom"), None, TimeoutError(), "same", 1, 0),
+        (TimeoutError(), None, TimeoutError(), "other", 1, 0),
+        (TimeoutError(), None, TimeoutError(), "none", 0, 0),
+        (None, TimeoutError(), TimeoutError(), "same", 1, 0),
+    ],
+    ids=[
+        "timeout-probe-times-out",
+        "timeout-probe-answers",
+        "timeout-probe-fast-error",
+        "fast-capture-error",
+        "timeout-cleanup-other-browser",
+        "timeout-cleanup-no-browser",
+        "artifact-write-timeout",
+    ],
+)
+async def test_execute_task_v3_skips_final_screenshot_only_when_terminal_probe_times_out(
+    monkeypatch: pytest.MonkeyPatch,
+    decision_capture_error: Exception | None,
+    decision_write_error: Exception | None,
+    probe_error: Exception | None,
+    cleanup_lookup: str,
+    expected_final_captures: int,
+    expected_probes: int,
+) -> None:
+    # A failed click capture keeps the click row with a null screenshot FK. After a timed-out decision capture the
+    # final capture is skipped only when a short probe of the same browser also times out.
+    browser_state, _, _ = make_browser_state()
+    browser_state.engine_selection = None
+    other_browser_state, _, other_page = make_browser_state()
+    other_browser_state.get_working_page = AsyncMock(return_value=other_page)
+    cleanup_browser_state = {"same": browser_state, "other": other_browser_state, "none": None}[cleanup_lookup]
+    final_captures: list[str] = []
+    probes: list[str] = []
+    final_artifact_types: list[ArtifactType] = []
+    loop_ended: list[bool] = []
+
+    async def _capture(**_kwargs: Any) -> bytes:
+        if not loop_ended:
+            raise RuntimeError("click screenshot boom")
+        if decision_capture_error is not None:
+            raise decision_capture_error
+        return b"decision-png"
+
+    async def _write_decision_artifact(**_kwargs: Any) -> str:
+        if decision_write_error is not None:
+            raise decision_write_error
+        return "artifact-decision"
+
+    def _end_loop(_loop_kwargs: dict[str, Any]) -> None:
+        loop_ended.append(True)
+        monkeypatch.setattr("skyvern.forge.agent.app.ARTIFACT_MANAGER.create_artifact", _write_decision_artifact)
+
+    async def _final_capture(**_kwargs: Any) -> bytes:
+        final_captures.append("final")
+        return b"final-png"
+
+    async def _probe(**_kwargs: Any) -> bytes:
+        probes.append("probe")
+        if probe_error is not None:
+            raise probe_error
+        return b"probe-png"
+
+    async def _record_artifact(**kwargs: Any) -> str:
+        final_artifact_types.append(kwargs["artifact_type"])
+        return "artifact-final"
+
+    browser_state.take_fullpage_screenshot = _final_capture
+    other_browser_state.take_fullpage_screenshot = _final_capture
+    monkeypatch.setattr("skyvern.forge.agent.SkyvernFrame.take_scrolling_screenshot", _probe)
+    monkeypatch.setattr("skyvern.forge.agent.app.BROWSER_MANAGER.get_for_task", lambda _task_id: cleanup_browser_state)
+    monkeypatch.setattr("skyvern.forge.agent.app.BROWSER_MANAGER.get_for_workflow_run", lambda _run_id: None)
+    cleaner = ForgeAgent()
+    cleaner.cleanup_browser_and_create_artifacts = AsyncMock()  # type: ignore[method-assign]
+    cleaner.async_operation_pool.remove_task = AsyncMock()  # type: ignore[method-assign]
+    cleaner.execute_task_webhook = AsyncMock()  # type: ignore[method-assign]
+    monkeypatch.setattr("skyvern.forge.agent.drain_speculative_persist_tasks", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        "skyvern.forge.agent.uploaded_file_service.delete_files_attached_to_run", AsyncMock(return_value=None)
+    )
+
+    async def real_clean_up(**kwargs: Any) -> Task:
+        monkeypatch.setattr("skyvern.forge.agent.app.DATABASE.tasks.get_task", AsyncMock(return_value=kwargs["task"]))
+        monkeypatch.setattr("skyvern.forge.agent.app.ARTIFACT_MANAGER.create_artifact", _record_artifact)
+        return await cleaner.clean_up_task(**kwargs)
 
     outcome = LoopOutcome(status="completed", reason="done", billable_actions=["click"])
     step, task, _loop, _post = await _run_execute_task_v3(
         monkeypatch,
         outcome,
         action_rounds=[[RoundAction("click", {"selector": "#a"}, True, billable=True)]],
-        screenshot_raises=True,
+        screenshot_side_effect=_capture,
+        on_loop=_end_loop,
+        clean_up_task=AsyncMock(side_effect=real_clean_up),
+        prebuilt_browser_state=browser_state,
         data_extraction_goal=None,
         extracted_information_schema=None,
     )
     assert step.status == StepStatus.completed
-    assert agent_mod.app.ARTIFACT_MANAGER.create_artifact.await_count == 0  # capture raised before create
-    # The click row plus the terminal decision row (its screenshot capture also raises, via the
-    # same mocked take_post_action_screenshot).
-    assert agent_mod.app.DATABASE.workflow_params.create_action.await_count == 2
-    persisted = agent_mod.app.DATABASE.workflow_params.create_action.await_args_list[0].kwargs["action"]
-    assert persisted.screenshot_artifact_id is None
-    assert persisted.organization_id == task.organization_id
+    assert task.status == TaskStatus.completed
+    assert len(final_captures) == expected_final_captures
+    assert final_artifact_types == [ArtifactType.SCREENSHOT_FINAL] * expected_final_captures
+    assert len(probes) == expected_probes
+    # The click row plus the terminal decision row; neither has a screenshot.
+    assert agent_module.app.DATABASE.workflow_params.create_action.await_count == 2
+    rows = [c.kwargs["action"] for c in agent_module.app.DATABASE.workflow_params.create_action.await_args_list]
+    assert [row.screenshot_artifact_id for row in rows] == [None, None]
+    assert rows[0].organization_id == task.organization_id
 
 
 @pytest.mark.asyncio
