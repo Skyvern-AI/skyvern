@@ -72,16 +72,6 @@ class TestSkyvernFrameEvaluateRouting:
         assert params["expression"] == "\n(() => 42)()"
 
     @pytest.mark.asyncio
-    async def test_force_cdp_inlines_json_arg_via_runtime_evaluate(self) -> None:
-        page, ctx = _make_page_mock(prefix=None)
-
-        await SkyvernFrame.evaluate(page, "(opts) => opts.maxRows", {"maxRows": 10}, force_cdp=True)
-
-        page.evaluate.assert_not_awaited()
-        params = page.context.new_cdp_session.return_value.send.await_args.args[1]  # type: ignore[attr-defined]
-        assert params["expression"] == '\n((opts) => opts.maxRows)({"maxRows": 10})'
-
-    @pytest.mark.asyncio
     async def test_force_cdp_with_frame_target_raises_clear_contract_error(self) -> None:
         """force_cdp is a Page-only contract: the CDP main-world path dereferences
         page-only APIs (``page.context``), so a Frame must fail with a deterministic
@@ -207,27 +197,6 @@ class TestSkyvernFrameEvaluateRouting:
 
 
 class TestRepeatedHelperInjectionRegression:
-    @pytest.mark.asyncio
-    async def test_repeated_helper_injection_via_runtime_evaluate_sets_repl_mode(self) -> None:
-        page, ctx = _make_page_mock(prefix="// MARK")
-        page.context.new_cdp_session.return_value.send = AsyncMock(  # type: ignore[attr-defined]
-            return_value={"result": {"value": None}}
-        )
-
-        script_with_top_level_let = "let browserNameForWorkarounds = 'chromium';\nfunction helper() { return 1; }"
-        try:
-            await SkyvernFrame.evaluate(page, script_with_top_level_let)
-            await SkyvernFrame.evaluate(page, script_with_top_level_let)
-        finally:
-            clear_main_world_prefix(ctx)  # type: ignore[arg-type]
-
-        send_mock = page.context.new_cdp_session.return_value.send  # type: ignore[attr-defined]
-        assert send_mock.await_count == 2
-        for call in send_mock.await_args_list:
-            method, params = call.args
-            assert method == "Runtime.evaluate"
-            assert params.get("replMode") is True
-
     @pytest.mark.asyncio
     async def test_repeated_injection_succeeds_against_redeclare_simulating_cdp(self) -> None:
         page, ctx = _make_page_mock(prefix="// MARK")

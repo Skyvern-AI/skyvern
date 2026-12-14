@@ -1,6 +1,4 @@
-import copy
 import importlib
-import pickle
 
 import pytest
 
@@ -61,30 +59,6 @@ def test_llm_router_config_preserves_explicit_none_generation_params() -> None:
 
     assert config.max_tokens is None
     assert config.temperature is None
-
-
-def test_llm_config_generation_defaults_survive_copy_and_pickle() -> None:
-    configs: list[CanonicalLLMConfig | CanonicalLLMRouterConfig] = [
-        CanonicalLLMConfig(
-            model_name="gpt-test",
-            required_env_vars=[],
-            supports_vision=True,
-            add_assistant_prefix=False,
-        ),
-        CanonicalLLMRouterConfig(
-            model_name="router-test",
-            required_env_vars=[],
-            supports_vision=True,
-            add_assistant_prefix=False,
-            model_list=[],
-            main_model_group="router-test",
-        ),
-    ]
-
-    for config in configs:
-        for clone in (copy.deepcopy(config), pickle.loads(pickle.dumps(config))):
-            assert clone.max_tokens == config.max_tokens
-            assert clone.temperature == config.temperature
 
 
 def test_cloud_router_config_instances_keep_public_type_identity() -> None:

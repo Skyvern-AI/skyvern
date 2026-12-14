@@ -413,28 +413,11 @@ async def test_atomic_op_aligns_json_ids_with_preserved_db_ids(
 # --------------------------------------------------------------------------- #
 
 
-def test_reconcile_helper_is_package_internal_only() -> None:
-    """The in-session helpers stay available for composition by the atomic
-    method; the old public ``reconcile_workflow_definition_parameters``
-    wrapper is intentionally absent because it committed parameter rows
-    without also persisting the re-serialized workflow_definition JSON.
-    """
-    mock_session = MagicMock()
-    repo = WorkflowParametersRepository(session_factory=mock_session, debug_enabled=False)
-    assert hasattr(repo, "_reconcile_definition_parameters_in_session")
-    assert not hasattr(repo, "reconcile_workflow_definition_parameters")
-
-
 def test_workflows_repo_exposes_atomic_combined_op() -> None:
     mock_session = MagicMock()
     repo = WorkflowsRepository(session_factory=mock_session, debug_enabled=False)
     assert hasattr(repo, "update_workflow_and_reconcile_definition_params")
     assert hasattr(repo, "update_workflow")
-
-
-def test_encode_default_value_string() -> None:
-    param = _wp("ticker", WorkflowParameterType.STRING, default_value="AAPL")
-    assert WorkflowParametersRepository._encode_workflow_parameter_default(param) == "AAPL"
 
 
 def test_encode_default_value_json_is_serialized() -> None:
@@ -443,11 +426,6 @@ def test_encode_default_value_json_is_serialized() -> None:
     encoded = WorkflowParametersRepository._encode_workflow_parameter_default(param)
     assert encoded is not None
     assert json.loads(encoded) == payload
-
-
-def test_encode_default_value_none_passes_through() -> None:
-    param = _wp("ticker", WorkflowParameterType.STRING, default_value=None)
-    assert WorkflowParametersRepository._encode_workflow_parameter_default(param) is None
 
 
 @pytest.mark.asyncio

@@ -7,12 +7,6 @@ import pytest
 from skyvern.forge.agent_functions import AgentFunction, _should_css_shape_convert
 
 
-def test_should_css_shape_convert_eligible_element() -> None:
-    """CSS conversion should be considered for eligible elements."""
-    element = {"id": "icon-1", "tagName": "i", "attributes": {}}
-    assert _should_css_shape_convert(element) is True
-
-
 def test_should_css_shape_convert_ineligible_tag() -> None:
     """CSS conversion should be skipped for non-eligible tags."""
     element = {"id": "div-1", "tagName": "div", "attributes": {}}

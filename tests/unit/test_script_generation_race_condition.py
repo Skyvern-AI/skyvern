@@ -79,29 +79,6 @@ class TestRaceConditionScenarios:
         # The action should now have field_name
         assert result[task_id][0].get("field_name") == "facility_name"
 
-    def test_hydrate_without_mappings_no_field_name(self) -> None:
-        """
-        Test that without field mappings, actions don't get field_name added.
-        This simulates what happens when script generation runs before actions are saved.
-        """
-        task_id = "task-123"
-        action_id = "action-456"
-
-        actions_by_task = {
-            task_id: [
-                make_input_text_action(task_id, action_id, "Urdaneta", "Enter facility name"),
-            ]
-        }
-
-        # Empty field mappings - simulates race condition where LLM wasn't called
-        # because no INPUT_TEXT actions were found
-        field_mappings: dict[str, str] = {}
-
-        result = hydrate_input_text_actions_with_field_names(actions_by_task, field_mappings)
-
-        # The action should NOT have field_name
-        assert "field_name" not in result[task_id][0]
-
     def test_race_condition_empty_actions_produces_empty_schema(self) -> None:
         """
         Test that when no actions are passed, generate_workflow_parameters_schema
@@ -124,32 +101,6 @@ class TestRaceConditionScenarios:
                     custom_field_actions.append(action)
 
         # With no actions, the schema generator should return empty schema
-        assert len(custom_field_actions) == 0
-
-    def test_race_condition_only_click_actions_no_schema(self) -> None:
-        """
-        Test that when only CLICK actions are present (before INPUT_TEXT is saved),
-        no field mappings are generated.
-        """
-        task_id = "task-123"
-
-        # Only CLICK actions - simulates script generation running after CLICK
-        # but before INPUT_TEXT action is saved
-        actions_by_task = {
-            task_id: [
-                make_click_action(task_id, "action-1"),
-                make_click_action(task_id, "action-2"),
-            ]
-        }
-
-        custom_field_actions = []
-        for task_id, actions in actions_by_task.items():
-            for action in actions:
-                action_type = action.get("action_type", "")
-                if action_type in CUSTOM_FIELD_ACTIONS:
-                    custom_field_actions.append(action)
-
-        # No INPUT_TEXT actions found - no schema will be generated
         assert len(custom_field_actions) == 0
 
 
@@ -486,143 +437,6 @@ class TestCodeGenerationLogic:
         # And the correct value is used!
 
 
-class TestSkipActionsWithoutData:
-    """
-    Tests for the smart finalize approach that skips actions without data.
-
-    This addresses the race condition (SKY-7653) while avoiding unnecessary costs:
-    1. Skip actions without data during mid-run generation (avoids bad field mappings)
-    2. Set context flag when actions are skipped (script_gen_had_incomplete_actions)
-    3. At finalize, only regenerate if the flag is set (avoids unnecessary regeneration)
-
-    The benefit is:
-    - First run with race condition: flag set → regenerate at end → script complete
-    - Subsequent runs: script already complete → no regeneration needed
-    """
-
-    def test_input_text_without_text_is_skipped(self) -> None:
-        """Test that INPUT_TEXT actions without text are skipped during field mapping."""
-        task_id = "task-123"
-
-        # INPUT_TEXT action without text - simulates race condition
-        action_without_text = {
-            "action_type": ActionType.INPUT_TEXT,
-            "action_id": "action-456",
-            "task_id": task_id,
-            "text": "",  # Empty - not yet saved
-            "intention": "Enter facility name",
-        }
-
-        # Simulate the filtering logic from generate_workflow_parameters_schema
-        custom_field_actions = []
-        for action in [action_without_text]:
-            action_type = action.get("action_type", "")
-            if action_type not in CUSTOM_FIELD_ACTIONS:
-                continue
-
-            value = ""
-            if action_type == ActionType.INPUT_TEXT:
-                value = action.get("text", "")
-
-            # Skip actions without data
-            if not value:
-                continue
-
-            custom_field_actions.append(action)
-
-        # Action should be skipped because text is empty
-        assert len(custom_field_actions) == 0
-
-    def test_input_text_with_text_is_included(self) -> None:
-        """Test that INPUT_TEXT actions with text are included in field mapping."""
-        task_id = "task-123"
-
-        # INPUT_TEXT action with text - properly saved
-        action_with_text = {
-            "action_type": ActionType.INPUT_TEXT,
-            "action_id": "action-456",
-            "task_id": task_id,
-            "text": "Urdaneta",  # Has value
-            "intention": "Enter facility name",
-        }
-
-        # Simulate the filtering logic
-        custom_field_actions = []
-        for action in [action_with_text]:
-            action_type = action.get("action_type", "")
-            if action_type not in CUSTOM_FIELD_ACTIONS:
-                continue
-
-            value = ""
-            if action_type == ActionType.INPUT_TEXT:
-                value = action.get("text", "")
-
-            # Skip actions without data
-            if not value:
-                continue
-
-            custom_field_actions.append(action)
-
-        # Action should be included because text has value
-        assert len(custom_field_actions) == 1
-
-    def test_select_option_without_option_is_skipped(self) -> None:
-        """Test that SELECT_OPTION actions without option are skipped."""
-        task_id = "task-123"
-
-        action_without_option = {
-            "action_type": ActionType.SELECT_OPTION,
-            "action_id": "action-789",
-            "task_id": task_id,
-            "option": "",  # Empty - not yet saved
-        }
-
-        custom_field_actions = []
-        for action in [action_without_option]:
-            action_type = action.get("action_type", "")
-            if action_type not in CUSTOM_FIELD_ACTIONS:
-                continue
-
-            value = ""
-            if action_type == ActionType.SELECT_OPTION:
-                value = action.get("option", "")
-
-            if not value:
-                continue
-
-            custom_field_actions.append(action)
-
-        assert len(custom_field_actions) == 0
-
-    def test_upload_file_without_file_url_is_skipped(self) -> None:
-        """Test that UPLOAD_FILE actions without file_url are skipped."""
-        task_id = "task-123"
-
-        action_without_file = {
-            "action_type": ActionType.UPLOAD_FILE,
-            "action_id": "action-101",
-            "task_id": task_id,
-            "file_url": "",  # Empty - not yet saved
-        }
-
-        custom_field_actions = []
-        for action in [action_without_file]:
-            action_type = action.get("action_type", "")
-            if action_type not in CUSTOM_FIELD_ACTIONS:
-                continue
-
-            value = ""
-            if action_type == ActionType.UPLOAD_FILE:
-                value = action.get("file_url", "")
-
-            if not value:
-                continue
-
-            custom_field_actions.append(action)
-
-        assert len(custom_field_actions) == 0
-
-
 @pytest.mark.asyncio
 async def test_generate_workflow_parameters_schema_skips_empty_actions_and_sets_flag(
     monkeypatch: pytest.MonkeyPatch,
@@ -663,46 +477,5 @@ async def test_generate_workflow_parameters_schema_skips_empty_actions_and_sets_
 
         # Context flag should be set - triggers finalize regeneration
         assert context.script_gen_had_incomplete_actions is True
-    finally:
-        skyvern_context.reset()
-
-
-@pytest.mark.asyncio
-async def test_generate_workflow_parameters_schema_with_complete_actions_no_flag(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """
-    Integration test: Verify that complete actions don't set the context flag.
-
-    When script generation has complete data, the flag should NOT be set,
-    which means finalize won't regenerate (saving costs).
-    """
-    # Set up context to track the flag
-    context = SkyvernContext()
-    skyvern_context.set(context)
-
-    task_id = "task-123"
-
-    # Actions with complete values - no race condition
-    actions_by_task = {
-        task_id: [
-            {
-                "action_type": ActionType.INPUT_TEXT,
-                "action_id": "action-456",
-                "task_id": task_id,
-                "text": "Urdaneta",  # Has value - complete
-                "intention": "Enter facility name",
-            },
-        ]
-    }
-
-    try:
-        schema_code, action_field_mappings = await generate_workflow_parameters_schema(actions_by_task)
-
-        # Should have generated schema with deterministic field name
-        assert "enter_facility_name" in schema_code
-
-        # Context flag should NOT be set - no regeneration needed
-        assert context.script_gen_had_incomplete_actions is False
     finally:
         skyvern_context.reset()

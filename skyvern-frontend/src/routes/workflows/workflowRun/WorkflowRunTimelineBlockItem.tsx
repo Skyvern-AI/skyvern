@@ -16,14 +16,6 @@ import { Collapsible, CollapsibleContent } from "@/components/ui/collapsible";
 import { InlineMarkdown } from "@/components/AgentMarkdown";
 import { statusIsFinalized } from "@/routes/tasks/types";
 import { formatSeconds } from "@/util/timeFormat";
-import {
-  getAppActionResultSummary,
-  getWebSearchResultSummary,
-} from "./blockResult";
-import { useAppBlockAction } from "./useAppBlockAction";
-import { useFeatureFlag } from "@/hooks/useFeatureFlag";
-import { WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG } from "@/util/featureFlags";
-import { integrationActionTitle } from "../editor/nodes/IntegrationActionNode/types";
 import { StatusDot } from "./StatusDot";
 import { cn } from "@/util/utils";
 import { workflowBlockTitle } from "../editor/nodes/types";
@@ -50,8 +42,6 @@ import {
   isThoughtItem,
   isWorkflowRunBlock,
   ObserverThought,
-  gmailSendOutcomeSummary,
-  readGmailSendOutput,
   WorkflowRunBlock,
   WorkflowRunTimelineItem,
 } from "../types/workflowRunTypes";
@@ -117,7 +107,6 @@ type Props = {
 
 type LoopIterationGroup = {
   index: number | null;
-  currentValue: string | null;
   items: Array<WorkflowRunTimelineItem>;
 };
 
@@ -268,69 +257,6 @@ function getCodeActionRowPresentation(
   };
 }
 
-function countSchemaFields(value: WorkflowRunBlock["data_schema"]): number {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return 0;
-  const properties = "properties" in value ? value.properties : null;
-  if (
-    properties &&
-    typeof properties === "object" &&
-    !Array.isArray(properties)
-  ) {
-    return Object.keys(properties).length;
-  }
-  return Object.keys(value).length;
-}
-
-function getTimelineDescriptor(block: WorkflowRunBlock): string {
-  const description = normalizeInlineText(block.description);
-
-  if (block.block_type === WorkflowBlockTypes.Code) {
-    return (
-      description ??
-      normalizeInlineText(block.prompt) ??
-      normalizeInlineText(block.instructions) ??
-      "Code block"
-    );
-  }
-
-  const explicit =
-    description ??
-    normalizeInlineText(block.navigation_goal) ??
-    normalizeInlineText(block.data_extraction_goal) ??
-    normalizeInlineText(block.prompt) ??
-    normalizeInlineText(block.instructions) ??
-    normalizeInlineText(block.url);
-
-  if (explicit) return explicit;
-
-  if (block.block_type === "extraction") {
-    const fieldCount = countSchemaFields(block.data_schema);
-    if (fieldCount > 0) {
-      return `Extract ${fieldCount} ${fieldCount === 1 ? "field" : "fields"}`;
-    }
-  }
-
-  if (block.block_type === "for_loop") {
-    const valueCount = Array.isArray(block.loop_values)
-      ? block.loop_values.length
-      : 0;
-    return valueCount > 0
-      ? `Loop over ${valueCount} ${valueCount === 1 ? "value" : "values"}`
-      : "Loop over values";
-  }
-
-  if (block.block_type === "while_loop") {
-    return "Repeat while condition passes";
-  }
-
-  if (block.block_type === "conditional") {
-    const expression = normalizeInlineText(block.executed_branch_expression);
-    return expression ? `Branch on ${expression}` : "Branch on a condition";
-  }
-
-  return `${workflowBlockTitle[block.block_type]} block`;
-}
-
 function getLoopIterationGroups(
   items: Array<WorkflowRunTimelineItem>,
 ): Array<LoopIterationGroup> {
@@ -339,7 +265,6 @@ function getLoopIterationGroups(
 
   items.forEach((item) => {
     const currentIndex = isBlockItem(item) ? item.block.current_index : null;
-    const currentValue = isBlockItem(item) ? item.block.current_value : null;
 
     if (currentIndex === null) {
       unknownItems.push(item);
@@ -350,14 +275,10 @@ function getLoopIterationGroups(
     if (!groupsByKey.has(groupKey)) {
       groupsByKey.set(groupKey, {
         index: currentIndex,
-        currentValue,
         items: [],
       });
     }
     const group = groupsByKey.get(groupKey)!;
-    if (!group.currentValue && currentValue) {
-      group.currentValue = currentValue;
-    }
     group.items.push(item);
   });
 
@@ -377,7 +298,6 @@ function getLoopIterationGroups(
     } else {
       groupsByKey.set("index-0", {
         index: 0,
-        currentValue: null,
         items: unknownItems,
       });
     }
@@ -1157,33 +1077,7 @@ function TimelineSkippedBranchGroup({
   );
 }
 
-function AppBlockTimelineItem(props: Props) {
-  const appAction = useAppBlockAction(
-    props.block.workflow_run_id,
-    props.block.label,
-  );
-  return <TimelineBlockItem {...props} appAction={appAction} />;
-}
-
-function WorkflowRunTimelineBlockItem(props: Props) {
-  const enabled = useFeatureFlag(WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG);
-  const appBlock = [
-    "integration_action",
-    "send_email",
-    "email_inbox",
-    "google_sheets_read",
-    "google_sheets_write",
-    "file_upload",
-    "file_download",
-  ].includes(props.block.block_type);
-  return enabled && appBlock ? (
-    <AppBlockTimelineItem {...props} />
-  ) : (
-    <TimelineBlockItem {...props} />
-  );
-}
-
-function TimelineBlockItem({
+function WorkflowRunTimelineBlockItem({
   activeItem,
   activeIteration = null,
   block,
@@ -1201,8 +1095,7 @@ function TimelineBlockItem({
   workflowRunIsFinalized = false,
   hideActionIndex = false,
   agentStepCall,
-  appAction = null,
-}: Props & { appAction?: ReturnType<typeof useAppBlockAction> }) {
+}: Props) {
   const isFinallyBlock = finallyBlockLabel && block.label === finallyBlockLabel;
   const duration =
     block.duration !== null ? formatSeconds(block.duration) : null;
@@ -1216,25 +1109,9 @@ function TimelineBlockItem({
   const definitionCodeSteps = isCodeBlock
     ? (codeStepsByLabel?.get(block.label ?? "") ?? [])
     : [];
-  const blockName = agentStepCall?.title ?? block.label ?? blockTypeTitle;
-  const descriptor = appAction
-    ? integrationActionTitle(
-        appAction.entry,
-        appAction.entry.id === "google_drive" &&
-          appAction.action.id === "create_folder"
-          ? { name: "Create folder" }
-          : appAction.action,
-      )
-    : getTimelineDescriptor(block);
-  const gmailSendOutput =
-    block.block_type === WorkflowBlockTypes.SendEmail
-      ? readGmailSendOutput(block.output)
-      : null;
-  const resultSummary = gmailSendOutput
-    ? gmailSendOutcomeSummary(gmailSendOutput)
-    : appAction && block.status === Status.Completed
-      ? getAppActionResultSummary(block, appAction.action)
-      : getWebSearchResultSummary(block);
+  const blockName =
+    agentStepCall?.title ??
+    (block.label?.trim() ? block.label : blockTypeTitle);
   const evaluationError = getConditionalEvaluationError(block);
   const showsActionRows = hasActions;
   // Code blocks without recorded actions fall back to their definition step
@@ -1521,22 +1398,9 @@ function TimelineBlockItem({
                 #{blockIndex}
               </span>
             )}
-            <span className="min-w-0 max-w-[12rem] truncate text-foreground dark:text-slate-200">
+            <span className="min-w-0 flex-1 truncate text-foreground dark:text-slate-200">
               {blockName}
             </span>
-            <span className="min-w-0 flex-1 truncate text-muted-foreground dark:text-slate-500">
-              {TIMELINE_DESCRIPTOR_SEPARATOR} {descriptor}
-            </span>
-            {resultSummary && (
-              <span
-                className={cn(
-                  "min-w-0 truncate text-muted-foreground dark:text-slate-500",
-                  appAction && "max-w-[45%]",
-                )}
-              >
-                {TIMELINE_DESCRIPTOR_SEPARATOR} {resultSummary}
-              </span>
-            )}
             {evaluationError && (
               <span
                 className="shrink-0 rounded bg-warning/15 px-1 text-[10px] text-warning"
@@ -1877,7 +1741,6 @@ function LoopIterationRow({
 
   const iterationIndex = group.index !== null ? group.index : groupIndex;
   const iterationNumber = iterationIndex + 1;
-  const currentValuePreview = normalizeInlineText(group.currentValue);
   const isActiveIteration =
     isWorkflowRunBlock(activeItem) &&
     activeItem.workflow_run_block_id === loopBlock.workflow_run_block_id &&
@@ -1947,14 +1810,9 @@ function LoopIterationRow({
             className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded text-left outline-none focus-visible:ring-1 focus-visible:ring-foreground/40"
           >
             <StatusDot status={status} isFinalized={!!workflowRunIsFinalized} />
-            <span className="shrink-0 text-muted-foreground">
+            <span className="min-w-0 flex-1 truncate text-muted-foreground">
               Iteration {iterationNumber}
             </span>
-            {currentValuePreview && (
-              <span className="min-w-0 flex-1 truncate text-muted-foreground dark:text-slate-500">
-                · {currentValuePreview}
-              </span>
-            )}
           </button>
         </div>
       </div>

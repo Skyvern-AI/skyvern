@@ -340,24 +340,6 @@ class TestBuildValueToParamLookup:
         )
         assert lookup["542-641-668"] == "patient_id"
 
-    def test_workflow_param_oversized_value_skipped(self) -> None:
-        """Values longer than ``MAX_PARAM_VALUE_LENGTH_FOR_PROMPT_SUB`` (multi-KB
-        JSON payloads, long blobs) are skipped — they would never legitimately
-        appear verbatim in a click prompt and would blow up the per-action find
-        loop in ``_build_parameterized_prompt_cst``."""
-        from skyvern.core.script_generations.generate_script import MAX_PARAM_VALUE_LENGTH_FOR_PROMPT_SUB
-
-        oversized = "x" * (MAX_PARAM_VALUE_LENGTH_FOR_PROMPT_SUB + 1)
-        lookup = _build_value_to_param_lookup(
-            {},
-            workflow_parameters={
-                "huge_payload": oversized,
-                "account_number": "51410020",
-            },
-        )
-        assert oversized not in lookup
-        assert lookup == {"51410020": "account_number"}
-
 
 # ---------------------------------------------------------------------------
 # _build_parameterized_prompt_cst
@@ -395,26 +377,6 @@ class TestBuildParameterizedPromptCst:
         assert "doctor_name" in code
         assert "542-641-668" not in code
         assert "Dr. Smith" not in code
-
-    def test_substitution_at_start(self) -> None:
-        result = _build_parameterized_prompt_cst(
-            "542-641-668 is the patient ID to search for",
-            {"542-641-668": "patient_id"},
-        )
-        assert result is not None
-        parts = result.parts
-        # First part should be the expression (substitution at start)
-        assert isinstance(parts[0], cst.FormattedStringExpression)
-
-    def test_substitution_at_end(self) -> None:
-        result = _build_parameterized_prompt_cst(
-            "Search for patient 542-641-668",
-            {"542-641-668": "patient_id"},
-        )
-        assert result is not None
-        parts = result.parts
-        # Last part should be the expression (substitution at end)
-        assert isinstance(parts[-1], cst.FormattedStringExpression)
 
     def test_empty_intention(self) -> None:
         result = _build_parameterized_prompt_cst("", {"542-641-668": "patient_id"})

@@ -39,7 +39,7 @@ from skyvern.constants import EMBER_RUN_CREATOR
 from skyvern.exceptions import HttpException as VaultHttpException
 from skyvern.exceptions import SkyvernHTTPException, WorkflowPinnedByRunGroup
 from skyvern.forge import app
-from skyvern.forge.agent_functions import AuditEvent, record_request_audit_event
+from skyvern.forge.agent_functions import AuditEvent, EmberCancelSignals, record_request_audit_event
 from skyvern.forge.sdk.agents.skills import ember_skill_session
 from skyvern.forge.sdk.api.files import is_uploaded_file_id
 from skyvern.forge.sdk.api.llm.api_handler import LLMAPIHandler
@@ -224,6 +224,7 @@ from skyvern.forge.sdk.schemas.ember import (
     EMBER_PROPOSAL_UNVALIDATED_KEY,
     EMBER_PROPOSAL_YAML_KEY,
     MAX_ATTACHED_FILES_PER_MESSAGE,
+    MAX_STEER_MESSAGES_PER_TURN,
     TURN_OPENER_SENDERS,
     EmberApplyProposedWorkflowRequest,
     EmberAttachedFile,
@@ -726,7 +727,7 @@ async def _require_demonstration_control(
         )
 
 
-async def _cancel_already_requested(cache: BaseCache | None, organization_id: str, cancel_token: str) -> bool:
+async def _cancel_already_requested(cache: EmberCancelSignals | None, organization_id: str, cancel_token: str) -> bool:
     if cache is None:
         return False
     try:
@@ -737,7 +738,7 @@ async def _cancel_already_requested(cache: BaseCache | None, organization_id: st
 
 
 async def _turns_a_new_turn_supersedes(
-    cache: BaseCache | None,
+    cache: EmberCancelSignals | None,
     organization_id: str,
     workflow_copilot_chat_id: str,
     pending_turns: Iterable[EmberPendingTurn],
@@ -763,7 +764,9 @@ async def _turns_a_new_turn_supersedes(
     return [entry for entry in live if entry.turn_id not in ended]
 
 
-def _cancelled_tokens(cache: BaseCache | None, organization_id: str) -> Callable[[list[str]], Awaitable[set[str]]]:
+def _cancelled_tokens(
+    cache: EmberCancelSignals | None, organization_id: str
+) -> Callable[[list[str]], Awaitable[set[str]]]:
     async def cancelled(tokens: list[str]) -> set[str]:
         return {token for token in tokens if await _cancel_already_requested(cache, organization_id, token)}
 
@@ -816,7 +819,7 @@ def _coerce_cancel_source(flag: str | bytes | None) -> EmberCancelSource | None:
 
 
 async def _watch_for_cancel(
-    cache: Any,
+    cache: EmberCancelSignals,
     organization_id: str,
     cancel_token: str,
     handler_task: asyncio.Task,
@@ -853,7 +856,7 @@ async def _watch_for_cancel(
 
 
 async def _stop_older_live_turns(
-    cache: BaseCache,
+    cache: EmberCancelSignals,
     organization_id: str,
     chat: EmberChat,
     turn_id: str,
@@ -2821,7 +2824,7 @@ async def run_ember_turn(
     # Canonical turn_id for the whole HTTP request. Generated before any
     # try-block so route-level error paths and the agent's TURN_START
     # envelope all carry the same identifier.
-    turn_id = uuid.uuid4().hex
+    turn_id = app.AGENT_FUNCTION.new_ember_turn_id()
     turn_id_for_log = turn_id
     route_exit: RouteExit = "error"
     turn_outcome_for_log: TurnOutcome | None = None
@@ -3154,7 +3157,7 @@ async def run_ember_turn(
             # Nobody is watching this turn, so nothing it drafts is saved as the user's own save.
             chat.auto_accept = False
         superseded_turns = await _turns_a_new_turn_supersedes(
-            getattr(app, "CACHE", None),
+            app.AGENT_FUNCTION.ember_cancel_signals(),
             organization.organization_id,
             chat.workflow_copilot_chat_id,
             chat.pending_turns.values(),
@@ -3393,7 +3396,9 @@ async def run_ember_turn(
                 audio_artifact_id=chat_request.audio_artifact_id,
                 attached_files=new_attached_files,
                 sender=_turn_opener_sender(chat_request),
-                cancelled_tokens=_cancelled_tokens(getattr(app, "CACHE", None), organization.organization_id)
+                cancelled_tokens=_cancelled_tokens(
+                    app.AGENT_FUNCTION.ember_cancel_signals(), organization.organization_id
+                )
                 if chat_request.refuse_if_turn_running
                 else None,
                 registered_before=registered_before,
@@ -3434,14 +3439,14 @@ async def run_ember_turn(
         # Cancellation becomes user-actionable only after the durable safe opener exists.
         # This ordering closes the race where Stop could otherwise persist the unscreened
         # request while starting the turn.
-        cache = getattr(app, "CACHE", None)
-        if cache is not None and not chat_request.refuse_if_turn_running:
+        cancel_signals = app.AGENT_FUNCTION.ember_cancel_signals()
+        if cancel_signals is not None and not chat_request.refuse_if_turn_running:
             # A turn that registered between the chat load and this insert is stopped too, if this caller may.
             known = {entry.turn_id for entry in superseded_turns}
             superseded_turns += [
                 entry
                 for entry in await _turns_a_new_turn_supersedes(
-                    cache,
+                    cancel_signals,
                     organization.organization_id,
                     chat.workflow_copilot_chat_id,
                     registered_before,
@@ -3451,14 +3456,14 @@ async def run_ember_turn(
                 if entry.turn_id not in known
                 and await _ember_control_allowed(organization.organization_id, entry.starter_user_id, "cancel")
             ]
-        if cache is not None:
-            await _stop_older_live_turns(cache, organization.organization_id, chat, turn_id, superseded_turns)
-        if chat_request.cancel_token and cache is not None:
+        if cancel_signals is not None:
+            await _stop_older_live_turns(cancel_signals, organization.organization_id, chat, turn_id, superseded_turns)
+        if chat_request.cancel_token and cancel_signals is not None:
             handler_task = asyncio.current_task()
             if handler_task is not None:
                 cancel_watcher = asyncio.create_task(
                     _watch_for_cancel(
-                        cache,
+                        cancel_signals,
                         organization.organization_id,
                         chat_request.cancel_token,
                         handler_task,
@@ -5146,14 +5151,10 @@ async def ember_steer(
     )
     if chat is None:
         raise HTTPException(status_code=404, detail="Chat not found")
-    turn = _pending_turn_with_cancel_token(chat, steer_request.cancel_token)
-    await _require_ember_turn_control(organization.organization_id, turn, "steer")
-    eval_llm_overrides = admit_eval_llm_overrides(
-        request.headers.get(EMBER_EVAL_LLM_OVERRIDES_HEADER) or request.headers.get(EVAL_LLM_OVERRIDES_HEADER),
-        organization.organization_id,
-    )
 
-    async def record(steer: EmberSteerMessage | None = None) -> EmberSteerMessage | None:
+    async def record(
+        steer: EmberSteerMessage | None = None, *, authorized_turn: tuple[str, str | None] | None = None
+    ) -> tuple[EmberPendingTurn, EmberSteerMessage | None]:
         try:
             return await app.DATABASE.workflow_params.record_ember_steer_message(
                 organization.organization_id,
@@ -5161,12 +5162,21 @@ async def ember_steer(
                 steer_request.cancel_token,
                 steer_request.steer_id,
                 steer,
+                authorized_turn=authorized_turn,
             )
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
-    recorded = await record()
+    turn, recorded = await record()
+    await _require_ember_turn_control(organization.organization_id, turn, "steer")
+    eval_llm_overrides = admit_eval_llm_overrides(
+        request.headers.get(EMBER_EVAL_LLM_OVERRIDES_HEADER) or request.headers.get(EVAL_LLM_OVERRIDES_HEADER),
+        organization.organization_id,
+    )
+
     if recorded is None:
+        if len(turn.steer_messages) >= MAX_STEER_MESSAGES_PER_TURN:
+            raise HTTPException(status_code=409, detail="This Copilot turn cannot take more messages")
         cost_scope = (
             ember_cost_scope() if _ember_eval_cost_enabled(organization.organization_id) else contextlib.nullcontext()
         )
@@ -5188,18 +5198,20 @@ async def ember_steer(
             steer_id=steer_request.steer_id,
             text=safety.canonical_user_message,
             raw_secret_detected=safety.status == "detected",
-            from_starter=turn is not None
-            and human_user_id(get_request_principal(), organization.organization_id) == turn.starter_user_id,
+            from_starter=human_user_id(get_request_principal(), organization.organization_id) == turn.starter_user_id,
             created_at=received_at,
         )
-        recorded = await record(screened) or screened
+        turn, recorded = await record(screened, authorized_turn=(turn.turn_id, turn.starter_user_id))
+        assert recorded is not None  # A write returns its committed message or the existing duplicate.
     # Without the doorbell the turn never reads the message; the client then sends it as the next turn.
     with contained_effect("ember steer doorbell", workflow_copilot_chat_id=chat.workflow_copilot_chat_id):
-        await app.CACHE.set(
-            ember_steer_key(organization.organization_id, steer_request.cancel_token),
-            recorded.steer_id,
-            ex=STEER_DOORBELL_TTL,
-        )
+        cache = app.AGENT_FUNCTION.ember_steer_signal_cache(turn.turn_id)
+        if cache is not None:
+            await cache.set(
+                ember_steer_key(organization.organization_id, steer_request.cancel_token),
+                recorded.steer_id,
+                ex=STEER_DOORBELL_TTL,
+            )
     return recorded
 
 
@@ -5287,7 +5299,7 @@ async def ember_cancel(
             )
         except NotFoundError as exc:
             raise HTTPException(status_code=404, detail="Chat not found") from exc
-    cache = getattr(app, "CACHE", None)
+    cache = app.AGENT_FUNCTION.ember_cancel_signals()
     if cache is None:
         if cancelled_questions:
             return
@@ -5384,7 +5396,7 @@ async def ember_credential_response(
     ``signing_in`` restarts the countdown once; ``signed_in`` saves the live browser's sign-in as a
     profile and answers ``no_sign_in_found`` (no cookies for the site) or ``save_failed`` without resuming.
     """
-    cache = getattr(app, "CACHE", None)
+    cache = app.AGENT_FUNCTION.ember_credential_pause_cache(response_request.turn_id)
     if cache is None:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -5980,7 +5992,7 @@ async def ember_credential_generate(
 
     The password goes straight to the vault create: it is never returned, logged, or kept on the pause.
     """
-    cache = getattr(app, "CACHE", None)
+    cache = app.AGENT_FUNCTION.ember_credential_pause_cache(generate_request.turn_id)
     if cache is None:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

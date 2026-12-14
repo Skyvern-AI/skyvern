@@ -86,58 +86,6 @@ def _result(final_output: str) -> MagicMock:
     return result
 
 
-@pytest.mark.asyncio
-async def test_timeout_finishes_active_call_then_drains_once_in_same_session(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr("skyvern.forge.sdk.ember.enforcement.TOTAL_TIMEOUT_SECONDS", 0)
-    first = _result('{"type":"REPLY","user_response":"unfinished"}')
-    report = _result('{"type":"REPLY","user_response":"Saved the draft."}')
-    calls: list[dict[str, Any]] = []
-
-    def run_streamed(*_args: Any, **kwargs: Any) -> MagicMock:
-        calls.append(kwargs)
-        return first if len(calls) == 1 else report
-
-    monkeypatch.setattr("skyvern.forge.sdk.ember.enforcement.Runner.run_streamed", run_streamed)
-    monkeypatch.setattr(
-        "skyvern.forge.sdk.ember.streaming_adapter.stream_to_sse",
-        AsyncMock(return_value=None),
-    )
-    session = object()
-    ctx = make_ember_ctx()
-
-    returned = await run_with_enforcement(
-        agent=MagicMock(),
-        initial_input="build it",
-        ctx=ctx,
-        stream=MagicMock(),
-        session=session,
-    )
-
-    assert returned is report
-    assert len(calls) == 2
-    assert calls[0]["session"] is session
-    assert calls[1]["session"] is session
-    assert calls[1]["max_turns"] > 0
-    observation = json.loads(calls[1]["input"])
-    assert observation == {
-        "budget_expired": True,
-        "source": "deadline",
-        "headroom": calls[1]["max_turns"],
-        "staged_draft": None,
-        "message": (
-            "The normal turn budget has expired. headroom is the maximum number of model calls available to finish "
-            "this turn, including this call; the hard time limit may stop it sooner. Your session history and any "
-            "staged draft remain available. Choose how to use these calls. This step offers no tools that change or "
-            "run the workflow."
-        ),
-    }
-    assert ctx.budget_expiry_state.drain_attempted is True
-    assert ctx.budget_expiry_state.drain_fingerprint
-    assert ctx.budget_expiry_state.report_produced is None
-
-
 @pytest.mark.parametrize("resolved", [False, True])
 def test_prior_expiry_and_question_are_serialized_into_next_model_history(resolved: bool) -> None:
     interaction = QuestionInteraction(

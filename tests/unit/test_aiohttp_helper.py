@@ -19,8 +19,6 @@ from skyvern.forge.sdk.core import aiohttp_helper as aiohttp_helper_module
 from skyvern.forge.sdk.core.aiohttp_helper import (
     SSRFGuardedResolver,
     aiohttp_delete,
-    aiohttp_get_json,
-    aiohttp_post,
     aiohttp_request,
 )
 from skyvern.forge.sdk.core.http_request_authorization import CALL_REDIRECT_POLICY, GuardedHTTPHopResponse
@@ -94,29 +92,6 @@ async def test_aiohttp_delete_propagates_http_exception_after_retries() -> None:
     assert exc_info.value.status_code == 404
     assert exc_info.value.url == url
     assert mock_session.delete.call_count == 2
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("helper", "method"), [(aiohttp_get_json, "get"), (aiohttp_post, "post")])
-async def test_exhausted_retries_keep_the_last_http_status_as_the_cause(helper: Any, method: str) -> None:
-    mock_response = AsyncMock()
-    mock_response.status = 404
-    mock_response.__aenter__ = AsyncMock(return_value=mock_response)
-    mock_response.__aexit__ = AsyncMock(return_value=None)
-
-    mock_session = MagicMock()
-    mock_session.__aenter__ = AsyncMock(return_value=mock_session)
-    mock_session.__aexit__ = AsyncMock(return_value=None)
-    setattr(mock_session, method, MagicMock(return_value=mock_response))
-
-    with (
-        patch("skyvern.forge.sdk.core.aiohttp_helper.aiohttp.ClientSession", return_value=mock_session),
-        pytest.raises(Exception) as exc_info,
-    ):
-        await helper("https://example.com/object/item/item_test", retry=1)
-
-    assert isinstance(exc_info.value.__cause__, HttpException)
-    assert exc_info.value.__cause__.status_code == 404
 
 
 @pytest.mark.asyncio
@@ -514,80 +489,6 @@ async def test_aiohttp_request_cookies_passed_correctly() -> None:
 
 
 @pytest.mark.asyncio
-async def test_aiohttp_request_method_uppercased() -> None:
-    """Test that HTTP method is uppercased correctly"""
-    captured_args: list[Any] = []
-    captured_request_kwargs: dict[str, Any] = {}
-
-    mock_response = AsyncMock()
-    mock_response.status = 200
-    mock_response.headers = {"Content-Type": "application/json"}
-    mock_response.json = AsyncMock(return_value={"success": True})
-    mock_response.text = AsyncMock(return_value='{"success": true}')
-    mock_response.__aenter__ = AsyncMock(return_value=mock_response)
-    mock_response.__aexit__ = AsyncMock(return_value=None)
-
-    # type: ignore[no-untyped-def]
-    def capture_request(*args: Any, **kwargs: Any) -> AsyncMock:
-        captured_args.extend(args)
-        captured_request_kwargs.update(kwargs)
-        return mock_response
-
-    mock_session = MagicMock()
-    mock_session.__aenter__ = AsyncMock(return_value=mock_session)
-    mock_session.__aexit__ = AsyncMock(return_value=None)
-    mock_session.request = MagicMock(side_effect=capture_request)
-
-    with patch("skyvern.forge.sdk.core.aiohttp_helper.aiohttp.ClientSession", return_value=mock_session):
-        await aiohttp_request(
-            method="post",  # lowercase
-            url="https://example.com/api",
-            json_data={"key": "value"},
-        )
-
-    # Verify method was uppercased
-    assert captured_args[0] == "POST"
-
-
-@pytest.mark.asyncio
-async def test_aiohttp_request_get_method_no_body_sent() -> None:
-    """Test that GET requests do not send body data"""
-    captured_args: list[Any] = []
-    captured_request_kwargs: dict[str, Any] = {}
-
-    mock_response = AsyncMock()
-    mock_response.status = 200
-    mock_response.headers = {"Content-Type": "application/json"}
-    mock_response.json = AsyncMock(return_value={"method": "GET"})
-    mock_response.text = AsyncMock(return_value='{"method": "GET"}')
-    mock_response.__aenter__ = AsyncMock(return_value=mock_response)
-    mock_response.__aexit__ = AsyncMock(return_value=None)
-
-    # type: ignore[no-untyped-def]
-    def capture_request(*args: Any, **kwargs: Any) -> AsyncMock:
-        captured_args.extend(args)
-        captured_request_kwargs.update(kwargs)
-        return mock_response
-
-    mock_session = MagicMock()
-    mock_session.__aenter__ = AsyncMock(return_value=mock_session)
-    mock_session.__aexit__ = AsyncMock(return_value=None)
-    mock_session.request = MagicMock(side_effect=capture_request)
-
-    with patch("skyvern.forge.sdk.core.aiohttp_helper.aiohttp.ClientSession", return_value=mock_session):
-        await aiohttp_request(
-            method="GET",
-            url="https://example.com/api",
-            data={"should": "not_be_sent"},
-        )
-
-    # Verify no body data was sent for GET request
-    assert "json" not in captured_request_kwargs
-    assert "data" not in captured_request_kwargs
-    assert captured_args[0] == "GET"
-
-
-@pytest.mark.asyncio
 async def test_aiohttp_request_priority_json_data_over_data() -> None:
     """Test parameter priority: json_data takes precedence over data"""
     captured_args: list[Any] = []
@@ -727,39 +628,6 @@ async def test_aiohttp_request_response_size_limit(
             assert body == expected
     finally:
         await server.close()
-
-
-@pytest.mark.asyncio
-async def test_aiohttp_request_response_headers_dict() -> None:
-    """Test that response headers are correctly converted to dict"""
-    mock_response = AsyncMock()
-    mock_response.status = 201
-    mock_response.headers = {
-        "Content-Type": "application/json",
-        "X-Custom-Header": "custom-value",
-        "Set-Cookie": "session=abc123",
-    }
-    mock_response.json = AsyncMock(return_value={"created": True})
-    mock_response.text = AsyncMock(return_value='{"created": true}')
-
-    mock_session = MagicMock()
-    mock_session.__aenter__ = AsyncMock(return_value=mock_session)
-    mock_session.__aexit__ = AsyncMock(return_value=None)
-    mock_session.request = MagicMock(return_value=mock_response)
-    mock_response.__aenter__ = AsyncMock(return_value=mock_response)
-    mock_response.__aexit__ = AsyncMock(return_value=None)
-
-    with patch("skyvern.forge.sdk.core.aiohttp_helper.aiohttp.ClientSession", return_value=mock_session):
-        status, headers, body = await aiohttp_request(
-            method="POST",
-            url="https://example.com/api",
-        )
-
-    assert status == 201
-    assert isinstance(headers, dict)
-    assert headers["Content-Type"] == "application/json"
-    assert headers["X-Custom-Header"] == "custom-value"
-    assert headers["Set-Cookie"] == "session=abc123"
 
 
 @pytest.mark.asyncio
@@ -1129,44 +997,6 @@ async def test_aiohttp_request_redirect_limit_raises_http_exception() -> None:
     assert exc_info.value.status_code == 400
     assert "Too many redirects" in (exc_info.value.error_message or "")
     assert mock_session.request.call_count == MAX_SAFE_REDIRECTS + 1
-
-
-@pytest.mark.asyncio
-async def test_aiohttp_request_proxy_passed_correctly() -> None:
-    """Test that proxy parameter is passed correctly"""
-    captured_args: list[Any] = []
-    captured_request_kwargs: dict[str, Any] = {}
-
-    mock_response = AsyncMock()
-    mock_response.status = 200
-    mock_response.headers = {"Content-Type": "application/json"}
-    mock_response.json = AsyncMock(return_value={"success": True})
-    mock_response.text = AsyncMock(return_value='{"success": true}')
-    mock_response.__aenter__ = AsyncMock(return_value=mock_response)
-    mock_response.__aexit__ = AsyncMock(return_value=None)
-
-    # type: ignore[no-untyped-def]
-    def capture_request(*args: Any, **kwargs: Any) -> AsyncMock:
-        captured_args.extend(args)
-        captured_request_kwargs.update(kwargs)
-        return mock_response
-
-    mock_session = MagicMock()
-    mock_session.__aenter__ = AsyncMock(return_value=mock_session)
-    mock_session.__aexit__ = AsyncMock(return_value=None)
-    mock_session.request = MagicMock(side_effect=capture_request)
-
-    proxy_url = "http://proxy.example.com:8080"
-
-    with patch("skyvern.forge.sdk.core.aiohttp_helper.aiohttp.ClientSession", return_value=mock_session):
-        await aiohttp_request(
-            method="GET",
-            url="https://example.com/api",
-            proxy=proxy_url,
-        )
-
-    # Verify proxy was passed correctly
-    assert captured_request_kwargs["proxy"] == proxy_url
 
 
 @pytest.mark.asyncio

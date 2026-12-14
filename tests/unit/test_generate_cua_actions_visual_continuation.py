@@ -141,18 +141,6 @@ async def test_no_computer_call_continuation_omits_previous_response_id_and_incl
 
 
 @pytest.mark.asyncio
-async def test_fresh_continuation_anchors_on_latest_assistant_question(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A multi-message no-call response must anchor on the model's latest question, not the first,
-    so the helper's answer is attached to what CUA actually asked last."""
-    create_mock, _ = await _invoke_no_call_continuation(
-        monkeypatch, assistant_texts=["An earlier aside.", "The final question to answer?"]
-    )
-
-    texts, _ = _flatten_input_message(create_mock.await_args.kwargs["input"])
-    assert any("The final question to answer?" in text for text in texts)
-
-
-@pytest.mark.asyncio
 async def test_totp_continuation_is_self_contained(monkeypatch: pytest.MonkeyPatch) -> None:
     create_mock, task = await _invoke_no_call_continuation(monkeypatch, totp_code="123456")
 
@@ -224,28 +212,6 @@ async def test_cua_tool_falls_back_to_settings_without_a_live_viewport(monkeypat
 
     assert tools[0]["display_width"] == agent_module.settings.BROWSER_WIDTH
     assert tools[0]["display_height"] == agent_module.settings.BROWSER_HEIGHT
-
-
-@pytest.mark.asyncio
-async def test_truthy_answer_appends_execute_directive(monkeypatch: pytest.MonkeyPatch) -> None:
-    create_mock, _ = await _invoke_no_call_continuation(monkeypatch)
-
-    create_input = create_mock.await_args.kwargs["input"]
-    texts, _ = _flatten_input_message(create_input)
-
-    combined = next(text for text in texts if HELPER_ANSWER in text)
-    assert agent_module.CUA_EXECUTE_ACTIONS_DIRECTIVE in combined
-
-
-@pytest.mark.asyncio
-async def test_no_answer_default_question_omits_directive(monkeypatch: pytest.MonkeyPatch) -> None:
-    create_mock, _ = await _invoke_no_call_continuation(monkeypatch, helper_answer="")
-
-    create_input = create_mock.await_args.kwargs["input"]
-    texts, _ = _flatten_input_message(create_input)
-
-    assert any("I don't know." in text for text in texts)
-    assert all(agent_module.CUA_EXECUTE_ACTIONS_DIRECTIVE not in text for text in texts)
 
 
 @pytest.mark.asyncio

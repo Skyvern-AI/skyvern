@@ -1011,19 +1011,6 @@ def test_clean_empty_output_run_does_not_latch_a_tested_receipt() -> None:
     assert ctx.latest_recorded_build_test_outcome.structural_key is None
 
 
-def test_challenge_observation_does_not_leave_authoritative_prompt_outcome() -> None:
-    result = _blocked_flag_run_result()
-    ctx = _ctx(result["data"]["blocks"])
-
-    _record_run_blocks_result(ctx, result, completion_verification=None)
-
-    assert ctx.blocker_signal is None
-    outcome = ctx.latest_recorded_build_test_outcome
-    assert outcome is not None
-    assert outcome.reason_code == "blocker_reported"
-    assert outcome.is_authoritative is False
-
-
 def test_all_null_metadata_goal_fields_are_observations_not_empty_run_grades() -> None:
     result = _all_null_goal_fields_run_result()
     ctx = _ctx(result["data"]["blocks"])

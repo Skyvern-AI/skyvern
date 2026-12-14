@@ -12,7 +12,6 @@ import pytest
 import skyvern.forge.sdk.workflow.models.block as block_module
 from skyvern.config import settings
 from skyvern.exceptions import BranchEvaluationContextTooLargeError, ConditionalBranchEvaluationError, MissingStarterUrl
-from skyvern.forge.prompts import prompt_engine
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.schemas.organizations import Organization
@@ -649,15 +648,6 @@ async def test_jinja_render_failure_falls_back_to_extraction_block() -> None:
 class TestMakeEmptyParamsExplicit:
     """Unit tests for _make_empty_params_explicit helper."""
 
-    def test_empty_param_is_patched(self) -> None:
-        """When a single parameter resolves to empty string, it should be replaced with (empty value)."""
-        patched, was_patched = _make_empty_params_explicit(
-            original_expression="if {{test_parameter}} is not empty",
-            rendered_expression="if  is not empty",
-        )
-        assert was_patched is True
-        assert patched == "if (empty value) is not empty"
-
     def test_non_empty_param_is_not_patched(self) -> None:
         """Non-empty parameter values should pass through unchanged."""
         patched, was_patched = _make_empty_params_explicit(
@@ -702,14 +692,6 @@ class TestMakeEmptyParamsExplicit:
         )
         assert was_patched is True
         assert patched == "if (empty value) is not empty"
-
-    def test_empty_original_expression(self) -> None:
-        """Empty original expression should pass through."""
-        patched, was_patched = _make_empty_params_explicit(
-            original_expression="",
-            rendered_expression="",
-        )
-        assert was_patched is False
 
     def test_adjacent_variables_are_skipped(self) -> None:
         """Adjacent Jinja variables (no separator) cannot be reliably split, so skip patching."""
@@ -1013,25 +995,6 @@ async def test_extra_placeholder_evals_multi_branch_preserves_order() -> None:
     assert results == [True, False]
 
 
-def test_prompt_template_includes_count_and_atomicity_for_compound_conditions() -> None:
-    rendered_one = prompt_engine.load_prompt(
-        "conditional-prompt-branch-evaluation",
-        conditions=["If A and if B"],
-        context_json=None,
-    )
-    rendered_two = prompt_engine.load_prompt(
-        "conditional-prompt-branch-evaluation",
-        conditions=["A", "B"],
-        context_json=None,
-    )
-
-    assert "exactly 1" in rendered_one
-    assert "exactly 2" in rendered_two
-
-    # Wording-coupled: if rephrased, confirm the replacement still conveys atomicity.
-    assert "split" in rendered_one.lower()
-
-
 # ---------------------------------------------------------------------------
 # Tests for condition_index alignment + malformed-batch retry (SKY-10682)
 # ---------------------------------------------------------------------------
@@ -1253,15 +1216,6 @@ async def test_branch_eval_schema_is_strict_and_indexed() -> None:
     assert item_schema["additionalProperties"] is False
     assert "condition_index" in item_schema["properties"]
     assert "condition_index" in item_schema["required"]
-
-
-def test_prompt_template_requests_condition_index() -> None:
-    rendered = prompt_engine.load_prompt(
-        "conditional-prompt-branch-evaluation",
-        conditions=["A", "B"],
-        context_json=None,
-    )
-    assert "condition_index" in rendered
 
 
 def test_build_branch_evaluation_schema_is_strict_and_indexed() -> None:

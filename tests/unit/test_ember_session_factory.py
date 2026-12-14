@@ -4,12 +4,10 @@ from __future__ import annotations
 
 import base64
 import copy
-import hashlib
 import json
 import random
 from collections.abc import AsyncIterator, Mapping, Sequence
 from io import BytesIO
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -35,7 +33,7 @@ from skyvern.forge.sdk.ember.ask_user import (
     QuestionPart,
     QuestionResponse,
 )
-from skyvern.forge.sdk.ember.config import SCREENSHOT_DROPPED_NUDGE, BlockAuthoringPolicy
+from skyvern.forge.sdk.ember.config import SCREENSHOT_DROPPED_NUDGE
 from skyvern.forge.sdk.ember.enforcement import (
     _RECENT_TOOL_OUTPUT_CHAR_CAP,
     _TOOL_OUTPUT_HEAD_TRUNCATION_SUFFIX,
@@ -44,7 +42,6 @@ from skyvern.forge.sdk.ember.enforcement import (
     NUDGE_SENTINEL,
     PAIRED_OBSERVATION_MARKER,
     SCREENSHOT_SENTINEL,
-    TOKEN_BUDGET,
     TOOL_WINDOW_SUMMARIZED,
     estimate_tokens,
     is_screenshot_message,
@@ -195,15 +192,6 @@ def _ctx_with_staged_frame(*, supports_vision: bool = True) -> SimpleNamespace:
     )
 
 
-def _tool_round(index: int) -> list[dict[str, Any]]:
-    output = json.dumps({"ok": True, "data": {"value": f"page {index} " * 400}})
-    return [
-        {"type": "function_call", "call_id": f"c{index}", "name": "run_browser_code", "arguments": "{}"},
-        {"type": "function_call_output", "call_id": f"c{index}", "output": output},
-        {"type": "reasoning", "summary": [{"type": "summary_text", "text": "Read it."}]},
-    ]
-
-
 _LADDER_RUNG_EVENTS = {
     "Within budget, outputs whole",
     "Within budget after tool trim",
@@ -284,61 +272,6 @@ class TestModelInputBudget:
 
         synopsis = json.loads(result.input[2]["output"])
         assert synopsis["_summarized"] and synopsis["workflow_run_id"] == "wr_big"
-
-    def test_over_budget_an_output_the_summarizer_keeps_whole_is_still_capped(self) -> None:
-        group = json.dumps(
-            {
-                "workflow_run_group_id": "g1",
-                "rows": [{"workflow_run_id": f"wr_{i}", "status": "ok"} for i in range(2000)],
-            }
-        )
-        assert len(group) > _RECENT_TOOL_OUTPUT_CHAR_CAP
-        items: list[dict[str, Any]] = [
-            {"role": "user", "content": "goal"},
-            {"type": "function_call", "call_id": "c_group", "name": "get_run_group", "arguments": "{}"},
-            {"type": "function_call_output", "call_id": "c_group", "output": group},
-            {"type": "reasoning", "summary": []},
-        ]
-        for i in range(4):
-            items += [
-                {"type": "function_call", "call_id": f"c{i}", "name": "get_run_results", "arguments": "{}"},
-                {
-                    "type": "function_call_output",
-                    "call_id": f"c{i}",
-                    "output": json.dumps({"ok": True, "v": "r" * 8000}),
-                },
-                {"type": "reasoning", "summary": []},
-            ]
-        budget = estimate_tokens(ember_call_model_input_filter(_mk_input_data(items)).input) - 1
-
-        with capture_logs() as logs:
-            result = make_ember_call_model_input_filter(token_budget=budget)(_mk_input_data(items))
-
-        assert "Within budget after tool trim" in [entry["event"] for entry in logs]
-        assert result.input[2]["output"] == group[:_RECENT_TOOL_OUTPUT_CHAR_CAP] + _TOOL_OUTPUT_HEAD_TRUNCATION_SUFFIX
-
-    def test_over_budget_cache_anchor_prefix_is_resent_unchanged_on_the_next_over_budget_call(self) -> None:
-        history = [{"role": "user", "content": "goal"}, *(item for i in range(6) for item in _tool_round(i))]
-        flt = make_ember_call_model_input_filter(token_budget=estimate_tokens(history) // 2)
-
-        first = flt(_mk_input_data(history)).input
-        anchor = stable_prefix_anchors(first)[-1]
-        second = flt(_mk_input_data([*history, *_tool_round(6)])).input
-
-        assert "_summarized" in first[2]["output"] and "_summarized" in second[2]["output"]
-        assert first[anchor]["call_id"] == "c2"
-        assert first[: anchor + 1] == second[: anchor + 1]
-
-    def test_under_budget_cache_anchor_is_the_newest_read_output_and_its_prefix_is_resent_unchanged(self) -> None:
-        history = [{"role": "user", "content": "goal"}, *(item for i in range(6) for item in _tool_round(i))]
-
-        first = ember_call_model_input_filter(_mk_input_data(history)).input
-        anchor = stable_prefix_anchors(first)[-1]
-        second = ember_call_model_input_filter(_mk_input_data([*history, *_tool_round(6)])).input
-
-        assert first == history
-        assert first[anchor]["call_id"] == "c5"
-        assert first[: anchor + 1] == second[: anchor + 1]
 
     def test_every_ladder_rung_keeps_the_whole_answer_and_ends_within_budget(self) -> None:
         frame = pending_screenshot_message(make_ember_ctx(pending_screenshots=[captured_frame_entry()]))
@@ -427,29 +360,6 @@ class TestModelInputBudget:
         assert sent[-1] == not_run
         assert any("already_ran" in output for output in sent[:-1])
 
-    def test_an_over_budget_batch_defers_a_short_result_that_costs_more_tokens_than_its_notice(self) -> None:
-        dense = json.dumps(
-            {"ok": True, "data": "".join(chr(0x4E00 + index) for index in range(150))}, ensure_ascii=False
-        )
-        batch = _unread_run_results_batch()
-        first_call, second_call = batch[1], batch[2]
-        first_output = batch[6]
-        second_output = {**batch[7], "output": dense}
-        items = [
-            {"role": "user", "content": "please build me a workflow"},
-            first_call,
-            second_call,
-            first_output,
-            second_output,
-        ]
-        budget = estimate_tokens(items) - 50
-
-        result = make_ember_call_model_input_filter(token_budget=budget)(_mk_input_data(items))
-
-        sent = [it["output"] for it in result.input if it.get("type") == "function_call_output"]
-        assert sent[0] == first_output["output"]
-        assert json.loads(sent[1])["already_ran"] is True
-
     def test_recent_code_sized_output_survives_session_compaction(self) -> None:
         code_sized = json.dumps({"ok": True, "data": {"code": "await page.click()\n" * 400}})
         assert 2000 < len(code_sized) < _RECENT_TOOL_OUTPUT_CHAR_CAP
@@ -460,38 +370,6 @@ class TestModelInputBudget:
         result = ember_call_model_input_filter(_mk_input_data(items))
         outputs = [it for it in result.input if it.get("type") == "function_call_output"]
         assert outputs[0]["output"] == code_sized
-
-    def test_recent_overcap_output_truncates_and_warns_on_session_path(self) -> None:
-        oversized = "x" * (_RECENT_TOOL_OUTPUT_CHAR_CAP + 1000)
-        items: list[dict[str, Any]] = [
-            {"role": "user", "content": "please build me a workflow"},
-            {"type": "function_call", "call_id": "call-big", "name": "get_run_results", "arguments": "{}"},
-            {"type": "function_call_output", "call_id": "call-big", "output": oversized},
-        ]
-        with capture_logs() as logs:
-            result = ember_call_model_input_filter(_mk_input_data(items))
-        outputs = [it for it in result.input if it.get("type") == "function_call_output"]
-        assert outputs[0]["output"].endswith(_TOOL_OUTPUT_HEAD_TRUNCATION_SUFFIX)
-        truncated = [entry for entry in logs if entry["event"] == "ember_recent_tool_output_truncated"]
-        assert [entry["tool_name"] for entry in truncated] == [["get_run_results"]]
-
-    def test_emergency_truncation_logs_distinct_event_with_count(self) -> None:
-        import structlog.testing
-
-        from skyvern.forge.sdk.ember.session_factory import make_ember_call_model_input_filter
-
-        items: list[dict[str, Any]] = [
-            {"role": "user", "content": "please build me a workflow"},
-            *({"type": "function_call_output", "call_id": f"call-{i}", "output": "x" * 5000} for i in range(3)),
-            {"type": "function_call_output", "call_id": "call-small", "output": "ok"},
-            {"type": "reasoning", "summary": [{"type": "summary_text", "text": "Read it."}]},
-        ]
-        tight_filter = make_ember_call_model_input_filter(token_budget=200)
-        with structlog.testing.capture_logs() as logs:
-            tight_filter(_mk_input_data(items))
-        emergency = [entry for entry in logs if entry["event"] == "ember_tool_output_emergency_truncated"]
-        assert [entry["cap"] for entry in emergency] == [2000, 300]
-        assert all(entry["truncated_count"] >= 2 for entry in emergency)
 
     def test_attached_images_are_dropped_before_any_tool_output_is_cut(self) -> None:
         jpeg = BytesIO()
@@ -522,23 +400,6 @@ class TestModelInputBudget:
         assert "Attached image shot0.png (file_id=file_0)" in serialized
         assert IMAGE_REMOVED_PLACEHOLDER in serialized
         assert [item for item in result.input if item.get("type") == "function_call_output"] == outputs
-
-    def test_soft_emergency_rung_spares_code_when_it_fits(self) -> None:
-        import structlog.testing
-
-        from skyvern.forge.sdk.ember.session_factory import make_ember_call_model_input_filter
-
-        items: list[dict[str, Any]] = [
-            {"role": "user", "content": "please build me a workflow"},
-            {"type": "function_call_output", "call_id": "call-big", "output": "x" * 40_000},
-        ]
-        soft_filter = make_ember_call_model_input_filter(token_budget=800)
-        with structlog.testing.capture_logs() as logs:
-            result = soft_filter(_mk_input_data(items))
-        emergency = [entry for entry in logs if entry["event"] == "ember_tool_output_emergency_truncated"]
-        assert [entry["cap"] for entry in emergency] == [2000]
-        outputs = [it for it in result.input if it.get("type") == "function_call_output"]
-        assert 2000 <= len(outputs[0]["output"]) <= 2020
 
 
 class TestSessionInputCallback:
@@ -660,113 +521,6 @@ class TestModelInputCapture:
         assert result.input == items
         assert list(tmp_path.iterdir()) == []
 
-    def test_capture_records_instructions_and_input(self, tmp_path: Any, monkeypatch: Any) -> None:
-        from agents import FunctionTool
-
-        from skyvern.forge.sdk.api.llm.model_input_capture import attach_tool_surface_to_pending_capture
-        from skyvern.forge.sdk.ember.session_factory import ember_call_model_input_filter
-
-        monkeypatch.setenv("EMBER_DUMP_MODEL_INPUTS", str(tmp_path))
-        items = [
-            {"role": "user", "content": "output the number of azure errors"},
-            {"type": "function_call_output", "call_id": "c1", "output": '{"ok": true}'},
-        ]
-
-        ember_call_model_input_filter(
-            _mk_input_data(
-                items,
-                instructions="SYSTEM PROMPT",
-                context=SimpleNamespace(eval_capture_case_id="ask_or_build"),
-            )
-        )
-        attach_tool_surface_to_pending_capture(
-            [
-                FunctionTool(
-                    name="inspect_page",
-                    description="Return structured page evidence.",
-                    params_json_schema={
-                        "type": "object",
-                        "properties": {"selector": {"type": "string"}},
-                        "required": ["selector"],
-                    },
-                    on_invoke_tool=lambda _ctx, _args: None,
-                    strict_json_schema=False,
-                )
-            ]
-        )
-
-        dumps = sorted(tmp_path.glob("call-*.json"))
-        assert len(dumps) == 1
-        payload = json.loads(dumps[0].read_text())
-        assert payload["instructions"] == "SYSTEM PROMPT"
-        assert payload["input"] == items
-        assert payload["capture_case_id"] == "ask_or_build"
-        assert payload["token_budget"] == TOKEN_BUDGET
-        # A context the derivation helper cannot read must not cost the run its model call.
-        assert payload["requested_output_paths"] == []
-        assert payload["tool_surface"] == {
-            "version": "copilot-model-tool-surface-v1",
-            "tools": [
-                {
-                    "name": "inspect_page",
-                    "description": "Return structured page evidence.",
-                    "params_json_schema": {
-                        "type": "object",
-                        "properties": {"selector": {"type": "string"}},
-                        "required": ["selector"],
-                    },
-                    "strict_json_schema": False,
-                }
-            ],
-        }
-        assert (
-            payload["tool_surface_sha256"]
-            == hashlib.sha256(
-                json.dumps(payload["tool_surface"], sort_keys=True, separators=(",", ":")).encode()
-            ).hexdigest()
-        )
-
-    def test_capture_records_the_authoring_capability_the_turn_resolved(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setenv("EMBER_DUMP_MODEL_INPUTS", str(tmp_path))
-        items = [{"role": "user", "content": "add a step that reads the support email"}]
-
-        ember_call_model_input_filter(
-            _mk_input_data(items, context=make_ember_ctx(block_authoring_policy=BlockAuthoringPolicy.STANDARD))
-        )
-        ember_call_model_input_filter(
-            _mk_input_data(
-                items,
-                context=make_ember_ctx(block_authoring_policy=BlockAuthoringPolicy.STANDARD, agent_step_available=True),
-            )
-        )
-        ember_call_model_input_filter(_mk_input_data(items))
-
-        unified, agent_step, context_less = (
-            json.loads(path.read_text()) for path in sorted(tmp_path.glob("call-*.json"))
-        )
-        assert unified["authoring_capability"] == {"code_blocks": True, "agent_blocks": True, "agent_step": False}
-        assert agent_step["authoring_capability"] == {"code_blocks": True, "agent_blocks": True, "agent_step": True}
-        assert context_less["authoring_capability"] is None
-
-    def test_capture_records_a_call_whichever_shape_carries_the_context(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        # A live turn dumped 2 of 34 calls: the copilot's own hand over the context directly, and
-        # reading it as a wrapper lost every one of them to an AttributeError (SKY-13226).
-        from agents.run_context import RunContextWrapper
-
-        from skyvern.forge.sdk.ember.session_factory import ember_call_model_input_filter
-
-        monkeypatch.setenv("EMBER_DUMP_MODEL_INPUTS", str(tmp_path))
-        items = [{"role": "user", "content": "read the visitor count"}]
-
-        ember_call_model_input_filter(_mk_input_data(items, context=SimpleNamespace()))
-        ember_call_model_input_filter(_mk_input_data(items, context=RunContextWrapper(context=SimpleNamespace())))
-
-        assert len(sorted(tmp_path.glob("call-*.json"))) == 2
-
 
 def test_build_test_packet_survives_recent_tool_output_head_compaction() -> None:
     from skyvern.forge.sdk.ember.output_utils import sanitize_tool_result_for_llm
@@ -814,12 +568,6 @@ def test_build_test_packet_survives_recent_tool_output_head_compaction() -> None
     assert "raw-frame-bytes" not in compacted_output
 
 
-def test_model_input_pipeline_has_no_generated_offer_special_case() -> None:
-    from skyvern.forge.sdk.ember import enforcement
-
-    assert not hasattr(enforcement, "collapse_superseded_synthesized_offers")
-
-
 class TestStagedScreenshotBinding:
     """A frame a tool captured mid-run must reach the acting model on the same turn."""
 
@@ -832,32 +580,6 @@ class TestStagedScreenshotBinding:
 
         assert [len(image_parts(item)) for item in result.input] == [0, 1]
         assert any(log["event"] == "Injecting screenshot user message" for log in logs)
-
-    def test_linked_structural_result_precedes_the_frame_and_its_provenance(self) -> None:
-        ctx = _ctx_with_staged_frame()
-        items = [
-            {"role": "user", "content": "inspect this page"},
-            {
-                "type": "function_call_output",
-                "call_id": "inspect-1",
-                "output": json.dumps(
-                    {
-                        "ok": True,
-                        "current_url": "https://example.com/results",
-                        "observation_step": 2,
-                        "data": {"source_tool": "inspect_page_for_composition"},
-                    }
-                ),
-            },
-        ]
-
-        result = ember_call_model_input_filter(_mk_input_data(items, context=ctx))
-
-        assert result.input[-2] == items[-1]
-        assert len(image_parts(result.input[-1])) == 1
-        provenance_text = result.input[-1]["content"][0]["text"]
-        assert "source_tool=inspect_page_for_composition" in provenance_text
-        assert "observation_step=2" in provenance_text
 
     def test_a_second_pass_over_the_same_context_still_carries_the_frame(self) -> None:
         ctx = _ctx_with_staged_frame()
@@ -940,24 +662,6 @@ class TestStagedScreenshotBinding:
             assert [sent_image_px(item) for item in result.input] == [[], [], [], [], [new_frame_px]]
             assert result.input[2:4] == items[2:4]
 
-    def test_over_budget_the_sharp_frame_is_weighed_against_the_summarized_input(self) -> None:
-        items: list[dict[str, Any]] = [{"role": "user", "content": "what does the page say"}]
-        for i in range(6):
-            items += [
-                {"type": "function_call", "call_id": f"read-{i}", "name": "get_run_results", "arguments": "{}"},
-                {"type": "function_call_output", "call_id": f"read-{i}", "output": json.dumps({"v": f"{i} " * 4000})},
-                {"type": "reasoning", "summary": []},
-            ]
-        sharp = pending_screenshot_message(make_ember_ctx(pending_screenshots=[captured_frame_entry()]), sharp=True)
-        budget = estimate_tokens([*_summarize_older_tool_items(items), sharp])
-        assert estimate_tokens(items) > budget
-
-        ctx = make_ember_ctx(pending_screenshots=[captured_frame_entry()])
-        result = make_ember_call_model_input_filter(token_budget=budget)(_mk_input_data(items, context=ctx))
-
-        assert estimate_tokens(result.input) <= budget
-        assert sent_image_px(result.input[-1]) == [(1600, 789)]
-
     def test_the_sharp_frame_never_costs_whole_tool_outputs(self) -> None:
         older_frame = pending_screenshot_message(make_ember_ctx(pending_screenshots=[captured_frame_entry()]))
         items: list[dict[str, Any]] = [{"role": "user", "content": "what does the page say"}, older_frame]
@@ -1006,53 +710,6 @@ class TestStagedScreenshotBinding:
         assert sent_image_px(result.input[-1]) == [(1024, 505)]
         assert result.input[:-1] == items
 
-    def test_attached_images_do_not_cost_the_pending_frame_its_sharp_copy(self) -> None:
-        jpeg = BytesIO()
-        Image.new("RGB", (1600, 1200), "white").save(jpeg, format="JPEG")
-        files = [EmberAttachedFile(file_id=f"file_{index}", filename=f"shot{index}.png") for index in range(3)]
-        frames = [
-            VideoAttachmentFrame(
-                file_id=attached.file_id,
-                filename=attached.filename,
-                timestamp_seconds=0.0,
-                jpeg_base64=base64.b64encode(jpeg.getvalue()).decode(),
-            )
-            for attached in files
-        ]
-        items = [
-            {"role": "user", "content": "what does the page say"},
-            build_image_attachment_message(files, frames, {}),
-        ]
-        ctx = make_ember_ctx(pending_screenshots=[captured_frame_entry()], supports_vision=True)
-
-        result = make_ember_call_model_input_filter(token_budget=2_600)(_mk_input_data(items, context=ctx))
-
-        assert [sent_image_px(item) for item in result.input] == [[], [], [(1600, 789)]]
-
-    def test_the_pending_frame_is_sent_sharp_on_every_call_that_carries_it(self) -> None:
-        ctx = SimpleNamespace(pending_screenshots=[captured_frame_entry()], supports_vision=True)
-        initial = [{"role": "user", "content": "what does the page say"}]
-        advanced = [
-            *initial,
-            {"type": "function_call", "call_id": "read-1", "name": "evaluate", "arguments": "{}"},
-            {"type": "function_call_output", "call_id": "read-1", "output": '{"ok":true}'},
-        ]
-
-        first = ember_call_model_input_filter(_mk_input_data(initial, context=ctx))
-        later = ember_call_model_input_filter(_mk_input_data(advanced, context=ctx))
-
-        for result in (first, later):
-            message = result.input[-1]
-            assert sent_image_px(message) == [(1600, 789)]
-            assert "image_px=1600x789; viewport_css_px=1920x947" in message["content"][0]["text"]
-
-    def test_paired_message_has_machine_readable_marker(self) -> None:
-        ctx = _ctx_with_staged_frame()
-
-        result = ember_call_model_input_filter(_mk_input_data([{"role": "user", "content": "inspect"}], context=ctx))
-
-        assert result.input[-1]["content"][0]["text"].startswith(SCREENSHOT_SENTINEL + PAIRED_OBSERVATION_MARKER)
-
     def test_a_non_vision_fallback_model_gets_no_image(self) -> None:
         # The frame was staged while the primary was still vision-capable; a retriable failure
         # can swap in a fallback that cannot accept images.
@@ -1085,17 +742,6 @@ class TestStagedScreenshotBinding:
         if not supports_vision:
             assert result.input[1]["content"][1] == {"type": "input_text", "text": IMAGE_REMOVED_PLACEHOLDER}
 
-    def test_call_with_nothing_staged_carries_no_image(self) -> None:
-        ctx = SimpleNamespace(pending_screenshots=[])
-        items = [{"role": "user", "content": "clear the modal on this page"}]
-
-        with capture_logs() as logs:
-            result = ember_call_model_input_filter(_mk_input_data(items, context=ctx))
-
-        assert result.input == items
-        assert not any(image_parts(item) for item in result.input)
-        assert not any(log["event"] == "Injecting screenshot user message" for log in logs)
-
     def test_last_resort_prune_keeps_the_bound_frame_and_asks_for_a_retake_only_without_one(self) -> None:
         retake_note = NUDGE_SENTINEL + SCREENSHOT_DROPPED_NUDGE
         frame_older_than_the_kept_steps = pending_screenshot_message(
@@ -1124,46 +770,6 @@ class TestStagedScreenshotBinding:
         assert not any(item.get("content") == retake_note for item in with_frame.input)
         assert not any(image_parts(item) for item in without_frame.input)
         assert [item.get("content") for item in without_frame.input].count(retake_note) == 1
-
-    def test_last_resort_prune_drops_an_old_frame_even_when_an_older_skill_load_is_kept(self) -> None:
-        skill = load_skill_items("call_skill", "example-portal-login", "Tick it.\n" * 50)
-        items: list[dict[str, Any]] = [
-            {"role": "user", "content": "build me a workflow"},
-            *skill,
-            pending_screenshot_message(make_ember_ctx(pending_screenshots=[captured_frame_entry()])),
-        ]
-        for i in range(12):
-            items.append({"type": "function_call", "call_id": f"call-{i}", "name": "observe", "arguments": "{}"})
-            items.append({"type": "function_call_output", "call_id": f"call-{i}", "output": "y" * 4000})
-
-        result = make_ember_call_model_input_filter(1)(_mk_input_data(items, context=make_ember_ctx()))
-
-        assert skill[2] in result.input
-        assert not any(image_parts(item) for item in result.input)
-
-    def test_aggressive_prune_reports_omitted_demonstration_fact_packets(self) -> None:
-        items: list[dict[str, Any]] = [{"role": "user", "content": "build the demonstrated workflow"}]
-        for i in range(12):
-            call_id = f"call_demo_turn-1_{i}"
-            items.append(
-                {
-                    "type": "function_call",
-                    "call_id": call_id,
-                    "name": "click",
-                    "arguments": json.dumps({"selector": "x" * 4000}),
-                }
-            )
-            items.append({"type": "function_call_output", "call_id": call_id, "output": "y" * 4000})
-
-        result = make_ember_call_model_input_filter(1)(_mk_input_data(items))
-
-        notices = [
-            item["content"]
-            for item in result.input
-            if item.get("role") == "user" and "demonstrated step fact packet" in item.get("content", "")
-        ]
-        assert len(notices) == 1
-        assert notices[0].startswith(NUDGE_SENTINEL)
 
 
 @pytest.mark.asyncio

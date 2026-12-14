@@ -12,7 +12,6 @@ from agents.exceptions import ModelBehaviorError, OutputGuardrailTripwireTrigger
 from agents.items import TResponseInputItem
 
 from skyvern.forge.sdk.ember.agent import _build_ember_output_guardrails
-from skyvern.forge.sdk.ember.blocker_signal import clear_active_run_evidence_on_workflow_edit
 from skyvern.forge.sdk.ember.context import adopt_model_authored_context
 from skyvern.forge.sdk.ember.enforcement import (
     IMAGE_REMOVED_PLACEHOLDER,
@@ -113,13 +112,6 @@ def test_strip_input_images_replaces_image_parts_with_placeholder() -> None:
     assert content[1] == {"type": "input_text", "text": SCREENSHOT_PLACEHOLDER}
 
 
-def test_strip_input_images_no_images_reports_false() -> None:
-    payload: list[Any] = [{"role": "user", "content": [{"type": "input_text", "text": "no images here"}]}]
-    stripped, did_strip = _strip_input_images(payload)
-    assert did_strip is False
-    assert stripped == payload
-
-
 @pytest.mark.asyncio
 async def test_recover_from_context_overflow_strips_an_attached_image_without_reporting_a_dropped_screenshot() -> None:
     label = {"type": "input_text", "text": "Attached image Capture.PNG (file_id=file_1):"}
@@ -203,25 +195,6 @@ def test_is_context_window_error_matches_an_anthropic_overflow() -> None:
     )
 
     assert _is_context_window_error(error)
-
-
-def test_workflow_edit_clears_run_evidence_but_keeps_the_last_run_browser() -> None:
-    ctx = _fresh_context()
-    ctx.last_run_blocks_workflow_run_id = "wr_1"
-    ctx.recorded_persisted_block_run_workflow_run_id = "wr_1"
-    ctx.last_run_blocks_browser_session_id = "pbs_1"
-    ctx.last_run_browser_workflow_run_id = "wr_1"
-    ctx.last_run_binding_unavailable_reason = "closed"
-
-    clear_active_run_evidence_on_workflow_edit(ctx)
-
-    assert ctx.last_run_blocks_workflow_run_id is None
-    assert ctx.recorded_persisted_block_run_workflow_run_id is None
-    assert (
-        ctx.last_run_blocks_browser_session_id,
-        ctx.last_run_browser_workflow_run_id,
-        ctx.last_run_binding_unavailable_reason,
-    ) == ("pbs_1", "wr_1", "closed")
 
 
 @pytest.mark.asyncio

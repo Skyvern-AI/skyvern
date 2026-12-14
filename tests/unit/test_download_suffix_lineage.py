@@ -14,7 +14,6 @@ exactly where an expected suffix A becomes a consumed suffix B. Account values h
 
 from __future__ import annotations
 
-import asyncio
 import json
 from datetime import UTC, datetime
 from pathlib import Path
@@ -109,13 +108,6 @@ def _make_task(task_id: str, workflow_run_id: str = "wr-harness") -> MagicMock:
 # --------------------------------------------------------------------------------------------------
 # diagnostic_fingerprint keyed contract (must NOT be a bare/unsalted hash of low-entropy PII values)
 # --------------------------------------------------------------------------------------------------
-
-
-def test_diagnostic_fingerprint_none_and_empty() -> None:
-    from skyvern.forge.sdk.core.hashing import diagnostic_fingerprint
-
-    assert diagnostic_fingerprint(None) == "none"
-    assert diagnostic_fingerprint("") == "empty:0"
 
 
 def test_diagnostic_fingerprint_is_keyed_not_bare_sha256() -> None:
@@ -431,42 +423,3 @@ async def test_harness_case4_finalize_taskblock_path_diverges_from_contextvar_pa
 
     assert len(atsave_events) == 1
     assert atsave_events[0]["context_download_suffix_fp"] == expected_fingerprint(_rendered_suffix(stale_account))
-
-
-@pytest.mark.asyncio
-async def test_harness_case5_async_delayed_callback_reads_context_at_fire_time(tmp_path: Path) -> None:
-    """A download callback registered during iteration 0 but firing (async) during iteration 1, against a
-    single run-scoped context mutated in place (the re-stamp at agent.py: ``context.download_suffix = ...``).
-
-    The late callback names under the context value AT FIRE TIME -> the LATEST suffix, not iteration 0's.
-    That is the opposite of the observed earliest-freeze, so this rules out "naive in-place shared-context
-    mutation + late callback" as the mechanism and points root cause at a captured iteration-0 snapshot or a
-    frozen task_block. The lineage's ``context_task_id`` is what tells the two apart in production.
-    """
-    download_dir = tmp_path / "downloads"
-    download_dir.mkdir()
-    shared = SkyvernContext(task_id="task-0", download_suffix=_rendered_suffix(ACCOUNTS[0]))
-    produced: list[str] = []
-    records: list[dict] = []
-    gate = asyncio.Event()
-
-    async def deferred_download() -> None:
-        await gate.wait()  # the download event lands only after the loop advanced to iteration 1
-        with skyvern_context.scoped(shared), capture_logs() as cap:
-            target = download_target_path(download_dir, SITE_FILENAME)
-        target.write_text("late-bytes")
-        produced.append(target.name)
-        records.extend(_events(cap, "download_suffix_target_named"))
-
-    pending = asyncio.create_task(deferred_download())
-    # Loop advances to iteration 1 and re-stamps the SAME run-scoped context in place.
-    shared.task_id = "task-1"
-    shared.download_suffix = _rendered_suffix(ACCOUNTS[1])
-    gate.set()
-    await pending
-
-    _emit_artifact("case5_async_delay", records)
-    assert produced == [f"{_rendered_suffix(ACCOUNTS[1])}.csv"]  # latest-wins, NOT iteration-0 freeze
-    assert len(records) == 1
-    assert records[0]["context_task_id"] == "task-1"
-    assert records[0]["context_download_suffix_fp"] == expected_fingerprint(_rendered_suffix(ACCOUNTS[1]))

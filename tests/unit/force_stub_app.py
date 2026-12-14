@@ -107,6 +107,16 @@ def create_forge_stub_app() -> ForgeApp:
     fake_app_module.AGENT_FUNCTION.ember_browser_code_mode = AsyncMock(return_value=EmberBrowserCodeMode.OFF)
     fake_app_module.AGENT_FUNCTION.execute_code_block_override = AsyncMock(return_value=None)
     base_agent_function = AgentFunction()
+    # These synchronous hooks return a cache, lock, or turn ID, not an awaitable.
+    for hook in (
+        "new_ember_turn_id",
+        "ember_credential_pause_cache",
+        "ember_cancel_signals",
+        "ember_steer_signal_cache",
+        "google_oauth_cache",
+        "google_oauth_lock",
+    ):
+        setattr(fake_app_module.AGENT_FUNCTION, hook, getattr(base_agent_function, hook))
     fake_app_module.AGENT_FUNCTION.relay_http_request_hop = base_agent_function.relay_http_request_hop
     fake_app_module.AGENT_FUNCTION.relay_http_download_hop = base_agent_function.relay_http_download_hop
     fake_app_module.AGENT_FUNCTION.classify_failure = base_agent_function.classify_failure
@@ -118,6 +128,7 @@ def create_forge_stub_app() -> ForgeApp:
     fake_app_module.AGENT_FUNCTION.page_submission_evidence = base_agent_function.page_submission_evidence
     fake_app_module.AGENT_FUNCTION.settle_page_reload_signal = base_agent_function.settle_page_reload_signal
     fake_app_module.AGENT_FUNCTION.agent_skills = base_agent_function.agent_skills
+    fake_app_module.AGENT_FUNCTION.get_cloud_oauth_providers = base_agent_function.get_cloud_oauth_providers
     fake_app_module.AGENT_FUNCTION.build_recovery_capture_publisher = (
         base_agent_function.build_recovery_capture_publisher
     )
@@ -160,6 +171,9 @@ def create_forge_stub_app() -> ForgeApp:
     fake_app_module.AGENT_FUNCTION.task_v3_answer_basis_audit = base_agent_function.task_v3_answer_basis_audit
     fake_app_module.AGENT_FUNCTION.task_v3_justify_hold_enabled = base_agent_function.task_v3_justify_hold_enabled
     fake_app_module.AGENT_FUNCTION.serialize_codeblock_parameters = base_agent_function.serialize_codeblock_parameters
+    fake_app_module.AGENT_FUNCTION.codeblock_credential_redaction_parameters = (
+        base_agent_function.codeblock_credential_redaction_parameters
+    )
     fake_app_module.AGENT_FUNCTION.redact_codeblock_parameter_values = (
         base_agent_function.redact_codeblock_parameter_values
     )

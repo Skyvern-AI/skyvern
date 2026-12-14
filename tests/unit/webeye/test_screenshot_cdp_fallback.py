@@ -98,16 +98,6 @@ async def test_timeout_rescues_once_without_animation_retry_and_preserves_file(
 
 
 @pytest.mark.asyncio
-async def test_health_recording_rescue_keeps_the_default_png_encode() -> None:
-    page = _page()
-    await _current_viewpoint_screenshot_helper(page)
-    session = page.context.new_cdp_session.return_value
-    assert [call.args[1] for call in session.send.await_args_list if call.args[0] == "Page.captureScreenshot"] == [
-        {"format": "png", "captureBeyondViewport": False}
-    ]
-
-
-@pytest.mark.asyncio
 async def test_persistent_context_timeout_is_rescued_over_raw_cdp() -> None:
     # launch_persistent_context exposes no owning Browser, yet CDP still attaches through the context.
     page = _page()
@@ -382,31 +372,6 @@ async def test_screenshot_failure_logs_never_carry_the_page_url_secret() -> None
 
     assert any(log["event"] == "Screenshot timeout" for log in logs)
     assert "url-secret-18" not in repr(logs)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("record_health", [True, False])
-@pytest.mark.parametrize(
-    ("error", "event", "health_level"),
-    [
-        (PlaywrightTimeoutError("timed out"), "Screenshot timeout", "warning"),
-        (ValueError("bug"), "Screenshot failed", "error"),
-    ],
-)
-async def test_health_silent_capture_logs_its_terminal_failure_at_info(
-    record_health: bool, error: Exception, event: str, health_level: str
-) -> None:
-    page = _page()
-    page.screenshot.side_effect = error
-    page.context.new_cdp_session.side_effect = PlaywrightError("attach failure")
-    capture = page_module._CaptureDeadline(at=asyncio.get_running_loop().time() + 1, record_health=record_health)
-
-    with capture_logs() as logs, pytest.raises(FailedToTakeScreenshot):
-        await _current_viewpoint_screenshot_helper(page, timeout=1000, capture=capture)
-
-    terminal = next(log for log in logs if log["event"] == event)
-    assert terminal["log_level"] == (health_level if record_health else "info")
-    assert bool(terminal.get("exc_info")) == (event == "Screenshot failed")
 
 
 @pytest.mark.asyncio

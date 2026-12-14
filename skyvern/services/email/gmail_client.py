@@ -1,7 +1,10 @@
 import asyncio
 import base64
 import binascii
-from typing import Any
+from collections.abc import Mapping
+from datetime import datetime, timezone
+from math import ceil
+from typing import Any, cast
 
 import httpx
 import structlog
@@ -25,6 +28,55 @@ LOG = structlog.get_logger()
 
 class GmailAPIError(GoogleAPIError):
     pass
+
+
+def _as_utc(value: datetime) -> datetime:
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+
+
+def _newer_than_query(created_after: datetime | None) -> str:
+    if not created_after:
+        return "newer_than:1d"
+    seconds = max(1, (datetime.now(timezone.utc) - _as_utc(created_after)).total_seconds())
+    days = max(1, ceil(seconds / 86_400))
+    return f"newer_than:{days}d"
+
+
+def _internal_date(message: Mapping[str, Any]) -> datetime | None:
+    try:
+        return datetime.fromtimestamp(int(message["internalDate"]) / 1000, tz=timezone.utc)
+    except (KeyError, TypeError, ValueError, OSError):
+        return None
+
+
+def matching_label_id(labels: Mapping[str, object], label: str) -> str | None:
+    """The id of a label matched by id or name in any case."""
+    return next(
+        (
+            str(item["id"])
+            for item in cast(list[dict[str, object]], labels.get("labels") or [])
+            if str(item.get("id", "")).casefold() == label.casefold()
+            or str(item.get("name", "")).casefold() == label.casefold()
+        ),
+        None,
+    )
+
+
+def received_after_query(received_after: datetime) -> str:
+    """newer_than: in whole days plus after: in epoch seconds; callers still drop by internalDate."""
+    return f"{_newer_than_query(received_after)} after:{int(_as_utc(received_after).timestamp()) - 1}"
+
+
+def raw_message_passes(raw: Mapping[str, Any], *, skip_label_id: str | None, received_after: datetime | None) -> bool:
+    if skip_label_id is not None:
+        label_ids = raw.get("labelIds")
+        if isinstance(label_ids, list) and skip_label_id in label_ids:
+            return False
+    if received_after is not None:
+        internal_date = _internal_date(raw)
+        if internal_date is None or internal_date < _as_utc(received_after):
+            return False
+    return True
 
 
 def _compute_backoff(attempt: int, retry_after: str | None) -> float:

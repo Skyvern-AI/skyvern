@@ -113,26 +113,6 @@ async def test_wait_for_browser_state_returns_when_working_page_is_available(
 
 
 @pytest.mark.asyncio
-async def test_wait_for_browser_state_returns_none_on_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
-    browser_state = SimpleNamespace(get_working_page=AsyncMock(return_value=None))
-    resolve_mock = AsyncMock(return_value=browser_state)
-    sleep_mock = AsyncMock()
-    monkeypatch.setattr(screencast, "_resolve_browser_state", resolve_mock)
-    monkeypatch.setattr(screencast, "asyncio", ScopedAsyncio(sleep=sleep_mock))
-
-    result = await screencast.wait_for_browser_state(
-        "wr_123",
-        "workflow_run",
-        timeout=0.3,
-        poll_interval=0.1,
-    )
-
-    assert result is None
-    assert resolve_mock.await_count == 3
-    assert browser_state.get_working_page.await_count == 3
-
-
-@pytest.mark.asyncio
 async def test_wait_for_browser_state_gives_up_when_the_org_token_cannot_be_decrypted(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

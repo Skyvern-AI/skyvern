@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import ANY, AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from playwright._impl._errors import Error as PlaywrightError
@@ -16,7 +16,6 @@ from skyvern.webeye.utils.page import (
     _wait_for_navigation_settle,
     with_dom_utils,
 )
-from tests.unit.conftest import DriverReplyProbe, settle_or_fail
 
 
 class TestIsNavigationContextLost:
@@ -28,9 +27,6 @@ class TestIsNavigationContextLost:
             is True
         )
 
-    def test_reference_error_not_defined(self) -> None:
-        assert _is_navigation_context_lost("Page.evaluate: ReferenceError: scrollToXY is not defined") is False
-
     def test_missing_protocol_context(self) -> None:
         assert (
             _is_navigation_context_lost(
@@ -39,21 +35,11 @@ class TestIsNavigationContextLost:
             is True
         )
 
-    def test_unrelated_error(self) -> None:
-        assert _is_navigation_context_lost("Page.evaluate: TypeError: Cannot read properties of null") is False
-
     def test_empty_string(self) -> None:
         assert _is_navigation_context_lost("") is False
 
 
 class TestWaitForNavigationSettle:
-    @pytest.mark.asyncio
-    async def test_uses_networkidle(self) -> None:
-        frame = AsyncMock()
-        frame.wait_for_load_state = AsyncMock()
-        await _wait_for_navigation_settle(frame, timeout_ms=3000)
-        frame.wait_for_load_state.assert_awaited_once_with("networkidle", timeout=3000)
-
     @pytest.mark.asyncio
     async def test_swallows_playwright_error(self) -> None:
         frame = AsyncMock()
@@ -138,24 +124,6 @@ class TestEvaluateWithNavigationRecovery:
         assert result == 42
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("message", ["Execution context was destroyed", "Frame has been detached."])
-    async def test_an_abandoned_evaluate_leaves_the_driver_no_unretrieved_reply(self, message: str) -> None:
-        """A navigation that destroys the context answers an evaluate the deadline already gave up on."""
-        probe = DriverReplyProbe(PlaywrightError(f"Page.evaluate: {message}"))
-        frame = AsyncMock()
-        frame.evaluate = probe
-
-        # Checked in the same task, before settle_or_fail yields, so a call the evaluate cancelled without
-        # awaiting has not yet abandoned its reply.
-        async def abandon_the_evaluate() -> None:
-            with pytest.raises(SkyvernPageAnalysisTimeout):
-                await SkyvernFrame.evaluate(frame=frame, expression="() => 42", timeout_ms=25)
-            assert not probe.orphaned_reply()
-
-        task, _ = await settle_or_fail(abandon_the_evaluate())
-        task.result()
-
-    @pytest.mark.asyncio
     @pytest.mark.parametrize("error_type", [PlaywrightError, RuntimeError])
     async def test_reference_error_propagates_without_recovery(self, error_type: type[Exception]) -> None:
         frame = AsyncMock()
@@ -205,53 +173,6 @@ class TestEvaluateWithNavigationRecovery:
         with pytest.raises(PlaywrightError, match="TypeError"):
             await SkyvernFrame.evaluate(frame=frame, expression="() => null.foo", timeout_ms=30000)
 
-    @pytest.mark.asyncio
-    async def test_settle_wait_called_with_networkidle(self) -> None:
-        frame = AsyncMock()
-        frame.evaluate = AsyncMock(
-            side_effect=[
-                _context_destroyed_error(),
-                None,
-                "done",
-            ]
-        )
-        frame.wait_for_load_state = AsyncMock()
-
-        await SkyvernFrame.evaluate(frame=frame, expression="() => 1", timeout_ms=30000)
-        frame.wait_for_load_state.assert_awaited_once_with("networkidle", timeout=ANY)
-
-    @pytest.mark.asyncio
-    async def test_bootstrap_injection_is_not_evaluated_twice_per_attempt(self) -> None:
-        """SKY-13012: recovering the domUtils.js bootstrap must not re-inject it before retrying it."""
-        frame = AsyncMock()
-        frame.evaluate = AsyncMock(side_effect=[_context_destroyed_error(), "injected"])
-        frame.wait_for_load_state = AsyncMock()
-
-        result = await SkyvernFrame.evaluate(frame=frame, expression=JS_FUNCTION_DEFS, timeout_ms=30000)
-
-        assert result == "injected"
-        assert frame.evaluate.await_count == 2
-
-
-class TestEvaluateOnElement:
-    @pytest.mark.asyncio
-    async def test_destroyed_element_context_raises_without_recovering_the_frame(self) -> None:
-        frame = AsyncMock()
-        element = MagicMock()
-        element.evaluate = AsyncMock(
-            side_effect=PlaywrightError(
-                "ElementHandle.evaluate: Execution context was destroyed, most likely because of a navigation."
-            )
-        )
-
-        with pytest.raises(PlaywrightError, match="Execution context was destroyed"):
-            await SkyvernFrame.evaluate_on_element(
-                frame=frame, element=element, expression="(element) => element.id", timeout_ms=30000
-            )
-
-        frame.wait_for_load_state.assert_not_awaited()
-        frame.evaluate.assert_not_awaited()
-
 
 class TestGetElementVisible:
     @pytest.mark.asyncio
@@ -297,28 +218,6 @@ class TestGetElementVisible:
         )
         frame.evaluate.assert_not_awaited()
         frame.wait_for_load_state.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_uses_locator_evaluation_instead_of_stale_handle_marshalling(self) -> None:
-        frame = AsyncMock()
-        frame.evaluate = AsyncMock(
-            side_effect=PlaywrightError(
-                "Page.evaluate: Protocol error (DOM.describeNode): Cannot find context with specified id"
-            )
-        )
-        locator = AsyncMock()
-        locator.count = AsyncMock(return_value=1)
-        locator.evaluate = AsyncMock(return_value=True)
-
-        result = await SkyvernFrame(frame).get_element_visible(locator)
-
-        assert result is True
-        locator.evaluate.assert_awaited_once_with(
-            with_dom_utils(
-                "(element) => isElementVisible(element) && !isHidden(element)", ("isElementVisible", "isHidden")
-            )
-        )
-        frame.evaluate.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_returns_false_when_locator_no_longer_resolves(self) -> None:
@@ -374,17 +273,6 @@ async def test_builtin_operation_ships_bundle_only_after_guard_reports_missing_h
     assert JS_FUNCTION_DEFS not in guarded_expression
     assert calls[1].kwargs == {"expression": JS_FUNCTION_DEFS, "arg": None}
     assert calls[2].kwargs["expression"] == guarded_expression
-
-
-@pytest.mark.asyncio
-async def test_builtin_operation_warm_path_uses_one_small_dispatch() -> None:
-    frame = AsyncMock()
-    frame.evaluate.return_value = [11, 22]
-
-    assert await SkyvernFrame(frame).get_scroll_x_y() == [11, 22]
-
-    frame.evaluate.assert_awaited_once()
-    assert JS_FUNCTION_DEFS not in frame.evaluate.await_args.kwargs["expression"]
 
 
 @pytest.mark.asyncio

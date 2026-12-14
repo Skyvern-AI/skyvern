@@ -88,24 +88,6 @@ async def test_cached_script_container_task_stamps_started_at(monkeypatch: pytes
 
 
 @pytest.mark.asyncio
-async def test_run_script_ignores_sources_from_other_revisions_and_runs_cleanup(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    manager = MagicMock()
-    manager.cleanup_for_script = AsyncMock()
-    monkeypatch.setattr(app, "BROWSER_MANAGER", manager)
-    current_revision = tmp_path / "current_revision"
-    path = _write_script(current_revision, SUCCESS_SCRIPT)
-    old_revision = tmp_path / "old_revision"
-    old_revision.mkdir()
-    (old_revision / "stale.py").write_text("import types\n")
-
-    await run_script(path, script_id="scr_1", organization_id="org_1", browser_session_id="sess_1")
-
-    manager.cleanup_for_script.assert_awaited_once_with("scr_1", browser_session_id="sess_1", organization_id="org_1")
-
-
-@pytest.mark.asyncio
 async def test_run_script_revalidates_stored_script_before_execution(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

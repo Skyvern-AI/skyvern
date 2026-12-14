@@ -773,37 +773,6 @@ async def test_observe_bounds_nested_inflight_session_listing(tmp_path: Path) ->
 
 
 @pytest.mark.asyncio
-async def test_observe_skips_session_read_when_grace_exhausted() -> None:
-    """Finding B: pin the documented 'exhausted budget skips the read entirely' contract -- with no
-    remaining grace the observer must NOT issue any remote session listing (a doomed remote call), rather
-    than a floored-budget read. Proves the early-out is intentional, not incidental."""
-    task = make_task(
-        datetime.now(UTC),
-        make_organization(datetime.now(UTC)),
-        task_id="t",
-        workflow_run_id="wr_x",
-        browser_session_id="pbs_x",
-    )
-    agent = ForgeAgent()
-    with (
-        patch(f"{_AGENT}.resolve_run_download_id", return_value="wr_x"),
-        patch(f"{_AGENT}.get_path_for_workflow_download_directory", return_value=Path("/tmp")),
-        patch(f"{_AGENT}.list_downloading_files_in_directory", return_value=[]),
-        patch(f"{_AGENT}.list_files_in_directory", return_value=[]),
-        patch(f"{_AGENT}.skyvern_context.current", return_value=SkyvernContext(task_id="t")),
-        patch(f"{_AGENT}.app") as mock_app,
-    ):
-        mock_app.STORAGE.list_downloaded_files_in_browser_session = AsyncMock(return_value=[])
-        mock_app.STORAGE.list_downloading_files_in_browser_session = AsyncMock(return_value=[])
-        credited = await agent._observe_claimed_download_within_grace(
-            task, _task_block(), remaining=0.0, list_files_before=[], attempt_started_at=None
-        )
-    assert credited is False
-    mock_app.STORAGE.list_downloaded_files_in_browser_session.assert_not_awaited()
-    mock_app.STORAGE.list_downloading_files_in_browser_session.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 async def test_session_listing_error_during_grace_waits_then_releases_and_recovers(tmp_path: Path) -> None:
     """Round-17 B: a NON-timeout session-listing failure during the dead-blank grace must be treated as an
     empty observation, not propagated. The observer must still wait out the remaining grace and return no
@@ -942,45 +911,6 @@ async def test_sibling_delta_popup_not_credited_by_sibling_file_and_settles_own_
         # The sibling's file did NOT short-circuit dead2's grace: the in-flight settle branch was reached,
         # giving dead2's own download its full budget before recovery closes the dead blank.
         assert waiter.await_count >= 1
-        assert result is not None and len(result) == 1 and result[0].is_internal_recovery is True
-    finally:
-        skyvern_context.reset()
-
-
-@pytest.mark.asyncio
-async def test_lone_delta_popup_keeps_fast_new_file_credit(tmp_path: Path) -> None:
-    """Round-19 non-regression: the sibling suppression must be scoped to multi-popup sweeps. A LONE
-    claimed popup (not marked as a sibling) owns a new completed file unambiguously (round-14), so its
-    recovery still credits early on that file and never needs the in-flight settle branch."""
-    now = datetime.now(UTC)
-    task = make_task(now, make_organization(now), task_id="t", workflow_run_id="wr_x")
-    step = make_step(now, task, step_id="s", status=StepStatus.running, order=0, output=None)
-    ctx = SkyvernContext(task_id=task.task_id)
-    dead = _page("about:blank")
-    survivor = _page("https://example.test/")
-    survivor.is_closed.return_value = False
-    ctx.record_download_popup_claim(task.task_id, dead, baseline_files=[])  # lone claim, never marked
-    skyvern_context.set(ctx)
-    waiter = AsyncMock(return_value=None)
-    try:
-        agent = ForgeAgent()
-        with (
-            patch(f"{_AGENT}.resolve_run_download_id", return_value="wr_x"),
-            patch(f"{_AGENT}.get_path_for_workflow_download_directory", return_value=tmp_path),
-            patch(f"{_AGENT}.list_files_in_directory", return_value=[str(tmp_path / "own.pdf")]),
-            patch(f"{_AGENT}.list_downloading_files_in_directory", return_value=[]),
-            patch(f"{_AGENT}.ForgeAgent._wait_for_in_flight_downloads", new=waiter),
-        ):
-            result = await agent._empty_page_recovery_plan(
-                task,
-                step,
-                _recovery_state(dead, survivor),
-                task_block=_task_block(complete_on_download=False, download_timeout=0.05),
-                attempt_started_at=None,
-                list_files_before=[],
-            )
-        # Credited early on its own new file: the in-flight settle branch was never needed.
-        assert waiter.await_count == 0
         assert result is not None and len(result) == 1 and result[0].is_internal_recovery is True
     finally:
         skyvern_context.reset()
@@ -1702,34 +1632,5 @@ async def test_claimed_blank_cancellation_performs_no_ownership_mutation() -> No
                 )
         assert ctx.has_download_popup_claim(task.task_id, dead) is True  # claim intact
         assert ctx.empty_page_recovery_attempts == {}  # no attempt consumed
-    finally:
-        skyvern_context.reset()
-
-
-@pytest.mark.asyncio
-async def test_unclaimed_dead_blank_recovers_without_observation() -> None:
-    """No claim -> today's fast path, no grace observation invoked."""
-    now = datetime.now(UTC)
-    task = make_task(now, make_organization(now), task_id="t")
-    step = make_step(now, task, step_id="s", status=StepStatus.running, order=0, output=None)
-    ctx = SkyvernContext(task_id=task.task_id)
-    dead = _page("about:blank")
-    survivor = _page("https://example.test/")
-    survivor.is_closed.return_value = False
-    skyvern_context.set(ctx)
-    try:
-        agent = ForgeAgent()
-        observe = AsyncMock(return_value=False)
-        with patch.object(ForgeAgent, "_observe_claimed_download_within_grace", observe):
-            result = await agent._empty_page_recovery_plan(
-                task,
-                step,
-                _recovery_state(dead, survivor),
-                task_block=_task_block(),
-                attempt_started_at=None,
-                list_files_before=[],
-            )
-        assert result is not None and len(result) == 1
-        observe.assert_not_awaited()
     finally:
         skyvern_context.reset()

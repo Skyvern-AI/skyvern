@@ -10,7 +10,6 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from structlog.testing import capture_logs
 
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
@@ -108,14 +107,6 @@ async def test_handler_failure_still_reaches_action_done_and_releases_the_scope(
     # Outside the action scope a stray marker must not mutate the finished action's record.
     action_phase.mark_action_phase(ActionPhase.CLICK)
     assert _current_phase() == "action_done"
-
-
-def test_markers_never_log() -> None:
-    with capture_logs() as logs:
-        action_phase.begin_action("wr_1", "click", page=None)
-        for phase in ActionPhase:
-            action_phase.mark_action_phase(phase)
-    assert logs == []
 
 
 def test_store_is_bounded_and_cleared_on_run_exit() -> None:

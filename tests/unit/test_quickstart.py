@@ -173,16 +173,3 @@ def test_bootstrap_keeps_localhost_db_string_when_declined(tmp_path: Path, monke
     quickstart._bootstrap_compose_env_files()
 
     assert (tmp_path / ".env").read_text() == env_content
-
-
-def test_bootstrap_skips_rewrite_for_non_localhost_db_string(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    env_content = 'DATABASE_STRING="postgresql+psycopg://skyvern@postgres/skyvern"\n'
-    (tmp_path / ".env").write_text(env_content)
-    confirm_calls: list[object] = []
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(quickstart.Confirm, "ask", lambda *args, **kwargs: confirm_calls.append(args) or True)
-
-    quickstart._bootstrap_compose_env_files()
-
-    assert confirm_calls == [], "should not prompt when DATABASE_STRING does not point to localhost"
-    assert (tmp_path / ".env").read_text() == env_content

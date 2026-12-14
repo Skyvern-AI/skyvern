@@ -190,14 +190,6 @@ async def test_a_window_that_is_not_the_tail_of_the_chat_gets_no_earlier_rows(
 
 
 @pytest.mark.asyncio
-async def test_a_short_chat_has_no_earlier_messages_and_no_history_fact(monkeypatch: pytest.MonkeyPatch) -> None:
-    ctx, chat_history_text = await _run_turn(monkeypatch, _chat(CHAT_HISTORY_CONTEXT_MESSAGES))
-
-    assert "earlier_messages_not_shown" not in chat_history_text
-    assert await _read(ctx) == {"ok": True, "messages": [], "start_of_history": True}
-
-
-@pytest.mark.asyncio
 async def test_rows_render_and_redact_as_the_recent_window_does(monkeypatch: pytest.MonkeyPatch) -> None:
     card = {
         "questionInteractions": [

@@ -1,6 +1,8 @@
 import base64
 import binascii
 import json
+from collections.abc import Mapping
+from datetime import UTC, datetime
 from enum import StrEnum
 
 from pydantic import BaseModel, Field, field_validator
@@ -98,6 +100,36 @@ ORGANIZE_MESSAGE_ID_REASON = (
     "agent (`trigger_email: true`)."
 )
 TRIGGER_EMAIL_NATIVE_ONLY_REASON = "trigger_email needs a Gmail account connected through Skyvern's own Google sign-in"
+INBOX_FILTER_FIELDS = ("unread_only", "skip_label", "received_since_run_start", "received_after", "max_wait_seconds")
+INBOX_FILTERS_NEED_NATIVE_REASON = (
+    "Unread only, skip label, received after and wait need an account connected on the Integrations page. Pick the "
+    "account again in this step."
+)
+INBOX_FILTERS_WITH_ONE_EMAIL_REASON = (
+    "Unread only, skip label, received after and wait search the inbox, so they do not apply to one email: remove the "
+    "message ID, or turn off Use the email that started this agent."
+)
+RECEIVED_AFTER_UNPARSEABLE_REASON = (
+    "Received after is not a date and time. Use ISO 8601, such as 2026-12-07T09:00:00-08:00."
+)
+
+
+def sets_inbox_filter(values: Mapping[str, object]) -> bool:
+    # `is False`, not `== False`: a wait of 0 is set (and refused), not unset.
+    return any(
+        (value := values.get(name)) is not None and value is not False and value != "" for name in INBOX_FILTER_FIELDS
+    )
+
+
+def parse_received_after(value: str) -> datetime | None:
+    """An ISO 8601 date and time in UTC; one with no offset is read as UTC."""
+    try:
+        parsed = datetime.fromisoformat(value.strip())
+        return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+    except (ValueError, OverflowError):
+        return None
+
+
 ORGANIZE_NEEDS_CONNECTED_GMAIL_REASON = (
     "Labeling, archiving, moving or marking email read needs a Connected Gmail account. The Google account selected "
     "in this block can only read and send email. Select a Connected Gmail account in this block. Nothing was changed."

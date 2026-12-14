@@ -298,7 +298,7 @@ export const nodeLibraryItems: Array<{
       />
     ),
     title: "Print Page Block",
-    description: "Print current page to PDF",
+    description: "Save the current page as a PDF or a screenshot (PNG)",
   },
   {
     nodeType: "pdfFill",

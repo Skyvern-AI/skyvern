@@ -234,7 +234,7 @@ describe("describeCodeBlockFailure", () => {
           },
         }),
       )?.title,
-    ).toBe("A browser operation failed");
+    ).toBe("A browser operation did not finish within 3 seconds");
   });
 
   test("every fix or either guidance points to Fix with Ember, never to editing code", () => {
@@ -639,5 +639,140 @@ describe("guard denials under unsupported_page_operation", () => {
       }),
     );
     expect(failure?.code).toBe("no_tables_available");
+  });
+});
+
+describe("Playwright operation timeouts", () => {
+  const PAGE_LOAD = "Page.goto: Timeout 30000ms exceeded";
+
+  test("a secure-runner page-load timeout names the slow page, not a blocked browser", () => {
+    const failure = describeCodeBlockFailure(
+      block({
+        error_codes: ["browser_operation_failed"],
+        failure_reason: `CodeBlock failed because a browser operation failed at line 22: ${PAGE_LOAD}`,
+      }),
+    );
+    expect(failure).toMatchObject({
+      kind: "browser",
+      code: "browser_operation_failed",
+      title: "A page took more than 30 seconds to load",
+      line: 22,
+      recovery: "either",
+    });
+    expect(failure?.guidance).toContain("smaller batches");
+  });
+
+  test("an inline-engine page-load timeout is not reported as the block running out of time", () => {
+    expect(
+      describeCodeBlockFailure(
+        block({
+          failure_reason: `Failed to execute code block. Reason: TimeoutError: ${PAGE_LOAD}`,
+        }),
+      ),
+    ).toMatchObject({
+      kind: "browser",
+      title: "A page took more than 30 seconds to load",
+    });
+  });
+
+  test("the block's own time limit keeps the time-limit state and suggests smaller batches", () => {
+    const failure = describeCodeBlockFailure(
+      block({
+        error_codes: ["timeout"],
+        failure_reason: "CodeBlock execution timed out.",
+      }),
+    );
+    expect(failure).toMatchObject({
+      kind: "limit",
+      title: "The code block ran out of time",
+    });
+    expect(failure?.guidance).toContain("smaller batches");
+  });
+
+  test("a click timeout names the click and a covering element, in whole units", () => {
+    const failure = describeCodeBlockFailure(
+      block({
+        error_codes: ["browser_operation_failed"],
+        failure_reason:
+          "CodeBlock failed because a browser operation failed at line 9: Locator.click: Timeout 1000ms exceeded",
+      }),
+    );
+    expect(failure?.title).toBe(
+      "A click on the page did not go through within 1 second",
+    );
+    expect(failure?.guidance).toMatch(/covering/);
+    expect(failure?.guidance).toContain("Fix with Ember");
+  });
+
+  test("a bare Playwright waiter timeout is an operation timeout on both engines", () => {
+    for (const failure_reason of [
+      "CodeBlock failed because a browser operation failed at line 7: Timeout 30000ms exceeded.",
+      "Failed to execute code block. Reason: TimeoutError: Timeout 30000ms exceeded.",
+    ]) {
+      expect(describeCodeBlockFailure(block({ failure_reason }))).toMatchObject(
+        {
+          kind: "browser",
+          title: "A browser operation did not finish within 30 seconds",
+        },
+      );
+    }
+  });
+
+  test("a declared workflow error keeps its heading and retry even when it quotes a timeout", () => {
+    expect(
+      describeCodeBlockFailure(
+        block({
+          error_codes: ["browser_operation_failed"],
+          failure_reason: `Gave up: ${PAGE_LOAD}`,
+          output: {
+            errors: [
+              {
+                error_type: "USER_DEFINED_ERROR",
+                error_code: "browser_operation_failed",
+              },
+            ],
+          },
+        }),
+      ),
+    ).toMatchObject({
+      kind: "declared",
+      title: 'The workflow reported "browser_operation_failed"',
+      recovery: "retry",
+    });
+  });
+
+  test("a code block whose AI fallback also failed is still the run's failure", () => {
+    const codeReason = `CodeBlock failed because a browser operation failed at line 22: ${PAGE_LOAD}`;
+    const blockReason = `${codeReason}\nAI fallback: The run reached its maximum step budget.`;
+    const codeItem = timelineBlock({
+      workflow_run_block_id: "wrb_code",
+      failure_reason: blockReason,
+      error_codes: ["browser_operation_failed"],
+    });
+    const fallback = timelineBlock({
+      workflow_run_block_id: "wrb_fallback",
+      failure_reason: "The run reached its maximum step budget.",
+    });
+    const timeline = [
+      {
+        ...codeItem,
+        children: [
+          {
+            ...fallback,
+            block: { ...fallback.block, block_type: "task" },
+          } as WorkflowRunTimelineItem,
+        ],
+      } as WorkflowRunTimelineItem,
+    ];
+
+    expect(
+      findRunCodeBlockFailure(
+        `code block failed. failure reason: ${blockReason}`,
+        timeline,
+      ),
+    ).toMatchObject({
+      workflowRunBlockId: "wrb_code",
+      title: "A page took more than 30 seconds to load",
+    });
   });
 });

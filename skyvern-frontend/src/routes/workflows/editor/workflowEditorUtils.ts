@@ -1504,6 +1504,7 @@ function convertToNode(
         type: "printPage",
         data: {
           ...commonData,
+          captureFormat: block.capture_format ?? "pdf",
           includeTimestamp: block.include_timestamp ?? false,
           customFilename: block.custom_filename ?? "",
           format: block.format ?? "A4",
@@ -1585,6 +1586,11 @@ function convertToNode(
           triggerEmail: block.trigger_email ?? false,
           organizeAction: block.organize_action,
           organizeLabel: block.organize_label,
+          unreadOnly: block.unread_only ?? false,
+          skipLabel: block.skip_label ?? "",
+          receivedSinceRunStart: block.received_since_run_start ?? false,
+          receivedAfter: block.received_after ?? "",
+          maxWaitSeconds: block.max_wait_seconds ?? null,
           parameterKeys: (block.parameters ?? []).map((p) => p.key),
         },
       };
@@ -4311,6 +4317,7 @@ function getWorkflowBlock(
       return {
         ...base,
         block_type: "print_page",
+        capture_format: node.data.captureFormat ?? "pdf",
         include_timestamp: node.data.includeTimestamp,
         custom_filename: node.data.customFilename || null,
         format: node.data.format,
@@ -4394,6 +4401,19 @@ function getWorkflowBlock(
           node.data.organizeLabel !== undefined && {
             organize_label: node.data.organizeLabel,
           }),
+        ...(node.data.unreadOnly && { unread_only: true }),
+        ...(node.data.skipLabel.trim() && {
+          skip_label: node.data.skipLabel.trim(),
+        }),
+        ...(node.data.receivedSinceRunStart && {
+          received_since_run_start: true,
+        }),
+        ...(node.data.receivedAfter.trim() && {
+          received_after: node.data.receivedAfter.trim(),
+        }),
+        ...(node.data.maxWaitSeconds != null && {
+          max_wait_seconds: node.data.maxWaitSeconds,
+        }),
         parameter_keys: node.data.parameterKeys,
       };
     }
@@ -6135,6 +6155,7 @@ function convertBlocksToBlockYAML(
         const blockYaml: PrintPageBlockYAML = {
           ...base,
           block_type: "print_page",
+          capture_format: block.capture_format ?? "pdf",
           include_timestamp: block.include_timestamp,
           custom_filename: block.custom_filename,
           format: block.format,
@@ -6203,6 +6224,15 @@ function convertBlocksToBlockYAML(
           }),
           ...(block.organize_label !== undefined && {
             organize_label: block.organize_label,
+          }),
+          ...(block.unread_only && { unread_only: true }),
+          ...(block.skip_label && { skip_label: block.skip_label }),
+          ...(block.received_since_run_start && {
+            received_since_run_start: true,
+          }),
+          ...(block.received_after && { received_after: block.received_after }),
+          ...(block.max_wait_seconds != null && {
+            max_wait_seconds: block.max_wait_seconds,
           }),
           parameter_keys: (block.parameters ?? []).map((p) => p.key),
         };

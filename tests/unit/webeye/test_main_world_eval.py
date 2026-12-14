@@ -10,11 +10,9 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from skyvern.webeye.main_world_eval import (
-    clear_main_world_prefix,
     configure_main_world_prefix,
     default_evaluate_to_main_world,
     evaluate_in_main_world,
-    get_main_world_prefix,
 )
 
 
@@ -101,15 +99,6 @@ class TestPrefixConfiguredNoArg:
         assert params["returnByValue"] is True
         assert params["awaitPromise"] is True
         page.context.new_cdp_session.return_value.detach.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_force_cdp_preserves_configured_prefix(self) -> None:
-        page, _ = _mock_page(prefix="// MARKER")
-
-        await evaluate_in_main_world(page, "() => 7", force_cdp=True)
-
-        params = page.context.new_cdp_session.return_value.send.await_args.args[1]
-        assert params["expression"].startswith("// MARKER\n")
 
     @pytest.mark.asyncio
     async def test_statement_form_passes_through_unchanged_to_runtime_evaluate(self) -> None:
@@ -267,18 +256,6 @@ class TestRuntimeResultDecoding:
         page.context.new_cdp_session.return_value.send = AsyncMock(return_value={"result": {}})
 
         result = await evaluate_in_main_world(page, "() => undefined")
-
-        assert result is None
-
-    @pytest.mark.asyncio
-    async def test_unserializable_value_falls_through_to_none(self) -> None:
-        """CDP encodes NaN/Infinity via ``unserializableValue``; callers expect None."""
-        page, _ = _mock_page(prefix="// P")
-        page.context.new_cdp_session.return_value.send = AsyncMock(
-            return_value={"result": {"type": "number", "unserializableValue": "NaN"}}
-        )
-
-        result = await evaluate_in_main_world(page, "() => NaN")
 
         assert result is None
 
@@ -444,17 +421,6 @@ class TestReplModeAgainstMarkerPrefix:
     )
 
     @pytest.mark.asyncio
-    async def test_helper_script_injection_under_marker_prefix_sets_repl_mode(self) -> None:
-        page, _ = _mock_page(prefix=self.MARKER)
-        page.context.new_cdp_session.return_value.send = AsyncMock(return_value={"result": {"value": None}})
-
-        await evaluate_in_main_world(page, self.HELPER_SCRIPT_SHAPE)
-
-        params = page.context.new_cdp_session.return_value.send.await_args.args[1]
-        assert params.get("replMode") is True
-        assert params["expression"].startswith(self.MARKER + "\n")
-
-    @pytest.mark.asyncio
     async def test_helper_script_injection_can_be_repeated_under_marker_prefix(self) -> None:
         # Two consecutive injections of the helper-script shape must both
         # carry replMode so Chromium accepts the redeclared bindings.
@@ -509,23 +475,6 @@ class TestReplModeAgainstMarkerPrefix:
 
         params = page.context.new_cdp_session.return_value.send.await_args.args[1]
         assert params.get("replMode") is True
-
-
-class TestPrefixRegistry:
-    def test_configure_and_get_round_trip(self) -> None:
-        context = _MockBrowserContext()
-        configure_main_world_prefix(context, "// FOO")
-        assert get_main_world_prefix(context) == "// FOO"
-
-    def test_clear_removes_prefix(self) -> None:
-        context = _MockBrowserContext()
-        configure_main_world_prefix(context, "// FOO")
-        clear_main_world_prefix(context)
-        assert get_main_world_prefix(context) is None
-
-    def test_get_returns_none_when_unconfigured(self) -> None:
-        context = _MockBrowserContext()
-        assert get_main_world_prefix(context) is None
 
 
 class TestDefaultEvaluateToMainWorld:

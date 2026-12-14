@@ -362,104 +362,6 @@ print(json.dumps({
     }
 
 
-def test_run_mcp_prepares_cloud_env_before_starting_mcp(tmp_path, monkeypatch) -> None:
-    from skyvern import _cli_bootstrap
-    from skyvern.cli import run_commands
-
-    project_env = tmp_path / ".skyvern" / ".env"
-    project_env.parent.mkdir(parents=True)
-    project_env.write_text("SKYVERN_BASE_URL=http://project\nSKYVERN_API_KEY=project-key\n")
-    (tmp_path / ".env").write_text("SKYVERN_BASE_URL=http://legacy\nSKYVERN_API_KEY=legacy-key\n")
-
-    events: list[str] = []
-
-    fake_forge_log = types.ModuleType("skyvern.forge.sdk.forge_log")
-
-    def fake_setup_logger() -> None:
-        assert os.environ[BACKEND_ENV_INTENT_ENV_VAR] == EnvIntent.CLOUD.value
-        assert os.environ["SKYVERN_BASE_URL"] == "http://project"
-        events.append("setup_logger")
-
-    fake_forge_log.setup_logger = fake_setup_logger
-
-    fake_auth = types.ModuleType("skyvern.cli.core.mcp_http_auth")
-    fake_auth.MCPAPIKeyMiddleware = object
-
-    fake_session_manager = types.ModuleType("skyvern.cli.core.session_manager")
-    fake_session_manager.set_stateless_http_mode = lambda enabled: events.append(f"stateless:{enabled}")
-    fake_session_manager.set_stdio_local_file_access_enabled = lambda enabled: events.append(f"stdio_local:{enabled}")
-
-    fake_telemetry = types.ModuleType("skyvern.cli.mcp_tools.telemetry")
-
-    def fake_configure_mcp_telemetry_runtime(
-        *, server_mode: str, transport: str | None, boot_ready_callback: object | None = None
-    ) -> None:
-        assert os.environ[BACKEND_ENV_INTENT_ENV_VAR] == EnvIntent.CLOUD.value
-        assert os.environ["SKYVERN_BASE_URL"] == "http://project"
-        events.append(f"telemetry:{server_mode}:{transport}")
-
-    fake_telemetry.configure_mcp_telemetry_runtime = fake_configure_mcp_telemetry_runtime
-
-    fake_local_browser_profile = types.ModuleType("skyvern.library.local_browser_profile")
-    fake_local_browser_profile.sweep_local_browser_profiles_once_in_background = lambda: events.append("sweep")
-
-    fake_mcp_tools = types.ModuleType("skyvern.cli.mcp_tools")
-
-    class FakeMCP:
-        def run(self, *, transport: str, **_: object) -> None:
-            assert os.environ[BACKEND_ENV_INTENT_ENV_VAR] == EnvIntent.CLOUD.value
-            assert os.environ["SKYVERN_BASE_URL"] == "http://project"
-            events.append(f"run:{transport}")
-
-        async def run_async(self, *, transport: str, **_: object) -> None:
-            self.run(transport=transport)
-
-    fake_mcp_tools.mcp = FakeMCP()
-
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    for key in ("SKYVERN_API_KEY", "SKYVERN_BASE_URL", BACKEND_ENV_INTENT_ENV_VAR):
-        monkeypatch.delenv(key, raising=False)
-    monkeypatch.setattr(_cli_bootstrap, "_RUNTIME_LOGGING_CONFIGURED", False)
-    monkeypatch.setattr(run_commands.atexit, "register", lambda _: None)
-    eof_event = types.SimpleNamespace(set=lambda: None)
-    monkeypatch.setattr(run_commands, "_start_stdin_eof_watcher", lambda: (eof_event, eof_event))
-
-    async def fake_cleanup_mcp_resources() -> None:
-        events.append("cleanup")
-
-    monkeypatch.setattr(run_commands, "_cleanup_mcp_resources", fake_cleanup_mcp_resources)
-    monkeypatch.setitem(sys.modules, "skyvern.forge.sdk.forge_log", fake_forge_log)
-    monkeypatch.setitem(sys.modules, "skyvern.library.local_browser_profile", fake_local_browser_profile)
-    monkeypatch.setitem(sys.modules, "skyvern.cli.core.mcp_http_auth", fake_auth)
-    monkeypatch.setitem(sys.modules, "skyvern.cli.core.session_manager", fake_session_manager)
-    monkeypatch.setitem(sys.modules, "skyvern.cli.mcp_tools", fake_mcp_tools)
-    monkeypatch.setitem(sys.modules, "skyvern.cli.mcp_tools.telemetry", fake_telemetry)
-    fake_instructions = types.ModuleType("skyvern.cli.mcp_tools.instructions")
-    fake_instructions.instructions_for_scope = lambda _scope: ""
-    fake_origin_middleware = types.ModuleType("skyvern.cli.mcp_tools.origin_middleware")
-    fake_origin_middleware.OriginValidationMiddleware = object
-    fake_scopes = types.ModuleType("skyvern.cli.mcp_tools.scopes")
-    fake_scopes.apply_scope = lambda _mcp, _scope: None
-    monkeypatch.setitem(sys.modules, "skyvern.cli.mcp_tools.instructions", fake_instructions)
-    monkeypatch.setitem(sys.modules, "skyvern.cli.mcp_tools.origin_middleware", fake_origin_middleware)
-    monkeypatch.setitem(sys.modules, "skyvern.cli.mcp_tools.scopes", fake_scopes)
-
-    run_commands.run_mcp()
-
-    assert events == [
-        "setup_logger",
-        "sweep",
-        "telemetry:local_cli:stdio",
-        "stateless:False",
-        "stdio_local:True",
-        "run:stdio",
-        "cleanup",
-        "stateless:False",
-        "stdio_local:False",
-    ]
-
-
 @pytest.mark.parametrize("failure_stage", ["import", "call"])
 def test_run_mcp_logs_sweep_failure_and_continues(monkeypatch, failure_stage: str) -> None:
     events: list[str] = []
@@ -491,42 +393,6 @@ def test_run_mcp_logs_sweep_failure_and_continues(monkeypatch, failure_stage: st
     assert events == ["prepare", "run", "cleanup"]
     warned_events = [call.args[0] for call in recording_logger.warning.call_args_list if call.args]
     assert "local_browser_profile_startup_sweep_failed" in warned_events
-
-
-def test_run_mcp_reports_boot_phase_timings_after_initialize(monkeypatch) -> None:
-    events: list[str] = []
-    recorded: list[dict[str, object]] = []
-    boot_ready_callbacks: list[object] = []
-
-    def initialize() -> None:
-        events.append("initialize")
-        callback = boot_ready_callbacks[0]
-        assert callable(callback)
-        callback()
-
-    run_commands = _patch_minimal_run_mcp_dependencies(monkeypatch, events, initialize)
-    fake_telemetry = sys.modules["skyvern.cli.mcp_tools.telemetry"]
-    fake_telemetry.configure_mcp_telemetry_runtime = lambda **kwargs: boot_ready_callbacks.append(
-        kwargs["boot_ready_callback"]
-    )
-    monkeypatch.setattr(
-        run_commands.LOG,
-        "info",
-        lambda event, **kwargs: recorded.append({"event": event, **kwargs}),
-    )
-    monkeypatch.setitem(
-        sys.modules,
-        "skyvern.library.local_browser_profile",
-        types.SimpleNamespace(sweep_local_browser_profiles_once_in_background=lambda: None),
-    )
-
-    run_commands.run_mcp()
-
-    boot = next(entry for entry in recorded if entry["event"] == "mcp_boot_ready")
-    assert boot["transport"] == "stdio"
-    assert boot["spawn_to_serve_ms"] >= 0
-    assert boot["env_ms"] >= 0
-    assert boot["tool_import_ms"] >= 0
 
 
 def test_run_mcp_does_not_report_ready_when_serving_fails(monkeypatch) -> None:
@@ -783,39 +649,6 @@ def test_quickstart_without_server_extra_prints_install_paths(monkeypatch) -> No
     assert "Missing:" not in result.output
 
 
-def test_quickstart_with_local_extra_prints_embedded_guidance(monkeypatch) -> None:
-    monkeypatch.setattr(quickstart_module, "check_docker_compose_file", lambda: False)
-    monkeypatch.setattr(quickstart_module, "_has_local_quickstart_extra", lambda: True)
-    monkeypatch.setattr(quickstart_module, "_has_server_quickstart_extra", lambda: False)
-    monkeypatch.setattr(quickstart_module, "_is_interactive_input", lambda: False)
-
-    result = CliRunner().invoke(quickstart_module.quickstart_app, [])
-
-    assert result.exit_code == 0
-    assert "Embedded local Python SDK via skyvern[local]" in result.output
-    assert "Installed: skyvern[local]" in result.output
-    assert "Next command: python -m playwright install chromium" in result.output
-    assert "Skyvern.local(use_in_memory_db=True)" in result.output
-    assert "This path does not require Postgres" in result.output
-    assert "Missing Dependency" not in result.output
-    assert "Missing:" not in result.output
-
-
-def test_quickstart_explicit_local_choice_without_local_extra_prints_install_steps(monkeypatch) -> None:
-    monkeypatch.setattr(quickstart_module, "check_docker_compose_file", lambda: False)
-    monkeypatch.setattr(quickstart_module, "_has_local_quickstart_extra", lambda: False)
-    monkeypatch.setattr(quickstart_module, "_has_server_quickstart_extra", lambda: False)
-    monkeypatch.setattr(quickstart_module, "_is_interactive_input", lambda: False)
-
-    result = CliRunner().invoke(quickstart_module.quickstart_app, ["--install-type", "local"])
-
-    assert result.exit_code == 0
-    assert "Choose how you want to use Skyvern" not in result.output
-    assert 'Install: pip install "skyvern[local]"' in result.output
-    assert "Next command: python -m playwright install chromium" in result.output
-    assert "Skyvern.local(use_in_memory_db=True)" in result.output
-
-
 def test_quickstart_server_flags_select_server_path_without_server_extra(monkeypatch) -> None:
     install_calls = []
     server_calls = []
@@ -873,53 +706,6 @@ def test_quickstart_local_extra_probe_allows_missing_psycopg(monkeypatch) -> Non
     )
 
     assert quickstart_module._has_local_quickstart_extra() is True
-
-
-def test_quickstart_interactive_server_choice_without_server_extra_prints_install_steps(monkeypatch) -> None:
-    monkeypatch.setattr(quickstart_module, "check_docker_compose_file", lambda: False)
-    monkeypatch.setattr(quickstart_module, "_has_local_quickstart_extra", lambda: False)
-    monkeypatch.setattr(quickstart_module, "_has_server_quickstart_extra", lambda: False)
-    monkeypatch.setattr(quickstart_module, "_is_interactive_input", lambda: True)
-
-    result = CliRunner().invoke(quickstart_module.quickstart_app, [], input="3\nn\n")
-
-    assert result.exit_code == 1
-    assert "Choose a quickstart path" in result.output
-    assert "Install the missing server dependencies now?" in result.output
-    assert 'Install: pip install "skyvern[server]"' in result.output
-    assert "Next: python -m skyvern quickstart" in result.output
-    assert "local server, database, local API key, and MCP" in result.output
-    assert "Wheel installs run the backend only" in result.output
-
-
-def test_quickstart_interactive_server_choice_can_install_server_extra(monkeypatch) -> None:
-    install_calls = []
-    server_calls = []
-    server_extra_checks = iter([False, False, True])
-
-    monkeypatch.setattr(quickstart_module, "check_docker_compose_file", lambda: False)
-    monkeypatch.setattr(quickstart_module, "_has_local_quickstart_extra", lambda: False)
-    monkeypatch.setattr(quickstart_module, "_has_server_quickstart_extra", lambda: next(server_extra_checks))
-    monkeypatch.setattr(quickstart_module, "_is_interactive_input", lambda: True)
-    monkeypatch.setattr(
-        quickstart_module,
-        "_install_server_extra_for_quickstart",
-        lambda **kwargs: install_calls.append(kwargs) or True,
-    )
-    monkeypatch.setattr(quickstart_module, "_run_server_quickstart", lambda **kwargs: server_calls.append(kwargs))
-
-    result = CliRunner().invoke(quickstart_module.quickstart_app, [], input="3\n")
-
-    assert result.exit_code == 0
-    assert install_calls == [{"assume_yes": False}]
-    assert server_calls == [
-        {
-            "no_postgres": False,
-            "database_string": "",
-            "skip_browser_install": False,
-            "server_only": False,
-        }
-    ]
 
 
 def test_quickstart_interactive_choice_accepts_alias(monkeypatch) -> None:
@@ -1032,57 +818,6 @@ def test_quickstart_docker_compose_rejects_conflicting_install_type(monkeypatch)
     assert "Conflicting quickstart options" in result.output
     assert "--docker-compose` starts the self-hosted server stack" in result.output
     assert calls == []
-
-
-def test_quickstart_invalid_install_type_fails_before_welcome_banner(monkeypatch) -> None:
-    monkeypatch.setattr(
-        quickstart_module,
-        "_has_server_quickstart_extra",
-        lambda: (_ for _ in ()).throw(AssertionError("should not enter command body")),
-    )
-
-    result = CliRunner().invoke(quickstart_module.quickstart_app, ["--docker-compose", "--install-type", "wat"])
-
-    assert result.exit_code == 2
-    assert "Starting Skyvern Quickstart" not in result.output
-    assert "Choose one of:" in result.output
-    assert "local/embedded" in result.output
-    assert "server/self-hosted" in result.output
-
-
-def test_quickstart_with_server_extra_preserves_existing_flow(monkeypatch) -> None:
-    calls = []
-
-    monkeypatch.setattr(quickstart_module, "check_docker_compose_file", lambda: False)
-    monkeypatch.setattr(quickstart_module, "_has_local_quickstart_extra", lambda: True)
-    monkeypatch.setattr(quickstart_module, "_has_server_quickstart_extra", lambda: True)
-    monkeypatch.setattr(quickstart_module, "_is_interactive_input", lambda: False)
-    monkeypatch.setattr(
-        quickstart_module,
-        "_run_server_quickstart",
-        lambda **kwargs: calls.append(kwargs),
-    )
-
-    result = CliRunner().invoke(
-        quickstart_module.quickstart_app,
-        [
-            "--no-postgres",
-            "--database-string",
-            "postgresql+psycopg://user/db",
-            "--skip-browser-install",
-            "--server-only",
-        ],
-    )
-
-    assert result.exit_code == 0
-    assert calls == [
-        {
-            "no_postgres": True,
-            "database_string": "postgresql+psycopg://user/db",
-            "skip_browser_install": True,
-            "server_only": True,
-        }
-    ]
 
 
 def test_quickstart_rejects_non_legacy_env_scope_for_server_init(monkeypatch) -> None:

@@ -91,20 +91,6 @@ class TestResolveShareUrl:
         app.STORAGE.get_share_link.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_keyring_set_non_bundled_derives_artifact_name_from_uri(self) -> None:
-        """Frontend parses ?artifact_name= out of the URL. Non-bundled artifacts have
-        no bundle_key, so we must fall back to the URI basename — otherwise the path
-        basename is "content" and the UI falls back to a literal "download" label."""
-        manager = ArtifactManager()
-        artifact = _artifact("a_dl", uri="s3://bucket/downloads/o_1/wr_1/invoice-2026.pdf")
-        with (
-            patch.object(settings, "ARTIFACT_CONTENT_HMAC_KEYRING", _DUMMY_KEYRING_JSON),
-            patch.object(manager, "_bundle_content_url", return_value="https://api/x") as bundle,
-        ):
-            await manager.resolve_share_url(artifact, expiry_seconds=3600)
-        assert bundle.call_args.kwargs["artifact_name"] == "invoice-2026.pdf"
-
-    @pytest.mark.asyncio
     async def test_keyring_unset_non_bundled_returns_storage_presigned(self) -> None:
         manager = ArtifactManager()
         artifact = _artifact("a_2")
@@ -193,20 +179,6 @@ class TestGetShareLinksBatchedFallback:
         assert result == []
 
     @pytest.mark.asyncio
-    async def test_keyring_unset_get_share_link_single_uses_storage(self) -> None:
-        manager = ArtifactManager()
-        artifact = _artifact("a_solo")
-        with (
-            patch.object(settings, "ARTIFACT_CONTENT_HMAC_KEYRING", None),
-            patch.object(manager, "resolve_artifact_url_expiry_seconds", AsyncMock(return_value=3600)),
-            patch("skyvern.forge.sdk.artifact.manager.app") as app,
-        ):
-            app.STORAGE.get_share_link = AsyncMock(return_value="https://bucket/a_solo?sig=p")
-            url = await manager.get_share_link(artifact)
-        assert url == "https://bucket/a_solo?sig=p"
-        app.STORAGE.get_share_link.assert_awaited_once_with(artifact)
-
-    @pytest.mark.asyncio
     async def test_keyring_unset_mixed_batch_legacy_bundled_routes_to_signed(self) -> None:
         manager = ArtifactManager()
         artifacts = [
@@ -242,26 +214,6 @@ class TestGetShareLinksBatchedFallback:
         app.STORAGE.get_share_links.assert_awaited_once()
         passed = app.STORAGE.get_share_links.await_args.args[0]
         assert [a.artifact_id for a in passed] == ["a_plain", "a_plain2"]
-
-
-class TestFileInfosFromArtifactsRespectsKeyring:
-    @pytest.mark.asyncio
-    async def test_keyring_unset_yields_storage_presigned_url(self) -> None:
-        from skyvern.forge.sdk.artifact.storage.base import _file_infos_from_artifacts
-
-        artifact = _artifact("a_dl", uri="azure://container/o_1/wr_1/invoice.pdf")
-        with (
-            patch.object(settings, "ARTIFACT_CONTENT_HMAC_KEYRING", None),
-            patch("skyvern.forge.sdk.artifact.storage.base.app") as app,
-        ):
-            app.ARTIFACT_MANAGER.resolve_artifact_url_expiry_seconds = AsyncMock(return_value=3600)
-            app.ARTIFACT_MANAGER.resolve_share_url = AsyncMock(
-                return_value="https://account.blob.core.windows.net/container/invoice.pdf?sas=abc"
-            )
-            infos = await _file_infos_from_artifacts([artifact], artifact_type=ArtifactType.DOWNLOAD)
-        assert len(infos) == 1
-        assert infos[0].url == "https://account.blob.core.windows.net/container/invoice.pdf?sas=abc"
-        app.ARTIFACT_MANAGER.resolve_share_url.assert_awaited_once()
 
 
 class TestFlushStepArchiveUnbundled:

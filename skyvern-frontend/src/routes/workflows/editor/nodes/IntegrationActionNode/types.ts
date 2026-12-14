@@ -8,6 +8,9 @@ export type JsonSchema = {
   description?: string;
   enum?: unknown[];
   format?: string;
+  // With format "connection_option": which choices to offer, and the input whose value they depend on.
+  "x-option-kind"?: string;
+  "x-option-parent"?: string;
   default?: unknown;
   examples?: unknown[];
   const?: unknown;
@@ -76,7 +79,8 @@ export type IntegrationCatalogEntryWithActions = IntegrationCatalogEntry & {
   name: string;
   logo?: string;
   description?: string;
-  oauthProvider?: "google" | "microsoft";
+  // "google", "microsoft", or a provider id the shared OAuth connection routes serve.
+  oauthProvider?: string;
   requiredScopes?: string[];
   capabilityScopes?: string[];
   credentialBackend?: string;

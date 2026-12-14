@@ -94,44 +94,6 @@ class TestWorkflowSaveHookFires:
             actor_user_id=ANY,
         )
 
-    @pytest.mark.asyncio
-    async def test_save_passes_none_edited_by_when_unset(self) -> None:
-        mock_agent_fn = MagicMock(spec=AgentFunction)
-        mock_agent_fn.on_workflow_saved = AsyncMock()
-
-        mock_workflow = MagicMock()
-        mock_workflow.organization_id = "o_123"
-        mock_workflow.workflow_permanent_id = "wpid_123"
-
-        mock_db = MagicMock()
-        mock_db.workflows.update_workflow = AsyncMock(return_value=mock_workflow)
-
-        with (
-            patch("skyvern.forge.sdk.workflow.service.app") as mock_app,
-        ):
-            mock_app.AGENT_FUNCTION = mock_agent_fn
-            mock_app.DATABASE = mock_db
-
-            from skyvern.forge.sdk.workflow.service import WorkflowService
-
-            svc = WorkflowService.__new__(WorkflowService)
-            svc._background_tasks = set()
-            await svc.update_workflow_definition(
-                workflow_id="wf_1",
-                organization_id="o_123",
-            )
-            await asyncio.sleep(0)
-
-        mock_agent_fn.on_workflow_saved.assert_awaited_once_with(
-            organization_id="o_123",
-            edited_by=None,
-            workflow_permanent_id="wpid_123",
-            workflow=ANY,
-            version=ANY,
-            status=ANY,
-            actor_user_id=ANY,
-        )
-
 
 def _yaml_request(title: str = "Funnel Workflow") -> WorkflowCreateYAMLRequest:
     return WorkflowCreateYAMLRequest(

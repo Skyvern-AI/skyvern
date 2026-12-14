@@ -40,6 +40,7 @@ from skyvern.forge.sdk.ember.request_policy import _RawSecretSafetyScreen
 from skyvern.forge.sdk.routes import ember as ember_route
 from skyvern.forge.sdk.schemas.ember import (
     EmberChatRequest,
+    EmberPendingTurn,
     EmberQuestionResponseRequest,
     EmberSteerRequest,
     EmberStreamResponseUpdate,
@@ -468,17 +469,26 @@ async def _answer_followup(
     monkeypatch: pytest.MonkeyPatch,
 ) -> Response:
     chat = SimpleNamespace(workflow_copilot_chat_id="chat_eval", workflow_permanent_id="wpid_eval", pending_turns={})
+    turn = EmberPendingTurn(turn_id="turn_eval", started_at=datetime.now(UTC))
+    cache = SimpleNamespace(set=AsyncMock())
     params = SimpleNamespace(
         get_ember_chat_by_id=AsyncMock(return_value=chat),
         resolve_ember_question=AsyncMock(
             side_effect=[SimpleNamespace(status="pending"), SimpleNamespace(status="resolved")]
         ),
-        record_ember_steer_message=AsyncMock(side_effect=lambda _org, _chat, _token, _id, steer: steer),
+        record_ember_steer_message=AsyncMock(side_effect=lambda _org, _chat, _token, _id, steer, **_: (turn, steer)),
     )
     monkeypatch.setattr(
         ember_route,
         "app",
-        SimpleNamespace(DATABASE=SimpleNamespace(workflow_params=params), CACHE=SimpleNamespace(set=AsyncMock())),
+        SimpleNamespace(
+            DATABASE=SimpleNamespace(workflow_params=params),
+            CACHE=cache,
+            AGENT_FUNCTION=SimpleNamespace(
+                ember_turn_control_allowed=AsyncMock(return_value=True),
+                ember_steer_signal_cache=lambda _: cache,
+            ),
+        ),
     )
     monkeypatch.setattr(ember_route, "resolve_raw_secret_safety_handler", AsyncMock(return_value=object()))
     monkeypatch.setattr(ember_route, "screen_raw_secret_safety", screen)

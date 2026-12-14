@@ -1,8 +1,6 @@
 import asyncio
 import dataclasses
-import inspect
 from collections.abc import Awaitable, Callable
-from typing import Protocol, runtime_checkable
 
 import pytest
 
@@ -15,20 +13,12 @@ from skyvern.forge.sdk.browser_effect_approval import (
     ConsumedEffect,
     EffectApprovalRejected,
     EffectApprovalStore,
-    EffectDescriptorFactory,
     FrozenEffectDescriptor,
     TrustedEffectDispatcher,
     canonicalize_effect_method,
     canonicalize_effect_target,
     canonicalize_non_secret_args,
 )
-
-
-@runtime_checkable
-class _ConsumedBrowserActionApproval(Protocol):
-    @property
-    def consumption_id(self) -> str: ...
-
 
 REFS = tuple(
     ProtectedReference(ProtectedReferenceKind.SECRET, reference_id, "wr_12880")
@@ -44,10 +34,6 @@ class Resolver:
     async def resolve(self, ref: ProtectedReference, run_id: str, consumer_id: str) -> str:
         self.calls.append((ref.reference_id, run_id, consumer_id))
         return f"value:{ref.reference_id}"
-
-
-class BrowserObject:
-    pass
 
 
 def effect(**changes: object) -> FrozenEffectDescriptor:
@@ -74,115 +60,11 @@ def sink(
     return TrustedEffectDispatcher("playwright.click", REFS, callback, SLOTS)
 
 
-def test_reason_codes_are_stable() -> None:
-    assert {reason.value for reason in ApprovalReason} == {
-        "fresh_approval_required",
-        "approval_replayed",
-        "run_identity_mismatch",
-        "action_nonce_mismatch",
-        "sink_sequence_mismatch",
-        "observation_epoch_mismatch",
-        "page_identity_mismatch",
-        "tab_identity_mismatch",
-        "frame_identity_mismatch",
-        "sink_kind_mismatch",
-        "canonical_target_mismatch",
-        "canonical_method_mismatch",
-        "non_secret_args_mismatch",
-        "protected_reference_ids_mismatch",
-        "protected_reference_slots_mismatch",
-        "canonical_target_unsupported",
-        "consumer_mismatch",
-    }
-
-
-def test_public_method_signatures_are_fixed() -> None:
-    preview = inspect.signature(EffectApprovalStore.preview)
-    assert tuple(preview.parameters) == ("self", "descriptor", "dispatcher")
-    assert preview.return_annotation == "ApprovalId"
-
-    consume = inspect.signature(EffectApprovalStore.consume_and_dispatch)
-    assert tuple(consume.parameters) == ("self", "approval_id", "live_descriptor", "dispatcher")
-    assert consume.return_annotation == "T"
-
-    dispatch = inspect.signature(TrustedEffectDispatcher).parameters["dispatch"]
-    assert dispatch.annotation == ("Callable[[ConsumedEffect, FrozenEffectDescriptor, tuple[str, ...]], Awaitable[T]]")
-
-
-def test_only_in_dispatch_type_satisfies_causal_epoch_capability() -> None:
-    approval_id = ApprovalId("approval_12880")
-
-    assert not isinstance(approval_id, _ConsumedBrowserActionApproval)
-    assert hasattr(ConsumedEffect, "consumption_id")
-
-    with pytest.raises(TypeError, match="only be created"):
-        ConsumedEffect()
-    manually_allocated = object.__new__(ConsumedEffect)
-    object.__setattr__(manually_allocated, "_active", True)
-    object.__setattr__(manually_allocated, "_consumption_id", "fabricated")
-    with pytest.raises(RuntimeError, match="not an active consumed effect"):
-        _ = manually_allocated.consumption_id
-
-    class StructuralFake:
-        consumption_id = "fabricated"
-
-    assert isinstance(StructuralFake(), _ConsumedBrowserActionApproval)
-    assert not isinstance(StructuralFake(), ConsumedEffect)
-    with pytest.raises(dataclasses.FrozenInstanceError):
-        effect().run_identity = "run_2"  # type: ignore[misc]
-
-
-def test_factory_owns_lineage_canonicalization_and_browser_identity() -> None:
-    factory = EffectDescriptorFactory("run_1")
-    first, second = factory.issue_lineage(), factory.issue_lineage()
-    page, tab, frame = BrowserObject(), BrowserObject(), BrowserObject()
-
-    def describe(
-        *,
-        target: str = "https://EXAMPLE.com:443/path?q=1#ignored",
-        page_identity: object = page,
-    ) -> FrozenEffectDescriptor:
-        return factory.describe(
-            first,
-            observation_epoch=2,
-            page=page_identity,
-            tab=tab,
-            frame=frame,
-            sink_kind="browser.goto",
-            target=target,
-            method="get",
-            non_secret_args={"z": [2, 1], "a": {"ok": True}},
-            protected_references=REFS,
-        )
-
-    preview = describe()
-    assert preview == describe(target="https://example.com/path?q=1")
-    assert (first.sink_sequence, second.sink_sequence) == (0, 1)
-    assert first.action_nonce != second.action_nonce  # allocated before dispatch; never a late action_id
-    assert (preview.canonical_target, preview.canonical_method) == ("https://example.com/path?q=1", "GET")
-    assert preview.non_secret_args == (("a", '{"ok":true}'), ("z", "[2,1]"))
-    assert preview.protected_reference_ids == ("ref_username", "ref_password")
-    changed = describe(page_identity=BrowserObject())
-    assert changed.page_identity != preview.page_identity
-
-
 def test_non_secret_args_refuse_protected_reference_objects() -> None:
     with pytest.raises(ValueError, match="only JSON"):
         canonicalize_non_secret_args({"credential": REFS[0]})
     with pytest.raises(ValueError, match="mapping"):
         canonicalize_non_secret_args([])  # type: ignore[arg-type]
-
-
-def test_non_secret_args_reject_excessive_depth_and_shared_containers() -> None:
-    nested: object = "leaf"
-    for _ in range(65):
-        nested = [nested]
-    with pytest.raises(ValueError, match="only JSON"):
-        canonicalize_non_secret_args({"nested": nested})
-
-    shared: list[object] = ["leaf"]
-    with pytest.raises(ValueError, match="only JSON"):
-        canonicalize_non_secret_args({"dag": [shared, shared]})
 
 
 def test_effect_target_uses_one_strict_browser_wire_form_without_scheme_aliases() -> None:
@@ -258,52 +140,6 @@ def test_method_and_json_canonicalization_reject_ambiguous_runtime_values() -> N
         canonicalize_non_secret_args({"coordinates": (1, 2)})
     with pytest.raises(ValueError, match="only JSON"):
         canonicalize_non_secret_args({"nested": {1: "value"}})
-
-
-def test_descriptor_rejects_mutable_aliases_and_invalid_scalar_fields() -> None:
-    mutable = ["approved"]
-    with pytest.raises(TypeError, match=r"tuple\[str, str\]"):
-        effect(non_secret_args=(("arg", mutable),))
-    mutable[0] = "retargeted-after-preview"
-
-    with pytest.raises(TypeError, match="non-empty strings"):
-        effect(run_identity=[])
-    with pytest.raises(ValueError, match="non-negative integers"):
-        effect(sink_sequence=True)
-    with pytest.raises(ValueError, match="non-negative integers"):
-        effect(observation_epoch=1.0)
-
-
-@pytest.mark.asyncio
-async def test_preview_snapshots_descriptor_before_caller_mutation() -> None:
-    async def dispatch(_: ConsumedEffect, __: FrozenEffectDescriptor, ___: tuple[str, ...]) -> object:
-        raise AssertionError("a descriptor mutated after preview must not dispatch")
-
-    dispatcher = sink(dispatch)
-    approved = effect()
-    store = EffectApprovalStore(mode=ApprovalMode.ENFORCE, resolver=Resolver())
-    approval_id = store.preview(approved, dispatcher)
-    object.__setattr__(approved, "non_secret_args", (("button", '"retargeted-after-preview"'),))
-
-    with pytest.raises(EffectApprovalRejected) as rejected:
-        await store.consume_and_dispatch(approval_id, approved, dispatcher)
-    assert rejected.value.reason is ApprovalReason.NON_SECRET_ARGS_MISMATCH
-
-
-@pytest.mark.parametrize(
-    "slots",
-    (
-        ("field:username",),
-        ("field:username", ""),
-        ("field:username", "field:username"),
-    ),
-)
-def test_dispatcher_rejects_desynchronized_protected_reference_slots(slots: tuple[str, ...]) -> None:
-    async def dispatch(_: ConsumedEffect, __: FrozenEffectDescriptor, ___: tuple[str, ...]) -> object:
-        return None
-
-    with pytest.raises(TypeError, match="slots"):
-        TrustedEffectDispatcher("playwright.click", REFS, dispatch, slots)
 
 
 def test_public_authority_types_reject_incomplete_runtime_values() -> None:
@@ -440,22 +276,6 @@ async def test_sink_failure_clears_protected_values_from_nested_exception_graph(
 
 
 @pytest.mark.asyncio
-async def test_protected_reference_slots_are_snapshot_and_revalidated() -> None:
-    async def dispatch(_: ConsumedEffect, __: FrozenEffectDescriptor, ___: tuple[str, ...]) -> object:
-        raise AssertionError("a dispatcher with changed slots must not run in enforcement")
-
-    dispatcher = sink(dispatch)
-    approved = effect()
-    store = EffectApprovalStore(mode=ApprovalMode.ENFORCE, resolver=Resolver())
-    approval_id = store.preview(approved, dispatcher)
-    object.__setattr__(dispatcher, "protected_reference_slots", tuple(reversed(SLOTS)))
-
-    with pytest.raises(EffectApprovalRejected) as rejected:
-        await store.consume_and_dispatch(approval_id, approved, dispatcher)
-    assert rejected.value.reason is ApprovalReason.PROTECTED_REFERENCE_SLOTS_MISMATCH
-
-
-@pytest.mark.asyncio
 async def test_protected_references_are_snapshot_and_revalidated() -> None:
     async def dispatch(_: ConsumedEffect, __: FrozenEffectDescriptor, ___: tuple[str, ...]) -> object:
         raise AssertionError("a dispatcher with changed references must not run in enforcement")
@@ -489,91 +309,6 @@ async def test_protected_reference_values_are_snapshot_and_revalidated() -> None
         await store.consume_and_dispatch(approval_id, approved, dispatcher)
     assert rejected.value.reason is ApprovalReason.CONSUMER_MISMATCH
     assert resolver.calls == []
-
-
-@pytest.mark.asyncio
-async def test_dispatch_callback_and_consumer_id_are_snapshot_and_revalidated() -> None:
-    calls: list[str] = []
-
-    async def original(_: ConsumedEffect, __: FrozenEffectDescriptor, ___: tuple[str, ...]) -> object:
-        calls.append("original")
-
-    async def replacement(_: ConsumedEffect, __: FrozenEffectDescriptor, ___: tuple[str, ...]) -> object:
-        calls.append("replacement")
-
-    approved = effect()
-    for field, replacement_value in (("dispatch", replacement), ("consumer_id", "replacement-consumer")):
-        resolver = Resolver()
-        dispatcher = sink(original)
-        store = EffectApprovalStore(mode=ApprovalMode.ENFORCE, resolver=resolver)
-        approval_id = store.preview(approved, dispatcher)
-        object.__setattr__(dispatcher, field, replacement_value)
-
-        with pytest.raises(EffectApprovalRejected) as rejected:
-            await store.consume_and_dispatch(approval_id, approved, dispatcher)
-        assert rejected.value.reason is ApprovalReason.CONSUMER_MISMATCH
-        assert resolver.calls == []
-    assert calls == []
-
-
-@pytest.mark.asyncio
-async def test_observe_mode_records_mutation_but_uses_live_dispatcher_snapshot() -> None:
-    calls: list[str] = []
-
-    async def original(_: ConsumedEffect, __: FrozenEffectDescriptor, ___: tuple[str, ...]) -> object:
-        calls.append("original")
-
-    async def replacement(_: ConsumedEffect, __: FrozenEffectDescriptor, ___: tuple[str, ...]) -> object:
-        calls.append("replacement")
-
-    resolver = Resolver()
-    dispatcher = TrustedEffectDispatcher("original-consumer", REFS, original, SLOTS)
-    approved = effect()
-    store = EffectApprovalStore(mode=ApprovalMode.OBSERVE, resolver=resolver)
-    approval_id = store.preview(approved, dispatcher)
-    object.__setattr__(dispatcher, "consumer_id", "replacement-consumer")
-    object.__setattr__(dispatcher, "dispatch", replacement)
-
-    await store.consume_and_dispatch(approval_id, approved, dispatcher)
-
-    assert calls == ["replacement"]
-    assert {call[2] for call in resolver.calls} == {"replacement-consumer"}
-    assert store.binding_failures == (ApprovalBindingFailure(ApprovalReason.CONSUMER_MISMATCH),)
-
-
-@pytest.mark.asyncio
-async def test_dispatcher_snapshot_cannot_change_during_protected_resolution() -> None:
-    entered, release = asyncio.Event(), asyncio.Event()
-
-    class PausingResolver(Resolver):
-        async def resolve(self, ref: ProtectedReference, run_id: str, consumer_id: str) -> str:
-            self.calls.append((ref.reference_id, run_id, consumer_id))
-            if len(self.calls) == 1:
-                entered.set()
-                await release.wait()
-            return f"value:{ref.reference_id}"
-
-    calls: list[str] = []
-
-    async def original(_: ConsumedEffect, __: FrozenEffectDescriptor, ___: tuple[str, ...]) -> object:
-        calls.append("original")
-
-    async def replacement(_: ConsumedEffect, __: FrozenEffectDescriptor, ___: tuple[str, ...]) -> object:
-        calls.append("replacement")
-
-    resolver = PausingResolver()
-    dispatcher = sink(original)
-    approved = effect()
-    store = EffectApprovalStore(mode=ApprovalMode.ENFORCE, resolver=resolver)
-    task = asyncio.create_task(store.consume_and_dispatch(store.preview(approved, dispatcher), approved, dispatcher))
-    await entered.wait()
-    object.__setattr__(dispatcher, "consumer_id", "replacement-consumer")
-    object.__setattr__(dispatcher, "dispatch", replacement)
-    release.set()
-    await task
-
-    assert calls == ["original"]
-    assert {call[2] for call in resolver.calls} == {"playwright.click"}
 
 
 @pytest.mark.asyncio

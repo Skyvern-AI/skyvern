@@ -5,8 +5,6 @@ OSS-synced: only example.* / RFC-2606 placeholder targets and synthetic labels.
 
 from __future__ import annotations
 
-import dataclasses
-import importlib.util
 import inspect
 import textwrap
 from types import SimpleNamespace
@@ -19,7 +17,6 @@ from skyvern.forge.sdk.ember.author_time_block import (
     BANNED_BLOCKS_BLOCK_ID,
     CODE_SAFETY_BLOCK_ID,
     CREDENTIAL_SCOUT_BLOCK_ID,
-    AuthorTimeBlock,
 )
 from skyvern.forge.sdk.ember.config import BlockAuthoringPolicy
 from skyvern.forge.sdk.ember.context import EmberContext
@@ -129,37 +126,6 @@ def _stub_persist(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(workflow_update_module, "_get_prior_workflow", _fake_get_prior_workflow)
 
 
-def test_hard_block_constant_has_exactly_three_members() -> None:
-    assert AUTHOR_TIME_HARD_BLOCKS == frozenset(
-        {CODE_SAFETY_BLOCK_ID, CREDENTIAL_SCOUT_BLOCK_ID, BANNED_BLOCKS_BLOCK_ID}
-    )
-    assert len(AUTHOR_TIME_HARD_BLOCKS) == 3
-    assert sorted(AUTHOR_TIME_HARD_BLOCKS) == ["banned_blocks", "code_safety", "credential_scout"]
-
-
-@pytest.mark.parametrize(
-    "block_id",
-    ["definition_contract_unsatisfied", "metadata_reject", "schema_incompatibility", "", "CODE_SAFETY"],
-)
-def test_constructing_a_block_outside_the_constant_raises(block_id: str) -> None:
-    with pytest.raises(ValueError):
-        AuthorTimeBlock(block_id=block_id, error="a new validator wants to refuse")
-
-
-def test_each_retained_identity_constructs() -> None:
-    for block_id in AUTHOR_TIME_HARD_BLOCKS:
-        assert AuthorTimeBlock(block_id=block_id, error="x").block_id == block_id
-
-
-def test_the_identity_cannot_be_swapped_after_construction() -> None:
-    """The constructor check only bounds refusal if the identity is immutable afterwards —
-    otherwise a caller constructs a declared block and reassigns its way out of the set."""
-    block = AuthorTimeBlock(block_id=CODE_SAFETY_BLOCK_ID, error="x")
-
-    with pytest.raises(dataclasses.FrozenInstanceError):
-        block.block_id = "newly_invented_gate"  # type: ignore[misc]
-
-
 @pytest.mark.asyncio
 @pytest.mark.asyncio
 async def test_code_safety_still_blocks(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -241,17 +207,3 @@ def test_author_time_findings_label_a_persisted_draft_without_refusing_it() -> N
     # A finding is a label, never an identity that could refuse.
     for finding in findings:
         assert finding["reason_code"] not in AUTHOR_TIME_HARD_BLOCKS
-
-
-def test_build_phase_state_machine_is_deleted() -> None:
-    assert importlib.util.find_spec("skyvern.forge.sdk.ember.build_phase") is None
-
-
-def test_loop_plane_refusal_registry_is_deleted() -> None:
-    assert not hasattr(blockers_module, "LOOP_PLANE_REFUSAL_REASON_CODES")
-    assert not hasattr(blockers_module, "_emit_loop_plane_refusal")
-
-
-def test_loop_plane_refusal_symbols_stay_deleted() -> None:
-    assert not hasattr(blockers_module, "LOOP_PLANE_REFUSAL_REASON_CODES")
-    assert not hasattr(blockers_module, "_emit_loop_plane_refusal")

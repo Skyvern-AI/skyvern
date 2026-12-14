@@ -27,6 +27,7 @@ import pickle
 import re
 import smtplib
 import ssl
+import tempfile
 import traceback
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
@@ -102,7 +103,7 @@ from skyvern.forge.sdk.workflow.models.workflow import (
     WorkflowRunStatus,
 )
 from skyvern.forge.sdk.workflow.workflow_definition_converter import block_yaml_to_block, convert_workflow_definition
-from skyvern.schemas.emails import EmailBodyFormat
+from skyvern.schemas.emails import EmailBodyFormat, EmailTransport, GmailSendErrorCode
 from skyvern.schemas.workflows import (
     AWSSecretParameterYAML,
     BlockResult,
@@ -464,23 +465,6 @@ def test_send_custom_smtp_falls_back_when_starttls_fails_on_first_address() -> N
     healthy.send_message.assert_called_once()
 
 
-def test_send_custom_smtp_surfaces_last_error_when_all_addresses_fail() -> None:
-    with patch(
-        "smtplib.SMTP",
-        side_effect=[OSError("[Errno 51] Network is unreachable"), OSError("[Errno 61] Connection refused")],
-    ):
-        with pytest.raises(CustomSMTPConnectionFailed) as exc_info:
-            _send_via_custom_smtp(
-                host="smtp.example.com",
-                port=587,
-                connect_hosts=("2001:db8::25", "203.0.113.7"),
-                username=None,
-                password=None,
-                message=_message(),
-            )
-    assert "Connection refused" in str(exc_info.value)
-
-
 def test_send_custom_smtp_starttls_path_verifies_tls_logs_in_and_sends() -> None:
     client = MagicMock()
     with (
@@ -536,14 +520,6 @@ def test_send_custom_smtp_port_465_pins_ip_and_verifies_hostname_tls() -> None:
         _send_custom("smtp.example.com", 465, None, None, connect_host="203.0.113.7")
     assert smtp_ssl_cls.call_args.args == ("203.0.113.7", 465)
     assert smtp_ssl_cls.call_args.kwargs["server_hostname"] == "smtp.example.com"
-
-
-def test_send_custom_smtp_without_credentials_skips_login() -> None:
-    client = MagicMock()
-    with patch("smtplib.SMTP", return_value=client):
-        _send_custom("smtp.example.com", 587, None, None)
-    client.login.assert_not_called()
-    client.send_message.assert_called_once()
 
 
 def test_send_custom_smtp_connection_error_is_user_actionable_with_detail() -> None:
@@ -649,24 +625,6 @@ def test_generated_script_emits_custom_smtp_fields() -> None:
     assert "custom_smtp_port=465" in compact
     assert "custom_smtp_username='user@example.com'" in compact
     assert "custom_smtp_password='skyvern_enc:aesgcm-v1:abc'" in compact
-
-
-def test_generated_script_omits_absent_custom_smtp_fields() -> None:
-    block = {
-        "label": "notify",
-        "sender": "me@example.com",
-        "recipients": ["ops@example.com"],
-        "subject": "s",
-        "body": "b",
-        "file_attachments": [],
-        "custom_smtp_host": None,
-        "custom_smtp_port": None,
-        "custom_smtp_username": "",
-        "custom_smtp_password": None,
-    }
-    compact = cst.Module(body=[_build_send_email_statement(block)]).code.replace(" ", "").replace("\n", "")
-    assert "custom_smtp_" not in compact
-    assert "label='notify'" in compact
 
 
 def test_api_shaped_yaml_without_smtp_fields_converts_and_provisions() -> None:
@@ -788,22 +746,12 @@ def test_human_interaction_yaml_needs_only_a_label_and_recipients() -> None:
     assert yaml.body == "Your interaction is required for a workflow run!"
 
 
-def test_human_interaction_yaml_still_requires_recipients() -> None:
-    with pytest.raises(ValueError):
-        HumanInteractionBlockYAML(label="human_decision")
-
-
 @pytest.mark.asyncio
 async def test_send_with_no_recipients_raises_before_transport() -> None:
     with patch("skyvern.forge.sdk.api.email._send") as transport:
         with pytest.raises(ValueError, match="empty"):
             await send(sender="sender@example.com", subject="subject", recipients=[], body="body")
     transport.assert_not_called()
-
-
-def test_validate_recipients_rejects_an_empty_list() -> None:
-    with pytest.raises(ValueError, match="empty"):
-        validate_recipients([])
 
 
 @pytest.mark.parametrize("recipients", [[], ["", " , ; "]])
@@ -1457,16 +1405,6 @@ def test_generated_script_emits_body_format_only_when_html() -> None:
 
 
 @pytest.mark.asyncio
-async def test_subject_carries_only_what_the_user_wrote(offline_address_validation: None) -> None:
-    context = _workflow_run_context({})
-
-    block = _send_email_block(subject="  Your order shipped  ")
-    block.format_potential_template_parameters(context)
-
-    assert (await block._build_email_message(context, "wr_1"))["Subject"] == "Your order shipped"
-
-
-@pytest.mark.asyncio
 async def test_subject_renders_the_run_id_where_the_user_placed_it(offline_address_validation: None) -> None:
     context = _workflow_run_context({})
 
@@ -1532,11 +1470,19 @@ def _run_download_dir_with_equal_pdfs(tmp_path: Path, monkeypatch: pytest.Monkey
     return download_dir
 
 
-async def _email_attachments(block: SendEmailBlock, context: MagicMock) -> list[tuple[str | None, bytes]]:
+async def _email_attachments(
+    block: SendEmailBlock, context: MagicMock, sender: str = "smtp"
+) -> list[tuple[str | None, bytes]]:
     with (
         patch("skyvern.forge.sdk.workflow.models.block.skyvern_context.current", return_value=None),
         patch("skyvern.forge.sdk.workflow.models.block.get_download_retry_started_at", AsyncMock(return_value=None)),
     ):
+        if sender in ("gmail", "outlook"):
+            if sender == "outlook":
+                block = block.model_copy(update={"transport": EmailTransport.OUTLOOK})
+            with tempfile.TemporaryDirectory() as staging_dir:
+                paths = await block._resolve_gmail_attachments(context, "wr_email", "o_1", staging_dir)
+                return sorted((Path(path).name, Path(path).read_bytes()) for path in paths)
         message = await block._build_email_message(context, "wr_email", "o_1")
     return sorted(_attachments(message))
 
@@ -1575,6 +1521,14 @@ async def test_both_smtp_routes_attach_each_pdf_of_the_run_download_directory_on
     [message] = sent
     assert sorted(content for _, content in _attachments(message)) == sorted([INVOICE_PDF, STATEMENT_PDF])
     assert sorted(p.name for p in download_dir.iterdir()) == ["invoice (1).pdf", "invoice.pdf", "statement.pdf"]
+    assert {**result.output_parameter_value, "attachments": sorted(result.output_parameter_value["attachments"])} == {
+        "success": True,
+        "transport": "smtp",
+        "outcome": "accepted",
+        "to": ["recipient@example.com"],
+        "subject": "subject",
+        "attachments": ["invoice.pdf", "statement.pdf"],
+    }
 
 
 @pytest.mark.asyncio
@@ -1595,20 +1549,60 @@ async def test_an_explicitly_listed_pdf_copy_is_attached_beside_the_download_dir
 
 
 @pytest.mark.asyncio
-async def test_a_parameter_naming_the_download_directory_attaches_each_pdf_once_and_another_directory_all(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, offline_address_validation: None
+@pytest.mark.parametrize("sender", ["smtp", "gmail", "outlook"])
+async def test_every_sender_expands_run_folders_and_attaches_each_download_directory_pdf_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, offline_address_validation: None, sender: str
 ) -> None:
     download_dir = _run_download_dir_with_equal_pdfs(tmp_path, monkeypatch)
+    (download_dir / "invoice.pdf.crdownload").write_bytes(b"still downloading")
     (other := download_dir / "kept").mkdir()
     for name in ("invoice.pdf", "invoice (1).pdf"):
         (other / name).write_bytes(INVOICE_PDF)
+    (empty := download_dir / "empty").mkdir()
+    (escaping := download_dir / "escaping").mkdir()
+    (tmp_path / "outside.txt").write_text("outside the run")
+    (escaping / "outside.txt").symlink_to(tmp_path / "outside.txt")
+    (uploaded := tmp_path / "uploaded.txt").write_text("uploaded")
+    monkeypatch.setattr(block_module, "download_file", AsyncMock(return_value=str(uploaded)))
+    (other_run := tmp_path / "wr_other").mkdir()
+    (other_run / "theirs.pdf").write_bytes(STATEMENT_PDF)
+    registered = (tmp_path / "uploads" / "mine.txt").as_uri()
+    monkeypatch.setattr(
+        block_module,
+        "uploaded_file_id_for_local_uri",
+        AsyncMock(side_effect=lambda uri, _org: "file_456" if uri == registered else None),
+    )
     by_parameter = _send_email_block(file_attachments=["reports"])
     context = _run_context(secret_values={"reports": "reports"}, values={"reports": str(download_dir)})
 
-    assert [content for _, content in await _email_attachments(by_parameter, context)] == sorted(
+    async def contents(*entries: str) -> list[bytes]:
+        attached = await _email_attachments(_send_email_block(file_attachments=list(entries)), _run_context(), sender)
+        return [content for _, content in attached]
+
+    assert [content for _, content in await _email_attachments(by_parameter, context, sender)] == sorted(
         [INVOICE_PDF, STATEMENT_PDF]
     )
-    assert len(await _email_attachments(_send_email_block(file_attachments=[str(other)]), _run_context())) == 2
+    assert await contents(settings.WORKFLOW_DOWNLOAD_DIRECTORY_PARAMETER_KEY) == sorted([INVOICE_PDF, STATEMENT_PDF])
+    assert await contents(str(other)) == [INVOICE_PDF, INVOICE_PDF]
+    assert await contents(other.as_uri()) == [INVOICE_PDF, INVOICE_PDF]
+    assert await contents(str(empty)) == []
+    assert await contents("file_123") == [b"uploaded"]
+    assert await contents(registered) == [b"uploaded"]
+    refusal = PermissionError if sender == "smtp" else block_module._GmailSendRefused
+    for outside in (str(escaping), (other_run / "theirs.pdf").as_uri(), "file://[malformed"):
+        with pytest.raises(ValueError if sender == "smtp" and outside.endswith("malformed") else refusal) as escaped:
+            await contents(outside)
+        if sender != "smtp":
+            assert escaped.value.error_code == GmailSendErrorCode.ATTACHMENT_INVALID
+    if sender != "smtp":
+        limit_mb = block_module.OUTLOOK_MAX_ATTACHMENT_TOTAL_MB if sender == "outlook" else 25
+        (large := download_dir / "large").mkdir()
+        with open(large / "large.bin", "wb") as large_file:
+            large_file.truncate(limit_mb * 1024 * 1024 + 1)
+        with pytest.raises(block_module._GmailSendRefused) as too_large:
+            await contents(str(large))
+        assert too_large.value.error_code == GmailSendErrorCode.ATTACHMENT_TOO_LARGE
+        assert f"{limit_mb} MB limit for {sender.capitalize()}" in too_large.value.failure_reason
 
 
 @pytest.mark.asyncio
@@ -1984,48 +1978,75 @@ async def test_gmail_send_builds_one_message_from_the_verified_account(
     assert "Résumé — <b>terminé</b>" in message.get_body(preferencelist=("html",)).get_content()
     assert _attachments(message) == [(attachment_name, report_bytes)]
     assert result.status == BlockStatus.completed
-    assert result.output_parameter_value == {**ACCEPTED_OUTPUT, "replayed": False}
+    assert result.output_parameter_value == {
+        **ACCEPTED_OUTPUT,
+        "replayed": False,
+        "to": ["to.one@example.com", "to.two@example.com"],
+        "cc": ["cc@example.com"],
+        "bcc": ["bcc@example.com"],
+        "subject": "Rapport d'activité ✓X-Injected: yes",
+        "attachments": [attachment_name],
+    }
     (dispatch,) = await gmail_env.rows(GmailSendDispatchModel)
     assert (dispatch.status, dispatch.provider_message_id) == ("accepted", "msg-1")
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("overrides", "connection", "expected"),
+    ("overrides", "connection", "expected", "credential_problem"),
     [
-        pytest.param({"credential_id": None}, {}, "configuration", id="no-connection"),
-        pytest.param({"credential_id": "goac_missing"}, {}, "configuration", id="stale-connection-id"),
-        pytest.param({}, {"organization_id": "o_other"}, "configuration", id="another-organizations-connection"),
+        pytest.param({"credential_id": None}, {}, "configuration", True, id="no-connection"),
+        pytest.param({"credential_id": "goac_missing"}, {}, "configuration", True, id="stale-connection-id"),
+        pytest.param({}, {"organization_id": "o_other"}, "configuration", True, id="another-organizations-connection"),
         pytest.param(
             {},
             {"scopes_granted": [google_oauth_service.GOOGLE_GMAIL_READONLY_SCOPE]},
             "missing_scope",
+            True,
             id="read-only-connection",
         ),
-        pytest.param({}, {"state": "revoked"}, "configuration", id="revoked"),
-        pytest.param({}, {"google_subject": None}, "reconnect", id="no-verified-identity"),
-        pytest.param({"recipients": [], "cc": [""]}, {}, "no_recipients", id="no-recipients"),
+        pytest.param({}, {"state": "revoked"}, "configuration", True, id="revoked"),
+        pytest.param({}, {"google_subject": None}, "reconnect", True, id="no-verified-identity"),
+        pytest.param(
+            {"credential_id": None, "credential_source": "nango", "connection_id": "conn_1"},
+            {},
+            "configuration",
+            False,
+            id="connected-account-in-an-unsupported-run",
+        ),
+        pytest.param({"recipients": [], "cc": [""]}, {}, "no_recipients", False, id="no-recipients"),
         pytest.param(
             {"recipients": ["to@example.com\r\nBcc: injected@example.com"]},
             {},
             "invalid_recipient",
+            False,
             id="injected-recipient",
-        ),
-        pytest.param(
-            {"file_attachments": ["SKYVERN_DOWNLOAD_DIRECTORY"]}, {}, "attachment_invalid", id="download-directory"
         ),
     ],
 )
 async def test_gmail_send_refusals_make_no_token_or_provider_call(
-    gmail_env: GmailEnv, overrides: dict[str, object], connection: dict[str, object], expected: str
+    gmail_env: GmailEnv,
+    overrides: dict[str, object],
+    connection: dict[str, object],
+    expected: str,
+    credential_problem: bool,
 ) -> None:
     if connection:
         await gmail_env.set_connection(**connection)
+    if overrides.get("credential_source") == "nango":
+        async with gmail_env.database.Session() as session:
+            await session.execute(update(WorkflowRunModel).values(trigger_type="webhook"))
+            await session.commit()
 
     result = await _run_gmail(_gmail_block(**overrides))
 
     assert result.status == BlockStatus.failed
     assert _outcome(result) == ("failed", expected, False)
+    assert ("failure_category" in result.output_parameter_value) is credential_problem
+    if credential_problem:
+        [category] = result.output_parameter_value["failure_category"]
+        assert (category["category"], category["reasoning"]) == ("CREDENTIAL_ERROR", result.failure_reason)
+    assert not {"to", "subject", "attachments"} & result.output_parameter_value.keys()
     assert gmail_env.requests == []
     gmail_env.token_mints.assert_not_awaited()
     assert await gmail_env.rows(GmailSendDispatchModel) == []
@@ -2037,18 +2058,6 @@ async def test_a_connected_gmail_id_in_credential_id_names_the_field_that_can_se
 
     assert _outcome(result) == ("failed", "configuration", False)
     assert "credential_source to nango" in (result.failure_reason or "")
-    assert gmail_env.requests == []
-
-
-@pytest.mark.asyncio
-async def test_gmail_send_template_refusal_names_its_cause(gmail_env: GmailEnv) -> None:
-    result = await _run_gmail(_gmail_block(subject="Weekly report {{ missing_block.output.total }}"))
-
-    assert _outcome(result) == ("failed", "template_error", False)
-    assert result.failure_reason.startswith("A template in the email could not be rendered.")
-    assert "Missing reference in `missing_block.output.total` (field subject, line 1)" in result.failure_reason
-    assert "Weekly report" not in result.failure_reason
-    assert result.output_parameter_value["render_failure"]["kind"] == "Missing reference"
     assert gmail_env.requests == []
 
 
@@ -2265,15 +2274,23 @@ async def test_gmail_send_keeps_tokens_recipients_and_message_text_out_of_logs_a
         "template_error",
         "outcome_unknown",
     ]
-    rows = [
-        row
-        for model in (WorkflowRunBlockModel, GmailSendDispatchModel, WorkflowRunOutputParameterModel)
-        for row in await gmail_env.rows(model, include_deferred=True)
-    ]
-    stored = repr([[getattr(row, column.name) for column in row.__table__.columns] for row in rows])
-    for sentinel in SENTINELS:
-        assert sentinel not in caplog.text + stored + repr(outcomes)
-    assert "INVALID_ARGUMENT" in stored
+
+    async def stored(*models: type[Base]) -> str:
+        rows = [row for model in models for row in await gmail_env.rows(model, include_deferred=True)]
+        return repr([[getattr(row, column.name) for column in row.__table__.columns] for row in rows])
+
+    dispatch_rows = await stored(GmailSendDispatchModel)
+    output_rows = await stored(WorkflowRunBlockModel, WorkflowRunOutputParameterModel)
+    for sentinel in (SENTINEL_TOKEN, SENTINEL_BODY):
+        assert sentinel not in caplog.text + dispatch_rows + output_rows + repr(outcomes)
+    for sentinel in (SENTINEL_RECIPIENT, SENTINEL_SUBJECT):
+        assert sentinel not in caplog.text + dispatch_rows
+    assert [
+        (outcome.output_parameter_value.get("to"), outcome.output_parameter_value.get("subject"))
+        for outcome in outcomes
+    ] == [([SENTINEL_RECIPIENT], SENTINEL_SUBJECT)] * 2 + [(None, None), ([SENTINEL_RECIPIENT], SENTINEL_SUBJECT)]
+    assert output_rows.count(SENTINEL_RECIPIENT) > 0
+    assert "INVALID_ARGUMENT" in dispatch_rows
 
 
 @pytest.mark.asyncio

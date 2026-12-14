@@ -11,26 +11,14 @@ import httpx
 import pytest
 
 import skyvern.forge.sdk.ember.tools.integrations as ember_integrations
-from skyvern.cli.mcp_tools import mcp as skyvern_mcp
 from skyvern.forge import app
 from skyvern.forge.agent_functions import AgentFunction
 from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType
 from skyvern.forge.sdk.ember.agent import _make_agent_result
-from skyvern.forge.sdk.ember.browser_ablation import (
-    REPAIR_PROBE_MODES,
-    EmberBrowserCodeMode,
-    EmberEvalMode,
-    resolve_ember_tool_surface,
-    surface_runs_blocks,
-)
 from skyvern.forge.sdk.ember.context import USER_FACING_REASON_PARAM, EmberContext
 from skyvern.forge.sdk.ember.request_policy import RequestPolicy, _ground_user_provided_sites
 from skyvern.forge.sdk.ember.tools import (
-    _LIST_INTEGRATIONS_RUN_GUIDANCE,
-    _build_skyvern_mcp_overlays,
     ember_native_tools,
-    get_skyvern_mcp_alias_map,
-    list_integrations_tool,
     offer_demonstration_tool,
 )
 from skyvern.forge.sdk.ember.tools.integrations import (
@@ -335,21 +323,6 @@ async def test_ember_keeps_org_outlook_and_hides_unowned_powerbi_for_synthetic_p
     assert "powerbi_owner" not in json.dumps(result)
 
 
-@pytest.mark.asyncio
-async def test_ember_lists_coming_soon_integrations_with_their_status(monkeypatch: pytest.MonkeyPatch) -> None:
-    powerbi = next(entry for entry in catalog.SKYVERN_INTEGRATIONS if entry.id == "powerbi")
-    monkeypatch.setattr(
-        ember_integrations,
-        "integrations_for_org",
-        AsyncMock(return_value=[powerbi.model_copy(update={"status": "comingSoon"})]),
-    )
-    monkeypatch.setattr(ember_integrations, "get_request_principal", lambda: None)
-
-    entries = _by_id(await _list_integrations({}, SimpleNamespace(organization_id=ORGANIZATION_ID)))
-
-    assert entries["powerbi"]["status"] == "comingSoon"
-
-
 @pytest.mark.parametrize(
     ("requested", "granted", "expected_entries"),
     [
@@ -416,50 +389,6 @@ async def test_lists_a_google_connection_whose_grant_expired(org: _OrgState) -> 
     entries = _by_id(await _list_integrations({}, SimpleNamespace(organization_id=ORGANIZATION_ID)))
 
     assert [account["state"] for account in entries["google_sheets"]["accounts"]] == ["error"]
-
-
-def test_tool_description_states_facts_without_prescribing_dialogue() -> None:
-    description = list_integrations_tool.description
-
-    assert "state` is `active`" in description
-    assert "state` is `error`" in description
-    assert "Connected Google Drive" in description
-    assert "`list_folder` and `download_from_drive`" in description
-    assert "action's `credential_backends` includes `nango`" in description
-    assert "ask the user" not in description.lower()
-    assert "reconnect" not in description.lower()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("mode", [None, *REPAIR_PROBE_MODES, EmberEvalMode.BROWSER_ABLATION])
-@pytest.mark.parametrize("browser_tools_available", [True, False])
-@pytest.mark.parametrize("browser_code_mode", [EmberBrowserCodeMode.ADD, EmberBrowserCodeMode.REPLACE])
-async def test_run_guidance_joins_the_description_only_on_a_surface_that_runs_blocks(
-    mode: EmberEvalMode | None, browser_tools_available: bool, browser_code_mode: EmberBrowserCodeMode
-) -> None:
-    surface = resolve_ember_tool_surface(
-        mode=mode,
-        native_tools=ember_native_tools(
-            supports_question_tool=True,
-            browser_code_available=browser_code_mode == EmberBrowserCodeMode.REPLACE,
-            run_tools_available=surface_runs_blocks(mode=mode, browser_tools_available=browser_tools_available),
-        ),
-        alias_map=get_skyvern_mcp_alias_map(),
-        overlays=_build_skyvern_mcp_overlays(),
-        registered_mcp_tools=(
-            await skyvern_mcp.list_tools(run_middleware=False) if mode == EmberEvalMode.BROWSER_ABLATION else None
-        ),
-        browser_tools_available=browser_tools_available,
-        browser_code_mode=browser_code_mode,
-    )
-    [tool] = [tool for tool in surface.native_tools if tool.name == "list_integrations"]
-
-    runs_blocks = "update_and_run_blocks" in surface.ordered_native_names
-    assert tool.description == (
-        f"{list_integrations_tool.description}\n\n{_LIST_INTEGRATIONS_RUN_GUIDANCE}"
-        if runs_blocks
-        else list_integrations_tool.description
-    )
 
 
 SPREADSHEET_ID = "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"

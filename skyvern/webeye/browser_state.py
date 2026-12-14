@@ -202,7 +202,12 @@ class BrowserState(Protocol):
         """Disable local CDP interception and stop only this process's Playwright driver."""
         ...
 
-    async def take_fullpage_screenshot(self, file_path: str | None = None) -> bytes: ...
+    async def take_fullpage_screenshot(
+        self,
+        file_path: str | None = None,
+        before_capture: Callable[[], Awaitable[None]] | None = None,
+        after_capture: Callable[[], Awaitable[None]] | None = None,
+    ) -> bytes: ...
 
     async def take_post_action_screenshot(self, scrolling_number: int, file_path: str | None = None) -> bytes: ...
 

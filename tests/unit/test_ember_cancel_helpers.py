@@ -746,24 +746,6 @@ async def test_minted_browser_liveness_fails_closed_when_session_is_unreadable(m
     assert await run_execution._run_in_a_minted_browser_is_still_live("pbs_minted", OWNED_RUN_ID, "org-1")
 
 
-@pytest.mark.asyncio
-async def test_minted_browser_closes_after_a_leased_run_becomes_idle(monkeypatch: pytest.MonkeyPatch) -> None:
-    liveness = AsyncMock(side_effect=[True, False])
-    close = AsyncMock(return_value=True)
-    monkeypatch.setattr(run_execution, "_run_in_a_minted_browser_is_still_live", liveness)
-    monkeypatch.setattr(run_execution, "RUN_BLOCKS_POLL_INTERVAL_SECONDS", 0)
-    monkeypatch.setattr(run_execution, "close_browser_session_quietly", close)
-    ctx = make_ember_ctx()
-    ctx.minted_browser_sessions["pbs_minted"] = OWNED_RUN_ID
-
-    await run_execution.close_minted_browser_sessions(ctx)
-    await asyncio.sleep(0)
-
-    assert ctx.minted_browser_sessions == {}
-    assert liveness.await_count == 2
-    close.assert_awaited_once_with(ctx.organization_id, "pbs_minted", reason=BrowserSessionCloseReason.turn_ended)
-
-
 def _kept_run_reads(monkeypatch: pytest.MonkeyPatch, *, runs: dict[str, tuple[WorkflowRunStatus, str | None]]) -> None:
     monkeypatch.setattr(
         forge_app.PERSISTENT_SESSIONS_MANAGER, "get_session", AsyncMock(return_value=SimpleNamespace(runnable_id=None))

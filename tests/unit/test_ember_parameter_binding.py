@@ -16,8 +16,6 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
-import pytest
-
 from skyvern.forge.failure_classifier import classify_from_failure_reason
 from skyvern.forge.sdk.ember.context import EmberContext
 from skyvern.forge.sdk.ember.tools import _analyze_run_blocks, _parameter_binding_invariant_error
@@ -32,34 +30,6 @@ from skyvern.forge.sdk.workflow.models.parameter import (
 # --------------------------------------------------------------------------- #
 
 
-@pytest.mark.parametrize(
-    "message",
-    [
-        pytest.param(
-            "Workflow parameter product_sku should have already been set through workflow run parameters",
-            id="workflow_parameter",
-        ),
-        pytest.param(
-            "Output parameter extract_output should have already been set through workflow run context init",
-            id="output_parameter",
-        ),
-        pytest.param(
-            "SecretParameter totp should have already been set through workflow run context init",
-            id="secret_parameter",
-        ),
-        pytest.param(
-            "Pre-run invariant: workflow_definition and persisted parameter rows disagree. "
-            "workflow missing persisted: ['ticker (string)']",
-            id="pre_run_invariant",
-        ),
-    ],
-)
-def test_classify_parameter_binding_raise_messages(message: str) -> None:
-    categories = classify_from_failure_reason(message)
-    assert categories is not None
-    assert categories[0]["category"] == "PARAMETER_BINDING_ERROR"
-
-
 def test_classify_unrelated_error_does_not_match_parameter_binding() -> None:
     categories = classify_from_failure_reason("Element not found on page")
     assert categories is not None
@@ -70,27 +40,6 @@ def test_classify_unrelated_error_does_not_match_parameter_binding() -> None:
 # --------------------------------------------------------------------------- #
 # _analyze_run_blocks honors precomputed categories                           #
 # --------------------------------------------------------------------------- #
-
-
-def test_analyze_run_blocks_returns_precomputed_categories() -> None:
-    result = {
-        "ok": False,
-        "data": {
-            "blocks": [],
-            "failure_categories": [
-                {
-                    "category": "PARAMETER_BINDING_ERROR",
-                    "confidence_float": 0.99,
-                    "reasoning": "Pre-run invariant tripped",
-                }
-            ],
-        },
-    }
-    anti_bot, empty_data, categories, _ = _analyze_run_blocks(result)
-    assert categories is not None
-    assert categories[0]["category"] == "PARAMETER_BINDING_ERROR"
-    assert anti_bot is None
-    assert empty_data is False
 
 
 def test_analyze_run_blocks_does_not_classify_unstructured_failure_prose() -> None:

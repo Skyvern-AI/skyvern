@@ -422,6 +422,7 @@ from skyvern.forge.taskv3.goal_composition import (
     StartUrlDownload,
 )
 from skyvern.forge.taskv3.handoff_redaction import pin_caller_authored_block_urls
+from skyvern.forge.taskv3.recovery_capture_tools import frame_has_no_content, mask_secret_fields
 from skyvern.schemas.browser_session_close import BrowserSessionCloseReason
 from skyvern.schemas.browser_session_kind import BrowserSessionKind
 from skyvern.schemas.browser_settings import requested_timezone_id
@@ -446,6 +447,7 @@ from skyvern.schemas.workflows import (
     ERROR_CODE_MAX_LENGTH,
     ERROR_CODE_REASONING_MAX_LENGTH,
     FORCE_OCR_DESCRIPTION,
+    PRINT_PAGE_CAPTURE_FORMAT_DESCRIPTION,
     AIFallbackMode,
     BlockImage,
     BlockResult,
@@ -456,6 +458,7 @@ from skyvern.schemas.workflows import (
     FileStorageType,
     FileType,
     FileUploadDestination,
+    PrintPageCaptureFormat,
     _direct_code_block_error_code_raises,
     _normalize_optional_endpoint_url,
     _validate_code_block_error_code_calls,
@@ -1698,6 +1701,7 @@ class Block(BaseModel, abc.ABC):
         organization_id: str | None,
         can_continue_after_failure: bool | None = None,
         render_failure: bool = True,
+        output_fields: dict[str, Any] | None = None,
     ) -> BlockResult:
         failure_reason = self._redact_registered_secrets(failure_reason, workflow_run_context)
         error_codes = self.get_failure_error_codes()
@@ -1706,6 +1710,7 @@ class Block(BaseModel, abc.ABC):
             if error_codes
             else {"failure_reason": failure_reason}
         )
+        failure_output.update(output_fields or {})
         # Blocks that re-raise a formatting error as another exception type keep the original on __cause__.
         format_exc = _exception_in_cause_chain(exc, FailedToFormatJinjaStyleParameter)
         if format_exc is not None and format_exc.available_keys:
@@ -8151,6 +8156,7 @@ class CodeBlock(Block):
         opened_pages: list[Page | RecordingPage] | None = None,
         browser_state: BrowserState | None = None,
         browser_session_id: str | None = None,
+        credential_parameter_keys: Collection[str] = (),
     ) -> Callable[[], Awaitable[dict[str, Any]]]:
         # SECURITY: validate before exec(). The AST check must run on the raw
         # user code so it can block dunder identifiers like __capture_locals.
@@ -8176,9 +8182,12 @@ class CodeBlock(Block):
         code = textwrap.indent(textwrap.dedent(code), "    ")
         runtime_variables: dict[str, Callable[[], Awaitable[dict[str, Any]]]] = {}
         safe_vars = self.build_safe_vars()
+        # Built fresh for print alone: block code can reach a partial's .keywords and empty this dict.
         safe_vars["print"] = partial(
             _code_block_safe_print,
-            parameters=app.AGENT_FUNCTION.serialize_codeblock_parameters(parameters or {}),
+            parameters=app.AGENT_FUNCTION.codeblock_credential_redaction_parameters(
+                app.AGENT_FUNCTION.serialize_codeblock_parameters(parameters or {}), credential_parameter_keys
+            ),
         )
         safe_vars["__builtins__"]["print"] = safe_vars["print"]
         safe_vars["solve_captcha"] = _bind_code_block_solve_captcha(
@@ -11247,7 +11256,11 @@ async def wrapper({default_args}):
                 return await self.build_block_result(
                     success=False,
                     failure_reason=_redact_codeblock_failure_text(
-                        str(selection_error), app.AGENT_FUNCTION.serialize_codeblock_parameters(parameter_values)
+                        str(selection_error),
+                        app.AGENT_FUNCTION.codeblock_credential_redaction_parameters(
+                            app.AGENT_FUNCTION.serialize_codeblock_parameters(parameter_values),
+                            credential_parameter_keys,
+                        ),
                     ),
                     output_parameter_value=None,
                     status=BlockStatus.failed,
@@ -11260,7 +11273,9 @@ async def wrapper({default_args}):
                 for key in sheets_read_parameter_keys:
                     parameter_values[key] = {k: v for k, v in parameter_values[key].items() if k != "cells"}
 
-            serialized_parameter_values = app.AGENT_FUNCTION.serialize_codeblock_parameters(parameter_values)
+            serialized_parameter_values = app.AGENT_FUNCTION.codeblock_credential_redaction_parameters(
+                app.AGENT_FUNCTION.serialize_codeblock_parameters(parameter_values), credential_parameter_keys
+            )
 
             def scrub_failure_reason(
                 value: str | None, fallback: str = CODE_BLOCK_GENERIC_FAILURE_REASON
@@ -11764,6 +11779,7 @@ async def wrapper({default_args}):
                     opened_pages=opened_pages,
                     browser_state=browser_state,
                     browser_session_id=browser_session_id,
+                    credential_parameter_keys=credential_parameter_keys,
                 )
             except BaseException:
                 download_log.close()
@@ -14671,6 +14687,11 @@ def _send_via_custom_smtp(
 
 
 GMAIL_MAX_ATTACHMENT_TOTAL_MB = 25
+OUTLOOK_MAX_ATTACHMENT_TOTAL_MB = 3
+# Microsoft Graph refuses a write request over 4 MB, and sendMail carries the whole message base64-encoded.
+OUTLOOK_MAX_REQUEST_BYTES = 4 * 1024 * 1024
+_SMTP_ACCEPTED_OUTPUT = {"transport": EmailTransport.SMTP.value, "outcome": GmailSendOutcome.ACCEPTED.value}
+_SMTP_FAILED_OUTPUT = {"transport": EmailTransport.SMTP.value, "outcome": GmailSendOutcome.FAILED.value}
 _GMAIL_EXECUTION_PATH_MAX_DEPTH = 32
 _GMAIL_RETRY_CHAIN_MAX_DEPTH = 32
 
@@ -14692,8 +14713,7 @@ GMAIL_SEND_FAILURE_MESSAGES: dict[GmailSendErrorCode, str] = {
         "The subject or a recipient contains characters that are not allowed in an email header."
     ),
     GmailSendErrorCode.ATTACHMENT_INVALID: (
-        "An attachment could not be used. With Gmail each attachment must be one file from this run or one file "
-        "URL; folders and the download directory are not attached."
+        "An attachment could not be used. Each entry must be a file or folder from this run, an uploaded file or a file URL."
     ),
     GmailSendErrorCode.ATTACHMENT_TOO_LARGE: (
         f"The attachments are larger than the {GMAIL_MAX_ATTACHMENT_TOTAL_MB} MB limit for Gmail."
@@ -14741,6 +14761,11 @@ _GMAIL_AUTHORIZATION_ERROR_CODES: dict[google_oauth_service.GmailSendAuthorizati
 }
 
 
+_ACCOUNT_ERROR_CODES = frozenset(
+    {GmailSendErrorCode.CONFIGURATION, GmailSendErrorCode.MISSING_SCOPE, GmailSendErrorCode.RECONNECT}
+)
+
+
 class _GmailSendRefused(Exception):
     def __init__(
         self,
@@ -14748,12 +14773,16 @@ class _GmailSendRefused(Exception):
         failure_reason: str | None = None,
         render_failure: dict[str, Any] | None = None,
         block_error_codes: list[str] | None = None,
+        *,
+        account_problem: bool | None = None,
     ) -> None:
         super().__init__(error_code.value)
         self.error_code = error_code
         self.failure_reason = failure_reason or GMAIL_SEND_FAILURE_MESSAGES[error_code]
         self.render_failure = render_failure
         self.block_error_codes = block_error_codes
+        # False for a refusal that shares an account code but that no change of account can fix.
+        self.account_problem = error_code in _ACCOUNT_ERROR_CODES if account_problem is None else account_problem
 
 
 def _gmail_template_refusal(exc: Exception, redact: Callable[[str], str]) -> _GmailSendRefused:
@@ -14781,7 +14810,7 @@ async def _gmail_send_state(operation: Awaitable[_GmailSendStateT]) -> _GmailSen
         raise _GmailSendStateUnreadable from None
 
 
-def _add_file_attachment(msg: EmailMessage, path: str, *, log_filename: bool = True) -> None:
+def _add_file_attachment(msg: EmailMessage, path: str, *, log_filename: bool = True) -> int:
     kind = filetype.guess(path)
     if kind:
         ctype = kind.mime
@@ -14801,12 +14830,70 @@ def _add_file_attachment(msg: EmailMessage, path: str, *, log_filename: bool = T
         log_fields["filename"] = attachment_filename
     LOG.info("SendEmailBlock Adding attachment", **log_fields)
     with open(path, "rb") as fp:
-        msg.add_attachment(
-            fp.read(),
-            maintype=maintype,
-            subtype=subtype,
-            filename=attachment_filename,
+        content = fp.read()
+    msg.add_attachment(content, maintype=maintype, subtype=subtype, filename=attachment_filename)
+    return len(content)
+
+
+async def _upload_id_or_local_path(entry: str, organization_id: str | None) -> str:
+    # download_file's local-env branch admits every run's downloads, so only a registered upload's file:// URI
+    # is read as an upload; any other file:// URI becomes a path for the run-scoped check.
+    if not entry.startswith("file://"):
+        return entry
+    upload_id = await uploaded_file_id_for_local_uri(entry, organization_id)
+    if upload_id:
+        return upload_id
+    # parse_uri_to_path joins a host to the path and decodes it, which can turn the entry into a URL.
+    path = parse_uri_to_path(entry)
+    if not os.path.isabs(path):
+        raise ValueError("A file:// attachment must name a local path")
+    return path
+
+
+def _max_attachment_bytes(transport: EmailTransport | None) -> int:
+    limit_mb = OUTLOOK_MAX_ATTACHMENT_TOTAL_MB if transport == EmailTransport.OUTLOOK else GMAIL_MAX_ATTACHMENT_TOTAL_MB
+    return limit_mb * 1024 * 1024
+
+
+def _attachments_too_large(transport: EmailTransport | None) -> _GmailSendRefused:
+    if transport == EmailTransport.OUTLOOK:
+        return _GmailSendRefused(
+            GmailSendErrorCode.ATTACHMENT_TOO_LARGE,
+            f"The attachments are larger than the {OUTLOOK_MAX_ATTACHMENT_TOTAL_MB} MB limit for Outlook.",
         )
+    return _GmailSendRefused(GmailSendErrorCode.ATTACHMENT_TOO_LARGE)
+
+
+def _expand_attachment_folder(
+    path: str, run_id: str, attempt_started_at: datetime | None, stop: threading.Event | None
+) -> list[str]:
+    """The files directly in a run folder; the run's own download folder drops repeated copies of one PDF."""
+    files = []
+    for name in os.listdir(path):
+        child = os.path.join(path, name)
+        if name.endswith(BROWSER_DOWNLOADING_SUFFIX):
+            continue
+        if attempt_started_at is not None and not is_file_from_retry_attempt(child, attempt_started_at):
+            continue
+        if os.path.isdir(child):
+            LOG.warning("SendEmailBlock Skipping directory")
+            continue
+        files.append(validate_local_file_path(child, run_id))
+    if _is_run_download_dir(path, run_id):
+        files = unique_pdf_paths(files, stop)
+    return files
+
+
+def _sent_message_fields(
+    msg: EmailMessage, redact: Callable[[str], str], *, copies: bool
+) -> dict[str, str | list[str]]:
+    fields: dict[str, str | list[str]] = {
+        header.lower(): [redact(address) for _, address in getaddresses(msg.get_all(header, [])) if address]
+        for header in (("To", "Cc", "Bcc") if copies else ("To",))
+    }
+    fields["subject"] = redact(str(msg["Subject"] or ""))
+    fields["attachments"] = [redact(part.get_filename() or "") for part in msg.iter_attachments()]
+    return fields
 
 
 def _build_gmail_message_bytes(
@@ -14821,7 +14908,8 @@ def _build_gmail_message_bytes(
     attachment_paths: list[str],
     in_reply_to: str | None = None,
     references: str | None = None,
-) -> bytes:
+    transport: EmailTransport = EmailTransport.GMAIL,
+) -> tuple[bytes, EmailMessage]:
     msg = EmailMessage()
     msg["X-Skyvern-Automation"] = "send-email-block"
     if in_reply_to:
@@ -14835,12 +14923,16 @@ def _build_gmail_message_bytes(
             msg[header] = ", ".join(addresses)
     msg["Subject"] = subject
     email.set_body(msg, body, body_format)
+    attachment_bytes = 0
     for path in attachment_paths:
         try:
-            _add_file_attachment(msg, path, log_filename=False)
+            attachment_bytes += _add_file_attachment(msg, path, log_filename=False)
         except (OSError, ValueError):
             raise _GmailSendRefused(GmailSendErrorCode.ATTACHMENT_INVALID) from None
-    return msg.as_bytes(policy=SMTP_EMAIL_POLICY)
+        # Counted again from the bytes read: a file in a run folder can still grow after its size was checked.
+        if attachment_bytes > _max_attachment_bytes(transport):
+            raise _attachments_too_large(transport)
+    return msg.as_bytes(policy=SMTP_EMAIL_POLICY), msg
 
 
 def _gmail_result_from_dispatch(dispatch: GmailSendDispatch) -> GmailSendResult:
@@ -15110,29 +15202,14 @@ class SendEmailBlock(Block):
                 )
 
             path = self.render_templatable_field("file_attachments", path, workflow_run_context)
-            if not is_remote_url(path):
-                path = validate_local_file_path(path, run_id)
-            # if the file path is a directory, add all files in the directory, skip directories, limit to 10 files
-            if os.path.exists(path):
-                if os.path.isdir(path):
-                    directory_files = []
-                    for file in os.listdir(path):
-                        if attempt_started_at is not None and not is_file_from_retry_attempt(
-                            os.path.join(path, file), attempt_started_at
-                        ):
-                            continue
-                        if os.path.isdir(os.path.join(path, file)):
-                            LOG.warning("SendEmailBlock Skipping directory", file=file)
-                            continue
-                        directory_files.append(os.path.join(path, file))
-                    # Only the run's own download directory is an automatic collection; other entries are chosen files.
-                    if _is_run_download_dir(path, run_id):
-                        directory_files = unique_pdf_paths(directory_files, stop)
-                    file_paths.extend(directory_files)
-                else:
-                    # covers the case where the file path is a single file
-                    file_paths.append(path)
-            elif is_remote_url(path):
+            # A file:// entry is resolved in _build_email_message, where the upload lookup can run.
+            if is_remote_url(path) or is_uploaded_file_id(path) or path.startswith("file://"):
+                file_paths.append(path)
+                continue
+            path = validate_local_file_path(path, run_id)
+            if os.path.isdir(path):
+                file_paths.extend(_expand_attachment_folder(path, run_id, attempt_started_at, stop))
+            elif os.path.exists(path):
                 file_paths.append(path)
             else:
                 LOG.warning("SendEmailBlock File not found", file_path=path)
@@ -15191,8 +15268,22 @@ class SendEmailBlock(Block):
         file_paths = await run_stoppable_comparison(
             lambda stop: self._get_file_paths(workflow_run_context, workflow_run_id, attempt_started_at, stop)
         )
+        context = skyvern_context.current()
+        run_id = context.run_id if context and context.run_id else workflow_run_id
+        resolved_paths: list[str] = []
         for filename in file_paths:
-            if filename.startswith(("s3://", "gs://", "azure://", "http://", "https://")):
+            if filename.startswith("file://"):
+                filename = await _upload_id_or_local_path(filename, organization_id)
+                if not is_uploaded_file_id(filename):
+                    filename = validate_local_file_path(filename, run_id)
+                    if os.path.isdir(filename):
+                        resolved_paths.extend(_expand_attachment_folder(filename, run_id, attempt_started_at, None))
+                        continue
+            resolved_paths.append(filename)
+        for filename in resolved_paths:
+            if filename.startswith(("s3://", "gs://", "azure://", "http://", "https://")) or is_uploaded_file_id(
+                filename
+            ):
                 path = await download_file(filename, organization_id=organization_id)
             else:
                 LOG.info("SendEmailBlock Looking for file locally", filename=filename)
@@ -15264,10 +15355,13 @@ class SendEmailBlock(Block):
         organization_id: str,
         staging_dir: str,
     ) -> list[str]:
-        """Resolve each listed entry to exactly one local file, checking sizes before any bytes are read."""
+        """Resolve each listed entry to local files, checking sizes before any bytes are read."""
         context = skyvern_context.current()
         run_id = context.run_id if context and context.run_id else workflow_run_id
-        max_total_bytes = GMAIL_MAX_ATTACHMENT_TOTAL_MB * 1024 * 1024
+        attempt_started_at = await get_download_retry_started_at(
+            organization_id, resolve_run_download_id(context, fallback_run_id=workflow_run_id)
+        )
+        max_total_bytes = _max_attachment_bytes(self.transport)
         total_bytes = 0
         paths: list[str] = []
         for entry in self.file_attachments:
@@ -15283,33 +15377,46 @@ class SendEmailBlock(Block):
                 entry = self.render_templatable_field("file_attachments", entry, workflow_run_context)
             except Exception as exc:
                 raise _gmail_template_refusal(exc, self.secret_redactor(workflow_run_context)) from None
-            if not entry.strip() or entry == settings.WORKFLOW_DOWNLOAD_DIRECTORY_PARAMETER_KEY:
+            if not entry.strip():
                 raise _GmailSendRefused(GmailSendErrorCode.ATTACHMENT_INVALID)
+            if entry == settings.WORKFLOW_DOWNLOAD_DIRECTORY_PARAMETER_KEY:
+                entry = str(get_path_for_workflow_download_directory(run_id).absolute())
             try:
+                entry = await _upload_id_or_local_path(entry, organization_id)
                 if is_remote_url(entry) or is_uploaded_file_id(entry):
                     # Its own folder, so two entries with one file name both keep that name.
                     entry_dir = tempfile.mkdtemp(dir=staging_dir)
-                    path = await download_file(
-                        entry,
-                        max_size_mb=GMAIL_MAX_ATTACHMENT_TOTAL_MB,
-                        output_dir=entry_dir,
-                        organization_id=organization_id,
-                        preserve_existing_files=True,
-                        staging_dir=entry_dir,
-                        limit_managed_file_size=True,
-                    )
+                    entry_paths = [
+                        await download_file(
+                            entry,
+                            max_size_mb=max_total_bytes // (1024 * 1024),
+                            output_dir=entry_dir,
+                            organization_id=organization_id,
+                            preserve_existing_files=True,
+                            staging_dir=entry_dir,
+                            limit_managed_file_size=True,
+                        )
+                    ]
                 else:
                     path = validate_local_file_path(entry, run_id)
+                    entry_paths = (
+                        await run_stoppable_comparison(
+                            lambda stop: _expand_attachment_folder(path, run_id, attempt_started_at, stop)
+                        )
+                        if os.path.isdir(path)
+                        else [path]
+                    )
             except DownloadFileMaxSizeExceeded:
-                raise _GmailSendRefused(GmailSendErrorCode.ATTACHMENT_TOO_LARGE) from None
+                raise _attachments_too_large(self.transport) from None
             except Exception:
                 raise _GmailSendRefused(GmailSendErrorCode.ATTACHMENT_INVALID) from None
-            if not os.path.isfile(path):
-                raise _GmailSendRefused(GmailSendErrorCode.ATTACHMENT_INVALID)
-            total_bytes += os.path.getsize(path)
-            if total_bytes > max_total_bytes:
-                raise _GmailSendRefused(GmailSendErrorCode.ATTACHMENT_TOO_LARGE)
-            paths.append(path)
+            for path in entry_paths:
+                if not os.path.isfile(path):
+                    raise _GmailSendRefused(GmailSendErrorCode.ATTACHMENT_INVALID)
+                total_bytes += os.path.getsize(path)
+                if total_bytes > max_total_bytes:
+                    raise _attachments_too_large(self.transport)
+                paths.append(path)
         return paths
 
     async def _send_via_gmail(
@@ -15318,6 +15425,7 @@ class SendEmailBlock(Block):
         workflow_run_id: str,
         workflow_run_block_id: str,
         organization_id: str,
+        sent: dict[str, str | list[str]],
     ) -> tuple[GmailSendResult, bool]:
         # Read first, before anything that can fail differently on a re-run, so a replay always reports what happened.
         # The record is kept under the retry chain's first run: a credential-fallback retry is a new run that
@@ -15349,6 +15457,7 @@ class SendEmailBlock(Block):
             raise _GmailSendRefused(
                 GmailSendErrorCode.CONFIGURATION,
                 "Replying to a message needs a Google account connected on the Integrations page. Nothing was sent.",
+                account_problem=False,
             )
         if is_connected_account and not workflow_run_context.get_gmail_hop_token(self.label):
             refusal = workflow_run_context.get_gmail_hop_refusal(self.label)
@@ -15358,13 +15467,16 @@ class SendEmailBlock(Block):
                 raise _GmailSendRefused(GmailSendErrorCode.CONFIGURATION, _CONNECTED_ACCOUNT_RESAVE_MESSAGE)
             if refusal == GmailHopRefusal.owner_unconfirmed:
                 raise _GmailSendRefused(
-                    GmailSendErrorCode.CONFIGURATION, f"{CONNECTED_ACCOUNT_OWNER_UNCONFIRMED_REASON} Nothing was sent."
+                    GmailSendErrorCode.CONFIGURATION,
+                    f"{CONNECTED_ACCOUNT_OWNER_UNCONFIRMED_REASON} Nothing was sent.",
+                    account_problem=False,
                 )
             if refusal == GmailHopRefusal.ember_test_run:
                 raise _GmailSendRefused(
                     GmailSendErrorCode.CONFIGURATION,
                     f"{CONNECTED_ACCOUNT_EMBER_TEST_RUN_REASON} Nothing was sent.",
                     block_error_codes=[EMBER_TEST_RUN_UNSUPPORTED_CODE],
+                    account_problem=False,
                 )
             if refusal == GmailHopRefusal.run_not_supported or (
                 refusal is None and await _is_unsupported_connected_account_run(workflow_run_id, organization_id)
@@ -15374,6 +15486,7 @@ class SendEmailBlock(Block):
                     "This Gmail account cannot send in a run started with an API key, or in a webhook, job recipe or "
                     "directory submission run; use a natively connected Google account for those. For a scheduled run, "
                     "open the schedule on the Schedules page and save it. Nothing was sent.",
+                    account_problem=False,
                 )
             raise _GmailSendRefused(GmailSendErrorCode.CONFIGURATION)
         to = self._resolve_recipient_entries(self.recipients, workflow_run_context)
@@ -15520,7 +15633,7 @@ class SendEmailBlock(Block):
             if body and workflow_run_context.has_parameter(body) and workflow_run_context.has_value(body):
                 body = str(workflow_run_context.get_value(body))
             try:
-                mime_bytes = await asyncio.to_thread(
+                mime_bytes, message = await asyncio.to_thread(
                     _build_gmail_message_bytes,
                     from_address=authorization.from_address if authorization else None,
                     to=to,
@@ -15535,6 +15648,7 @@ class SendEmailBlock(Block):
                 )
             except ValueError:
                 raise _GmailSendRefused(GmailSendErrorCode.INVALID_HEADER) from None
+        sent.update(_sent_message_fields(message, self.secret_redactor(workflow_run_context), copies=True))
         if len(mime_bytes) > GMAIL_MAX_MESSAGE_BYTES:
             raise _GmailSendRefused(GmailSendErrorCode.ATTACHMENT_TOO_LARGE)
 
@@ -15608,6 +15722,7 @@ class SendEmailBlock(Block):
         workflow_run_id: str,
         workflow_run_block_id: str,
         organization_id: str,
+        sent: dict[str, str | list[str]],
     ) -> tuple[GmailSendResult, bool]:
         record_run_id = await _gmail_send_state(self._gmail_root_run_id(workflow_run_id, organization_id))
         if record_run_id is None:
@@ -15624,8 +15739,10 @@ class SendEmailBlock(Block):
             self.format_potential_template_parameters(workflow_run_context)
         except Exception as exc:
             raise _gmail_template_refusal(exc, self.secret_redactor(workflow_run_context)) from None
+        if self.credential_source != "native" or self.reply_to_message_id:
+            raise _GmailSendRefused(GmailSendErrorCode.CONFIGURATION, account_problem=False)
         credential_id = (self.credential_id or "").strip()
-        if not credential_id or self.credential_source != "native" or self.reply_to_message_id:
+        if not credential_id:
             raise _GmailSendRefused(GmailSendErrorCode.CONFIGURATION)
         to = self._resolve_recipient_entries(self.recipients, workflow_run_context)
         cc = self._resolve_recipient_entries(self.cc, workflow_run_context)
@@ -15648,7 +15765,7 @@ class SendEmailBlock(Block):
                 workflow_run_id=workflow_run_id,
             )
         except microsoft_oauth_service.MicrosoftSendRunRefused as exc:
-            raise _GmailSendRefused(GmailSendErrorCode.CONFIGURATION, str(exc)) from None
+            raise _GmailSendRefused(GmailSendErrorCode.CONFIGURATION, str(exc), account_problem=False) from None
         if not access_token:
             raise _GmailSendRefused(
                 GmailSendErrorCode.RECONNECT,
@@ -15667,7 +15784,7 @@ class SendEmailBlock(Block):
             if body and workflow_run_context.has_parameter(body) and workflow_run_context.has_value(body):
                 body = str(workflow_run_context.get_value(body))
             try:
-                mime_bytes = await asyncio.to_thread(
+                mime_bytes, message = await asyncio.to_thread(
                     _build_gmail_message_bytes,
                     from_address=None,
                     to=to,
@@ -15677,11 +15794,13 @@ class SendEmailBlock(Block):
                     body=body,
                     body_format=self.body_format,
                     attachment_paths=paths,
+                    transport=EmailTransport.OUTLOOK,
                 )
             except ValueError:
                 raise _GmailSendRefused(GmailSendErrorCode.INVALID_HEADER) from None
-        if len(mime_bytes) > GMAIL_MAX_MESSAGE_BYTES:
-            raise _GmailSendRefused(GmailSendErrorCode.ATTACHMENT_TOO_LARGE)
+        sent.update(_sent_message_fields(message, self.secret_redactor(workflow_run_context), copies=True))
+        if (len(mime_bytes) + 2) // 3 * 4 > OUTLOOK_MAX_REQUEST_BYTES:
+            raise _attachments_too_large(EmailTransport.OUTLOOK)
 
         if existing is None:
             claim = await _gmail_send_state(
@@ -15736,13 +15855,19 @@ class SendEmailBlock(Block):
         refusal_reason: str | None = None
         render_failure: dict[str, Any] | None = None
         block_error_codes: list[str] | None = None
+        sent: dict[str, str | list[str]] = {}
+        account_problem = False
         try:
             if not organization_id:
-                raise _GmailSendRefused(GmailSendErrorCode.CONFIGURATION)
+                raise _GmailSendRefused(GmailSendErrorCode.CONFIGURATION, account_problem=False)
             send = self._send_via_outlook if self.transport == EmailTransport.OUTLOOK else self._send_via_gmail
-            result, replayed = await send(workflow_run_context, workflow_run_id, workflow_run_block_id, organization_id)
+            result, replayed = await send(
+                workflow_run_context, workflow_run_id, workflow_run_block_id, organization_id, sent
+            )
+            account_problem = result.error_code in _ACCOUNT_ERROR_CODES
         except _GmailSendRefused as refusal:
             result = GmailSendResult(GmailSendOutcome.FAILED, error_code=refusal.error_code)
+            account_problem = refusal.account_problem
             refusal_reason = refusal.failure_reason
             if self.transport == EmailTransport.OUTLOOK:
                 refusal_reason = refusal_reason.replace("Gmail", "Outlook").replace("Google", "Microsoft")
@@ -15774,20 +15899,8 @@ class SendEmailBlock(Block):
             provider_reason=result.provider_reason,
             replayed=replayed,
         )
-        result_dict: dict[str, Any] = {
-            "success": accepted,
-            "transport": self.transport.value if self.transport else EmailTransport.GMAIL.value,
-            "outcome": result.outcome.value,
-            "provider_message_id": result.provider_message_id,
-            "error_code": result.error_code.value if result.error_code else None,
-            "replayed": replayed,
-        }
-        if render_failure is not None:
-            result_dict[RENDER_FAILURE_OUTPUT_KEY] = render_failure
-        await self.record_output_parameter_value(workflow_run_context, workflow_run_id, result_dict)
-        return await self.build_block_result(
-            success=accepted,
-            failure_reason=None
+        failure_reason = (
+            None
             if accepted
             else refusal_reason
             or (
@@ -15796,7 +15909,32 @@ class SendEmailBlock(Block):
                 .replace("Google", "Microsoft")
                 if self.transport == EmailTransport.OUTLOOK
                 else GMAIL_SEND_FAILURE_MESSAGES[result.error_code or GmailSendErrorCode.INTERNAL_ERROR]
-            ),
+            )
+        )
+        result_dict: dict[str, Any] = {
+            "success": accepted,
+            "transport": self.transport.value if self.transport else EmailTransport.GMAIL.value,
+            "outcome": result.outcome.value,
+            "provider_message_id": result.provider_message_id,
+            "error_code": result.error_code.value if result.error_code else None,
+            "replayed": replayed,
+        }
+        if not replayed:
+            result_dict.update(sent)
+        if render_failure is not None:
+            result_dict[RENDER_FAILURE_OUTPUT_KEY] = render_failure
+        if account_problem and failure_reason:
+            result_dict["failure_category"] = [
+                {
+                    "category": FailureCategory.CREDENTIAL_ERROR.value,
+                    "confidence_float": 1.0,
+                    "reasoning": self.secret_redactor(workflow_run_context)(failure_reason),
+                }
+            ]
+        await self.record_output_parameter_value(workflow_run_context, workflow_run_id, result_dict)
+        return await self.build_block_result(
+            success=accepted,
+            failure_reason=failure_reason,
             output_parameter_value=result_dict,
             status=BlockStatus.completed if accepted else BlockStatus.failed,
             workflow_run_block_id=workflow_run_block_id,
@@ -15848,20 +15986,17 @@ class SendEmailBlock(Block):
                 workflow_run_id,
                 workflow_run_block_id,
                 organization_id,
+                output_fields=_SMTP_FAILED_OUTPUT,
             )
         use_custom_smtp = self.has_custom_smtp()
         sender = self._effective_sender()
         if not sender.address.strip():
-            failure_reason = "Sender (From) is required. Set it to an address your SMTP server may send as."
-            result_dict = {"success": False, "error": failure_reason}
-            await self.record_output_parameter_value(workflow_run_context, workflow_run_id, result_dict)
-            return await self.build_block_result(
-                success=False,
-                failure_reason=failure_reason,
-                output_parameter_value=result_dict,
-                status=BlockStatus.failed,
-                workflow_run_block_id=workflow_run_block_id,
-                organization_id=organization_id,
+            return await self._smtp_result(
+                workflow_run_context,
+                workflow_run_id,
+                workflow_run_block_id,
+                organization_id,
+                failure_reason="Sender (From) is required. Set it to an address your SMTP server may send as.",
             )
         if not use_custom_smtp:
             smtp_host_value, smtp_port_value, smtp_username_value, smtp_password_value = self._decrypt_smtp_parameters(
@@ -15869,6 +16004,7 @@ class SendEmailBlock(Block):
             )
 
         smtp_client = None
+        message: EmailMessage | None = None
         try:
             if use_custom_smtp:
                 custom_host, custom_port, custom_username, custom_password = await self._resolve_custom_smtp_parameters(
@@ -15909,27 +16045,50 @@ class SendEmailBlock(Block):
             LOG.info("SendEmailBlock Email sent")
         except Exception as e:
             LOG.error("SendEmailBlock Failed to send email", exc_info=True)
-            result_dict = {"success": False, "error": str(e)}
-            await self.record_output_parameter_value(workflow_run_context, workflow_run_id, result_dict)
-            return await self.build_block_result(
-                success=False,
+            return await self._smtp_result(
+                workflow_run_context,
+                workflow_run_id,
+                workflow_run_block_id,
+                organization_id,
                 failure_reason=str(e),
-                output_parameter_value=result_dict,
-                status=BlockStatus.failed,
-                workflow_run_block_id=workflow_run_block_id,
-                organization_id=organization_id,
+                message=message,
             )
         finally:
+            # The server already accepted the message once send_message returned; a failing QUIT must not undo that.
             if smtp_client:
-                smtp_client.quit()
+                try:
+                    smtp_client.quit()
+                except (OSError, smtplib.SMTPException):
+                    smtp_client.close()
 
-        result_dict = {"success": True}
+        return await self._smtp_result(
+            workflow_run_context, workflow_run_id, workflow_run_block_id, organization_id, message=message
+        )
+
+    async def _smtp_result(
+        self,
+        workflow_run_context: WorkflowRunContext,
+        workflow_run_id: str,
+        workflow_run_block_id: str,
+        organization_id: str | None,
+        failure_reason: str | None = None,
+        message: EmailMessage | None = None,
+    ) -> BlockResult:
+        success = failure_reason is None
+        result_dict: dict[str, Any] = {
+            "success": success,
+            **(_SMTP_ACCEPTED_OUTPUT if success else _SMTP_FAILED_OUTPUT),
+        }
+        if failure_reason is not None:
+            result_dict["error"] = failure_reason
+        if message is not None:
+            result_dict.update(_sent_message_fields(message, self.secret_redactor(workflow_run_context), copies=False))
         await self.record_output_parameter_value(workflow_run_context, workflow_run_id, result_dict)
         return await self.build_block_result(
-            success=True,
-            failure_reason=None,
+            success=success,
+            failure_reason=failure_reason,
             output_parameter_value=result_dict,
-            status=BlockStatus.completed,
+            status=BlockStatus.completed if success else BlockStatus.failed,
             workflow_run_block_id=workflow_run_block_id,
             organization_id=organization_id,
         )
@@ -20610,9 +20769,19 @@ class HttpRequestBlock(Block):
             )
 
 
+# Resolves after two frames, or after 100 ms in a tab that is not drawing frames.
+_NEXT_FRAME_SCRIPT = (
+    "() => new Promise(resolve => { requestAnimationFrame(() => requestAnimationFrame(resolve)); "
+    "setTimeout(resolve, 100); })"
+)
+
+
 class PrintPageBlock(Block):
     block_type: Literal[BlockType.PRINT_PAGE] = BlockType.PRINT_PAGE  # type: ignore
 
+    capture_format: PrintPageCaptureFormat = Field(
+        default=PrintPageCaptureFormat.PDF, description=PRINT_PAGE_CAPTURE_FORMAT_DESCRIPTION
+    )
     include_timestamp: bool = True
     custom_filename: str | None = None
     format: str = "A4"
@@ -20787,6 +20956,39 @@ class PrintPageBlock(Block):
                     raise
                 page = replacement
 
+    async def _capture_png(self, *, browser_state: BrowserState, page: Page, workflow_run_id: str) -> bytes:
+        secrets = app.WORKFLOW_CONTEXT_MANAGER.secret_values_for_drop_check(workflow_run_id)
+        timeout_seconds = settings.BROWSER_SCREENSHOT_TIMEOUT_MS / 1000
+
+        # A page draws a field rendered by scrolling, or a new mask, only on its next frame, and a cross-site iframe
+        # draws in its own process, so every frame draws before and after the mask pass.
+        async def draw(frame: Frame) -> None:
+            if not await frame_has_no_content(frame):
+                await frame.evaluate(_NEXT_FRAME_SCRIPT)
+
+        # Best effort: a frame that runs no scripts or is navigating never answers.
+        async def draw_every_frame() -> None:
+            frames = [f for f in page.frames if not f.is_detached()]
+            await asyncio.gather(*(asyncio.wait_for(draw(f), 0.5) for f in frames), return_exceptions=True)
+
+        async def mask_screen() -> None:
+            async with asyncio.timeout(timeout_seconds):
+                await draw_every_frame()
+                await mask_secret_fields(page, secrets)
+                await draw_every_frame()
+
+        # Runs before the next scroll can remove an unmasked field from the page.
+        async def check_screen() -> None:
+            async with asyncio.timeout(timeout_seconds):
+                if not await mask_secret_fields(page, secrets, mask=False):
+                    raise RuntimeError("a secret field was unmasked during the capture")
+
+        png = await browser_state.take_fullpage_screenshot(before_capture=mask_screen, after_capture=check_screen)
+        # The capture reads the browser state's working tab, so the masked tab must still be that tab.
+        if await browser_state.get_working_page(prune_excess_pages=False) is not page:
+            raise RuntimeError("the working tab changed during the capture")
+        return png
+
     async def _upload_pdf_artifact(
         self,
         *,
@@ -20948,53 +21150,84 @@ class PrintPageBlock(Block):
                 organization_id=organization_id,
             )
 
-        pdf_options = self._build_pdf_options()
+        is_png = self.capture_format == PrintPageCaptureFormat.PNG
+        if is_png:
+            try:
+                file_bytes = await self._capture_png(
+                    browser_state=browser_state, page=page, workflow_run_id=workflow_run_id
+                )
+            except Exception as e:
+                error_msg = str(e) or type(e).__name__
+                LOG.warning(
+                    "PrintPageBlock Failed to take the screenshot",
+                    error=error_msg,
+                    workflow_run_id=workflow_run_id,
+                    exc_info=True,
+                )
+                return await self.build_block_result(
+                    success=False,
+                    failure_reason=f"Failed to take the screenshot: {error_msg}",
+                    status=BlockStatus.failed,
+                    workflow_run_block_id=workflow_run_block_id,
+                    organization_id=organization_id,
+                )
+        else:
+            try:
+                file_bytes = await self._render_pdf(
+                    browser_state=browser_state,
+                    page=page,
+                    pdf_options=self._build_pdf_options(),
+                    workflow_run_id=workflow_run_id,
+                )
+            except Exception as e:
+                error_msg = str(e)
+                if "pdf" in error_msg.lower() and (
+                    "not supported" in error_msg.lower() or "chromium" in error_msg.lower()
+                ):
+                    error_msg = "PDF generation requires Chromium browser. Current browser does not support page.pdf()."
+                LOG.warning(
+                    "PrintPageBlock Failed to generate PDF",
+                    error=error_msg,
+                    workflow_run_id=workflow_run_id,
+                    exc_info=True,
+                )
+                return await self.build_block_result(
+                    success=False,
+                    failure_reason=f"Failed to generate PDF: {error_msg}",
+                    status=BlockStatus.failed,
+                    workflow_run_block_id=workflow_run_block_id,
+                    organization_id=organization_id,
+                )
 
-        try:
-            pdf_bytes = await self._render_pdf(
-                browser_state=browser_state,
-                page=page,
-                pdf_options=pdf_options,
-                workflow_run_id=workflow_run_id,
-            )
-        except Exception as e:
-            error_msg = str(e)
-            if "pdf" in error_msg.lower() and ("not supported" in error_msg.lower() or "chromium" in error_msg.lower()):
-                error_msg = "PDF generation requires Chromium browser. Current browser does not support page.pdf()."
-            LOG.warning(
-                "PrintPageBlock Failed to generate PDF", error=error_msg, workflow_run_id=workflow_run_id, exc_info=True
-            )
-            return await self.build_block_result(
-                success=False,
-                failure_reason=f"Failed to generate PDF: {error_msg}",
-                status=BlockStatus.failed,
-                workflow_run_block_id=workflow_run_block_id,
-                organization_id=organization_id,
-            )
-
+        extension = ".png" if is_png else ".pdf"
         timestamp_str = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
         if self.custom_filename:
             filename = self.render_templatable_field("custom_filename", self.custom_filename, workflow_run_context)
             filename = self._sanitize_filename(filename)
-            if not filename.endswith(".pdf"):
-                filename += ".pdf"
+            if is_png:
+                filename = re.sub(r"\.(pdf|png)$", "", filename, flags=re.IGNORECASE)
+            if not filename.endswith(extension):
+                filename += extension
         else:
-            filename = f"page_{timestamp_str}.pdf"
+            filename = f"page_{timestamp_str}{extension}"
 
-        # Save PDF to download directory so it appears in runs UI
+        # Save the file to the download directory so it appears in runs UI
         download_dir = get_download_dir(resolved_download_id)
         file_path = os.path.join(download_dir, filename)
         async with aiofiles.open(file_path, "wb") as f:
-            await f.write(pdf_bytes)
+            await f.write(file_bytes)
 
-        # Upload to artifact storage for downstream block access (e.g., File Extraction Block)
-        artifact_uri, artifact_url = await self._upload_pdf_artifact(
-            pdf_bytes=pdf_bytes,
-            workflow_run_id=workflow_run_id,
-            workflow_run_block_id=workflow_run_block_id,
-            workflow_run_context=workflow_run_context,
-            organization_id=organization_id,
-        )
+        artifact_uri: str | None = None
+        artifact_url: str | None = None
+        if not is_png:
+            # Upload to artifact storage for downstream block access (e.g., File Extraction Block)
+            artifact_uri, artifact_url = await self._upload_pdf_artifact(
+                pdf_bytes=file_bytes,
+                workflow_run_id=workflow_run_id,
+                workflow_run_block_id=workflow_run_block_id,
+                workflow_run_context=workflow_run_context,
+                organization_id=organization_id,
+            )
 
         artifact_org_id = organization_id or workflow_run_context.organization_id
         downloaded_files = await self._register_pdf_as_downloaded_file(
@@ -21004,16 +21237,41 @@ class PrintPageBlock(Block):
             download_run_id=resolved_download_id,
         )
 
+        # The screenshot has no artifact copy, so the registered download is its only link for later steps.
+        own_file: FileInfo | None = None
+        if is_png:
+            checksum = hashlib.sha256(file_bytes).hexdigest()
+            own_file = next(
+                (fi for fi in downloaded_files if fi.filename == filename and fi.checksum in (None, checksum)), None
+            )
+            if own_file is None:
+                LOG.warning(
+                    "PrintPageBlock screenshot is not among the registered downloads",
+                    workflow_run_id=workflow_run_id,
+                    workflow_run_block_id=workflow_run_block_id,
+                    registered_file_count=len(downloaded_files),
+                )
+                return await self.build_block_result(
+                    success=False,
+                    failure_reason="Failed to save the screenshot",
+                    status=BlockStatus.failed,
+                    workflow_run_block_id=workflow_run_block_id,
+                    organization_id=organization_id,
+                )
         current_context = skyvern_context.current()
         downloaded_files = filter_downloaded_files_for_current_iteration(
             downloaded_files,
             current_context.loop_internal_state if current_context else None,
             aliases=app.STORAGE.get_downloaded_file_signature_aliases,
         )
+        # The screenshot goes first, so downloaded_file_urls[0] is its link even when the run has other downloads.
+        # It is also put back when a loop iteration saves the same bytes under the same name as an earlier one.
+        if own_file is not None:
+            downloaded_files = [own_file, *(fi for fi in downloaded_files if fi != own_file)]
         output = {
             "filename": filename,
             "file_path": file_path,
-            "size_bytes": len(pdf_bytes),
+            "size_bytes": len(file_bytes),
             "artifact_uri": artifact_uri,
             "artifact_url": artifact_url,
             "downloaded_files": [fi.model_dump() for fi in downloaded_files],

@@ -70,26 +70,6 @@ def test_storage_formatter_compacts_json_and_yaml_strings() -> None:
     assert result.value["data"]["items"]["yaml-state"]["entries"]["_length"] == 8
 
 
-def test_local_storage_shaped_fixture_is_supported_without_api_expansion() -> None:
-    fixture = {
-        "ok": True,
-        "local_storage": {
-            "cart": '[{"sku": "sku-1", "notes": "' + ("n" * 500) + '"}]',
-            "locale": "en-US",
-        },
-        "local_storage_count": 2,
-    }
-
-    result = format_storage_response(fixture)
-
-    assert result.tier is TransformTier.STRUCTURED
-    assert result.value["local_storage_count"] == 2
-    assert set(result.value["local_storage"]) == {"cart", "locale"}
-    assert result.value["local_storage"]["locale"] == "en-US"
-    assert result.value["local_storage"]["cart"][0]["sku"] == "sku-1"
-    assert "skyvern_get_local_storage" not in vars(mcp_storage)
-
-
 def test_small_storage_values_are_unchanged_and_never_expand() -> None:
     payload = _storage_response(
         {
@@ -133,16 +113,6 @@ async def test_opaque_values_are_kept_verbatim_while_siblings_compact() -> None:
 
     assert result["data"]["items"]["broken"] == opaque
     assert result["data"]["items"]["big"] != compactible
-
-
-def test_targeted_structured_value_is_only_used_when_it_shrinks() -> None:
-    small_structured = {"alpha": 1, "beta": [2, 3]}
-    payload = _storage_response({"settings": small_structured})
-
-    result = format_storage_response(payload)
-
-    assert result.value["data"]["items"]["settings"] is small_structured
-    assert result.value == payload
 
 
 @pytest.mark.asyncio

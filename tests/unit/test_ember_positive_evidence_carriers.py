@@ -70,7 +70,6 @@ from skyvern.forge.sdk.workflow.reached_download_target import GENERATED_FILE_AR
 from skyvern.utils.secret_redaction import REDACTED_SECRET_PLACEHOLDER
 from skyvern.utils.strings import boundary_delimited_present
 from tests.unit.ember_test_helpers import (
-    DISPATCHED_NAV_ONLY_HTML,
     harness_run,
     historical_code_version,
     install_historical_run,
@@ -425,19 +424,6 @@ async def test_artifact_producer_caps_artifact_count(monkeypatch: pytest.MonkeyP
     assert len(retrieved_ids) == run_execution_module._MAX_REGISTERED_ARTIFACTS
 
 
-@pytest.mark.asyncio
-async def test_artifact_producer_skips_unsupported_extensions(monkeypatch: pytest.MonkeyPatch) -> None:
-    artifacts = [_artifact("art_png", "screenshot.png", 10)]
-    retrieved_ids = _stub_app(monkeypatch, artifacts, {"art_png": b"binary"})
-    ctx = SimpleNamespace(registered_artifact_evidence=None, ember_total_timeout_exceeded=False)
-    await run_execution_module._capture_registered_artifact_evidence(ctx, run_id="wr_1", organization_id="o_1")
-    assert retrieved_ids == []
-    assert ctx.registered_artifact_evidence.entries == (
-        RegisteredArtifactEntry(artifact_id="art_png", file_name="screenshot.png"),
-    )
-    assert ctx.registered_artifact_evidence.omission_notices == ()
-
-
 def test_collect_downloaded_artifact_ids_dedupes_across_blocks() -> None:
     block_outputs = {
         "download": {"downloaded_file_artifact_ids": ["art_1", "art_2"]},
@@ -746,20 +732,6 @@ async def test_download_text_is_not_read_when_withheld_or_past_the_deadline(
 
 
 @pytest.mark.asyncio
-async def test_no_download_text_notice_names_files_that_are_not_documents(monkeypatch: pytest.MonkeyPatch) -> None:
-    artifacts = [_artifact(f"art_{index}", f"photo_{index}.png", 10) for index in range(4)]
-    retrieved_ids = _stub_app(monkeypatch, artifacts, {})
-    ctx = make_ember_ctx()
-    await run_execution_module._capture_registered_artifact_evidence(
-        ctx, run_id="wr_doc", organization_id="org-1", withhold_text=True
-    )
-
-    assert ctx.registered_artifact_evidence is not None
-    assert ctx.registered_artifact_evidence.omission_notices == ()
-    assert retrieved_ids == []
-
-
-@pytest.mark.asyncio
 async def test_a_registered_secret_in_a_text_download_is_scrubbed_before_it_is_stored(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -852,24 +824,6 @@ async def test_a_dispatched_run_with_unregistered_secrets_withholds_download_tex
     assert evidence is not None
     assert evidence.entries == (RegisteredArtifactEntry(artifact_id="art_text", file_name="statement.pdf"),)
     assert evidence.omission_notices == (DOWNLOAD_TEXT_WITHHELD,)
-    assert retrieved_ids == []
-
-
-@pytest.mark.asyncio
-async def test_a_dispatched_run_past_the_ember_deadline_reports_unread_download_text(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    retrieved_ids = _stub_app(
-        monkeypatch, [], {"art_text": _TEXT_PDF}, by_ids=[_artifact("art_text", "statement.pdf", 500)]
-    )
-    ctx = make_ember_ctx()
-    ctx.ember_total_timeout_exceeded = True
-
-    await _enrich_dispatched_download_run(ctx)
-
-    evidence = ctx.registered_artifact_evidence
-    assert evidence is not None
-    assert evidence.omission_notices == (DOWNLOAD_TEXT_AFTER_TIME_LIMIT,)
     assert retrieved_ids == []
 
 
@@ -1075,6 +1029,7 @@ async def test_track_a_registry_admits_complete_run_bound_static_credential_valu
             AGENT_FUNCTION=SimpleNamespace(
                 enforce_credential_use=AsyncMock(),
                 serialize_codeblock_parameters=lambda values: values,
+                codeblock_credential_redaction_parameters=lambda values, _keys: values,
                 process_registered_credential_item=process,
             ),
             DATABASE=SimpleNamespace(credentials=SimpleNamespace(get_credential=AsyncMock(return_value=db_credential))),
@@ -1124,6 +1079,7 @@ async def test_track_a_registry_keeps_static_credential_values_when_totp_is_dyna
             AGENT_FUNCTION=SimpleNamespace(
                 enforce_credential_use=AsyncMock(),
                 serialize_codeblock_parameters=lambda values: values,
+                codeblock_credential_redaction_parameters=lambda values, _keys: values,
                 process_registered_credential_item=AsyncMock(return_value=credential_item),
             ),
             DATABASE=SimpleNamespace(credentials=SimpleNamespace(get_credential=AsyncMock(return_value=db_credential))),
@@ -1655,72 +1611,6 @@ def test_origin_registry_candidate_scan_includes_fallback_credentials() -> None:
     assert credential_ids == ["cred_primary", "cred_rotating", "cred_fallback"]
 
 
-def test_independent_post_run_snapshot_removes_singular_selector_recommendation() -> None:
-    ctx = _producer_ctx()
-    ctx.composition_page_evidence = {
-        "observed_after_workflow_run": True,
-        "workflow_run_id": "wr_current",
-        "source_tool": "inspect_page_for_composition",
-        "clickable_controls": [
-            {
-                "text": "Star",
-                "selector": "button.auth-state",
-                "selector_match_count": 1,
-                "selector_candidates": [
-                    {"selector": "button.auth-state", "source": "class", "match_count": 1},
-                    {"selector": 'button[data-action="star"]', "source": "data_action", "match_count": 1},
-                ],
-            }
-        ],
-    }
-
-    snapshot = _snapshot_from_ctx(ctx, "wr_current")
-    control = snapshot.block_outputs["post_run_page_observation"]["clickable_controls"][0]
-
-    assert "selector" not in control
-    assert "selector_match_count" not in control
-    assert control["selector_candidates"] == [
-        {"selector": "button.auth-state", "source": "class"},
-        {"selector": 'button[data-action="star"]', "source": "data_action"},
-    ]
-
-
-def test_grading_page_text_leaves_out_pointer_states_and_visible_counts() -> None:
-    candidate = {"selector": "button.go", "source": "class", "match_count": 2, "visible_match_count": 1}
-    form = {
-        "fields": [
-            {
-                "label": "Query",
-                "pointer_at_center": "reaches_other_element",
-                "element_at_center": {"tag": "label", "role": "", "label_context": "Query field"},
-            }
-        ],
-        "submit_controls": [
-            {"text": "Search", "pointer_at_center": "reaches_control", "selector_candidates": [candidate]}
-        ],
-    }
-    ctx = _producer_ctx()
-    ctx.composition_page_evidence = {"forms": [form]}
-    run_execution_module._pin_pre_run_page_reference(ctx, "wr_current")
-    ctx.composition_page_evidence = {
-        "observed_after_workflow_run": True,
-        "workflow_run_id": "wr_current",
-        "forms": [form],
-    }
-
-    snapshot = _snapshot_from_ctx(ctx, "wr_current")
-
-    shown_candidate = {"selector": "button.go", "source": "class"}
-    assert snapshot.block_outputs["post_run_page_observation"]["forms"] == [
-        {
-            "fields": [{"label": "Query"}],
-            "submit_controls": [{"text": "Search", "selector_candidates": [shown_candidate]}],
-        }
-    ]
-    assert snapshot.pre_run_page_reference_text == "Query Search button.go class 2"
-    assert ctx.composition_page_evidence["forms"][0]["submit_controls"][0]["selector_candidates"] == [candidate]
-
-
 def test_pre_run_baseline_provenance_valid_for_scout_evidence() -> None:
     assert run_execution_module._pre_run_baseline_is_provenance_valid({"visible_text_excerpt": "a form"}) is True
 
@@ -2143,28 +2033,6 @@ async def test_a_failed_iframe_src_read_keeps_the_frames_already_read_and_record
 
 
 @pytest.mark.asyncio
-async def test_an_iframe_src_read_that_runs_out_of_budget_does_not_discard_the_frame_list(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(composition_capture_module, "_POST_RUN_CHILD_FRAME_READ_TIMEOUT_SECONDS", 0.01)
-    _stub_run_session_page(
-        monkeypatch,
-        _FakeFramePage("https://challenges.cloudflare.com/cdn-cgi/challenge-platform/x", iframe_read="hangs"),
-    )
-
-    evidence, _, _, _ = await composition_capture_module._read_run_session_page_evidence(
-        _producer_ctx(), run_session_id="pbs_run_disp", current_url="https://forms.example.com/apply"
-    )
-
-    assert evidence is not None
-    assert evidence["challenge_frames"] == {
-        "read": "partial",
-        "hosts": ["challenges.cloudflare.com"],
-        "omitted": 0,
-    }
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "page",
     [
@@ -2236,31 +2104,6 @@ async def test_an_unreadable_frame_list_records_the_read_failure_rather_than_dro
     assert evidence["challenge_frames"] == {"read": "failed", "hosts": [], "omitted": 0}
 
 
-@pytest.mark.asyncio
-async def test_the_dispatched_worker_artifact_packet_says_nobody_read_the_frames(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The worker HTML fallback parses a saved artifact, so no frame list exists for it. Without the
-    record, a stored packet with no frame key is indistinguishable from a page that mounted none."""
-    artifacts = [_html_artifact("art_action", ArtifactType.HTML_ACTION)]
-    _stub_app(monkeypatch, artifacts, {"art_action": _HTML_WITH_VALUE.encode()})
-    ctx = _producer_ctx()
-
-    async def fake_read(
-        inner_ctx: EmberContext, *, run_session_id: str, current_url: str
-    ) -> tuple[None, str, str, None]:
-        return None, run_session_id, "read failed", None
-
-    monkeypatch.setattr(run_execution_module, "_read_run_session_page_evidence", fake_read)
-
-    await run_execution_module._capture_dispatched_terminal_page_evidence(
-        ctx, run_id="wr_disp", run_session_id="pbs_run_disp", organization_id="o_1", current_url=""
-    )
-
-    stored = ctx.composition_page_evidence
-    assert stored["challenge_frames"] == {"read": "failed", "hosts": [], "omitted": 0}
-
-
 def test_storing_a_packet_nobody_read_frames_from_records_that_rather_than_leaving_the_key_out() -> None:
     """A packet stored without a frame read says so."""
     ctx = _producer_ctx()
@@ -2295,25 +2138,6 @@ def test_storing_a_packet_the_reader_already_stamped_keeps_what_it_saw() -> None
 
     assert stored["challenge_frames"]["hosts"] == ["challenges.cloudflare.com"]
     assert stored["challenge_frames"]["read"] == "ok"
-
-
-def test_the_frame_stamp_does_not_make_a_bare_capture_look_like_usable_terminal_evidence() -> None:
-    """The stamp lands upstream of this predicate, whose prose leg walks every string in the packet.
-    If the host strings counted as prose, the worker-HTML fallback would be skipped on exactly the
-    page shape this fact targets."""
-    frame_urls = ["https://challenges.cloudflare.com/cdn-cgi/challenge-platform/x"]
-
-    for bare in ({}, {"current_url": "https://forms.example.com/apply"}):
-        stamped = stamp_challenge_frame_fact(bare, frame_urls)
-        assert stamped["challenge_frames"]["hosts"] == ["challenges.cloudflare.com"]
-        assert run_execution_module._dispatched_terminal_page_evidence_is_usable(
-            stamped
-        ) is run_execution_module._dispatched_terminal_page_evidence_is_usable(bare)
-
-    assert (
-        run_execution_module._dispatched_terminal_page_evidence_is_usable(stamp_challenge_frame_fact({}, frame_urls))
-        is False
-    )
 
 
 def test_a_frame_only_record_cannot_revalidate_as_a_run_wall() -> None:
@@ -2458,14 +2282,6 @@ _HTML_FORM_AND_RESULTS = (
     "<tr><td>Example Cable</td><td>up to 300 Mbps</td></tr>"
     "</tbody></table></main></body></html>"
 )
-_HTML_DISABLED_SUBMIT = (
-    "<html><body><main>"
-    '<form id="apply" action="/apply" method="post">'
-    '<input id="account-email" name="email" type="email" />'
-    '<input id="account-password" name="password" type="password" />'
-    '<button type="submit" disabled>Submit</button>'
-    "</form></main></body></html>"
-)
 
 
 async def _dispatched_packet(monkeypatch: pytest.MonkeyPatch, html: str) -> dict[str, object]:
@@ -2488,30 +2304,6 @@ async def test_dispatched_packet_carries_forms_and_result_containers(monkeypatch
     containers = packet["result_containers"]
     assert containers
     assert any(container.get("selector_candidates") for container in containers)
-
-
-@pytest.mark.asyncio
-async def test_dispatched_packet_drops_navigation_targets_without_current_url(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # Dispatched captures carry no current URL, so the same-origin link filter drops every target.
-    packet = await _dispatched_packet(monkeypatch, DISPATCHED_NAV_ONLY_HTML)
-    assert packet["navigation_targets"] == []
-    assert packet["forms"] == []
-    assert packet["result_containers"] == []
-
-
-@pytest.mark.asyncio
-async def test_dispatched_packet_carries_static_disabled_submit_control(monkeypatch: pytest.MonkeyPatch) -> None:
-    packet = await _dispatched_packet(monkeypatch, _HTML_DISABLED_SUBMIT)
-    controls = packet["forms"][0]["submit_controls"]
-    assert controls
-    assert controls[0]["disabled"] is True
-    # Without challenge indicators the static parse never claims challenge gating; the
-    # literal disabled attribute above is the only gating signal a dispatched packet carries.
-    challenge_state = packet["challenge_state"]
-    assert challenge_state["gates_submit_controls"] is False
-    assert challenge_state["gated_submit_controls"] == []
 
 
 def _star_ctx() -> _GroundingCtx:

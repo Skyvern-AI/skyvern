@@ -24,6 +24,7 @@ from skyvern.config import settings
 from skyvern.forge import app, forge_app_initializer, request_logging
 from skyvern.forge.sdk import credential_site_policy
 from skyvern.forge.sdk.core import organization_age_cache
+from skyvern.forge.sdk.db.models import Base
 from skyvern.forge.sdk.experimentation.code_block_ai_fallback import CODE_BLOCK_AI_FALLBACK_FLAG
 from skyvern.forge.sdk.experimentation.providers import NoOpExperimentationProvider
 from skyvern.forge.sdk.forge_log import setup_logger
@@ -70,6 +71,14 @@ def pytest_collection_finish(session: pytest.Session) -> None:
     # short-deadline tests late in a CI shard. Freezing them hides them from the GC and from gc.get_objects().
     gc.collect()
     gc.freeze()
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_runtest_teardown() -> None:
+    # Each base mapper keeps about 100 compiled flush statements keyed by dialect, which keep per-test engines' dialects
+    # and their type caches alive after the engines are disposed, for every full GC to re-scan.
+    for mapper in Base.registry.mappers:
+        mapper._compiled_cache.clear()
 
 
 @pytest.hookimpl(tryfirst=True)

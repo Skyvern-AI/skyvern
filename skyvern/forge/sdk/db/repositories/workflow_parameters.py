@@ -1945,10 +1945,13 @@ class WorkflowParametersRepository(BaseRepository):
         cancel_token: str,
         steer_id: str,
         steer: EmberSteerMessage | None = None,
-    ) -> EmberSteerMessage | None:
+        *,
+        authorized_turn: tuple[str, str | None] | None = None,
+    ) -> tuple[EmberPendingTurn, EmberSteerMessage | None]:
         """Validate the running turn before external screening (``steer`` None), then recheck and record.
 
-        An already-recorded ``steer_id`` returns the stored message, so a retry never records twice.
+        Return the turn observed under the row lock with its message. Before writing, recheck the
+        identity authorized by the caller, including on an idempotent retry after screening.
         """
         async with self.Session() as session:
             chat = await self._locked_question_chat(session, organization_id, chat_id)
@@ -1962,18 +1965,20 @@ class WorkflowParametersRepository(BaseRepository):
             )
             if entry is None:
                 raise ValueError("The Copilot turn has ended")
+            if steer is not None and authorized_turn != (entry.turn_id, entry.starter_user_id):
+                raise ValueError("The Copilot turn has changed")
             existing = next((item for item in entry.steer_messages if item.steer_id == steer_id), None)
             if existing is not None:
-                return existing
+                return entry, existing
+            if steer is None:
+                return entry, None
             if len(entry.steer_messages) >= MAX_STEER_MESSAGES_PER_TURN:
                 raise ValueError("This Copilot turn cannot take more messages")
-            if steer is None:
-                return None
             entry.steer_messages.append(steer)
             entry.steer_messages.sort(key=lambda item: item.created_at)
             self._store_question_turn(chat, entry)
             await session.commit()
-            return steer
+            return entry, steer
 
     @db_operation("undelivered_copilot_steer_ids")
     async def undelivered_ember_steer_ids(self, organization_id: str, chat_id: str, turn_id: str) -> set[str]:

@@ -767,8 +767,11 @@ export type HttpRequestBlock = WorkflowBlockBase & {
   retry_non_idempotent?: boolean;
 };
 
+export type PrintPageCaptureFormat = "pdf" | "png";
+
 export type PrintPageBlock = WorkflowBlockBase & {
   block_type: "print_page";
+  capture_format?: PrintPageCaptureFormat;
   include_timestamp: boolean;
   custom_filename: string | null;
   format: string;
@@ -807,6 +810,11 @@ export type EmailInboxBlock = WorkflowBlockBase & {
   trigger_email?: boolean;
   organize_action?: EmailOrganizeAction | null;
   organize_label?: string | null;
+  unread_only?: boolean;
+  skip_label?: string | null;
+  received_since_run_start?: boolean;
+  received_after?: string | null;
+  max_wait_seconds?: number | null;
   parameters: Array<WorkflowParameter>;
 };
 

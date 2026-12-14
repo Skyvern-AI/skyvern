@@ -358,7 +358,7 @@ class AgentContext:
     # than by an unexplained browser failure. Reported to the model and the user as the cause.
     browser_session_continuity_deadline_expired: bool = False
     browser_session_continuity_acquisition_failure: BuildTestConnectFailure | None = None
-    # Each unsolved challenge solve can bill an external solver, so it is counted per browser session.
+    # Per browser session because a fresh browser is a separate attempt; reported to the model, never enforced as a cap.
     unsolved_page_challenges_by_session_id: dict[str, int] = field(default_factory=dict)
     image_captcha_reads: int = 0
     supports_vision: bool = True

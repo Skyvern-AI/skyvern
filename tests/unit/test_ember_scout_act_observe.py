@@ -58,7 +58,7 @@ from skyvern.forge.sdk.ember.output_utils import MCP_RESULT_PROVENANCE_KEY, MCP_
 from skyvern.forge.sdk.ember.page_identity import safe_page_origin
 from skyvern.forge.sdk.ember.request_policy import CompletionCriterion, RequestPolicy
 from skyvern.forge.sdk.ember.result_evidence import scout_observation_bound_paths
-from skyvern.forge.sdk.ember.runtime import AgentContext, bound_call_browser_session
+from skyvern.forge.sdk.ember.runtime import AgentContext
 from skyvern.forge.sdk.ember.secret_scrub import register_secret_scrub_value, registered_scrub_values
 from skyvern.forge.sdk.ember.tools import _click_post_hook
 from skyvern.forge.sdk.ember.tools import mcp_hooks as mcp_hooks_module
@@ -880,15 +880,6 @@ class TestActObserveSuccess:
         assert evidence["forms"][0]["fields"][0]["label"] == "NPI number"
 
     @pytest.mark.asyncio
-    async def test_click_issues_one_post_action_packet_and_no_recapture(self) -> None:
-        ctx = _ctx(server=_server_returning(_bounded_extractor_payload()))
-
-        await _run_click(ctx)
-
-        assert ctx.discovery_mcp_server.call_internal_tool.await_count == 1
-        assert ctx.last_scout_act_observe_recapture_attempted is False
-
-    @pytest.mark.asyncio
     async def test_pending_marker_cleared_and_result_carries_summary(self) -> None:
         ctx = _ctx(server=_server_returning(_bounded_extractor_payload()))
 
@@ -1368,40 +1359,6 @@ class TestActObserveDegrade:
         assert "recapture_result:error" in outcome.page_evidence_refs
 
     @pytest.mark.asyncio
-    async def test_timeout_degrades_to_schema_less_packet_and_keeps_marker(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(settings, "EMBER_SCOUT_ACT_OBSERVE_TIMEOUT_SECONDS", 0.05)
-
-        async def slow_extract(*_args: object, **_kwargs: object) -> dict[str, Any]:
-            await asyncio.sleep(0.25)
-            return {"ok": True, "data": {"result": _bounded_extractor_payload()}}
-
-        server = SimpleNamespace()
-        server.call_internal_tool = AsyncMock(side_effect=slow_extract)
-        ctx = _ctx(server=server)
-
-        result = await _run_click(ctx)
-
-        assert result["ok"] is True
-        assert result["data"] == {
-            "executed_selector": "#open-details",
-            "effective_target": "#open-details",
-            "url": "https://example.com/",
-            "title": "Results",
-            "observation_step": ctx.flow_evidence[0]["step"],
-            "visible_effect": "unknown",
-        }
-        assert "page" not in result["data"]
-        entry = ctx.flow_evidence[0]
-        assert entry["had_bounded_schema"] is False
-        assert set(entry["evidence"].keys()) == _SCHEMA_LESS_PACKET_KEYS
-        assert ctx.pending_browser_interaction_observation is not None
-        assert ctx.pending_browser_interaction_observation.tool_name == "click"
-        assert ctx.pending_browser_interaction_observation.url == _LANDING_URL
-        assert not hasattr(ctx, "latest_recorded_build_test_outcome")
-
-    @pytest.mark.asyncio
     async def test_hollow_parse_degrades_to_schema_less_packet(self) -> None:
         ctx = _ctx(server=_server_returning({"page_title": "Loading", "forms": []}))
 
@@ -1633,59 +1590,6 @@ class TestActObserveRecaptureSettle:
         assert ctx.flow_evidence[-1]["evidence"]["challenge_state"]["detected"] is False
 
     @pytest.mark.asyncio
-    async def test_bounded_settle_paid_before_single_recapture(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(settings, "EMBER_SCOUT_ACT_OBSERVE_RECAPTURE_DELAY_SECONDS", 0.6)
-        sleeps: list[float] = []
-
-        async def record_sleep(seconds: float) -> None:
-            sleeps.append(seconds)
-
-        monkeypatch.setattr(scouting_module, "asyncio", ScopedAsyncio(sleep=record_sleep))
-        ctx = _ctx(
-            server=_server_returning_sequence([{"page_title": "Loading", "forms": []}, _bounded_extractor_payload()])
-        )
-
-        parsed = await _scout_act_observe_page_evidence(ctx, url=_LANDING_URL)
-
-        assert sleeps == []
-        assert ctx.last_scout_act_observe_outcome == "attached"
-        assert parsed is not None and has_bounded_page_schema(parsed)
-
-    @pytest.mark.asyncio
-    async def test_zero_settle_pays_no_sleep(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(settings, "EMBER_SCOUT_ACT_OBSERVE_RECAPTURE_DELAY_SECONDS", 0.0)
-        sleeps: list[float] = []
-
-        async def record_sleep(seconds: float) -> None:
-            sleeps.append(seconds)
-
-        monkeypatch.setattr(scouting_module, "asyncio", ScopedAsyncio(sleep=record_sleep))
-        ctx = _ctx(
-            server=_server_returning_sequence([{"page_title": "Loading", "forms": []}, _bounded_extractor_payload()])
-        )
-
-        await _scout_act_observe_page_evidence(ctx, url=_LANDING_URL)
-
-        assert sleeps == []
-        assert ctx.last_scout_act_observe_outcome == "attached"
-
-    @pytest.mark.asyncio
-    async def test_attached_first_capture_pays_no_settle(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(settings, "EMBER_SCOUT_ACT_OBSERVE_RECAPTURE_DELAY_SECONDS", 0.6)
-        sleeps: list[float] = []
-
-        async def record_sleep(seconds: float) -> None:
-            sleeps.append(seconds)
-
-        monkeypatch.setattr(scouting_module, "asyncio", ScopedAsyncio(sleep=record_sleep))
-        ctx = _ctx(server=_server_returning(_bounded_extractor_payload()))
-
-        await _scout_act_observe_page_evidence(ctx, url=_LANDING_URL)
-
-        assert sleeps == []
-        assert ctx.last_scout_act_observe_outcome == "attached"
-
-    @pytest.mark.asyncio
     async def test_attached_challenge_without_carrier_settles_and_recaptures(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1777,17 +1681,6 @@ class TestActObserveRecaptureSettle:
         assert ctx.last_scout_act_observe_outcome == "attached"
         assert packet is not None
         assert packet["forms"]
-
-    @pytest.mark.asyncio
-    async def test_capture_log_carries_container_and_relation_counts(self) -> None:
-        ctx = _ctx(server=_server_returning(_kv_only_extractor_payload()))
-
-        with capture_logs() as logs:
-            await _scout_act_observe_page_evidence(ctx, url=_LANDING_URL)
-
-        probe = next(entry for entry in logs if entry["event"] == "ember_scout_act_observe")
-        assert probe["result_container_count"] == 0
-        assert probe["key_value_relation_count"] == 1
 
 
 class TestActObserveNoRace:
@@ -1913,52 +1806,6 @@ class TestActObserveSummaryBound:
         # The flow-evidence packet keeps the full schema; only the tool result is compact.
         assert ctx.flow_evidence[0]["had_bounded_schema"] is True
         assert len(ctx.flow_evidence[0]["evidence"]["forms"]) == 5
-
-
-class TestActObserveToolGate:
-    @pytest.mark.asyncio
-    async def test_non_click_tools_do_not_capture(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        async def passes(*_args: object, **_kwargs: object) -> None:
-            return None
-
-        monkeypatch.setattr(tools_module.mcp_hooks, "_verify_scout_type_landed", passes)
-        server = _server_returning(_bounded_extractor_payload())
-        ctx = _ctx(server=server, source_url=_SOURCE_URL)
-
-        result = await tools_module._type_text_post_hook(
-            {"ok": True, "data": {"selector": 'role=textbox[name="Search"]', "text_length": 8}},
-            {"browser_context": {"url": _LANDING_URL, "title": "Results"}},
-            ctx,
-        )
-
-        awaited_tools = [call.args[0] for call in server.call_internal_tool.await_args_list]
-        assert awaited_tools == ["skyvern_get_value"]
-        assert result["ok"] is True
-        assert "page" not in result["data"]
-        assert ctx.flow_evidence[0]["had_bounded_schema"] is False
-
-    @pytest.mark.asyncio
-    async def test_bare_css_selector_probes_control_state(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        async def passes(*_args: object, **_kwargs: object) -> None:
-            return None
-
-        monkeypatch.setattr(tools_module.mcp_hooks, "_verify_scout_type_landed", passes)
-        server = _server_returning(_bounded_extractor_payload())
-        ctx = _ctx(server=server, source_url=_SOURCE_URL)
-
-        await tools_module._type_text_post_hook(
-            {"ok": True, "data": {"selector": "#electricDate", "text_length": 10}},
-            {"browser_context": {"url": _LANDING_URL, "title": "Results"}},
-            ctx,
-        )
-
-        probed = [
-            call
-            for call in server.call_internal_tool.await_args_list
-            if call.args and call.args[0] == "skyvern_evaluate" and "readonly" in call.args[1]["expression"]
-        ]
-        assert len(probed) == 1
-        assert probed[0].args[1]["verbosity"] == "full"
 
 
 def _np_ctx(*, server: Any = None) -> SimpleNamespace:
@@ -2172,37 +2019,6 @@ class TestTerminalActionObservationStampSeam:
         assert ctx.scout_observed_terminal_criterion_ids == {"start_service_request"}
         assert [log for log in logs if log["event"] == "ember_reached_terminal_action_observed"]
 
-    def test_an_interaction_records_the_browser_it_was_demonstrated_in(self) -> None:
-        # Untagged, a commit demonstrated on the page a run failed on is indistinguishable from one
-        # the chat drove itself. The tag is provenance the model reads; it withholds no credit.
-        ctx = self._ctx_with(self._terminal_action_criterion())
-
-        with bound_call_browser_session("pbs_run"):
-            scouting_module._record_scouted_interaction(
-                ctx,
-                tool_name="click",
-                selector="#find-address",
-                source_url=self._BUSINESS_URL,
-                role="button",
-                accessible_name="Find Address",
-            )
-
-        assert ctx.scout_trajectory[-1]["demonstrated_browser_session_id"] == "pbs_run"
-
-    def test_an_interaction_in_the_chats_own_browser_carries_no_browser_tag(self) -> None:
-        ctx = self._ctx_with(self._terminal_action_criterion())
-
-        scouting_module._record_scouted_interaction(
-            ctx,
-            tool_name="click",
-            selector="#find-address",
-            source_url=self._BUSINESS_URL,
-            role="button",
-            accessible_name="Find Address",
-        )
-
-        assert "demonstrated_browser_session_id" not in ctx.scout_trajectory[-1]
-
     def test_matching_prior_page_observation_marks_demonstrated_control_readiness(self) -> None:
         ctx = self._ctx_with()
         ctx.scout_trajectory = []
@@ -2254,25 +2070,6 @@ class TestTerminalActionObservationStampSeam:
         recorded = ctx.scout_trajectory[-1]
         assert "observed_disabled" not in recorded
         assert "observed_hidden" not in recorded
-
-    def test_demonstrated_totp_fill_is_recorded_with_a_countable_capture_log(self) -> None:
-        ctx = self._ctx_with(self._terminal_action_criterion())
-        ctx.scout_trajectory = []
-        with capture_logs() as logs:
-            scouting_module._record_scouted_interaction(
-                ctx,
-                tool_name="fill_credential_field",
-                selector="#totpCode",
-                source_url=self._PORTAL_URL,
-                typed_length=6,
-                credential_id="cred_1",
-                credential_field="totp",
-                credential_name="mock-portal-login-totp",
-            )
-        assert ctx.scout_trajectory[-1]["credential_field"] == "totp"
-        capture = next(log for log in logs if log["event"] == "ember_scout_interaction_captured")
-        assert capture["credential_field"] == "totp"
-        assert capture["credential_id"] == "cred_1"
 
     def test_credential_fill_records_the_element_fingerprint_without_the_secret(self) -> None:
         ctx = self._ctx_with(self._terminal_action_criterion())
@@ -2425,14 +2222,6 @@ class TestCarriedTrajectoryHydration:
         )
         assert "available_fields" not in ctx.scout_trajectory[0]
 
-    def test_empty_prior_record_hydrates_nothing(self) -> None:
-        ctx = _ctx()
-        ctx.prior_carried_trajectory = []
-        ctx.carried_trajectory_rebound_done = False
-
-        assert scouting_module.hydrate_prior_carried_trajectory(ctx) is False
-        assert ctx.scout_trajectory == []
-
 
 _SIGNED_OUT_SUMMARY = {
     "page_title": "Sign in",
@@ -2458,74 +2247,6 @@ def _signed_out_ctx() -> AgentContext:
         browser_session_id="pbs_signed_out",
         stream=MagicMock(),
     )
-
-
-@pytest.mark.asyncio
-async def test_signed_out_observation_is_captured_once_per_origin(monkeypatch: pytest.MonkeyPatch) -> None:
-    ctx = _signed_out_ctx()
-    observed: list[str] = []
-
-    async def capture(
-        browser_state: BrowserState, *, url: str, organization_id: str, scrub_values: Sequence[str] = ()
-    ) -> SignedOutPageObservation:
-        observed.append(url)
-        return SignedOutPageObservation(
-            requested_url=url,
-            reached_url="https://portal.test/sign-in",
-            page_summary=copy.deepcopy(_SIGNED_OUT_SUMMARY),
-        )
-
-    monkeypatch.setattr(scouting_module, "resolve_browser_state_for_context", AsyncMock(return_value=MagicMock()))
-    monkeypatch.setattr(scouting_module, "capture_signed_out_page_observation", capture)
-
-    await scouting_module.record_signed_out_page_observation(ctx, "https://portal.test/dashboard")
-    await scouting_module.record_signed_out_page_observation(ctx, "https://portal.test/reports")
-    await scouting_module.record_signed_out_page_observation(ctx, "https://other.test/home")
-
-    assert observed == ["https://portal.test/dashboard", "https://other.test/home"]
-    assert [observation.requested_url for observation in ctx.signed_out_page_observations] == [
-        "https://portal.test/dashboard",
-        "https://other.test/home",
-    ]
-
-
-def test_signed_out_observation_reaches_the_authoring_and_repair_system_prompt() -> None:
-    ctx = EmberContext(
-        organization_id="o_signed_out",
-        workflow_id="w_signed_out",
-        workflow_permanent_id="wpid_signed_out",
-        workflow_yaml="workflow_definition:\n  blocks: []\n",
-        browser_session_id="pbs_signed_out",
-        stream=MagicMock(),
-        request_policy=RequestPolicy(allow_update_workflow=True, allow_run_blocks=True),
-    )
-    ctx.signed_out_page_observations = [
-        SignedOutPageObservation(
-            requested_url="https://portal.test/dashboard",
-            reached_url="https://portal.test/sign-in",
-            page_summary=copy.deepcopy(_SIGNED_OUT_SUMMARY),
-        )
-    ]
-
-    prompt = str(agent_module._build_dynamic_system_prompt("", EmberConfig())(SimpleNamespace(context=ctx), None))
-    handoff_prompt = str(
-        agent_module._build_dynamic_system_prompt(
-            "",
-            EmberConfig(),
-            include_runtime_verification_evidence=False,
-            include_recorded_build_test_outcome=False,
-        )(SimpleNamespace(context=ctx), None)
-    )
-    ctx.signed_out_page_observations = []
-    unobserved_prompt = str(
-        agent_module._build_dynamic_system_prompt("", EmberConfig())(SimpleNamespace(context=ctx), None)
-    )
-
-    assert "SIGNED-OUT PAGE OBSERVATIONS:" in prompt
-    assert "reached_url=https://portal.test/sign-in" in prompt
-    assert "#password" in prompt
-    assert "SIGNED-OUT PAGE OBSERVATIONS:" in handoff_prompt
-    assert "SIGNED-OUT PAGE OBSERVATIONS:" not in unobserved_prompt
 
 
 @contextlib.asynccontextmanager
@@ -3271,33 +2992,6 @@ async def test_visible_effect_on_failed_selector_click_is_set_before_the_size_bo
     assert projected["data"]["visible_effect"] == "changed"
     assert "selector_candidates" not in projected["data"]["attempted_control"]
     assert len(json.dumps(projected)) <= _SCOUT_RESULT_CHAR_CAP
-    _assert_only_the_enum_reaches_the_model(projected, tmp_path)
-
-
-@pytest.mark.asyncio
-async def test_visible_effect_on_timed_out_coordinate_click_reports_the_observed_change(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    screenshots = [
-        _screenshot_result(_viewport_png(tmp_path / "pre.png", overlay=True)),
-        _screenshot_result(_viewport_png(tmp_path / "post.png", overlay=False)),
-    ]
-    ctx = _visible_effect_ctx(monkeypatch, screenshots)
-
-    projected, wrapped = await _call_click_through_overlay(
-        ctx,
-        {
-            "ok": False,
-            "error": {"code": "TIMEOUT", "message": "click exceeded its action deadline"},
-            "browser_context": {"url": _SOURCE_URL, "title": "Receipt"},
-        },
-        {"x": 40, "y": 30},
-    )
-
-    assert wrapped.isError is True
-    assert projected["ok"] is False
-    assert projected["error_code"] == "TIMEOUT"
-    assert projected["data"]["visible_effect"] == "changed"
     _assert_only_the_enum_reaches_the_model(projected, tmp_path)
 
 

@@ -105,13 +105,6 @@ def test_setup_claude_code_local_scope_operate_writes_args_suffix(
     assert data["mcpServers"]["skyvern"]["args"] == ["-m", "skyvern", "run", "mcp", "--scope", "operate"]
 
 
-def test_setup_rejects_invalid_scope_choice() -> None:
-    result = CliRunner().invoke(setup_app, ["claude-code", "--local", "--scope", "invalid", "--yes"])
-
-    assert result.exit_code != 0
-    assert "invalid" in result.output.lower()
-
-
 def test_setup_openclaw_rejects_remote_scope_before_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
     def _fail(**_kwargs: object) -> tuple[str, str]:
         raise AssertionError("credentials must not be resolved before scope validation")

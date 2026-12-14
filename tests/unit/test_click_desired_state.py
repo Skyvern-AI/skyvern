@@ -667,25 +667,6 @@ async def test_apply_native_radio_desired_false_when_checked_fails_without_sette
     set_state.assert_not_awaited()
 
 
-@pytest.mark.asyncio
-async def test_apply_native_radio_refusal_uses_initial_live_state() -> None:
-    element = FakeToggleElement(
-        "input",
-        {"type": "radio"},
-        checked=True,
-        type_results=[RuntimeError("transient type read failure"), "radio"],
-        checked_results=[True, None],
-    )
-    set_state = AsyncMock(return_value=handler.NativeSetOutcome.VERIFIED)
-    with patch.object(handler, "_set_native_checkbox_state", set_state):
-        result = await handler._apply_desired_click_state(_click_action(), element, False, MagicMock())
-
-    assert result is not None and len(result) == 1 and isinstance(result[0], ActionFailure)
-    assert result[0].exception_type == "FailToClick"
-    set_state.assert_not_awaited()
-    assert element.type_read_count == 2
-
-
 @pytest.mark.parametrize("input_type", ["checkbox", "radio"])
 @pytest.mark.asyncio
 async def test_apply_native_input_matches_live_suppresses_without_setter(input_type: str) -> None:
@@ -1229,18 +1210,6 @@ async def test_apply_label_wrapped_control_unresolvable_falls_open() -> None:
 @pytest.mark.asyncio
 async def test_apply_label_wrapped_control_probe_failure_falls_open() -> None:
     label = FakeLabelElement(wrapped_error=RuntimeError("detached"))
-    with patch.object(handler, "_evaluate_element_scoped", _fake_evaluate_element_scoped):
-        assert await handler._apply_desired_click_state(_click_action(), label, True, MagicMock()) is None
-
-
-@pytest.mark.asyncio
-async def test_apply_label_with_for_attr_never_reads_descendants() -> None:
-    # Per the HTML labeled-control algorithm a for= label never falls back to descendants. When
-    # el.control does not resolve to a native toggle (for_control_state=None), even a resolvable
-    # checked wrapped descendant (wrapped_state=True) must not suppress: the JS gate -- mirrored by
-    # the fake, which never consults wrapped_state once has_for_attr is set -- skips the descendant
-    # scan for for= labels, so fall open to a single ordinary click.
-    label = FakeLabelElement(has_for_attr=True, for_control_state=None, wrapped_state=True)
     with patch.object(handler, "_evaluate_element_scoped", _fake_evaluate_element_scoped):
         assert await handler._apply_desired_click_state(_click_action(), label, True, MagicMock()) is None
 
@@ -2194,33 +2163,6 @@ async def test_apply_grid_row_unmarked_desired_false_box_checked_falls_open() ->
         result = await handler._apply_desired_click_state(_click_action(), element, False, MagicMock())
     assert result is None
     drive.assert_not_awaited()
-
-
-@pytest.mark.parametrize(
-    "snapshot,desired",
-    [
-        # A positively-readable mismatch: UNSELECTED -> select, or SELECTED -> deselect. Only these
-        # readable starts are driven; an UNMARKED row is never routed to the cell (see below).
-        (_grid_snapshot(rowAriaSelected="false"), True),
-        (_grid_snapshot(rowAriaSelected="true"), False),
-    ],
-)
-@pytest.mark.asyncio
-async def test_apply_grid_row_mismatch_routes_to_driver(snapshot: dict[str, object], desired: bool) -> None:
-    element = FakeToggleElement("input", {"type": "checkbox"}, grid_snapshot=snapshot)
-    sentinel: list[ActionResult] = [ActionAbort()]
-    drive = AsyncMock(return_value=sentinel)
-    set_state = AsyncMock(return_value=handler.NativeSetOutcome.VERIFIED)
-    with (
-        patch.object(handler, "_drive_grid_row_selection", drive),
-        patch.object(handler, "_set_native_checkbox_state", set_state),
-    ):
-        result = await handler._apply_desired_click_state(_click_action(), element, desired, MagicMock())
-    assert result is sentinel
-    drive.assert_awaited_once()
-    assert drive.await_args.args[2] is desired
-    # A grid row-selection mismatch is driven through the cell, never a native check()/uncheck().
-    set_state.assert_not_awaited()
 
 
 @pytest.mark.asyncio

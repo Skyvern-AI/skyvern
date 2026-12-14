@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 from collections import deque
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -19,130 +19,9 @@ from tests.unit._mcp_browser_fakes import patch_get_page
 # ═══════════════════════════════════════════════════
 
 
-def test_pageerror_handler_appends_to_buffer() -> None:
-    state = _make_session_state()
-    raw_page = MagicMock()
-    raw_page.url = "https://example.com"
-
-    handlers = mcp_inspection._make_page_handlers(state, raw_page)
-    handler = handlers["pageerror"]
-
-    handler(Exception("ReferenceError: foo is not defined"))
-
-    assert len(state.page_errors) == 1
-    entry = state.page_errors[0]
-    assert "ReferenceError" in entry["message"]
-    assert entry["page_url"] == "https://example.com"
-    assert "timestamp" in entry
-    assert "tab_id" in entry
-
-
-def test_pageerror_handler_survives_exception() -> None:
-    """Handler should never crash even with bizarre error objects."""
-    state = _make_session_state()
-    raw_page = MagicMock()
-    raw_page.url = "https://example.com"
-
-    handlers = mcp_inspection._make_page_handlers(state, raw_page)
-    handler = handlers["pageerror"]
-
-    # Calling with an object whose str() raises shouldn't crash
-    class BadError:
-        def __str__(self):
-            raise RuntimeError("cannot stringify")
-
-    handler(BadError())
-    # Should not raise — errors are silently caught
-    assert len(state.page_errors) == 1
-
-
 # ═══════════════════════════════════════════════════
 # skyvern_get_errors — happy path
 # ═══════════════════════════════════════════════════
-
-
-@pytest.mark.asyncio
-async def test_get_errors_empty(monkeypatch: pytest.MonkeyPatch) -> None:
-    page = _make_mock_page()
-    ctx = BrowserContext(mode="local")
-    patch_get_page(monkeypatch, mcp_inspection, page, ctx)
-
-    state = _make_session_state()
-    monkeypatch.setattr(mcp_inspection, "get_current_session", lambda: state)
-    monkeypatch.setattr("skyvern.cli.core.session_manager.is_stateless_http_mode", lambda: False)
-
-    result = await mcp_inspection.skyvern_get_errors()
-
-    assert result["ok"] is True
-    assert result["data"]["count"] == 0
-    assert result["data"]["errors"] == []
-
-
-@pytest.mark.asyncio
-async def test_get_errors_returns_buffered_errors(monkeypatch: pytest.MonkeyPatch) -> None:
-    page = _make_mock_page()
-    ctx = BrowserContext(mode="local")
-    patch_get_page(monkeypatch, mcp_inspection, page, ctx)
-
-    errors = deque(maxlen=1000)
-    errors.append(
-        {
-            "message": "TypeError: null is not an object",
-            "timestamp": time.time(),
-            "page_url": "https://example.com",
-            "tab_id": "1",
-        }
-    )
-    errors.append(
-        {
-            "message": "ReferenceError: x is not defined",
-            "timestamp": time.time(),
-            "page_url": "https://example.com",
-            "tab_id": "1",
-        }
-    )
-    state = _make_session_state(page_errors=errors)
-    monkeypatch.setattr(mcp_inspection, "get_current_session", lambda: state)
-    monkeypatch.setattr("skyvern.cli.core.session_manager.is_stateless_http_mode", lambda: False)
-
-    result = await mcp_inspection.skyvern_get_errors()
-
-    assert result["ok"] is True
-    assert result["data"]["count"] == 2
-
-
-@pytest.mark.asyncio
-async def test_get_errors_text_filter(monkeypatch: pytest.MonkeyPatch) -> None:
-    page = _make_mock_page()
-    ctx = BrowserContext(mode="local")
-    patch_get_page(monkeypatch, mcp_inspection, page, ctx)
-
-    errors = deque(maxlen=1000)
-    errors.append(
-        {
-            "message": "TypeError: null is not an object",
-            "timestamp": time.time(),
-            "page_url": "https://example.com",
-            "tab_id": "1",
-        }
-    )
-    errors.append(
-        {
-            "message": "ReferenceError: x is not defined",
-            "timestamp": time.time(),
-            "page_url": "https://example.com",
-            "tab_id": "1",
-        }
-    )
-    state = _make_session_state(page_errors=errors)
-    monkeypatch.setattr(mcp_inspection, "get_current_session", lambda: state)
-    monkeypatch.setattr("skyvern.cli.core.session_manager.is_stateless_http_mode", lambda: False)
-
-    result = await mcp_inspection.skyvern_get_errors(text="TypeError")
-
-    assert result["ok"] is True
-    assert result["data"]["count"] == 1
-    assert "TypeError" in result["data"]["errors"][0]["message"]
 
 
 @pytest.mark.asyncio

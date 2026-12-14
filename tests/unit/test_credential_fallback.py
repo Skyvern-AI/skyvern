@@ -493,12 +493,18 @@ _POWERBI_OUTPUT = {
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("ending_block_type", "fallback_starts"),
-    [(BlockType.CODE, True), (BlockType.POWERBI_QUERY, False)],
-    ids=["same-label-on-another-block", "powerbi-refusal"],
+    ("ending_block_type", "transport", "fallback_starts"),
+    [
+        (BlockType.CODE, None, True),
+        (BlockType.POWERBI_QUERY, None, False),
+        (BlockType.SEND_EMAIL, "gmail", False),
+        (BlockType.SEND_EMAIL, "outlook", False),
+        (BlockType.SEND_EMAIL, "smtp", True),
+    ],
+    ids=["same-label-on-another-block", "powerbi-refusal", "gmail-send", "outlook-send", "smtp-send"],
 )
 async def test_credential_failures_fallback_ignores_a_powerbi_refusal_labeled_credential_error(
-    ending_block_type: BlockType, fallback_starts: bool
+    ending_block_type: BlockType, transport: str | None, fallback_starts: bool
 ) -> None:
     workflow_run = _workflow_run(
         failure_category=_POWERBI_OUTPUT["failure_category"],
@@ -510,7 +516,7 @@ async def test_credential_failures_fallback_ignores_a_powerbi_refusal_labeled_cr
     result, run_workflow_mock, _ = await _run_fallback_retry(
         workflow_run=workflow_run,
         parameters=[login],
-        block_rows=[("failed", _POWERBI_TEXT, _POWERBI_OUTPUT, ending_block_type)],
+        block_rows=[("failed", _POWERBI_TEXT, {**_POWERBI_OUTPUT, "transport": transport}, ending_block_type)],
     )
 
     assert (result is not None) is fallback_starts

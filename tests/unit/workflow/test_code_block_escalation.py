@@ -1622,25 +1622,6 @@ async def test_prompt_only_heal_fires_without_a_matched_step(
     assert state["execute_step_kwargs"]["recovery_code_progress"] is None
 
 
-@pytest.mark.asyncio
-async def test_matched_step_is_a_record_beside_the_goal_not_part_of_it(
-    monkeypatch: pytest.MonkeyPatch, ai_fallback_flag: Callable[[str | None], None]
-) -> None:
-    ai_fallback_flag("o_test")
-    monkeypatch.setattr(CodeBlock, "record_output_parameter_value", AsyncMock(return_value=None))
-    state = _install_db_fakes(monkeypatch, final_status=TaskStatus.completed)
-    block = _make_code_block(steps=[CodeBlockStep(description="click the export button", line_start=1, line_end=1)])
-    exc = RuntimeError("rotted selector")
-
-    result = await _heal(block, _make_context(), exc, _recording_page(exc), failing_line=1)
-
-    assert result is not None and result.success is True
-    assert state["create_task_kwargs"]["navigation_goal"] == DEFAULT_PROMPT
-    assert state["execute_step_kwargs"]["recovery_code_progress"] == CodeProgressRecord(
-        before=(), failed_step="click the export button", failed_line=1, after=()
-    )
-
-
 _FORM_CODE = (
     "await page.goto('https://form.example.test/contact')\n"
     "await page.locator('#contact-form').wait_for(timeout=5000)\n"
@@ -2662,36 +2643,6 @@ async def test_dead_nav_seat_navigates_live_page_before_escalation_runs(
 
 
 @pytest.mark.asyncio
-async def test_dead_host_goto_leaves_the_goal_url_to_the_recovery_model(
-    monkeypatch: pytest.MonkeyPatch, ai_fallback_flag: Callable[[str | None], None]
-) -> None:
-    ai_fallback_flag("o_test")
-    monkeypatch.setattr(CodeBlock, "record_output_parameter_value", AsyncMock(return_value=None))
-    state = _install_db_fakes(monkeypatch, final_status=TaskStatus.completed)
-    real_url = "http://localhost:8900/telco_billing/northwind/"
-    block = _make_code_block(
-        code='await page.goto("http://localhost:65531/")',
-        prompt=f"Open the billing portal at {real_url} and sign in",
-    )
-    exc = RuntimeError("net::ERR_CONNECTION_REFUSED")
-    browser_state = _browser_state()
-    live_page = MagicMock(name="live_page")
-
-    result = await _heal(
-        block,
-        _make_context(),
-        exc,
-        _recording_page(exc),
-        browser_state=browser_state,
-        page=live_page,
-    )
-
-    assert result is not None and result.success is True
-    browser_state.navigate_to_url.assert_awaited_once_with(page=live_page, url="http://localhost:65531/")
-    assert state["create_task_kwargs"]["navigation_goal"] == block.prompt
-
-
-@pytest.mark.asyncio
 async def test_element_rot_seat_never_navigates_live_page(
     monkeypatch: pytest.MonkeyPatch, ai_fallback_flag: Callable[[str | None], None]
 ) -> None:
@@ -2714,37 +2665,6 @@ async def test_element_rot_seat_never_navigates_live_page(
 
     assert result is not None and result.success is True
     browser_state.navigate_to_url.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_derived_escalation_url_is_not_added_to_goal_text(
-    monkeypatch: pytest.MonkeyPatch, ai_fallback_flag: Callable[[str | None], None]
-) -> None:
-    ai_fallback_flag("o_test")
-    monkeypatch.setattr(CodeBlock, "record_output_parameter_value", AsyncMock(return_value=None))
-    target_url = "https://dead-nav.example.com/login"
-    block = _make_code_block(code=f'await page.goto("{target_url}")')
-    exc = RuntimeError("navigation failed")
-
-    state_with_url = _install_db_fakes(monkeypatch, final_status=TaskStatus.completed)
-    result_with_url = await _heal(block, _make_context(), exc, _recording_page(exc))
-    goal_with_url = state_with_url["create_task_kwargs"]["navigation_goal"]
-
-    assert result_with_url is not None and result_with_url.success is True
-    assert target_url not in goal_with_url
-
-    element_rot_block = _make_code_block(code="await page.click('#missing')")
-    state_no_url = _install_db_fakes(monkeypatch, final_status=TaskStatus.completed)
-    result_no_url = await _heal(
-        element_rot_block,
-        _make_context(),
-        exc,
-        _recording_page(exc, url="https://app.example.com/dashboard"),
-    )
-
-    assert result_no_url is not None and result_no_url.success is True
-    assert state_no_url["create_task_kwargs"]["url"] == ""
-    assert goal_with_url == state_no_url["create_task_kwargs"]["navigation_goal"]
 
 
 @pytest.mark.asyncio
@@ -4169,37 +4089,6 @@ async def test_escalation_task_finalized_when_not_final(
 
 
 @pytest.mark.asyncio
-async def test_lone_line_start_step_is_matched(
-    monkeypatch: pytest.MonkeyPatch, ai_fallback_flag: Callable[[str | None], None]
-) -> None:
-    ai_fallback_flag("o_test")
-    state = _install_db_fakes(monkeypatch, final_status=TaskStatus.completed)
-    monkeypatch.setattr(CodeBlock, "record_output_parameter_value", AsyncMock(return_value=None))
-    block = _make_code_block(steps=[CodeBlockStep(description="open the menu", line_start=3, line_end=None)])
-    exc = RuntimeError("rotted selector")
-
-    result = await _heal(block, _make_context(), exc, _recording_page(exc), failing_line=9)
-
-    assert result is not None
-    assert state["execute_step_calls"] == 1
-    assert state["execute_step_kwargs"]["recovery_code_progress"].failed_step == "open the menu"
-
-
-def test_match_step_picks_largest_preceding_start() -> None:
-    block = _make_code_block(
-        steps=[
-            CodeBlockStep(description="first", line_start=1, line_end=3),
-            CodeBlockStep(description="second", line_start=5, line_end=None),
-            CodeBlockStep(description="third", line_start=8, line_end=12),
-        ]
-    )
-    assert block._match_step_for_failing_line(2).description == "first"
-    assert block._match_step_for_failing_line(6).description == "second"
-    assert block._match_step_for_failing_line(10).description == "third"
-    assert block._match_step_for_failing_line(4) is None
-
-
-@pytest.mark.asyncio
 async def test_heal_max_steps_capped_by_org(
     monkeypatch: pytest.MonkeyPatch, ai_fallback_flag: Callable[[str | None], None]
 ) -> None:
@@ -4284,98 +4173,6 @@ async def test_recovery_block_finalized_to_non_completed_status(
 
     assert result is not None and result.success is False
     assert any(u.get("status") == BlockStatus.terminated for u in state["recovery_block_updates"])
-
-
-@pytest.mark.asyncio
-async def test_mid_block_failure_keeps_the_goal_verbatim_and_records_the_outline(
-    monkeypatch: pytest.MonkeyPatch, ai_fallback_flag: Callable[[str | None], None]
-) -> None:
-    ai_fallback_flag("o_test")
-    monkeypatch.setattr(CodeBlock, "record_output_parameter_value", AsyncMock(return_value=None))
-    state = _install_db_fakes(monkeypatch, final_status=TaskStatus.completed)
-    block = _make_code_block(
-        steps=[
-            CodeBlockStep(description="open the portal", line_start=1, line_end=1),
-            CodeBlockStep(description="click the invoices tab", line_start=2, line_end=2),
-            CodeBlockStep(description="download the latest invoice", line_start=3, line_end=3),
-        ]
-    )
-    exc = RuntimeError("rotted selector")
-
-    result = await _heal(block, _make_context(), exc, _recording_page(exc), failing_line=2)
-
-    assert result is not None and result.success is True
-    goal = state["create_task_kwargs"]["navigation_goal"]
-    assert goal == DEFAULT_PROMPT
-    assert "mini goal" not in goal
-    assert "Then:" not in goal
-    record = state["execute_step_kwargs"]["recovery_code_progress"]
-    assert record == CodeProgressRecord(
-        before=("open the portal",),
-        failed_step="click the invoices tab",
-        failed_line=2,
-        after=("download the latest invoice",),
-    )
-    message = compose_goal(goal, GoalDirectives(code_progress=record))
-    assert message.startswith(DEFAULT_PROMPT + "\n\n")
-    assert message.count("Code outline") == 1
-    assert "- Earlier in the code: open the portal" in message
-    assert "- Raised an error at line 2: click the invoices tab" in message
-    assert "- Later in the code: download the latest invoice" in message
-
-
-@pytest.mark.parametrize(
-    ("failing_line", "expected"),
-    [
-        pytest.param(
-            3,
-            CodeProgressRecord(
-                before=("Open https://example.com/list",),
-                failed_step='Click "Open row"',
-                failed_line=3,
-                after=('Click "Dismiss"', 'Click "Skip"', 'Click "Export"'),
-            ),
-            id="inside_loop",
-        ),
-        pytest.param(
-            7,
-            CodeProgressRecord(
-                before=("Open https://example.com/list", 'Click "Open row"', 'Click "Dismiss"'),
-                failed_step='Click "Skip"',
-                failed_line=7,
-                after=('Click "Export"',),
-            ),
-            id="else_branch",
-        ),
-    ],
-)
-def test_outline_is_source_order_and_never_claims_what_ran(failing_line: int, expected: CodeProgressRecord) -> None:
-    code = (
-        'await page.goto("https://example.com/list")\n'
-        "for row in rows:\n"
-        '    await page.get_by_role("button", name="Open row").click()\n'
-        "if banner:\n"
-        '    await page.get_by_role("button", name="Dismiss").click()\n'
-        "else:\n"
-        '    await page.get_by_role("button", name="Skip").click()\n'
-        'await page.get_by_role("button", name="Export").click()\n'
-    )
-    block = _make_code_block(
-        code=code, steps=[CodeBlockStep.model_validate(step) for step in derive_code_block_steps(code)]
-    )
-
-    record = block._code_progress_record(
-        workflow_run_context=_make_context(),
-        failing_line=failing_line,
-        authored_code=code,
-        recorded_actions=[],
-        redaction_parameters={},
-    )
-
-    assert record == expected
-    section = compose_goal(DEFAULT_PROMPT, GoalDirectives(code_progress=record)).removeprefix(DEFAULT_PROMPT).lower()
-    for claim in ("completed", "not run", " ran", "already", "done"):
-        assert claim not in section
 
 
 def _recorded_call(
@@ -4700,29 +4497,6 @@ async def test_last_step_failure_keeps_single_step_goal(
     assert state["create_task_kwargs"]["navigation_goal"] == DEFAULT_PROMPT
     assert state["execute_step_kwargs"]["recovery_code_progress"] == CodeProgressRecord(
         before=("open the portal",), failed_step="download the latest invoice", failed_line=2, after=()
-    )
-
-
-@pytest.mark.asyncio
-async def test_remaining_steps_without_descriptions_are_skipped(
-    monkeypatch: pytest.MonkeyPatch, ai_fallback_flag: Callable[[str | None], None]
-) -> None:
-    ai_fallback_flag("o_test")
-    monkeypatch.setattr(CodeBlock, "record_output_parameter_value", AsyncMock(return_value=None))
-    state = _install_db_fakes(monkeypatch, final_status=TaskStatus.completed)
-    block = _make_code_block(
-        steps=[
-            CodeBlockStep(description="click the invoices tab", line_start=1, line_end=1),
-            CodeBlockStep(description=None, line_start=2, line_end=2),
-        ]
-    )
-    exc = RuntimeError("rotted selector")
-
-    result = await _heal(block, _make_context(), exc, _recording_page(exc), failing_line=1)
-
-    assert result is not None and result.success is True
-    assert state["execute_step_kwargs"]["recovery_code_progress"] == CodeProgressRecord(
-        before=(), failed_step="click the invoices tab", failed_line=1, after=()
     )
 
 

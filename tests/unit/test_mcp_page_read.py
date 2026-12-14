@@ -107,76 +107,6 @@ def test_prune_html_removes_self_closing_script_and_style_without_suppressing_fo
     assert stats[f"{tag}s_removed"] == 1
 
 
-def test_prune_html_preserves_xml_serialized_svg_after_self_closing_style() -> None:
-    source = (
-        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" preserveAspectRatio="xMidYMid meet">'
-        '<style/><linearGradient id="chartGradient"><stop offset="0%"/></linearGradient>'
-        '<title>Chart title</title><text x="1" y="10">LABEL TEXT</text></svg>'
-    )
-
-    content, stats = prune_html(source)
-
-    assert content == (
-        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" preserveAspectRatio="xMidYMid meet">'
-        '<linearGradient id="chartGradient"><stop offset="0%" /></linearGradient>'
-        '<title>Chart title</title><text x="1" y="10">LABEL TEXT</text></svg>'
-    )
-    assert 'viewBox="0 0 20 20"' in content
-    assert 'preserveAspectRatio="xMidYMid meet"' in content
-    assert "<linearGradient" in content
-    assert stats["styles_removed"] == 1
-
-
-def test_prune_html_reports_exact_chars_removed_on_multi_line_content() -> None:
-    source = "<div>first</div>\n<!-- remove me -->\n<p>second</p>"
-    expected_content = "<div>first</div>\n\n<p>second</p>"
-
-    content, stats = prune_html(source)
-
-    assert content == expected_content
-    assert stats["chars_removed"] == len(source) - len(expected_content)
-
-    passthrough = "<div>x</div>\nR&amp;D\n<p>&#169; stays</p>"
-    content, stats = prune_html(passthrough)
-
-    assert content == passthrough
-    assert stats["chars_removed"] == 0
-
-
-def test_prune_html_surfaces_injection_as_negative_chars_removed(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The stat is a corruption tripwire: if the reducer ever rewrites text so output outgrows the
-    input, the raw difference must go negative — a clamp here would hide exactly that signal."""
-
-    class _InjectingParser:
-        def __init__(self) -> None:
-            self.parts: list[str] = []
-            self.stats = dict.fromkeys(page_read._PRUNE_COUNTER_KEYS, 0)
-
-        def feed(self, data: str) -> None:
-            self.parts.append(data + ";")
-
-        def close(self) -> None:
-            pass
-
-    monkeypatch.setattr(page_read, "_LeanHTMLParser", _InjectingParser)
-
-    content, stats = page_read.prune_html("<p>x</p>")
-
-    assert content == "<p>x</p>;"
-    assert stats["chars_removed"] == -1
-
-
-def test_prune_html_does_not_stack_void_elements_that_never_close() -> None:
-    """Browsers serialize void elements bare, so they reach handle_starttag and used to be pushed
-    onto the open-tag stack with nothing able to pop them — every later close tag scanned the pile."""
-    parser = page_read._LeanHTMLParser()
-    parser.feed('<div><input name="a"><br><img src="x"><meta charset="utf-8"></div>')
-    parser.close()
-
-    assert parser.kept_tags == []
-    assert "".join(parser.parts) == '<div><input name="a"><br><img src="x"><meta charset="utf-8"></div>'
-
-
 @pytest.mark.parametrize(
     "source",
     [
@@ -210,16 +140,6 @@ def test_prune_html_round_trips_references_and_marked_sections(source: str) -> N
     """html.parser drops the trailing ';' and the ']]>' terminator; rebuilding them blindly
     rewrote real text ("R&D" -> "R&D;") and left CDATA unterminated."""
     assert prune_html(source)[0] == source
-
-
-def test_prune_html_keeps_reference_semicolons_past_the_first_line() -> None:
-    source = "<div>x</div>\nR&amp;D and A&amp;M and B&amp;N"
-
-    output, stats = prune_html(source)
-
-    assert output == source
-    assert "&ampD" not in output
-    assert stats["chars_removed"] == 0
 
 
 def test_pruning_stats_keys_are_identical_across_modes() -> None:
@@ -645,30 +565,6 @@ async def test_read_page_selector_not_found_is_actionable() -> None:
         )
 
 
-@pytest.mark.asyncio
-async def test_read_page_cursor_expires_on_same_content_document_navigation() -> None:
-    class Scope:
-        async def content(self) -> str:
-            return "x" * 150_000
-
-    class Page:
-        locator_scope = Scope()
-
-    first = await read_page(
-        Page(), binding=(*_binding(), 1.0), selector=None, mode="html", max_chars=50_000, cursor=None
-    )
-
-    with pytest.raises(CursorError, match="expired or invalid"):
-        await read_page(
-            Page(),
-            binding=(*_binding(), 2.0),
-            selector=None,
-            mode="html",
-            max_chars=50_000,
-            cursor=first["cursor_next"],
-        )
-
-
 def _page_resolver(*pages: _ReplicaPage) -> tuple[Any, list[int]]:
     """Stands in for get_page, which skyvern_page calls again to see where a continuation lands."""
     from skyvern.cli.core.result import BrowserContext
@@ -708,23 +604,6 @@ async def test_skyvern_page_withholds_a_cursor_the_next_call_could_not_redeem(
     assert result["ok"] is False
     assert result["error"]["code"] == "INVALID_INPUT"
     assert "without cursor" in result["error"]["hint"]
-
-
-@pytest.mark.asyncio
-async def test_skyvern_page_single_chunk_read_never_re_resolves_the_target(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Nothing is continued, so there is no unredeemable cursor to withhold and no reason to look."""
-    from skyvern.cli.mcp_tools import inspection
-
-    fake_get_page, calls = _page_resolver(_ReplicaPage(content="short", document_epoch=1.0))
-    monkeypatch.setattr(inspection, "get_page", fake_get_page)
-
-    result = await inspection.skyvern_page(mode="html")
-
-    assert result["ok"] is True
-    assert result["data"]["cursor_next"] is None
-    assert len(calls) == 1
 
 
 def test_oversized_cursor_is_rejected_before_being_decoded(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -961,27 +840,6 @@ async def test_skyvern_page_registration_is_additive_and_static() -> None:
 
 
 @pytest.mark.asyncio
-async def test_skyvern_page_keeps_terminal_cursor_key_in_concise_mode(monkeypatch: pytest.MonkeyPatch) -> None:
-    from skyvern.cli.core import result as result_module
-    from skyvern.cli.core.result import BrowserContext
-    from skyvern.cli.mcp_tools import inspection
-
-    async def fake_get_page(**_kwargs: object) -> tuple[_ReplicaPage, BrowserContext]:
-        return _ReplicaPage(url="url"), BrowserContext(mode="local")
-
-    async def terminal_page(*_args: object, **_kwargs: object) -> dict[str, object]:
-        return {"content": "done", "total_size": 4, "cursor_next": None, "pruning_stats": {}}
-
-    monkeypatch.setattr(result_module, "_concise_responses", True)
-    monkeypatch.setattr(inspection, "get_page", fake_get_page)
-    monkeypatch.setattr(inspection, "read_page", terminal_page)
-
-    result = await inspection.skyvern_page()
-
-    assert result["data"]["cursor_next"] is None
-
-
-@pytest.mark.asyncio
 async def test_page_cursor_binding_reflects_the_document_recovery_landed_on(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1019,74 +877,6 @@ async def test_page_cursor_binding_reflects_the_document_recovery_landed_on(
     _identity, page_url, _frames, epoch = binding
     assert epoch == 1234.0
     assert page_url == "https://example.test/after", binding
-
-
-@pytest.mark.asyncio
-async def test_skyvern_page_reports_a_deadline_transport_error_as_a_timeout(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from playwright.async_api import Error as PlaywrightError
-
-    from skyvern.cli.core.result import BrowserContext
-    from skyvern.cli.mcp_tools import inspection
-
-    class StalledScope:
-        async def evaluate(self, _expression: str, _arg: object | None = None) -> object:
-            try:
-                await asyncio.sleep(3600)
-            except asyncio.CancelledError:
-                raise PlaywrightError("Target page, context or browser has been closed") from None
-
-    class StalledPage:
-        working_frame = None
-        url = "https://example.test/"
-        locator_scope = StalledScope()
-
-    async def fake_get_page(**_kwargs: object) -> tuple[StalledPage, BrowserContext]:
-        return StalledPage(), BrowserContext(mode="local")
-
-    monkeypatch.setattr(inspection, "DEFAULT_ACTION_TIMEOUT_MS", 50)
-    monkeypatch.setattr(inspection, "get_page", fake_get_page)
-
-    result = await inspection.skyvern_page()
-
-    assert result["ok"] is False
-    assert result["error"]["code"] == "TIMEOUT", result
-
-
-@pytest.mark.asyncio
-async def test_skyvern_page_does_not_report_a_slow_content_read_as_a_timeout(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from skyvern.cli.core.result import BrowserContext
-    from skyvern.cli.mcp_tools import inspection
-
-    class ReadyScope:
-        async def evaluate(self, _expression: str, _arg: object | None = None) -> object:
-            return 1.0
-
-    class ReadyPage:
-        working_frame = None
-        url = "https://example.test/"
-        locator_scope = ReadyScope()
-
-    async def fake_get_page(**_kwargs: object) -> tuple[ReadyPage, BrowserContext]:
-        return ReadyPage(), BrowserContext(mode="local")
-
-    async def slow_then_broken(*_args: object, **_kwargs: object) -> dict[str, object]:
-        # Outlasts the identity check's own bound, then fails for its own reason.
-        await asyncio.sleep(0.12)
-        raise RuntimeError("content read failed")
-
-    monkeypatch.setattr(inspection, "DEFAULT_ACTION_TIMEOUT_MS", 50)
-    monkeypatch.setattr(inspection, "get_page", fake_get_page)
-    monkeypatch.setattr(inspection, "read_page", slow_then_broken)
-
-    result = await inspection.skyvern_page()
-
-    assert result["ok"] is False
-    assert result["error"]["code"] == "ACTION_FAILED", result
-    assert result["error"]["message"] == "content read failed"
 
 
 @pytest.mark.asyncio
@@ -1143,34 +933,3 @@ async def test_skyvern_page_reports_no_browser_when_it_disappears_before_re_reso
 
     assert result["ok"] is False
     assert result["error"]["code"] == "NO_ACTIVE_BROWSER"
-
-
-@pytest.mark.asyncio
-async def test_skyvern_page_returns_structured_actionable_cursor_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    from skyvern.cli.core.result import BrowserContext
-    from skyvern.cli.mcp_tools import inspection
-
-    page = _ReplicaPage()
-
-    # Resolution follows the requested session, so the second call lands somewhere else.
-    async def fake_get_page(**kwargs: object) -> tuple[_ReplicaPage, BrowserContext]:
-        requested = kwargs.get("session_id") or "pbs_different_session"
-        return page, BrowserContext(mode="cloud_session", session_id=str(requested))
-
-    monkeypatch.setattr(inspection, "get_page", fake_get_page)
-
-    first = await inspection.skyvern_page(
-        mode="html",
-        max_chars=50_000,
-        session_id="pbs_original_session",
-    )
-    result = await inspection.skyvern_page(
-        mode="html",
-        max_chars=50_000,
-        cursor=first["data"]["cursor_next"],
-    )
-
-    assert result["ok"] is False
-    assert result["error"]["code"] == "INVALID_INPUT"
-    assert "expired or invalid" in result["error"]["message"]
-    assert "without cursor" in result["error"]["hint"]

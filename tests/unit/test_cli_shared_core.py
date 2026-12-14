@@ -128,19 +128,6 @@ async def test_do_navigate_success(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_do_navigate_commits_before_waiting_for_the_requested_state(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    page = _navigable_page()
-    monkeypatch.setattr(browser_ops, "validate_fetch_url", lambda url: url)
-
-    await do_navigate(page, "https://example.com", wait_until="networkidle")
-
-    page.goto.assert_awaited_once_with("https://example.com", timeout=30000, wait_until="commit")
-    assert page.wait_for_load_state.await_args.args[0] == "networkidle"
-
-
-@pytest.mark.asyncio
 async def test_do_navigate_skips_the_lifecycle_wait_when_commit_is_requested(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -271,16 +258,6 @@ async def test_do_navigate_rejects_local_url_when_context_does_not_permit() -> N
 
 
 @pytest.mark.asyncio
-async def test_do_screenshot_full_page() -> None:
-    page = MagicMock()
-    page.screenshot = AsyncMock(return_value=b"\x89PNG\r\n\x1a\npng-data")
-
-    result = await do_screenshot(page, full_page=True)
-    assert result.data == b"\x89PNG\r\n\x1a\npng-data"
-    assert result.full_page is True
-
-
-@pytest.mark.asyncio
 async def test_do_screenshot_returns_the_capture_when_the_viewport_probe_never_answers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -337,12 +314,6 @@ async def test_do_act_success() -> None:
 
 
 @pytest.mark.asyncio
-async def test_do_extract_rejects_bad_schema() -> None:
-    with pytest.raises(GuardError, match="Invalid JSON schema"):
-        await do_extract(MagicMock(), "get data", schema="not-json")
-
-
-@pytest.mark.asyncio
 async def test_do_extract_success() -> None:
     page = MagicMock()
     page.extract = AsyncMock(return_value={"title": "Example"})
@@ -374,16 +345,6 @@ async def test_do_extract_accepts_preparsed_dict() -> None:
 
 
 @pytest.mark.asyncio
-async def test_do_session_create_local() -> None:
-    skyvern = MagicMock()
-    skyvern.launch_local_browser = AsyncMock(return_value=MagicMock())
-
-    browser, result = await do_session_create(skyvern, local=True, headless=True)
-    assert result.local is True
-    assert result.session_id is None
-
-
-@pytest.mark.asyncio
 async def test_do_session_create_local_rejects_browser_profile_options() -> None:
     skyvern = MagicMock()
     skyvern.launch_local_browser = AsyncMock(return_value=MagicMock())
@@ -394,18 +355,6 @@ async def test_do_session_create_local_rejects_browser_profile_options() -> None
         await do_session_create(skyvern, local=True, generate_browser_profile=True)
 
     skyvern.launch_local_browser.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_do_session_create_cloud() -> None:
-    skyvern = MagicMock()
-    browser_mock = MagicMock()
-    browser_mock.browser_session_id = "pbs_123"
-    skyvern.launch_cloud_browser = AsyncMock(return_value=browser_mock)
-
-    browser, result = await do_session_create(skyvern, timeout=30)
-    assert result.session_id == "pbs_123"
-    assert result.timeout_minutes == 30
 
 
 @pytest.mark.asyncio

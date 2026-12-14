@@ -115,6 +115,10 @@ export function StudioPaneToggles() {
   // from the run button (selector closed) or from its own focus.
   const [runCopyHover, setRunCopyHover] = useState(false);
   const [pointerOnRunControl, setPointerOnRunControl] = useState(false);
+  // Keyboard focus may open it only after focus has moved inside the control
+  // with the pointer away: focus that returns there under the pointer (Escape
+  // from the selector) must not open it as the pointer leaves.
+  const [runCopyFocusMayOpen, setRunCopyFocusMayOpen] = useState(true);
   const [runCopyHeld, setRunCopyHeld] = useState(false);
   const runCopyRef = useRef<HTMLSpanElement>(null);
   // Keyboard focus opens it in CSS, where React cannot see it, so whether it
@@ -322,11 +326,16 @@ export function StudioPaneToggles() {
                 className="group/runctl inline-flex items-center"
                 onMouseEnter={() => {
                   setPointerOnRunControl(true);
+                  setRunCopyFocusMayOpen(false);
                   if (runCopyShown()) setRunCopyHover(true);
                 }}
                 onMouseLeave={() => {
                   setPointerOnRunControl(false);
                   setRunCopyHover(false);
+                  setRunCopyFocusMayOpen(runCopyShown());
+                }}
+                onFocus={() => {
+                  if (!pointerOnRunControl) setRunCopyFocusMayOpen(true);
                 }}
               >
                 {runId ? (
@@ -348,8 +357,9 @@ export function StudioPaneToggles() {
                   <span
                     ref={runCopyRef}
                     className={cn(
-                      "inline-flex w-0 shrink-0 overflow-hidden transition-[width]",
-                      !pointerOnRunControl &&
+                      // Clip, not hidden: focus cannot scroll a clip box.
+                      "inline-flex w-0 shrink-0 overflow-clip transition-[width] motion-reduce:transition-none",
+                      runCopyFocusMayOpen &&
                         "group-has-[:focus-visible]/runctl:w-7",
                       (runCopyHover || runCopyHeld) && "w-7",
                     )}

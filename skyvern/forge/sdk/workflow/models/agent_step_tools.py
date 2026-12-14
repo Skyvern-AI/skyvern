@@ -24,6 +24,7 @@ from skyvern.schemas.agent_step_tool_names import (
     LEGACY_AGENT_STEP_TOOL_NAMES,
     catalog_tool_name,
 )
+from skyvern.schemas.emails import INBOX_FILTER_FIELDS
 from skyvern.schemas.workflows import (
     BlockType,
     BlockYAML,
@@ -226,7 +227,9 @@ AGENT_BLOCK_TOOLS: dict[BlockType, BlockTool | str] = {
         ),
     ),
     BlockType.PRINT_PAGE: BlockTool(
-        PrintPageBlockYAML, ("include_timestamp", "custom_filename", "format", "landscape", "print_background")
+        PrintPageBlockYAML,
+        ("include_timestamp", "custom_filename", "format", "landscape", "print_background"),
+        description="Print the current page to PDF",
     ),
     BlockType.GOOGLE_SHEETS_READ: _CATALOG,
     BlockType.GOOGLE_SHEETS_WRITE: _CATALOG,
@@ -244,6 +247,7 @@ AGENT_BLOCK_TOOLS: dict[BlockType, BlockTool | str] = {
             "max_results",
             "include_body",
             "download_attachments",
+            *INBOX_FILTER_FIELDS,
         ),
     ),
     BlockType.DATA_EXPORT: BlockTool(DataExportBlockYAML, ("data", "data_schema", "file_name")),

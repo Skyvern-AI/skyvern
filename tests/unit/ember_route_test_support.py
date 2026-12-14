@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from skyvern.forge import app
+from skyvern.forge.agent_functions import AgentFunction
 from skyvern.forge.sdk.db.exceptions import EmberProposalConflictError
 from skyvern.forge.sdk.ember.config import BlockAuthoringPolicy, EmberConfig
 from skyvern.forge.sdk.schemas.ember import EMBER_PROPOSAL_METADATA_KEY, ember_proposal_metadata
@@ -258,6 +259,14 @@ def setup_new_ember_mocks(
     monkeypatch.setattr(
         app.DATABASE.workflow_runs, "get_unfinished_run_id_on_version", AsyncMock(return_value=None), raising=False
     )
+    default_agent = AgentFunction()
+    for hook in (
+        "new_ember_turn_id",
+        "ember_credential_pause_cache",
+        "ember_cancel_signals",
+        "ember_steer_signal_cache",
+    ):
+        monkeypatch.setattr(app.AGENT_FUNCTION, hook, getattr(default_agent, hook))
     app.AGENT_FUNCTION.get_ember_config = MagicMock(return_value=None)
     app.AGENT_FUNCTION.get_ember_config_for_request = AsyncMock(
         return_value=EmberConfig(block_authoring_policy=BlockAuthoringPolicy.TASK_V3_PURE)

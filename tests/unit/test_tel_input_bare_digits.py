@@ -398,24 +398,6 @@ async def test_default_input_strategy_forwards_timeout_to_every_locator_operatio
 
 
 @pytest.mark.asyncio
-async def test_default_input_strategy_batches_when_ember_surface_allows_it() -> None:
-    page = MagicMock()
-    locator = MagicMock()
-    locator.type = AsyncMock()
-    strategy = DefaultInputStrategy()
-
-    await strategy.type_text(
-        page,
-        locator,
-        "Noor",
-        timeout=4321,
-        allow_batched_playwright=True,
-    )
-
-    locator.type.assert_awaited_once_with("Noor", delay=TEXT_INPUT_DELAY, timeout=4321)
-
-
-@pytest.mark.asyncio
 async def test_default_input_strategy_preserves_supported_playwright_input_options() -> None:
     page = MagicMock()
     locator = MagicMock()

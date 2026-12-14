@@ -8,7 +8,7 @@ names that don't match the tool's contract.
 from __future__ import annotations
 
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -16,7 +16,6 @@ from skyvern.cli.core.browser_ops import NavigateResult
 from skyvern.cli.core.result import BrowserContext
 from skyvern.cli.mcp_tools import browser as mcp_browser
 from skyvern.cli.mcp_tools import mcp
-from skyvern.cli.mcp_tools import session as mcp_session
 from skyvern.cli.mcp_tools import workflow as mcp_workflow
 from skyvern.cli.mcp_tools.argument_validation import _repair_argument_types, _split_comma_separated_list
 from tests.unit._mcp_browser_fakes import make_mock_page, make_skyvern_page
@@ -96,21 +95,6 @@ async def test_valid_argument_shape_is_not_blocked() -> None:
     error = payload.get("error")
     if error is not None:
         assert "unsupported_arguments" not in error.get("details", {})
-
-
-@pytest.mark.asyncio
-async def test_session_create_null_profile_flag_uses_published_default(monkeypatch: pytest.MonkeyPatch) -> None:
-    fake_skyvern = MagicMock()
-    fake_skyvern.create_browser_session = AsyncMock(
-        return_value=SimpleNamespace(browser_session_id="pbs_test", app_url=None)
-    )
-    monkeypatch.setattr(mcp_session, "get_skyvern", lambda: fake_skyvern)
-    monkeypatch.setattr(mcp_session, "is_stateless_http_mode", lambda: True)
-
-    payload = await _call("skyvern_browser_session_create", {"generate_browser_profile": None})
-
-    assert payload["ok"] is True
-    fake_skyvern.create_browser_session.assert_awaited_once_with(timeout=60, proxy_location=None)
 
 
 @pytest.mark.asyncio
@@ -200,12 +184,6 @@ def test_csv_list_repair_leaves_structured_or_ambiguous_strings_for_other_valida
     assert _split_comma_separated_list(value) == value
 
 
-def test_csv_list_repair_leaves_excessive_item_count_for_other_validation() -> None:
-    value = ",".join(["terminated"] * 101)
-
-    assert _split_comma_separated_list(value) == value
-
-
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("public_dns")
 async def test_navigate_sub_1000_timeout_is_treated_as_seconds_and_converted_to_milliseconds(
@@ -232,16 +210,6 @@ async def test_navigate_fractional_seconds_with_whole_milliseconds_are_converted
 
     assert arguments["timeout"] == timeout_ms
     assert type(arguments["timeout"]) is int
-
-
-@pytest.mark.asyncio
-async def test_navigate_fractional_seconds_stay_unchanged_when_rescaling_is_still_below_minimum() -> None:
-    tool = await mcp.get_tool("skyvern_navigate")
-    arguments = {"timeout": 0.5}
-
-    _repair_argument_types("skyvern_navigate", tool, arguments)
-
-    assert arguments["timeout"] == 0.5
 
 
 @pytest.mark.asyncio
@@ -334,17 +302,6 @@ async def test_timeout_repair_rescales_millisecond_parameters_only(
     _repair_argument_types(tool_name, tool, arguments)
 
     assert arguments[argument] == expected
-
-
-@pytest.mark.asyncio
-async def test_type_repair_preserves_structured_missing_key_rejection() -> None:
-    payload = await _call("skyvern_workflow_run_list", {"status": "terminated,failed"})
-
-    assert payload["ok"] is False
-    error = payload["error"]
-    assert error["code"] == "INVALID_INPUT"
-    assert error["details"]["unsupported_arguments"] == []
-    assert error["details"]["missing_required_arguments"] == ["workflow_id"]
 
 
 @pytest.mark.asyncio

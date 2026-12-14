@@ -23,7 +23,7 @@ from skyvern.forge.sdk.services.request_principal import (
     is_interactive_human,
 )
 from skyvern.forge.sdk.settings_manager import SettingsManager
-from skyvern.schemas.emails import ORGANIZE_ACTIONS_WITH_LABEL, EmailOrganizeAction
+from skyvern.schemas.emails import INBOX_FILTER_FIELDS, ORGANIZE_ACTIONS_WITH_LABEL, EmailOrganizeAction
 from skyvern.schemas.workflows import (
     BlockType,
     BlockYAML,
@@ -53,6 +53,7 @@ IntegrationCategory = Literal[
     "Agent Orchestrators",
     "Credentials",
 ]
+# Our own OAuth in this package. Cloud code adds its providers through AGENT_FUNCTION.get_cloud_oauth_providers().
 OAuthProvider = Literal["google", "microsoft"]
 CredentialBackend = Literal["native", "nango"]
 DriveHopOperation = Literal["get", "list", "download"]
@@ -125,7 +126,8 @@ class IntegrationEntry(BaseModel):
     status: IntegrationStatus
     kind: IntegrationKind
     logo: str
-    oauth_provider: OAuthProvider | None = None
+    # A built-in OAuthProvider, or a provider id that cloud code supplies.
+    oauth_provider: str | None = None
     oauth_scope_profile: str | None = None
     required_scopes: list[str] | None = None
     capability_scopes: list[str] | None = None
@@ -242,6 +244,7 @@ _EMAIL_INBOX_FIELDS = (
     "max_results",
     "include_body",
     "download_attachments",
+    *INBOX_FILTER_FIELDS,
 )
 
 
@@ -267,7 +270,7 @@ def _outlook_send_inputs() -> dict[str, Any]:
     return inputs
 
 
-_ORGANIZE_FIELDS = ("folder", "prompt", "sender", "subject", "newer_than_days", "max_results")
+_ORGANIZE_FIELDS = ("folder", "prompt", "sender", "subject", "newer_than_days", "max_results", *INBOX_FILTER_FIELDS)
 
 
 def _organize_action(action_id: str, action: EmailOrganizeAction, name: str, description: str) -> IntegrationAction:
@@ -300,16 +303,21 @@ def _organize_action(action_id: str, action: EmailOrganizeAction, name: str, des
     )
 
 
+def oauth_account_providers() -> frozenset[str]:
+    return OAUTH_ACCOUNT_PROVIDERS | app.AGENT_FUNCTION.get_cloud_oauth_providers()
+
+
 def listed_oauth_accounts(integrations: Sequence[Any]) -> list[dict[str, Any]]:
     # Older captures listed the accounts themselves as rows; current results nest them per entry.
     rows: list[dict[str, Any]] = []
     seen: set[str] = set()
+    providers = oauth_account_providers()
     for item in integrations:
         if not isinstance(item, dict):
             continue
         nested = item.get("accounts") if "accounts" in item else [item]
         for account in nested if isinstance(nested, list) else []:
-            if not isinstance(account, dict) or account.get("provider") not in OAUTH_ACCOUNT_PROVIDERS:
+            if not isinstance(account, dict) or account.get("provider") not in providers:
                 continue
             connection_id = account.get("connection_id")
             if not isinstance(connection_id, str) or connection_id in seen:
@@ -544,6 +552,18 @@ _EMAIL_OUTPUTS: dict[str, Any] = {
         "matched_count": {"type": "integer", "title": "Matched count"},
     },
 }
+_SEND_OUTPUTS: dict[str, Any] = {
+    "success": {"type": "boolean", "title": "Sent"},
+    "transport": {"type": "string", "title": "Sent through"},
+    "outcome": {"type": "string", "title": "Outcome"},
+    "error_code": {"type": ["string", "null"], "title": "Error code"},
+    "replayed": {"type": "boolean", "title": "Replayed"},
+    "to": {"type": "array", "title": "To", "items": {"type": "string"}},
+    "cc": {"type": "array", "title": "Cc", "items": {"type": "string"}},
+    "bcc": {"type": "array", "title": "Bcc", "items": {"type": "string"}},
+    "subject": {"type": "string", "title": "Subject"},
+    "attachments": {"type": "array", "title": "Attachments", "items": {"type": "string"}},
+}
 _ACTION_OUTPUTS: dict[tuple[str, str], dict[str, Any]] = {
     ("google_sheets", "read_rows"): {
         "type": "object",
@@ -611,17 +631,10 @@ _ACTION_OUTPUTS: dict[tuple[str, str], dict[str, Any]] = {
         "type": "object",
         "properties": {
             "provider_message_id": {"type": ["string", "null"], "title": "Message ID"},
-            "success": {"type": "boolean", "title": "Sent"},
-            "outcome": {"type": "string", "title": "Outcome"},
+            **_SEND_OUTPUTS,
         },
     },
-    ("outlook", "send_email"): {
-        "type": "object",
-        "properties": {
-            "success": {"type": "boolean", "title": "Sent"},
-            "outcome": {"type": "string", "title": "Outcome"},
-        },
-    },
+    ("outlook", "send_email"): {"type": "object", "properties": _SEND_OUTPUTS},
 }
 for _action_id in ("label_email", "archive_email", "move_email", "mark_email_read"):
     _ACTION_OUTPUTS[("gmail", _action_id)] = {
@@ -1504,9 +1517,7 @@ async def integration_entries_for_org(
     except Exception:  # noqa: BLE001 - availability failures leave Gmail dark.
         gmail_available = False
     try:
-        gmail_native_organize_available = (
-            await app.AGENT_FUNCTION.google_gmail_organize_available(organization_id)
-        ) is True
+        gmail_native_organize_available = (await app.AGENT_FUNCTION.google_gmail_organize_available()) is True
     except Exception:  # noqa: BLE001 - unavailable permissions must not break the catalog.
         gmail_native_organize_available = False
     try:

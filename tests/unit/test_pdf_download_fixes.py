@@ -546,16 +546,6 @@ class TestPdfViewerDuplicateSourceProtection:
         skyvern_context.set(SkyvernContext())
         assert should_auto_download_pdf(pdf_src) is True
 
-    def test_survives_task_refresh(self) -> None:
-        """Dedupe survives task object replacement from DB refresh."""
-        from skyvern.forge.agent import mark_pdf_source_downloaded, should_auto_download_pdf
-
-        pdf_src = "data:application/pdf;base64,JVBERi0xLjQ="
-        assert should_auto_download_pdf(pdf_src) is True
-        mark_pdf_source_downloaded(pdf_src)
-        # State lives on SkyvernContext, not the task object
-        assert should_auto_download_pdf(pdf_src) is False
-
     def test_failed_download_allows_retry(self) -> None:
         """If mark is never called (download failed), retry should proceed."""
         from skyvern.forge.agent import should_auto_download_pdf

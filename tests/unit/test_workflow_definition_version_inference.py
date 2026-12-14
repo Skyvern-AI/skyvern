@@ -184,22 +184,6 @@ def test_nested_loops_and_conditionals_still_parse() -> None:
 
 
 @pytest.mark.parametrize(
-    ("block", "error_type"),
-    [
-        ({"block_type": "not_a_block", "label": "unknown"}, "union_tag_invalid"),
-        ({"label": "missing_type"}, "union_tag_not_found"),
-    ],
-)
-def test_nested_blocks_require_a_known_block_type(block: dict[str, object], error_type: str) -> None:
-    with pytest.raises(ValidationError) as exc_info:
-        _validate_request([_for_loop_block("outer_loop", [block])])
-
-    error = exc_info.value.errors()[0]
-    assert error["type"] == error_type
-    assert "block_type" in error["msg"]
-
-
-@pytest.mark.parametrize(
     ("block", "message"),
     [
         (

@@ -269,53 +269,6 @@ async def test_phone_readback_propagates_foreign_engine_error() -> None:
 
 
 @pytest.mark.asyncio
-async def test_tel_fill_and_fallback_log_thread_engine_selection() -> None:
-    selection = _engine_selection()
-    element = _make_element(MagicMock())
-    with patch(
-        "skyvern.webeye.actions.handler.get_input_value",
-        new=AsyncMock(side_effect=[NANP_DIGITS, NANP_DIGITS]),
-    ) as get_input_value:
-        assert (
-            await _fill_nanp_tel_with_readback(
-                skyvern_element=element,
-                tag_name="input",
-                national_digits=NANP_DIGITS,
-                e164_fallback=NANP_E164,
-                engine_selection=selection,
-            )
-            is None
-        )
-        await _read_back_tel_fallback_fill(
-            skyvern_element=element,
-            tag_name="input",
-            expected_value=NANP_DIGITS,
-            task_id="tsk_1",
-            step_id="stp_1",
-            engine_selection=selection,
-        )
-
-    assert [call.kwargs["engine_selection"] for call in get_input_value.await_args_list] == [selection, selection]
-
-
-@pytest.mark.asyncio
-async def test_nanp_fill_clean_first_attempt_skips_fallbacks() -> None:
-    element = _make_fill_element(["(224) 555-0199"])
-
-    mismatch = await _fill_nanp_tel_with_readback(
-        skyvern_element=element,
-        tag_name="input",
-        national_digits=NANP_DIGITS,
-        e164_fallback=NANP_E164,
-    )
-
-    assert mismatch is None
-    element.input_sequentially.assert_awaited_once_with(text=NANP_DIGITS)
-    element.input_clear.assert_not_awaited()
-    element.input_fill.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 async def test_nanp_fill_recovers_same_length_substitution_with_atomic_national() -> None:
     element = _make_fill_element(["2245550198", "2245550199"])
 

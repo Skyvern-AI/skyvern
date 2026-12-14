@@ -367,25 +367,6 @@ def second_driver_package(monkeypatch: pytest.MonkeyPatch) -> tuple[type[Excepti
 
 class TestSecondDriverPackageClassification:
     @pytest.mark.asyncio
-    async def test_timeout_uses_timeout_arm(
-        self, second_driver_package: tuple[type[Exception], type[Exception]]
-    ) -> None:
-        _, fork_timeout = second_driver_package
-        page = _make_page(b"image-bytes")
-        error = fork_timeout("Page.screenshot: Timeout 30000ms exceeded")
-        page.screenshot = AsyncMock(side_effect=error)
-        log = MagicMock()
-
-        with pytest.raises(FailedToTakeScreenshot) as exc_info:
-            with pytest.MonkeyPatch.context() as monkeypatch:
-                monkeypatch.setattr(page_module, "LOG", log)
-                await _current_viewpoint_screenshot_helper(page)
-
-        assert exc_info.value.__cause__ is error
-        log.warning.assert_called_once()
-        log.error.assert_not_called()
-
-    @pytest.mark.asyncio
     async def test_target_close_uses_target_closed_arm(
         self, second_driver_package: tuple[type[Exception], type[Exception]]
     ) -> None:

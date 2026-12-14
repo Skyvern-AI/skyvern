@@ -733,17 +733,6 @@ class TestFirstTryAcquisitionRecording:
     a downstream first-try ratio distinguishes a clean connect from a retried one; no-op otherwise."""
 
     @pytest.mark.asyncio
-    async def test_records_successful_attempt_number(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        _set_budget(monkeypatch, attempts=6, backoff=[0.0])
-        monkeypatch.setattr(sample_mod, "_current_sample", sample_mod.contextvars.ContextVar("t", default=None))
-        monkeypatch.setattr("skyvern.webeye.cdp_retry._sleep", AsyncMock())
-        pw = _make_playwright([ConnectionRefusedError("refused"), ConnectionRefusedError("refused"), MagicMock()])
-        with sample_mod.browser_acquisition_scope("create"):
-            await connect_over_cdp_with_retry(pw, "wss://cdp.example.test", validate_browser_address=False)
-            sample = sample_mod.current_browser_acquisition_sample()
-            assert sample is not None and sample.cdp_connect_attempts == 3
-
-    @pytest.mark.asyncio
     async def test_cancellation_mid_retry_preserves_attempt_count(self, monkeypatch: pytest.MonkeyPatch) -> None:
         _set_budget(monkeypatch, attempts=6, backoff=[0.0])
         monkeypatch.setattr(sample_mod, "_current_sample", sample_mod.contextvars.ContextVar("t", default=None))

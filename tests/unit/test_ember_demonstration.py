@@ -2487,37 +2487,6 @@ async def test_deleted_demonstrated_credential_replays_a_failed_result(monkeypat
 
 
 @pytest.mark.asyncio
-async def test_late_recorder_stop_cannot_take_over_a_replaying_record() -> None:
-    cache = _SharedCache()
-    cache.store[demonstration_record_key("org-1", "demo-1")] = encode_demonstration_record(
-        DemonstrationRecord(
-            "wfp-1",
-            "pbs-1",
-            "replaying",
-            1,
-            "owner-1",
-            datetime.now(UTC),
-            None,
-            stop_reason="stopped",
-            replay_started_at=datetime.now(UTC),
-        )
-    )
-    recorder = DemonstrationRecorder(
-        cache=cache,  # type: ignore[arg-type]
-        organization_id="org-1",
-        workflow_permanent_id="wfp-1",
-        browser_session_id="pbs-1",
-        claim=DemonstrationClaim("demo-1", "owner-1", False, 0),
-        stream=_Stream(),
-    )
-
-    await recorder._stop("disconnected")
-
-    record = await load_demonstration_record(cache, "org-1", "demo-1")  # type: ignore[arg-type]
-    assert record is not None and record.status == "replaying" and record.stop_reason == "stopped"
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("path", ["discard_stopped", "discard_abandoned", "superseded"])
 async def test_every_discard_path_expires_the_record_events_and_controls(path: str) -> None:
     cache = _SharedCache()

@@ -2230,8 +2230,6 @@ block's `solve_captcha(page, image=..., input=...)` uses reads that image and ty
 field, so selectors that work here are the ones to save. It requires image OCR enabled for the
 organization.
 
-Each attempt can bill an external solver.
-
 A widget result describes this browser session only. Many sites decide per
 browser whether to challenge, from its cookies and history, so a new session from `start_fresh_browser`
 is a separate attempt; the result says whether this request has made it yet."""

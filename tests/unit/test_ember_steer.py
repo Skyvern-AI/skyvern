@@ -361,6 +361,7 @@ async def test_steer_endpoint_screens_once_and_binds_only_to_the_running_turn(sq
         assert ctx.steered_by_another
 
         monkeypatch.setattr("skyvern.forge.sdk.db.repositories.workflow_parameters.MAX_STEER_MESSAGES_PER_TURN", 1)
+        monkeypatch.setattr(routes, "MAX_STEER_MESSAGES_PER_TURN", 1)
         over_cap = await client.post("/steer", json={**body, "steer_id": "steer-2"})
         assert over_cap.status_code == 409
         routes.resolve_raw_secret_safety_handler.assert_awaited_once()

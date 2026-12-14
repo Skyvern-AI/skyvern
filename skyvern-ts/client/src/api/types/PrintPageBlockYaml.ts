@@ -11,6 +11,8 @@ export interface PrintPageBlockYaml {
     model?: Record<string, unknown>;
     ignore_workflow_system_prompt?: boolean;
     next_loop_on_failure?: boolean;
+    /** How Print Page saves the current page. 'pdf' (default) prints it as a PDF. 'png' saves a full-page screenshot with password fields and fields whose whole value is a registered secret masked; a long page is cut off after 10 screens by default, and the PDF settings (format, landscape, print_background, include_timestamp) are ignored. Either file goes to the run's downloaded files; a later step reads file_path, filename or downloaded_file_urls from this block's output. */
+    capture_format?: Skyvern.PrintPageCaptureFormat;
     include_timestamp?: boolean;
     custom_filename?: string;
     format?: Skyvern.PdfFormat;

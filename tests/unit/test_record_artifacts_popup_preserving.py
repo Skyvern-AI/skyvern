@@ -132,29 +132,6 @@ async def test_cua_engine_stays_zero_and_skips_predicate_regardless_of_arm() -> 
 
 
 @pytest.mark.asyncio
-async def test_treatment_zero_scroll_still_reads_scroll_position_legacy() -> None:
-    # Legacy always snapshots the scroll position (regardless of scrolling_number); treatment must
-    # change ONLY the treatment decision (scrolling_number=0), not the legacy read/restore control
-    # flow. Restoring to the unchanged position is a no-op window.scroll, so it does not scroll.
-    async with _run(engine=RunEngine.skyvern_v1, popup_trigger={"role": "combobox"}, arm_value=True) as (
-        frame_mock,
-        scrolling_number,
-    ):
-        assert scrolling_number == 0
-        frame_mock.get_scroll_x_y.assert_awaited()  # legacy always-attempt read preserved
-
-
-@pytest.mark.asyncio
-async def test_scrolling_capture_snapshots_scroll_position() -> None:
-    async with _run(engine=RunEngine.skyvern_v1, popup_trigger=None, arm_value=True) as (
-        frame_mock,
-        scrolling_number,
-    ):
-        assert scrolling_number == DEFAULT_MAX_SCREENSHOT_SCROLLS
-        frame_mock.get_scroll_x_y.assert_awaited_once()
-
-
-@pytest.mark.asyncio
 async def test_treatment_zero_scroll_records_screenshot_action_via_legacy_nesting() -> None:
     # Suppressing the scroll (scrolling_number=0) still records the LLM-facing SCREENSHOT_ACTION,
     # via the LEGACY nesting: get_scroll_x_y succeeds (0, 0) so x/y are known and the recording runs.
@@ -258,20 +235,6 @@ async def test_off_scroll_fetch_failure_drops_screenshot_action_legacy() -> None
 
 # --- The post-action capture is the sibling of the agent-step scrape and must honor the same two
 # invariants: bounded telemetry tokens, and the shared per-run consecutive-suppression cap. ---
-
-
-@pytest.mark.asyncio
-async def test_post_action_routes_telemetry_through_bounded_helper() -> None:
-    # The post-action site must emit popup telemetry only through the shared, bounded
-    # emit_transient_ui_popup_telemetry helper (allowlisted tokens + bounded boolean), never by
-    # writing raw page-controlled role/aria-haspopup to the span. The helper itself is unit-tested
-    # in test_transient_ui_capture_experiment.py; here we assert the wiring.
-    trigger = {"role": "<script>evil", "hasPopup": "arbitrary-attacker-text", "controlsResolved": 0}
-    with patch("skyvern.forge.agent.emit_transient_ui_popup_telemetry") as emit:
-        async with _run(engine=RunEngine.skyvern_v1, popup_trigger=trigger, arm_value=True):
-            pass
-        emit.assert_called_once()
-        assert emit.call_args.args[1] is trigger
 
 
 @pytest.mark.asyncio

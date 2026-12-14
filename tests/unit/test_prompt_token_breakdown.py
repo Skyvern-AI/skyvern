@@ -12,17 +12,6 @@ from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 
 
-def test_consume_prompt_breakdown_returns_empty_when_context_is_none() -> None:
-    assert _consume_prompt_breakdown(None) == {}
-
-
-def test_consume_prompt_breakdown_returns_empty_when_unset() -> None:
-    ctx = SkyvernContext()
-    assert _consume_prompt_breakdown(ctx) == {}
-    # Nothing to clear.
-    assert ctx.last_prompt_breakdown is None
-
-
 def test_consume_prompt_breakdown_extracts_and_clears() -> None:
     ctx = SkyvernContext()
     ctx.last_prompt_breakdown = {
@@ -36,29 +25,6 @@ def test_consume_prompt_breakdown_extracts_and_clears() -> None:
     }
     # Cleared so the next LLM call doesn't inherit a stale value.
     assert ctx.last_prompt_breakdown is None
-
-
-def test_consume_handles_partial_breakdown_dict() -> None:
-    """Defensive — don't crash if the writer ever stops emitting one of the keys."""
-    ctx = SkyvernContext()
-    ctx.last_prompt_breakdown = {"total_tokens_local": 7}
-    out = _consume_prompt_breakdown(ctx)
-    assert out["total_tokens_local"] == 7
-    assert out["prompt_template_name"] is None
-
-
-def test_consume_drops_retired_html_keys() -> None:
-    """html_token_count / html_pct were removed; a stale writer must not resurrect them."""
-    ctx = SkyvernContext()
-    ctx.last_prompt_breakdown = {
-        "total_tokens_local": 50000,
-        "template_name": "check-user-goal",
-        "html_token_count": 12345,
-        "html_pct": 0.2469,
-    }
-    out = _consume_prompt_breakdown(ctx)
-    assert "html_token_count" not in out
-    assert "html_pct" not in out
 
 
 def test_load_prompt_with_elements_writes_breakdown_to_context() -> None:

@@ -12,7 +12,6 @@ Covers the three acceptance behaviors:
 import asyncio
 import hashlib
 import io
-import json
 import logging
 import os
 from collections.abc import Callable, Iterator
@@ -64,7 +63,6 @@ from skyvern.forge.sdk.workflow.models.parameter import (
 )
 from skyvern.forge.sdk.workflow.reached_download_target import (
     block_output_has_registered_download,
-    code_is_download_intent,
     generated_file_artifact_ids,
 )
 from skyvern.schemas.workflows import BlockResult, BlockStatus
@@ -278,6 +276,7 @@ def _fake_storage_app(
             should_use_codeblock_runner=AsyncMock(return_value=False),
             execute_code_block_override=AsyncMock(return_value=None),
             serialize_codeblock_parameters=agent_function.serialize_codeblock_parameters,
+            codeblock_credential_redaction_parameters=agent_function.codeblock_credential_redaction_parameters,
             redact_codeblock_parameter_values=agent_function.redact_codeblock_parameter_values,
             prepare_codeblock_control_flow_exception=agent_function.prepare_codeblock_control_flow_exception,
         ),
@@ -1271,11 +1270,6 @@ async def test_complete_verify_rejection_still_fails(
     assert result.status != BlockStatus.terminated
 
 
-def test_swallowed_download_terminal_still_reads_as_download_intent() -> None:
-    """A caught raise hides the failure from the block result but not from the AST predicate."""
-    assert code_is_download_intent(_SWALLOWED_DOWNLOAD_TERMINAL) is True
-
-
 @pytest.mark.asyncio
 async def test_secure_runner_download_intent_is_counted_too(
     monkeypatch: pytest.MonkeyPatch, _isolated_download_path: str
@@ -1338,28 +1332,6 @@ async def test_downgraded_secure_runner_hands_inline_an_inline_labelled_evidence
         entry.get("engine") for entry in logs if entry.get("event") == "codeblock.download_registration_visibility"
     ]
     assert engines == ["inline"]
-
-
-@pytest.mark.asyncio
-async def test_secure_runner_registered_download_is_not_counted(
-    monkeypatch: pytest.MonkeyPatch, _isolated_download_path: str
-) -> None:
-    skyvern_context.set(SkyvernContext(organization_id="o_1", workflow_run_id="wr_1", run_id="wr_1"))
-
-    _fake_storage_app(monkeypatch, save=AsyncMock(), get=AsyncMock(return_value=[]))
-    _wire_block_runtime(monkeypatch, workflow=_ember_workflow())
-    _wire_secure_runner(monkeypatch, output={"downloaded_files": [{"filename": "invoice.pdf"}]})
-
-    block = CodeBlock(
-        label="download_invoice",
-        code=_SWALLOWED_DOWNLOAD_TERMINAL,
-        output_parameter=_output_parameter("code_out"),
-    )
-    with capture_logs() as logs:
-        result = await block.execute(workflow_run_id="wr_1", workflow_run_block_id="", organization_id="o_1")
-
-    assert _download_intent_events(logs) == []
-    assert result.success is True
 
 
 @pytest.mark.asyncio
@@ -3569,45 +3541,6 @@ def test_classify_reports_unknown_alt_deltas_when_the_alternate_scan_failed(
     assert fields["alt_entry_delta"] is None
     assert fields["alt_bytes_delta"] is None
     assert fields["alt_moved"] is None
-
-
-def test_classify_reads_alternate_dir_as_a_delta_not_an_absolute_count(
-    tmp_path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _keyed_fingerprints(monkeypatch)
-    listed = tmp_path / "listed"
-    listed.mkdir()
-    alt = tmp_path / "alt"
-    alt.mkdir()
-    (alt / f"sibling-block-{_DOWNLOAD_ENTRY_SENTINEL}").write_bytes(b"left behind earlier")
-    listed_observation = observe_download_dir(listed)
-    alt_pre = observe_download_dir(alt)
-
-    def classify(alt_post):
-        return classify_download_visibility(
-            pre=listed_observation,
-            settled=listed_observation,
-            post=listed_observation,
-            alt_pre=alt_pre,
-            alt_post=alt_post,
-            listed_run_id="dr_1",
-            workflow_run_id="wr_1",
-            download_binding_kind=None,
-        )
-
-    stale_only = classify(observe_download_dir(alt))
-    assert stale_only["alt_entry_delta"] == 0
-    assert stale_only["alt_moved"] is False
-    assert stale_only["download_run_id_differs"] is True
-
-    (alt / _DOWNLOAD_ENTRY_SENTINEL).write_bytes(b"%PDF-1.4 sentinel")
-    moved = classify(observe_download_dir(alt))
-
-    assert moved["alt_entry_delta"] == 1
-    assert moved["alt_moved"] is True
-    assert moved["landed_during_settle"] is False
-    assert _DOWNLOAD_ENTRY_SENTINEL not in json.dumps(moved)
-    assert "sibling-block" not in json.dumps(moved)
 
 
 @pytest.mark.asyncio

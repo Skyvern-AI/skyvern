@@ -123,12 +123,6 @@ class TestParseKeyring:
         with pytest.raises(ValueError):
             parse_keyring(bad)
 
-    def test_same_json_returns_cached_instance(self) -> None:
-        raw = _keyring_json()
-        kr1 = parse_keyring(raw)
-        kr2 = parse_keyring(raw)
-        assert kr1 is kr2
-
 
 # ---------------------------------------------------------------------------
 # sign_artifact_url

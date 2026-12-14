@@ -50,6 +50,7 @@ import {
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { useFeatureFlag } from "@/hooks/useFeatureFlag";
+import { useOAuthConnectionOptions } from "@/hooks/useOAuthConnections";
 import { useIntegrationCatalogQuery } from "@/hooks/useIntegrationCatalogQuery";
 import { statusIsRunningOrQueued } from "@/routes/tasks/types";
 import {
@@ -160,6 +161,9 @@ type FieldProps = {
   connectionId?: string;
   required?: boolean;
   onChange: (value: unknown) => void;
+  // For a "connection_option" field: the account's provider and the block's other inputs.
+  provider?: string;
+  siblingInputs?: Record<string, unknown>;
 };
 
 const UNSET_OPTION = "__unset__";
@@ -228,6 +232,122 @@ function ParsedTextField({
   );
 }
 
+// A picked section belongs to the picked project, so changing the project drops the section (and anything below it).
+// A {{ template }} is resolved at run time, so it stays.
+function clearDependentPicks(
+  inputs: Record<string, unknown>,
+  properties: Record<string, JsonSchema> | undefined,
+  changed: string,
+) {
+  for (const [field, schema] of Object.entries(properties ?? {})) {
+    if (
+      schema["x-option-parent"] === changed &&
+      field in inputs &&
+      !isTemplate(toText(inputs[field]))
+    ) {
+      delete inputs[field];
+      clearDependentPicks(inputs, properties, field);
+    }
+  }
+}
+
+const MANUAL_OPTION = "__manual__";
+
+// A picker of the connected account's choices that still takes a typed ID, a pasted link or a {{ template }}.
+function ConnectionOptionInput(props: FieldProps) {
+  const requiredAria = useRequiredFieldAria();
+  const { nodeId, name, schema, value, disabled, connectionId, onChange } =
+    props;
+  const kind = schema["x-option-kind"];
+  const parentKey = schema["x-option-parent"];
+  const parentValue = parentKey ? toText(props.siblingInputs?.[parentKey]) : "";
+  const parent = /^\d+$/.test(parentValue) ? parentValue : undefined;
+  const text = toText(value);
+  // Typing by hand belongs to the account it was chosen for; another account starts on its list again.
+  const [manualFor, setManualFor] = useState<string | null>(null);
+  const manual = manualFor !== null && manualFor === connectionId;
+  const setManual = (on: boolean) =>
+    setManualFor(on ? (connectionId ?? null) : null);
+  const waitingForParent = Boolean(parentKey) && !parent;
+  const options = useOAuthConnectionOptions(
+    props.provider,
+    connectionId,
+    kind,
+    parent,
+    !waitingForParent && !manual && !isTemplate(value),
+  );
+  const listed = options.data?.options ?? [];
+  const showText =
+    manual ||
+    isTemplate(value) ||
+    !connectionId ||
+    waitingForParent ||
+    options.isError ||
+    (options.isSuccess &&
+      text !== "" &&
+      !listed.some((option) => option.value === text));
+  if (showText) {
+    return (
+      <WorkflowBlockInputTextarea
+        {...requiredAria}
+        nodeId={nodeId}
+        name={name}
+        value={text}
+        disabled={disabled}
+        placeholder={
+          !connectionId
+            ? "Choose an account first"
+            : waitingForParent && parentValue !== ""
+              ? "Choices load when the field above holds a picked item or a plain ID. Paste an ID or link here"
+              : waitingForParent
+                ? "Choose the field above first, or paste an ID or link"
+                : "Paste an ID or link"
+        }
+        className="nopan text-xs"
+        onChange={(next) => {
+          // Stay in the text box while typing, even once the text matches a listed choice.
+          setManual(next !== "" && Boolean(connectionId));
+          onChange(next === "" ? undefined : next);
+        }}
+      />
+    );
+  }
+  return (
+    <Select
+      value={text || UNSET_OPTION}
+      disabled={disabled || options.isLoading}
+      onValueChange={(selected) => {
+        if (selected === MANUAL_OPTION) {
+          setManual(true);
+          return;
+        }
+        onChange(selected === UNSET_OPTION ? undefined : selected);
+      }}
+    >
+      <SelectTrigger {...requiredAria} className="nopan text-xs">
+        <SelectValue placeholder={options.isLoading ? "Loading…" : "Choose"} />
+      </SelectTrigger>
+      <SelectContent>
+        <SelectItem value={UNSET_OPTION}>None</SelectItem>
+        {text !== "" && !listed.some((option) => option.value === text) ? (
+          // Shows the saved ID while the choices load, instead of a blank field.
+          <SelectItem value={text}>{text}</SelectItem>
+        ) : null}
+        {listed.map((option) => (
+          <SelectItem key={option.value} value={option.value}>
+            {option.label}
+          </SelectItem>
+        ))}
+        <SelectItem value={MANUAL_OPTION}>
+          {options.data?.truncated
+            ? "Not all are listed. Enter an ID or link…"
+            : "Enter an ID or link…"}
+        </SelectItem>
+      </SelectContent>
+    </Select>
+  );
+}
+
 function InputField(props: FieldProps) {
   const requiredAria = useRequiredFieldAria();
   const {
@@ -241,6 +361,9 @@ function InputField(props: FieldProps) {
     onChange,
   } = props;
   const type = schemaType(schema);
+  if (schema.format === "connection_option") {
+    return <ConnectionOptionInput {...props} />;
+  }
   const driveFileList =
     type === "array" && schema.items?.format === "google_drive_file";
   if (driveFileList) {
@@ -463,7 +586,13 @@ type RichActionFieldsProps = {
   action: IntegrationActionSpec;
   blockId: string;
   data: IntegrationActionNodeData;
-  update: (updates: Partial<IntegrationActionNodeData>) => unknown;
+  update: (
+    updates:
+      | Partial<IntegrationActionNodeData>
+      | ((
+          current: IntegrationActionNodeData,
+        ) => Partial<IntegrationActionNodeData>),
+  ) => unknown;
 };
 
 const SHEETS_READ_FIELDS: Record<string, string> = {
@@ -499,9 +628,13 @@ function GoogleSheetsReadActionFields({
       showAccount={false}
       showParameters={false}
       update={(changes) =>
-        update({
-          inputs: updateActionInputs(data.inputs, changes, SHEETS_READ_FIELDS),
-        })
+        update((current) => ({
+          inputs: updateActionInputs(
+            current.inputs,
+            changes,
+            SHEETS_READ_FIELDS,
+          ),
+        }))
       }
     />
   );
@@ -543,18 +676,26 @@ function GoogleSheetsWriteActionFields({
       showAccount={false}
       showParameters={false}
       update={(changes) =>
-        update({
+        update((current) => ({
           inputs: updateActionInputs(
-            data.inputs,
+            current.inputs,
             changes,
             SHEETS_WRITE_FIELDS,
             { columnMapping: columnMappingOutput },
           ),
-        })
+        }))
       }
     />
   );
 }
+
+const GMAIL_INBOX_FILTER_INPUTS = {
+  unreadOnly: "unread_only",
+  skipLabel: "skip_label",
+  receivedSinceRunStart: "received_since_run_start",
+  receivedAfter: "received_after",
+  maxWaitSeconds: "max_wait_seconds",
+};
 
 const GMAIL_INBOX_FIELDS: Record<string, string> = {
   folder: "folder",
@@ -567,6 +708,18 @@ const GMAIL_INBOX_FIELDS: Record<string, string> = {
   downloadAttachments: "download_attachments",
   messageId: "message_id",
   triggerEmail: "trigger_email",
+  ...GMAIL_INBOX_FILTER_INPUTS,
+};
+
+// Defaults are left out of the inputs, so a step that sets none of them saves as before.
+const GMAIL_INBOX_SERIALIZERS = {
+  unreadOnly: (value: unknown) => (value === true ? true : undefined),
+  skipLabel: (value: unknown) => stringInput(value) || undefined,
+  receivedSinceRunStart: (value: unknown) =>
+    value === true ? true : undefined,
+  receivedAfter: (value: unknown) => stringInput(value) || undefined,
+  maxWaitSeconds: (value: unknown) =>
+    typeof value === "number" ? value : undefined,
 };
 
 function organizeAction(
@@ -616,12 +769,26 @@ function GmailInboxActionFields({
         triggerEmail: data.inputs.trigger_email === true,
         organizeAction: organizeAction(action.id),
         organizeLabel: stringInput(data.inputs.organize_label),
+        unreadOnly: data.inputs.unread_only === true,
+        skipLabel: stringInput(data.inputs.skip_label),
+        receivedSinceRunStart: data.inputs.received_since_run_start === true,
+        receivedAfter: stringInput(data.inputs.received_after),
+        maxWaitSeconds:
+          typeof data.inputs.max_wait_seconds === "number"
+            ? data.inputs.max_wait_seconds
+            : null,
         parameterKeys: data.parameterKeys,
       };
   const updateFields = (changes: Partial<EmailInboxNodeData>) =>
-    update({
-      inputs: updateActionInputs(data.inputs, changes, GMAIL_INBOX_FIELDS),
-    });
+    update((current) => ({
+      inputs: updateActionInputs(
+        current.inputs,
+        changes,
+        GMAIL_INBOX_FIELDS,
+        // A stored email step rebuilds its fields over the values it loaded with, so a cleared default must be written.
+        current.storedAsEmailBlock ? {} : GMAIL_INBOX_SERIALIZERS,
+      ),
+    }));
   const updatesEnabled =
     useFeatureFlag(WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG) === true;
   const labelField = editableInputs(action.inputs).find(
@@ -682,12 +849,14 @@ function GmailInboxActionFields({
                 value={data.inputs.organize_label}
                 disabled={!data.editable}
                 required
-                onChange={(value) => {
-                  const inputs = { ...data.inputs };
-                  if (value === undefined) delete inputs.organize_label;
-                  else inputs.organize_label = value;
-                  update({ inputs });
-                }}
+                onChange={(value) =>
+                  update((current) => {
+                    const inputs = { ...current.inputs };
+                    if (value === undefined) delete inputs.organize_label;
+                    else inputs.organize_label = value;
+                    return { inputs };
+                  })
+                }
               />
             </div>
           ) : null}
@@ -748,24 +917,26 @@ function GmailSendActionFields({
       showTransport={false}
       showReply={data.integrationId === "gmail"}
       sections={Boolean(data.storedAsEmailBlock)}
-      update={(changes) => {
-        const inputs = updateActionInputs(
-          data.inputs,
-          changes,
-          GMAIL_SEND_FIELDS,
-          LIST_SERIALIZERS,
-        );
-        if (updatesEnabled && inputs.recipients === undefined) {
-          inputs.recipients = [];
-        }
-        if (
-          stringInput(inputs.reply_to_message_id).trim() &&
-          inputs.subject === undefined
-        ) {
-          inputs.subject = "";
-        }
-        update({ inputs });
-      }}
+      update={(changes) =>
+        update((current) => {
+          const inputs = updateActionInputs(
+            current.inputs,
+            changes,
+            GMAIL_SEND_FIELDS,
+            LIST_SERIALIZERS,
+          );
+          if (updatesEnabled && inputs.recipients === undefined) {
+            inputs.recipients = [];
+          }
+          if (
+            stringInput(inputs.reply_to_message_id).trim() &&
+            inputs.subject === undefined
+          ) {
+            inputs.subject = "";
+          }
+          return { inputs };
+        })
+      }
     />
   );
 }
@@ -971,10 +1142,28 @@ function IntegrationActionEditor({ blockId }: { blockId: string }) {
                   ) {
                     inputs.reply_to_message_id = "";
                   }
-                  // Reading by ID and the triggering email need Skyvern's own Google sign-in.
+                  // Picks were the old account's choices; a template stays because it names no account's ID.
+                  if (data.connectionId && connectionId !== data.connectionId) {
+                    for (const [field, schema] of Object.entries(
+                      action?.inputs.properties ?? {},
+                    )) {
+                      if (
+                        schema.format === "connection_option" &&
+                        !isTemplate(toText(inputs[field]))
+                      ) {
+                        delete inputs[field];
+                      }
+                    }
+                  }
+                  // Reading by ID, the triggering email and the inbox filters need Skyvern's own Google sign-in.
                   if (knownAccountBackends().get(connectionId) === "nango") {
                     delete inputs.message_id;
                     delete inputs.trigger_email;
+                    for (const input of Object.values(
+                      GMAIL_INBOX_FILTER_INPUTS,
+                    )) {
+                      delete inputs[input];
+                    }
                   }
                   update({ connectionId, inputs });
                 }}
@@ -1145,13 +1334,30 @@ function IntegrationActionEditor({ blockId }: { blockId: string }) {
                 }
                 disabled={!data.editable}
                 connectionId={data.connectionId}
+                provider={entry?.oauthProvider}
+                siblingInputs={data.inputs}
                 required={required.has(key)}
-                onChange={(value) => {
-                  const inputs = { ...data.inputs };
-                  if (value === undefined) delete inputs[key];
-                  else inputs[key] = value;
-                  update({ inputs });
-                }}
+                onChange={(value) =>
+                  update((current) => {
+                    const inputs = { ...current.inputs };
+                    const previous = toText(inputs[key]);
+                    if (value === undefined) delete inputs[key];
+                    else inputs[key] = value;
+                    // Filling an empty parent keeps picks made without it; changing a set parent drops them.
+                    if (
+                      action &&
+                      previous !== "" &&
+                      previous !== toText(value)
+                    ) {
+                      clearDependentPicks(
+                        inputs,
+                        action.inputs.properties,
+                        key,
+                      );
+                    }
+                    return { inputs };
+                  })
+                }
               />
             </RequiredWhenEmpty>
           </div>

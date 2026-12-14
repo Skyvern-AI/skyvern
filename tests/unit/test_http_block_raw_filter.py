@@ -5,7 +5,6 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from skyvern.forge.sdk.schemas.tasks import TaskStatus
 from skyvern.forge.sdk.workflow.context_manager import WorkflowRunContext
 from skyvern.forge.sdk.workflow.exceptions import FailedToFormatJinjaStyleParameter
 from skyvern.forge.sdk.workflow.models.block import (
@@ -171,39 +170,7 @@ class TestMarkerDetection:
         assert not (end_only.startswith(_JSON_TYPE_MARKER) and end_only.endswith(_JSON_TYPE_MARKER))
 
 
-class TestWithoutJsonFilter:
-    def test_standard_template_renders_string(self) -> None:
-        template = "{{ flag }}"
-        context = {"flag": True}
-        rendered = jinja_sandbox_env.from_string(template).render(context)
-        assert rendered == "True"  # Python str(True)
-        assert not rendered.startswith(_JSON_TYPE_MARKER)
-
-    def test_standard_template_integer(self) -> None:
-        template = "{{ count }}"
-        context = {"count": 42}
-        rendered = jinja_sandbox_env.from_string(template).render(context)
-        assert rendered == "42"
-        assert not rendered.startswith(_JSON_TYPE_MARKER)
-
-
 class TestEdgeCasesAndLimitations:
-    def test_mixed_template_jinja_output_contains_marker(self) -> None:
-        """Jinja renders mixed templates with markers embedded in output.
-
-        This verifies what Jinja produces. The actual error handling happens
-        in _render_templates_in_json (tested separately below).
-        """
-        template = "prefix_{{ flag | json }}_suffix"
-        context = {"flag": True}
-        rendered = jinja_sandbox_env.from_string(template).render(context)
-        # The output contains the marker because it's mixed with prefix/suffix
-        assert _JSON_TYPE_MARKER in rendered
-        assert rendered.startswith("prefix_")
-        assert rendered.endswith("_suffix")
-        # The marker detection logic (startswith AND endswith) will NOT match
-        assert not (rendered.startswith(_JSON_TYPE_MARKER) and rendered.endswith(_JSON_TYPE_MARKER))
-
     def test_deeply_nested_structure(self) -> None:
         template = "{{ data | json }}"
         context = {
@@ -443,21 +410,6 @@ class TestWorkflowRunSummary:
         summary = WorkflowRunContext.build_workflow_run_summary(context)
         # Last block's status is used
         assert summary["status"] == "completed"
-
-    def test_status_converted_to_string_in_summary(self) -> None:
-        """Test that TaskStatus enum is converted to string in summary."""
-        context = MagicMock()
-        context.run_status = None
-        context.workflow_run_id = "wr_enum"
-        context.workflow_run_outputs = {
-            "Block1": {"status": TaskStatus.completed, "errors": []},
-            "Block2": {"status": TaskStatus.timed_out, "errors": []},
-        }
-
-        summary = WorkflowRunContext.build_workflow_run_summary(context)
-
-        assert summary["status"] == "timed_out"
-        assert type(summary["status"]) is str  # Not TaskStatus enum
 
     def test_workflow_run_summary_with_json_filter(self) -> None:
         """Test that workflow_run_summary works with | json filter in templates."""

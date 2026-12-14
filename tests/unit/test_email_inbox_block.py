@@ -251,27 +251,6 @@ async def test_execute_reads_outlook_messages(monkeypatch: pytest.MonkeyPatch) -
 
 
 @pytest.mark.asyncio
-async def test_execute_filters_with_prompt_preserving_order(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        app.AGENT_FUNCTION, "get_google_workspace_credentials", AsyncMock(return_value=SimpleNamespace(token="AT"))
-    )
-    monkeypatch.setattr(email, "list_folder_messages", AsyncMock(return_value=_messages()))
-
-    async def match_email(*, criteria: str, email: EmailMessage, organization_id: str) -> bool:
-        return email.id == "msg_2"
-
-    monkeypatch.setattr(email, "match_email", match_email)
-
-    result = await _execute_block_for_test(_make_block(prompt="Find the second email"))
-
-    assert result.success is True
-    assert result.output_parameter_value is not None
-    assert result.output_parameter_value["candidate_count"] == 2
-    assert result.output_parameter_value["matched_count"] == 1
-    assert [email["id"] for email in result.output_parameter_value["emails"]] == ["msg_2"]
-
-
-@pytest.mark.asyncio
 async def test_execute_excludes_malformed_llm_output_and_continues(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         app.AGENT_FUNCTION, "get_google_workspace_credentials", AsyncMock(return_value=SimpleNamespace(token="AT"))

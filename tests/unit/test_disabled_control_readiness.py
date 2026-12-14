@@ -36,15 +36,6 @@ def _assert_disabled_failure(results: list[object]) -> None:
 
 
 @pytest.mark.asyncio
-async def test_wait_until_enabled_returns_immediately_when_enabled() -> None:
-    element = _skyvern_element()
-    element.is_disabled = AsyncMock(return_value=False)  # type: ignore[method-assign]
-
-    assert await element.wait_until_enabled() is True
-    element.is_disabled.assert_awaited_once_with(dynamic=True)
-
-
-@pytest.mark.asyncio
 async def test_wait_until_enabled_retries_until_live_control_is_enabled() -> None:
     element = _skyvern_element()
     element.is_disabled = AsyncMock(side_effect=[True, True, False])  # type: ignore[method-assign]

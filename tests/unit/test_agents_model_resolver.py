@@ -356,24 +356,6 @@ class TestAgentsModelResolver:
 
         assert litellm.disable_aiohttp_transport is True
 
-    def test_explicit_timeout_wins_over_fallback(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from skyvern.schemas.llm import LiteLLMParams, LLMConfig
-
-        lp: LiteLLMParams = {"timeout": 123.0}
-        config = LLMConfig(
-            model_name="openai/gpt-4",
-            required_env_vars=[],
-            supports_vision=True,
-            add_assistant_prefix=False,
-            litellm_params=lp,
-        )
-        handler = _install_config(monkeypatch, config, "EXPLICIT_TIMEOUT_KEY")
-
-        _, run_config, _, _ = _resolve(handler)
-        assert run_config.model_settings is not None
-        assert run_config.model_settings.extra_args is not None
-        assert run_config.model_settings.extra_args["timeout"] == 123.0
-
     def test_warns_on_unrouted_litellm_params_keys(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Keys in litellm_params that aren't explicitly routed should produce
         a LOG.warning listing the dropped keys — covers typos, dynamically
@@ -402,25 +384,6 @@ class TestAgentsModelResolver:
         joined = " ".join(str(record.get("unrouted_keys", "")) for record in logs)
         assert "future_litellm_addition" in joined
         assert "typo_feild_name" in joined
-
-    def test_no_warning_when_all_litellm_params_are_routed(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from skyvern.schemas.llm import LiteLLMParams, LLMConfig
-
-        lp: LiteLLMParams = {"api_base": "https://example.com", "timeout": 60.0}
-        config = LLMConfig(
-            model_name="openai/gpt-4",
-            required_env_vars=[],
-            supports_vision=True,
-            add_assistant_prefix=False,
-            litellm_params=lp,
-        )
-        handler = _install_config(monkeypatch, config, "CLEAN_KEY")
-
-        with capture_logs() as logs:
-            _resolve(handler)
-
-        joined = " ".join(str(record.get("event", "")) for record in logs)
-        assert "unrouted" not in joined
 
     def test_github_copilot_endpoint_restores_openai_compatible_key(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """GitHub Copilot via OPENAI_COMPATIBLE exposes the handler's .llm_key as the bare

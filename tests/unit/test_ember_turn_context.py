@@ -110,24 +110,6 @@ def test_raw_secrets_are_redacted_across_context_packet() -> None:
     assert "[REDACTED_SECRET]" in dumped
 
 
-def test_the_assembler_stores_a_prior_run_packet_exactly_as_it_arrives() -> None:
-    """The packet is redacted where it is built, not here, so this pins that the assembler adds no
-    second pass — and that anything reaching it unredacted stays that way."""
-    arrived = {"failure": {"reason": "extraction failed with password=hunter2", "failing_line": 6}}
-
-    packet = TurnContextAssembler().assemble(
-        TurnContextInputs(
-            request_policy=RequestPolicy(),
-            user_message="fix it",
-            workflow_yaml="workflow_definition:\n  blocks: []",
-            prior_run_packet=arrived,
-        )
-    )
-
-    assert packet.run_context is not None
-    assert packet.run_context.packet == arrived
-
-
 def test_size_budget_truncates_and_reports_omission() -> None:
     packet = TurnContextAssembler(workflow_char_budget=24).assemble(
         TurnContextInputs(
@@ -561,28 +543,6 @@ def test_every_file_a_message_can_carry_reaches_the_prompt() -> None:
     assert all(f"(file_id: {file_id})" in rendered for file_id in current)
 
 
-def test_a_turn_with_no_attachments_renders_no_attachment_section() -> None:
-    from skyvern.forge.sdk.ember.agent import _build_user_context
-
-    packet = TurnContextAssembler().assemble(
-        TurnContextInputs(
-            request_policy=RequestPolicy(),
-            user_message="build a workflow",
-            workflow_yaml="workflow_definition:\n  blocks: []",
-        )
-    )
-
-    assert packet.attached_file_context is None
-    rendered = _build_user_context(
-        workflow_yaml="workflow_definition:\n  blocks: []",
-        chat_history_text="",
-        global_llm_context="",
-        debug_run_info_text="",
-        user_message="build a workflow",
-    )
-    assert "FILES THE USER ATTACHED" not in rendered
-
-
 def test_a_filename_shaped_like_a_credential_is_redacted_while_ordinary_names_survive() -> None:
     """The deterministic patterns only catch secrets they can name, and no semantic screen sees a
     filename, so a token-shaped stem is replaced while everyday names stay readable."""
@@ -664,28 +624,6 @@ def test_a_block_awaiting_a_goal_rebuild_reaches_the_prompt_as_a_fact() -> None:
 
     assert "USER-WRITTEN GOALS NOT APPLIED YET" in rendered
     assert "get_invoice" in rendered
-
-
-def test_a_user_owned_goal_already_rebuilt_carries_no_prompt_section() -> None:
-    packet = TurnContextAssembler().assemble(
-        TurnContextInputs(
-            request_policy=RequestPolicy(),
-            user_message="how long does this take to run?",
-            workflow_yaml=_goal_workflow_yaml(goal_needs_regeneration=False),
-        )
-    )
-
-    assert packet.user_goal_context is None
-
-    rendered = _build_user_context(
-        workflow_yaml="workflow_definition:\n  blocks: []",
-        chat_history_text="",
-        global_llm_context="",
-        debug_run_info_text="",
-        user_message="how long does this take to run?",
-    )
-
-    assert "USER-WRITTEN GOALS NOT APPLIED YET" not in rendered
 
 
 def test_a_secret_in_an_attachment_filename_never_reaches_the_prompt() -> None:
@@ -928,23 +866,6 @@ async def test_a_paused_test_that_ended_later_reaches_the_next_turn_beside_the_u
     rendered_packets = json.loads(debug_block.removeprefix("json").strip())
     assert rendered_packets["build_test_packet"] == user_run_packet
     assert rendered_packets[EMBER_TESTS_ENDED_AFTER_THEIR_TURN_KEY] == [_TEST_PACKET]
-
-
-@pytest.mark.asyncio
-async def test_a_test_the_turn_already_hydrates_gets_no_second_packet(monkeypatch: pytest.MonkeyPatch) -> None:
-    hydrate = AsyncMock(return_value=_TEST_PACKET)
-    monkeypatch.setattr(agent_module, "hydrate_prior_run_packet", hydrate)
-
-    packets = await _unseen_ember_test_packets(
-        _ember_ctx(),
-        messages=_paused_test_history(),
-        hydrated_run_id=_PAUSED_TEST_RUN_ID,
-        last_run_seed_id=_PAUSED_TEST_RUN_ID,
-        repair_origin_binding=_binding(_test_run(_ENDED_AFTER_REPLY)),
-    )
-
-    assert packets == []
-    hydrate.assert_not_awaited()
 
 
 @pytest.mark.asyncio

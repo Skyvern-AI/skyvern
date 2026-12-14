@@ -1254,6 +1254,19 @@ async def _control_screenshot(
 _monotonic = time.monotonic  # test seam: monkeypatch page_module._monotonic, never the time module
 
 
+class CaptureHookFailed(Exception):
+    """A capture's ``before_capture`` or ``after_capture`` hook raised, so the capture fails instead of falling back."""
+
+
+async def _run_capture_hook(hook: Callable[[], Awaitable[None]] | None) -> None:
+    if hook is None:
+        return
+    try:
+        await hook()
+    except Exception as exc:
+        raise CaptureHookFailed(str(exc) or type(exc).__name__) from exc
+
+
 async def _current_viewpoint_screenshot_helper(
     page: Page,
     file_path: str | None = None,
@@ -1262,6 +1275,8 @@ async def _current_viewpoint_screenshot_helper(
     mode: ScreenshotMode = ScreenshotMode.DETAILED,
     engine_selection: BrowserEngineSelection | None = None,
     capture: _CaptureDeadline | None = None,
+    before_capture: Callable[[], Awaitable[None]] | None = None,
+    after_capture: Callable[[], Awaitable[None]] | None = None,
 ) -> bytes:
     if page.is_closed():
         LOG.info(
@@ -1270,6 +1285,7 @@ async def _current_viewpoint_screenshot_helper(
             mode=mode.value if hasattr(mode, "value") else str(mode),
         )
         raise ScreenshotTargetClosed(error_message="Page is closed")
+    await _run_capture_hook(before_capture)
 
     # Capture page context for debugging screenshot issues
     url = redact_url_secrets(page.url)
@@ -1312,7 +1328,6 @@ async def _current_viewpoint_screenshot_helper(
         )
         if _records_health(capture):
             skyvern_context.record_browser_success()
-        return screenshot
     except Exception as e:
         # ActionDeadlineExceeded is our own canonical signal, not a driver error, so a pinned engine's
         # is_engine_error rejects it; exempt it here so it reaches the established terminal mapper (timeout)
@@ -1382,6 +1397,9 @@ async def _current_viewpoint_screenshot_helper(
         if _is_screenshot_no_drawn_area(e):
             raise ScreenshotPageHasNoDrawnArea(error_message=str(e)) from e
         raise FailedToTakeScreenshot(error_message=str(e)) from e
+    else:
+        await _run_capture_hook(after_capture)
+        return screenshot
 
 
 CDP_RESCUE_SESSION_TIMEOUT_SECONDS = 5
@@ -1617,6 +1635,8 @@ async def _scrolling_screenshots_helper(
     engine_selection: BrowserEngineSelection | None = None,
     partial_frames: list[tuple[bytes, int]] | None = None,
     capture: _CaptureDeadline | None = None,
+    before_capture: Callable[[], Awaitable[None]] | None = None,
+    after_capture: Callable[[], Awaitable[None]] | None = None,
 ) -> tuple[list[bytes], list[int]]:
     url = redact_url_secrets(url) if url else url
     # page is the main frame and the index must be 0
@@ -1657,6 +1677,8 @@ async def _scrolling_screenshots_helper(
                 mode=mode,
                 engine_selection=engine_selection,
                 capture=capture,
+                before_capture=before_capture,
+                after_capture=after_capture,
             )
             screenshots.append(screenshot)
             positions.append(int(scroll_y_px))
@@ -1692,6 +1714,8 @@ async def _scrolling_screenshots_helper(
             mode=mode,
             engine_selection=engine_selection,
             capture=capture,
+            before_capture=before_capture,
+            after_capture=after_capture,
         )
         screenshots.append(screenshot)
         positions.append(0)
@@ -2902,6 +2926,8 @@ class SkyvernFrame:
         keep_partial_on_timeout: bool = False,
         animations: Literal["allow", "disabled"] = "disabled",
         record_health: bool = True,
+        before_capture: Callable[[], Awaitable[None]] | None = None,
+        after_capture: Callable[[], Awaitable[None]] | None = None,
     ) -> bytes:
         """``timeout`` (ms) is one deadline over setup, viewports, rescue and scroll restore; an ineligible
         ``scrolling_number<=0`` capture, helper cleanup and a driver ignoring its own timeout can overshoot it. On expiry with ``keep_partial_on_timeout``,
@@ -2920,12 +2946,14 @@ class SkyvernFrame:
                 partial_frames=partial_frames,
                 animations=animations,
                 record_health=record_health,
+                before_capture=before_capture,
+                after_capture=after_capture,
             )
         except Exception as exc:
             # Observe only the terminal request, after local timeout conversion and all fallbacks;
             # caller-owned cancellation bypasses this handler, and telemetry cannot replace the error.
             with contextlib.suppress(Exception):
-                if record_health:
+                if record_health and not isinstance(exc, CaptureHookFailed):
                     log_screenshot_failure(
                         LOG,
                         context=context.with_browser_dimensions_of(runtime_context),
@@ -2952,6 +2980,8 @@ class SkyvernFrame:
         partial_frames: list[tuple[bytes, int]] | None = None,
         animations: Literal["allow", "disabled"] = "disabled",
         record_health: bool = True,
+        before_capture: Callable[[], Awaitable[None]] | None = None,
+        after_capture: Callable[[], Awaitable[None]] | None = None,
     ) -> bytes:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout / 1000
@@ -2966,6 +2996,8 @@ class SkyvernFrame:
                 mode=mode,
                 engine_selection=engine_selection,
                 capture=capture,
+                before_capture=before_capture,
+                after_capture=after_capture,
             )
 
         if scrolling_number > SettingsManager.get_settings().MAX_NUM_SCREENSHOTS:
@@ -2997,6 +3029,8 @@ class SkyvernFrame:
                         engine_selection=engine_selection,
                         partial_frames=partial_frames,
                         capture=capture,
+                        before_capture=before_capture,
+                        after_capture=after_capture,
                     )
                     # A returned capture's stitch is never cut short by this deadline; a failed one falls back under it.
                     if not capture_timeout.expired():
@@ -3027,6 +3061,8 @@ class SkyvernFrame:
                     x = None
                     y = None
                     raise
+                except CaptureHookFailed:
+                    raise
                 except Exception:
                     if disarmed:
                         capture_timeout.reschedule(deadline)
@@ -3043,6 +3079,8 @@ class SkyvernFrame:
                         full_page=True,
                         engine_selection=engine_selection,
                         capture=capture,
+                        before_capture=before_capture,
+                        after_capture=after_capture,
                     )
         except TimeoutError:
             # Only this capture's own deadline may keep the captured viewports.

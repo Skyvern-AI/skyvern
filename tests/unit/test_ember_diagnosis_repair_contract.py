@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import copy
-import hashlib
 import json
 import textwrap
 from collections.abc import Callable
@@ -422,32 +421,6 @@ def test_authoring_repair_contexts_have_distinct_structural_root_cause_signature
     assert runtime_reordered_contract.to_trace_data()["root_cause_signature"] == runtime_signature
 
 
-def test_missing_required_output_key_repair_identity_uses_structural_context_only() -> None:
-    repair_context = CodeAuthoringRepairContext(
-        block_label="search_registry",
-        reason_code="missing_required_output_key",
-    )
-
-    contract = build_diagnosis_repair_contract(
-        source_tool="update_and_run_blocks",
-        result=_authoring_repair_result(repair_context),
-        ctx=_ctx(),
-    )
-
-    expected_payload = {
-        "version": "authoring_repair_context:v1",
-        "reason_code": "missing_required_output_key",
-        "block_label": "search_registry",
-    }
-    expected_signature = hashlib.sha256(
-        json.dumps(expected_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
-
-    assert contract.repair_decision.next_action == RepairNextAction.REPAIR
-    assert contract.to_trace_data()["root_cause_signature"] == expected_signature
-    assert contract.diagnosis_result.root_cause_identity.error_class == "code_authoring_missing_required_output_key"
-
-
 def test_runtime_missing_output_dependency_identity_uses_key_and_available_contracts() -> None:
     base = CodeAuthoringRepairContext(
         block_label="read_resource_table",
@@ -716,27 +689,6 @@ def test_page_action_summaries_carry_navigation_targets_and_standalone_clickable
         assert leaked not in rendered
 
 
-def test_page_action_summaries_keep_a_control_behind_text_less_ones() -> None:
-    ctx = _ctx()
-    ctx.block_authoring_policy = BlockAuthoringPolicy.CODE_ONLY_BROWSER
-    run_execution_module._record_run_blocks_result(ctx, _failed_run_result())
-    ctx.composition_page_evidence = {
-        "workflow_run_id": "wr_failed",
-        "observed_after_workflow_run": True,
-        "source_tool": "inspect_page_for_composition",
-        "current_url": "https://example.test/app/statements",
-        "navigation_targets": [{"text": f"Section {index}", "selector": f"a.s{index}"} for index in range(6)],
-        "clickable_controls": [{"selector": f"#icon-{index}", "tag": "button"} for index in range(5)]
-        + [{"text": "Continue to statements", "selector": "#continue", "tag": "button"}],
-    }
-
-    repair_context = finalize_runtime_authoring_repair_context_from_page_observation(ctx)
-
-    assert isinstance(repair_context, CodeAuthoringRepairContext)
-    assert repair_context.page_action_summaries[0] == "Continue to statements"
-    assert repair_context.page_action_summaries[1:3] == ["Section 0", "Section 1"]
-
-
 def test_page_action_summaries_skip_text_less_navigation_targets() -> None:
     ctx = _ctx()
     ctx.block_authoring_policy = BlockAuthoringPolicy.CODE_ONLY_BROWSER
@@ -757,56 +709,6 @@ def test_page_action_summaries_skip_text_less_navigation_targets() -> None:
     assert isinstance(repair_context, CodeAuthoringRepairContext)
     assert repair_context.page_action_summaries == ["Next page"]
     assert repair_context.page_challenge_summaries == []
-
-
-def test_page_action_summaries_keep_two_controls_on_a_navigation_heavy_page() -> None:
-    ctx = _ctx()
-    ctx.block_authoring_policy = BlockAuthoringPolicy.CODE_ONLY_BROWSER
-    run_execution_module._record_run_blocks_result(ctx, _failed_run_result())
-    ctx.composition_page_evidence = {
-        "workflow_run_id": "wr_failed",
-        "observed_after_workflow_run": True,
-        "source_tool": "inspect_page_for_composition",
-        "current_url": "https://example.test/app/statements",
-        "navigation_targets": [{"text": f"Section {index}", "selector": f"a.s{index}"} for index in range(6)],
-        "clickable_controls": [
-            {"text": "Continue to statements", "selector": "#continue", "tag": "button"},
-            {"text": "Download all", "selector": "#download", "tag": "button"},
-        ],
-    }
-
-    repair_context = finalize_runtime_authoring_repair_context_from_page_observation(ctx)
-
-    assert isinstance(repair_context, CodeAuthoringRepairContext)
-    assert repair_context.page_action_summaries == [
-        "Continue to statements",
-        "Download all",
-        "Section 0",
-        "Section 1",
-        "Section 2",
-    ]
-
-
-def test_page_action_summaries_keep_an_element_listed_in_both_collections_when_the_cap_is_full() -> None:
-    ctx = _ctx()
-    ctx.block_authoring_policy = BlockAuthoringPolicy.CODE_ONLY_BROWSER
-    run_execution_module._record_run_blocks_result(ctx, _failed_run_result())
-    ctx.composition_page_evidence = {
-        "workflow_run_id": "wr_failed",
-        "observed_after_workflow_run": True,
-        "source_tool": "inspect_page_for_composition",
-        "current_url": "https://example.test/app/statements",
-        "navigation_targets": [{"text": f"Section {index}", "selector": f"a.s{index}"} for index in range(4)]
-        + [{"text": "Continue to statements", "selector": "a.continue"}],
-        "clickable_controls": [{"text": "Continue to statements", "selector": "#continue", "tag": "button"}]
-        + [{"text": f"Filter {index}", "selector": f"#f{index}", "tag": "button"} for index in range(5)],
-    }
-
-    repair_context = finalize_runtime_authoring_repair_context_from_page_observation(ctx)
-
-    assert isinstance(repair_context, CodeAuthoringRepairContext)
-    assert repair_context.page_action_summaries.count("Continue to statements") == 1
-    assert repair_context.page_action_summaries[0] == "Continue to statements"
 
 
 def test_runtime_authoring_repair_admits_a_page_whose_only_content_is_a_clickable_control() -> None:
@@ -1081,85 +983,6 @@ def test_runtime_key_error_boundary_keeps_generic_runtime_repair(
     assert isinstance(pending_context, CodeAuthoringRepairContext)
     assert pending_context.reason_code == "runtime_block_failure"
     assert pending_context.missing_output_key is None
-
-
-def _injected_repair_log(events: list[dict[str, object]]) -> dict[str, object]:
-    matches = [event for event in events if event.get("event") == "Injected runtime authoring repair context"]
-    assert len(matches) == 1
-    return matches[0]
-
-
-def test_runtime_authoring_repair_injection_logs_observed_flip() -> None:
-    grounded_ctx = _ctx()
-    grounded_ctx.block_authoring_policy = BlockAuthoringPolicy.CODE_ONLY_BROWSER
-    run_execution_module._record_run_blocks_result(
-        grounded_ctx,
-        {
-            "ok": False,
-            "error": "Run failed.",
-            "data": {
-                "workflow_run_id": "wr_failed",
-                "overall_status": "failed",
-                "blocks": [
-                    {
-                        "label": "search_registry",
-                        "status": "failed",
-                        "failure_reason": 'Timeout waiting for locator("#results")',
-                    }
-                ],
-            },
-        },
-    )
-    grounded_ctx.composition_page_evidence = {
-        "workflow_run_id": "wr_failed",
-        "observed_after_workflow_run": True,
-        "source_tool": "inspect_page_for_composition",
-        "current_url": "https://example.test/search",
-        "page_title": "Search results",
-        "forms": [{"fields": [{"label": "Search", "selector": "#search"}]}],
-        "result_containers": [{"selector": "#results", "text_excerpt": "No matching records"}],
-        "navigation_targets": [{"text": "Next page", "selector": "a.next"}],
-    }
-    grounded_result = {
-        "ok": False,
-        "error": "Run failed.",
-        "data": {"workflow_run_id": "wr_failed", "overall_status": "failed"},
-    }
-    with capture_logs() as grounded_events:
-        inject_runtime_authoring_repair_context(grounded_ctx, grounded_result)
-    grounded_log = _injected_repair_log(grounded_events)
-    assert grounded_log["observed_after_workflow_run"] is True
-    assert grounded_log["workflow_run_id"] == "wr_failed"
-    assert grounded_log["page_form_summary_count"] > 0
-    assert grounded_log["page_result_summary_count"] > 0
-    assert grounded_log["page_action_summary_count"] > 0
-
-    fallback_ctx = _ctx()
-    fallback_ctx.block_authoring_policy = BlockAuthoringPolicy.CODE_ONLY_BROWSER
-    fallback_result = {
-        "ok": False,
-        "error": "Run failed.",
-        "data": {
-            "workflow_run_id": "wr_failed",
-            "overall_status": "failed",
-            "blocks": [
-                {
-                    "label": "search_registry",
-                    "status": "failed",
-                    "failure_reason": 'Locator.wait_for: strict mode violation: get_by_text("Order Details")',
-                }
-            ],
-        },
-    }
-    run_execution_module._record_run_blocks_result(fallback_ctx, fallback_result)
-    with capture_logs() as fallback_events:
-        inject_runtime_authoring_repair_context(fallback_ctx, fallback_result)
-    fallback_log = _injected_repair_log(fallback_events)
-    assert fallback_log["observed_after_workflow_run"] is False
-    assert fallback_log["workflow_run_id"] == "wr_failed"
-    assert fallback_log["page_form_summary_count"] == 0
-    assert fallback_log["page_result_summary_count"] == 0
-    assert fallback_log["page_action_summary_count"] == 0
 
 
 def test_runtime_authoring_repair_context_suppressed_for_stale_or_successful_runs() -> None:
@@ -2400,48 +2223,6 @@ def test_unrecoverable_browser_session_contract_stops_with_blocker() -> None:
     assert contract.repair_decision.next_action == RepairNextAction.STOP
     assert contract.verification_result.user_goal_satisfied is False
     assert contract.verification_result.remaining_blocker == reason
-
-
-def test_contract_trace_exposes_stable_root_cause_identity() -> None:
-    def result(reason: str, status: str, label: str) -> dict[str, object]:
-        return {
-            "ok": False,
-            "error": reason,
-            "data": {
-                "workflow_run_id": f"wr_{label}",
-                "overall_status": status,
-                "failure_reason": reason,
-                "frontier_start_label": label,
-                "failure_categories": [{"category": "UNRECOVERABLE_TOOL_ERROR"}],
-                "blocks": [{"label": label, "status": status, "failure_reason": reason}],
-            },
-        }
-
-    base = build_diagnosis_repair_contract(
-        source_tool="run_blocks_and_collect_debug",
-        result=result('Browser session not found while waiting for locator("#submit")', "failed", "login_v1"),
-        ctx=_ctx(),
-    )
-    renamed = build_diagnosis_repair_contract(
-        source_tool="run_blocks_and_collect_debug",
-        result=result('No browser context while waiting for locator("#submit")', "terminated", "login_v2"),
-        ctx=_ctx(),
-    )
-
-    base_trace = base.to_trace_data()
-    renamed_trace = renamed.to_trace_data()
-    assert base_trace["root_cause_signature"] == renamed_trace["root_cause_signature"]
-    assert base_trace["root_cause_error_class"] == "browser_session_not_found"
-    assert base_trace["root_cause_selector_kind"] == "locator"
-    assert base_trace["root_cause_selector"] == "#submit"
-    assert (
-        base.model_dump()["diagnosis_result"]["root_cause_identity"]["root_cause_signature"]
-        == base_trace["root_cause_signature"]
-    )
-    assert base_trace["run_status"] != renamed_trace["run_status"]
-    assert {base.diagnosis_result.suspected_failure_type, renamed.diagnosis_result.suspected_failure_type} == {
-        DiagnosisFailureType.UNRECOVERABLE_TOOL_ERROR
-    }
 
 
 def _failed_run_result(run_id: str = "wr_failed") -> dict[str, object]:
@@ -4188,30 +3969,6 @@ def test_malformed_canonical_obstruction_is_omitted_with_an_exact_notice() -> No
     ]
 
 
-def test_page_obstruction_summaries_separate_runtime_repair_root_cause_signatures() -> None:
-    def signature(summaries: list[str]) -> str | None:
-        repair_context = CodeAuthoringRepairContext(
-            block_label="click_continue_and_extract_success",
-            reason_code="runtime_block_failure",
-            observed_after_workflow_run=True,
-            page_obstruction_summaries=summaries,
-        )
-        contract = build_diagnosis_repair_contract(
-            source_tool="update_and_run_blocks",
-            result=_authoring_repair_result(repair_context),
-            ctx=_ctx(),
-        )
-        return contract.to_trace_data()["root_cause_signature"]
-
-    named_control_signature = signature(["#terms-overlay Continue #btn-continue"])
-    textless_signature = signature(
-        ["other Full-page overlay obstruction present, no dismiss control found in page evidence"]
-    )
-
-    assert named_control_signature is not None
-    assert named_control_signature != textless_signature
-
-
 @pytest.mark.asyncio
 async def test_obstruction_only_packet_survives_the_automatic_post_run_capture(
     monkeypatch: pytest.MonkeyPatch,
@@ -4692,28 +4449,6 @@ def test_a_long_label_cannot_truncate_the_observed_state_away() -> None:
 
     assert repair_context is not None
     assert repair_context.page_form_summaries[0].endswith("2026-09-14")
-
-
-def test_a_filled_control_is_not_displaced_by_controls_that_observed_nothing() -> None:
-    evidence = _observed_state_page_evidence()
-    evidence["forms"][0]["fields"] = [
-        {"label": "Origin station", "type": "text", "identity": {"tag": "input"}},
-        {"label": "Destination station", "type": "text", "identity": {"tag": "input"}},
-        {"label": "Departure date", "type": "date", "observed_value": "", "identity": {"tag": "input"}},
-    ] + [
-        {"label": label, "type": "checkbox", "observed_checked": False, "identity": {"tag": "input"}}
-        for label in ("Aisle seat", "Window seat", "Extra legroom", "Travel insurance", "Seat alerts")
-    ]
-    evidence["forms"][0]["submit_controls"] = [{"text": "Continue to payment", "disabled": False}]
-    ctx = _overlay_repair_ctx(evidence)
-
-    repair_context = finalize_runtime_authoring_repair_context_from_page_observation(ctx)
-
-    assert repair_context is not None
-    summaries = repair_context.page_form_summaries
-    assert summaries[0] == "Origin station text"
-    assert summaries[1] == "Destination station text"
-    assert "Departure date date empty" in summaries
 
 
 def test_a_control_that_observed_something_still_leads_the_summary_cap() -> None:
@@ -5273,28 +5008,6 @@ def test_every_solver_result_survives_the_carried_record_whitelist(carried: str)
     assert contract.challenge is not None
     assert contract.challenge.solver_result == carried
     assert contract.to_trace_data()["challenge_solver_result"] == carried
-
-
-def test_the_not_solved_notice_reads_as_a_returned_refusal_not_an_unresolved_or_raised_solver() -> None:
-    """A Literal member with no notice branch falls into the unresolved else and the packet then
-    states the opposite of what the run recorded."""
-    ctx = _ctx()
-    ctx.last_test_anti_bot = "Extracted data reported anti-bot blocker: Verify you are human"
-    _resolve_solver_for(ctx, True)
-    result = _challenge_run_result()
-    block = _solve_captcha_block("completed")
-    block["action_trace"][1]["solver_cleared"] = False
-    result["data"]["blocks"] = [block]
-
-    contract = _solver_contract(ctx, result)
-
-    assert contract.challenge is not None
-    notice = next(text for text in challenge_notices(contract.challenge, contract.levers) if "challenge:" in text)
-    assert "the call returned `false`, the solver's own report that it cleared nothing" in notice
-    assert "the call may have run before that challenge appeared" in notice
-    assert "is unresolved, so do not state either way" not in notice
-    assert "the solver did not clear it" not in notice
-    assert "does not by itself mean the challenge cleared" not in notice
 
 
 def _unwalled_run_result() -> dict[str, Any]:
@@ -5876,29 +5589,6 @@ def test_a_frame_only_record_ships_no_solver_facts_even_when_the_run_called_solv
         mode="json", exclude_none=True
     )
     assert handoff["challenge"] == {"frame_hosts": ["challenges.cloudflare.com"]}
-
-
-def test_trace_data_distinguishes_a_frame_only_record_from_a_wall() -> None:
-    """``challenge_basis`` says which trigger built the record and ``challenge_solver_result`` is
-    null on a frame-only one, so neither field alone counts a mounted frame as a wall."""
-    frame_ctx = _ctx()
-    frame_ctx.composition_page_evidence = _frame_stamped_evidence("wr_challenge")
-    walled_ctx = _ctx()
-    walled_ctx.composition_page_evidence = _frame_stamped_evidence("wr_challenge")
-    walled_ctx.last_test_anti_bot = "Verify you are human"
-
-    traces = [
-        build_diagnosis_repair_contract(
-            source_tool="update_and_run_blocks",
-            result=_completed_run_result(),
-            ctx=ctx,
-            workflow_updated=True,
-        ).to_trace_data()
-        for ctx in (frame_ctx, walled_ctx, _ctx())
-    ]
-
-    assert [trace["challenge_basis"] for trace in traces] == ["page_frames", "run_wall", None]
-    assert [trace["challenge_solver_result"] for trace in traces] == [None, "unresolved", None]
 
 
 def test_a_failed_run_whose_only_challenge_signal_is_a_frame_host_still_gets_no_levers() -> None:

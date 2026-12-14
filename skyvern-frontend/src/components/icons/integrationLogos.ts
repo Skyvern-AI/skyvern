@@ -17,6 +17,7 @@ import { OnePasswordIcon } from "@/components/icons/OnePasswordIcon";
 import { BitwardenIcon } from "@/components/icons/BitwardenIcon";
 import { AzureKeyVaultIcon } from "@/components/icons/AzureKeyVaultIcon";
 import { PowerBIIcon } from "@/components/icons/PowerBIIcon";
+import { AsanaIcon } from "@/components/icons/AsanaIcon";
 
 type IntegrationLogo = ComponentType<{ className?: string }>;
 
@@ -39,6 +40,7 @@ const INTEGRATION_LOGOS: Readonly<Record<string, IntegrationLogo>> = {
   bitwarden: BitwardenIcon,
   azure_key_vault: AzureKeyVaultIcon,
   powerbi: PowerBIIcon,
+  asana: AsanaIcon,
 };
 
 export function integrationLogo(

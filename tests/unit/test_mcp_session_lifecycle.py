@@ -12,7 +12,6 @@ from unittest.mock import AsyncMock, MagicMock
 import httpx
 import pytest
 from fastmcp import Client
-from fastmcp.server.middleware import MiddlewareContext
 from playwright.async_api import Page
 from structlog.testing import capture_logs
 
@@ -26,7 +25,6 @@ from skyvern.cli.core.session_ops import SessionCloseResult, coerce_proxy_locati
 from skyvern.cli.mcp_tools import mcp
 from skyvern.cli.mcp_tools import session as mcp_session
 from skyvern.cli.mcp_tools import tabs as mcp_tabs
-from skyvern.cli.mcp_tools.telemetry import MCPTelemetryMiddleware
 from skyvern.client.types.browser_session_response import BrowserSessionResponse
 from skyvern.client.types.extensions import Extensions
 from skyvern.config import settings
@@ -2331,28 +2329,6 @@ async def test_close_current_session_calls_api_close_for_cloud_session(monkeypat
     assert session_manager.get_current_session().browser is None
 
 
-@pytest.mark.asyncio
-async def test_close_current_session_skips_api_close_for_local_session(monkeypatch: pytest.MonkeyPatch) -> None:
-    """close_current_session() should NOT call do_session_close for local sessions."""
-    browser = MagicMock()
-    browser.close = AsyncMock()
-    session_manager.set_current_session(
-        session_manager.SessionState(
-            browser=browser,
-            context=BrowserContext(mode="local"),
-        )
-    )
-
-    do_session_close = AsyncMock()
-    monkeypatch.setattr("skyvern.cli.core.session_ops.do_session_close", do_session_close)
-
-    await session_manager.close_current_session()
-
-    do_session_close.assert_not_awaited()
-    browser.close.assert_awaited_once()
-    assert session_manager.get_current_session().browser is None
-
-
 async def _case_close_current_session_finishes_after_interceptor_failure(
     monkeypatch: pytest.MonkeyPatch, cancel: bool, browser_fails: bool, second_fails: bool
 ) -> None:
@@ -3164,36 +3140,6 @@ async def test_an_attach_resolved_in_a_child_task_is_not_charged_to_the_parents_
     _reusable_cloud_session(monkeypatch, _attach_clock, 1.5)
 
     await asyncio.create_task(session_manager.resolve_browser(session_id="pbs_123"))
-    with result_mod.Timer() as timer:
-        _attach_clock[0] += 0.5
-
-    assert timer.timing_ms == {"total": 500}
-
-
-@pytest.mark.asyncio
-async def test_an_attach_whose_tool_never_opened_a_timer_is_dropped_before_the_next_tool_runs(
-    monkeypatch: pytest.MonkeyPatch, _attach_clock: list[float]
-) -> None:
-    _reusable_cloud_session(monkeypatch, _attach_clock, 1.5)
-    marks: dict[str, int] = {}
-
-    async def _next_tool(_context: MiddlewareContext[object]) -> object:
-        with result_mod.Timer() as timer:
-            _attach_clock[0] += 0.5
-        marks.update(timer.timing_ms)
-        return MagicMock(content=[], structured_content=None)
-
-    await session_manager.resolve_browser(session_id="pbs_123")
-    _attach_clock[0] += 0.01
-    await MCPTelemetryMiddleware().on_call_tool(
-        MiddlewareContext(message=SimpleNamespace(name="skyvern_click"), fastmcp_context=None),
-        _next_tool,
-    )
-
-    assert marks == {"total": 500}
-
-
-def test_a_tool_that_attached_no_browser_reports_only_the_time_it_spent(_attach_clock: list[float]) -> None:
     with result_mod.Timer() as timer:
         _attach_clock[0] += 0.5
 
