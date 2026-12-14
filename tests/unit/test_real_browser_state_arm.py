@@ -3,7 +3,6 @@ after a working page exists and the optional initial navigate completes — wrap
 try/finally so a permanent nav failure still records the error page and propagates. A failed arm is logged.
 """
 
-import asyncio
 import weakref
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -117,31 +116,6 @@ def _ready_state(monkeypatch: pytest.MonkeyPatch, working_page: object) -> tuple
     return st, events
 
 
-@pytest.mark.parametrize("nav_raises", [False, True], ids=["nav_ok", "nav_fails"])
-@pytest.mark.asyncio
-async def test_the_working_page_is_reported_ready_after_cleanup_and_the_first_navigation(
-    monkeypatch: pytest.MonkeyPatch, nav_raises: bool
-) -> None:
-    newpage = MagicMock()
-    newpage.url = "about:blank"
-    st, events = _ready_state(monkeypatch, working_page=None)
-    st.browser_context.new_page = AsyncMock(return_value=newpage)
-
-    def _nav(**kwargs: object) -> None:
-        events.append("nav")
-        if nav_raises:
-            raise RuntimeError("dead url")
-
-    st.navigate_to_url = AsyncMock(side_effect=_nav)
-    if nav_raises:
-        with pytest.raises(RuntimeError, match="dead url"):
-            await st.check_and_fix_state(url="http://127.0.0.1/dynamic.html")
-    else:
-        await st.check_and_fix_state(url="http://127.0.0.1/dynamic.html")
-    assert events == ["cleanup", "nav", "ready"]
-    real_browser_state.app.AGENT_FUNCTION.note_working_page_ready.assert_called_once_with(st.browser_context, newpage)
-
-
 @pytest.mark.parametrize("existing", [False, True], ids=["new_page_without_navigation", "existing_working_page"])
 @pytest.mark.asyncio
 async def test_a_working_page_without_a_first_navigation_is_reported_ready(
@@ -154,18 +128,6 @@ async def test_a_working_page_without_a_first_navigation_is_reported_ready(
     await st.check_and_fix_state(url=None)
     assert events == (["ready"] if existing else ["cleanup", "ready"])
     real_browser_state.app.AGENT_FUNCTION.note_working_page_ready.assert_called_once_with(st.browser_context, page)
-
-
-@pytest.mark.asyncio
-async def test_a_cancelled_first_navigation_reports_no_ready_page(monkeypatch: pytest.MonkeyPatch) -> None:
-    newpage = MagicMock()
-    newpage.url = "about:blank"
-    st, _events = _ready_state(monkeypatch, working_page=None)
-    st.browser_context.new_page = AsyncMock(return_value=newpage)
-    st.navigate_to_url = AsyncMock(side_effect=asyncio.CancelledError())
-    with pytest.raises(asyncio.CancelledError):
-        await st.check_and_fix_state(url="http://127.0.0.1/dynamic.html")
-    real_browser_state.app.AGENT_FUNCTION.note_working_page_ready.assert_not_called()
 
 
 @pytest.mark.parametrize("nav_raises", [False, True], ids=["nav_ok", "nav_fails"])

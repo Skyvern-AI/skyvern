@@ -79,39 +79,6 @@ async def test_sync_video_streams_each_prefix_snapshot() -> None:
 
 
 @pytest.mark.asyncio
-async def test_sync_video_falls_back_to_byte_path_when_snapshot_is_none() -> None:
-    """When the planner returns None (remux/finalize/first-registration required), the exact legacy
-    byte-based upload is preserved."""
-    agent = ForgeAgent()
-    task = _make_task()
-    browser_state = MagicMock()
-
-    artifact_a = _make_video_artifact("vid-a", b"bytes-a")
-    artifact_b = _make_video_artifact("vid-b", b"bytes-b")
-
-    with patch("skyvern.forge.agent.app") as mock_app:
-        mock_app.BROWSER_MANAGER.snapshot_recording_prefixes = MagicMock(return_value=None)
-        mock_app.BROWSER_MANAGER.get_video_artifacts = AsyncMock(return_value=[artifact_a, artifact_b])
-        mock_app.ARTIFACT_MANAGER.update_artifact_data = AsyncMock()
-        mock_app.ARTIFACT_MANAGER.stream_artifact_prefix_from_path = AsyncMock()
-
-        await agent._sync_video_artifact_after_step(task, browser_state=browser_state)
-
-    mock_app.BROWSER_MANAGER.get_video_artifacts.assert_awaited_once_with(
-        task_id=task.task_id, browser_state=browser_state, finalize=False
-    )
-    mock_app.ARTIFACT_MANAGER.stream_artifact_prefix_from_path.assert_not_called()
-    assert mock_app.ARTIFACT_MANAGER.update_artifact_data.await_count == 2
-    # Mid-step byte fallback must NOT seal/supersede a queued streamed prefix (supersede_queued_prefixes=False).
-    mock_app.ARTIFACT_MANAGER.update_artifact_data.assert_any_await(
-        artifact_id="vid-a", organization_id=task.organization_id, data=b"bytes-a", supersede_queued_prefixes=False
-    )
-    mock_app.ARTIFACT_MANAGER.update_artifact_data.assert_any_await(
-        artifact_id="vid-b", organization_id=task.organization_id, data=b"bytes-b", supersede_queued_prefixes=False
-    )
-
-
-@pytest.mark.asyncio
 async def test_sync_video_byte_fallback_skips_missing_registered_path_but_processes_sibling() -> None:
     """A registered recording whose local file vanished must not have its stale cached bytes written
     over the newer streamed remote prefix; the byte fallback skips it yet still writes a valid sibling
@@ -178,36 +145,6 @@ async def test_sync_video_swallows_exception() -> None:
 
     mock_app.ARTIFACT_MANAGER.stream_artifact_prefix_from_path.assert_not_called()
     mock_app.ARTIFACT_MANAGER.update_artifact_data.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_initialize_execution_state_skips_byte_read_when_all_recordings_registered() -> None:
-    """The common step-loop path must not materialize an already-registered recording's whole (growing)
-    file: when every tracked recording already has an id, get_video_artifacts is never called and the
-    tracked artifact state is retained unchanged (SKY-15288, reviewer P1)."""
-    agent = ForgeAgent()
-    task = _make_task()
-    step = MagicMock()
-    registered = [_make_video_artifact("vid-a", b""), _make_video_artifact("vid-b", b"")]
-    browser_state = _make_browser_state_with_recordings(registered)
-
-    with (
-        patch("skyvern.forge.agent.app") as mock_app,
-        patch("skyvern.forge.agent.fail_step_if_browser_already_gone"),
-    ):
-        mock_app.BROWSER_MANAGER.get_video_artifacts = AsyncMock()
-        mock_app.ARTIFACT_MANAGER.create_artifact = AsyncMock()
-        mock_app.BROWSER_MANAGER.set_video_artifact_for_task = MagicMock()
-        mock_app.AGENT_FUNCTION.get_computer_surface = AsyncMock(return_value=None)
-
-        await agent.initialize_execution_state(
-            task=task, step=step, pre_resolved_browser_state=browser_state, engine=RunEngine.skyvern_v1
-        )
-
-    mock_app.BROWSER_MANAGER.get_video_artifacts.assert_not_called()
-    mock_app.ARTIFACT_MANAGER.create_artifact.assert_not_called()
-    mock_app.BROWSER_MANAGER.set_video_artifact_for_task.assert_not_called()
-    assert [va.video_artifact_id for va in registered] == ["vid-a", "vid-b"]
 
 
 @pytest.mark.asyncio

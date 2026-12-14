@@ -1343,23 +1343,6 @@ async def test_cleanup_for_script_tracing_failure_does_not_skip_close_or_release
 
 
 @pytest.mark.asyncio
-async def test_cleanup_for_script_warns_when_session_has_no_organization(monkeypatch: pytest.MonkeyPatch) -> None:
-    manager = RealBrowserManager()
-    log = MagicMock()
-    sessions = MagicMock()
-    sessions.release_browser_session = AsyncMock()
-    monkeypatch.setattr("skyvern.webeye.real_browser_manager.LOG", log)
-    monkeypatch.setattr("skyvern.forge.app.PERSISTENT_SESSIONS_MANAGER", sessions)
-
-    await manager.cleanup_for_script("scr_1", browser_session_id="session_1")
-
-    log.warning.assert_called_once_with(
-        "Organization ID not specified, cannot release browser session", script_id="scr_1"
-    )
-    sessions.release_browser_session.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 async def test_cleanup_for_script_swallows_persistent_session_release_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

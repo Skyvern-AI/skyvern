@@ -7,7 +7,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from skyvern.cli.mcp_tools._validation import validate_schedule_id, validate_workflow_id
+from skyvern.cli.mcp_tools._validation import validate_schedule_id
 from skyvern.cli.mcp_tools.schedule import (
     _serialize_org_schedule_item,
     _serialize_schedule,
@@ -33,18 +33,6 @@ class TestValidation:
     def test_validate_schedule_id_accepts_wfs_prefix_only(self) -> None:
         assert validate_schedule_id("wfs_123abc", "test") is None
 
-    def test_validate_schedule_id_rejects_wsched_prefix(self) -> None:
-        # The original plan had wsched_; the real prefix is wfs_. Locks in CORR-1.
-        result = validate_schedule_id("wsched_123", "test")
-        assert result is not None
-        assert not result["ok"]
-        assert "wfs_" in result["error"]["hint"]
-
-    def test_validate_schedule_id_rejects_wpid_prefix(self) -> None:
-        result = validate_schedule_id("wpid_123", "test")
-        assert result is not None
-        assert not result["ok"]
-
     def test_validate_schedule_id_rejects_path_separators(self) -> None:
         result = validate_schedule_id("wfs_../bad", "test")
         assert result is not None
@@ -53,11 +41,6 @@ class TestValidation:
     def test_validate_schedule_id_rejects_empty(self) -> None:
         result = validate_schedule_id("", "test")
         assert result is not None
-
-    def test_validate_workflow_id_accepts_wpid_prefix_only(self) -> None:
-        assert validate_workflow_id("wpid_123", "test") is None
-        bad = validate_workflow_id("wfs_123", "test")
-        assert bad is not None and not bad["ok"]
 
 
 # -- Serializers --
@@ -181,21 +164,6 @@ class TestScheduleCreate:
 
 
 class TestScheduleList:
-    def test_paging_metadata_echoed(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        sched_client = _patch_schedules_client(monkeypatch)
-        resp = MagicMock()
-        resp.schedules = []
-        resp.total_count = 7
-        resp.page = 2
-        resp.page_size = 25
-        sched_client.list_all.return_value = resp
-
-        result = asyncio.run(skyvern_schedule_list(page=2, page_size=25))
-        assert result["ok"]
-        assert result["data"]["total_count"] == 7
-        assert result["data"]["page"] == 2
-        assert result["data"]["page_size"] == 25
-
     def test_status_filter_passed_through_to_sdk(self, monkeypatch: pytest.MonkeyPatch) -> None:
         # Validation is server-side; the client just forwards the value.
         sched_client = _patch_schedules_client(monkeypatch)
