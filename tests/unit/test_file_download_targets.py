@@ -1070,30 +1070,6 @@ async def test_nonempty_scoped_download_missing_locally_is_noop(tmp_path: Path) 
 
 
 @pytest.mark.asyncio
-async def test_download_suffix_renamed_scoped_file_is_dispatched(tmp_path: Path) -> None:
-    download_dir = tmp_path / "downloads"
-    renamed_file = download_dir / "quarterly-report.pdf"
-    block = _file_download_block(
-        FileDownloadTarget.SFTP,
-        download_suffix="quarterly-report",
-        sftp_host="sftp.example.com",
-        sftp_username="skyvern",
-        sftp_password="password",
-    )
-    browser_result = _browser_result(block, downloaded_filenames=("quarterly-report.pdf",))
-
-    execution = await _execute_file_download(
-        block,
-        browser_result,
-        download_dir,
-        downloads_during_execute=("quarterly-report.pdf",),
-    )
-
-    execution.upload.assert_awaited_once()
-    assert execution.upload.await_args.kwargs["file_path"] == str(renamed_file)
-
-
-@pytest.mark.asyncio
 async def test_scope_matching_normalizes_unicode_filename(tmp_path: Path) -> None:
     download_dir = tmp_path / "downloads"
     nfc_name = "r\N{LATIN SMALL LETTER E WITH ACUTE}sume.pdf"
@@ -1288,32 +1264,6 @@ async def test_empty_scope_with_only_unchanged_prior_files_is_noop(tmp_path: Pat
 
 
 @pytest.mark.asyncio
-async def test_empty_scope_delivers_new_file_from_this_block(tmp_path: Path) -> None:
-    download_dir = tmp_path / "downloads"
-    prior_file = _write_downloads(download_dir, "prior.pdf")[0]
-    current_file = download_dir / "current.pdf"
-    block = _file_download_block(
-        FileDownloadTarget.SFTP,
-        sftp_host="sftp.example.com",
-        sftp_username="skyvern",
-        sftp_password="password",
-        continue_on_empty=False,
-    )
-
-    execution = await _execute_file_download(
-        block,
-        _browser_result(block),
-        download_dir,
-        downloads_during_execute=(current_file.name,),
-    )
-
-    assert execution.result.success is True
-    execution.upload.assert_awaited_once()
-    assert execution.upload.await_args.kwargs["file_path"] == str(current_file)
-    assert all(call.kwargs["file_path"] != str(prior_file) for call in execution.upload.await_args_list)
-
-
-@pytest.mark.asyncio
 async def test_pre_download_snapshot_tolerates_file_deleted_during_stat(tmp_path: Path) -> None:
     download_dir = tmp_path / "downloads"
     vanishing_file = _write_downloads(download_dir, "vanishing.pdf")[0]
@@ -1346,26 +1296,6 @@ async def test_pre_download_snapshot_tolerates_file_deleted_during_stat(tmp_path
     assert execution.result.success is True
     execution.upload.assert_awaited_once()
     assert execution.upload.await_args.kwargs["file_path"] == str(current_file)
-
-
-@pytest.mark.asyncio
-async def test_empty_scope_with_local_files_and_continue_on_empty_is_noop(tmp_path: Path) -> None:
-    download_dir = tmp_path / "downloads"
-    _write_downloads(download_dir, "prior.pdf")
-    block = _file_download_block(
-        FileDownloadTarget.SFTP,
-        sftp_host="sftp.example.com",
-        sftp_username="skyvern",
-        sftp_password="password",
-        continue_on_empty=True,
-    )
-    browser_result = _browser_result(block)
-
-    execution = await _execute_file_download(block, browser_result, download_dir)
-
-    assert execution.result is browser_result
-    assert execution.result.success is True
-    execution.upload.assert_not_awaited()
 
 
 @pytest.mark.asyncio

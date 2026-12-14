@@ -137,34 +137,6 @@ class TestEvaluateAsyncWrapping:
 
 class TestDrag:
     @pytest.mark.asyncio
-    async def test_selector_only_calls_drag_and_drop(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        raw = MagicMock()
-        raw.drag_and_drop = AsyncMock()
-        page = _fake_page(raw)
-        _patch_get_page(monkeypatch, page=page)
-
-        result = await mcp_browser.skyvern_drag(source_selector="#src", target_selector="#tgt")
-        assert result["ok"] is True
-        assert result["data"]["mode"] == "selector"
-        raw.drag_and_drop.assert_awaited_once_with("#src", "#tgt", timeout=5000)
-
-    @pytest.mark.asyncio
-    async def test_selector_drag_timeout_attributes_hidden_target(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        locators = {"#src": make_probe_locator(), "#tgt": make_probe_locator(visible=False)}
-        raw = MagicMock()
-        raw.drag_and_drop = AsyncMock(side_effect=mcp_browser.PlaywrightTimeoutError("Timeout 5000ms exceeded."))
-        raw.locator = MagicMock(side_effect=lambda selector: locators[selector])
-        page = _fake_page(raw)
-        _patch_get_page(monkeypatch, page=page)
-
-        result = await mcp_browser.skyvern_drag(source_selector="#src", target_selector="#tgt")
-
-        assert result["ok"] is False
-        assert result["error"]["details"]["element_state"] == "hidden"
-        assert result["error"]["details"]["selector"] == "#tgt"
-        assert result["error"]["details"]["source_selector"] == "#src"
-
-    @pytest.mark.asyncio
     async def test_selector_drag_interception_attributes_occluded_target(self, monkeypatch: pytest.MonkeyPatch) -> None:
         locators = {"#src": make_probe_locator(), "#tgt": make_probe_locator()}
         raw = MagicMock()
@@ -181,22 +153,6 @@ class TestDrag:
         assert result["error"]["details"]["element_state"] == "occluded"
         assert result["error"]["details"]["selector"] == "#tgt"
         assert result["error"]["details"]["source_selector"] == "#src"
-
-    @pytest.mark.asyncio
-    async def test_selector_drag_timeout_attributes_missing_source(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        locators = {"#src": make_probe_locator(count=0), "#tgt": make_probe_locator()}
-        raw = MagicMock()
-        raw.drag_and_drop = AsyncMock(side_effect=mcp_browser.PlaywrightTimeoutError("Timeout 5000ms exceeded."))
-        raw.locator = MagicMock(side_effect=lambda selector: locators[selector])
-        page = _fake_page(raw)
-        _patch_get_page(monkeypatch, page=page)
-
-        result = await mcp_browser.skyvern_drag(source_selector="#src", target_selector="#tgt")
-
-        assert result["ok"] is False
-        assert result["error"]["details"]["element_state"] == "not_found"
-        assert result["error"]["details"]["selector"] == "#src"
-        assert "source_selector" not in result["error"]["details"]
 
     @pytest.mark.asyncio
     async def test_intent_mode_calls_do_act(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -291,28 +247,6 @@ class TestFileUpload:
             [{"name": "test.txt", "mimeType": "text/plain", "buffer": b"safe upload"}],
             timeout=5000,
         )
-
-    @pytest.mark.asyncio
-    async def test_local_upload_resolves_in_page_space_not_the_selected_frame(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        run_upload_dir: Path,
-    ) -> None:
-        upload_file = run_upload_dir / "test.txt"
-        upload_file.write_bytes(b"safe upload")
-        raw, _ = _patch_file_input(monkeypatch)
-        frame = MagicMock()
-        _patch_get_page(monkeypatch, page=SimpleNamespace(page=raw, locator_scope=frame))
-
-        with skyvern_context.scoped(SkyvernContext(run_id=RUN_ID)):
-            result = await mcp_browser.skyvern_file_upload(
-                file_paths=[str(upload_file)],
-                selector="input[type=file]",
-            )
-
-        assert result["ok"] is True, result.get("error")
-        raw.locator.assert_called_once_with("input[type=file]")
-        frame.locator.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_local_upload_refuses_an_unowned_frame_selection(

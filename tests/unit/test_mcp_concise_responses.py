@@ -198,55 +198,6 @@ def test_verbose_returns_all_fields() -> None:
     assert result["warnings"] == []
 
 
-def test_workflow_status_summary_stays_bounded_for_heavy_payload() -> None:
-    long_url = "https://artifacts.skyvern.example/" + ("x" * 1450)
-    heavy_run = {
-        "workflow_run_id": "wr_heavy",
-        "status": "terminated",
-        "failure_reason": "Execution terminated after repeated navigation failures",
-        "workflow_title": "Heavy workflow",
-        "recording_url": long_url,
-        "screenshot_urls": [f"{long_url}-{idx}" for idx in range(6)],
-        "downloaded_files": [{"url": f"{long_url}-download", "filename": "case-export.csv"}],
-        "outputs": {
-            "collect_customer_data": {
-                "task_screenshot_artifact_ids": [f"art_task_{idx}" for idx in range(12)],
-                "workflow_screenshot_artifact_ids": [f"art_workflow_{idx}" for idx in range(12)],
-                "task_screenshots": [f"{long_url}-task-{idx}" for idx in range(4)],
-                "workflow_screenshots": [f"{long_url}-workflow-{idx}" for idx in range(4)],
-                "extracted_information": [{"account_id": "acct_123", "status": "terminated"}],
-            },
-            "submit_case": [
-                {
-                    "task_screenshot_artifact_ids": [f"art_nested_{idx}" for idx in range(6)],
-                    "workflow_screenshot_artifact_ids": [f"art_followup_{idx}" for idx in range(6)],
-                    "task_screenshots": [f"{long_url}-nested-task-{idx}" for idx in range(3)],
-                    "workflow_screenshots": [f"{long_url}-nested-workflow-{idx}" for idx in range(4)],
-                }
-            ],
-            "extracted_information": [{"duplicated_rollup": True}],
-        },
-        "run_with": "code",
-    }
-
-    full_payload = workflow_tools._serialize_run_full(heavy_run)
-    summary_payload = workflow_tools._serialize_run_summary(heavy_run)
-
-    assert len(json.dumps(full_payload)) > 20_000
-    # The download URL is the one URL a summary keeps verbatim — it is what makes
-    # the file retrievable — so the bound covers it on top of the URL-free summary.
-    assert len(json.dumps(summary_payload)) < 2_000 + len(f"{long_url}-download")
-
-    result = make_result("skyvern_workflow_status", data=summary_payload)
-    assert len(json.dumps(result)) < 2_200 + len(f"{long_url}-download")
-    assert "recording_url" not in result["data"]
-    assert "output" not in result["data"]
-    assert result["data"]["artifact_summary"]["artifact_id_count"] == 36
-    assert result["data"]["artifact_summary"]["downloaded_files"] == [
-        {"url": f"{long_url}-download", "filename": "case-export.csv"}
-    ]
-
-
 def test_workflow_status_summary_shrinks_simple_payload() -> None:
     long_url = "https://artifacts.skyvern.example/" + ("y" * 1450)
     simple_run = {

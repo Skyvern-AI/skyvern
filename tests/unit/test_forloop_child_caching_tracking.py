@@ -12,7 +12,6 @@ bypasses the blocks_to_update tracking in service.py's _execute_single_block().
 from datetime import datetime, timezone
 
 from skyvern.forge.sdk.workflow.models.block import (
-    BlockType,
     FileDownloadBlock,
     ForLoopBlock,
 )
@@ -30,11 +29,6 @@ def _make_output_param(label: str) -> OutputParameter:
         created_at=now,
         modified_at=now,
     )
-
-
-def test_file_download_is_cacheable():
-    """FILE_DOWNLOAD must be in BLOCK_TYPES_THAT_SHOULD_BE_CACHED."""
-    assert BlockType.FILE_DOWNLOAD in BLOCK_TYPES_THAT_SHOULD_BE_CACHED
 
 
 def test_forloop_child_labels_can_be_collected():

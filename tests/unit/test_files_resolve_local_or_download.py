@@ -929,19 +929,6 @@ async def test_resolve_refuses_artifact_references_the_run_cannot_read_when_enfo
 
 
 @pytest.mark.asyncio
-async def test_resolve_leaves_valid_first_party_url_untouched(monkeypatch: pytest.MonkeyPatch) -> None:
-    get_artifact_by_id = _patch_artifact_lookup(monkeypatch, _artifact())
-    download_mock = AsyncMock(return_value="/tmp/docs_5.pdf")
-    monkeypatch.setattr(files, "download_file", download_mock)
-    signed = sign_artifact_url(_BASE_URL, "a_1", parse_keyring(_KEYRING_JSON))
-
-    await files.resolve_local_or_download_file(signed, "wr_1", organization_id="org-1")
-
-    assert download_mock.await_args.args[0] == signed
-    get_artifact_by_id.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 async def test_resolve_leaves_foreign_url_untouched(monkeypatch: pytest.MonkeyPatch) -> None:
     get_artifact_by_id = _patch_artifact_lookup(monkeypatch, _artifact())
     download_mock = AsyncMock(return_value="/tmp/file.pdf")

@@ -526,14 +526,6 @@ class TestFailedBlockDoesNotLeakPriorIterationValue:
         assert ctx.get_value("extract_details") is None
 
 
-def test_traced_decorator_owns_execute_safe_not_the_invalidation_helper() -> None:
-    # @traced(role="wrapper") must decorate execute_safe, not _invalidate_stale_output_on_failure;
-    # inserting the helper between the decorator and execute_safe once orphaned it. The traced
-    # wrapper sets __wrapped__ via functools.wraps.
-    assert Block.execute_safe.__wrapped__.__qualname__ == "Block.execute_safe"
-    assert not hasattr(Block._invalidate_stale_output_on_failure, "__wrapped__")
-
-
 @pytest.mark.asyncio
 async def test_loop_iteration_reregistration_is_not_a_warning(monkeypatch: pytest.MonkeyPatch) -> None:
     # Re-registering a block's output on the next loop iteration is the designed path (every

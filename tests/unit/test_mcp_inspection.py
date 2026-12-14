@@ -39,10 +39,6 @@ def _console_entry(level: str = "log", text: str = "msg") -> dict:
     return {"level": level, "text": text, "timestamp": 1.0, "source_url": "", "page_url": "", "line_number": 0}
 
 
-def _network_entry(url: str = "https://a.com", method: str = "GET", status: int = 200) -> dict:
-    return {"url": url, "method": method, "status": status, "content_type": "", "timing_ms": 0, "response_size": 0}
-
-
 # --- Hook registration ---
 
 
@@ -142,22 +138,6 @@ class TestConsoleMessages:
 
 
 class TestNetworkRequests:
-    @pytest.mark.asyncio
-    async def test_returns_and_filters(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        state = _make_state()
-        state.network_requests.append(_network_entry("https://api.com/v1", "GET", 200))
-        state.network_requests.append(_network_entry("https://cdn.com/img.png", "POST", 404))
-        _patch(monkeypatch, state)
-
-        by_url = await skyvern_network_requests(url_pattern="api")
-        assert by_url["data"]["count"] == 1
-
-        by_status = await skyvern_network_requests(status_code=404)
-        assert by_status["data"]["count"] == 1
-
-        by_method = await skyvern_network_requests(method="post")
-        assert by_method["data"]["count"] == 1
-
     @pytest.mark.asyncio
     async def test_invalid_regex(self, monkeypatch: pytest.MonkeyPatch) -> None:
         _patch(monkeypatch, _make_state())

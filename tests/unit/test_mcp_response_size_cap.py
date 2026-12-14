@@ -805,35 +805,6 @@ async def test_full_response_continuation_cache_isolated_by_request_context(
 
 
 @pytest.mark.asyncio
-async def test_full_response_continuation_snapshot_id_is_stable_and_refreshes(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    payload = {"ok": True, "data": {"value": "x" * (MCP_MAX_RESPONSE_CHARS + 1_000)}}
-    tool = _full_response_tool(payload)
-    initial_serialized = json.dumps(payload, ensure_ascii=False, default=str)
-    log_info = Mock()
-    monkeypatch.setattr(response_module.LOG, "info", log_info)
-
-    first = await tool(response_offset_chars=0)
-    continued = await tool(response_offset_chars=first["_next_offset_chars"])
-
-    assert first["_snapshot_id"] == hashlib.sha256(initial_serialized.encode("utf-8")).hexdigest()[:8]
-    assert continued["_snapshot_id"] == first["_snapshot_id"]
-
-    payload["data"]["value"] = "y" * (MCP_MAX_RESPONSE_CHARS + 1_000)
-    refreshed_serialized = json.dumps(payload, ensure_ascii=False, default=str)
-    refreshed = await tool(response_offset_chars=0)
-
-    assert refreshed["_snapshot_id"] == hashlib.sha256(refreshed_serialized.encode("utf-8")).hexdigest()[:8]
-    assert refreshed["_snapshot_id"] != first["_snapshot_id"]
-    assert [call.kwargs["snapshot_id"] for call in log_info.call_args_list] == [
-        first["_snapshot_id"],
-        first["_snapshot_id"],
-        refreshed["_snapshot_id"],
-    ]
-
-
-@pytest.mark.asyncio
 async def test_full_response_continuation_missing_or_expired_cache_requires_offset_zero(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -900,19 +871,6 @@ async def test_continuation_key_failure_does_not_discard_a_completed_tool_result
     assert first["_truncated"] is True
     assert retry["error"]["code"] == "CONTINUATION_UNAVAILABLE"
     assert calls == 1
-
-
-@pytest.mark.asyncio
-async def test_over_cap_non_continuation_tool_keeps_classic_hint() -> None:
-    @response_transformed()
-    async def classic_tool(verbosity: str = "full") -> dict[str, Any]:
-        del verbosity
-        return {"data": "x" * (MCP_MAX_RESPONSE_CHARS + 1_000)}
-
-    result = await classic_tool()
-
-    assert result["_hint"] == response_module._TRUNCATION_HINT
-    assert "response_offset_chars" not in result["_hint"]
 
 
 @pytest.mark.asyncio

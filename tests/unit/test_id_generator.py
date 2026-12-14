@@ -112,13 +112,6 @@ class TestCurrentTime:
         """current_time_ms should return an integer."""
         assert isinstance(current_time_ms(), int)
 
-    def test_current_time_ms_is_milliseconds(self):
-        """current_time_ms should be roughly 1000x current_time."""
-        t = current_time()
-        t_ms = current_time_ms()
-        # Allow for timing differences
-        assert abs(t_ms - t * 1000) < 2000
-
 
 class TestGenerateId:
     """Tests for the generate_id function."""

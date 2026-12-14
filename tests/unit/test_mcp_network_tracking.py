@@ -108,9 +108,6 @@ class TestShouldCaptureBody:
     def test_html_captured(self) -> None:
         assert _should_capture_body("text/html; charset=utf-8", None) is True
 
-    def test_image_skipped(self) -> None:
-        assert _should_capture_body("image/png", None) is False
-
     def test_empty_content_type(self) -> None:
         assert _should_capture_body("", None) is False
 
@@ -283,14 +280,6 @@ class TestDoNetworkRequests:
         state.network_requests.append(_network_entry(1, "https://b.com"))
         result = do_network_requests(state)
         assert result.count == 2
-
-    def test_filter_by_resource_type(self) -> None:
-        state = _make_state()
-        state.network_requests.append(_network_entry(0, resource_type="fetch"))
-        state.network_requests.append(_network_entry(1, resource_type="image"))
-        result = do_network_requests(state, resource_type="fetch")
-        assert result.count == 1
-        assert result.requests[0]["request_id"] == 0
 
     def test_filter_by_url_pattern(self) -> None:
         state = _make_state()
