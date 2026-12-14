@@ -487,6 +487,9 @@ export type FileUploadBlock = WorkflowBlockBase & {
   aws_secret_access_key: string | null;
   azure_storage_account_name: string | null;
   azure_storage_account_key: string | null;
+  azure_tenant_id: string | null;
+  azure_client_id: string | null;
+  azure_client_secret: string | null;
   azure_blob_container_name: string | null;
   google_credential_id: string | null;
   google_drive_folder_id: string | null;
@@ -710,6 +713,9 @@ export type FileDownloadBlock = WorkflowBlockBase & {
   aws_secret_access_key: string | null;
   azure_storage_account_name: string | null;
   azure_storage_account_key: string | null;
+  azure_tenant_id: string | null;
+  azure_client_id: string | null;
+  azure_client_secret: string | null;
   azure_blob_container_name: string | null;
   google_credential_id: string | null;
   google_drive_folder_id: string | null;

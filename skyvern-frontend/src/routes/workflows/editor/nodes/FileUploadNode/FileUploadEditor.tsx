@@ -17,6 +17,7 @@ import { GOOGLE_DRIVE_STEP_SCOPES } from "@/util/googleScopes";
 import { DriveFileInput } from "@/routes/workflows/components/DriveFileCombobox";
 
 import { helpTooltips } from "../../helpContent";
+import { AzureBlobAuthFields } from "../components/AzureBlobAuthFields";
 import { SftpPrivateKeyField } from "../components/SftpPrivateKeyField";
 import { type FileUploadNode, type FileUploadNodeData } from "./types";
 import { useUpdate } from "../../useUpdate";
@@ -52,6 +53,9 @@ function FileUploadEditorBody({
     endpointUrl,
     azureStorageAccountName,
     azureStorageAccountKey,
+    azureTenantId,
+    azureClientId,
+    azureClientSecret,
     azureBlobContainerName,
     googleCredentialId,
     googleDriveFolderId,
@@ -240,26 +244,17 @@ function FileUploadEditorBody({
               className="nopan text-xs"
             />
           </div>
-          <div className="space-y-2">
-            <div className="flex items-center gap-2">
-              <Label className="text-sm text-muted-foreground">
-                Storage Account Key
-              </Label>
-              <HelpTooltip
-                content={
-                  helpTooltips["fileUpload"]["azure_storage_account_key"]
-                }
-              />
-            </div>
-            <WorkflowBlockInput
-              name="azureStorageAccountKey"
-              nodeId={blockId}
-              type="password"
-              value={azureStorageAccountKey as string}
-              className="nopan text-xs"
-              onChange={(value) => update({ azureStorageAccountKey: value })}
-            />
-          </div>
+          <AzureBlobAuthFields
+            key={blockId}
+            blockId={blockId}
+            editable={editable}
+            labelClassName="text-sm text-muted-foreground"
+            update={update}
+            azureStorageAccountKey={azureStorageAccountKey}
+            azureTenantId={azureTenantId}
+            azureClientId={azureClientId}
+            azureClientSecret={azureClientSecret}
+          />
           <div className="space-y-2">
             <div className="flex items-center gap-2">
               <Label className="text-sm text-muted-foreground">
