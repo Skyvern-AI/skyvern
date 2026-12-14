@@ -50,7 +50,7 @@ class TestRequestFailed:
     ) -> None:
         log = RequestFailureLog()
         states = [_make_state(request_failures=log) for _ in range(3)]
-        async with socket_closing_fixture_page() as (page, origin):
+        async with socket_closing_fixture_page() as (page, origin, other_origin):
             tab_id = str(id(page))
             for state in states:
                 state._codeblock_redactor = lambda value: json.loads(json.dumps(value).replace(tab_id, "[REDACTED]"))
@@ -65,11 +65,32 @@ class TestRequestFailed:
 
             async with page.expect_event("requestfailed"):
                 await page.click("#view")
+            for frame_origin, tag in ((other_origin, "cross"), (origin, "same")):
+                await page.evaluate(
+                    "url => new Promise(resolve => {"
+                    " const f = document.createElement('iframe'); f.onload = resolve; f.src = url;"
+                    " document.body.append(f); })",
+                    f"{frame_origin}/frame",
+                )
+                frame = page.frame(url=f"{frame_origin}/frame")
+                assert frame is not None
+                async with page.expect_event("requestfailed", predicate=lambda r, f=frame: r.frame is f):
+                    await frame.evaluate("tag => fail(tag)", tag)
+                load_url = f"{frame_origin}/broken.png?frame={tag}-load"
+                async with page.expect_event("requestfailed", predicate=lambda r, u=load_url: r.url == u):
+                    await page.evaluate(
+                        "url => { const f = document.createElement('iframe'); f.src = url; document.body.append(f); }",
+                        load_url,
+                    )
             recorded = logged_request_failures(log)
             await page.close()
             assert log.entries == {}
 
-        (entry,) = recorded
+        urls = [e["url"] for e in recorded]
+        assert not any("frame=cross" in url for url in urls)
+        same_frame_urls = {f"{origin}/report?frame=same", f"{origin}/broken.png?frame=same-load"}
+        assert len(urls) == 3 and same_frame_urls <= set(urls)
+        (entry,) = (e for e in recorded if e["url"] not in same_frame_urls)
         assert set(entry) == {"url", "method", "resource_type", "failure_text", "page_url", "tab_id", "timestamp"}
         assert entry["method"] == "POST" and entry["resource_type"] == "xhr"
         assert entry["failure_text"] == "net::ERR_EMPTY_RESPONSE"
@@ -82,11 +103,15 @@ class TestRequestFailed:
         _patch(monkeypatch, states[0])
         network = await skyvern_network_requests(verbosity="full")
         requests = network["data"]["requests"]
-        assert sorted((r["method"], r["url"], r["status"]) for r in requests) == [
-            ("GET", f"{origin}/?token=REDACTED", 200),
-            ("GET", f"{origin}/ok", 200),
-            ("GET", f"{origin}/slow", 200),
-        ]
+        assert sorted((r["method"], r["url"], r["status"]) for r in requests) == sorted(
+            [
+                ("GET", f"{origin}/?token=REDACTED", 200),
+                ("GET", f"{origin}/ok", 200),
+                ("GET", f"{origin}/slow", 200),
+                ("GET", f"{other_origin}/frame", 200),
+                ("GET", f"{origin}/frame", 200),
+            ]
+        )
         assert BODY_SENTINEL not in json.dumps(network)
 
 

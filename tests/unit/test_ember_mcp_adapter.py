@@ -4398,7 +4398,7 @@ class TestPageRequestFailures:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         ctx = make_ember_ctx(browser_session_id="pbs_failures", api_key="test-api-key")
-        async with socket_closing_fixture_page() as (page, origin):
+        async with socket_closing_fixture_page() as (page, origin, _):
             await page.goto(f"{origin}/")
             _attach_mocked_browser_session(monkeypatch, page)
 
