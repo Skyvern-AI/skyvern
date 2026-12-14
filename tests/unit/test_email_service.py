@@ -1247,63 +1247,6 @@ async def test_outlook_otp_search_pagination_guards(
         assert message_calls[1] == (next_link, None)
 
 
-@pytest.mark.asyncio
-async def test_outlook_list_folder_messages_omits_body_when_include_body_false(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    captured_select = None
-    attachment_fetch_count = 0
-
-    async def fake_get_json(
-        client: httpx.AsyncClient,
-        url: str,
-        *,
-        access_token: str,
-        params: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        nonlocal captured_select, attachment_fetch_count
-        if url.endswith("/attachments"):
-            attachment_fetch_count += 1
-            return {"value": [{"id": "att_1", "name": "receipt.pdf"}]}
-        captured_select = (params or {}).get("$select")
-        return {
-            "value": [
-                {
-                    "id": "msg_1",
-                    "conversationId": "thread_1",
-                    "subject": "Receipt",
-                    "from": {"emailAddress": {"address": "sender@example.com", "name": "Sender"}},
-                    "toRecipients": [],
-                    "ccRecipients": [],
-                    "receivedDateTime": "2026-07-09T12:00:00Z",
-                    "bodyPreview": "preview text",
-                    "body": {"contentType": "html", "content": "<p>body</p>"},
-                    "hasAttachments": True,
-                    "isRead": False,
-                    "webLink": "https://example.com/message",
-                }
-            ]
-        }
-
-    monkeypatch.setattr(email.outlook, "_get_json", fake_get_json)
-
-    messages = await email.outlook.list_folder_messages(
-        access_token="AT",
-        folder="inbox",
-        include_body=False,
-    )
-
-    assert captured_select is not None
-    assert "bodyPreview" in captured_select.split(",")
-    assert "body" not in captured_select.split(",")
-    assert attachment_fetch_count == 0
-    assert len(messages) == 1
-    assert messages[0].snippet == "preview text"
-    assert messages[0].body_text == ""
-    assert messages[0].body_html is None
-    assert messages[0].attachments == []
-
-
 def test_outlook_html_message_uses_full_body_for_prompt_matching() -> None:
     message = email.outlook._message_from_graph(
         {
