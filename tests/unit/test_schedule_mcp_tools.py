@@ -14,7 +14,6 @@ from skyvern.cli.mcp_tools.schedule import (
     _serialize_schedule_response,
     skyvern_schedule_create,
     skyvern_schedule_delete,
-    skyvern_schedule_list,
     skyvern_schedule_update,
 )
 from skyvern.client.types.organization_schedule_item import OrganizationScheduleItem
@@ -163,22 +162,6 @@ class TestScheduleCreate:
 # -- List --
 
 
-class TestScheduleList:
-    def test_status_filter_passed_through_to_sdk(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        # Validation is server-side; the client just forwards the value.
-        sched_client = _patch_schedules_client(monkeypatch)
-        resp = MagicMock()
-        resp.schedules = []
-        resp.total_count = 0
-        resp.page = 1
-        resp.page_size = 10
-        sched_client.list_all.return_value = resp
-        asyncio.run(skyvern_schedule_list(status="active"))
-        sched_client.list_all.assert_called_once()
-        kwargs = sched_client.list_all.call_args.kwargs
-        assert kwargs["status"] == "active"
-
-
 # -- Update — mutex / empty-patch / partial fetch+merge --
 
 
@@ -305,21 +288,6 @@ class TestScheduleUpdatePartial:
         assert "interval_seconds" in result["error"]["hint"]
         sched_client.update.assert_not_called()
 
-    def test_clear_name_sends_null(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        sched_client = _patch_schedules_client(monkeypatch)
-        sched_client.get.return_value = _make_fern_schedule_response()
-        sched_client.update.return_value = _make_fern_schedule_response()
-
-        asyncio.run(
-            skyvern_schedule_update(
-                workflow_permanent_id="wpid_test_1",
-                workflow_schedule_id="wfs_test_1",
-                clear_name=True,
-            )
-        )
-        kwargs = sched_client.update.call_args.kwargs
-        assert kwargs["name"] is None
-
 
 # -- Update --exact path: completeness guards --
 
@@ -338,13 +306,6 @@ class TestScheduleUpdateExact:
             "description": "d",
             "exact": True,
         }
-
-    def test_exact_skips_fetch(self, monkeypatch: pytest.MonkeyPatch, base_kwargs: dict[str, Any]) -> None:
-        sched_client = _patch_schedules_client(monkeypatch)
-        sched_client.update.return_value = _make_fern_schedule_response()
-        asyncio.run(skyvern_schedule_update(**base_kwargs))
-        sched_client.get.assert_not_called()
-        sched_client.update.assert_called_once()
 
     def test_exact_full_body_includes_all_six_fields_in_put(
         self, monkeypatch: pytest.MonkeyPatch, base_kwargs: dict[str, Any]

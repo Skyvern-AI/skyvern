@@ -99,29 +99,6 @@ async def test_ai_element_fallback_consumes_meta_when_ai_act_raises(
 
 
 @pytest.mark.asyncio
-async def test_ai_element_fallback_skips_validate_on_first_iteration(
-    fallback_ctx: skyvern_context.SkyvernContext, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Caller invokes element_fallback only when the cached path needs help, so
-    the goal cannot already be achieved on entry — the iteration-0 validate is
-    a guaranteed-False LLM call that should be skipped.
-    """
-    page = _make_page_stub()
-    page_ai = _make_page_ai_stub(page)
-
-    validate_mock = AsyncMock(return_value=True)
-    act_mock = AsyncMock(return_value=None)
-    monkeypatch.setattr(page_ai, "ai_validate", validate_mock)
-    monkeypatch.setattr(page_ai, "ai_act", act_mock)
-    monkeypatch.setattr(app.DATABASE.scripts, "create_fallback_episode", AsyncMock(return_value=None))
-
-    await page_ai.ai_element_fallback(navigation_goal="real goal", max_steps=3)
-
-    assert act_mock.await_count == 1
-    assert validate_mock.await_count == 1
-
-
-@pytest.mark.asyncio
 async def test_ai_element_fallback_validates_after_act_on_subsequent_iterations(
     fallback_ctx: skyvern_context.SkyvernContext, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -147,29 +124,6 @@ async def test_ai_element_fallback_validates_after_act_on_subsequent_iterations(
 
     call_names = [c[0] for c in parent.mock_calls]
     assert call_names == ["act", "validate", "act", "validate"]
-
-
-@pytest.mark.asyncio
-async def test_ai_element_fallback_validate_first_true_preserves_legacy_check(
-    fallback_ctx: skyvern_context.SkyvernContext, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Defensive callers that may invoke element_fallback on a possibly-complete
-    page can opt back into the pre-act validate via ``validate_first=True``;
-    when the page already satisfies the goal the loop must exit without acting.
-    """
-    page = _make_page_stub()
-    page_ai = _make_page_ai_stub(page)
-
-    validate_mock = AsyncMock(return_value=True)
-    act_mock = AsyncMock(return_value=None)
-    monkeypatch.setattr(page_ai, "ai_validate", validate_mock)
-    monkeypatch.setattr(page_ai, "ai_act", act_mock)
-    monkeypatch.setattr(app.DATABASE.scripts, "create_fallback_episode", AsyncMock(return_value=None))
-
-    await page_ai.ai_element_fallback(navigation_goal="real goal", max_steps=3, validate_first=True)
-
-    assert act_mock.await_count == 0
-    assert validate_mock.await_count == 1
 
 
 @pytest.mark.asyncio

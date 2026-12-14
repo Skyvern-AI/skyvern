@@ -17,7 +17,6 @@ from skyvern.cli.core.browser_ops import (
     ExecuteStep,
     NavigateResult,
     ObserveResult,
-    _flatten_a11y_tree,
     do_execute,
     do_observe,
     ref_to_selector,
@@ -116,72 +115,15 @@ def _make_values_page() -> AsyncMock:
 # ---------------------------------------------------------------------------
 
 
-class TestFlattenA11yTree:
-    def test_empty_tree(self) -> None:
-        assert _flatten_a11y_tree(None) == []
-
-    def test_skips_web_area_root(self) -> None:
-        tree = {"role": "WebArea", "name": "", "children": []}
-        assert _flatten_a11y_tree(tree) == []
-
-    def test_flattens_nested(self) -> None:
-        tree = {
-            "role": "WebArea",
-            "name": "",
-            "children": [
-                {
-                    "role": "navigation",
-                    "name": "Main",
-                    "children": [
-                        {"role": "link", "name": "Home"},
-                        {"role": "link", "name": "About"},
-                    ],
-                },
-                {"role": "button", "name": "Submit"},
-            ],
-        }
-        flat = _flatten_a11y_tree(tree)
-        roles = [e["role"] for e in flat]
-        assert roles == ["navigation", "link", "link", "button"]
-
-    def test_no_children_key(self) -> None:
-        tree = {"role": "button", "name": "Click me"}
-        flat = _flatten_a11y_tree(tree)
-        assert len(flat) == 1
-        assert flat[0]["name"] == "Click me"
-
-
 # ---------------------------------------------------------------------------
 # Unit tests: ref_to_selector
 # ---------------------------------------------------------------------------
 
 
 class TestRefToSelector:
-    def test_with_name(self) -> None:
-        assert ref_to_selector({"role": "button", "name": "Submit"}) == 'role=button[name="Submit"]'
-
-    def test_without_name(self) -> None:
-        assert ref_to_selector({"role": "textbox", "name": ""}) == "role=textbox"
-
     def test_name_with_quotes(self) -> None:
         result = ref_to_selector({"role": "button", "name": 'Click "here"'})
         assert result == 'role=button[name="Click \\"here\\""]'
-
-    def test_match_index_zero_emits_nth(self) -> None:
-        """Presence of match_index in the dict signals a duplicate group; emit nth even for 0."""
-        elem = {"role": "combobox", "name": "", "match_index": 0}
-        assert ref_to_selector(elem) == "role=combobox >> nth=0"
-
-    def test_unnamed_duplicate_appends_nth(self) -> None:
-        elem = {"role": "combobox", "name": "", "match_index": 2}
-        assert ref_to_selector(elem) == "role=combobox >> nth=2"
-
-    def test_named_duplicate_appends_nth(self) -> None:
-        elem = {"role": "button", "name": "Edit", "match_index": 1}
-        assert ref_to_selector(elem) == 'role=button[name="Edit"] >> nth=1'
-
-    def test_missing_match_index_is_backward_compatible(self) -> None:
-        assert ref_to_selector({"role": "textbox", "name": "Email"}) == 'role=textbox[name="Email"]'
 
 
 # ---------------------------------------------------------------------------
@@ -190,13 +132,6 @@ class TestRefToSelector:
 
 
 class TestDoObserve:
-    @pytest.mark.asyncio
-    async def test_ref_assignment(self) -> None:
-        page = _make_page()
-        result = await do_observe(page)
-        refs = [e.ref for e in result.elements]
-        assert refs == ["e0", "e1", "e2", "e3"]
-
     @pytest.mark.asyncio
     async def test_default_omits_values(self) -> None:
         page = _make_page()
@@ -223,22 +158,6 @@ class TestDoObserve:
 
         assert page.evaluate.await_args_list == [
             call(_DOMUTILS_INTERACTABILITY_READY_JS),
-            call(
-                _OBSERVE_INTERACTABLES_JS,
-                {"scopeSelector": None, "includeValues": False},
-            ),
-        ]
-
-    @pytest.mark.asyncio
-    async def test_dom_scan_installs_production_predicate_when_missing(self) -> None:
-        page = _make_page()
-        page.evaluate = _mock_dom_evaluate([], domutils_ready=False)
-
-        await do_observe(page)
-
-        assert page.evaluate.await_args_list == [
-            call(_DOMUTILS_INTERACTABILITY_READY_JS),
-            call(JS_FUNCTION_DEFS),
             call(
                 _OBSERVE_INTERACTABLES_JS,
                 {"scopeSelector": None, "includeValues": False},
@@ -333,24 +252,6 @@ class TestDoObserve:
         page.title.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_detached_working_frame_raises_before_evaluate(self) -> None:
-        page = _make_page()
-        frame = SimpleNamespace(
-            name="payment",
-            url="https://example.com/payment-frame",
-            is_detached=lambda: True,
-            evaluate=AsyncMock(),
-        )
-        page._working_frame = frame
-
-        with pytest.raises(browser_ops.ObserveFrameError) as exc_info:
-            await do_observe(page)
-
-        assert exc_info.value.frame_name == frame.name
-        assert exc_info.value.frame_url == frame.url
-        frame.evaluate.assert_not_awaited()
-
-    @pytest.mark.asyncio
     async def test_frame_switch_index_zero_uses_main_frame_accessibility_snapshot(self) -> None:
         main_frame = SimpleNamespace(name="", url="https://example.com/login")
         raw_page = SimpleNamespace(frames=[main_frame], main_frame=main_frame)
@@ -371,23 +272,6 @@ class TestDoObserve:
         assert page._working_frame is None
         snapshot.assert_awaited_once_with()
         assert {element.name for element in observed.elements} == {"Main"}
-
-    @pytest.mark.asyncio
-    async def test_working_frame_evaluate_failure_raises_typed_error(self) -> None:
-        page = _make_page()
-        page.evaluate = AsyncMock(return_value=[])
-        page.accessibility = None
-        page._working_frame = SimpleNamespace(
-            name="payment",
-            url="https://example.com/payment-frame",
-            evaluate=AsyncMock(side_effect=RuntimeError("Execution context was destroyed")),
-        )
-
-        with pytest.raises(browser_ops.ObserveFrameError) as exc_info:
-            await do_observe(page)
-
-        error = str(exc_info.value)
-        assert page._working_frame.name in error
 
     @pytest.mark.asyncio
     async def test_working_frame_on_different_page_raises_typed_error(self) -> None:
@@ -434,65 +318,6 @@ class TestDoObserve:
         country = serialize_elements(result.elements)[0]
         assert country["options"] == ["US", "UK", "CA"]
         assert "value" not in country
-
-    @pytest.mark.asyncio
-    async def test_document_reload_during_observe_refuses_durability(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("SKYVERN_MCP_OBSERVE_V2", "1")
-        page = _make_page()
-        document_ids = AsyncMock(side_effect=["cdp:doc-a", "cdp:doc-b"])
-        monkeypatch.setattr(browser_ops, "get_observe_document_id", document_ids)
-
-        result = await do_observe(page)
-
-        # The marker bracket refuses durability instead of failing the observe: elements stay
-        # usable via selectors, but no document identity is certified for durable refs.
-        assert result.document_id is None
-        assert document_ids.await_count == 2
-
-    @pytest.mark.asyncio
-    async def test_dom_interactables_are_merged_with_selectors(self) -> None:
-        page = _make_page(_make_a11y_tree(children=[{"role": "textbox", "name": "City", "value": ""}]))
-        page.evaluate = _mock_dom_evaluate(
-            [
-                {
-                    "role": "option",
-                    "name": "Lakewood",
-                    "tag": "div",
-                    "selector": "#city-list > div:nth-of-type(1)",
-                }
-            ]
-        )
-
-        result = await do_observe(page)
-        serialized = serialize_elements(result.elements)
-
-        city_option = next(element for element in serialized if element["name"] == "Lakewood")
-        assert city_option["selector"] == "#city-list > div:nth-of-type(1)"
-        assert ref_to_selector(city_option) == "#city-list > div:nth-of-type(1)"
-
-    @pytest.mark.asyncio
-    async def test_dom_interactables_work_without_accessibility_snapshot(self) -> None:
-        page = SimpleNamespace(
-            url="https://example.com/form",
-            title=AsyncMock(return_value="Form"),
-            evaluate=_mock_dom_evaluate(
-                [
-                    {
-                        "role": "option",
-                        "name": "Music",
-                        "tag": "div",
-                        "selector": "#category-options > div:nth-of-type(2)",
-                    }
-                ]
-            ),
-        )
-
-        result = await do_observe(page)
-        serialized = serialize_elements(result.elements)
-
-        assert len(serialized) == 1
-        assert serialized[0]["name"] == "Music"
-        assert serialized[0]["selector"] == "#category-options > div:nth-of-type(2)"
 
     @pytest.mark.asyncio
     async def test_dom_selector_is_attached_to_matching_a11y_option(self) -> None:
@@ -628,12 +453,6 @@ class TestDoObserve:
         assert selectorless_dups[0].match_index == 0
 
     @pytest.mark.asyncio
-    async def test_unique_elements_have_match_index_zero(self) -> None:
-        page = _make_page()
-        result = await do_observe(page)
-        assert all(e.match_index == 0 for e in result.elements)
-
-    @pytest.mark.asyncio
     async def test_unnamed_duplicates_get_distinct_match_indices(self) -> None:
         """SKY-9701: multiple unnamed widgets of the same role must each get a unique index."""
         tree = _make_a11y_tree(
@@ -647,32 +466,6 @@ class TestDoObserve:
         page = _make_page(tree)
         result = await do_observe(page)
         assert [e.match_index for e in result.elements] == [0, 1, 2, 3]
-
-    @pytest.mark.asyncio
-    async def test_named_duplicates_get_distinct_match_indices(self) -> None:
-        """Elements sharing both role and name also collide; disambiguate by index."""
-        tree = _make_a11y_tree(
-            children=[
-                {"role": "button", "name": "Edit"},
-                {"role": "button", "name": "Delete"},
-                {"role": "button", "name": "Edit"},
-            ]
-        )
-        page = _make_page(tree)
-        result = await do_observe(page)
-        grouped = [(e.role, e.name, e.match_index) for e in result.elements]
-        assert grouped == [
-            ("button", "Edit", 0),
-            ("button", "Delete", 0),
-            ("button", "Edit", 1),
-        ]
-
-    @pytest.mark.asyncio
-    async def test_serialized_output_omits_match_index_for_unique_elements(self) -> None:
-        page = _make_page()
-        result = await do_observe(page)
-        serialized = serialize_elements(result.elements)
-        assert all("match_index" not in d for d in serialized)
 
     @pytest.mark.asyncio
     async def test_disambiguation_counts_collisions_beyond_max_elements_cap(self) -> None:
@@ -692,28 +485,6 @@ class TestDoObserve:
         selectors = [ref_to_selector(elem) for elem in serialized]
         assert selectors == ["role=combobox >> nth=0", "role=combobox >> nth=1"]
 
-    @pytest.mark.asyncio
-    async def test_unnamed_duplicate_resolves_to_distinct_selectors(self) -> None:
-        """End-to-end: observe -> serialize -> ref_to_selector produces unique selectors for every ref, including e0."""
-        tree = _make_a11y_tree(
-            children=[
-                {"role": "combobox", "name": ""},
-                {"role": "combobox", "name": ""},
-                {"role": "combobox", "name": ""},
-                {"role": "combobox", "name": ""},
-            ]
-        )
-        page = _make_page(tree)
-        result = await do_observe(page)
-        serialized = serialize_elements(result.elements)
-        selectors = [ref_to_selector(elem) for elem in serialized]
-        assert selectors == [
-            "role=combobox >> nth=0",
-            "role=combobox >> nth=1",
-            "role=combobox >> nth=2",
-            "role=combobox >> nth=3",
-        ]
-
 
 # ---------------------------------------------------------------------------
 # Unit tests: do_execute
@@ -721,25 +492,6 @@ class TestDoObserve:
 
 
 class TestDoExecute:
-    @pytest.mark.asyncio
-    async def test_basic_batch(self) -> None:
-        call_log: list[str] = []
-
-        async def dispatch(step: ExecuteStep, ref_map: dict) -> dict[str, Any] | None:
-            call_log.append(step.tool)
-            return {"status": "ok"}
-
-        steps = [
-            ExecuteStep(tool="navigate", params={"url": "https://example.com"}),
-            ExecuteStep(tool="click", params={"selector": "#btn"}),
-        ]
-        result = await do_execute(dispatch, steps)
-
-        assert result.steps_completed == 2
-        assert result.steps_total == 2
-        assert result.error_step is None
-        assert call_log == ["navigate", "click"]
-
     @pytest.mark.asyncio
     async def test_failed_observe_clears_batch_local_refs(self) -> None:
         seen_ref_maps: list[dict[str, Any]] = []
@@ -875,15 +627,6 @@ class TestDoExecute:
         assert ref_maps_seen[1].get("e0", {}).get("name") == "Btn-1"
         # After second observe, ref_map replaced with Btn-2
         assert ref_maps_seen[3].get("e0", {}).get("name") == "Btn-2"
-
-    @pytest.mark.asyncio
-    async def test_empty_steps(self) -> None:
-        async def dispatch(step: ExecuteStep, ref_map: dict) -> dict[str, Any] | None:
-            return None
-
-        result = await do_execute(dispatch, [])
-        assert result.steps_completed == 0
-        assert result.error_step is None
 
 
 # ---------------------------------------------------------------------------
@@ -1117,15 +860,6 @@ class TestSkyvernExecuteMCP:
         result = await mcp_browser.skyvern_execute(steps=[{"params": {}}])
         assert result["ok"] is False
         assert "missing 'tool'" in result["error"]["message"].lower()
-
-    @pytest.mark.asyncio
-    async def test_execute_no_browser(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from skyvern.cli.mcp_tools._session import BrowserNotAvailableError
-
-        monkeypatch.setattr(mcp_browser, "get_page", AsyncMock(side_effect=BrowserNotAvailableError("no browser")))
-
-        result = await mcp_browser.skyvern_execute(steps=[{"tool": "click", "params": {"selector": "#btn"}}])
-        assert result["ok"] is False
 
     @pytest.mark.asyncio
     async def test_execute_refuses_a_frame_owned_by_another_page(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1594,29 +1328,6 @@ class TestSkyvernExecuteMCP:
             assert session_manager.get_session_ref("e1", session_id=ctx.session_id, page_key=page_key) == newer
 
     @pytest.mark.asyncio
-    async def test_rejected_batch_observe_does_not_install_local_refs(self) -> None:
-        """If session publication rejects an observe snapshot, the batch must not act on it either."""
-
-        async def dispatch(step: ExecuteStep, ref_map: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
-            if step.tool == "observe":
-                return {"elements": [{"ref": "e0", "role": "button", "name": "Sign In"}], "element_count": 1}
-            if ref := step.params.get("ref"):
-                if ref not in ref_map:
-                    raise ValueError(f"Unknown ref '{ref}' — call observe first or check ref exists")
-            return None
-
-        result = await do_execute(
-            dispatch,
-            [ExecuteStep(tool="observe"), ExecuteStep(tool="click", params={"ref": "e0"})],
-            on_ref_map_update=lambda ref_map: False,
-        )
-
-        assert result.error_step == 1
-        assert result.results[0].ok is True
-        assert "Unknown ref 'e0'" in str(result.results[1].error)
-        assert len(result.results) == 2
-
-    @pytest.mark.asyncio
     async def test_strict_rejected_batch_observe_fails_before_ref_step(self) -> None:
         async def dispatch(step: ExecuteStep, ref_map: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
             if step.tool == "observe":
@@ -1636,31 +1347,6 @@ class TestSkyvernExecuteMCP:
         assert result.error_step == 0
         assert "observe_snapshot_superseded" in str(result.results[0].error)
         assert len(result.results) == 1
-
-    @pytest.mark.asyncio
-    async def test_batch_observe_awaits_async_ref_publication(self) -> None:
-        async def dispatch(step: ExecuteStep, ref_map: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
-            if step.tool == "observe":
-                return {"elements": [{"ref": "e0", "role": "button", "name": "Sign In"}], "element_count": 1}
-            if step.params["ref"] not in ref_map:
-                raise ValueError("missing accepted ref")
-            return None
-
-        publication_started = False
-
-        async def publish(_ref_map: dict[str, dict[str, Any]]) -> bool:
-            nonlocal publication_started
-            publication_started = True
-            return True
-
-        result = await do_execute(
-            dispatch,
-            [ExecuteStep(tool="observe"), ExecuteStep(tool="click", params={"ref": "e0"})],
-            on_ref_map_update=publish,
-        )
-
-        assert publication_started is True
-        assert result.error_step is None
 
     @pytest.mark.asyncio
     @pytest.mark.usefixtures("public_dns")

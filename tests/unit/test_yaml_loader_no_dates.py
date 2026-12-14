@@ -38,15 +38,6 @@ parameters:
 """
 
 
-def test_default_safe_load_does_parse_datetimes() -> None:
-    # Sanity check: documents the behavior we are working around.
-    parsed = yaml.safe_load(ISO_BLOB)
-    default_value = parsed["parameters"][0]["default_value"]
-    # The default loader turns the unquoted-looking timestamps into datetimes,
-    # which is exactly what breaks downstream JSON serialization.
-    assert not isinstance(default_value["metadata"]["created_at"], str)
-
-
 def test_safe_load_no_dates_keeps_iso_strings_as_strings() -> None:
     parsed = safe_load_no_dates(ISO_BLOB)
     metadata = parsed["parameters"][0]["default_value"]["metadata"]

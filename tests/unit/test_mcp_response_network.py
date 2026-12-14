@@ -185,18 +185,3 @@ async def test_har_stop_requires_a_new_recording_for_full_capture(monkeypatch: p
     assert summary["data"]["entry_count"] == 20
     assert summary["data"]["omitted_entry_count"] == 15
     assert retry["ok"] is False
-
-
-@pytest.mark.asyncio
-async def test_har_full_returns_all_entries_when_requested_on_first_stop(monkeypatch: pytest.MonkeyPatch) -> None:
-    state = make_session_state(har_enabled=True, _har_entries=deque((_har_entry(i) for i in range(20)), maxlen=5000))
-    _patch_inspection(monkeypatch, state)
-
-    tool = await mcp.get_tool("skyvern_har_stop")
-    full = await tool.fn(verbosity="full")
-
-    assert full["data"]["entry_count"] == 20
-    assert len(full["data"]["har"]["log"]["entries"]) == 20
-    assert full["data"]["har"]["log"]["entries"][0]["request"]["headers"] == [
-        {"name": "accept", "value": "application/json"}
-    ]

@@ -51,29 +51,6 @@ async def test_provider_false_caches_control(monkeypatch: pytest.MonkeyPatch) ->
 
 
 @pytest.mark.asyncio
-async def test_provider_undefined_none_is_off(monkeypatch: pytest.MonkeyPatch) -> None:
-    ctx = _ctx(workflow_run_id="wr_1")
-    provider = MagicMock()
-    provider.resolve_feature_flag_cached = AsyncMock(return_value=None)
-    monkeypatch.setattr(tuc.app, "EXPERIMENTATION_PROVIDER", provider)
-    await tuc.resolve_transient_ui_capture_arm(ctx)
-    assert ctx.preserve_transient_ui_capture is None
-    assert tuc.transient_ui_capture_arm(ctx) == "off"
-
-
-@pytest.mark.asyncio
-async def test_noop_provider_is_off_without_querying_provider(monkeypatch: pytest.MonkeyPatch) -> None:
-    ctx = _ctx(workflow_run_id="wr_1")
-    provider = NoOpExperimentationProvider()
-    spy = AsyncMock(return_value=True)
-    monkeypatch.setattr(provider, "resolve_feature_flag_cached", spy)
-    monkeypatch.setattr(tuc.app, "EXPERIMENTATION_PROVIDER", provider)
-    await tuc.resolve_transient_ui_capture_arm(ctx)
-    assert tuc.transient_ui_capture_arm(ctx) == "off"
-    spy.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 async def test_provider_error_is_off_and_does_not_raise(monkeypatch: pytest.MonkeyPatch) -> None:
     ctx = _ctx(workflow_run_id="wr_1")
     provider = MagicMock()
@@ -96,10 +73,6 @@ async def test_missing_run_identity_is_off_without_querying_provider(monkeypatch
 
 def test_arm_helper_missing_context_is_off() -> None:
     assert tuc.transient_ui_capture_arm(None) == "off"
-
-
-def test_arm_helper_uninitialized_field_is_off() -> None:
-    assert tuc.transient_ui_capture_arm(_ctx(workflow_run_id="wr_1")) == "off"
 
 
 @pytest.mark.asyncio

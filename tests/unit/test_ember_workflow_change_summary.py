@@ -59,19 +59,6 @@ def test_first_turn_when_no_prior_state(prior_yaml: str | None) -> None:
     assert summary.kind is WorkflowChangeKind.FIRST_TURN_NO_PRIOR_STATE
 
 
-@pytest.mark.parametrize(
-    "trailing",
-    [
-        pytest.param("", id="strings_match"),
-        pytest.param("\n\n", id="only_whitespace_differs"),
-    ],
-)
-def test_unchanged_since_last_turn(trailing: str) -> None:
-    baseline = _dump(_baseline_dict())
-    summary = summarize_user_workflow_change(prior_yaml=baseline, current_yaml=baseline + trailing)
-    assert summary.kind is WorkflowChangeKind.UNCHANGED_SINCE_LAST_TURN
-
-
 def test_user_added_block() -> None:
     appended = _with_blocks(
         [

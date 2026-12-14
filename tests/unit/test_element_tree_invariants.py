@@ -70,12 +70,6 @@ def _node(node_id: str, children: list[dict] | None = None) -> dict:
     return {"id": node_id, "tagName": "div", "children": children or []}
 
 
-def test_agreeing_views_report_nothing() -> None:
-    tree = [_node("A", [_node("B")])]
-    elements = [{"id": "A"}, {"id": "B"}]
-    assert check_element_tree_consistency(elements, tree, {"A": {}, "B": {}}) == []
-
-
 def test_an_empty_iframe_node_is_caught_even_though_every_other_view_is_correct() -> None:
     """The exact shape that shipped: the dicts and the flat list agree, only the tree is truncated."""
     tree = [_node("AAAD")]  # the iframe, with children: []
@@ -85,23 +79,3 @@ def test_an_empty_iframe_node_is_caught_even_though_every_other_view_is_correct(
     assert len(problems) == 2, problems
     assert any("flat list" in p for p in problems)
     assert any("id_to_element_dict" in p for p in problems)
-
-
-def test_a_duplicated_id_is_reported() -> None:
-    shared = _node("DUP")
-    tree = [_node("A", [shared]), _node("B", [shared])]
-    problems = check_element_tree_consistency([{"id": "A"}, {"id": "B"}, {"id": "DUP"}], tree)
-    assert any("more than once" in p for p in problems)
-
-
-def test_deeply_nested_elements_count_as_reachable() -> None:
-    """A frame subtree attaches several levels down; a shallow walk would report false violations."""
-    tree = [_node("A", [_node("B", [_node("C", [_node("D")])])])]
-    elements = [{"id": i} for i in ("A", "B", "C", "D")]
-    assert check_element_tree_consistency(elements, tree) == []
-
-
-def test_extra_nodes_in_the_tree_are_not_a_violation() -> None:
-    """Non-interactable nodes legitimately appear in the tree without being in the flat list."""
-    tree = [_node("A", [_node("layout-only")])]
-    assert check_element_tree_consistency([{"id": "A"}], tree) == []

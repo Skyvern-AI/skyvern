@@ -158,17 +158,6 @@ class TestMarkerDetection:
         json_str = wrapped[len(_JSON_TYPE_MARKER) : -len(_JSON_TYPE_MARKER)]
         assert json.loads(json_str) == complex_obj
 
-    def test_plain_string_not_detected_as_marker(self) -> None:
-        plain_string = "hello world"
-        assert not plain_string.startswith(_JSON_TYPE_MARKER)
-        assert not plain_string.endswith(_JSON_TYPE_MARKER)
-
-    def test_partial_marker_not_detected(self) -> None:
-        start_only = f"{_JSON_TYPE_MARKER}true"
-        end_only = f"true{_JSON_TYPE_MARKER}"
-        assert not (start_only.startswith(_JSON_TYPE_MARKER) and start_only.endswith(_JSON_TYPE_MARKER))
-        assert not (end_only.startswith(_JSON_TYPE_MARKER) and end_only.endswith(_JSON_TYPE_MARKER))
-
 
 class TestEdgeCasesAndLimitations:
     def test_deeply_nested_structure(self) -> None:

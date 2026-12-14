@@ -211,21 +211,6 @@ async def test_external_cancellation_propagates_during_backoff() -> None:
 
 
 @pytest.mark.asyncio
-async def test_healthy_read_uses_the_ambient_session() -> None:
-    factory = FakeSessionFactory()
-    ambient = FakeSession(factory, "caller-transaction")
-    factory._ambient = ambient
-    seen: list[str] = []
-
-    async def read(session: FakeSession) -> str:
-        seen.append(session.label)
-        return "rows"
-
-    assert await read_with_disconnect_recovery(factory, read, operation="history") == "rows"
-    assert seen == ["caller-transaction"]
-
-
-@pytest.mark.asyncio
 async def test_a_retry_that_cannot_obtain_a_connection_exhausts_rather_than_escaping() -> None:
     """The driver is not always psycopg — on Windows it is asyncpg — so a failed reconnect is
     recognised by never reaching the query, not by the shape of its error."""

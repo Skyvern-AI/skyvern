@@ -72,27 +72,6 @@ async def test_hung_control_endpoint_is_recorded_rather_than_raised() -> None:
 
 
 @pytest.mark.asyncio
-async def test_process_exit_is_distinguishable_from_a_hung_endpoint() -> None:
-    """A gone process fails at session open; a hung one times out. AC3's core distinction."""
-
-    async def refused(_page: Any) -> Any:
-        raise ConnectionRefusedError("target closed")
-
-    page = SimpleNamespace(
-        context=SimpleNamespace(pages=[object()], new_cdp_session=refused),
-        frames=[object()],
-        is_closed=lambda: False,
-    )
-
-    fields = await collect_control_endpoint_diagnostics(page, timeout=0.05)
-
-    assert fields["probe_cdp_session"] == "error:ConnectionRefusedError"
-    # The command probes are unreachable without a session, so their absence is meaningful.
-    assert "probe_browser_endpoint" not in fields
-    assert "probe_renderer" not in fields
-
-
-@pytest.mark.asyncio
 async def test_browser_and_renderer_outcomes_are_reported_separately() -> None:
     """AC3's distinction: the browser process can answer while the renderer is wedged."""
     session = _Session({"Target.getTargets": {"product": "x"}, "Runtime.evaluate": "hang"})

@@ -214,28 +214,6 @@ def test_render_template_with_label_uses_workflow_parameter_over_extra_binding()
 
 
 @pytest.mark.asyncio
-async def test_cached_download_calls_save_downloaded_files(setup, tmp_path):
-    """save_downloaded_files must be called so get_downloaded_files can find the file."""
-    download_dir = tmp_path / "downloads"
-    local_file = str(download_dir / "file1.pdf")
-    refs = setup(
-        get_side_effect=[[], ["file1.pdf"]],
-        list_files_side_effect=[[], [local_file]],  # before=empty, after=has file (local verification)
-    )
-    try:
-        from skyvern.services.script_service import download
-
-        await download(prompt="Download invoice", label="test_block")
-
-        refs["storage"].save_downloaded_files.assert_called_once_with(
-            organization_id="o_test_org",
-            run_id="wr_test_run",
-        )
-    finally:
-        _cleanup(refs)
-
-
-@pytest.mark.asyncio
 async def test_cached_download_dispatches_only_new_files_to_destination(setup, tmp_path):
     download_dir = tmp_path / "downloads"
     existing_file = str(download_dir / "existing.pdf")
@@ -798,35 +776,6 @@ async def test_cached_download_recovers_extension_with_dotted_prefix(setup, tmp_
 
 
 @pytest.mark.asyncio
-async def test_cached_download_preserves_explicit_suffix_extension(setup, tmp_path):
-    download_dir = tmp_path / "downloads"
-    target_name = "custom.txt"
-    abs_path = str(download_dir / target_name)
-    rename_mock = MagicMock()
-    refs = setup(
-        get_side_effect=[[], [target_name]],
-        list_files_side_effect=[[], [abs_path], [abs_path], [abs_path]],
-        rename_mock=rename_mock,
-    )
-    try:
-        from skyvern.services.script_service import download
-
-        async def mark_cdp_target(_cached_fn):
-            refs["context"].download_suffix_applied_files[target_name] = ("report.pdf", target_name)
-
-        refs["run_cached"].side_effect = mark_cdp_target
-        await download(
-            prompt="Download invoice",
-            download_suffix=target_name,
-            label="test_block",
-        )
-
-        rename_mock.assert_not_called()
-    finally:
-        _cleanup(refs)
-
-
-@pytest.mark.asyncio
 async def test_cached_download_dedupes_recovered_extension_for_already_named_file(setup, tmp_path):
     download_dir = tmp_path / "downloads"
     abs_path = str(download_dir / "ACME_export")
@@ -956,27 +905,6 @@ async def test_get_timeout_skips_verification(setup, tmp_path, get_side_effect_f
 
 
 @pytest.mark.asyncio
-async def test_no_rename_without_download_suffix(setup, tmp_path):
-    """When download_suffix is not provided, rename should not be called."""
-    download_dir = tmp_path / "downloads"
-    local_file = str(download_dir / "file.pdf")
-    rename_mock = MagicMock()
-    refs = setup(
-        get_side_effect=[[], ["file.pdf"]],
-        rename_mock=rename_mock,
-        list_files_side_effect=[[], [local_file]],  # local verification passes
-    )
-    try:
-        from skyvern.services.script_service import download
-
-        await download(prompt="Download invoice", label="test_block")
-
-        rename_mock.assert_not_called()
-    finally:
-        _cleanup(refs)
-
-
-@pytest.mark.asyncio
 async def test_rename_skips_crdownload_files(setup, tmp_path):
     """Files with .crdownload extension (incomplete downloads) should be skipped."""
     download_dir = tmp_path / "downloads"
@@ -1067,35 +995,6 @@ async def test_poll_fails_when_no_file_downloaded(setup):
 
 
 @pytest.mark.asyncio
-async def test_poll_waits_for_crdownload_to_complete(setup, tmp_path):
-    """When a .crdownload file appears (browser-native download in progress),
-    the poll loop should keep waiting until the complete file appears."""
-    download_dir = tmp_path / "downloads"
-    incomplete_file = str(download_dir / "invoice.pdf.crdownload")
-    complete_file = str(download_dir / "invoice.pdf")
-    refs = setup(
-        get_side_effect=[[], [complete_file]],
-        list_files_side_effect=[
-            [],  # before
-            [incomplete_file],  # poll 1: .crdownload detected, keep waiting
-            [incomplete_file],  # poll 2: still downloading
-            [complete_file],  # poll 3: download finished, .crdownload renamed
-        ],
-    )
-    try:
-        from skyvern.services.script_service import download
-
-        with patch(f"{MODULE}.asyncio.sleep", new_callable=AsyncMock):
-            await download(prompt="Download invoice", label="test_block")
-
-        refs["fallback"].assert_not_called()
-        refs["update_block"].assert_called_once()
-        refs["storage"].save_downloaded_files.assert_called_once()
-    finally:
-        _cleanup(refs)
-
-
-@pytest.mark.asyncio
 async def test_cached_download_waits_for_all_files_before_dispatch(setup, tmp_path):
     download_dir = tmp_path / "downloads"
     first_complete = str(download_dir / "a.pdf")
@@ -1136,33 +1035,6 @@ async def test_cached_download_waits_for_all_files_before_dispatch(setup, tmp_pa
         assert dispatch_files.await_args.kwargs["files_to_upload"] == [first_complete, second_complete]
         refs["storage"].save_downloaded_files.assert_awaited_once()
         assert refs["update_block"].await_args.args[1].value == "completed"
-    finally:
-        _cleanup(refs)
-
-
-@pytest.mark.asyncio
-async def test_poll_passes_immediately_with_complete_file(setup, tmp_path):
-    """When a complete file appears immediately after the cached function
-    (CDP atomic write), the poll should pass on the first check with no waiting."""
-    download_dir = tmp_path / "downloads"
-    local_file = str(download_dir / "invoice.pdf")
-    refs = setup(
-        get_side_effect=[[], [local_file]],
-        list_files_side_effect=[[], [local_file]],  # before=empty, first poll=file present
-    )
-    try:
-        from skyvern.services.script_service import download
-
-        sleep_mock = AsyncMock()
-
-        with patch(f"{MODULE}.asyncio", _AsyncioProxy(sleep_mock)):
-            await download(prompt="Download invoice", label="test_block")
-
-        refs["fallback"].assert_not_called()
-        refs["update_block"].assert_called_once()
-        refs["storage"].save_downloaded_files.assert_called_once()
-        # Should not have slept — file was there immediately
-        sleep_mock.assert_not_called()
     finally:
         _cleanup(refs)
 

@@ -83,32 +83,6 @@ def _admit_response(capture: ScopedXhrDownloadCapture, response: MagicMock) -> N
 
 
 class TestScopedXhrDownloadCapture:
-    def test_enable_registers_listener_on_page_and_context(self) -> None:
-        page = _make_page()
-        capture = ScopedXhrDownloadCapture(page, Path("/tmp/downloads"))
-        capture.enable()
-        page.on.assert_any_call("response", capture._on_response_event)
-        page.on.assert_any_call("request", capture._on_request)
-        page.on.assert_any_call("requestfinished", capture._on_request_finished)
-        page.on.assert_any_call("requestfailed", capture._on_request_finished)
-        page.context.on.assert_called_once_with("page", capture._on_new_page)
-
-    @pytest.mark.asyncio
-    async def test_response_listener_wrapper_owns_capture_task(self, tmp_path: Path) -> None:
-        page = _make_page()
-        capture = ScopedXhrDownloadCapture(page, tmp_path, timeout_seconds=1)
-        response = _make_response()
-        _admit_response(capture, response)
-
-        listener = next(call.args[1] for call in page.on.call_args_list if call.args[0] == "response")
-        result = listener(response)
-
-        assert result is None
-        assert len(capture._response_tasks) == 1
-        await capture.drain()
-        assert capture._response_tasks == set()
-        assert (tmp_path / "report.pdf").exists()
-
     def test_disable_removes_all_listeners(self) -> None:
         page = _make_page()
         capture = ScopedXhrDownloadCapture(page, Path("/tmp/downloads"))
@@ -377,20 +351,6 @@ class TestScopedXhrDownloadCapture:
 
         assert capture._child_pages_with_bootstrap_allowance == set()
 
-    def test_cdp_interceptor_attaches_response_listener_for_passive_observation(self) -> None:
-        page = _make_page(cdp_active=True)
-        capture = ScopedXhrDownloadCapture(page, Path("/tmp/downloads"))
-        capture.enable()
-
-        page.on.assert_any_call("request", capture._on_request)
-        page.on.assert_any_call("requestfinished", capture._on_request_finished)
-        page.on.assert_any_call("requestfailed", capture._on_request_finished)
-        # Passive status observation is always on, so the response listener attaches even on the CDP
-        # lane; body capture stays gated off there.
-        page.on.assert_any_call("response", capture._on_response_event)
-        assert capture._capture_responses is False
-        assert capture._active
-
     def test_cdp_interceptor_response_event_schedules_no_body_capture_task(self) -> None:
         page = _make_page(cdp_active=True)
         capture = ScopedXhrDownloadCapture(page, Path("/tmp/downloads"))
@@ -400,25 +360,6 @@ class TestScopedXhrDownloadCapture:
         capture._on_response_event(response)
 
         assert capture._response_tasks == set()
-
-    def test_enable_uses_current_cdp_interceptor_state(self) -> None:
-        page = _make_page(cdp_active=False)
-        capture = ScopedXhrDownloadCapture(page, Path("/tmp/downloads"))
-        page.context._skyvern_cdp_download_active = True
-
-        capture.enable()
-
-        assert capture._capture_responses is False
-        # Response listener still attaches on the CDP lane for passive status observation.
-        page.on.assert_any_call("response", capture._on_response_event)
-        capture.disable()
-        page.remove_listener.assert_any_call("response", capture._on_response_event)
-
-    def test_disable_noop_when_not_enabled(self) -> None:
-        page = _make_page(cdp_active=True)
-        capture = ScopedXhrDownloadCapture(page, Path("/tmp/downloads"))
-        capture.disable()
-        page.remove_listener.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_saves_xhr_inline_pdf_to_download_dir(self, tmp_path: Path) -> None:

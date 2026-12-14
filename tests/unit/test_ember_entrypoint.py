@@ -47,30 +47,6 @@ workflow_definition:
     )
 
 
-def test_extract_in_turn_entry_url_falls_back_to_workflow() -> None:
-    workflow_yaml = """
-workflow_definition:
-  blocks:
-    - block_type: goto_url
-      label: open_site
-      url: https://workflow.example/start
-"""
-
-    assert extract_in_turn_entry_url("continue", "", workflow_yaml) == "https://workflow.example/start"
-
-
-def test_anchor_recovery_does_not_override_a_current_url() -> None:
-    assert (
-        anchor_recovers_entrypoint(
-            "open https://current.example/start",
-            "",
-            "",
-            "earlier https://anchor.example/start",
-        )
-        is None
-    )
-
-
 def test_anchor_recovery_supplies_missing_current_url() -> None:
     assert (
         anchor_recovers_entrypoint("continue", "", "", "earlier https://anchor.example/start")

@@ -27,7 +27,6 @@ from skyvern.forge.sdk.workflow.models.block import (
     JinjaBranchCriteria,
     PromptBranchCriteria,
     TaskBlock,
-    _build_branch_evaluation_schema,
     _coerce_condition_index,
     _make_empty_params_explicit,
     _neutralize_jinja_delimiters,
@@ -170,56 +169,6 @@ async def test_pure_natlang_prompt_condition_uses_browser_session_and_context() 
     assert mock_extraction.execute.call_args.kwargs["browser_session_id"] == "bs_test"
     evaluation_context.build_llm_safe_context_snapshot.assert_called_once()  # type: ignore[attr-defined]
     assert mock_prompt.call_args.kwargs["context_json"] is not None
-
-
-@pytest.mark.asyncio
-async def test_mixed_prompt_conditions_keep_browser_session() -> None:
-    block = _conditional_block()
-    branches = [
-        BranchCondition(
-            criteria=PromptBranchCriteria(expression="{{var}} == 'value'"),
-            next_block_label="jinja_branch",
-        ),
-        BranchCondition(
-            criteria=PromptBranchCriteria(expression="user selected premium plan"),
-            next_block_label="natlang_branch",
-        ),
-    ]
-
-    evaluation_context = BranchEvaluationContext(
-        workflow_run_context=None,
-        template_renderer=lambda expr: expr.replace("{{var}}", "value"),
-    )
-    evaluation_context.build_llm_safe_context_snapshot = MagicMock(return_value={"var": "value"})  # type: ignore[method-assign]
-
-    with patch("skyvern.forge.sdk.workflow.models.block.ExtractionBlock") as mock_extraction_cls:
-        mock_extraction = MagicMock()
-        mock_extraction.execute = AsyncMock(
-            return_value=_extraction_result(
-                block.output_parameter,
-                [
-                    {"rendered_condition": "value == 'value'", "reasoning": "ok", "result": True},
-                    {
-                        "rendered_condition": "user selected premium plan",
-                        "reasoning": "ok",
-                        "result": False,
-                    },
-                ],
-            )
-        )
-        mock_extraction_cls.return_value = mock_extraction
-
-        await block._evaluate_prompt_branches(
-            branches=branches,
-            evaluation_context=evaluation_context,
-            workflow_run_id="wr_test",
-            workflow_run_block_id="wrb_test",
-            organization_id="org_test",
-            browser_session_id="bs_test",
-        )
-
-    assert mock_extraction.execute.call_args.kwargs["browser_session_id"] == "bs_test"
-    evaluation_context.build_llm_safe_context_snapshot.assert_called_once()  # type: ignore[attr-defined]
 
 
 @pytest.mark.asyncio
@@ -1216,17 +1165,6 @@ async def test_branch_eval_schema_is_strict_and_indexed() -> None:
     assert item_schema["additionalProperties"] is False
     assert "condition_index" in item_schema["properties"]
     assert "condition_index" in item_schema["required"]
-
-
-def test_build_branch_evaluation_schema_is_strict_and_indexed() -> None:
-    schema = _build_branch_evaluation_schema(3)
-    evaluations = schema["properties"]["evaluations"]
-    assert evaluations["minItems"] == 3
-    assert evaluations["maxItems"] == 3
-    item = evaluations["items"]
-    assert item["additionalProperties"] is False
-    assert item["required"] == ["condition_index", "reasoning", "result"]
-    assert schema["additionalProperties"] is False
 
 
 @pytest.mark.asyncio

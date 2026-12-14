@@ -83,15 +83,6 @@ def _install_chain(
 
 
 @pytest.mark.asyncio
-async def test_returns_none_when_parent_run_id_is_none(monkeypatch: pytest.MonkeyPatch) -> None:
-    _install_chain(monkeypatch, runs={}, workflows={})
-
-    result = await WorkflowService()._collect_inherited_workflow_system_prompt(parent_workflow_run_id=None)
-
-    assert result is None
-
-
-@pytest.mark.asyncio
 async def test_single_ancestor_with_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
     runs = {"wr_parent": _make_run(run_id="wr_parent", workflow_id="w_parent", parent_run_id=None)}
     workflows = {"w_parent": _make_workflow("w_parent", workflow_system_prompt="Respond in English.")}

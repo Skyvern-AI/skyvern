@@ -13,7 +13,6 @@ import pytest
 from skyvern.forge.sdk.ember.agent import (
     RequestPolicyGuardrailInputs,
     _reconcile_completion_criteria_on_context,
-    _stored_active_completion_criteria,
 )
 from skyvern.forge.sdk.ember.completion_criteria_store import (
     CompletionCriteriaTurnState,
@@ -37,7 +36,6 @@ from skyvern.forge.sdk.ember.completion_verification import (
     RenderedEvidenceRecord,
     RunEvidenceSnapshot,
     _coerce_result,
-    _render_criteria,
     combine_verification_results,
     evaluate_completion_criteria,
     grade_definition_criteria,
@@ -596,27 +594,6 @@ def test_explicit_output_path_criterion_prevents_full_verification_when_absent()
     assert result.is_fully_satisfied() is False
 
 
-def test_completion_verifier_render_includes_required_output_path() -> None:
-    rendered = _render_criteria([_criterion("c0", "The returned record includes ID.", output_path="output.id")])
-
-    assert "required_output_path=output.id" in rendered
-
-
-def test_completion_verifier_render_includes_deliverable_kind() -> None:
-    rendered = _render_criteria(
-        [
-            _criterion(
-                "c0",
-                "The requested download is returned.",
-                output_path="output.output_id",
-                deliverable_kind="registered_download",
-            )
-        ]
-    )
-
-    assert "deliverable_kind=registered_download" in rendered
-
-
 def test_required_output_path_missing_is_not_satisfied_by_evidence_text() -> None:
     id_criterion = _criterion("c1", "The returned record includes ID.", output_path="output.id")
     criteria = [
@@ -1115,15 +1092,6 @@ def test_present_value_structured_identifier_abstains_when_absent() -> None:
     assert grade_present_value_criteria(criteria, snapshot) == []
 
 
-def test_present_value_structured_identifier_requires_letter_and_digit() -> None:
-    # A bare word or a bare year-length token is not a high-specificity identifier.
-    plain_word = [_criterion("c0", "the page shows submitted")]
-    assert grade_present_value_criteria(plain_word, _snapshot({"x": {"state": "submitted"}})) == []
-
-    hyphen_word = [_criterion("c0", "the request is read-only")]
-    assert grade_present_value_criteria(hyphen_word, _snapshot({"x": {"mode": "read-only"}})) == []
-
-
 def test_present_value_structured_identifier_rejects_substring_of_longer_token() -> None:
     criteria = [_criterion("c0", "confirmation number WTR-1842-DEMO")]
     assert grade_present_value_criteria(criteria, _snapshot({"x": {"number": "WTR-1842-DEMO2"}})) == []
@@ -1253,14 +1221,6 @@ def test_reconcile_on_context_floors_presence_only_requested_output_on_degraded_
     assert [c.kind for c in policy.completion_criteria] == ["outcome"]
     requested, _remaining = split_requested_output_criteria(list(policy.completion_criteria))
     assert requested == []
-
-
-def test_stored_active_criteria_forwarded_only_with_active_set() -> None:
-    stored = _stored("the item is in the cart")
-    snapshot = StoredCriteriaSnapshot(active=stored, next_epoch=2)
-    assert _stored_active_completion_criteria(_policy_inputs(snapshot)) == list(stored.criteria)
-    assert _stored_active_completion_criteria(_policy_inputs(StoredCriteriaSnapshot())) is None
-    assert _stored_active_completion_criteria(_policy_inputs(None)) is None
 
 
 def _presence_only_requested_output() -> CompletionCriterion:

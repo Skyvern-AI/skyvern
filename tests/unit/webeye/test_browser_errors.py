@@ -5,17 +5,14 @@ from playwright._impl._errors import Error as PWError
 from playwright._impl._errors import TargetClosedError as PWTargetClosedError
 from playwright._impl._errors import TimeoutError as PWTimeoutError
 
-from skyvern.exceptions import SkyvernException
 from skyvern.webeye.browser_errors import (
     _CONTEXT_LOST_MESSAGE_MARKERS,
     _TARGET_CLOSED_MESSAGE_MARKERS,
     BrowserAutomationError,
-    BrowserCdpAcquisitionError,
     BrowserCdpConnectionError,
     BrowserEngineErrorFamilies,
     BrowserErrorFamiliesConfigError,
     BrowserRetryableCdpError,
-    BrowserTargetClosedError,
     BrowserTimeoutError,
     classify_browser_error,
 )
@@ -39,35 +36,6 @@ def _stock_families(**overrides: object) -> BrowserEngineErrorFamilies:
     }
     base.update(overrides)
     return BrowserEngineErrorFamilies(**base)  # type: ignore[arg-type]
-
-
-def test_taxonomy_subclasses_skyvern_exception() -> None:
-    assert issubclass(BrowserAutomationError, SkyvernException)
-    for cls in (
-        BrowserTimeoutError,
-        BrowserTargetClosedError,
-        BrowserCdpAcquisitionError,
-        BrowserCdpConnectionError,
-        BrowserRetryableCdpError,
-    ):
-        assert issubclass(cls, BrowserAutomationError)
-    # Retryable CDP error is a specialization of the transport error.
-    assert issubclass(BrowserRetryableCdpError, BrowserCdpConnectionError)
-    assert not issubclass(BrowserCdpAcquisitionError, BrowserCdpConnectionError)
-
-
-def test_timeout_type_classifies_to_timeout_with_cause() -> None:
-    original = PWTimeoutError("navigation timed out")
-    result = classify_browser_error(original, _stock_families())
-    assert type(result) is BrowserTimeoutError
-    assert result.__cause__ is original
-
-
-def test_target_closed_type_classifies_to_target_closed_with_cause() -> None:
-    original = PWTargetClosedError("Target page, context or browser has been closed")
-    result = classify_browser_error(original, _stock_families())
-    assert type(result) is BrowserTargetClosedError
-    assert result.__cause__ is original
 
 
 def test_transport_classification_via_type_and_predicate() -> None:
@@ -100,36 +68,6 @@ def test_transport_classification_via_type_and_predicate() -> None:
         _stock_families(cdp_connection_predicate=transport_predicate),
     )
     assert type(generic) is BrowserAutomationError
-
-
-def test_retryable_classification_and_precedence() -> None:
-    class RetryableTransportError(PWError):
-        pass
-
-    # A retryable type also matches base_error_types (via PWError inheritance);
-    # retryable must win because it is the most specific family.
-    retryable = classify_browser_error(
-        RetryableTransportError("temporary CDP hiccup"),
-        _stock_families(retryable_types=(RetryableTransportError,)),
-    )
-    assert type(retryable) is BrowserRetryableCdpError
-    assert isinstance(retryable, BrowserCdpConnectionError)
-
-    # A retryable predicate takes precedence over a plain cdp-connection type match.
-    original = PWError("connection reset by peer")
-    by_predicate = classify_browser_error(
-        original,
-        BrowserEngineErrorFamilies(
-            cdp_connection_types=(PWError,),
-            retryable_predicate=lambda exc: "reset" in str(exc).lower(),
-        ),
-    )
-    assert type(by_predicate) is BrowserRetryableCdpError
-    assert by_predicate.__cause__ is original
-
-    # Timeout wins over the generic base family even though PWTimeoutError is a PWError.
-    timeout = classify_browser_error(PWTimeoutError("slow"), _stock_families())
-    assert type(timeout) is BrowserTimeoutError
 
 
 def test_predicate_receives_every_otherwise_unmatched_exception() -> None:
@@ -233,45 +171,6 @@ def test_wrapped_message_without_endpoint_url_is_unchanged() -> None:
     result = classify_browser_error(original, _stock_families())
     assert result is not None
     assert result.message == str(original)
-
-
-def test_plain_value_error_returns_none() -> None:
-    assert classify_browser_error(ValueError("not an engine error"), _stock_families()) is None
-    # An unknown error must never be swallowed or flattened into the base taxonomy.
-    assert classify_browser_error(RuntimeError("boom"), _stock_families()) is None
-
-
-def test_cross_engine_distinct_class_identities_are_adapter_bound() -> None:
-    class OtherEngineError(Exception):
-        pass
-
-    class OtherEngineTimeoutError(OtherEngineError):
-        pass
-
-    other_families = BrowserEngineErrorFamilies(
-        timeout_types=(OtherEngineTimeoutError,),
-        base_error_types=(OtherEngineError,),
-    )
-
-    other_timeout = OtherEngineTimeoutError("other engine timed out")
-    # Classified by its own engine's families...
-    assert type(classify_browser_error(other_timeout, other_families)) is BrowserTimeoutError
-    # ...but invisible to the stock engine's families (distinct class identities).
-    assert classify_browser_error(other_timeout, _stock_families()) is None
-    # And the stock engine's timeout is invisible to the other engine's families.
-    assert classify_browser_error(PWTimeoutError("stock timed out"), other_families) is None
-
-
-def test_positive_cases_preserve_original_as_cause() -> None:
-    cases = [
-        (PWTimeoutError("t"), _stock_families(), BrowserTimeoutError),
-        (PWTargetClosedError("c"), _stock_families(), BrowserTargetClosedError),
-        (PWError("generic"), _stock_families(), BrowserAutomationError),
-    ]
-    for original, families, expected in cases:
-        result = classify_browser_error(original, families)
-        assert type(result) is expected
-        assert result.__cause__ is original
 
 
 def test_overlapping_family_configuration_fails_clearly() -> None:

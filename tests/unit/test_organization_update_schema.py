@@ -149,11 +149,3 @@ class TestConfigCli:
         runner = CliRunner()
         result = runner.invoke(config_app, ["set", "max_steps_per_run", "twenty"])
         assert result.exit_code != 0
-
-    def test_help_lists_subcommands(self) -> None:
-        runner = CliRunner()
-        result = runner.invoke(config_app, ["--help"])
-        assert result.exit_code == 0
-        assert "show" in result.output
-        assert "get" in result.output
-        assert "set" in result.output

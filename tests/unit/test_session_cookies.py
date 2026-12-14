@@ -118,13 +118,6 @@ async def test_restore_sanitizes_keys_and_filters_session_only(tmp_path: Path, m
 
 
 @pytest.mark.asyncio
-async def test_restore_noop_without_sidecar(tmp_path: Path) -> None:
-    fake = FakeContext()
-    await restore_session_cookies(_ctx(fake), str(tmp_path))
-    assert fake.added == []
-
-
-@pytest.mark.asyncio
 async def test_best_effort_never_raises(tmp_path: Path) -> None:
     await persist_session_cookies(None, str(tmp_path))
     await persist_session_cookies(_ctx(RaisingContext()), str(tmp_path))

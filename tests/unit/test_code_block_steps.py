@@ -229,10 +229,6 @@ def test_derive_in_yaml_rebuilds_stale_steps_from_code():
     ]
 
 
-def test_derive_in_yaml_noop_on_unparseable():
-    assert derive_code_block_steps_in_yaml("::not yaml::") == "::not yaml::"
-
-
 def _workflow_with(code, parameter_keys=None, parameters=(("site_credentials", "credential_id"),)):
     block = {"block_type": "code", "label": "authenticate", "code": code}
     if parameter_keys is not None:

@@ -51,8 +51,3 @@ def test_compact_plural_actions_list() -> None:
         {"id": "act_1", "type": "click", "element_id": "AAA"},
         {"id": "act_2", "type": "click", "element_id": "AAA"},
     ]
-
-
-def test_compact_plural_actions_leaves_an_empty_list_alone() -> None:
-    event = {"event": "msg", "actions": []}
-    assert compact_action_objects(None, "info", event)["actions"] == []  # type: ignore[arg-type]

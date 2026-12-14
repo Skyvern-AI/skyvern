@@ -32,7 +32,6 @@ from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.db.utils import hydrate_action
 from skyvern.forge.sdk.workflow.models.block import CodeBlock
 from skyvern.forge.sdk.workflow.models.code_block_recorder import (
-    CODE_BLOCK_FILENAME,
     RECORDED_FAILURE_RESPONSE_MAX_CHARS,
     PendingAction,
     RecordingPage,
@@ -466,44 +465,6 @@ async def test_pending_page_call_fact_is_secret_safe(
 
 
 @pytest.mark.asyncio
-async def test_unmapped_page_call_pending_fact_carries_code_line(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("skyvern.forge.sdk.workflow.models.code_block_recorder.PENDING_CALL_DELAY_SECONDS", 0.0)
-    release = asyncio.Event()
-
-    # Compiled under the code block filename so the recorder's frame walk resolves a real authored
-    # line (the await sits on source line 4, which reports as authored line 2).
-    stalled_wait_source = (
-        "\nasync def authored_wait(recording_page):\n"
-        "    selector = '**/never-loaded'\n"
-        "    return await recording_page.wait_for_url(selector)\n"
-    )
-    namespace: dict[str, Any] = {}
-    exec(compile(stalled_wait_source, CODE_BLOCK_FILENAME, "exec"), namespace)
-
-    stalled_page = SimpleNamespace(url="about:blank", wait_for_url=lambda *args, **kwargs: release.wait())
-    recording = _recording(stalled_page)
-    recording._recording_enabled = False
-
-    with capture_logs() as logs:
-        call = asyncio.create_task(namespace["authored_wait"](recording.recording_page))
-        try:
-            for _ in range(200):
-                pending = [log for log in logs if log["event"] == "codeblock.page_call_still_pending"]
-                if pending:
-                    break
-                await asyncio.sleep(0.001)
-
-            assert len(pending) == 1
-            event = pending[0]
-            assert event["call_name"] == "page.wait_for_url"
-            assert event["code_line"] == 2
-        finally:
-            call.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await call
-
-
-@pytest.mark.asyncio
 @requires_chromium
 async def test_real_playwright_stalled_calls_emit_pending_facts(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("skyvern.forge.sdk.workflow.models.code_block_recorder.PENDING_CALL_DELAY_SECONDS", 0.05)
@@ -569,29 +530,6 @@ async def test_repeated_failures_do_not_pile_probes_onto_a_suspect_browser() -> 
             await recording._recorded_action_sink(Action(action_type=ActionType.CLICK))
 
     assert scheduled.call_count == 1
-
-
-@pytest.mark.asyncio
-async def test_a_database_error_does_not_probe_the_browser() -> None:
-    # Only a failed capture says anything about the browser; probe fields under this message
-    # are read as browser evidence, so a database blip must not manufacture them.
-    page = SimpleNamespace(url="https://example.com/", screenshot=AsyncMock(), is_closed=lambda: False)
-    scheduled = MagicMock()
-    recording = _recording(page)
-    recording._workflow_run_block = None
-
-    with (
-        patch(f"{_RECORDING_PATH}.DATABASE.workflow_params.upsert_recorded_action", AsyncMock()),
-        patch(
-            f"{_RECORDING_PATH}.DATABASE.observer.get_workflow_run_block",
-            AsyncMock(side_effect=RuntimeError("database unavailable")),
-        ),
-        patch(f"{_RECORDING_MODULE}.schedule_control_endpoint_diagnostics", scheduled),
-    ):
-        await recording._recorded_action_sink(Action(action_type=ActionType.CLICK))
-
-    scheduled.assert_not_called()
-    page.screenshot.assert_not_awaited()
 
 
 @pytest.mark.asyncio

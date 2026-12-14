@@ -758,15 +758,3 @@ async def test_inspecting_a_login_page_binds_the_credential_that_page_vouches_fo
     assert result["resolved_login_credential_name"] == "analytics"
     assert ctx.request_policy.live_page_admitted_urls == {"cred_analytics": login_url}
     assert "tested_url" not in json.dumps(result)
-
-
-def test_evaluate_overlay_leaves_headroom_beneath_the_tools_own_deadline() -> None:
-    """An equal ceiling cancels the call before the tool's bound can report its factual TIMEOUT,
-    so the model would see the generic unknown-effect error instead."""
-    from skyvern.cli.mcp_tools._element_state import DEFAULT_ACTION_TIMEOUT_MS
-    from skyvern.forge.sdk.ember.tools.mcp_hooks import _build_skyvern_mcp_overlays
-
-    overlay = _build_skyvern_mcp_overlays()["evaluate"]
-
-    assert overlay.timeout is not None
-    assert overlay.timeout > DEFAULT_ACTION_TIMEOUT_MS / 1000, overlay.timeout

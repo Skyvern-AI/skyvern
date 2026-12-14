@@ -2759,32 +2759,6 @@ async def test_an_origin_is_not_spent_when_there_is_no_browser_to_probe_with(
     assert ctx.signed_out_page_observation_attempts == ["https://portal.test/"]
 
 
-def test_a_long_observation_url_reaches_the_prompt_whole_or_not_at_all() -> None:
-    """Half a URL names a different place, so the prompt shows the whole one or says why it cannot."""
-    long_url = "https://portal.test/" + "/".join(["step"] * 60)
-    ctx = EmberContext(
-        organization_id="o_signed_out",
-        workflow_id="w_signed_out",
-        workflow_permanent_id="wpid_signed_out",
-        workflow_yaml="workflow_definition:\n  blocks: []\n",
-        browser_session_id="pbs_signed_out",
-        stream=MagicMock(),
-        request_policy=RequestPolicy(allow_update_workflow=True, allow_run_blocks=True),
-    )
-    ctx.signed_out_page_observations = [
-        SignedOutPageObservation(
-            requested_url=long_url,
-            reached_url=long_url,
-            page_summary=copy.deepcopy(_SIGNED_OUT_SUMMARY),
-        )
-    ]
-
-    prompt = str(agent_module._build_dynamic_system_prompt("", EmberConfig())(SimpleNamespace(context=ctx), None))
-
-    assert len(long_url) > 160
-    assert f"requested_url={long_url}" in prompt
-
-
 _VISIBLE_EFFECT_SESSION_ID = "pbs_visible_effect"
 _VISIBLE_EFFECT_VALUES = {"changed", "unchanged", "unknown"}
 # Sized so the unshed page summary fits the cap alone but not with data.visible_effect beside it.

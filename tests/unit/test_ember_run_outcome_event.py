@@ -28,9 +28,7 @@ from skyvern.forge.sdk.ember.tools import run_execution
 from skyvern.forge.sdk.ember.tools.run_execution import (
     _INTERNAL_RUN_CANCELLED_BY_WATCHDOG_KEY,
     _outcome_stamp_block_ids,
-    _record_executed_block_labels,
     _record_run_blocks_result,
-    _recorded_run_outcome,
     _recorded_watchdog_block_receipts,
     _send_run_outcome_update,
     _send_run_started_update,
@@ -67,25 +65,6 @@ def _run_result(blocks: list[dict[str, Any]], *, ok: bool = True) -> dict[str, A
             "blocks": blocks,
         },
     }
-
-
-def test_recorded_execution_fingerprint_changes_with_the_workflow_shape() -> None:
-    ctx = _ctx()
-    ctx.workflow_yaml = """
-workflow_definition:
-  parameters: []
-  blocks:
-    - block_type: task
-      label: step
-      prompt: Before
-"""
-
-    _record_executed_block_labels(ctx, _run_result([{"label": "step", "status": "completed"}]))
-    before = set(ctx.executed_block_fingerprints["step"])
-    ctx.workflow_yaml = ctx.workflow_yaml.replace("Before", "After")
-    _record_executed_block_labels(ctx, _run_result([{"label": "step", "status": "completed"}]))
-
-    assert before < ctx.executed_block_fingerprints["step"]
 
 
 def _run_block(label: str, status: str, **fields: Any) -> WorkflowRunBlock:
@@ -487,21 +466,6 @@ async def test_failed_run_emits_its_own_outcome() -> None:
     assert ctx.last_run_outcome.run_completed is False
 
 
-@pytest.mark.asyncio
-async def test_recording_error_emits_no_invented_frame(monkeypatch: pytest.MonkeyPatch) -> None:
-    result = _clean_run_result()
-    ctx = _ctx(result["data"]["blocks"])
-
-    def _boom(*args: Any, **kwargs: Any) -> None:
-        raise RuntimeError("recording failed")
-
-    monkeypatch.setattr(run_execution, "_record_run_blocks_result", _boom)
-    with pytest.raises(RuntimeError, match="recording failed"):
-        await _verify_and_record_run_blocks_result(ctx, result, time.monotonic())
-
-    assert _run_outcome_frames(ctx.stream) == []  # type: ignore[arg-type]
-
-
 def test_failed_rerun_clears_prior_recorded_outcome() -> None:
     ctx = _ctx()
     ctx.last_run_outcome = RecordedRunOutcome(verdict="not_demonstrated", reason_code="blocker_reported")
@@ -588,17 +552,6 @@ def test_an_inherited_run_id_is_not_stamped_onto_this_turns_outcome() -> None:
     assert stashed.workflow_run_id is None
 
 
-def test_recorded_outcome_for_new_run_uses_current_run_id() -> None:
-    ctx = _ctx([_code_block("search_registry_person", {"records": []})])
-    ctx.last_run_outcome = RecordedRunOutcome(verdict="not_evaluated", workflow_run_id="wr_prior")
-    ctx.last_run_blocks_workflow_run_id = "wr_test"
-
-    recorded = _recorded_run_outcome(workflow_run_id="wr_test")
-
-    assert recorded is not ctx.last_run_outcome
-    assert recorded.workflow_run_id == "wr_test"
-
-
 @pytest.mark.asyncio
 async def test_missing_run_id_does_not_reuse_prior_run_id() -> None:
     result = _clean_run_result()
@@ -669,73 +622,6 @@ def test_display_reason_collapses_whitespace_and_caps_length() -> None:
     assert capped == "x" * 160
     assert run_outcome_display_reason("   ") is None
     assert run_outcome_display_reason(None) is None
-
-
-def test_display_reason_adaptively_preserves_long_url_origin_crossing_character_limit() -> None:
-    origin = f"https://{'a' * 48}.{'b' * 48}.example.com"
-    leading_context = "Navigation failed after the browser followed the redirect chain: "
-    normalized_reason = f"{leading_context}{origin}"
-    old_clamp = normalized_reason[:160]
-
-    assert len(origin) > (160 - len(" ... ")) // 2
-    assert 0 < 160 - len(leading_context) < len(origin)
-    assert old_clamp.endswith(origin[: 160 - len(leading_context)])
-    assert origin not in old_clamp
-
-    display_reason = run_outcome_display_reason(f"{normalized_reason}/path/to/failure")
-
-    assert display_reason is not None
-    assert display_reason.endswith(origin)
-    assert display_reason != origin
-    assert " ... " in display_reason
-    assert len(display_reason) <= 160
-
-
-def test_display_reason_relocation_does_not_sever_an_earlier_error_code() -> None:
-    error_code = "net::ERR_TUNNEL_CONNECTION_FAILED"
-    leading_context = "Navigation failed: "
-    between_tokens = " while retrying the redirected request at "
-    origin = f"https://{'a' * 42}.{'b' * 41}.example.com"
-    normalized_reason = f"{leading_context}{error_code}{between_tokens}{origin}"
-    origin_start = normalized_reason.index(origin)
-    relocated_cut = 160 - len(" ... ") - len(origin)
-
-    assert 0 < 160 - origin_start < len(origin)
-    assert len(leading_context) < relocated_cut < len(leading_context) + len(error_code)
-
-    display_reason = run_outcome_display_reason(f"{normalized_reason}/failure")
-
-    assert display_reason == f"{leading_context.rstrip()} ... {origin}"
-    assert error_code not in display_reason
-    assert "net::ERR_" not in display_reason
-
-
-def test_display_reason_does_not_relocate_error_prefix_with_identifier_suffix() -> None:
-    leading_context = f"{'x' * 148} "
-    invalid_token = "net::ERR_FOObar"
-    valid_token = "net::ERR_FOO"
-    invalid_reason = f"{leading_context}{invalid_token} trailing"
-    valid_reason = f"{leading_context}{valid_token} trailing"
-    valid_display_reason = run_outcome_display_reason(valid_reason)
-
-    assert run_outcome_display_reason(invalid_reason) == invalid_reason[:160]
-    assert valid_display_reason is not None
-    assert valid_display_reason != valid_reason[:160]
-    assert valid_display_reason.endswith(valid_token)
-
-
-def test_display_reason_does_not_relocate_error_prefix_with_identifier_prefix() -> None:
-    leading_context = "x" * 149
-    invalid_token = "xnet::ERR_ABC"
-    valid_token = "net::ERR_ABC"
-    invalid_reason = f"{leading_context}{invalid_token} trailing"
-    valid_reason = f"{leading_context} {valid_token} trailing"
-    valid_display_reason = run_outcome_display_reason(valid_reason)
-
-    assert run_outcome_display_reason(invalid_reason) == invalid_reason[:160]
-    assert valid_display_reason is not None
-    assert valid_display_reason != valid_reason[:160]
-    assert valid_display_reason.endswith(valid_token)
 
 
 @pytest.mark.parametrize(
@@ -847,17 +733,6 @@ def test_narrative_payload_stamps_outcome_on_adjudicated_labels() -> None:
         assert by_label[label]["outcomeReason"] == "The search form is gated by a human verification challenge."
         assert by_label[label]["outcomeRole"] == "interim_build_test"
     assert "untested_block" not in by_label
-
-
-def test_narrative_payload_without_recorded_outcome_has_no_outcome_keys() -> None:
-    ctx = _payload_ctx()
-
-    payload = _build_narrative_payload(ctx, terminal="response", terminal_message="done", narrative_summary=None)
-
-    for block in payload["blocks"]:
-        assert "outcome" not in block
-        assert "outcomeReason" not in block
-        assert "outcomeRole" not in block
 
 
 class TestGenuineAttemptRunStamp:

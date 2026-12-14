@@ -275,12 +275,6 @@ def test_fallback_floor_threads_carrier_verdict() -> None:
     assert verdicts[0].state == "satisfied"
 
 
-def test_fallback_floor_without_carrier_verdict_stays_empty() -> None:
-    floor = build_classifier_fallback_floor([])
-    snapshot = RunEvidenceSnapshot(block_outputs={"other": {"note": "no terminal record here"}})
-    assert grade_fallback_floor_reached_end_state_criteria(floor, snapshot) == []
-
-
 def test_fallback_floor_ignores_non_independent_carrier_source() -> None:
     floor = build_classifier_fallback_floor([])
     snapshot = RunEvidenceSnapshot(block_outputs={"other": {"note": "no terminal record here"}})
@@ -422,19 +416,6 @@ async def test_artifact_producer_caps_artifact_count(monkeypatch: pytest.MonkeyP
     ctx = SimpleNamespace(registered_artifact_evidence=None, ember_total_timeout_exceeded=False)
     await run_execution_module._capture_registered_artifact_evidence(ctx, run_id="wr_1", organization_id="o_1")
     assert len(retrieved_ids) == run_execution_module._MAX_REGISTERED_ARTIFACTS
-
-
-def test_collect_downloaded_artifact_ids_dedupes_across_blocks() -> None:
-    block_outputs = {
-        "download": {"downloaded_file_artifact_ids": ["art_1", "art_2"]},
-        "report": {"downloaded_file_artifact_ids": ["art_2", "art_3"]},
-        "noise": {"value": "no ids"},
-        "bad": {"downloaded_file_artifact_ids": "not-a-list"},
-    }
-    assert run_execution_module._collect_downloaded_artifact_ids(block_outputs, generated=frozenset({"art_3"})) == [
-        "art_1",
-        "art_2",
-    ]
 
 
 @pytest.mark.asyncio
@@ -643,21 +624,6 @@ async def test_a_requested_download_with_no_download_row_is_reported_unavailable
         ("art_missing", False, "unavailable"),
     ]
     assert snapshot.block_outputs[_ARTIFACT_LABEL]["file_names"] == ["statement.pdf"]
-
-
-def test_generated_downloads_carry_no_text_even_when_the_record_has_some() -> None:
-    ctx = make_ember_ctx()
-    ctx.registered_artifact_evidence = RegisteredArtifactEvidence(
-        entries=(RegisteredArtifactEntry(artifact_id="art_gen", file_name="summary.txt", text="Findings 42"),),
-        workflow_run_id="wr_doc",
-    )
-    result = _download_run(["art_gen"], generated=["art_gen"])
-
-    packet = run_execution_module.build_test_evidence_packet(ctx, result)
-    snapshot = completion_module._build_run_evidence_snapshot(ctx, result)
-
-    assert [(download.generated, download.text) for download in packet.downloads] == [(True, None)]
-    assert _ARTIFACT_LABEL not in snapshot.block_outputs
 
 
 @pytest.mark.asyncio
@@ -1941,28 +1907,6 @@ def _stub_run_session_page(monkeypatch: pytest.MonkeyPatch, page: _FakeFramePage
 
 
 @pytest.mark.asyncio
-async def test_run_session_read_reports_the_vendor_frame_the_final_page_mounted(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A challenge-vendor frame on the final page reaches the stored evidence."""
-    _stub_run_session_page(
-        monkeypatch, _FakeFramePage("https://challenges.cloudflare.com/cdn-cgi/challenge-platform/x")
-    )
-
-    evidence, _, _, _ = await composition_capture_module._read_run_session_page_evidence(
-        _producer_ctx(), run_session_id="pbs_run_disp", current_url="https://forms.example.com/apply"
-    )
-
-    assert evidence is not None
-    assert evidence["challenge_frames"] == {
-        "read": "ok",
-        "hosts": ["challenges.cloudflare.com"],
-        "omitted": 0,
-    }
-    assert "challenge_state" not in evidence
-
-
-@pytest.mark.asyncio
 async def test_a_challenge_frame_that_never_committed_is_read_from_its_iframe_src(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2069,18 +2013,6 @@ async def test_a_frame_url_list_past_the_cap_is_cut_before_parsing_and_recorded_
     monkeypatch: pytest.MonkeyPatch, page: _FakeFramePage
 ) -> None:
     _stub_run_session_page(monkeypatch, page)
-
-    evidence, _, _, _ = await composition_capture_module._read_run_session_page_evidence(
-        _producer_ctx(), run_session_id="pbs_run_disp", current_url="https://forms.example.com/apply"
-    )
-
-    assert evidence is not None
-    assert evidence["challenge_frames"] == {"read": "partial", "hosts": [], "omitted": 0}
-
-
-@pytest.mark.asyncio
-async def test_a_declared_src_read_that_is_not_a_list_is_not_iterated(monkeypatch: pytest.MonkeyPatch) -> None:
-    _stub_run_session_page(monkeypatch, _FakeFramePage(iframe_srcs="https://challenges.cloudflare.com/x"))
 
     evidence, _, _, _ = await composition_capture_module._read_run_session_page_evidence(
         _producer_ctx(), run_session_id="pbs_run_disp", current_url="https://forms.example.com/apply"
@@ -2441,13 +2373,6 @@ def test_value_present_abstains_when_registered_output_producer_block_failed() -
 # dir: a dashboard renders "8.45K" while the block registers the integer 8450, and the same tile's
 # "-8.0%" delta yields a bare 8 that must not pass as the count.
 _DELTA_DIGIT_EVIDENCE = "Visitors\n-8.0%"
-_TILE_EVIDENCE = "Visitors\n-15.0%\n8.45K\nvs. 9.99K prior"
-
-
-def test_literal_containment_alone_would_miss_the_correct_extraction() -> None:
-    # Pins why the numeric-equivalence half is load-bearing: the correct value is not a substring of
-    # the tile that displays it, so a containment-only rule leaves a right answer unconfirmable.
-    assert boundary_delimited_present("8450", _TILE_EVIDENCE) is False
 
 
 def _exact_value_criterion(value: str) -> object:

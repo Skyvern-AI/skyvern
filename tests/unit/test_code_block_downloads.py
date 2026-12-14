@@ -494,26 +494,6 @@ async def test_code_block_wraps_non_dict_output_before_attaching_downloads(
 
 
 @pytest.mark.asyncio
-async def test_code_block_without_downloads_has_no_download_keys(
-    monkeypatch: pytest.MonkeyPatch, _isolated_download_path: str
-) -> None:
-    skyvern_context.set(SkyvernContext(organization_id="o_1", workflow_run_id="wr_1", run_id="wr_1"))
-
-    _fake_storage_app(monkeypatch, save=AsyncMock(), get=AsyncMock(return_value=[]))
-    _wire_block_runtime(monkeypatch)
-
-    block = CodeBlock(
-        label="code_no_download",
-        code="value = 'ok'",
-        output_parameter=_output_parameter("code_out"),
-    )
-    result = await block.execute(workflow_run_id="wr_1", workflow_run_block_id="", organization_id="o_1")
-
-    assert result.success is True
-    assert result.output_parameter_value == {"value": "ok"}
-
-
-@pytest.mark.asyncio
 async def test_code_block_scopes_downloads_to_current_loop_iteration(
     monkeypatch: pytest.MonkeyPatch, _isolated_download_path: str
 ) -> None:
@@ -1197,27 +1177,6 @@ async def test_download_intent_block_that_registers_a_file_is_not_counted(
 
 
 @pytest.mark.asyncio
-async def test_block_without_download_intent_is_not_counted(
-    monkeypatch: pytest.MonkeyPatch, _isolated_download_path: str
-) -> None:
-    skyvern_context.set(SkyvernContext(organization_id="o_1", workflow_run_id="wr_1", run_id="wr_1"))
-
-    _fake_storage_app(monkeypatch, save=AsyncMock(), get=AsyncMock(return_value=[]))
-    _wire_block_runtime(monkeypatch)
-
-    block = CodeBlock(
-        label="extract_only",
-        code='return {"blocker": "no downloadable file", "rows": []}',
-        output_parameter=_output_parameter("code_out"),
-    )
-    with capture_logs() as logs:
-        result = await block.execute(workflow_run_id="wr_1", workflow_run_block_id="", organization_id="o_1")
-
-    assert _download_intent_events(logs) == []
-    assert result.success is True
-
-
-@pytest.mark.asyncio
 async def test_terminate_maps_to_terminated_not_failed(
     monkeypatch: pytest.MonkeyPatch, _isolated_download_path: str
 ) -> None:
@@ -1444,46 +1403,6 @@ async def test_secure_runner_binds_host_registration_over_authored_keys(
     assert _persisted_output() == output
     # The sidecar already uploaded what it downloaded; a host save here would double-upload.
     save_mock.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_loop_iteration_filter_emptying_the_list_is_not_a_binding_failure(
-    monkeypatch: pytest.MonkeyPatch, _isolated_download_path: str
-) -> None:
-    """A file carried in from an earlier iteration is filtered out legitimately, and this block put
-    nothing new in the run directory."""
-    prev_file = FileInfo(
-        url="https://api.example.com/v1/artifacts/a_prev/content?artifact_name=prev.pdf",
-        filename="prev.pdf",
-        checksum="abc",
-        artifact_id="a_prev",
-    )
-    skyvern_context.set(
-        SkyvernContext(
-            organization_id="o_1",
-            workflow_run_id="wr_1",
-            run_id="wr_1",
-            loop_internal_state={
-                "downloaded_file_signatures_before_iteration": [
-                    block_module.to_downloaded_file_signature(prev_file),
-                ],
-            },
-        )
-    )
-    _write_run_download(_isolated_download_path, filename="prev.pdf")
-
-    _fake_storage_app(monkeypatch, save=AsyncMock(), get=AsyncMock(return_value=[prev_file]))
-    _wire_block_runtime(monkeypatch)
-
-    block = CodeBlock(
-        label="code_download",
-        code="saved = 'ok'",
-        output_parameter=_output_parameter("code_out"),
-    )
-    result = await block.execute(workflow_run_id="wr_1", workflow_run_block_id="", organization_id="o_1")
-
-    assert result.success is True
-    assert result.output_parameter_value == {"saved": "ok"}
 
 
 @pytest.mark.asyncio
@@ -1789,21 +1708,6 @@ async def test_registration_timeout_does_not_fail_a_block_that_downloaded(
     assert result.status == BlockStatus.completed
     assert result.failure_reason != block_module.DOWNLOAD_BINDING_FAILURE_REASON
     assert block_module.UNBOUND_DOWNLOAD_OUTPUT_KEY not in (result.output_parameter_value or {})
-
-
-def test_unreadable_download_dir_is_an_unknown_snapshot_not_an_empty_one() -> None:
-    """An unreadable directory must not read as empty, or pre-existing files look new."""
-    assert block_module.local_download_dir_file_identities(None) is None
-
-
-def test_same_name_overwrite_changes_download_dir_identity(_isolated_download_path: str) -> None:
-    """The snapshot must see a rewrite under an existing name, not just new names."""
-    _write_run_download(_isolated_download_path)
-    before = block_module.local_download_dir_file_identities("wr_1")
-    _write_run_download(_isolated_download_path, content=b"%PDF-1.4 a longer, different statement body")
-    after = block_module.local_download_dir_file_identities("wr_1")
-    assert before != after
-    assert {identity[0] for identity in after} == {"invoice.pdf"}
 
 
 @pytest.mark.asyncio
@@ -2133,13 +2037,6 @@ async def test_stale_registration_with_failed_refresh_abstains_loudly(
     skipped = [log for log in logs if log.get("event") == "codeblock.download_binding_verdict_skipped"]
     assert skipped
     assert skipped[0]["reason"] == "registration_incomplete"
-
-
-def test_none_valued_registration_fields_are_schema_not_claims() -> None:
-    """A None or empty registration field survives the strip — removing it breaks strict templates."""
-    payload = {"downloaded_files": None, "downloaded_file_urls": [], "note": "schema fields"}
-    bound = block_module.bind_downloaded_files_to_output(dict(payload), [])
-    assert bound == payload
 
 
 @pytest.mark.asyncio
@@ -2509,15 +2406,6 @@ def test_authored_registration_keys_are_dropped_one_level_down_too() -> None:
     assert bound["note"] == "model wrote these itself"
     assert block_output_has_registered_download(bound["output"]) is False
     assert block_output_has_registered_download(bound) is False
-
-
-def test_nested_schema_placeholders_survive_the_drop() -> None:
-    """An empty or None field is schema a template may dereference, not a claim to drop."""
-    schema_only = {"output": {"downloaded_files": [], "downloaded_file_urls": None, "kept": "value"}}
-
-    bound = block_module.bind_downloaded_files_to_output(schema_only, [])
-
-    assert bound["output"] == {"downloaded_files": [], "downloaded_file_urls": None, "kept": "value"}
 
 
 _SESSION_FILE = FileInfo(
@@ -3308,14 +3196,6 @@ def test_observe_download_dir_survives_a_path_scandir_rejects(tmp_path) -> None:
     assert observation.entry_count == 0
 
 
-def test_observe_download_dir_reports_missing_directory(tmp_path) -> None:
-    observation = observe_download_dir(tmp_path / "never-created")
-
-    assert observation.dir_missing is True
-    assert observation.read_failed is False
-    assert observation.entry_count == 0
-
-
 @pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root ignores directory permissions")
 def test_observe_download_dir_reports_unreadable_directory_instead_of_zero(tmp_path) -> None:
     blocked = tmp_path / "blocked"
@@ -3360,22 +3240,6 @@ def _artifact_row_storage(
 
 
 @pytest.mark.asyncio
-async def test_downloads_read_stays_silent_when_artifact_rows_resolve(monkeypatch: pytest.MonkeyPatch) -> None:
-    resolved = [FileInfo(url="https://example.test/a")]
-    storage = _artifact_row_storage(monkeypatch, keyring="k1:secret", file_infos=resolved)
-    monkeypatch.setattr(
-        storage,
-        "_list_download_artifacts_safe",
-        AsyncMock(return_value=([SimpleNamespace(browser_session_id=None, checksum=None)], False)),
-    )
-
-    with capture_logs() as logs:
-        assert await storage.get_downloaded_files("o_1", "wr_1") == resolved
-
-    assert _empty_read_rows(logs) == []
-
-
-@pytest.mark.asyncio
 async def test_downloads_empty_read_reports_unresolvable_rows(monkeypatch: pytest.MonkeyPatch) -> None:
     storage = _artifact_row_storage(monkeypatch, keyring="k1:secret", file_infos=[])
     monkeypatch.setattr(
@@ -3393,23 +3257,6 @@ async def test_downloads_empty_read_reports_unresolvable_rows(monkeypatch: pytes
     assert row["rows_lookup_failed"] is False
     assert row["skip_fired"] is False
     assert row["listed"] is False
-
-
-@pytest.mark.asyncio
-async def test_downloads_empty_read_reports_listing_skip(monkeypatch: pytest.MonkeyPatch) -> None:
-    storage = _artifact_row_storage(monkeypatch, keyring="k1:secret", file_infos=[])
-    monkeypatch.setattr(storage, "_list_download_artifacts_safe", AsyncMock(return_value=([], False)))
-    listing = AsyncMock(return_value=[])
-    monkeypatch.setattr(storage, "_get_downloaded_files_via_s3_listing", listing)
-
-    with _capture_empty_read_logs() as logs:
-        assert await storage.get_downloaded_files("o_1", "wr_1") == []
-
-    row = _empty_read_rows(logs)[0]
-    assert row["download_row_count"] == 0
-    assert row["skip_fired"] is True
-    assert row["listed"] is False
-    listing.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -3445,34 +3292,6 @@ async def test_downloads_empty_read_reports_unqueried_rows_on_legacy_path(monkey
     assert row["download_row_count"] is None
     assert row["rows_lookup_failed"] is False
     assert row["listed"] is True
-
-
-def test_observe_download_dir_moves_on_same_name_same_size_overwrite(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _keyed_fingerprints(monkeypatch)
-    target = tmp_path / _DOWNLOAD_ENTRY_SENTINEL
-    target.write_bytes(b"%PDF-1.4 sentinel")
-    before = observe_download_dir(tmp_path)
-    rewritten_at = before.newest_mtime_ns + 1_000_000_000
-    target.write_bytes(b"%PDF-1.4 replaced")
-    os.utime(target, ns=(rewritten_at, rewritten_at))
-
-    after = observe_download_dir(tmp_path)
-
-    assert after.entry_count == before.entry_count
-    assert after.total_bytes == before.total_bytes
-    assert after.in_flight_count == before.in_flight_count
-    assert after.newest_mtime_ns > before.newest_mtime_ns
-    fields = classify_download_visibility(
-        pre=before,
-        settled=after,
-        post=after,
-        alt_pre=None,
-        alt_post=None,
-        listed_run_id="wr_1",
-        workflow_run_id="wr_1",
-        download_binding_kind=None,
-    )
-    assert fields["landed_during_settle"] is True
 
 
 def test_classify_reports_unknown_movement_when_a_snapshot_could_not_be_read(

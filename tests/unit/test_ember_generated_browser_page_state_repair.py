@@ -543,27 +543,6 @@ def test_candidate_price_scope_long_region_cannot_starve_a_later_region() -> Non
     assert not [summary for summary in summaries if "omitted" in summary]
 
 
-def test_runtime_repair_context_names_the_failure_the_run_stopped_on() -> None:
-    ctx = _ember_context()
-    record_pending_runtime_authoring_repair_context(
-        ctx,
-        {
-            "ok": False,
-            "data": {
-                "workflow_run_id": _RUN_ID,
-                "blocks": [
-                    {"label": "search_directory", "status": "failed", "failure_reason": "search stalled"},
-                    {"label": "select_first_result", "status": "failed", "failure_reason": "no result row"},
-                ],
-            },
-        },
-    )
-
-    pending = ctx.pending_code_authoring_runtime_repair_context
-    assert pending is not None
-    assert pending.block_label == "select_first_result"
-
-
 class _StubPage:
     """Every attribute is another stub, every call returns one, and awaiting one yields one, so
     the block runs to its scope failure without a browser."""

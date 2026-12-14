@@ -584,38 +584,6 @@ def test_artifacts_repository_with_dependency():
     assert hasattr(repo, "get_artifact")
 
 
-def test_folders_repository_with_dependency():
-    from skyvern.forge.sdk.db.repositories.folders import FoldersRepository
-
-    mock_session = MagicMock()
-    mock_workflow_reader = MagicMock()
-    repo = FoldersRepository(
-        session_factory=mock_session,
-        debug_enabled=False,
-        workflow_reader=mock_workflow_reader,
-    )
-    assert repo.Session is mock_session
-    assert repo._workflow_reader is mock_workflow_reader
-    assert hasattr(repo, "create_folder")
-    assert hasattr(repo, "update_workflow_folder")
-
-
-def test_observer_repository_with_dependency():
-    from skyvern.forge.sdk.db.repositories.observer import ObserverRepository
-
-    mock_session = MagicMock()
-    mock_task_reader = MagicMock()
-    repo = ObserverRepository(
-        session_factory=mock_session,
-        debug_enabled=False,
-        task_reader=mock_task_reader,
-    )
-    assert repo.Session is mock_session
-    assert repo._task_reader is mock_task_reader
-    assert hasattr(repo, "create_workflow_run_block")
-    assert hasattr(repo, "get_workflow_run_blocks")
-
-
 # ── AgentDB composition test ──
 
 

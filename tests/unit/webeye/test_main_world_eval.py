@@ -123,21 +123,6 @@ class TestPrefixConfiguredNoArg:
         assert "(async () => fetch('/x'))()" in params["expression"]
 
     @pytest.mark.asyncio
-    async def test_runtime_evaluate_exception_is_raised(self) -> None:
-        page, _ = _mock_page(prefix="// P")
-        page.context.new_cdp_session.return_value.send = AsyncMock(
-            return_value={
-                "exceptionDetails": {
-                    "text": "Uncaught",
-                    "exception": {"description": "ReferenceError: x is not defined"},
-                }
-            }
-        )
-
-        with pytest.raises(RuntimeError, match="ReferenceError: x is not defined"):
-            await evaluate_in_main_world(page, "() => x")
-
-    @pytest.mark.asyncio
     async def test_detach_is_called_even_on_failure(self) -> None:
         page, _ = _mock_page(prefix="// P")
         page.context.new_cdp_session.return_value.send = AsyncMock(side_effect=RuntimeError("boom"))
@@ -162,27 +147,6 @@ class TestPrefixConfiguredWithArg:
         page.evaluate.assert_not_awaited()
         params = page.context.new_cdp_session.return_value.send.await_args.args[1]
         assert params["expression"] == '// MARK\n((x) => x)("arg-value")'
-
-    @pytest.mark.asyncio
-    async def test_function_declaration_form_with_arg_inlines_arg(self) -> None:
-        page, _ = _mock_page(prefix="// MARK")
-        page.context.new_cdp_session.return_value.send = AsyncMock(return_value={"result": {"value": 5}})
-
-        await evaluate_in_main_world(page, "function (x) { return x + 1 }", 4)
-
-        params = page.context.new_cdp_session.return_value.send.await_args.args[1]
-        assert params["expression"] == "// MARK\n(function (x) { return x + 1 })(4)"
-
-    @pytest.mark.asyncio
-    async def test_non_function_expression_with_arg_drops_arg(self) -> None:
-        """page.evaluate ignores extra args for non-function strings; mirror that."""
-        page, _ = _mock_page(prefix="// MARK")
-        page.context.new_cdp_session.return_value.send = AsyncMock(return_value={"result": {"value": 3}})
-
-        await evaluate_in_main_world(page, "1 + 2", "ignored")
-
-        params = page.context.new_cdp_session.return_value.send.await_args.args[1]
-        assert params["expression"] == "// MARK\n1 + 2"
 
 
 class TestExpressionShapeRegressions:

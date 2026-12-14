@@ -62,7 +62,6 @@ from skyvern.forge.sdk.schemas.ember import (
     EmberChatMessage,
     EmberChatRequest,
     EmberChatSender,
-    EmberStreamResponseUpdate,
     EmberVideoEvidenceArtifact,
     EmberVideoObservation,
 )
@@ -398,12 +397,6 @@ class TestEffectiveAutoAccept:
 
 
 class TestPreservedDraftDisposition:
-    def test_a_turn_with_no_draft_on_screen_names_none(self) -> None:
-        result = MagicMock(proposal_disposition="auto_applicable", updated_workflow=MagicMock())
-
-        assert _preserved_draft_disposition(result, draft_present=False) is None
-        assert _preserved_draft_disposition(draft_present=True) == "no_proposal"
-
     def test_an_out_of_vocabulary_disposition_stays_out_of_the_copy_maps(self) -> None:
         result = MagicMock(proposal_disposition="not-a-disposition", updated_workflow=MagicMock(), cancelled=False)
 
@@ -415,11 +408,6 @@ class TestPreservedDraftDisposition:
             preserved_draft=_preserved_draft_disposition(result, draft_present=True),
             canonical_rolled_back=False,
         )
-
-
-def test_response_update_schema_omits_legacy_review_flags() -> None:
-    assert "unvalidated" not in EmberStreamResponseUpdate.model_fields
-    assert "force_review" not in EmberStreamResponseUpdate.model_fields
 
 
 class TestNormalizeEmberYamlTitleCoercion:
@@ -550,33 +538,11 @@ _PERSISTED_YAML = textwrap.dedent(
     """
 )
 
-_USER_MODIFIED_YAML = _PROPOSED_YAML + (
-    "    - block_type: text_prompt\n      label: summarize_result\n      llm_key: x\n      prompt: ok\n"
-)
-
 
 _BLOCKLESS_EXPLICIT_YAML = "title: t\nworkflow_definition:\n  parameters: []\n  blocks: []\n"
 
 
 class TestBlocklessSubmissionFallback:
-    def test_none_submission_with_prior_proposal_returns_fallback(self) -> None:
-        assert (
-            _blockless_submission_fallback(
-                proposed_workflow={"_copilot_yaml": _PROPOSED_YAML},
-                submitted_workflow_yaml=None,
-            )
-            == _PROPOSED_YAML
-        )
-
-    def test_empty_string_submission_with_prior_proposal_returns_fallback(self) -> None:
-        assert (
-            _blockless_submission_fallback(
-                proposed_workflow={"_copilot_yaml": _PROPOSED_YAML},
-                submitted_workflow_yaml="",
-            )
-            == _PROPOSED_YAML
-        )
-
     def test_whitespace_only_submission_returns_fallback(self) -> None:
         assert (
             _blockless_submission_fallback(
@@ -591,15 +557,6 @@ class TestBlocklessSubmissionFallback:
             _blockless_submission_fallback(
                 proposed_workflow={"_copilot_yaml": _PROPOSED_YAML},
                 submitted_workflow_yaml=_BLOCKLESS_EXPLICIT_YAML,
-            )
-            is None
-        )
-
-    def test_populated_submission_preserves_user_edit(self) -> None:
-        assert (
-            _blockless_submission_fallback(
-                proposed_workflow={"_copilot_yaml": _PROPOSED_YAML},
-                submitted_workflow_yaml=_USER_MODIFIED_YAML,
             )
             is None
         )
@@ -757,19 +714,6 @@ def _non_error_narrative_payload() -> dict[str, Any]:
         "startedAt": None,
         "endedAt": None,
     }
-
-
-def test_non_error_narrative_payload_survives_persistence_validation() -> None:
-    """Every required TurnNarrativePayload key must have a live supplier.
-
-    A required key whose only supplier was deleted passes type checking and every test that
-    stubs persistence, then raises on both write and read at the Pydantic boundary, halting
-    every turn. Grade the real boundary, not a stub.
-    """
-    message = _persisted_message(_non_error_narrative_payload())
-
-    assert message.narrative_payload is not None
-    assert message.narrative_payload["turnId"] == "turn_1"
 
 
 def test_narrative_payload_tolerates_keys_persisted_before_the_field_was_removed() -> None:

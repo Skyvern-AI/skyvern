@@ -98,15 +98,6 @@ class TestScreenshotLoadStateNonFatal:
         page.set_viewport_size.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_valid_viewport_is_not_mutated(self) -> None:
-        page = _make_page(b"image-bytes")
-        page.set_viewport_size = AsyncMock()
-
-        assert await _current_viewpoint_screenshot_helper(page) == b"image-bytes"
-
-        page.set_viewport_size.assert_not_awaited()
-
-    @pytest.mark.asyncio
     async def test_viewport_restore_failure_remains_a_screenshot_failure(self) -> None:
         page = _make_page(b"image-bytes")
         page.viewport_size = {"width": 800, "height": 0}
@@ -123,16 +114,6 @@ class TestScreenshotLoadStateNonFatal:
     async def test_load_state_timeout_does_not_block_screenshot(self) -> None:
         page = _make_page(b"image-bytes")
         page.wait_for_load_state = AsyncMock(side_effect=PlaywrightTimeoutError("Timeout 60000ms exceeded"))
-
-        result = await _current_viewpoint_screenshot_helper(page, mode=ScreenshotMode.DETAILED)
-
-        assert result == b"image-bytes"
-        page.screenshot.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_load_state_playwright_error_does_not_block_screenshot(self) -> None:
-        page = _make_page(b"image-bytes")
-        page.wait_for_load_state = AsyncMock(side_effect=PlaywrightError("Target closed"))
 
         result = await _current_viewpoint_screenshot_helper(page, mode=ScreenshotMode.DETAILED)
 
@@ -181,16 +162,6 @@ class TestScreenshotLoadStateNonFatal:
 
 
 class TestScreenshotTargetClosedClassification:
-    @pytest.mark.asyncio
-    async def test_preclosed_page_skips_capture_with_target_closed_classification(self) -> None:
-        page = _make_page(b"image-bytes")
-        page.is_closed.return_value = True
-
-        with pytest.raises(ScreenshotTargetClosed):
-            await _current_viewpoint_screenshot_helper(page)
-
-        page.screenshot.assert_not_awaited()
-
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "error",

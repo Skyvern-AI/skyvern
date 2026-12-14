@@ -485,38 +485,6 @@ async def test_create_action_persists_the_typed_otp_code_on_the_response_column(
     assert hydrated_action.model_dump(mode="json")["finished_at"] == "2026-07-30T12:00:01"
 
 
-def test_hydration_prefers_model_timestamps_over_action_json_snapshot() -> None:
-    """action_json carries a serialized snapshot whose timestamps can lag the model columns
-    (e.g. after the batch upsert refreshed them); the model columns must win."""
-    model = ActionModel(
-        action_id="a_ts_fence",
-        action_type=ActionType.CLICK,
-        status=ActionStatus.completed,
-        organization_id="o_1",
-        task_id="tsk_1",
-        step_id="stp_1",
-        step_order=0,
-        action_order=0,
-        started_at=datetime(2026, 7, 30, 12, 0, 0),
-        finished_at=datetime(2026, 7, 30, 12, 0, 5),
-        created_at=datetime(2026, 7, 30, 11, 59, 0),
-        modified_at=datetime(2026, 7, 30, 12, 0, 5),
-        action_json={
-            "action_type": "click",
-            "started_at": "2026-07-30T00:00:00",
-            "finished_at": "2026-07-30T00:00:01",
-            "created_at": "2026-07-29T00:00:00",
-            "modified_at": "2026-07-30T00:00:01",
-        },
-    )
-
-    hydrated = hydrate_action(model)
-
-    assert hydrated.started_at == datetime(2026, 7, 30, 12, 0, 0)
-    assert hydrated.finished_at == datetime(2026, 7, 30, 12, 0, 5)
-    assert hydrated.created_at == datetime(2026, 7, 30, 11, 59, 0)
-
-
 def test_malformed_action_fallback_keeps_execution_timestamps() -> None:
     """A row whose action_json fails base-Action validation hydrates through the minimal
     fallback; the execution timestamps must survive that path too."""

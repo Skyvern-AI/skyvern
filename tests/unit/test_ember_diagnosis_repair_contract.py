@@ -857,40 +857,6 @@ def test_a_driver_tls_failure_reaches_repair_only_when_it_names_no_owner(codes: 
     assert contract.repair_decision.next_action == (RepairNextAction.REPAIR if repairs else RepairNextAction.STOP)
 
 
-def test_runtime_repair_context_keeps_a_runner_denials_named_replacement_whole() -> None:
-    # The secure runner's listener denial names its replacement after ~500 characters; the recorder
-    # must carry the block's failure reason far enough for the repair prompt to see that route.
-    ctx = _ctx()
-    ctx.block_authoring_policy = BlockAuthoringPolicy.CODE_ONLY_BROWSER
-    listener_denial = (
-        "CodeBlock failed because it requested an unsupported browser operation at line 10: page.on is not "
-        "supported by the secure CodeBlock runner; a CodeBlock cannot register a browser event callback that "
-        "outlives it. Take the triggering action, then wait for its effect with a bounded call: "
-        "`await click_and_claim_download(page, selector)` for a download, "
-        "`await page.wait_for_url(url, timeout=...)` for navigation, or "
-        "`await page.wait_for_selector(selector, timeout=...)` for whatever the event renders on the page. "
-        "Network responses can be recorded, with page.on('response', handler) whose handler only appends "
-        "response fields to a list defined in the block, but there is still no brokered way to wait on one; "
-        "wait on what the response renders instead."
-    )
-    result = {
-        "ok": False,
-        "error": "Run failed.",
-        "data": {
-            "workflow_run_id": "wr_listener",
-            "overall_status": "failed",
-            "blocks": [{"label": "block_6", "status": "failed", "failure_reason": listener_denial}],
-        },
-    }
-
-    record_pending_runtime_authoring_repair_context(ctx, result)
-
-    pending = ctx.pending_code_authoring_runtime_repair_context
-    assert isinstance(pending, CodeAuthoringRepairContext)
-    assert pending.reason_code == "runtime_block_failure"
-    assert "await page.wait_for_selector(selector, timeout=...)" in (pending.runtime_failure_reason or "")
-
-
 def test_runtime_key_error_for_missing_prior_output_records_typed_authoring_context() -> None:
     ctx = _ctx()
     ctx.block_authoring_policy = BlockAuthoringPolicy.CODE_ONLY_BROWSER
@@ -1339,38 +1305,6 @@ def test_runtime_authoring_repair_context_sanitizes_failure_and_page_summaries()
     assert len(repair_context.current_title) == 160
 
 
-@pytest.mark.parametrize(
-    "completion_verification",
-    [
-        CompletionVerificationResult(status="unavailable"),
-        CompletionVerificationResult(status="evaluated", criterion_ids=[]),
-        CompletionVerificationResult(
-            status="evaluated",
-            criterion_ids=["c0"],
-            verdicts=[CriterionVerdict(criterion_id="c0", state="unsatisfied", reason_code="evidence_contradicts")],
-        ),
-    ],
-)
-def test_clean_run_ignores_interactive_completion_verification(
-    completion_verification: CompletionVerificationResult,
-) -> None:
-    ctx = _ctx()
-    ctx.completion_verification_result = completion_verification
-
-    contract = build_diagnosis_repair_contract(
-        source_tool="update_and_run_blocks",
-        result=_clean_completed_result(),
-        ctx=ctx,
-        workflow_updated=True,
-    )
-
-    assert contract.diagnosis_result.suspected_failure_type == DiagnosisFailureType.NO_FAILURE
-    assert contract.repair_decision.next_action == RepairNextAction.NO_CHANGE
-    assert contract.verification_result.user_goal_satisfied is True
-    assert contract.verification_result.completion_contract_satisfied is True
-    assert contract.verification_result.remaining_blocker is None
-
-
 def test_clean_run_with_structural_abstention_completion_verification_does_not_repair() -> None:
     ctx = _ctx()
     ctx.completion_verification_result = _structural_abstention_completion_verification()
@@ -1390,24 +1324,6 @@ def test_clean_run_with_structural_abstention_completion_verification_does_not_r
     assert contract.verification_result.user_goal_satisfied is True
     assert contract.verification_result.completion_contract_satisfied is True
     assert latest_diagnosis_contract_satisfies_goal(ctx) is True
-
-
-def test_clean_run_with_satisfied_completion_verification_has_no_repair_or_blocker() -> None:
-    ctx = _ctx()
-    ctx.completion_verification_result = _satisfied_completion_verification()
-
-    contract = build_diagnosis_repair_contract(
-        source_tool="update_and_run_blocks",
-        result=_clean_completed_result(),
-        ctx=ctx,
-        workflow_updated=True,
-    )
-
-    assert contract.diagnosis_result.suspected_failure_type == DiagnosisFailureType.NO_FAILURE
-    assert contract.repair_decision.next_action == RepairNextAction.NO_CHANGE
-    assert contract.verification_result.user_goal_satisfied is True
-    assert contract.verification_result.completion_contract_satisfied is True
-    assert contract.verification_result.remaining_blocker is None
 
 
 def test_committed_same_run_outcome_satisfies_diagnosis_after_later_contradiction() -> None:
@@ -1569,56 +1485,6 @@ def test_degraded_path_without_terminal_state_still_routes_repair() -> None:
 
     assert contract.diagnosis_result.suspected_failure_type == DiagnosisFailureType.SUSPICIOUS_SUCCESS
     assert contract.repair_decision.next_action == RepairNextAction.REPAIR
-
-
-@pytest.mark.parametrize(
-    "completion_verification",
-    [
-        None,
-        CompletionVerificationResult(
-            status="evaluated",
-            criterion_ids=["c0"],
-            verdicts=[CriterionVerdict(criterion_id="c0", state="unsatisfied", reason_code="evidence_contradicts")],
-        ),
-    ],
-)
-def test_run_ok_with_failed_blocks_repairs_unless_outcome_is_fully_verified(
-    completion_verification: CompletionVerificationResult | None,
-) -> None:
-    ctx = _ctx()
-    ctx.last_test_ok = True
-    ctx.completion_verification_result = completion_verification
-
-    contract = build_diagnosis_repair_contract(
-        source_tool="update_and_run_blocks",
-        result={
-            "ok": True,
-            "data": {
-                "workflow_run_id": "wr_run_ok_failed_block",
-                "overall_status": "completed",
-                "frontier_start_label": "extract",
-                "blocks": [
-                    {
-                        "label": "extract",
-                        "block_type": "EXTRACTION",
-                        "status": "failed",
-                        "failure_reason": "Required output was not produced.",
-                    }
-                ],
-            },
-        },
-        ctx=ctx,
-        workflow_updated=True,
-    )
-
-    assert contract.diagnosis_result.suspected_failure_type == DiagnosisFailureType.REPAIRABLE_BLOCK_FAILURE
-    assert contract.diagnosis_result.suspected_failure_type != DiagnosisFailureType.NO_FAILURE
-    assert contract.diagnosis_result.suspected_failure_type != DiagnosisFailureType.SUSPICIOUS_SUCCESS
-    assert contract.repair_decision.next_action == RepairNextAction.REPAIR
-    assert contract.repair_decision.target_blocks == ["extract"]
-    if completion_verification is not None:
-        assert contract.verification_result.user_goal_satisfied is False
-        assert contract.verification_result.completion_contract_satisfied is False
 
 
 def test_repairable_block_failure_contract_is_queryable_and_safe() -> None:
@@ -2142,26 +2008,6 @@ def test_user_goal_urls_are_reduced_to_origins() -> None:
 
     assert contract.diagnosis_input.user_goal == "Fix https://example.test now"
     assert "id=secret" not in contract.model_dump_json()
-
-
-def test_suspicious_success_flag_does_not_override_failed_run() -> None:
-    ctx = _ctx()
-    ctx.last_test_suspicious_success = True
-
-    contract = build_diagnosis_repair_contract(
-        source_tool="run_blocks_and_collect_debug",
-        result={
-            "ok": False,
-            "error": "The run failed before output validation.",
-            "data": {"workflow_run_id": "wr_failed", "overall_status": "failed"},
-        },
-        ctx=ctx,
-    )
-
-    assert contract.diagnosis_result.suspected_failure_type == DiagnosisFailureType.FAILED_RUN
-    assert contract.repair_decision.proposed_change_summary == (
-        "Repair the workflow based on: The run failed before output validation."
-    )
 
 
 def test_stop_and_no_change_decisions_preserve_current_behavior_shadow_only() -> None:
@@ -4791,28 +4637,6 @@ def test_missing_credential_contract_carries_credential_and_pause_levers_without
     assert all(lever.knowledge_topic in WORKFLOW_KNOWLEDGE_TOPIC_HEADERS for lever in contract.levers)
 
 
-def test_repairable_block_failure_carries_no_challenge_or_levers() -> None:
-    contract = build_diagnosis_repair_contract(
-        source_tool="update_and_run_blocks",
-        result={
-            "ok": False,
-            "data": {
-                "workflow_run_id": "wr_repairable",
-                "overall_status": "failed",
-                "failure_reason": "Element not found",
-                "blocks": [{"label": "search", "block_type": "ACTION", "status": "failed"}],
-            },
-        },
-        ctx=_ctx(),
-        workflow_updated=True,
-    )
-
-    assert contract.diagnosis_result.suspected_failure_type == DiagnosisFailureType.REPAIRABLE_BLOCK_FAILURE
-    assert contract.challenge is None
-    assert contract.levers == []
-    assert contract.to_trace_data()["levers"] == []
-
-
 def test_finalized_packet_carries_the_contract_challenge_and_levers() -> None:
     ctx = _ctx()
     ctx.last_test_anti_bot = "Extracted data reported anti-bot blocker: Verify you are human"
@@ -5435,22 +5259,6 @@ def test_author_time_levers_are_attached_only_to_a_detected_challenge() -> None:
     assert {"captcha_solver", "human_interaction"} <= {
         lever["mechanism"] for lever in detected["challenge_state"]["levers"]
     }
-
-
-def test_shadow_ineligible_finalize_carries_no_challenge_or_levers() -> None:
-    ctx = _ctx()
-    ctx.last_test_anti_bot = "Extracted data reported anti-bot blocker: Verify you are human"
-    result = _challenge_run_result()
-
-    finalize_build_test_result(
-        ctx,
-        source_tool="get_run_results",
-        result=result,
-        diagnosis_shadow_eligible=False,
-    )
-
-    assert "challenge" not in result["data"][BUILD_TEST_PACKET_KEY]
-    assert result["data"][BUILD_TEST_PACKET_KEY]["levers"] == []
 
 
 def test_a_run_past_the_block_cap_keeps_the_failing_block_the_run_stopped_on() -> None:

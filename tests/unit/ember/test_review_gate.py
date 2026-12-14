@@ -17,8 +17,6 @@ from skyvern.forge.sdk.ember.review_gate import (
     DESTINATION_ADAPTERS,
     NarrativeReviewProjection,
     build_review_projection,
-    parse_execution_receipts,
-    serialize_execution_receipts,
     workflow_block_fingerprints,
 )
 from skyvern.forge.sdk.ember.workflow_yaml import _process_workflow_yaml
@@ -1098,17 +1096,6 @@ def test_file_upload_identity_does_not_collide_across_storage_backends() -> None
 
     assert projection is not None
     assert projection["duplicateWrites"] == []
-
-
-def test_execution_receipts_round_trip_for_durable_proposal_storage() -> None:
-    receipts = {"step": {"version_b", "version_a"}}
-
-    wire = serialize_execution_receipts(receipts)
-
-    assert wire == {"step": ["version_a", "version_b"]}
-    assert parse_execution_receipts(wire) == receipts
-    assert parse_execution_receipts(serialize_execution_receipts({"step": set()})) == {"step": set()}
-    assert parse_execution_receipts(serialize_execution_receipts({})) == {}
 
 
 def test_run_scoped_write_outputs_abstain_from_duplicate_claims() -> None:

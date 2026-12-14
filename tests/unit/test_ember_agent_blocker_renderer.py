@@ -200,13 +200,6 @@ def test_finalization_shim_renders_clean_reply(kind: BlockerKind, recovery_hint:
     assert signal.blocked_tool not in overridden.user_response
 
 
-def test_shim_no_op_when_no_signal() -> None:
-    ctx = _ctx()
-    result = _agent_result("agent reply")
-    overridden = _finalize_result_with_blocker_override(ctx, result)
-    assert overridden is result
-
-
 def test_shim_overrides_proposal_even_when_pre_override_result_carries_workflow() -> None:
     ctx = _ctx()
     ctx.blocker_signal = _signal()

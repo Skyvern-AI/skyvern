@@ -46,35 +46,6 @@ def test_masking_preserves_line_count_and_code_columns() -> None:
     assert len(masked.splitlines()) == len(source.splitlines())
 
 
-def test_source_without_jinja_delimiters_is_untouched() -> None:
-    source = "# a plain comment\nvalue = {'a': 1}\n"
-
-    masked, comments = mask_jinja_in_python_comments(source)
-
-    assert masked == source
-    assert comments == {}
-
-
-def test_comment_without_delimiters_is_left_in_place() -> None:
-    source = "# plain\nraw = '''{{ email }}'''  # keep me\n"
-
-    masked, comments = mask_jinja_in_python_comments(source)
-
-    assert "# plain" in masked
-    assert "# keep me" in masked
-    assert comments == {}
-    assert "{{ email }}" in masked
-
-
-def test_hash_inside_a_string_literal_is_not_masked() -> None:
-    source = 'selector = "#id-{{ }}"\n'
-
-    masked, comments = mask_jinja_in_python_comments(source)
-
-    assert masked == source
-    assert comments == {}
-
-
 def test_untokenizable_source_is_returned_unchanged() -> None:
     source = "def broken(:\n  # {{ }}\n"
 

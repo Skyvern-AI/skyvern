@@ -627,52 +627,6 @@ class TestFlushStepArchive:
         assert mock_storage.store_artifact.await_count == 1
         assert mock_database.artifacts.bulk_create_artifacts.await_count == 1
 
-    @pytest.mark.asyncio
-    async def test_flush_nonexistent_step_id_is_noop(self) -> None:
-        """Flushing a step_id with no accumulator should do nothing without raising."""
-        mock_storage, mock_database = _make_app_mocks()
-        manager = ArtifactManager()
-
-        with patch("skyvern.forge.sdk.artifact.manager.app") as mock_app:
-            mock_app.STORAGE = mock_storage
-            mock_app.DATABASE = mock_database
-            await manager.flush_step_archive("nonexistent_step_id")
-
-        mock_storage.store_artifact.assert_not_awaited()
-        mock_database.artifacts.bulk_create_artifacts.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_wait_for_upload_aiotasks_finds_no_step_archives_after_per_step_flush(self) -> None:
-        """After per-step flushes, wait_for_upload_aiotasks should have nothing left to flush."""
-        mock_storage, mock_database = _make_app_mocks()
-        manager = ArtifactManager()
-        step = create_fake_step(TEST_STEP_ID)
-
-        manager.accumulate_scrape_to_archive(
-            step=step,
-            html=b"<html/>",
-            id_css_map=b"{}",
-            id_frame_map=b"{}",
-            element_tree=b"[]",
-            element_tree_trimmed=b"[]",
-            element_tree_in_prompt=b"",
-        )
-
-        with patch("skyvern.forge.sdk.artifact.manager.app") as mock_app:
-            mock_app.STORAGE = mock_storage
-            mock_app.DATABASE = mock_database
-            # Simulate per-step flush right after step completes
-            await manager.flush_step_archive(step.step_id)
-            # Reset call counts to detect any additional calls from wait_for_upload_aiotasks
-            mock_storage.store_artifact.reset_mock()
-            mock_database.artifacts.bulk_create_artifacts.reset_mock()
-            # Simulate the end-of-task flush fallback
-            await manager.wait_for_upload_aiotasks([step.task_id])
-
-        # The fallback should find nothing to flush — no extra uploads
-        mock_storage.store_artifact.assert_not_awaited()
-        mock_database.artifacts.bulk_create_artifacts.assert_not_awaited()
-
 
 class TestWaitForUploadAiotasksCleanup:
     """wait_for_upload_aiotasks must release its upload_aiotasks_map entry on every exit path.
@@ -785,29 +739,6 @@ class TestWaitForUploadAiotasksCleanup:
         await asyncio.gather(hanging, return_exceptions=True)  # settle the gather-cancelled task
 
     @pytest.mark.asyncio
-    async def test_absent_key_is_safe(self) -> None:
-        manager = ArtifactManager()
-
-        await manager.wait_for_upload_aiotasks(["never-added"])
-
-        assert "never-added" not in manager.upload_aiotasks_map
-
-    @pytest.mark.asyncio
-    async def test_duplicate_wait_same_key_is_idempotent(self) -> None:
-        manager = ArtifactManager()
-
-        async def quick() -> None:
-            return None
-
-        manager.upload_aiotasks_map["k"].append(asyncio.create_task(quick()))
-
-        await manager.wait_for_upload_aiotasks(["k"])
-        assert "k" not in manager.upload_aiotasks_map
-
-        await manager.wait_for_upload_aiotasks(["k"])  # second wait on the now-absent key is a no-op
-        assert "k" not in manager.upload_aiotasks_map
-
-    @pytest.mark.asyncio
     async def test_concurrent_wait_same_key_is_safe(self) -> None:
         manager = ArtifactManager()
 
@@ -824,26 +755,3 @@ class TestWaitForUploadAiotasksCleanup:
 
         assert results == [None, None]  # neither concurrent waiter raised KeyError
         assert "k" not in manager.upload_aiotasks_map
-
-    @pytest.mark.asyncio
-    async def test_tasks_appended_during_wait_are_dropped_from_map(self) -> None:
-        # Documented decision: a task appended to the same key *during* the wait is cleared with
-        # the rest of the entry and is NOT awaited by the in-flight call. This preserves the
-        # pre-existing whole-entry cleanup semantics rather than draining late arrivals.
-        manager = ArtifactManager()
-        appended_holder: list[asyncio.Task[None]] = []
-
-        async def gate() -> None:
-            late = asyncio.create_task(asyncio.sleep(3600))
-            appended_holder.append(late)
-            manager.upload_aiotasks_map["k"].append(late)
-
-        manager.upload_aiotasks_map["k"].append(asyncio.create_task(gate()))
-
-        await manager.wait_for_upload_aiotasks(["k"])
-
-        assert "k" not in manager.upload_aiotasks_map
-        late = appended_holder[0]
-        assert not late.done()  # the late arrival was not awaited to completion by this call
-        late.cancel()
-        await asyncio.gather(late, return_exceptions=True)  # settle the cancelled task

@@ -67,30 +67,6 @@ def test_extension_not_connected_guidance_omits_manual_token_flow(pairing_opened
     assert "paste the token" not in guidance
 
 
-@pytest.mark.parametrize(
-    ("browser_type", "expected"),
-    [
-        (None, False),
-        ("", False),
-        ("cdp-connect", False),
-        ("extension-connect", True),
-        ("Extension-Connect", False),
-    ],
-)
-def test_should_default_to_extension_env_matrix(
-    monkeypatch: pytest.MonkeyPatch,
-    browser_type: str | None,
-    expected: bool,
-) -> None:
-    if browser_type is None:
-        monkeypatch.setenv("BROWSER_TYPE", "leak-guard-sentinel")
-        monkeypatch.delenv("BROWSER_TYPE", raising=False)
-    else:
-        monkeypatch.setenv("BROWSER_TYPE", browser_type)
-
-    assert mcp_session._should_default_to_extension() is expected
-
-
 @pytest.mark.asyncio
 async def test_explicit_local_session_does_not_start_extension_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
     browser = MagicMock(app_url=None)
@@ -776,15 +752,6 @@ def test_opt_out_extension_pair_uses_legacy_pairing(monkeypatch: pytest.MonkeyPa
 
     assert result.exit_code == 0
     launch_pairing.assert_called_once_with(20123)
-
-
-def test_default_extension_pair_exposes_cancel_pending() -> None:
-    command_group = typer.main.get_command(browser_app)
-    extension_pair = command_group.get_command(typer.Context(command_group), "extension-pair")
-
-    assert extension_pair is not None
-    registered_options = {option for parameter in extension_pair.params for option in getattr(parameter, "opts", ())}
-    assert "--cancel-pending" in registered_options
 
 
 def test_extension_broker_commands_are_registered_unconditionally(

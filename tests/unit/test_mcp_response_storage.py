@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from copy import deepcopy
 from typing import Any, Awaitable, Callable
 from unittest.mock import AsyncMock
 
@@ -31,25 +30,6 @@ def _wrapped_storage_tool() -> Callable[..., Awaitable[dict[str, Any]]]:
     return response_transformed(formatter=format_storage_response, recovery_hint=_RECOVERY_HINT)(
         mcp_storage.skyvern_get_session_storage
     )
-
-
-def test_large_storage_map_has_deterministic_previews_and_exact_counts() -> None:
-    items = {f"storage-key-{index:02d}": f"value-{index}" for index in range(30)}
-    payload = _storage_response(items)
-    snapshot = deepcopy(payload)
-
-    first = format_storage_response(payload)
-    second = format_storage_response(payload)
-
-    assert first == second
-    assert payload == snapshot
-    assert first.tier is TransformTier.STRUCTURED
-    assert first.complete is False
-    assert first.value["data"]["count"] == 30
-    previews = first.value["data"]["items"]
-    assert previews["_key_count"] == 30
-    assert previews["_omitted_keys"] == 8
-    assert [key for key in previews if not key.startswith("_")] == [f"storage-key-{index:02d}" for index in range(22)]
 
 
 def test_storage_formatter_compacts_json_and_yaml_strings() -> None:

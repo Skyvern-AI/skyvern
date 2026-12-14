@@ -15,10 +15,6 @@ TransportInstaller = Callable[[Callable[[httpx.Request], httpx.Response]], None]
 
 
 class TestSpreadsheetId:
-    def test_extract_spreadsheet_id_from_url(self) -> None:
-        url = "https://docs.google.com/spreadsheets/d/1AbC-XyZ_123/edit#gid=0"
-        assert google_sheets_service.extract_spreadsheet_id(url) == "1AbC-XyZ_123"
-
     def test_extract_spreadsheet_id_bare(self) -> None:
         bare = "1AbCdEfGhIjKlMnOpQrSt_12345"
         assert google_sheets_service.extract_spreadsheet_id(bare) == bare

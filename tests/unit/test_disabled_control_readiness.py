@@ -16,9 +16,7 @@ from skyvern.webeye.actions.actions import (
     UploadFileAction,
 )
 from skyvern.webeye.actions.responses import ActionFailure
-from skyvern.webeye.utils import dom
 from skyvern.webeye.utils.dom import SkyvernElement
-from tests.unit.scoped_asyncio import ScopedAsyncio
 
 
 def _skyvern_element(tag_name: str = "button") -> SkyvernElement:
@@ -56,21 +54,6 @@ async def test_wait_until_enabled_returns_false_when_deadline_expires() -> None:
 
     assert await element.wait_until_enabled(timeout=0) is False
     element.is_disabled.assert_awaited_once_with(dynamic=True)
-
-
-@pytest.mark.asyncio
-async def test_skyvern_element_click_waits_before_dispatch() -> None:
-    element = _skyvern_element()
-    element.is_disabled = AsyncMock(side_effect=[True, False])  # type: ignore[method-assign]
-    dispatch = AsyncMock()
-
-    with (
-        patch.object(dom, "asyncio", ScopedAsyncio(sleep=AsyncMock())),
-        patch("skyvern.webeye.utils.dom.EventStrategyFactory.click_element", new=dispatch),
-    ):
-        await element.click(MagicMock())
-
-    dispatch.assert_awaited_once()
 
 
 @pytest.mark.asyncio

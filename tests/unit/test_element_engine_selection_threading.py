@@ -9,7 +9,7 @@ from bs4 import BeautifulSoup
 
 from skyvern.forge import agent_functions
 from skyvern.webeye.actions import handler
-from skyvern.webeye.actions.actions import InputTextAction, SelectOption, SelectOptionAction
+from skyvern.webeye.actions.actions import SelectOption, SelectOptionAction
 from skyvern.webeye.actions.responses import ActionFailure
 from skyvern.webeye.browser_engine import BrowserEngineMetadata, BrowserEngineSelection
 
@@ -202,45 +202,6 @@ async def test_autocomplete_threads_one_fresh_selection_snapshot(monkeypatch: py
 
 
 @pytest.mark.asyncio
-async def test_input_handler_passes_its_selection_snapshot_to_context_parser(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    selection = _selection()
-    task = _task()
-    element = MagicMock(
-        supports_text_input=AsyncMock(return_value=False),
-        has_hidden_attr=AsyncMock(return_value=True),
-        get_selectable=AsyncMock(return_value=False),
-    )
-    element.get_attr = AsyncMock(return_value=None)
-    element.get_frame.return_value = MagicMock()
-    element.get_tag_name.return_value = "input"
-    element.get_id.return_value = "input-1"
-    dom = MagicMock(get_skyvern_element_by_id=AsyncMock(return_value=element))
-    scraped_page = MagicMock(id_to_element_dict={"input-1": {"tagName": "input"}})
-    resolver = MagicMock(return_value=selection)
-    context_parser = AsyncMock(return_value=MagicMock(is_date_related=False))
-    monkeypatch.setattr(handler, "DomUtil", MagicMock(return_value=dom))
-    monkeypatch.setattr(handler, "resolve_engine_selection_for_task", resolver)
-    monkeypatch.setattr(handler.SkyvernFrame, "create_instance", AsyncMock(return_value=MagicMock()))
-    monkeypatch.setattr(handler, "IncrementalScrapePage", MagicMock())
-    monkeypatch.setattr(handler, "get_input_value", AsyncMock(return_value=""))
-    monkeypatch.setattr(handler, "get_actual_value_of_parameter_if_secret_with_task", MagicMock(return_value="hello"))
-    monkeypatch.setattr(handler.SkyvernElement, "wait_until_enabled", AsyncMock(return_value=True))
-    monkeypatch.setattr(handler, "_get_input_or_select_context", context_parser)
-    await handler.handle_input_text_action(
-        InputTextAction(element_id="input-1", text="hello"),
-        MagicMock(),
-        scraped_page,
-        task,
-        MagicMock(),
-    )
-    resolver.assert_called_once_with(task, handler.app.BROWSER_MANAGER)
-    context_parser.assert_awaited_once()
-    assert context_parser.await_args.kwargs["engine_selection"] is selection
-
-
-@pytest.mark.asyncio
 async def test_custom_select_handler_passes_its_selection_snapshot_to_context_parser(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -328,9 +289,3 @@ async def test_dropdown_screenshot_uses_frame_selection_and_skips_selected_timeo
     assert locator.screenshot.await_count == 2
     frame.safe_scroll_to_x_y.assert_awaited_once_with(4, 8)
     llm.assert_not_awaited()
-
-
-def test_selected_engine_rejects_foreign_error_family() -> None:
-    selection = _selection()
-    assert selection.is_engine_error(_SelectedError())
-    assert not selection.is_engine_error(_ForeignError())

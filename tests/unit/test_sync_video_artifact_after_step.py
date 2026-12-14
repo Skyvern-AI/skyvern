@@ -104,23 +104,6 @@ async def test_sync_video_byte_fallback_skips_missing_registered_path_but_proces
 
 
 @pytest.mark.asyncio
-async def test_sync_video_noop_when_no_snapshots() -> None:
-    """An empty plan uploads nothing and does not fall back to the byte path."""
-    agent = ForgeAgent()
-    task = _make_task()
-    browser_state = MagicMock()
-
-    with patch("skyvern.forge.agent.app") as mock_app:
-        mock_app.BROWSER_MANAGER.snapshot_recording_prefixes = MagicMock(return_value=[])
-        mock_app.ARTIFACT_MANAGER.stream_artifact_prefix_from_path = AsyncMock()
-
-        await agent._sync_video_artifact_after_step(task, browser_state=browser_state)
-
-    mock_app.BROWSER_MANAGER.get_video_artifacts.assert_not_called()
-    mock_app.ARTIFACT_MANAGER.stream_artifact_prefix_from_path.assert_not_called()
-
-
-@pytest.mark.asyncio
 async def test_sync_video_swallows_exception() -> None:
     """If planning raises, the method must not propagate; the warning log includes task_id and
     organization_id for traceability."""

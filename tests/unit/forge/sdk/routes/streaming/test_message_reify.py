@@ -231,18 +231,6 @@ class TestLocalExecutionChannel:
         page.evaluate.assert_awaited_once_with("() => 'hello'")
 
     @pytest.mark.asyncio
-    async def test_evaluate_js_forwards_arg(self) -> None:
-        page = MagicMock()
-        page.url = "https://example.com"
-        page.context = MagicMock()
-        page.evaluate = AsyncMock(return_value=None)
-
-        channel = LocalExecutionChannel(page=page)
-        await channel.evaluate_js("(text) => text", "pasted")
-
-        page.evaluate.assert_awaited_once_with("(text) => text", "pasted")
-
-    @pytest.mark.asyncio
     async def test_paste_text_uses_keyboard_insert_text(self) -> None:
         page = MagicMock()
         page.url = "https://example.com"

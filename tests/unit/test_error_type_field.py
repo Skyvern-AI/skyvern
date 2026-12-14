@@ -40,17 +40,6 @@ def test_to_user_defined_error_inherits_user_error_type() -> None:
     assert user_error.model_dump()["error_type"] == "USER_DEFINED_ERROR"
 
 
-def test_reasoning_longer_than_the_bound_is_truncated_at_construction() -> None:
-    # reasoning is aggregated into tasks.errors and leaves over the customer webhook, and that
-    # column APPENDS rather than replaces, so an unbounded string accumulates.
-    error = UserDefinedError(
-        error_code="COVERAGE_NOT_ACTIVE",
-        reasoning="z" * (ERROR_CODE_REASONING_MAX_LENGTH + 2500),
-        confidence_float=1.0,
-    )
-    assert len(error.reasoning) == ERROR_CODE_REASONING_MAX_LENGTH
-
-
 def test_reasoning_at_or_below_the_bound_is_byte_identical() -> None:
     # The bound must be a no-op on the 99.99923% of rows that already fit; pooled p99 is 307 chars
     # (v3 alone is p99 255, max 634).

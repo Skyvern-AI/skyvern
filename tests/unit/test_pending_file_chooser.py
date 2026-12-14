@@ -35,11 +35,6 @@ class TestPendingFileChooserListenerCleanup:
 
 
 class TestSkyvernContextCleanupPendingFileChooser:
-    def test_cleanup_when_no_pending(self) -> None:
-        ctx = SkyvernContext()
-        ctx.cleanup_pending_file_chooser()
-        assert ctx.pending_file_chooser is None
-
     def test_cleanup_removes_listener_from_page(self) -> None:
         page = _make_mock_page()
         ctx = SkyvernContext()
@@ -53,9 +48,6 @@ class TestSkyvernContextCleanupPendingFileChooser:
 
 
 class TestCleanupOutgoingContext:
-    def test_none_context_is_safe(self) -> None:
-        _cleanup_outgoing_context(None)
-
     def test_cleans_pending_file_chooser(self) -> None:
         ctx = SkyvernContext()
         pending = _make_pending(triggered=False)

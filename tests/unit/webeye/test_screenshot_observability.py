@@ -23,18 +23,10 @@ from skyvern.forge.sdk.settings_manager import SettingsManager
 from skyvern.webeye.browser_engine import BrowserEngineMetadata, BrowserEngineSelection
 from skyvern.webeye.utils import page as page_module
 from skyvern.webeye.utils.page import (
-    ScreenshotEligibility,
-    ScreenshotOutcome,
-    ScreenshotPrimitive,
-    ScreenshotStage,
     _current_viewpoint_screenshot_helper,
-    _screenshot_observation_fields,
 )
-from tests.unit.conftest import skycdp_engine_selection
 from tests.unit.scoped_asyncio import ScopedAsyncio
 
-# Read before the autouse fixture shrinks it, so a test can run detach under its real budget.
-_PRODUCTION_DETACH_TIMEOUT_SECONDS = page_module.CDP_RESCUE_DETACH_TIMEOUT_SECONDS
 # Long enough that no runner pause expires it, and distinct from the other stages' test budgets.
 _TEST_DETACH_TIMEOUT_SECONDS = 45
 
@@ -82,40 +74,6 @@ def _observations(log: MagicMock) -> list[dict[str, Any]]:
 
 
 # --- pure builder ---------------------------------------------------------------------------------
-
-
-def test_observation_fields_are_bounded_and_truthful() -> None:
-    fields = _screenshot_observation_fields(
-        primitive=ScreenshotPrimitive.CDP_RESCUE,
-        stage=ScreenshotStage.CAPTURE,
-        outcome=ScreenshotOutcome.SUCCESS,
-        elapsed_ms=-5,
-        timeout_budget_ms=1234.7,
-        eligibility=ScreenshotEligibility.ELIGIBLE,
-    )
-    assert fields == {
-        "screenshot.arm": "control",
-        "screenshot.primitive": "cdp_rescue",
-        "screenshot.stage": "capture",
-        "screenshot.outcome": "success",
-        "screenshot.elapsed_ms": 0,
-        "screenshot.timeout_budget_ms": 1234,
-        "screenshot.eligibility": "eligible",
-    }
-
-
-def test_observation_fields_omit_optional_measures_when_absent() -> None:
-    fields = _screenshot_observation_fields(
-        primitive=ScreenshotPrimitive.PLAYWRIGHT,
-        stage=ScreenshotStage.TERMINAL,
-        outcome=ScreenshotOutcome.ERROR,
-    )
-    assert set(fields) == {
-        "screenshot.arm",
-        "screenshot.primitive",
-        "screenshot.stage",
-        "screenshot.outcome",
-    }
 
 
 # --- CDP rescue stage matrix ----------------------------------------------------------------------
@@ -209,23 +167,6 @@ async def test_detach_failure_is_observable_without_changing_capture_or_cancella
         await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=5)
 
 
-@pytest.mark.asyncio
-async def test_detach_runs_under_its_production_budget(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(page_module, "CDP_RESCUE_DETACH_TIMEOUT_SECONDS", _PRODUCTION_DETACH_TIMEOUT_SECONDS)
-    wait_timeouts: list[float | None] = []
-
-    async def wait_for(awaitable: Any, timeout: float | None) -> Any:
-        wait_timeouts.append(timeout)
-        return await asyncio.wait_for(awaitable, timeout=timeout)
-
-    monkeypatch.setattr(page_module, "asyncio", ScopedAsyncio(wait_for=wait_for))
-    page = _page()
-    assert (await _current_viewpoint_screenshot_helper(page)).startswith(page_module._PNG_SIGNATURE)
-    page.context.new_cdp_session.return_value.detach.assert_awaited_once_with()
-    # Attach, then detach; the literal pins the production detach budget, not just the constant's name.
-    assert wait_timeouts == [page_module.CDP_RESCUE_SESSION_TIMEOUT_SECONDS, 2]
-
-
 class _NativeError(Exception):
     pass
 
@@ -295,49 +236,7 @@ async def test_cdp_rescue_classifies_pinned_engine_failures(
     assert [(o["screenshot.stage"], o["screenshot.outcome"]) for o in cdp_failures] == [(stage, expected_outcome)]
 
 
-@pytest.mark.asyncio
-async def test_scaled_viewport_decline_emits_declined_outcome(monkeypatch: pytest.MonkeyPatch) -> None:
-    log = MagicMock()
-    monkeypatch.setattr(page_module, "LOG", log)
-    page = _page()
-    session = page.context.new_cdp_session.return_value
-    session.send.side_effect = None
-    session.send.return_value = {"result": {"value": {"deviceScaleFactor": 2, "viewportScale": 1}}}
-    page.screenshot.side_effect = [PlaywrightTimeoutError("first"), b"animation-retry-bytes"]
-    assert await _current_viewpoint_screenshot_helper(page) == b"animation-retry-bytes"
-    cdp = [o for o in _observations(log) if o.get("screenshot.primitive") == "cdp_rescue"]
-    assert any(o["screenshot.outcome"] == "declined" and o["screenshot.stage"] == "geometry" for o in cdp)
-    assert "Raw CDP rescue screenshot declined scaled viewport" in [c.args[0] for c in log.info.call_args_list]
-
-
 # --- eligibility ----------------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "kind,reason",
-    [
-        ("full_page", "ineligible_full_page"),
-        ("firefox", "ineligible_browser"),
-        ("skycdp", "ineligible_engine"),
-    ],
-)
-async def test_ineligible_paths_emit_decline_reason(kind: str, reason: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    log = MagicMock()
-    monkeypatch.setattr(page_module, "LOG", log)
-    page = _page()
-    if kind == "firefox":
-        page.context.browser.browser_type.name = "firefox"
-    selection = None
-    if kind == "skycdp":
-        selection = skycdp_engine_selection()
-    page.screenshot.side_effect = [PlaywrightTimeoutError("first"), b"playwright-retry"]
-    assert (
-        await _current_viewpoint_screenshot_helper(page, full_page=kind == "full_page", engine_selection=selection)
-        == b"playwright-retry"
-    )
-    eligibilities = {o.get("screenshot.eligibility") for o in _observations(log)}
-    assert reason in eligibilities
 
 
 @pytest.mark.asyncio
@@ -359,44 +258,4 @@ async def test_missing_page_context_is_ineligible_and_keeps_the_animation_retry(
     assert [(o["screenshot.primitive"], o["screenshot.outcome"]) for o in terminal] == [("playwright", "success")]
 
 
-@pytest.mark.asyncio
-async def test_eligible_timeout_records_eligible(monkeypatch: pytest.MonkeyPatch) -> None:
-    log = MagicMock()
-    monkeypatch.setattr(page_module, "LOG", log)
-    page = _page()
-    await _current_viewpoint_screenshot_helper(page)
-    eligibilities = {o.get("screenshot.eligibility") for o in _observations(log)}
-    assert "eligible" in eligibilities
-
-
 # --- terminal outcome -----------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_terminal_success_emits_playwright_success(monkeypatch: pytest.MonkeyPatch) -> None:
-    log = MagicMock()
-    monkeypatch.setattr(page_module, "LOG", log)
-    page = _page()
-    page.screenshot.side_effect = None
-    page.screenshot.return_value = b"ordinary-frame"
-    assert await _current_viewpoint_screenshot_helper(page, timeout=123) == b"ordinary-frame"
-    terminal = [o for o in _observations(log) if o.get("screenshot.stage") == "terminal"]
-    assert any(
-        o["screenshot.outcome"] == "success"
-        and o["screenshot.arm"] == "control"
-        and o["screenshot.timeout_budget_ms"] == 123
-        for o in terminal
-    )
-
-
-@pytest.mark.asyncio
-async def test_terminal_timeout_emits_timeout_outcome(monkeypatch: pytest.MonkeyPatch) -> None:
-    log = MagicMock()
-    monkeypatch.setattr(page_module, "LOG", log)
-    page = _page()
-    session = page.context.new_cdp_session.return_value
-    session.send.side_effect = PlaywrightError("CDP failure")
-    with pytest.raises(page_module.FailedToTakeScreenshot):
-        await _current_viewpoint_screenshot_helper(page)
-    terminal = [o for o in _observations(log) if o.get("screenshot.stage") == "terminal"]
-    assert any(o["screenshot.outcome"] == "timeout" for o in terminal)

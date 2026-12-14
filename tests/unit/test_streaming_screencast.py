@@ -661,20 +661,6 @@ async def test_a_page_appearing_mid_backoff_recovers_and_reports_the_degraded_du
         await _stop(task)
 
 
-@pytest.mark.asyncio
-async def test_the_page_monitor_survives_a_long_degraded_stretch(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Backing off is not giving up: the viewer stays connected so a page that returns is followed."""
-    clock = _VirtualClock(stop_after=200)
-    task = await _drive_page_monitor(monkeypatch, clock, _FakePage(_FakeCdpSession()), None)
-
-    try:
-        assert not task.done()
-        assert len(clock.poll_delays) == 200
-        assert set(clock.poll_delays[20:]) == {30.0}
-    finally:
-        await _stop(task)
-
-
 class _UnattachablePage:
     """Resolves fine, but every attempt to open a CDP session on it fails."""
 

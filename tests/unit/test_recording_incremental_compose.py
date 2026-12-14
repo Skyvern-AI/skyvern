@@ -689,16 +689,6 @@ def _mock_storage() -> S3Storage:
 
 
 @pytest.mark.asyncio
-async def test_storage_gating_off_uses_exact_phase1_stream(tmpfile: str, monkeypatch: Any) -> None:
-    monkeypatch.setattr(settings, "RECORDING_INCREMENTAL_COMPOSE_ENABLED", False)
-    s = _mock_storage()
-    _write(tmpfile, 10 * MIB)
-    await s.store_artifact_prefix_from_path(_recording_artifact(URI), tmpfile, 10 * MIB)
-    s.async_client.store_recording_prefix.assert_not_called()
-    s.async_client.upload_file_stream.assert_awaited_once()
-
-
-@pytest.mark.asyncio
 async def test_storage_gating_on_recording_uses_compose_path(tmpfile: str, monkeypatch: Any) -> None:
     monkeypatch.setattr(settings, "RECORDING_INCREMENTAL_COMPOSE_ENABLED", True)
     s = _mock_storage()

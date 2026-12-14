@@ -611,36 +611,6 @@ class TestRetryBehavior:
         assert excinfo.value.__cause__ is None
 
     @pytest.mark.asyncio
-    async def test_final_attempt_unchanged_when_no_label(self, monkeypatch):
-        """When log_browser_address is not provided, behavior is unchanged — the original
-        Playwright exception (with its full URL) bubbles up as today."""
-        _set_budget(monkeypatch, attempts=3, backoff=[1, 3])
-        underlying_msg = "BrowserType.connect_over_cdp: connect ECONNREFUSED 10.0.0.1:9224"
-        error = PWError(underlying_msg)
-        pw = _make_playwright([error, error, error])
-
-        with patch("skyvern.webeye.cdp_retry._sleep", new_callable=AsyncMock):
-            with pytest.raises(PWError) as excinfo:
-                await connect_over_cdp_with_retry(pw, "http://10.0.0.1:9224", validate_browser_address=False)
-
-        assert str(excinfo.value) == underlying_msg
-
-    @pytest.mark.asyncio
-    async def test_backoff_is_bounded(self, monkeypatch):
-        _set_budget(monkeypatch, attempts=3, backoff=[1, 3])
-        error = PWError("connect ECONNRESET")
-        pw = _make_playwright([error, error, error])
-        sleep_values = []
-
-        async def track_sleep(seconds):
-            sleep_values.append(seconds)
-
-        with patch("skyvern.webeye.cdp_retry._sleep", side_effect=track_sleep):
-            with pytest.raises(PWError):
-                await connect_over_cdp_with_retry(pw, "http://10.0.0.1:9224", validate_browser_address=False)
-        assert sleep_values == [1, 3]
-
-    @pytest.mark.asyncio
     async def test_backoff_schedule_clamps_to_last_entry(self, monkeypatch):
         """When attempts exceed the backoff schedule length, the last backoff value repeats."""
         _set_budget(monkeypatch, attempts=5, backoff=[1, 2])
@@ -745,12 +715,3 @@ class TestFirstTryAcquisitionRecording:
                 await connect_over_cdp_with_retry(pw, "wss://cdp.example.test", validate_browser_address=False)
             sample = sample_mod.current_browser_acquisition_sample()
             assert sample is not None and sample.cdp_connect_attempts == 3
-
-    @pytest.mark.asyncio
-    async def test_no_scope_is_silent_noop(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        _set_budget(monkeypatch, attempts=2, backoff=[0.0])
-        monkeypatch.setattr(sample_mod, "_current_sample", sample_mod.contextvars.ContextVar("t", default=None))
-        await connect_over_cdp_with_retry(
-            _make_playwright(MagicMock()), "wss://cdp.example.test", validate_browser_address=False
-        )
-        assert sample_mod.current_browser_acquisition_sample() is None

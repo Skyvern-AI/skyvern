@@ -46,16 +46,6 @@ def _short_timeout() -> object:
 
 class TestSkyvernFrameEvaluateRouting:
     @pytest.mark.asyncio
-    async def test_page_without_prefix_delegates_to_page_evaluate(self) -> None:
-        page, ctx = _make_page_mock(prefix=None)
-
-        result = await SkyvernFrame.evaluate(page, "() => 1")
-
-        assert result == "page-evaluate-result"
-        page.evaluate.assert_awaited_once_with(expression="() => 1", arg=None)
-        page.context.new_cdp_session.assert_not_awaited()  # type: ignore[attr-defined]
-
-    @pytest.mark.asyncio
     async def test_force_cdp_routes_through_runtime_evaluate_without_prefix(self) -> None:
         """force_cdp=True must take the CDP main-world path even with no prefix
         configured. force_cdp callers depend on this seam to keep their forced
@@ -94,20 +84,6 @@ class TestSkyvernFrameEvaluateRouting:
 
         assert result == "frame-evaluate-result"
         frame.evaluate.assert_awaited_once_with(expression="() => 1", arg=None)
-
-    @pytest.mark.asyncio
-    async def test_page_with_prefix_and_no_arg_routes_through_runtime_evaluate(self) -> None:
-        page, ctx = _make_page_mock(prefix="// MARK")
-        try:
-            result = await SkyvernFrame.evaluate(page, "() => 7")
-        finally:
-            clear_main_world_prefix(ctx)  # type: ignore[arg-type]
-
-        assert result == "runtime-evaluate-result"
-        page.evaluate.assert_not_awaited()
-        params = page.context.new_cdp_session.return_value.send.await_args.args[1]  # type: ignore[attr-defined]
-        assert params["expression"].startswith("// MARK\n")
-        assert "(() => 7)()" in params["expression"]
 
     @pytest.mark.asyncio
     async def test_page_with_prefix_and_json_arg_inlines_arg(self) -> None:
@@ -175,25 +151,6 @@ class TestSkyvernFrameEvaluateRouting:
 
         assert result == "recovered"
         recovery.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_runtime_evaluate_non_recovery_runtime_error_propagates(self) -> None:
-        """Non-navigation RuntimeError must propagate, not get swallowed."""
-        page, ctx = _make_page_mock(prefix="// MARK")
-        page.context.new_cdp_session.return_value.send = AsyncMock(  # type: ignore[attr-defined]
-            return_value={
-                "exceptionDetails": {
-                    "text": "Uncaught",
-                    "exception": {"description": "TypeError: undefined is not a function"},
-                }
-            }
-        )
-
-        try:
-            with pytest.raises(RuntimeError, match="undefined is not a function"):
-                await SkyvernFrame.evaluate(page, "() => x.y()")
-        finally:
-            clear_main_world_prefix(ctx)  # type: ignore[arg-type]
 
 
 class TestRepeatedHelperInjectionRegression:

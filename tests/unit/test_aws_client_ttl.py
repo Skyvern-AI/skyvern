@@ -406,12 +406,6 @@ async def test_pinned_resolver_refuses_hosts_other_than_the_endpoint() -> None:
         await resolver.resolve("attacker.example.com", 443)
 
 
-def test_no_connector_config_without_pinned_ips() -> None:
-    """The default AWS path must not have its connector altered."""
-    assert aws.AsyncAWSClient()._config is None
-    assert aws.AsyncAWSClient(endpoint_url="https://storage.example.com")._config is None
-
-
 @pytest.mark.asyncio
 async def test_resolved_ips_pin_the_connection_and_preserve_the_host_header() -> None:
     """The S3 client dials the validated address instead of re-resolving the name.

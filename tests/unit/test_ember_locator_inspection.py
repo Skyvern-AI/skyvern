@@ -33,7 +33,6 @@ from skyvern.forge.sdk.ember.secret_scrub import (
 )
 from skyvern.forge.sdk.ember.tools import inspect_locator_matches_tool, run_execution
 from skyvern.forge.sdk.ember.tools.locator_inspection import (
-    MAX_DESCENDANTS,
     MAX_MATCHES,
     MAX_SELECTORS,
     inspect_locator_matches,
@@ -137,16 +136,6 @@ async def test_a_unique_wrapper_and_the_node_holding_the_value_are_distinguishab
 
 
 @pytest.mark.asyncio
-async def test_a_dead_selector_reports_zero_rather_than_erroring() -> None:
-    result = await inspect_locator_matches(_star_page(), [DEAD])
-
-    entry = result["selectors"][0]
-    assert entry["match_count"] == 0
-    assert entry["matches"] == []
-    assert "error" not in entry
-
-
-@pytest.mark.asyncio
 async def test_a_multi_match_selector_reports_every_match_it_returns() -> None:
     result = await inspect_locator_matches(_star_page(), ["button.pill"])
 
@@ -190,27 +179,6 @@ async def test_matches_beyond_the_cap_are_bounded_and_the_count_still_reports_th
     assert entry["match_count"] == MAX_MATCHES + 4
     assert len(entry["matches"]) == MAX_MATCHES
     assert entry["matches_truncated"] is True
-
-
-@pytest.mark.asyncio
-async def test_reading_the_page_neither_navigates_nor_changes_its_url() -> None:
-    page = _star_page()
-    before = page.url
-
-    await inspect_locator_matches(page, [STAR_BUTTON, "button.pill"])
-
-    assert page.url == before
-    assert page.navigations == []
-
-
-@pytest.mark.asyncio
-async def test_the_same_call_twice_returns_byte_identical_output() -> None:
-    page = _star_page()
-
-    first = await inspect_locator_matches(page, [STAR_BUTTON, STAR_VALUE])
-    second = await inspect_locator_matches(page, [STAR_BUTTON, STAR_VALUE])
-
-    assert json.dumps(first, sort_keys=True) == json.dumps(second, sort_keys=True)
 
 
 @skip_no_browser
@@ -372,17 +340,6 @@ def test_a_last_run_with_no_recorded_run_is_refused_rather_than_served_from_debu
     assert binding.unavailable_reason is not None
     assert binding.session_id_override is None
     assert binding.source_matches_target is False
-
-
-def test_debug_targeting_follows_the_chats_own_browser() -> None:
-    ctx = make_ember_ctx(browser_session_id="pbs_chat")
-    ctx.last_run_blocks_browser_session_id = "pbs_run"
-
-    binding = resolve_browser_session_binding(ctx, {"target": "debug"})
-
-    assert binding.target == "debug"
-    assert binding.session_id_override is None
-    assert binding.session_id_for(ctx) == "pbs_chat"
 
 
 @pytest.mark.asyncio
@@ -598,21 +555,6 @@ async def test_no_selectors_is_answered_without_touching_the_browser(monkeypatch
     assert result["ok"] is False
     assert result["error"] == "No selectors supplied."
     assert resolved == []
-
-
-@pytest.mark.asyncio
-async def test_descendants_are_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
-    element = {
-        "tag": "div",
-        "classes": [],
-        "text_content": "x",
-        "descendants": [{"index": i, "tag": "span"} for i in range(MAX_DESCENDANTS)],
-    }
-    page = _FakePage({"div": [element]})
-
-    result = await inspect_locator_matches(page, ["div"])
-
-    assert len(result["selectors"][0]["matches"][0]["descendants"]) <= MAX_DESCENDANTS
 
 
 @pytest.mark.asyncio

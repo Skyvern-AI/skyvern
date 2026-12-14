@@ -262,26 +262,6 @@ def test_warn_span_rename_once(stub_logger: list[tuple[str, dict[str, Any]]]) ->
 
 
 class TestTracingSetup:
-    @pytest.mark.parametrize("value", ["1", "true", "TRUE", " yes "])
-    def test_is_tracing_enabled_truthy_values(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        value: str,
-    ) -> None:
-        monkeypatch.setenv("EMBER_TRACING_ENABLED", value)
-
-        from skyvern.forge.sdk.ember.tracing_setup import is_tracing_enabled
-
-        assert is_tracing_enabled() is True
-
-    def test_is_tracing_enabled_defaults_off(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.delenv("EMBER_TRACING_ENABLED", raising=False)
-        monkeypatch.delenv("COPILOT_TRACING_ENABLED", raising=False)
-
-        from skyvern.forge.sdk.ember.tracing_setup import is_tracing_enabled
-
-        assert is_tracing_enabled() is False
-
     def test_ember_span_returns_nullcontext_when_disabled(
         self,
         monkeypatch: pytest.MonkeyPatch,

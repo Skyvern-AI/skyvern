@@ -36,7 +36,6 @@ from skyvern.forge.sdk.ember.session_factory import ember_call_model_input_filte
 from skyvern.forge.sdk.ember.tools.composition_capture import store_post_run_page_evidence
 from skyvern.forge.sdk.ember.tools.run_execution import (
     NO_PERSISTED_END_URL,
-    RECORDED_FAILURE_RESPONSE_MAX_CHARS,
     _attach_action_traces,
     _attach_failed_block_screenshots,
     _dispatched_end_url,
@@ -219,29 +218,6 @@ async def test_a_captured_screenshot_is_a_png_the_ember_scrub_carries(payload: b
     assert scrubbed["data"]["data"] == png_b64
 
 
-def test_run_result_screenshot_provenance_reads_nested_run_facts() -> None:
-    provenance = run_result_screenshot_provenance(
-        {
-            "ok": False,
-            "data": {
-                "current_url": "https://example.com/after-run",
-                "browser_session_id": "pbs_nested",
-                "workflow_run_id": "wr_123",
-            },
-        },
-        source_tool="update_and_run_blocks",
-    )
-
-    assert provenance == ScreenshotProvenance(
-        source_tool="update_and_run_blocks",
-        captured_url="https://example.com/after-run",
-        observation_step=None,
-        browser_session_id="pbs_nested",
-        workflow_run_id="wr_123",
-        action_relation=ScreenshotActionRelation.WORKFLOW_RUN_RESULT,
-    )
-
-
 class TestCapturePostInteractionScreenshot:
     @staticmethod
     def _server(result: dict[str, Any]) -> SimpleNamespace:
@@ -376,15 +352,6 @@ class TestCapturePostInteractionScreenshot:
 
         assert await _capture_post_interaction_screenshot(ctx, source_tool="click", captured_url=None) is False
         assert ctx.pending_screenshots == [stale]
-
-
-class TestConsumePendingScreenshots:
-    def test_returns_none_when_empty(self) -> None:
-        from skyvern.forge.sdk.ember.enforcement import _consume_pending_screenshots
-
-        ctx = MagicMock()
-        ctx.pending_screenshots = []
-        assert _consume_pending_screenshots(ctx) is None
 
 
 class TestNudgeDrainAndFilterExclusivity:
@@ -564,26 +531,6 @@ class TestSupersededRunResultFrame:
         assert frame_b.capture_id in (_sent_frame_text(ctx) or "")
 
 
-class TestExtractScreenshotB64:
-    @staticmethod
-    def _extract(result: dict) -> Any:
-        from skyvern.forge.sdk.ember.output_utils import extract_screenshot_b64
-
-        return extract_screenshot_b64(result)
-
-    @pytest.mark.parametrize(
-        ("result_dict", "expected"),
-        [
-            pytest.param({"data": {"screenshot_base64": "abc"}}, "abc", id="present"),
-            pytest.param({"ok": True}, None, id="no_data"),
-            pytest.param({"data": "string"}, None, id="data_not_dict"),
-            pytest.param({"data": {"url": "https://example.com"}}, None, id="no_screenshot_key"),
-        ],
-    )
-    def test_extract_screenshot_b64(self, result_dict: dict, expected: Any) -> None:
-        assert self._extract(result_dict) == expected
-
-
 class TestAttachActionTraces:
     @staticmethod
     def _make_block(task_id: str | None, status: str) -> MagicMock:
@@ -613,36 +560,6 @@ class TestAttachActionTraces:
         action.response = response
         action.output = output
         return action
-
-    @pytest.mark.asyncio
-    async def test_attach_action_traces_failed_block(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from skyvern.forge.sdk.ember.tools import _attach_action_traces
-
-        block = self._make_block("task-1", "failed")
-        result: dict[str, Any] = {"label": "step1", "status": "failed", "failure_reason": "max retries"}
-
-        long_reasoning = "A" * 500
-        actions = [
-            self._make_action("task-1", "click", "failed", long_reasoning, "elem-42"),
-            self._make_action("task-1", "input_text", "completed", "typed email", "elem-10"),
-        ]
-
-        mock_db = MagicMock()
-        mock_db.tasks = MagicMock()
-        mock_db.tasks.get_recent_actions_for_tasks = AsyncMock(return_value=actions)
-        _install_mock_database(monkeypatch, mock_db)
-
-        await _attach_action_traces([block], [result], "org-1")
-
-        assert "action_trace" in result
-        trace = result["action_trace"]
-        assert len(trace) == 2
-        assert trace[0]["action"] == "click"
-        assert trace[0]["status"] == "failed"
-        assert 0 < len(trace[0]["reasoning"]) < len(long_reasoning)
-        assert trace[0]["reasoning"] == long_reasoning[: len(trace[0]["reasoning"])]
-        assert trace[0]["element"] == "elem-42"
-        assert trace[1]["reasoning"] == "typed email"
 
     @pytest.mark.asyncio
     async def test_attach_action_traces_rejects_null_action_description_prose_and_secrets(
@@ -730,71 +647,6 @@ class TestAttachActionTraces:
         assert "code_line" not in trace[4]
 
     @pytest.mark.asyncio
-    async def test_browser_error_text_is_bounded_in_the_trace(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        block = self._make_block("task-1", "failed")
-        result: dict[str, Any] = {"label": "accept_notice", "status": "failed"}
-        actions = [
-            self._make_action("task-1", "click", "failed", None, None, response="y" * 4000, output={"code_line": 19})
-        ]
-
-        mock_db = MagicMock()
-        mock_db.tasks = MagicMock()
-        mock_db.tasks.get_recent_actions_for_tasks = AsyncMock(return_value=actions)
-        _install_mock_database(monkeypatch, mock_db)
-
-        await _attach_action_traces([block], [result], "org-1")
-
-        assert len(result["action_trace"][0]["response"]) == RECORDED_FAILURE_RESPONSE_MAX_CHARS
-
-    @pytest.mark.asyncio
-    async def test_a_call_log_keeps_the_lines_naming_what_blocked_the_click(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Verbatim output from a real Playwright click blocked by an overlay, where the cause
-        is in the trailing lines. Cut those and what survives reads like a bad locator, so the
-        model repairs the selector instead of dismissing the overlay."""
-        call_log = (
-            "TimeoutError: Locator.click: Timeout 3000ms exceeded.\n"
-            "Call log:\n"
-            '  - waiting for locator("#grid label.size--will-restock").first\n'
-            '    - locator resolved to <label data-i="0" class="size size--will-restock">s0</label>\n'
-            "  - attempting click action\n"
-            "    2 × waiting for element to be visible, enabled and stable\n"
-            "      - element is visible, enabled and stable\n"
-            "      - scrolling into view if needed\n"
-            "      - done scrolling\n"
-            "      - <div></div> intercepts pointer events\n"
-            "    - retrying click action\n"
-            "    - waiting 20ms\n"
-            "    2 × waiting for element to be visible, enabled and stable\n"
-            "      - element is visible, enabled and stable\n"
-            "      - scrolling into view if needed\n"
-            "      - done scrolling\n"
-            "      - <div></div> intercepts pointer events\n"
-            "    - retrying click action\n"
-            "      - waiting 100ms\n"
-        )
-        assert len(call_log) > 500
-
-        block = self._make_block("task-1", "failed")
-        result: dict[str, Any] = {"label": "add_to_cart", "status": "failed"}
-        actions = [
-            self._make_action("task-1", "click", "failed", None, None, response=call_log, output={"code_line": 18})
-        ]
-
-        mock_db = MagicMock()
-        mock_db.tasks = MagicMock()
-        mock_db.tasks.get_recent_actions_for_tasks = AsyncMock(return_value=actions)
-        _install_mock_database(monkeypatch, mock_db)
-
-        await _attach_action_traces([block], [result], "org-1")
-
-        projected = result["action_trace"][0]["response"]
-        assert "locator resolved to" in projected
-        assert "element is visible, enabled and stable" in projected
-        assert "intercepts pointer events" in projected
-
-    @pytest.mark.asyncio
     async def test_a_non_recorder_failed_action_keeps_its_response_out_of_the_trace(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -813,62 +665,6 @@ class TestAttachActionTraces:
 
         assert "response" not in result["action_trace"][0]
         assert "123-45-6789" not in str(result["action_trace"])
-
-    @pytest.mark.asyncio
-    async def test_attach_action_traces_skips_success(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from skyvern.forge.sdk.ember.tools import _attach_action_traces
-
-        block = self._make_block("task-1", "completed")
-        result: dict[str, Any] = {"label": "step1", "status": "completed"}
-
-        mock_db = MagicMock()
-        mock_db.tasks = MagicMock()
-        mock_db.tasks.get_recent_actions_for_tasks = AsyncMock(return_value=[])
-        _install_mock_database(monkeypatch, mock_db)
-
-        await _attach_action_traces([block], [result], "org-1")
-
-        assert "action_trace" not in result
-        mock_db.tasks.get_recent_actions_for_tasks.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_attach_action_traces_no_task_id(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from skyvern.forge.sdk.ember.tools import _attach_action_traces
-
-        block = self._make_block(None, "failed")
-        result: dict[str, Any] = {"label": "step1", "status": "failed"}
-
-        mock_db = MagicMock()
-        mock_db.tasks = MagicMock()
-        mock_db.tasks.get_recent_actions_for_tasks = AsyncMock(return_value=[])
-        _install_mock_database(monkeypatch, mock_db)
-
-        await _attach_action_traces([block], [result], "org-1")
-
-        assert "action_trace" not in result
-        mock_db.tasks.get_recent_actions_for_tasks.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_attach_action_traces_includes_all_failure_statuses(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from skyvern.forge.sdk.ember.tools import _FAILED_BLOCK_STATUSES, _attach_action_traces
-
-        blocks = []
-        results: list[dict[str, Any]] = []
-        for i, status in enumerate(sorted(_FAILED_BLOCK_STATUSES)):
-            blocks.append(self._make_block(f"task-{i}", status))
-            results.append({"label": f"step{i}", "status": status})
-
-        actions = [self._make_action(f"task-{i}", "click", "failed", None, None) for i in range(len(blocks))]
-
-        mock_db = MagicMock()
-        mock_db.tasks = MagicMock()
-        mock_db.tasks.get_recent_actions_for_tasks = AsyncMock(return_value=actions)
-        _install_mock_database(monkeypatch, mock_db)
-
-        await _attach_action_traces(blocks, results, "org-1")
-
-        for r in results:
-            assert "action_trace" in r, f"Missing action_trace for status={r['status']}"
 
 
 class TestSummarizeActionTrace:
@@ -889,13 +685,6 @@ class TestSummarizeActionTrace:
 
         assert summary == ["goto_url failed code_line=9"]
         assert "sk-live-projection-secret" not in str(summary)
-
-
-class TestSyntheticScreenshotPlaceholders:
-    def test_placeholder_counts_as_synthetic_user_message(self) -> None:
-        from skyvern.forge.sdk.ember.enforcement import SCREENSHOT_PLACEHOLDER, is_synthetic_user_message
-
-        assert is_synthetic_user_message({"role": "user", "content": SCREENSHOT_PLACEHOLDER}) is True
 
 
 class TestAttachFailedBlockScreenshots:

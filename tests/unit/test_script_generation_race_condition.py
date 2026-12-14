@@ -13,7 +13,6 @@ from typing import Any
 import pytest
 
 from skyvern.core.script_generations.generate_workflow_parameters import (
-    CUSTOM_FIELD_ACTIONS,
     generate_workflow_parameters_schema,
     hydrate_input_text_actions_with_field_names,
 )
@@ -45,17 +44,6 @@ def make_input_text_action(
     return action
 
 
-def make_click_action(task_id: str, action_id: str) -> dict[str, Any]:
-    """Create a mock CLICK action dictionary."""
-    return {
-        "action_type": ActionType.CLICK,
-        "action_id": action_id,
-        "task_id": task_id,
-        "element_id": "element_2",
-        "xpath": "//button[@id='submit']",
-    }
-
-
 class TestRaceConditionScenarios:
     """Test scenarios that demonstrate the race condition."""
 
@@ -78,85 +66,6 @@ class TestRaceConditionScenarios:
 
         # The action should now have field_name
         assert result[task_id][0].get("field_name") == "facility_name"
-
-    def test_race_condition_empty_actions_produces_empty_schema(self) -> None:
-        """
-        Test that when no actions are passed, generate_workflow_parameters_schema
-        returns an empty schema. This happens when script generation runs before
-        actions are executed.
-        """
-        # Empty actions - simulates script generation running before any INPUT_TEXT
-        # actions have been saved to the database
-        actions_by_task: dict[str, list[dict[str, Any]]] = {}
-
-        # Call the synchronous part that checks for actions
-        # (The async LLM call won't be made because no actions are found)
-
-        # Extract just the action-finding logic
-        custom_field_actions = []
-        for task_id, actions in actions_by_task.items():
-            for action in actions:
-                action_type = action.get("action_type", "")
-                if action_type in CUSTOM_FIELD_ACTIONS:
-                    custom_field_actions.append(action)
-
-        # With no actions, the schema generator should return empty schema
-        assert len(custom_field_actions) == 0
-
-
-class TestCodeGenerationWithoutFieldName:
-    """
-    Test that code generation produces hardcoded values when field_name is missing.
-
-    This demonstrates the impact of the race condition on generated code.
-    """
-
-    def test_action_without_field_name_produces_hardcoded_value(self) -> None:
-        """
-        When an INPUT_TEXT action doesn't have field_name (due to race condition),
-        the generated code should have a hardcoded value instead of context.parameters.
-        """
-        action = make_input_text_action(
-            task_id="task-123",
-            action_id="action-456",
-            text="Urdaneta",  # This becomes hardcoded
-            intention="Enter facility name",
-            field_name=None,  # No field_name due to race condition
-        )
-
-        # The action_handler_body function uses act.get("field_name") to decide
-        # whether to use context.parameters[field_name] or hardcoded value
-        assert action.get("field_name") is None
-        assert action.get("text") == "Urdaneta"  # Will be hardcoded
-
-    def test_action_with_field_name_produces_parameter_reference(self) -> None:
-        """
-        When an INPUT_TEXT action has field_name, the generated code should
-        use context.parameters[field_name].
-        """
-        action = make_input_text_action(
-            task_id="task-123",
-            action_id="action-456",
-            text="Urdaneta",  # Original value (not used in generated code)
-            intention="Enter facility name",
-            field_name="facility_name",  # Field name present
-        )
-
-        # The action has field_name, so generated code will use context.parameters
-        assert action.get("field_name") == "facility_name"
-
-
-class TestFieldMappingGeneration:
-    """Test the field mapping generation logic."""
-
-    def test_action_index_to_field_mapping_key_format(self) -> None:
-        """Test that field mapping keys use the correct format: task_id:action_id."""
-        task_id = "task-123"
-        action_id = "action-456"
-
-        # This is the format used in generate_workflow_parameters_schema
-        expected_key = f"{task_id}:{action_id}"
-        assert expected_key == "task-123:action-456"
 
 
 @pytest.mark.asyncio
@@ -202,53 +111,6 @@ async def test_generate_workflow_parameters_schema_with_actions(monkeypatch: pyt
     # Should have mapping for our action
     assert f"{task_id}:{action_id}" in action_field_mappings
     assert action_field_mappings[f"{task_id}:{action_id}"] == "enter_facility_name"
-
-
-class TestRaceConditionTimingScenario:
-    """
-    Document the timing scenario that causes the race condition.
-
-    Timeline:
-    1. T+0s: CLICK action executes, post_action_execution triggered
-    2. T+0.1s: Script generation starts (asyncio.create_task)
-    3. T+0.2s: Script generation queries database for actions - finds only CLICK
-    4. T+0.3s: Script generation completes with no field mappings
-    5. T+6s: INPUT_TEXT action executes, saved to database
-    6. T+6.1s: Another script generation triggered, but first (wrong) script already saved
-
-    The result is a script with hardcoded values like `value = 'Urdaneta'`
-    instead of `value = context.parameters['facility_name']`
-    """
-
-    def test_timing_scenario_documentation(self) -> None:
-        """This test documents the race condition scenario."""
-        # Phase 1: After CLICK, before INPUT_TEXT
-        actions_at_time_0 = {
-            "task-123": [
-                make_click_action("task-123", "action-1"),
-            ]
-        }
-
-        # At this point, script generation finds no INPUT_TEXT actions
-        input_text_actions = [
-            a for actions in actions_at_time_0.values() for a in actions if a["action_type"] == ActionType.INPUT_TEXT
-        ]
-        assert len(input_text_actions) == 0
-
-        # Phase 2: After INPUT_TEXT is saved
-        actions_at_time_6 = {
-            "task-123": [
-                make_click_action("task-123", "action-1"),
-                make_input_text_action("task-123", "action-2", "Urdaneta", "Enter facility name"),
-            ]
-        }
-
-        # Now INPUT_TEXT is found - but too late, first script already saved
-        input_text_actions = [
-            a for actions in actions_at_time_6.values() for a in actions if a["action_type"] == ActionType.INPUT_TEXT
-        ]
-        assert len(input_text_actions) == 1
-        assert input_text_actions[0]["text"] == "Urdaneta"
 
 
 class TestFinalizeParameter:
@@ -329,112 +191,6 @@ class TestFinalizeParameter:
             blocks_to_update.add("some_block")
 
         assert len(blocks_to_update) == 0
-
-
-class TestCodeGenerationLogic:
-    """
-    Test the exact code generation logic from generate_script.py.
-
-    The code at generate_script.py:401-429 determines whether to use
-    context.parameters[field_name] or hardcoded text based on act.get("field_name").
-    """
-
-    def test_code_generation_path_without_field_name(self) -> None:
-        """
-        Verify the code generation path when field_name is missing.
-
-        From generate_script.py:401-429:
-        - If act.get("field_name") is truthy, use context.parameters[field_name]
-        - Else, use _value(act["text"]) which produces hardcoded string
-        """
-        action = make_input_text_action(
-            task_id="task-123",
-            action_id="action-456",
-            text="Urdaneta",
-            intention="Enter facility name",
-            field_name=None,
-        )
-
-        # Simulate the code generation logic
-        if action.get("field_name"):
-            # This branch produces: context.parameters["facility_name"]
-            code_path = "context.parameters"
-        else:
-            # This branch produces: "Urdaneta" (hardcoded)
-            code_path = "hardcoded"
-
-        assert code_path == "hardcoded"
-        assert action.get("text") == "Urdaneta"
-
-    def test_code_generation_path_with_field_name(self) -> None:
-        """
-        Verify the code generation path when field_name is present.
-
-        From generate_script.py:401-429:
-        - If act.get("field_name") is truthy, use context.parameters[field_name]
-        """
-        action = make_input_text_action(
-            task_id="task-123",
-            action_id="action-456",
-            text="Urdaneta",
-            intention="Enter facility name",
-            field_name="facility_name",
-        )
-
-        # Simulate the code generation logic
-        if action.get("field_name"):
-            # This branch produces: context.parameters["facility_name"]
-            code_path = "context.parameters"
-        else:
-            # This branch produces: "Urdaneta" (hardcoded)
-            code_path = "hardcoded"
-
-        assert code_path == "context.parameters"
-        assert action.get("field_name") == "facility_name"
-
-    def test_demonstrates_race_condition_consequence(self) -> None:
-        """
-        Demonstrate the consequence of the race condition.
-
-        When script generation runs before INPUT_TEXT action is saved:
-        1. generate_workflow_parameters_schema finds no INPUT_TEXT actions
-        2. No field mappings are generated
-        3. Actions don't get field_name hydrated
-        4. Generated script uses hardcoded values
-
-        This means the cached script CANNOT be reused with different parameters.
-        """
-        # Scenario: First workflow run with "Urdaneta"
-        # Script generation ran early, field_name is missing
-        action_from_early_script_gen = make_input_text_action(
-            task_id="task-123",
-            action_id="action-456",
-            text="Urdaneta",  # This gets hardcoded
-            field_name=None,  # Missing due to race condition
-        )
-
-        # The generated code would be: value = "Urdaneta"
-        generated_code_has_hardcoded = action_from_early_script_gen.get("field_name") is None
-        assert generated_code_has_hardcoded
-
-        # Scenario: User runs workflow again with "Pok Pok" parameter
-        # But the cached script has: value = "Urdaneta" (hardcoded!)
-        # So the wrong value is used.
-
-        # Correct scenario: Script generation runs after all actions saved
-        action_from_proper_script_gen = make_input_text_action(
-            task_id="task-123",
-            action_id="action-456",
-            text="Urdaneta",
-            field_name="facility_name",  # Present because script gen ran after action saved
-        )
-
-        # The generated code would be: value = context.parameters["facility_name"]
-        generated_code_uses_parameters = action_from_proper_script_gen.get("field_name") is not None
-        assert generated_code_uses_parameters
-
-        # Now when user runs with "Pok Pok", context.parameters["facility_name"] = "Pok Pok"
-        # And the correct value is used!
 
 
 @pytest.mark.asyncio

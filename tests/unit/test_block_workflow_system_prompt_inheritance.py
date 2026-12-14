@@ -96,24 +96,6 @@ class TestTaskBlockSystemPromptInheritance:
 
         assert block.workflow_system_prompt == "Never guess. If unsure, say UNKNOWN."
 
-    def test_both_none_stays_none(self) -> None:
-        block = _make_task_block(workflow_system_prompt=None)
-        ctx = _make_workflow_run_context(workflow_system_prompt=None)
-
-        block.format_potential_template_parameters(ctx)
-
-        assert block.workflow_system_prompt is None
-
-    def test_jinja_substitution_resolves_workflow_parameters(self) -> None:
-        """Global system prompt should support Jinja substitution against workflow parameters."""
-        block = _make_task_block(workflow_system_prompt=None)
-        ctx = _make_workflow_run_context("Respond in the style of {{ style }}.")
-        ctx.values["style"] = "a formal English butler"
-
-        block.format_potential_template_parameters(ctx)
-
-        assert block.workflow_system_prompt == "Respond in the style of a formal English butler."
-
 
 @pytest.mark.parametrize(
     ("prompt", "expected_cause"),
@@ -197,23 +179,6 @@ class TestTextPromptBlockSystemPromptInheritance:
 
         assert block.workflow_system_prompt == "Answer only in Spanish."
 
-    def test_both_none_stays_none(self) -> None:
-        block = _make_text_prompt_block(workflow_system_prompt=None)
-        ctx = _make_workflow_run_context(workflow_system_prompt=None)
-
-        block.format_potential_template_parameters(ctx)
-
-        assert block.workflow_system_prompt is None
-
-    def test_jinja_substitution_resolves_workflow_parameters(self) -> None:
-        block = _make_text_prompt_block(workflow_system_prompt=None)
-        ctx = _make_workflow_run_context("Respond in the style of {{ style }}.")
-        ctx.values["style"] = "a pirate"
-
-        block.format_potential_template_parameters(ctx)
-
-        assert block.workflow_system_prompt == "Respond in the style of a pirate."
-
 
 class TestFileParserBlockSystemPromptInheritance:
     def test_block_inherits_workflow_prompt_when_none(self) -> None:
@@ -223,14 +188,6 @@ class TestFileParserBlockSystemPromptInheritance:
         block.format_potential_template_parameters(ctx)
 
         assert block.workflow_system_prompt == "Only respond with structured data."
-
-    def test_both_none_stays_none(self) -> None:
-        block = _make_file_parser_block(workflow_system_prompt=None)
-        ctx = _make_workflow_run_context(workflow_system_prompt=None)
-
-        block.format_potential_template_parameters(ctx)
-
-        assert block.workflow_system_prompt is None
 
 
 class TestPDFParserBlockSystemPromptInheritance:

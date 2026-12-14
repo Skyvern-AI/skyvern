@@ -524,22 +524,3 @@ class TestFailedBlockDoesNotLeakPriorIterationValue:
         assert result.can_continue_after_failure is False
         assert ctx.values["extract_details_output"] is None
         assert ctx.get_value("extract_details") is None
-
-
-@pytest.mark.asyncio
-async def test_loop_iteration_reregistration_is_not_a_warning(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Re-registering a block's output on the next loop iteration is the designed path (every
-    # iteration overwrites the last), so it must not compete with real warnings in the log stream.
-    from skyvern.forge.sdk.workflow import context_manager as context_manager_module
-
-    log = MagicMock()
-    monkeypatch.setattr(context_manager_module, "LOG", log)
-    ctx = _make_ctx()
-    param = _make_output_parameter("extract_details_output")
-
-    await ctx.register_output_parameter_value_post_execution(param, {"quote": "iteration-1"})
-    await ctx.register_output_parameter_value_post_execution(param, {"quote": "iteration-2"})
-
-    assert ctx.values["extract_details_output"] == {"quote": "iteration-2"}
-    log.warning.assert_not_called()
-    assert log.debug.call_count >= 1

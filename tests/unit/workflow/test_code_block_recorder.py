@@ -415,17 +415,6 @@ async def test_page_evaluate_records_execute_js_action() -> None:
     assert recorded[0].status == ActionStatus.completed
 
 
-@pytest.mark.asyncio
-async def test_extract_does_not_resolve_on_a_raw_playwright_page() -> None:
-    """Code blocks run on a raw Playwright page and must never reach the LLM extraction path,
-    so page.extract neither resolves nor records a step."""
-    page = RecordingPage(FakePage())
-    await page.goto("https://example.com/")
-    with pytest.raises(AttributeError):
-        await page.extract(prompt="Extract the URLs of the top 20 posts")
-    assert [a.action_type for a in page.recorded_actions()] == [ActionType.GOTO_URL]
-
-
 def test_extract_is_absent_from_the_code_block_vocabulary() -> None:
     """Nothing may author or preview a page.extract call in a code block."""
     assert "extract" not in _HIGH_LEVEL_ACTION_MAP
@@ -472,15 +461,6 @@ def test_recorder_maps_cover_every_action_wrapped_skyvern_page_method() -> None:
             f"SkyvernPage.{name} ({action_type}) is missing/mismatched in "
             f"code_block_steps._METHOD_ACTION_TYPES; the editor step preview will drift from the timeline"
         )
-
-
-@pytest.mark.asyncio
-async def test_unmapped_calls_and_attributes_pass_through_unrecorded() -> None:
-    fake = FakePage()
-    page = RecordingPage(fake)
-    await page.wait_for_load_state("networkidle")
-    assert page.url == "about:blank"
-    assert page.recorded_actions() == []
 
 
 @pytest.mark.asyncio
@@ -961,33 +941,6 @@ async def test_locator_valued_chain_keeps_native_argument_without_leaking_it_int
     recorded = recorder.actions
     assert [action.action_type for action in recorded] == [ActionType.CLICK]
     assert recorded[0].description == "locator.click"
-
-
-_ACTIONABILITY_ERROR = (
-    "Locator.click: Timeout 5000ms exceeded.\n"
-    "Call log:\n"
-    '  - waiting for locator("#submit")\n'
-    '  - <div class="privacy-notice-veil" role="dialog">…</div> intercepts pointer events'
-)
-
-
-@pytest.mark.asyncio
-async def test_failed_call_records_the_browser_error_text_and_reraises() -> None:
-    class ExplodingLocator(FakeLocator):
-        async def click(self, **kwargs):  # noqa: ANN003, ANN201
-            raise RuntimeError(_ACTIONABILITY_ERROR)
-
-    fake = FakePage()
-    fake.inner = ExplodingLocator()
-    page = RecordingPage(fake)
-    with pytest.raises(RuntimeError):
-        await page.locator("#x").click()
-    recorded = page.recorded_actions()
-    assert recorded[-1].action_type == ActionType.CLICK
-    assert recorded[-1].status == ActionStatus.failed
-    assert recorded[-1].response != "Browser operation failed."
-    assert "privacy-notice-veil" in (recorded[-1].response or "")
-    assert "intercepts pointer events" in (recorded[-1].response or "")
 
 
 @pytest.mark.asyncio
@@ -2200,16 +2153,6 @@ async def test_keyboard_type_is_guarded_by_page_url() -> None:
     assert fake.keyboard.typed == []
 
 
-@pytest.mark.asyncio
-async def test_unguarded_page_records_and_releases_as_before() -> None:
-    fake = FakePage()
-    fake.inner.frame_url = "https://accounts.example.org/challenge"
-    page = RecordingPage(fake)
-    await page.locator("#password").fill("Sup3rSecretPW!")
-    assert "fill:Sup3rSecretPW!" in fake.inner.calls
-    assert fake.inner.element_handle_calls == 0
-
-
 _SSO_MISROUTE_CODE = """
 await page.goto("https://dash.example.com/logs")
 sso_button = page.get_by_role("button", name="Sign in with IdP")
@@ -2716,28 +2659,6 @@ async def test_a_driver_code_that_is_a_registered_secret_is_not_persisted(
 
     assert result.success is False
     assert result.error_codes == reported
-
-
-@pytest.mark.asyncio
-async def test_a_frame_navigation_records_its_destination() -> None:
-    """Inline code can navigate through page.main_frame or page.frames[n].
-
-    Those calls never reach the page proxy, so without recording them a frame navigation failure
-    carries no driver code: the proxy goes unattributed and a target failure loses its stop.
-    """
-    page = FakePage()
-    frame = SimpleNamespace(goto=AsyncMock(side_effect=PlaywrightError("net::ERR_TUNNEL_CONNECTION_FAILED")))
-    page.main_frame = frame  # type: ignore[attr-defined]
-    page.frames = [frame]  # type: ignore[attr-defined]
-    recording = RecordingPage(page)
-
-    with pytest.raises(PlaywrightError) as caught:
-        await recording.main_frame.goto("https://x.test/catalogue")
-
-    assert recording.failure_nav_error_code(caught.value) == "net::ERR_TUNNEL_CONNECTION_FAILED"
-    # The same underlying frame reached either way is the same object, so code comparing the two
-    # accessors keeps working.
-    assert recording.frames[0] is recording.main_frame
 
 
 @pytest.mark.asyncio

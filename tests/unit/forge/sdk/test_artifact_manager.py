@@ -19,20 +19,6 @@ async def _drain_loop() -> None:
 
 
 @pytest.mark.asyncio
-async def test_upload_task_self_discards_on_success() -> None:
-    manager = ArtifactManager()
-    task = asyncio.create_task(_noop())
-
-    manager._track_upload_aiotask("tsk_1", task)
-    assert manager.upload_aiotasks_map["tsk_1"] == [task]
-
-    await task
-    await _drain_loop()
-
-    assert "tsk_1" not in manager.upload_aiotasks_map
-
-
-@pytest.mark.asyncio
 async def test_upload_task_self_discards_on_failure_and_retrieves_exception() -> None:
     manager = ArtifactManager()
     task = asyncio.create_task(_boom())

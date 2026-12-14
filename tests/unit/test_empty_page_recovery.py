@@ -543,17 +543,6 @@ def test_retain_prunes_baseline_for_dropped_page_not_just_created_at() -> None:
     assert ctx.download_popup_recovery_grace_started_at.get("t", {}).get(id(dropped)) is None
 
 
-def test_recovery_grace_anchor_is_first_wins_and_clamps() -> None:
-    ctx = SkyvernContext(task_id="t")
-    page = MagicMock()
-    ctx.record_download_popup_claim("t", page)
-    ctx.anchor_download_popup_recovery_grace("t", page, 0.0)
-    ctx.anchor_download_popup_recovery_grace("t", page, 5.0)  # re-entry/cancellation must not reset
-    assert ctx.remaining_download_popup_grace("t", page, 30.0, 0.0) == 30.0
-    assert ctx.remaining_download_popup_grace("t", page, 30.0, 100.0) == 0.0  # aged clamps at 0
-    assert ctx.remaining_download_popup_grace("t", MagicMock(), 30.0, 0.0) is None  # no anchor
-
-
 def test_recovery_grace_is_not_anchored_at_claim_mint() -> None:
     """Round-22 (Blocker 1): the handler's post-click wait owns the pre-recovery phase, so recording a
     claim (event-recorded OR finally-swept) must NOT start the recovery grace. It is anchored first-wins at

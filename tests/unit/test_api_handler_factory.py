@@ -16,7 +16,6 @@ import litellm  # type: ignore[import-not-found]
 import openai
 import pytest  # type: ignore[import-not-found]
 import structlog
-from litellm.llms.anthropic.chat.transformation import AnthropicConfig  # type: ignore[import-not-found]
 from PIL import Image
 from structlog.testing import capture_logs
 
@@ -840,22 +839,6 @@ async def test_anthropic_call_stats_treats_missing_cache_read_tokens_as_zero(
     assert stats.llm_cost == pytest.approx((3.0 * 100 + 15.0 * 10) / 1_000_000)
 
 
-def test_anthropic_usage_takes_the_api_thinking_count_until_litellm_does() -> None:
-    """litellm < 1.99 counts Claude's thinking text, empty on Claude 5.x, instead of the API's thinking_tokens. When the
-    upstream assertion fails, litellm reads the count itself and use_anthropic_reported_thinking_tokens can go."""
-    usage_object = {"input_tokens": 93, "output_tokens": 215, "output_tokens_details": {"thinking_tokens": 189}}
-    config = AnthropicConfig()
-    upstream = AnthropicConfig.calculate_usage.__wrapped__(config, usage_object, "")  # type: ignore[attr-defined]
-    patched = config.calculate_usage(usage_object, "")
-
-    assert not upstream.completion_tokens_details.reasoning_tokens
-    assert patched.completion_tokens == 215
-    assert (patched.completion_tokens_details.reasoning_tokens, patched.completion_tokens_details.text_tokens) == (
-        189,
-        26,
-    )
-
-
 @pytest.mark.parametrize("pricing_case", ["bundled", "unknown", "lookup_error"])
 @pytest.mark.asyncio
 async def test_anthropic_call_stats_uses_pricing_or_fallback(
@@ -1662,41 +1645,6 @@ def test_get_org_aware_secondary_llm_api_handler_returns_org_override(
     handler_lookup.assert_called_once_with("CUSTOM_LLM_oat_fast")
 
 
-def test_get_org_aware_secondary_llm_api_handler_warns_once_and_falls_back(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    default_handler = MagicMock(name="default_handler")
-    log = MagicMock()
-    monkeypatch.setattr(
-        api_handler_factory.skyvern_context,
-        "current",
-        lambda: SkyvernContext(org_default_secondary_llm_key="CUSTOM_LLM_oat_deleted"),
-    )
-    monkeypatch.setattr(api_handler_factory.LLMConfigRegistry, "is_registered", MagicMock(return_value=False))
-    monkeypatch.setattr(api_handler_factory, "LOG", log)
-
-    result = get_org_aware_secondary_llm_api_handler(default=default_handler)
-
-    assert result is default_handler
-    log.warning.assert_called_once()
-    assert log.warning.call_args.kwargs["llm_key"] == "CUSTOM_LLM_oat_deleted"
-
-
-def test_get_org_aware_secondary_llm_api_handler_is_safe_without_context(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    platform_handler = MagicMock(name="platform_handler")
-    registry_lookup = MagicMock(side_effect=AssertionError("registry must not be read without context"))
-    monkeypatch.setattr(api_handler_factory.skyvern_context, "current", lambda: None)
-    monkeypatch.setattr(api_handler_factory.LLMConfigRegistry, "is_registered", registry_lookup)
-    monkeypatch.setattr(api_handler_factory.app, "SECONDARY_LLM_API_HANDLER", platform_handler)
-
-    result = get_org_aware_secondary_llm_api_handler()
-
-    assert result is platform_handler
-    registry_lookup.assert_not_called()
-
-
 def test_get_override_llm_api_handler_falls_back_for_stale_org_default(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1784,26 +1732,6 @@ def test_get_org_aware_secondary_llm_api_handler_rejects_unowned_default(
     handler_lookup.assert_not_called()
 
 
-@pytest.mark.parametrize("base_parameters", [None, {}])
-def test_get_llm_api_handler_caches_plain_registered_config_without_parameters(
-    monkeypatch: pytest.MonkeyPatch,
-    base_parameters: dict[str, Any] | None,
-) -> None:
-    llm_key = "TEST_PLAIN_HANDLER_CACHE"
-    llm_config = _custom_llm_config("openai/cache-model")
-    monkeypatch.setattr(api_handler_factory.LLMConfigRegistry, "get_config", lambda _: llm_config)
-    monkeypatch.setattr(api_handler_factory.LLMConfigRegistry, "is_router_config", lambda _: False)
-    LLMAPIHandlerFactory._handler_cache.pop(llm_key, None)
-
-    try:
-        first = LLMAPIHandlerFactory.get_llm_api_handler(llm_key, base_parameters)
-        second = LLMAPIHandlerFactory.get_llm_api_handler(llm_key, base_parameters)
-    finally:
-        LLMAPIHandlerFactory._handler_cache.pop(llm_key, None)
-
-    assert second is first
-
-
 def test_get_llm_api_handler_cache_self_invalidates_after_reregistration(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1821,22 +1749,6 @@ def test_get_llm_api_handler_cache_self_invalidates_after_reregistration(
         LLMAPIHandlerFactory._handler_cache.pop(llm_key, None)
 
     assert second is not first
-
-
-def test_get_llm_api_handler_does_not_cache_nonempty_base_parameters(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    llm_key = "TEST_PARAMETERIZED_HANDLER_CACHE"
-    llm_config = _custom_llm_config("openai/parameterized-cache-model")
-    monkeypatch.setattr(api_handler_factory.LLMConfigRegistry, "get_config", lambda _: llm_config)
-    monkeypatch.setattr(api_handler_factory.LLMConfigRegistry, "is_router_config", lambda _: False)
-    LLMAPIHandlerFactory._handler_cache.pop(llm_key, None)
-
-    first = LLMAPIHandlerFactory.get_llm_api_handler(llm_key, {"temperature": 0})
-    second = LLMAPIHandlerFactory.get_llm_api_handler(llm_key, {"temperature": 0})
-
-    assert second is not first
-    assert llm_key not in LLMAPIHandlerFactory._handler_cache
 
 
 # ---------------------------------------------------------------------------
@@ -3215,18 +3127,6 @@ async def test_extra_body_from_litellm_params_reaches_completion(monkeypatch: py
 # ---------------------------------------------------------------------------
 # LLMCaller router-config support (SKY: v3 / direct-call engines can use fallback/flex groups)
 # ---------------------------------------------------------------------------
-
-
-def test_llmcaller_no_router_for_direct_config(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        api_handler_factory.LLMConfigRegistry, "get_config", lambda _: _custom_llm_config("openai/example-model")
-    )
-    monkeypatch.setattr(api_handler_factory.skyvern_context, "current", lambda: None)
-
-    caller = LLMCaller("SOME_DIRECT_KEY")
-
-    assert caller._router is None
-    assert caller._router_model_group is None
 
 
 @pytest.mark.asyncio

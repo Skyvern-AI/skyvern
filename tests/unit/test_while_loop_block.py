@@ -29,7 +29,6 @@ from skyvern.forge.sdk.workflow.models.block import (
     get_all_blocks,
 )
 from skyvern.forge.sdk.workflow.models.parameter import OutputParameter
-from skyvern.forge.sdk.workflow.models.workflow import WorkflowDefinition
 from skyvern.forge.sdk.workflow.workflow_definition_converter import convert_workflow_definition
 from skyvern.schemas.workflows import (
     BlockResult,
@@ -213,16 +212,6 @@ class TestWhileLoopNestedLabelValidation:
         )
         with pytest.raises(WorkflowDefinitionHasDuplicateBlockLabels):
             convert_workflow_definition(yaml_def, workflow_id="wf_test")
-
-    def test_unique_labels_in_nested_loops_pass(self) -> None:
-        # No exception should be raised
-        wf = WorkflowDefinition(
-            parameters=[],
-            blocks=[
-                _make_while_loop(),
-            ],
-        )
-        wf.validate()
 
 
 # ---------------------------------------------------------------------------

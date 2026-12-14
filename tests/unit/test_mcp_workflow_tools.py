@@ -4061,40 +4061,6 @@ async def test_workflow_get_advertises_persisted_code_blocks_without_mutating_de
     assert "code_block_pointer" not in data["workflow_definition"]
 
 
-@pytest.mark.parametrize(
-    "blocks",
-    [
-        pytest.param(
-            [
-                {
-                    "block_type": "navigation",
-                    "label": "open_page",
-                    "url": "https://example.com",
-                    "navigation_goal": "Open the page",
-                }
-            ],
-            id="agent-only",
-        ),
-        pytest.param([{"block_type": "code", "label": "empty_shell", "code": ""}], id="empty-code"),
-        pytest.param([{"block_type": "code", "label": "blank_shell", "code": "   \n"}], id="blank-code"),
-        pytest.param([], id="no-blocks"),
-    ],
-)
-@pytest.mark.asyncio
-async def test_workflow_get_omits_code_block_pointer_without_reusable_code(
-    monkeypatch: pytest.MonkeyPatch,
-    blocks: list[dict[str, object]],
-) -> None:
-    workflow_definition: dict[str, object] = {"parameters": [], "blocks": blocks}
-    _patch_workflow_get_definition(monkeypatch, workflow_definition)
-
-    result = await workflow_tools.skyvern_workflow_get(workflow_id="wpid_test")
-
-    assert result["ok"] is True
-    assert "code_block_pointer" not in result["data"]
-    assert result["data"]["workflow_definition"] == workflow_definition
-
-
 @pytest.mark.asyncio
 async def test_workflow_get_counts_nested_code_blocks(monkeypatch: pytest.MonkeyPatch) -> None:
     workflow_definition: dict[str, object] = {

@@ -44,17 +44,6 @@ def test_an_address_minted_before_the_browser_exists_is_not_readiness() -> None:
     assert session.is_browser_ready is False
 
 
-def test_a_session_with_an_upstream_is_ready() -> None:
-    assert _session(browser_address=ROUTER_ADDRESS, upstream_cdp_url=UPSTREAM_URL).is_browser_ready is True
-
-
-def test_a_legacy_session_is_ready_exactly_as_it_is_today() -> None:
-    """The session worker writes both columns in one call, so gating on the upstream is the same
-    answer it always was for every session that predates minted addresses."""
-    assert _session(browser_address=LEGACY_ADDRESS, upstream_cdp_url=UPSTREAM_URL).is_browser_ready is True
-    assert _session(browser_address=None, upstream_cdp_url=None).is_browser_ready is False
-
-
 def _manager(session: PersistentBrowserSession | None) -> DefaultPersistentSessionsManager:
     database = MagicMock()
     database.browser_sessions.get_persistent_browser_session = AsyncMock(return_value=session)

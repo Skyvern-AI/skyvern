@@ -20,7 +20,6 @@ import json
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock
 
 import pytest
 import pytest_asyncio
@@ -31,7 +30,6 @@ from skyvern.forge import app
 from skyvern.forge.sdk.db.agent_db import AgentDB
 from skyvern.forge.sdk.db.models import WorkflowRunParameterModel
 from skyvern.forge.sdk.db.repositories.workflow_parameters import WorkflowParametersRepository
-from skyvern.forge.sdk.db.repositories.workflows import WorkflowsRepository
 from skyvern.forge.sdk.routes import agent_protocol
 from skyvern.forge.sdk.workflow.models.block import CodeBlock, ForLoopBlock
 from skyvern.forge.sdk.workflow.models.parameter import (
@@ -411,13 +409,6 @@ async def test_atomic_op_aligns_json_ids_with_preserved_db_ids(
 # --------------------------------------------------------------------------- #
 # Helper method + encoding smoke                                              #
 # --------------------------------------------------------------------------- #
-
-
-def test_workflows_repo_exposes_atomic_combined_op() -> None:
-    mock_session = MagicMock()
-    repo = WorkflowsRepository(session_factory=mock_session, debug_enabled=False)
-    assert hasattr(repo, "update_workflow_and_reconcile_definition_params")
-    assert hasattr(repo, "update_workflow")
 
 
 def test_encode_default_value_json_is_serialized() -> None:

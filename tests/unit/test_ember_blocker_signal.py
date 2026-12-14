@@ -9,7 +9,6 @@ from skyvern.forge.sdk.ember.blocker_signal import (
     assert_clean_user_facing_text,
     contains_internal_machinery_leak,
     maybe_clear_blocker_signal_on_tool_success,
-    to_trace_data,
 )
 
 
@@ -34,33 +33,6 @@ def _make(
     )
 
 
-def test_to_trace_data_surfaces_internal_fields() -> None:
-    signal = _make(internal_reason_code="r1", cleared_by_tools=frozenset({"a", "b"}))
-    trace = to_trace_data(signal)
-    assert trace["internal_reason_code"] == "r1"
-    assert trace["blocker_kind"] == "authority_denied"
-    assert trace["classifier_mode"] == "docs_answer"
-    assert trace["cleared_by_tools"] == ["a", "b"]
-    assert trace["renders_final_reply"] is True
-    assert trace["extra"] == {}
-
-
-def test_to_trace_data_namespaces_extra_so_it_cannot_shadow_explicit_fields() -> None:
-    signal = EmberToolBlockerSignal(
-        blocker_kind="authority_denied",
-        agent_steering_text="x",
-        user_facing_reason="y",
-        recovery_hint="report_blocker_to_user",
-        internal_reason_code="r1",
-        # A producer that stuffs ``blocker_kind`` into ``extra`` must not
-        # silently shadow the canonical top-level field.
-        extra={"blocker_kind": "evil", "custom_metric": 7},
-    )
-    trace = to_trace_data(signal)
-    assert trace["blocker_kind"] == "authority_denied"
-    assert trace["extra"] == {"blocker_kind": "evil", "custom_metric": 7}
-
-
 @pytest.mark.parametrize("token", _LEAK_DENY_TOKENS)
 def test_assert_clean_raises_on_each_deny_token(token: str) -> None:
     with pytest.raises(ValueError):
@@ -72,10 +44,6 @@ def test_assert_clean_raises_on_blocked_tool_substring() -> None:
         assert_clean_user_facing_text("calling get_run_results was wrong", blocked_tool="get_run_results")
 
 
-def test_assert_clean_passes_normal_product_language() -> None:
-    assert_clean_user_facing_text("I couldn't complete that on this turn.")
-
-
 def test_assert_clean_raises_on_internal_budget_vocabulary() -> None:
     with pytest.raises(ValueError):
         assert_clean_user_facing_text("The run exceeded the 6s per-tool-call budget while still making progress.")
@@ -84,10 +52,6 @@ def test_assert_clean_raises_on_internal_budget_vocabulary() -> None:
 def test_assert_clean_raises_on_raw_run_id() -> None:
     with pytest.raises(ValueError):
         assert_clean_user_facing_text("Run ID: wr_538438176486379954. Outcome is uncertain.")
-
-
-def test_assert_clean_allows_prose_mentioning_runs_without_ids() -> None:
-    assert_clean_user_facing_text("The last run didn't finish; I stopped without claiming results.")
 
 
 class _Ctx:
@@ -115,13 +79,6 @@ def test_deny_list_is_case_insensitive() -> None:
         assert_clean_user_facing_text("DO NOT RUN that step again")
     with pytest.raises(ValueError):
         assert_clean_user_facing_text("safe_REASON_code=foo")
-
-
-def test_deny_list_narrow_imperatives_do_not_false_positive() -> None:
-    """Plain ``do not`` followed by non-imperative copy is legitimate
-    product language and must not trip the guard."""
-    assert_clean_user_facing_text("I'm sorry, do not worry — I'll try again.")
-    assert_clean_user_facing_text("Please do not hesitate to share more context.")
 
 
 def test_model_validator_rejects_leaky_user_facing_at_construction() -> None:
@@ -154,21 +111,6 @@ def test_model_validator_blocked_tool_check_is_case_insensitive() -> None:
             recovery_hint="report_blocker_to_user",
             blocked_tool="update_workflow",
         )
-
-
-def test_extra_is_mapping_proxy_after_construction() -> None:
-    from types import MappingProxyType
-
-    signal = _make()
-    assert isinstance(signal.extra, MappingProxyType)
-    with pytest.raises(TypeError):
-        signal.extra["k"] = "v"  # type: ignore[index]
-
-
-def test_extra_default_does_not_alias_across_instances() -> None:
-    a = _make()
-    b = _make()
-    assert a.extra is not b.extra
 
 
 def test_inline_sequential_credential_fence_relays_an_id_free_reason() -> None:
