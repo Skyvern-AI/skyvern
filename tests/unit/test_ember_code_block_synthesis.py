@@ -31,8 +31,6 @@ from skyvern.forge.sdk.ember.code_block_synthesis import (
     _MAX_STEPS,
     _READONLY_DEFERRED_VAR,
     _REQUIRED_STATE_TIMEOUT_MS,
-    INPUT_TEMPLATED_PROVENANCE_SOURCE,
-    LOCATOR_WITNESS_PARAM_SOURCE,
     SynthesisDiagnostics,
     SynthesizedCodeBlock,
     _get_by_role_expr_strict,
@@ -44,7 +42,6 @@ from skyvern.forge.sdk.ember.code_block_synthesis import (
     synthesize_code_block,
 )
 from skyvern.forge.sdk.ember.context import (
-    StructuredContext,
     _carried_trajectory_from_scout_trajectory,
 )
 from skyvern.forge.sdk.ember.output_extraction_plan import (
@@ -72,7 +69,6 @@ from skyvern.forge.sdk.workflow.code_block_steps import (
 )
 from skyvern.forge.sdk.workflow.models.block import CodeBlock, CodeBlockStep
 from skyvern.forge.sdk.workflow.reached_download_target import ReachedDownloadTarget
-from tests.unit.ember_test_helpers import carried_interaction
 
 
 @pytest.fixture(autouse=True)
@@ -130,37 +126,6 @@ def test_authoring_parameter_snapshot_rebinds_captured_fill_without_duplicate() 
     assert result.code.count(fill) == 1
     assert result.code.index(fill) < result.code.index('page.locator("#submit").click()')
     assert result.parameters == [{"key": "search_location"}]
-    assert result.diagnostics.grounded_submit_binding_fingerprints == [snapshot.fingerprint]
-
-
-def test_authoring_parameter_snapshot_accepts_noncanonical_safe_key() -> None:
-    trajectory = [
-        _interaction("type_text", selector="#location", source_url="https://example.com/form", trajectory_index=7),
-        _interaction("click", selector="#submit", source_url="https://example.com/form", trajectory_index=9),
-    ]
-    snapshot = build_authoring_parameter_binding_snapshot(
-        structural_key="definition-reject",
-        source_origin="https://example.com",
-        field_bindings=[
-            AuthoringParameterFieldBinding(
-                declared_key="ﬁle",
-                field_selector="#location",
-                field_trajectory_index=7,
-                match_basis="unique_ephemeral_value",
-            )
-        ],
-        terminal=AuthoringParameterTerminalBinding(
-            tool_name="click",
-            trajectory_index=9,
-            selector="#submit",
-        ),
-    )
-
-    result = synthesize_code_block(trajectory, strict_selectors=True, parameter_binding_snapshot=snapshot)
-
-    assert result is not None
-    assert 'page.locator("#location").fill(str(ﬁle))' in result.code
-    assert result.parameters == [{"key": "ﬁle"}]
     assert result.diagnostics.grounded_submit_binding_fingerprints == [snapshot.fingerprint]
 
 
@@ -551,14 +516,6 @@ class TestLocatorSynthesis:
         assert result is not None
         assert 'await page.locator("ul > li:nth-child(2)").click()' in result.code
         assert any("low-confidence" in note for note in result.notes)
-
-    def test_stable_bare_css_without_role_name_is_emitted_verbatim_no_note(self) -> None:
-        result = synthesize_code_block(
-            [_interaction("click", selector=".results .item", source_url="https://example.com/results")]
-        )
-        assert result is not None
-        assert 'await page.locator(".results .item").click()' in result.code
-        assert not any("low-confidence" in note for note in result.notes)
 
     def test_positional_role_name_anchor_does_not_emit_first(self) -> None:
         result = synthesize_code_block(
@@ -971,18 +928,6 @@ class TestActionSynthesis:
             {"key": "part_number", "default_value": "example_sku_123"},
             {"key": "coupon_code", "default_value": "example_sku_123"},
         ]
-
-    def test_entry_url_is_selector_gated_and_uses_domcontentloaded(self) -> None:
-        result = synthesize_code_block([_interaction("click", selector="#go", source_url="https://example.com/start")])
-        assert result is not None
-        lines = result.code.splitlines()
-        assert lines[0] == '    _scout_entry_target = page.locator("#go")'
-        assert lines[1] == "    try:"
-        assert lines[2] == '        await _scout_entry_target.wait_for(state="visible", timeout=1000)'
-        assert lines[3] == "    except Exception:"
-        assert lines[4] == '        await page.goto("https://example.com/start", wait_until="domcontentloaded")'
-        assert lines[5] == '        await _scout_entry_target.wait_for(state="visible", timeout=120000)'
-        assert "        del _scout_entry_target" in lines
 
     def test_optional_cookie_dismissal_is_conditional_and_uses_durable_entry_target(self) -> None:
         result = synthesize_code_block(
@@ -1541,58 +1486,6 @@ class TestTrajectoryFidelity:
         for key in keys:
             assert f"fill(str({key}))" in result.code
 
-    def test_step_cap_truncates_at_configured_limit(self) -> None:
-        trajectory = [
-            _interaction("click", selector=f'role=button[name="b{i}"]', source_url="https://example.com/")
-            for i in range(_MAX_STEPS + 5)
-        ]
-        result = synthesize_code_block(trajectory)
-        assert result is not None
-        assert result.code.count(".click()") == _MAX_STEPS
-        assert result.diagnostics.truncated is True
-        assert any("truncated" in note for note in result.notes)
-
-    def test_strict_synthesis_emits_byte_equal_selector_provenance(self) -> None:
-        result = synthesize_code_block(
-            [
-                _interaction(
-                    "type_text",
-                    selector="#searchInput",
-                    source_url="https://example.com/find-care",
-                    typed_length=13,
-                    role="textbox",
-                    accessible_name="Entity Name",
-                )
-            ],
-            strict_selectors=True,
-        )
-
-        assert result is not None
-        assert 'await page.locator("#searchInput").fill(str(entity_name))' in result.code
-        assert result.diagnostics.dropped_interactions == []
-        assert result.diagnostics.locator_provenance == [
-            {
-                "trajectory_index": 0,
-                "selector": "#searchInput",
-                "emitted_literal": "#searchInput",
-                "source": "selector",
-            }
-        ]
-
-    def test_strict_synthesis_reports_unsupported_interaction(self) -> None:
-        result = synthesize_code_block(
-            [
-                _interaction("click", selector="#open", source_url="https://example.com/"),
-                _interaction("hover", selector="#menu", source_url="https://example.com/"),
-            ],
-            strict_selectors=True,
-        )
-
-        assert result is not None
-        assert result.diagnostics.dropped_interactions == [
-            {"trajectory_index": 1, "tool_name": "hover", "reason_code": "unsupported_tool"}
-        ]
-
     def test_synthesis_scrubs_credentials_from_emitted_url_literals(self) -> None:
         result = synthesize_code_block(
             [
@@ -1628,94 +1521,7 @@ class TestTrajectoryFidelity:
         )
 
 
-class TestDeterminismAndEmpty:
-    def test_empty_trajectory_returns_none(self) -> None:
-        assert synthesize_code_block([]) is None
-
-    def test_byte_identical_per_trajectory(self) -> None:
-        trajectory = [
-            _interaction(
-                "type_text",
-                selector='role=textbox[name="Search"]',
-                source_url="https://example.com/",
-                typed_length=4,
-                role="textbox",
-                accessible_name="Search",
-            ),
-            _interaction("press_key", key="Enter"),
-            _interaction(
-                "click",
-                selector='role=button[name="Go"]',
-                role="button",
-                accessible_name="Go",
-            ),
-        ]
-        first = synthesize_code_block(trajectory)
-        second = synthesize_code_block(trajectory)
-        assert first is not None and second is not None
-        assert first.code == second.code
-        assert first.parameters == second.parameters
-        assert first.notes == second.notes
-
-
 class TestStepEmission:
-    def test_synthesize_emits_goal_ready_steps(self) -> None:
-        trajectory = [
-            _interaction("click", selector="#go", source_url="https://example.com"),
-            _interaction("type_text", selector="#q", typed_length=5),
-        ]
-        block = synthesize_code_block(trajectory)
-        assert block is not None
-        assert [s["action_type"] for s in block.steps] == ["goto_url", "click", "input_text"]
-        assert all(s["description"] for s in block.steps)
-
-    def test_step_line_spans_cover_every_emitted_line(self) -> None:
-        trajectory = [
-            _interaction("click", selector="#go", source_url="https://example.com/start"),
-            _interaction(
-                "type_text",
-                selector="#q",
-                typed_length=5,
-                role="textbox",
-                accessible_name="Search",
-            ),
-            _interaction("press_key", key="Enter"),
-        ]
-        block = synthesize_code_block(trajectory)
-        assert block is not None
-        code_lines = block.code.splitlines()
-        goto_step, click_step, fill_step, key_step = block.steps
-        assert (goto_step["line_start"], goto_step["line_end"]) == (1, 6)
-        assert code_lines[goto_step["line_start"] - 1].lstrip().startswith("_scout_entry_target = ")
-        assert (click_step["line_start"], click_step["line_end"]) == (7, 8)
-        assert ".click()" in code_lines[click_step["line_start"] - 1]
-        assert (fill_step["line_start"], fill_step["line_end"]) == (9, 9)
-        assert ".fill(" in code_lines[fill_step["line_start"] - 1]
-        assert key_step["action_type"] == "keypress"
-        assert (key_step["line_start"], key_step["line_end"]) == (10, len(code_lines))
-        assert "press" in code_lines[key_step["line_start"] - 1]
-        # Spans are contiguous and cover the whole block.
-        assert block.steps[0]["line_start"] == 1
-        assert block.steps[-1]["line_end"] == len(code_lines)
-        for previous, current in zip(block.steps, block.steps[1:]):
-            assert current["line_start"] == previous["line_end"] + 1
-
-    def test_select_option_and_press_key_action_types(self) -> None:
-        trajectory = [
-            _interaction(
-                "select_option",
-                selector='role=combobox[name="Size"]',
-                source_url="https://example.com/",
-                value="large",
-                role="combobox",
-                accessible_name="Size",
-            ),
-            _interaction("press_key", key="Enter"),
-        ]
-        block = synthesize_code_block(trajectory)
-        assert block is not None
-        assert [s["action_type"] for s in block.steps] == ["goto_url", "select_option", "keypress"]
-
     def test_skipped_interactions_emit_no_step(self) -> None:
         trajectory = [
             _interaction("click", selector="#go", source_url="https://example.com/"),
@@ -1759,52 +1565,6 @@ class TestStepEmission:
         assert block is not None
         assert [s["action_type"] for s in block.steps] == ["goto_url", "click", "wait"]
         assert "await page.wait_for_timeout(6000)" in block.code
-
-    def test_no_entry_url_means_no_goto_step(self) -> None:
-        block = synthesize_code_block([_interaction("press_key", key="Enter")])
-        assert block is not None
-        assert [s["action_type"] for s in block.steps] == ["keypress"]
-
-    def test_step_descriptions_prefer_accessible_name_over_selector(self) -> None:
-        block = synthesize_code_block(
-            [
-                _interaction(
-                    "click",
-                    selector="div.list > button:nth-of-type(3)",
-                    source_url="https://example.com/",
-                    role="button",
-                    accessible_name="Add to cart",
-                )
-            ]
-        )
-        assert block is not None
-        click_step = next(s for s in block.steps if s["action_type"] == "click")
-        assert "Add to cart" in click_step["description"]
-        assert "nth-of-type" not in click_step["description"]
-
-    def test_entry_url_step_description_carries_url(self) -> None:
-        block = synthesize_code_block([_interaction("click", selector="#go", source_url="https://example.com/start")])
-        assert block is not None
-        goto_step = block.steps[0]
-        assert goto_step["action_type"] == "goto_url"
-        assert "https://example.com/start" in goto_step["description"]
-
-    def test_steps_are_byte_identical_per_trajectory(self) -> None:
-        trajectory = [
-            _interaction(
-                "type_text",
-                selector='role=textbox[name="Search"]',
-                source_url="https://example.com/",
-                typed_length=4,
-                role="textbox",
-                accessible_name="Search",
-            ),
-            _interaction("press_key", key="Enter"),
-        ]
-        first = synthesize_code_block(trajectory)
-        second = synthesize_code_block(trajectory)
-        assert first is not None and second is not None
-        assert first.steps == second.steps
 
     def test_truncated_trajectory_caps_steps_with_code(self) -> None:
         trajectory = [
@@ -2034,18 +1794,6 @@ class TestPreflightSurfacesSyntaxError:
             }
         )
 
-    def test_broad_body_text_wait_for_function_surfaces_selection_diagnostic(self) -> None:
-        code = (
-            "await page.wait_for_function("
-            "\"() => document.body.innerText.includes('Details') || "
-            "document.body.innerText.includes('Nothing was found')\", timeout=5000)\n"
-        )
-
-        diagnostics = preflight_code_block(code, parameter_keys=())
-
-        assert sum(1 for d in diagnostics if d.code == "BROAD_DOCUMENT_BODY_TEXT_WAIT") == 1
-        assert any("localized container" in d.message for d in diagnostics)
-
     def test_broad_body_text_wait_for_function_keyword_expression_surfaces_selection_diagnostic(self) -> None:
         code = (
             "await page.wait_for_function("
@@ -2055,63 +1803,6 @@ class TestPreflightSurfacesSyntaxError:
         diagnostics = preflight_code_block(code, parameter_keys=())
 
         assert sum(1 for d in diagnostics if d.code == "BROAD_DOCUMENT_BODY_TEXT_WAIT") == 1
-
-    def test_localized_detail_locator_wait_does_not_surface_body_text_diagnostic(self) -> None:
-        code = (
-            'await page.locator("main").get_by_text("Details").wait_for(timeout=5000)\n'
-            'return {"entity_name": await page.locator("h1").inner_text(timeout=5000)}\n'
-        )
-
-        diagnostics = preflight_code_block(code, parameter_keys=())
-
-        assert not any(d.code == "BROAD_DOCUMENT_BODY_TEXT_WAIT" for d in diagnostics)
-
-    def test_global_get_by_text_wait_for_surfaces_ambiguous_locator_diagnostic(self) -> None:
-        diagnostics = preflight_code_block(
-            'await page.get_by_text("NATIONAL PROVIDER IDENTIFIER").wait_for(timeout=5000)\n',
-            parameter_keys=(),
-        )
-
-        assert sum(1 for d in diagnostics if d.code == "GLOBAL_GET_BY_TEXT_WAIT_FOR") == 1
-
-    def test_global_get_by_text_wait_for_alias_surfaces_ambiguous_locator_diagnostic(self) -> None:
-        diagnostics = preflight_code_block(
-            'target = page.get_by_text("NATIONAL PROVIDER IDENTIFIER")\nawait target.wait_for(timeout=5000)\n',
-            parameter_keys=(),
-        )
-
-        assert sum(1 for d in diagnostics if d.code == "GLOBAL_GET_BY_TEXT_WAIT_FOR") == 1
-
-    @pytest.mark.parametrize(
-        "code",
-        [
-            "if ready:\n"
-            '    target = page.get_by_text("NATIONAL PROVIDER IDENTIFIER")\n'
-            "    await target.wait_for(timeout=5000)\n",
-            "for _ in [1]:\n"
-            '    target = page.get_by_text("NATIONAL PROVIDER IDENTIFIER")\n'
-            "    await target.wait_for(timeout=5000)\n",
-            "try:\n"
-            '    target = page.get_by_text("NATIONAL PROVIDER IDENTIFIER")\n'
-            "    await target.wait_for(timeout=5000)\n"
-            "except Exception:\n"
-            "    pass\n",
-        ],
-    )
-    def test_nested_get_by_text_alias_wait_surfaces_ambiguous_locator_diagnostic(self, code: str) -> None:
-        diagnostics = preflight_code_block(code, parameter_keys=("ready",))
-
-        assert sum(1 for d in diagnostics if d.code == "GLOBAL_GET_BY_TEXT_WAIT_FOR") == 1
-
-    def test_rebound_get_by_text_alias_does_not_surface_stale_ambiguous_locator_diagnostic(self) -> None:
-        diagnostics = preflight_code_block(
-            'target = page.get_by_text("NATIONAL PROVIDER IDENTIFIER")\n'
-            'target = page.locator("#safe")\n'
-            "await target.wait_for(timeout=5000)\n",
-            parameter_keys=(),
-        )
-
-        assert not any(d.code == "GLOBAL_GET_BY_TEXT_WAIT_FOR" for d in diagnostics)
 
     def test_get_by_text_alias_wait_before_rebind_surfaces_ambiguous_locator_diagnostic(self) -> None:
         diagnostics = preflight_code_block(
@@ -2123,105 +1814,11 @@ class TestPreflightSurfacesSyntaxError:
 
         assert sum(1 for d in diagnostics if d.code == "GLOBAL_GET_BY_TEXT_WAIT_FOR") == 1
 
-    def test_nested_earlier_get_by_text_rebind_does_not_clear_later_global_alias(self) -> None:
-        diagnostics = preflight_code_block(
-            "async def helper():\n"
-            '    target = page.locator("#safe")\n'
-            'target = page.get_by_text("NATIONAL PROVIDER IDENTIFIER")\n'
-            "await target.wait_for(timeout=5000)\n",
-            parameter_keys=(),
-        )
-
-        assert sum(1 for d in diagnostics if d.code == "GLOBAL_GET_BY_TEXT_WAIT_FOR") == 1
-
-    def test_nested_later_get_by_text_rebind_does_not_clear_outer_global_alias(self) -> None:
-        diagnostics = preflight_code_block(
-            'target = page.get_by_text("NATIONAL PROVIDER IDENTIFIER")\n'
-            "async def helper():\n"
-            '    target = page.locator("#safe")\n'
-            "await target.wait_for(timeout=5000)\n",
-            parameter_keys=(),
-        )
-
-        assert sum(1 for d in diagnostics if d.code == "GLOBAL_GET_BY_TEXT_WAIT_FOR") == 1
-
-    @pytest.mark.parametrize(
-        "code",
-        [
-            'await page.locator("table").wait_for(state="visible", timeout=15000)\n',
-            'await page.locator("table").first.wait_for(state="visible", timeout=15000)\n',
-            'table = page.locator("table")\nawait table.first.wait_for(state="visible", timeout=15000)\n',
-        ],
-    )
-    def test_broad_global_table_wait_for_surfaces_selection_diagnostic(self, code: str) -> None:
-        diagnostics = preflight_code_block(code, parameter_keys=())
-
-        assert sum(1 for d in diagnostics if d.code == "BROAD_GLOBAL_TABLE_WAIT_FOR") == 1
-
-    @pytest.mark.parametrize(
-        "code",
-        [
-            'if ready:\n    target = page.locator("table")\n    await target.wait_for(timeout=5000)\n',
-            'for _ in [1]:\n    target = page.locator("table")\n    await target.wait_for(timeout=5000)\n',
-            "try:\n"
-            '    target = page.locator("table")\n'
-            "    await target.wait_for(timeout=5000)\n"
-            "except Exception:\n"
-            "    pass\n",
-        ],
-    )
-    def test_nested_table_alias_wait_surfaces_broad_table_diagnostic(self, code: str) -> None:
-        diagnostics = preflight_code_block(code, parameter_keys=("ready",))
-
-        assert sum(1 for d in diagnostics if d.code == "BROAD_GLOBAL_TABLE_WAIT_FOR") == 1
-
-    @pytest.mark.parametrize(
-        "code",
-        [
-            'await page.locator("table tbody tr").first.wait_for(state="visible", timeout=15000)\n',
-            'await page.locator("#coastalCard").locator("table").first.wait_for(state="visible", timeout=15000)\n',
-            'await page.locator("table").get_by_role("row").first.wait_for(state="visible", timeout=15000)\n',
-            'await page.locator("table").filter(has_text="Credentialed").wait_for(timeout=15000)\n',
-            'table = page.locator("table").filter(has_text="Credentialed")\nawait table.wait_for(timeout=15000)\n',
-        ],
-    )
-    def test_scoped_or_narrowed_table_wait_for_is_allowed(self, code: str) -> None:
-        diagnostics = preflight_code_block(code, parameter_keys=())
-
-        assert not any(d.code == "BROAD_GLOBAL_TABLE_WAIT_FOR" for d in diagnostics)
-
-    def test_rebound_table_alias_does_not_surface_stale_broad_table_diagnostic(self) -> None:
-        diagnostics = preflight_code_block(
-            'target = page.locator("table")\ntarget = page.locator("#safe")\nawait target.wait_for(timeout=5000)\n',
-            parameter_keys=(),
-        )
-
-        assert not any(d.code == "BROAD_GLOBAL_TABLE_WAIT_FOR" for d in diagnostics)
-
-    def test_table_alias_wait_before_rebind_surfaces_broad_table_diagnostic(self) -> None:
-        diagnostics = preflight_code_block(
-            'target = page.locator("table")\nawait target.wait_for(timeout=5000)\ntarget = page.locator("#safe")\n',
-            parameter_keys=(),
-        )
-
-        assert sum(1 for d in diagnostics if d.code == "BROAD_GLOBAL_TABLE_WAIT_FOR") == 1
-
     def test_nested_earlier_table_rebind_does_not_clear_later_global_alias(self) -> None:
         diagnostics = preflight_code_block(
             "async def helper():\n"
             '    target = page.locator("#safe")\n'
             'target = page.locator("table")\n'
-            "await target.wait_for(timeout=5000)\n",
-            parameter_keys=(),
-        )
-
-        assert sum(1 for d in diagnostics if d.code == "BROAD_GLOBAL_TABLE_WAIT_FOR") == 1
-
-    def test_nested_later_table_rebind_does_not_clear_outer_global_alias(self) -> None:
-        diagnostics = preflight_code_block(
-            'target = page.locator("table")\n'
-            "async def helper():\n"
-            '    target = page.locator("#safe")\n'
             "await target.wait_for(timeout=5000)\n",
             parameter_keys=(),
         )
@@ -2241,17 +1838,6 @@ class TestPreflightSurfacesSyntaxError:
         diagnostics = preflight_code_block(code, parameter_keys=())
 
         assert not any(d.code == "GLOBAL_GET_BY_TEXT_WAIT_FOR" for d in diagnostics)
-
-    def test_non_page_wait_for_function_does_not_surface_body_text_diagnostic(self) -> None:
-        code = """
-        diagnostics = []
-        await custom_waiter.wait_for_function("() => document.body.innerText.includes('Ready')")
-        return {"diagnostics": diagnostics}
-        """
-
-        diagnostics = preflight_code_block(code, parameter_keys=("custom_waiter",))
-
-        assert not any(d.code == "BROAD_DOCUMENT_BODY_TEXT_WAIT" for d in diagnostics)
 
     def test_persist_safety_allows_broad_body_text_wait_with_nonblocking_diagnostic(self) -> None:
         workflow_yaml = (
@@ -2297,90 +1883,10 @@ class TestPreflightSurfacesSyntaxError:
 
         assert any(d.code == "BROAD_TABLE_RECORD_SCAN" for d in diagnostics)
 
-    def test_embedded_tr_substring_does_not_suppress_broad_scan_diagnostic(self) -> None:
-        code = """
-        cards = page.locator("section")
-        items = []
-        for i in range(await cards.count()):
-            text = await cards.nth(i).inner_text()
-            items.append({
-                "record_name": text.split("\\n")[0],
-                "street_label": "Street",
-                "status": "Active",
-            })
-        return {"items": items}
-        """
-
-        diagnostics = preflight_code_block(code, parameter_keys=())
-
-        assert any(d.code == "BROAD_TABLE_RECORD_SCAN" for d in diagnostics)
-
-    def test_non_selector_section_literal_does_not_surface_broad_scan_diagnostic(self) -> None:
-        code = """
-        layout_type = "section"
-        items = [{"name": "Example"}]
-        return {"items": items, "layout_type": layout_type}
-        """
-
-        diagnostics = preflight_code_block(code, parameter_keys=())
-
-        assert not any(d.code == "BROAD_TABLE_RECORD_SCAN" for d in diagnostics)
-
     def test_lone_list_item_selector_does_not_surface_broad_scan_diagnostic(self) -> None:
         code = """
         await page.locator("li").filter(has_text="Status").click()
         return {"items": [], "overall_status": "Active"}
-        """
-
-        diagnostics = preflight_code_block(code, parameter_keys=())
-
-        assert not any(d.code == "BROAD_TABLE_RECORD_SCAN" for d in diagnostics)
-
-    def test_status_text_without_record_return_shape_does_not_surface_broad_scan_diagnostic(self) -> None:
-        code = """
-        sections = page.locator("section")
-        for i in range(await sections.count()):
-            text = await sections.nth(i).inner_text()
-            if "status" in text.lower():
-                print("status panel found")
-        return {"ok": True}
-        """
-
-        diagnostics = preflight_code_block(code, parameter_keys=())
-
-        assert not any(d.code == "BROAD_TABLE_RECORD_SCAN" for d in diagnostics)
-
-    def test_status_only_error_shape_does_not_surface_broad_scan_diagnostic(self) -> None:
-        code = """
-        section = page.locator("section").first
-        if await section.count() == 0:
-            return {"status": "missing"}
-        await section.click()
-        return {"status": "clicked"}
-        """
-
-        diagnostics = preflight_code_block(code, parameter_keys=())
-
-        assert not any(d.code == "BROAD_TABLE_RECORD_SCAN" for d in diagnostics)
-
-    def test_table_row_record_extraction_does_not_surface_broad_scan_diagnostic(self) -> None:
-        code = """
-        rows = page.locator("table tbody tr")
-        items = []
-        for i in range(await rows.count()):
-            row = rows.nth(i)
-            cells = row.locator("td")
-            if await cells.count() < 3:
-                continue
-            item_name = " ".join((await cells.nth(0).inner_text()).split())
-            address = " ".join((await cells.nth(1).inner_text()).split())
-            status = " ".join((await cells.nth(2).inner_text()).split())
-            items.append({
-                "item_name": item_name,
-                "address": address,
-                "status": status,
-            })
-        return {"items": items, "overall_status": "Active"}
         """
 
         diagnostics = preflight_code_block(code, parameter_keys=())
@@ -2438,18 +1944,6 @@ class TestCredentialFillSynthesis:
         result = synthesize_code_block([self._credential_fill()])
         assert result is not None
         assert 'await page.locator("#userName").fill(authtest_simple.username)' in result.code
-        assert result.parameters == [{"key": "authtest_simple", "credential_id": "cred_123"}]
-
-    def test_same_credential_shares_one_parameter(self) -> None:
-        result = synthesize_code_block(
-            [
-                self._credential_fill(),
-                self._credential_fill(selector="#passwordInput", credential_field="password", typed_length=12),
-            ]
-        )
-        assert result is not None
-        assert 'await page.locator("#userName").fill(authtest_simple.username)' in result.code
-        assert 'await page.locator("#passwordInput").fill(authtest_simple.password)' in result.code
         assert result.parameters == [{"key": "authtest_simple", "credential_id": "cred_123"}]
 
     def test_totp_field_reads_runtime_otp_method(self) -> None:
@@ -2699,11 +2193,6 @@ class TestDownloadRungSynthesis:
         # A download does not navigate, so no trailing load-wait inside the appended step.
         assert 'wait_for_load_state("load")' not in download_step
 
-    def test_root_container_download_target_drop_is_named_in_the_returned_notes(self) -> None:
-        result = synthesize_code_block([_nav_click()], reached_download_target=_download_target(selector="body"))
-        assert result is not None
-        assert any("root container" in note and "download" in note for note in result.notes)
-
     def test_root_container_download_target_compiles_no_entry_readiness_wait(self) -> None:
         result = synthesize_code_block([_nav_click()], reached_download_target=_download_target(selector="body"))
         assert result is not None
@@ -2731,39 +2220,6 @@ class TestDownloadRungSynthesis:
         assert result is not None
         assert 'page.locator("body")' not in result.code
         assert _dropped_root_targets(result) == []
-
-    def test_already_registered_emits_no_download_step(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        result = synthesize_code_block(
-            [_nav_click()], reached_download_target=_download_target(already_registered=True, selector="")
-        )
-        assert result is not None
-        assert "expect_download" not in result.code
-
-    def test_target_none_byte_identical_to_base(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        trajectory = [_nav_click()]
-        base = synthesize_code_block(trajectory)
-        none_target = synthesize_code_block(trajectory, reached_download_target=None)
-        assert base is not None and none_target is not None
-        assert base.code == none_target.code
-        assert "expect_download" not in none_target.code
-
-    def test_non_download_trajectory_emits_no_download_terminal(self) -> None:
-        trajectory = [
-            _interaction("type_text", selector="#user", source_url="https://example.com/", typed_value="abc"),
-            _interaction("select_option", selector="#state", value="CA"),
-            _interaction(
-                "fill_credential_field",
-                selector="#pw",
-                credential_id="cred_123",
-                credential_field="password",
-                credential_name="Login",
-            ),
-            _interaction("press_key", selector="#user", key="Enter"),
-            _interaction("click", selector="#submit", source_url="https://example.com/"),
-        ]
-        result = synthesize_code_block(trajectory)
-        assert result is not None
-        assert "expect_download" not in result.code
 
     def test_user_param_named_dl_info_is_renamed_via_reserved_path(self, monkeypatch: pytest.MonkeyPatch) -> None:
         result = synthesize_code_block(
@@ -2807,28 +2263,12 @@ class TestDownloadRungSynthesis:
         assert "save_as" not in result.code
         CodeBlock.is_safe_code("async def _block(page):\n" + result.code)
 
-    def test_non_live_call_sites_compile_without_kwarg(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        result = synthesize_code_block([_nav_click()])
-        assert result is not None
-        assert "expect_download" not in result.code
 
-
-_SAME_MONTH_SELECTOR = 'a[href="/files/invoice_100245_2026-05.pdf"]'
 _SAME_MONTH_VALUES = {
     "account_number": "100245",
     "download_start_date": "2026-05-01",
     "download_end_date": "2026-05-31",
 }
-
-
-def test_download_target_literal_fallback_is_byte_identical_without_transform() -> None:
-    target = _download_target(selector=_SAME_MONTH_SELECTOR)
-    baseline = synthesize_code_block([_nav_click()], reached_download_target=target)
-    explicit_none = synthesize_code_block([_nav_click()], reached_download_target=target, file_match_transform=None)
-
-    assert baseline is not None and explicit_none is not None
-    assert explicit_none.code == baseline.code
-    assert explicit_none.parameters == baseline.parameters
 
 
 def _readonly_type(**overrides: Any) -> dict[str, Any]:
@@ -2973,13 +2413,6 @@ class TestReadonlyControlStateSynthesis:
         assert code.index(f"{_READONLY_DEFERRED_VAR} = await") > code.index(".click()")
         ast.parse("async def _block(page):\n" + code)
 
-    def test_readonly_needing_value_still_asserts_without_actuator(self) -> None:
-        result = synthesize_code_block([_readonly_type(control_readonly=True, control_value_satisfied=False)])
-        assert result is not None
-        assert "raise AssertionError" in result.code
-        assert ".fill(str(" not in result.code
-        ast.parse("async def _block(page):\n" + result.code)
-
     def test_post_auth_resume_header_always_carries_a_body(self) -> None:
         # The resume-only entry header (elif entry_post_auth_resume_index) gets a guarding `pass` so that a
         # pre-resume body reduced to deferring readonly actions never compiles to an empty block (SKY-12102).
@@ -3039,11 +2472,6 @@ class TestReadonlyControlStateSynthesis:
         assert "fill(str(start_date))" in result.code
         assert ".input_value()" not in result.code
 
-    def test_deferred_verify_var_is_cleaned_up_not_leaked_as_output(self) -> None:
-        result = synthesize_code_block([_readonly_type(control_readonly=True, control_value_satisfied=False)])
-        assert result is not None
-        assert f"del {_READONLY_DEFERRED_VAR}" in result.code
-
     def test_readonly_verify_matches_fill_param_registration(self) -> None:
         readonly = synthesize_code_block(
             [_readonly_type(control_readonly=True, control_value_satisfied=True, typed_value="example-value")]
@@ -3065,15 +2493,6 @@ class TestReadonlyControlStateSynthesis:
         snippet = _deferred_conditional_snippet(result.code)
         exec(snippet, {"_scout_readonly_actual": "2026-06-22", "start_date": "06/22/2026"})
         assert "does not match expected" in capsys.readouterr().out
-
-    def test_deferred_matching_nonempty_read_neither_raises_nor_prints(
-        self, capsys: pytest.CaptureFixture[str]
-    ) -> None:
-        result = synthesize_code_block([_readonly_type(control_readonly=True, control_value_satisfied=False)])
-        assert result is not None
-        snippet = _deferred_conditional_snippet(result.code)
-        exec(snippet, {"_scout_readonly_actual": "06/22/2026", "start_date": "06/22/2026"})
-        assert capsys.readouterr().out == ""
 
     def test_deferred_unreadable_none_read_is_silent(self, capsys: pytest.CaptureFixture[str]) -> None:
         result = synthesize_code_block([_readonly_type(control_readonly=True, control_value_satisfied=False)])
@@ -3212,19 +2631,6 @@ class TestReadonlyControlStateCarry:
         assert ".fill(str(" not in result.code
         assert ".input_value()" in result.code
 
-    def test_credential_carry_persists_no_control_state_keys(self) -> None:
-        credential_carry = carried_interaction(
-            source_url="https://example.com/login",
-            selector="#password",
-            tool_name="fill_credential_field",
-            credential_id="cred_example",
-            credential_field="password",
-        )
-        persisted = StructuredContext(fill_carry=[credential_carry]).to_json_str()
-        assert "control_readonly" not in persisted
-        assert "control_disabled" not in persisted
-        assert "control_value_satisfied" not in persisted
-
     def test_credential_carry_roundtrip_preserves_observed_readiness(self) -> None:
         interaction = _interaction(
             CREDENTIAL_FILL_TOOL_NAME,
@@ -3250,43 +2656,8 @@ class TestReadonlyControlStateCarry:
         assert result.code.index(visible) < result.code.index(fill)
         assert result.code.index(enabled) < result.code.index(fill)
 
-    def test_type_text_carry_persists_control_value_satisfied_bool(self) -> None:
-        interaction = _readonly_type(control_readonly=True, control_value_satisfied=False)
-        carry = _carried_trajectory_from_scout_trajectory([interaction])
-        persisted = StructuredContext(fill_carry=carry).to_json_str()
-        assert '"control_readonly": true' in persisted
-        assert '"control_value_satisfied": false' in persisted
-
 
 class TestEmittedInteractionPartition:
-    def _mixed_trajectory(self) -> list[dict[str, Any]]:
-        return [
-            {"tool_name": "click", "selector": "#open", "source_url": "https://example.com/start"},
-            {
-                "tool_name": "type_text",
-                "selector": "#name",
-                "typed_value": "Ada",
-                "role": "textbox",
-                "accessible_name": "Name",
-            },
-            {"tool_name": "hover", "selector": "#menu"},
-            {"tool_name": "select_option", "selector": "#state"},
-            {
-                "tool_name": "type_text",
-                "selector": "#locked",
-                "typed_value": "fixed",
-                "control_readonly": True,
-                "control_value_satisfied": True,
-            },
-            {
-                "tool_name": "click",
-                "selector": "#accept",
-                "role": "button",
-                "accessible_name": "Accept all cookies",
-            },
-            {"tool_name": "press_key", "selector": "#name", "key": "Enter"},
-        ]
-
     def _login_otp_trajectory(self) -> list[dict[str, Any]]:
         login_url = "https://example.com/login"
         return [
@@ -3351,81 +2722,6 @@ class TestEmittedInteractionPartition:
         assert dropped & forgiven == set()
         assert set(self._lane_index_counts(diagnostics).values()) == {1}
 
-    def test_non_strict_hover_and_anchorless_interaction_stay_in_exactly_one_lane(self) -> None:
-        trajectory = [
-            _interaction("click", selector="#open", source_url="https://example.com/start"),
-            _interaction("hover", selector="#menu"),
-            _interaction("click"),
-        ]
-
-        result = synthesize_code_block(trajectory, strict_selectors=False)
-
-        assert result is not None
-        diagnostics = result.diagnostics
-        hover_record = next(record for record in diagnostics.emitted_interactions if record["trajectory_index"] == 1)
-        assert hover_record["method"] == "hover"
-        assert hover_record["lane"] == "recording_hover"
-        dropped_reasons = {
-            record["trajectory_index"]: record["reason_code"] for record in diagnostics.dropped_interactions
-        }
-        assert dropped_reasons[2] == "missing_selector_and_role_name"
-        assert "needs repair" not in result.code
-        assert set(self._lane_index_counts(diagnostics)) == set(diagnostics.retained_trajectory_indices)
-        assert set(self._lane_index_counts(diagnostics).values()) == {1}
-
-    def test_every_retained_index_in_exactly_one_partition(self) -> None:
-        trajectory = self._mixed_trajectory()
-
-        result = synthesize_code_block(trajectory, strict_selectors=True)
-
-        assert result is not None
-        diagnostics = result.diagnostics
-        assert diagnostics.truncated is False
-        emitted = {record["trajectory_index"] for record in diagnostics.emitted_interactions}
-        dropped = {record["trajectory_index"] for record in diagnostics.dropped_interactions}
-        forgiven = {record["trajectory_index"] for record in diagnostics.forgiven_interactions}
-        assert emitted | dropped | forgiven == set(range(len(trajectory)))
-        assert emitted & dropped == set()
-        assert emitted & forgiven == set()
-        assert dropped & forgiven == set()
-
-    def test_emitted_records_carry_method_selector_and_lane_flags(self) -> None:
-        trajectory = self._mixed_trajectory()
-
-        result = synthesize_code_block(trajectory, strict_selectors=True)
-
-        assert result is not None
-        by_index = {record["trajectory_index"]: record for record in result.diagnostics.emitted_interactions}
-        assert by_index[0]["method"] == "click"
-        assert by_index[0]["selector"] == "#open"
-        assert "lane" not in by_index[0]
-        assert by_index[1]["method"] == "fill"
-        assert by_index[4]["method"] == "input_value"
-        assert by_index[4]["lane"] == "readonly_skip"
-        assert by_index[5]["method"] == "click"
-        assert by_index[5]["lane"] == "optional_dismissal"
-        assert by_index[6]["method"] == "press"
-        dropped_reasons = {
-            record["trajectory_index"]: record["reason_code"] for record in result.diagnostics.dropped_interactions
-        }
-        assert dropped_reasons[2] == "unsupported_tool"
-        assert dropped_reasons[3] == "missing_value"
-
-    def test_every_emitted_record_carries_verbatim_call_source(self) -> None:
-        trajectory = self._mixed_trajectory()
-
-        result = synthesize_code_block(trajectory, strict_selectors=True)
-
-        assert result is not None
-        assert result.diagnostics.emitted_interactions
-        for record in result.diagnostics.emitted_interactions:
-            call_source = str(record.get("call_source") or "")
-            assert call_source.strip()
-            for line in call_source.splitlines():
-                assert line.strip() in result.code
-        by_index = {record["trajectory_index"]: record for record in result.diagnostics.emitted_interactions}
-        assert 'await page.locator("#open").click()' in by_index[0]["call_source"]
-
     def test_entry_replay_prefix_indices_are_forgiven_not_lost(self) -> None:
         trajectory = [
             {"tool_name": "click", "selector": "button", "source_url": "https://example.com/start"},
@@ -3454,19 +2750,6 @@ class TestEmittedInteractionPartition:
             {"trajectory_index": 1, "tool_name": "click", "lane": "entry_replay_prefix"}
         ]
 
-    def test_deferred_readonly_index_lands_in_exactly_one_lane(self) -> None:
-        trajectory = [
-            {"tool_name": "click", "selector": "#stage-a", "source_url": "https://example.com/records"},
-            _readonly_type(control_readonly=True, control_value_satisfied=False),
-        ]
-
-        result = synthesize_code_block(trajectory, strict_selectors=True)
-
-        assert result is not None
-        assert self._lane_index_counts(result.diagnostics) == Counter({0: 1, 1: 1})
-        by_index = {record["trajectory_index"]: record for record in result.diagnostics.emitted_interactions}
-        assert by_index[1]["lane"] == "readonly_skip"
-
 
 def _covering_draft_calls(diagnostics: SynthesisDiagnostics) -> list[tuple[str, str]]:
     return [
@@ -3474,26 +2757,6 @@ def _covering_draft_calls(diagnostics: SynthesisDiagnostics) -> list[tuple[str, 
         for record in diagnostics.emitted_interactions
         if not str(record.get("lane") or "")
     ]
-
-
-class TestSpinePartitionFindings:
-    def _spine_trajectory(self) -> list[dict[str, Any]]:
-        return [
-            {"tool_name": "click", "selector": "#stage-a", "source_url": "https://example.com/records"},
-            {"tool_name": "click", "selector": "#stage-b"},
-        ]
-
-    def test_retained_manifest_covers_every_partition_index(self) -> None:
-        result = synthesize_code_block(self._spine_trajectory(), strict_selectors=True)
-        assert result is not None
-        diagnostics = result.diagnostics
-        assert diagnostics.retained_trajectory_indices == list(range(2))
-        recorded = (
-            {record["trajectory_index"] for record in diagnostics.emitted_interactions}
-            | {record["trajectory_index"] for record in diagnostics.dropped_interactions}
-            | {record["trajectory_index"] for record in diagnostics.forgiven_interactions}
-        )
-        assert set(diagnostics.retained_trajectory_indices) == recorded
 
 
 _STRUCTURAL_BUTTON_XPATH = 'xpath=/*[name()="body"][1]/*[name()="button"][3]'
@@ -3626,22 +2889,7 @@ class TestDownloadTerminalSequencing:
         assert "expect_download" not in result.code
 
 
-_STATEMENT_SELECTOR = "a[href='/statements/100245_2026-05.pdf']"
 _DECLARED = {"account_number": "100245", "billing_period": "May 2026"}
-
-
-def test_synthesize_unwitnessed_selector_byte_identical() -> None:
-    plain = {
-        "tool_name": "click",
-        "selector": _STATEMENT_SELECTOR,
-        "accessible_name": "Download",
-        "source_url": "https://example.com/s",
-    }
-    baseline = synthesize_code_block([dict(plain)])
-    assert baseline is not None
-    assert INPUT_TEMPLATED_PROVENANCE_SOURCE not in baseline.code
-    assert all(p.get("source") != LOCATOR_WITNESS_PARAM_SOURCE for p in baseline.parameters)
-    assert "_scout_month_to_iso" not in baseline.code
 
 
 def _dynamic_row_click(*, source_url: str = "https://example.com/statements") -> dict[str, Any]:

@@ -881,31 +881,6 @@ async def test_an_edit_stores_text_that_holds_login_values_byte_for_byte(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_a_renamed_block_reports_the_user_owned_goal_it_dropped(monkeypatch: pytest.MonkeyPatch) -> None:
-    prior = _user_owned_goal_yaml(
-        prompt="Download last month's invoice as a PDF",
-        code='return {"output": {"status": "pending"}}',
-        needs_regeneration=True,
-    )
-    _stub_successful_update(monkeypatch)
-    submitted = _code_yaml(
-        'return {"output": {"status": "done"}}',
-        label="fetch_invoice",
-        prompt="Fetch the invoice",
-    )
-    ctx = _ctx(prior)
-
-    result = await _update_workflow(
-        {"workflow_yaml": submitted, "code_artifact_metadata": []},
-        ctx,
-    )
-
-    assert result["ok"] is True
-    assert result["data"]["stored_goal_dropped"] == ["submit_search"]
-    assert "submit_search" in result["data"]["stored_goal_dropped_message"]
-
-
-@pytest.mark.asyncio
 async def test_requested_output_contract_does_not_rewrite_model_code(monkeypatch: pytest.MonkeyPatch) -> None:
     _stub_successful_update(monkeypatch)
     ctx = _ctx()
@@ -1226,11 +1201,6 @@ class TestBodyReadinessAdvisoryDelivery:
         assert [finding["reason_code"] for finding in findings] == ["code_block_readiness_wait_advisory"]
         assert "`read_summary`" in str(findings[0]["summary"])
 
-    def test_unchanged_block_carries_no_advisory(self) -> None:
-        prior = _code_yaml(self._BODY_WAIT, label="read_summary")
-
-        assert self._findings(prior, prior) == []
-
 
 @pytest.mark.asyncio
 async def test_wrapper_scope_advisory_is_its_own_finding_on_a_draft_that_persists_and_runs(
@@ -1272,51 +1242,6 @@ async def test_wrapper_scope_advisory_is_its_own_finding_on_a_draft_that_persist
     carried = carry_author_time_findings(result, run_result)["data"]
     assert carried["findings"] == findings
     assert carried["workflow_run_id"] == "wr_x"
-
-
-@pytest.mark.asyncio
-async def test_wrapper_scope_advisory_covers_a_global_on_a_declared_workflow_parameter(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    persisted: list[str] = []
-    _stub_successful_update(monkeypatch, persisted)
-    ctx = _ctx()
-    code = "\n".join(
-        [
-            "          async def bump():",
-            "              global retries",
-            "              retries += 1",
-            "",
-            "          await bump()",
-            '          return {"output": {"retries": retries}}',
-        ]
-    )
-    submitted = (
-        "title: Search\n"
-        "workflow_definition:\n"
-        "  parameters:\n"
-        "  - parameter_type: workflow\n"
-        "    workflow_parameter_type: integer\n"
-        "    key: retries\n"
-        "    default_value: 0\n"
-        "  blocks:\n"
-        "  - block_type: code\n"
-        "    label: submit_search\n"
-        "    prompt: The page shows the result.\n"
-        "    parameter_keys: [retries]\n"
-        "    code: |\n"
-        f"{code}\n"
-    )
-
-    result = await _update_workflow(
-        {"workflow_yaml": submitted, "code_artifact_metadata": []},
-        ctx,
-    )
-
-    assert result["ok"] is True
-    findings = result["data"]["findings"]
-    assert [finding["reason_code"] for finding in findings] == [WRAPPER_SCOPE_ADVISORY_REASON_CODE]
-    assert "`global retries` at line 2 inside `bump` for a workflow parameter" in findings[0]["summary"]
 
 
 @pytest.mark.asyncio

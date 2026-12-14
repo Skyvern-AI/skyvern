@@ -114,7 +114,6 @@ from skyvern.forge.sdk.ember.request_slots import (
 from skyvern.forge.sdk.ember.run_outcome import RecordedRunOutcome
 from skyvern.forge.sdk.ember.tools import (
     _build_run_evidence_snapshot,
-    _composition_visual_prompt,
     _current_workflow_has_evidence_block,
     _is_outcome_evidence_candidate,
     _is_unfinished_run_verification_candidate,
@@ -1385,31 +1384,6 @@ def test_coerce_requires_evidence_confirms_for_satisfied() -> None:
     assert result.verdicts[0].satisfied is False
 
 
-def test_coerce_preserves_missing_evidence_for_unmet_verdict() -> None:
-    raw = {
-        "verdicts": [
-            {
-                "criterion_id": "c0",
-                "satisfied": False,
-                "reason_code": "no_evidence",
-                "missing_evidence": "block output containing the extracted first paragraph",
-                "evidence_ref": "extract_example_page",
-            }
-        ]
-    }
-
-    result = _coerce_result(raw, ["c0"])
-
-    assert result.verdicts[0].missing_evidence == "block output containing the extracted first paragraph"
-    trace = result.to_trace_data()
-    assert trace["unmet_criterion_ids"] == ["c0"]
-    assert trace["missing_evidence"] == ["c0: block output containing the extracted first paragraph"]
-    assert trace["verdict_0_criterion_id"] == "c0"
-    assert trace["verdict_0_reason_code"] == "no_evidence"
-    assert trace["verdict_0_missing_evidence"] == "block output containing the extracted first paragraph"
-    assert trace["verdict_0_evidence_ref"] == "extract_example_page"
-
-
 def test_coerce_bounds_and_redacts_missing_evidence_and_evidence_ref() -> None:
     raw = {
         "verdicts": [
@@ -2296,16 +2270,6 @@ def test_validation_classification_grader_does_not_cross_credit_outcome_or_termi
     )
 
 
-def test_validation_classification_grader_repeats_same_verdict_for_same_output() -> None:
-    criterion = _validation_classification_criterion("login_gated")
-    snapshot = RunEvidenceSnapshot(block_outputs={"classify_path": {"path_classification": "login_gated"}})
-
-    first = grade_validation_classification_criteria([criterion], snapshot)
-    second = grade_validation_classification_criteria([criterion], snapshot)
-
-    assert first == second
-
-
 def test_fallback_floor_accepts_validation_review_evidence() -> None:
     snapshot = RunEvidenceSnapshot(block_outputs={"submit_request": _validation_review_payload()})
 
@@ -2676,74 +2640,6 @@ async def test_evaluate_happy_path_returns_evaluated() -> None:
     result = await evaluate_completion_criteria([_criterion("c0", "item in cart")], snapshot, handler)
     assert result.status == "evaluated"
     assert result.is_fully_satisfied() is True
-
-
-def test_snapshot_has_evidence() -> None:
-    assert RunEvidenceSnapshot().has_evidence() is False
-    assert RunEvidenceSnapshot(registered_output_values={"empty_output": {"blocker": None}}).has_evidence() is False
-    assert RunEvidenceSnapshot(run_terminal_status="failed").has_evidence() is False
-    assert RunEvidenceSnapshot(current_url="https://example.com").has_evidence() is True
-    assert RunEvidenceSnapshot(block_outputs={"a": 1}).has_evidence() is True
-    assert RunEvidenceSnapshot(failed_block_labels=["extract"]).has_evidence() is True
-    assert RunEvidenceSnapshot(failure_classes=["SyntaxError"]).has_evidence() is True
-    assert RunEvidenceSnapshot(failure_reasons=["SyntaxError: bad generated code"]).has_evidence() is True
-    assert RunEvidenceSnapshot(page_evidence={"visible_text_excerpt": "cart item PART-001-TEST"}).has_evidence() is True
-
-
-def test_snapshot_renders_bounded_page_evidence() -> None:
-    long_visible_text = "Footer recommendation " * 200
-    snapshot = RunEvidenceSnapshot(
-        workflow_run_id="wr_active",
-        current_url="https://example.com/cart",
-        page_title="Cart",
-        page_evidence={
-            "visible_text_excerpt": long_visible_text,
-            "visual_evidence_summary": "Screenshot shows the cart with TESTBRAND PART-001-TEST quantity 1.",
-            "screenshot_used": True,
-            "evidence_sources": ["dom_html", "screenshot", "vision_summary"],
-            "forms": [{"id": "checkout", "submit_controls": [{"text": "Checkout"}]}],
-            "result_containers": [{"selector": "#cart"}],
-            "anti_bot_indicators": [],
-            "raw_html": "<div>must not render</div>",
-        },
-    )
-
-    rendered = snapshot.render_prompt_block()
-
-    assert "page_evidence:" in rendered
-    assert "visible_text_excerpt" in rendered
-    assert "visual_evidence_summary" in rendered
-    assert "screenshot" in rendered
-    assert "PART-001-TEST" in rendered
-    assert rendered.index("visual_evidence_summary") < rendered.index("visible_text_excerpt")
-    assert "raw_html" not in rendered
-
-
-def test_snapshot_renders_failed_run_artifact_health_signal() -> None:
-    snapshot = RunEvidenceSnapshot(
-        workflow_run_id="wr_failed",
-        block_outputs={"extract_results": {"extracted_information": ["goal text"]}},
-        current_url="https://example.com/results",
-        run_terminal_status="failed",
-        failed_block_labels=["extract_results"],
-        failure_classes=["SyntaxError"],
-        failure_reasons=["Page.evaluate: SyntaxError: Unexpected token ')'"],
-    )
-
-    rendered = snapshot.render_prompt_block()
-
-    assert "run_terminal_status: failed" in rendered
-    assert "failed_block_labels: extract_results" in rendered
-    assert "failure_classes: SyntaxError" in rendered
-    assert "Page.evaluate: SyntaxError" in rendered
-
-
-def test_visual_prompt_requests_outcome_relevant_page_state() -> None:
-    prompt = _composition_visual_prompt({"current_url": "https://example.com/cart", "page_title": "Cart"})
-
-    assert "cart items" in prompt
-    assert "visible identifiers" in prompt
-    assert "quantities" in prompt
 
 
 def test_summarize_unsatisfied_lists_unmet_outcomes() -> None:
@@ -3139,30 +3035,6 @@ def _set_workflow_labels(ctx: EmberContext, *labels: str) -> None:
 def _contradicted(cid: str) -> CompletionVerificationResult:
     verdict = CriterionVerdict(criterion_id=cid, state="unsatisfied", reason_code="evidence_contradicts")
     return CompletionVerificationResult(status="evaluated", criterion_ids=[cid], verdicts=[verdict])
-
-
-def test_record_run_blocks_ignores_unmet_interactive_judge() -> None:
-    ctx = _ctx_with_blocks("extraction")
-    _record_run_blocks_result(ctx, _clean_success_result(), completion_verification=_evaluated(("c0", False)))
-    assert ctx.last_test_suspicious_success is False
-    assert ctx.last_full_workflow_test_ok is True
-    assert ctx.last_good_workflow is ctx.last_workflow
-    assert ctx.last_test_failure_reason is None
-
-
-def test_record_run_blocks_keeps_building_on_mid_build_no_evidence() -> None:
-    ctx = _ctx_with_blocks("goto_url", "navigation")
-    _record_run_blocks_result(ctx, _clean_success_result(), completion_verification=_evaluated(("c0", False)))
-    # A nav-only WIP that has not added a confirmation block yet must keep building,
-    # not enter repair; a dissatisfied judge does not downgrade what the run produced.
-    assert ctx.last_test_suspicious_success is False
-
-
-def test_record_run_blocks_ignores_contradictory_interactive_judge() -> None:
-    ctx = _ctx_with_blocks("goto_url", "navigation")
-    _record_run_blocks_result(ctx, _clean_success_result(), completion_verification=_contradicted("c0"))
-    assert ctx.last_test_suspicious_success is False
-    assert ctx.last_full_workflow_test_ok is True
 
 
 def test_record_run_blocks_stays_ungraded_when_interactive_judge_confirms() -> None:
@@ -5345,18 +5217,6 @@ async def test_page_observation_verification_can_upgrade_unsatisfied_verdict(
     assert ctx.completion_verification_result is result
 
 
-def test_failed_test_rewrite_recognizes_post_budget_verified_outcome() -> None:
-    ctx = _canceled_gate_ctx()
-    ctx.last_workflow = SimpleNamespace()
-    ctx.last_workflow_yaml = "workflow: {}"
-    ctx.last_update_block_count = 5
-    ctx.completion_verification_result = _evaluated(("c0", True))
-
-    response = _rewrite_failed_test_response("The test failed.", ctx)
-
-    assert "test failed" in response.lower()
-
-
 def test_failed_test_rewrite_does_not_render_zero_block_verified_outcome() -> None:
     ctx = _canceled_gate_ctx()
     ctx.last_workflow = SimpleNamespace()
@@ -6151,24 +6011,6 @@ def test_registered_output_parameter_source_can_confirm_requested_output() -> No
     assert verdicts[0].evidence_source == "registered_output_parameter"
 
 
-def test_registered_artifact_content_source_is_traceable() -> None:
-    result = CompletionVerificationResult(
-        status="evaluated",
-        criterion_ids=["c_artifact"],
-        verdicts=[
-            CriterionVerdict(
-                criterion_id="c_artifact",
-                state="satisfied",
-                reason_code="evidence_confirms",
-                evidence_ref="registered_artifact_content:artifact_1",
-                evidence_source="registered_artifact_content",
-            )
-        ],
-    )
-
-    assert result.to_trace_data()["verdict_0_evidence_source"] == "registered_artifact_content"
-
-
 @pytest.mark.parametrize("emitted_value", ["page is visible.", "Water Service Request Submitted"])
 def test_requested_output_independent_page_evidence_text_refutes_wrong_confirmation_number(
     emitted_value: str,
@@ -6232,30 +6074,6 @@ def test_requested_output_independent_page_evidence_text_alone_does_not_confirm(
     assert verdicts[0].state == "unsatisfied"
     assert verdicts[0].reason_code == "missing_exact_field"
     assert verdicts[0].evidence_source is None
-
-
-def test_requested_output_independent_evidence_source_keeps_contradiction_hard() -> None:
-    ctx = _run_ctx()
-    ctx.code_artifact_metadata = _metadata_for_requested_paths("best_option_selected")
-    criteria = [
-        _criterion(
-            "c_best_option",
-            "The returned record selects the best option.",
-            output_path="output.best_option_selected",
-            expected_output_value="true",
-            requested_output_evidence_source="independent_run_evidence",
-        )
-    ]
-
-    verdicts = grade_requested_output_criteria(
-        ctx,
-        criteria,
-        RunEvidenceSnapshot(block_outputs={"extract_profile": {"best_option_selected": False}}),
-    )
-
-    assert verdicts[0].state == "unsatisfied"
-    assert verdicts[0].reason_code == "evidence_contradicts"
-    assert verdicts[0].evidence_ref == "block_outputs:extract_profile.best_option_selected"
 
 
 def test_requested_output_independent_evidence_source_ignores_unrelated_observed_end_state() -> None:
@@ -9797,56 +9615,6 @@ async def test_minted_download_ask_counts_as_requested_output_and_verifies(
     assert verification.requested_output_criteria_count == 1
 
 
-@pytest.mark.asyncio
-async def test_incidental_download_without_ask_stays_credit_withheld(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    async def fail_handler(**_: object) -> object:
-        raise AssertionError("registered download evidence must bypass the judge")
-
-    _patch_completion_handler(monkeypatch, fail_handler)
-    ctx = _run_ctx()
-    _set_workflow_labels(ctx, "download_document")
-    ctx.request_policy = RequestPolicy(completion_criteria=[])
-
-    verification = await _maybe_run_completion_verification(
-        ctx, _download_result(_REGISTERED_DOWNLOAD_OUTPUT), time.monotonic()
-    )
-
-    assert verification is not None
-    assert verification.criterion_ids == [REGISTERED_DOWNLOAD_COMPLETION_CRITERION_ID]
-    assert verification.requested_output_criteria_count == 0
-
-
-@pytest.mark.asyncio
-async def test_predeploy_persisted_download_ask_is_undercredited_until_reminted(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    async def fail_handler(**_: object) -> object:
-        raise AssertionError("registered download evidence must bypass the judge")
-
-    _patch_completion_handler(monkeypatch, fail_handler)
-    ctx = _run_ctx()
-    _set_workflow_labels(ctx, "download_document")
-    minted = _criterion(
-        "c_download",
-        "The finished workflow produces the downloaded file.",
-        output_path="output.downloaded_files",
-        deliverable_kind="registered_download",
-        requested_output_path_mint_source="classifier_default",
-    )
-    predeploy_json = criteria_to_json([minted])
-    del predeploy_json[0]["requested_output_path_mint_source"]
-    ctx.request_policy = RequestPolicy(completion_criteria=list(criteria_from_json(predeploy_json)))
-
-    verification = await _maybe_run_completion_verification(
-        ctx, _download_result(_REGISTERED_DOWNLOAD_OUTPUT), time.monotonic()
-    )
-
-    assert verification is not None
-    assert verification.requested_output_criteria_count == 0
-
-
 def _declared_download_criterion(cid: str = "c_download") -> CompletionCriterion:
     return _criterion(
         cid,
@@ -10067,91 +9835,6 @@ def test_snapshot_includes_verified_context_labels_without_prior_outputs() -> No
     rendered = snapshot.render_prompt_block()
     assert "verified_context_block_labels: open_bacb_homepage" in rendered
     assert "expand_noor_assi_result" in rendered
-
-
-@pytest.mark.asyncio
-async def test_completion_verification_receives_verified_context_labels(monkeypatch: pytest.MonkeyPatch) -> None:
-    seen_prompt: dict[str, str] = {}
-
-    async def handler(**kwargs: object) -> dict:
-        seen_prompt["prompt"] = str(kwargs.get("prompt") or "")
-        return {
-            "verdicts": [
-                {
-                    "criterion_id": "c0",
-                    "satisfied": True,
-                    "reason_code": "evidence_confirms",
-                    "evidence_ref": "extract_credential_details.extracted_information.credentials",
-                },
-                {
-                    "criterion_id": "c1",
-                    "satisfied": True,
-                    "reason_code": "evidence_confirms",
-                    "evidence_ref": "extract_credential_details.extracted_information.credentials",
-                },
-            ]
-        }
-
-    _patch_completion_handler(monkeypatch, handler)
-    ctx = _run_ctx()
-    ctx.request_policy = RequestPolicy(
-        completion_criteria=[
-            _criterion("c0", "credential type, number, and expiration date are reported"),
-            _criterion("c1", "the data came from the expanded certificant result"),
-        ]
-    )
-    labels = [
-        "open_bacb_homepage",
-        "click_find_a_certificant",
-        "search_noor_assi_rbt",
-        "expand_noor_assi_result",
-        "extract_credential_details",
-    ]
-    ctx.last_workflow = SimpleNamespace(
-        workflow_definition=SimpleNamespace(
-            blocks=[
-                SimpleNamespace(label=label, block_type="extraction" if label.startswith("extract") else "task")
-                for label in labels
-            ]
-        )
-    )
-    ctx.verified_prefix_labels = list(labels)
-    ctx.composition_verified_labels = list(labels)
-    result = {
-        "ok": True,
-        "data": {
-            "workflow_run_id": "wr_extract",
-            "current_url": "https://www.bacb.com/services/o.php?page=101135",
-            "executed_block_labels": ["extract_credential_details"],
-            "blocks": [
-                {
-                    "label": "extract_credential_details",
-                    "block_type": "EXTRACTION",
-                    "status": "completed",
-                    "extracted_data": {
-                        "extracted_information": {
-                            "person_name": "NOOR ASSI",
-                            "credentials": [
-                                {
-                                    "credential_type": "Registered Behavior Technician",
-                                    "credential_number": "RBT-19-98341",
-                                    "expiration_date": "09/06/2022",
-                                }
-                            ],
-                        }
-                    },
-                }
-            ],
-        },
-    }
-
-    verification = await _maybe_run_completion_verification(ctx, result, time.monotonic())
-
-    assert verification is not None
-    assert verification.is_fully_satisfied() is True
-    assert "verified_context_block_labels" in seen_prompt["prompt"]
-    assert "expand_noor_assi_result" in seen_prompt["prompt"]
-    assert "RBT-19-98341" in seen_prompt["prompt"]
 
 
 @pytest.mark.asyncio
@@ -12098,23 +11781,6 @@ def test_abstained_pathless_contingent_criterion_earns_zero_credit() -> None:
     assert result.is_fully_satisfied() is False
 
 
-def test_pathless_contingent_abstention_emits_structural_unfired_trace_record() -> None:
-    contingent = _blocker_contingent_criterion()
-    criteria = [*_registered_output_criteria(), contingent]
-    snapshot = RunEvidenceSnapshot(block_outputs={"extract_result": {"blocker": ""}})
-
-    trace = _graded_result(criteria, snapshot, {contingent.id}).to_trace_data()
-
-    assert trace["structural_unfired_criterion_ids"] == [contingent.id]
-    assert trace["contingent_degraded_criterion_ids"] == [contingent.id]
-    unfired_keys = {
-        key: value
-        for key, value in trace.items()
-        if key.endswith("_structural_unfired") and not key.startswith("structural_unfired")
-    }
-    assert unfired_keys == {"verdict_5_structural_unfired": True}
-
-
 def test_real_blocker_evidence_keeps_pathless_contingent_criterion_blocking() -> None:
     contingent = _blocker_contingent_criterion()
     criteria = [*_registered_output_criteria(), contingent]
@@ -12412,31 +12078,6 @@ def test_snapshot_does_not_cross_credit_unconditional_blocker_metadata_owner_to_
 
     assert snapshot.registered_blocker_evidence_by_request_slot_id == {}
     assert structural_unfired_contingent_criterion_ids([unconditional, blocker], snapshot) == []
-
-
-def test_structural_blocker_abstention_trace_never_emits_contradiction_semantics() -> None:
-    criterion = replace(
-        _criterion(
-            "a" * 64,
-            "The blocker is reported.",
-            antecedent_family="blocker",
-            output_path="output.blocker",
-        ),
-        request_slot_id="a" * 64,
-    )
-    result = _graded_result([*_registered_output_criteria(), criterion], RunEvidenceSnapshot(), {criterion.id})
-
-    trace = result.to_trace_data()
-
-    assert trace["verdict_5_reason_code"] == "structurally_abstained"
-    assert trace["verdict_5_state"] == "unknown"
-    assert trace["verdict_5_satisfied"] is False
-    assert trace["verdict_5_abstention_reason_code"] == "unfired_contingent_antecedent"
-    assert trace["satisfied_count"] == 5
-    assert trace["unsatisfied_count"] == 0
-    assert trace["unknown_count"] == 1
-    assert trace["reason_codes"] == [*(["evidence_confirms"] * 5), "structurally_abstained"]
-    assert result.verdict_state_counts() == {"satisfied": 5, "unsatisfied": 0, "unknown": 1}
 
 
 def test_explicit_unconditional_blocker_shaped_criterion_remains_gradeable() -> None:

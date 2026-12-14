@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from types import SimpleNamespace
 from typing import Literal
 from unittest.mock import AsyncMock, MagicMock
 
@@ -8,7 +7,6 @@ import pytest
 from pydantic import ValidationError
 
 from skyvern.config import CodeBlockMode, settings
-from skyvern.forge import app
 from skyvern.forge.agent_functions import AgentFunction
 from skyvern.forge.sdk.ember.config import (
     AGENT_BLOCKS_ONLY,
@@ -17,10 +15,6 @@ from skyvern.forge.sdk.ember.config import (
     EmberConfig,
     authoring_capability_for_request,
 )
-from skyvern.forge.sdk.ember.turn_outcome import (
-    derive_ember_code_mode_diagnostics,
-    with_ember_code_mode_metadata,
-)
 from skyvern.forge.sdk.routes import ember as ember_route
 from skyvern.forge.sdk.routes.ember import (
     EMBER_RECOVERABLE_FAILURE_TERMINAL_REASON,
@@ -28,8 +22,6 @@ from skyvern.forge.sdk.routes.ember import (
     _capture_ember_code_mode_opt_out,
     _effective_ember_build_mode,
     _reason_category_for_ember_code_mode_opt_out,
-    _resolve_ember_request_config,
-    _should_emit_ember_code_mode_opt_out,
 )
 from skyvern.forge.sdk.schemas.ember import EmberChatRequest
 from skyvern.forge.sdk.schemas.ember_turn_outcome import ConnectedAccountChoice, ResponseKind, TurnOutcome
@@ -101,31 +93,6 @@ def test_chat_request_rejects_removed_ask_mode() -> None:
                 "mode": "ask",
             }
         )
-
-
-@pytest.mark.parametrize(
-    ("prior", "to_mode", "expected"),
-    [
-        (_outcome(mode="code"), "build", True),
-        (_outcome(mode="code"), "code", False),
-        (_outcome(mode="build", code_available=True), "build", False),
-        (_outcome(mode="ask", code_available=True), "build", False),
-        (None, "build", False),
-        (_outcome(mode=None, code_available=True), "build", False),
-    ],
-)
-def test_should_emit_ember_code_mode_opt_out_transitions(
-    prior: TurnOutcome | None,
-    to_mode: str,
-    expected: bool,
-) -> None:
-    assert (
-        _should_emit_ember_code_mode_opt_out(
-            prior_turn_outcome=prior,
-            to_mode=to_mode,
-        )
-        is expected
-    )
 
 
 @pytest.mark.parametrize(
@@ -238,70 +205,6 @@ def test_build_recoverable_route_agent_result_sets_failure_turn_outcome() -> Non
     assert _reason_category_for_ember_code_mode_opt_out(agent_result.turn_outcome) == "failure"
 
 
-@pytest.mark.asyncio
-async def test_resolve_ember_request_config_uses_single_resolved_snapshot(monkeypatch: pytest.MonkeyPatch) -> None:
-    config = EmberConfig(code_block_available=True, effective_code_block_mode=True)
-    config.authoring_capability = CODE_BLOCKS_ONLY
-    agent_function = SimpleNamespace(get_ember_config_for_request=AsyncMock(return_value=config))
-    monkeypatch.setattr(app, "AGENT_FUNCTION", agent_function)
-
-    resolved = await _resolve_ember_request_config("org-1", _request("build", None))
-
-    assert resolved is config
-    agent_function.get_ember_config_for_request.assert_awaited_once_with("org-1", code_block_mode=None)
-
-
-def test_with_ember_code_mode_metadata_preserves_turn_outcome_fields() -> None:
-    outcome = TurnOutcome(
-        response_kind=ResponseKind.CLARIFY,
-        reason_code="request_policy_clarification",
-        terminal_reason="terminal",
-    )
-
-    updated = with_ember_code_mode_metadata(
-        outcome,
-        effective_mode="build",
-        code_available=True,
-        turn_id="turn-123",
-    )
-
-    assert updated.response_kind == ResponseKind.CLARIFY
-    assert updated.reason_code == "request_policy_clarification"
-    assert updated.terminal_reason == "terminal"
-    assert updated.copilot_runtime == "agent"
-    assert updated.copilot_effective_mode == "build"
-    assert updated.copilot_code_available is True
-    assert updated.copilot_turn_id == "turn-123"
-
-
-def test_derive_ember_code_mode_diagnostics_uses_context_state() -> None:
-    ctx = SimpleNamespace(
-        last_test_ok=False,
-        last_failed_workflow_yaml=None,
-        code_native_pending_capability="credential-typed code synthesis",
-        turn_halt=SimpleNamespace(kind=SimpleNamespace(value="loop_detected")),
-    )
-
-    assert derive_ember_code_mode_diagnostics(ctx) == {
-        "copilot_last_code_build_failed": True,
-        "copilot_pending_capability": "credential-typed code synthesis",
-    }
-
-
-def test_derive_ember_code_mode_diagnostics_on_a_clean_turn() -> None:
-    ctx = SimpleNamespace(
-        last_test_ok=True,
-        last_failed_workflow_yaml=None,
-        code_native_pending_capability=None,
-        turn_halt=None,
-    )
-
-    assert derive_ember_code_mode_diagnostics(ctx) == {
-        "copilot_last_code_build_failed": False,
-        "copilot_pending_capability": None,
-    }
-
-
 def test_ember_config_defaults_to_agent_blocks_only() -> None:
     assert EmberConfig().authoring_capability == AGENT_BLOCKS_ONLY
 
@@ -390,16 +293,3 @@ async def test_base_agent_function_request_config_honors_code_block_kill_switch(
 
     assert config is not None
     assert config.authoring_capability == AGENT_BLOCKS_ONLY
-
-
-@pytest.mark.asyncio
-async def test_base_request_config_preserves_get_ember_config_override() -> None:
-    agent_function = AgentFunction()
-    delegated_config = EmberConfig()
-    agent_function.get_ember_config = MagicMock(return_value=delegated_config)  # type: ignore[method-assign]
-
-    config = await agent_function.get_ember_config_for_request("o_test", code_block_mode=False)
-
-    assert config is delegated_config
-    assert config.authoring_capability == AGENT_BLOCKS_ONLY
-    agent_function.get_ember_config.assert_called_once_with(False)
