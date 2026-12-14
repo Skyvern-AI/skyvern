@@ -1051,6 +1051,7 @@ def block_yaml_to_block(
         print_page_block_parameters = _resolve_block_parameters(block_yaml, parameters)
         return PrintPageBlock(
             **base_kwargs,
+            capture_format=block_yaml.capture_format,
             include_timestamp=block_yaml.include_timestamp,
             custom_filename=block_yaml.custom_filename,
             format=block_yaml.format,

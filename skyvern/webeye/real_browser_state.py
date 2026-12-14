@@ -2822,6 +2822,8 @@ class RealBrowserState(BrowserState):
     async def take_fullpage_screenshot(
         self,
         file_path: str | None = None,
+        before_capture: Callable[[], Awaitable[None]] | None = None,
+        after_capture: Callable[[], Awaitable[None]] | None = None,
     ) -> bytes:
         page = await self.__assert_page()
         return await SkyvernFrame.take_scrolling_screenshot(
@@ -2830,6 +2832,8 @@ class RealBrowserState(BrowserState):
             mode=ScreenshotMode.LITE,
             engine_selection=self.engine_selection,
             runtime_context=self._runtime_event_context,
+            before_capture=before_capture,
+            after_capture=after_capture,
         )
 
     @traced(name="skyvern.browser.post_action_screenshot")

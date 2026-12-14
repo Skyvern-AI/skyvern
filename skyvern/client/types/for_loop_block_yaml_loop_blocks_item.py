@@ -22,6 +22,7 @@ from .for_loop_block_yaml_data_schema import ForLoopBlockYamlDataSchema
 from .google_sheets_write_block_yaml_write_mode import GoogleSheetsWriteBlockYamlWriteMode
 from .pdf_fill_block_yaml_payload import PdfFillBlockYamlPayload
 from .pdf_format import PdfFormat
+from .print_page_capture_format import PrintPageCaptureFormat
 from .run_engine import RunEngine
 from .task_block_yaml_data_schema import TaskBlockYamlDataSchema
 
@@ -659,6 +660,11 @@ class ForLoopBlockYamlLoopBlocksItem_PrintPage(UniversalBaseModel):
     model: typing.Optional[typing.Dict[str, typing.Optional[typing.Any]]] = None
     ignore_workflow_system_prompt: typing.Optional[bool] = None
     next_loop_on_failure: typing.Optional[bool] = None
+    capture_format: typing.Optional[PrintPageCaptureFormat] = pydantic.Field(default=None)
+    """
+    How Print Page saves the current page. 'pdf' (default) prints it as a PDF. 'png' saves a full-page screenshot with password fields and fields whose whole value is a registered secret masked; a long page is cut off after 10 screens by default, and the PDF settings (format, landscape, print_background, include_timestamp) are ignored. Either file goes to the run's downloaded files; a later step reads file_path, filename or downloaded_file_urls from this block's output.
+    """
+
     include_timestamp: typing.Optional[bool] = None
     custom_filename: typing.Optional[str] = None
     format: typing.Optional[PdfFormat] = None

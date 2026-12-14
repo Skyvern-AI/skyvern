@@ -227,7 +227,9 @@ AGENT_BLOCK_TOOLS: dict[BlockType, BlockTool | str] = {
         ),
     ),
     BlockType.PRINT_PAGE: BlockTool(
-        PrintPageBlockYAML, ("include_timestamp", "custom_filename", "format", "landscape", "print_background")
+        PrintPageBlockYAML,
+        ("include_timestamp", "custom_filename", "format", "landscape", "print_background"),
+        description="Print the current page to PDF",
     ),
     BlockType.GOOGLE_SHEETS_READ: _CATALOG,
     BlockType.GOOGLE_SHEETS_WRITE: _CATALOG,

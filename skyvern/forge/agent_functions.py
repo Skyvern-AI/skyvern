@@ -2306,6 +2306,12 @@ class AgentFunction:
         """Cloud overrides this with the runner's canonical parameter serialization."""
         return parameters
 
+    def codeblock_credential_redaction_parameters(
+        self, parameters: dict[str, Any], credential_parameter_keys: Collection[str]
+    ) -> dict[str, Any]:
+        """Cloud overrides this with the runner's redaction form, which drops credential field names."""
+        return parameters
+
     def page_operation_contracts(self) -> PageOperationContracts | None:
         return None
 

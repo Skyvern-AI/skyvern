@@ -677,6 +677,20 @@ class PDFFormat(StrEnum):
     TABLOID = "Tabloid"
 
 
+class PrintPageCaptureFormat(StrEnum):
+    PDF = "pdf"
+    PNG = "png"
+
+
+PRINT_PAGE_CAPTURE_FORMAT_DESCRIPTION = (
+    "How Print Page saves the current page. 'pdf' (default) prints it as a PDF. 'png' saves a full-page screenshot "
+    "with password fields and fields whose whole value is a registered secret masked; a long page is cut off after "
+    "10 screens by default, and the PDF settings (format, landscape, print_background, include_timestamp) are "
+    "ignored. Either file goes to the run's downloaded files; a later step reads file_path, filename or "
+    "downloaded_file_urls from this block's output."
+)
+
+
 class FileStorageType(StrEnum):
     S3 = "s3"
     AZURE = "azure"
@@ -2047,6 +2061,9 @@ class HttpRequestBlockYAML(BlockYAML):
 
 class PrintPageBlockYAML(BlockYAML):
     block_type: Literal[BlockType.PRINT_PAGE] = BlockType.PRINT_PAGE  # type: ignore
+    capture_format: PrintPageCaptureFormat = Field(
+        default=PrintPageCaptureFormat.PDF, description=PRINT_PAGE_CAPTURE_FORMAT_DESCRIPTION
+    )
     include_timestamp: bool = True
     custom_filename: str | None = None
     format: PDFFormat = PDFFormat.A4

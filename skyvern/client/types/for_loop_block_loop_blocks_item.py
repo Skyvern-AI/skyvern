@@ -41,6 +41,7 @@ from .output_parameter import OutputParameter
 from .pdf_fill_block_parameters_item import PdfFillBlockParametersItem
 from .pdf_fill_block_payload import PdfFillBlockPayload
 from .print_page_block_parameters_item import PrintPageBlockParametersItem
+from .print_page_capture_format import PrintPageCaptureFormat
 from .run_engine import RunEngine
 from .split_pdf_block_parameters_item import SplitPdfBlockParametersItem
 from .task_block_data_schema import TaskBlockDataSchema
@@ -716,6 +717,11 @@ class ForLoopBlockLoopBlocksItem_PrintPage(UniversalBaseModel):
     disable_cache: typing.Optional[bool] = None
     ignore_workflow_system_prompt: typing.Optional[bool] = None
     next_loop_on_failure: typing.Optional[bool] = None
+    capture_format: typing.Optional[PrintPageCaptureFormat] = pydantic.Field(default=None)
+    """
+    How Print Page saves the current page. 'pdf' (default) prints it as a PDF. 'png' saves a full-page screenshot with password fields and fields whose whole value is a registered secret masked; a long page is cut off after 10 screens by default, and the PDF settings (format, landscape, print_background, include_timestamp) are ignored. Either file goes to the run's downloaded files; a later step reads file_path, filename or downloaded_file_urls from this block's output.
+    """
+
     include_timestamp: typing.Optional[bool] = None
     custom_filename: typing.Optional[str] = None
     format: typing.Optional[str] = None

@@ -442,6 +442,7 @@ if typing.TYPE_CHECKING:
         PrintPageBlockParametersItem_Workflow,
     )
     from .print_page_block_yaml import PrintPageBlockYaml
+    from .print_page_capture_format import PrintPageCaptureFormat
     from .prompt_action import PromptAction
     from .prompt_branch_criteria import PromptBranchCriteria
     from .proxy_location import ProxyLocation
@@ -1231,6 +1232,7 @@ _dynamic_imports: typing.Dict[str, str] = {
     "PrintPageBlockParametersItem_Output": ".print_page_block_parameters_item",
     "PrintPageBlockParametersItem_Workflow": ".print_page_block_parameters_item",
     "PrintPageBlockYaml": ".print_page_block_yaml",
+    "PrintPageCaptureFormat": ".print_page_capture_format",
     "PromptAction": ".prompt_action",
     "PromptBranchCriteria": ".prompt_branch_criteria",
     "ProxyLocation": ".proxy_location",
@@ -2014,6 +2016,7 @@ __all__ = [
     "PrintPageBlockParametersItem_Output",
     "PrintPageBlockParametersItem_Workflow",
     "PrintPageBlockYaml",
+    "PrintPageCaptureFormat",
     "PromptAction",
     "PromptBranchCriteria",
     "ProxyLocation",

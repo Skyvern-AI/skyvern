@@ -422,6 +422,7 @@ from skyvern.forge.taskv3.goal_composition import (
     StartUrlDownload,
 )
 from skyvern.forge.taskv3.handoff_redaction import pin_caller_authored_block_urls
+from skyvern.forge.taskv3.recovery_capture_tools import frame_has_no_content, mask_secret_fields
 from skyvern.schemas.browser_session_close import BrowserSessionCloseReason
 from skyvern.schemas.browser_session_kind import BrowserSessionKind
 from skyvern.schemas.browser_settings import requested_timezone_id
@@ -446,6 +447,7 @@ from skyvern.schemas.workflows import (
     ERROR_CODE_MAX_LENGTH,
     ERROR_CODE_REASONING_MAX_LENGTH,
     FORCE_OCR_DESCRIPTION,
+    PRINT_PAGE_CAPTURE_FORMAT_DESCRIPTION,
     AIFallbackMode,
     BlockImage,
     BlockResult,
@@ -456,6 +458,7 @@ from skyvern.schemas.workflows import (
     FileStorageType,
     FileType,
     FileUploadDestination,
+    PrintPageCaptureFormat,
     _direct_code_block_error_code_raises,
     _normalize_optional_endpoint_url,
     _validate_code_block_error_code_calls,
@@ -8151,6 +8154,7 @@ class CodeBlock(Block):
         opened_pages: list[Page | RecordingPage] | None = None,
         browser_state: BrowserState | None = None,
         browser_session_id: str | None = None,
+        credential_parameter_keys: Collection[str] = (),
     ) -> Callable[[], Awaitable[dict[str, Any]]]:
         # SECURITY: validate before exec(). The AST check must run on the raw
         # user code so it can block dunder identifiers like __capture_locals.
@@ -8176,9 +8180,12 @@ class CodeBlock(Block):
         code = textwrap.indent(textwrap.dedent(code), "    ")
         runtime_variables: dict[str, Callable[[], Awaitable[dict[str, Any]]]] = {}
         safe_vars = self.build_safe_vars()
+        # Built fresh for print alone: block code can reach a partial's .keywords and empty this dict.
         safe_vars["print"] = partial(
             _code_block_safe_print,
-            parameters=app.AGENT_FUNCTION.serialize_codeblock_parameters(parameters or {}),
+            parameters=app.AGENT_FUNCTION.codeblock_credential_redaction_parameters(
+                app.AGENT_FUNCTION.serialize_codeblock_parameters(parameters or {}), credential_parameter_keys
+            ),
         )
         safe_vars["__builtins__"]["print"] = safe_vars["print"]
         safe_vars["solve_captcha"] = _bind_code_block_solve_captcha(
@@ -11247,7 +11254,11 @@ async def wrapper({default_args}):
                 return await self.build_block_result(
                     success=False,
                     failure_reason=_redact_codeblock_failure_text(
-                        str(selection_error), app.AGENT_FUNCTION.serialize_codeblock_parameters(parameter_values)
+                        str(selection_error),
+                        app.AGENT_FUNCTION.codeblock_credential_redaction_parameters(
+                            app.AGENT_FUNCTION.serialize_codeblock_parameters(parameter_values),
+                            credential_parameter_keys,
+                        ),
                     ),
                     output_parameter_value=None,
                     status=BlockStatus.failed,
@@ -11260,7 +11271,9 @@ async def wrapper({default_args}):
                 for key in sheets_read_parameter_keys:
                     parameter_values[key] = {k: v for k, v in parameter_values[key].items() if k != "cells"}
 
-            serialized_parameter_values = app.AGENT_FUNCTION.serialize_codeblock_parameters(parameter_values)
+            serialized_parameter_values = app.AGENT_FUNCTION.codeblock_credential_redaction_parameters(
+                app.AGENT_FUNCTION.serialize_codeblock_parameters(parameter_values), credential_parameter_keys
+            )
 
             def scrub_failure_reason(
                 value: str | None, fallback: str = CODE_BLOCK_GENERIC_FAILURE_REASON
@@ -11764,6 +11777,7 @@ async def wrapper({default_args}):
                     opened_pages=opened_pages,
                     browser_state=browser_state,
                     browser_session_id=browser_session_id,
+                    credential_parameter_keys=credential_parameter_keys,
                 )
             except BaseException:
                 download_log.close()
@@ -20610,9 +20624,19 @@ class HttpRequestBlock(Block):
             )
 
 
+# Resolves after two frames, or after 100 ms in a tab that is not drawing frames.
+_NEXT_FRAME_SCRIPT = (
+    "() => new Promise(resolve => { requestAnimationFrame(() => requestAnimationFrame(resolve)); "
+    "setTimeout(resolve, 100); })"
+)
+
+
 class PrintPageBlock(Block):
     block_type: Literal[BlockType.PRINT_PAGE] = BlockType.PRINT_PAGE  # type: ignore
 
+    capture_format: PrintPageCaptureFormat = Field(
+        default=PrintPageCaptureFormat.PDF, description=PRINT_PAGE_CAPTURE_FORMAT_DESCRIPTION
+    )
     include_timestamp: bool = True
     custom_filename: str | None = None
     format: str = "A4"
@@ -20787,6 +20811,39 @@ class PrintPageBlock(Block):
                     raise
                 page = replacement
 
+    async def _capture_png(self, *, browser_state: BrowserState, page: Page, workflow_run_id: str) -> bytes:
+        secrets = app.WORKFLOW_CONTEXT_MANAGER.secret_values_for_drop_check(workflow_run_id)
+        timeout_seconds = settings.BROWSER_SCREENSHOT_TIMEOUT_MS / 1000
+
+        # A page draws a field rendered by scrolling, or a new mask, only on its next frame, and a cross-site iframe
+        # draws in its own process, so every frame draws before and after the mask pass.
+        async def draw(frame: Frame) -> None:
+            if not await frame_has_no_content(frame):
+                await frame.evaluate(_NEXT_FRAME_SCRIPT)
+
+        # Best effort: a frame that runs no scripts or is navigating never answers.
+        async def draw_every_frame() -> None:
+            frames = [f for f in page.frames if not f.is_detached()]
+            await asyncio.gather(*(asyncio.wait_for(draw(f), 0.5) for f in frames), return_exceptions=True)
+
+        async def mask_screen() -> None:
+            async with asyncio.timeout(timeout_seconds):
+                await draw_every_frame()
+                await mask_secret_fields(page, secrets)
+                await draw_every_frame()
+
+        # Runs before the next scroll can remove an unmasked field from the page.
+        async def check_screen() -> None:
+            async with asyncio.timeout(timeout_seconds):
+                if not await mask_secret_fields(page, secrets, mask=False):
+                    raise RuntimeError("a secret field was unmasked during the capture")
+
+        png = await browser_state.take_fullpage_screenshot(before_capture=mask_screen, after_capture=check_screen)
+        # The capture reads the browser state's working tab, so the masked tab must still be that tab.
+        if await browser_state.get_working_page(prune_excess_pages=False) is not page:
+            raise RuntimeError("the working tab changed during the capture")
+        return png
+
     async def _upload_pdf_artifact(
         self,
         *,
@@ -20948,53 +21005,84 @@ class PrintPageBlock(Block):
                 organization_id=organization_id,
             )
 
-        pdf_options = self._build_pdf_options()
+        is_png = self.capture_format == PrintPageCaptureFormat.PNG
+        if is_png:
+            try:
+                file_bytes = await self._capture_png(
+                    browser_state=browser_state, page=page, workflow_run_id=workflow_run_id
+                )
+            except Exception as e:
+                error_msg = str(e) or type(e).__name__
+                LOG.warning(
+                    "PrintPageBlock Failed to take the screenshot",
+                    error=error_msg,
+                    workflow_run_id=workflow_run_id,
+                    exc_info=True,
+                )
+                return await self.build_block_result(
+                    success=False,
+                    failure_reason=f"Failed to take the screenshot: {error_msg}",
+                    status=BlockStatus.failed,
+                    workflow_run_block_id=workflow_run_block_id,
+                    organization_id=organization_id,
+                )
+        else:
+            try:
+                file_bytes = await self._render_pdf(
+                    browser_state=browser_state,
+                    page=page,
+                    pdf_options=self._build_pdf_options(),
+                    workflow_run_id=workflow_run_id,
+                )
+            except Exception as e:
+                error_msg = str(e)
+                if "pdf" in error_msg.lower() and (
+                    "not supported" in error_msg.lower() or "chromium" in error_msg.lower()
+                ):
+                    error_msg = "PDF generation requires Chromium browser. Current browser does not support page.pdf()."
+                LOG.warning(
+                    "PrintPageBlock Failed to generate PDF",
+                    error=error_msg,
+                    workflow_run_id=workflow_run_id,
+                    exc_info=True,
+                )
+                return await self.build_block_result(
+                    success=False,
+                    failure_reason=f"Failed to generate PDF: {error_msg}",
+                    status=BlockStatus.failed,
+                    workflow_run_block_id=workflow_run_block_id,
+                    organization_id=organization_id,
+                )
 
-        try:
-            pdf_bytes = await self._render_pdf(
-                browser_state=browser_state,
-                page=page,
-                pdf_options=pdf_options,
-                workflow_run_id=workflow_run_id,
-            )
-        except Exception as e:
-            error_msg = str(e)
-            if "pdf" in error_msg.lower() and ("not supported" in error_msg.lower() or "chromium" in error_msg.lower()):
-                error_msg = "PDF generation requires Chromium browser. Current browser does not support page.pdf()."
-            LOG.warning(
-                "PrintPageBlock Failed to generate PDF", error=error_msg, workflow_run_id=workflow_run_id, exc_info=True
-            )
-            return await self.build_block_result(
-                success=False,
-                failure_reason=f"Failed to generate PDF: {error_msg}",
-                status=BlockStatus.failed,
-                workflow_run_block_id=workflow_run_block_id,
-                organization_id=organization_id,
-            )
-
+        extension = ".png" if is_png else ".pdf"
         timestamp_str = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
         if self.custom_filename:
             filename = self.render_templatable_field("custom_filename", self.custom_filename, workflow_run_context)
             filename = self._sanitize_filename(filename)
-            if not filename.endswith(".pdf"):
-                filename += ".pdf"
+            if is_png:
+                filename = re.sub(r"\.(pdf|png)$", "", filename, flags=re.IGNORECASE)
+            if not filename.endswith(extension):
+                filename += extension
         else:
-            filename = f"page_{timestamp_str}.pdf"
+            filename = f"page_{timestamp_str}{extension}"
 
-        # Save PDF to download directory so it appears in runs UI
+        # Save the file to the download directory so it appears in runs UI
         download_dir = get_download_dir(resolved_download_id)
         file_path = os.path.join(download_dir, filename)
         async with aiofiles.open(file_path, "wb") as f:
-            await f.write(pdf_bytes)
+            await f.write(file_bytes)
 
-        # Upload to artifact storage for downstream block access (e.g., File Extraction Block)
-        artifact_uri, artifact_url = await self._upload_pdf_artifact(
-            pdf_bytes=pdf_bytes,
-            workflow_run_id=workflow_run_id,
-            workflow_run_block_id=workflow_run_block_id,
-            workflow_run_context=workflow_run_context,
-            organization_id=organization_id,
-        )
+        artifact_uri: str | None = None
+        artifact_url: str | None = None
+        if not is_png:
+            # Upload to artifact storage for downstream block access (e.g., File Extraction Block)
+            artifact_uri, artifact_url = await self._upload_pdf_artifact(
+                pdf_bytes=file_bytes,
+                workflow_run_id=workflow_run_id,
+                workflow_run_block_id=workflow_run_block_id,
+                workflow_run_context=workflow_run_context,
+                organization_id=organization_id,
+            )
 
         artifact_org_id = organization_id or workflow_run_context.organization_id
         downloaded_files = await self._register_pdf_as_downloaded_file(
@@ -21004,16 +21092,41 @@ class PrintPageBlock(Block):
             download_run_id=resolved_download_id,
         )
 
+        # The screenshot has no artifact copy, so the registered download is its only link for later steps.
+        own_file: FileInfo | None = None
+        if is_png:
+            checksum = hashlib.sha256(file_bytes).hexdigest()
+            own_file = next(
+                (fi for fi in downloaded_files if fi.filename == filename and fi.checksum in (None, checksum)), None
+            )
+            if own_file is None:
+                LOG.warning(
+                    "PrintPageBlock screenshot is not among the registered downloads",
+                    workflow_run_id=workflow_run_id,
+                    workflow_run_block_id=workflow_run_block_id,
+                    registered_file_count=len(downloaded_files),
+                )
+                return await self.build_block_result(
+                    success=False,
+                    failure_reason="Failed to save the screenshot",
+                    status=BlockStatus.failed,
+                    workflow_run_block_id=workflow_run_block_id,
+                    organization_id=organization_id,
+                )
         current_context = skyvern_context.current()
         downloaded_files = filter_downloaded_files_for_current_iteration(
             downloaded_files,
             current_context.loop_internal_state if current_context else None,
             aliases=app.STORAGE.get_downloaded_file_signature_aliases,
         )
+        # The screenshot goes first, so downloaded_file_urls[0] is its link even when the run has other downloads.
+        # It is also put back when a loop iteration saves the same bytes under the same name as an earlier one.
+        if own_file is not None:
+            downloaded_files = [own_file, *(fi for fi in downloaded_files if fi != own_file)]
         output = {
             "filename": filename,
             "file_path": file_path,
-            "size_bytes": len(pdf_bytes),
+            "size_bytes": len(file_bytes),
             "artifact_uri": artifact_uri,
             "artifact_url": artifact_url,
             "downloaded_files": [fi.model_dump() for fi in downloaded_files],
