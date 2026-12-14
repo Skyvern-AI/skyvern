@@ -963,8 +963,12 @@ describe("TitleSection title link + edit affordance", () => {
     expect(useWorkflowTitleStore.getState().title).toBe("My Workflow");
     expect(useWorkflowHasChangesStore.getState().hasChanges).toBe(false);
     expect(
-      screen.queryByRole("button", { name: "Click to edit title" }),
-    ).toBeNull();
+      (
+        screen.getByRole("button", {
+          name: "Click to edit title",
+        }) as HTMLButtonElement
+      ).disabled,
+    ).toBe(true);
 
     act(() =>
       useWorkflowYamlEditorStore.setState({
