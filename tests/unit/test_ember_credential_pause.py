@@ -43,6 +43,7 @@ from structlog.testing import capture_logs
 from skyvern.config import settings
 from skyvern.exceptions import HttpException as VaultHttpException
 from skyvern.forge import app
+from skyvern.forge.agent_functions import AgentFunction
 from skyvern.forge.sdk.cache.base import NoopLock
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.event_source_stream import EventSourceStream
@@ -163,6 +164,9 @@ def _sequential_resume_tokens(monkeypatch: pytest.MonkeyPatch) -> None:
     """Each card gets tok-1, tok-2, ... so a test can pre-seed the answer for the card it expects."""
     tokens = (f"tok-{n}" for n in count(1))
     monkeypatch.setattr(credential_pause_module, "_new_resume_token", lambda: next(tokens))
+    monkeypatch.setattr(
+        app.AGENT_FUNCTION, "ember_credential_pause_cache", AgentFunction().ember_credential_pause_cache
+    )
 
 
 class _CardClock:
@@ -570,7 +574,13 @@ async def test_response_racing_in_at_the_timeout_instant_is_rescued(monkeypatch:
     monkeypatch.setattr(credential_pause_module.app._inst, "CACHE", cache, raising=False)
 
     async def fake_wait_races_in_a_response(
-        response_key: str, ctx: EmberContext, stream: EventSourceStream, timeout_seconds: int, resume_token: str
+        response_key: str,
+        ctx: EmberContext,
+        stream: EventSourceStream,
+        timeout_seconds: int,
+        resume_token: str,
+        *,
+        cache: _FakeCache,
     ) -> None:
         # Simulates resolve_credential_pause's lock-protected write landing in
         # the same instant the waiter's own poll loop concludes None.
@@ -2737,7 +2747,9 @@ async def test_an_answer_without_a_resume_token_resolves_no_card(monkeypatch: py
     cache.store[key] = json.dumps({"action": "connected", "credential_id": "cred_1"})
     monkeypatch.setattr(credential_pause_module.app._inst, "CACHE", cache, raising=False)
 
-    assert await credential_pause_module._try_resolve_credential_response(key, "org-1", "tok-1") == "pending"
+    assert (
+        await credential_pause_module._try_resolve_credential_response(key, "org-1", "tok-1", cache=cache) == "pending"
+    )
 
 
 @pytest.mark.asyncio

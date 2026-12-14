@@ -2839,8 +2839,16 @@ async def test_save_client_config_requires_org_config_enabled(monkeypatch: pytes
     organizations.replace_org_auth_token.assert_not_awaited()
 
 
+def _use_default_google_oauth_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    agent = google_oauth_service.app.AGENT_FUNCTION
+    default_agent = AgentFunction()
+    monkeypatch.setattr(agent, "google_oauth_cache", default_agent.google_oauth_cache)
+    monkeypatch.setattr(agent, "google_oauth_lock", default_agent.google_oauth_lock)
+
+
 @pytest.mark.asyncio
 async def test_save_client_config_uses_aes_gcm(monkeypatch: pytest.MonkeyPatch) -> None:
+    _use_default_google_oauth_cache(monkeypatch)
     agent = google_oauth_service.app.AGENT_FUNCTION
     base_agent = AgentFunction()
     for name in ("google_client_config_affected_ids", "apply_google_client_config"):
@@ -3800,6 +3808,7 @@ async def test_refresh_access_token_wraps_transient_google_auth_error(monkeypatc
 
 @pytest.mark.asyncio
 async def test_mark_credential_expired_flips_and_invalidates_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    _use_default_google_oauth_cache(monkeypatch)
     mark_mock = AsyncMock(return_value="goac_1")
     fake_repo = SimpleNamespace(mark_needs_reconnect=mark_mock)
     monkeypatch.setattr(google_oauth_service.app, "DATABASE", SimpleNamespace(google_oauth=fake_repo), raising=False)
@@ -3822,6 +3831,7 @@ async def test_mark_credential_expired_flips_and_invalidates_cache(monkeypatch: 
 
 @pytest.mark.asyncio
 async def test_mark_credential_expired_noop_when_not_active(monkeypatch: pytest.MonkeyPatch) -> None:
+    _use_default_google_oauth_cache(monkeypatch)
     mark_mock = AsyncMock(return_value=None)
     fake_repo = SimpleNamespace(mark_needs_reconnect=mark_mock)
     monkeypatch.setattr(google_oauth_service.app, "DATABASE", SimpleNamespace(google_oauth=fake_repo), raising=False)
@@ -3843,6 +3853,7 @@ async def test_mark_credential_expired_noop_when_not_active(monkeypatch: pytest.
 async def test_promote_pending_credential_encrypts_and_calls_repo(
     monkeypatch: pytest.MonkeyPatch, initiator_id: str | None, expected_initiator_id: str | None
 ) -> None:
+    _use_default_google_oauth_cache(monkeypatch)
     monkeypatch.setattr(google_oauth_service.settings, "ENABLE_ENCRYPTION", True, raising=False)
     encrypt_mock = AsyncMock(return_value="ENC::rt")
     monkeypatch.setattr(google_oauth_service, "encryptor", SimpleNamespace(encrypt=encrypt_mock))
@@ -4081,6 +4092,7 @@ async def test_exchange_code_raises_without_client_creds(monkeypatch: pytest.Mon
 
 @pytest.mark.asyncio
 async def test_revoke_credential_loads_decrypts_revokes_upstream_marks(monkeypatch: pytest.MonkeyPatch) -> None:
+    _use_default_google_oauth_cache(monkeypatch)
     from skyvern.forge.sdk.db.repositories.google_oauth import RevocableCiphertext
 
     load_mock = AsyncMock(
@@ -4120,6 +4132,7 @@ async def test_revoke_credential_loads_decrypts_revokes_upstream_marks(monkeypat
 
 @pytest.mark.asyncio
 async def test_revoke_credential_missing_returns_false(monkeypatch: pytest.MonkeyPatch) -> None:
+    _use_default_google_oauth_cache(monkeypatch)
     from skyvern.forge.sdk.db.repositories.google_oauth import RevocableCiphertext
 
     load_mock = AsyncMock(return_value=RevocableCiphertext(exists=False))
@@ -5777,6 +5790,7 @@ async def test_google_oauth_callback_rejects_state_redeemed_by_another_caller(
 async def test_google_oauth_callback_consumes_state_and_rejects_replay(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    _use_default_google_oauth_cache(monkeypatch)
     repo = _ConsentRepoDouble()
     _install_consent_flow_doubles(monkeypatch, repo)
 

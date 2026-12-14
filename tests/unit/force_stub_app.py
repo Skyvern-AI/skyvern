@@ -107,6 +107,16 @@ def create_forge_stub_app() -> ForgeApp:
     fake_app_module.AGENT_FUNCTION.ember_browser_code_mode = AsyncMock(return_value=EmberBrowserCodeMode.OFF)
     fake_app_module.AGENT_FUNCTION.execute_code_block_override = AsyncMock(return_value=None)
     base_agent_function = AgentFunction()
+    # These synchronous hooks return a cache, lock, or turn ID, not an awaitable.
+    for hook in (
+        "new_ember_turn_id",
+        "ember_credential_pause_cache",
+        "ember_cancel_signals",
+        "ember_steer_signal_cache",
+        "google_oauth_cache",
+        "google_oauth_lock",
+    ):
+        setattr(fake_app_module.AGENT_FUNCTION, hook, getattr(base_agent_function, hook))
     fake_app_module.AGENT_FUNCTION.relay_http_request_hop = base_agent_function.relay_http_request_hop
     fake_app_module.AGENT_FUNCTION.relay_http_download_hop = base_agent_function.relay_http_download_hop
     fake_app_module.AGENT_FUNCTION.classify_failure = base_agent_function.classify_failure
