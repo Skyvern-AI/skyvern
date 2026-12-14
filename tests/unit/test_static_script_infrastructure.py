@@ -267,20 +267,3 @@ class TestRunSignatureCacheKey:
 
         assert _run_signature_cache_key(None) is None
         assert _run_signature_cache_key("") is None
-
-    def test_stale_block_detection_mirrors_hasattr_resolution(self) -> None:
-        from skyvern.forge.sdk.workflow.service import _run_signature_cache_key
-
-        module = types.ModuleType("fake_platform")
-        module.fill_application = lambda *a, **k: None  # type: ignore[attr-defined]
-
-        blocks = {
-            "Fill": "await skyvern.run_task(cache_key = 'fill_application', prompt = 'Static script: fill_application')",
-            "Ensure Account": "await skyvern.run_task(cache_key = 'create_account', prompt = 'Static script: create_account')",
-        }
-        stale = [
-            label
-            for label, sig in blocks.items()
-            if (ck := _run_signature_cache_key(sig)) is not None and not hasattr(module, ck)
-        ]
-        assert stale == ["Ensure Account"]

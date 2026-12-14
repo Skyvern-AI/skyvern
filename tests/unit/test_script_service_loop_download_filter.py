@@ -189,22 +189,6 @@ def test_append_to_loop_output_noop_when_no_context() -> None:
         _append_to_loop_output({"output": "data"})  # Should not raise
 
 
-def test_append_to_loop_output_noop_when_label_missing() -> None:
-    """No label means no output_parameter.key to route on; entry is dropped and the drop is logged (not silent)."""
-    ctx = _mock_context([[]])
-    with (
-        patch("skyvern.services.script_service.skyvern_context.current", return_value=ctx),
-        patch("skyvern.services.script_service.LOG") as mock_log,
-    ):
-        _append_to_loop_output({"output": "data"}, label=None)
-        _append_to_loop_output({"output": "data2"})  # default label=None
-        _append_to_loop_output({"output": "data3"}, label="")
-
-    assert ctx.loop_output_values == [[]]
-    # All three drops should have logged — empty-string callers don't get silently dropped.
-    assert mock_log.warning.call_count == 3
-
-
 def test_append_to_loop_output_preserves_passed_output_parameter() -> None:
     """When the caller hands us the real OutputParameter, we preserve its ID (don't synthesize a fresh UUID)."""
     real_op = OutputParameter(

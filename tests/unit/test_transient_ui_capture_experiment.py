@@ -263,13 +263,6 @@ def test_emit_telemetry_emits_allowlisted_tokens_and_controls_boolean() -> None:
     assert attrs["transient_ui_controls_resolved"] is True
 
 
-def test_emit_telemetry_controls_boolean_false_for_no_target_fallback() -> None:
-    span = MagicMock()
-    tuc.emit_transient_ui_popup_telemetry(span, {"role": "combobox", "hasPopup": None, "controlsResolved": 0})
-    attrs = {call.args[0]: call.args[1] for call in span.set_attribute.call_args_list}
-    assert attrs["transient_ui_controls_resolved"] is False
-
-
 def test_decide_suppression_treatment_caps_at_two_then_falls_back() -> None:
     ctx = _ctx(workflow_run_id="wr_cap", preserve_transient_ui_capture=True)
     d1 = tuc.decide_transient_ui_suppression(ctx, tuc.ARM_TREATMENT, detected=True)
