@@ -133,7 +133,7 @@ Click **Runs** in the sidebar to open **Run History**, every run in your organiz
 
 <img src="/images/cloud/cloud-run-history.png" alt="Run History with the search box, Filter by Agent, Filter by Type and Filter by Status, and the runs table" />
 
-- **Search** by run ID, input value or credential ("Search by run ID, input, credential...").
+- **Search** by run ID, input value or credential ("Search by run ID, input, credential..."). The value of a [secret input](/cloud/studio#secret-inputs) is not matched.
 - **Filter** by agent, by run type (**Task**, **Workflow**, **Agent (CUA)**) and by status.
 - Turn on **Hide Ember tests** to leave out the test runs Ember starts while it builds an agent. They are listed by default. From code, pass `exclude_ember_runs=true` to `GET /v1/runs`.
 - Columns are **Run ID**, **Detail**, **Status**, **Created at** and **Duration** (some organizations also see **Created by**). Runs started by a schedule carry a badge next to the ID.
