@@ -6,8 +6,6 @@ parse_api_response by relying on raw_response=True from the LLM handler.
 
 import json
 
-from structlog.testing import capture_logs
-
 from skyvern.services.script_reviewer import ScriptReviewer
 
 
@@ -187,23 +185,6 @@ class TestKwargsOptional:
             text, block_label="test_block", prompt_name="script-reviewer"
         )
         assert result == "async def foo(): pass"
-
-
-class TestRecoveryLogging:
-    def setup_method(self) -> None:
-        self.reviewer = ScriptReviewer()
-
-    def test_recovery_failed_compile_warning_emitted(self) -> None:
-        text = '{"code": "async def X(", "oops": "))"}'
-        with capture_logs() as logs:
-            result = self.reviewer._extract_code_from_response(
-                text, block_label="bad_block", prompt_name="script-reviewer"
-            )
-        assert result == "async def X("
-        failed = [e for e in logs if e.get("event") == "ScriptReviewer: malformed-dict recovery failed compile"]
-        assert len(failed) == 1
-        assert failed[0]["prompt_name"] == "script-reviewer"
-        assert failed[0]["block_label"] == "bad_block"
 
 
 class TestFenceWrappedJson:

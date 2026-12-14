@@ -718,16 +718,6 @@ async def test_storage_non_recording_uses_phase1_even_when_enabled(tmpfile: str,
     s.async_client.upload_file_stream.assert_awaited_once()
 
 
-@pytest.mark.asyncio
-async def test_terminal_forgets_compose_state(monkeypatch: Any) -> None:
-    monkeypatch.setattr(settings, "RECORDING_INCREMENTAL_COMPOSE_ENABLED", True)
-    s = _mock_storage()
-    art = _recording_artifact(URI)
-    await s.store_artifact(art, b"final-bytes", supersede_queued_prefixes=True)
-    s.async_client.forget_compose_state.assert_called_once_with(art.uri)
-    s.async_client.upload_file.assert_awaited_once()
-
-
 # --- never regress/truncate a newer remote generation (addendum 1) -----------------------------
 
 

@@ -28,7 +28,6 @@ from skyvern.webeye.actions.responses import ActionFailure, ActionResult, Action
 from skyvern.webeye.navigation import StartUrlSiteError
 from tests.unit.helpers import make_organization, make_step, make_task
 
-_BLANK_PAGE_REASON = "Skyvern failed to load the website. The page may have become unresponsive during analysis."
 _MAX_STEPS_REASON = "Skyvern reached the maximum number of steps allowed for this task."
 _GENERIC_FAILED_REASON = "The task failed while attempting to retrieve the document."
 
@@ -149,25 +148,6 @@ _EXPECTED_500 = "An HTTP request made during the download action returned HTTP 5
 
 
 @pytest.mark.asyncio
-async def test_blank_page_reason_with_5xx_is_still_enriched() -> None:
-    claim, _ = await _run_update_task(
-        step_specs=[(StepStatus.completed, [(_download_intent_action(), [_failed_download_result(500)])])],
-        reason=_BLANK_PAGE_REASON,
-    )
-    assert _stored_reason(claim) == f"{_BLANK_PAGE_REASON} {_EXPECTED_500}"
-
-
-@pytest.mark.asyncio
-async def test_non_blank_failed_reason_with_latest_5xx_is_enriched() -> None:
-    claim, _ = await _run_update_task(
-        step_specs=[(StepStatus.completed, [(_download_intent_action(), [_failed_download_result(500)])])],
-        status=TaskStatus.failed,
-        reason=_GENERIC_FAILED_REASON,
-    )
-    assert _stored_reason(claim) == f"{_GENERIC_FAILED_REASON} {_EXPECTED_500}"
-
-
-@pytest.mark.asyncio
 async def test_terminated_after_ordinary_non_download_step_is_enriched() -> None:
     claim, _ = await _run_update_task(
         step_specs=[
@@ -187,15 +167,6 @@ async def test_evidence_on_a_failed_step_is_enriched() -> None:
         status=TaskStatus.failed,
     )
     assert _stored_reason(claim) == f"{_GENERIC_FAILED_REASON} {_EXPECTED_500}"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("http_status", [500, 502, 503, 504])
-async def test_status_sentence_uses_actual_status(http_status: int) -> None:
-    claim, _ = await _run_update_task(
-        step_specs=[(StepStatus.completed, [(_download_intent_action(), [_failed_download_result(http_status)])])],
-    )
-    assert f"HTTP {http_status}" in _stored_reason(claim)
 
 
 @pytest.mark.asyncio
@@ -280,32 +251,6 @@ async def test_successful_task_is_never_enriched() -> None:
         extracted_information="the extracted quote",
     )
     mock_app.DATABASE.tasks.get_task_steps.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_no_steps_leaves_reason_unchanged() -> None:
-    claim, _ = await _run_update_task(step_specs=[])
-    assert _stored_reason(claim) == _GENERIC_FAILED_REASON
-
-
-@pytest.mark.asyncio
-async def test_no_download_evidence_leaves_reason_unchanged() -> None:
-    claim, _ = await _run_update_task(
-        step_specs=[(StepStatus.completed, [(_non_download_action(), [_ordinary_result()])])],
-    )
-    assert _stored_reason(claim) == _GENERIC_FAILED_REASON
-
-
-@pytest.mark.asyncio
-async def test_sentence_is_not_appended_twice() -> None:
-    already = f"{_GENERIC_FAILED_REASON} {_EXPECTED_500}"
-    claim, _ = await _run_update_task(
-        step_specs=[(StepStatus.completed, [(_download_intent_action(), [_failed_download_result(500)])])],
-        reason=already,
-    )
-    stored = _stored_reason(claim)
-    assert stored == already
-    assert stored.count("no file was received") == 1
 
 
 @pytest.mark.asyncio

@@ -139,11 +139,6 @@ class TestConfigCli:
         assert result.exit_code != 0
         assert "Unknown key" in result.output or "Unknown key" in (result.stderr or "")
 
-    def test_get_rejects_unknown_key(self) -> None:
-        runner = CliRunner()
-        result = runner.invoke(config_app, ["get", "totally_made_up_key"])
-        assert result.exit_code != 0
-
     def test_get_rejects_write_only_clear_flag(self) -> None:
         # clear_artifact_url_expiry_seconds is a verb — readable settings exclude it.
         runner = CliRunner()

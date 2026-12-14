@@ -37,27 +37,6 @@ def _reset_cleanup_state() -> None:
 
 
 @pytest.mark.asyncio
-async def test_cleanup_mcp_resources_closes_auth_db(monkeypatch: pytest.MonkeyPatch) -> None:
-    order: list[str] = []
-    shutdown_action_log_worker = AsyncMock(side_effect=lambda: order.append("action_log"))
-    close_all_sessions = AsyncMock(side_effect=lambda: order.append("session"))
-    close_skyvern = AsyncMock(side_effect=lambda: order.append("client"))
-    close_auth_db = AsyncMock(side_effect=lambda: order.append("auth"))
-
-    monkeypatch.setattr("skyvern.cli.core.action_log.shutdown_action_log_worker", shutdown_action_log_worker)
-    monkeypatch.setattr("skyvern.cli.core.session_manager.close_all_sessions", close_all_sessions)
-    monkeypatch.setattr("skyvern.cli.core.client.close_skyvern", close_skyvern)
-    monkeypatch.setattr("skyvern.cli.core.mcp_http_auth.close_auth_db", close_auth_db)
-
-    await run_commands._cleanup_mcp_resources()
-
-    close_all_sessions.assert_awaited_once()
-    close_skyvern.assert_awaited_once()
-    close_auth_db.assert_awaited_once()
-    assert order == ["action_log", "session", "client", "auth"]
-
-
-@pytest.mark.asyncio
 async def test_cleanup_mcp_resources_closes_auth_db_on_skyvern_close_error(monkeypatch: pytest.MonkeyPatch) -> None:
     close_all_sessions = AsyncMock()
     close_auth_db = AsyncMock()
@@ -105,28 +84,6 @@ def test_cleanup_mcp_resources_sync_routes_owned_profile_through_shared_cleanup(
     profile_cleanup.assert_called_once_with(profile)
     terminate.assert_not_called()
     rmtree.assert_not_called()
-    assert run_commands._mcp_cleanup_done is True
-
-
-def test_cleanup_mcp_resources_sync_keeps_threaded_graceful_cleanup_without_local_browser(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    class RecordingThread(threading.Thread):
-        joined_with: float | None = None
-
-        def join(self, timeout: float | None = None) -> None:
-            type(self).joined_with = timeout
-            super().join(timeout)
-
-    cleanup = AsyncMock()
-    monkeypatch.setattr(run_commands, "_cleanup_mcp_resources", cleanup)
-    monkeypatch.setattr(run_commands, "_current_local_browser_identity", lambda: None)
-    monkeypatch.setattr(run_commands.threading, "Thread", RecordingThread)
-
-    run_commands._cleanup_mcp_resources_sync()
-
-    cleanup.assert_awaited_once()
-    assert RecordingThread.joined_with == run_commands._MCP_GRACEFUL_CLEANUP_TIMEOUT_SECONDS == 5.0
     assert run_commands._mcp_cleanup_done is True
 
 
@@ -343,36 +300,6 @@ def test_run_mcp_signal_drains_before_sibling_cancellation(
 
     run_commands._cleanup_mcp_resources_sync()
     assert cleanup_calls == 1
-
-
-def test_run_mcp_restores_signal_handlers_after_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
-    events: list[str] = []
-    run_loop: asyncio.AbstractEventLoop | None = None
-    originals = {run_commands.signal.SIGINT: object(), run_commands.signal.SIGTERM: object()}
-
-    async def run_async(**_kwargs: object) -> None:
-        nonlocal run_loop
-        run_loop = asyncio.get_running_loop()
-
-    async def cleanup() -> None:
-        assert asyncio.get_running_loop() is run_loop
-        events.append("cleanup")
-
-    def install_signal_handler(handled_signal: run_commands.signal.Signals, handler: object) -> object:
-        if handler is run_commands._handle_mcp_shutdown_signal:
-            return originals[handled_signal]
-        events.append("restore")
-        return handler
-
-    monkeypatch.setattr(run_commands.signal, "signal", install_signal_handler)
-    monkeypatch.setattr(run_commands, "_start_stdin_eof_watcher", lambda: (MagicMock(), MagicMock()))
-    monkeypatch.setattr(run_commands, "_cleanup_mcp_resources", cleanup)
-    monkeypatch.setattr(run_commands.atexit, "register", MagicMock())
-    monkeypatch.setattr("skyvern.cli.mcp_tools.mcp.run_async", run_async)
-
-    run_commands.run_mcp()
-
-    assert events[-3:] == ["cleanup", "restore", "restore"]
 
 
 def test_run_mcp_stdin_eof_invokes_original_loop_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:

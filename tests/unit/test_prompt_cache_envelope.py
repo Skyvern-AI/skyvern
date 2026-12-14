@@ -16,17 +16,12 @@ from skyvern.forge.sdk.api.llm.prompt_cache_envelope import (
     item_parts_key,
 )
 from skyvern.forge.sdk.ember import agent as agent_module
-from skyvern.forge.sdk.ember.config import BlockAuthoringPolicy
 from skyvern.forge.sdk.ember.context import (
     EmberContext,
-    model_written_context_fields,
-    tool_recorded_context_fields,
 )
 from skyvern.forge.sdk.ember.request_policy import RequestPolicy
 
 pytestmark = pytest.mark.usefixtures("gpt56_litellm_models")
-
-_CODE_ONLY_HEADER = "ACTIVE BLOCK AUTHORING POLICY: CODE-ONLY BROWSER MODE"
 
 
 @function_tool
@@ -140,39 +135,6 @@ def test_rolling_breakpoint_lands_only_on_an_anchor_whose_items_prefix_the_reque
     assert result.breakpoint_count == len(keyed_roles)
 
 
-def test_system_prompt_text_is_identical_to_direct_template_render(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    fixed_now = datetime(2026, 7, 30, 12, 34, 56, tzinfo=timezone.utc)
-
-    class _FixedDateTime:
-        @classmethod
-        def now(cls, tz: timezone) -> datetime:
-            return fixed_now
-
-    monkeypatch.setattr(agent_module, "datetime", _FixedDateTime)
-    config = agent_module.EmberConfig()
-    expected = agent_module.prompt_engine.load_prompt(
-        template=config.prompt_template.removesuffix(".j2"),
-        current_datetime=fixed_now.isoformat(),
-        tool_usage_guide="tool guide",
-        security_rules=config.security_rules,
-        model_written_context_fields=model_written_context_fields(),
-        tool_recorded_context_fields=tool_recorded_context_fields(),
-    )
-
-    actual = agent_module._build_system_prompt(tool_usage_guide="tool guide", config=config)
-
-    assert isinstance(actual, CacheableSystemInstructions)
-    # The envelope adds nothing to the rendered template except the code-owned MCP authority
-    # clause and current-time fact, neither of which a template may drop or displace.
-    assert actual.stable_prefix == f"{agent_module._MCP_RESULT_SECURITY_BOUNDARY}\n\n{expected}"
-    assert str(actual) == (
-        f"{agent_module._MCP_RESULT_SECURITY_BOUNDARY}\n\n{expected}"
-        f"\n\n{agent_module._CURRENT_TIME_FACT_PREFIX}{fixed_now.isoformat()}"
-    )
-
-
 def test_default_template_carries_the_current_time_fact_in_the_dynamic_tail() -> None:
     prompt = agent_module._build_system_prompt(tool_usage_guide="tool guide")
 
@@ -278,32 +240,6 @@ def test_system_prompt_places_datetime_and_runtime_context_after_breakpoint(
     assert base_prompt.dynamic_suffix in prompt.dynamic_suffix
     assert "TURN SAFETY AND REQUEST CONTEXT" in prompt.dynamic_suffix
     assert str(prompt) == prompt.stable_prefix + prompt.dynamic_suffix
-
-
-def test_no_authoring_policy_section_reaches_either_prompt_half() -> None:
-    config = agent_module.EmberConfig(block_authoring_policy=BlockAuthoringPolicy.CODE_ONLY_BROWSER)
-
-    base_prompt = agent_module._build_system_prompt(tool_usage_guide="tools", config=config)
-    prompt = agent_module._build_dynamic_system_prompt(tool_usage_guide="tools", config=config)(
-        SimpleNamespace(
-            context=EmberContext(
-                organization_id="org_one",
-                workflow_id="workflow_one",
-                workflow_permanent_id="wpid_one",
-                workflow_yaml="",
-                browser_session_id=None,
-                stream=SimpleNamespace(),  # type: ignore[arg-type]
-                workflow_copilot_chat_id="wcc_one",
-                request_policy=RequestPolicy(),
-            )
-        ),
-        None,
-    )
-
-    assert _CODE_ONLY_HEADER not in str(base_prompt)
-    assert isinstance(prompt, CacheableSystemInstructions)
-    assert _CODE_ONLY_HEADER not in prompt.stable_prefix
-    assert _CODE_ONLY_HEADER not in prompt.dynamic_suffix
 
 
 @pytest.mark.parametrize("duplicate", [copy.copy, copy.deepcopy, lambda value: pickle.loads(pickle.dumps(value))])

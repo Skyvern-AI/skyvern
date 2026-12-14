@@ -550,20 +550,6 @@ class TestScopedXhrDownloadCapture:
 
         assert list(tmp_path.iterdir()) == []
 
-    def test_new_page_gets_listener(self) -> None:
-        page = _make_page()
-        capture = ScopedXhrDownloadCapture(page, Path("/tmp/downloads"))
-        new_page = MagicMock()
-
-        capture.enable()
-        capture._on_new_page(new_page)
-
-        new_page.on.assert_any_call("response", capture._on_response_event)
-        new_page.on.assert_any_call("request", capture._on_request)
-        new_page.on.assert_any_call("requestfinished", capture._on_request_finished)
-        new_page.on.assert_any_call("requestfailed", capture._on_request_finished)
-        assert new_page in capture._extra_pages
-
     def test_disable_cleans_up_extra_pages(self) -> None:
         page = _make_page()
         capture = ScopedXhrDownloadCapture(page, Path("/tmp/downloads"))

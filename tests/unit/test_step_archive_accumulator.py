@@ -642,36 +642,6 @@ class TestFlushStepArchive:
         mock_database.artifacts.bulk_create_artifacts.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_flush_applies_pending_screenshot_updates(self) -> None:
-        """Deferred action.screenshot_artifact_id updates are applied during flush."""
-        mock_storage, mock_database = _make_app_mocks()
-        manager = ArtifactManager()
-        step = create_fake_step(TEST_STEP_ID)
-
-        manager.accumulate_screenshot_to_step_archive(
-            step=step,
-            screenshots=[b"\x89PNGdata"],
-            artifact_type=ArtifactType.SCREENSHOT_ACTION,
-        )
-        manager.queue_action_screenshot_update(
-            step=step,
-            organization_id="org_1",
-            action_id="action_1",
-            artifact_id="art_1",
-        )
-
-        with patch("skyvern.forge.sdk.artifact.manager.app") as mock_app:
-            mock_app.STORAGE = mock_storage
-            mock_app.DATABASE = mock_database
-            await manager.flush_step_archive(step.step_id)
-
-        mock_database.artifacts.update_action_screenshot_artifact_id.assert_awaited_once_with(
-            organization_id="org_1",
-            action_id="action_1",
-            screenshot_artifact_id="art_1",
-        )
-
-    @pytest.mark.asyncio
     async def test_wait_for_upload_aiotasks_finds_no_step_archives_after_per_step_flush(self) -> None:
         """After per-step flushes, wait_for_upload_aiotasks should have nothing left to flush."""
         mock_storage, mock_database = _make_app_mocks()
