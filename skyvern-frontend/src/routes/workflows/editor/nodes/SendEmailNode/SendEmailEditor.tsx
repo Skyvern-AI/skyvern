@@ -75,9 +75,10 @@ function SendEmailEditorBody({
 // The Gmail trigger passes the whole email as the `email` input; `id` is its Gmail message ID.
 const TRIGGER_EMAIL_ID = "{{ email.id }}";
 
-// An Outlook send is one Microsoft Graph request, which Microsoft caps at 4 MB.
+// An Outlook send is one Microsoft Graph request capped at 4 MB, carrying the message (attachments already
+// base64-encoded) base64-encoded again, so about 2 MB of attachments fit.
 const connectedAttachmentsHelp = (transport: EmailTransport) =>
-  `Attach the files this run downloaded, plus any files or folders from this run, uploaded files or file URLs under Other files, up to ${transport === "outlook" ? 3 : 25} MB in all.`;
+  `Attach the files this run downloaded, plus any files or folders from this run, uploaded files or file URLs under Other files, up to ${transport === "outlook" ? 2 : 25} MB in all.`;
 
 const PLATFORM_SMTP_SECRET_FIELDS = [
   ["smtpHostSecretParameterKey", "smtp_host"],
@@ -287,7 +288,7 @@ function SendEmailFields({
   const otherFiles = attachDownloads
     ? fileAttachments
         .replace(
-          new RegExp(`(^|,)\\s*${SKYVERN_DOWNLOAD_DIRECTORY}\\s*(?=,|$)`),
+          new RegExp(`(^|,)\\s*${SKYVERN_DOWNLOAD_DIRECTORY}\\s*(?=,|$)`, "g"),
           "",
         )
         .replace(/^\s*,\s*/, "")
