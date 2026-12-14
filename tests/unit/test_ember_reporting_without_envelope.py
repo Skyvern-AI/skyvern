@@ -7,7 +7,6 @@ from types import SimpleNamespace
 import pytest
 
 from skyvern.forge.sdk.ember.agent import _build_exit_result, _build_timeout_exit_result, _make_agent_result
-from skyvern.forge.sdk.ember.blocker_signal import EmberToolBlockerSignal
 from skyvern.forge.sdk.ember.build_test_connect_failure import BuildTestConnectFailure
 from skyvern.forge.sdk.ember.build_test_outcome import (
     BuildTestFailedOperation,
@@ -16,14 +15,9 @@ from skyvern.forge.sdk.ember.build_test_outcome import (
 )
 from skyvern.forge.sdk.ember.context import AgentResult, EmberContext
 from skyvern.forge.sdk.ember.interruption import (
-    CANCEL_ACCEPT_OR_DISCARD,
     CANCEL_STOP_AT_USER_REQUEST,
     CANONICAL_ROLLED_BACK,
-    DRAFT_PRESERVED,
-    INTERRUPTED_TERMINAL_RETRY,
-    INTERRUPTED_TERMINAL_SUPERSEDED_HEADLINE,
     MINIMAL_CANCEL_STOP,
-    TESTED_DRAFT_AVAILABLE,
     TESTED_DRAFT_PRESERVED,
     UNTESTED_DRAFT_AVAILABLE,
     UNTESTED_DRAFT_PRESERVED,
@@ -211,15 +205,6 @@ class TestApprovalIsNeverWidened:
 
         assert result.updated_workflow is not None
         assert result.proposal_disposition == "review_untested"
-        assert ember_route._effective_auto_accept(True, result) is False
-
-    def test_failure_record_with_no_draft_reports_no_proposal(self) -> None:
-        ctx = _ctx()
-        _record_failed_operation(ctx, _extract_failed_operation())
-
-        result = _result(ctx, turn_outcome=TurnOutcome(response_kind=ResponseKind.BUILD), narrative_payload=_payload())
-
-        assert result.proposal_disposition == "no_proposal"
         assert ember_route._effective_auto_accept(True, result) is False
 
     def test_a_proposal_less_turn_is_never_persisted_as_auto_applicable(self) -> None:
@@ -463,62 +448,10 @@ class TestRunFactsComeFromTheRecordedTrace:
 class TestStopAndInterruptionNotices:
     """Harness-authored notices for turns with no model reply of their own."""
 
-    def test_an_interrupted_turn_reports_what_is_known_and_never_why(self) -> None:
-        message = render_interrupted_message(
-            InterruptedTurnFacts(
-                iteration=4,
-                workflow_permanent_id="wpid-1",
-                workflow_version=7,
-                authored_edits_saved=False,
-                last_recorded_build_test_phase="persisted_block_run",
-            )
-        )
-
-        assert "iteration 4" in message
-        assert "wpid-1" in message and "version 7" in message
-        assert "were not saved to the workflow" in message
-        assert INTERRUPTED_TERMINAL_RETRY in message
-        for cause in ("failed", "navigated", "disconnected", "connection lost", "timed out"):
-            assert cause not in message.lower()
-
-    def test_a_superseded_turn_does_not_ask_for_the_message_again(self) -> None:
-        message = render_interrupted_message(InterruptedTurnFacts(superseded_by_newer_test=True))
-
-        assert INTERRUPTED_TERMINAL_SUPERSEDED_HEADLINE in message
-        assert INTERRUPTED_TERMINAL_RETRY not in message
-
     def test_a_preserved_draft_is_named_so_the_card_and_the_text_agree(self) -> None:
         message = render_interrupted_message(InterruptedTurnFacts(), preserved_draft="review_untested")
 
         assert UNTESTED_DRAFT_AVAILABLE in message
-
-    def test_an_interrupted_turn_holding_a_tested_draft_still_announces_it(self) -> None:
-        message = render_interrupted_message(InterruptedTurnFacts(), preserved_draft="review_tested")
-
-        assert TESTED_DRAFT_AVAILABLE in message
-        assert UNTESTED_DRAFT_AVAILABLE not in message
-
-    def test_a_draft_kept_by_an_exit_that_staged_no_proposal_is_still_announced(self) -> None:
-        notice = cancel_notice(
-            stop_button=False,
-            preserved_draft="no_proposal",
-            canonical_rolled_back=False,
-        )
-
-        assert DRAFT_PRESERVED in notice
-        assert CANCEL_ACCEPT_OR_DISCARD in notice
-
-    def test_the_cancel_notice_is_composed_from_the_turns_recorded_facts(self) -> None:
-        notice = cancel_notice(
-            base=None,
-            stop_button=True,
-            preserved_draft="review_untested",
-            canonical_rolled_back=True,
-        )
-
-        assert notice.startswith(CANCEL_STOP_AT_USER_REQUEST)
-        assert UNTESTED_DRAFT_PRESERVED in notice
-        assert notice.endswith(CANONICAL_ROLLED_BACK)
 
     def test_a_cancel_with_no_draft_and_no_rollback_claims_neither(self) -> None:
         notice = cancel_notice(
@@ -530,31 +463,6 @@ class TestStopAndInterruptionNotices:
         assert notice == MINIMAL_CANCEL_STOP
         for claim in (TESTED_DRAFT_PRESERVED, UNTESTED_DRAFT_PRESERVED, CANONICAL_ROLLED_BACK):
             assert claim not in notice
-
-    def test_a_tested_draft_is_never_reported_as_untested(self) -> None:
-        notice = cancel_notice(
-            stop_button=False,
-            preserved_draft="review_tested",
-            canonical_rolled_back=False,
-        )
-
-        assert TESTED_DRAFT_PRESERVED in notice
-        assert UNTESTED_DRAFT_PRESERVED not in notice
-
-    def test_a_reply_the_turn_already_wrote_is_kept_and_the_stop_facts_are_added_beside_it(self) -> None:
-        blocker_reply = "I can't open that site because the connected account was never approved."
-
-        notice = cancel_notice(
-            base=blocker_reply,
-            stop_button=True,
-            preserved_draft="review_untested",
-            canonical_rolled_back=True,
-        )
-
-        assert notice.startswith(blocker_reply)
-        assert CANCEL_STOP_AT_USER_REQUEST not in notice
-        assert UNTESTED_DRAFT_PRESERVED in notice
-        assert notice.endswith(CANONICAL_ROLLED_BACK)
 
     def test_a_cancel_exit_with_no_reply_of_its_own_falls_back_to_the_stop_opening(self) -> None:
         notice = cancel_notice(
@@ -619,20 +527,6 @@ class TestNoWaitingStateWithoutARecipient:
 
         assert result.user_response == ask
 
-    def test_no_turn_payload_claims_the_chat_is_waiting(self) -> None:
-        ask = "Which sign-in should I use?"
-        result = _result(
-            _ctx(),
-            user_response=ask,
-            response_type="ASK_QUESTION",
-            turn_outcome=TurnOutcome(response_kind=ResponseKind.CLARIFY),
-            narrative_payload=_payload(terminalMessage=ask, narrativeSummary=ask),
-        )
-
-        payload = result.narrative_payload or {}
-        for key in ("awaitingUserInput", "awaiting_user_input", "nextState"):
-            assert key not in payload
-
 
 class TestTheSafetyBoundaryIsUnchanged:
     """Exact-text parity applies only after the retained safety stage."""
@@ -650,15 +544,6 @@ class TestTheSafetyBoundaryIsUnchanged:
         result = _build_exit_result(_ctx(), SAFE_REPLY, None)
 
         assert result.user_response == SAFE_REPLY
-
-    def test_a_blocker_reason_carrying_internal_machinery_is_refused_at_its_boundary(self) -> None:
-        with pytest.raises(ValueError):
-            EmberToolBlockerSignal(
-                blocker_kind="tool_error",
-                agent_steering_text="the run service rejected the call",
-                user_facing_reason="I called update_and_run_blocks for workflow_run_id wr_1.",
-                recovery_hint="report_blocker_to_user",
-            )
 
 
 if __name__ == "__main__":

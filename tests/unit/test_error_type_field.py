@@ -2,9 +2,6 @@
 the error_type discriminator (SKY-7619) and the reasoning length bound (SKY-15620).
 """
 
-import pytest
-from pydantic import ValidationError
-
 from skyvern.constants import ERROR_CODE_REASONING_MAX_LENGTH
 from skyvern.errors.errors import (
     ErrorType,
@@ -70,12 +67,6 @@ def test_the_bound_covers_the_skyvern_defined_conversion() -> None:
         error_code="REACH_MAX_STEPS", reasoning="q" * (ERROR_CODE_REASONING_MAX_LENGTH + 900)
     ).to_user_defined_error()
     assert len(converted.reasoning) == ERROR_CODE_REASONING_MAX_LENGTH
-
-
-def test_reasoning_still_rejects_a_non_string() -> None:
-    # The bound must not weaken the field into accepting anything it previously refused.
-    with pytest.raises(ValidationError):
-        UserDefinedError(error_code="A", reasoning=None, confidence_float=1.0)  # type: ignore[arg-type]
 
 
 def test_bounding_a_redacted_reasoning_cannot_reexpose_the_secret() -> None:

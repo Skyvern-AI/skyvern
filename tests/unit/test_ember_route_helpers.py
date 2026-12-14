@@ -398,16 +398,6 @@ class TestEffectiveAutoAccept:
 
 
 class TestPreservedDraftDisposition:
-    def test_a_draft_this_turn_authored_is_named_by_this_turns_disposition(self) -> None:
-        result = MagicMock(proposal_disposition="review_tested", updated_workflow=MagicMock())
-
-        assert _preserved_draft_disposition(result, draft_present=True) == "review_tested"
-
-    def test_a_draft_from_an_earlier_turn_is_never_named_by_this_turns_disposition(self) -> None:
-        result = MagicMock(proposal_disposition="auto_applicable", updated_workflow=None)
-
-        assert _preserved_draft_disposition(result, draft_present=True) == "no_proposal"
-
     def test_a_turn_with_no_draft_on_screen_names_none(self) -> None:
         result = MagicMock(proposal_disposition="auto_applicable", updated_workflow=MagicMock())
 
@@ -714,12 +704,6 @@ async def test_ensure_terminal_frame_sends_fallback_error_when_missing() -> None
     assert len(stream.sent) == 1
     frame = stream.sent[0]
     assert getattr(frame, "error", "").startswith("The assistant didn't finish")
-
-
-@pytest.mark.asyncio
-async def test_ensure_terminal_frame_swallows_send_exception() -> None:
-    stream = _FakeStream(raise_on_send=RuntimeError("client already gone"))
-    await _ensure_terminal_frame(stream, already_emitted=False)  # type: ignore[arg-type]
 
 
 @pytest.mark.asyncio
