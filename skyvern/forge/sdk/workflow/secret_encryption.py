@@ -18,6 +18,7 @@ from skyvern.utils.templating import is_full_template_reference
 SENSITIVE_DESTINATION_FIELDS: frozenset[str] = frozenset(
     {
         "aws_secret_access_key",
+        "azure_client_secret",
         "azure_storage_account_key",
         "sftp_password",
         "sftp_private_key",
@@ -99,6 +100,8 @@ def _secret_binding_signature(block: Any, secret_field: str) -> tuple[BlockType,
         binding_fields = ("s3_bucket", "aws_access_key_id", "region_name", "endpoint_url")
     elif secret_field == "azure_storage_account_key":
         binding_fields = ("azure_storage_account_name",)
+    elif secret_field == "azure_client_secret":
+        binding_fields = ("azure_storage_account_name", "azure_tenant_id", "azure_client_id")
     else:
         return None
 
@@ -119,6 +122,10 @@ def _secret_binding_signature(block: Any, secret_field: str) -> tuple[BlockType,
     if "sftp_port" in values and values["sftp_port"] is None:
         values["sftp_port"] = 22
     return block_type, json.dumps(values, sort_keys=True, default=str)
+
+
+def _names_azure_service_principal(block: Any) -> bool:
+    return all(_value(block, field) not in (None, "") for field in ("azure_tenant_id", "azure_client_id"))
 
 
 def _secret_field_applies_to_block(block: Any, secret_field: str) -> bool:
@@ -143,7 +150,7 @@ def _secret_field_applies_to_block(block: Any, secret_field: str) -> bool:
 
     if secret_field == "aws_secret_access_key":
         return selector == "s3"
-    if secret_field == "azure_storage_account_key":
+    if secret_field in {"azure_storage_account_key", "azure_client_secret"}:
         return selector == "azure"
     if secret_field in {"sftp_password", "sftp_private_key", "sftp_private_key_passphrase"}:
         return selector == "sftp"
@@ -242,6 +249,9 @@ def preserve_workflow_definition_secrets(
         for field_name in _sensitive_fields(_value(block, "block_type")):
             value = _value(block, field_name)
             omitted = value is None and not _field_was_supplied(source, field_name)
+            if omitted and field_name == "azure_storage_account_key" and _names_azure_service_principal(block):
+                # Leaving the key out while naming a service principal switches auth; a restored key would win.
+                continue
             if not _secret_field_applies_to_block(block, field_name):
                 if value == WORKFLOW_SECRET_MASK:
                     previous_block = previous_by_identity.get(_block_identity(block))

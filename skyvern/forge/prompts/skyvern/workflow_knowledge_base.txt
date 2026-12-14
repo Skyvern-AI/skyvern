@@ -632,7 +632,10 @@ aws_access_key_id: <access_key_id>             # Optional: AWS access key id
 aws_secret_access_key: <secret_access_key>     # Optional: AWS secret access key
 region_name: <aws_region>                      # Optional: AWS region
 azure_storage_account_name: <account_name>     # Optional: Azure storage account
-azure_storage_account_key: <account_key>       # Optional: Azure storage account key
+azure_storage_account_key: <account_key>       # Optional: Azure storage account key (or use the service principal fields)
+azure_tenant_id: <tenant_id>                   # Optional: Entra ID tenant, for service principal auth instead of a key
+azure_client_id: <client_id>                   # Optional: Entra ID app (client) ID, for service principal auth
+azure_client_secret: <client_secret>           # Optional: Entra ID client secret, for service principal auth
 azure_blob_container_name: <container_name>    # Optional: Azure blob container
 azure_folder_path: <folder_path>               # Optional: Azure folder path
 google_credential_id: <credential_id>          # Required for google_drive: Google OAuth credential ID

@@ -1847,7 +1847,14 @@ def _build_download_statement(
     download_target = str(block.get("download_target") or "")
     destination_fields_by_target = {
         "s3": ["s3_bucket", "aws_access_key_id", "aws_secret_access_key", "region_name", "endpoint_url"],
-        "azure": ["azure_storage_account_name", "azure_storage_account_key", "azure_blob_container_name"],
+        "azure": [
+            "azure_storage_account_name",
+            "azure_storage_account_key",
+            "azure_tenant_id",
+            "azure_client_id",
+            "azure_client_secret",
+            "azure_blob_container_name",
+        ],
         "google_drive": ["google_credential_id", "google_drive_folder_id"],
         "sftp": [
             "sftp_host",
@@ -2470,6 +2477,9 @@ def _build_file_upload_statement(block: dict[str, Any]) -> cst.SimpleStatementLi
         "azure_storage_account_name",
         "azure_storage_account_key",
         "azure_blob_container_name",
+        "azure_tenant_id",
+        "azure_client_id",
+        "azure_client_secret",
         "google_credential_id",
         "google_drive_folder_id",
         "sftp_host",

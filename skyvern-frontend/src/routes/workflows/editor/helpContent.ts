@@ -88,7 +88,6 @@ export const helpTooltips = {
     endpoint_url:
       "Optional https:// endpoint for S3-compatible storage (e.g. MinIO). Leave empty to use AWS S3.",
     azure_storage_account_name: "The Azure Storage Account Name.",
-    azure_storage_account_key: "The Azure Storage Account Key.",
     azure_blob_container_name: "The Azure Blob Container Name.",
   },
   validation: baseHelpTooltipContent,

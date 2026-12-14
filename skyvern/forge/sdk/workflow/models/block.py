@@ -13332,6 +13332,9 @@ class FileDestinationBlock(Block):
     endpoint_url: str | None = None
     azure_storage_account_name: str | None = None
     azure_storage_account_key: str | None = None
+    azure_tenant_id: str | None = None
+    azure_client_id: str | None = None
+    azure_client_secret: str | None = None
     azure_blob_container_name: str | None = None
     google_credential_id: str | None = None
     google_drive_folder_id: str | None = None
@@ -13364,8 +13367,11 @@ class FileDestinationBlock(Block):
             "aws_access_key_id",
             "aws_secret_access_key",
             "azure_blob_container_name",
+            "azure_client_id",
+            "azure_client_secret",
             "azure_storage_account_key",
             "azure_storage_account_name",
+            "azure_tenant_id",
             "endpoint_url",
             "google_credential_id",
             "google_drive_folder_id",
@@ -13408,6 +13414,10 @@ class FileDestinationBlock(Block):
 
         if self.azure_storage_account_key and workflow_run_context.has_parameter(self.azure_storage_account_key):
             parameters.append(workflow_run_context.get_parameter(self.azure_storage_account_key))
+
+        for azure_field in (self.azure_tenant_id, self.azure_client_id, self.azure_client_secret):
+            if azure_field and workflow_run_context.has_parameter(azure_field):
+                parameters.append(workflow_run_context.get_parameter(azure_field))
 
         if self.azure_blob_container_name and workflow_run_context.has_parameter(self.azure_blob_container_name):
             parameters.append(workflow_run_context.get_parameter(self.azure_blob_container_name))
@@ -13468,6 +13478,18 @@ class FileDestinationBlock(Block):
             self.azure_storage_account_key = self.render_templatable_field(
                 "azure_storage_account_key", self.azure_storage_account_key, workflow_run_context
             )
+        if self.azure_tenant_id:
+            self.azure_tenant_id = self.render_templatable_field(
+                "azure_tenant_id", self.azure_tenant_id, workflow_run_context
+            )
+        if self.azure_client_id:
+            self.azure_client_id = self.render_templatable_field(
+                "azure_client_id", self.azure_client_id, workflow_run_context
+            )
+        if self.azure_client_secret:
+            self.azure_client_secret = self.render_templatable_field(
+                "azure_client_secret", self.azure_client_secret, workflow_run_context
+            )
         if self.azure_blob_container_name:
             self.azure_blob_container_name = self.render_templatable_field(
                 "azure_blob_container_name", self.azure_blob_container_name, workflow_run_context
@@ -13519,8 +13541,16 @@ class FileDestinationBlock(Block):
         elif storage_type == FileStorageType.AZURE:
             if not self.azure_storage_account_name or self.azure_storage_account_name == "":
                 missing_parameters.append("azure_storage_account_name")
-            if not self.azure_storage_account_key or self.azure_storage_account_key == "":
-                missing_parameters.append("azure_storage_account_key")
+            if not self.azure_storage_account_key:
+                service_principal_fields = {
+                    "azure_tenant_id": self.azure_tenant_id,
+                    "azure_client_id": self.azure_client_id,
+                    "azure_client_secret": self.azure_client_secret,
+                }
+                if any(service_principal_fields.values()):
+                    missing_parameters.extend(name for name, value in service_principal_fields.items() if not value)
+                else:
+                    missing_parameters.append("azure_storage_account_key")
             if not self.azure_blob_container_name or self.azure_blob_container_name == "":
                 missing_parameters.append("azure_blob_container_name")
         elif storage_type == FileStorageType.GOOGLE_DRIVE:
@@ -13555,6 +13585,9 @@ class FileDestinationBlock(Block):
         # Remove any empty path segments to avoid double slashes
         folder_path = "/".join(segment for segment in folder_path.split("/") if segment)
         return folder_path + "/" + blob_name
+
+    def _azure_uses_service_principal(self) -> bool:
+        return bool(self.azure_tenant_id and self.azure_client_id and self.azure_client_secret)
 
     @staticmethod
     def _validate_azure_storage_account_name(azure_storage_account_name: str) -> None:
@@ -13647,7 +13680,8 @@ class FileDestinationBlock(Block):
         workflow_run_id: str,
         file_path: str,
         azure_storage_account_name: str,
-        azure_storage_account_key: str,
+        azure_storage_account_key: str | None,
+        azure_service_principal: tuple[str, str, str] | None = None,
     ) -> FileUploadDestination:
         blob_name = self._get_azure_blob_name(workflow_run_id, file_path)
         customer_uri = self._get_azure_blob_uri(workflow_run_id, blob_name, azure_storage_account_name)
@@ -13658,6 +13692,9 @@ class FileDestinationBlock(Block):
             sdk_uri=sdk_uri,
             azure_storage_account_name=azure_storage_account_name,
             azure_storage_account_key=azure_storage_account_key,
+            azure_tenant_id=azure_service_principal[0] if azure_service_principal else None,
+            azure_client_id=azure_service_principal[1] if azure_service_principal else None,
+            azure_client_secret=azure_service_principal[2] if azure_service_principal else None,
             azure_blob_container_name=self.azure_blob_container_name,
             azure_blob_name=blob_name,
         )
@@ -13842,6 +13879,29 @@ class FileDestinationBlock(Block):
                 self.azure_storage_account_key,
                 "azure_storage_account_key",
             )
+            azure_service_principal: tuple[str, str, str] | None = None
+            if not actual_azure_storage_account_key and self._azure_uses_service_principal():
+                actual_azure_client_secret = await _resolve_sensitive_block_secret(
+                    workflow_run_context,
+                    self.azure_client_secret,
+                    "azure_client_secret",
+                )
+                actual_azure_tenant_id = _resolve_block_secret_reference(workflow_run_context, self.azure_tenant_id)
+                actual_azure_client_id = _resolve_block_secret_reference(workflow_run_context, self.azure_client_id)
+                if not (
+                    isinstance(actual_azure_tenant_id, str)
+                    and actual_azure_tenant_id.strip()
+                    and isinstance(actual_azure_client_id, str)
+                    and actual_azure_client_id.strip()
+                    and isinstance(actual_azure_client_secret, str)
+                    and actual_azure_client_secret.strip()
+                ):
+                    raise AzureConfigurationError("Azure Storage is not configured: service principal values are empty")
+                azure_service_principal = (
+                    actual_azure_tenant_id.strip(),
+                    actual_azure_client_id.strip(),
+                    actual_azure_client_secret,
+                )
             resolved_azure_storage_account_name = workflow_run_context.get_original_secret_value_or_none(
                 self.azure_storage_account_name
             )
@@ -13853,8 +13913,13 @@ class FileDestinationBlock(Block):
             if (
                 not isinstance(actual_azure_storage_account_name, str)
                 or not actual_azure_storage_account_name.strip()
-                or not isinstance(actual_azure_storage_account_key, str)
-                or not actual_azure_storage_account_key.strip()
+                or (
+                    azure_service_principal is None
+                    and (
+                        not isinstance(actual_azure_storage_account_key, str)
+                        or not actual_azure_storage_account_key.strip()
+                    )
+                )
             ):
                 raise AzureConfigurationError("Azure Storage is not configured")
             self._validate_azure_storage_account_name(actual_azure_storage_account_name)
@@ -13865,7 +13930,8 @@ class FileDestinationBlock(Block):
                     workflow_run_id=workflow_run_id,
                     file_path=file_path,
                     azure_storage_account_name=actual_azure_storage_account_name,
-                    azure_storage_account_key=actual_azure_storage_account_key,
+                    azure_storage_account_key=None if azure_service_principal else actual_azure_storage_account_key,
+                    azure_service_principal=azure_service_principal,
                 )
                 customer_uri = await app.AGENT_FUNCTION.upload_file_to_customer_storage(
                     file_path=file_path,
@@ -18824,7 +18890,9 @@ class FileDownloadBlock(BaseTaskBlock, FileDestinationBlock):
     TEMPLATABLE_FIELDS: ClassVar[frozenset[str]] = frozenset({"sftp_source_path"})
 
     def get_all_parameters(self, workflow_run_id: str) -> list[PARAMETER_TYPE]:
-        parameters = super().get_all_parameters(workflow_run_id)
+        # The base returns self.parameters itself, which also feeds the browser task's prompt and sign-in
+        # credentials; copy it so storage-only parameters are registered without reaching the browser agent.
+        parameters = list(super().get_all_parameters(workflow_run_id))
         workflow_run_context = self.get_workflow_run_context(workflow_run_id)
         existing_keys = {p.key for p in parameters}
         for destination_param in self._get_destination_parameters(workflow_run_context):

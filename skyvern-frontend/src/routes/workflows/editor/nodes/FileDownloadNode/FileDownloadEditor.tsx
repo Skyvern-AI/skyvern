@@ -36,6 +36,7 @@ import { useHasInteractedThisSession } from "../../panels/useHasInteractedThisSe
 import { type AppNode } from "..";
 import { IgnoreWorkflowSystemPrompt } from "../IgnoreWorkflowSystemPrompt";
 import { BlockExecutionOptions } from "../components/BlockExecutionOptions";
+import { AzureBlobAuthFields } from "../components/AzureBlobAuthFields";
 import { SftpPrivateKeyField } from "../components/SftpPrivateKeyField";
 import { type FileDownloadNode, type FileDownloadNodeData } from "./types";
 import { GOOGLE_DRIVE_FOLDER_HELP } from "../useGoogleDriveFolderHelp";
@@ -124,6 +125,9 @@ function FileDownloadEditorBody({
     endpointUrl,
     azureStorageAccountName,
     azureStorageAccountKey,
+    azureTenantId,
+    azureClientId,
+    azureClientSecret,
     azureBlobContainerName,
     googleCredentialId,
     googleDriveFolderId,
@@ -560,19 +564,17 @@ function FileDownloadEditorBody({
                 className="nopan text-xs"
               />
             </DestinationField>
-            <DestinationField
-              label="Storage Account Key"
-              help={helpTooltips["fileDownload"]["azure_storage_account_key"]}
-            >
-              <WorkflowBlockInput
-                name="azureStorageAccountKey"
-                nodeId={blockId}
-                type="password"
-                value={azureStorageAccountKey as string}
-                className="nopan text-xs"
-                onChange={(value) => update({ azureStorageAccountKey: value })}
-              />
-            </DestinationField>
+            <AzureBlobAuthFields
+              key={blockId}
+              blockId={blockId}
+              editable={editable}
+              labelClassName="text-sm text-slate-400"
+              update={update}
+              azureStorageAccountKey={azureStorageAccountKey}
+              azureTenantId={azureTenantId}
+              azureClientId={azureClientId}
+              azureClientSecret={azureClientSecret}
+            />
             <DestinationField
               label="Blob Container Name"
               help={helpTooltips["fileDownload"]["azure_blob_container_name"]}
