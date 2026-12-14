@@ -239,6 +239,9 @@ class WorkflowDefinitionYamlBlocksItem_FileUpload(UniversalBaseModel):
     region_name: typing.Optional[str] = None
     azure_storage_account_name: typing.Optional[str] = None
     azure_storage_account_key: typing.Optional[str] = None
+    azure_tenant_id: typing.Optional[str] = None
+    azure_client_id: typing.Optional[str] = None
+    azure_client_secret: typing.Optional[str] = None
     azure_blob_container_name: typing.Optional[str] = None
     azure_folder_path: typing.Optional[str] = None
     google_credential_id: typing.Optional[str] = None

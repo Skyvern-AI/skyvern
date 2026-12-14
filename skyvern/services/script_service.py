@@ -2654,6 +2654,9 @@ async def download(
     endpoint_url: str | None = None,
     azure_storage_account_name: str | None = None,
     azure_storage_account_key: str | None = None,
+    azure_tenant_id: str | None = None,
+    azure_client_id: str | None = None,
+    azure_client_secret: str | None = None,
     azure_blob_container_name: str | None = None,
     google_credential_id: str | None = None,
     google_drive_folder_id: str | None = None,
@@ -2686,6 +2689,12 @@ async def download(
         azure_storage_account_name = _render_template_with_label(azure_storage_account_name, cache_key)
     if azure_storage_account_key:
         azure_storage_account_key = _render_template_with_label(azure_storage_account_key, cache_key)
+    if azure_tenant_id:
+        azure_tenant_id = _render_template_with_label(azure_tenant_id, cache_key)
+    if azure_client_id:
+        azure_client_id = _render_template_with_label(azure_client_id, cache_key)
+    if azure_client_secret:
+        azure_client_secret = _render_template_with_label(azure_client_secret, cache_key)
     if azure_blob_container_name:
         azure_blob_container_name = _render_template_with_label(azure_blob_container_name, cache_key)
     if google_credential_id:
@@ -2723,6 +2732,9 @@ async def download(
         "endpoint_url": endpoint_url,
         "azure_storage_account_name": azure_storage_account_name,
         "azure_storage_account_key": azure_storage_account_key,
+        "azure_tenant_id": azure_tenant_id,
+        "azure_client_id": azure_client_id,
+        "azure_client_secret": azure_client_secret,
         "azure_blob_container_name": azure_blob_container_name,
         "google_credential_id": google_credential_id,
         "google_drive_folder_id": google_drive_folder_id,
@@ -4069,6 +4081,9 @@ async def upload_file(
     endpoint_url: str | None = None,
     azure_storage_account_name: str | None = None,
     azure_storage_account_key: str | None = None,
+    azure_tenant_id: str | None = None,
+    azure_client_id: str | None = None,
+    azure_client_secret: str | None = None,
     azure_blob_container_name: str | None = None,
     google_credential_id: str | None = None,
     google_drive_folder_id: str | None = None,
@@ -4098,6 +4113,12 @@ async def upload_file(
         azure_storage_account_name = _render_template_with_label(azure_storage_account_name, label)
     if azure_storage_account_key:
         azure_storage_account_key = _render_template_with_label(azure_storage_account_key, label)
+    if azure_tenant_id:
+        azure_tenant_id = _render_template_with_label(azure_tenant_id, label)
+    if azure_client_id:
+        azure_client_id = _render_template_with_label(azure_client_id, label)
+    if azure_client_secret:
+        azure_client_secret = _render_template_with_label(azure_client_secret, label)
     if azure_blob_container_name:
         azure_blob_container_name = _render_template_with_label(azure_blob_container_name, label)
     if google_credential_id:
@@ -4139,6 +4160,9 @@ async def upload_file(
         endpoint_url=endpoint_url,
         azure_storage_account_name=azure_storage_account_name,
         azure_storage_account_key=azure_storage_account_key,
+        azure_tenant_id=azure_tenant_id,
+        azure_client_id=azure_client_id,
+        azure_client_secret=azure_client_secret,
         azure_blob_container_name=azure_blob_container_name,
         google_credential_id=google_credential_id,
         google_drive_folder_id=google_drive_folder_id,

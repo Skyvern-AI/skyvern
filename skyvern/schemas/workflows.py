@@ -742,6 +742,9 @@ class FileUploadDestination(BaseModel):
 
     azure_storage_account_name: str | None = None
     azure_storage_account_key: str | None = None
+    azure_tenant_id: str | None = None
+    azure_client_id: str | None = None
+    azure_client_secret: str | None = None
     azure_blob_container_name: str | None = None
     azure_blob_name: str | None = None
 
@@ -756,6 +759,10 @@ class FileUploadDestination(BaseModel):
     sftp_private_key_passphrase: str | None = None
     sftp_remote_path: str | None = None
     sftp_host_key: str | None = None
+
+    @property
+    def azure_uses_service_principal(self) -> bool:
+        return bool(self.azure_tenant_id and self.azure_client_id and self.azure_client_secret)
 
 
 class ParameterYAML(BaseModel, abc.ABC):
@@ -1405,6 +1412,9 @@ class FileUploadBlockYAML(BlockYAML):
     endpoint_url: str | None = None
     azure_storage_account_name: str | None = None
     azure_storage_account_key: str | None = None
+    azure_tenant_id: str | None = None
+    azure_client_id: str | None = None
+    azure_client_secret: str | None = None
     azure_blob_container_name: str | None = None
     azure_folder_path: str | None = None
     google_credential_id: str | None = Field(
@@ -1878,6 +1888,9 @@ class FileDownloadBlockYAML(BlockYAML):
     endpoint_url: str | None = None
     azure_storage_account_name: str | None = None
     azure_storage_account_key: str | None = None
+    azure_tenant_id: str | None = None
+    azure_client_id: str | None = None
+    azure_client_secret: str | None = None
     azure_blob_container_name: str | None = None
     google_credential_id: str | None = Field(
         default=None,

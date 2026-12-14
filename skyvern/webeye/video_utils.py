@@ -53,7 +53,8 @@ async def _kill_and_wait_for_process(proc: asyncio.subprocess.Process) -> None:
             proc.kill()
         except ProcessLookupError:
             pass
-    await proc.wait()
+    # An interrupted read can leave a pipe paused. Drain it so the subprocess transport can close.
+    await proc.communicate()
 
 
 async def _run_ffmpeg_to_temp(

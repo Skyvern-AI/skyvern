@@ -136,12 +136,14 @@ class RealAsyncAzureStorageClient(AsyncAzureStorageClient):
         self,
         account_name: str | None = None,
         account_key: str | None = None,
+        token_credential: ClientSecretCredential | None = None,
     ) -> None:
         self.account_name = account_name or settings.AZURE_STORAGE_ACCOUNT_NAME
-        self.account_key = account_key or settings.AZURE_STORAGE_ACCOUNT_KEY
+        self.token_credential = token_credential
+        self.account_key = account_key or (None if token_credential else settings.AZURE_STORAGE_ACCOUNT_KEY)
 
-        if not self.account_name or not self.account_key:
-            raise ValueError("Azure Storage account name and key are required")
+        if not self.account_name or not (self.account_key or self.token_credential):
+            raise ValueError("Azure Storage account name and a key or service principal are required")
 
         self._blob_service_client: BlobServiceClient | None = None
         self._verified_containers: set[str] = set()
@@ -150,7 +152,7 @@ class RealAsyncAzureStorageClient(AsyncAzureStorageClient):
         if self._blob_service_client is None:
             self._blob_service_client = BlobServiceClient(
                 account_url=f"https://{self.account_name}.blob.core.windows.net",
-                credential=self.account_key,
+                credential=self.token_credential or self.account_key,
             )
         return self._blob_service_client
 
@@ -459,9 +461,13 @@ class RealAsyncAzureStorageClient(AsyncAzureStorageClient):
             return None
 
     async def close(self) -> None:
-        if self._blob_service_client:
-            await self._blob_service_client.close()
-            self._blob_service_client = None
+        try:
+            if self._blob_service_client:
+                await self._blob_service_client.close()
+                self._blob_service_client = None
+        finally:
+            if self.token_credential:
+                await self.token_credential.close()
 
     async def list_files(self, uri: str) -> list[str]:
         """List files under a URI prefix. Returns blob names relative to container."""
@@ -519,6 +525,20 @@ class RealAzureClientFactory(AzureClientFactory):
         )
         return RealAsyncAzureVaultClient(cred)
 
-    def create_storage_client(self, storage_account_name: str, storage_account_key: str) -> AsyncAzureStorageClient:
-        """Create an Azure Storage client with the provided credentials."""
+    def create_storage_client(
+        self,
+        storage_account_name: str,
+        storage_account_key: str | None = None,
+        service_principal: AzureClientSecretCredential | None = None,
+    ) -> AsyncAzureStorageClient:
+        """Create an Azure Storage client from an account key or a service principal."""
+        if service_principal is not None:
+            return RealAsyncAzureStorageClient(
+                account_name=storage_account_name,
+                token_credential=ClientSecretCredential(
+                    tenant_id=service_principal.tenant_id,
+                    client_id=service_principal.client_id,
+                    client_secret=service_principal.client_secret,
+                ),
+            )
         return RealAsyncAzureStorageClient(account_name=storage_account_name, account_key=storage_account_key)

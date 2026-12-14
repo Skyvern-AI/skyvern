@@ -15,6 +15,7 @@ from uuid import uuid4
 
 import httpx
 import structlog
+from azure.core.exceptions import ClientAuthenticationError
 from cachetools import TTLCache
 from google.oauth2.credentials import Credentials
 from playwright.async_api import Frame, Page
@@ -92,7 +93,7 @@ from skyvern.forge.sdk.schemas.google_credential_authorization import (
     GoogleCredentialAuthorizationContext,
 )
 from skyvern.forge.sdk.schemas.har_evidence import HarEvidence, HarEvidenceAvailability
-from skyvern.forge.sdk.schemas.organizations import Organization, OrganizationAuthToken
+from skyvern.forge.sdk.schemas.organizations import AzureClientSecretCredential, Organization, OrganizationAuthToken
 from skyvern.forge.sdk.schemas.tasks import Task, TaskRequest, TaskStatus
 from skyvern.forge.sdk.services import (
     google_drive_service,
@@ -4331,13 +4332,38 @@ class AgentFunction:
             return destination.customer_uri
 
         if destination.storage_type == FileStorageType.AZURE:
-            if not destination.azure_storage_account_name or not destination.azure_storage_account_key:
+            if not destination.azure_storage_account_name:
                 raise AzureConfigurationError("Azure Storage is not configured")
-            azure_client = app.AZURE_CLIENT_FACTORY.create_storage_client(
-                storage_account_name=destination.azure_storage_account_name,
-                storage_account_key=destination.azure_storage_account_key,
-            )
-            await azure_client.upload_file_from_path(destination.sdk_uri, file_path)
+            if destination.azure_uses_service_principal:
+                try:
+                    azure_client = app.AZURE_CLIENT_FACTORY.create_storage_client(
+                        storage_account_name=destination.azure_storage_account_name,
+                        service_principal=AzureClientSecretCredential(
+                            tenant_id=destination.azure_tenant_id or "",
+                            client_id=destination.azure_client_id or "",
+                            client_secret=destination.azure_client_secret or "",
+                        ),
+                    )
+                except ValueError as exc:
+                    # azure.identity rejects a malformed tenant ID in the credential constructor.
+                    raise AzureConfigurationError(f"Azure service principal settings are invalid: {exc}") from exc
+            elif destination.azure_storage_account_key:
+                azure_client = app.AZURE_CLIENT_FACTORY.create_storage_client(
+                    storage_account_name=destination.azure_storage_account_name,
+                    storage_account_key=destination.azure_storage_account_key,
+                )
+            else:
+                raise AzureConfigurationError("Azure Storage is not configured")
+            try:
+                await azure_client.upload_file_from_path(destination.sdk_uri, file_path)
+            except ClientAuthenticationError as exc:
+                if not destination.azure_uses_service_principal:
+                    raise
+                raise AzureConfigurationError(
+                    "Azure service principal sign-in failed: check the tenant ID, client ID and client secret"
+                ) from exc
+            finally:
+                await azure_client.close()
             return destination.customer_uri
 
         if destination.storage_type == FileStorageType.GOOGLE_DRIVE:
