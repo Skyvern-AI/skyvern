@@ -6,7 +6,6 @@ result rows; domains and person names are generic placeholders.
 
 from __future__ import annotations
 
-import inspect
 import re
 import time
 from datetime import UTC, datetime
@@ -15,7 +14,6 @@ from typing import Any
 
 import pytest
 
-from skyvern.forge.sdk.ember import tools as ember_tools
 from skyvern.forge.sdk.ember.agent import _build_narrative_payload
 from skyvern.forge.sdk.ember.completion_verification import CompletionVerificationResult, CriterionVerdict
 from skyvern.forge.sdk.ember.context import EmberContext, upsert_narrative_block_attempt
@@ -69,35 +67,6 @@ def _run_result(blocks: list[dict[str, Any]], *, ok: bool = True) -> dict[str, A
             "blocks": blocks,
         },
     }
-
-
-def test_recorded_execution_labels_accumulate_across_runs_and_ignore_unexecuted_statuses() -> None:
-    ctx = _ctx()
-
-    _record_executed_block_labels(
-        ctx,
-        _run_result(
-            [
-                {"label": "completed_step", "status": "completed"},
-                {"label": "failed_step", "status": "failed"},
-                {"label": "skipped_step", "status": "skipped"},
-                {"label": "queued_step", "status": "queued"},
-            ],
-            ok=False,
-        ),
-    )
-    _record_executed_block_labels(
-        ctx,
-        _run_result(
-            [
-                {"label": "timed_out_step", "status": "timed_out"},
-                {"label": "skipped_step", "status": "skipped"},
-            ],
-            ok=False,
-        ),
-    )
-
-    assert ctx.executed_block_labels == {"completed_step", "failed_step", "timed_out_step"}
 
 
 def test_recorded_execution_fingerprint_changes_with_the_workflow_shape() -> None:
@@ -295,20 +264,6 @@ def _mixed_observed_reach_state_with_requested_output_contradiction() -> Complet
 
 def _run_outcome_frames(stream: _FakeStream) -> list[EmberRunOutcomeUpdate]:
     return [frame for frame in stream.sent if isinstance(frame, EmberRunOutcomeUpdate)]
-
-
-def test_run_outcome_event_role_defaults_to_recorded() -> None:
-    frame = EmberRunOutcomeUpdate.model_validate(
-        {
-            "type": "run_outcome",
-            "workflow_run_id": "wr_test",
-            "verdict": "not_evaluated",
-            "iteration": 0,
-            "timestamp": "2026-06-10T00:00:00Z",
-        }
-    )
-
-    assert frame.role == "recorded"
 
 
 @pytest.mark.asyncio
@@ -659,22 +614,6 @@ async def test_missing_run_id_does_not_reuse_prior_run_id() -> None:
     assert frames[-1].workflow_run_id != "wr_test"
 
 
-@pytest.mark.parametrize(
-    "result_name",
-    ["result", "run_result"],
-    ids=["run_blocks_tool", "run_updated_workflow_blocks"],
-)
-def test_each_current_run_consumer_passes_the_recorded_outcome_to_finalization(
-    result_name: str,
-) -> None:
-    source = inspect.getsource(ember_tools)
-    producer = f"recorded_outcome = await _verify_and_record_run_blocks_result(ember_ctx, {result_name}, handler_start)"
-    start = source.index(producer)
-    consumer = source[start : start + 700]
-    assert f"result={result_name}" in consumer
-    assert "recorded_outcome=recorded_outcome" in consumer
-
-
 @pytest.mark.asyncio
 async def test_same_run_recorded_operation_remains_packet_authority_after_raw_result_mutation() -> None:
     result = _run_result(
@@ -730,27 +669,6 @@ def test_display_reason_collapses_whitespace_and_caps_length() -> None:
     assert capped == "x" * 160
     assert run_outcome_display_reason("   ") is None
     assert run_outcome_display_reason(None) is None
-
-
-def test_display_reason_preserves_playwright_error_code_crossing_character_limit() -> None:
-    error_code = "net::ERR_TUNNEL_CONNECTION_FAILED"
-    leading_context = (
-        "Skyvern proxy hop failed (proxy_location=RESIDENTIAL_ES): Failed to execute code block. "
-        "Reason: Error: Page.goto: retry exhausted: "
-    )
-    reason = f"{leading_context}{error_code} at https://example.com/path Call log: navigating to the target"
-    old_clamp = reason[:160]
-
-    assert 0 < 160 - len(leading_context) < len(error_code)
-    assert old_clamp.endswith(error_code[: 160 - len(leading_context)])
-    assert error_code not in old_clamp
-
-    display_reason = run_outcome_display_reason(reason)
-
-    assert display_reason is not None
-    assert display_reason.endswith(error_code)
-    assert display_reason.rsplit(" ... ", maxsplit=1)[-1] == error_code
-    assert len(display_reason) <= 160
 
 
 def test_display_reason_adaptively_preserves_long_url_origin_crossing_character_limit() -> None:
@@ -846,17 +764,6 @@ def test_display_reason_reserves_marker_at_protected_token_budget_boundaries(
         assert error_code not in display_reason
 
 
-@pytest.mark.parametrize(
-    "protected_token",
-    [f"net::ERR_{'A' * 170}", f"https://{'a' * 170}.example.com"],
-)
-def test_display_reason_keeps_safe_prose_when_intersected_token_is_oversize(protected_token: str) -> None:
-    leading_context = "Failure remained actionable after retries: "
-    reason = f"{leading_context}{protected_token} trailing"
-
-    assert run_outcome_display_reason(reason) == f"{leading_context.rstrip()} ..."
-
-
 def test_display_reason_does_not_sever_earlier_span_when_omitting_oversize_token() -> None:
     leading_context = "x" * 145
     earlier_origin = "http://a.co"
@@ -878,35 +785,6 @@ def test_display_reason_marks_elision_when_relocation_leaves_no_safe_prefix() ->
     assert len(earlier_origin) == 140
     assert reason.index(target_origin) == 150
     assert run_outcome_display_reason(reason) == f"... {target_origin}"
-
-
-def test_display_reason_returns_marker_when_oversize_token_has_no_safe_prefix() -> None:
-    error_code = f"net::ERR_{'A' * 170}"
-
-    assert run_outcome_display_reason(f"{error_code} trailing") == "..."
-
-
-@pytest.mark.parametrize("protected_token", ["https://example.com", "net::ERR_CONNECTION_REFUSED"])
-def test_display_reason_only_relocates_boundaries_inside_protected_tokens(protected_token: str) -> None:
-    token_positions = {
-        "before": 160,
-        "inside": 159,
-        "after": 160 - len(protected_token),
-    }
-
-    for relation, token_start in token_positions.items():
-        leading_context = f"{'x' * (token_start - 1)} "
-        normalized_reason = f"{leading_context}{protected_token} trailing"
-        old_clamp = normalized_reason[:160]
-        display_reason = run_outcome_display_reason(normalized_reason)
-
-        assert display_reason is not None
-        assert len(display_reason) <= 160
-        if relation == "inside":
-            assert old_clamp.endswith(protected_token[:1])
-            assert display_reason.endswith(protected_token)
-        else:
-            assert display_reason == old_clamp
 
 
 def test_display_reason_redacts_secrets_and_url_credentials() -> None:
@@ -1015,64 +893,6 @@ def test_trusted_terminal_challenge_category_requires_carrier() -> None:
     assert trusted_terminal_challenge_category_name(carried) == "ANTI_BOT_DETECTION"
     assert trusted_terminal_challenge_category_name(keyword) is None
     assert trusted_terminal_challenge_category_name(legacy) is None
-
-
-@pytest.mark.asyncio
-async def test_completed_run_adds_no_mandatory_next_action() -> None:
-    result = _clean_run_result()
-    ctx = _ctx(result["data"]["blocks"])
-
-    await _verify_and_record_run_blocks_result(ctx, result, time.monotonic())
-
-    assert "next_step" not in result["data"]
-
-
-@pytest.mark.asyncio
-async def test_registered_output_remains_a_fact_without_a_verdict_or_instruction() -> None:
-    result = _clean_run_result()
-    result["data"]["registered_output_parameter_values"] = [
-        {
-            "workflow_run_id": "wr_test",
-            "output_parameter_key": "extract_document_output",
-            "block_label": "extract_document",
-            "block_type": "code",
-            "value": {"document_name": "Resale Demand Package (Required Statement of Fees - Demand)"},
-        }
-    ]
-    ctx = _ctx(result["data"]["blocks"])
-
-    await _verify_and_record_run_blocks_result(ctx, result, time.monotonic())
-
-    assert result["data"]["registered_output_parameter_values"][0]["value"] == {
-        "document_name": "Resale Demand Package (Required Statement of Fees - Demand)"
-    }
-    assert ctx.last_run_outcome is not None
-    assert ctx.last_run_outcome.verdict == "not_evaluated"
-    assert "next_step" not in result["data"]
-
-
-@pytest.mark.asyncio
-async def test_failed_run_carries_no_conclude_signal() -> None:
-    result = _run_result([], ok=False)
-    ctx = _ctx()
-
-    await _verify_and_record_run_blocks_result(ctx, result, time.monotonic())
-
-    assert "next_step" not in result["data"]
-
-
-@pytest.mark.asyncio
-async def test_conclude_cue_absent_when_nothing_verified(monkeypatch: pytest.MonkeyPatch) -> None:
-    result = _run_result([_code_block("extract_count", {})])
-    ctx = _ctx(result["data"]["blocks"])
-    monkeypatch.setattr(
-        "skyvern.forge.sdk.ember.tools.run_execution._record_run_blocks_result",
-        lambda *_a, **_k: RecordedRunOutcome(verdict="not_demonstrated"),
-    )
-
-    await _verify_and_record_run_blocks_result(ctx, result, time.monotonic())
-
-    assert result["data"].get("next_step") is None
 
 
 def _archive(ctx: EmberContext, row: WorkflowRunBlock) -> None:

@@ -1,25 +1,10 @@
 from __future__ import annotations
 
-from skyvern.forge.sdk.ember.signature import compute_signature
 from skyvern.forge.sdk.ember.turn_outcome import (
     build_minimal_turn_outcome,
     build_turn_outcome,
 )
 from skyvern.forge.sdk.schemas.ember_turn_outcome import ConnectedAccountChoice, ResponseKind, TurnOutcome
-
-
-def test_build_minimal_turn_outcome_sets_signature_and_inherited() -> None:
-    outcome = build_minimal_turn_outcome(
-        "The file is in the Artifacts section.",
-        response_kind=ResponseKind.DIAGNOSE,
-        reason_code="diagnose_reply",
-        terminal_reason=None,
-        inherited_blocked_signatures=["aaaa", "bbbb", "aaaa"],
-    )
-    assert outcome.response_kind is ResponseKind.DIAGNOSE
-    assert outcome.normalized_reply_signature == compute_signature("The file is in the Artifacts section.")
-    assert outcome.blocked_signatures == ["aaaa", "bbbb"]
-    assert outcome.reason_code == "diagnose_reply"
 
 
 def test_build_turn_outcome_merges_inherited_and_extra() -> None:

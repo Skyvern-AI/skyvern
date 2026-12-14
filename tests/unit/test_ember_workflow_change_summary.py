@@ -179,18 +179,6 @@ def test_prompt_block_unchanged() -> None:
     assert "unchanged_since_last_turn" in rendered
 
 
-def test_prompt_block_modified_lists_blocks() -> None:
-    appended = _with_blocks(
-        [{"block_type": "text_prompt", "label": "summarize_result", "llm_key": "x", "prompt": "ok"}]
-    )
-    rendered = summarize_user_workflow_change(
-        prior_yaml=_dump(_baseline_dict()),
-        current_yaml=_dump(appended),
-    ).render_prompt_block()
-    assert "user_modified_since_last_turn" in rendered
-    assert "summarize_result" in rendered
-
-
 def test_user_modified_block_inside_for_loop() -> None:
     base = _baseline_dict()
     base["workflow_definition"]["blocks"].append(

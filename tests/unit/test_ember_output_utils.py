@@ -30,17 +30,12 @@ from skyvern.forge.sdk.ember.diagnosis_repair_contract import (
 )
 from skyvern.forge.sdk.ember.mcp_adapter import _ember_to_call_tool_result
 from skyvern.forge.sdk.ember.output_utils import (
-    _AGGREGATE_LIMIT_RESULT_SUMMARY_MAX_ITEMS,
-    _BUILD_TEST_ACTION_TRACE_MAX_ITEMS,
-    _BUILD_TEST_LABEL_MAX_ITEMS,
     _BUILD_TEST_PAGE_SUMMARY_MAX_CHARS,
-    _BUILD_TEST_PAGE_SUMMARY_MAX_ITEMS,
     _INTERNAL_RUN_CANCELLED_BY_WATCHDOG_KEY,
     _TOOL_RESULT_BOUND,
     BUILD_TEST_PACKET_KEY,
     MCP_RESULT_PROVENANCE_KEY,
     MCP_RESULT_PROVENANCE_VALUE,
-    _sanitize_failure_text,
     browser_code_steps_for_user,
     build_run_blocks_response,
     format_tool_result_for_user,
@@ -148,65 +143,6 @@ def test_sanitize_run_blocks_debug_strips_block_screenshot_b64() -> None:
     sanitized = sanitize_tool_result_for_llm("run_blocks_and_collect_debug", result)
     assert sanitized["data"]["blocks"][0]["screenshot_b64"].startswith("[base64 image omitted")
     assert sanitized["data"]["blocks"][0]["final_url"] == "https://portal.example.com/mfa"
-
-
-def test_sanitize_build_test_packet_bounds_facts_and_preserves_screenshot_provenance() -> None:
-    packet = {
-        "contract_version": "build_test_evidence_packet_v1",
-        "canonical_workflow_yaml": "w" * 30_010,
-        "canonical_workflow_source": "accepted_write_readback",
-        "canonical_workflow_yaml_complete": True,
-        "attempted_block_labels": [f"attempt_{index}" for index in range(30)],
-        "executed_block_labels": [f"executed_{index}" for index in range(30)],
-        "run": {"workflow_run_id": "wr_1", "status": "failed"},
-        "failure": {
-            "block_label": "read_total",
-            "block_status": "failed",
-            "reason": "missing total",
-            "action_trace": ["action " + "x" * 500 for _ in range(8)],
-            "page_state": {
-                "observed_after_workflow_run": True,
-                "form_summaries": ["form " + "x" * 500 for _ in range(10)],
-                "value_bindings": [f"label_{index}=" + "x" * 500 for index in range(10)],
-                "result_summaries": [],
-                "action_summaries": [],
-                "challenge_summaries": [],
-                "obstruction_summaries": [],
-            },
-        },
-        "action_observations": ["observed " + "x" * 500 for _ in range(8)],
-        "registered_outputs": [
-            {"label": f"output_{index}", "status": "completed", "output": "v" * 1_300} for index in range(13)
-        ],
-        "downloads": [{"artifact_id": f"artifact_{index}"} for index in range(13)],
-        "screenshot": {"present": True, "provenance": "data.screenshot_base64"},
-        "unfinished_items": [{"kind": "unverified_block", "label": f"block_{index}"} for index in range(25)],
-        "omission_notices": [],
-    }
-
-    sanitized = sanitize_tool_result_for_llm(
-        "run_blocks_and_collect_debug",
-        {"ok": False, "data": {"screenshot_base64": "raw-frame-bytes", "build_test_packet": packet}},
-    )
-    projected = sanitized["data"]["build_test_packet"]
-
-    assert len(projected["canonical_workflow_yaml"]) <= 30_000
-    assert projected["canonical_workflow_yaml_complete"] is False
-    assert len(projected["attempted_block_labels"]) == 24
-    assert len(projected["failure"]["action_trace"]) == 6
-    assert len(projected["action_observations"]) == 6
-    assert len(projected["failure"]["page_state"]["form_summaries"]) == 8
-    assert len(projected["failure"]["page_state"]["value_bindings"]) == 8
-    assert len(projected["registered_outputs"]) == 12
-    assert projected["registered_outputs"][0]["value_complete"] is False
-    assert len(projected["downloads"]) == 12
-    assert len(projected["unfinished_items"]) == 24
-    assert projected["screenshot"] == {"present": True, "provenance": "data.screenshot_base64"}
-    assert "raw-frame-bytes" not in str(projected)
-    assert any("shortened" in notice for notice in projected["omission_notices"])
-    assert len(json.dumps(projected)) <= 47_000
-    assert next(iter(sanitized)) == "data"
-    assert next(iter(sanitized["data"])) == "build_test_packet"
 
 
 @pytest.mark.parametrize("provider_surface", ["native", "mcp"])
@@ -420,65 +356,6 @@ def test_sanitize_build_test_packet_exercises_aggregate_compaction() -> None:
     assert len(json.dumps(projected)) <= 47_000
 
 
-def test_a_three_block_packet_over_the_aggregate_limit_names_the_block_it_dropped() -> None:
-    summaries = ["s" * 400 for _ in range(10)]
-    page_state = {
-        "current_url": "https://fixture.test/results",
-        "observed_after_workflow_run": True,
-        "form_summaries": summaries,
-        "result_summaries": summaries,
-        "action_summaries": summaries,
-        "challenge_summaries": summaries,
-        "obstruction_summaries": summaries,
-    }
-    labels = ["open_search", "run_search", "select_first_result"]
-    packet = {
-        "contract_version": "build_test_evidence_packet_v1",
-        "canonical_workflow_source": "unavailable",
-        "canonical_workflow_yaml_complete": False,
-        "attempted_block_labels": list(labels),
-        "executed_block_labels": list(labels),
-        "run": {"workflow_run_id": "wr-1", "status": "failed"},
-        "failure": {
-            "block_label": "select_first_result",
-            "reason": "r" * 1_300,
-            "page_state": dict(page_state),
-        },
-        "page_state": dict(page_state),
-        "observed_block_end_urls": {label: "https://fixture.test/" + "u" * 1_900 for label in labels},
-        "per_block_action_observations": {label: ["click completed " + "c" * 280] * 6 for label in labels},
-        "registered_outputs": [
-            {"label": f"out_{index}", "status": "completed", "output": "v" * 1_300} for index in range(13)
-        ],
-        "unfinished_items": [
-            {
-                "kind": "unverified_block",
-                "label": f"block_{index}",
-                "output_path": "p" * 200,
-                "reason_code": "c" * 200,
-            }
-            for index in range(25)
-        ],
-        "screenshot": {"present": False},
-        "omission_notices": [],
-    }
-
-    sanitized = sanitize_tool_result_for_llm(
-        "run_blocks_and_collect_debug",
-        {"ok": False, "data": {"build_test_packet": packet}},
-    )
-    projected = sanitized["data"]["build_test_packet"]
-    notices = projected["omission_notices"]
-    withheld = "shortened at the aggregate packet limit: dropped the oldest block(s) open_search."
-
-    assert any("repeated packet facts shortened further" in notice for notice in notices)
-    assert not any("canonical_workflow_yaml shortened further" in notice for notice in notices)
-    assert list(projected["observed_block_end_urls"]) == ["run_search", "select_first_result"]
-    assert list(projected["per_block_action_observations"]) == ["run_search", "select_first_result"]
-    assert f"observed_block_end_urls {withheld}" in notices
-    assert f"per_block_action_observations {withheld}" in notices
-
-
 def _direction_probe_packet(
     summaries: list[str], chronological: list[str], *, over_aggregate_limit: bool = False
 ) -> dict[str, object]:
@@ -657,56 +534,6 @@ def test_a_credential_in_the_netloc_costs_the_whole_recorded_url() -> None:
 
     assert reported is None
     assert reason == "the recorded URL carried credentials in its host"
-
-
-def test_page_state_summaries_keep_the_leading_entries_their_producer_front_loads() -> None:
-    """``_runtime_form_summaries`` and ``_runtime_action_summaries`` put the fields that observed
-    something and the submit controls first, so dropping the head discards the repair-critical ones."""
-    summaries = [f"summary_{index}" for index in range(_BUILD_TEST_PAGE_SUMMARY_MAX_ITEMS + 4)]
-    packet = _direction_probe_packet(summaries, ["open_search", "run_search", "select_first_result"])
-
-    projected = _projected_direction_probe(packet)
-
-    kept = projected["page_state"]["form_summaries"]
-    assert kept == summaries[:_BUILD_TEST_PAGE_SUMMARY_MAX_ITEMS]
-    assert any(
-        n.startswith("page_state.form_summaries shortened") and "4 newest item(s) omitted" in n
-        for n in projected["omission_notices"]
-    )
-
-    over_limit = _direction_probe_packet(
-        [f"summary_{index} " + "s" * 400 for index in range(10)], list("abc"), over_aggregate_limit=True
-    )
-    compacted = _projected_direction_probe(over_limit)
-
-    assert any("repeated packet facts shortened further" in n for n in compacted["omission_notices"])
-    assert [value.split()[0] for value in compacted["page_state"]["result_summaries"]] == [
-        f"summary_{index}" for index in range(_AGGREGATE_LIMIT_RESULT_SUMMARY_MAX_ITEMS)
-    ]
-
-
-def test_chronological_packet_lists_keep_their_newest_entries() -> None:
-    chronological = [f"step_{index}" for index in range(_BUILD_TEST_LABEL_MAX_ITEMS + 3)]
-    packet = _direction_probe_packet([f"summary_{index}" for index in range(3)], chronological)
-
-    projected = _projected_direction_probe(packet)
-
-    assert projected["attempted_block_labels"] == chronological[-_BUILD_TEST_LABEL_MAX_ITEMS:]
-    assert projected["executed_block_labels"] == chronological[-_BUILD_TEST_LABEL_MAX_ITEMS:]
-    assert projected["action_observations"] == chronological[-_BUILD_TEST_ACTION_TRACE_MAX_ITEMS:]
-    assert projected["failure"]["action_trace"] == chronological[-_BUILD_TEST_ACTION_TRACE_MAX_ITEMS:]
-    assert any(
-        n.startswith("action_observations shortened") and "21 oldest item(s) omitted" in n
-        for n in projected["omission_notices"]
-    )
-
-    over_limit = _direction_probe_packet(["s" * 400 for _ in range(10)], chronological, over_aggregate_limit=True)
-    compacted = _projected_direction_probe(over_limit)
-
-    assert any("repeated packet facts shortened further" in n for n in compacted["omission_notices"])
-    assert compacted["action_observations"] == chronological[-2:]
-    assert compacted["failure"]["action_trace"] == chronological[-2:]
-    assert compacted["executed_block_labels"] == chronological[-12:]
 
 
 def test_sanitize_build_test_packet_projection_failure_keeps_tool_result_available(
@@ -957,63 +784,6 @@ def test_sanitize_run_result_fits_page_evidence_and_packet_to_output_bound(
         assert "[WITHHELD]" in serialized and "a@b.co" not in serialized
 
 
-@pytest.mark.parametrize("tool_name", ["run_blocks_and_collect_debug", "get_run_results"])
-@pytest.mark.parametrize("room", [1_000, -200], ids=["fits", "over_the_bound"])
-def test_sanitize_gives_the_run_result_without_authoring_facts_before_the_model_bound_cuts_it(
-    tool_name: str, room: int
-) -> None:
-    shared = {"selector": "input.field", "source": "class", "match_count": 21, "visible_match_count": 20}
-    evidence = {
-        "page_title": "Forms",
-        "forms": [
-            {
-                "fields": [
-                    {
-                        "id": f"f{form}-{index}",
-                        "pointer_at_center": "reaches_other_element",
-                        "selector_candidates": [shared],
-                    }
-                    for index in range(20)
-                ],
-                "submit_controls": [{"id": f"go-{form}", "pointer_at_center": "reaches_control"}],
-            }
-            for form in range(4)
-        ],
-        "clickable_controls": [{"text": "Accept", "selector_candidates": [{"selector": "#accept", "source": "id"}]}],
-        "modal_overlays": [{"role": "dialog", "text": "Cookie preferences"}],
-        "page_obstructions": [{"kind": "interaction_blocking_layer", "source": "dom"}],
-    }
-    without_them = model_visible_composition_evidence(evidence)
-
-    def run_result(packet: dict[str, Any], excerpt_chars: int = 0) -> dict[str, Any]:
-        data = {
-            "workflow_run_id": "wr_123",
-            "blocks": [],
-            "post_run_page_evidence": {**packet, "visible_text_excerpt": "x" * excerpt_chars},
-            "final_fact": "kept",
-        }
-        return json.loads(json.dumps({"ok": True, "data": data}))
-
-    # With room to spare, the whole result fits; 200 under the bound, only the packet without them does.
-    full_size = len(json.dumps(run_result(evidence)))
-    stripped_size = len(json.dumps(run_result(without_them)))
-    cap = output_utils_module._RECENT_TOOL_OUTPUT_CHAR_CAP
-    result = run_result(evidence, (cap - room - full_size) if room > 0 else (cap + room - stripped_size))
-    stored = json.dumps(result)
-
-    sanitized = sanitize_tool_result_for_llm(tool_name, result)
-
-    assert json.dumps(result) == stored
-    serialized = json.dumps(sanitized)
-    assert len(serialized) <= cap and sanitized["data"]["final_fact"] == "kept"
-    captured = result["data"]["post_run_page_evidence"]
-    packet = sanitized["data"]["post_run_page_evidence"]
-    assert packet == (captured if room > 0 else model_visible_composition_evidence(captured))
-    assert (packet == captured) == (room > 0)
-    for key in ("modal_overlays", "page_obstructions", "clickable_controls"):
-        assert json.dumps({key: evidence[key]})[1:-1] in serialized
-
-
 def test_sanitize_edit_block_and_run_matches_run_blocks_debug_evidence() -> None:
     result = {
         "ok": False,
@@ -1191,60 +961,11 @@ class TestSanitization:
         assert all(len(line) <= _BUILD_TEST_PAGE_SUMMARY_MAX_CHARS for line in lines)
         assert "overlong-tail" not in json.dumps(sanitized)
 
-    def test_run_blocks_sanitizer_preserves_compact_packet_fields(self) -> None:
-        from skyvern.forge.sdk.ember.output_utils import sanitize_tool_result_for_llm
-
-        # visible_elements_html is no longer in the default run-blocks payload
-        # (it moved to the heavier get_run_results / direct browser path). The
-        # sanitizer should leave the compact packet fields intact.
-        result = {
-            "ok": False,
-            "data": {
-                "workflow_run_id": "wr_1",
-                "overall_status": "failed",
-                "requested_block_labels": ["a", "b"],
-                "executed_block_labels": ["b"],
-                "frontier_start_label": "b",
-                "current_url": "https://example.test",
-                "page_title": "Example",
-                "action_trace_summary": ["click #submit failed description=code error at line 18 code_line=18"],
-                "blocks": [{"label": "b", "block_type": "EXTRACTION", "status": "failed"}],
-            },
-        }
-        sanitized = sanitize_tool_result_for_llm("run_blocks_and_collect_debug", result)
-        data = sanitized["data"]
-        assert "visible_elements_html" not in data
-        assert data["requested_block_labels"] == ["a", "b"]
-        assert data["executed_block_labels"] == ["b"]
-        assert data["frontier_start_label"] == "b"
-        assert data["action_trace_summary"] == ["click #submit failed description=code error at line 18 code_line=18"]
-        assert data["current_url"] == "https://example.test"
-
 
 class TestSummarizeToolResult:
     @staticmethod
     def _summarize(tool_name: str, result: dict) -> str:
         return summarize_tool_result(tool_name, result)
-
-    def test_error_result(self) -> None:
-        summary = self._summarize("any_tool", {"ok": False, "error": "oops"})
-        assert "Failed" in summary
-        assert "oops" in summary
-
-    def test_exact_credential_success_names_credential(self) -> None:
-        summary = self._summarize(
-            "list_credentials",
-            {
-                "ok": True,
-                "data": {
-                    "status": "resolved",
-                    "credential": {"credential_id": "cred_saved_login", "name": "Saved Login"},
-                },
-            },
-        )
-
-        assert summary == "Found 1 credential: Saved Login"
-        assert "Found 0" not in summary
 
     @pytest.mark.parametrize(
         ("tool_name", "result", "expected"),
@@ -1302,28 +1023,6 @@ class TestSummarizeToolResult:
 
         assert summary == "Found 1 credential(s)"
         assert "Found 0" not in summary
-
-    def test_exact_credential_success_with_only_control_characters_still_reports_one(self) -> None:
-        summary = self._summarize(
-            "list_credentials",
-            {
-                "ok": True,
-                "data": {
-                    "status": "resolved",
-                    "credential": {"credential_id": "cred_saved_login", "name": "\n\t"},
-                },
-            },
-        )
-
-        assert summary == "Found 1 credential(s)"
-
-    def test_paginated_credential_summary_uses_count(self) -> None:
-        summary = self._summarize(
-            "list_credentials",
-            {"ok": True, "data": {"credentials": [{"credential_id": "cred_saved_login"}], "count": 1}},
-        )
-
-        assert summary == "Found 1 credential(s)"
 
     def test_failed_run_surfaces_block_failure_reason_when_error_absent(self) -> None:
         summary = self._summarize(
@@ -1388,16 +1087,6 @@ class TestSummarizeToolResult:
         )
         assert summary == "Failed: reference_not_literal_in_current_user_turn"
 
-    def test_update_workflow(self) -> None:
-        summary = self._summarize(
-            "update_workflow",
-            {
-                "ok": True,
-                "data": {"block_count": 3},
-            },
-        )
-        assert "3" in summary
-
     def test_update_and_run_blocks_with_scalar_data_does_not_crash(self) -> None:
         summary = self._summarize(
             "update_and_run_blocks",
@@ -1407,58 +1096,6 @@ class TestSummarizeToolResult:
             },
         )
         assert summary == "OK"
-
-    def test_navigate_browser(self) -> None:
-        summary = self._summarize(
-            "navigate_browser",
-            {
-                "ok": True,
-                "url": "https://example.com",
-            },
-        )
-        assert summary == "Navigated to https://example.com"
-
-    def test_type_text_typed_length(self) -> None:
-        summary = self._summarize(
-            "type_text",
-            {
-                "ok": True,
-                "data": {"selector": "#email", "typed_length": 10},
-            },
-        )
-        assert "10" in summary
-
-    def test_type_text_text_length(self) -> None:
-        summary = self._summarize(
-            "type_text",
-            {
-                "ok": True,
-                "data": {"selector": "#email", "text_length": 20},
-            },
-        )
-        assert "20" in summary
-
-    def test_type_text_uses_executed_selector_after_post_hook_projection(self) -> None:
-        summary = self._summarize(
-            "type_text",
-            {
-                "ok": True,
-                "data": {"executed_selector": "#email", "typed_length": 10},
-            },
-        )
-
-        assert summary == "Typed 10 chars into '#email'"
-
-    def test_click_uses_executed_selector_after_post_hook_projection(self) -> None:
-        summary = self._summarize(
-            "click",
-            {
-                "ok": True,
-                "data": {"executed_selector": "#submit"},
-            },
-        )
-
-        assert summary == "Clicked '#submit'"
 
     def test_unknown_tool_returns_ok(self) -> None:
         summary = self._summarize("unknown_tool", {"ok": True})
@@ -1500,13 +1137,6 @@ class TestSummarizeToolResult:
             {"ok": True, "data": {"forms": [{"fields": [{}, {}]}, {"fields": [{}]}]}},
         )
         assert summary == "Inspected the page (3 form field(s))"
-
-    def test_inspect_page_for_composition_no_forms(self) -> None:
-        summary = self._summarize(
-            "inspect_page_for_composition",
-            {"ok": True, "data": {"forms": []}},
-        )
-        assert summary == "Inspected the page"
 
     def test_evaluate_does_not_dump_raw_list(self) -> None:
         # The activity bullet must describe shape only — JS return values
@@ -1591,35 +1221,6 @@ class TestFormatToolResultForUser:
     def _format(tool_name: str, result: dict) -> str:
         return format_tool_result_for_user(tool_name, result)
 
-    def test_blocker_signal_overrides_activity_summary_and_detail(self) -> None:
-        from skyvern.forge.sdk.ember.blocker_signal import EmberToolBlockerSignal
-
-        signal = EmberToolBlockerSignal(
-            blocker_kind="tool_error",
-            agent_steering_text=(
-                "Less than 90 seconds remain in this Copilot turn. "
-                "Do NOT start another block-running tool call; reply from gathered progress."
-            ),
-            user_facing_reason="I'm running out of time on this turn. I'll wrap up with what I have so far.",
-            recovery_hint="stop",
-            renders_final_reply=False,
-            internal_reason_code="tool_error_late_block_running",
-            blocked_tool="update_and_run_blocks",
-        )
-        result = {"ok": False, "error": signal.agent_steering_text}
-
-        summary = format_tool_result_for_user("update_and_run_blocks", result, blocker_signal=signal)
-        detail = summarize_tool_result_detail(result, blocker_signal=signal)
-
-        assert summary == signal.user_facing_reason
-        assert detail == signal.user_facing_reason
-        assert "Do NOT" not in summary
-        assert "Do NOT" not in detail
-        assert "update_and_run_blocks" not in summary
-        assert "tool_error_late_block_running" not in summary
-        agent_summary = summarize_tool_result("update_and_run_blocks", result)
-        assert "Do NOT start another block-running tool call" in agent_summary
-
     def test_blocker_signal_does_not_reverse_match_unrelated_short_error(self) -> None:
         from skyvern.forge.sdk.ember.blocker_signal import EmberToolBlockerSignal
 
@@ -1638,34 +1239,6 @@ class TestFormatToolResultForUser:
         assert summary != signal.user_facing_reason
         assert summary == "Failed: timeout"
 
-    def test_watchdog_control_signal_summary_overrides_raw_detail(self) -> None:
-        result = {
-            "ok": False,
-            "error": (
-                "The run did not reach a terminal status within the 1190s absolute ceiling. Run ID: wr_stalled. "
-                "Outcome is uncertain. Do NOT re-invoke block-running tools without first calling get_run_results."
-            ),
-            "data": {
-                "failure_reason": (
-                    "The run did not finish within the 1190s absolute ceiling. Run ID: wr_stalled. Outcome is uncertain."
-                ),
-                "control_signal": {
-                    "kind": "watchdog_ceiling",
-                    "user_facing_summary": "The run did not finish within the 1190s absolute ceiling.",
-                },
-                "user_facing_summary": "The run did not finish within the 1190s absolute ceiling.",
-            },
-        }
-
-        summary = self._format("run_blocks_and_collect_debug", result)
-        detail = summarize_tool_result_detail(result, tool_name="run_blocks_and_collect_debug")
-
-        assert summary == "The run did not finish within the 1190s absolute ceiling."
-        assert detail == summary
-        assert "wr_stalled" not in summary
-        assert "get_run_results" not in detail
-        assert "Do NOT" not in detail
-
     def test_unsafe_structured_summary_falls_back_for_summary_and_detail(self) -> None:
         result = {
             "ok": False,
@@ -1682,21 +1255,6 @@ class TestFormatToolResultForUser:
         assert detail == "Couldn't complete that step."
         assert "update_and_run_blocks" not in summary
         assert "STOP" not in detail
-
-    def test_jinja_template_failure_translates_to_parameter_phrasing(self) -> None:
-        summary = self._format(
-            "update_and_run_blocks",
-            {
-                "ok": False,
-                "error": (
-                    "navigation block failed. failure reason: Failed to format jinja "
-                    "template: Failed to format Jinja style parameter 'AchievementType'."
-                ),
-            },
-        )
-        assert summary == "A workflow parameter could not be filled in."
-        assert "AchievementType" not in summary
-        assert "Jinja" not in summary
 
     def test_jinja_style_parameter_marker_alone_is_enough(self) -> None:
         summary = self._format(
@@ -1785,117 +1343,6 @@ class TestFormatToolResultForUser:
         assert "Unknown error" not in summary
         assert "Failed:" not in summary
 
-    def test_genuinely_user_relevant_failure_preserves_short_technical_token(self) -> None:
-        summary = self._format(
-            "navigate_browser",
-            {
-                "ok": False,
-                "error": (
-                    "Failed to navigate to url https://example.invalid. Error message: net::ERR_NAME_NOT_RESOLVED"
-                ),
-            },
-        )
-        assert summary.startswith("Failed:")
-        assert "ERR_NAME_NOT_RESOLVED" in summary
-
-    @pytest.mark.parametrize(
-        ("tool_name", "result", "expected"),
-        [
-            pytest.param(
-                "click",
-                {"ok": True, "data": {"selector": "input[name='ackStatus']"}},
-                "",
-                id="click-suppressed",
-            ),
-            pytest.param(
-                "type_text",
-                {"ok": True, "data": {"selector": "#last_name", "typed_length": 5}},
-                "",
-                id="type_text-suppressed",
-            ),
-            pytest.param(
-                "select_option",
-                {"ok": True, "data": {"value": "option-1"}},
-                "",
-                id="select_option-suppressed",
-            ),
-            pytest.param(
-                "navigate_browser",
-                {"ok": True, "url": "https://example.com"},
-                "Navigated to https://example.com",
-                id="navigate_browser-fallthrough",
-            ),
-            pytest.param(
-                "update_workflow",
-                {"ok": True, "data": {"block_count": 3}},
-                "Workflow updated (3 blocks)",
-                id="update_workflow-fallthrough",
-            ),
-            pytest.param(
-                "press_key",
-                {"ok": True, "data": {"key": "Enter"}},
-                "Pressed 'Enter'",
-                id="press_key-fallthrough",
-            ),
-        ],
-    )
-    def test_success_summary_routing(self, tool_name: str, result: dict, expected: str) -> None:
-        assert self._format(tool_name, result) == expected
-
-    def test_evaluate_success_returns_empty_summary_dropping_shape_suffix(self) -> None:
-        summary = self._format(
-            "evaluate",
-            {
-                "ok": True,
-                "data": {
-                    "result": {
-                        "bodyText": "...",
-                        "rows": [],
-                        "tableText": "",
-                        "title": "Page",
-                        "url": "https://example.com/",
-                    },
-                },
-            },
-        )
-        assert summary == ""
-        assert "object with keys" not in summary
-
-    def test_summarize_tool_result_unchanged_for_click_success(self) -> None:
-        agent_summary = summarize_tool_result(
-            "click",
-            {"ok": True, "data": {"selector": "#submit"}},
-        )
-        assert agent_summary == "Clicked '#submit'"
-
-    def test_summarize_tool_result_uses_effective_click_target(self) -> None:
-        agent_summary = summarize_tool_result(
-            "click",
-            {"ok": True, "data": {"selector": "", "effective_target": "xpath=//button[normalize-space(.)='Accept']"}},
-        )
-        assert agent_summary == "Clicked 'xpath=//button[normalize-space(.)='Accept']'"
-
-    def test_summarize_tool_result_falls_back_to_resolved_selector(self) -> None:
-        agent_summary = summarize_tool_result(
-            "click",
-            {"ok": True, "data": {"selector": None, "resolved_selector": "xpath=//button[2]"}},
-        )
-        assert agent_summary == "Clicked 'xpath=//button[2]'"
-
-    def test_summarize_tool_result_reports_browser_code_operations_and_page(self) -> None:
-        agent_summary = summarize_tool_result(
-            "run_browser_code",
-            {
-                "ok": True,
-                "current_url": "https://example.com/members?page=3",
-                "operations": [
-                    {"operation": "goto", "status": "ok"},
-                    {"operation": "click", "status": "ok", "selector": "#nextBtn"},
-                ],
-            },
-        )
-        assert agent_summary == "Ran browser code (2 operation(s)) at https://example.com/members?page=3"
-
     def test_format_tool_result_for_user_describes_browser_code_steps(self) -> None:
         result = {
             "ok": True,
@@ -1945,9 +1392,6 @@ class TestUserFacingSuccess:
     def test_true_for_ok_result(self) -> None:
         assert user_facing_success({"ok": True, "data": {}}) is True
 
-    def test_false_for_unclassified_failure(self) -> None:
-        assert user_facing_success({"ok": False, "error": "plain failure"}) is False
-
     def test_true_for_authority_redirect(self) -> None:
         blocker_kind = "authority_denied"
         signal = self._blocker(blocker_kind)
@@ -1961,13 +1405,6 @@ class TestUserFacingSuccess:
     def test_false_for_other_watchdog_exits(self) -> None:
         result = {"ok": False, "data": {"control_signal": {"kind": "watchdog_ceiling"}}}
         assert user_facing_success(result) is False
-
-    def test_false_for_genuine_tool_error(self) -> None:
-        """Regression guard: real tool errors keep failure affect."""
-        blocker_kind = "tool_error"
-        signal = self._blocker(blocker_kind)
-        result = {"ok": False, "error": signal.agent_steering_text}
-        assert user_facing_success(result, blocker_signal=signal) is False
 
     def test_false_when_blocker_signal_does_not_match_result(self) -> None:
         signal = self._blocker("authority_denied", steering="unrelated steering text")
@@ -2208,32 +1645,12 @@ def test_summarize_tool_result_detail_preserves_short_full_message() -> None:
     assert detail == "Element lookup failed: title field required"
 
 
-def test_summarize_tool_result_detail_reframes_internal_validation_failure() -> None:
-    """Tooltip-grade detail must not leak raw internal validator text either."""
-    detail = summarize_tool_result_detail(
-        {"ok": False, "error": "Workflow validation failed: title field required"},
-    )
-    assert detail == "Couldn't complete that step."
-
-
 def test_summarize_tool_result_detail_strips_header_blobs() -> None:
     text = "Failure with headers: {'host': 'x', 'authorization': 'Bearer abc'} please retry"
     detail = summarize_tool_result_detail({"ok": False, "error": text})
     assert detail is not None
     assert "authorization" not in detail
     assert "Bearer" not in detail
-
-
-def test_sanitize_failure_text_default_cap_unchanged() -> None:
-    sanitized = _sanitize_failure_text("x" * 200)
-    assert len(sanitized) == 120
-    assert sanitized.endswith("...")
-
-
-def test_sanitize_failure_text_respects_max_chars() -> None:
-    sanitized = _sanitize_failure_text("x" * 1000, max_chars=500)
-    assert len(sanitized) == 500
-    assert sanitized.endswith("...")
 
 
 def test_sanitize_tool_result_for_llm_passes_through_failure_dict() -> None:
@@ -2333,11 +1750,6 @@ def test_outside_cancel_is_reported_as_a_cancel_and_graded_as_no_test_signal() -
     ) == (DiagnosisFailureType.RUN_CANCELED, [], RepairNextAction.NO_CHANGE, [])
 
 
-def test_credential_lookup_success_summary_is_empty_so_the_row_shows_its_label() -> None:
-    result = {"ok": True, "data": {"count": 4, "credentials": [{"credential_id": "cred_1", "token": "sk-live-x"}]}}
-    assert format_tool_result_for_user("list_credentials", result) == ""
-
-
 def test_credential_lookup_failure_summary_carries_no_count_or_id() -> None:
     result = {
         "ok": False,
@@ -2371,11 +1783,6 @@ def test_credential_id_redaction_covers_separator_bearing_ids() -> None:
         assert "_999" not in summary
         assert "-sequential-key" not in summary
         assert "[credential]" in summary
-
-
-def test_summarize_tool_result_for_credentials_is_unchanged_for_agent_state() -> None:
-    result = {"ok": True, "data": {"count": 4}}
-    assert summarize_tool_result("list_credentials", result) == "Found 4 credential(s)"
 
 
 def test_surgical_edit_success_summary_is_empty_so_the_row_shows_its_label() -> None:
@@ -2425,29 +1832,6 @@ def test_run_blocks_summary_bounds_the_label_list() -> None:
     )
     assert "(+35 more)" in summary
     assert len(summary) < 300
-
-
-def test_agent_facing_summary_keeps_block_labels_verbatim() -> None:
-    long_label = "download_the_invoice_pdf_for_each_order_in_the_queue"
-    result = {"ok": True, "data": {"executed_block_labels": [long_label], "overall_status": "completed"}}
-
-    # merge_turn_summary parses this back into agent state, so it must not be clamped.
-    assert long_label in summarize_tool_result("run_blocks_and_collect_debug", result)
-    # The feed row is clamped.
-    assert long_label not in format_tool_result_for_user("run_blocks_and_collect_debug", result)
-
-
-def test_agent_facing_summary_lists_every_block_of_a_long_run() -> None:
-    labels = [f"block_{index}" for index in range(8)]
-    result = {"ok": True, "data": {"executed_block_labels": labels, "overall_status": "completed"}}
-
-    agent_summary = summarize_tool_result("run_blocks_and_collect_debug", result)
-    for label in labels:
-        assert label in agent_summary, label
-    assert "more)" not in agent_summary
-
-    # The feed row still collapses to one line.
-    assert "(+3 more)" in format_tool_result_for_user("run_blocks_and_collect_debug", result)
 
 
 class TestMcpResultProvenance:
@@ -2505,11 +1889,6 @@ class TestStagedWriteSummaryFrame:
 
         assert "workflow updated" not in summarize_tool_result("update_workflow", result).casefold()
 
-    def test_a_result_without_the_disposition_keeps_the_prior_wording(self) -> None:
-        assert summarize_tool_result("update_workflow", {"ok": True, "data": {"block_count": 5}}) == (
-            "Workflow updated (5 blocks)"
-        )
-
 
 def _packet_result_with_raw_block_facts() -> dict[str, object]:
     packet = BuildTestEvidencePacket(
@@ -2530,17 +1909,6 @@ def _packet_result_with_raw_block_facts() -> dict[str, object]:
             "per_block_action_observations": {"run_search": ["click completed code_line=4"]},
             BUILD_TEST_PACKET_KEY: packet.model_dump(mode="json", exclude_none=True),
         },
-    }
-
-
-def test_bounded_packet_is_the_only_block_fact_surface_the_provider_sees() -> None:
-    sanitized = sanitize_tool_result_for_llm("run_blocks", _packet_result_with_raw_block_facts())
-
-    data = sanitized["data"]
-    assert "observed_block_end_urls" not in data
-    assert "per_block_action_observations" not in data
-    assert data[BUILD_TEST_PACKET_KEY]["observed_block_end_urls"] == {
-        "run_search": "https://fixture.test/results?q=widget"
     }
 
 

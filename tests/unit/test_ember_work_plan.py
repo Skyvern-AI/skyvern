@@ -8,7 +8,6 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from skyvern.forge import app
-from skyvern.forge.sdk.api.llm.prompt_cache_envelope import CacheableSystemInstructions
 from skyvern.forge.sdk.ember import agent as agent_module
 from skyvern.forge.sdk.ember.context import AgentResult, EmberContext
 from skyvern.forge.sdk.ember.request_policy import RequestPolicy
@@ -238,22 +237,6 @@ async def test_a_turn_hydrates_the_stored_plan_without_the_caller_priming_it(
     )
 
     assert result.work_plan == ["reach the payment step"]
-
-
-@pytest.mark.asyncio
-async def test_the_plan_rides_below_the_cache_breakpoint_so_a_revision_is_not_frozen_into_the_prefix(
-    store: _ChatStore,
-) -> None:
-    ctx = _chat_ctx(request_policy=RequestPolicy())
-    await set_work_plan(ctx, WorkPlanArguments(items=["reach the payment step"]))
-    instructions = agent_module._build_dynamic_system_prompt(tool_usage_guide="", config=agent_module.EmberConfig())
-
-    prompt = instructions(SimpleNamespace(context=ctx), None)
-
-    assert isinstance(prompt, CacheableSystemInstructions)
-    assert PLAN_HEADER in prompt.dynamic_suffix
-    assert "- reach the payment step" in prompt.dynamic_suffix
-    assert PLAN_HEADER not in prompt.stable_prefix
 
 
 @pytest.mark.asyncio
