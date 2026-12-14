@@ -698,7 +698,7 @@ async def _attempt_google_sheet_create(title: str, connection_id: str, ctx: Agen
         reason = _sheet_error_reason(error, access_token)
         refused = 400 <= error.status < 500 and error.status not in (408, 429)
         LOG.warning(
-            "copilot_create_google_sheet_failed",
+            "ember_create_google_sheet_failed",
             organization_id=ctx.organization_id,
             connection_id=connection_id,
             status=error.status,
@@ -712,7 +712,7 @@ async def _attempt_google_sheet_create(title: str, connection_id: str, ctx: Agen
         return _sheet_outcome_unknown(title, account, reason)
     except Exception as error:
         LOG.warning(
-            "copilot_create_google_sheet_failed",
+            "ember_create_google_sheet_failed",
             organization_id=ctx.organization_id,
             connection_id=connection_id,
             exc_info=True,
@@ -732,14 +732,14 @@ async def _attempt_google_sheet_create(title: str, connection_id: str, ctx: Agen
     except Exception:
         # The claim stays, so later turns report this create as unconfirmed instead of making a second sheet.
         LOG.warning(
-            "copilot_create_google_sheet_record_failed",
+            "ember_create_google_sheet_record_failed",
             organization_id=ctx.organization_id,
             connection_id=connection_id,
             spreadsheet_id=created.id,
             exc_info=True,
         )
     LOG.info(
-        "copilot_google_sheet_created",
+        "ember_google_sheet_created",
         organization_id=ctx.organization_id,
         connection_id=connection_id,
         spreadsheet_id=created.id,

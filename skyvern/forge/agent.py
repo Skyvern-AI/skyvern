@@ -492,7 +492,13 @@ from skyvern.webeye.scraper.scraper import (
     redact_input_values_in_element_trees,
 )
 from skyvern.webeye.utils.document import get_main_document_loader_id
-from skyvern.webeye.utils.page import OTP_INPUT_PRIVACY_JS, ScreenshotMode, SkyvernFrame, build_open_tabs_context
+from skyvern.webeye.utils.page import (
+    OTP_INPUT_PRIVACY_JS,
+    ScreenshotMode,
+    SkyvernFrame,
+    build_open_tabs_context,
+    screenshot_failure_outcome,
+)
 
 LOG = structlog.get_logger()
 BLANK_WORKFLOW_TASK_URLS = {"about:blank", ":"}
@@ -5089,6 +5095,7 @@ class ForgeAgent:
         # below because they must agree: a path that skipped it would publish a secret the sibling
         # path redacts.
         run_secrets = _task_v3_run_secret_values(task)
+        decision_capture_timed_out = False
         if outcome.status in ("completed", "terminated", "failed", "budget_exhausted", "loop_error"):
             with contained_effect("task_v3 terminal decision persist", task_id=task.task_id):
                 decision_reason = outcome.reason or ""
@@ -5104,6 +5111,7 @@ class ForgeAgent:
                 decision_reason = decision_reason[:_TASKV3_REASONING_MAX_CHARS]
                 decision_screenshot_id: str | None = None
                 if not page_free_validation:
+                    decision_shot: bytes | None = None
                     try:
                         # Bounded like the neighboring persists: the verdict-less death paths reach
                         # this on exactly the runs whose page is most likely stuck.
@@ -5114,7 +5122,11 @@ class ForgeAgent:
                                 artifact_type=ArtifactType.SCREENSHOT_ACTION,
                                 data=decision_shot,
                             )
-                    except Exception:
+                    except Exception as exc:
+                        decision_capture_timed_out = (
+                            decision_shot is None
+                            and screenshot_failure_outcome(exc, browser_state.engine_selection) == "timeout"
+                        )
                         LOG.warning(
                             "task_v3 failed to capture decision screenshot", task_id=task.task_id, exc_info=True
                         )
@@ -5457,11 +5469,43 @@ class ForgeAgent:
                 *download_baseline_files,
                 *(str(workflow_download_directory / name) for name in sorted(staged_downloads)),
             ]
+        need_final_screenshot = True
+        # The final full-page capture would wait out its whole deadline again on a renderer that just timed out, so
+        # only a timed-out short probe of the same browser cleanup reads skips it.
+        cleanup_browser_state = _get_browser_state_for_cleanup(task) if decision_capture_timed_out else None
+        if cleanup_browser_state is not None and cleanup_browser_state is browser_state:
+            probe_started = time.monotonic()
+            probe_outcome = "answered"
+            try:
+                async with asyncio.timeout(5):
+                    probe_page = await browser_state.get_working_page()
+                    if probe_page is None:
+                        probe_outcome = "no_page"
+                    else:
+                        await SkyvernFrame.take_scrolling_screenshot(
+                            page=probe_page,
+                            timeout=3000,
+                            mode=ScreenshotMode.LITE,
+                            scrolling_number=0,
+                            engine_selection=browser_state.engine_selection,
+                            runtime_context=browser_state.runtime_event_context,
+                        )
+            except Exception as exc:
+                probe_outcome = screenshot_failure_outcome(exc, browser_state.engine_selection)
+            need_final_screenshot = probe_outcome != "timeout"
+            LOG.info(
+                "task_v3 probed the browser after the terminal capture timed out",
+                task_id=task.task_id,
+                probe_outcome=probe_outcome,
+                probe_elapsed_ms=round((time.monotonic() - probe_started) * 1000),
+                need_final_screenshot=need_final_screenshot,
+            )
         cleaned_task = await self.clean_up_task(
             task=task,
             last_step=step,
             api_key=api_key,
             need_call_webhook=need_call_webhook,
+            need_final_screenshot=need_final_screenshot,
             close_browser_on_completion=close_browser_on_completion,
             browser_session_id=browser_session_id,
             download_suffix=task_block.download_suffix if task_block else None,
