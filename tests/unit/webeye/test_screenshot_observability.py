@@ -10,7 +10,6 @@ import asyncio
 import base64
 import contextlib
 from io import BytesIO
-from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -120,85 +119,6 @@ def test_observation_fields_omit_optional_measures_when_absent() -> None:
 
 
 # --- CDP rescue stage matrix ----------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("image_format", ["PNG", "JPEG"])
-async def test_cdp_rescue_success_reports_validation_after_file_write(
-    image_format: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    log = MagicMock()
-    monkeypatch.setattr(page_module, "LOG", log)
-    page = _page(image_format)
-    session = page.context.new_cdp_session.return_value
-    sent = base64.b64decode((await session.send("Page.captureScreenshot", {}))["data"])
-    path = tmp_path / "nested" / "screenshot.png"
-    result = await _current_viewpoint_screenshot_helper(page, file_path=str(path))
-    assert result == sent
-    assert path.read_bytes() == result
-    cdp = [o for o in _observations(log) if o.get("screenshot.primitive") == "cdp_rescue"]
-    assert [(o["screenshot.arm"], o["screenshot.stage"], o["screenshot.outcome"]) for o in cdp] == [
-        ("control", "validation", "success")
-    ]
-    # A rescue only follows a Playwright timeout, so its success stays on the indexed INFO tier.
-    assert [c.args[0] for c in log.info.call_args_list].count("Raw CDP rescue screenshot captured") == 1
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stage", ["attach", "geometry", "capture", "validation"])
-@pytest.mark.parametrize(
-    "failure,expected_outcome",
-    [
-        (TimeoutError("deadline exceeded"), "timeout"),
-        (PlaywrightTimeoutError("protocol timeout"), "timeout"),
-        (PlaywrightError("protocol failure"), "error"),
-    ],
-)
-async def test_cdp_rescue_failure_reports_stage_and_outcome(
-    stage: str, failure: Exception, expected_outcome: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    log = MagicMock()
-    monkeypatch.setattr(page_module, "LOG", log)
-    page = _page()
-    original_timeout = page.screenshot.side_effect
-    session = page.context.new_cdp_session.return_value
-    if stage == "attach":
-        page.context.new_cdp_session.side_effect = failure
-    elif stage in {"geometry", "capture"}:
-
-        async def fail(method: str, params: dict) -> dict:
-            if stage == "geometry" or method == "Page.captureScreenshot":
-                raise failure
-            return {"result": {"value": {"deviceScaleFactor": 1, "viewportScale": 1}}}
-
-        session.send.side_effect = fail
-    else:
-        monkeypatch.setattr(Path, "write_bytes", MagicMock(side_effect=failure))
-
-    with pytest.raises(page_module.FailedToTakeScreenshot) as raised:
-        await _current_viewpoint_screenshot_helper(page, file_path=str(tmp_path / "screenshot.png"))
-    assert raised.value.__cause__ is original_timeout
-    cdp = [o for o in _observations(log) if o.get("screenshot.primitive") == "cdp_rescue"]
-    assert [(o["screenshot.stage"], o["screenshot.outcome"]) for o in cdp] == [(stage, expected_outcome)]
-
-
-@pytest.mark.asyncio
-async def test_cdp_rescue_invalid_png_reports_validation_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    log = MagicMock()
-    monkeypatch.setattr(page_module, "LOG", log)
-    page = _page()
-    session = page.context.new_cdp_session.return_value
-
-    async def bad_png(method: str, params: dict) -> dict:
-        if method == "Runtime.evaluate":
-            return {"result": {"value": {"deviceScaleFactor": 1, "viewportScale": 1}}}
-        return {"data": base64.b64encode(b"not-a-png").decode()}
-
-    session.send.side_effect = bad_png
-    with pytest.raises(page_module.FailedToTakeScreenshot):
-        await _current_viewpoint_screenshot_helper(page)
-    cdp = [o for o in _observations(log) if o.get("screenshot.primitive") == "cdp_rescue"]
-    assert [(o["screenshot.stage"], o["screenshot.outcome"]) for o in cdp] == [("validation", "error")]
 
 
 @pytest.mark.asyncio

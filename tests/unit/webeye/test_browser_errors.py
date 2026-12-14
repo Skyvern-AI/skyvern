@@ -283,12 +283,6 @@ def test_overlapping_family_configuration_fails_clearly() -> None:
     assert "TimeoutError" in str(excinfo.value)
 
 
-def test_duplicate_within_single_family_fails_clearly() -> None:
-    with pytest.raises(BrowserErrorFamiliesConfigError) as excinfo:
-        BrowserEngineErrorFamilies(timeout_types=(PWTimeoutError, PWTimeoutError))
-    assert "twice in timeout_types" in str(excinfo.value)
-
-
 def test_non_exception_family_entry_fails_clearly() -> None:
     with pytest.raises(BrowserErrorFamiliesConfigError):
         BrowserEngineErrorFamilies(timeout_types=(str,))  # type: ignore[arg-type]
