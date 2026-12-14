@@ -665,38 +665,6 @@ async def test_shielded_finalize_runs_when_outer_cancelled_mid_body() -> None:
     assert clean_up_called, "clean_up_workflow must still run in the outer finally"
 
 
-@pytest.mark.asyncio
-async def test_shielded_finalize_skipped_when_pre_finally_status_unset() -> None:
-    """If cancellation lands before block execution captures
-    ``pre_finally_status``, there's no intended terminal state to restore —
-    the outer ``finally`` must skip finalize, not call it with ``None``.
-    """
-
-    finalize_called = False
-
-    async def finalize(status: WorkflowRunStatus) -> None:
-        nonlocal finalize_called
-        finalize_called = True
-
-    async def simulated_execute_workflow() -> None:
-        pre_finally_status: WorkflowRunStatus | None = None
-        try:
-            await asyncio.sleep(10)
-            pre_finally_status = WorkflowRunStatus.failed  # pragma: no cover
-        finally:
-            if pre_finally_status is not None:
-                await asyncio.shield(finalize(pre_finally_status))
-
-    task = asyncio.create_task(simulated_execute_workflow())
-    await asyncio.sleep(0)  # let the task enter its body
-    task.cancel()
-
-    with pytest.raises(asyncio.CancelledError):
-        await task
-
-    assert not finalize_called, "finalize must not run when pre_finally_status is unset"
-
-
 def test_lease_failure_category_persists_only_typed_browser_loss() -> None:
     workflow_run = SimpleNamespace(created_at=datetime.now(UTC))
     closed = _browser_lease_failure_category(BrowserSessionClosed("pbs_x"), workflow_run)

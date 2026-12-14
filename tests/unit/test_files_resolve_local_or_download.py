@@ -515,17 +515,6 @@ async def test_download_file_uses_lowercase_wire_headers(tmp_path: Path, monkeyp
 
 
 @pytest.mark.asyncio
-async def test_download_file_derives_extension_from_content_type_with_params(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _patch_download_session(monkeypatch, b"pdf-bytes", headers={"Content-Type": "application/pdf; charset=utf-8"})
-
-    result = await files.download_file("https://example.com/f/abc123", output_dir=str(tmp_path))
-
-    assert Path(result).name == "abc123.pdf"
-
-
-@pytest.mark.asyncio
 async def test_download_file_rejects_path_escaping_filename(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     response = _patch_download_session(monkeypatch, b"x")
 

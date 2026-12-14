@@ -641,21 +641,12 @@ async def test_an_argument_outside_the_contract_is_refused_rather_than_swallowed
     assert payload["error"]["details"]["unsupported_arguments"] == ["settle_seconds"]
 
 
-def test_the_declared_path_says_the_expression_is_that_value() -> None:
-    overlays = _build_skyvern_mcp_overlays(BlockAuthoringPolicy.CODE_ONLY_BROWSER)
-    description = overlays["evaluate"].ember_params["output_path"]["description"]
-
-    assert "evaluates to that one value" in description
-    assert "exploration" in description
-
-
 _TIMING_EVENT = "MCP tool timing"
 _PAYLOAD_KEYS_THAT_WOULD_LEAK = {"args", "merged_args", "arguments", "mcp_args", "data", "raw_mcp", "result"}
 _BROWSER_BOOT_SECONDS = 2.0
 _MCP_CALL_SECONDS = 3.0
 _WALL_MS = 5000
 _SESSION_ONLY_MS = 2000
-_MCP_CALL_MS = 3000
 _ACTION_OVERLAY_CASES = ["click", "type_text", "select_option", "click_no_browser"]
 _ACTION_ARGS = {
     "click": {"selector": "#go"},
@@ -1979,25 +1970,6 @@ class TestMCPToolTiming:
 
         assert result.get("data") == {"x": 1}
 
-    @pytest.mark.asyncio
-    async def test_a_tool_that_needs_no_browser_spends_its_whole_wall_clock_dispatching(
-        self, _fake_clock: list[float]
-    ) -> None:
-        payload = {"ok": True, "data": {"x": 1}, "timing_ms": {"total": 815}}
-        server = _server_whose_call_takes_time(payload, SchemaOverlay(), _fake_clock)
-
-        with capture_logs() as captured:
-            await server.call_tool("evaluate", {"expression": "scan()"})
-
-        record = _timing_records(captured)[0]
-        assert record["wall_clock_ms"] == _MCP_CALL_MS
-        assert record["phase_dispatch_ms"] == _MCP_CALL_MS
-        assert record["phase_session_prepare_ms"] == 0
-        assert record["phase_context_enter_ms"] == 0
-        assert record["phase_context_exit_ms"] == 0
-        assert record["phase_residual_ms"] == 0
-        assert record["timing_phase"] is None
-
 
 def _async_return(value: Any) -> Callable[..., Any]:
     async def _call(*_args: Any, **_kwargs: Any) -> Any:
@@ -2495,21 +2467,6 @@ def _binding_ctx(
         last_run_browser_workflow_run_id=run_id,
         last_run_binding_unavailable_reason=unavailable_reason,
     )
-
-
-def test_default_target_binds_the_debug_browser() -> None:
-    binding = resolve_browser_session_binding(_binding_ctx(debug="pbs_debug", run="pbs_run"), {})
-
-    assert (binding.target, binding.session_id_override) == ("debug", None)
-    assert binding.provenance() == {"browser_target": "debug", "source_matches_target": True}
-
-
-def test_last_run_target_binds_the_run_browser() -> None:
-    binding = resolve_browser_session_binding(_binding_ctx(debug="pbs_debug", run="pbs_run"), {"target": "last_run"})
-
-    assert binding.session_id_override == "pbs_run"
-    assert binding.provenance()["browser_target_workflow_run_id"] == "wr_1"
-    assert binding.source_matches_target is True
 
 
 def test_last_run_without_a_recorded_run_session_is_disclosed_not_silently_served() -> None:

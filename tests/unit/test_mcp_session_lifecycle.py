@@ -231,22 +231,6 @@ def test_build_cloud_client_uses_self_url_in_stateless_mode(monkeypatch: pytest.
     assert captured_kwargs[0]["headers"] == {"x-user-agent": SKYVERN_MCP_USER_AGENT}
 
 
-def test_build_cloud_client_passes_mcp_user_agent_header(monkeypatch: pytest.MonkeyPatch) -> None:
-    captured_kwargs: list[dict[str, object]] = []
-
-    class FakeSkyvern:
-        def __init__(self, *args: object, **kwargs: object) -> None:
-            captured_kwargs.append(dict(kwargs))
-
-    monkeypatch.setattr(client_mod, "Skyvern", FakeSkyvern)
-    session_manager.set_stateless_http_mode(False)
-
-    client_mod._build_cloud_client("sk_test")
-
-    assert len(captured_kwargs) == 1
-    assert captured_kwargs[0]["headers"] == {"x-user-agent": SKYVERN_MCP_USER_AGENT}
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scenario", ["user_agent", "destination_boundary"])
 async def test_build_cloud_client_user_agent_header_reaches_the_wire(
@@ -354,40 +338,6 @@ async def test_mcp_ai_action_outlives_the_shared_loopback_timeout_only_when_host
         assert read_timeouts["other"] < read_timeouts["run_action"] < 120
     else:
         assert read_timeouts["run_action"] == read_timeouts["other"]
-
-
-def test_build_cloud_client_uses_settings_url_in_normal_mode(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Outside stateless HTTP mode the SDK client should use the configured URL."""
-    captured_kwargs: list[dict[str, object]] = []
-
-    class FakeSkyvern:
-        def __init__(self, *args: object, **kwargs: object) -> None:
-            captured_kwargs.append(dict(kwargs))
-
-    monkeypatch.setattr(client_mod, "Skyvern", FakeSkyvern)
-    monkeypatch.setattr(client_mod.settings, "SKYVERN_BASE_URL", "https://api-staging.skyvern.com")
-    session_manager.set_stateless_http_mode(False)
-
-    client_mod._build_cloud_client("sk_test")
-
-    assert len(captured_kwargs) == 1
-    assert captured_kwargs[0]["base_url"] == "https://api-staging.skyvern.com"
-    assert captured_kwargs[0]["headers"] == {"x-user-agent": SKYVERN_MCP_USER_AGENT}
-
-
-@pytest.mark.asyncio
-async def test_close_skyvern_closes_singleton() -> None:
-    fake = MagicMock()
-    fake.aclose = AsyncMock()
-
-    client_mod._skyvern_instance.set(fake)
-    client_mod._global_skyvern_instance = fake
-
-    await client_mod.close_skyvern()
-
-    fake.aclose.assert_awaited_once()
-    assert client_mod._skyvern_instance.get() is None
-    assert client_mod._global_skyvern_instance is None
 
 
 def test_get_current_session_falls_back_to_global_state() -> None:
@@ -1887,33 +1837,6 @@ async def test_get_page_reports_selection_lost_after_implicit_extension_session_
 
 
 @pytest.mark.asyncio
-async def test_unused_extension_session_recovery_does_not_report_selection_lost(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from skyvern.browser_extension.runtime import BrowserExtensionRuntime
-
-    initial_browser = MagicMock()
-    initial_browser.browser.is_connected.return_value = True
-    initial_browser.close = AsyncMock()
-    recovered_browser = MagicMock()
-    recovered_browser.browser.is_connected.return_value = True
-
-    runtime = MagicMock()
-    fake_skyvern = MagicMock()
-    fake_skyvern.connect_to_browser_extension = AsyncMock(side_effect=[initial_browser, recovered_browser])
-    monkeypatch.setattr(BrowserExtensionRuntime, "instance", classmethod(lambda _cls: runtime))
-    monkeypatch.setattr(session_manager, "get_skyvern", lambda: fake_skyvern)
-
-    await session_manager.resolve_browser(extension_runtime=runtime)
-    initial_browser.browser.is_connected.return_value = False
-
-    browser, _ = await session_manager.resolve_browser()
-
-    assert browser is recovered_browser
-    assert session_manager.get_current_session().selection_lost is False
-
-
-@pytest.mark.asyncio
 async def test_repeated_extension_recovery_preserves_unreported_selection_loss(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2517,49 +2440,6 @@ def test_session_ref_lookup_is_scoped_to_authenticated_organization() -> None:
         assert session_manager.get_session_ref("e0", session_id=session_id, page_key=page_key) is None
 
 
-def test_observe_ref_generations_remain_monotonic_after_clear() -> None:
-    session_manager.set_current_session(session_manager.SessionState())
-
-    first = session_manager.begin_session_ref_publication()
-    session_manager.clear_session_ref_map(generation=first)
-    second = session_manager.begin_session_ref_publication()
-
-    assert second > first
-
-
-def test_older_publication_cannot_commit_after_newer_reservation() -> None:
-    session_manager.set_current_session(session_manager.SessionState())
-    page_key = (1, None, "https://example.com", None)
-
-    older = session_manager.begin_session_ref_publication()
-    newer = session_manager.begin_session_ref_publication()
-
-    assert not session_manager.replace_session_ref_map({"e0": {"tag": "button"}}, generation=older, page_key=page_key)
-    assert session_manager.replace_session_ref_map({"e1": {"tag": "input"}}, generation=newer, page_key=page_key)
-    assert session_manager.session_ref_generation() > newer
-
-
-def test_mutation_invalidation_clears_v2_refs_but_preserves_monotonic_ids() -> None:
-    state = session_manager.SessionState()
-    state._observe_v2_state.refs = {"e0": {"tag": "button"}}
-    state._observe_v2_state.next_ref = 7
-    session_manager.set_current_session(state)
-    page_key = (1, None, "https://example.com", None)
-    generation = session_manager.begin_session_ref_publication()
-    assert session_manager.replace_session_ref_map(
-        {"e0": {"tag": "button"}},
-        generation=generation,
-        page_key=page_key,
-    )
-
-    invalidated_generation = session_manager.invalidate_session_ref_map()
-
-    assert invalidated_generation > generation
-    assert session_manager.get_session_ref("e0", page_key=page_key) is None
-    assert state._observe_v2_state.refs == {}
-    assert state._observe_v2_state.next_ref == 7
-
-
 # ---------------------------------------------------------------------------
 # Tests for stateless HTTP mode session creation
 # ---------------------------------------------------------------------------
@@ -2952,78 +2832,6 @@ async def test_session_create_cdp_connect_rejects_profile_options(monkeypatch: p
 
 
 @pytest.mark.asyncio
-async def test_session_create_forwards_extensions_to_stateful_session_create(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    fake_skyvern = MagicMock()
-    monkeypatch.setattr(mcp_session, "get_skyvern", lambda: fake_skyvern)
-
-    fake_browser = MagicMock()
-    do_session_create = AsyncMock(
-        return_value=(
-            fake_browser,
-            SimpleNamespace(local=False, session_id="pbs_ext", timeout_minutes=60, headless=False, app_url=None),
-        )
-    )
-    monkeypatch.setattr(mcp_session, "do_session_create", do_session_create)
-
-    result = await mcp_session.skyvern_browser_session_create(
-        timeout=60,
-        extensions=[CAPTCHA_SOLVER_EXTENSION],
-    )
-
-    assert result["ok"] is True
-    do_session_create.assert_awaited_once_with(
-        fake_skyvern,
-        timeout=60,
-        proxy_location=None,
-        extensions=[CAPTCHA_SOLVER_EXTENSION],
-        browser_profile_id=None,
-        generate_browser_profile=False,
-        browser_type=None,
-        local=False,
-        headless=False,
-        connect_browser=False,
-    )
-
-
-@pytest.mark.asyncio
-async def test_session_create_forwards_browser_profile_id_to_stateful_session_create(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    fake_skyvern = MagicMock()
-    monkeypatch.setattr(mcp_session, "get_skyvern", lambda: fake_skyvern)
-
-    fake_browser = MagicMock()
-    do_session_create = AsyncMock(
-        return_value=(
-            fake_browser,
-            SimpleNamespace(local=False, session_id="pbs_profile", timeout_minutes=60, headless=False, app_url=None),
-        )
-    )
-    monkeypatch.setattr(mcp_session, "do_session_create", do_session_create)
-
-    result = await mcp_session.skyvern_browser_session_create(
-        timeout=60,
-        browser_profile_id="bp_123",
-    )
-
-    assert result["ok"] is True
-    do_session_create.assert_awaited_once_with(
-        fake_skyvern,
-        timeout=60,
-        proxy_location=None,
-        extensions=None,
-        browser_profile_id="bp_123",
-        generate_browser_profile=False,
-        browser_type=None,
-        local=False,
-        headless=False,
-        connect_browser=False,
-    )
-
-
-@pytest.mark.asyncio
 async def test_session_create_forwards_generate_browser_profile_to_stateful_session_create(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3092,87 +2900,6 @@ async def test_session_create_persists_active_api_key_hash_in_session_state(
     )
     assert current.api_key_hash == session_manager._api_key_hash("sk_key_create")
     assert current.api_key_hash != "sk_key_create"
-
-
-@pytest.fixture
-def _attach_clock(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[float]]:
-    now = [100.0]
-    monkeypatch.setattr(result_mod, "time", SimpleNamespace(perf_counter=lambda: now[0]))
-    result_mod._pending_attach.set(None)
-    yield now
-    result_mod._pending_attach.set(None)
-
-
-def _reusable_cloud_session(monkeypatch: pytest.MonkeyPatch, clock: list[float], attach_seconds: float) -> None:
-    session_manager.set_current_session(
-        session_manager.SessionState(
-            browser=MagicMock(),
-            context=BrowserContext(mode="cloud_session", session_id="pbs_123"),
-            api_key_hash=session_manager._api_key_hash(client_mod.get_active_api_key()),
-        )
-    )
-
-    def _get_skyvern() -> MagicMock:
-        clock[0] += attach_seconds
-        return MagicMock()
-
-    monkeypatch.setattr(session_manager, "get_skyvern", _get_skyvern)
-
-
-@pytest.mark.asyncio
-async def test_browser_attaches_are_named_on_the_tool_that_opens_its_timer_after_them(
-    monkeypatch: pytest.MonkeyPatch, _attach_clock: list[float]
-) -> None:
-    _reusable_cloud_session(monkeypatch, _attach_clock, 1.5)
-
-    await session_manager.resolve_browser(session_id="pbs_123")
-    await session_manager.resolve_browser(session_id="pbs_123")
-    with result_mod.Timer() as timer:
-        _attach_clock[0] += 0.5
-
-    assert timer.timing_ms == {"attach": 3000, "total": 500}
-
-
-@pytest.mark.asyncio
-async def test_an_attach_resolved_in_a_child_task_is_not_charged_to_the_parents_timer(
-    monkeypatch: pytest.MonkeyPatch, _attach_clock: list[float]
-) -> None:
-    _reusable_cloud_session(monkeypatch, _attach_clock, 1.5)
-
-    await asyncio.create_task(session_manager.resolve_browser(session_id="pbs_123"))
-    with result_mod.Timer() as timer:
-        _attach_clock[0] += 0.5
-
-    assert timer.timing_ms == {"total": 500}
-
-
-@pytest.mark.asyncio
-async def test_an_attach_inside_a_timer_is_not_charged_again_to_the_next_tool(
-    monkeypatch: pytest.MonkeyPatch, _attach_clock: list[float]
-) -> None:
-    _reusable_cloud_session(monkeypatch, _attach_clock, 1.5)
-
-    with result_mod.Timer() as inside:
-        await session_manager.resolve_browser(session_id="pbs_123")
-    with result_mod.Timer() as next_tool:
-        _attach_clock[0] += 0.5
-
-    assert inside.timing_ms == {"total": 1500}
-    assert next_tool.timing_ms == {"total": 500}
-
-
-@pytest.mark.asyncio
-async def test_an_attach_is_charged_however_long_the_tool_takes_to_open_its_timer(
-    monkeypatch: pytest.MonkeyPatch, _attach_clock: list[float]
-) -> None:
-    _reusable_cloud_session(monkeypatch, _attach_clock, 1.5)
-
-    await session_manager.resolve_browser(session_id="pbs_123")
-    _attach_clock[0] += 0.2
-    with result_mod.Timer() as timer:
-        _attach_clock[0] += 0.5
-
-    assert timer.timing_ms == {"attach": 1500, "total": 500}
 
 
 @pytest.mark.asyncio

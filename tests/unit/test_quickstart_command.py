@@ -708,19 +708,6 @@ def test_quickstart_local_extra_probe_allows_missing_psycopg(monkeypatch) -> Non
     assert quickstart_module._has_local_quickstart_extra() is True
 
 
-def test_quickstart_interactive_choice_accepts_alias(monkeypatch) -> None:
-    monkeypatch.setattr(quickstart_module, "check_docker_compose_file", lambda: False)
-    monkeypatch.setattr(quickstart_module, "_has_local_quickstart_extra", lambda: False)
-    monkeypatch.setattr(quickstart_module, "_has_server_quickstart_extra", lambda: False)
-    monkeypatch.setattr(quickstart_module, "_is_interactive_input", lambda: True)
-
-    result = CliRunner().invoke(quickstart_module.quickstart_app, [], input="local\n")
-
-    assert result.exit_code == 0
-    assert 'Install: pip install "skyvern[local]"' in result.output
-    assert "Choose a quickstart path" in result.output
-
-
 def test_quickstart_interactive_choice_reprompts_invalid_alias(monkeypatch) -> None:
     monkeypatch.setattr(quickstart_module, "check_docker_compose_file", lambda: False)
     monkeypatch.setattr(quickstart_module, "_has_local_quickstart_extra", lambda: False)

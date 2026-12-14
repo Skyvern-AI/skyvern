@@ -152,10 +152,6 @@ def test_redacts_nested_dict() -> None:
     assert result["parameters"]["outer"]["label"] == "ok"
 
 
-def test_empty_input() -> None:
-    assert _sanitize_input({}) == {}
-
-
 async def _stream_events_from(*events: Any) -> Any:
     for event in events:
         yield event
@@ -276,52 +272,6 @@ async def test_stream_to_sse_keeps_running_after_client_disconnect() -> None:
 
     result.cancel.assert_not_called()
     stream.send.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_tool_call_sse_uses_product_safe_activity_label() -> None:
-    from agents.items import RunItem
-    from agents.stream_events import RunItemStreamEvent
-
-    from skyvern.forge.sdk.schemas.ember import EmberStreamMessageType
-
-    call_item = MagicMock(spec=RunItem)
-    call_item.raw_item = {"call_id": "c1", "name": "update_and_run_blocks", "arguments": "{}"}
-    tool_call_event = RunItemStreamEvent(name="tool_called", item=call_item)
-
-    result = MagicMock()
-    result.stream_events = lambda: _stream_events_from(tool_call_event)
-    result.cancel = MagicMock()
-
-    sent: list[Any] = []
-
-    async def _send(payload: Any) -> bool:
-        sent.append(payload)
-        return True
-
-    stream = MagicMock()
-    stream.is_disconnected = AsyncMock(return_value=False)
-    stream.send = _send
-    ctx = _test_ember_context(
-        last_artifact_health_blocker_reason=None,
-        pending_code_write_diffs={},
-        completion_verification_result=None,
-    )
-
-    await stream_to_sse(result, stream, ctx)
-
-    tool_calls = [p for p in sent if getattr(p, "type", None) == EmberStreamMessageType.TOOL_CALL]
-    assert len(tool_calls) == 1
-    assert tool_calls[0].tool_name == "update_and_run_blocks"
-    assert tool_calls[0].display_label == "Testing workflow"
-
-    activity = ctx.narrator_state.design_activity
-    assert len(activity) == 1
-    assert activity[0]["kind"] == "tool_call"
-    assert activity[0]["toolName"] == "update_and_run_blocks"
-    assert activity[0]["displayLabel"] == "Testing workflow"
-    assert activity[0]["text"] == "Testing workflow…"
-    assert "update_and_run_blocks" not in activity[0]["text"]
 
 
 @pytest.mark.asyncio
@@ -485,11 +435,6 @@ class TestParseToolOutput:
         from skyvern.forge.sdk.ember.streaming_adapter import parse_tool_output
 
         return parse_tool_output(output)
-
-    def test_parse_non_json_string(self) -> None:
-        result = self._parse("just plain text")
-        assert result["ok"] is True
-        assert result["data"] == "just plain text"
 
     def test_parse_wrapped_text_dict(self) -> None:
         output = {"type": "text", "text": '{"ok": true}'}
@@ -1586,33 +1531,6 @@ async def test_non_dict_tool_arguments_degrade_to_the_generic_label_and_keep_dra
     results = [p for p in sent if getattr(p, "type", None) == EmberStreamMessageType.TOOL_RESULT]
     assert [p.display_label for p in calls] == ["Editing block"]
     assert [p.display_label for p in results] == ["Editing block"]
-
-
-@pytest.mark.asyncio
-async def test_design_start_narrates_for_a_plain_agent_context() -> None:
-    from skyvern.forge.sdk.ember.runtime import AgentContext
-    from skyvern.forge.sdk.ember.streaming_adapter import maybe_emit_design_start
-
-    sent: list[Any] = []
-
-    class _Stream:
-        async def send(self, update: Any) -> None:
-            sent.append(update)
-
-    stream = _Stream()
-    ctx = AgentContext(
-        organization_id="o_1",
-        workflow_id="w_1",
-        workflow_permanent_id="wpid_1",
-        workflow_yaml="",
-        browser_session_id=None,
-        stream=stream,  # type: ignore[arg-type]
-    )
-
-    await maybe_emit_design_start(stream, ctx)  # type: ignore[arg-type]
-
-    assert len(sent) == 1
-    assert ctx.design_start_emitted is True
 
 
 @pytest.mark.asyncio

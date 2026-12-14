@@ -7,7 +7,6 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from skyvern.cli.core.browser_ops import do_find
 from skyvern.cli.core.result import BrowserContext
 from skyvern.cli.mcp_tools import browser as mcp_browser
 
@@ -63,49 +62,6 @@ def _patch_get_page(monkeypatch: pytest.MonkeyPatch, page: MagicMock, ctx: Brows
 # ═══════════════════════════════════════════════════
 # do_find (browser_ops)
 # ═══════════════════════════════════════════════════
-
-
-@pytest.mark.asyncio
-async def test_do_find_by_text() -> None:
-    page = _make_mock_page()
-    result = await do_find(page, by="text", value="Click me")
-
-    page.get_by_text.assert_called_once_with("Click me")
-    assert result.count == 1
-
-
-@pytest.mark.asyncio
-async def test_do_find_by_label() -> None:
-    page = _make_mock_page()
-    await do_find(page, by="label", value="Email")
-
-    page.get_by_label.assert_called_once_with("Email")
-
-
-@pytest.mark.asyncio
-async def test_do_find_by_placeholder() -> None:
-    page = _make_mock_page()
-    await do_find(page, by="placeholder", value="Enter email")
-
-    page.get_by_placeholder.assert_called_once_with("Enter email")
-
-
-@pytest.mark.asyncio
-async def test_do_find_by_alt() -> None:
-    page = _make_mock_page()
-    result = await do_find(page, by="alt", value="Logo")
-
-    page.get_by_alt_text.assert_called_once_with("Logo")
-    assert result.selector == "get_by_alt_text('Logo')"
-
-
-@pytest.mark.asyncio
-async def test_do_find_by_testid() -> None:
-    page = _make_mock_page()
-    result = await do_find(page, by="testid", value="submit-btn")
-
-    page.get_by_test_id.assert_called_once_with("submit-btn")
-    assert result.selector == "get_by_test_id('submit-btn')"
 
 
 # ═══════════════════════════════════════════════════

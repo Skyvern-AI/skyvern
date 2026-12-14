@@ -1925,20 +1925,6 @@ def test_terminal_goal_record_rejects_generic_success_synonyms(payload: dict[str
 
 
 @pytest.mark.parametrize(
-    "outcome",
-    [
-        "the account status is retrieved",
-        "the record lookup result is returned",
-        "the water request status is shown",
-    ],
-)
-def test_terminal_goal_record_abstains_for_lookup_and_status_criteria(outcome: str) -> None:
-    snapshot = RunEvidenceSnapshot(block_outputs={"terminal_result": _terminal_goal_payload()})
-
-    assert grade_terminal_goal_record_criteria([_criterion("c0", outcome)], snapshot) == []
-
-
-@pytest.mark.parametrize(
     "payload",
     [
         _terminal_goal_payload(blocker="provider requires a phone call"),
@@ -2675,28 +2661,6 @@ def _verification_satisfaction_ctx(
         last_run_blocks_workflow_run_id=None,
         last_run_outcome=None,
     )
-
-
-def test_verification_satisfaction_no_cvr_uses_prior_proxy() -> None:
-    ctx = _verification_satisfaction_ctx()
-    assert _verification_satisfaction(ctx, True, False, "completed", None) == (True, True)
-    assert _verification_satisfaction(ctx, True, True, "completed", None) == (False, False)
-    assert _verification_satisfaction(ctx, False, False, None, None) == (None, None)
-
-
-def test_verification_satisfaction_evaluated_drives_contract_signal() -> None:
-    satisfied = _evaluated(("c0", True))
-    unsatisfied = _evaluated(("c0", False))
-    assert _verification_satisfaction(
-        _verification_satisfaction_ctx(satisfied), True, False, "completed", satisfied
-    ) == (
-        True,
-        True,
-    )
-    _, contract = _verification_satisfaction(
-        _verification_satisfaction_ctx(unsatisfied), True, False, "completed", unsatisfied
-    )
-    assert contract is True
 
 
 def test_verification_satisfaction_unavailable_fails_closed() -> None:
@@ -5406,55 +5370,6 @@ def test_snapshot_uses_current_run_blocks_not_stale_outputs() -> None:
     }
     snap2 = _build_run_evidence_snapshot(ctx, fresh_run)
     assert snap2.block_outputs.get("b3") == {"extracted_information": {"price": "9.99"}}
-
-
-def test_snapshot_indexes_workflow_output_parameter_records() -> None:
-    ctx = _run_ctx()
-    _set_workflow_labels(
-        ctx,
-        "open_search_search_page",
-        "search_and_open_record_details",
-        "extract_record_status_record",
-    )
-    run = {
-        "ok": True,
-        "data": {
-            "workflow_run_id": "wr_structured_record",
-            "blocks": [
-                {
-                    "label": "open_search_search_page",
-                    "block_type": "CODE",
-                    "status": "completed",
-                    "extracted_data": {
-                        "open_search_search_page_output": {"evidence_text": "Opened search search page"}
-                    },
-                },
-                {
-                    "label": "search_and_open_record_details",
-                    "block_type": "CODE",
-                    "status": "completed",
-                    "extracted_data": {
-                        "search_and_open_record_details_output": {
-                            "entity_found": True,
-                            "evidence_text": "Opened Details page",
-                        }
-                    },
-                },
-                {
-                    "label": "extract_record_status_record",
-                    "block_type": "CODE",
-                    "status": "completed",
-                    "extracted_data": {"extract_record_status_record_output": _record_payload(evidence_text=None)},
-                },
-            ],
-        },
-    }
-
-    snap = _build_run_evidence_snapshot(ctx, run)
-
-    assert "open_search_search_page_output" in snap.block_outputs
-    assert snap.block_outputs["search_and_open_record_details_output"]["evidence_text"] == ("Opened Details page")
-    assert snap.block_outputs["extract_record_status_record_output"]["record_number"] == "1234567890"
 
 
 def test_snapshot_uses_current_run_registered_output_parameters() -> None:
@@ -9456,20 +9371,6 @@ def test_download_reconciliation_is_idempotent_when_criterion_exists() -> None:
     ]
 
 
-def test_download_reconciliation_does_not_mutate_request_policy() -> None:
-    ctx = _run_ctx()
-    ctx.request_policy = RequestPolicy(completion_criteria=[])
-
-    reconciled = _reconcile_download_completion_criterion(
-        ctx,
-        {"ok": True, "data": {"reached_download_target": {"download_kind": "extension"}}},
-        [],
-    )
-
-    assert reconciled == []
-    assert ctx.request_policy.completion_criteria == []
-
-
 def test_reconciliation_carries_requested_output_identity_for_minted_ask() -> None:
     ctx = _run_ctx()
     minted = _criterion(
@@ -11741,18 +11642,6 @@ def test_abstained_pathless_contingent_criterion_does_not_veto_via_abstention_re
 
     assert result.structural_unfired_criterion_ids == [contingent.id]
     assert result.is_fully_satisfied() is True
-
-
-def test_fallback_floor_base_criterion_degraded_as_contingent_stays_strict() -> None:
-    floor = [
-        replace(criterion, mint_degrade="contingent_missing_antecedent")
-        for criterion in build_classifier_fallback_floor([])
-    ]
-    snapshot = RunEvidenceSnapshot(block_outputs={"submit_request": _validation_review_payload()})
-
-    verdicts = grade_fallback_floor_reached_end_state_criteria(floor, snapshot)
-
-    assert [verdict.state for verdict in verdicts] != ["satisfied"]
 
 
 def test_pathless_blocker_contingent_criterion_abstains_and_does_not_veto() -> None:

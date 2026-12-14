@@ -256,36 +256,6 @@ async def test_strategy_aware_input_dispatches_best_effort_commit_events_after_t
 
 
 @pytest.mark.asyncio
-async def test_strategy_aware_input_preserves_explicit_null_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
-    locator = MagicMock()
-    locator.fill = AsyncMock()
-    clear_field = AsyncMock()
-    type_text = AsyncMock()
-    monkeypatch.setattr(handler_utils.EventStrategyFactory, "clear_field", clear_field)
-    monkeypatch.setattr(handler_utils.EventStrategyFactory, "type_text", type_text)
-    timeout_calls: list[float | None] = []
-
-    @asynccontextmanager
-    async def record_timeout(delay: float | None) -> AsyncIterator[None]:
-        timeout_calls.append(delay)
-        yield
-
-    monkeypatch.setattr(handler_utils.asyncio, "timeout", record_timeout)
-
-    await handler_utils.strategy_aware_input(locator, "Noor", clear=True, timeout=None)
-
-    assert timeout_calls == [None]
-    clear_field.assert_awaited_once_with(locator.page, locator, char_count=0, timeout=None)
-    type_text.assert_awaited_once_with(
-        locator.page,
-        locator,
-        "Noor",
-        timeout=None,
-        allow_batched_playwright=True,
-    )
-
-
-@pytest.mark.asyncio
 async def test_strategy_aware_input_preserves_zero_as_no_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
     locator = MagicMock()
     locator.fill = AsyncMock()

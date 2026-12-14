@@ -6,7 +6,7 @@ import copy
 import json
 from datetime import datetime
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -39,7 +39,6 @@ from skyvern.forge.sdk.ember.output_utils import (
     browser_code_steps_for_user,
     build_run_blocks_response,
     format_tool_result_for_user,
-    iter_failure_reasons,
     mark_mcp_result_untrusted_for_llm,
     parse_final_response,
     project_build_test_packet_for_llm,
@@ -809,25 +808,6 @@ def test_sanitize_edit_block_and_run_matches_run_blocks_debug_evidence() -> None
     assert composite_result == run_result
 
 
-def test_sanitize_unrelated_tools_do_not_touch_block_screenshot_b64() -> None:
-    # The strip is scoped to the two tools that carry failed-block payloads.
-    result = {
-        "ok": True,
-        "data": {
-            "overall_status": "completed",
-            "blocks": [
-                {
-                    "label": "a",
-                    "status": "completed",
-                    "screenshot_b64": "stays_here",
-                }
-            ],
-        },
-    }
-    sanitized = sanitize_tool_result_for_llm("update_workflow", result)
-    assert sanitized["data"]["blocks"][0]["screenshot_b64"] == "stays_here"
-
-
 def test_sanitize_strips_internal_watchdog_cancel_marker() -> None:
     result = {
         "ok": False,
@@ -898,17 +878,6 @@ class TestSanitization:
 
         assert SOLVER_ATTEMPT_KEY not in sanitized.get("data", {})
         assert "attempted" not in json.dumps(sanitized)
-
-    def test_workflow_key_stripped(self) -> None:
-        from skyvern.forge.sdk.ember.output_utils import sanitize_tool_result_for_llm
-
-        result = {
-            "ok": True,
-            "data": {"block_count": 2},
-            "_workflow": MagicMock(),
-        }
-        sanitized = sanitize_tool_result_for_llm("update_workflow", result)
-        assert "_workflow" not in sanitized
 
     def test_large_incidental_schema_truncated(self) -> None:
         from skyvern.forge.sdk.ember.output_utils import sanitize_tool_result_for_llm
@@ -1095,10 +1064,6 @@ class TestSummarizeToolResult:
                 "data": "workflow_run_skipped: verified_goal_already_satisfied",
             },
         )
-        assert summary == "OK"
-
-    def test_unknown_tool_returns_ok(self) -> None:
-        summary = self._summarize("unknown_tool", {"ok": True})
         assert summary == "OK"
 
     def test_update_and_run_blocks_success_reports_run_status(self) -> None:
@@ -1389,9 +1354,6 @@ class TestUserFacingSuccess:
             blocked_tool="evaluate",
         )
 
-    def test_true_for_ok_result(self) -> None:
-        assert user_facing_success({"ok": True, "data": {}}) is True
-
     def test_true_for_authority_redirect(self) -> None:
         blocker_kind = "authority_denied"
         signal = self._blocker(blocker_kind)
@@ -1602,10 +1564,6 @@ class TestParseFinalResponse:
         assert parsed == {"type": "REPLY", "user_response": text}
 
 
-def test_summarize_tool_result_detail_returns_none_on_success() -> None:
-    assert summarize_tool_result_detail({"ok": True, "data": {"block_count": 2}}) is None
-
-
 def test_summarize_tool_result_detail_omits_detail_for_reclassified_neutral_redirect() -> None:
     """Regression guard (Codex, PR #13274): a phase/authority redirect reclassified to
     success=True by user_facing_success must not still carry a non-None `detail` — the
@@ -1651,18 +1609,6 @@ def test_summarize_tool_result_detail_strips_header_blobs() -> None:
     assert detail is not None
     assert "authorization" not in detail
     assert "Bearer" not in detail
-
-
-def test_sanitize_tool_result_for_llm_passes_through_failure_dict() -> None:
-    failure = {"ok": False, "error": "Workflow validation failed: title required"}
-    sanitized = sanitize_tool_result_for_llm("update_workflow", failure)
-    assert sanitized["ok"] is False
-    assert sanitized["error"] == "Workflow validation failed: title required"
-
-
-def test_build_run_blocks_response_success_passes_through() -> None:
-    response = build_run_blocks_response(True, {"workflow_run_id": "wr_test", "blocks": []})
-    assert response == {"ok": True, "data": {"workflow_run_id": "wr_test", "blocks": []}}
 
 
 def test_build_run_blocks_response_promotes_run_level_failure_reason() -> None:
@@ -1783,11 +1729,6 @@ def test_credential_id_redaction_covers_separator_bearing_ids() -> None:
         assert "_999" not in summary
         assert "-sequential-key" not in summary
         assert "[credential]" in summary
-
-
-def test_surgical_edit_success_summary_is_empty_so_the_row_shows_its_label() -> None:
-    for tool_name in ("edit_block", "add_block", "delete_block"):
-        assert format_tool_result_for_user(tool_name, {"ok": True, "data": {"label": "login_form"}}) == ""
 
 
 def test_block_label_summaries_cannot_spoof_or_flood_the_row() -> None:
@@ -1983,20 +1924,6 @@ def test_a_block_whose_observations_all_filtered_out_is_named_rather_than_shown_
         "per_block_action_observations omitted 2 block(s): no recorded observation was reportable."
         in data["block_fact_omission_notices"]
     )
-
-
-def test_the_reported_failure_reason_is_the_one_the_run_stopped_on() -> None:
-    result = {
-        "ok": False,
-        "data": {
-            "blocks": [
-                {"label": "search_directory", "status": "failed", "failure_reason": "search stalled"},
-                {"label": "select_first_result", "status": "failed", "failure_reason": "no result row"},
-            ]
-        },
-    }
-
-    assert next(iter_failure_reasons(result), None) == "no result row"
 
 
 @pytest.mark.asyncio

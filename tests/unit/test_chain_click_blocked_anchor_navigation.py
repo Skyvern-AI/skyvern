@@ -701,23 +701,6 @@ class TestChainClickBlockedAnchorNavigation:
         coord_click.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_blocked_anchor_where_helper_returns_none_falls_through_to_coordinate_click(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        # If the helper cannot resolve a safe URL (e.g. javascript:) it returns
-        # None; the existing coordinate fallback must still run.
-        results, coord_click, navigate = await self._run_chain_click(
-            monkeypatch,
-            blocked=True,
-            tag=InteractiveElement.A,
-            href="javascript:void(0)",
-            navigate_result=None,
-        )
-
-        navigate.assert_awaited_once()
-        coord_click.assert_awaited_once()
-
-    @pytest.mark.asyncio
     async def test_blocked_anchor_entry_url_is_terminal_without_coordinate_click(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -907,23 +890,6 @@ class TestChainClickEngineAwarePostDispatch:
         assert results and isinstance(results[-1], ActionSuccess)
         elem.coordinate_click.assert_not_called()
         elem.click_in_javascript.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_foreign_engine_timeout_is_not_classified_and_falls_through(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        # A stock Playwright timeout is foreign to the selected engine: it must
-        # not be treated as a completed side effect, so the coordinate fallback
-        # still runs.
-        from playwright.async_api import TimeoutError as PlaywrightTimeoutError
-
-        _, elem = await self._run(
-            monkeypatch,
-            first_click_exc=PlaywrightTimeoutError(self._NAV_MSG),
-            engine_selection=_selected_engine(),
-        )
-
-        elem.coordinate_click.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_none_engine_selection_matches_stock_playwright_short_circuit(

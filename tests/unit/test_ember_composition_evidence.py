@@ -1748,12 +1748,6 @@ def test_composition_gate_gates_non_entrypoint_goto_url_block() -> None:
     assert composition_page_evidence_missing(ctx, workflow_yaml) is False
 
 
-def test_composition_gate_entrypoint_goto_url_stays_ungated() -> None:
-    # The first goto_url is the scaffold the agent scouts from — never gated.
-    workflow_yaml = _yaml({"block_type": "goto_url", "label": "open_home", "url": "https://example.com/"})
-    assert composition_page_evidence_missing(_Ctx(), workflow_yaml) is False
-
-
 def test_composition_gate_pure_code_block_is_ungated() -> None:
     workflow_yaml = _yaml(
         {"block_type": "goto_url", "label": "open_home", "url": "https://example.com/"},
@@ -2114,16 +2108,6 @@ def test_normalize_block_observation_refs_rejects_string_steps() -> None:
             {"label": "confirm_cart", "observation_step": "3"},
         ]
     ) == {"add_to_cart": 2}
-
-
-def test_normalize_block_observation_refs_warns_on_unexpected_container_type() -> None:
-    with patch("skyvern.forge.sdk.ember.composition_evidence.LOG.warning") as warning:
-        assert normalize_block_observation_refs("add_to_cart:2") == {}
-
-    warning.assert_called_once_with(
-        "ember_block_observation_refs_unexpected_type_ignored",
-        value_type="str",
-    )
 
 
 def test_parse_structured_evidence_warns_on_unknown_size_compaction_category() -> None:

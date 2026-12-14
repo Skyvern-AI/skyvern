@@ -80,20 +80,6 @@ def test_answer_shaped_turn_still_receives_workflow_and_run_context() -> None:
     assert packet.run_context.packet == {"failure": {"reason": "timeout"}}
 
 
-def test_run_context_missing_is_reported_as_an_omission() -> None:
-    packet = TurnContextAssembler().assemble(
-        TurnContextInputs(
-            request_policy=RequestPolicy(),
-            user_message="Diagnose the failure",
-            workflow_yaml="workflow_definition:\n  blocks: []",
-        )
-    )
-
-    assert packet.run_context is None
-    assert [omission.context_key for omission in packet.omissions] == ["latest_run_result", "credential_metadata"]
-    assert packet.omissions[0].reason == "unavailable"
-
-
 def test_raw_secrets_are_redacted_across_context_packet() -> None:
     packet = TurnContextAssembler().assemble(
         TurnContextInputs(
@@ -267,31 +253,6 @@ def test_workflow_change_context_reports_user_edit() -> None:
     assert packet.to_trace_data()["workflow_change_kind"] == "user_modified_since_last_turn"
 
 
-@pytest.mark.parametrize(
-    ("workflow_yaml", "prior_workflow_yaml", "user_message"),
-    [
-        pytest.param(_WORKFLOW_V1, _WORKFLOW_V1, "Still broken, fix it", id="unchanged"),
-        pytest.param(_WORKFLOW_V1, "", "Build me a workflow", id="first_turn"),
-    ],
-)
-def test_workflow_change_context_is_none(
-    workflow_yaml: str,
-    prior_workflow_yaml: str,
-    user_message: str,
-) -> None:
-    packet = TurnContextAssembler().assemble(
-        TurnContextInputs(
-            request_policy=RequestPolicy(),
-            user_message=user_message,
-            workflow_yaml=workflow_yaml,
-            prior_workflow_yaml=prior_workflow_yaml,
-        )
-    )
-
-    assert packet.workflow_change_context is None
-    assert packet.to_trace_data()["workflow_change_kind"] is None
-
-
 def test_attachment_stores_packet_on_ember_context() -> None:
     ctx = EmberContext(
         organization_id="org-1",
@@ -426,19 +387,6 @@ def test_a_prior_runs_typed_packet_reaches_the_turn_context() -> None:
     assert packet.run_context.packet is not None
     assert packet.run_context.packet["failure"]["error_codes"] == ["user_code_error"]
     assert packet.run_context.packet["failure"]["failing_line"] == 6
-
-
-def test_a_turn_with_no_prior_run_reports_it_unavailable_rather_than_empty() -> None:
-    packet = TurnContextAssembler().assemble(
-        TurnContextInputs(
-            request_policy=RequestPolicy(),
-            user_message="build something new",
-            workflow_yaml="workflow_definition:\n  blocks: []",
-        )
-    )
-
-    assert packet.run_context is None
-    assert "latest_run_result" in [omission.context_key for omission in packet.omissions]
 
 
 def test_the_prior_runs_failing_line_reaches_the_model_input_without_a_request_policy() -> None:

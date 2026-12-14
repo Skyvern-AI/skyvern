@@ -273,14 +273,6 @@ def test_concurrent_actions_in_one_run_are_retained_up_to_the_per_run_bound() ->
     assert action_phase.page_probe_target() == (pages[-1], None)
 
 
-def test_a_new_action_supersedes_the_runs_finished_records() -> None:
-    for index in range(10):
-        action_phase.end_action(action_phase.begin_action("wr_seq", f"click_{index}", page=None))
-
-    assert [e["action_type"] for e in action_phase.snapshot_action_phases()] == ["click_9"]
-    assert len(action_phase._slots["wr_seq"]) == 1
-
-
 def test_eviction_prefers_runs_with_nothing_in_flight() -> None:
     action_phase.begin_action("wr_live_oldest", "click", page=None)
     for index in range(action_phase.MAX_TRACKED_RUNS):

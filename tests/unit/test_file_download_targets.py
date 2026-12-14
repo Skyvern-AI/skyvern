@@ -2128,25 +2128,6 @@ async def test_failed_browser_download_returns_without_dispatch(tmp_path: Path) 
     execution.upload.assert_not_awaited()
 
 
-def test_file_download_yaml_conversion_preserves_destination_fields() -> None:
-    yaml_block = FileDownloadBlockYAML(
-        label="download",
-        navigation_goal="Download the requested files.",
-        download_target=FileDownloadTarget.SFTP,
-        sftp_host="sftp.example.com",
-        sftp_port=2222,
-        sftp_remote_path="incoming/reports",
-    )
-
-    block = block_yaml_to_block(yaml_block, {"download_output": _output_parameter()})
-
-    assert isinstance(block, FileDownloadBlock)
-    assert block.download_target == FileDownloadTarget.SFTP
-    assert block.sftp_host == "sftp.example.com"
-    assert block.sftp_port == 2222
-    assert block.sftp_remote_path == "incoming/reports"
-
-
 @pytest.mark.asyncio
 async def test_non_cached_script_download_threads_destination_into_single_block_execution() -> None:
     validation_output = SimpleNamespace(

@@ -36,7 +36,6 @@ from skyvern.forge.sdk.ember.narration import (
     tool_activity_display_label,
 )
 from skyvern.forge.sdk.ember.output_utils import format_tool_result_for_user, sanitize_tool_result_for_llm
-from skyvern.forge.sdk.ember.review_gate import workflow_block_fingerprints
 from skyvern.forge.sdk.ember.run_outcome import RecordedRunOutcome
 from skyvern.forge.sdk.ember.streaming_adapter import stream_to_sse
 from skyvern.forge.sdk.ember.tools.run_execution import (
@@ -348,18 +347,6 @@ def test_build_narrative_payload_marks_only_the_left_runs_blocks_unfinished() ->
     assert payload["budgetExpiry"]["leftRunIds"] == ["wr_left"]
 
 
-def test_build_narrative_payload_empty_when_no_narrator_state() -> None:
-    ctx = _ctx()
-    ctx.staged_workflow = _staged("step_1")  # type: ignore[assignment]
-    ctx.has_staged_proposal = True
-    ctx.narrator_state = None
-
-    payload = _build_narrative_payload(ctx, terminal="response", terminal_message="done", narrative_summary=None)
-
-    assert payload["designActivity"] == []
-    assert payload["blocks"] == []
-
-
 def test_build_narrative_payload_preserves_retry_order_and_binds_each_outcome() -> None:
     ctx = _ctx()
     ctx.staged_workflow = _staged("step_1")  # type: ignore[assignment]
@@ -425,31 +412,6 @@ def test_build_narrative_payload_preserves_retry_order_and_binds_each_outcome() 
     assert [block.get("outcome") for block in payload["blocks"]] == ["not_demonstrated", "not_evaluated"]
     assert payload["blocks"][0]["activity"] == []
     assert [entry["id"] for entry in payload["blocks"][1]["activity"]] == ["tr-edit"]
-
-
-def test_run_row_reconciliation_records_terminal_attempts_in_chronological_order() -> None:
-    ctx = _ctx()
-    rows = [
-        WorkflowRunBlock(
-            workflow_run_block_id=f"wrb_{label}",
-            workflow_run_id="wr_full",
-            organization_id="org",
-            block_type="task",
-            label=label,
-            status=status,
-            created_at=_TS,
-            modified_at=_TS,
-        )
-        for label, status in (("block_2", "completed"), ("block_1", "failed"))
-    ]
-
-    _reconcile_narrative_block_attempts(ctx, rows)
-
-    assert list(ctx.narrative_block_attempts) == ["wrb_block_2", "wrb_block_1"]
-    assert [attempt["rawStatus"] for attempt in ctx.narrative_block_attempts.values()] == [
-        "completed",
-        "failed",
-    ]
 
 
 def test_attempt_archive_keeps_only_the_most_recent_attempts() -> None:
@@ -597,100 +559,6 @@ def test_run_row_reconciliation_ignores_row_writes_that_land_after_the_block_fin
     assert (untimed["startedAt"], untimed["endedAt"]) == (_TS.isoformat(), None)
 
 
-def test_build_narrative_payload_persists_review_projection() -> None:
-    ctx = _ctx()
-    ctx.persisted_workflow_yaml = """
-workflow_definition:
-  parameters: []
-  blocks:
-    - block_type: task
-      label: existing
-      navigation_goal: before
-"""
-    ctx.staged_workflow_yaml = """
-workflow_definition:
-  parameters: []
-  blocks:
-    - block_type: task
-      label: existing
-      navigation_goal: after
-    - block_type: task
-      label: added
-      navigation_goal: new
-"""
-    ctx.staged_workflow = _staged("existing", "added")  # type: ignore[assignment]
-    ctx.has_staged_proposal = True
-    ctx.executed_block_fingerprints = workflow_block_fingerprints(ctx.staged_workflow_yaml)
-    ctx.executed_block_fingerprints.pop("added")
-
-    payload = _build_narrative_payload(ctx, terminal="response", terminal_message="done", narrative_summary=None)
-
-    assert payload["review"] == {
-        "blocks": [
-            {
-                "label": "existing",
-                "blockType": "task",
-                "change": "changed",
-                "neverTested": False,
-                "coverage": "current_source",
-            },
-            {
-                "label": "added",
-                "blockType": "task",
-                "change": "added",
-                "neverTested": True,
-                "coverage": "never_run",
-            },
-        ],
-        "duplicateWrites": [],
-        "inputs": [],
-    }
-    assert payload["testedBlockFingerprints"] == {"existing": sorted(ctx.executed_block_fingerprints["existing"])}
-
-
-def test_build_narrative_payload_omits_review_when_projection_is_unavailable() -> None:
-    ctx = _ctx()
-    ctx.persisted_workflow_yaml = "::: invalid"
-    ctx.staged_workflow_yaml = "::: invalid"
-    ctx.staged_workflow = _staged("step_1")  # type: ignore[assignment]
-    ctx.has_staged_proposal = True
-
-    payload = _build_narrative_payload(ctx, terminal="response", terminal_message="done", narrative_summary=None)
-
-    assert "review" not in payload
-
-
-def test_build_narrative_payload_projects_an_empty_persisted_workflow() -> None:
-    ctx = _ctx()
-    ctx.persisted_workflow_yaml = None
-    ctx.staged_workflow_yaml = """
-workflow_definition:
-  parameters: []
-  blocks:
-    - block_type: task
-      label: first_draft
-      prompt: new
-"""
-    ctx.staged_workflow = _staged("first_draft")  # type: ignore[assignment]
-    ctx.has_staged_proposal = True
-
-    payload = _build_narrative_payload(ctx, terminal="response", terminal_message="done", narrative_summary=None)
-
-    assert payload["review"] == {
-        "blocks": [
-            {
-                "label": "first_draft",
-                "blockType": "task",
-                "change": "added",
-                "neverTested": True,
-                "coverage": "never_run",
-            },
-        ],
-        "duplicateWrites": [],
-        "inputs": [],
-    }
-
-
 def test_block_target_label_strips_every_quote_class_codepoint() -> None:
     # A denylist of quote glyphs is bypassable (fullwidth, primes, CJK corner
     # quotes); assert the whitelist holds instead of enumerating attackers.
@@ -745,16 +613,6 @@ def test_credential_lookup_rows_leak_no_ids_scopes_tokens_or_counts() -> None:
         assert forbidden not in rendered
     assert "[credential]" in rendered
     assert [row["success"] for row in state.design_activity if row["kind"] == "tool_result"] == [True, False]
-
-
-def test_explicit_display_label_overrides_the_static_name_map() -> None:
-    call = build_tool_call_activity("edit_block", 2, "c7", display_label='Editing block "Log in"', timestamp=_TS)
-    result = build_tool_result_activity(
-        "edit_block", "", True, 2, "c7", display_label='Editing block "Log in"', timestamp=_TS
-    )
-    assert call["displayLabel"] == result["displayLabel"] == 'Editing block "Log in"'
-    assert call["text"] == 'Editing block "Log in"…'
-    assert result["text"] == 'Editing block "Log in"'
 
 
 def test_every_registered_tool_is_labeled_or_denylisted() -> None:

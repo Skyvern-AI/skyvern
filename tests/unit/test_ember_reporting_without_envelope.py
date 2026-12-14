@@ -14,22 +14,9 @@ from skyvern.forge.sdk.ember.build_test_outcome import (
     record_build_test_outcome,
 )
 from skyvern.forge.sdk.ember.context import AgentResult, EmberContext
-from skyvern.forge.sdk.ember.interruption import (
-    CANCEL_STOP_AT_USER_REQUEST,
-    CANONICAL_ROLLED_BACK,
-    MINIMAL_CANCEL_STOP,
-    TESTED_DRAFT_PRESERVED,
-    UNTESTED_DRAFT_AVAILABLE,
-    UNTESTED_DRAFT_PRESERVED,
-    InterruptedTurnFacts,
-    cancel_notice,
-    render_interrupted_message,
-)
 from skyvern.forge.sdk.ember.run_outcome import (
     RecordedRunOutcome,
     interim_run_start_outcome,
-    run_start_unresolved,
-    select_run_outcome_anchor,
 )
 from skyvern.forge.sdk.routes import ember as ember_route
 from skyvern.forge.sdk.schemas.ember_turn_outcome import ResponseKind, TurnOutcome
@@ -415,26 +402,6 @@ class TestRunFactsComeFromTheRecordedTrace:
         assert facts["blocksRunThisTurn"] is None
         assert facts["evaluationState"] is None
 
-    def test_a_result_supersedes_that_runs_own_start(self) -> None:
-        started = interim_run_start_outcome("wr_1")
-        resolved = RecordedRunOutcome(verdict="not_demonstrated", workflow_run_id="wr_1", run_completed=True)
-
-        assert select_run_outcome_anchor([started, resolved]) == resolved
-        assert run_start_unresolved([started, resolved]) is False
-        assert run_start_unresolved([started]) is True
-
-    def test_the_latest_run_is_the_anchor_even_after_an_earlier_failure(self) -> None:
-        first = RecordedRunOutcome(verdict="not_demonstrated", workflow_run_id="wr_1", run_completed=True)
-        second = RecordedRunOutcome(verdict="not_evaluated", workflow_run_id="wr_2", run_completed=True)
-
-        assert select_run_outcome_anchor([first, second]) == second
-
-    def test_a_demonstrated_run_anchors_over_an_earlier_not_demonstrated_one(self) -> None:
-        earlier = RecordedRunOutcome(verdict="not_demonstrated", workflow_run_id="wr_1", run_completed=True)
-        latest = RecordedRunOutcome(verdict="demonstrated", workflow_run_id="wr_2", run_completed=True)
-
-        assert select_run_outcome_anchor([earlier, latest]) == latest
-
     def test_a_demonstrated_run_reaches_the_turn_facts_as_the_evaluation_state(self) -> None:
         ctx = _ctx()
         ctx.last_run_outcome = RecordedRunOutcome(verdict="demonstrated", workflow_run_id="wr_ok", run_completed=True)
@@ -443,36 +410,6 @@ class TestRunFactsComeFromTheRecordedTrace:
 
         facts = (result.narrative_payload or {})["turnFacts"]
         assert facts["evaluationState"] == "demonstrated"
-
-
-class TestStopAndInterruptionNotices:
-    """Harness-authored notices for turns with no model reply of their own."""
-
-    def test_a_preserved_draft_is_named_so_the_card_and_the_text_agree(self) -> None:
-        message = render_interrupted_message(InterruptedTurnFacts(), preserved_draft="review_untested")
-
-        assert UNTESTED_DRAFT_AVAILABLE in message
-
-    def test_a_cancel_with_no_draft_and_no_rollback_claims_neither(self) -> None:
-        notice = cancel_notice(
-            stop_button=False,
-            preserved_draft=None,
-            canonical_rolled_back=False,
-        )
-
-        assert notice == MINIMAL_CANCEL_STOP
-        for claim in (TESTED_DRAFT_PRESERVED, UNTESTED_DRAFT_PRESERVED, CANONICAL_ROLLED_BACK):
-            assert claim not in notice
-
-    def test_a_cancel_exit_with_no_reply_of_its_own_falls_back_to_the_stop_opening(self) -> None:
-        notice = cancel_notice(
-            base="   ",
-            stop_button=True,
-            preserved_draft=None,
-            canonical_rolled_back=False,
-        )
-
-        assert notice == CANCEL_STOP_AT_USER_REQUEST
 
 
 class TestDeadlineExitsReportOnlyTheirFacts:

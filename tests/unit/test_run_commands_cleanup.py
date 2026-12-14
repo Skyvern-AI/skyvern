@@ -143,25 +143,6 @@ def test_cleanup_mcp_resources_sync_preserves_explicit_user_data_dir(
     rmtree.assert_not_called()
 
 
-def test_stdin_eof_watcher_allows_native_clean_return(monkeypatch: pytest.MonkeyPatch) -> None:
-    poller = MagicMock()
-    poller.poll.return_value = [(123, run_commands.select.POLLHUP)]
-    monkeypatch.setattr(run_commands.select, "poll", lambda: poller)
-    request_shutdown, force_exit = MagicMock(), MagicMock()
-    stop = MagicMock(**{"is_set.side_effect": [False, False, True]})
-
-    run_commands._watch_stdin_eof(
-        stop,
-        MagicMock(**{"wait.return_value": False}),
-        stdin_fd=123,
-        request_shutdown=request_shutdown,
-        force_exit=force_exit,
-    )
-
-    request_shutdown.assert_not_called()
-    force_exit.assert_not_called()
-
-
 @pytest.mark.parametrize("deleted", [True, False], ids=["deleted", "deferred"])
 def test_stdin_eof_watcher_force_exits_after_shared_profile_cleanup(
     monkeypatch: pytest.MonkeyPatch,

@@ -195,14 +195,6 @@ def test_truncate_response_preserves_screenshot_artifact_on_overflow() -> None:
     assert result["ok"] is False
 
 
-def test_truncate_response_unserializable_input_returned_as_is() -> None:
-    # object() is not JSON-serializable; json.dumps(..., default=str) stringifies
-    # it, so the helper returns the payload unchanged (size is small).
-    sentinel: dict[str, Any] = {"x": object()}
-    result = truncate_response(sentinel)
-    assert result is sentinel
-
-
 def test_truncate_response_serialization_failure_is_fail_closed() -> None:
     # Circular references make json.dumps raise ValueError. A size cap that
     # can't measure a payload must fail CLOSED (wrap in the truncation

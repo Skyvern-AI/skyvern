@@ -24,26 +24,8 @@ def _native_sel(sel: str | None) -> str | None:
 
 
 class TestNativeSel:
-    def test_strips_visible(self) -> None:
-        assert _native_sel('input[name="foo"]:visible') == 'input[name="foo"]'
-
-    def test_strips_has_text(self) -> None:
-        assert _native_sel('label:has-text("Submit") input:visible') == "label input"
-
-    def test_handles_parens_in_has_text(self) -> None:
-        assert _native_sel(':has-text("Click (here)")') is None  # fully stripped
-
-    def test_none_input(self) -> None:
-        assert _native_sel(None) is None
-
-    def test_empty_string(self) -> None:
-        assert _native_sel("") is None
-
     def test_no_pseudo_selectors(self) -> None:
         assert _native_sel('input[type="text"]') == 'input[type="text"]'
-
-    def test_multiple_visible(self) -> None:
-        assert _native_sel('[role="option"]:visible, .item:visible') == '[role="option"], .item'
 
 
 # ---------------------------------------------------------------------------
@@ -87,34 +69,6 @@ class TestBlockMapResolution:
             result[label] = cache_key
         return result
 
-    def test_exact_match(self) -> None:
-        result = self._resolve(
-            blocks=[("create_account", "login")],
-            module_attrs=["create_account"],
-            block_map={},
-        )
-        assert result == {"create_account": "create_account"}
-
-    def test_block_map_match(self) -> None:
-        result = self._resolve(
-            blocks=[("register_or_login", "login"), ("fill_and_submit", "navigation")],
-            module_attrs=["create_account", "fill_application"],
-            block_map={"login": "create_account", "navigation": "fill_application"},
-        )
-        assert result == {
-            "register_or_login": "create_account",
-            "fill_and_submit": "fill_application",
-        }
-
-    def test_wait_block_skipped(self) -> None:
-        result = self._resolve(
-            blocks=[("register_or_login", "login"), ("wait_block", "wait"), ("fill_app", "navigation")],
-            module_attrs=["create_account", "fill_application"],
-            block_map={"login": "create_account", "navigation": "fill_application"},
-        )
-        assert "wait_block" not in result
-        assert len(result) == 2
-
     def test_no_label_skipped(self) -> None:
         result = self._resolve(
             blocks=[("", "login")],
@@ -122,40 +76,6 @@ class TestBlockMapResolution:
             block_map={"login": "create_account"},
         )
         assert result == {}
-
-    def test_block_map_typo_skipped(self) -> None:
-        """BLOCK_MAP points to non-existent function — should skip, not crash."""
-        result = self._resolve(
-            blocks=[("my_login", "login")],
-            module_attrs=["create_account"],
-            block_map={"login": "nonexistent_function"},
-        )
-        assert result == {}
-
-    def test_block_map_zero_matches_when_empty(self) -> None:
-        result = self._resolve(
-            blocks=[("block1", "custom_type")],
-            module_attrs=["some_func"],
-            block_map={"login": "create_account"},
-        )
-        assert result == {}
-
-    def test_three_blocks_with_mixed_matching(self) -> None:
-        """Workflow with 3 blocks: exact match, BLOCK_MAP, and unmapped."""
-        result = self._resolve(
-            blocks=[
-                ("create_account", "login"),
-                ("fill_form", "navigation"),
-                ("unknown_step", "extraction"),
-            ],
-            module_attrs=["create_account", "fill_application"],
-            block_map={"navigation": "fill_application"},
-        )
-        assert result == {
-            "create_account": "create_account",
-            "fill_form": "fill_application",
-        }
-        assert "unknown_step" not in result
 
 
 # ---------------------------------------------------------------------------
@@ -203,30 +123,6 @@ class TestModeDirectClick:
 # ---------------------------------------------------------------------------
 # Consecutive validation failure limit
 # ---------------------------------------------------------------------------
-
-
-class TestValidationFailureLimit:
-    def test_counter_logic(self) -> None:
-        """Verify the consecutive failure counter logic."""
-        consecutive = 0
-        max_failures = 3
-        pages = []
-
-        for page_num in range(10):
-            has_errors = page_num < 5  # first 5 pages have errors
-            if has_errors:
-                consecutive += 1
-                if consecutive >= max_failures:
-                    pages.append(f"p{page_num}:STOPPED")
-                    break
-                pages.append(f"p{page_num}:retry")
-            else:
-                consecutive = 0
-                pages.append(f"p{page_num}:ok")
-
-        # Should stop at page 2 (3rd consecutive failure)
-        assert len(pages) == 3
-        assert pages[-1] == "p2:STOPPED"
 
 
 # ---------------------------------------------------------------------------

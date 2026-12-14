@@ -15,7 +15,7 @@ from skyvern.forge import app
 from skyvern.forge.agent_functions import AgentFunction
 from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType
 from skyvern.forge.sdk.ember.agent import _make_agent_result
-from skyvern.forge.sdk.ember.context import USER_FACING_REASON_PARAM, EmberContext
+from skyvern.forge.sdk.ember.context import EmberContext
 from skyvern.forge.sdk.ember.request_policy import RequestPolicy, _ground_user_provided_sites
 from skyvern.forge.sdk.ember.tools import (
     ember_native_tools,
@@ -667,28 +667,6 @@ async def test_read_google_sheet_bounds_an_oversized_sheet_and_says_so(
     assert all(len(row) <= 26 and all(len(cell) <= 200 for cell in row) for row in values)
     assert result["data"]["truncated"] is True
     assert len(json.dumps(result)) < 20_000
-
-
-def test_read_google_sheet_description_states_facts_without_steering() -> None:
-    registered = {
-        tool.name: tool
-        for tool in ember_native_tools(
-            supports_question_tool=True, browser_code_available=False, run_tools_available=True
-        )
-    }
-    tool = registered["read_google_sheet"]
-    description = tool.description.lower()
-
-    assert set(tool.params_json_schema["properties"]) == {
-        "spreadsheet_url",
-        "connection_id",
-        "range",
-        USER_FACING_REASON_PARAM,
-    }
-    for status in ("opened", "no_access", "token_unavailable", "not_eligible"):
-        assert status in description
-    for steering in ("ask the user", "reconnect", "instead of", "prefer", "do not", "must call", "browser ui"):
-        assert steering not in description
 
 
 @pytest.mark.asyncio

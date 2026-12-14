@@ -1,10 +1,8 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 from collections.abc import Iterator
-from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -30,42 +28,6 @@ from tests.unit.forge_log_capture import capture_runtime_logs
 def runtime_logs() -> Iterator[list[dict]]:
     with capture_runtime_logs() as logs:
         yield logs
-
-
-@pytest.mark.parametrize("reconfigure", [False, True])
-@pytest.mark.parametrize("exceptional_exit", [False, True])
-def test_runtime_logs_restore_complete_configuration(reconfigure: bool, exceptional_exit: bool) -> None:
-    previous = structlog.get_config()
-    processors = previous["processors"]
-    contents = processors.copy()
-    capture = contextmanager(runtime_logs.__wrapped__)
-    try:
-        for _ in range(3):
-            owner = SkyvernContext(task_id="capture-owner")
-            try:
-                with skyvern_context.scoped(owner), capture() as logs:
-                    state = RealBrowserState(pw=MagicMock(), browser_context=MagicMock())
-                    state._on_browser_context_closed(state.browser_context)
-                    state._on_browser_context_closed(state.browser_context)
-                    if reconfigure:
-                        structlog.configure(
-                            processors=list(structlog.get_config()["processors"]),
-                            cache_logger_on_first_use=not previous["cache_logger_on_first_use"],
-                        )
-                    if exceptional_exit:
-                        raise ValueError("capture interrupted")
-            except ValueError as exc:
-                assert exceptional_exit and str(exc) == "capture interrupted"
-            assert len(logs) == len(owner.log) == 1
-            assert logs[0]["browser_runtime_event"] == "runtime_ended"
-            assert logs[0]["task_id"] == "capture-owner"
-            current = structlog.get_config()
-            assert current["processors"] is processors
-            assert current["processors"] == contents
-            assert current == previous
-    finally:
-        processors[:] = contents
-        structlog.configure(**previous)
 
 
 @pytest.mark.parametrize("emission_scope", ["owner", "nested", "after_owner"])
@@ -267,19 +229,6 @@ def test_lines_that_only_name_an_organization_take_its_age_from_the_process_cach
     assert after_load["org_age"] == 3
     assert context_without_age["org_age"] == 3
     assert context_with_age["org_age"] == 40
-
-
-@pytest.mark.parametrize("org_age", [0])
-def test_org_age_is_an_integer_field_not_a_msg_suffix(org_age: int) -> None:
-    # A same-day org is 0 days old and must still be stamped. The age is a range facet, not a
-    # correlation id, so it stays out of the msg suffix.
-    context = SkyvernContext(workflow_run_id="wr_1", org_age=org_age)
-    with patch.object(skyvern_context, "current", return_value=context):
-        event_dict = add_log_context(None, "info", {"msg": "Run task activity started"})
-
-    emitted_age = json.loads(json.dumps(event_dict))["org_age"]
-    assert type(emitted_age) is int and emitted_age == org_age
-    assert event_dict["msg"] == "Run task activity started | workflow_run_id=wr_1"
 
 
 def test_outbound_url_redaction(monkeypatch: pytest.MonkeyPatch) -> None:

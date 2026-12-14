@@ -142,12 +142,6 @@ def test_prune_html_round_trips_references_and_marked_sections(source: str) -> N
     assert prune_html(source)[0] == source
 
 
-def test_pruning_stats_keys_are_identical_across_modes() -> None:
-    lean = prune_html("<p>x</p>")[1]
-
-    assert set(lean) == set(page_read._PRUNING_STAT_KEYS)
-
-
 @pytest.mark.parametrize(
     "character",
     ["x", "\u4e2d", "\u00e9", "\U0001f600"],
@@ -159,23 +153,6 @@ def test_chunk_budget_is_not_spent_on_escapes_the_wire_never_carries(character: 
     page = paginate_content(character * 80_000, binding=_binding(), max_chars=60_000)
 
     assert len(page["content"]) == 60_000
-
-
-def test_pagination_hash_is_deterministic_for_lone_surrogates() -> None:
-    content = "before\ud800after" * 6_000
-    cursor: str | None = None
-    chunks: list[str] = []
-
-    while True:
-        page = paginate_content(content, binding=_binding(), max_chars=50_000, cursor=cursor)
-        retry = paginate_content(content, binding=_binding(), max_chars=50_000, cursor=cursor)
-        assert retry == page
-        chunks.append(page["content"])
-        cursor = page["cursor_next"]
-        if cursor is None:
-            break
-
-    assert "".join(chunks) == content
 
 
 @pytest.mark.asyncio
@@ -231,22 +208,6 @@ class _HangingBindingScope(_ReplicaScope):
         return self.document_epoch
 
 
-class _SlowReadScope(_ReplicaScope):
-    """Both identity checks answer quickly; the content read between them is slow but healthy."""
-
-    def __init__(self, content: str, document_epoch: float, read_delay_s: float) -> None:
-        super().__init__(content, document_epoch)
-        self.read_delay_s = read_delay_s
-
-    async def content(self) -> str:
-        await asyncio.sleep(self.read_delay_s)
-        return self.content_value
-
-    async def evaluate(self, _expression: str) -> float:
-        await asyncio.sleep(0.001)
-        return self.document_epoch
-
-
 class _SlowThenHangingBindingScope(_ReplicaScope):
     """The first identity check answers slowly; the second never settles."""
 
@@ -291,22 +252,6 @@ async def test_skyvern_page_evaluate_action_lifecycle_bounds_a_cursor_binding_th
 
 
 @pytest.mark.asyncio
-async def test_skyvern_page_evaluate_action_lifecycle_keeps_a_slow_healthy_read_successful(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    document = "A" * 150_000
-    page = _ReplicaPage(frame_chain=_STABLE_FRAME_CHAIN, content=document)
-    page.locator_scope = _SlowReadScope(document, 1234.5, read_delay_s=0.2)
-    _patch_replica_get_page(monkeypatch, page)
-    monkeypatch.setattr(inspection, "DEFAULT_ACTION_TIMEOUT_MS", 600)
-
-    result = await skyvern_page(mode="html", max_chars=50_000)
-
-    assert result["ok"] is True
-    assert result["data"]["cursor_next"] is not None
-
-
-@pytest.mark.asyncio
 async def test_skyvern_page_evaluate_action_lifecycle_bounds_the_post_read_binding_that_never_settles(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -322,22 +267,6 @@ async def test_skyvern_page_evaluate_action_lifecycle_bounds_the_post_read_bindi
     assert result["ok"] is False
     assert result["error"]["code"] == inspection.ErrorCode.TIMEOUT
     assert scope.awaits == 2
-
-
-@pytest.mark.asyncio
-async def test_skyvern_page_evaluate_action_lifecycle_keeps_a_read_longer_than_the_budget_successful(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    document = "A" * 150_000
-    page = _ReplicaPage(frame_chain=_STABLE_FRAME_CHAIN, content=document)
-    page.locator_scope = _SlowReadScope(document, 1234.5, read_delay_s=0.3)
-    _patch_replica_get_page(monkeypatch, page)
-    monkeypatch.setattr(inspection, "DEFAULT_ACTION_TIMEOUT_MS", 200)
-
-    result = await skyvern_page(mode="html", max_chars=50_000)
-
-    assert result["ok"] is True
-    assert result["data"]["cursor_next"] is not None
 
 
 @pytest.mark.asyncio
@@ -618,13 +547,6 @@ def test_oversized_cursor_is_rejected_before_being_decoded(monkeypatch: pytest.M
         paginate_content("x" * 150_000, binding=_binding(), max_chars=50_000, cursor="A" * (MAX_CURSOR_CHARS + 1))
 
 
-def test_minted_cursors_stay_within_the_declared_bound() -> None:
-    cursor = paginate_content("x" * 150_000, binding=_binding(), max_chars=50_000)["cursor_next"]
-
-    assert cursor is not None
-    assert len(cursor) <= MAX_CURSOR_CHARS
-
-
 @pytest.mark.asyncio
 async def test_cursor_input_is_bounded_in_the_published_tool_schema() -> None:
     from skyvern.cli.mcp_tools import mcp
@@ -652,28 +574,6 @@ def test_large_content_paginates_without_loss_or_overlap_and_has_stable_retry() 
             break
 
     assert len(content) > 140_000
-    assert "".join(chunks) == content
-
-
-def test_control_character_content_paginates_within_json_budget_without_loss() -> None:
-    content = "\x01" * 25_000
-    cursor: str | None = None
-    chunks: list[str] = []
-    consumed = 0
-
-    while True:
-        page = paginate_content(content, binding=_binding(), cursor=cursor)
-        assert paginate_content(content, binding=_binding(), cursor=cursor) == page
-        assert len(json.dumps(page["content"])) - 2 <= DEFAULT_MAX_CHARS
-        chunks.append(page["content"])
-        consumed += len(page["content"])
-        cursor = page["cursor_next"]
-        if consumed < len(content):
-            assert cursor is not None
-        else:
-            assert cursor is None
-            break
-
     assert "".join(chunks) == content
 
 

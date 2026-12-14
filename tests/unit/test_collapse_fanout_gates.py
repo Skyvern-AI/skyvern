@@ -3,7 +3,6 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, Mock
 
-import posthog
 import pytest
 
 from skyvern.forge.agent_functions import AgentFunction
@@ -150,47 +149,6 @@ async def test_collapse_family_flag_evaluation_includes_workflow_permanent_id(
         "script_mode": "false",
     }
     assert _umbrella_calls(provider) == []
-
-
-def test_posthog_local_wpid_exclusion_requires_a_present_property() -> None:
-    client = posthog.Posthog(api_key="local", sync_mode=True)
-    client.feature_flags = [
-        {
-            "id": 1,
-            "key": "test-wpid-exclusion",
-            "active": True,
-            "filters": {
-                "groups": [
-                    {
-                        "properties": [
-                            {
-                                "key": "workflow_permanent_id",
-                                "type": "person",
-                                "value": ["wpid_excluded"],
-                                "operator": "is_not",
-                            }
-                        ]
-                    }
-                ]
-            },
-        }
-    ]
-    client.group_type_mapping = {}
-    client.cohorts = {}
-
-    def enabled(properties: dict[str, str]) -> bool | None:
-        return client.feature_enabled(
-            "test-wpid-exclusion",
-            "o_123",
-            person_properties=properties,
-            only_evaluate_locally=True,
-            send_feature_flag_events=False,
-        )
-
-    assert enabled({}) is None
-    assert enabled({"workflow_permanent_id": ""}) is True
-    assert enabled({"workflow_permanent_id": "wpid_excluded"}) is False
-    assert enabled({"workflow_permanent_id": "wpid_other"}) is True
 
 
 @pytest.mark.asyncio

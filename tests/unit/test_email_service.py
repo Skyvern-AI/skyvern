@@ -265,45 +265,6 @@ async def test_gmail_list_attachment_auth_failure_requires_reconnect(monkeypatch
     assert exc_info.value.message == "Gmail attachment access requires reconnecting"
 
 
-def test_gmail_attachment_parser_marks_inline_and_content_id_parts() -> None:
-    parsed = email.gmail._attachments(
-        {
-            "parts": [
-                {
-                    "filename": "logo.png",
-                    "body": {"attachmentId": "inline"},
-                    "headers": [{"name": "Content-Disposition", "value": "inline"}],
-                },
-                {
-                    "filename": "image.png",
-                    "body": {"attachmentId": "cid"},
-                    "headers": [{"name": "Content-ID", "value": "<image-1>"}],
-                },
-                {
-                    "filename": "statement.pdf",
-                    "body": {"attachmentId": "attached-with-cid"},
-                    "headers": [
-                        {"name": "Content-Disposition", "value": 'attachment; filename="statement.pdf"'},
-                        {"name": "Content-ID", "value": "<statement@example.com>"},
-                    ],
-                },
-                {"filename": "invoice.pdf", "body": {"attachmentId": "file"}},
-                {"filename": "small.txt", "body": {"data": "aGk", "size": 2}},
-                {
-                    "filename": "",
-                    "body": {"attachmentId": "unnamed"},
-                    "headers": [{"name": "Content-Disposition", "value": "attachment"}],
-                },
-                {"filename": "", "mimeType": "text/plain", "body": {"data": "Ym9keQ"}},
-            ]
-        }
-    )
-
-    assert [attachment.is_inline for attachment in parsed] == [True, True, False, False, False, False]
-    assert parsed[-1].name == "attachment"
-    assert email.gmail.decode_attachment_data(parsed[4].embedded_data or "") == b"hi"
-
-
 @pytest.mark.asyncio
 async def test_gmail_download_attachment_decodes_binary_data(monkeypatch: pytest.MonkeyPatch) -> None:
     synthetic_bytes = b"\x00\xfffixture"

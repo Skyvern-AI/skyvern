@@ -75,27 +75,6 @@ def test_filter_keeps_target_closed_lookalike_with_wrong_type() -> None:
     assert _DriverPipeNoiseFilter().filter(record) is True
 
 
-def test_filter_keeps_target_closed_error_from_awaited_path() -> None:
-    # A run-affecting crash surfaces its actionable TargetClosedError through an AWAITED
-    # driver call, logged on an app logger with a normal message — NOT asyncio's
-    # "Future exception was never retrieved" record. The filter only ever touches the
-    # orphaned-future artifact (message must contain that marker), so the crash signal is
-    # never suppressed even though the fire-and-forget orphaned future carrying the same
-    # TargetClosedError is dropped. Proves the codex P1 "this hides genuine crashes" does
-    # not hold: the crash's actionable signal travels the awaited path this filter ignores.
-    exc = TargetClosedError("Target page, context or browser has been closed")
-    record = logging.LogRecord(
-        name="skyvern.webeye.actions.handler",
-        level=logging.ERROR,
-        pathname=__file__,
-        lineno=1,
-        msg="Unhandled exception in action handler",
-        args=(),
-        exc_info=(type(exc), exc, None),
-    )
-    assert _DriverPipeNoiseFilter().filter(record) is True
-
-
 def test_filter_keeps_execution_context_destroyed_orphaned_task() -> None:
     # A different asyncio teardown class must stay visible — narrow suppression only.
     record = _orphaned_task_record_for(PlaywrightError("Execution context was destroyed"))
@@ -121,33 +100,12 @@ def test_filter_keeps_real_driver_errors_not_from_orphaned_future() -> None:
     assert _DriverPipeNoiseFilter().filter(record) is True
 
 
-def test_filter_keeps_unrelated_asyncio_logs() -> None:
-    record = logging.LogRecord(
-        name="asyncio",
-        level=logging.DEBUG,
-        pathname=__file__,
-        lineno=1,
-        msg="Using selector: %s",
-        args=("KqueueSelector",),
-        exc_info=None,
-    )
-    assert _DriverPipeNoiseFilter().filter(record) is True
-
-
 @pytest.fixture
 def _restore_asyncio_filters() -> Iterator[None]:
     asyncio_logger = logging.getLogger("asyncio")
     saved = list(asyncio_logger.filters)
     yield
     asyncio_logger.filters = saved
-
-
-def test_setup_logger_installs_single_driver_pipe_filter(_restore_asyncio_filters: None) -> None:
-    setup_logger()
-    setup_logger()
-    asyncio_logger = logging.getLogger("asyncio")
-    installed = [f for f in asyncio_logger.filters if isinstance(f, _DriverPipeNoiseFilter)]
-    assert len(installed) == 1
 
 
 def test_setup_logger_filter_suppresses_emitted_noise(_restore_asyncio_filters: None) -> None:

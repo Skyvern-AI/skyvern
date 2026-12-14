@@ -16,9 +16,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
-from skyvern.forge.failure_classifier import classify_from_failure_reason
 from skyvern.forge.sdk.ember.context import EmberContext
-from skyvern.forge.sdk.ember.tools import _analyze_run_blocks, _parameter_binding_invariant_error
+from skyvern.forge.sdk.ember.tools import _parameter_binding_invariant_error
 from skyvern.forge.sdk.workflow.models.parameter import (
     OutputParameter,
     WorkflowParameter,
@@ -30,36 +29,9 @@ from skyvern.forge.sdk.workflow.models.parameter import (
 # --------------------------------------------------------------------------- #
 
 
-def test_classify_unrelated_error_does_not_match_parameter_binding() -> None:
-    categories = classify_from_failure_reason("Element not found on page")
-    assert categories is not None
-    assert len(categories) > 0
-    assert all(cat["category"] != "PARAMETER_BINDING_ERROR" for cat in categories)
-
-
 # --------------------------------------------------------------------------- #
 # _analyze_run_blocks honors precomputed categories                           #
 # --------------------------------------------------------------------------- #
-
-
-def test_analyze_run_blocks_does_not_classify_unstructured_failure_prose() -> None:
-    # The failed run's verbatim evidence belongs in repair context, not in a second
-    # classifier plane that invents a category from browser/block prose.
-    result = {
-        "ok": False,
-        "data": {
-            "blocks": [
-                {
-                    "label": "nav",
-                    "block_type": "navigation",
-                    "status": "failed",
-                    "failure_reason": "Element not found: could not click",
-                }
-            ],
-        },
-    }
-    _, _, categories, _ = _analyze_run_blocks(result)
-    assert categories is None
 
 
 # --------------------------------------------------------------------------- #

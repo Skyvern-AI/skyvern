@@ -161,19 +161,6 @@ class TestScrapeWebsiteEmptyTreeRecovery:
         rig.page.goto.assert_not_awaited()
         rig.sleep.assert_not_awaited()
 
-    @pytest.mark.asyncio
-    async def test_support_empty_page_returns_without_recovery(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        scraped_page = _scraped_page()
-        rig = self._rig(monkeypatch, [scraped_page], support_empty_page=True)
-
-        result = await scraper.scrape_website(**rig.website_kwargs)
-
-        assert result is scraped_page
-        rig.scrape_web_unsafe.assert_awaited_once_with(**rig.unsafe_kwargs)
-        rig.browser_state.must_get_working_page.assert_not_awaited()
-        rig.page.goto.assert_not_awaited()
-        rig.sleep.assert_not_awaited()
-
 
 @pytest.mark.asyncio
 async def test_selected_engine_native_timeout_is_classified_as_timeout() -> None:

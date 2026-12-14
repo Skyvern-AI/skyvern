@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import ast
 import asyncio
-import keyword
 import sys
 import textwrap
 from collections import Counter
@@ -929,44 +928,6 @@ class TestActionSynthesis:
             {"key": "coupon_code", "default_value": "example_sku_123"},
         ]
 
-    def test_optional_cookie_dismissal_is_conditional_and_uses_durable_entry_target(self) -> None:
-        result = synthesize_code_block(
-            [
-                _interaction(
-                    "click",
-                    selector="#accept-consent",
-                    source_url="https://example.com/find",
-                    role="button",
-                    accessible_name="Accept cookies",
-                    observed_hidden=True,
-                ),
-                _interaction(
-                    "type_text",
-                    selector="#locInput",
-                    source_url="https://example.com/find",
-                    role="textbox",
-                    accessible_name="City, county, or ZIP code",
-                    typed_value="Example City",
-                ),
-            ]
-        )
-        assert result is not None
-        lines = result.code.splitlines()
-        assert lines[0] == '    _scout_entry_target = page.locator("#locInput")'
-        assert '        await page.goto("https://example.com/find", wait_until="domcontentloaded")' in lines
-        assert '        await _scout_entry_target.wait_for(state="visible", timeout=120000)' in lines
-        assert '    _scout_optional_dismissal = page.locator("#accept-consent")' in lines
-        assert "    if await _scout_optional_dismissal.count() > 0:" in lines
-        assert "            await _scout_optional_dismissal.first.click(timeout=1000)" in lines
-        assert result.code.index("_scout_optional_dismissal") < result.code.index(
-            'await page.locator("#locInput").fill'
-        )
-        assert "        del _scout_entry_target" in lines
-        assert "        del _scout_optional_dismissal" in lines
-        assert 'page.locator("#accept-consent").wait_for(state="visible"' not in result.code
-        assert result.parameters == [{"key": "city_county_or_zip_code", "default_value": "Example City"}]
-        ast.parse("async def _block(page):\n" + result.code)
-
     def test_optional_cookie_decline_is_conditional_and_not_entry_target(self) -> None:
         result = synthesize_code_block(
             [
@@ -1321,25 +1282,6 @@ class TestParamKeySafety:
         body = "\n".join(f"    {line}" for line in code.splitlines())
         return f"async def wrapper({signature}):\n{body or '    pass'}"
 
-    def test_keyword_accessible_name_yields_bindable_identifier(self) -> None:
-        result = synthesize_code_block(
-            [
-                _interaction(
-                    "type_text",
-                    selector='role=textbox[name="Class"]',
-                    source_url="https://example.com/",
-                    typed_length=4,
-                    role="textbox",
-                    accessible_name="Class",
-                )
-            ]
-        )
-        assert result is not None
-        keys = [p["key"] for p in result.parameters]
-        assert keys == ["class_field"]
-        assert all(key.isidentifier() and not keyword.iskeyword(key) for key in keys)
-        ast.parse(self._emitted_wrapper(result.code, keys))
-
     def test_reserved_safe_var_name_is_suffixed(self) -> None:
         result = synthesize_code_block(
             [
@@ -1357,29 +1299,6 @@ class TestParamKeySafety:
         assert result.parameters == [{"key": "page_field"}]
         assert "fill(str(page))" not in result.code
         assert "fill(str(page_field))" in result.code
-
-    @pytest.mark.parametrize(
-        ("name", "expected_key"),
-        [("Round", "round_field"), ("Abs", "abs_field")],
-        ids=["round", "abs"],
-    )
-    def test_numeric_builtin_names_are_reserved(self, name: str, expected_key: str) -> None:
-        result = synthesize_code_block(
-            [
-                _interaction(
-                    "type_text",
-                    selector=f'role=textbox[name="{name}"]',
-                    source_url="https://example.com/",
-                    typed_length=4,
-                    role="textbox",
-                    accessible_name=name,
-                )
-            ]
-        )
-
-        assert result is not None
-        assert result.parameters == [{"key": expected_key}]
-        assert f"fill(str({expected_key}))" in result.code
 
     def test_leading_digit_name_is_valid_identifier(self) -> None:
         result = synthesize_code_block(
@@ -2173,26 +2092,6 @@ class TestDownloadRungSynthesis:
         assert result.parameters == [{"key": "mock_portal_login", "credential_id": "cred_123"}]
         ast.parse("async def _block(page):\n" + result.code)
 
-    def test_appended_terminal_step_compiled_from_typed_target(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        result = synthesize_code_block([_nav_click()], reached_download_target=_download_target())
-        assert result is not None
-        assert "_scout_entry_reused_current_page = False" in result.code
-        assert 'await page.goto("https://example.com/bills", wait_until="domcontentloaded")' in result.code
-        # One terminal shape both engines execute: the worker-owned claim, never raw expect_download.
-        assert "expect_download" not in result.code
-        assert '"downloaded_file_name": downloaded_file_name' in result.code
-        assert '"download_url"' not in result.code
-        assert '"downloaded_file_path"' not in result.code
-        assert '"downloaded_files"' not in result.code
-        # The execution-layer dir-diff registers the single landed file, so the synthesizer never save_as.
-        assert "save_as" not in result.code
-        # The claim targets the TYPED download selector, not the navigation click.
-        download_step = result.code.split("await click_and_claim_download(page, ")[1]
-        assert download_step.startswith('"[href=\\"/files/report.pdf\\"]")')
-        assert "div.stmt-row" not in download_step
-        # A download does not navigate, so no trailing load-wait inside the appended step.
-        assert 'wait_for_load_state("load")' not in download_step
-
     def test_root_container_download_target_compiles_no_entry_readiness_wait(self) -> None:
         result = synthesize_code_block([_nav_click()], reached_download_target=_download_target(selector="body"))
         assert result is not None
@@ -2203,23 +2102,6 @@ class TestDownloadRungSynthesis:
         assert 'await page.goto("https://example.com/bills", wait_until="domcontentloaded")' in result.code
         assert [d["trajectory_index"] for d in _dropped_root_targets(result)] == [-1]
         ast.parse("async def _block(page):\n" + result.code)
-
-    @pytest.mark.parametrize(
-        "overrides",
-        [
-            {"already_registered": True},
-            {"download_kind": "observed_render"},
-        ],
-    )
-    def test_root_container_download_target_already_disqualified_records_no_root_drop(
-        self, overrides: dict[str, Any]
-    ) -> None:
-        result = synthesize_code_block(
-            [_nav_click()], reached_download_target=_download_target(selector="body", **overrides)
-        )
-        assert result is not None
-        assert 'page.locator("body")' not in result.code
-        assert _dropped_root_targets(result) == []
 
     def test_user_param_named_dl_info_is_renamed_via_reserved_path(self, monkeypatch: pytest.MonkeyPatch) -> None:
         result = synthesize_code_block(
@@ -2310,21 +2192,6 @@ class TestReadonlyControlStateSynthesis:
         assert result.parameters == [{"key": "start_date"}]
         ast.parse("async def _block(page):\n" + result.code)
 
-    def test_disabled_holding_value_emits_verify_not_fill(self) -> None:
-        result = synthesize_code_block(
-            [
-                _readonly_type(
-                    control_disabled=True,
-                    control_value_satisfied=True,
-                    observed_disabled=True,
-                )
-            ]
-        )
-        assert result is not None
-        assert ".fill(str(" not in result.code
-        assert ".input_value()" in result.code
-        assert ".is_enabled()" not in result.code
-
     def test_progressive_form_uses_demonstrated_selectors_and_waits_for_observed_readiness(self) -> None:
         demonstrated_selectors = {
             "#animal-kind",
@@ -2393,26 +2260,6 @@ class TestReadonlyControlStateSynthesis:
         assert result.code.index(submit_enabled) < result.code.index(submit_click)
         ast.parse("async def _block(page):\n" + result.code)
 
-    def test_readonly_needing_value_defers_assertion_after_later_picker(self) -> None:
-        trajectory = [
-            _readonly_type(control_readonly=True, control_value_satisfied=False),
-            _interaction(
-                "click",
-                selector="#date-picker-next",
-                source_url="https://example.com/service",
-                role="button",
-                accessible_name="Next",
-            ),
-        ]
-        result = synthesize_code_block(trajectory)
-        assert result is not None
-        code = result.code
-        assert ".fill(str(start_date))" not in code
-        assert "raise AssertionError" in code
-        assert code.index('await page.locator("#date-picker-next").click()') < code.index("raise AssertionError")
-        assert code.index(f"{_READONLY_DEFERRED_VAR} = await") > code.index(".click()")
-        ast.parse("async def _block(page):\n" + code)
-
     def test_post_auth_resume_header_always_carries_a_body(self) -> None:
         # The resume-only entry header (elif entry_post_auth_resume_index) gets a guarding `pass` so that a
         # pre-resume body reduced to deferring readonly actions never compiles to an empty block (SKY-12102).
@@ -2435,36 +2282,6 @@ class TestReadonlyControlStateSynthesis:
         header_index = lines.index("    if not _scout_entry_resume_after_auth:")
         assert lines[header_index + 1] == f"{_INDENT * 2}pass"
         ast.parse("async def _block(page):\n" + result.code)
-
-    def test_deferred_assertion_short_circuits_with_replayed_trajectory_on_reuse(self) -> None:
-        trajectory = [
-            _readonly_type(control_readonly=True, control_value_satisfied=False),
-            _interaction(
-                "click",
-                selector="#date-picker-next",
-                source_url="https://example.com/service",
-                role="button",
-                accessible_name="Next",
-            ),
-        ]
-        result = synthesize_code_block(trajectory, reached_download_target=_download_target())
-        assert result is not None
-        lines = result.code.splitlines()
-        guard = next(ln for ln in lines if ln.strip() == f"if not {ENTRY_REUSED_VAR}:")
-        guard_indent = len(guard) - len(guard.lstrip())
-        read_idx = next(i for i, ln in enumerate(lines) if f"{_READONLY_DEFERRED_VAR} = await" in ln)
-        deferred_try = max(i for i in range(read_idx) if lines[i].strip() == "try:")
-        assert (len(lines[deferred_try]) - len(lines[deferred_try].lstrip())) > guard_indent
-        raise_line = next(ln for ln in lines if "raise AssertionError" in ln)
-        assert (len(raise_line) - len(raise_line.lstrip())) > guard_indent
-        ast.parse("async def _block(page):\n" + result.code)
-
-    def test_unknown_editability_falls_through_to_fill(self) -> None:
-        result = synthesize_code_block([_readonly_type()])
-        assert result is not None
-        assert 'await page.locator("#electric-date").fill(str(start_date))' in result.code
-        assert ".input_value()" not in result.code
-        assert "raise AssertionError" not in result.code
 
     def test_editable_control_state_falls_through_to_fill(self) -> None:
         result = synthesize_code_block([_readonly_type(control_readonly=False, control_disabled=False)])

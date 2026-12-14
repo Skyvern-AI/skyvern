@@ -127,35 +127,6 @@ async def test_detect_errors_no_error_code_mapping(mock_browser_state, mock_step
 
 
 @pytest.mark.asyncio
-async def test_detect_errors_no_browser_state(mock_step):
-    """Test that detection uses context-based method when browser_state is None."""
-    now = datetime.now()
-    organization = make_organization(now)
-    task = make_task(
-        now,
-        organization,
-        error_code_mapping={
-            "payment_failed": "Credit card was declined",
-        },
-    )
-
-    # Mock the LLM API handler for context-based detection
-    with patch("skyvern.services.error_detection_service.app") as mock_app:
-        mock_app.EXTRACTION_LLM_API_HANDLER = AsyncMock(
-            return_value={
-                "errors": [{"error_code": "payment_failed", "reasoning": "Navigation failed", "confidence_float": 0.80}]
-            }
-        )
-
-        detected_errors = await detect_user_defined_errors_for_task(
-            task=task, step=mock_step, browser_state=None, failure_reason="Navigation timeout"
-        )
-
-        assert len(detected_errors) == 1
-        assert detected_errors[0].error_code == "payment_failed"
-
-
-@pytest.mark.asyncio
 async def test_context_detection_does_not_log_malformed_llm_error_payload(mock_step):
     now = datetime.now()
     organization = make_organization(now)

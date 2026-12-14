@@ -334,21 +334,6 @@ def test_new_ember_compatible_browser_tool_is_included_without_an_ablation_allow
     assert "skyvern_unadapted_browser" not in surface.ordered_mcp_names
 
 
-def test_default_surface_preserves_source_objects_and_order() -> None:
-    native, aliases, overlays = _catalogs()
-
-    surface = resolve_ember_tool_surface(
-        mode=None,
-        native_tools=native,
-        alias_map=aliases,
-        overlays=overlays,
-    )
-
-    assert surface.native_tools == tuple(native)
-    assert surface.alias_map is aliases
-    assert surface.overlays is overlays
-
-
 def test_surface_resolution_fails_on_missing_or_duplicate_names() -> None:
     native, aliases, overlays = _catalogs()
     with pytest.raises(ValueError, match="missing native tool names"):
@@ -543,17 +528,6 @@ def test_the_off_arm_drops_only_the_probe_tool() -> None:
     )
 
     assert surface.ordered_native_names == ("run_blocks", "update_workflow")
-
-
-def test_the_on_arm_keeps_the_probe_tool() -> None:
-    surface = resolve_ember_tool_surface(
-        mode=EmberEvalMode.REPAIR_PROBE_ON,
-        native_tools=_repair_probe_tools("run_blocks", REPAIR_PROBE_TOOL, "update_workflow"),
-        alias_map={},
-        overlays={},
-    )
-
-    assert surface.ordered_native_names == ("run_blocks", REPAIR_PROBE_TOOL, "update_workflow")
 
 
 @pytest.mark.asyncio

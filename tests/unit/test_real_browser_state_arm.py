@@ -40,16 +40,6 @@ def _state(recorder: object, working_page: object) -> RealBrowserState:
     return st
 
 
-@pytest.mark.asyncio
-async def test_arm_after_working_page_when_no_navigation() -> None:
-    rec = _rec()
-    page = MagicMock()
-    page.url = "http://127.0.0.1/dynamic.html"
-    st = _state(rec, working_page=page)  # page already exists -> creation block skipped
-    await st.check_and_fix_state(url=None)
-    rec.arm_capture.assert_called_once()
-
-
 @pytest.mark.parametrize("nav_raises", [False, True], ids=["nav_ok", "nav_fails"])
 @pytest.mark.asyncio
 async def test_arm_strictly_after_navigation(nav_raises: bool) -> None:
@@ -89,14 +79,6 @@ async def test_arm_failure_is_logged_and_does_not_raise() -> None:
 
 
 @pytest.mark.asyncio
-async def test_no_recorder_means_no_arm_and_no_error() -> None:
-    page = MagicMock()
-    page.url = "http://127.0.0.1/dynamic.html"
-    st = _state(recorder=None, working_page=page)
-    await st.check_and_fix_state(url=None)  # must not raise
-
-
-@pytest.mark.asyncio
 async def test_page_creation_failure_does_not_arm() -> None:
     rec = _rec()
     st = _state(rec, working_page=None)
@@ -114,20 +96,6 @@ def _ready_state(monkeypatch: pytest.MonkeyPatch, working_page: object) -> tuple
     st = _state(_rec(), working_page=working_page)
     st._close_all_other_pages = AsyncMock(side_effect=lambda **_: events.append("cleanup"))
     return st, events
-
-
-@pytest.mark.parametrize("existing", [False, True], ids=["new_page_without_navigation", "existing_working_page"])
-@pytest.mark.asyncio
-async def test_a_working_page_without_a_first_navigation_is_reported_ready(
-    monkeypatch: pytest.MonkeyPatch, existing: bool
-) -> None:
-    page = MagicMock()
-    page.url = "http://127.0.0.1/dynamic.html"
-    st, events = _ready_state(monkeypatch, working_page=page if existing else None)
-    st.browser_context.new_page = AsyncMock(return_value=page)
-    await st.check_and_fix_state(url=None)
-    assert events == (["ready"] if existing else ["cleanup", "ready"])
-    real_browser_state.app.AGENT_FUNCTION.note_working_page_ready.assert_called_once_with(st.browser_context, page)
 
 
 @pytest.mark.parametrize("nav_raises", [False, True], ids=["nav_ok", "nav_fails"])

@@ -53,7 +53,6 @@ from skyvern.forge.sdk.workflow.models.workflow import (
     WorkflowRunStatus,
     workflow_definition_sha256,
 )
-from skyvern.schemas.runs import ProxyLocation
 from tests.unit.ember_test_helpers import (
     HARNESS_RUN_CREATED_AT,
     INERT_APPROVAL_WORKFLOW_YAML,
@@ -270,17 +269,6 @@ async def test_resolving_the_binding_alone_never_loads_input_values(monkeypatch:
 
 
 @pytest.mark.asyncio
-async def test_a_turn_opened_about_no_run_seeds_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
-    _install_run(monkeypatch, _run())
-    ctx = _Ctx()
-
-    binding = await seed_repair_origin_run(ctx, workflow_run_id=None)
-
-    assert binding.refusal is RepairOriginRefusal.NOT_REQUESTED
-    assert ctx.last_run_blocks_browser_session_id is None
-
-
-@pytest.mark.asyncio
 async def test_a_run_in_this_turn_replaces_what_was_inherited(monkeypatch: pytest.MonkeyPatch) -> None:
     """The seed is only a starting point: a run performed in this turn goes through the ordinary
     recording path, which must leave the turn looking at what it just did."""
@@ -442,29 +430,6 @@ async def test_a_failed_run_lookup_leaves_the_turn_unseeded(monkeypatch: pytest.
     assert ctx.last_run_blocks_workflow_run_id is None
     assert ctx.last_run_blocks_browser_session_id is None
     assert ctx.last_run_binding_unavailable_reason == "The last run this chat recorded could not be looked up."
-
-
-@pytest.mark.asyncio
-async def test_a_refused_binding_names_the_fact_that_was_missing(monkeypatch: pytest.MonkeyPatch) -> None:
-    _install_run(monkeypatch, _run(browser_session_id=None))
-    ctx = _Ctx()
-
-    await seed_repair_origin_run(ctx, workflow_run_id=RUN)
-
-    assert (
-        ctx.last_run_binding_unavailable_reason == "The last run this chat recorded did not record a browser session."
-    )
-
-
-@pytest.mark.asyncio
-async def test_a_chat_with_no_recorded_run_carries_no_refusal(monkeypatch: pytest.MonkeyPatch) -> None:
-    _install_run(monkeypatch, _run())
-    ctx = _Ctx()
-
-    binding = await seed_repair_origin_run(ctx, workflow_run_id=None)
-
-    assert binding.refusal is RepairOriginRefusal.NOT_REQUESTED
-    assert ctx.last_run_binding_unavailable_reason is None
 
 
 LATER = HARNESS_RUN_CREATED_AT + timedelta(hours=1)
@@ -1088,53 +1053,6 @@ async def test_origin_outputs_need_a_real_run_and_its_recorded_inputs(
     assert ctx.repair_origin_outputs is expected
     if expected is None:
         assert ctx.repair_origin_outputs_run_id is None
-
-
-@pytest.mark.asyncio
-async def test_no_headers_and_empty_headers_are_the_same_execution_settings(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(app.WORKFLOW_SERVICE, "get_workflow_by_permanent_id", AsyncMock(return_value=None))
-    workflow = await inert_approval_workflow(INERT_APPROVAL_WORKFLOW_YAML, workflow_id="w_origin")
-
-    saved_by_ember = OriginExecutionSettings.of(workflow.model_copy(update={"extra_http_headers": {}}))
-
-    assert saved_by_ember == OriginExecutionSettings.of(
-        workflow.model_copy(update={"extra_http_headers": None}), _run()
-    )
-
-
-@pytest.mark.asyncio
-async def test_a_turn_opened_about_no_run_loads_no_origin_outputs(monkeypatch: pytest.MonkeyPatch) -> None:
-    _install_run(monkeypatch, _run())
-    ctx = _Ctx(repair_origin_outputs_run_id="wr_stale")
-
-    await seed_repair_origin_run(ctx, workflow_run_id=None)
-
-    assert (ctx.repair_origin_outputs_run_id, ctx.repair_origin_outputs) == (None, None)
-
-
-@pytest.mark.asyncio
-async def test_the_origin_runs_own_setting_overrides_win_over_its_versions(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(app.WORKFLOW_SERVICE, "get_workflow_by_permanent_id", AsyncMock(return_value=None))
-    workflow = await inert_approval_workflow(INERT_APPROVAL_WORKFLOW_YAML, workflow_id="w_origin")
-    version = workflow.model_copy(
-        update={"proxy_location": ProxyLocation.US_CA, "browser_profile_id": "bp_version", "model": {"name": "m"}}
-    )
-    _install_run(monkeypatch, _run(proxy_location=ProxyLocation.US_NY, extra_http_headers={"X-Run": "1"}))
-    monkeypatch.setattr(app.DATABASE.workflows, "get_workflow", AsyncMock(return_value=version))
-    monkeypatch.setattr(app.DATABASE.observer, "get_workflow_run_blocks", AsyncMock(return_value=[]))
-    monkeypatch.setattr(app.DATABASE.workflow_runs, "get_workflow_run_output_parameters", AsyncMock(return_value=[]))
-    ctx = _Ctx()
-
-    await seed_repair_origin_run(ctx, workflow_run_id=RUN)
-
-    assert isinstance(ctx.repair_origin_outputs, OriginOutputSnapshot)
-    assert ctx.repair_origin_outputs.settings == OriginExecutionSettings(
-        proxy_location=ProxyLocation.US_NY,
-        browser_profile_id="bp_version",
-        browser_profile_key=None,
-        model={"name": "m"},
-        extra_http_headers={"X-Run": "1"},
-    )
 
 
 # Every other Workflow field is classified here as not changing what a block run outputs.

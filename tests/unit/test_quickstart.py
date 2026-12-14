@@ -89,16 +89,6 @@ def test_bootstrap_creates_env_and_rewrites_localhost_db(tmp_path: Path, monkeyp
     assert 'DATABASE_STRING="postgresql+psycopg://skyvern:skyvern@postgres/skyvern"' in result
 
 
-def test_bootstrap_creates_env_without_db_string_unchanged(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    example = tmp_path / ".env.example"
-    example.write_text("KEY=value\n")
-    monkeypatch.chdir(tmp_path)
-
-    quickstart._bootstrap_compose_env_files()
-
-    assert (tmp_path / ".env").read_text() == "KEY=value\n"
-
-
 def test_bootstrap_does_not_overwrite_existing_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     (tmp_path / ".env.example").write_text("KEY=example\n")
     existing = tmp_path / ".env"

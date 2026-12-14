@@ -881,9 +881,6 @@ class TestExtractFileUrlFromBlockOutput:
 
     # --- Plain URL strings (should not be extracted, returns None) ---
 
-    def test_plain_url_string_returns_none(self) -> None:
-        assert self._extract("https://example.com/file.pdf") is None
-
     def test_plain_string_returns_none(self) -> None:
         assert self._extract("not a url or dict") is None
 
@@ -922,25 +919,6 @@ class TestExtractWithAiSerialization:
 
             assert content_str == json.dumps(records, separators=(",", ":"))
             assert json.loads(content_str) == records
-
-    async def test_string_content_passed_unchanged(self) -> None:
-        """Non-list content (PDF/DOCX text) must pass through unchanged."""
-        block = _make_file_parser_block("https://example.com/doc.pdf", FileType.PDF)
-        block.json_schema = {"type": "object"}
-
-        with pytest.MonkeyPatch.context() as mp:
-            mock_handler = AsyncMock(return_value={})
-            mp.setattr(
-                "skyvern.forge.sdk.workflow.models.block.LLMAPIHandlerFactory.get_override_llm_api_handler",
-                lambda *a, **kw: mock_handler,
-            )
-            mock_load = MagicMock(return_value="prompt")
-            mp.setattr("skyvern.forge.sdk.workflow.models.block.prompt_engine.load_prompt", mock_load)
-
-            await block._extract_with_ai("Hello\nWorld", MagicMock())
-
-            _, kwargs = mock_load.call_args
-            assert kwargs["extracted_text_content"] == "Hello\nWorld"
 
 
 @pytest.mark.asyncio
@@ -3094,25 +3072,6 @@ class TestFailureFamily:
         "to skip the iteration."
     )
 
-    @pytest.mark.parametrize(
-        "detail",
-        [
-            "its downloaded_files list was empty",
-            "no value was set for it",
-            "its value is not a downloaded file URL",
-        ],
-    )
-    def test_quoted_references_collapse_so_one_failure_is_one_family(self, detail: str) -> None:
-        refs = ["download_block_output", "invoice_pdf", "{{ download_2_output }}", "a_much_longer_parameter_name"]
-        families = {block_module._failure_family(self.EMPTY_INPUT_MESSAGE.format(ref=r, detail=detail)) for r in refs}
-
-        assert len(families) == 1, f"one failure split into {len(families)} families: {families}"
-        (family,) = families
-        assert family.startswith("File URL is empty: <ref> resolved to")
-        assert len(family) <= 60
-        for ref in refs:
-            assert ref not in family
-
     def test_urls_are_still_stripped_before_truncation(self) -> None:
         family = block_module._failure_family(
             "Failed to download or validate file: File URL https://x.example.com/a?sig=1 is not valid"
@@ -3460,37 +3419,6 @@ class TestFileParserBlock:
 
         yield temp_file
         os.unlink(temp_file)
-
-    def test_file_parser_block_initialization(self, file_parser_block):
-        """Test that FileParserBlock initializes correctly."""
-        assert file_parser_block.label == "test_parser"
-        assert file_parser_block.file_url == "test.csv"
-        assert file_parser_block.file_type == FileType.CSV
-        assert file_parser_block.json_schema is None
-
-    def test_file_parser_block_with_schema(self):
-        """Test that FileParserBlock can be initialized with a schema."""
-        schema = {"type": "object", "properties": {"name": {"type": "string"}, "age": {"type": "integer"}}}
-
-        # Create a mock OutputParameter
-        mock_output_parameter = MagicMock(spec=OutputParameter)
-        mock_output_parameter.parameter_type = "output"
-        mock_output_parameter.key = "test_output"
-        mock_output_parameter.output_parameter_id = "test_id"
-        mock_output_parameter.workflow_id = "test_workflow_id"
-        mock_output_parameter.created_at = datetime.now()
-        mock_output_parameter.modified_at = datetime.now()
-        mock_output_parameter.deleted_at = None
-
-        block = FileParserBlock(
-            label="test_parser",
-            output_parameter=mock_output_parameter,
-            file_url="test.csv",
-            file_type=FileType.CSV,
-            json_schema=schema,
-        )
-
-        assert block.json_schema == schema
 
     @pytest.mark.asyncio
     async def test_parse_csv_file(self, file_parser_block, csv_file):

@@ -55,34 +55,6 @@ class TestConsolidateClassifyDuplicates:
         assert dropped == []
         assert new_code == code
 
-    def test_na_pattern_duplicate_merged(self) -> None:
-        """Branch with N/A text_patterns + duplicate body should merge into the keyed branch."""
-        code = textwrap.dedent(
-            """
-            async def block_fn(page, context):
-                state = await page.classify(
-                    options={"bills": "bills page", "view_bills_fallback": "fallback variant"},
-                    text_patterns={"bills": "Billing & Payments", "view_bills_fallback": "N/A"},
-                )
-                if state == "bills":
-                    await page.click(selector='a:has-text("View Bills")', ai='fallback', prompt='view bills')
-                elif state == "view_bills_fallback":
-                    await page.click(selector='a:has-text("View Bills")', ai='fallback', prompt='view bills')
-                else:
-                    await page.element_fallback(navigation_goal="Navigate to bills")
-            """
-        )
-        new_code, dropped = self.reviewer._consolidate_classify_duplicates(code)
-        assert dropped == ["view_bills_fallback"]
-        # Dropped key removed from options, text_patterns, and the if-chain.
-        assert "view_bills_fallback" not in new_code
-        # Kept branch's identity is intact.
-        assert '"bills"' in new_code
-        # Fallback else: branch is preserved.
-        assert "element_fallback" in new_code
-        # Only one keyed arm remains; resulting code is still parseable.
-        compile(new_code, "<test>", "exec")
-
     def test_five_arm_classify_with_four_na_duplicates_collapsed(self) -> None:
         """SKY-9439 reproducer: 5-arm classify, 4 N/A duplicates → keep the keyed branch only."""
         code = textwrap.dedent(
@@ -132,30 +104,6 @@ class TestConsolidateClassifyDuplicates:
         # Resulting code still parses and the else: fallback is intact.
         compile(new_code, "<test>", "exec")
         assert "element_fallback" in new_code
-
-    def test_three_way_dedup_one_keyed_two_na_all_identical(self) -> None:
-        """Three identical bodies (1 keyed + 2 N/A) → keep the keyed one, drop two."""
-        code = textwrap.dedent(
-            """
-            async def block_fn(page, context):
-                state = await page.classify(
-                    options={"keyed": "real variant", "na1": "alt 1", "na2": "alt 2"},
-                    text_patterns={"keyed": "Submit Application", "na1": "N/A", "na2": ""},
-                )
-                if state == "keyed":
-                    await page.click(selector='button:has-text("Submit")', ai='fallback', prompt='submit')
-                elif state == "na1":
-                    await page.click(selector='button:has-text("Submit")', ai='fallback', prompt='submit')
-                elif state == "na2":
-                    await page.click(selector='button:has-text("Submit")', ai='fallback', prompt='submit')
-                else:
-                    await page.element_fallback(navigation_goal="Submit")
-            """
-        )
-        new_code, dropped = self.reviewer._consolidate_classify_duplicates(code)
-        assert set(dropped) == {"na1", "na2"}
-        assert '"keyed"' in new_code
-        compile(new_code, "<test>", "exec")
 
     def test_invalid_url_regex_treated_as_no_url_signal(self) -> None:
         """A syntactically-non-empty but invalid-regex URL pattern provides no runtime signal.

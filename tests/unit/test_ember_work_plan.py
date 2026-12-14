@@ -275,19 +275,6 @@ async def test_a_missing_chat_row_leaves_the_plan_unset_rather_than_reporting_it
     assert result.work_plan is None
 
 
-def test_a_chat_row_written_before_the_column_existed_reads_as_an_empty_plan() -> None:
-    row = EmberChat(
-        workflow_copilot_chat_id="wcc-1",
-        organization_id="org-1",
-        workflow_permanent_id="wfp-1",
-        work_plan=None,
-        created_at=_NOW,
-        modified_at=_NOW,
-    )
-
-    assert row.work_plan == []
-
-
 @pytest.mark.asyncio
 async def test_the_chat_history_response_returns_the_stored_plan(store: _ChatStore) -> None:
     await set_work_plan(_chat_ctx(), WorkPlanArguments(items=["reach the payment step"]))

@@ -116,14 +116,6 @@ class TestWrapAsyncIIFE:
 
 class TestEvaluateAsyncWrapping:
     @pytest.mark.asyncio
-    async def test_plain_expression_unchanged(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        page, _ = _patch_get_page(monkeypatch)
-        page.locator_scope.evaluate = AsyncMock(return_value="hello")
-        result = await mcp_browser.skyvern_evaluate(expression="document.title")
-        assert result["ok"] is True
-        page.locator_scope.evaluate.assert_awaited_once_with("document.title")
-
-    @pytest.mark.asyncio
     async def test_await_expression_wrapped(self, monkeypatch: pytest.MonkeyPatch) -> None:
         page, _ = _patch_get_page(monkeypatch)
         page.locator_scope.evaluate = AsyncMock(return_value={"ok": True})

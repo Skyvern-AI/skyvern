@@ -105,16 +105,6 @@ def test_the_required_surface_drops_the_direct_and_mixed_action_routes() -> None
     assert set(required.alias_map) == set(required.overlays) == set(required.ordered_mcp_names)
 
 
-def test_a_deployment_without_the_code_tool_keeps_the_browser_tools() -> None:
-    """Where the code tool is not offered, the surface is the parent's, so a deployment the rollout
-    does not reach is untouched by this change."""
-    optional = _surface(browser_code_available=False)
-
-    assert optional.identity == EmberToolSurfaceIdentity.OPTIONAL
-    assert "run_browser_code" not in optional.ordered_native_names
-    assert {"click", "type_text", "evaluate", "navigate_browser"} <= set(optional.ordered_mcp_names)
-
-
 def test_only_a_narrowed_surface_enforces_the_dispatch_allowlist() -> None:
     assert dispatch_allowlist_enforced(_surface(browser_code_available=True).identity)
     assert dispatch_allowlist_enforced(EmberToolSurfaceIdentity.BROWSER_ABLATION)

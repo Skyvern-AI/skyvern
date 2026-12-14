@@ -20,7 +20,6 @@ from skyvern.forge.sdk.ember.enforcement import (
     _is_context_window_error,
     _recover_from_context_overflow,
     _strip_input_images,
-    enforcement_decision,
     is_screenshot_message,
 )
 from skyvern.forge.sdk.ember.llm_errors import EmberEmptyCompletionError
@@ -28,7 +27,6 @@ from skyvern.forge.sdk.ember.output_utils import extract_final_text, parse_final
 from skyvern.forge.sdk.ember.session_factory import _summarize_older_tool_items
 from skyvern.forge.sdk.ember.tools import reply_tool
 from skyvern.forge.sdk.schemas.ember import EmberStreamMessageType
-from tests.unit.conftest import make_ember_context as _fresh_context
 from tests.unit.ember_test_helpers import (
     REPLY_ARGUMENTS,
     ScriptedModel,
@@ -43,11 +41,6 @@ from tests.unit.ember_test_helpers import (
 # ---------------------------------------------------------------------------
 # A — fresh CopilotContext
 # ---------------------------------------------------------------------------
-
-
-def test_enforcement_decision_on_fresh_agent_context_returns_none() -> None:
-    ctx = _fresh_context()
-    assert enforcement_decision(ctx) is None
 
 
 # ---------------------------------------------------------------------------

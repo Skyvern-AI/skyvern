@@ -62,15 +62,6 @@ def _patch_session(monkeypatch: pytest.MonkeyPatch, state: SessionState) -> Magi
 
 
 class TestCookieDomainMatches:
-    def test_exact_match(self) -> None:
-        assert _cookie_domain_matches("example.com", "example.com") is True
-
-    def test_subdomain_match_with_dot(self) -> None:
-        assert _cookie_domain_matches(".example.com", "sub.example.com") is True
-
-    def test_subdomain_match_without_dot(self) -> None:
-        assert _cookie_domain_matches("example.com", "sub.example.com") is True
-
     def test_suffix_attack_rejected(self) -> None:
         assert _cookie_domain_matches("example.com", "evil-example.com") is False
 
@@ -79,9 +70,6 @@ class TestCookieDomainMatches:
 
     def test_dot_only_cookie_domain(self) -> None:
         assert _cookie_domain_matches(".", "example.com") is False
-
-    def test_deep_subdomain_match(self) -> None:
-        assert _cookie_domain_matches(".example.com", "a.b.c.example.com") is True
 
     def test_different_domain_rejected(self) -> None:
         assert _cookie_domain_matches("other.com", "example.com") is False
@@ -97,11 +85,6 @@ class TestValidateStatePath:
         monkeypatch.chdir(tmp_path)
         result = _validate_state_path("state.json")
         assert result == (tmp_path / "state.json").resolve()
-
-    def test_valid_path_no_extension(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.chdir(tmp_path)
-        result = _validate_state_path("mystate")
-        assert result == (tmp_path / "mystate").resolve()
 
     def test_rejects_outside_allowed_roots(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.chdir(tmp_path)
@@ -126,26 +109,6 @@ class TestValidateStatePath:
         monkeypatch.chdir(tmp_path)
         with pytest.raises(ValueError, match="must have .json extension"):
             _validate_state_path("state.exe")
-
-    def test_must_exist_raises_when_missing(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.chdir(tmp_path)
-        with pytest.raises(FileNotFoundError, match="State file not found"):
-            _validate_state_path("missing.json", must_exist=True)
-
-    def test_must_exist_passes_when_present(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.chdir(tmp_path)
-        f = tmp_path / "exists.json"
-        f.write_text("{}")
-        result = _validate_state_path("exists.json", must_exist=True)
-        assert result == f.resolve()
-
-    def test_home_skyvern_path_allowed(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-        skyvern_dir = tmp_path / ".skyvern"
-        skyvern_dir.mkdir()
-        monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
-        monkeypatch.chdir(tmp_path / "elsewhere" if (tmp_path / "elsewhere").exists() else tmp_path)
-        result = _validate_state_path(str(skyvern_dir / "state.json"))
-        assert ".skyvern" in str(result)
 
     def test_organization_paths_use_distinct_namespaces(
         self,

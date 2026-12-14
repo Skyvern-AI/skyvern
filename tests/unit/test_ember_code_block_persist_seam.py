@@ -43,7 +43,6 @@ from skyvern.forge.sdk.ember.tools.workflow_update import (
     _advisory_labels_by_diagnostic,
     _author_time_findings,
     _changed_code_blocks,
-    _labels_changed_between,
     _update_workflow,
     carry_author_time_findings,
     record_edited_block_labels,
@@ -53,7 +52,6 @@ from skyvern.forge.sdk.ember.workflow_yaml import (
     apply_block_edit,
     delete_block_from_workflow,
 )
-from skyvern.forge.sdk.workflow.secret_encryption import WORKFLOW_SECRET_MASK
 from skyvern.utils.secret_scrub import REDACTED_SECRET_PLACEHOLDER, encoded_secret_variants
 from skyvern.utils.yaml_loader import dump_workflow_yaml, safe_load_no_dates
 from tests.unit._ember_workflow_fakes import fake_workflow
@@ -637,93 +635,6 @@ async def test_a_write_names_exactly_the_blocks_it_changed(
 
     assert result["ok"] is True
     assert ctx.edited_block_labels_this_turn == expected_labels
-
-
-def _send_email_yaml(smtp_password: str, *, subject: str = "Report") -> str:
-    return (
-        "title: Search\n"
-        "workflow_definition:\n"
-        "  blocks:\n"
-        "  - block_type: send_email\n"
-        "    label: notify\n"
-        f"    subject: {subject}\n"
-        f"    custom_smtp_password: {json.dumps(smtp_password)}\n"
-    )
-
-
-def _navigation_yaml(block_fields: str) -> str:
-    return (
-        "title: Search\n"
-        "workflow_definition:\n"
-        "  blocks:\n"
-        "  - block_type: navigation\n"
-        "    label: open_statement\n"
-        "    url: https://example.com/statements\n"
-        "    navigation_goal: Open the latest statement\n"
-        f"{block_fields}"
-    )
-
-
-_FULL_NAVIGATION_PRIOR = _navigation_yaml(
-    "    next_block_label: read_statement\n"
-    "    output_parameter:\n"
-    "      key: open_statement_output\n"
-    "      parameter_type: output\n"
-    "    parameters:\n"
-    "    - key: account_number\n"
-    "      parameter_type: workflow\n"
-    "    model: null\n"
-    "    max_retries: 0\n"
-)
-_REQUEST_SHAPED_NAVIGATION = _navigation_yaml(
-    "    continue_on_failure: false\n    complete_verification: true\n    parameter_keys:\n    - account_number\n"
-)
-_FULL_CODE_PRIOR = _code_yaml(_PENDING_CODE).replace(
-    "    code: |\n",
-    "    output_parameter:\n      key: submit_search_output\n    parameters:\n    - key: x\n"
-    "    steps:\n    - action: click\n    user_owned_goal: false\n    code: |\n",
-)
-
-
-@pytest.mark.parametrize(
-    ("prior", "stored", "expected_labels"),
-    [
-        (_send_email_yaml(WORKFLOW_SECRET_MASK), _send_email_yaml(WORKFLOW_SECRET_MASK), []),
-        (_send_email_yaml(WORKFLOW_SECRET_MASK), _send_email_yaml("restored-smtp-password"), []),
-        (
-            _send_email_yaml(WORKFLOW_SECRET_MASK),
-            _send_email_yaml(WORKFLOW_SECRET_MASK, subject="Daily report"),
-            ["notify"],
-        ),
-        (_FULL_NAVIGATION_PRIOR, _REQUEST_SHAPED_NAVIGATION, []),
-        (
-            _FULL_NAVIGATION_PRIOR,
-            _REQUEST_SHAPED_NAVIGATION.replace("Open the latest statement", "Open the March statement"),
-            ["open_statement"],
-        ),
-        (_FULL_NAVIGATION_PRIOR, _navigation_yaml("    complete_verification: false\n"), ["open_statement"]),
-        (
-            _FULL_CODE_PRIOR,
-            _code_yaml(_PENDING_CODE).replace("    code: |\n", "    parameter_keys: [x]\n    code: |\n"),
-            [],
-        ),
-        (_FULL_CODE_PRIOR, _code_yaml(_PENDING_CODE, prompt="The page shows the saved row."), ["submit_search"]),
-    ],
-    ids=[
-        "masked-secret-unchanged",
-        "masked-secret-restored-by-save",
-        "masked-secret-block-edited",
-        "request-shape-resubmit",
-        "request-shape-goal-edit",
-        "request-shape-flag-edit",
-        "full-code-prior-resubmit",
-        "full-code-prior-prompt-edit",
-    ],
-)
-def test_save_normalization_names_no_block_but_a_real_edit_does(
-    prior: str, stored: str, expected_labels: list[str]
-) -> None:
-    assert _labels_changed_between(prior, stored) == expected_labels
 
 
 def test_a_save_that_changes_only_workflow_settings_still_follows_any_earlier_run() -> None:

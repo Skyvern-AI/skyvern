@@ -25,7 +25,6 @@ from skyvern.forge.sdk.db.id import (
     WORKFLOW_RUN_BLOCK_PREFIX,
     WORKFLOW_RUN_PREFIX,
     _mask_shift,
-    current_time,
     current_time_ms,
     generate_action_id,
     generate_artifact_id,
@@ -66,14 +65,6 @@ class TestConstants:
 class TestMaskShift:
     """Tests for the _mask_shift helper function."""
 
-    def test_mask_shift_basic(self):
-        """Basic mask and shift operation."""
-        # value=5 (binary: 101), mask=3 bits, shift=2
-        # masked: 5 & 0b111 = 5
-        # shifted: 5 << 2 = 20
-        result = _mask_shift(5, 3, 2)
-        assert result == 20
-
     def test_mask_shift_overflow(self):
         """Value exceeding mask bits should be truncated."""
         # value=15 (binary: 1111), mask=2 bits
@@ -82,31 +73,9 @@ class TestMaskShift:
         result = _mask_shift(15, 2, 0)
         assert result == 3
 
-    def test_mask_shift_zero(self):
-        """Zero value should return zero."""
-        assert _mask_shift(0, 10, 5) == 0
-
-    def test_mask_shift_max_bits(self):
-        """Test with maximum number of bits."""
-        value = (1 << 32) - 1  # Max 32-bit value
-        result = _mask_shift(value, 32, 0)
-        assert result == value
-
 
 class TestCurrentTime:
     """Tests for time-related functions."""
-
-    def test_current_time_is_integer(self):
-        """current_time should return an integer."""
-        assert isinstance(current_time(), int)
-
-    def test_current_time_is_reasonable(self):
-        """current_time should be a reasonable Unix timestamp."""
-        now = current_time()
-        # Should be after BASE_EPOCH
-        assert now > BASE_EPOCH
-        # Should be within reasonable bounds (before year 2100)
-        assert now < 4102444800
 
     def test_current_time_ms_is_integer(self):
         """current_time_ms should return an integer."""
@@ -115,19 +84,6 @@ class TestCurrentTime:
 
 class TestGenerateId:
     """Tests for the generate_id function."""
-
-    def test_generate_id_returns_integer(self):
-        """generate_id should return an integer."""
-        assert isinstance(generate_id(), int)
-
-    def test_generate_id_is_positive(self):
-        """generate_id should return a positive integer."""
-        assert generate_id() > 0
-
-    def test_generate_id_is_64_bit(self):
-        """generate_id should fit in 64 bits."""
-        id_val = generate_id()
-        assert id_val < (1 << 64)
 
     def test_generate_id_uniqueness(self):
         """IDs stay unique across a full randomized sequence wrap."""

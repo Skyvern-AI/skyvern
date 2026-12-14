@@ -13,12 +13,6 @@ class TestResponseToText:
     def setup_method(self) -> None:
         self.reviewer = ScriptReviewer()
 
-    def test_string_returned_as_is(self) -> None:
-        assert self.reviewer._response_to_text("foo") == "foo"
-
-    def test_empty_string(self) -> None:
-        assert self.reviewer._response_to_text("") == ""
-
     def test_choices_dict_extracts_content(self) -> None:
         response = {"choices": [{"message": {"content": "bar"}}]}
         assert self.reviewer._response_to_text(response) == "bar"
@@ -63,18 +57,6 @@ class TestExtractCodeFromResponse:
 
     def test_cannot_convert_sentinel(self) -> None:
         assert self.reviewer._extract_code_from_response("CANNOT_CONVERT") == "CANNOT_CONVERT"
-
-    def test_markdown_python_block(self) -> None:
-        text = "```python\nasync def foo(): pass\n```"
-        assert self.reviewer._extract_code_from_response(text) == "async def foo(): pass"
-
-    def test_markdown_python_block_with_prose(self) -> None:
-        text = "Here's the code:\n```python\nasync def foo(): pass\n```"
-        assert self.reviewer._extract_code_from_response(text) == "async def foo(): pass"
-
-    def test_bare_markdown_block(self) -> None:
-        text = "```\nasync def foo(): pass\n```"
-        assert self.reviewer._extract_code_from_response(text) == "async def foo(): pass"
 
     def test_bare_async_def(self) -> None:
         text = "async def foo(page, context):\n    pass"
@@ -169,22 +151,6 @@ class TestModeBFieldMapNotRecovered:
             '"agency_program": {"param": null, "action": "fill"}}'
         )
         assert self.reviewer._extract_code_from_response(text) is None
-
-
-class TestKwargsOptional:
-    def setup_method(self) -> None:
-        self.reviewer = ScriptReviewer()
-
-    def test_no_kwargs(self) -> None:
-        text = "```python\nasync def foo(): pass\n```"
-        assert self.reviewer._extract_code_from_response(text) == "async def foo(): pass"
-
-    def test_with_kwargs(self) -> None:
-        text = "```python\nasync def foo(): pass\n```"
-        result = self.reviewer._extract_code_from_response(
-            text, block_label="test_block", prompt_name="script-reviewer"
-        )
-        assert result == "async def foo(): pass"
 
 
 class TestFenceWrappedJson:

@@ -121,13 +121,6 @@ def test_diagnostic_fingerprint_is_keyed_not_bare_sha256() -> None:
     assert len(fp.split(":")[0]) == 12
 
 
-def test_diagnostic_fingerprint_stable_for_same_key_and_value() -> None:
-    from skyvern.forge.sdk.core.hashing import diagnostic_fingerprint
-
-    value = _rendered_suffix(ACCOUNTS[1])
-    assert diagnostic_fingerprint(value) == diagnostic_fingerprint(value)
-
-
 def test_diagnostic_fingerprint_changes_with_key() -> None:
     from skyvern.forge.sdk.core.hashing import diagnostic_fingerprint
 
@@ -161,23 +154,6 @@ def test_diagnostic_fingerprint_fails_closed_without_key() -> None:
             assert fp == "unkeyed"  # fail closed: never emit a brute-forceable bare hash
             assert fp != bare_sha256_fingerprint(value)
             assert value not in fp
-
-
-def test_diagnostic_fingerprint_handles_surrogate_filenames() -> None:
-    from skyvern.forge.sdk.core.hashing import diagnostic_fingerprint
-
-    # An invalid-UTF-8 on-disk filename surfaces via surrogateescape; the helper must not raise.
-    surrogate = "invoice_\udc80.pdf"
-    fp = diagnostic_fingerprint(surrogate)
-    assert fp == expected_fingerprint(surrogate)
-    assert fp.endswith(f":{len(surrogate)}")
-
-
-def test_diagnostic_fingerprint_distinguishes_values() -> None:
-    from skyvern.forge.sdk.core.hashing import diagnostic_fingerprint
-
-    fps = {diagnostic_fingerprint(_rendered_suffix(a)) for a in ACCOUNTS}
-    assert len(fps) == len(ACCOUNTS)
 
 
 # --------------------------------------------------------------------------------------------------

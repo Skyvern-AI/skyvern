@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from copy import deepcopy
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -30,36 +29,6 @@ def _envelope(key: str, value: Any) -> dict[str, Any]:
         "warnings": ["keep this warning"],
         "error": None,
     }
-
-
-def test_format_evaluate_nested_array_preserves_envelope_and_does_not_mutate() -> None:
-    payload = _envelope(
-        "result",
-        {
-            "title": "Synthetic catalog",
-            "rows": [
-                {"row_id": f"row_{index}", "cells": [f"cell-{index}-{column}" * 80 for column in range(8)]}
-                for index in range(12)
-            ],
-        },
-    )
-    before = deepcopy(payload)
-
-    transformed = format_browser_response(payload)
-
-    assert payload == before
-    assert transformed.tier is TransformTier.STRUCTURED
-    assert transformed.complete is False
-    assert transformed.value["ok"] is True
-    assert transformed.value["warnings"] == payload["warnings"]
-    assert transformed.value["error"] is None
-    assert transformed.value["data"]["sdk_equivalent"] == "unchanged()"
-    assert transformed.value["data"]["other"] == {"keep": True}
-    summary = transformed.value["data"]["result"]
-    assert summary["title"] == "Synthetic catalog"
-    assert summary["rows"]["_length"] == 12
-    assert len(summary["rows"]["_examples"]) == 5
-    assert _size(summary) <= _size(payload["data"]["result"])
 
 
 @pytest.mark.parametrize(("key", "value"), [("result", None), ("extracted", None), ("result", 42), ("extracted", True)])

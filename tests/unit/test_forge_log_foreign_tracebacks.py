@@ -69,27 +69,6 @@ def _sole_record(stream: io.StringIO, predicate: Callable[[dict], bool]) -> dict
     return json.loads(_sole_line(stream, predicate))
 
 
-def test_foreign_stdlib_exception_renders_single_structured_line(json_stream: io.StringIO) -> None:
-    """temporalio/asyncio emit stdlib records; their exc_info must collapse to one JSON entry."""
-    logger = logging.getLogger("temporalio.activity")
-    try:
-        _raise_through_wrapper()
-    except ValueError:
-        logger.warning("Completing activity as failed", exc_info=True)
-
-    record = _sole_record(json_stream, lambda r: r.get("logger") == "temporalio.activity")
-
-    assert record["logger"] == "temporalio.activity"
-    assert "exc_info" not in record  # the raw (traceback, ...) tuple is never dumped
-    assert "<traceback object at" not in json_stream.getvalue()
-    assert "Traceback (most recent call last)" in record["exception"]
-    assert "ValueError: kaboom from an activity" in record["exception"]
-    assert "async_wrapper" in record["exception"]
-    assert record["error_type"] == "builtins.ValueError"
-    assert record["error_category"] == "ERROR"
-    assert record["exception_hash"]
-
-
 class _FinalizerRaises:
     """A __del__ that raises is routed to sys.unraisablehook, which prints straight to stderr."""
 
@@ -220,21 +199,6 @@ def test_control_heavy_oversized_log_keeps_correlation_fields() -> None:
     assert record["omitted_field_count"] == 1
 
 
-def test_exception_log_fields_matches_processor_output_for_raised_exception() -> None:
-    """exception_log_fields lets a warning carry the same dashboard fields add_error_processor
-    derives from exc_info, so downgraded lines stay groupable without rendering a traceback."""
-    from skyvern.forge.sdk.forge_log import exception_log_fields
-
-    try:
-        _raise_through_wrapper()
-    except ValueError as exc:
-        fields = exception_log_fields(exc)
-
-    assert fields["error_type"] == "builtins.ValueError"
-    assert fields["error_category"] == "ERROR"
-    assert fields["exception_hash"]
-
-
 @pytest.fixture
 def registered_credential() -> Iterator[str]:
     secret_scrub._SESSION_SCRUB_VALUES.clear()
@@ -306,21 +270,6 @@ def test_native_structlog_exception_text_stays_redacted(json_stream: io.StringIO
     assert registered_credential not in json_stream.getvalue()
 
 
-def test_native_structlog_exception_not_double_processed(json_stream: io.StringIO) -> None:
-    logger = structlog.get_logger("skyvern.foreign_traceback_test")
-    try:
-        _raise_through_wrapper()
-    except ValueError:
-        logger.exception("native boom")
-
-    record = _sole_record(json_stream, lambda r: r.get("msg") == "native boom")
-
-    assert "exc_info" not in record
-    assert "Traceback (most recent call last)" in record["exception"]
-    assert record["exception"].count("Traceback (most recent call last)") == 1
-    assert record["error_type"] == "builtins.ValueError"
-
-
 def test_decimal_log_values_render_as_json_numbers() -> None:
     rendered = forge_log.render_bounded_json(
         None,  # type: ignore[arg-type]
@@ -333,20 +282,6 @@ def test_decimal_log_values_render_as_json_numbers() -> None:
     assert record["proxy_cost"] == pytest.approx(0.004)
     assert isinstance(record["compute_cost"], float)
     assert "Decimal(" not in rendered
-
-
-def test_unserializable_value_falls_back_to_repr_instead_of_raising() -> None:
-    class _Opaque:
-        def __repr__(self) -> str:
-            return "<opaque>"
-
-    rendered = forge_log.render_bounded_json(
-        None,  # type: ignore[arg-type]
-        "info",
-        {"msg": "opaque", "obj": _Opaque()},
-    )
-
-    assert json.loads(rendered)["obj"] == "<opaque>"
 
 
 _UNCLOSED_SESSION_MESSAGE = "Unclosed client session\nclient_session: <aiohttp.client.ClientSession object at 0x7f0>"

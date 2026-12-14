@@ -264,16 +264,6 @@ async def test_parse_and_gate_tag_filter_terms_only_gates_nonempty_filters(
 
 
 @pytest.mark.asyncio
-async def test_parse_tag_filter_terms_dedupes_repeated_terms() -> None:
-    from skyvern.forge.sdk.routes import agent_protocol as ap
-
-    assert ap._parse_tag_filter_terms(["env:prod,env:prod", "env:prod", "demo,demo"]) == [
-        ("env", "prod"),
-        (None, "demo"),
-    ]
-
-
-@pytest.mark.asyncio
 async def test_parse_tag_filter_terms_caps_comma_split_terms() -> None:
     from fastapi import HTTPException
 

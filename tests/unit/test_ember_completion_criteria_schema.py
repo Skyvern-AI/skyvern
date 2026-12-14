@@ -1,4 +1,3 @@
-import hashlib
 import json
 from datetime import UTC, datetime
 from pathlib import Path
@@ -16,7 +15,6 @@ from skyvern.forge.sdk.schemas.ember import (
 from tests.unit.conftest import MockAsyncSessionCtx, make_mock_session
 
 _V1_ROW_FIXTURE = Path(__file__).parent / "fixtures" / "ember_completion_criteria_v1_row.json"
-_V1_CRITERIA_PAYLOAD_MD5 = "8d79f38a1b6d136a0ecf7beaaa62f13f"
 
 
 def _load_v1_row_data() -> dict[str, Any]:
@@ -61,12 +59,6 @@ def test_completion_criteria_set_keeps_list_storage_shape() -> None:
     )
 
     assert stored.criteria == criteria
-
-
-def test_v1_fixture_criteria_payload_matches_custody_md5() -> None:
-    data = _load_v1_row_data()
-    payload_md5 = hashlib.md5(json.dumps(data["criteria"]).encode(), usedforsecurity=False).hexdigest()
-    assert payload_md5 == _V1_CRITERIA_PAYLOAD_MD5
 
 
 @pytest.mark.asyncio

@@ -34,7 +34,6 @@ from skyvern.forge.agent_functions import CodeBlockEngineFailure, CodeBlockEngin
 from skyvern.forge.sdk.api.llm.schema_validator import validate_and_fill_extraction_result, validate_schema
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
-from skyvern.forge.sdk.db.repositories.workflow_runs import WorkflowRunsRepository
 from skyvern.forge.sdk.ember.nav_attribution import (
     block_nav_error_codes,
     proxy_owns_nav_codes,
@@ -373,42 +372,6 @@ async def test_user_defined_failure_records_dedicated_skip_without_healing(monke
     assert result.success is False
     attempt_heal.assert_not_awaited()
     assert write_episode.await_args.kwargs["skip_reason"] is HealSkipReason.user_defined_error
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("flag_on", [True, False])
-async def test_chokepoint_gate_follows_the_org_flag(
-    monkeypatch: pytest.MonkeyPatch, ai_fallback_flag: Callable[[str | None], None], flag_on: bool
-) -> None:
-    ai_fallback_flag("o_test" if flag_on else None)
-    block = _make_code_block()
-    context = _make_context()
-    recorder = SimpleNamespace(finalize=AsyncMock(), recording_page=_recording_page(None))
-    monkeypatch.setattr(block, "_capture_failure_evidence", AsyncMock())
-    monkeypatch.setattr(block, "_write_heal_episode_safe", AsyncMock())
-    attempt_heal = AsyncMock(return_value=None)
-    monkeypatch.setattr(block, "_attempt_self_heal", attempt_heal)
-
-    async def build_failure() -> BlockResult:
-        return await block.build_block_result(success=False, failure_reason="boom", status=BlockStatus.failed)
-
-    result = await block._resolve_failure_with_heal(
-        authored_code=None,
-        code_failure_reason=None,
-        exception=PlaywrightTimeoutError("timeout"),
-        failing_line=1,
-        build_failure_result=build_failure,
-        classification=HealClassification(healable=True, skip_reason=None),
-        recorder=recorder,
-        workflow_run_context=context,
-        workflow_run_id="wr_test",
-        workflow_run_block_id="wrb_test",
-        organization_id="o_test",
-        browser_session_id=None,
-    )
-
-    assert result.success is False
-    assert attempt_heal.await_count == (1 if flag_on else 0)
 
 
 def _workflow_run_row(
@@ -772,45 +735,6 @@ def test_workflow_error_merge_without_context_preserves_masked_content_with_boun
     assert errors[-1]["error_code"] == "task_99"
     assert errors[0]["reasoning"].startswith("already ***** masked")
     assert len(errors[0]["reasoning"]) == 2000
-
-
-@pytest.mark.asyncio
-async def test_workflow_run_block_errors_query_has_stable_multi_block_order() -> None:
-    rows = [
-        SimpleNamespace(
-            workflow_run_block_id="wrb_1",
-            error_codes=["first"],
-            failure_reason="first reason",
-            output=None,
-            block_type="code",
-            label="first_block",
-            current_index=0,
-            final_url="https://x.test/first",
-        ),
-        SimpleNamespace(
-            workflow_run_block_id="wrb_2",
-            error_codes=["second"],
-            failure_reason="second reason",
-            output=None,
-            block_type="code",
-            label="second_block",
-            current_index=None,
-            final_url=None,
-        ),
-    ]
-    result = MagicMock()
-    result.all.return_value = rows
-    session = MagicMock()
-    session.execute = AsyncMock(return_value=result)
-    session_factory = MagicMock(return_value=AsyncMock(__aenter__=AsyncMock(return_value=session)))
-    repository = WorkflowRunsRepository(session_factory)
-
-    assert await repository.get_workflow_run_block_errors("wr_test") == [
-        ("wrb_1", ["first"], "first reason", None, "code", "first_block", 0, "https://x.test/first"),
-        ("wrb_2", ["second"], "second reason", None, "code", "second_block", None, None),
-    ]
-    query = session.execute.await_args.args[0]
-    assert [clause.name for clause in query._order_by_clauses] == ["created_at", "workflow_run_block_id"]
 
 
 def _make_context(

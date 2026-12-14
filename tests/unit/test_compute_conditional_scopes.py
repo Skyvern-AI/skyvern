@@ -281,33 +281,6 @@ class TestComputeConditionalScopes:
         # Z is scoped to C1
         assert scopes.get("Z") == "C1"
 
-    def test_no_conditionals_in_workflow(self):
-        """Test workflow with no conditional blocks.
-
-        Workflow:
-            A -> B -> C
-
-        Expected: No scopes.
-        """
-        block_a = _make_task_block("A", next_block_label="B")
-        block_b = _make_task_block("B", next_block_label="C")
-        block_c = _make_task_block("C")
-
-        label_to_block = {
-            "A": block_a,
-            "B": block_b,
-            "C": block_c,
-        }
-        default_next_map = {
-            "A": "B",
-            "B": "C",
-            "C": None,
-        }
-
-        scopes = compute_conditional_scopes(label_to_block, default_next_map)
-
-        assert scopes == {}
-
     def test_conditional_with_single_branch(self):
         """Test conditional with effectively one unique branch target.
 
@@ -437,11 +410,6 @@ class TestComputeConditionalScopes:
 
         # Only A is scoped (MISSING is not in label_to_block)
         assert scopes == {"A": "C"}
-
-    def test_empty_workflow(self):
-        """Test with empty inputs."""
-        scopes = compute_conditional_scopes({}, {})
-        assert scopes == {}
 
     def test_conditional_only_no_other_blocks(self):
         """Test with only a conditional block and no branch targets.

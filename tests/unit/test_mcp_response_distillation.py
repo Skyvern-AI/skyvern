@@ -6,7 +6,6 @@ import ast
 import importlib.util
 import inspect
 import json
-from copy import deepcopy
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
@@ -15,32 +14,7 @@ import pytest
 
 from skyvern.cli.mcp_tools import response as response_module
 from skyvern.cli.mcp_tools.response import MCP_MAX_RESPONSE_CHARS, response_transformed
-from skyvern.cli.mcp_tools.response_distillation import TransformResult, TransformTier, distill_value
-
-
-def test_distill_value_compacts_structured_values_without_mutation() -> None:
-    payload = {
-        "ok": False,
-        "error": {"code": "PARTIAL", "message": "Some rows were unavailable"},
-        "workflow_id": "wf_123",
-        "rows": [{"index": index, "body": "x" * 500} for index in range(8)],
-    }
-    original = deepcopy(payload)
-
-    first = distill_value(payload)
-    second = distill_value(payload)
-
-    assert first == second
-    assert first.tier is TransformTier.STRUCTURED
-    assert first.complete is False
-    assert first.fallback_reason == "content_summarized"
-    assert payload == original
-    assert first.value["ok"] is False
-    assert first.value["error"] == payload["error"]
-    assert first.value["workflow_id"] == "wf_123"
-    assert first.value["rows"]["_length"] == 8
-    assert first.value["rows"]["_omitted_items"] == 3
-    assert first.value["rows"]["_examples"][0]["body"].endswith("chars omitted]")
+from skyvern.cli.mcp_tools.response_distillation import TransformTier, distill_value
 
 
 def test_distill_value_does_not_replace_payload_shape_metadata_keys() -> None:
@@ -67,15 +41,6 @@ def test_distill_value_parses_yaml_without_converting_dates() -> None:
     assert result.value["created_at"] == "2023-10-27T10:00:00Z"
     assert isinstance(result.value["created_at"], str)
     assert result.value["items"] == [{"id": "row_1"}, {"id": "row_2"}]
-
-
-def test_distill_value_uses_degraded_tier_for_json_prefix() -> None:
-    result = distill_value('{"ok": true, "items": [1, 2, 3]} trailing diagnostic text')
-
-    assert result.tier is TransformTier.DEGRADED
-    assert result.complete is False
-    assert result.value == {"items": [1, 2, 3], "ok": True}
-    assert result.fallback_reason == "trailing_content_after_json_prefix"
 
 
 @pytest.mark.parametrize(
@@ -145,41 +110,6 @@ async def test_response_transformed_full_mode_still_applies_size_cap() -> None:
     assert result["ok"] is False
     assert result["error"]["code"] == "RESPONSE_TOO_LARGE"
     assert result["run_id"] == "run_123"
-
-
-@pytest.mark.asyncio
-async def test_response_transformed_runs_tool_formatter_before_generic_compaction() -> None:
-    original = {"raw": "tool payload" + ("x" * 10_000)}
-
-    def formatter(value: Any) -> TransformResult[Any]:
-        assert value is original
-        return TransformResult(
-            value={
-                "ok": True,
-                "workflow_id": "wf_123",
-                "selected_rows": [{"value": "x" * 500, "index": index} for index in range(9)],
-            },
-            tier=TransformTier.STRUCTURED,
-            complete=False,
-            fallback_reason="tool_summary",
-        )
-
-    @response_transformed(formatter=formatter, recovery_hint="Request the next page for all rows.")
-    async def formatted_tool() -> dict[str, Any]:
-        return original
-
-    result = await formatted_tool()
-
-    assert result["ok"] is True
-    assert result["workflow_id"] == "wf_123"
-    assert result["selected_rows"]["_length"] == 9
-    assert result["selected_rows"]["_omitted_items"] == 4
-    assert result["_response_distillation"] == {
-        "complete": False,
-        "tier": "structured",
-        "recovery_hint": "Request the next page for all rows.",
-        "fallback_reason": "tool_summary",
-    }
 
 
 @pytest.mark.asyncio

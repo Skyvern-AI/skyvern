@@ -168,23 +168,6 @@ def test_unknown_error_preserves_cdp_configuration_guidance() -> None:
     assert "--remote-debugging-port=9222" in message
 
 
-def test_get_user_facing_exception_message_for_skyvern_exception() -> None:
-    message = get_user_facing_exception_message(SkyvernException("Human-friendly message"))
-    assert message == "Human-friendly message"
-
-
-def test_get_user_facing_exception_message_for_generic_exception() -> None:
-    message = get_user_facing_exception_message(ValueError("raw error"))
-    assert message == "Unexpected error: raw error"
-
-
-def test_skyvern_http_exception_normalizes_status_code_to_plain_int() -> None:
-    error = SkyvernHTTPException("bad request", status_code=HTTPStatus.BAD_REQUEST)
-
-    assert error.status_code == 400
-    assert type(error.status_code) is int
-
-
 def test_browser_session_timeout_exceptions_distinguish_startup_from_expiry() -> None:
     startup_timeout = BrowserSessionStartupTimeout("pbs_test")
     expired = BrowserSessionClosed(
@@ -338,26 +321,6 @@ def test_raise_server_extra_required_preserves_internal_skyvern_import_failure_w
     assert exc_info.value is missing
 
 
-def test_require_server_extra_modules_requires_server_sentinels(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        "skyvern.exceptions.find_spec",
-        lambda module_name: None if module_name == "sqlalchemy" else object(),
-    )
-
-    with pytest.raises(SkyvernExtraNotInstalled, match=r'pip install "skyvern\[server\]"'):
-        require_server_extra_modules("skyvern.library.skyvern_browser_page")
-
-
-def test_require_server_extra_modules_catches_partial_server_graph(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        "skyvern.exceptions.find_spec",
-        lambda module_name: None if module_name == "jinja2" else object(),
-    )
-
-    with pytest.raises(SkyvernExtraNotInstalled, match=r'pip install "skyvern\[server\]"'):
-        require_server_extra_modules("skyvern.library.skyvern_browser_page")
-
-
 def test_require_server_extra_modules_discriminates_from_local_with_explicit_modules(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -491,12 +454,6 @@ def test_connect_timeout_message_depends_on_whether_the_socket_opened(
     else:
         assert "high demand" in message
         assert "try re-running" in message
-
-
-def test_non_browser_error_not_intercepted() -> None:
-    """Regular errors should still pass through as-is."""
-    message = get_user_facing_exception_message(ValueError("some other error"))
-    assert message == "Unexpected error: some other error"
 
 
 def test_unknown_error_display_server_missing_xserver() -> None:

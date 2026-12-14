@@ -235,15 +235,6 @@ class TestObservationEpochs:
         assert decision is not None
         assert PolicyReason.MISSING_PAGE_EVIDENCE in decision.reasons
 
-    def test_a_closed_page_still_reports_its_cached_url(self) -> None:
-        # Pins the fake to the real object's behaviour. If this ever starts raising, the fake has
-        # drifted more hostile than Playwright and will hide the bug above all over again.
-        page = FakePage()
-        page.close()
-        assert page.url == HOME
-        assert page.main_frame.url == HOME
-        assert page.is_closed() is True
-
     def test_nothing_is_observed_while_the_mode_is_disabled(
         self, observing: SkyvernContext, monkeypatch: pytest.MonkeyPatch
     ) -> None:

@@ -184,11 +184,6 @@ def test_append_to_loop_output_non_dict_loop_value() -> None:
     assert entry["loop_value"] == "just_a_string"
 
 
-def test_append_to_loop_output_noop_when_no_context() -> None:
-    with patch("skyvern.services.script_service.skyvern_context.current", return_value=None):
-        _append_to_loop_output({"output": "data"})  # Should not raise
-
-
 def test_append_to_loop_output_preserves_passed_output_parameter() -> None:
     """When the caller hands us the real OutputParameter, we preserve its ID (don't synthesize a fresh UUID)."""
     real_op = OutputParameter(

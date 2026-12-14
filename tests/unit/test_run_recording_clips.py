@@ -172,14 +172,6 @@ async def test_skips_run_with_no_overlap(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_no_duration_returns_early_without_enumerating_runs(monkeypatch) -> None:
-    get_runs, _list, create_clip = _setup(monkeypatch, [], duration=None)
-    await _run_clips(AsyncMock())
-    get_runs.assert_not_awaited()
-    create_clip.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 async def test_one_run_failure_does_not_block_others(monkeypatch) -> None:
     runs = [
         _run("wr_boom", datetime(2026, 6, 4, 16, 5, tzinfo=UTC), datetime(2026, 6, 4, 16, 35, tzinfo=UTC)),

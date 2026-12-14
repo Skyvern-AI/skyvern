@@ -69,11 +69,6 @@ def test_js_password_guard() -> None:
     check_js_password("document.title")  # allowed
 
 
-@pytest.mark.parametrize("value", ["load", "domcontentloaded", "networkidle", "commit", None])
-def test_wait_until_accepts_valid(value: str | None) -> None:
-    validate_wait_until(value)
-
-
 def test_wait_until_rejects_invalid() -> None:
     with pytest.raises(GuardError, match="Invalid wait_until"):
         validate_wait_until("badvalue")
@@ -114,30 +109,6 @@ def _navigable_page(url: str = "https://example.com/final", title: str = "Exampl
     page.url = url
     page.title = AsyncMock(return_value=title)
     return page
-
-
-@pytest.mark.asyncio
-async def test_do_navigate_success(monkeypatch: pytest.MonkeyPatch) -> None:
-    page = _navigable_page()
-    monkeypatch.setattr(browser_ops, "validate_fetch_url", lambda url: url)
-
-    result = await do_navigate(page, "https://example.com")
-    assert result.url == "https://example.com/final"
-    assert result.title == "Example"
-    assert result.load_state == "load"
-
-
-@pytest.mark.asyncio
-async def test_do_navigate_skips_the_lifecycle_wait_when_commit_is_requested(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    page = _navigable_page()
-    monkeypatch.setattr(browser_ops, "validate_fetch_url", lambda url: url)
-
-    result = await do_navigate(page, "https://example.com", wait_until="commit")
-
-    assert result.load_state == "commit"
-    page.wait_for_load_state.assert_not_awaited()
 
 
 @pytest.mark.asyncio

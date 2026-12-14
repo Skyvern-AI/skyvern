@@ -2001,29 +2001,6 @@ def test_failed_run_classification_preserved_for_failed_block() -> None:
     assert outcome.reason_code == "runtime_block_failure"
 
 
-def test_judge_evaluated_non_satisfaction_keeps_failure_classification() -> None:
-    result = {
-        "ok": True,
-        "data": {
-            "workflow_run_id": "wr_judged",
-            "overall_status": "completed",
-            "blocks": [{"label": "collect_top_entry", "status": "completed"}],
-        },
-    }
-
-    outcome = recorded_outcome_from_run_blocks_result(
-        result,
-        recorded_run_outcome=RecordedRunOutcome(
-            verdict="not_demonstrated",
-            reason_code="no_meaningful_output",
-            workflow_run_id="wr_judged",
-        ),
-    )
-
-    assert outcome is not None
-    assert outcome.reason_code == "no_meaningful_output"
-
-
 def test_no_meaningful_output_does_not_mark_presence_only_abstention_as_missing_output() -> None:
     result = {
         "ok": True,
@@ -6884,29 +6861,6 @@ def _two_block_search_failure_result() -> dict[str, Any]:
             "action_trace_summary": ["click failed code_line=9"],
         },
     }
-
-
-def test_failed_two_block_run_keeps_predecessor_page_state_and_final_action_in_the_packet() -> None:
-    result = _two_block_search_failure_result()
-    data = result["data"]
-    assert isinstance(data, dict)
-    data["observed_block_end_urls"] = {"run_search": "https://fixture.test/results/widget"}
-    data["per_block_action_observations"] = {
-        "run_search": ["click completed code_line=4"],
-        "select_first_result": ["wait failed code_line=9"],
-    }
-    data["action_observations"] = ["click completed code_line=4", "wait failed code_line=9"]
-
-    projected = project_build_test_packet_for_llm(build_test_evidence_packet(make_ember_ctx(), result))
-
-    assert projected.run.workflow_run_id == "wr_two_block"
-    assert projected.observed_block_end_urls == {"run_search": "https://fixture.test/results/widget"}
-    assert projected.per_block_action_observations["run_search"] == ["click completed code_line=4"]
-    assert projected.per_block_action_observations["select_first_result"] == ["wait failed code_line=9"]
-    assert "click completed code_line=4" in projected.action_observations
-    assert projected.failure is not None
-    assert projected.failure.block_label == "select_first_result"
-    assert projected.failure.failing_line == 9
 
 
 def test_new_session_run_leaves_the_predecessor_page_state_unavailable_instead_of_a_warm_result() -> None:

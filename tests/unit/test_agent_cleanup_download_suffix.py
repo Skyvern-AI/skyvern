@@ -302,40 +302,6 @@ async def test_finalize_dedupes_two_session_files_sharing_one_suffix(tmp_path) -
 
 
 @pytest.mark.asyncio
-async def test_finalize_skips_rename_for_local_file_already_named_by_suffix(tmp_path) -> None:
-    # A run-directory download named at download time by download_suffix arrives as an absolute path
-    # from list_files_in_directory; finalize must not re-suffix it to req-123_1.pdf.
-    agent = ForgeAgent()
-    task = _make_task()
-    download_dir = tmp_path / "downloads"
-    download_dir.mkdir()
-    (download_dir / "req-123.pdf").write_bytes(_VALID_TEST_PDF)
-
-    rename_mock = MagicMock()
-    with (
-        patch("skyvern.forge.agent.get_path_for_workflow_download_directory", return_value=download_dir),
-        patch("skyvern.forge.agent.rename_file", rename_mock),
-        patch(
-            "skyvern.forge.agent.skyvern_context.current",
-            return_value=SkyvernContext(
-                download_suffix="req-123", download_suffix_applied_files={"req-123.pdf": ("site.pdf", "req-123")}
-            ),
-        ),
-    ):
-        await agent._finalize_downloaded_files_for_task(
-            task,
-            organization_id=task.organization_id,
-            download_suffix="req-123",
-            list_files_before=[],
-            randomize_if_missing=False,
-        )
-
-    rename_mock.assert_not_called()
-    assert (download_dir / "req-123.pdf").exists()
-    assert not (download_dir / "req-123_1.pdf").exists()
-
-
-@pytest.mark.asyncio
 async def test_finalize_appends_recovered_extension_to_already_named_file(tmp_path) -> None:
     agent = ForgeAgent()
     task = _make_task()

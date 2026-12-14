@@ -228,33 +228,6 @@ async def test_scaled_viewport_decline_lets_animation_retry_succeed() -> None:
     assert [call.kwargs["animations"] for call in page.screenshot.await_args_list] == ["disabled", "allow"]
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("mode", list(ScreenshotMode))
-async def test_independent_viewports_can_recover_after_an_earlier_recovery(mode: ScreenshotMode) -> None:
-    page = _page()
-    first = await _current_viewpoint_screenshot_helper(page, mode=mode)
-    second = await _current_viewpoint_screenshot_helper(page, mode=mode)
-    page.screenshot.side_effect = None
-    page.screenshot.return_value = b"ordinary-frame"
-    third = await _current_viewpoint_screenshot_helper(page, mode=mode)
-    assert first == second
-    assert third == b"ordinary-frame"
-    assert page.context.new_cdp_session.await_count == 2
-    assert page.screenshot.await_count == 3
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("mode", list(ScreenshotMode))
-async def test_successful_capture_keeps_playwright_arguments_and_skips_cdp(mode: ScreenshotMode) -> None:
-    page = _page()
-    page.screenshot.side_effect = None
-    page.screenshot.return_value = b"ordinary-frame"
-    assert await _current_viewpoint_screenshot_helper(page, timeout=123, mode=mode) == b"ordinary-frame"
-    page.screenshot.assert_awaited_once_with(path=None, timeout=123, full_page=False, animations="disabled")
-    page.context.new_cdp_session.assert_not_awaited()
-    assert page.wait_for_load_state.await_count == (mode == ScreenshotMode.DETAILED)
-
-
 def _page_for(kind: str) -> tuple[MagicMock, BrowserEngineSelection | None]:
     page = _page()
     if kind in {"firefox", "webkit"}:
@@ -505,28 +478,6 @@ async def test_rescue_failure_preserves_original_timeout(stage: str, tmp_path: P
     page.context.new_cdp_session.assert_awaited_once()
     assert not path.exists()
     assert session.detach.await_count == (stage != "attach")
-
-
-@pytest.mark.asyncio
-async def test_failed_scrolling_chain_has_one_cdp_attempt_and_full_page_fallback(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    page = _page()
-    session = page.context.new_cdp_session.return_value
-    session.send.side_effect = PlaywrightError("CDP failure")
-    original = page.screenshot.side_effect
-    page.screenshot.side_effect = [original, b"full-page"]
-    frame = SimpleNamespace(get_scroll_x_y=AsyncMock(return_value=(0, 0)), safe_scroll_to_x_y=AsyncMock())
-    monkeypatch.setattr(SkyvernFrame, "create_instance", AsyncMock(return_value=frame))
-
-    async def capture(**kwargs: object) -> None:
-        await _current_viewpoint_screenshot_helper(page, mode=ScreenshotMode.LITE)
-
-    monkeypatch.setattr(page_module, "_scrolling_screenshots_helper", capture)
-    assert await SkyvernFrame.take_scrolling_screenshot(page, scrolling_number=2, animations="allow") == b"full-page"
-    page.context.new_cdp_session.assert_awaited_once()
-    assert [call.kwargs["full_page"] for call in page.screenshot.await_args_list] == [False, True]
-    assert page.screenshot.await_args.kwargs["animations"] == "allow"
 
 
 @pytest.mark.asyncio

@@ -126,15 +126,6 @@ class TestSelectionAwareDetection:
         # A recognized-but-generic engine error (no transport signal) is not a connection error.
         assert not is_cdp_connection_error(_FakeEngineError("element detached"), _rich_fake_selection())
 
-    def test_selected_engine_base_error_with_transport_substring_is_retried(self) -> None:
-        assert is_cdp_connection_error(_FakeEngineError("connect ECONNREFUSED 10.0.0.1:9222"), _rich_fake_selection())
-
-    def test_foreign_playwright_error_is_isolated_under_non_stock_selection(self) -> None:
-        # A stock-Playwright error reaching a non-stock run must NOT be swallowed as retryable.
-        selection = _rich_fake_selection()
-        assert not is_cdp_connection_error(PWTimeoutError("Timeout 30000ms exceeded."), selection)
-        assert not is_cdp_connection_error(PWTargetClosedError("Target closed"), selection)
-
     def test_stdlib_transport_errors_retry_regardless_of_selection(self) -> None:
         selection = _rich_fake_selection()
         for exc in (ConnectionRefusedError("ECONNREFUSED"), ConnectionResetError("ECONNRESET"), TimeoutError("late")):

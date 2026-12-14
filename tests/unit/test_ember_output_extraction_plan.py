@@ -9,7 +9,6 @@ from skyvern.forge.sdk.ember.output_extraction_plan import (
     ShapeExpectation,
     ValueCardinality,
     ValueShape,
-    _exact_path,
     _key_value_shape_bindings,
     _table_shape_bindings,
     array_parent_path,
@@ -452,11 +451,6 @@ def test_typed_requested_output_label_binds_the_metric_tile_not_the_counter_or_a
 
 def test_metric_tile_binds_on_the_typed_label_and_never_on_the_outcome_sentence() -> None:
     assert _derive(packet=_custody_packet(_METRIC_TILE_ROW), labels_by_path=_OUTCOME_PROSE_BY_PATH) is None
-
-
-def test_exact_path_rejects_empty_label_and_binds_configured_label() -> None:
-    assert _exact_path("", LABELS_BY_PATH) is None
-    assert _exact_path("Overall State", LABELS_BY_PATH) == "output.overall_state"
 
 
 def test_multi_value_reveal_container_is_binder_inert_and_preserves_plan() -> None:

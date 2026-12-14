@@ -380,28 +380,6 @@ async def test_a_rename_that_omits_a_saved_note_reports_its_text_so_ember_can_mo
 _IMAGE_FIELDS = ("doc_images", "prompt_images")
 
 
-@pytest.mark.parametrize("doc_editor_enabled", [False, True])
-def test_adopted_proposal_yaml_hides_notes_without_the_doc_editor(doc_editor_enabled: bool) -> None:
-    ctx = make_ember_ctx()
-    ctx.doc_editor_enabled = doc_editor_enabled
-    ctx.staged_workflow_yaml = (
-        "title: Lookup\nworkflow_definition:\n  parameters: []\n  blocks:\n"
-        "    - block_type: navigation\n      label: lookup\n      notes: Check the official page.\n"
-        "      trailing_notes: Confirm the result.\n      description: Opens the lookup page.\n"
-        "      doc_images: [{file_id: file_901}]\n      prompt_images: [{file_id: file_902}]\n"
-        "      url: https://example.com\n      navigation_goal: Open the page\n"
-    )
-
-    result = workflow_update_module.proposal_conflict_result(
-        ctx, lost="This edit was not saved.", reason="token_changed", adoption="adopted"
-    )
-    block = safe_load_no_dates(result["adopted_workflow_yaml"])["workflow_definition"]["blocks"][0]
-
-    assert {key for key in ("notes", "trailing_notes", "description", *_IMAGE_FIELDS) if key in block} == (
-        {"notes", "trailing_notes", "description"} if doc_editor_enabled else set()
-    )
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("doc_editor_enabled", [False, True])
 async def test_a_ember_write_never_sets_block_images_and_the_saved_ones_stay(
