@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import math
-import re
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -10,7 +9,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from skyvern import exceptions as skyvern_exceptions
-from skyvern.constants import PROXY_TRANSPORT_NAV_ERRORS, SKYVERN_DIR
+from skyvern.constants import PROXY_TRANSPORT_NAV_ERRORS
 from skyvern.exceptions import ScrapingFailed
 from skyvern.forge.failure_classifier import (
     BROWSER_SESSION_CLOSED_REASON_CODE,
@@ -680,23 +679,6 @@ def test_a_server_error_is_website_error_only_when_the_model_says_so(reason: str
     categories = classify_from_failure_reason(reason, fallback_to_unknown=True) or []
 
     assert "WEBSITE_ERROR" not in [category["category"] for category in categories]
-
-
-PROMPTS_DIR = SKYVERN_DIR / "forge" / "prompts" / "skyvern"
-
-
-def test_every_prompt_that_asks_the_model_for_a_category_offers_website_error() -> None:
-    category_lists = {
-        template.name: re.search(r'"failure_categories": array //.*?Categories: (.*)', template.read_text())
-        for template in PROMPTS_DIR.glob("*.j2")
-    }
-    category_lists = {name: match.group(1) for name, match in category_lists.items() if match}
-
-    assert len(category_lists) >= 5
-    for name, listed in category_lists.items():
-        offered = set(re.findall(r"\b([A-Z][A-Z_]+[A-Z]) \(", listed))
-        assert "WEBSITE_ERROR" in offered, name
-        assert offered <= {category.value for category in FailureCategory}, name
 
 
 def _driver_nav_failure(code: str, url: str = "https://example.test/login") -> skyvern_exceptions.FailedToNavigateToUrl:

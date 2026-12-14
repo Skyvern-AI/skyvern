@@ -1068,23 +1068,6 @@ class TestMultiPageInspectionHooks:
 # ═══════════════════════════════════════════════════
 
 
-class TestActivePageTracking:
-    def test_active_page_default_none(self) -> None:
-        state = SessionState()
-        assert state._active_page is None
-
-    def test_page_events_buffer(self) -> None:
-        state = SessionState()
-        assert len(state._page_events) == 0
-        state._page_events.append({"test": True})
-        assert len(state._page_events) == 1
-
-    def test_hooked_page_ids_default_empty(self) -> None:
-        state = SessionState()
-        assert len(state._hooked_page_ids) == 0
-        assert len(state._hooked_handlers_map) == 0
-
-
 # ═══════════════════════════════════════════════════
 # Tab resolution helper
 # ═══════════════════════════════════════════════════

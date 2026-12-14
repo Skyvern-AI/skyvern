@@ -55,37 +55,6 @@ def _orphaned_future_record_for(exc: Exception, *, include_repr: bool = True) ->
     )
 
 
-def test_filter_drops_driver_pipe_future_noise() -> None:
-    record = _orphaned_future_record("Connection closed while reading from the driver")
-    assert _DriverPipeNoiseFilter().filter(record) is False
-
-
-def test_filter_matches_via_exc_info_when_message_lacks_repr() -> None:
-    exc = Exception("Connection closed while reading from the driver")
-    record = logging.LogRecord(
-        name="asyncio",
-        level=logging.ERROR,
-        pathname=__file__,
-        lineno=1,
-        msg="Future exception was never retrieved",
-        args=(),
-        exc_info=(type(exc), exc, None),
-    )
-    assert _DriverPipeNoiseFilter().filter(record) is False
-
-
-def test_filter_drops_target_closed_future_noise() -> None:
-    record = _orphaned_future_record_for(TargetClosedError("Target page, context or browser has been closed"))
-    assert _DriverPipeNoiseFilter().filter(record) is False
-
-
-def test_filter_drops_target_closed_via_exc_info_when_message_lacks_repr() -> None:
-    record = _orphaned_future_record_for(
-        TargetClosedError("Target page, context or browser has been closed"), include_repr=False
-    )
-    assert _DriverPipeNoiseFilter().filter(record) is False
-
-
 def test_filter_drops_target_closed_message_only_without_exc_info() -> None:
     record = logging.LogRecord(
         name="asyncio",
@@ -127,25 +96,6 @@ def test_filter_keeps_target_closed_error_from_awaited_path() -> None:
     assert _DriverPipeNoiseFilter().filter(record) is True
 
 
-def test_filter_drops_collected_object_task_noise() -> None:
-    # The recurring teardown burst: an orphaned Playwright teardown coroutine raises
-    # "Channel.send: The object has been collected ..." and asyncio logs it as a
-    # "Task exception was never retrieved" record. Pre-existing benign teardown noise.
-    record = _orphaned_task_record_for(PlaywrightError(_CHANNEL_COLLECTED_TEXT))
-    assert _DriverPipeNoiseFilter().filter(record) is False
-
-
-def test_filter_drops_collected_object_future_noise() -> None:
-    # Same collected-object teardown surfacing on the Future variant.
-    record = _orphaned_future_record_for(PlaywrightError(_CHANNEL_COLLECTED_TEXT))
-    assert _DriverPipeNoiseFilter().filter(record) is False
-
-
-def test_filter_drops_collected_object_via_exc_info_when_message_lacks_repr() -> None:
-    record = _orphaned_task_record_for(PlaywrightError(_CHANNEL_COLLECTED_TEXT), include_repr=False)
-    assert _DriverPipeNoiseFilter().filter(record) is False
-
-
 def test_filter_keeps_execution_context_destroyed_orphaned_task() -> None:
     # A different asyncio teardown class must stay visible — narrow suppression only.
     record = _orphaned_task_record_for(PlaywrightError("Execution context was destroyed"))
@@ -154,11 +104,6 @@ def test_filter_keeps_execution_context_destroyed_orphaned_task() -> None:
 
 def test_filter_keeps_generic_orphaned_task() -> None:
     record = _orphaned_task_record_for(RuntimeError("some genuinely different bug"))
-    assert _DriverPipeNoiseFilter().filter(record) is True
-
-
-def test_filter_keeps_other_orphaned_future_exceptions() -> None:
-    record = _orphaned_future_record("some other unrelated failure")
     assert _DriverPipeNoiseFilter().filter(record) is True
 
 

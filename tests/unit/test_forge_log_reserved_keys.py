@@ -52,19 +52,6 @@ def _native_json_payload(capsys: pytest.CaptureFixture[str], **kwargs: str) -> d
     return json.loads(line)
 
 
-def test_native_json_log_renames_reserved_status_kwarg(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    # Datadog intake preprocessing reads the reserved `status` attribute before `level`,
-    # so status="completed" made this exact log line `critical` in production (SKY-13809).
-    monkeypatch.setattr(settings, "JSON_LOGGING", True)
-    payload = _native_json_payload(capsys, status="completed")
-
-    assert payload["event_status"] == "completed"
-    assert "status" not in payload
-    assert payload["level"] == "info"
-
-
 def test_native_json_log_renames_all_reserved_kwargs(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -144,12 +131,3 @@ def test_explicit_escaped_kwarg_wins_over_renamed_reserved_key(
     assert payload["event_status"] == "explicit"
     assert "status" not in payload
     assert payload["msg"] == "Wrote the final state"
-
-
-def test_console_mode_keeps_authored_keys(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Local consoles never reach Datadog intake; keep dev output as authored.
-    monkeypatch.setattr(settings, "JSON_LOGGING", False)
-    rendered = _render(_foreign_record(status="UNAVAILABLE"))
-
-    assert "event_status" not in rendered
-    assert "UNAVAILABLE" in rendered

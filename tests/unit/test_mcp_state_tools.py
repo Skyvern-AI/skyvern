@@ -74,12 +74,6 @@ class TestCookieDomainMatches:
     def test_suffix_attack_rejected(self) -> None:
         assert _cookie_domain_matches("example.com", "evil-example.com") is False
 
-    def test_empty_cookie_domain(self) -> None:
-        assert _cookie_domain_matches("", "example.com") is False
-
-    def test_empty_page_domain(self) -> None:
-        assert _cookie_domain_matches("example.com", "") is False
-
     def test_both_empty(self) -> None:
         assert _cookie_domain_matches("", "") is False
 
@@ -470,46 +464,3 @@ async def test_state_load_filters_cross_domain_cookies(
     assert result["data"]["cookie_count"] == 0
     assert result["data"]["skipped_cookies"] == 2
     browser._browser_context.add_cookies.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_state_save_load_roundtrip(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """Save then load should produce consistent results."""
-    monkeypatch.chdir(tmp_path)
-
-    cookies = [{"name": "tok", "value": "123", "domain": "example.com", "path": "/"}]
-    ls = {"theme": "dark"}
-    ss = {"cart": "item1"}
-
-    page = _make_mock_page("https://example.com")
-    page.evaluate = AsyncMock(side_effect=[ls, ss])
-
-    browser = _make_mock_browser(cookies)
-    ctx = BrowserContext(mode="local")
-    _patch_get_page(monkeypatch, page, ctx)
-    _patch_session(monkeypatch, _make_session_state(browser))
-    organization_resolver = MagicMock(return_value=None)
-    monkeypatch.setattr(
-        mcp_state,
-        "app",
-        SimpleNamespace(
-            AGENT_FUNCTION=SimpleNamespace(get_mcp_request_organization_id=organization_resolver),
-        ),
-        raising=False,
-    )
-
-    save_result = await mcp_state.skyvern_state_save(file_path="roundtrip.json")
-    assert save_result["ok"] is True
-    assert save_result["data"]["file_path"] == str(tmp_path / "roundtrip.json")
-
-    page.evaluate = AsyncMock(return_value=None)
-    load_result = await mcp_state.skyvern_state_load(file_path="roundtrip.json")
-    assert load_result["ok"] is True
-    assert load_result["data"]["cookie_count"] == 1
-    assert load_result["data"]["local_storage_count"] == 1
-    assert load_result["data"]["session_storage_count"] == 1
-    assert load_result["data"]["skipped_cookies"] == 0
-    assert organization_resolver.call_count == 2

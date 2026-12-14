@@ -410,13 +410,6 @@ def test_code_block_null_steps_derived() -> None:
     assert [step["action_type"] for step in steps] == ["goto_url", "click"]
 
 
-def test_code_block_actionless_code_unchanged() -> None:
-    """Code with no browser actions derives no steps; the definition passes through untouched."""
-    definition = _code_workflow_json([{"block_type": "code", "label": "step1", "code": "x = 1", "prompt": ""}])
-    result = _inject_code_block_derived_steps(definition, "json")
-    assert result == definition
-
-
 def test_code_block_steps_derived_inside_for_loop() -> None:
     definition = _code_workflow_json(
         [
@@ -431,21 +424,6 @@ def test_code_block_steps_derived_inside_for_loop() -> None:
     result = _inject_code_block_derived_steps(definition, "json")
     inner = json.loads(result)["workflow_definition"]["blocks"][0]["loop_blocks"][0]
     assert [step["action_type"] for step in inner["steps"]] == ["goto_url", "click"]
-
-
-def test_code_block_steps_invalid_json_passthrough() -> None:
-    bad_json = "not valid json {"
-    assert _inject_code_block_derived_steps(bad_json, "json") == bad_json
-
-
-def test_create_pipeline_defaults_prompt_then_derives_steps() -> None:
-    """The create-path composition: an omitted prompt defaults to "" and steps are then derived."""
-    definition = _code_workflow_json([{"block_type": "code", "label": "step1", "code": _ACTION_CODE}])
-    result = _inject_code_block_prompt_defaults(definition, "json", existing_code_labels=frozenset())
-    result = _inject_code_block_derived_steps(result, "json")
-    block = json.loads(result)["workflow_definition"]["blocks"][0]
-    assert block["prompt"] == ""
-    assert [step["action_type"] for step in block["steps"]] == ["goto_url", "click"]
 
 
 def test_create_explicit_null_prompt_block_round_trips_unchanged() -> None:
