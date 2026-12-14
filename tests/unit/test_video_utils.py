@@ -5,6 +5,7 @@ import os
 import shutil
 import struct
 import subprocess
+import sys
 from datetime import UTC, datetime
 from io import BytesIO
 from pathlib import Path
@@ -24,6 +25,7 @@ from skyvern.webeye.video_utils import (
     probe_media_duration_seconds,
     probe_video_packet_duration_seconds,
 )
+from tests.unit.scoped_asyncio import ScopedAsyncio
 
 
 def _write_unfinalized_webm(path: str) -> bytes:
@@ -183,75 +185,54 @@ async def test_finalize_webm_falls_back_on_ffmpeg_error(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_finalize_webm_kills_ffmpeg_on_cancellation(tmp_path) -> None:
-    src = str(tmp_path / "src.webm")
-    _write_unfinalized_webm(src)
-
-    killed = False
-    waited = False
-    output_paths: list[str] = []
-
-    class FakeProcess:
-        returncode = None
-
-        async def communicate(self):
-            return b"", b""
-
-        def kill(self):
-            nonlocal killed
-            killed = True
-            self.returncode = -9
-
-        async def wait(self):
-            nonlocal waited
-            waited = True
-            return self.returncode
-
-    async def fake_exec(*args, **kwargs):
-        output_path = args[-1]
-        output_paths.append(output_path)
-        with open(output_path, "wb") as f:
-            f.write(b"PARTIAL_OUTPUT")
-        return FakeProcess()
-
-    async def immediate_cancel(coro, timeout):
-        coro.close()
-        raise asyncio.CancelledError()
-
-    with patch.object(video_utils.shutil, "which", return_value="/usr/bin/ffmpeg"):
-        with patch.object(video_utils.asyncio, "create_subprocess_exec", side_effect=fake_exec):
-            with patch.object(video_utils.asyncio, "wait_for", side_effect=immediate_cancel):
-                with pytest.raises(asyncio.CancelledError):
-                    await finalize_webm(src)
-
-    assert killed
-    assert waited
-    assert output_paths
-    assert not any(os.path.exists(output_path) for output_path in output_paths)
-
-
-@pytest.mark.asyncio
-async def test_finalize_webm_falls_back_on_timeout(tmp_path) -> None:
+@pytest.mark.parametrize("failure", [asyncio.CancelledError, TimeoutError])
+async def test_finalize_webm_reaps_child_with_a_full_pipe(tmp_path, monkeypatch, failure) -> None:
     src = str(tmp_path / "src.webm")
     expected = _write_unfinalized_webm(src)
+    process = None
+    output_path = None
 
-    async def fake_exec(*args, **kwargs):
-        proc = AsyncMock()
-        proc.communicate = AsyncMock(side_effect=asyncio.TimeoutError())
-        proc.kill = lambda: None
-        proc.wait = AsyncMock(return_value=0)
-        return proc
+    async def start_child(*args, **kwargs):
+        nonlocal process, output_path
+        output_path = Path(args[-1])
+        output_path.write_bytes(b"partial output")
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            "import os\nwhile True: os.write(2, b'x' * 4096)",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            limit=4096,
+        )
+        return process
 
-    async def immediate_timeout(coro, timeout):
+    async def interrupt_read(coro, timeout):
+        assert process is not None and process.stderr is not None
         coro.close()
-        raise asyncio.TimeoutError()
+        # Simulate interruption of communicate after the reader stopped draining a full pipe.
+        async with asyncio.timeout(5):
+            while not process.stderr._paused:
+                await asyncio.sleep(0.005)
+        raise failure()
 
-    with patch.object(video_utils.shutil, "which", return_value="/usr/bin/ffmpeg"):
-        with patch.object(video_utils.asyncio, "create_subprocess_exec", side_effect=fake_exec):
-            with patch.object(video_utils.asyncio, "wait_for", side_effect=immediate_timeout):
-                result = await finalize_webm(src)
+    monkeypatch.setattr(video_utils.shutil, "which", lambda _: sys.executable)
+    monkeypatch.setattr(
+        video_utils, "asyncio", ScopedAsyncio(create_subprocess_exec=start_child, wait_for=interrupt_read)
+    )
+    try:
+        if failure is asyncio.CancelledError:
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(finalize_webm(src), 8)
+        else:
+            assert await asyncio.wait_for(finalize_webm(src), 8) == expected
 
-    assert result == expected
+        assert process is not None and process.returncode == -9
+        assert output_path is not None and not output_path.exists()
+    finally:
+        if process is not None:
+            if process.returncode is None:
+                process.kill()
+            await process.communicate()
 
 
 @pytest.mark.asyncio
@@ -401,23 +382,20 @@ async def test_probe_media_duration_cancellation_kills_ffprobe(tmp_path) -> None
     src = tmp_path / "v.mp4"
     src.write_bytes(b"x")
     killed = False
-    waited = False
+    drained = False
 
     class FakeProcess:
         returncode = None
 
         async def communicate(self):
+            nonlocal drained
+            drained = True
             return b"", b""
 
         def kill(self):
             nonlocal killed
             killed = True
             self.returncode = -9
-
-        async def wait(self):
-            nonlocal waited
-            waited = True
-            return self.returncode
 
     async def immediate_cancel(coro, timeout):
         coro.close()
@@ -432,7 +410,7 @@ async def test_probe_media_duration_cancellation_kills_ffprobe(tmp_path) -> None
         await probe_media_duration_seconds(str(src))
 
     assert killed
-    assert waited
+    assert drained
 
 
 @pytest.mark.asyncio
