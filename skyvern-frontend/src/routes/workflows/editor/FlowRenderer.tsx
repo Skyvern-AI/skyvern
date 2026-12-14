@@ -121,6 +121,7 @@ import {
 import { isHeightCollapseAnimation } from "./collapse/collapseRelayoutAnimations";
 import {
   centeredNodeViewport,
+  entryWidthFitViewport,
   isMeaningfulPaneResize,
   isViewportStranded,
   PANE_FIT_DEBOUNCE_MS,
@@ -2070,6 +2071,8 @@ function FlowRenderer({
   const paneSettleRef = useRef<(() => void) | null>(null);
   const initialPaneTargetRef = useRef<{
     nodeId: string;
+    // No block was chosen: zoom out only as far as the flow's width needs.
+    fitWidth: boolean;
     ready: boolean;
     interactionAt: number;
   } | null>(null);
@@ -2096,14 +2099,20 @@ function FlowRenderer({
       const node = reactFlowInstance.getNode(target.nodeId);
       const internal = reactFlowInstance.getInternalNode(target.nodeId);
       if (!node || node.hidden || !internal) return false;
-      const viewport = centeredNodeViewport({
-        pane,
-        bounds: {
-          ...internal.internals.positionAbsolute,
-          width: internal.measured.width ?? 0,
-          height: internal.measured.height ?? 0,
-        },
-      });
+      const nodeBounds = {
+        ...internal.internals.positionAbsolute,
+        width: internal.measured.width ?? 0,
+        height: internal.measured.height ?? 0,
+      };
+      const viewport = target.fitWidth
+        ? entryWidthFitViewport({
+            pane,
+            bounds: reactFlowInstance.getNodesBounds(
+              reactFlowInstance.getNodes().filter((n) => !n.hidden),
+            ),
+            start: nodeBounds,
+          })
+        : centeredNodeViewport({ pane, bounds: nodeBounds });
       if (!viewport) return false;
       fitViewInProgressRef.current = true;
       void reactFlowInstance.setViewport(viewport);
@@ -2447,6 +2456,7 @@ function FlowRenderer({
         if (!node) return;
         const target = {
           nodeId: node.id,
+          fitWidth: !isWorkflowBlockNode(node),
           ready: false,
           interactionAt: initialPaneInteractionAtRef.current,
         };
@@ -2544,8 +2554,8 @@ function FlowRenderer({
         return;
       }
       if (initialPaneTargetRef.current) {
-        // Initial pane-key effects must not replace the selected-node center
-        // with a whole-chain fit-width recenter.
+        // Initial pane-key effects must not replace the entry view (a chosen
+        // block's center, or Start at the width fit) with a pane recenter.
         initialFit(size);
         return;
       }
