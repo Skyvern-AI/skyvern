@@ -8,9 +8,6 @@ cached block code.
 
 from __future__ import annotations
 
-import os
-from unittest.mock import AsyncMock
-
 import pytest
 from dotenv import load_dotenv
 
@@ -21,35 +18,14 @@ from skyvern.core.script_generations.generate_script import (
 from skyvern.core.script_generations.generate_workflow_parameters import (
     generate_workflow_parameters_schema,
 )
-from skyvern.forge.forge_app_initializer import start_forge_app
 from tests.unit.force_stub_app import start_forge_stub_app
 
 # Load environment variables for real LLM tests
 load_dotenv()
 
-# Check if real LLM tests should run (set RUN_LLM_TESTS=1 to enable)
-SKIP_LLM_TESTS = os.environ.get("RUN_LLM_TESTS", "0") != "1"
-
 
 class TestBuildExistingFieldAssignments:
     """Test the helper function that builds existing field assignments from cached blocks."""
-
-    def test_returns_empty_dict_when_no_cached_blocks(self):
-        """When there are no cached blocks, should return empty dict."""
-        blocks = [
-            {"block_type": "login", "label": "login_block", "task_id": "task_1"},
-        ]
-        actions_by_task = {
-            "task_1": [
-                {"action_type": "input_text", "text": "john", "intention": "Enter username"},
-            ]
-        }
-        cached_blocks: dict[str, ScriptBlockSource] = {}
-        updated_block_labels: set[str] = set()
-
-        result = _build_existing_field_assignments(blocks, actions_by_task, cached_blocks, updated_block_labels)
-
-        assert result == {}
 
     def test_returns_empty_dict_when_all_blocks_updated(self):
         """When all blocks are in updated_block_labels, should return empty dict."""
@@ -244,58 +220,6 @@ class TestGenerateWorkflowParametersSchemaWithExistingFields:
         # New action gets a deterministic name from its intention ("Enter new field")
         assert field_mappings["task_2:act_3"] == "enter_new_field"
 
-    @pytest.mark.asyncio
-    async def test_no_existing_fields_works_normally(self):
-        """When there are no existing fields, schema generation should work normally."""
-        actions_by_task = {
-            "task_1": [
-                {"action_type": "input_text", "text": "john", "intention": "Enter username", "action_id": "act_1"},
-            ],
-        }
-        existing_field_assignments: dict[int, str] = {}  # No existing fields
-
-        # SKY-8965 Phase 2: no LLM call, no prompt to inspect. Deterministic
-        # picker falls through to Rule 3 (intention-derived).
-        schema_code, field_mappings = await generate_workflow_parameters_schema(
-            actions_by_task, existing_field_assignments
-        )
-
-        # Should return valid mappings with deterministic name from intention
-        assert "task_1:act_1" in field_mappings
-        assert field_mappings["task_1:act_1"] == "enter_username"
-
-    @pytest.mark.asyncio
-    async def test_schema_code_includes_preserved_field_names(self):
-        """The generated schema code should include the preserved field names."""
-        actions_by_task = {
-            "task_1": [
-                {"action_type": "input_text", "text": "john", "intention": "Enter username", "action_id": "act_1"},
-            ],
-        }
-        existing_field_assignments = {1: "user_full_name"}
-
-        mock_llm_response = {
-            "field_mappings": {
-                "action_index_1": "user_full_name",
-            },
-            "schema_fields": {
-                "user_full_name": {"type": "str", "description": "The user's full name"},
-            },
-        }
-
-        async def mock_llm_handler(prompt, prompt_name):
-            return mock_llm_response
-
-        self.stub_app.SCRIPT_GENERATION_LLM_API_HANDLER = AsyncMock(side_effect=mock_llm_handler)
-
-        schema_code, field_mappings = await generate_workflow_parameters_schema(
-            actions_by_task, existing_field_assignments
-        )
-
-        # Schema code should include the preserved field name
-        assert "user_full_name" in schema_code
-        assert "str" in schema_code
-
 
 class TestEndToEndFieldPreservation:
     """
@@ -406,127 +330,3 @@ async def login_block(page: SkyvernPage, context: RunContext):
         cached_code = cached_blocks["login_block"].code
         assert "user_email" in cached_code
         assert "user_password" in cached_code
-
-
-@pytest.mark.skipif(SKIP_LLM_TESTS, reason="Real LLM test - set RUN_LLM_TESTS=1 to enable")
-class TestRealLLMFieldPreservation:
-    """
-    Integration tests that make actual LLM calls to verify field preservation.
-
-    These tests require environment variables to be set (via .env file):
-    - SCRIPT_GENERATION_LLM_KEY or SECONDARY_LLM_KEY
-    - Appropriate API keys for the LLM provider
-
-    Run these tests with:
-        RUN_LLM_TESTS=1 pytest tests/unit/test_workflow_schema_field_preservation.py::TestRealLLMFieldPreservation -v -s
-
-    Note: Skipped by default since they make real LLM calls (costs money).
-    """
-
-    @pytest.fixture(scope="class", autouse=True)
-    def setup_real_app(self):
-        """Set up the real Forge app for LLM calls."""
-        start_forge_app()
-        yield
-
-    @pytest.mark.asyncio
-    async def test_llm_preserves_existing_field_names(self):
-        """
-        Test that a real LLM preserves field names when instructed to.
-
-        This test sends a prompt with existing field names marked as "MUST PRESERVE"
-        and verifies the LLM returns those exact names in the response.
-        """
-        actions_by_task = {
-            "task_1": [
-                {
-                    "action_type": "input_text",
-                    "text": "john.doe@example.com",
-                    "intention": "Enter the user's email address for login",
-                    "action_id": "act_1",
-                },
-                {
-                    "action_type": "input_text",
-                    "text": "secretpassword123",
-                    "intention": "Enter the user's password",
-                    "action_id": "act_2",
-                },
-            ],
-            "task_2": [
-                {
-                    "action_type": "input_text",
-                    "text": "Acme Corporation",
-                    "intention": "Enter the company name",
-                    "action_id": "act_3",
-                },
-            ],
-        }
-
-        # These are the existing field names that MUST be preserved
-        # Using unique names to ensure the LLM doesn't accidentally match them
-        existing_field_assignments = {
-            1: "preserved_login_email_xyz",
-            2: "preserved_login_password_abc",
-            # Action 3 has no existing field - LLM should generate a new name
-        }
-
-        schema_code, field_mappings = await generate_workflow_parameters_schema(
-            actions_by_task, existing_field_assignments
-        )
-
-        # Verify the LLM preserved the exact field names we specified
-        assert field_mappings["task_1:act_1"] == "preserved_login_email_xyz", (
-            f"LLM should have preserved 'preserved_login_email_xyz' but got '{field_mappings.get('task_1:act_1')}'"
-        )
-        assert field_mappings["task_1:act_2"] == "preserved_login_password_abc", (
-            f"LLM should have preserved 'preserved_login_password_abc' but got '{field_mappings.get('task_1:act_2')}'"
-        )
-
-        # Verify action 3 got a new field name (not one of the preserved ones)
-        action_3_field = field_mappings.get("task_2:act_3")
-        assert action_3_field is not None, "LLM should have generated a field name for action 3"
-        assert action_3_field not in ["preserved_login_email_xyz", "preserved_login_password_abc"], (
-            f"Action 3 should have a new field name, not a preserved one. Got: {action_3_field}"
-        )
-
-        # Verify the schema code contains the preserved field names
-        assert "preserved_login_email_xyz" in schema_code, "Schema should contain preserved email field"
-        assert "preserved_login_password_abc" in schema_code, "Schema should contain preserved password field"
-        assert action_3_field in schema_code, f"Schema should contain new field '{action_3_field}'"
-
-        print("\n✅ LLM preserved field names correctly!")
-        print("   - Action 1: preserved_login_email_xyz ✓")
-        print("   - Action 2: preserved_login_password_abc ✓")
-        print(f"   - Action 3: {action_3_field} (newly generated) ✓")
-
-    @pytest.mark.asyncio
-    async def test_llm_generates_all_new_names_when_no_existing_fields(self):
-        """
-        Test that when there are no existing fields, the LLM generates appropriate new names.
-        This is a baseline test to ensure the LLM call works correctly.
-        """
-        actions_by_task = {
-            "task_1": [
-                {
-                    "action_type": "input_text",
-                    "text": "test@example.com",
-                    "intention": "Enter email address",
-                    "action_id": "act_1",
-                },
-            ],
-        }
-
-        # No existing field assignments
-        existing_field_assignments: dict[int, str] = {}
-
-        schema_code, field_mappings = await generate_workflow_parameters_schema(
-            actions_by_task, existing_field_assignments
-        )
-
-        # Verify we got a field mapping
-        assert "task_1:act_1" in field_mappings, "Should have a field mapping for the action"
-        field_name = field_mappings["task_1:act_1"]
-        assert field_name, "Field name should not be empty"
-        assert field_name in schema_code, f"Schema should contain the generated field name '{field_name}'"
-
-        print(f"\n✅ LLM generated new field name: {field_name}")

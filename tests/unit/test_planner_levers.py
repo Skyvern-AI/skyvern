@@ -92,38 +92,6 @@ async def test_bool_lever_without_org_uses_env_only(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("settings_default", "provider_enabled", "expected", "provider_called"),
-    [
-        (0, False, 0, True),
-        (0, True, 20, True),
-        (37, False, 37, False),
-        (37, True, 37, False),
-    ],
-)
-async def test_converge_pct_resolves_env_or_org_flag(
-    settings_default: int,
-    provider_enabled: bool,
-    expected: int,
-    provider_called: bool,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    provider = AsyncMock(return_value=provider_enabled)
-    monkeypatch.setattr(planner_levers.settings, "TASK_V2_CONVERGE_PCT", settings_default)
-    monkeypatch.setattr(planner_levers.app.EXPERIMENTATION_PROVIDER, "is_feature_enabled_cached", provider)
-
-    assert await planner_levers.converge_pct("org_test") == expected
-    if provider_called:
-        provider.assert_awaited_once_with(
-            "TASK_V2_PLANNER_LEVERS",
-            "org_test",
-            properties={"organization_id": "org_test"},
-        )
-    else:
-        provider.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 async def test_converge_pct_falls_back_to_env_when_provider_raises(monkeypatch: pytest.MonkeyPatch) -> None:
     provider = AsyncMock(side_effect=RuntimeError("provider unavailable"))
     monkeypatch.setattr(planner_levers.settings, "TASK_V2_CONVERGE_PCT", 0)

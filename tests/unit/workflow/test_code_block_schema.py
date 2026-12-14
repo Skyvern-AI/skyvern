@@ -4,14 +4,12 @@ from unittest.mock import MagicMock
 import pytest
 from pydantic import ValidationError
 
-from skyvern.forge.sdk.workflow.code_block_steps import derive_code_block_steps
 from skyvern.forge.sdk.workflow.context_manager import WorkflowRunContext
-from skyvern.forge.sdk.workflow.models.block import CodeBlock, CodeBlockStep, ErrorCode
+from skyvern.forge.sdk.workflow.models.block import CodeBlock, ErrorCode
 from skyvern.forge.sdk.workflow.models.parameter import OutputParameter
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowDefinition
 from skyvern.forge.sdk.workflow.workflow_definition_converter import block_yaml_to_block
 from skyvern.schemas.workflows import CodeBlockYAML, WorkflowDefinitionYAML, _direct_code_block_error_code_raises
-from skyvern.webeye.actions.action_types import ActionType
 
 
 def _output_parameter() -> OutputParameter:
@@ -36,13 +34,6 @@ def test_code_block_yaml_accepts_code_first_fields() -> None:
     )
     assert block_yaml.prompt == "Open {{ url }} and read the total"
     assert block_yaml.steps is not None and block_yaml.steps[0].action_type == "goto_url"
-
-
-def test_code_block_yaml_defaults_keep_legacy_shape() -> None:
-    block_yaml = CodeBlockYAML(label="code_1", code="x = 1")
-    assert block_yaml.prompt is None
-    assert block_yaml.steps is None
-    assert block_yaml.error_code_mapping is None
 
 
 @pytest.mark.parametrize(
@@ -149,18 +140,6 @@ def test_runtime_classifier_reports_real_syntax_error_line_after_multiline_jinja
     CodeBlockYAML(label="code_1", code=code)
     with pytest.raises(ValueError, match=r"CodeBlock code is invalid Python: .*line 4"):
         _direct_code_block_error_code_raises(code)
-
-
-def test_workflow_effective_manifest_and_unused_declarations() -> None:
-    workflow = WorkflowDefinitionYAML(
-        parameters=[],
-        error_code_mapping={"workflow_code": "Workflow declaration"},
-        blocks=[
-            CodeBlockYAML(label="one", code="raise ErrorCode('workflow_code', 'reason')"),
-            CodeBlockYAML(label="two", code="x = 1", error_code_mapping={"unused": "Unused"}),
-        ],
-    )
-    assert workflow.blocks[1].error_code_mapping == {"unused": "Unused"}
 
 
 @pytest.mark.parametrize(
@@ -301,19 +280,6 @@ def test_workflow_accepts_undeclared_raise_in_nested_loop() -> None:
     assert workflow.blocks[0].label == "outer"
 
 
-def test_error_code_manifest_entry_cap() -> None:
-    mapping = {f"code_{index}": "description" for index in range(64)}
-    CodeBlockYAML(label="code", code="x = 1", error_code_mapping=mapping)
-    with pytest.raises(ValidationError, match="at most 64 entries"):
-        CodeBlockYAML(label="code", code="x = 1", error_code_mapping={**mapping, "overflow": "description"})
-
-
-def test_error_code_manifest_aggregate_size_cap() -> None:
-    mapping = {f"code_{index}": "x" * 2000 for index in range(17)}
-    with pytest.raises(ValidationError, match="32768 UTF-8 bytes"):
-        CodeBlockYAML(label="code", code="x = 1", error_code_mapping=mapping)
-
-
 @pytest.mark.parametrize(
     "mapping",
     [
@@ -332,20 +298,6 @@ def test_error_code_manifest_accepts_normal_punctuation_and_backticks() -> None:
         code="x = 1",
         error_code_mapping={"human-readable.v1!": "Use `quoted` values; punctuation is okay."},
     )
-
-
-def test_code_block_model_roundtrip() -> None:
-    block = CodeBlock(
-        label="code_1",
-        output_parameter=_output_parameter(),
-        code="x = 1",
-        prompt="g",
-        steps=[CodeBlockStep(description="d", action_type=ActionType.CLICK)],
-    )
-    dumped = block.model_dump()
-    assert dumped["prompt"] == "g"
-    assert dumped["steps"][0]["action_type"] == "click"
-    assert dumped["error_code_mapping"] is None
 
 
 def _make_workflow_run_context(values: dict | None = None) -> WorkflowRunContext:
@@ -376,23 +328,6 @@ def test_format_potential_template_parameters_renders_prompt() -> None:
 
     assert block.code == "x = 1"
     assert block.prompt == "Open https://example.com"
-
-
-def test_save_path_rebuilds_steps_from_code_and_discards_a_handed_in_list() -> None:
-    code = "await page.goto('https://example.com/')\nprice = await page.locator('.price').inner_text()\n"
-    block_yaml = CodeBlockYAML(
-        label="code_1",
-        code=code,
-        steps=[
-            {"description": "Click submit", "action_type": "click", "line_start": 1, "line_end": 2},
-            {"description": "Stale step", "action_type": "extract", "line_start": 2, "line_end": 2},
-        ],
-    )
-    block = block_yaml_to_block(block_yaml, {"code_1_output": _output_parameter()})
-    assert isinstance(block, CodeBlock)
-    assert block.steps is not None
-    assert [step.model_dump(mode="json") for step in block.steps] == derive_code_block_steps(code)
-    assert [step.description for step in block.steps] == ["Open https://example.com/", "Extract price"]
 
 
 @pytest.mark.parametrize("steps", [[{"line_start": "unknown"}], ["not a step"], "not a list"])

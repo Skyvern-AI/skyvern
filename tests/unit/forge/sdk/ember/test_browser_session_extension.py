@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import json
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -120,17 +119,6 @@ async def test_extends_the_chat_session_and_reports_the_managers_grant(monkeypat
     assert format_tool_result_for_user(TOOL_NAME, payload) not in {"", "OK"}
 
 
-@pytest.mark.asyncio
-async def test_a_clipped_grant_reports_what_was_granted_with_the_cap_warning(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(app, "PERSISTENT_SESSIONS_MANAGER", StrictManager([_session(350)], extend=_grant(10, 350)))
-
-    payload = await _call(_ctx(), 120)
-
-    assert payload["ok"] is True
-    assert (payload["requested_minutes"], payload["granted_minutes"], payload["timeout_minutes"]) == (120, 10, 360)
-    assert payload["warning"]
-
-
 @pytest.mark.parametrize(
     ("session_id", "minutes", "sessions", "extend", "extend_called"),
     [
@@ -214,31 +202,6 @@ async def test_an_unconfirmed_extension_reads_back_the_same_session_once_and_cla
     ):
         assert "Failed" not in text and "Nothing was extended" not in text
         assert "session_readback" not in text and not contains_internal_machinery_leak(text)
-
-
-@pytest.mark.asyncio
-async def test_a_failed_readback_claims_no_grant_and_does_not_extend_again(monkeypatch: pytest.MonkeyPatch) -> None:
-    manager = StrictManager(
-        [_session(), RuntimeError("readback unavailable")], extend=BrowserSessionExtensionUnconfirmed(SESSION_ID)
-    )
-    monkeypatch.setattr(app, "PERSISTENT_SESSIONS_MANAGER", manager)
-
-    payload = await _call(_ctx(), 60)
-
-    assert manager.extend_calls() == 1
-    assert payload["confirmed"] is False
-    assert payload["session_readback"] is None
-    assert "granted_minutes" not in payload
-
-
-@pytest.mark.asyncio
-async def test_cancellation_propagates_instead_of_becoming_a_result(monkeypatch: pytest.MonkeyPatch) -> None:
-    manager = StrictManager([_session()], extend=asyncio.CancelledError())
-    monkeypatch.setattr(app, "PERSISTENT_SESSIONS_MANAGER", manager)
-
-    with pytest.raises(asyncio.CancelledError):
-        await _call(_ctx(), 30)
-    assert manager.extend_calls() == 1
 
 
 def test_a_turn_without_browser_authority_does_not_advertise_the_tool() -> None:

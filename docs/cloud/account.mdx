@@ -25,11 +25,14 @@ Everything in Skyvern (agents, runs, credentials, API keys, credits) belongs to 
 | Group | Page | What it holds |
 |---|---|---|
 | Organization | **General** | Organization ID and name, organization profile |
-| | **Members** | Invite teammates and manage their roles |
+| | **Members** | Invite teammates and manage their roles. Admins only |
 | | **Billing** | Plan, credit usage, extra credits, payment method |
 | | **API keys** | Your organization's keys, **Create API key**, **Rotate** and **Revoke** |
+| | **Audit log** | Configuration, membership and run activity, and its export |
 | | **Limits** | Step limits and artifact link expiry |
 | | **Models** | Custom LLMs and default models |
+| | **Labels** | Appears when labels are turned on for your organization |
+| | **Email forwarding** | Forwarding addresses for verification emails, on plans that include [email forwarding](/cloud/integrations) |
 | Account | **Profile** | Your name, email addresses and connected accounts |
 | | **Security** | Password, two-factor authentication, passkeys, active sessions |
 | | **Notifications** | Which emails Skyvern sends you |
@@ -161,7 +164,7 @@ Each person in an organization is an **Admin**, a **Member** or a **Billing Admi
 |---|---|
 | **Admin** | Everything in the organization, and the only role that can manage member roles and turn role-based access control on. |
 | **Member** | Build, run and edit agents, manage credentials, view runs and results, and reach Billing and API keys, subject to the limits below. |
-| **Billing Admin** | The same access as a Member until role-based access control is on. After that, only Billing, unless an Admin gives them another role. |
+| **Billing Admin** | The same access as a Member until role-based access control is on, except that signing in from an MCP client is refused with `403` and `MCP sign-in requires an organization Admin or Member role.` After that, only Billing, unless an Admin gives them another role. |
 
 **Role-based access control is opt-in and needs the Enterprise plan.** Until an Admin turns it on, a Member can access most organization actions. Managing member roles and SFTP and Concord fax adapter configuration remain Admin-only either way, including configuration reads and writes. A Member can't grant themselves more access or switch role-based access control on.
 
@@ -256,7 +259,7 @@ Link: <https://skyvern.com/docs/changelog>; rel="deprecation"; type="text/html"
 `Deprecation` carries the moment the endpoint became deprecated, `Sunset` the moment it stops responding, and the `Link` header points at the announcement explaining the migration.
 
 <Note>
-No `/v1` endpoint is deprecated today, so these headers are not present on any current response. The two deprecations in flight are field-level and documented in place: the `title` query parameter on `GET /v1/agents` (use `search_key`) and `publish_workflow` on task creation.
+No `/v1` endpoint is deprecated today, so these headers are not present on any current response. The deprecations in flight are field-level, and the OpenAPI specification marks each one `deprecated`: the `title` query parameter on `GET /v1/agents` (use `search_key`), `publish_workflow` on task creation, `type` on one-time codes (Skyvern detects the code type from the content), `no_results_error_code` and `no_match_error_code` on the Search block (use `error_code_mapping`), `copilot_authored` on agents (use `ember_authored`) and `copilot_session_id` on runs (use `ember_session_id`).
 </Note>
 
 #### Building a client that survives changes
@@ -278,7 +281,7 @@ Questions about a migration: [support@skyvern.com](mailto:support@skyvern.com).
 
 ## Billing and credits
 
-Open **Settings → Billing**. On the Trial and Hobby plans, the **Upgrade plan** link at the bottom of the sidebar opens the same page; on other plans it reads **Plan & usage**. Every Admin and Member can reach Billing, unless your organization enables [role-based access control](#roles) and withholds the billing actions from their role.
+Open **Settings → Billing**. During your trial, the sidebar shows a **Trial** box with the credits and days you have left, and its **Choose a plan** link opens the same page. After the trial, the link at the bottom of the sidebar reads **Upgrade plan** on Hobby or without a paid plan, and **Plan & usage** on other plans. Every Admin and Member can reach Billing, unless your organization enables [role-based access control](#roles) and withholds the billing actions from their role.
 
 ### How credits are used
 
@@ -328,7 +331,7 @@ On a paid plan, **Buy Extra Credits** lets you top up with a one-time purchase (
 
 ### Runs refused for credits
 
-Skyvern checks credits before it starts a run and returns `402` if they don't cover it. Scheduled runs and retries are checked as they start, so an out-of-credit run fails before a browser opens. Code, Text Prompt and PDF Fill blocks and cached actions are checked when the run reaches them: a refused block fails and the run stops, even when **On block failure** would otherwise continue.
+Skyvern checks credits before it starts a run and returns `402` if they don't cover it. Scheduled runs and retries are checked as they start, so an out-of-credit run fails before a browser opens. Code, Text Prompt, PDF Fill and Agent blocks and cached actions are checked when the run reaches them: a refused block fails and the run stops, even when **On block failure** would otherwise continue.
 
 | Message | Why | Fix |
 |---|---|---|
@@ -338,13 +341,11 @@ Skyvern checks credits before it starts a run and returns `402` if they don't co
 
 ## Members
 
-Go to **Settings → Members** to invite teammates by email and manage their roles. **Invite teammates** in the organization menu at the top of the sidebar opens the same page. Members share the organization's agents, runs, credentials, API key and credits.
+Admins go to **Settings → Members** to invite teammates by email and manage their roles. **Invite teammates** in the organization menu at the top of the sidebar opens the same page. Only Admins see the page and the menu item, whether or not role-based access control is on. Members share the organization's agents, runs, credentials, API key and credits.
 
 Pick a role when you invite someone, and change it later from the member list: **Admin**, **Member** or **Billing Admin**. [Roles](#roles) explains what each one can do. With role-based access control on, the invite dialog also offers **Read-only**. That invitee holds Read-only from their first sign-in instead of the Builder access a **Member** invite gives, and their pending row reads **Read-only**.
 
-<img src="/images/cloud/cloud-settings-members.png" alt="Settings, Members page showing No organization yet and the Create organization button" />
-
-If you signed up without an organization, Members shows **No organization yet**. Click **Create organization**, then invite people.
+If you signed up without an organization, Settings has no **Members** page. Choose **New organization** in the menu at the top of the sidebar, then invite people from **Settings → Members**.
 
 <Warning>
 When someone leaves, remove them here and [rotate the API key](#rotate-your-key) if they had it. Removing a member doesn't revoke a key they copied.
@@ -361,7 +362,7 @@ When someone leaves, remove them here and [rotate the API key](#rotate-your-key)
   | **Max Steps Per Run** | Total steps across all blocks in an agent run. Blank means no run-level cap. | 1-1,000 |
   | **Artifact URL Expiry (minutes)** | How long download links for PDFs and exported files stay valid. Blank means 720 minutes (12 hours). Screenshot and recording links always expire after 1 hour. | 60-10,080 (7 days) |
 
-- **Models** has two cards. **Custom LLMs** adds your own OpenAI-compatible, Ollama or OpenRouter models. **Default Models** picks the **Smart LLM** and **Fast LLM** your runs use, or **Skyvern Default**.
+- **Models** has two cards. **Custom LLMs** adds your own OpenAI-compatible, Ollama, OpenRouter or Gemini models. **Default Models** picks the **Smart LLM** and **Fast LLM** your runs use, or **Skyvern Default**.
 
   Under **Advanced parameters** on a custom model, Skyvern refuses names it sets itself and names that would send the call somewhere other than its **API Base**: `model`, `messages`, `api_key`, `api_base`, `api_version`, `model_info`, `custom_llm_provider`, `drop_params`, `stream`, `tools`, `base_url`, `fallbacks`, `context_window_fallback_dict`, `model_list`, `deployment_id` and `azure`. Change a saved model's **Provider** or **API Base** and Skyvern asks for the **API Key**, and any header values under `extra_headers`, again, because the stored ones belong to the old endpoint.
 - **Labels** appears when labels are turned on for your organization.

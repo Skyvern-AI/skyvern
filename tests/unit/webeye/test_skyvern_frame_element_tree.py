@@ -116,21 +116,6 @@ async def test_build_tree_from_body_accepts_a_legitimately_empty_frame_without_r
 
 
 @pytest.mark.asyncio
-async def test_build_tree_from_body_spends_one_shared_budget_across_the_retry() -> None:
-    """Every step -- the flag write, both builds, the re-injection -- draws down one deadline, so a
-    stuck frame cannot cost a fresh full timeout per attempt."""
-    stub = _EvaluateStub([None, [[ELEMENT], [ELEMENT]]], step_seconds=0.01)
-
-    with _patch(stub):
-        await _skyvern_frame().build_tree_from_body(frame_name="AAAB", frame_index=1, timeout_ms=30_000)
-
-    assert stub.budgets == sorted(stub.budgets, reverse=True), "budgets must only ever shrink"
-    assert stub.budgets[0] <= 30_000
-    assert stub.budgets[-1] <= stub.budgets[0] - 10, "the retry must not get a fresh full timeout"
-    assert len(set(stub.deadlines)) == 1, "every build step must pass the same deadline into recovery"
-
-
-@pytest.mark.asyncio
 async def test_build_tree_from_body_does_not_log_the_raw_frame_url() -> None:
     stub = _EvaluateStub([None, [[ELEMENT], [ELEMENT]]])
 

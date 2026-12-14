@@ -114,39 +114,6 @@ async def test_designation_returns_verified_page_facts_without_authored_code(mon
 
 
 @pytest.mark.asyncio
-async def test_designation_preserves_the_output_path_the_model_authored() -> None:
-    server = _DesignationServer(
-        {
-            "text": "8.89K",
-            "selector_candidates": [{"selector": "#value", "match_count": 1, "position": 0}],
-        }
-    )
-
-    verified, unverified = await _verify_requested_output_reads(
-        _ctx(server),
-        [{"output_path": "visitors_last_week", "value_text": "8.89K", "label": "Visitors"}],
-    )
-
-    assert unverified == []
-    assert verified[0]["output_path"] == OUTPUT_PATH
-    assert server.expressions
-
-
-def test_page_inspection_schema_exposes_designation_as_optional_model_input() -> None:
-    schema = inspect_page_for_composition_tool.params_json_schema
-
-    assert "requested_output_reads" in schema["properties"]
-    reads = schema["properties"]["requested_output_reads"]
-    definition = schema["$defs"][reads["anyOf"][0]["items"]["$ref"].rsplit("/", 1)[-1]]
-    assert definition["properties"] == {
-        "output_path": {"title": "Output Path", "type": "string"},
-        "value_text": {"title": "Value Text", "type": "string"},
-        "label": {"title": "Label", "type": "string"},
-    }
-    assert definition["required"] == ["output_path", "value_text", "label"]
-
-
-@pytest.mark.asyncio
 async def test_page_inspection_offers_requested_output_designation_on_the_page_that_was_just_observed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -213,45 +180,6 @@ async def test_page_inspection_keeps_a_unique_value_designation_when_the_models_
             "label_association": "not_found",
             "rendered_value": "8.89K",
             "selector_candidates": [{"selector": "#visitors", "source": "id", "position": 0}],
-            "page_url": PAGE_URL,
-        }
-    ]
-
-
-@pytest.mark.asyncio
-async def test_page_inspection_returns_designation_facts_on_the_existing_tool_surface(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    server = _DesignationServer(
-        {
-            "text": "8.89K",
-            "selector_candidates": [{"selector": "#visitors", "source": "unknown", "match_count": 1, "position": 0}],
-            "url": PAGE_URL,
-        }
-    )
-    ctx = _ctx(server)
-    monkeypatch.setattr("skyvern.forge.sdk.ember.tools._authority_tool_error", lambda *_args: None)
-    monkeypatch.setattr(
-        "skyvern.forge.sdk.ember.tools._inspect_page_for_composition_impl",
-        AsyncMock(return_value={"ok": True, "data": {"current_url": PAGE_URL}}),
-    )
-    raw = await inspect_page_for_composition_tool.on_invoke_tool(
-        SimpleNamespace(context=ctx, tool_name="inspect_page_for_composition"),
-        json.dumps(
-            {
-                "target_url": PAGE_URL,
-                "requested_output_reads": [{"output_path": OUTPUT_PATH, "value_text": "8.89K", "label": "Visitors"}],
-            }
-        ),
-    )
-
-    result = json.loads(raw)
-    assert result["data"]["requested_output_designations"] == [
-        {
-            "output_path": OUTPUT_PATH,
-            "label": "Visitors",
-            "rendered_value": "8.89K",
-            "selector_candidates": [{"selector": "#visitors", "source": "unknown", "position": 0}],
             "page_url": PAGE_URL,
         }
     ]

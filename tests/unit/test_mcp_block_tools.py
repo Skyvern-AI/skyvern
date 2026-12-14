@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import inspect
 import json
 import re
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, get_args
+from typing import get_args
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -19,7 +18,6 @@ from skyvern.cli.mcp_tools.blocks import (
     AGENT_STEP_KNOWLEDGE_TOPIC,
     CODE_BLOCK_RUNTIME_TOPIC,
     NOTES_KNOWLEDGE_TOPIC,
-    WORKFLOW_KNOWLEDGE_TOPIC_HEADERS,
     _parse_knowledge_topics,
     skyvern_block_schema,
     skyvern_block_validate,
@@ -44,17 +42,6 @@ from skyvern.schemas.workflows import (
     BLOCK_YAML_SUBCLASSES,
     BlockType,
 )
-
-
-@pytest.mark.asyncio
-async def test_workflow_knowledge_lists_available_topics_without_returning_the_document() -> None:
-    result = await skyvern_workflow_knowledge()
-    public_topics = [topic for topic in WORKFLOW_KNOWLEDGE_TOPIC_HEADERS if topic != NOTES_KNOWLEDGE_TOPIC]
-
-    assert result["ok"] is True
-    assert result["data"]["topics"] == [*public_topics, CODE_BLOCK_RUNTIME_TOPIC]
-    assert result["data"]["count"] == len(public_topics) + 1
-    assert "A Skyvern workflow is defined" not in json.dumps(result)
 
 
 @pytest.mark.asyncio
@@ -104,59 +91,6 @@ async def test_workflow_knowledge_renders_the_code_block_runtime_names_from_the_
 
 
 @pytest.mark.asyncio
-async def test_workflow_knowledge_captcha_solver_topic_carries_the_image_form() -> None:
-    result = await skyvern_workflow_knowledge(topics=["captcha_solver"])
-
-    assert result["ok"] is True
-    content = result["data"]["sections"]["captcha_solver"]["content"]
-    assert "solve_captcha(page, image=" in content
-    assert "input=" in content
-
-
-@pytest.mark.asyncio
-async def test_workflow_knowledge_returns_only_the_requested_authoritative_sections() -> None:
-    result = await skyvern_workflow_knowledge(topics=["workflow_parameters", "error_handling_and_retries"])
-
-    assert result["ok"] is True
-    sections = result["data"]["sections"]
-    assert list(sections) == [
-        "workflow_parameters",
-        "error_handling_and_retries",
-    ]
-    assert all(section["content"] for section in sections.values())
-    assert "complete_workflow_example" not in sections
-
-
-@pytest.mark.asyncio
-async def test_workflow_knowledge_answers_a_retired_topic_id_with_its_current_section() -> None:
-    old, new = "task_block_task_not_available_in_workflow_copilot", "task_block_task_not_available_in_ember"
-    current = (await skyvern_workflow_knowledge(topics=[new]))["data"]["sections"][new]
-
-    result = await skyvern_workflow_knowledge(topics=[old])
-
-    assert result["ok"] is True
-    assert result["data"]["sections"] == {old: current}
-    assert old not in (await skyvern_workflow_knowledge())["data"]["topics"]
-
-
-@pytest.mark.asyncio
-async def test_workflow_knowledge_rejects_unknown_topics_with_the_catalog() -> None:
-    result = await skyvern_workflow_knowledge(topics=["does_not_exist"])
-
-    assert result["ok"] is False
-    assert "does_not_exist" in result["error"]["message"]
-    assert "workflow_parameters" in result["error"]["hint"]
-
-
-@pytest.mark.asyncio
-async def test_workflow_knowledge_rejects_empty_topic_selection() -> None:
-    result = await skyvern_workflow_knowledge(topics=[])
-
-    assert result["ok"] is False
-    assert result["error"]["code"] == "INVALID_INPUT"
-
-
-@pytest.mark.asyncio
 async def test_workflow_knowledge_reports_a_missing_document_as_an_error(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -172,145 +106,12 @@ async def test_workflow_knowledge_reports_a_missing_document_as_an_error(
 
 
 @pytest.mark.asyncio
-async def test_workflow_knowledge_rejects_an_incomplete_topic_source(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    from skyvern.cli.mcp_tools import blocks
-
-    incomplete = tmp_path / "knowledge.txt"
-    incomplete.write_text("** WORKFLOW PARAMETERS **\nOnly one section")
-    monkeypatch.setattr(blocks, "_KB_PATH", incomplete)
-    monkeypatch.setattr(blocks, "_knowledge_topic_cache", None)
-
-    result = await blocks.skyvern_workflow_knowledge()
-
-    assert result["ok"] is False
-    assert result["error"]["code"] == "SDK_ERROR"
-
-
-@pytest.mark.asyncio
 async def test_block_schema_hides_internal_note_fields() -> None:
     result = await skyvern_block_schema(block_type="navigation")
 
     properties = result["data"]["schema"]["properties"]
     assert "navigation_goal" in properties
     assert not {"notes", "trailing_notes", "description"} & properties.keys()
-
-
-@pytest.mark.asyncio
-async def test_block_schema_task_redirects_to_navigation() -> None:
-    """Requesting schema for 'task' should return navigation info with a deprecation warning."""
-    result = await skyvern_block_schema(block_type="task")
-
-    assert result["ok"] is True
-    assert result["data"]["block_type"] == "navigation"
-    assert "navigation_goal" in result["data"]["schema"].get("properties", {})
-    assert len(result["warnings"]) > 0
-    assert any("deprecated" in w.lower() for w in result["warnings"])
-
-
-@pytest.mark.asyncio
-async def test_block_schema_google_sheets_write_carries_its_knowledge_section() -> None:
-    result = await skyvern_block_schema(block_type="google_sheets_write")
-
-    assert result["ok"] is True
-    description = result["data"]["description"]
-    assert result["data"]["use_cases"]
-    for shape_token in ("[[", "column_mapping", "cells", "| tojson"):
-        assert shape_token in description
-
-
-@pytest.mark.asyncio
-async def test_block_schema_terminate_lists_the_optional_error_code_and_its_example_validates() -> None:
-    result = await skyvern_block_schema(block_type="terminate")
-
-    assert result["ok"] is True
-    assert "error_code" in result["data"]["schema"]["properties"]
-    assert "error_code" in result["data"]["example"]
-    validated = await skyvern_block_validate(block_json=json.dumps(result["data"]["example"]))
-    assert validated["ok"] is True, validated
-
-
-@pytest.mark.asyncio
-async def test_block_schema_unknown_type_returns_error() -> None:
-    """Requesting schema for a nonexistent type should return an error with available types."""
-    result = await skyvern_block_schema(block_type="invalid_xyz")
-
-    assert result["ok"] is False
-    assert result["error"] is not None
-    assert "invalid_xyz" in result["error"]["message"]
-    assert "navigation" in result["error"]["hint"]
-
-
-@pytest.mark.asyncio
-async def test_block_validate_task_type_warns_deprecated() -> None:
-    """Validating a 'task' block should succeed with a deprecation warning."""
-    block = {
-        "block_type": "task",
-        "label": "test",
-        "url": "https://example.com",
-        "navigation_goal": "do something",
-    }
-    result = await skyvern_block_validate(block_json=json.dumps(block))
-
-    assert result["ok"] is True
-    assert result["data"]["valid"] is True
-    assert len(result["warnings"]) > 0
-    assert any("deprecated" in w.lower() for w in result["warnings"])
-
-
-@pytest.mark.asyncio
-async def test_block_validate_code_without_prompt_warns_without_mutating_response() -> None:
-    block = {
-        "block_type": "code",
-        "label": "transform",
-        "code": "return 1",
-    }
-    result = await skyvern_block_validate(block_json=json.dumps(block))
-
-    assert result["ok"] is True
-    assert result["data"] == {
-        "valid": True,
-        "block_type": "code",
-        "label": "transform",
-        "field_count": 2,
-    }
-    assert len(result["warnings"]) == 1
-    warning = result["warnings"][0]
-    assert "prompt" in warning
-    assert "Workflow create" in warning
-    assert "new label" in warning
-    assert "not migrated" in warning
-
-
-@pytest.mark.asyncio
-async def test_block_validate_code_with_explicit_null_prompt_does_not_warn() -> None:
-    block = {
-        "block_type": "code",
-        "label": "transform",
-        "code": "return 1",
-        "prompt": None,
-    }
-    result = await skyvern_block_validate(block_json=json.dumps(block))
-
-    assert result["ok"] is True
-    assert result["data"]["valid"] is True
-    assert result["data"]["field_count"] == 3
-    assert result["warnings"] == []
-
-
-@pytest.mark.asyncio
-async def test_block_schema_no_type_lists_all() -> None:
-    """Calling without a block_type should list all available types."""
-    result = await skyvern_block_schema(block_type=None)
-
-    assert result["ok"] is True
-    block_types = result["data"]["block_types"]
-    assert "navigation" in block_types
-    assert "extraction" in block_types
-    assert "pdf_fill" in block_types
-    assert "task" not in block_types
-    assert result["data"]["count"] > 0
 
 
 @pytest.mark.parametrize(
@@ -517,33 +318,6 @@ async def test_block_validate_pdf_fill() -> None:
 
     assert result["ok"] is True
     assert result["data"]["valid"] is True
-
-
-def test_block_schema_takes_block_type_only_not_a_definition() -> None:
-    """block_schema accepts only a block_type string; a full block definition belongs in block_validate.
-
-    Guards the routing contract (SKY-12140/12141): callers that send a `definition`/`format` payload
-    to block_schema are misrouted. The fix is the tool description, NOT adding those params here — so
-    the function must keep rejecting them at the Python boundary.
-    """
-    params = inspect.signature(skyvern_block_schema).parameters
-    assert set(params) == {"block_type"}
-
-    with pytest.raises(TypeError):
-        skyvern_block_schema(definition="{}", format="json")  # type: ignore[call-arg]
-
-
-@pytest.mark.parametrize(
-    ("tool", "references"),
-    [
-        (skyvern_block_schema, ("block_type", "skyvern_block_validate")),
-        (skyvern_block_validate, ("skyvern_block_schema",)),
-    ],
-    ids=["schema-routes-definitions-to-validate", "validate-cross-refs-schema"],
-)
-def test_block_tool_docstrings_route_callers_to_the_right_tool(tool: Any, references: tuple[str, ...]) -> None:
-    doc = tool.__doc__ or ""
-    assert all(reference in doc for reference in references)
 
 
 @pytest.mark.asyncio

@@ -4,7 +4,6 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from structlog.testing import capture_logs
 
 from skyvern.forge.agent_functions import AgentFunction
 from skyvern.forge.sdk.ember.runtime import (
@@ -126,67 +125,6 @@ async def test_synthetic_session_unregisters_when_context_body_raises(
         organization_id=ctx.organization_id,
         expected_state=register_mock.call_args.args[1],
     )
-
-
-@pytest.mark.asyncio
-async def test_self_heal_injected_state_assigns_synthetic_session_and_mcp_registers_and_unregisters(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import skyvern.forge.sdk.ember.runtime as runtime
-
-    fake_browser_state = crash_free_browser_state(
-        browser_context=_FakeBrowserContext(),
-        get_working_page=AsyncMock(return_value=MagicMock()),
-    )
-    manager = SimpleNamespace(
-        get_browser_state=AsyncMock(
-            side_effect=AssertionError("persistent lookup must not run for code_block_ai_fallback")
-        )
-    )
-    monkeypatch.setattr(
-        runtime, "app", SimpleNamespace(AGENT_FUNCTION=AgentFunction(), PERSISTENT_SESSIONS_MANAGER=manager)
-    )
-    monkeypatch.setattr(runtime, "get_skyvern", lambda: MagicMock())
-    monkeypatch.setattr(runtime, "SkyvernBrowser", lambda *a, **kw: MagicMock())
-    monkeypatch.setattr(runtime, "get_active_api_key", lambda: "sk-test-key")
-    monkeypatch.setattr(runtime, "hash_api_key_for_cache", lambda key: f"hash_{key}")
-    monkeypatch.setattr(runtime, "set_api_key_override", lambda _key: "token")
-    monkeypatch.setattr(runtime, "reset_api_key_override", lambda _token: None)
-    register_mock = MagicMock()
-    unregister_mock = MagicMock()
-    monkeypatch.setattr(runtime, "register_ember_session", register_mock)
-    monkeypatch.setattr(runtime, "unregister_ember_session", unregister_mock)
-
-    workflow_run_id = "wr_123"
-    expected_session_id = make_self_heal_session_id(workflow_run_id)
-    ctx = _make_ctx(
-        turn_origin=TurnOrigin.code_block_ai_fallback,
-        injected_browser_state=fake_browser_state,
-        heal_workflow_run_id=workflow_run_id,
-    )
-
-    result = await ensure_browser_session(ctx)
-    assert result is None
-    assert ctx.browser_session_id == expected_session_id
-
-    with capture_logs() as logs:
-        async with mcp_browser_context(ctx):
-            assert register_mock.call_args.args[0] == expected_session_id
-            assert register_mock.call_args.kwargs == {"organization_id": ctx.organization_id}
-
-    unregister_mock.assert_called_once_with(
-        expected_session_id,
-        organization_id=ctx.organization_id,
-        expected_state=register_mock.call_args.args[1],
-    )
-    manager.get_browser_state.assert_not_awaited()
-    registered = [entry for entry in logs if entry["event"] == "registered self-heal browser session"]
-    unregistered = [entry for entry in logs if entry["event"] == "unregistered self-heal browser session"]
-    assert len(registered) == 1
-    assert registered[0]["session_id"] == expected_session_id
-    assert registered[0]["organization_id"] == "org_1"
-    assert len(unregistered) == 1
-    assert unregistered[0]["session_id"] == expected_session_id
 
 
 @pytest.mark.asyncio

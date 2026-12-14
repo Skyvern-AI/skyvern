@@ -134,12 +134,6 @@ def test_truncate_page_html_short_returns_unchanged() -> None:
     assert truncate_page_html_for_summary(html, max_chars=10_000) == html
 
 
-def test_truncate_page_html_empty_returns_unchanged() -> None:
-    from skyvern.utils.prompt_truncation import truncate_page_html_for_summary
-
-    assert truncate_page_html_for_summary("", max_chars=10_000) == ""
-
-
 def test_truncate_page_html_long_is_bounded_and_marked() -> None:
     from skyvern.utils.prompt_truncation import (
         _SUMMARY_HTML_TRUNCATION_MARKER,

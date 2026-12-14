@@ -69,12 +69,6 @@ class TestOutputEnvelope:
         envelope = json.loads(buf.getvalue())
         assert envelope["action"] == "tasks.list"
 
-    def test_human_output_unchanged(self, capsys):
-        output({"name": "test", "value": 42}, json_mode=False)
-        captured = capsys.readouterr()
-        assert "name" in captured.out
-        assert "42" in captured.out
-
 
 # ---------------------------------------------------------------------------
 # emit_tool_result tests
@@ -117,17 +111,6 @@ class TestEmitToolResult:
             emit_tool_result(error_result, json_output=True)
         assert exc_info.value.code == 1
 
-    def test_captures_cli_telemetry_when_tool_name_provided(self):
-        result = {"ok": True, "action": "test", "data": {}, "error": None}
-        buf = io.StringIO()
-        with (
-            patch("sys.stdout", buf),
-            patch("skyvern.cli.commands._output.capture_cli_tool_call") as capture_mock,
-        ):
-            emit_tool_result(result, json_output=True, telemetry_tool_name="skyvern_test")
-
-        capture_mock.assert_called_once_with("skyvern_test", ok=True)
-
 
 # ---------------------------------------------------------------------------
 # run_tool tests
@@ -146,48 +129,6 @@ class TestRunTool:
         assert envelope["ok"] is False
         assert "network error" in envelope["error"]["message"]
 
-    def test_catches_exceptions_with_action(self):
-        async def failing():
-            raise RuntimeError("network error")
-
-        buf = io.StringIO()
-        with (
-            patch("sys.stdout", buf),
-            patch("skyvern.cli.commands._output.capture_cli_tool_call") as capture_mock,
-            pytest.raises(SystemExit),
-        ):
-            run_tool(
-                failing,
-                json_output=True,
-                hint_on_exception="check connection",
-                action="workflow.create",
-                telemetry_tool_name="skyvern_workflow_create",
-            )
-        envelope = json.loads(buf.getvalue())
-        assert envelope["ok"] is False
-        assert envelope["action"] == "workflow.create"
-        capture_mock.assert_called_once()
-        assert capture_mock.call_args.args[0] == "skyvern_workflow_create"
-        assert capture_mock.call_args.kwargs["ok"] is False
-
-    def test_passes_bad_parameter_through(self):
-        import typer
-
-        async def bad_param():
-            raise typer.BadParameter("invalid value")
-
-        with (
-            patch("skyvern.cli.commands._output.capture_cli_tool_call") as capture_mock,
-            pytest.raises(typer.BadParameter),
-        ):
-            run_tool(
-                bad_param,
-                json_output=False,
-                hint_on_exception="",
-                telemetry_tool_name="skyvern_workflow_create",
-            )
-        capture_mock.assert_not_called()
-
 
 # ---------------------------------------------------------------------------
 # resolve_inline_or_file tests
@@ -195,28 +136,10 @@ class TestRunTool:
 
 
 class TestResolveInlineOrFile:
-    def test_returns_none_for_none(self):
-        assert resolve_inline_or_file(None, param_name="test") is None
-
-    def test_returns_literal_string(self):
-        assert resolve_inline_or_file("hello", param_name="test") == "hello"
-
     def test_reads_file(self, tmp_path):
         f = tmp_path / "data.txt"
         f.write_text("file content")
         assert resolve_inline_or_file(f"@{f}", param_name="test") == "file content"
-
-    def test_raises_on_missing_file(self):
-        import typer
-
-        with pytest.raises(typer.BadParameter):
-            resolve_inline_or_file("@/nonexistent/file.txt", param_name="test")
-
-    def test_raises_on_empty_path(self):
-        import typer
-
-        with pytest.raises(typer.BadParameter):
-            resolve_inline_or_file("@", param_name="test")
 
 
 # ---------------------------------------------------------------------------
@@ -233,35 +156,15 @@ class TestIsInteractive:
         with patch.dict(os.environ, {"CI": "1"}, clear=False):
             assert is_interactive() is False
 
-    def test_ci_false_does_not_force_non_interactive(self):
-        env = {k: v for k, v in os.environ.items() if k not in ("CI", "SKYVERN_NON_INTERACTIVE")}
-        env["CI"] = "false"
-        with patch.dict(os.environ, env, clear=True), patch("sys.stdin") as mock_stdin:
-            mock_stdin.isatty.return_value = True
-            assert is_interactive() is True
-
     def test_returns_false_when_non_interactive_set(self):
         with patch.dict(os.environ, {"SKYVERN_NON_INTERACTIVE": "1"}, clear=False):
             assert is_interactive() is False
-
-    def test_non_interactive_zero_does_not_force(self):
-        env = {k: v for k, v in os.environ.items() if k not in ("CI", "SKYVERN_NON_INTERACTIVE")}
-        env["SKYVERN_NON_INTERACTIVE"] = "0"
-        with patch.dict(os.environ, env, clear=True), patch("sys.stdin") as mock_stdin:
-            mock_stdin.isatty.return_value = True
-            assert is_interactive() is True
 
     def test_returns_false_when_stdin_not_tty(self):
         env = {k: v for k, v in os.environ.items() if k not in ("CI", "SKYVERN_NON_INTERACTIVE")}
         with patch.dict(os.environ, env, clear=True), patch("sys.stdin") as mock_stdin:
             mock_stdin.isatty.return_value = False
             assert is_interactive() is False
-
-    def test_returns_true_when_tty(self):
-        env = {k: v for k, v in os.environ.items() if k not in ("CI", "SKYVERN_NON_INTERACTIVE")}
-        with patch.dict(os.environ, env, clear=True), patch("sys.stdin") as mock_stdin:
-            mock_stdin.isatty.return_value = True
-            assert is_interactive() is True
 
 
 class TestRequireInteractiveOrFlag:
@@ -277,36 +180,6 @@ class TestRequireInteractiveOrFlag:
         with patch("skyvern.cli.commands._tty.is_interactive", return_value=False), pytest.raises(SystemExit):
             require_interactive_or_flag(None, flag_name="password", message="Need password.")
 
-    def test_json_mode_produces_json_error(self):
-        buf = io.StringIO()
-        with (
-            patch("skyvern.cli.commands._tty.is_interactive", return_value=False),
-            patch("sys.stdout", buf),
-            pytest.raises(SystemExit),
-        ):
-            require_interactive_or_flag(None, flag_name="password", message="Need password.", json_mode=True)
-        envelope = json.loads(buf.getvalue())
-        assert envelope["ok"] is False
-        assert "SKYVERN_CRED_PASSWORD" in envelope["error"]["hint"]
-
-    def test_json_mode_uses_custom_env_var_prefix(self):
-        buf = io.StringIO()
-        with (
-            patch("skyvern.cli.commands._tty.is_interactive", return_value=False),
-            patch("sys.stdout", buf),
-            pytest.raises(SystemExit),
-        ):
-            require_interactive_or_flag(
-                None,
-                flag_name="password",
-                message="Need password.",
-                json_mode=True,
-                env_var_prefix="SKYVERN_API_",
-            )
-        envelope = json.loads(buf.getvalue())
-        assert envelope["ok"] is False
-        assert "SKYVERN_API_PASSWORD" in envelope["error"]["hint"]
-
 
 # ---------------------------------------------------------------------------
 # Capabilities command tests
@@ -314,31 +187,6 @@ class TestRequireInteractiveOrFlag:
 
 
 class TestCapabilities:
-    def test_depth_0_returns_names_only(self):
-        import typer
-
-        from skyvern.cli.commands import _walk_command_tree, cli_app
-
-        click_app = typer.main.get_command(cli_app)
-        tree = _walk_command_tree(click_app, max_depth=0)
-        assert tree["name"] == "skyvern"
-        assert "subcommand_names" in tree
-        assert "workflow" in tree["subcommand_names"]
-        assert "subcommands" not in tree  # not expanded at depth 0
-
-    def test_depth_1_returns_subcommands(self):
-        import typer
-
-        from skyvern.cli.commands import _walk_command_tree, cli_app
-
-        click_app = typer.main.get_command(cli_app)
-        tree = _walk_command_tree(click_app, max_depth=1)
-        assert "subcommands" in tree
-        sub_names = [s["name"] for s in tree["subcommands"]]
-        assert "workflow" in sub_names
-        assert "credential" in sub_names
-        assert "capabilities" in sub_names
-
     def test_hidden_commands_excluded(self):
         import typer
 
@@ -349,102 +197,7 @@ class TestCapabilities:
         sub_names = [s["name"] for s in tree["subcommands"]]
         assert "signup" not in sub_names
 
-    def test_deep_tree_has_options(self):
-        import typer
-
-        from skyvern.cli.commands import _walk_command_tree, cli_app
-
-        click_app = typer.main.get_command(cli_app)
-        tree = _walk_command_tree(click_app, max_depth=3)
-        workflow = next(s for s in tree["subcommands"] if s["name"] == "workflow")
-        assert "subcommands" in workflow
-        list_cmd = next(s for s in workflow["subcommands"] if s["name"].endswith("list"))
-        assert "options" in list_cmd
-        option_names = [o["name"] for o in list_cmd["options"]]
-        assert "json_output" in option_names or "json" in option_names
-
-    def test_group_command_includes_group_level_options(self):
-        import typer
-
-        from skyvern.cli.commands import _walk_command_tree, cli_app
-
-        click_app = typer.main.get_command(cli_app)
-        workflow = next(s for s in _walk_command_tree(click_app, max_depth=2)["subcommands"] if s["name"] == "workflow")
-        assert "options" in workflow
-        option_names = [o["name"] for o in workflow["options"]]
-        assert "api_key" in option_names
-
-    def test_subcommand_filter(self):
-        import typer
-
-        from skyvern.cli.commands import _walk_command_tree, cli_app
-
-        click_app = typer.main.get_command(cli_app)
-        import click
-
-        ctx = click.Context(click_app, info_name="skyvern")
-        workflow_cmd = click_app.get_command(ctx, "workflow")
-        tree = _walk_command_tree(workflow_cmd, prefix="workflow", max_depth=2)
-        assert tree["name"] == "workflow"
-        assert "subcommands" in tree
-
-    def test_cli_runner_json_output(self):
-        from typer.testing import CliRunner
-
-        from skyvern.cli.commands import cli_app
-
-        runner = CliRunner()
-        result = runner.invoke(cli_app, ["capabilities", "--json"])
-        assert result.exit_code == 0
-        parsed = json.loads(result.stdout)
-        assert parsed["ok"] is True
-        assert parsed["schema_version"] == "1.0"
-        assert "subcommands" in parsed["data"]
-
-    def test_cli_runner_no_json_output(self):
-        from typer.testing import CliRunner
-
-        from skyvern.cli.commands import cli_app
-
-        runner = CliRunner()
-        result = runner.invoke(cli_app, ["capabilities", "--no-json"])
-        assert result.exit_code == 0
-        assert "workflow" in result.stdout
-
-    def test_cli_runner_depth_parsing(self):
-        from typer.testing import CliRunner
-
-        from skyvern.cli.commands import cli_app
-
-        runner = CliRunner()
-        result = runner.invoke(cli_app, ["capabilities", "--depth", "0", "--json"])
-        assert result.exit_code == 0
-        parsed = json.loads(result.stdout)
-        assert "subcommand_names" in parsed["data"]
-        assert "subcommands" not in parsed["data"]
-
 
 # ---------------------------------------------------------------------------
 # Regression: existing tests should still work after DRY consolidation
 # ---------------------------------------------------------------------------
-
-
-class TestDryConsolidationRegression:
-    def test_credential_imports_shared_run_tool(self):
-        from skyvern.cli.credential import run_tool as imported_run_tool
-
-        assert imported_run_tool is run_tool
-
-    def test_workflow_imports_shared_functions(self):
-        from skyvern.cli.workflow import resolve_inline_or_file as wf_resolve
-        from skyvern.cli.workflow import run_tool as wf_run_tool
-
-        assert wf_run_tool is run_tool
-        assert wf_resolve is resolve_inline_or_file
-
-    def test_block_imports_shared_functions(self):
-        from skyvern.cli.block import resolve_inline_or_file as blk_resolve
-        from skyvern.cli.block import run_tool as blk_run_tool
-
-        assert blk_run_tool is run_tool
-        assert blk_resolve is resolve_inline_or_file

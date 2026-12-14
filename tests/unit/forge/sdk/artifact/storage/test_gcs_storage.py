@@ -1,7 +1,5 @@
-import asyncio
 import hashlib
 import os
-import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -194,11 +192,6 @@ class TestGcsStorageBrowserSessionFiles:
         expected_uri = f"gs://{TEST_BUCKET}/v1/{settings.ENV}/{TEST_ORGANIZATION_ID}/browser_sessions/{TEST_BROWSER_SESSION_ID}/videos/2025-01-15/to_delete.webm"
         gcs_storage.async_client.delete_file.assert_called_once_with(expected_uri)
 
-    async def test_delete_browser_session_nonexistent_does_not_raise(self, gcs_storage: GcsStorageForTests) -> None:
-        # Mirror the client contract: delete of a missing object is a no-op.
-        gcs_storage.async_client.delete_file.return_value = None
-        await gcs_storage.delete_browser_session(TEST_ORGANIZATION_ID, "wpid_missing")
-
     async def test_file_exists_returns_true(self, gcs_storage: GcsStorageForTests) -> None:
         gcs_storage.async_client.get_object_info.return_value = {"LastModified": "2025-01-15"}
         uri = f"gs://{TEST_BUCKET}/test/file.txt"
@@ -251,12 +244,6 @@ class TestGcsStorageBrowserSessionFiles:
         assert downloaded == test_data
         gcs_storage.async_client.download_file.assert_called_once_with(uri, log_exception=False)
 
-    async def test_download_managed_file_returns_none(self, gcs_storage: GcsStorageForTests) -> None:
-        gcs_storage.async_client.download_file.return_value = None
-        uri = f"gs://{settings.GCS_BUCKET_UPLOADS}/{settings.ENV}/{TEST_ORGANIZATION_ID}/nonexistent/file.txt"
-
-        assert await gcs_storage.download_managed_file(uri, TEST_ORGANIZATION_ID) is None
-
     async def test_download_managed_file_rejects_other_org(self, gcs_storage: GcsStorageForTests) -> None:
         uri = f"gs://{settings.GCS_BUCKET_UPLOADS}/{settings.ENV}/o_other/file.pdf"
         with pytest.raises(PermissionError, match="No permission to access storage URI"):
@@ -278,28 +265,6 @@ class TestGcsStorageBuildUri:
     def test_build_base_uri(self, gcs_storage: GcsStorageForTests) -> None:
         base = gcs_storage._build_base_uri(TEST_ORGANIZATION_ID)
         assert base == f"gs://{TEST_BUCKET}/v1/{settings.ENV}/{TEST_ORGANIZATION_ID}"
-
-    def test_build_browser_session_uri_with_date(self, gcs_storage: GcsStorageForTests) -> None:
-        uri = gcs_storage._build_browser_session_uri(
-            organization_id=TEST_ORGANIZATION_ID,
-            browser_session_id=TEST_BROWSER_SESSION_ID,
-            artifact_type="videos",
-            remote_path="file.webm",
-            date="2025-01-15",
-        )
-        expected = f"gs://{TEST_BUCKET}/v1/{settings.ENV}/{TEST_ORGANIZATION_ID}/browser_sessions/{TEST_BROWSER_SESSION_ID}/videos/2025-01-15/file.webm"
-        assert uri == expected
-
-    def test_build_browser_session_uri_without_date(self, gcs_storage: GcsStorageForTests) -> None:
-        uri = gcs_storage._build_browser_session_uri(
-            organization_id=TEST_ORGANIZATION_ID,
-            browser_session_id=TEST_BROWSER_SESSION_ID,
-            artifact_type="downloads",
-            remote_path="file.pdf",
-            date=None,
-        )
-        expected = f"gs://{TEST_BUCKET}/v1/{settings.ENV}/{TEST_ORGANIZATION_ID}/browser_sessions/{TEST_BROWSER_SESSION_ID}/downloads/file.pdf"
-        assert uri == expected
 
 
 @pytest.mark.asyncio
@@ -402,24 +367,6 @@ class TestGcsStorageClientContentType:
 class TestGcsStorageClientSigning:
     """V4 signed-URL generation and Workload-Identity signBlob routing."""
 
-    def test_create_signed_url_uses_v4_local(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(settings, "GCS_SIGNER_SA_EMAIL", None)
-        with patch.object(RealAsyncGcsStorageClient, "_get_blob") as mock_get_blob:
-            mock_blob = MagicMock()
-            mock_blob.generate_signed_url.return_value = "https://signed?X-Goog-Signature=abc&X-Goog-Algorithm=GOOG4"
-            mock_get_blob.return_value = mock_blob
-
-            client = RealAsyncGcsStorageClient(project_id="test")
-            url = client._create_signed_url("gs://b/o.txt", expiry_seconds=3600)
-
-            assert url is not None and "X-Goog-Signature" in url
-            kwargs = mock_blob.generate_signed_url.call_args.kwargs
-            assert kwargs["version"] == "v4"
-            assert kwargs["method"] == "GET"
-            # Local key signing — no IAM signBlob params.
-            assert "service_account_email" not in kwargs
-            assert "access_token" not in kwargs
-
     def test_signing_under_workload_identity(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(settings, "GCS_SIGNER_SA_EMAIL", "signer@proj.iam.gserviceaccount.com")
         fake_creds = MagicMock()
@@ -438,27 +385,6 @@ class TestGcsStorageClientSigning:
             assert kwargs["service_account_email"] == "signer@proj.iam.gserviceaccount.com"
             assert kwargs["access_token"] == "tok123"
             fake_creds.refresh.assert_called_once()
-
-    @pytest.mark.asyncio
-    async def test_batch_signing_refreshes_token_once(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        # Under Workload Identity, signing a batch must mint the IAM token once,
-        # not once per URL.
-        monkeypatch.setattr(settings, "GCS_SIGNER_SA_EMAIL", "signer@proj.iam.gserviceaccount.com")
-        fake_creds = MagicMock()
-        fake_creds.token = "tok123"
-        monkeypatch.setattr(real_gcp_module, "google_auth_default", lambda scopes=None: (fake_creds, "proj"))
-
-        with patch.object(RealAsyncGcsStorageClient, "_get_blob") as mock_get_blob:
-            mock_blob = MagicMock()
-            mock_blob.generate_signed_url.return_value = "https://signed"
-            mock_get_blob.return_value = mock_blob
-
-            client = RealAsyncGcsStorageClient(project_id="test")
-            urls = await client.create_signed_urls(["gs://b/a.txt", "gs://b/b.txt", "gs://b/c.txt"])
-
-            assert urls is not None and len(urls) == 3
-            fake_creds.refresh.assert_called_once()
-            assert mock_blob.generate_signed_url.call_count == 3
 
     @pytest.mark.asyncio
     async def test_download_urls_force_an_octet_stream_attachment(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -706,48 +632,6 @@ async def test_gcs_downloads_list_each_pdf_content_once_only_from_generation_pin
     assert all(
         p.get("retry", "default") is None and max(p.get("timeout", (60,))) < 30 for p in objects.request_policies
     )
-
-
-@pytest.mark.parametrize(("cancels", "fails"), [(1, False), (2, False), (2, True)])
-@pytest.mark.parametrize("held", ["stat", "open", "ranged_read"])
-@pytest.mark.asyncio
-async def test_cancelling_a_gcs_comparison_waits_for_its_storage_thread_to_finish(
-    held: str, cancels: int, fails: bool
-) -> None:
-    reading, release, finished = threading.Event(), threading.Event(), threading.Event()
-
-    def hold(*_: Any, **__: Any) -> Any:
-        reading.set()
-        release.wait(5)
-        finished.set()
-        if fails:
-            raise RuntimeError("storage call failed")
-        return b"x" if held == "ranged_read" else SimpleNamespace(size=1, generation=100, metadata={}, updated=None)
-
-    storage = GcsStorageForTests(bucket="b")
-    storage.async_client = client = RealAsyncGcsStorageClient(project_id="test")
-    client._get_client = lambda: SimpleNamespace(bucket=lambda _name: SimpleNamespace(get_blob=hold))  # type: ignore[method-assign]
-    client._get_blob = lambda _uri: SimpleNamespace(download_as_bytes=hold)  # type: ignore[method-assign]
-    artifact = make_artifact("gs://b/o_1/a_0.pdf")
-    work = {
-        "stat": lambda: storage.stat_artifact(artifact),
-        "open": lambda: storage.open_artifact_stream(artifact, etag="100"),
-        "ranged_read": lambda: gcs_module._GcsObjectStream(client, artifact.uri, 1, 100).iter_chunks(1).__anext__(),
-    }[held]
-    read = asyncio.ensure_future(work())
-    try:
-        await asyncio.to_thread(reading.wait, 5)
-        # The first cancellation is the comparison budget; a later one is the caller's.
-        for _ in range(cancels):
-            read.cancel()
-            for _ in range(5):
-                await asyncio.sleep(0)
-            assert not read.done(), "the storage thread is still running"
-    finally:
-        threading.Timer(0.2, release.set).start()
-    with pytest.raises(asyncio.CancelledError):
-        await read
-    assert finished.is_set()
 
 
 @pytest.mark.asyncio

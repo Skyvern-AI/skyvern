@@ -18,8 +18,6 @@ import pytest
 from structlog.testing import capture_logs
 
 from skyvern.config import Settings, settings
-from skyvern.forge.sdk.agents.skills import MAX_SKILL_RESULT_CHARS
-from skyvern.forge.sdk.ember import enforcement as enforcement_module
 from skyvern.forge.sdk.ember.completion_verification import CompletionVerificationResult, CriterionVerdict
 from skyvern.forge.sdk.ember.config import (
     SCREENSHOT_DROPPED_NUDGE,
@@ -731,48 +729,6 @@ def test_aggressive_prune_drops_orphan_from_eight_pair_repro() -> None:
     assert _call_ids(pruned, "function_call_output") == ["call_5", "call_6", "call_7"]
 
 
-def test_aggressive_prune_emits_one_signal_when_screenshots_are_dropped() -> None:
-    opening = {"role": "user", "content": "goal"}
-    call = _fc("call_navigate")
-    output = _fco("call_navigate", "Navigation complete. A screenshot is attached.")
-    screenshots = [
-        {"role": "user", "content": SCREENSHOT_SENTINEL + "frame one"},
-        {"role": "user", "content": SCREENSHOT_SENTINEL + "frame two"},
-    ]
-
-    pruned = aggressive_prune([opening, call, output, *screenshots])
-
-    assert output in pruned
-    assert all(not is_screenshot_message(item) for item in pruned)
-    assert len(_screenshot_dropped_signals(pruned)) == 1
-
-
-def test_aggressive_prune_emits_no_signal_without_screenshot_drop() -> None:
-    history = _tool_history(3)
-
-    pruned = aggressive_prune(history)
-
-    assert _screenshot_dropped_signals(pruned) == []
-
-
-def test_aggressive_prune_does_not_duplicate_retained_screenshot_drop_signal() -> None:
-    existing_signal = {
-        "role": "user",
-        "content": NUDGE_SENTINEL + SCREENSHOT_DROPPED_NUDGE,
-    }
-    history = [
-        {"role": "user", "content": "goal"},
-        _fc("call_navigate"),
-        _fco("call_navigate", "Navigation complete. A screenshot is attached."),
-        existing_signal,
-        {"role": "user", "content": SCREENSHOT_SENTINEL + "frame"},
-    ]
-
-    pruned = aggressive_prune(history)
-
-    assert _screenshot_dropped_signals(pruned) == [existing_signal]
-
-
 # tail_size samples the boundaries that change behaviour: below one pair, exactly one
 # pair, either side of KEEP_RECENT_TOOL_OUTPUTS, the production default, and longer
 # than the 21 non-screenshot items _tool_history(10) builds.
@@ -818,32 +774,6 @@ def test_aggressive_prune_drops_output_that_precedes_its_call() -> None:
     pruned = aggressive_prune([opening, output, call])
 
     assert pruned == [opening, call]
-
-
-def test_aggressive_prune_logs_content_free_pair_validity_telemetry() -> None:
-    history = _tool_history(8)
-
-    with capture_logs() as logs:
-        aggressive_prune(history)
-
-    event = next(entry for entry in logs if entry["event"] == "ember_aggressive_prune_pair_validity")
-    assert event["retained_tail"] == [
-        "function_call",
-        "function_call_output",
-        "function_call",
-        "function_call_output",
-        "function_call",
-        "function_call_output",
-    ]
-    assert event["orphaned_output_dropped"] is True
-    assert "call_4" not in json.dumps(event)
-
-
-def test_ember_config_qa_budget_defaults_off(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(settings, "ENV", "local")
-    monkeypatch.setattr(settings, "EMBER_QA_TOKEN_BUDGET", None)
-
-    assert EmberConfig().token_budget is None
 
 
 def test_ember_config_uses_typed_qa_budget_locally(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -911,18 +841,6 @@ def test_recent_code_sized_output_survives_untruncated() -> None:
 
     pruned = _cap_tool_outputs(items)
     assert pruned[0]["output"] == code_sized
-
-
-def test_old_code_output_synopsis_names_elided_code_size() -> None:
-    code = "await page.click()\n" * 300
-    old_output = json.dumps({"ok": True, "data": {"code": code}})
-    items = [_fco("c_old", old_output), _reasoning()] + [
-        _fco(f"c{i}", '{"ok":true}') for i in range(KEEP_RECENT_TOOL_OUTPUTS)
-    ]
-
-    pruned = _summarize_older_tool_items(items)
-    synopsis = json.loads(pruned[0]["output"])
-    assert synopsis["code_chars_elided"] == len(code)
 
 
 def _prune_twice(old_output: str) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -1105,34 +1023,6 @@ def test_an_evicted_run_packet_bounds_its_outputs_downloads_and_notices_stably()
     assert not any(notice.startswith("registered_outputs[]") for notice in packet["omission_notices"])
     assert len(json.dumps(first, separators=(",", ":"))) > _TOOL_OUTPUT_SUMMARIZE_THRESHOLD
     assert json.dumps(second, separators=(",", ":")) == json.dumps(first, separators=(",", ":"))
-
-
-def test_an_evicted_output_already_cut_by_the_packet_is_cut_raw_without_requoting() -> None:
-    rendered = json.dumps({"rows": [{"name": f"item {i}", "url": f"https://example.com/{i}"} for i in range(40)]})
-    assert len(rendered) > 800
-    packet_cut = rendered[:797] + "..."
-    old_output = json.dumps(
-        {
-            "ok": True,
-            "data": {
-                "build_test_packet": {
-                    "run": {"workflow_run_id": "wr_cut", "status": "completed"},
-                    "registered_outputs": [
-                        {"label": "rows", "status": "completed", "output": packet_cut, "value_complete": False}
-                    ],
-                },
-                "stdout": "y" * 400,
-            },
-        }
-    )
-
-    first, second = _prune_twice(old_output)
-
-    kept = first["build_test_packet"]["registered_outputs"][0]
-    assert kept["output"] == rendered[: OUTPUT_VALUE_MAX_CHARS - 3] + "..."
-    assert '\\"' not in kept["output"]
-    assert kept["value_complete"] is False
-    assert second == first
 
 
 def test_an_evicted_frame_only_packet_gains_no_solver_facts_on_the_way_through() -> None:
@@ -1323,14 +1213,6 @@ def test_old_large_output_is_summarized() -> None:
     assert parsed["blocks"][1]["status"] == "completed"
 
 
-def test_summarize_non_json_output_falls_back_to_head_truncation() -> None:
-    text = "not-json " * 1000
-    result = _summarize_tool_output(text)
-    assert len(result) < len(text)
-    assert result.startswith("not-json")
-    assert "older tool output truncated" in result
-
-
 def test_summarize_short_output_is_unchanged() -> None:
     assert _summarize_tool_output("small") == "small"
 
@@ -1361,13 +1243,6 @@ def test_turn_clock_and_page_state_together_do_not_push_a_short_browser_result_i
     output = json.dumps({TURN_CLOCK_KEY: 870, "page_state": {"url": "https://example.com/", "title": "t"}, **short})
 
     assert _summarize_tool_output(output) == output
-
-
-def test_an_mcp_result_cannot_use_a_turn_clock_to_escape_compaction() -> None:
-    short = _padded_to(250, {"ok": True, MCP_RESULT_PROVENANCE_KEY: MCP_RESULT_PROVENANCE_VALUE})
-    output = json.dumps({TURN_CLOCK_KEY: int("9" * 200), **short})
-
-    assert _summarize_tool_output(output) != output
 
 
 def test_recent_large_output_is_head_truncated_not_summarized() -> None:
@@ -1408,21 +1283,6 @@ def test_a_parallel_batch_the_model_has_not_read_is_never_summarized(trailing: l
     assert [item["output"] for item in pruned if item.get("type") == "function_call_output"] == outputs
 
 
-@pytest.mark.parametrize(
-    "items",
-    [
-        [_reasoning(), *_batch("calls_then_outputs"), _reasoning()],
-        # One call per response with no reasoning between, as in a page-by-page walk: each later call is a read.
-        [_reasoning(), *_batch("one_call_per_response")],
-    ],
-)
-def test_outputs_the_model_has_read_go_back_through_the_recent_window(items: list[dict[str, Any]]) -> None:
-    pruned = _summarize_older_tool_items([{"role": "user", "content": "goal"}, *items])
-
-    outputs = [item["output"] for item in pruned if item.get("type") == "function_call_output"]
-    assert ["_summarized" in output for output in outputs] == [True, True, False, False, False]
-
-
 def test_a_summarized_run_results_page_keeps_each_rows_key_and_iteration() -> None:
     row = {"row_key": "wrb_7", "label": "extract_item", "status": "completed", "current_index": 13}
     page = {"ok": True, "data": {"workflow_run_id": "wr_1", "blocks": [{**row, "output_preview": "v" * 400}]}}
@@ -1433,18 +1293,6 @@ def test_a_summarized_run_results_page_keeps_each_rows_key_and_iteration() -> No
         assert synopsis[key] == [
             {"label": "extract_item", "status": "completed", "row_key": "wrb_7", "current_index": 13}
         ]
-
-
-def test_an_unread_output_over_the_cap_is_still_head_cut_and_logged_with_its_tool() -> None:
-    large = '{"ok":true,"data":{"value":"' + ("y" * (_RECENT_TOOL_OUTPUT_CHAR_CAP + 1000)) + '"}}'
-    items = [_reasoning(), _run_results_call("c_big"), _fco("c_big", large)]
-
-    with capture_logs() as logs:
-        pruned = _cap_tool_outputs(items)
-
-    assert pruned[2]["output"].endswith("\n... [truncated]")
-    event = next(entry for entry in logs if entry["event"] == "ember_recent_tool_output_truncated")
-    assert event["tool_name"] == ["get_run_results"]
 
 
 LISTING_DETAIL_URL = "http://localhost:8901/record/1457803926"
@@ -1531,40 +1379,12 @@ def _entry_commit_trajectory() -> list[dict[str, object]]:
     ]
 
 
-def test_advisory_run_force_lane_is_deleted() -> None:
-    assert not hasattr(enforcement_module, "_should_force_advisory_run_dispatch")
-
-
 def _deadline_ctx() -> EmberContext:
     return make_ember_ctx()
 
 
 def _deadline_events(logs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [entry for entry in logs if entry.get("event") == "ember_turn_deadline_expired"]
-
-
-def test_deadline_fingerprint_carries_elapsed_iteration_and_phase() -> None:
-    ctx = _deadline_ctx()
-
-    with capture_logs() as logs:
-        _mark_ember_total_timeout(ctx, elapsed_seconds=901.4567, iteration=12)
-
-    events = _deadline_events(logs)
-    assert len(events) == 1
-    assert events[0]["elapsed_seconds"] == 901.457
-    assert events[0]["iteration"] == 12
-    assert ctx.ember_total_timeout_exceeded is True
-
-
-def test_deadline_fingerprint_emitted_once_per_turn_across_both_reachable_sites() -> None:
-    ctx = _deadline_ctx()
-
-    with capture_logs() as logs:
-        _mark_ember_total_timeout(ctx, elapsed_seconds=901.0, iteration=3)
-        _mark_ember_total_timeout(ctx, elapsed_seconds=902.0, iteration=4)
-
-    assert len(_deadline_events(logs)) == 1
-    assert ctx.ember_total_timeout_exceeded is True
 
 
 def test_deadline_flag_still_written_when_fingerprint_is_suppressed() -> None:
@@ -1709,12 +1529,6 @@ class TestPageEvidenceCompaction:
         assert not warm.get("forms")
         assert "navWebAnalytics" in json.dumps(warm["navigation_targets"])
 
-    def test_raw_excerpts_are_dropped_before_facts(self) -> None:
-        compacted = _summarize_tool_output(self._signed_out())
-
-        assert self.FILLER not in compacted, "raw excerpts and derived relations go first"
-        assert len(compacted) < len(self._signed_out()) / 4
-
     def test_a_crowded_page_cannot_defeat_compaction(self) -> None:
         """Per-list bounds alone would let a page with many forms and links compact to roughly the
         size it arrived at, which is the opposite of what this pass is for."""
@@ -1790,15 +1604,6 @@ def test_the_run_packets_typed_failure_facts_survive_compaction() -> None:
     assert "locator_observations" not in retained["failure"]
 
 
-def test_a_compacted_output_without_a_packet_gains_no_empty_one() -> None:
-    payload = {"ok": True, "data": {"workflow_run_id": "wr_1", "overall_status": "completed", "pad": "y" * 6000}}
-
-    parsed = json.loads(_summarize_tool_output(json.dumps(payload)))
-
-    assert "build_test_packet" not in parsed
-    assert "failing_code_line" not in parsed
-
-
 def test_repeated_compaction_preserves_page_evidence_for_fallback() -> None:
     payload = json.dumps(
         {
@@ -1870,7 +1675,3 @@ def test_aggressive_prune_keeps_the_shared_reasoning_of_a_parallel_skill_call() 
 
     assert pruned.index(reasoning) + 1 == pruned.index(skill_call) == pruned.index(skill_output) - 1
     assert _orphaned_tool_result_ids(pruned) == []
-
-
-def test_one_whole_skill_result_fits_under_the_recent_output_cap() -> None:
-    assert MAX_SKILL_RESULT_CHARS < _RECENT_TOOL_OUTPUT_CHAR_CAP

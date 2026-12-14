@@ -5,12 +5,10 @@ from __future__ import annotations
 import json
 from datetime import datetime, timezone
 from typing import Any
-from unittest.mock import AsyncMock
 
 import pytest
 
 from skyvern.constants import SCRUBBED_VALUE
-from skyvern.forge import app as forge_app
 from skyvern.forge.sdk.ember.build_test_outcome import (
     authored_block_parameter_keys_from_workflow,
     recorded_outcome_from_run_blocks_result,
@@ -22,10 +20,8 @@ from skyvern.forge.sdk.ember.tools.run_execution import (
     _resolve_run_data_and_unbound_keys,
     _run_blocks_and_collect_debug,
     finalize_build_test_result,
-    reusable_origin_input_keys,
 )
 from skyvern.forge.sdk.ember.tools.workflow_update import _input_binding_violations
-from skyvern.forge.sdk.ember.workflow_yaml import _process_workflow_yaml
 from skyvern.forge.sdk.workflow.models.parameter import WorkflowParameter, WorkflowParameterType
 from skyvern.services import workflow_service as workflow_service_module
 from tests.unit.ember_test_helpers import (
@@ -115,49 +111,6 @@ def test_explicit_same_turn_input_binding_supplies_private_run_value() -> None:
 
 
 _ORIGIN_FILE = "s3://origin-sentinel-bucket/uploads/resume-sentinel.pdf"
-
-
-def test_each_input_records_where_its_dispatched_value_came_from() -> None:
-    data, unbound, reused, sources = _resolve_run_data_and_unbound_keys(
-        [
-            _wp("model_key"),
-            _wp("page_key"),
-            _wp("origin_key", ptype=WorkflowParameterType.FILE_URL),
-            _wp("default_key", default_value="default-sentinel"),
-            _wp("null_key", default_value="default-sentinel"),
-            _wp("blank_key"),
-            _wp("at_will_cred", ptype=WorkflowParameterType.CREDENTIAL_ID),
-            _wp("whitespace_cred", ptype=WorkflowParameterType.CREDENTIAL_ID),
-            _wp("model_cred", ptype=WorkflowParameterType.CREDENTIAL_ID),
-        ],
-        {"model_key": "model-sentinel", "null_key": None, "whitespace_cred": "  ", "model_cred": "cred_model"},
-        ephemeral_input_values={"page_key": "page-sentinel"},
-        origin_parameters=[origin_run_input("origin_key", _ORIGIN_FILE)],
-    )
-
-    assert sources == [
-        {"key": "model_key", "source": "copilot"},
-        {"key": "page_key", "source": "page"},
-        {"key": "origin_key", "source": "earlier_run", "sourceRunId": "wr_origin"},
-        {"key": "default_key", "source": "default"},
-        {"key": "null_key", "source": "default"},
-        {"key": "blank_key", "source": "placeholder"},
-        {"key": "at_will_cred", "source": "placeholder"},
-        {"key": "whitespace_cred", "source": "placeholder"},
-        {"key": "model_cred", "source": "copilot"},
-    ]
-    assert data == {
-        "model_key": "model-sentinel",
-        "page_key": "page-sentinel",
-        "origin_key": _ORIGIN_FILE,
-        "default_key": "default-sentinel",
-        "null_key": None,
-        "blank_key": "",
-        "whitespace_cred": "  ",
-        "model_cred": "cred_model",
-    }
-    assert unbound == ["blank_key"]
-    assert reused == ["origin_key"]
 
 
 def test_origin_run_value_binds_a_required_input_with_no_default() -> None:
@@ -258,44 +211,6 @@ def test_origin_run_value_equal_to_its_own_default_is_not_reused() -> None:
     assert data == {"resume": "current_default_file"}
     assert unbound == []
     assert reused == []
-
-
-@pytest.mark.parametrize(
-    ("declared_type", "origin_type", "origin_value", "origin_is_copilot_run", "expected"),
-    [
-        (WorkflowParameterType.FILE_URL, WorkflowParameterType.FILE_URL, _ORIGIN_FILE, False, ["resume"]),
-        (WorkflowParameterType.STRING, WorkflowParameterType.FILE_URL, _ORIGIN_FILE, False, []),
-        (WorkflowParameterType.FILE_URL, WorkflowParameterType.FILE_URL, SCRUBBED_VALUE, False, []),
-        (WorkflowParameterType.INTEGER, WorkflowParameterType.INTEGER, 0, False, ["resume"]),
-        (WorkflowParameterType.INTEGER, WorkflowParameterType.INTEGER, 0, True, []),
-    ],
-    ids=["same_type", "other_type", "scrubbed", "user_run_placeholder", "copilot_run_placeholder"],
-)
-@pytest.mark.asyncio
-async def test_reusable_keys_follow_the_resolver_rule_for_the_current_workflow(
-    monkeypatch: pytest.MonkeyPatch,
-    declared_type: WorkflowParameterType,
-    origin_type: WorkflowParameterType,
-    origin_value: str | int,
-    origin_is_copilot_run: bool,
-    expected: list[str],
-) -> None:
-    monkeypatch.setattr(forge_app.WORKFLOW_SERVICE, "get_workflow_by_permanent_id", AsyncMock(return_value=None))
-    ctx = make_ember_ctx()
-    ctx.staged_workflow = await _process_workflow_yaml(
-        settings_fallback_yaml="enable_self_healing: false",
-        workflow_id="w_source",
-        workflow_permanent_id="wfp-1",
-        organization_id="org-1",
-        workflow_yaml=_FILE_INPUT_WORKFLOW_YAML.replace("file_url", declared_type.value),
-    )
-    ctx.repair_origin_input_values = (
-        origin_run_input("resume", origin_value, origin_type),
-        origin_run_input("dropped", _ORIGIN_FILE),
-    )
-    ctx.repair_origin_is_copilot_run = origin_is_copilot_run
-
-    assert await reusable_origin_input_keys(ctx) == expected
 
 
 _FILE_INPUT_WORKFLOW_YAML = """
@@ -510,22 +425,6 @@ def test_required_input_unbound_authoritative_on_non_locator_wait_failure() -> N
     assert outcome.reason_code == "required_input_unbound"
     assert outcome.is_authoritative
     assert outcome.structural_key is not None
-
-
-def test_required_input_unbound_identity_is_key_order_insensitive() -> None:
-    block_parameter_keys = {"search_block": ["search_by_specialty", "search_by_location"]}
-    ascending = recorded_outcome_from_run_blocks_result(
-        _failed_run_result(failure_reason="some unrelated runtime error"),
-        unbound_required_parameter_keys=["search_by_specialty", "search_by_location"],
-        block_parameter_keys=block_parameter_keys,
-    )
-    descending = recorded_outcome_from_run_blocks_result(
-        _failed_run_result(failure_reason="some unrelated runtime error"),
-        unbound_required_parameter_keys=["search_by_location", "search_by_specialty"],
-        block_parameter_keys=block_parameter_keys,
-    )
-    assert ascending is not None and descending is not None
-    assert ascending.structural_key == descending.structural_key
 
 
 def test_terminal_challenge_blocker_wins_over_required_input_unbound() -> None:

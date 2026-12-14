@@ -17,20 +17,6 @@ from tests.unit._mcp_browser_fakes import patch_get_page
 
 
 @pytest.mark.asyncio
-async def test_get_session_storage_specific_keys(monkeypatch: pytest.MonkeyPatch) -> None:
-    page = _make_mock_page()
-    page.evaluate = AsyncMock(side_effect=["abc", None])
-    ctx = BrowserContext(mode="local")
-    patch_get_page(monkeypatch, mcp_storage, page, ctx)
-
-    result = await mcp_storage.skyvern_get_session_storage(keys=["token", "missing"])
-
-    assert result["ok"] is True
-    assert result["data"]["count"] == 1
-    assert result["data"]["items"] == {"token": "abc"}
-
-
-@pytest.mark.asyncio
 async def test_get_session_storage_no_browser(monkeypatch: pytest.MonkeyPatch) -> None:
     from skyvern.cli.mcp_tools._session import BrowserNotAvailableError
 

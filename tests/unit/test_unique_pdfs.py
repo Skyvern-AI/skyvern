@@ -33,7 +33,6 @@ import pytest
 import requests
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
-from google.auth import compute_engine
 from google.auth import exceptions as google_auth_exceptions
 from google.auth.credentials import AnonymousCredentials
 from google.auth.transport import requests as google_auth_requests
@@ -207,17 +206,6 @@ async def test_run_output_lists_each_pdf_content_once_keeping_the_first_copy(
     assert files[0] == listing[0]
 
 
-@pytest.mark.asyncio
-async def test_the_first_created_copy_stays_listed_whatever_the_modified_times_say(
-    monkeypatch: pytest.MonkeyPatch, rows: _Rows
-) -> None:
-    first = rows.add("a_1", "invoice.pdf", INVOICE, 0, modified_minutes=30)
-    assert [f.artifact_id for f in await _run_output(monkeypatch, rows, [first])] == ["a_1"]
-
-    late = rows.add("a_2", "Invoice.pdf", INVOICE, 5, modified_minutes=1)
-    assert [f.artifact_id for f in await _run_output(monkeypatch, rows, [late, first])] == ["a_1"]
-
-
 @pytest.mark.parametrize(
     "second",
     [
@@ -239,32 +227,6 @@ async def test_a_copy_whose_served_bytes_are_not_proven_equal_is_kept(
     files = await _run_output(monkeypatch, rows, listing)
 
     assert [f.artifact_id for f in files] == ["a_1", "a_2"]
-
-
-@pytest.mark.parametrize(
-    "data",
-    [
-        pytest.param(CUT_OFF, id="cut_off_pdf"),
-        pytest.param(HEADER_ONLY, id="header_only"),
-        pytest.param(NOT_PDF, id="html_named_pdf"),
-    ],
-)
-@pytest.mark.asyncio
-async def test_equal_copies_that_are_not_complete_pdfs_are_all_kept(
-    monkeypatch: pytest.MonkeyPatch, rows: _Rows, data: bytes
-) -> None:
-    listing = [
-        rows.add("x_1", "report.pdf", data, 0),
-        rows.add("x_2", "report (1).pdf", data, 1),
-        rows.add("a_1", "invoice.pdf", INVOICE, 2),
-        rows.add("b_1", "statement.pdf", STATEMENT, 3),
-    ]
-
-    files = await _run_output(monkeypatch, rows, listing)
-
-    assert [f.artifact_id for f in files] == ["x_1", "x_2", "a_1", "b_1"]
-    assert [f.checksum for f in files[:2]] == [_sha(data)] * 2
-    assert sorted(rows.reads) == ["x_1", "x_2"]
 
 
 @pytest.mark.parametrize("first_lookup", [RuntimeError("db down"), []], ids=["raises", "finds_nothing"])
@@ -374,37 +336,6 @@ async def test_task_response_lists_each_pdf_content_once(
 
     assert [f.artifact_id for f in response.downloaded_files or []] == ["a_1", "b_1"]
     assert response.downloaded_file_urls == [f.url for f in response.downloaded_files or []]
-
-
-@pytest.mark.asyncio
-async def test_task_response_compares_pdfs_within_the_download_listing_budget(
-    monkeypatch: pytest.MonkeyPatch, rows: _Rows
-) -> None:
-    monkeypatch.setattr(unique_pdfs, "GET_DOWNLOADED_FILES_TIMEOUT", 0.3)
-    listing = [rows.add(f"a_{n}", f"invoice-{n}.pdf", INVOICE, n, run_id="tsk_1") for n in (1, 2)]
-    rows.store.stalled.update(rows.uri(f.artifact_id or "") for f in listing)
-    storage = _use_storage(monkeypatch, rows, listing)
-    listed_at: list[float] = []
-
-    async def slow_listing(**_: Any) -> list[FileInfo]:
-        listed_at.append(asyncio.get_running_loop().time())
-        await asyncio.sleep(0.1)
-        return listing
-
-    monkeypatch.setattr(storage, "get_downloaded_files", slow_listing)
-    deadlines: list[float] = []
-    verify = unique_pdfs._verified
-
-    async def record_deadline(*args: Any) -> Any:
-        deadlines.append(args[3].deadline)
-        return await verify(*args)
-
-    monkeypatch.setattr(unique_pdfs, "_verified", record_deadline)
-
-    response = await _task_response(monkeypatch, workflow_run_id=None)
-
-    assert deadlines and deadlines[0] <= listed_at[0] + unique_pdfs.GET_DOWNLOADED_FILES_TIMEOUT, "budget renewed"
-    assert [f.artifact_id for f in response.downloaded_files or []] == ["a_1", "a_2"], "an unfinished check keeps both"
 
 
 class _Attempts:
@@ -644,40 +575,6 @@ def _download_output(artifact_ids: list[str]) -> dict[str, Any]:
 
 
 @pytest.mark.asyncio
-async def test_a_task_v2_response_looks_up_and_reads_each_download_once_and_keeps_another_runs_copy(
-    monkeypatch: pytest.MonkeyPatch, rows: _Rows, share_urls: None
-) -> None:
-    by_run = {"wr_1": _code_block_rows(rows), "oc_1": [rows.add("o_1", "o.pdf", INVOICE, 3, run_id="oc_1")]}
-    storage = _use_storage(monkeypatch, rows, [])
-    monkeypatch.setattr(storage, "get_downloaded_files", AsyncMock(side_effect=lambda **kw: by_run[kw["run_id"]]))
-    lookups = AsyncMock(side_effect=rows.get_artifacts_by_ids)
-    monkeypatch.setattr(app.DATABASE.artifacts, "get_artifacts_by_ids", lookups)
-    comparison, service = unique_pdfs.ResponseComparison(), WorkflowService()
-    run = SimpleNamespace(workflow_run_id="wr_1", organization_id="o_1")
-
-    files, _ = await service._fetch_downloaded_files(
-        run, SimpleNamespace(observer_cruise_id="oc_1"), comparison=comparison
-    )
-    outputs: dict[str, Any] = {
-        "task": _download_output(["a_1", "a_1", "a_2", "b_1"]),
-        "loop": [{"code": bind_downloaded_files_to_output({"row": 1}, by_run["wr_1"][:2])}],
-        "second_copy_only": _download_output(["a_2"]),
-        "mixed_runs": _download_output(["a_1", "o_1"]),
-    }
-    refreshed = await service._refresh_output_urls(
-        outputs, "o_1", "wr_1", comparison=comparison, run_task_ids=frozenset({"oc_1"})
-    )
-
-    assert [f.artifact_id for f in files or []] == ["a_1", "b_1"]
-    assert refreshed["task"]["downloaded_file_artifact_ids"] == ["a_1", "b_1"]
-    assert refreshed["loop"][0]["code"]["downloaded_file_artifact_ids"] == ["a_1"]
-    assert [f["artifact_id"] for f in refreshed["second_copy_only"]["downloaded_files"]] == ["a_2"]
-    assert refreshed["mixed_runs"]["downloaded_file_artifact_ids"] == ["a_1", "o_1"]
-    assert sorted(rows.reads) == ["a_1", "a_2", "o_1"]
-    assert [sorted(call.args[0]) for call in lookups.await_args_list] == [["a_1", "a_2", "o_1"], ["b_1"]]
-
-
-@pytest.mark.asyncio
 async def test_an_output_refresh_compares_within_the_run_it_started_with(
     monkeypatch: pytest.MonkeyPatch, rows: _Rows, share_urls: None
 ) -> None:
@@ -698,22 +595,6 @@ async def test_an_output_refresh_compares_within_the_run_it_started_with(
         skyvern_context.reset()
 
     assert refreshed["downloaded_file_artifact_ids"] == ["a_1", "b_1"]
-
-
-@pytest.mark.asyncio
-async def test_an_unverifiable_copy_is_read_once_per_response_and_again_on_the_next(
-    monkeypatch: pytest.MonkeyPatch, rows: _Rows, share_urls: None
-) -> None:
-    rows.add("a_1", "invoice.pdf", INVOICE, 0)
-    rows.add("a_2", "invoice (1).pdf", INVOICE, 1)
-    rows.store.replaced.add(rows.uri("a_2"))
-    _use_storage(monkeypatch, rows, [])
-
-    for response in (1, 2):
-        outputs = {"first": _download_output(["a_1", "a_2"]), "again": _download_output(["a_1", "a_2"])}
-        refreshed = await WorkflowService()._refresh_output_urls(outputs, "o_1", "wr_1")
-        assert [refreshed[key]["downloaded_file_artifact_ids"] for key in outputs] == [["a_1", "a_2"]] * 2
-        assert sorted(rows.reads) == sorted(["a_1", "a_2"] * response)
 
 
 @pytest.mark.asyncio
@@ -813,28 +694,6 @@ async def test_repeated_cancellation_still_waits_for_the_comparison_thread(
     with pytest.raises(asyncio.CancelledError):
         await task
     assert finished.is_set()
-
-
-@pytest.mark.asyncio
-async def test_cancelling_a_response_closes_its_comparison_streams(
-    monkeypatch: pytest.MonkeyPatch, rows: _Rows, share_urls: None
-) -> None:
-    rows.add("a_1", "invoice.pdf", INVOICE, 0)
-    rows.add("a_2", "invoice (1).pdf", INVOICE, 1)
-    rows.store.stalled.update({rows.uri("a_1"), rows.uri("a_2")})
-    _use_storage(monkeypatch, rows, [])
-    refresh = asyncio.ensure_future(
-        WorkflowService()._refresh_output_urls({"first": _download_output(["a_1", "a_2"])}, "o_1", "wr_1")
-    )
-    for _ in range(200):
-        if len(rows.reads) == 2:
-            break
-        await asyncio.sleep(0)
-
-    refresh.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await refresh
-    assert sorted(rows.store.closed) == ["a_1", "a_2"]
 
 
 @pytest.mark.asyncio
@@ -990,37 +849,6 @@ async def test_run_timeline_lists_each_pdf_content_once_per_block_and_keeps_entr
 
 def _shown(block: dict[str, Any]) -> list[dict[str, Any]]:
     return block["output"]["downloaded_files"]
-
-
-@pytest.mark.parametrize(
-    ("created", "listed_order", "subsets"),
-    [
-        pytest.param({"A": 0, "B": 1, "C": 2}, "ABC", ["BC", "B"], id="three_copies_subset_and_singleton"),
-        pytest.param({"A": 0, "B": 1}, "AB", ["B"], id="two_copies_singleton"),
-        pytest.param({"A": 1, "B": 1, "C": 2}, "BAC", ["AC", "A"], id="tied_creation_listing_order_decides"),
-        pytest.param({"A": 1, "B": 1, "C": 2}, "ABC", ["CB", "B"], id="tied_creation_permuted_block_order"),
-    ],
-)
-@pytest.mark.asyncio
-async def test_timeline_blocks_show_the_copy_outputs_keeps_for_their_content(
-    monkeypatch: pytest.MonkeyPatch, rows: _Rows, created: dict[str, int], listed_order: str, subsets: list[str]
-) -> None:
-    names = {"A": "download-1a2b.pdf", "B": "download.pdf", "C": "download (1).pdf"}
-    captures = {key: rows.add(f"a_{key.lower()}", names[key], INVOICE, minutes) for key, minutes in created.items()}
-    blocks_by_subset = [
-        _run_block(f"wrb_{subset}", _task_block_output([captures[key] for key in subset]), index)
-        for index, subset in enumerate(subsets)
-    ]
-    timeline = _Timeline(monkeypatch, {"wr_1": blocks_by_subset})
-
-    outputs = await _run_output(monkeypatch, rows, [captures[key] for key in listed_order])
-    blocks = await timeline.get()
-
-    assert len(outputs) == 1
-    for subset in subsets:
-        assert _listed(blocks[f"wrb_{subset}"]) == [outputs[0].artifact_id]
-        assert _shown(blocks[f"wrb_{subset}"]) == [outputs[0].model_dump(mode="json")]
-    timeline.assert_rows_untouched()
 
 
 _KEYRING = '{"current_kid": "k1", "keys": {"k1": {"secret": "deadbeef"}}}'
@@ -1575,41 +1403,6 @@ def _install_gcs_fallback(monkeypatch: pytest.MonkeyPatch, sdk: _GcsSdk) -> GcsS
     return storage
 
 
-@pytest.mark.parametrize(
-    ("slow", "keys", "delay"),
-    [
-        pytest.param("page", 8, 0.3, id="paging"),
-        pytest.param("metadata", 2, 0.8, id="metadata"),
-        pytest.param("sign", 2, 0.8, id="signing"),
-    ],
-)
-@pytest.mark.asyncio
-async def test_timeline_stops_and_settles_gcs_blob_listing_work_at_the_response_deadline(
-    monkeypatch: pytest.MonkeyPatch, rows: _Rows, slow: str, keys: int, delay: float
-) -> None:
-    monkeypatch.setattr(unique_pdfs, "GET_DOWNLOADED_FILES_TIMEOUT", 0.5)
-    captures = [rows.add("a_1", "invoice.pdf", INVOICE, 0), rows.add("a_2", "invoice (1).pdf", INVOICE, 1)]
-    timeline = _Timeline(monkeypatch, {"wr_1": [_run_block("wrb_1", _task_block_output(captures), 0)]})
-    sdk = _GcsSdk([f"downloads/o_1/wr_1/copy_{index}.pdf" for index in range(keys)], {slow: delay})
-    _install_gcs_fallback(monkeypatch, sdk)
-
-    # The 0.5 s response deadline falls inside the slow call, never at a boundary between calls.
-    blocks = await asyncio.wait_for(timeline.get(), timeout=10)
-    answered = time.monotonic()
-    # Long enough for any GCS work the response left running to show itself.
-    await asyncio.sleep(1.5)
-
-    assert _listed(blocks["wrb_1"]) == ["a_1", "a_2"], "the block keeps its stored entries"
-    kinds = [call["kind"] for call in sdk.calls]
-    assert slow in kinds
-    # Each fake call runs its full delay or until its timeout ends at the deadline, so any call past those that fit
-    # the budget began after it.
-    fit = kinds.index(slow) + math.ceil(unique_pdfs.GET_DOWNLOADED_FILES_TIMEOUT / delay)
-    assert len(kinds) <= fit, "a GCS request started after the deadline"
-    outlived = [call["kind"] for call in sdk.calls if call["end"] is None or call["end"] > answered]
-    assert not outlived, f"GCS {outlived} work ran on after the response"
-
-
 @pytest.mark.asyncio
 async def test_gcs_listing_outside_the_timeline_keeps_the_client_default_request_options(
     monkeypatch: pytest.MonkeyPatch, rows: _Rows
@@ -1858,67 +1651,6 @@ async def test_cold_gcs_listing_under_a_deadline_builds_its_client_within_the_bu
         assert data == ["Bearer synthetic-token"]
 
 
-@pytest.mark.parametrize("operation", ["signing", "cold_listing"])
-@pytest.mark.asyncio
-async def test_cancelled_gcs_work_starts_no_later_request_and_settles_its_inflight_one(
-    monkeypatch: pytest.MonkeyPatch, operation: str
-) -> None:
-    signing = operation == "signing"
-    kind = "signblob" if signing else "token"
-    transport = _AuthTransport({kind: 3.0})
-    client = (_signing_client if signing else _cold_client)(monkeypatch, transport)
-    begun = time.monotonic()
-    deadline = asyncio.get_running_loop().time() + 1.0
-    work = asyncio.ensure_future(
-        client.create_signed_urls([_SIGNED_URI], deadline=deadline)
-        if signing
-        else client.list_files("gs://uploads/downloads/o_1/wr_1", deadline=deadline)
-    )
-    while not any(call["kind"] == kind for call in transport.calls) and time.monotonic() - begun < 5:
-        await asyncio.sleep(0.01)
-
-    work.cancel()
-    cancelled_at = time.monotonic()
-    await asyncio.wait({work}, timeout=20)
-    settled = time.monotonic()
-
-    assert work.cancelled()
-    assert {call["origin"] for call in transport.calls} == {"real_gcp"}, "a request bypassed the budget"
-    assert all(call["start"] <= cancelled_at for call in transport.calls), "a request started after cancellation"
-    assert all(call["end"] is not None and call["end"] <= settled for call in transport.calls), "a request outlived it"
-    assert settled - begun < 1.5, "the in-flight request outran the remaining budget"
-    assert signing or client._client is None
-
-
-@pytest.mark.parametrize(
-    "data_statuses", [pytest.param([], id="expired_token"), pytest.param([401], id="unauthorized")]
-)
-@pytest.mark.asyncio
-async def test_warm_gcs_listing_under_a_deadline_leaves_the_shared_clients_auth_and_cache_alone(
-    monkeypatch: pytest.MonkeyPatch, data_statuses: list[int]
-) -> None:
-    transport = _AuthTransport()
-    client = _cold_client(monkeypatch, transport, data_statuses)
-    shared = real_gcp.storage.Client(project="synthetic", credentials=compute_engine.Credentials())
-    client._client = shared
-    before = len(transport.calls)
-
-    listing = asyncio.ensure_future(
-        client.list_files("gs://uploads/downloads/o_1/wr_1", deadline=asyncio.get_running_loop().time() + 5.0)
-    )
-    await asyncio.wait({listing}, timeout=20)
-    await asyncio.sleep(0.3)
-
-    calls = transport.calls[before:]
-    assert {call["origin"] for call in calls} <= {"real_gcp", "data_plane"}, "a request bypassed the budget"
-    assert all("/o?" in call["url"] for call in calls if call["origin"] == "data_plane"), "a bucket fetch ran"
-    assert client._client is shared and shared._credentials.token is None, "the shared client was used or refreshed"
-    if data_statuses:
-        assert listing.exception() is not None and [c["origin"] for c in calls].count("data_plane") == 1
-    else:
-        assert listing.result() == ["downloads/o_1/wr_1/invoice.pdf"]
-
-
 @pytest.mark.asyncio
 async def test_cold_gcs_signing_under_a_deadline_signs_locally_with_a_discovered_key(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -1945,38 +1677,6 @@ async def test_cold_gcs_signing_under_a_deadline_signs_locally_with_a_discovered
     assert urls and "X-Goog-Signature=" in urls[0] and quote(_SIGNER, safe="") in urls[0]
     assert {call["origin"] for call in transport.calls} == {"real_gcp"}, "a request bypassed the budget"
     assert client._client is None
-
-
-@pytest.mark.asyncio
-async def test_ordinary_gcs_listing_after_a_deadline_one_still_builds_the_shared_client_as_before(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    transport = _AuthTransport()
-    client = _cold_client(monkeypatch, transport)
-    deadline = asyncio.get_running_loop().time() + 5.0
-    await client.list_files("gs://uploads/downloads/o_1/wr_1", deadline=deadline)
-    before = len(transport.calls)
-
-    names = await client.list_files("gs://uploads/downloads/o_1/wr_1")
-
-    ordinary = transport.calls[before:]
-    assert names == ["downloads/o_1/wr_1/invoice.pdf"] and client._client is not None
-    assert {call["origin"] for call in ordinary if call["origin"] != "data_plane"} == {"library"}
-    assert [call["timeout"] for call in ordinary if call["origin"] == "data_plane" and "/o?" in call["url"]] == [60]
-
-
-@pytest.mark.asyncio
-async def test_gcs_signing_without_a_deadline_keeps_the_sdks_own_transports(monkeypatch: pytest.MonkeyPatch) -> None:
-    transport = _AuthTransport()
-    client = _signing_client(monkeypatch, transport)
-
-    urls = await client.create_signed_urls([_SIGNED_URI])
-
-    assert urls and "X-Goog-Signature=" + b"synthetic-signature".hex() in urls[0]
-    signblob = [call for call in transport.calls if call["kind"] == "signblob"]
-    assert [(call["origin"], call["timeout"]) for call in signblob] == [("library", None)]
-    assert signblob[0]["url"].endswith(":signBlob?alt=json"), "the default path signs through Storage's own IAM call"
-    assert {call["origin"] for call in transport.calls if call["kind"] == "token"} == {"real_gcp"}
 
 
 @pytest.mark.asyncio

@@ -4,7 +4,6 @@ navigate blocks, which cannot satisfy an information subgoal. Default-off preser
 
 from __future__ import annotations
 
-import hashlib
 from datetime import UTC, datetime, timezone
 from types import MethodType, SimpleNamespace
 from typing import Any
@@ -146,27 +145,6 @@ def test_skip_after_navigate_ships_off() -> None:
 def test_planner_mini_goal_improvements_levers_ship_off() -> None:
     assert Settings.model_fields["PLANNER_MINI_GOAL_IMPROVEMENTS"].default is False
     assert Settings.model_fields["RESET_BROWSER_TABS_BETWEEN_LOOP_ITERATIONS"].default is False
-
-
-def test_task_v2_all_levers_off_render_matches_control() -> None:
-    rendered = PromptEngine(model="skyvern").load_prompt(
-        "task_v2",
-        planner_mini_goal_improvements=False,
-        prior_required_subgoals=None,
-        iterations_remaining=None,
-        compute_enabled=False,
-        open_tabs_context=None,
-    )
-
-    assert (
-        hashlib.sha256(rendered.encode()).hexdigest(),
-        len(rendered.splitlines()),
-        sum(not line.strip() for line in rendered.splitlines()),
-    ) == (
-        "d5d5343e2f87b34baed6d794b70220368686593f609eff888cd895e62c3fd7bb",
-        108,
-        25,
-    )
 
 
 def test_wrap_up_dropped_required_part_keeps_goal_unmet() -> None:

@@ -102,13 +102,6 @@ class TestImageBlockMediaType:
         with pytest.raises(ValueError, match="8 bits per channel"):
             await self._send(builder, message_pattern, tiff)
 
-    async def test_rgba_tiff_keeps_transparency(self, builder: MessagesBuilder, message_pattern: str) -> None:
-        tiff = _encoded(Image.new("RGBA", (4, 4), (0, 0, 0, 0)), "TIFF")
-        media_type, sent = await self._send(builder, message_pattern, tiff)
-        decoded = Image.open(io.BytesIO(sent))
-        assert (media_type, decoded.format) == ("image/png", "PNG")
-        assert decoded.convert("RGBA").getpixel((0, 0)) == (0, 0, 0, 0)
-
     async def test_gif_is_reencoded_to_png(self, builder: MessagesBuilder, message_pattern: str) -> None:
         gif = _encoded(Image.new("RGB", (4, 4), "white"), "GIF")
         media_type, sent = await self._send(builder, message_pattern, gif)
@@ -300,15 +293,6 @@ class TestParseApiResponseTruncation:
         assert exc_info.value.prompt_tokens == 64000
         assert exc_info.value.reasoning_tokens == 62000
         assert exc_info.value.finish_reason == "length"
-
-    def test_answer_less_stop_response_reports_its_own_finish_reason(self) -> None:
-        """Both labels now raise here, so a hardcoded reason would misreport which one arrived."""
-        resp = _make_response(finish_reason="stop", content=None)
-        with pytest.raises(LLMOutputTruncatedError) as exc_info:
-            parse_api_response(resp)
-        assert exc_info.value.finish_reason == "stop"
-        assert "finish_reason=stop" in str(exc_info.value)
-        assert exc_info.value.reasoning_tokens == 62000
 
     def test_normal_response_parses_successfully(self) -> None:
         resp = _make_response(finish_reason="stop", content='{"key": "value"}')

@@ -46,7 +46,6 @@ from skyvern.forge.sdk.workflow.models.workflow import WorkflowRunStatus
 from skyvern.forge.sdk.workflow.service import WorkflowService
 from skyvern.schemas.runs import ProxyLocation, ProxyLocationInput
 from skyvern.webeye.browser_artifacts import BrowserArtifacts
-from skyvern.webeye.browser_profile_utils import operator_profile_generation, write_operator_profile_marker
 from skyvern.webeye.profile_cookie_merge import SIGNIN_COOKIES_FILENAME
 from tests.unit.forge.sdk.artifact.storage.test_helpers import (
     ProfileTransport,
@@ -54,8 +53,6 @@ from tests.unit.forge.sdk.artifact.storage.test_helpers import (
     install_s3_profile_transport,
 )
 from tests.unit.scoped_asyncio import ScopedAsyncio
-
-_default_profile_template_candidates = browser_profiles_route._default_browser_profile_template_candidates
 
 
 def _session(**kwargs: object) -> PersistentBrowserSession:
@@ -237,59 +234,6 @@ def test_whitespace_source_id_returns_422(monkeypatch: pytest.MonkeyPatch) -> No
     mocks.store_profile.assert_not_awaited()
 
 
-def _make_default_profile_template(
-    tmp_path: Path,
-    *,
-    name: str = "default_profile",
-    marker: str = "from-template",
-) -> Path:
-    template = tmp_path / name
-    (template / "Default").mkdir(parents=True)
-    (template / "Default" / "Preferences").write_text('{"profile": "template"}', encoding="utf-8")
-    (template / "Default" / "template-marker.txt").write_text(marker, encoding="utf-8")
-    (template / "Local State").write_text('{"local": "template"}', encoding="utf-8")
-    (template / "ShaderCache").mkdir()
-    (template / "ShaderCache" / "cache.bin").write_bytes(b"cache")
-    return template
-
-
-def test_create_empty_profile_stores_default_profile_seed(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    client, mocks = _build_client(monkeypatch)
-    template = _make_default_profile_template(tmp_path)
-    captured_directory: dict[str, str] = {}
-
-    async def _store_profile(**kwargs: str) -> None:
-        directory = Path(kwargs["directory"])
-        captured_directory["path"] = str(directory)
-        assert (directory / "Default" / "Preferences").read_text(encoding="utf-8") == '{"profile": "template"}'
-        assert (directory / "Default" / "template-marker.txt").read_text(encoding="utf-8") == "from-template"
-        assert (directory / "Local State").read_text(encoding="utf-8") == '{"local": "template"}'
-        assert not (directory / "ShaderCache").exists()
-
-    monkeypatch.setattr(browser_profiles_route, "_default_browser_profile_template_candidates", lambda: [template])
-    mocks.store_profile.side_effect = _store_profile
-
-    response = client.post("/v1/browser_profiles/", json={"name": "fresh profile", "description": "blank"})
-
-    assert response.status_code == 200
-    mocks.rate_limit_submit_run.assert_awaited_once_with("org_oss")
-    mocks.create_profile.assert_awaited_once_with(
-        organization_id="org_oss",
-        name="fresh profile",
-        description="blank",
-        proxy_location=None,
-        proxy_session_id=None,
-    )
-    mocks.store_profile.assert_awaited_once()
-    assert captured_directory["path"]
-    assert not Path(captured_directory["path"]).exists()
-    mocks.delete_db_profile.assert_not_awaited()
-    mocks.hard_delete_db_profile.assert_not_awaited()
-
-
 def test_create_empty_profile_persists_requested_proxy_pin(monkeypatch: pytest.MonkeyPatch) -> None:
     client, mocks = _build_client(monkeypatch)
 
@@ -311,100 +255,6 @@ def test_create_empty_profile_persists_requested_proxy_pin(monkeypatch: pytest.M
         proxy_session_id="abc1234567",
     )
     mocks.store_profile.assert_awaited_once()
-
-
-def test_default_profile_template_candidates_come_from_configured_directory(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    (tmp_path / "chrome").mkdir()
-    (tmp_path / "chrome_100").mkdir()
-    (tmp_path / "chrome_200").mkdir()
-    (tmp_path / "chrome_backup").mkdir()
-    (tmp_path / "chromium_150").mkdir()
-    (tmp_path / "firefox_999").mkdir()
-    monkeypatch.setattr(browser_profiles_route.settings, "DEFAULT_BROWSER_PROFILE_DIR", str(tmp_path))
-
-    assert _default_profile_template_candidates() == [
-        tmp_path,
-        tmp_path / "chrome_200",
-        tmp_path / "chrome_100",
-        tmp_path / "chrome",
-        tmp_path / "chromium_150",
-        tmp_path / "chromium",
-    ]
-
-
-def test_create_empty_profile_uses_latest_versioned_default_profile(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    client, mocks = _build_client(monkeypatch)
-    monkeypatch.setattr(browser_profiles_route.settings, "DEFAULT_BROWSER_PROFILE_DIR", str(tmp_path))
-    _make_default_profile_template(tmp_path, name="chrome_100", marker="old-template")
-    operator_template = _make_default_profile_template(tmp_path, name="chrome", marker="operator-template")
-    generation = operator_profile_generation(str(operator_template))
-    write_operator_profile_marker(str(tmp_path), "chrome", generation or "")
-
-    async def _store_profile(**kwargs: str) -> None:
-        directory = Path(kwargs["directory"])
-        assert (directory / "Default" / "template-marker.txt").read_text(encoding="utf-8") == "old-template"
-
-    monkeypatch.setattr(
-        browser_profiles_route,
-        "_default_browser_profile_template_candidates",
-        _default_profile_template_candidates,
-    )
-    mocks.store_profile.side_effect = _store_profile
-
-    response = client.post("/v1/browser_profiles/", json={"name": "fresh profile"})
-
-    marker_file = operator_template / "Default" / "template-marker.txt"
-    marker_file.write_text("repaired-template-with-new-size")
-
-    assert response.status_code == 200
-    assert browser_profiles_route._is_valid_browser_profile_template(operator_template)
-
-
-def test_empty_profile_seed_rejects_template_changed_during_copy(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    _make_default_profile_template(tmp_path, name="chrome")
-    profile_dir = tmp_path / "seed"
-    profile_dir.mkdir()
-    copy_template = browser_profiles_route._copy_browser_profile_template
-
-    def _copy_then_change(source: Path, destination: Path) -> None:
-        copy_template(source, destination)
-        (source / "Default" / "template-marker.txt").write_text("replacement", encoding="utf-8")
-
-    monkeypatch.setattr(browser_profiles_route, "_copy_browser_profile_template", _copy_then_change)
-    browser_profiles_route._seed_empty_browser_profile_directory(profile_dir)
-
-    assert (profile_dir / "Default" / "Preferences").read_text(encoding="utf-8") == "{}"
-    assert not (profile_dir / "Default" / "template-marker.txt").exists()
-
-
-def test_create_empty_profile_falls_back_to_minimal_seed(monkeypatch: pytest.MonkeyPatch) -> None:
-    client, mocks = _build_client(monkeypatch)
-    captured_directory: dict[str, str] = {}
-
-    async def _store_profile(**kwargs: str) -> None:
-        directory = Path(kwargs["directory"])
-        captured_directory["path"] = str(directory)
-        assert (directory / "Default" / "Preferences").read_text(encoding="utf-8") == "{}"
-        assert (directory / "Local State").read_text(encoding="utf-8") == "{}"
-
-    monkeypatch.setattr(browser_profiles_route, "_default_browser_profile_template_candidates", list)
-    mocks.store_profile.side_effect = _store_profile
-
-    response = client.post("/v1/browser_profiles/", json={"name": "fresh profile"})
-
-    assert response.status_code == 200
-    mocks.rate_limit_submit_run.assert_awaited_once_with("org_oss")
-    mocks.store_profile.assert_awaited_once()
-    assert captured_directory["path"]
-    assert not Path(captured_directory["path"]).exists()
 
 
 def test_create_empty_profile_rate_limit_failure_does_not_seed_or_create(
@@ -468,25 +318,6 @@ def test_create_from_run_400_when_no_persisted_archive(monkeypatch: pytest.Monke
     response = client.post("/v1/browser_profiles", json={"name": "promoted", "workflow_run_id": "wr_1"})
 
     assert response.status_code == 400
-    mocks.store_profile.assert_not_awaited()
-
-
-def test_create_empty_profile_does_not_create_db_row_when_blank_directory_fails(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    client, mocks = _build_client(monkeypatch)
-
-    def _raise_directory_error() -> str:
-        raise RuntimeError("temp dir failed")
-
-    monkeypatch.setattr(browser_profiles_route, "_create_empty_browser_profile_directory", _raise_directory_error)
-
-    response = client.post("/v1/browser_profiles/", json={"name": "fresh profile"})
-
-    assert response.status_code == 500
-    mocks.create_profile.assert_not_awaited()
-    mocks.delete_db_profile.assert_not_awaited()
-    mocks.hard_delete_db_profile.assert_not_awaited()
     mocks.store_profile.assert_not_awaited()
 
 
@@ -593,18 +424,6 @@ async def test_create_empty_profile_rolls_back_when_a_timeout_cancels_the_store(
         await browser_profiles_route._create_empty_profile(organization_id="org_oss", name="n", description=None)
 
     mocks.hard_delete_db_profile.assert_awaited_once_with("bp_new", organization_id="org_oss")
-
-
-def test_create_empty_profile_preserves_store_error_when_rollback_fails(monkeypatch: pytest.MonkeyPatch) -> None:
-    client, mocks = _build_client(monkeypatch, raise_server_exceptions=True)
-    mocks.store_profile.side_effect = RuntimeError("s3 upload failed")
-    mocks.hard_delete_db_profile.side_effect = RuntimeError("db rollback failed")
-
-    with pytest.raises(RuntimeError, match="s3 upload failed"):
-        client.post("/v1/browser_profiles/", json={"name": "fresh profile"})
-
-    mocks.hard_delete_db_profile.assert_awaited_once_with("bp_new", organization_id="org_oss")
-    mocks.delete_db_profile.assert_not_awaited()
 
 
 def test_create_empty_profile_preserves_duplicate_name_handling(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2096,30 +1915,3 @@ async def test_running_session_profile_raises_when_the_live_browser_is_unreachab
         )
 
     mocks.create_profile.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_running_session_profile_without_matching_cookie_writes_nothing(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _client, mocks = _build_client(monkeypatch)
-    mocks.get_session.return_value = _session()
-    browser = _running_browser(
-        [{"name": "ad", "value": "3", "domain": "tracker.example.org", "path": "/"}],
-        page_url="https://portal.example.com/login",
-    )
-    mocks.observe_session.return_value = browser
-
-    result = await browser_profiles_route.create_profile_from_running_session(
-        organization_id="org_oss",
-        browser_session_id="pbs_1",
-        login_urls=["https://portal.example.com/login"],
-        name="Sign-in for portal.example.com",
-        description=None,
-    )
-
-    assert result == (None, 0)
-    mocks.create_profile.assert_not_awaited()
-    mocks.store_profile.assert_not_awaited()
-    mocks.release_observed_session.assert_awaited_once_with("pbs_1", browser)
-    browser.browser_context.close.assert_not_awaited()

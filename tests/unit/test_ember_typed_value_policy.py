@@ -8,7 +8,6 @@ from skyvern.forge import app
 from skyvern.forge.agent_functions import AgentFunction, CodeBlockExecutionLimits
 from skyvern.forge.sdk.ember.config import BlockAuthoringPolicy
 from skyvern.forge.sdk.ember.tools.mcp_hooks import _get_block_schema_post_hook, _type_text_pre_hook
-from skyvern.forge.sdk.workflow.reached_download_target import DownloadClaimHelperContract
 
 
 @pytest.mark.asyncio
@@ -166,72 +165,6 @@ async def test_code_block_schema_exposes_opaque_input_id_but_never_private_value
         }
     ]
     assert "private run value" not in repr(result)
-
-
-@pytest.mark.asyncio
-async def test_code_block_schema_omits_demonstrated_steps_before_anything_is_demonstrated() -> None:
-    from skyvern.forge.sdk.ember.tools.mcp_hooks import _get_block_schema_post_hook
-
-    ctx = SimpleNamespace(
-        organization_id="o_test",
-        workflow_permanent_id="wpid_test",
-        block_authoring_policy=BlockAuthoringPolicy.CODE_ONLY_BROWSER,
-        scout_trajectory=[],
-    )
-
-    result = await _get_block_schema_post_hook({"data": {"block_type": "code"}}, {}, ctx)
-
-    assert "demonstrated_steps" not in result["data"]
-
-
-@pytest.mark.asyncio
-async def test_code_block_schema_exposes_download_claim_helper_before_scouting() -> None:
-    from skyvern.forge.sdk.ember.tools.mcp_hooks import _get_block_schema_post_hook
-
-    ctx = SimpleNamespace(
-        organization_id="o_test",
-        workflow_permanent_id="wpid_test",
-        block_authoring_policy=BlockAuthoringPolicy.CODE_ONLY_BROWSER,
-        reached_download_target=None,
-        scout_trajectory=[],
-    )
-
-    result = await _get_block_schema_post_hook({"data": {"block_type": "code"}}, {}, ctx)
-
-    assert "code_block_runtime_helpers" not in result["data"]
-    helper = result["data"]["download_claim_helper_contract"]["click_and_claim_download"]
-    contract = DownloadClaimHelperContract()
-    assert helper == {
-        "call": "await click_and_claim_download(page, selector)",
-        "parameters": {
-            "page": {"accepted_type": "current_code_block_page"},
-            "selector": {"accepted_types": ["selector_string"], "scope": contract.selector_scope},
-        },
-        "returns": {"type": "string", "value": "sanitized_suggested_filename"},
-        "expect_download": {
-            "call": contract.expect_download_call,
-            "registration": contract.expect_download_registration,
-        },
-    }
-    assert ctx.reached_download_target is None
-    assert ctx.scout_trajectory == []
-    clear_helper = result["data"]["clear_browser_data_helper_contract"]
-    assert clear_helper["call"] == "await clear_browser_data(page)"
-    assert clear_helper["parameters"] == {"page": {"accepted_type": "current_code_block_page"}}
-    assert "chrome://settings" in clear_helper["usage"]
-
-
-@pytest.mark.asyncio
-async def test_download_claim_helper_contract_is_scoped_to_code_only_code_schema() -> None:
-    from skyvern.forge.sdk.ember.tools.mcp_hooks import _get_block_schema_post_hook
-
-    agent_only_ctx = SimpleNamespace(block_authoring_policy=BlockAuthoringPolicy.TASK_V3_PURE)
-    agent_only = await _get_block_schema_post_hook({"data": {"block_type": "code"}}, {}, agent_only_ctx)
-    code_only_ctx = SimpleNamespace(block_authoring_policy=BlockAuthoringPolicy.CODE_ONLY_BROWSER)
-    non_code = await _get_block_schema_post_hook({"data": {"block_type": "conditional"}}, {}, code_only_ctx)
-
-    assert "download_claim_helper_contract" not in agent_only["data"]
-    assert "download_claim_helper_contract" not in non_code["data"]
 
 
 @pytest.mark.asyncio

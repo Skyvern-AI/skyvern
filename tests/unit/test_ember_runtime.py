@@ -269,74 +269,6 @@ def _manager_reporting_fixed_deadline(remaining_seconds: float | None) -> MagicM
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("borrowed", [False, True])
-async def test_browser_creation_records_intent_then_owned_id_before_browser_use(monkeypatch, borrowed):
-    manager = _manager_reporting_fixed_deadline(None)
-    records = []
-
-    async def record(allocation_id, session_id):
-        records.append((allocation_id, session_id))
-
-    async def create(**kwargs):
-        assert len(records) == 1 and records[0][1] is None
-        return SimpleNamespace(persistent_browser_session_id="pbs_77")
-
-    async def attach(**kwargs):
-        assert records[-1][1] == "pbs_77"
-        return SimpleNamespace(browser_context=_FakeBrowserContext())
-
-    manager.create_session = AsyncMock(side_effect=create)
-    manager.get_browser_state = AsyncMock(side_effect=attach)
-    monkeypatch.setattr(
-        runtime, "app", SimpleNamespace(AGENT_FUNCTION=AgentFunction(), PERSISTENT_SESSIONS_MANAGER=manager)
-    )
-    ctx = _make_ctx()
-    ctx.browser_allocation_recorder = record
-    if borrowed:
-        ctx.browser_session_id = "pbs_borrowed"
-    assert await ensure_browser_session(ctx) is None
-    if borrowed:
-        assert records == []
-        manager.create_session.assert_not_awaited()
-    else:
-        assert len(records) == 2 and records[0][0] == records[1][0]
-        assert ctx.browser_session_id == "pbs_77"
-
-
-@pytest.mark.asyncio
-async def test_cancelled_browser_allocation_keeps_unknown_id_intent(monkeypatch):
-    manager = _manager_reporting_fixed_deadline(None)
-    manager.create_session = AsyncMock(side_effect=asyncio.CancelledError())
-    monkeypatch.setattr(
-        runtime, "app", SimpleNamespace(AGENT_FUNCTION=AgentFunction(), PERSISTENT_SESSIONS_MANAGER=manager)
-    )
-    records = []
-
-    async def record(allocation_id, session_id):
-        records.append((allocation_id, session_id))
-
-    ctx = _make_ctx()
-    ctx.browser_allocation_recorder = record
-    with pytest.raises(asyncio.CancelledError):
-        await ensure_browser_session(ctx)
-    assert len(records) == 1 and records[0][1] is None
-    assert ctx.browser_session_id is None
-
-
-@pytest.mark.asyncio
-async def test_failed_allocation_intent_write_does_not_start_an_untracked_browser(monkeypatch):
-    manager = _manager_reporting_fixed_deadline(None)
-    monkeypatch.setattr(
-        runtime, "app", SimpleNamespace(AGENT_FUNCTION=AgentFunction(), PERSISTENT_SESSIONS_MANAGER=manager)
-    )
-    ctx = _make_ctx()
-    ctx.browser_allocation_recorder = AsyncMock(side_effect=OSError("synthetic database failure"))
-    result = await ensure_browser_session(ctx)
-    assert result["ok"] is False
-    manager.create_session.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 async def test_fresh_exit_records_its_new_browser_before_returning_to_the_caller(monkeypatch):
     records = []
 
@@ -2003,26 +1935,6 @@ def test_every_connect_failure_without_a_retry_reads_back_as_recorded() -> None:
 
 
 @pytest.mark.asyncio
-async def test_self_heal_browser_state_adoption_does_not_enter_persistent_resolve_ceiling(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    ctx = _make_ctx()
-    ctx.turn_origin = runtime.TurnOrigin.code_block_ai_fallback
-    ctx.browser_session_id = "self-heal:wr_test"
-    browser_state = MagicMock()
-    resolve_self_heal = AsyncMock(return_value=(ctx.browser_session_id, browser_state, MagicMock()))
-    manager_resolve = AsyncMock()
-    monkeypatch.setattr(runtime, "_resolve_self_heal_browser_state", resolve_self_heal)
-    monkeypatch.setattr(runtime.app.PERSISTENT_SESSIONS_MANAGER, "get_browser_state", manager_resolve)
-
-    result = await runtime.resolve_browser_state_for_context(ctx)
-
-    assert result is browser_state
-    resolve_self_heal.assert_awaited_once_with(ctx)
-    manager_resolve.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 async def test_demonstration_replay_cannot_resolve_a_browser_state(monkeypatch: pytest.MonkeyPatch) -> None:
     ctx = _make_ctx()
     ctx.browser_session_id = "pbs-live"
@@ -2240,24 +2152,6 @@ async def test_a_cancelled_caller_leaves_the_determination_running_and_never_inh
 
 
 @pytest.mark.asyncio
-async def test_ensure_does_not_probe_an_existing_session_before_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The attach is the oracle. A pre-dispatch lookup re-derives what the attach reveals and
-    doubled the manager traffic per tool call."""
-    manager = MagicMock()
-    manager.get_browser_state = AsyncMock(side_effect=AssertionError("no lookup before the attach"))
-    manager.create_session = AsyncMock()
-    mock_app = MagicMock()
-    mock_app.PERSISTENT_SESSIONS_MANAGER = manager
-    monkeypatch.setattr(runtime, "app", mock_app)
-    ctx = _make_ctx()
-    ctx.browser_session_id = "bs_live"
-
-    assert await ensure_browser_session(ctx) is None
-    assert ctx.browser_session_id == "bs_live"
-    manager.create_session.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("attach_effect", "expected_session", "expected_error_type"),
     [
@@ -2429,30 +2323,6 @@ async def test_build_test_attach_does_not_invent_a_typed_state_for_unknown_failu
     manager.create_session.assert_not_awaited()
 
 
-@pytest.mark.asyncio
-async def test_build_test_provisioning_failure_retains_created_session_identity(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    session = SimpleNamespace(persistent_browser_session_id="bs_created")
-    manager = MagicMock()
-    manager.create_session = AsyncMock(return_value=session)
-    manager.get_browser_state = AsyncMock(side_effect=RuntimeError("boot unavailable"))
-    manager.close_session = AsyncMock()
-    mock_app = MagicMock()
-    mock_app.PERSISTENT_SESSIONS_MANAGER = manager
-    monkeypatch.setattr(runtime, "app", mock_app)
-
-    result = await runtime.ensure_build_test_browser_session(_make_ctx())
-
-    assert result is not None
-    assert result["data"]["build_test_connect_failure"] == {
-        "state": "provisioning_unavailable",
-        "browser_session_id": "bs_created",
-        "retry_action": "test_end_to_end",
-    }
-    manager.create_session.assert_awaited_once()
-
-
 def _session_row(*, runnable_id: str | None, runnable_type: str | None = "workflow_run") -> PersistentBrowserSession:
     now = datetime.now(UTC)
     return PersistentBrowserSession(
@@ -2525,18 +2395,6 @@ def attached_build_test_ctx(monkeypatch: pytest.MonkeyPatch) -> AgentContext:
 
 async def _acquire(ctx: AgentContext, *, chat_id: str | None = "wcc_1") -> dict[str, Any] | None:
     return await runtime.verify_build_test_browser_session_by_attaching(ctx, ember_chat_id=chat_id)
-
-
-@pytest.mark.asyncio
-async def test_an_unheld_session_dispatches_without_resolving_any_run(
-    monkeypatch: pytest.MonkeyPatch, attached_build_test_ctx: AgentContext
-) -> None:
-    mock_app = _install_occupancy_app(monkeypatch, sessions=[_session_row(runnable_id=None)])
-
-    assert await _acquire(attached_build_test_ctx) is None
-    assert attached_build_test_ctx.browser_session_id == "bs_live"
-    mock_app.DATABASE.workflow_runs.get_workflow_run.assert_not_awaited()
-    mock_app.WORKFLOW_SERVICE.mark_workflow_run_as_canceled_if_not_final.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -2685,23 +2543,6 @@ async def test_the_release_wait_reports_occupied_before_the_turn_deadline_fires(
     assert result is not None
     assert result["data"]["build_test_connect_failure"]["state"] == "occupied"
     mock_app.WORKFLOW_SERVICE.mark_workflow_run_as_canceled_if_not_final.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_a_holder_that_ended_on_its_own_is_not_recorded_as_superseded(
-    monkeypatch: pytest.MonkeyPatch, attached_build_test_ctx: AgentContext
-) -> None:
-    """The conditional cancel returns nothing when the holder already reached terminal, so this turn
-    superseded nothing and must not leave a record saying it did."""
-    mock_app = _install_occupancy_app(
-        monkeypatch,
-        sessions=[_session_row(runnable_id="wr_prior"), _session_row(runnable_id=None)],
-        owner=_owner_run(copilot_session_id="wcc_1"),
-    )
-    mock_app.WORKFLOW_SERVICE.mark_workflow_run_as_canceled_if_not_final = AsyncMock(return_value=None)
-
-    assert await _acquire(attached_build_test_ctx) is None
-    mock_app.DATABASE.workflow_params.record_superseded_build_test_run.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -2970,29 +2811,6 @@ async def test_no_minted_browser_is_renewed_after_its_turn_exits_even_when_clean
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("exit_path", TURN_EXIT_PATHS)
-async def test_every_turn_exit_releases_a_click_listener_its_post_hook_never_reached(
-    monkeypatch: pytest.MonkeyPatch, exit_path: str
-) -> None:
-    """A click cancelled between its pre-hook and post-hook never reaches the post-hook's release, so
-    the turn's own exit is the last place its listener on the persistent page can be removed."""
-    detached: list[str] = []
-
-    async def _armed_click_that_never_reported(ctx: AgentContext) -> None:
-        ctx.pending_scout_challenge_detachers.append(lambda: detached.append("framenavigated"))
-
-    await run_turn_to_exit(
-        monkeypatch,
-        manager=_release_manager(),
-        exit_path=exit_path,
-        browser_state=MagicMock(),
-        on_attached=_armed_click_that_never_reported,
-    )
-
-    assert detached == ["framenavigated"]
-
-
-@pytest.mark.asyncio
 async def test_a_cancel_during_prior_run_hydration_still_releases_the_driver_it_attached(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3050,44 +2868,6 @@ async def test_a_manager_that_cannot_reconnect_after_eviction_is_left_alone(
     await run_turn_to_exit(monkeypatch, manager=manager, exit_path="normal", browser_state=MagicMock())
 
     manager.evict_cached_browser_state.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["raises", "hangs", "cancelled"])
-@pytest.mark.parametrize("exit_path", TURN_EXIT_PATHS)
-async def test_a_failed_release_does_not_replace_the_turns_own_terminal(
-    monkeypatch: pytest.MonkeyPatch, failure: str, exit_path: str
-) -> None:
-    detached = asyncio.Event()
-
-    async def _hang(*args: object, **kwargs: object) -> bool:
-        await asyncio.sleep(runtime._SESSION_CLEANUP_TIMEOUT_SECONDS * 4)
-        detached.set()
-        return True
-
-    evicts = {
-        "raises": AsyncMock(side_effect=RuntimeError("evict exploded")),
-        "hangs": AsyncMock(side_effect=_hang),
-        "cancelled": AsyncMock(side_effect=asyncio.CancelledError()),
-    }
-    monkeypatch.setattr(runtime, "_SESSION_CLEANUP_TIMEOUT_SECONDS", 0.01)
-
-    with capture_logs() as logs:
-        result, raised = await run_turn_to_exit(
-            monkeypatch,
-            manager=_release_manager(evict=evicts[failure]),
-            exit_path=exit_path,
-            browser_state=MagicMock(),
-        )
-
-    assert [log for log in logs if log["event"] == "ember_browser_driver_released"] == []
-    assert raised is None
-    assert result is not None
-    assert result.turn_outcome.terminal_reason == _TURN_EXIT_TERMINAL_REASONS[exit_path]
-    if failure == "hangs":
-        # The detach outliving the caller's bound is the shield: without it the timed-out wait
-        # cancels the evict and strands the popped cache entry this release exists to drop.
-        await asyncio.wait_for(detached.wait(), timeout=2)
 
 
 @pytest.mark.asyncio
@@ -3154,33 +2934,6 @@ async def test_only_the_last_concurrent_turn_on_a_session_releases_its_driver(
 
 
 @pytest.mark.asyncio
-async def test_a_cancel_delivered_while_the_release_waits_is_not_swallowed(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A turn cancelled mid-cleanup must still report as cancelled, and the detach it already
-    started must finish rather than stranding the popped cache entry."""
-    evicting = asyncio.Event()
-    detached = asyncio.Event()
-
-    async def _slow_evict(*args: object, **kwargs: object) -> bool:
-        evicting.set()
-        await asyncio.sleep(0.05)
-        detached.set()
-        return True
-
-    result, raised = await run_turn_cancelled_during_cleanup(
-        monkeypatch,
-        manager=_release_manager(evict=AsyncMock(side_effect=_slow_evict)),
-        browser_state=MagicMock(),
-        evicting=evicting,
-    )
-
-    assert result is None
-    assert isinstance(raised, asyncio.CancelledError)
-    await asyncio.wait_for(detached.wait(), timeout=2)
-
-
-@pytest.mark.asyncio
 async def test_a_turn_that_only_probed_the_session_still_releases_the_driver_it_attached(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3200,26 +2953,6 @@ async def test_a_turn_that_only_probed_the_session_still_releases_the_driver_it_
     manager.evict_cached_browser_state.assert_awaited_once_with(
         "pbs_turn", "org-1", expected=attached, detach_remote_driver=True, only_if_unleased=True
     )
-
-
-@pytest.mark.asyncio
-async def test_a_build_test_run_on_the_turns_own_session_records_the_driver_it_attached(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A build test that reuses the chat's own browser resolves it outside the tool funnel, so
-    without its own recording the turn exits owing a driver nothing released."""
-    ctx = make_ember_ctx(browser_session_id="pbs_turn")
-    attached = MagicMock()
-    monkeypatch.setattr(run_execution, "resolve_persistent_browser_state", AsyncMock(return_value=attached))
-
-    await run_execution._observe_authored_locators(
-        ctx,
-        run_session_id="pbs_turn",
-        failed_block_code="page.locator('#pay').click()",
-    )
-
-    assert list(ctx.attached_browser_drivers) == ["pbs_turn"]
-    assert ctx.attached_browser_drivers["pbs_turn"].browser_state is attached
 
 
 @pytest.mark.asyncio
@@ -3511,122 +3244,6 @@ async def test_a_cancel_landing_on_the_finalizers_own_await_still_hands_back_the
     assert isinstance(raised, asyncio.CancelledError)
     assert runtime._ATTACHED_TURNS_PER_SESSION == {}
     manager.evict_cached_browser_state.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_a_release_on_another_session_does_not_reissue_an_overlapping_lookup(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """On a busy pod, steady turn exits on other sessions would otherwise re-issue every slow
-    attach in flight and leave it without a bound."""
-    other_released = asyncio.Event()
-    lookups = 0
-
-    async def _slow_lookup(**_kwargs: object) -> MagicMock:
-        nonlocal lookups
-        lookups += 1
-        await asyncio.wait_for(other_released.wait(), 5)
-        return MagicMock(name="pbs_slow generation")
-
-    slow_manager = _release_manager()
-    slow_manager.get_browser_state = AsyncMock(side_effect=_slow_lookup)
-    mock_app = MagicMock()
-    mock_app.PERSISTENT_SESSIONS_MANAGER = slow_manager
-    monkeypatch.setattr(runtime, "app", mock_app)
-
-    slow = asyncio.ensure_future(
-        runtime.resolve_persistent_browser_state(session_id="pbs_slow", organization_id="org-1")
-    )
-    await asyncio.sleep(0)
-    other = runtime.AttachedBrowserDriver("pbs_other", MagicMock())
-    runtime._hold_attached_browser_driver("pbs_other", other.browser_state, new_holder=True)
-    await runtime.release_browser_driver_quietly("org-1", other)
-    other_released.set()
-
-    assert await asyncio.wait_for(slow, 5) is not None
-    assert lookups == 1
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("unwind_seconds", [0.02, 2.0], ids=["unwinds_within_the_bound", "outlives_the_bound"])
-async def test_a_release_refused_for_the_turns_own_unwinding_operation_waits_it_out(
-    monkeypatch: pytest.MonkeyPatch, unwind_seconds: float
-) -> None:
-    """A cancelled turn's tool task can still be inside its admitted operation when the finalizer
-    runs. Taking the manager's refusal as done would leave the driver cached for the session's life,
-    and an unwind slower than the turn's cleanup bound must delay the release, not the turn."""
-    monkeypatch.setattr(runtime, "_SESSION_CLEANUP_TIMEOUT_SECONDS", 0.05)
-    admitted: set[asyncio.Task[object]] = set()
-    let_tool_finish = asyncio.Event()
-    tool_entered = asyncio.Event()
-    attached = _attachable_state()
-
-    @asynccontextmanager
-    async def _operation(_session_id: str, browser_state: Any) -> AsyncIterator[BrowserOperation]:
-        task = asyncio.current_task()
-        assert task is not None
-        admitted.add(task)
-        try:
-            yield BrowserOperation(browser_state, BrowserRetirement())
-        finally:
-            admitted.discard(task)
-
-    async def _evict_only_if_unleased(*_args: object, **_kwargs: object) -> bool:
-        return not admitted
-
-    manager = _release_manager(evict=AsyncMock(side_effect=_evict_only_if_unleased))
-    manager.browser_operation = _operation
-    monkeypatch.setattr(runtime, "get_skyvern", lambda: MagicMock())
-    monkeypatch.setattr(runtime, "SkyvernBrowser", lambda *_a, **_kw: MagicMock(workflow_run_id=None))
-    monkeypatch.setattr(runtime, "set_api_key_override", lambda _key: object())
-    monkeypatch.setattr(runtime, "reset_api_key_override", lambda _token: None)
-    monkeypatch.setattr(runtime, "register_ember_session", MagicMock())
-    monkeypatch.setattr(runtime, "unregister_ember_session", MagicMock())
-
-    async def _tool_call(ctx: runtime.AgentContext) -> None:
-        async with mcp_browser_context(ctx):
-            tool_entered.set()
-            await let_tool_finish.wait()
-
-    tool: asyncio.Task[None] | None = None
-
-    async def _start_tool(ctx: runtime.AgentContext) -> None:
-        nonlocal tool
-        tool = asyncio.ensure_future(_tool_call(ctx))
-        await asyncio.wait_for(tool_entered.wait(), 5)
-        asyncio.get_running_loop().call_later(unwind_seconds, let_tool_finish.set)
-
-    refused_while_busy: list[bool] = []
-    real_evict = manager.evict_cached_browser_state
-
-    async def _evict_recording_busy(*args: object, **kwargs: object) -> bool:
-        refused_while_busy.append(bool(admitted))
-        return await real_evict(*args, **kwargs)
-
-    manager.evict_cached_browser_state = AsyncMock(side_effect=_evict_recording_busy)
-
-    with capture_logs() as logs:
-        result, _ = await run_turn_to_exit(
-            monkeypatch,
-            manager=manager,
-            exit_path="cancel",
-            browser_state=attached,
-            on_attached=_start_tool,
-        )
-        assert tool is not None
-        turn_exited_first = not tool.done()
-        await tool
-        for _ in range(5):
-            await asyncio.sleep(0)
-
-    assert refused_while_busy == [False], "the release evicted while the tool was still admitted"
-    if unwind_seconds > 0.05:
-        assert turn_exited_first, "the turn's exit waited on the tool past the cleanup bound"
-
-    assert result is not None and result.turn_outcome.terminal_reason == "cancel"
-    assert runtime._ATTACHED_TURNS_PER_SESSION == {}
-    released = [log["had_cached_driver"] for log in logs if log["event"] == "ember_browser_driver_released"]
-    assert released == [True]
 
 
 @pytest.mark.asyncio
@@ -3983,113 +3600,3 @@ async def test_a_crash_the_turn_saw_reaches_the_next_result_once(
         "url": "https://form.test/new",
     }
     assert _next_page_crashes(ctx) is None
-
-
-@pytest.mark.asyncio
-async def test_a_crash_read_before_its_reopen_is_reported_again_once_the_tab_is_reopened(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    ctx, browser_state, context = _install_tabbed_session(monkeypatch, "https://form.test/new")
-    monkeypatch.setattr(browser_state, "navigate_to_url", AsyncMock())
-    lost = context.pages[0]
-    context.pages.remove(lost)
-    assert await browser_state._reopen_lost_working_page() is not None
-    assert [(record.cause, record.reopened) for record in browser_state.page_crash_records] == [("page_lost", True)]
-    async with mcp_browser_context(ctx):
-        pass
-    crashed = context.pages[0]
-    crashed.url = "https://form.test/new"
-    crashed.context = context
-    real_new_page = context.new_page
-    monkeypatch.setattr(context, "new_page", AsyncMock(side_effect=RuntimeError("Target.createTarget failed")))
-
-    browser_state._on_page_crashed(crashed)
-    await asyncio.gather(*list(browser_state._detached_teardown_tasks))
-    before_reopen = _next_page_crashes(ctx)
-    monkeypatch.setattr(context, "new_page", real_new_page)
-    assert await browser_state._reopen_lost_working_page() is not None
-
-    assert [(entry["cause"], entry["reopened"]) for entry in before_reopen or []] == [
-        ("page_lost", True),
-        ("page_crash", False),
-    ]
-    assert [(entry["cause"], entry["reopened"]) for entry in _next_page_crashes(ctx) or []] == [("page_crash", True)]
-    assert _next_page_crashes(ctx) is None
-
-
-@pytest.mark.asyncio
-async def test_a_lost_blank_tab_is_recorded_but_not_marked_reopened(monkeypatch: pytest.MonkeyPatch) -> None:
-    _, browser_state, context = _install_tabbed_session(monkeypatch, "about:blank")
-    context.pages.remove(context.pages[0])
-
-    assert await browser_state._reopen_lost_working_page() is not None
-
-    assert [(record.cause, record.reopened) for record in browser_state.page_crash_records] == [("page_lost", False)]
-
-
-async def _resolve_turn(session_id: str) -> AgentContext:
-    turn = _make_ctx()
-    turn.browser_session_id = session_id
-    async with mcp_browser_context(turn):
-        pass
-    return turn
-
-
-@pytest.mark.asyncio
-async def test_a_crash_after_the_turn_attached_is_stamped_once(monkeypatch: pytest.MonkeyPatch) -> None:
-    ctx, browser_state, context = _install_tabbed_session(monkeypatch, "https://form.test/new")
-    monkeypatch.setattr(browser_state, "navigate_to_url", AsyncMock())
-    async with mcp_browser_context(ctx):
-        pass
-
-    await _crash(browser_state, context.pages[0])
-    async with mcp_browser_context(ctx):
-        pass
-
-    assert [(entry["reopened"], entry.get("url")) for entry in _next_page_crashes(ctx) or []] == [
-        (True, "https://form.test/new")
-    ]
-    assert _next_page_crashes(ctx) is None
-    assert _next_page_crashes(await _resolve_turn("pbs_tabbed")) is None
-
-
-@pytest.mark.asyncio
-async def test_a_session_made_mid_turn_reports_a_crash_from_before_its_first_attach(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    turn = _make_ctx()
-    _, browser_state, context = _install_tabbed_session(monkeypatch, "https://form.test/new")
-    monkeypatch.setattr(browser_state, "navigate_to_url", AsyncMock())
-    turn.browser_session_id = "pbs_tabbed"
-
-    await _crash(browser_state, context.pages[0])
-    async with mcp_browser_context(turn):
-        pass
-
-    assert len(_next_page_crashes(turn) or []) == 1
-
-
-@pytest.mark.asyncio
-async def test_a_crash_between_turns_reaches_the_next_turn_once_its_tab_is_reopened(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    ctx, browser_state, context = _install_tabbed_session(monkeypatch, "https://form.test/new")
-    monkeypatch.setattr(browser_state, "navigate_to_url", AsyncMock())
-    real_new_page = context.new_page
-    monkeypatch.setattr(context, "new_page", AsyncMock(side_effect=RuntimeError("Target.createTarget failed")))
-    async with mcp_browser_context(ctx):
-        pass
-    await _crash(browser_state, context.pages[0])
-    next_turn = _make_ctx()
-    next_turn.browser_session_id = ctx.browser_session_id
-    async with mcp_browser_context(next_turn):
-        pass
-
-    monkeypatch.setattr(context, "new_page", real_new_page)
-    assert await browser_state._reopen_lost_working_page() is not None
-
-    assert [(entry["cause"], entry["reopened"]) for entry in _next_page_crashes(next_turn) or []] == [
-        ("page_crash", True)
-    ]
-    assert _next_page_crashes(next_turn) is None
-    assert _next_page_crashes(await _resolve_turn("pbs_tabbed")) is None

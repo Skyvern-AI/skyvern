@@ -5018,21 +5018,27 @@ class LLMCaller:
         if isinstance(response, AnthropicMessage):
             usage = response.usage
             cached_tokens = usage.cache_read_input_tokens or 0
+            cache_creation_tokens = usage.cache_creation_input_tokens or 0
+            # Anthropic's input_tokens leaves out cache reads and writes; LiteLLM's prompt_tokens, which every other
+            # step records, includes both.
+            prompt_tokens = usage.input_tokens + cached_tokens + cache_creation_tokens
             requested_model = self.llm_config.model_name if isinstance(self.llm_config, LLMConfig) else None
             model, provider = LLMAPIHandlerFactory._get_cost_model_override(requested_model) or (
                 response.model,
                 "bedrock" if "anthropic." in response.model else "anthropic",
             )
-            llm_cost = (3.0 * usage.input_tokens + 15.0 * usage.output_tokens + 0.3 * cached_tokens) / 1000000
+            llm_cost = (
+                3.0 * usage.input_tokens
+                + 15.0 * usage.output_tokens
+                + 0.3 * cached_tokens
+                + 3.75 * cache_creation_tokens
+            ) / 1000000
             llm_cost_available = True
             try:
                 model_info = litellm.get_model_info(model=model, custom_llm_provider=provider)
                 # get_model_info defaults absent prices to zero, including capability-only entries.
                 pricing = litellm.model_cost.get(model_info.get("key"), {})
                 if pricing.get("input_cost_per_token") is not None and pricing.get("output_cost_per_token") is not None:
-                    cache_creation_tokens = usage.cache_creation_input_tokens or 0
-                    # LiteLLM's prompt total includes both cache reads and writes.
-                    prompt_tokens = usage.input_tokens + cached_tokens + cache_creation_tokens
                     input_cost, output_cost = litellm.cost_per_token(
                         model=model,
                         custom_llm_provider=provider,
@@ -5055,7 +5061,7 @@ class LLMCaller:
             return LLMCallStats(
                 llm_cost=llm_cost,
                 llm_cost_available=llm_cost_available,
-                input_tokens=usage.input_tokens,
+                input_tokens=prompt_tokens,
                 output_tokens=usage.output_tokens,
                 cached_tokens=cached_tokens,
                 reasoning_tokens=usage.output_tokens_details.thinking_tokens if usage.output_tokens_details else 0,

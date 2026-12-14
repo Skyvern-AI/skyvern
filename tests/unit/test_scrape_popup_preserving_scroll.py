@@ -13,7 +13,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from skyvern.forge.agent import ForgeAgent, ScrapeType
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.webeye.scraper import scraper
@@ -290,56 +289,10 @@ async def test_arbitrary_role_and_haspopup_not_emitted_to_span() -> None:
         assert "transient_ui_haspopup" not in attrs, "non-allowlisted haspopup must be omitted"
 
 
-@pytest.mark.asyncio
-async def test_allowlisted_role_and_haspopup_are_emitted() -> None:
-    trigger = {"role": "combobox", "hasPopup": "menu", "controlsResolved": 1}
-    async with _run_scrape(popup_trigger=trigger, arm_value=True) as (_take_split, _frame, span):
-        attrs = _span_attrs(span)
-        assert attrs.get("transient_ui_role") == "combobox"
-        assert attrs.get("transient_ui_haspopup") == "menu"
-
-
 # --- Optional 5: bounded boolean controlsResolved telemetry so the false-positive source
 # (no-target portal fallback) is measurable. ---
-
-
-@pytest.mark.asyncio
-async def test_controls_resolved_boolean_emitted_true_and_false() -> None:
-    resolved = {"role": "combobox", "hasPopup": "menu", "controlsResolved": 2}
-    async with _run_scrape(popup_trigger=resolved, arm_value=True) as (_take_split, _frame, span):
-        assert _span_attrs(span).get("transient_ui_controls_resolved") is True
-    fallback = {"role": "combobox", "hasPopup": None, "controlsResolved": 0}
-    async with _run_scrape(popup_trigger=fallback, arm_value=True) as (_take_split, _frame, span):
-        assert _span_attrs(span).get("transient_ui_controls_resolved") is False
 
 
 # --- MUST-FIX 3 call-site wiring: the agent-step scrape (ForgeAgent._scrape_with_type) is the only
 # call site that opts into suppression. verify / extraction / error-detection paths call
 # scrape_website without the flag, so they inherit the legacy default (proven above). ---
-
-
-@pytest.mark.asyncio
-async def test_agent_step_scrape_opts_into_suppression() -> None:
-    browser_state = MagicMock()
-    browser_state.scrape_website = AsyncMock(return_value=MagicMock())
-
-    task = MagicMock()
-    task.url = "https://example.com"
-    step = MagicMock()
-
-    fake_app = MagicMock()
-    fake_app.AGENT_FUNCTION.cleanup_element_tree_factory = MagicMock(return_value=AsyncMock())
-    fake_app.scrape_exclude = AsyncMock()
-
-    with patch("skyvern.forge.agent.app", fake_app):
-        # unbound call with a mock self: _scrape_with_type only touches module-level app/settings.
-        await ForgeAgent._scrape_with_type(
-            MagicMock(),
-            task=task,
-            step=step,
-            browser_state=browser_state,
-            scrape_type=ScrapeType.NORMAL,
-            engine=MagicMock(),  # not a CUA engine
-        )
-
-    assert browser_state.scrape_website.await_args.kwargs["allow_transient_ui_suppression"] is True

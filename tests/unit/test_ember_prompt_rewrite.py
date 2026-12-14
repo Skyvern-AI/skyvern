@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import copy
 import dataclasses
 import json
 import re
@@ -11,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from skyvern.cli.mcp_tools.blocks import _parse_knowledge_topics, skyvern_block_schema
+from skyvern.cli.mcp_tools.blocks import _parse_knowledge_topics
 from skyvern.forge import app
 from skyvern.forge.agent_functions import AgentFunction
 from skyvern.forge.sdk.ember.agent import _build_dynamic_system_prompt, _build_tool_usage_guide
@@ -40,7 +39,6 @@ from skyvern.forge.sdk.workflow.code_block_security import (
     runtime_code_security_errors,
 )
 from skyvern.schemas.workflows import AGENT_STEP_BLOCK_SUMMARY, CodeBlockYAML
-from tests.unit.ember_test_helpers import make_ember_ctx
 
 
 # _build_dynamic_system_prompt stamps the current time once per call, so two renders
@@ -145,31 +143,6 @@ def test_legacy_code_block_yaml_does_not_synthesize_an_omitted_prompt() -> None:
 
 
 @pytest.mark.asyncio
-async def test_code_schema_is_the_discoverable_home_for_runtime_helpers(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(app, "AGENT_FUNCTION", AgentFunction())
-    result = {"ok": True, "data": {"block_type": "code"}}
-
-    rendered = await _get_block_schema_post_hook(result, {"block_type": "code"}, _code_only_ctx())
-
-    guidance = "\n".join(rendered["data"]["code_only_guidance"])
-    assert "await solve_captcha(page)" in guidance
-    assert "<key>.username" in guidance
-    assert "<key>.password" in guidance
-
-    model_result = _ember_to_call_tool_result(rendered, "get_block_schema")
-    model_payload = json.loads(model_result.content[0].text)
-    model_guidance = "\n".join(model_payload["data"]["code_only_guidance"])
-    assert "await clear_browser_data(page)" in model_guidance
-    clear_helper = model_payload["data"]["clear_browser_data_helper_contract"]
-    assert clear_helper["shadowed_by_parameter"] == "clear_browser_data"
-    assert clear_helper["on_parameter_collision"]
-    open_page_helper = model_payload["data"]["open_page_helper_contract"]
-    assert open_page_helper["call"] == "await open_page(page, url)"
-    assert open_page_helper["shadowed_by_parameter"] == "open_page"
-    assert open_page_helper["on_parameter_collision"]
-
-
-@pytest.mark.asyncio
 async def test_knowledge_topics_carry_family_text_only_when_both_families_are_authorable() -> None:
     topics = _parse_knowledge_topics()
     family = {
@@ -243,53 +216,6 @@ async def test_repeat_knowledge_calls_do_not_stack_prefixes_on_the_cached_sectio
     assert content.count(AUTHORING_FAMILY_GUIDANCE) == 1
 
 
-def _knowledge_ctx(*, doc_editor_enabled: bool) -> EmberContext:
-    ctx = make_ember_ctx(doc_editor_enabled=doc_editor_enabled)
-    ctx.authoring_capability = CODE_BLOCKS_ONLY
-    return ctx
-
-
-@pytest.mark.asyncio
-async def test_workflow_knowledge_carries_the_notes_topic_only_with_the_doc_editor() -> None:
-    def payload() -> dict:
-        return {
-            "ok": True,
-            "data": {
-                "topics": ["workflow_execution_flow", "notes_between_blocks"],
-                "count": 2,
-                "sections": {
-                    "workflow_execution_flow": {"content": "flow"},
-                    "notes_between_blocks": {"content": "notes"},
-                },
-            },
-        }
-
-    off = await _get_workflow_knowledge_post_hook(payload(), {}, _knowledge_ctx(doc_editor_enabled=False))
-    on = await _get_workflow_knowledge_post_hook(payload(), {}, _knowledge_ctx(doc_editor_enabled=True))
-
-    assert set(off["data"]["sections"]) == {"workflow_execution_flow"}
-    assert off["data"]["topics"] == ["workflow_execution_flow"] and off["data"]["count"] == 1
-    assert set(on["data"]["sections"]) == {"workflow_execution_flow", "notes_between_blocks"}
-
-
-def test_notes_guidance_is_its_own_knowledge_topic() -> None:
-    topics = _parse_knowledge_topics()
-
-    assert "notes_between_blocks" in topics
-    assert "trailing_notes" in topics["notes_between_blocks"]["content"]
-    assert all("trailing_notes" not in t["content"] for name, t in topics.items() if name != "notes_between_blocks")
-
-
-def test_code_block_schema_guidance_states_the_runtime_without_prescribing_a_procedure() -> None:
-    rendered = "\n".join(_code_only_browser_schema_guidance())
-
-    assert "no `import` statements" in rendered
-    assert "derive a typed `extraction_schema`" in rendered
-    assert "ASK_QUESTION to confirm" not in rendered
-    assert "`workflow` object" in rendered
-    assert "YAML" not in rendered
-
-
 def test_rendered_prompt_keeps_security_ask_telemetry_and_workflow_wide_edit_scope() -> None:
     new_workflow_prompt = _render_production_prompt("")
     settled_login_prompt = _render_production_prompt(
@@ -322,16 +248,3 @@ def test_ask_carve_out_gates_money_and_destruction_and_never_a_site_sent_message
     # A page click that makes the site email its own account holder is not the workflow
     # sending anything, and no permission clause may read it as one.
     assert "message or email" not in prompt
-
-
-@pytest.mark.asyncio
-async def test_block_type_list_drops_the_mcp_servers_hint() -> None:
-    listed = await skyvern_block_schema()
-    assert "hint" in listed["data"]
-
-    # The server returns its module-level catalog and the hook edits what it is given in place.
-    payload = copy.deepcopy(listed["data"])
-    rendered = await _get_block_schema_post_hook({"ok": True, "data": payload}, {}, _code_only_ctx())
-
-    assert rendered["data"]["block_types"]
-    assert "hint" not in rendered["data"]

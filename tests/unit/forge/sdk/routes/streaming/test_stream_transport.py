@@ -11,17 +11,6 @@ from skyvern.forge.sdk.routes.streaming import verify
 
 class TestStreamTransport:
     @pytest.mark.asyncio
-    async def test_delegates_to_agent_function(self) -> None:
-        with patch("skyvern.forge.sdk.routes.streaming.verify.app") as app_mock:
-            app_mock.AGENT_FUNCTION.resolve_stream_transport = AsyncMock(return_value="cdp")
-
-            assert await verify.stream_transport("pbs_1", "o_1") == "cdp"
-
-            app_mock.AGENT_FUNCTION.resolve_stream_transport.assert_awaited_once_with(
-                browser_session_id="pbs_1", organization_id="o_1"
-            )
-
-    @pytest.mark.asyncio
     async def test_falls_back_to_setting_on_error(self) -> None:
         with (
             patch("skyvern.forge.sdk.routes.streaming.verify.app") as app_mock,

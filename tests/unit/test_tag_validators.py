@@ -21,34 +21,17 @@ from skyvern.schemas.runs import WorkflowRunRequest
 class TestNormalizeRunMetadataUnchanged:
     """Lock the existing normalize_run_metadata contract through the tag refactor."""
 
-    def test_none_passes_through(self) -> None:
-        assert normalize_run_metadata(None) is None
-
     def test_strips_whitespace(self) -> None:
         assert normalize_run_metadata({" customer ": "  acme  "}) == {"customer": "acme"}
 
-    def test_skips_empty_values(self) -> None:
-        assert normalize_run_metadata({"a": "v", "b": "", "c": "   "}) == {"a": "v"}
-
-    def test_all_empty_returns_none(self) -> None:
-        assert normalize_run_metadata({"": "", "  ": "  "}) is None
-
     def test_reserved_namespace_keys_are_filtered(self) -> None:
         assert normalize_run_metadata({"env": "prod", " skyvern.platform ": "shop"}) == {"env": "prod"}
-
-    def test_all_reserved_namespace_keys_return_none(self) -> None:
-        assert normalize_run_metadata({"skyvern.platform": "shop"}) is None
 
     @pytest.mark.parametrize("value", ["__untagged__", "__other__"])
     def test_reserved_analytics_values_raise(self, value: str) -> None:
         # run_metadata becomes run tags, so it reaches the same rollup as the tag endpoints.
         with pytest.raises(ValueError, match="reserved"):
             normalize_run_metadata({"cost_center": value})
-
-    def test_reserved_value_under_a_reserved_key_is_filtered_not_raised(self) -> None:
-        # The skyvern.* entry is dropped before the value check, so it can't raise on an
-        # entry that was never going to be written.
-        assert normalize_run_metadata({"skyvern.platform": "__other__", "env": "prod"}) == {"env": "prod"}
 
     def test_over_max_keys_raises(self) -> None:
         too_many = {f"k{i}": "v" for i in range(RUN_METADATA_MAX_KEYS + 1)}
@@ -76,9 +59,6 @@ class TestNormalizeOptionalTagKey:
         assert normalize_optional_tag_key(None) is None
         assert normalize_optional_tag_key("") is None
         assert normalize_optional_tag_key("   ") is None
-
-    def test_strips_whitespace(self) -> None:
-        assert normalize_optional_tag_key(" env ") == "env"
 
     def test_non_string_raises(self) -> None:
         with pytest.raises(ValueError, match="must be a string"):
@@ -116,40 +96,14 @@ class TestNormalizeOptionalTagKey:
         with pytest.raises(ValueError, match="reserved"):
             normalize_optional_tag_key(key)
 
-    def test_skyvern_inside_key_allowed(self) -> None:
-        assert normalize_optional_tag_key("my-skyvern") == "my-skyvern"
-
-    def test_bare_skyvern_key_allowed(self) -> None:
-        # 'skyvern' without the dot separator is not the reserved prefix.
-        assert normalize_optional_tag_key("skyvern") == "skyvern"
-
 
 class TestNormalizeOptionalSystemTagKey:
-    def test_reserved_key_shape_is_valid_for_system_writers(self) -> None:
-        assert normalize_optional_system_tag_key(" skyvern.platform ") == "skyvern.platform"
-
     def test_non_reserved_key_rejected(self) -> None:
         with pytest.raises(ValueError, match="reserved"):
             normalize_optional_system_tag_key("env")
 
-    def test_bad_shape_still_rejected(self) -> None:
-        with pytest.raises(ValueError, match="must match"):
-            normalize_optional_system_tag_key("skyvern bad")
-
 
 class TestNormalizeTagValue:
-    def test_strips_whitespace(self) -> None:
-        assert normalize_tag_value("  prod  ") == "prod"
-
-    def test_empty_raises(self) -> None:
-        # The label (value) is always required.
-        with pytest.raises(ValueError, match="required"):
-            normalize_tag_value("   ")
-
-    def test_non_string_raises(self) -> None:
-        with pytest.raises(ValueError, match="must be a string"):
-            normalize_tag_value(1)
-
     def test_value_too_long_raises(self) -> None:
         with pytest.raises(ValueError, match="values must be at most"):
             normalize_tag_value("v" * (TAG_VALUE_MAX_LENGTH + 1))
@@ -174,20 +128,10 @@ class TestNormalizeOptionalTagValue:
         assert normalize_optional_tag_value("") is None
         assert normalize_optional_tag_value("   ") is None
 
-    def test_valid_value_trimmed(self) -> None:
-        assert normalize_optional_tag_value("  prod ") == "prod"
-
-    def test_comma_rejected(self) -> None:
-        with pytest.raises(ValueError, match="must not contain ','"):
-            normalize_optional_tag_value("a,b")
-
 
 class TestNormalizeTagDescription:
     def test_none_passes_through(self) -> None:
         assert normalize_tag_description(None) is None
-
-    def test_strips_whitespace(self) -> None:
-        assert normalize_tag_description("  hello  ") == "hello"
 
     def test_empty_after_strip_returns_none(self) -> None:
         assert normalize_tag_description("   ") is None

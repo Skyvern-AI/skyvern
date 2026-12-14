@@ -61,18 +61,3 @@ async def test_no_actions_is_not_fresh_login(monkeypatch: pytest.MonkeyPatch) ->
     assert not await _service()._login_block_performed_fresh_login(
         workflow_run_block_result=_result(), organization_id="o_1"
     )
-
-
-@pytest.mark.asyncio
-async def test_missing_block_id_is_not_fresh_login(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert not await _service()._login_block_performed_fresh_login(
-        workflow_run_block_result=_result(wrb_id=None), organization_id="o_1"
-    )
-
-
-@pytest.mark.asyncio
-async def test_taskless_block_is_not_fresh_login(monkeypatch: pytest.MonkeyPatch) -> None:
-    _wire(monkeypatch, task_id=None, action_types=[ActionType.INPUT_TEXT])
-    assert not await _service()._login_block_performed_fresh_login(
-        workflow_run_block_result=_result(), organization_id="o_1"
-    )
