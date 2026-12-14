@@ -531,9 +531,17 @@ const RECOVERY_POLL_SUPERSEDE_READS = 4;
 const RECOVERY_IN_PROGRESS_MESSAGE =
   "The connection dropped, so Ember is checking whether this turn finished.";
 const TEST_END_TO_END_PROMPT = "Test this workflow end to end.";
-const DEMONSTRATION_START_MESSAGE = "Showing you in the browser now.";
+const DEMONSTRATION_START_MESSAGE =
+  "Show the agent what to do step-by-step as if you were doing it yourself in the browser on the right.";
 const DEMONSTRATION_DONE_MESSAGE =
   "I've shown you the task in the browser. Build a workflow that does it.";
+// A display-only instruction from Ember's side; Done turns this same row into the user's sent message.
+const demonstrationStartMessage = (id: string): ChatMessage => ({
+  id,
+  sender: "ai",
+  content: DEMONSTRATION_START_MESSAGE,
+  kind: "status_notice",
+});
 const diagnoseRunReceipt = (runId: string) =>
   `Diagnose run ${runId} and repair the workflow.`;
 function isCancelledTurn(
@@ -7422,6 +7430,7 @@ export function EmberChat({
           id: messageId,
           sender: "user",
           content: DEMONSTRATION_DONE_MESSAGE,
+          kind: undefined,
           demonstrationItems,
         };
         return prev.some((message) => message.id === messageId)
@@ -7455,7 +7464,7 @@ export function EmberChat({
               message.id === messageId
                 ? {
                     ...message,
-                    content: DEMONSTRATION_START_MESSAGE,
+                    ...demonstrationStartMessage(messageId),
                     demonstrationItems: undefined,
                   }
                 : message,
@@ -7496,14 +7505,7 @@ export function EmberChat({
     }
     const messageId = `demonstration-${crypto.randomUUID()}`;
     demonstrationMessageIdRef.current = messageId;
-    setMessages((prev) => [
-      ...prev,
-      {
-        id: messageId,
-        sender: "user",
-        content: DEMONSTRATION_START_MESSAGE,
-      },
-    ]);
+    setMessages((prev) => [...prev, demonstrationStartMessage(messageId)]);
   }, [
     demonstrationRecorder.demonstrationId,
     isDemonstrating,
@@ -10187,15 +10189,8 @@ export function EmberChat({
       }
       const messageId = `demonstration-${crypto.randomUUID()}`;
       demonstrationMessageIdRef.current = messageId;
-      // Shown at start so the chat reads as the user's turn; Done replaces it with the sent message.
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: messageId,
-          sender: "user",
-          content: DEMONSTRATION_START_MESSAGE,
-        },
-      ]);
+      // Done replaces this instruction with the sent message.
+      setMessages((prev) => [...prev, demonstrationStartMessage(messageId)]);
       startRecording({ insertion });
     },
     [
@@ -11370,10 +11365,12 @@ export function EmberChat({
     }
   };
   addDemonstrationNoteRef.current = addDemonstrationNote;
+  const labelledFinishButton =
+    isDemonstrating && demonstrationRecorder.phase === "recording";
   const demonstrationSendButtonLabel = demonstrationNoteReady
     ? "Add note"
     : demonstrationRecorder.phase === "recording"
-      ? "Done, build the workflow"
+      ? "Finish and build"
       : "Build the workflow";
   // While recording, typing still in a focused field is only counted once Done flushes it.
   const demonstrationNothingRecorded =
@@ -11711,7 +11708,11 @@ export function EmberChat({
                 if (message.kind === "template_inputs") {
                   return <TemplateInputsCard key={message.id} />;
                 }
-                if (message.kind === "status_notice") {
+                // The demonstration instruction falls through so its live action list renders under it.
+                if (
+                  message.kind === "status_notice" &&
+                  message.id !== demonstrationMessageIdRef.current
+                ) {
                   return (
                     <div key={message.id} role="status" aria-live="polite">
                       <MessageItem message={message} />
@@ -12780,7 +12781,7 @@ export function EmberChat({
             <div
               role="status"
               className={cn(
-                "flex min-h-9 items-center justify-between gap-3 px-3 py-1.5 text-xs",
+                "flex min-h-9 flex-wrap items-center justify-between gap-x-3 gap-y-1 px-3 py-1.5 text-xs",
                 demonstrationRecorder.phase === "recording" &&
                   "border-b border-[#a16207]/30 bg-[#a16207]/[0.14]",
               )}
@@ -12915,8 +12916,19 @@ export function EmberChat({
               Drop files to attach
             </div>
           ) : null}
-          <div className="flex items-end gap-1.5 py-1.5 pl-3 pr-2">
-            <div className="relative min-w-0 flex-1 overflow-hidden">
+          {/* While recording, the labelled send button drops to its own row when the text box would fall below 6.5rem. */}
+          <div
+            className={cn(
+              "flex items-end gap-1.5 py-1.5 pl-3 pr-2",
+              labelledFinishButton && "flex-wrap",
+            )}
+          >
+            <div
+              className={cn(
+                "relative flex-1 overflow-hidden",
+                labelledFinishButton ? "min-w-[6.5rem]" : "min-w-0",
+              )}
+            >
               {shownComposerSkill ? (
                 <button
                   ref={composerSkillTokenRef}
@@ -12942,24 +12954,29 @@ export function EmberChat({
               <textarea
                 ref={setTextareaRef}
                 data-testid="ember-composer"
-                placeholder={composerPlaceholder({
-                  queuedPrompt: queuedPrompt
-                    ? queuedPrompt.origin === "typed"
-                      ? "add"
-                      : "replace"
-                    : null,
-                  isLoading,
-                  isWaitingForLiveBrowser,
-                  isDemonstrating,
-                  latestTurnIsAsk,
-                  askPartChoices: !trayPart?.choices.length
-                    ? "none"
-                    : questionStepper.choices[trayPart.part_id] === undefined
-                      ? "unpicked"
-                      : "picked",
-                  detailPrompt: questionStepper.detailPrompt,
-                  skillsAvailable: skillPicker.available,
-                })}
+                placeholder={
+                  labelledFinishButton
+                    ? "Add context…"
+                    : composerPlaceholder({
+                        queuedPrompt: queuedPrompt
+                          ? queuedPrompt.origin === "typed"
+                            ? "add"
+                            : "replace"
+                          : null,
+                        isLoading,
+                        isWaitingForLiveBrowser,
+                        isDemonstrating,
+                        latestTurnIsAsk,
+                        askPartChoices: !trayPart?.choices.length
+                          ? "none"
+                          : questionStepper.choices[trayPart.part_id] ===
+                              undefined
+                            ? "unpicked"
+                            : "picked",
+                        detailPrompt: questionStepper.detailPrompt,
+                        skillsAvailable: skillPicker.available,
+                      })
+                }
                 value={inputValue}
                 onChange={(e) => setInputValue(e.target.value)}
                 onFocus={() => setQuestionTrayCollapsed(false)}
@@ -13076,6 +13093,13 @@ export function EmberChat({
                 className="h-8 w-8 rounded-full border-0 bg-transparent"
                 iconClassName="h-3.5 w-3.5"
               />
+            </div>
+            <div
+              className={cn(
+                "flex h-10 shrink-0 items-center",
+                labelledFinishButton && "ml-auto",
+              )}
+            >
               <TooltipProvider>
                 <ControlTooltip
                   content={
@@ -13131,7 +13155,12 @@ export function EmberChat({
                         ? demonstrationSendButtonLabel
                         : morphButtonLabel
                     }
-                    className="relative flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-cta text-cta-foreground transition hover:bg-cta-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring active:scale-[0.92] disabled:pointer-events-none disabled:cursor-not-allowed disabled:opacity-50"
+                    className={cn(
+                      "relative flex h-9 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-cta text-cta-foreground transition hover:bg-cta-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:cursor-not-allowed disabled:opacity-50",
+                      labelledFinishButton
+                        ? "gap-1.5 whitespace-nowrap px-3 text-sm font-medium active:scale-[0.97]"
+                        : "w-9 active:scale-[0.92]",
+                    )}
                   >
                     {!isDemonstrating &&
                     (showsStopGlyph || morphButtonStarting) ? (
@@ -13162,6 +13191,9 @@ export function EmberChat({
                     ) : (
                       <ArrowUpIcon className="h-4 w-4" />
                     )}
+                    {labelledFinishButton ? (
+                      <span aria-hidden>{demonstrationSendButtonLabel}</span>
+                    ) : null}
                   </button>
                 </ControlTooltip>
               </TooltipProvider>

@@ -1,4 +1,10 @@
-import { useEffect, useRef, useState, type RefObject } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+} from "react";
 import {
   ArrowLeftIcon,
   ArrowRightIcon,
@@ -61,6 +67,10 @@ interface InteractiveStreamViewProps {
   // Set briefly after each paste is sent; null hides the confirmation.
   pastedCharacters?: number | null;
   selectPopup?: SelectPopup | null;
+  // Shown under the editable URL bar. Its wrapper takes no clicks, so only the hint's own card does.
+  urlHint?: ReactNode;
+  // Drawn over the picture by the caller, which owns its own pointer and keyboard handling.
+  overlay?: ReactNode;
 }
 
 function UrlBar({
@@ -309,6 +319,8 @@ function InteractiveStreamView({
   onPasteClipboard,
   pastedCharacters,
   selectPopup,
+  urlHint,
+  overlay,
 }: InteractiveStreamViewProps) {
   const imgDataUrl = `data:image/${streamFormat};base64,${streamImgSrc}`;
   const frameRef = useRef<HTMLDivElement>(null);
@@ -455,6 +467,7 @@ function InteractiveStreamView({
           </div>
         )}
         <PastedNotice characters={pastedCharacters ?? null} />
+        {overlay}
         {selectPopup && userIsControlling && aspectRatio && (
           <SelectPopupList
             popup={selectPopup}
@@ -510,6 +523,13 @@ function InteractiveStreamView({
           }
         >
           {browserChrome}
+          {urlHint && showNavigableBar ? (
+            <div className="relative z-10 h-0 w-full shrink-0">
+              <div className="pointer-events-none absolute left-2 top-2 max-w-[min(20rem,calc(100%-1.5rem))]">
+                {urlHint}
+              </div>
+            </div>
+          ) : null}
           <BufferedFrame
             rootRef={frameRef}
             src={imgDataUrl}

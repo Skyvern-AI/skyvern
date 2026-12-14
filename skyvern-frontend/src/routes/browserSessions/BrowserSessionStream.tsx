@@ -16,6 +16,8 @@ import {
   useDemonstrationControl,
   useManualSignInControl,
 } from "@/store/useManualSignInStore";
+import { DemonstrationHintCard } from "@/routes/streaming/DemonstrationHintCard";
+import { DemonstrationIdlePrompt } from "@/routes/streaming/DemonstrationIdlePrompt";
 import {
   toastClipboardReadFailed,
   toastNothingToPaste,
@@ -67,6 +69,9 @@ type StreamMessage = {
 
 // Mirrors MAX_CLIPBOARD_PASTE_BYTES in skyvern/forge/sdk/routes/streaming/payload_limits.py.
 const MAX_CLIPBOARD_PASTE_BYTES = 1024 * 1024;
+const DEMONSTRATION_START_URL_HINT_TITLE = "Start with a URL";
+const DEMONSTRATION_START_URL_HINT =
+  "Get started by adding the starting URL here and pressing enter.";
 
 const STARTING_DIAGNOSTIC: StreamDiagnostic = {
   title: "Waking up your local browser",
@@ -158,6 +163,11 @@ function BrowserSessionStream({
   const navigateDemonstration = useRecordingLauncherStore(
     (state) => state.navigateDemonstration,
   );
+  // Dismissing the starting-URL hint lasts for the demonstration it was shown in.
+  const [startUrlHintDismissed, setStartUrlHintDismissed] = useState(false);
+  useEffect(() => {
+    if (!recordingDemonstration) setStartUrlHintDismissed(false);
+  }, [recordingDemonstration]);
 
   const socketRef = useRef<WebSocket | null>(null);
   const streamImgSrcRef = useRef("");
@@ -740,6 +750,17 @@ function BrowserSessionStream({
   }, [isReady, browserSessionId]);
 
   const streamNavigate = demonstrating ? navigateDemonstration : navigate;
+  const handleStreamNavigate = streamNavigate
+    ? (url: string) => {
+        setStartUrlHintDismissed(true);
+        streamNavigate(url);
+      }
+    : undefined;
+  const showStartUrlHint =
+    enableUrlInput &&
+    recordingDemonstration &&
+    !startUrlHintDismissed &&
+    (currentUrl === "" || currentUrl === "about:blank");
   if (isReady) {
     const streamView = (
       <InteractiveStreamView
@@ -754,7 +775,7 @@ function BrowserSessionStream({
         handlers={handlers}
         currentUrl={currentUrl}
         centered={centered}
-        onNavigate={enableUrlInput ? (streamNavigate ?? undefined) : undefined}
+        onNavigate={enableUrlInput ? handleStreamNavigate : undefined}
         navigateError={
           enableUrlInput && !demonstrating ? navigateError : undefined
         }
@@ -767,6 +788,18 @@ function BrowserSessionStream({
         onPasteClipboard={controllable ? pasteClipboard : undefined}
         pastedCharacters={pastedCharacters}
         selectPopup={selectPopup}
+        urlHint={
+          showStartUrlHint ? (
+            <DemonstrationHintCard
+              title={DEMONSTRATION_START_URL_HINT_TITLE}
+              body={DEMONSTRATION_START_URL_HINT}
+              onDismiss={() => setStartUrlHintDismissed(true)}
+            />
+          ) : undefined
+        }
+        overlay={
+          <DemonstrationIdlePrompt browserSessionId={browserSessionId} />
+        }
       />
     );
     if (!showConsole) {

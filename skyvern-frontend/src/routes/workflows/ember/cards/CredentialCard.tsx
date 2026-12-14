@@ -328,6 +328,17 @@ function useCountdown(expiresAt: string, active: boolean) {
   return { remainingMs, expired: remainingMs <= 0 };
 }
 
+// Every button in a card's action rows is 28px. The secondary fill is ~1.04:1 against the light card, so it
+// carries an edge there; dark keeps a transparent border and 1px less padding, so the box does not change.
+function compactButtonClass(
+  variant?: "default" | "secondary" | "outline" | "link",
+) {
+  if (variant === "secondary") {
+    return "h-7 border border-border px-[7px] dark:border-transparent";
+  }
+  return variant === "link" ? "h-7" : "h-7 px-2";
+}
+
 // Searchable picker over the whole org credential list. Built on the cmdk primitives (same pattern as
 // the workflow-builder CredentialCombobox) rather than importing it, since that one pulls react-query
 // and the Ember chat's test harness has no QueryClientProvider.
@@ -342,8 +353,9 @@ function CredentialPicker({
   searchPending,
   resultsTruncated,
   onRetrySearch,
-  triggerLabel = "Saved logins",
-  triggerClassName = "gap-1",
+  triggerLabel = "Select saved credential",
+  triggerVariant = "secondary",
+  triggerClassName = `gap-1 ${compactButtonClass(triggerVariant)}`,
   // Popover content matches the trigger width by default; a content-width trigger (e.g. "Change")
   // needs an explicit width here or the dropdown collapses to the label and hides its search/rows.
   contentClassName = "w-[var(--radix-popover-trigger-width)] min-w-[240px]",
@@ -367,6 +379,7 @@ function CredentialPicker({
   resultsTruncated: boolean;
   onRetrySearch: () => void;
   triggerLabel?: string;
+  triggerVariant?: "secondary" | "outline";
   triggerClassName?: string;
   contentClassName?: string;
 }) {
@@ -418,7 +431,7 @@ function CredentialPicker({
           type="button"
           role="combobox"
           aria-expanded={open}
-          variant="outline"
+          variant={triggerVariant}
           size="sm"
           disabled={disabled}
           className={triggerClassName}
@@ -531,7 +544,8 @@ function SkipButton({
     <Button
       type="button"
       size="sm"
-      variant="outline"
+      variant="secondary"
+      className={compactButtonClass("secondary")}
       aria-label="Skip for now"
       onClick={() => onSkip()}
       disabled={disabled}
@@ -584,6 +598,7 @@ function CredentialUpdateAsk({
       type="button"
       size="sm"
       variant={signingIn ? "outline" : "default"}
+      className={compactButtonClass()}
       disabled={expired || !credential || !onUpdateCredential}
       onClick={() => credential && onUpdateCredential?.(credential)}
     >
@@ -651,6 +666,7 @@ function CredentialUpdateAsk({
               type="button"
               size="sm"
               variant="outline"
+              className={compactButtonClass()}
               disabled={expired}
               onClick={() => void credentialQuery.refetch()}
             >
@@ -919,6 +935,7 @@ function SiteQuestionAsk({
               type="button"
               size="sm"
               variant="outline"
+              className={compactButtonClass()}
               disabled={off}
               onClick={() => onAnswer("add")}
             >
@@ -929,6 +946,7 @@ function SiteQuestionAsk({
             type="button"
             size="sm"
             variant="outline"
+            className={compactButtonClass()}
             disabled={off}
             onClick={() => onAnswer("no")}
           >
@@ -939,6 +957,7 @@ function SiteQuestionAsk({
               type="button"
               size="sm"
               variant="ghost"
+              className={compactButtonClass()}
               disabled={off}
               onClick={onDismiss}
             >
@@ -988,6 +1007,7 @@ function ResolvedCredentialCard({
         }
         title={title}
         meta={meta}
+        wrapTitle
         expanded={expanded}
         onToggle={detail ? () => setExpanded((value) => !value) : undefined}
       />
@@ -1220,6 +1240,7 @@ function CredentialAskCard({
       type="button"
       size="sm"
       variant="outline"
+      className={compactButtonClass()}
       disabled={disabled}
       onClick={retryCredentialList}
     >
@@ -1380,6 +1401,7 @@ function CredentialAskCard({
                   resultsTruncated={resultsTruncated}
                   onRetrySearch={retrySearch}
                   triggerLabel="Change"
+                  triggerVariant="outline"
                   contentClassName="w-[240px]"
                 />
               ) : (
@@ -1387,6 +1409,7 @@ function CredentialAskCard({
                   type="button"
                   size="sm"
                   variant="outline"
+                  className={compactButtonClass()}
                   onClick={() => onConnect(undefined)}
                 >
                   Change
@@ -1453,23 +1476,24 @@ function CredentialAskCard({
           : []),
       ]
     : [];
+  const connectVariant =
+    (signIn && frame.signing_in) ||
+    offerGenerate ||
+    namedCredential ||
+    namedLookupPending
+      ? "secondary"
+      : "default";
   const connectButton = (
     <Button
       type="button"
       size="sm"
-      variant={
-        (signIn && frame.signing_in) ||
-        offerGenerate ||
-        namedCredential ||
-        namedLookupPending
-          ? "outline"
-          : "default"
-      }
+      variant={connectVariant}
+      className={compactButtonClass(connectVariant)}
       disabled={disabled}
       onClick={() => onConnect(undefined)}
       data-tour="credential-connect"
     >
-      Connect credential
+      Add credential
     </Button>
   );
   if (signIn && frame.signing_in) {
@@ -1542,6 +1566,7 @@ function CredentialAskCard({
             <Button
               type="button"
               size="sm"
+              className={compactButtonClass()}
               disabled={disabled}
               onClick={() => onGenerate?.()}
             >
@@ -1554,7 +1579,7 @@ function CredentialAskCard({
               size="sm"
               disabled={disabled}
               // Wraps rather than truncates: the site is what the click agrees to.
-              className="h-auto max-w-full whitespace-normal break-words py-1 text-left"
+              className="h-auto min-h-7 max-w-full whitespace-normal break-words px-2 py-1 text-left"
               onClick={() =>
                 onConnect(namedCredential.credentialId, namedCredential.name)
               }
@@ -1562,7 +1587,12 @@ function CredentialAskCard({
               Use &apos;{namedCredential.name}&apos; on {site}
             </Button>
           ) : offerCredentials && namedLookupPending ? (
-            <Button type="button" size="sm" disabled>
+            <Button
+              type="button"
+              size="sm"
+              className={compactButtonClass()}
+              disabled
+            >
               Use saved login
             </Button>
           ) : null}
@@ -1652,7 +1682,7 @@ function SignInMyselfButton({
       type="button"
       size="sm"
       variant="link"
-      className="text-blue-600 dark:text-blue-400"
+      className={`${compactButtonClass("link")} text-blue-600 dark:text-blue-400`}
       disabled={disabled || signIn.busy}
       onClick={signIn.onStart}
     >
@@ -1718,6 +1748,7 @@ function ManualSignInAsk({
           <Button
             type="button"
             size="sm"
+            className={compactButtonClass()}
             disabled={disabled || signIn.busy}
             onClick={signIn.onDone}
           >
@@ -1729,6 +1760,7 @@ function ManualSignInAsk({
               type="button"
               size="sm"
               variant="outline"
+              className={compactButtonClass()}
               onClick={() => onCancel()}
               disabled={disabled || signIn.busy}
             >
