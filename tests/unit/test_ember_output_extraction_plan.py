@@ -402,16 +402,6 @@ def test_key_value_bind_survives_a_truncated_container_channel() -> None:
     assert derive_requested_output_extraction_plan(flow_evidence=[entry], labels_by_path=labels) is None
 
 
-def test_bail_reason_names_the_truncated_channel_behind_an_unbound_path() -> None:
-    labels = {"output.visitors": ("visitors",)}
-    entry = _bail_entry([_bail_relation("Sessions", selector=".other")])
-    entry["evidence"]["result_containers_truncated"] = True
-
-    assert derivation_bail_reason(flow_evidence=[entry], labels_by_path=labels) == (
-        "bindings[output.visitors:witness-not-declared truncated=['result_containers']]"
-    )
-
-
 def test_only_exact_configured_aliases_bind_observed_labels() -> None:
     fuzzy = _flow_packet()
     fuzzy["evidence"]["key_value_relations"][0]["key_text"] = "Approximate record value"

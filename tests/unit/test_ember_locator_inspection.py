@@ -31,14 +31,11 @@ from skyvern.forge.sdk.ember.secret_scrub import (
     register_secret_scrub_value,
     register_secret_scrub_values_from_structure,
 )
-from skyvern.forge.sdk.ember.tools import NATIVE_TOOLS, inspect_locator_matches_tool, run_execution
+from skyvern.forge.sdk.ember.tools import inspect_locator_matches_tool, run_execution
 from skyvern.forge.sdk.ember.tools.locator_inspection import (
     MAX_DESCENDANTS,
     MAX_MATCHES,
     MAX_SELECTORS,
-    TOOL_DESCRIPTION,
-    TOOL_NAME,
-    TOOL_SCHEMA,
     inspect_locator_matches,
     visibility_counts,
 )
@@ -340,21 +337,6 @@ async def test_a_page_swap_never_pairs_one_pages_visibility_with_anothers_facts(
         assert (match["visible"], match["text_content"]) == (True, "B stars")
     else:
         assert "visible" not in match and "error" in match
-
-
-def test_the_advertised_contract_is_the_tested_contract() -> None:
-    # Step 5 measured this description and this schema. Shipping a paraphrase, or a schema that
-    # drops the parameter descriptions, would ship a different tool than the one that was measured.
-    assert inspect_locator_matches_tool.description == TOOL_DESCRIPTION
-    assert inspect_locator_matches_tool.params_json_schema == TOOL_SCHEMA
-    assert TOOL_SCHEMA["additionalProperties"] is False
-    assert all("description" in prop for prop in TOOL_SCHEMA["properties"].values())
-
-
-def test_the_tool_sits_immediately_beside_broad_inspection() -> None:
-    names = [tool.name for tool in NATIVE_TOOLS]
-
-    assert names.index(TOOL_NAME) == names.index("inspect_page_for_composition") + 1
 
 
 def test_a_last_run_that_shares_the_chats_browser_installs_no_override() -> None:

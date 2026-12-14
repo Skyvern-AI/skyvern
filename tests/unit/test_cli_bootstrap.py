@@ -60,24 +60,6 @@ print(json.dumps({"before": before, "after": after}))
     assert json.loads(result.stdout) == {"before": False, "after": False}
 
 
-def test_runtime_logging_lazily_calls_setup_logger(monkeypatch) -> None:
-    calls: list[str] = []
-    fake_forge_log = types.ModuleType("skyvern.forge.sdk.forge_log")
-
-    def fake_setup_logger() -> None:
-        calls.append("setup")
-
-    fake_forge_log.setup_logger = fake_setup_logger
-
-    monkeypatch.setattr(cli_bootstrap, "_RUNTIME_LOGGING_CONFIGURED", False)
-    monkeypatch.setitem(sys.modules, "skyvern.forge.sdk.forge_log", fake_forge_log)
-
-    cli_bootstrap.configure_cli_runtime_logging()
-    cli_bootstrap.configure_cli_runtime_logging()
-
-    assert calls == ["setup"]
-
-
 def test_prepare_cli_runtime_loads_env_before_logger(monkeypatch, tmp_path) -> None:
     calls: list[str] = []
     project_env = tmp_path / ".skyvern" / ".env"

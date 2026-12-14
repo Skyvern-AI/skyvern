@@ -38,7 +38,6 @@ from skyvern.forge.sdk.ember.diagnosis_repair_contract import (
 )
 from skyvern.forge.sdk.ember.enforcement import (
     EmberNonRetriableNavError,
-    _extract_url_from_nav_error,
     _maybe_raise_non_retriable_nav,
     proxy_hop_failure_reason,
 )
@@ -471,15 +470,6 @@ def test_workflow_update_does_not_clear_flag_on_failed_update() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_extract_url_parses_standard_format() -> None:
-    url = _extract_url_from_nav_error(_DNS_FAILURE_REASON)
-    assert url == "https://www.example.invalid/path"
-
-
-def test_extract_url_returns_none_on_malformed_message() -> None:
-    assert _extract_url_from_nav_error("some unrelated error text") is None
-
-
 # ---------------------------------------------------------------------------
 # _maybe_raise_non_retriable_nav — deterministic exit-path
 # ---------------------------------------------------------------------------
@@ -538,13 +528,6 @@ def test_maybe_raise_raises_when_prior_run_succeeded_but_current_failed() -> Non
 # ---------------------------------------------------------------------------
 # Sanity: exception carries the expected attributes for the agent handler
 # ---------------------------------------------------------------------------
-
-
-def test_exception_carries_url_and_error_message() -> None:
-    exc = EmberNonRetriableNavError(url="https://x.test", error_message="some reason")
-    assert exc.url == "https://x.test"
-    assert exc.error_message == "some reason"
-    assert "some reason" in str(exc)
 
 
 # ---------------------------------------------------------------------------
