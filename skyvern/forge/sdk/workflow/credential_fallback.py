@@ -22,6 +22,7 @@ from skyvern.forge.sdk.workflow.models.block import WorkflowTriggerBlock
 from skyvern.forge.sdk.workflow.models.parameter import CredentialParameter
 from skyvern.forge.sdk.workflow.models.validators import is_reserved_tag_key
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRun, WorkflowRunStatus
+from skyvern.schemas.emails import EmailTransport
 from skyvern.schemas.workflows import BlockStatus, BlockType
 
 LOG = structlog.get_logger()
@@ -131,10 +132,18 @@ async def _ended_by_a_block_no_credential_can_fix(
         ending_block = _block_that_ended_the_run(run_blocks, run_failure_reason)
         if ending_block is None:
             return False
-        # A Power BI query block reads no credential parameter, so a fallback credential can't change its outcome.
-        if has_render_failure_record(ending_block.output) or ending_block.block_type == BlockType.POWERBI_QUERY:
-            return True
         output = ending_block.output if isinstance(ending_block.output, dict) else {}
+        # Power BI queries and Gmail or Outlook sends read no credential parameter, so a fallback credential can't
+        # change their outcome.
+        if (
+            has_render_failure_record(ending_block.output)
+            or ending_block.block_type == BlockType.POWERBI_QUERY
+            or (
+                ending_block.block_type == BlockType.SEND_EMAIL
+                and output.get("transport") in (EmailTransport.GMAIL, EmailTransport.OUTLOOK)
+            )
+        ):
+            return True
         child_run_id = output.get("workflow_run_id") if ending_block.block_type == BlockType.WORKFLOW_TRIGGER else None
         if not isinstance(child_run_id, str):
             return False

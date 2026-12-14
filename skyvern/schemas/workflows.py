@@ -1457,7 +1457,10 @@ class SendEmailBlockYAML(BlockYAML):
     subject: str
     body: str
     body_format: EmailBodyFormat = EmailBodyFormat.TEXT
-    file_attachments: list[str] | None = None
+    file_attachments: list[str] | None = Field(
+        default=None,
+        description="Files to attach: a file or folder from this run, an uploaded file id, a file URL, or SKYVERN_DOWNLOAD_DIRECTORY for every file this run downloaded.",
+    )
     transport: EmailTransport | None = Field(
         default=None,
         description="How the email is sent. Omit for SMTP. Connected email transports use credential_id "
