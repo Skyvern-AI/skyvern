@@ -767,8 +767,11 @@ export type HttpRequestBlock = WorkflowBlockBase & {
   retry_non_idempotent?: boolean;
 };
 
+export type PrintPageCaptureFormat = "pdf" | "png";
+
 export type PrintPageBlock = WorkflowBlockBase & {
   block_type: "print_page";
+  capture_format?: PrintPageCaptureFormat;
   include_timestamp: boolean;
   custom_filename: string | null;
   format: string;

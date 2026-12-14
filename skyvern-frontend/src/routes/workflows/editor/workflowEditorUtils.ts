@@ -1504,6 +1504,7 @@ function convertToNode(
         type: "printPage",
         data: {
           ...commonData,
+          captureFormat: block.capture_format ?? "pdf",
           includeTimestamp: block.include_timestamp ?? false,
           customFilename: block.custom_filename ?? "",
           format: block.format ?? "A4",
@@ -4316,6 +4317,7 @@ function getWorkflowBlock(
       return {
         ...base,
         block_type: "print_page",
+        capture_format: node.data.captureFormat ?? "pdf",
         include_timestamp: node.data.includeTimestamp,
         custom_filename: node.data.customFilename || null,
         format: node.data.format,
@@ -6153,6 +6155,7 @@ function convertBlocksToBlockYAML(
         const blockYaml: PrintPageBlockYAML = {
           ...base,
           block_type: "print_page",
+          capture_format: block.capture_format ?? "pdf",
           include_timestamp: block.include_timestamp,
           custom_filename: block.custom_filename,
           format: block.format,
