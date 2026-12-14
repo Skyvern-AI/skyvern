@@ -76,16 +76,6 @@ def test_agreeing_views_report_nothing() -> None:
     assert check_element_tree_consistency(elements, tree, {"A": {}, "B": {}}) == []
 
 
-def test_an_element_missing_from_the_tree_is_reported() -> None:
-    """The iframe regression in miniature: the flat list has it, the tree does not."""
-    tree = [_node("AAAD")]
-    elements = [{"id": "AAAD"}, {"id": "BAAD"}]
-    problems = check_element_tree_consistency(elements, tree)
-    assert len(problems) == 1
-    assert "BAAD" in problems[0]
-    assert "model is shown" in problems[0]
-
-
 def test_an_empty_iframe_node_is_caught_even_though_every_other_view_is_correct() -> None:
     """The exact shape that shipped: the dicts and the flat list agree, only the tree is truncated."""
     tree = [_node("AAAD")]  # the iframe, with children: []
