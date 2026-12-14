@@ -26170,7 +26170,8 @@
                 "type": "null"
               }
             ],
-            "title": "File Attachments"
+            "title": "File Attachments",
+            "description": "Files to attach: a file or folder from this run, an uploaded file id, a file URL, or SKYVERN_DOWNLOAD_DIRECTORY for every file this run downloaded."
           },
           "transport": {
             "anyOf": [
