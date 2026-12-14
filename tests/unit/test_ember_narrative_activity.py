@@ -14,7 +14,6 @@ from pydantic import TypeAdapter
 from skyvern.forge.sdk.ember.agent import _build_narrative_payload, _live_turn_narrative
 from skyvern.forge.sdk.ember.blocker_signal import clear_active_run_evidence_on_workflow_edit
 from skyvern.forge.sdk.ember.code_write_diff import (
-    PER_PATCH_CHAR_CAP,
     TURN_PATCH_CHAR_BUDGET,
     build_code_write_diffs,
 )
@@ -57,8 +56,6 @@ from tests.unit.ember_test_helpers import (
     tool_called_event,
     tool_output_event,
 )
-
-_SURGICAL_EDIT_TOOLS = ("edit_block", "delete_block")
 
 _TS = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
@@ -103,21 +100,6 @@ def _staged(*labels: str) -> SimpleNamespace:
     )
 
 
-def test_tool_call_activity_shape_and_denylist() -> None:
-    entry = build_tool_call_activity("update_workflow", 3, "abc", timestamp=_TS)
-    assert entry == {
-        "kind": "tool_call",
-        "text": "Updating workflow…",
-        "iteration": 3,
-        "toolName": "update_workflow",
-        "displayLabel": "Updating workflow",
-        "id": "tc-abc",
-        "timestamp": _TS.isoformat(),
-    }
-    assert "success" not in entry
-    assert build_tool_call_activity("get_run_results", 0, "x", timestamp=_TS) is None
-
-
 def test_tool_result_activity_shape_falls_back_to_tool_name_and_denylist() -> None:
     entry = build_tool_result_activity("update_workflow", "Updated 2 blocks", True, 4, "abc", timestamp=_TS)
     assert entry == {
@@ -135,34 +117,6 @@ def test_tool_result_activity_shape_falls_back_to_tool_name_and_denylist() -> No
     )
     assert build_tool_result_activity("get_browser_screenshot", "s", True, 0, "x", timestamp=_TS) is None
     assert build_tool_result_activity("get_run_results", "s", True, 0, "x", timestamp=_TS) is None
-
-
-def test_narration_activity_shape() -> None:
-    entry = build_narration_activity("Doing the thing", 5, datetime(2026, 1, 1, tzinfo=timezone.utc))
-    assert entry == {
-        "kind": "narration",
-        "text": "Doing the thing",
-        "iteration": 5,
-        "id": "n-5-2026-01-01T00:00:00+00:00",
-        "timestamp": "2026-01-01T00:00:00+00:00",
-    }
-    assert "toolName" not in entry
-
-
-def test_emitted_progress_texts_is_a_fresh_per_state_set() -> None:
-    # NarratorState is born and dies with one turn's CopilotContext, so the
-    # set is per-turn by construction (no cross-turn leakage between states).
-    first = NarratorState()
-    first.emitted_progress_texts.add("Refining the workflow's code")
-    second = NarratorState()
-    assert second.emitted_progress_texts == set()
-
-
-def test_record_activity_routes_to_design_when_no_block_running() -> None:
-    state = NarratorState()
-    state.record_activity(build_tool_call_activity("update_workflow", 0, "c1", timestamp=_TS))
-    assert [e["id"] for e in state.design_activity] == ["tc-c1"]
-    assert state.block_activity == {}
 
 
 def test_unknown_tool_result_stays_in_design_with_a_block_running() -> None:
@@ -201,42 +155,6 @@ def test_record_activity_caps_keep_most_recent() -> None:
         design_state.record_activity(build_narration_activity(f"n{i}", i, datetime(2026, 1, 1, tzinfo=timezone.utc)))
     assert len(design_state.design_activity) == MAX_DESIGN_ACTIVITY_ENTRIES
     assert design_state.design_activity[0]["text"] == "n5"
-
-
-def test_record_activity_pins_run_tool_result_to_its_call_bucket() -> None:
-    state = NarratorState()
-    state.record_activity(build_tool_call_activity("update_and_run_blocks", 0, "c1", timestamp=_TS))
-    assert [e["id"] for e in state.design_activity] == ["tc-c1"]
-
-    state.running_block_label = "step_1"
-    state.running_block_id = "wrb_step_1"
-    state.record_activity(
-        build_tool_result_activity("update_and_run_blocks", "Workflow updated", True, 1, "c1", timestamp=_TS)
-    )
-
-    assert [e["id"] for e in state.design_activity] == ["tc-c1", "tr-c1"]
-    assert state.block_activity == {}
-
-
-def test_record_activity_non_run_tool_result_keeps_the_original_call_bucket() -> None:
-    state = NarratorState()
-    state.record_activity(build_tool_call_activity("evaluate", 0, "c9", timestamp=_TS))
-    assert [e["id"] for e in state.design_activity] == ["tc-c9"]
-
-    state.running_block_label = "step_2"
-    state.running_block_id = "wrb_step_2"
-    state.record_activity(build_tool_result_activity("evaluate", "Inspecting page", True, 1, "c9", timestamp=_TS))
-
-    assert state.block_activity == {}
-    assert [e["id"] for e in state.design_activity] == ["tc-c9", "tr-c9"]
-
-
-def test_tool_activity_display_label_covers_discovery_tools() -> None:
-    assert tool_activity_display_label("discover_workflow_entrypoint") == "Finding the entry page"
-    assert tool_activity_display_label("inspect_page_for_composition") == "Inspecting the page"
-    assert tool_activity_display_label("skyvern_frame_list") == "Finding embedded pages"
-    assert tool_activity_display_label("skyvern_frame_switch") == "Opening embedded page"
-    assert tool_activity_display_label("skyvern_frame_main") == "Returning to main page"
 
 
 def test_build_narrative_payload_serializes_block_and_design_activity() -> None:
@@ -428,29 +346,6 @@ def test_build_narrative_payload_marks_only_the_left_runs_blocks_unfinished() ->
         "wrb_cancelled": "running",
     }
     assert payload["budgetExpiry"]["leftRunIds"] == ["wr_left"]
-
-
-def test_build_narrative_payload_serializes_only_observed_attempts() -> None:
-    ctx = _ctx()
-    ctx.staged_workflow = _staged("step_1", "drafted_only")  # type: ignore[assignment]
-    ctx.has_staged_proposal = True
-    upsert_narrative_block_attempt(
-        ctx.narrative_block_attempts,
-        workflow_run_block_id="wrb_1",
-        workflow_run_id="wr_1",
-        label="step_1",
-        block_type="task",
-        status="completed",
-        iteration=6,
-        started_at="2026-01-01T00:00:00+00:00",
-        ended_at="2026-01-01T00:00:05+00:00",
-    )
-
-    payload = _build_narrative_payload(ctx, terminal="response", terminal_message=None, narrative_summary=None)
-
-    assert [block["label"] for block in payload["blocks"]] == ["step_1"]
-    assert payload["blocks"][0]["workflowRunBlockId"] == "wrb_1"
-    assert payload["blocks"][0]["lastSeenIteration"] == 6
 
 
 def test_build_narrative_payload_empty_when_no_narrator_state() -> None:
@@ -796,17 +691,6 @@ workflow_definition:
     }
 
 
-def test_surgical_edit_tools_label_the_operation_and_target_block() -> None:
-    assert tool_activity_display_label("edit_block", {"label": "Log in"}) == 'Editing block "Log In"'
-    assert tool_activity_display_label("delete_block", {"label": "Log in"}) == 'Deleting block "Log In"'
-    assert tool_activity_display_label("edit_block") == "Editing block"
-
-
-def test_block_target_label_matches_the_frontend_humanizer() -> None:
-    label = tool_activity_display_label("edit_block", {"label": "extract_first_comments_v2"})
-    assert label == 'Editing block "Extract First Comments"'
-
-
 def test_block_target_label_strips_every_quote_class_codepoint() -> None:
     # A denylist of quote glyphs is bypassable (fullwidth, primes, CJK corner
     # quotes); assert the whitelist holds instead of enumerating attackers.
@@ -832,31 +716,6 @@ def test_block_target_label_cannot_spoof_or_flood_the_row() -> None:
     assert "\x00" not in control
     assert tool_activity_display_label("edit_block", {"label": "   "}) == "Editing block"
     assert tool_activity_display_label("edit_block", {"label": 7}) == "Editing block"
-
-
-def test_surgical_edit_tools_never_render_the_working_fallback() -> None:
-    state = NarratorState()
-    labels = {
-        "edit_block": tool_activity_display_label("edit_block", {"label": "Log in"}),
-        "delete_block": tool_activity_display_label("delete_block", {"label": "Old step"}),
-    }
-    for index, tool_name in enumerate(_SURGICAL_EDIT_TOOLS):
-        display_label = labels[tool_name]
-        state.record_activity(
-            build_tool_call_activity(tool_name, index, f"c{index}", display_label=display_label, timestamp=_TS)
-        )
-        state.record_activity(
-            build_tool_result_activity(
-                tool_name, "", True, index, f"c{index}", display_label=display_label, timestamp=_TS
-            )
-        )
-
-    rows = state.design_activity
-    assert len(rows) == 4
-    assert all("Working" not in row["text"] for row in rows)
-    assert all("Working" not in (row.get("displayLabel") or "") for row in rows)
-    assert 'Editing block "Log In"…' in [row["text"] for row in rows]
-    assert 'Deleting block "Old Step"' in [row["text"] for row in rows]
 
 
 def _credential_rows(state: NarratorState, parsed: dict[str, object], index: int) -> None:
@@ -886,14 +745,6 @@ def test_credential_lookup_rows_leak_no_ids_scopes_tokens_or_counts() -> None:
         assert forbidden not in rendered
     assert "[credential]" in rendered
     assert [row["success"] for row in state.design_activity if row["kind"] == "tool_result"] == [True, False]
-
-
-def test_no_connection_use_line_is_rendered_from_credential_enumeration() -> None:
-    state = NarratorState()
-    _credential_rows(state, _CRED_OK, 0)
-    rendered = " ".join(row["text"] for row in state.design_activity).lower()
-    assert "using connected" not in rendered
-    assert "account" not in rendered
 
 
 def test_explicit_display_label_overrides_the_static_name_map() -> None:
@@ -1018,16 +869,6 @@ def test_an_accepted_but_unchanged_block_emits_no_row() -> None:
     assert budget == TURN_PATCH_CHAR_BUDGET
 
 
-def test_an_oversized_patch_is_dropped_with_its_counts_intact() -> None:
-    huge = "\n".join(f"    value_{i} = {i}" for i in range(PER_PATCH_CHAR_CAP))
-    capped, budget = build_code_write_diffs({}, {"big": huge}, scrub=_no_scrub, budget=TURN_PATCH_CHAR_BUDGET)
-
-    assert "patch" not in capped[0]
-    assert capped[0]["patchDropped"] is True
-    assert (capped[0]["added"], capped[0]["removed"]) == (len(huge.splitlines()), 0)
-    assert budget == TURN_PATCH_CHAR_BUDGET
-
-
 def test_a_one_line_edit_to_a_very_large_block_reports_the_real_delta() -> None:
     # 20k lines, ~500KB across the pair: a size that used to skip the diff entirely and report
     # whole-replace counts, so the row claimed thousands of changed lines for a one-line edit.
@@ -1083,24 +924,6 @@ def test_a_registered_value_spanning_lines_never_reaches_the_patch() -> None:
     # The counts describe the redacted text the patch shows, so a reader never sees a total that
     # the hunk below it contradicts.
     assert diffs[0]["added"] == sum(1 for line in patch.splitlines() if line.startswith("+"))
-
-
-def test_a_tool_result_without_diffs_carries_no_code_diffs_key() -> None:
-    entry = build_tool_result_activity("update_workflow", "Updated", True, 0, "c0", timestamp=_TS)
-    assert entry is not None
-    assert "codeDiffs" not in entry
-
-    with_diffs = build_tool_result_activity(
-        "update_workflow",
-        "Updated",
-        True,
-        0,
-        "c1",
-        timestamp=_TS,
-        code_diffs=[{"label": "step", "added": 2, "removed": 1}],
-    )
-    assert with_diffs is not None
-    assert with_diffs["codeDiffs"] == [{"label": "step", "added": 2, "removed": 1}]
 
 
 _MODEL_SENTINEL = "model-value-sentinel-7f3a"

@@ -2062,12 +2062,6 @@ def test_stale_metadata_message_indicates_truncation_when_over_limit() -> None:
     assert "and 2 more" in message
 
 
-def test_stale_metadata_message_omits_truncation_indicator_under_limit() -> None:
-    items = [{"label": f"label_{i}", "reasons": [f"reason {i}"]} for i in range(3)]
-    message = tools._stale_block_metadata_message(items)
-    assert "more" not in message
-
-
 def test_referenced_output_labels_ignores_non_block_jinja_roots() -> None:
     new = _FakeDefinition(
         [

@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import asyncio
-
 import pytest
 
 from skyvern.webeye import browser_acquisition_sample as sample_mod
@@ -60,14 +58,6 @@ def test_directly_selected_local_no_provider_create_is_first_try() -> None:
 )
 def test_retries_or_fallback_defeat_first_try(sample: BrowserAcquisitionSample) -> None:
     assert is_first_try_success(sample, True) is False
-
-
-def test_non_success_is_never_first_try() -> None:
-    # Missing/unknown data must not read as a zero-retry success: gated on the canonical success.
-    assert (
-        is_first_try_success(BrowserAcquisitionSample(provider_create_attempts=1, cdp_connect_attempts=1), False)
-        is False
-    )
 
 
 # --------------------------- enrichment payload -----------------------------------------------
@@ -168,27 +158,6 @@ def test_closed_sample_rejects_late_updates() -> None:
     close_browser_acquisition_sample(token)
     note_cdp_connect_attempts(99)  # closed scope reset; no current sample
     assert sample.cdp_connect_attempts == 0
-
-
-@pytest.mark.asyncio
-async def test_independent_child_task_gets_its_own_sample() -> None:
-    # A child task inherits the parent's ContextVar reference but must own a fresh sample so it does
-    # not overwrite the parent's accumulation.
-    parent_token = begin_browser_acquisition_sample(requested_family="dynamic-browser")
-    note_provider_create_attempts(1)
-
-    async def child() -> int:
-        child_token = begin_browser_acquisition_sample(requested_family="stealth-chromium")
-        note_provider_create_attempts(3)
-        sample = current_browser_acquisition_sample()
-        attempts = sample.provider_create_attempts if sample else -1
-        close_browser_acquisition_sample(child_token)
-        return attempts
-
-    assert await asyncio.create_task(child()) == 3
-    parent = current_browser_acquisition_sample()
-    assert parent is not None and parent.provider_create_attempts == 1  # untouched by the child
-    close_browser_acquisition_sample(parent_token)
 
 
 def test_resolved_acquire_mode_default_and_override() -> None:

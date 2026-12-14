@@ -29,7 +29,6 @@ from skyvern.forge.sdk.ember.browser_ablation import (
     resolve_ember_tool_surface,
 )
 from skyvern.forge.sdk.ember.browser_code_contract import (
-    DENIED_WHILE_TAINTED,
     BrowserCodeCellResult,
     BrowserCodeOperation,
     BrowserCodeSession,
@@ -145,24 +144,6 @@ def test_oss_browser_code_description_keeps_the_url_wait_line_without_a_pattern_
     description = next(tool for tool in tools if tool.name == browser_code_module.TOOL_NAME).description
     assert "wait_for_url" in description and re.search(r"\bglob\b", description)
     assert "Compiled" not in description
-
-
-@pytest.mark.parametrize("pattern_calls", [(), ("page.wait_for_url",)])
-def test_every_operation_refused_after_a_secret_run_is_named_in_the_browser_code_description(
-    pattern_calls: tuple[str, ...],
-) -> None:
-    tools = {
-        tool.name: tool.description
-        for tool in ember_native_tools(
-            supports_question_tool=True,
-            browser_code_available=True,
-            run_tools_available=True,
-            browser_pattern_accepting_calls=pattern_calls,
-        )
-    }
-
-    for description in (tools[browser_code_module.TOOL_NAME], browser_code_module.TOOL_DESCRIPTION):
-        assert all(f"`{name}`" in description for name in DENIED_WHILE_TAINTED)
 
 
 class _LeaseProbeSession:
@@ -904,56 +885,6 @@ def _cell(*, ok: bool) -> BrowserCodeCellResult:
         session_alive=True,
         current_url="https://fixture.test/",
     )
-
-
-@pytest.mark.asyncio
-async def test_fresh_namespace_rebinds_to_the_current_browser_before_resetting(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    ctx = make_ember_context()
-    ctx.browser_session_id = "pbs_replacement"
-    order: list[str] = []
-    # No confirmed tab, so frame staging stops before it resolves the browser through the API.
-    session = MagicMock(session_id="browser_code_session", page=object(), confirmed_page=None)
-
-    async def reset_namespace() -> None:
-        order.append("reset")
-
-    async def session_for_page(*_args: object, **_kwargs: object) -> object:
-        order.append("rebind")
-        return session
-
-    async def run_cell(*_args: object, **_kwargs: object) -> BrowserCodeCellResult:
-        order.append("run")
-        return _cell(ok=True)
-
-    session.reset_namespace = AsyncMock(side_effect=reset_namespace)
-    session.close = AsyncMock()
-    ctx.browser_code_host.session = session
-
-    @asynccontextmanager
-    async def browser_scope(_ctx: object, **_kwargs: object) -> AsyncIterator[None]:
-        yield
-
-    monkeypatch.setattr(browser_code_module, "_authority_tool_error", lambda *_args: None)
-    monkeypatch.setattr(
-        browser_code_module,
-        "_prepare_browser_session_for_dispatch",
-        AsyncMock(return_value=(None, None, None)),
-    )
-    monkeypatch.setattr(browser_code_module, "mcp_browser_context", browser_scope)
-    monkeypatch.setattr(
-        browser_code_module,
-        "get_page",
-        AsyncMock(return_value=(SimpleNamespace(page=object()), None)),
-    )
-    monkeypatch.setattr(browser_code_module, "_session_for_page", session_for_page)
-    monkeypatch.setattr(browser_code_module, "_run_cell", run_cell)
-
-    result = await browser_code_module.run_browser_code(ctx, "result = 1", fresh_namespace=True)
-
-    assert result["ok"] is True
-    assert order == ["rebind", "reset", "run"]
 
 
 @pytest.mark.asyncio

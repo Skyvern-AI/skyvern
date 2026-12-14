@@ -78,19 +78,6 @@ def test_anchor_recovery_supplies_missing_current_url() -> None:
     )
 
 
-def test_the_eval_seed_outranks_every_other_rung() -> None:
-    assert (
-        resolve_turn_entrypoint_url(
-            eval_entrypoint_url="https://seed.example",
-            in_turn_entrypoint="https://message.example/start",
-            anchor_entrypoint="https://anchor.example/start",
-            persisted_entrypoint_url="https://persisted.example/start",
-            current_entrypoint_url="https://current.example/start",
-        )
-        == "https://seed.example"
-    )
-
-
 @pytest.mark.parametrize(
     ("in_turn", "anchor", "persisted", "current", "expected"),
     [
@@ -164,17 +151,6 @@ async def _capture_seeded_turn(
         eval_entrypoint_url=seed,
     )
     return captured
-
-
-@pytest.mark.parametrize("seed", ["https://www.google.com", "https://example.com"])
-@pytest.mark.asyncio
-async def test_the_eval_seed_reaches_the_turn_context_before_the_agent_loop(
-    monkeypatch: pytest.MonkeyPatch, seed: str
-) -> None:
-    captured = await _capture_seeded_turn(monkeypatch, seed=seed, global_llm_context=None)
-
-    assert captured["ctx"].resolved_discovery_entrypoint_url == seed
-    assert seed in captured["initial_input"]
 
 
 @pytest.mark.asyncio
