@@ -5261,7 +5261,7 @@ async def run_ember_agent(
     # CopilotContext so the envelope and terminal frames correlate. The
     # default_factory on CopilotContext is only the per-construction fallback.
     if turn_id is None:
-        turn_id = uuid.uuid4().hex
+        turn_id = app.AGENT_FUNCTION.new_ember_turn_id()
     normalized_turn_index = turn_index if turn_index is not None else 0
     if ctx_sink is None:
         ctx_sink = []

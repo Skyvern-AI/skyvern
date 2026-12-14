@@ -10,7 +10,8 @@ from collections.abc import AsyncIterator, Awaitable, Collection, Mapping, Seque
 from contextlib import AbstractAsyncContextManager, AbstractContextManager, asynccontextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING, Any, BinaryIO, Callable, Literal, TypedDict, TypeVar
+from typing import TYPE_CHECKING, Any, BinaryIO, Callable, Literal, Protocol, TypedDict, TypeVar
+from uuid import uuid4
 
 import httpx
 import structlog
@@ -45,7 +46,7 @@ from skyvern.forge.sdk.api.llm.api_handler import LLMAPIHandler
 from skyvern.forge.sdk.api.llm.api_handler_factory import get_org_aware_secondary_llm_api_handler
 from skyvern.forge.sdk.api.llm.exceptions import LLMProviderError
 from skyvern.forge.sdk.artifact.models import Artifact
-from skyvern.forge.sdk.cache.base import CACHE_EXPIRE_TIME
+from skyvern.forge.sdk.cache.base import CACHE_EXPIRE_TIME, AsyncLock, BaseCache, NoopLock
 from skyvern.forge.sdk.core import aiohttp_helper, skyvern_context
 from skyvern.forge.sdk.core.http_request_authorization import GuardedHTTPHopResponse, GuardedHTTPHopStream
 from skyvern.forge.sdk.credential_site_policy import LoginSite
@@ -1187,6 +1188,12 @@ OnePasswordTelemetryEvent = Literal[
     "onepassword.items_loaded",
 ]
 OnePasswordTelemetryErrorClass = Literal["invalid_token", "rate_limited", "timeout", "upstream", "internal"]
+
+
+class EmberCancelSignals(Protocol):
+    async def get(self, key: str) -> str | None: ...
+
+    async def set(self, key: str, value: str, *, ex: timedelta) -> None: ...
 
 
 class AgentFunction:
@@ -2800,6 +2807,22 @@ class AgentFunction:
             return RequestPrincipal(organization_id, AuthKind.api_key, api_key_access_mode="full_org")
         return RequestPrincipal(organization_id, AuthKind.bearer, user_id)
 
+    def new_ember_turn_id(self) -> str:
+        """Generate the opaque identifier used by the turn and its response transports."""
+        return uuid4().hex
+
+    def ember_credential_pause_cache(self, turn_id: str) -> BaseCache | None:
+        """Select the cache used by both sides of one credential pause."""
+        return getattr(app, "CACHE", None)
+
+    def ember_cancel_signals(self) -> EmberCancelSignals | None:
+        """Transport for early and active turn cancellation flags."""
+        return getattr(app, "CACHE", None)
+
+    def ember_steer_signal_cache(self, turn_id: str | None) -> BaseCache | None:
+        """Doorbell authority for steering a known durable turn."""
+        return getattr(app, "CACHE", None)
+
     async def ember_turn_control_allowed(
         self,
         principal: RequestPrincipal | None,
@@ -3511,6 +3534,19 @@ class AgentFunction:
 
     async def google_client_config_affected_ids(self, organization_id: str, client_id: str | None) -> list[str]:
         return await app.DATABASE.google_oauth.list_active_mismatched_client_ids(organization_id, client_id)
+
+    def google_oauth_cache(self) -> BaseCache:
+        """Token-cache authority for refresh and invalidation."""
+        return app.CACHE
+
+    def google_oauth_lock(
+        self, name: str, *, wait: int, lease: int, cache: BaseCache | None = None
+    ) -> AsyncLock | AbstractAsyncContextManager[None]:
+        authority = self.google_oauth_cache() if cache is None else cache
+        get_lock = getattr(authority, "get_lock", None)
+        if get_lock is None:
+            return NoopLock(name)
+        return get_lock(name, blocking_timeout=wait, timeout=lease)
 
     def google_client_config_requires_shared_lock(self) -> bool:
         return False

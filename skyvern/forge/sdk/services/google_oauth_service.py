@@ -16,7 +16,7 @@ import json
 import secrets
 import unicodedata
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from enum import StrEnum
 from urllib.parse import urlparse
@@ -179,15 +179,11 @@ def google_access_token_cache_lock(
     organization_id: str,
     credential_id: str,
     blocking_timeout: int = GOOGLE_ACCESS_TOKEN_CACHE_LOCK_BLOCKING_TIMEOUT_SECONDS,
-) -> AsyncLock:
-    get_lock = getattr(app.CACHE, "get_lock", None)
-    lock_name = google_access_token_cache_lock_key(organization_id, credential_id)
-    if get_lock is None:
-        return NoopLock(lock_name)
-    return get_lock(
-        lock_name,
-        blocking_timeout=blocking_timeout,
-        timeout=GOOGLE_ACCESS_TOKEN_CACHE_LOCK_TIMEOUT_SECONDS,
+) -> AsyncLock | AbstractAsyncContextManager[None]:
+    return app.AGENT_FUNCTION.google_oauth_lock(
+        google_access_token_cache_lock_key(organization_id, credential_id),
+        wait=blocking_timeout,
+        lease=GOOGLE_ACCESS_TOKEN_CACHE_LOCK_TIMEOUT_SECONDS,
     )
 
 
@@ -197,7 +193,7 @@ async def invalidate_google_access_token_cache(organization_id: str, credential_
 
 
 async def _invalidate_google_access_token_cache_locked(organization_id: str, credential_id: str) -> None:
-    await app.CACHE.set(
+    await app.AGENT_FUNCTION.google_oauth_cache().set(
         google_access_token_cache_key(organization_id, credential_id),
         "",
         ex=datetime.timedelta(seconds=30),
@@ -487,15 +483,11 @@ class GoogleClientConfigImpactChangedError(ValueError):
     pass
 
 
-def google_client_config_lock(organization_id: str) -> AsyncLock:
-    get_lock = getattr(app.CACHE, "get_lock", None)
-    name = f"google:client_config:{organization_id}:lock"
-    if get_lock is None:
-        return NoopLock(name)
-    return get_lock(
-        name,
-        blocking_timeout=GOOGLE_ACCESS_TOKEN_CACHE_LOCK_BLOCKING_TIMEOUT_SECONDS,
-        timeout=GOOGLE_ACCESS_TOKEN_CACHE_LOCK_TIMEOUT_SECONDS,
+def google_client_config_lock(organization_id: str) -> AsyncLock | AbstractAsyncContextManager[None]:
+    return app.AGENT_FUNCTION.google_oauth_lock(
+        f"google:client_config:{organization_id}:lock",
+        wait=GOOGLE_ACCESS_TOKEN_CACHE_LOCK_BLOCKING_TIMEOUT_SECONDS,
+        lease=GOOGLE_ACCESS_TOKEN_CACHE_LOCK_TIMEOUT_SECONDS,
     )
 
 
