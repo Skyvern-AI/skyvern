@@ -552,6 +552,18 @@ _EMAIL_OUTPUTS: dict[str, Any] = {
         "matched_count": {"type": "integer", "title": "Matched count"},
     },
 }
+_SEND_OUTPUTS: dict[str, Any] = {
+    "success": {"type": "boolean", "title": "Sent"},
+    "transport": {"type": "string", "title": "Sent through"},
+    "outcome": {"type": "string", "title": "Outcome"},
+    "error_code": {"type": ["string", "null"], "title": "Error code"},
+    "replayed": {"type": "boolean", "title": "Replayed"},
+    "to": {"type": "array", "title": "To", "items": {"type": "string"}},
+    "cc": {"type": "array", "title": "Cc", "items": {"type": "string"}},
+    "bcc": {"type": "array", "title": "Bcc", "items": {"type": "string"}},
+    "subject": {"type": "string", "title": "Subject"},
+    "attachments": {"type": "array", "title": "Attachments", "items": {"type": "string"}},
+}
 _ACTION_OUTPUTS: dict[tuple[str, str], dict[str, Any]] = {
     ("google_sheets", "read_rows"): {
         "type": "object",
@@ -619,17 +631,10 @@ _ACTION_OUTPUTS: dict[tuple[str, str], dict[str, Any]] = {
         "type": "object",
         "properties": {
             "provider_message_id": {"type": ["string", "null"], "title": "Message ID"},
-            "success": {"type": "boolean", "title": "Sent"},
-            "outcome": {"type": "string", "title": "Outcome"},
+            **_SEND_OUTPUTS,
         },
     },
-    ("outlook", "send_email"): {
-        "type": "object",
-        "properties": {
-            "success": {"type": "boolean", "title": "Sent"},
-            "outcome": {"type": "string", "title": "Outcome"},
-        },
-    },
+    ("outlook", "send_email"): {"type": "object", "properties": _SEND_OUTPUTS},
 }
 for _action_id in ("label_email", "archive_email", "move_email", "mark_email_read"):
     _ACTION_OUTPUTS[("gmail", _action_id)] = {
@@ -1512,9 +1517,7 @@ async def integration_entries_for_org(
     except Exception:  # noqa: BLE001 - availability failures leave Gmail dark.
         gmail_available = False
     try:
-        gmail_native_organize_available = (
-            await app.AGENT_FUNCTION.google_gmail_organize_available(organization_id)
-        ) is True
+        gmail_native_organize_available = (await app.AGENT_FUNCTION.google_gmail_organize_available()) is True
     except Exception:  # noqa: BLE001 - unavailable permissions must not break the catalog.
         gmail_native_organize_available = False
     try:

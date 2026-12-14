@@ -725,7 +725,10 @@ Send an email notification, optionally with file attachments from previous block
 | **Subject** | text | Email subject line. Supports [parameter references](/cloud/studio#inputs) — add `{{workflow_run_id}}` to tag the subject with the run, e.g. `Your Run is Finished {{workflow_run_id}}`. |
 | **Body** | text | Email body. Supports [parameter references](/cloud/studio#inputs). |
 | **Format** | select | `Text` (default) sends the body exactly as written. `HTML` renders the body as a formatted email and adds a plain-text version for clients that cannot show HTML; `<script>`, `<iframe>`, `<object>`, `<embed>`, `<svg>`, `<math>`, meta refresh directives, event-handler attributes and links whose scheme is not `http`, `https`, `mailto`, `tel` or `cid` (inline `data:image` sources are kept) are removed before sending. Mail clients strip inline SVG anyway, so use a raster image instead. `{{ }}` and `{% %}` are parameter syntax, so wrap literal braces in `{% raw %}…{% endraw %}`. |
-| **File Attachments** | text | With SMTP, fixed to the run's download folder, so files that earlier blocks downloaded are attached. With Gmail, comma-separated file paths from this run, uploaded files or file URLs, up to 25 MB in total. Folders and the download folder are not attached. |
+| **Attach files this run downloaded** | switch | Attaches every file earlier blocks downloaded in this run. On by default for a new Send Email block, off for a new Gmail or Outlook **Send email** step. |
+| **Other files** | text | Comma-separated files or folders from this run, uploaded files or file URLs. All attachments together can be up to 25 MB with Gmail and 3 MB with Outlook. |
+
+The output holds `success`, `transport` (**Sent through**), `outcome` and, once the message was built, the rendered `to`, `subject` and attachment names in `attachments`; Gmail and Outlook add `cc` and `bcc`, `error_code` and `replayed`. The body is never in the output.
 
 Fields in **Advanced Settings** (SMTP only):
 
@@ -828,7 +831,7 @@ Fields under **Optional Filters:**
 
 Folder, Match prompt, Sender, Subject, Skip emails with this label and Received after support [parameter references](/cloud/studio#inputs). **Unread only** through **Wait up to (seconds)** don't apply to a **Message ID** read or to the email that started the run, and need an account connected with **Connect**.
 
-On a schedule, a Gmail organize step can skip what the last run handled: set **Skip emails with this label** to the label it adds, or turn on **Unread only** with **Mark email read**. Until Google approves the organize permission, only some Gmail accounts have it; other Gmail accounts, and Outlook, skip only mail a person or a mail rule read, labelled or categorised.
+On a schedule, a Gmail organize step can skip what the last run handled: set **Skip emails with this label** to the label it adds, or turn on **Unread only** with **Mark email read**. A Gmail account without **Organize email**, and Outlook, skip only mail a person or a mail rule read, labelled or categorised.
 
 The output holds `email_client`, `folder`, `candidate_count`, `matched_count` and `emails`.
 
@@ -916,6 +919,7 @@ The organize actions need [email organization](/cloud/integrations#gmail) turned
 | **Subject** | text | Email subject line |
 | **Body** | text | Email body |
 | **Format** | select | Under **Optional**. `Text` (default) or `HTML`, as in [Send Email](#send-email). |
-| **File Attachments** | text | Under **Optional**. Comma-separated file paths from this run, uploaded files or file URLs. Folders and the download folder are not attached. |
+| **Attach files this run downloaded** | switch | Under **Optional**. Off by default. |
+| **Other files** | text | Under **Optional**. Comma-separated files or folders from this run, uploaded files or file URLs, up to 3 MB in all. |
 
-The output holds `success` and `outcome`. Which runs can send is on [Integrations](/cloud/integrations#outlook).
+The output holds the same fields as [Send Email](#send-email) with Gmail, without a message ID. Which runs can send is on [Integrations](/cloud/integrations#outlook).
