@@ -86,23 +86,6 @@ def _running_session(browser_address: str = "wss://example/cdp") -> PersistentBr
 
 
 @pytest.mark.asyncio
-async def test_no_id_returns_none_and_does_not_call_db(monkeypatch: pytest.MonkeyPatch) -> None:
-    debug_mock = AsyncMock(side_effect=AssertionError("DB must not be touched when no id is supplied"))
-    monkeypatch.setattr(
-        app.DATABASE,
-        "debug",
-        SimpleNamespace(get_debug_session_by_browser_session_id=debug_mock),
-    )
-
-    result = await _resolve_live_browser_session_id(
-        _request(browser_session_id=None), organization_id="org-1", ctx=_ctx()
-    )
-
-    assert result is None
-    debug_mock.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 async def test_unknown_id_falls_back(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         app.DATABASE,

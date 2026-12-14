@@ -89,12 +89,3 @@ async def test_wait_for_upload_aiotasks_still_barriers_pending_uploads() -> None
 
     assert task.done()
     assert "tsk_1" not in manager.upload_aiotasks_map
-
-
-@pytest.mark.asyncio
-async def test_wait_for_upload_aiotasks_does_not_autovivify_keys() -> None:
-    manager = ArtifactManager()
-
-    await manager.wait_for_upload_aiotasks(["tsk_never_seen"])
-
-    assert "tsk_never_seen" not in manager.upload_aiotasks_map

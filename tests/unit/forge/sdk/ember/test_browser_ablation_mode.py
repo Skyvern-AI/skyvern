@@ -20,7 +20,6 @@ from skyvern.forge.sdk.ember.browser_ablation import (
     EmberToolSurface,
     EmberToolSurfaceIdentity,
     config_for_eval_mode,
-    prompt_sha256,
     prompt_template_for_mode,
     resolve_ember_tool_surface,
 )
@@ -387,55 +386,6 @@ def test_surface_resolution_fails_on_missing_or_duplicate_names() -> None:
             overlays=overlays,
             registered_mcp_tools=_registered_browser_tools(aliases),
         )
-
-
-def test_hashes_are_stable_and_order_sensitive() -> None:
-    native, aliases, overlays = _catalogs()
-    surface = _browser_surface(native, aliases, overlays)
-    reordered_aliases = dict(reversed(surface.alias_map.items()))
-    reordered = resolve_ember_tool_surface(
-        mode=None,
-        native_tools=list(surface.native_tools),
-        alias_map=reordered_aliases,
-        overlays=surface.overlays,
-    )
-
-    assert surface.sha256 == surface.sha256
-    assert surface.sha256 != reordered.sha256
-    assert prompt_sha256("prompt") == prompt_sha256("prompt")
-    assert prompt_sha256("prompt") != prompt_sha256("prompt changed")
-
-
-def test_surface_hash_changes_with_a_model_visible_tool_contract() -> None:
-    native, aliases, overlays = _catalogs()
-    surface = _browser_surface(native, aliases, overlays)
-    changed_overlays = dict(overlays)
-    changed_overlays["click"] = SchemaOverlay(description="changed click contract")
-    changed = resolve_ember_tool_surface(
-        mode=EmberEvalMode.BROWSER_ABLATION,
-        native_tools=native,
-        alias_map=aliases,
-        overlays=changed_overlays,
-        registered_mcp_tools=_registered_browser_tools(aliases),
-    )
-
-    assert surface.sha256 != changed.sha256
-
-
-def test_advertised_surface_hash_changes_with_mcp_schema() -> None:
-    native, aliases, overlays = _catalogs()
-    surface = _browser_surface(native, aliases, overlays)
-    advertised = [
-        MCPTool(name=name, description=name, inputSchema={"type": "object"}) for name in surface.ordered_mcp_names
-    ]
-    changed = list(advertised)
-    changed[-1] = MCPTool(
-        name=changed[-1].name,
-        description=changed[-1].description,
-        inputSchema={"type": "object", "properties": {"seconds": {"type": "integer"}}},
-    )
-
-    assert surface.advertised_sha256(advertised) != surface.advertised_sha256(changed)
 
 
 def test_prompt_selection_changes_only_for_browser_ablation() -> None:

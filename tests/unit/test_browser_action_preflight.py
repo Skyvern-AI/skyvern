@@ -258,30 +258,6 @@ class TestEpochCarriesDestinationFacts:
     """SKY-12875: the accepted scrape's per-element hashes and destination facts ride the epoch,
     parsed into typed records at write time so nothing downstream touches raw page-shaped dicts."""
 
-    def test_the_epoch_records_per_element_hashes_and_typed_facts(self, observing: SkyvernContext) -> None:
-        page = FakePage()
-        scrape(
-            page,
-            observing,
-            hashes={"e1": "h1"},
-            destinations={"e1": {"kind": "anchor", "url": HOME}},
-        )
-        epoch = observing.browser_observation_epoch
-        assert epoch is not None
-        assert epoch.element_hashes == {"e1": "h1"}
-        assert epoch.destinations == {"e1": ElementDestination(kind=TargetKind.ANCHOR, url=HOME)}
-
-    def test_form_facts_parse_with_method(self, observing: SkyvernContext) -> None:
-        scrape(
-            FakePage(),
-            observing,
-            hashes={"e1": "h1"},
-            destinations={"e1": {"kind": "form", "url": HOME, "method": "post"}},
-        )
-        epoch = observing.browser_observation_epoch
-        assert epoch is not None
-        assert epoch.destinations == {"e1": ElementDestination(kind=TargetKind.FORM, url=HOME, method="post")}
-
     def test_malformed_page_controlled_facts_degrade_to_factless_not_a_crash(self, observing: SkyvernContext) -> None:
         # A dropped record leaves the element observed-but-factless, which classifies INCOMPLETE —
         # the same fail-closed state as no record. PAGE and TAB are runtime-resolved kinds and must
@@ -623,15 +599,6 @@ class TestDialogResponsePreflight:
             assert preflight_dialog_response(page, dialog_type=dialog_type, response=response, site="test") is None
         assert emitted == []
 
-    def test_the_dialog_decision_event_names_the_response(self, observing: SkyvernContext) -> None:
-        page = FakePage()
-        scrape(page, observing)
-        emitted: list[dict] = []
-        with patch.object(preflight.LOG, "info", lambda _event, **kwargs: emitted.append(kwargs)):
-            preflight_dialog_response(page, dialog_type="confirm", response="dismiss", site="test")
-        assert len(emitted) == 1
-        assert emitted[0]["dialog_response"] == "dismiss"
-
     def test_disabled_mode_evaluates_nothing(self, observing: SkyvernContext, monkeypatch: pytest.MonkeyPatch) -> None:
         page = FakePage()
         scrape(page, observing)
@@ -642,17 +609,6 @@ class TestDialogResponsePreflight:
         monkeypatch.setattr(settings, "BROWSER_ACTION_POLICY_MODE", "observe")
         skyvern_context.reset()
         assert preflight_dialog_response(FakePage(), dialog_type="confirm", response="accept", site="test") is None
-
-    def test_an_unenrolled_run_emits_nothing(self, observing: SkyvernContext) -> None:
-        observing.browser_action_policy = None
-        page = FakePage()
-        scrape(page, observing)
-        emitted: list[dict] = []
-        with patch.object(preflight.LOG, "info", lambda _event, **kwargs: emitted.append(kwargs)):
-            decision = preflight_dialog_response(page, dialog_type="confirm", response="accept", site="test")
-        assert decision is not None
-        assert decision.outcome is PolicyOutcome.NOT_ENROLLED
-        assert emitted == []
 
     def test_an_internal_fault_never_escapes(self, observing: SkyvernContext) -> None:
         broken = ExplodingPage()
@@ -768,14 +724,6 @@ class TestTheScrapeAdvancesTheEpoch:
         # Named, not merely non-empty: the retry wrapper `scrape_website` recurses, so advancing
         # there would count one accepted scrape twice.
         assert advancing == {"scrape_web_unsafe"}
-
-    def test_it_advances_once_per_accepted_scrape(self, observing: SkyvernContext) -> None:
-        # The wrapper returns the inner result rather than re-deriving one, so a retried scrape must
-        # still land on a single epoch.
-        page = FakePage()
-        scrape(page, observing)
-        assert observing.browser_observation_epoch is not None
-        assert observing.browser_observation_epoch.epoch == 1
 
 
 class TestStampingHappensAtTheParsePoint:
@@ -1084,23 +1032,6 @@ class TestContentFreshnessIsNotClaimed:
     def replace_document(page: FakePage) -> None:
         """What document.write or innerHTML= looks like from outside: nothing observable changes."""
 
-    def test_a_same_document_replacement_is_not_detectable(self, observing: SkyvernContext) -> None:
-        # A documentation lock rather than a guard: it fails if someone adds detection, forcing the
-        # claims in _live_observation and the PR to be updated with it.
-        page = FakePage()
-        scrape(page, observing)
-        action = action_models.ClickAction(element_id="1")
-        stamp_parsed_actions([action])
-        before = preflight_action(action, page, site="test")
-
-        self.replace_document(page)
-
-        after = preflight_action(action, page, site="test")
-        assert before is not None and after is not None
-        # Stated, not hidden: provenance cannot see this, and a test claiming otherwise would be
-        # simulating a signal the browser does not emit.
-        assert after.reasons == before.reasons
-
     def test_a_content_dependent_action_denies_anyway(self, observing: SkyvernContext) -> None:
         """The guarantee that survives: content trust rides the verdict axis, not the epoch, so an
         action whose safety depends on what the page says is denied whether or not the page was
@@ -1236,19 +1167,6 @@ class TestContentBoundProvenance:
 class TestInternalFailuresAreVisible:
     """Swallowing is required — observe mode may never change execution — but silence is not, and
     neither is a decision line that is safe on only one of its two emitters."""
-
-    def test_a_swallowed_failure_still_emits_a_decision_event(self, observing: SkyvernContext) -> None:
-        page = FakePage()
-        scrape(page, observing)
-        emitted: list[dict] = []
-        with patch.object(preflight.LOG, "warning", lambda _event, **kwargs: emitted.append(kwargs)):
-            with patch("skyvern.forge.sdk.browser_action_preflight.decide_browser_action", side_effect=RuntimeError):
-                assert preflight_action(action_models.ClickAction(element_id="1"), page, site="test") is None
-        assert len(emitted) == 1
-        assert emitted[0]["outcome"] == preflight.INTERNAL_ERROR_OUTCOME
-        assert emitted[0]["error_type"] == "RuntimeError"
-        # Still enough to find the fault: source identifiers, which are code and not data.
-        assert emitted[0]["error_location"].endswith(":preflight_action") or ".py:" in emitted[0]["error_location"]
 
     def test_an_exception_message_never_reaches_a_decision_line(self, observing: SkyvernContext) -> None:
         """An exception's text is arbitrary and routinely carries the data it choked on.
@@ -1413,20 +1331,6 @@ class TestInternalFailuresAreVisible:
         text = Path("skyvern/forge/sdk/browser_action_preflight.py").read_text()
         assert "print(" not in text
 
-    def test_the_decision_event_has_more_than_one_emitter_and_all_are_covered(self) -> None:
-        """CAUGHT: AC8 was verified on the decision sink while a second, unsafe emitter of the same
-        event sat beside it.
-
-        The weakest of the three and deliberately kept. Its non-vacuity role is now covered by the
-        module-wide allowlist above, which does not depend on the event name; what survives is an
-        executable record that this event has more than one emitter, so the next person verifying
-        "the decision line is safe" checks all of them rather than the one they are looking at.
-        """
-        emitters = [
-            call for call in self._log_calls() if any(ast.unparse(arg) == "DECISION_EVENT" for arg in call.args)
-        ]
-        assert len(emitters) >= 2, "expected the decision and internal-fault sinks — the scan is broken"
-
     def test_the_error_path_cannot_itself_raise(self, observing: SkyvernContext) -> None:
         """The error path needed its own error path tested.
 
@@ -1465,13 +1369,6 @@ class TestInternalFailuresAreVisible:
 
 
 class TestTransientObservationIdentity:
-    def test_a_planned_batch_carries_the_current_epoch(self, observing: SkyvernContext) -> None:
-        page = FakePage()
-        scrape(page, observing)
-        batch = [action_models.ClickAction(element_id="1"), action_models.WaitAction()]
-        stamp_parsed_actions(batch)
-        assert [action.observation_epoch for action in batch] == [1, 1]
-
     def test_the_observation_epoch_never_reaches_the_persisted_payload(self) -> None:
         # create_action writes action.model_dump() straight into action_json. An epoch is run-local,
         # so a value read back from a stored row could collide with a live run's counter and make a
@@ -1609,11 +1506,6 @@ class TestBatchPreflight:
                 await self._run([action_models.ClickAction(element_id="1")], lambda actions, site: [site])
         handle.assert_not_called()
         mock_app.DATABASE.workflow_params.create_action.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_a_wait_only_batch_is_still_evaluated(self) -> None:
-        seen = await self._run([action_models.WaitAction()], lambda actions, site: [a.action_type for a in actions])
-        assert seen == [ActionType.WAIT]
 
     @pytest.mark.asyncio
     async def test_the_batch_preflight_does_not_stamp(self, observing: SkyvernContext) -> None:

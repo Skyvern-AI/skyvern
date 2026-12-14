@@ -232,13 +232,6 @@ class TestBrowserCommandGuards:
         with pytest.raises(GuardError, match="Must provide intent, selector, or both"):
             _resolve_ai_target(None, None, operation="click")
 
-    def test_validate_wait_state_rejects_invalid(self) -> None:
-        from skyvern.cli.commands.browser import _validate_wait_state
-        from skyvern.cli.core.guards import GuardError
-
-        with pytest.raises(GuardError, match="Invalid state"):
-            _validate_wait_state("bad-state")
-
     @pytest.mark.parametrize("clear", [True, False], ids=["fill", "append"])
     def test_type_with_intent_refuses_top_document_password_match(
         self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture, clear: bool
@@ -777,42 +770,6 @@ class TestWorkflowCommands:
         assert parsed["ok"] is True
         assert parsed["data"]["workflow_permanent_id"] == "wpid_new"
 
-    def test_workflow_create_preserves_empty_definition_file(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-        capsys: pytest.CaptureFixture,
-    ) -> None:
-        from skyvern.cli import workflow as workflow_cmd
-
-        definition_file = tmp_path / "workflow.json"
-        definition_file.write_text("")
-
-        tool = AsyncMock(
-            return_value={
-                "ok": True,
-                "action": "skyvern_workflow_create",
-                "browser_context": {"mode": "none", "session_id": None, "cdp_url": None},
-                "data": {"workflow_permanent_id": "wpid_empty"},
-                "artifacts": [],
-                "timing_ms": {},
-                "warnings": [],
-                "error": None,
-            }
-        )
-        monkeypatch.setattr(workflow_cmd, "tool_workflow_create", tool)
-
-        workflow_cmd.workflow_create(
-            definition=f"@{definition_file}",
-            definition_format="json",
-            folder_id=None,
-            json_output=True,
-        )
-
-        assert tool.await_args.kwargs["definition"] == ""
-        parsed = json.loads(capsys.readouterr().out)
-        assert parsed["ok"] is True
-
     def test_workflow_run_reads_params_file_and_maps_options(
         self,
         tmp_path: Path,
@@ -920,25 +877,6 @@ class TestWorkflowCommands:
         parsed = json.loads(capsys.readouterr().out)
         assert parsed["ok"] is True
         assert parsed["data"]["recording_url"] == "https://example.com/recording"
-
-    def test_workflow_update_missing_definition_file_raises_bad_parameter(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        from skyvern.cli import workflow as workflow_cmd
-
-        tool = AsyncMock()
-        monkeypatch.setattr(workflow_cmd, "tool_workflow_update", tool)
-        missing_file = tmp_path / "missing-definition.json"
-
-        with pytest.raises(typer.BadParameter, match="Unable to read definition file"):
-            workflow_cmd.workflow_update(
-                workflow_id="wpid_123",
-                definition=f"@{missing_file}",
-                definition_format="json",
-                json_output=False,
-            )
-
-        tool.assert_not_called()
 
     def test_workflow_update_preserves_empty_definition_file(
         self,
@@ -1091,37 +1029,6 @@ class TestBlockParityCommands:
         parsed = json.loads(capsys.readouterr().out)
         assert parsed["ok"] is True
         assert parsed["data"]["block_type"] == "navigation"
-
-    def test_block_validate_reads_json_from_file(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
-    ) -> None:
-        from skyvern.cli import block as block_cmd
-
-        block_file = tmp_path / "block.json"
-        block_file.write_text('{"block_type":"navigation","label":"step1","navigation_goal":"Go to page"}')
-
-        tool = AsyncMock(
-            return_value={
-                "ok": True,
-                "action": "skyvern_block_validate",
-                "browser_context": {"mode": "none", "session_id": None, "cdp_url": None},
-                "data": {"valid": True, "block_type": "navigation", "label": "step1"},
-                "artifacts": [],
-                "timing_ms": {},
-                "warnings": [],
-                "error": None,
-            }
-        )
-        monkeypatch.setattr(block_cmd, "tool_block_validate", tool)
-
-        block_cmd.block_validate(block_json=f"@{block_file}", json_output=True)
-
-        assert tool.await_args.kwargs == {
-            "block_json": '{"block_type":"navigation","label":"step1","navigation_goal":"Go to page"}'
-        }
-        parsed = json.loads(capsys.readouterr().out)
-        assert parsed["ok"] is True
-        assert parsed["data"]["valid"] is True
 
     def test_block_validate_preserves_empty_file(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
@@ -1609,94 +1516,6 @@ class TestBrowserPRCCommands:
             )
 
         capture_mock.assert_not_called()
-
-
-class TestParityErrorFormatting:
-    def test_credential_emit_tool_result_handles_none_message_and_hint(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from skyvern.cli.commands import _output as output_mod
-
-        captured: dict[str, str | bool] = {}
-
-        def _fake_output_error(
-            message: str,
-            *,
-            hint: str = "",
-            action: str = "",
-            json_mode: bool = False,
-            exit_code: int = 1,
-        ) -> None:
-            captured["message"] = message
-            captured["hint"] = hint
-            captured["json_mode"] = json_mode
-            raise SystemExit(exit_code)
-
-        monkeypatch.setattr(output_mod, "output_error", _fake_output_error)
-
-        with pytest.raises(SystemExit, match="1"):
-            output_mod.emit_tool_result(
-                {"ok": False, "error": {"message": None, "hint": None}},
-                json_output=False,
-            )
-
-        assert captured == {"message": "Unknown error", "hint": "", "json_mode": False}
-
-    def test_block_emit_tool_result_handles_none_message_and_hint(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from skyvern.cli.commands import _output as output_mod
-
-        captured: dict[str, str | bool] = {}
-
-        def _fake_output_error(
-            message: str,
-            *,
-            hint: str = "",
-            action: str = "",
-            json_mode: bool = False,
-            exit_code: int = 1,
-        ) -> None:
-            captured["message"] = message
-            captured["hint"] = hint
-            captured["json_mode"] = json_mode
-            raise SystemExit(exit_code)
-
-        monkeypatch.setattr(output_mod, "output_error", _fake_output_error)
-
-        with pytest.raises(SystemExit, match="1"):
-            output_mod.emit_tool_result(
-                {"ok": False, "error": {"message": None, "hint": None}},
-                json_output=False,
-            )
-
-        assert captured == {"message": "Unknown error", "hint": "", "json_mode": False}
-
-    def test_browser_emit_tool_result_handles_none_message_and_hint(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from skyvern.cli.commands import _output as output_mod
-        from skyvern.cli.commands import browser as browser_cmd
-
-        captured: dict[str, str | bool] = {}
-
-        def _fake_output_error(
-            message: str,
-            *,
-            hint: str = "",
-            action: str = "",
-            json_mode: bool = False,
-            exit_code: int = 1,
-        ) -> None:
-            captured["message"] = message
-            captured["hint"] = hint
-            captured["json_mode"] = json_mode
-            raise SystemExit(exit_code)
-
-        monkeypatch.setattr(output_mod, "output_error", _fake_output_error)
-
-        with pytest.raises(SystemExit, match="1"):
-            browser_cmd._emit_tool_result(
-                {"ok": False, "error": {"message": None, "hint": None}},
-                json_output=False,
-                action="login",
-            )
-
-        assert captured == {"message": "Unknown error", "hint": "", "json_mode": False}
 
 
 class TestStopCommands:

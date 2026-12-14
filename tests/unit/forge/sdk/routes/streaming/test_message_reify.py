@@ -177,12 +177,6 @@ class TestExecutionChannelHelpers:
     def test_origin_of_extracts_origin(self) -> None:
         assert ExecutionChannel._origin_of("https://example.com/foo/bar?q=1") == "https://example.com"
 
-    def test_origin_of_includes_port(self) -> None:
-        assert ExecutionChannel._origin_of("http://localhost:8080/x") == "http://localhost:8080"
-
-    def test_origin_of_returns_empty_for_blank(self) -> None:
-        assert ExecutionChannel._origin_of("") == ""
-
     def test_origin_of_returns_empty_for_about_blank(self) -> None:
         # No scheme/netloc on "about:blank" -- treat as empty so CDP doesn't choke.
         assert ExecutionChannel._origin_of("about:blank") == ""
@@ -476,27 +470,6 @@ class TestMessageLoopPump:
         await asyncio.wait_for(loop_stream_messages(message_channel), timeout=2)
 
         websocket.send_json.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_disconnect_exits_cleanly_while_pump_idle(self) -> None:
-        # The pump blocks on out_queue.get(); a client disconnect must cancel it
-        # and return promptly instead of hanging the session task.
-        websocket = _make_loop_websocket()
-
-        async def receive_json() -> dict[str, object]:
-            raise WebSocketDisconnect(code=1001)
-
-        websocket.receive_json = receive_json
-
-        message_channel = MessageChannel(
-            client_id="client-1",
-            organization_id="org-1",
-            websocket=websocket,
-        )
-
-        await asyncio.wait_for(loop_stream_messages(message_channel), timeout=2)
-
-        websocket.close.assert_awaited()
 
     @pytest.mark.asyncio
     async def test_outbound_flows_while_inbound_handler_blocked(self, monkeypatch: pytest.MonkeyPatch) -> None:

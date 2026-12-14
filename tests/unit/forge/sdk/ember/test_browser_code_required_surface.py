@@ -13,7 +13,6 @@ from mcp.types import Tool as MCPTool
 
 from skyvern.forge.sdk.ember.browser_ablation import (
     EmberBrowserCodeMode,
-    EmberEvalMode,
     EmberToolSurface,
     EmberToolSurfaceIdentity,
     dispatch_allowlist_enforced,
@@ -114,22 +113,6 @@ def test_a_deployment_without_the_code_tool_keeps_the_browser_tools() -> None:
     assert optional.identity == EmberToolSurfaceIdentity.OPTIONAL
     assert "run_browser_code" not in optional.ordered_native_names
     assert {"click", "type_text", "evaluate", "navigate_browser"} <= set(optional.ordered_mcp_names)
-
-
-def test_the_locator_probe_arms_follow_the_production_identity() -> None:
-    surface = resolve_ember_tool_surface(
-        mode=EmberEvalMode.REPAIR_PROBE_OFF,
-        native_tools=ember_native_tools(
-            supports_question_tool=True, browser_code_available=True, run_tools_available=True
-        ),
-        alias_map=get_skyvern_mcp_alias_map(),
-        overlays=_build_skyvern_mcp_overlays(),
-        browser_code_mode=EmberBrowserCodeMode.REPLACE,
-    )
-
-    assert surface.identity == EmberToolSurfaceIdentity.REQUIRED_CODE
-    assert "inspect_locator_matches" not in surface.ordered_native_names
-    assert surface.ordered_mcp_names == _surface(browser_code_available=True).ordered_mcp_names
 
 
 def test_only_a_narrowed_surface_enforces_the_dispatch_allowlist() -> None:

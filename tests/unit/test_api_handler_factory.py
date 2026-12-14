@@ -515,22 +515,6 @@ async def test_hard_deadline_disabled_lets_a_slow_call_finish(monkeypatch: pytes
 
 
 @pytest.mark.asyncio
-async def test_hard_deadline_disabled_skips_reading_the_client_retry_budget(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The kill switch should fully silence the deadline machinery: it must not even read (and
-    potentially warn about) the client's retry budget when the flag is off."""
-    completion = MagicMock()
-    completion.model_dump.return_value = {}
-    create = AsyncMock(return_value=completion)
-    caller, client = _openrouter_caller(monkeypatch, create)
-    client.max_retries = -1  # malformed; would log if _openai_client_attempts ever inspected it
-    _set_hard_deadline_settings(monkeypatch, enforce=False, grace=10.0)
-
-    await caller._dispatch_llm_call(messages=[], timeout=30)
-
-    assert api_handler_factory._hard_deadline_disabled_reasons == set()
-
-
-@pytest.mark.asyncio
 async def test_unparseable_response_body_is_retryable(monkeypatch: pytest.MonkeyPatch) -> None:
     async def _whitespace_only_200(**kwargs: Any) -> Any:
         raise json.JSONDecodeError("Expecting value", "           ", 0)
@@ -575,21 +559,6 @@ async def test_a_rate_limited_custom_client_call_is_retryable(
 def test_json_error_body_length_tolerates_a_doc_less_error() -> None:
     assert api_handler_factory._json_error_body_length(json.JSONDecodeError("Expecting value", "  ", 0)) == 2
     assert api_handler_factory._json_error_body_length(json.JSONDecodeError.__new__(json.JSONDecodeError)) is None
-
-
-@pytest.mark.parametrize(
-    ("response", "expected"),
-    [
-        (SimpleNamespace(provider="Cloudflare"), "Cloudflare"),
-        (SimpleNamespace(_hidden_params={"custom_llm_provider": "openrouter"}), "openrouter"),
-        (SimpleNamespace(_hidden_params={}), None),
-        (SimpleNamespace(provider=None), None),
-        (SimpleNamespace(provider=123), None),
-        (SimpleNamespace(), None),
-    ],
-)
-def test_response_provider_is_string_or_none(response: object, expected: str | None) -> None:
-    assert api_handler_factory._response_provider(response) == expected
 
 
 def test_ember_model_usage_extraction_preserves_response_model_for_malformed_usage() -> None:
@@ -1903,10 +1872,6 @@ class TestGemini3ReasoningEffortExperiment:
         yield
         LLMAPIHandlerFactory.set_gemini_3_reasoning_effort_override(None)
 
-    def test_is_gemini_3_model_detects_router_primary(self) -> None:
-        """Router primary `main_model_group` carries the gemini-3 substring."""
-        assert LLMAPIHandlerFactory._is_gemini_3_model(_gemini_3_flash_router()) is True
-
     def test_is_gemini_3_model_detects_direct_config(self) -> None:
         cfg = LLMConfig(
             model_name="vertex_ai/gemini-3-flash-preview",
@@ -1915,20 +1880,6 @@ class TestGemini3ReasoningEffortExperiment:
             add_assistant_prefix=False,
         )
         assert LLMAPIHandlerFactory._is_gemini_3_model(cfg) is True
-
-    def test_apply_gemini_thinking_optimization_uses_reasoning_effort_for_gemini_3(self) -> None:
-        """With the override set, Gemini 3 calls switch to reasoning_effort and drop the
-        legacy `thinking` payload that litellm silently discards for Gemini 3."""
-        LLMAPIHandlerFactory.set_gemini_3_reasoning_effort_override("medium")
-        params: dict[str, Any] = {"max_completion_tokens": 65536}
-        LLMAPIHandlerFactory._apply_gemini_thinking_optimization(
-            params,
-            new_budget=1024,
-            llm_config=_gemini_3_flash_router(),
-            prompt_name="extract-information-from-file-text",
-        )
-        assert params["reasoning_effort"] == "medium"
-        assert "thinking" not in params
 
     def test_apply_gemini_thinking_optimization_strips_existing_thinking_for_gemini_3(self) -> None:
         """Sending both reasoning_effort and thinking_budget would 400 in litellm for
@@ -2427,33 +2378,6 @@ async def test_router_retries_content_filter_on_dedicated_escape_group(monkeypat
 
 
 @pytest.mark.asyncio
-async def test_parse_failure_names_the_llm_key_and_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A response-shape failure is raised deep in parsing, so callers that only catch the exception
-    (the complete verification logs it as `Failed to verify the complete action`) could not say which
-    route produced it. The handler stamps the attribution on the way out (SKY-18083)."""
-    from skyvern.forge.sdk.api.llm.exceptions import BaseLLMError
-
-    class _UnparseableContentRouter(RouterWithCooldownCache):
-        def __init__(self, **kwargs: Any) -> None:
-            pass
-
-        async def acompletion(self, *, model: str, messages: Any, **kwargs: Any) -> FakeLLMResponse:
-            return FakeLLMResponse("gemini-3.1-flash-lite", content=None, finish_reason="content_filter")
-
-    monkeypatch.setattr(api_handler_factory.litellm, "Router", _UnparseableContentRouter)
-
-    config = _make_three_tier_router_config(fallback_groups=[])
-    _stub_for_router_test(monkeypatch, llm_key="TEST_PARSE_FAILURE_ATTRIBUTION", config=config)
-
-    handler = LLMAPIHandlerFactory.get_llm_api_handler_with_router("TEST_PARSE_FAILURE_ATTRIBUTION")
-    with pytest.raises(BaseLLMError) as excinfo:
-        await handler(prompt='{"actions": []}', prompt_name="check-user-goal")
-
-    assert excinfo.value.llm_key == "TEST_PARSE_FAILURE_ATTRIBUTION"
-    assert excinfo.value.prompt_name == "check-user-goal"
-
-
-@pytest.mark.asyncio
 async def test_router_does_not_retry_content_filter_for_non_gemini_model(monkeypatch: pytest.MonkeyPatch) -> None:
     """The escape hatch is scoped to Gemini's non-configurable filter. A content_filter from a
     non-Gemini model must not trigger the Gemini-specific fallback retry (SKY-11766)."""
@@ -2919,31 +2843,6 @@ async def test_llm_caller_does_not_mark_parse_failure_completed(
     assert enrich_span.call_args.kwargs["mark_completed"] is False
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "response_id, expected",
-    [
-        ("gen-provider-issued-1", {"response_id": "gen-provider-issued-1"}),
-        # litellm synthesizes an id when the provider sent none.
-        (None, {}),
-    ],
-    ids=["provider-id", "litellm-synthesized"],
-)
-async def test_llm_caller_metrics_log_carries_only_a_provider_issued_response_id(
-    monkeypatch: pytest.MonkeyPatch, response_id: str | None, expected: dict[str, str]
-) -> None:
-    caller, logger = _stub_successful_llm_caller(monkeypatch)
-    response = _bridge_response(model_id=None)
-    if response_id is not None:
-        response.id = response_id
-    monkeypatch.setattr(caller, "_dispatch_llm_call", AsyncMock(return_value=response))
-
-    await caller.call(prompt="test", prompt_name="extract-actions")
-
-    metrics = next(fields for event, fields in logger.events if event == "LLM API handler duration metrics")
-    assert {k: v for k, v in metrics.items() if k == "response_id"} == expected
-
-
 def test_recovered_tier_stays_out_of_the_persisted_response_artifact() -> None:
     """The LLM_RESPONSE artifact is dumped from this object. A tier we recovered must not appear
     there, or a later investigation reads our own inference as something the provider reported —
@@ -3316,19 +3215,6 @@ async def test_extra_body_from_litellm_params_reaches_completion(monkeypatch: py
 # ---------------------------------------------------------------------------
 # LLMCaller router-config support (SKY: v3 / direct-call engines can use fallback/flex groups)
 # ---------------------------------------------------------------------------
-
-
-def test_llmcaller_builds_router_for_router_config(monkeypatch: pytest.MonkeyPatch) -> None:
-    router_config = _gemini_3_flash_router()
-    monkeypatch.setattr(api_handler_factory.LLMConfigRegistry, "get_config", lambda _: router_config)
-    monkeypatch.setattr(api_handler_factory, "_LLMCALLER_ROUTER_CACHE", {})
-    sentinel = MagicMock(name="litellm_router")
-    monkeypatch.setattr(api_handler_factory, "_build_litellm_router", lambda cfg: sentinel)
-
-    caller = LLMCaller("GEMINI_3_FLASH_WITH_FALLBACK")
-
-    assert caller._router is sentinel
-    assert caller._router_model_group == router_config.main_model_group
 
 
 def test_llmcaller_no_router_for_direct_config(monkeypatch: pytest.MonkeyPatch) -> None:

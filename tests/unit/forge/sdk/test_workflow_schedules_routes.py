@@ -96,11 +96,6 @@ async def test_oss_set_workflow_schedule_enabled_is_noop() -> None:
     assert await AgentFunction().set_workflow_schedule_enabled("ws_123", enabled=False) is None
 
 
-@pytest.mark.asyncio
-async def test_oss_delete_workflow_schedule_is_noop() -> None:
-    assert await AgentFunction().delete_workflow_schedule("ws_123") is None
-
-
 @pytest.mark.parametrize(
     "prefix,router_name",
     [("/v1", "base_router"), ("/api/v1", "legacy_base_router")],

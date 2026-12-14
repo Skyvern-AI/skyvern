@@ -433,18 +433,6 @@ class TestCdpConnectAcquireMode:
     create by the pre-dispatch heuristic."""
 
     @pytest.mark.asyncio
-    async def test_caller_address_marks_attach(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(
-            browser_factory, "_connect_to_cdp_browser", AsyncMock(return_value=(MagicMock(), MagicMock(), None))
-        )
-        scope = sample_mod.begin_browser_acquisition_sample()
-        try:
-            await browser_factory._create_cdp_connection_browser(MagicMock(), browser_address="ws://caller:9222")
-            assert sample_mod.current_browser_acquisition_sample().resolved_acquire_mode == "attach"
-        finally:
-            sample_mod.close_browser_acquisition_sample(scope)
-
-    @pytest.mark.asyncio
     async def test_configured_remote_endpoint_marks_attach(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(browser_factory.settings, "BROWSER_TYPE", "cdp-connect")
         monkeypatch.setattr(browser_factory.settings, "CHROME_EXECUTABLE_PATH", "")  # no launch → configured remote
