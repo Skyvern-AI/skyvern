@@ -148,6 +148,7 @@ function WorkflowNodeLibraryPanel({ onNodeClick }: Props) {
     if (builtIn)
       addNode(builtIn.nodeType, undefined, {
         ...builtIn.data,
+        ...(builtIn.nodeType === "sendEmail" && { fileAttachments: "" }),
         ...Object.fromEntries(
           Object.entries(inputs).map(([key, value]) => [camel(key), value]),
         ),

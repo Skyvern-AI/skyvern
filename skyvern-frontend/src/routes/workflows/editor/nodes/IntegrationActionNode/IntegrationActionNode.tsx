@@ -1081,11 +1081,9 @@ function IntegrationActionEditor({ blockId }: { blockId: string }) {
       />
     </div>
   ) : null;
-  const requiredMarksEnabled =
-    updatesEnabled && !(action && hasRichActionFields(entry.id, action.id));
   const requiredState = requiredActionState(blockId, data.actionId);
   const savedBlocks =
-    requiredMarksEnabled &&
+    updatesEnabled &&
     workflowPermanentId &&
     savedWorkflow?.workflow_permanent_id === workflowPermanentId
       ? savedWorkflow.workflow_definition.blocks
@@ -1099,21 +1097,28 @@ function IntegrationActionEditor({ blockId }: { blockId: string }) {
     saved.action_id === data.actionId
       ? saved
       : null;
+  const savedAccountMissing = savedAction
+    ? isBlank(savedAction.connection_id)
+    : data.storedAsEmailBlock &&
+        (saved?.block_type === "send_email" ||
+          saved?.block_type === "email_inbox")
+      ? isBlank(saved.credential_id) && isBlank(saved.connection_id)
+      : false;
   return (
     <div className="space-y-4">
       {entryNeedsAccount(entry) ? (
         <div className="space-y-2">
           <Label className="text-xs text-slate-300">
-            Account{requiredMarksEnabled ? <RequiredMark /> : null}
+            Account{updatesEnabled ? <RequiredMark /> : null}
           </Label>
           <RequiredWhenEmpty
             key={`${data.integrationId}:${requiredState.version}:account`}
-            enabled={requiredMarksEnabled}
+            enabled={updatesEnabled}
             required
             attemptStart={requiredState.attempts}
             fieldKey={`${blockId}:${requiredState.version}:account`}
             empty={isBlank(data.connectionId)}
-            saved={Boolean(savedAction && isBlank(savedAction.connection_id))}
+            saved={savedAccountMissing}
           >
             {data.storedAsEmailBlock &&
             data.storedEmailAction &&

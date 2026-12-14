@@ -110,6 +110,7 @@ type RerunNavigationSource = {
   run_with?: string | null;
   browser_profile_id?: string | null;
   browser_type?: string | null;
+  outputs?: Record<string, unknown> | null;
 };
 
 /**
@@ -138,7 +139,37 @@ export function resolveInitialBrowserType(
   return workflowBrowserType ?? null;
 }
 
+function holdsUnknownSend(value: unknown): boolean {
+  if (Array.isArray(value)) return value.some(holdsUnknownSend);
+  if (value === null || typeof value !== "object") return false;
+  const record = value as Record<string, unknown>;
+  return (
+    ((record.transport === "gmail" || record.transport === "outlook") &&
+      record.outcome === "unknown") ||
+    Object.values(record).some(holdsUnknownSend)
+  );
+}
+
+/** The steps whose output, at any depth (a loop's earlier iterations included), holds a send whose outcome is unknown. */
+export function unknownSendSteps(
+  outputs: Record<string, unknown> | null | undefined,
+): string[] {
+  return Object.entries(outputs ?? {})
+    .filter(([, value]) => holdsUnknownSend(value))
+    .map(([key]) => key.replace(/_output$/, ""));
+}
+
+export function getUnknownSendSteps(locationState: unknown): string[] {
+  if (locationState === null || typeof locationState !== "object") return [];
+  const steps = (locationState as { unknownSendSteps?: unknown })
+    .unknownSendSteps;
+  return Array.isArray(steps)
+    ? steps.filter((step): step is string => typeof step === "string")
+    : [];
+}
+
 export function getRerunNavigationState(workflowRun: RerunNavigationSource) {
+  const unknownSends = unknownSendSteps(workflowRun.outputs);
   return {
     data: workflowRun.parameters ?? {},
     proxyLocation: workflowRun.proxy_location ?? ProxyLocation.Residential,
@@ -147,6 +178,7 @@ export function getRerunNavigationState(workflowRun: RerunNavigationSource) {
     runWith: workflowRun.run_with ?? "agent",
     browserProfileId: workflowRun.browser_profile_id ?? null,
     ...rerunBrowserTypeState(workflowRun),
+    ...(unknownSends.length > 0 && { unknownSendSteps: unknownSends }),
   };
 }
 

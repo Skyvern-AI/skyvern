@@ -1,4 +1,5 @@
 import type { WorkflowBlockType } from "../../types/workflowTypes";
+import { SKYVERN_DOWNLOAD_DIRECTORY } from "../constants";
 import { agentStepToolTitles } from "../nodes/AgentStepNode/types";
 import { workflowBlockTitle } from "../nodes/types";
 import { docDetailsText } from "./docDetailsText";
@@ -35,6 +36,8 @@ export type DocFieldSpec = {
   // A value the editor holds but does not save, shown ahead of the saved keys.
   editorValue?: (data: Record<string, unknown>) => unknown;
   meta?: DocFieldMeta;
+  // How a saved list entry reads, for an entry that names something rather than being shown as written.
+  entryLabels?: Readonly<Record<string, string>>;
   // What follows "Add" on the button an editable Doc offers for the field while it is unset (a dashed chip on the
   // summary line, a button on its Details row); it opens the step's settings.
   addLabel?: string;
@@ -224,7 +227,12 @@ export const DOC_FIELD_MAP: Partial<
     }),
   ],
   send_email: [
-    field("file_attachments", L.attachments),
+    {
+      ...field("file_attachments", L.attachments),
+      entryLabels: {
+        [SKYVERN_DOWNLOAD_DIRECTORY]: "Files this run downloaded",
+      },
+    },
     onLine(field("recipients", L.recipients), {
       icon: "email",
       emptyChip: "always",

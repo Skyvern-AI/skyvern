@@ -63,33 +63,35 @@ function GmailCapabilityPills({
 }: PillsProps) {
   const name = credential.credential_name;
   const isBusy = disabled || adminOnly || pendingAction !== null;
+  const reconnectPill = (label: string, ariaLabel: string, key?: string) => (
+    <AdminOnlyTooltip
+      key={key}
+      allowed={!adminOnly}
+      reason={adminOnlyReason("reconnect an account")}
+    >
+      <button
+        type="button"
+        aria-label={ariaLabel}
+        disabled={isBusy}
+        onClick={onReconnect}
+        className={cn(
+          PILL,
+          PILL_BUTTON,
+          "border-amber-500/30 bg-amber-500/10 text-amber-700 hover:bg-amber-500/20 dark:text-amber-500",
+        )}
+      >
+        {pendingAction === "reconnect" ? (
+          <ReloadIcon className="size-3 animate-spin" />
+        ) : (
+          <UpdateIcon className="size-3" />
+        )}
+        {label}
+      </button>
+    </AdminOnlyTooltip>
+  );
 
   if (needsReconnect) {
-    return (
-      <AdminOnlyTooltip
-        allowed={!adminOnly}
-        reason={adminOnlyReason("reconnect an account")}
-      >
-        <button
-          type="button"
-          aria-label={`Reconnect ${name}`}
-          disabled={isBusy}
-          onClick={onReconnect}
-          className={cn(
-            PILL,
-            PILL_BUTTON,
-            "border-amber-500/30 bg-amber-500/10 text-amber-700 hover:bg-amber-500/20 dark:text-amber-500",
-          )}
-        >
-          {pendingAction === "reconnect" ? (
-            <ReloadIcon className="size-3 animate-spin" />
-          ) : (
-            <UpdateIcon className="size-3" />
-          )}
-          Reconnect
-        </button>
-      </AdminOnlyTooltip>
-    );
+    return reconnectPill("Reconnect", `Reconnect ${name}`);
   }
 
   const enabled = googleCredentialGmailCapabilities(credential);
@@ -105,7 +107,19 @@ function GmailCapabilityPills({
           );
         }
         // The server refuses to add sending to a connection with no recorded account.
-        const needsReconnectFirst = id === "send" && !credential.email_address;
+        if (id === "send" && !credential.email_address) {
+          return onReconnect ? (
+            reconnectPill(
+              "Reconnect to enable sending",
+              `Reconnect ${name} to enable sending`,
+              id,
+            )
+          ) : (
+            <span key={id} className="text-xs text-muted-foreground">
+              Reconnect to enable sending
+            </span>
+          );
+        }
         return (
           <AdminOnlyTooltip
             key={id}
@@ -115,14 +129,7 @@ function GmailCapabilityPills({
             <button
               type="button"
               aria-label={`Enable ${label.toLowerCase()} for ${name}`}
-              title={
-                needsReconnectFirst
-                  ? "Reconnect this account before enabling sending."
-                  : undefined
-              }
-              disabled={
-                isBusy || needsReconnectFirst || disabledCapabilities?.[id]
-              }
+              disabled={isBusy || disabledCapabilities?.[id]}
               onClick={() => onEnable(id)}
               className={cn(
                 PILL,

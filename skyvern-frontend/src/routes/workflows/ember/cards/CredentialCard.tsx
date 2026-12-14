@@ -1248,6 +1248,20 @@ function CredentialAskCard({
             <ResolvedCredentialCard {...resolvedSiteCopy(resolvedOutcome)} />
           );
         }
+        // A timeout with a login is one saved after the request ended and sent as the next message.
+        if (resolvedOutcome.credentialId) {
+          return (
+            <ResolvedCredentialCard
+              tone="warn"
+              title={
+                resolvedOutcome.name
+                  ? `Saved as ${resolvedOutcome.name}`
+                  : "Login saved"
+              }
+              detail="The request ended before this login was connected. Ember gets it in your next message."
+            />
+          );
+        }
         return frame.registration?.outcome === "created_not_connected" ? (
           <ResolvedCredentialCard
             tone="warn"

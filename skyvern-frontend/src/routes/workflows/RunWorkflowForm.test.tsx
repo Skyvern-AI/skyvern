@@ -13,6 +13,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { useState, type ReactNode, type SelectHTMLAttributes } from "react";
 import {
@@ -210,6 +211,7 @@ import {
   type RunWorkflowFormType,
 } from "./RunWorkflowForm";
 import { WorkflowRunParameters } from "./WorkflowRunParameters";
+import { getRerunNavigationState } from "./utils";
 
 function formValues(
   overrides: Partial<RunWorkflowFormType>,
@@ -233,6 +235,7 @@ function formValues(
 function renderRunWorkflowForm(
   includeCatalog = true,
   cachedCatalogError = false,
+  locationState: unknown = null,
 ) {
   const queryClient = new QueryClient({
     defaultOptions: {
@@ -291,7 +294,11 @@ function renderRunWorkflowForm(
   return render(
     <QueryClientProvider client={queryClient}>
       <ActiveOrgContext.Provider value="org_test">
-        <MemoryRouter initialEntries={["/workflows/wpid_test/run"]}>
+        <MemoryRouter
+          initialEntries={[
+            { pathname: "/workflows/wpid_test/run", state: locationState },
+          ]}
+        >
           <Routes>
             <Route
               path="/workflows/:workflowPermanentId/run"
@@ -474,11 +481,45 @@ describe("RunWorkflowForm empty agent", () => {
     inputs: { items: [] as string[] },
   });
 
-  test("an agent with one block is runnable", async () => {
-    renderRunWorkflowForm();
+  test("an agent with one block is runnable, after a confirm when an earlier send has no known outcome", async () => {
+    const sent: RunRequestPayload[] = [];
+    mocks.post.mockImplementation(async (_url, body) => {
+      sent.push(body);
+      return { data: { workflow_run_id: "wr_test" } };
+    });
+    renderRunWorkflowForm(
+      true,
+      false,
+      getRerunNavigationState({
+        outputs: {
+          notify_output: { transport: "gmail", outcome: "accepted" },
+          loop_output: [
+            [{ send: { transport: "outlook", outcome: "unknown" } }],
+          ],
+        },
+      }),
+    );
     const runButton = await screen.findByRole("button", { name: "Run agent" });
     expect(runButton.hasAttribute("disabled")).toBe(false);
     expect(screen.queryByText("This agent has no blocks yet")).toBeNull();
+    expect(screen.getByText(/^loop did not confirm/)).toBeTruthy();
+
+    fireEvent.click(runButton);
+    fireEvent.click(
+      within(await screen.findByRole("dialog")).getByRole("button", {
+        name: "Cancel",
+      }),
+    );
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(sent).toEqual([]);
+
+    fireEvent.click(runButton);
+    fireEvent.click(
+      within(await screen.findByRole("dialog")).getByRole("button", {
+        name: "Run again anyway",
+      }),
+    );
+    await waitFor(() => expect(sent).toHaveLength(1));
   });
 
   test("does not expose credentials or log disabled catalog errors", async () => {

@@ -14,6 +14,7 @@ import { getClient } from "@/api/AxiosClient";
 import { ProxyLocation } from "@/api/types";
 import { ProxySelector } from "@/components/ProxySelector";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import {
@@ -105,6 +106,7 @@ import { RotatingCredentialField } from "./components/RotatingCredentialField";
 import {
   browserTypeSelectionDisabled,
   extractBrowserTypeSetting,
+  getUnknownSendSteps,
   parseJsonWorkflowParameterValue,
   hasBrowserTypeOptions,
   RESERVED_BROWSER_TYPE_FIELD,
@@ -539,6 +541,10 @@ function RunWorkflowForm({
   const recoveryGuidanceRetryContext = getRecoveryGuidanceRetryContext(
     location.state,
   );
+  const unknownSends = getUnknownSendSteps(location.state);
+  const [pendingRun, setPendingRun] = useState<RunWorkflowFormType | null>(
+    null,
+  );
   const {
     data: workflow,
     isFetching: workflowFetching,
@@ -809,6 +815,14 @@ function RunWorkflowForm({
 
   function onSubmit(values: RunWorkflowFormType) {
     if (actionRunBlocked) return;
+    if (unknownSends.length > 0) {
+      setPendingRun(values);
+      return;
+    }
+    startRun(values);
+  }
+
+  function startRun(values: RunWorkflowFormType) {
     const {
       webhookCallbackUrl,
       proxyLocation,
@@ -938,6 +952,33 @@ function RunWorkflowForm({
             Refreshing agent…
           </p>
         )}
+
+        {unknownSends.length > 0 && (
+          <Alert>
+            <ExclamationTriangleIcon className="h-4 w-4" />
+            <AlertTitle>The earlier run may already have sent email</AlertTitle>
+            <AlertDescription>
+              {unknownSends.join(", ")} did not confirm whether the email was
+              sent. Check the account&apos;s Sent folder before running this
+              again.
+            </AlertDescription>
+          </Alert>
+        )}
+        <ConfirmDialog
+          open={pendingRun !== null}
+          onOpenChange={(open) => {
+            if (!open) setPendingRun(null);
+          }}
+          title="Run again?"
+          description={`${unknownSends.join(", ")} may have sent its email in the earlier run, and this run sends it again. Check the account's Sent folder first.`}
+          reversible
+          confirmLabel="Run again anyway"
+          cancelLabel="Cancel"
+          onConfirm={() => {
+            if (pendingRun) startRun(pendingRun);
+            setPendingRun(null);
+          }}
+        />
 
         {(actionValidationUnavailable || actionErrors.length > 0) && (
           <Alert variant="destructive">

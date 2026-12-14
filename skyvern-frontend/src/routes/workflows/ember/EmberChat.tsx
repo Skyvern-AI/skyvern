@@ -1113,6 +1113,26 @@ function canSendQueuedPromptNow(prompt: QueuedPrompt): boolean {
   );
 }
 
+function credentialContinueMessage(credentialId: string): string {
+  return `Use the credential ${credentialId} — continue.`;
+}
+
+// The route's other 404 names a missing login, which a chat message cannot fix. The token 403 means a
+// newer card in the same turn replaced this card's pause.
+function endedCredentialPauseStatus(error: unknown): number | undefined {
+  if (!isAxiosError(error)) return undefined;
+  const status = error.response?.status;
+  if (status === 409 || status === 410) return status;
+  const detail = error.response?.data?.detail;
+  if (typeof detail !== "string") return undefined;
+  if (
+    (status === 404 && detail.startsWith("No active credential pause")) ||
+    (status === 403 && detail === "Invalid credential resume token")
+  )
+    return status;
+  return undefined;
+}
+
 const COMPOSER_SKILL_ID = "ember-composer-skill";
 const NO_SKILL_PICKER: EmberSkillPicker = {
   available: false,
@@ -1245,6 +1265,9 @@ type CredentialResolution = CredentialPauseHistorical & {
   continued?: boolean;
 };
 
+// Per turn: a login saved after the turn's card ended, sent to Ember as a message.
+type LateSavedLogins = Record<string, { credentialId: string; name?: string }>;
+
 type TerminalCredentialAsk = {
   turnId: string;
   frame: CredentialRequiredFrame;
@@ -1261,6 +1284,7 @@ function terminalCredentialAskFor(
   credentialResolutions: Record<string, CredentialResolution>,
   pauseCardResolutions: Record<string, CredentialResolution>,
   strandedTerminalContinuations: ReadonlySet<string>,
+  lateSavedLogins: LateSavedLogins,
 ): TerminalCredentialAsk | null {
   const turnId = message.narrative?.turnId ?? null;
   if (!message.narrative || turnId === null) return null;
@@ -1269,11 +1293,21 @@ function terminalCredentialAskFor(
   const localResolution = credentialResolutions[turnId];
   // The persisted pause verdict outranks the optimistic click, so a pick the server did not admit
   // never reads as connected; the click's name survives via pauseCardResolutions.
+  const historical = historicalCredentialOutcome(
+    message.narrative.credentialPause,
+    pauseCardResolutions,
+  );
+  // The server never hears of a login saved after the card ended, so only this client can name it.
+  const lateSave =
+    historical?.outcome === "timeout" ? lateSavedLogins[turnId] : undefined;
   const resolvedOutcome =
-    historicalCredentialOutcome(
-      message.narrative.credentialPause,
-      pauseCardResolutions,
-    ) ?? localResolution;
+    historical && lateSave
+      ? {
+          ...historical,
+          credentialId: lateSave.credentialId,
+          name: lateSave.name,
+        }
+      : (historical ?? localResolution);
   const canContinue =
     isLastMessage || strandedTerminalContinuations.has(turnId);
   if (!resolvedOutcome && !canContinue) return null;
@@ -1832,6 +1866,8 @@ export function EmberChat({
         ]
       : []),
   ]);
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
   useEffect(() => {
     const ids = messages.flatMap(
       (message) =>
@@ -2120,6 +2156,9 @@ export function EmberChat({
   const [pauseCardResolutions, setPauseCardResolutions] = useState<
     Record<string, CredentialResolution>
   >({});
+  const pauseCardResolutionsRef = useRef(pauseCardResolutions);
+  pauseCardResolutionsRef.current = pauseCardResolutions;
+  const [lateSavedLogins, setLateSavedLogins] = useState<LateSavedLogins>({});
   // Per resume token: the site question a pick raised, and whether its answer is still being saved.
   const [siteQuestions, setSiteQuestions] = useState<
     Record<string, { question: CredentialSiteQuestion; pending: boolean }>
@@ -2166,6 +2205,8 @@ export function EmberChat({
   >(null);
   // Single-flight guard for the resume POST against a double-click.
   const credentialResponseInFlight = useRef(false);
+  const stopCount = useRef(0);
+  const stoppedTurnIds = useRef(new Set<string>());
   const streamingAbortController = useRef<AbortController | null>(null);
   // Synchronous in-flight gate. State (isLoading) lags a render behind, so a
   // rapid double-submit would run a stale closure and start a second stream;
@@ -2508,6 +2549,7 @@ export function EmberChat({
   // the navigation counter on selection would abandon a Reject over a navigation that never
   // happened.
   const chatSelectionEpochRef = useRef(0);
+  const selectedChatIdRef = useRef<string | null>(null);
   // The chat id the last hydration actually applied. Maintained here rather than read back from
   // emberChatIdRef, which lags by a commit - comparing against a lagging value reports
   // a change every time hydration runs twice before the effect catches up.
@@ -3083,22 +3125,71 @@ export function EmberChat({
       name?: string,
       siteAnswer?: CredentialSiteAnswer,
       question?: CredentialSiteQuestion,
+      onPauseGone?: (status: number | undefined, toComposer: boolean) => void,
     ): Promise<EmberCredentialResponseResult | undefined> => {
-      if (credentialResponseInFlight.current) return;
+      const generation = recoveryGeneration.current;
+      const navEpoch = chatNavEpochRef.current;
+      const selectionEpoch = chatSelectionEpochRef.current;
+      const stops = stopCount.current;
+      // Leaving the frame's chat drops the login; after a Stop of this card's turn or during the POST it
+      // goes to the composer, since a queued message would auto-send. A null shown chat is a first turn
+      // that has no id yet.
+      const fallBackFromEndedPause = (status: number | undefined) => {
+        const shownChatId = emberChatIdRef.current ?? turnChatIdRef.current;
+        if (
+          !onPauseGone ||
+          recoveryGeneration.current !== generation ||
+          chatNavEpochRef.current !== navEpoch ||
+          (chatSelectionEpochRef.current !== selectionEpoch &&
+            selectedChatIdRef.current !== emberChatIdOf(frame)) ||
+          (shownChatId !== null && shownChatId !== emberChatIdOf(frame))
+        )
+          return;
+        onPauseGone(
+          status,
+          stopCount.current !== stops ||
+            stoppedTurnIds.current.has(frame.turn_id),
+        );
+      };
+      if (credentialResponseInFlight.current) {
+        fallBackFromEndedPause(undefined);
+        return;
+      }
+      // A turn this chat saw reply has no pause left, so the post could only be rejected, and
+      // reattaching to the turn would hold the message behind the local-edits banner.
+      if (
+        onPauseGone &&
+        !streamingAbortController.current &&
+        messagesRef.current.some(
+          (message) =>
+            message.narrative?.turnId === frame.turn_id &&
+            message.narrative.terminal === "response",
+        )
+      ) {
+        fallBackFromEndedPause(404);
+        return;
+      }
       if (
         !streamingAbortController.current &&
         !recoverCredentialTurn.current(emberChatIdOf(frame), frame.turn_id)
-      )
+      ) {
+        fallBackFromEndedPause(undefined);
         return;
+      }
       const reservation = emberReservation.current;
-      if (!reservation || !isEmberTurnCurrent(reservation)) return;
+      if (!reservation || !isEmberTurnCurrent(reservation)) {
+        fallBackFromEndedPause(undefined);
+        return;
+      }
       credentialResponseInFlight.current = true;
-      const generation = recoveryGeneration.current;
       const chatId = emberChatIdRef.current;
       try {
         // Ember routes live on base_router (no /api/v1 prefix), like cancel.
         const client = await getClient(credentialGetter, "sans-api-v1");
-        if (!isEmberTurnCurrent(reservation)) return;
+        if (!isEmberTurnCurrent(reservation)) {
+          fallBackFromEndedPause(undefined);
+          return;
+        }
         const pauseIds = {
           turn_id: frame.turn_id,
           ember_chat_id: emberChatIdOf(frame),
@@ -3235,7 +3326,11 @@ export function EmberChat({
         }
         return result;
       } catch (error) {
-        if (!isEmberTurnCurrent(reservation)) return;
+        const endedPauseStatus = onPauseGone
+          ? endedCredentialPauseStatus(error)
+          : undefined;
+        if (endedPauseStatus === undefined && !isEmberTurnCurrent(reservation))
+          return;
         // Log only the message: the AxiosError serializes config.data, which
         // carries the one-time resume_token, into the console otherwise.
         console.error(
@@ -3243,6 +3338,10 @@ export function EmberChat({
           error instanceof Error ? error.message : String(error),
         );
         logEmberRequestFailure("resume_token", error, emberChatIdOf(frame));
+        if (endedPauseStatus !== undefined) {
+          fallBackFromEndedPause(endedPauseStatus);
+          return;
+        }
         // Generate is never retried: the save may have gone through, so read the card back instead.
         if (action === "generate") {
           void refreshRegistrationCard(frame);
@@ -3415,11 +3514,9 @@ export function EmberChat({
           next.delete(turnId);
           return next;
         });
-        // Reference the credential by id: request_policy._explicit_credential_ids resolves a raw cred_
+        // Reference the credential by id: request_policy._credential_ids resolves a raw cred_
         // id deterministically this turn, avoiding the name-extraction ambiguity a quoted-name reply hits.
-        void handleSendRef.current?.(
-          `Use the credential ${credentialId} — continue.`,
-        );
+        void handleSendRef.current?.(credentialContinueMessage(credentialId));
       }
     },
     [acceptUnresolved, isLoading, isLoadingHistory, resolveTerminalCredential],
@@ -3461,6 +3558,68 @@ export function EmberChat({
     },
     [],
   );
+  const updateQueuedPrompt = useCallback((next: QueuedPrompt | null) => {
+    queuedPromptRef.current = next;
+    setQueuedPrompt(next);
+  }, []);
+  // While a question holds the composer, the text waits with the held prompt instead of joining the answer.
+  const restoreTextToComposer = useCallback((text: string) => {
+    const restore = (current: string) => appendQueuedText(text, current);
+    if (answeringQuestionRef.current) setPromptHeldForQuestion(restore);
+    else setInputValue(restore);
+  }, []);
+  const queueCredentialMessage = useCallback(
+    (credentialId: string, toComposer: boolean) => {
+      const content = credentialContinueMessage(credentialId);
+      const queued = queuedPromptRef.current;
+      if (!toComposer && queued === null) {
+        updateQueuedPrompt({
+          id: crypto.randomUUID(),
+          origin: "typed",
+          content,
+          reason: "working",
+        });
+        return true;
+      }
+      if (!toComposer && queued?.origin === "typed") {
+        updateQueuedPrompt({
+          ...queued,
+          content: appendQueuedText(queued.content, content),
+        });
+        return true;
+      }
+      restoreTextToComposer(content);
+      toast({
+        title: "Login added to your message",
+        description: "Press Send so Ember can use it.",
+      });
+      return false;
+    },
+    [restoreTextToComposer, updateQueuedPrompt],
+  );
+  // A late-saved login's card promises its queued message, so the note goes when the message leaves the queue unsent.
+  const forgetLateSavedLogins = useCallback((removedContent: string) => {
+    const carried = (credentialId?: string) =>
+      credentialId !== undefined &&
+      removedContent.includes(credentialContinueMessage(credentialId));
+    setLateSavedLogins((prev) =>
+      Object.fromEntries(
+        Object.entries(prev).filter(
+          ([, login]) => !carried(login.credentialId),
+        ),
+      ),
+    );
+    setPauseCardResolutions((prev) =>
+      Object.fromEntries(
+        Object.entries(prev).map(([token, resolution]) => [
+          token,
+          resolution.outcome === "timeout" && carried(resolution.credentialId)
+            ? { ...resolution, credentialId: undefined }
+            : resolution,
+        ]),
+      ),
+    );
+  }, []);
   const handleCredentialCreated = useCallback(
     (credentialId: string, name?: string) => {
       const ctx = pendingCredentialConnect.current;
@@ -3470,11 +3629,47 @@ export function EmberChat({
       setCredentialsReloadKey((key) => key + 1);
       if (!ctx) return;
       if (ctx.frame) {
+        const frame = ctx.frame;
+        // The pause ended while the form was open, so the login goes to Ember as the next message.
+        const sendAsMessage = (
+          status: number | undefined,
+          toComposer: boolean,
+        ) => {
+          const answered = pauseCardResolutionsRef.current[frame.resume_token];
+          if (answered && answered.outcome !== "timeout") return;
+          // An edited login's message can repeat the turn's opening message, which the queue drops
+          // as a duplicate, so it waits in the composer instead.
+          const queued = queueCredentialMessage(
+            credentialId,
+            toComposer || ctx.editingCredential !== undefined,
+          );
+          // Text in the composer may never be sent, so only a queued message gets the card's note.
+          const login = queued ? { credentialId, name } : {};
+          // A 409 can also mean the card is mid-answer, so only a 404 or 410 proves it timed out.
+          if (answered || status === 404 || status === 410) {
+            setPauseCardResolutions((prev) => {
+              const ended = prev[frame.resume_token];
+              if (ended && ended.outcome !== "timeout") return prev;
+              return withCappedResolution(prev, frame.resume_token, {
+                ...(ended ?? { outcome: "timeout" }),
+                ...login,
+              });
+            });
+          }
+          if (queued)
+            setLateSavedLogins((prev) => ({
+              ...prev,
+              [frame.turn_id]: { credentialId, name },
+            }));
+        };
         void respondToCredentialPause(
-          ctx.frame,
+          frame,
           "connected",
           credentialId,
           name,
+          undefined,
+          undefined,
+          sendAsMessage,
         );
       } else {
         continueAfterTerminalConnect(
@@ -3485,7 +3680,11 @@ export function EmberChat({
         );
       }
     },
-    [respondToCredentialPause, continueAfterTerminalConnect],
+    [
+      respondToCredentialPause,
+      continueAfterTerminalConnect,
+      queueCredentialMessage,
+    ],
   );
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const { getSaveData } = useWorkflowHasChangesStore();
@@ -3610,16 +3809,13 @@ export function EmberChat({
     enabled: isOpen,
   });
 
-  const updateQueuedPrompt = useCallback((next: QueuedPrompt | null) => {
-    queuedPromptRef.current = next;
-    setQueuedPrompt(next);
-  }, []);
-
   // A queued message's files already left the tray, so throwing the queue away would strand them.
   const discardQueuedPrompt = useCallback(() => {
-    returnFilesToTray(queuedPromptRef.current?.attachments ?? []);
+    const queued = queuedPromptRef.current;
+    returnFilesToTray(queued?.attachments ?? []);
     updateQueuedPrompt(null);
-  }, [returnFilesToTray, updateQueuedPrompt]);
+    if (queued) forgetLateSavedLogins(queued.content);
+  }, [forgetLateSavedLogins, returnFilesToTray, updateQueuedPrompt]);
 
   const handleNewChat = () => {
     if (acceptUnresolved) return;
@@ -5207,6 +5403,7 @@ export function EmberChat({
       // background reload advancing this counter would cancel a selection the user is waiting
       // on - a worse failure than the one this prevents.
       chatSelectionEpochRef.current += 1;
+      selectedChatIdRef.current = emberChatIdOf(chat);
       if (emberChatIdOf(chat) === emberChatIdRef.current) {
         return;
       }
@@ -7350,13 +7547,9 @@ export function EmberChat({
       // Text half-typed in the composer was going to be added to the queued message, so it
       // follows the queued text rather than replacing it.
       if (keepText && !wasProductAuthoredAction) {
-        // While a question holds the composer, the queued text waits with the held prompt instead
-        // of joining the answer.
-        const restore = (current: string) =>
-          appendQueuedText(queued.content, current);
-        if (answeringQuestionRef.current) setPromptHeldForQuestion(restore);
-        else setInputValue(restore);
+        restoreTextToComposer(queued.content);
       }
+      forgetLateSavedLogins(queued.content);
       // The files belong to the queued message, so they return to the tray whether it is edited
       // or removed. Without this the resubmitted message silently goes out with no attachment.
       returnFilesToTray(queued.attachments ?? []);
@@ -7370,7 +7563,13 @@ export function EmberChat({
         adjustTextareaHeight();
       });
     },
-    [adjustTextareaHeight, returnFilesToTray, updateQueuedPrompt],
+    [
+      adjustTextareaHeight,
+      forgetLateSavedLogins,
+      restoreTextToComposer,
+      returnFilesToTray,
+      updateQueuedPrompt,
+    ],
   );
 
   // Removes and returns the matching steers, so whichever of delivery, refusal or the turn's end
@@ -7389,13 +7588,13 @@ export function EmberChat({
     [],
   );
 
-  const restoreSteersToComposer = useCallback((steers: PendingSteer[]) => {
-    if (steers.length === 0) return;
-    const restore = (current: string) =>
-      appendQueuedText(steers.map((steer) => steer.text).join("\n"), current);
-    if (answeringQuestionRef.current) setPromptHeldForQuestion(restore);
-    else setInputValue(restore);
-  }, []);
+  const restoreSteersToComposer = useCallback(
+    (steers: PendingSteer[]) => {
+      if (steers.length === 0) return;
+      restoreTextToComposer(steers.map((steer) => steer.text).join("\n"));
+    },
+    [restoreTextToComposer],
+  );
 
   // A steer the turn never received drains as the next turn, ahead of anything typed since.
   const requeueSteers = useCallback(
@@ -7477,6 +7676,10 @@ export function EmberChat({
       { requireArmed = true }: { requireArmed?: boolean } = {},
     ) => {
       if (stopBlockedByDeletionRef.current) return;
+      stopCount.current += 1;
+      // A card stays clickable while its turn stops, so a login saved from it later must not restart the turn.
+      if (narrativeRef.current.turnId)
+        stoppedTurnIds.current.add(narrativeRef.current.turnId);
       // A stop must never let a queued message auto-fire. Hand its text back to
       // the composer synchronously, before isLoading flips and the drain effect
       // would otherwise send it as a fresh turn.
@@ -8106,6 +8309,7 @@ export function EmberChat({
           credentialResolutions,
           pauseCardResolutions,
           strandedTerminalContinuations,
+          lateSavedLogins,
         );
   const trayTerminalAsk =
     tailTerminalAsk && !tailTerminalAsk.resolvedOutcome
@@ -11573,6 +11777,7 @@ export function EmberChat({
                       credentialResolutions,
                       pauseCardResolutions,
                       strandedTerminalContinuations,
+                      lateSavedLogins,
                     );
                     if (!ask) return null;
                     return dockedTerminalAsk?.turnId === ask.turnId ? (

@@ -95,11 +95,7 @@ import {
   PdfFillBlockYAML,
   SplitPdfBlockYAML,
 } from "../types/workflowYamlTypes";
-import {
-  EMAIL_BLOCK_SENDER,
-  REACT_FLOW_EDGE_Z_INDEX,
-  SKYVERN_DOWNLOAD_DIRECTORY,
-} from "./constants";
+import { EMAIL_BLOCK_SENDER, REACT_FLOW_EDGE_Z_INDEX } from "./constants";
 import { ParametersState } from "./types";
 import { AppNode, isWorkflowBlockNode, WorkflowBlockNode } from "./nodes";
 import {
@@ -4099,8 +4095,7 @@ function getWorkflowBlock(
         node.data.transport === "gmail" ||
         node.data.transport === "outlook"
       ) {
-        // Connected accounts send without a sender, SMTP settings or the
-        // download-directory attachment default.
+        // Connected accounts send without a sender or SMTP settings.
         return {
           ...base,
           block_type: "send_email",
@@ -4119,9 +4114,7 @@ function getWorkflowBlock(
           subject: node.data.subject,
           body: node.data.body,
           body_format: node.data.bodyFormat,
-          file_attachments: splitEmailList(node.data.fileAttachments).filter(
-            (attachment) => attachment !== SKYVERN_DOWNLOAD_DIRECTORY,
-          ),
+          file_attachments: splitEmailList(node.data.fileAttachments),
           ...(node.data.transport === "gmail" &&
             node.data.replyToMessageId &&
             node.data.credentialSource !== "nango" && {
@@ -4134,10 +4127,7 @@ function getWorkflowBlock(
         block_type: "send_email",
         body: node.data.body,
         body_format: node.data.bodyFormat,
-        file_attachments: node.data.fileAttachments
-          .split(",")
-          .map((attachment) => attachment.trim())
-          .filter(Boolean),
+        file_attachments: splitEmailList(node.data.fileAttachments),
         recipients: node.data.recipients
           .split(",")
           .map((recipient) => recipient.trim()),

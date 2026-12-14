@@ -116,10 +116,11 @@ function emailDataFromAction(
     (block.nodeType !== "emailInbox" && block.nodeType !== "sendEmail")
   )
     return null;
+  // A connected-account send attaches no run downloads until its switch is turned on.
   const defaults =
     block.nodeType === "emailInbox"
       ? emailInboxNodeDefaultData
-      : sendEmailNodeDefaultData;
+      : { ...sendEmailNodeDefaultData, fileAttachments: "" };
   const values = Object.fromEntries(
     Object.entries(action.inputs.properties ?? {}).flatMap(([key, schema]) => {
       const value =
