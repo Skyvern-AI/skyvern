@@ -58,6 +58,8 @@ import { useWorkflowParametersStore } from "@/store/WorkflowParametersStore";
 import { useWorkflowSnapshotStore } from "@/store/WorkflowSnapshotStore";
 import { useWorkflowTitleStore } from "@/store/WorkflowTitleStore";
 import {
+  getWorkflowLockMessage,
+  selectEditorMutationLocked,
   selectSaveLockReason,
   useWorkflowYamlEditorStore,
 } from "@/store/WorkflowYamlEditorStore";
@@ -112,6 +114,9 @@ import { useDocOnScreen } from "../editor/doc/useDocOnScreen";
 export function TitleSection({ editable = true }: { editable?: boolean }) {
   const title = useWorkflowTitleStore((state) => state.title);
   const { mutationLocked, onTitleChange } = useDeferredTitleEdit();
+  const lockReason = useWorkflowYamlEditorStore((state) =>
+    selectEditorMutationLocked(state) ? getWorkflowLockMessage(state) : null,
+  );
   const workflowPermanentId = useWorkflowPermanentId();
   const canEdit = editable && !mutationLocked;
   return (
@@ -137,13 +142,18 @@ export function TitleSection({ editable = true }: { editable?: boolean }) {
                 {title}
               </Link>
             </ControlTooltip>
-            {canEdit && (
-              <ControlTooltip content="Click to edit title">
+            {editable && (
+              <ControlTooltip
+                content="Click to edit title"
+                reason={lockReason}
+                blocked={mutationLocked}
+              >
                 <button
                   type="button"
                   onClick={startEditing}
+                  disabled={mutationLocked}
                   aria-label="Click to edit title"
-                  className="shrink-0 rounded p-1.5 text-muted-foreground transition-colors hover:bg-slate-500/20 hover:text-tertiary-foreground"
+                  className="shrink-0 rounded p-1.5 text-muted-foreground transition-colors hover:bg-slate-500/20 hover:text-tertiary-foreground disabled:pointer-events-none disabled:opacity-50"
                 >
                   <Pencil1Icon className="h-4 w-4" />
                 </button>
