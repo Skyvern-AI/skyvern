@@ -276,6 +276,7 @@ def _fake_storage_app(
             should_use_codeblock_runner=AsyncMock(return_value=False),
             execute_code_block_override=AsyncMock(return_value=None),
             serialize_codeblock_parameters=agent_function.serialize_codeblock_parameters,
+            codeblock_credential_redaction_parameters=agent_function.codeblock_credential_redaction_parameters,
             redact_codeblock_parameter_values=agent_function.redact_codeblock_parameter_values,
             prepare_codeblock_control_flow_exception=agent_function.prepare_codeblock_control_flow_exception,
         ),
