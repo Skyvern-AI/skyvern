@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import structlog
-from playwright.async_api import Page
+from playwright.async_api import Frame, Page
 
 from skyvern.config import settings
 from skyvern.forge.taskv3.loop import ToolResult, ToolSpec
@@ -25,6 +25,16 @@ CaptureFormat = Literal["pdf", "png"]
 CAPTURE_EXTENSIONS: dict[CaptureFormat, str] = {"pdf": ".pdf", "png": ".png"}
 _DEFAULT_STEM = "page_capture"
 _FIELD_SELECTOR = "input, textarea, [contenteditable]"
+# Run in the parent on the frame's element: an iframe that has loaded nothing still shows an empty placeholder
+# document of the parent's origin, readable even when the frame never answers. Empty means only an empty head and
+# body with no open shadow root; a closed one is beyond query_selector_all in every frame, so it is not checked here.
+_EMPTY_FRAME_SCRIPT = """(owner) => {
+  let doc = null;
+  try { doc = owner.contentDocument; } catch (error) {}
+  if (!doc || !doc.head || !doc.body) return false;
+  return doc.documentElement.childNodes.length === 2 && doc.head.childNodes.length === 0
+    && doc.body.childNodes.length === 0 && doc.body.shadowRoot === null;
+}"""
 _FIELD_STATES_SCRIPT = f"""(fields) => fields.map((field) => [
   field.tagName === "INPUT" && String(field.getAttribute("type") || "").toLowerCase() === "password",
   field.isContentEditable ? field.innerText : String(field.value ?? ""),
@@ -70,23 +80,38 @@ def capture_filename(requested: object, extension: str) -> str:
     return stem if stem.lower().endswith(extension) else f"{stem}{extension}"
 
 
+async def frame_has_no_content(frame: Frame) -> bool:
+    """Whether the parent reads this URL-less frame's document as empty, as for an iframe that has loaded nothing."""
+    if frame.url or frame.parent_frame is None:
+        return False
+    owner = await frame.frame_element()
+    try:
+        return bool(await owner.evaluate(_EMPTY_FRAME_SCRIPT))
+    finally:
+        await owner.dispose()
+
+
 async def mask_secret_fields(page: Page, secrets: Collection[str], *, mask: bool = True) -> bool:
     """Whether every password field and every field whose value is a run secret, in every frame, was already masked;
     with ``mask``, masks the rest. Values are compared in Python, so no secret is ever sent to the page."""
+    frames = [frame for frame in page.frames if not frame.is_detached()]
+    return all(await asyncio.gather(*(_mask_frame_secret_fields(frame, secrets, mask) for frame in frames)))
+
+
+async def _mask_frame_secret_fields(frame: Frame, secrets: Collection[str], mask: bool) -> bool:
+    if await frame_has_no_content(frame):
+        return True
+    fields = await frame.query_selector_all(_FIELD_SELECTOR)
     all_masked = True
-    for frame in page.frames:
-        if frame.is_detached():
-            continue
-        fields = await frame.query_selector_all(_FIELD_SELECTOR)
-        try:
-            states = await frame.evaluate(_FIELD_STATES_SCRIPT, fields) if fields else []
-            for field, (is_password, value, masked) in zip(fields, states, strict=True):
-                if (is_password or value in secrets) and not masked:
-                    all_masked = False
-                    if mask:
-                        await field.evaluate(SECRET_VISUAL_MASK_SCRIPT)
-        finally:
-            await asyncio.gather(*(field.dispose() for field in fields), return_exceptions=True)
+    try:
+        states = await frame.evaluate(_FIELD_STATES_SCRIPT, fields) if fields else []
+        for field, (is_password, value, masked) in zip(fields, states, strict=True):
+            if (is_password or value in secrets) and not masked:
+                all_masked = False
+                if mask:
+                    await field.evaluate(SECRET_VISUAL_MASK_SCRIPT)
+    finally:
+        await asyncio.gather(*(field.dispose() for field in fields), return_exceptions=True)
     return all_masked
 
 

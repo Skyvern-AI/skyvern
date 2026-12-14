@@ -105,7 +105,9 @@ BLOCK_SUMMARIES: dict[str, str] = {
     "file_url.",
     "pdf_parser": "Extract structured data from a PDF document",
     "human_interaction": "Pause workflow for human approval via email",
-    "print_page": "Print the current page to PDF",
+    "print_page": "Save the current page as a PDF (default) or, with capture_format png, a full-page screenshot with "
+    "secret fields masked. The file is one of the run's downloaded files; a later step reads file_path, filename or "
+    "downloaded_file_urls from the block's output.",
     "pdf_fill": "Fill a PDF form (AcroForm fields, or flat PDFs via OCR overlay) from a prompt and structured payload",
     "split_pdf": "Split one PDF into multiple PDFs by prompt and save each to S3",
     "workflow_trigger": "Trigger another workflow by permanent ID, with optional payload and wait-for-completion",

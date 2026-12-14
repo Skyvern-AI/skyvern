@@ -24600,6 +24600,11 @@
             "title": "Next Loop On Failure",
             "default": false
           },
+          "capture_format": {
+            "$ref": "#/components/schemas/PrintPageCaptureFormat",
+            "description": "How Print Page saves the current page. 'pdf' (default) prints it as a PDF. 'png' saves a full-page screenshot with password fields and fields whose whole value is a registered secret masked; a long page is cut off after 10 screens by default, and the PDF settings (format, landscape, print_background, include_timestamp) are ignored. Either file goes to the run's downloaded files; a later step reads file_path, filename or downloaded_file_urls from this block's output.",
+            "default": "pdf"
+          },
           "include_timestamp": {
             "type": "boolean",
             "title": "Include Timestamp",
@@ -24749,6 +24754,11 @@
             "title": "Next Loop On Failure",
             "default": false
           },
+          "capture_format": {
+            "$ref": "#/components/schemas/PrintPageCaptureFormat",
+            "description": "How Print Page saves the current page. 'pdf' (default) prints it as a PDF. 'png' saves a full-page screenshot with password fields and fields whose whole value is a registered secret masked; a long page is cut off after 10 screens by default, and the PDF settings (format, landscape, print_background, include_timestamp) are ignored. Either file goes to the run's downloaded files; a later step reads file_path, filename or downloaded_file_urls from this block's output.",
+            "default": "pdf"
+          },
           "include_timestamp": {
             "type": "boolean",
             "title": "Include Timestamp",
@@ -24799,6 +24809,14 @@
           "label"
         ],
         "title": "PrintPageBlockYAML"
+      },
+      "PrintPageCaptureFormat": {
+        "type": "string",
+        "enum": [
+          "pdf",
+          "png"
+        ],
+        "title": "PrintPageCaptureFormat"
       },
       "PromptAction": {
         "properties": {

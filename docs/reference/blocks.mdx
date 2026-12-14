@@ -196,10 +196,11 @@ Navigate the browser directly to a specific URL without AI interaction.
 
 ### Print Page
 
-Print the current browser page to a PDF file. The PDF is saved as a downloadable artifact.
+Save the current browser page as a PDF or as a screenshot (PNG). The file is saved with the run's downloaded files, so a later block can use it: `{{ <label>_output.file_path }}` is the local path (for example, to attach it to an email or upload it to cloud storage) and `filename` is its name. `downloaded_file_urls` lists links to the run's downloaded files, and this file is one of them.
 
 | Field | Type | Description |
 |-------|------|-------------|
+| **Save as** | select | **PDF** (default) or **Screenshot (PNG)**. The settings below apply only to PDF and are hidden for PNG. |
 | **Page Format** | select | Paper size: A4, Letter, Legal, or Tabloid |
 | **Print Background** | boolean | Include CSS background colors and images in the PDF |
 | **Headers & Footers** | boolean | Add date, title, URL, and page numbers to the PDF |
@@ -208,8 +209,10 @@ Additional fields in **Advanced Settings:**
 
 | Field | Type | Description |
 |-------|------|-------------|
-| **Custom Filename** | text | Custom name for the generated PDF |
+| **Custom Filename** | text | Custom name for the generated file. `.pdf` or `.png` is added; for a screenshot, a trailing `.pdf` becomes `.png`. Without one, the file is named `page_<YYYYMMDD_HHMMSS>` in UTC. |
 | **Landscape** | boolean | Use landscape orientation |
+
+A screenshot covers the whole scrollable page, up to 10 screens by default; a longer page is cut off. Before the capture, password fields and fields whose whole value is one of the run's secrets are shown as dots; if one is still unmasked after the capture, the block fails and saves no file. Other text on the page is not masked. A PDF also gets an `artifact_url`; for a screenshot, `artifact_uri` and `artifact_url` are null, and its link is only in `downloaded_file_urls`.
 
 <Frame>
 <img width="400" src="/images/cloud/print_block.png" alt="Print Page block configuration with page format, print background, and headers & footers options" />

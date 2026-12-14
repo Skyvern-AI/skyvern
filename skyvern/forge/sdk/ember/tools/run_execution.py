@@ -3655,7 +3655,6 @@ async def _bind_origin_run_redaction_registry(
                 credential_item=credential_item,
             )
             credential = credential_item.credential
-            # Read from the typed credential: the dump below keeps no field names.
             secret_field_values.extend(_credential_secret_field_values(credential))
             # TOTP routing metadata identifies a retrieval capability; it is not the runtime OTP.
             # Registering it as a hidden value would hide ordinary text such as an identifier named ``totp_input``.
@@ -3679,7 +3678,9 @@ async def _bind_origin_run_redaction_registry(
                 exc_info=True,
             )
     if credential_parameters:
-        serialized_credentials = app.AGENT_FUNCTION.serialize_codeblock_parameters(credential_parameters)
+        serialized_credentials = app.AGENT_FUNCTION.codeblock_credential_redaction_parameters(
+            app.AGENT_FUNCTION.serialize_codeblock_parameters(credential_parameters), set(credential_parameters)
+        )
         if set(serialized_credentials) != set(credential_parameters):
             sensitive_values_complete = False
         serialized.update(serialized_credentials)

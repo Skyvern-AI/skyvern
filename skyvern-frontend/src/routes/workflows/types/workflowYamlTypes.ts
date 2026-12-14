@@ -8,6 +8,7 @@ import {
   EmailBodyFormat,
   EmailOrganizeAction,
   EmailTransport,
+  PrintPageCaptureFormat,
   WorkflowBlockDocFields,
   WorkflowBlockType,
   WorkflowModel,
@@ -590,6 +591,7 @@ export type HttpRequestBlockYAML = BlockYAMLBase & {
 
 export type PrintPageBlockYAML = BlockYAMLBase & {
   block_type: "print_page";
+  capture_format?: PrintPageCaptureFormat;
   include_timestamp: boolean;
   custom_filename: string | null;
   format: string;

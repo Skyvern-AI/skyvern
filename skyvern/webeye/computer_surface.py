@@ -108,8 +108,18 @@ class SurfaceBrowserState:
     async def take_post_action_screenshot(self, scrolling_number: int, file_path: str | None = None) -> bytes:
         return (await self.surface.get_frame()).screenshots[0]
 
-    async def take_fullpage_screenshot(self, file_path: str | None = None) -> bytes:
-        return (await self.surface.get_frame()).screenshots[0]
+    async def take_fullpage_screenshot(
+        self,
+        file_path: str | None = None,
+        before_capture: Callable[[], Awaitable[None]] | None = None,
+        after_capture: Callable[[], Awaitable[None]] | None = None,
+    ) -> bytes:
+        if before_capture is not None:
+            await before_capture()
+        screenshot = (await self.surface.get_frame()).screenshots[0]
+        if after_capture is not None:
+            await after_capture()
+        return screenshot
 
 
 class BrowserComputerSurface:
