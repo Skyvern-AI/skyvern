@@ -1728,9 +1728,7 @@ describe("EmberChat — credential card wiring", () => {
         "Ember needs to sign in to https://news.ycombinator.com",
       ),
     ).toBeTruthy();
-    expect(
-      screen.getByRole("button", { name: "Connect credential" }),
-    ).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Add credential" })).toBeTruthy();
   });
 
   it("resolves the live card from the server's credential_pause_resolved frame with no local click", async () => {
@@ -2027,9 +2025,9 @@ describe("EmberChat — credential card wiring", () => {
         )
       ).length,
     ).toBeGreaterThan(0);
-    expect((await screen.findAllByText("Saved logins")).length).toBeGreaterThan(
-      0,
-    );
+    expect(
+      (await screen.findAllByText("Select saved credential")).length,
+    ).toBeGreaterThan(0);
     expect(credentialResponsePosts()).toHaveLength(0);
   });
 
@@ -2678,9 +2676,7 @@ describe("EmberChat — credential card wiring", () => {
         streamCalls[0]!.onMessage(credentialFrame());
       });
       await act(async () => {
-        fireEvent.click(
-          screen.getByRole("button", { name: "Connect credential" }),
-        );
+        fireEvent.click(screen.getByRole("button", { name: "Add credential" }));
       });
       const createBtn = await screen.findByTestId("mock-create-credential");
       // A sign-in pause forces the password credential form regardless of any
@@ -2708,7 +2704,7 @@ describe("EmberChat — credential card wiring", () => {
         });
         await screen.findByRole(
           "button",
-          { name: "Connect credential" },
+          { name: "Add credential" },
           { timeout: 5000 },
         );
       }
@@ -2926,9 +2922,7 @@ describe("EmberChat — credential card wiring", () => {
     });
     await waitFor(() => expect(toastFn).toHaveBeenCalled());
     // Still actionable for a retry.
-    expect(
-      screen.getByRole("button", { name: "Connect credential" }),
-    ).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Add credential" })).toBeTruthy();
     const logged = errSpy.mock.calls.find((call) =>
       String(call[0]).includes("Failed to send credential response"),
     );
@@ -2957,13 +2951,11 @@ describe("EmberChat — credential card wiring", () => {
       within(tray).getAllByText(/Couldn't load your saved logins/),
     ).toHaveLength(1);
     expect(
-      screen.getAllByRole("button", { name: "Connect credential" }),
+      screen.getAllByRole("button", { name: "Add credential" }),
     ).toHaveLength(1);
     expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
-    expect(
-      screen.getByRole("button", { name: "Connect credential" }),
-    ).toBeTruthy();
-    expect(screen.queryByText("Saved logins")).toBeNull();
+    expect(screen.getByRole("button", { name: "Add credential" })).toBeTruthy();
+    expect(screen.queryByText("Select saved credential")).toBeNull();
     errSpy.mockRestore();
   });
 
@@ -2977,9 +2969,7 @@ describe("EmberChat — credential card wiring", () => {
       streamCalls[0]!.resolve();
     });
     expect(screen.queryByText(/Ember needs to sign in to/)).toBeNull();
-    expect(
-      screen.queryByRole("button", { name: "Connect credential" }),
-    ).toBeNull();
+    expect(screen.queryByRole("button", { name: "Add credential" })).toBeNull();
   });
 
   it("terminal-mode connect/skip never hits the network", async () => {
@@ -3006,16 +2996,12 @@ describe("EmberChat — credential card wiring", () => {
       streamCalls[0]!.onMessage(turnStart());
       streamCalls[0]!.onMessage(credentialFrame());
     });
-    expect(
-      screen.getByRole("button", { name: "Connect credential" }),
-    ).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Add credential" })).toBeTruthy();
     await act(async () => {
       streamCalls[0]!.onMessage(errorFrame());
       streamCalls[0]!.resolve();
     });
-    expect(
-      screen.queryByRole("button", { name: "Connect credential" }),
-    ).toBeNull();
+    expect(screen.queryByRole("button", { name: "Add credential" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Skip for now" })).toBeNull();
   });
 
@@ -3029,9 +3015,7 @@ describe("EmberChat — credential card wiring", () => {
       streamCalls[0]!.resolve();
     });
     await act(async () => {
-      fireEvent.click(
-        screen.getByRole("button", { name: "Connect credential" }),
-      );
+      fireEvent.click(screen.getByRole("button", { name: "Add credential" }));
     });
     const createBtn = await screen.findByTestId("mock-create-credential");
     await act(async () => {
@@ -3061,7 +3045,7 @@ describe("EmberChat — credential card wiring", () => {
       streamCalls[0]!.resolve();
     });
     // The real card fetches /credentials and surfaces the searchable picker alongside the CTA.
-    expect(await screen.findByText("Saved logins")).toBeTruthy();
+    expect(await screen.findByText("Select saved credential")).toBeTruthy();
     expect(apiGet).toHaveBeenCalledWith(
       "/credentials",
       expect.objectContaining({
@@ -3200,15 +3184,13 @@ describe("EmberChat — credential card wiring", () => {
       streamCalls[0]!.onMessage(terminalPromptResponse("turn-9"));
       streamCalls[0]!.resolve();
     });
-    expect(
-      screen.getByRole("button", { name: "Connect credential" }),
-    ).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Add credential" })).toBeTruthy();
     // A new message makes the credential ask non-tail; its actionable card must disappear — picking
     // on a stale card would only show a misleading receipt with no backend call.
     await submit("actually, do something else");
     await waitFor(() =>
       expect(
-        screen.queryByRole("button", { name: "Connect credential" }),
+        screen.queryByRole("button", { name: "Add credential" }),
       ).toBeNull(),
     );
   });
@@ -3224,9 +3206,7 @@ describe("EmberChat — credential card wiring", () => {
       streamCalls[0]!.onMessage(terminalPromptResponse("turn-9"));
     });
     await act(async () => {
-      fireEvent.click(
-        screen.getByRole("button", { name: "Connect credential" }),
-      );
+      fireEvent.click(screen.getByRole("button", { name: "Add credential" }));
     });
     const createBtn = await screen.findByTestId("mock-create-credential");
     await act(async () => {
@@ -3247,9 +3227,7 @@ describe("EmberChat — credential card wiring", () => {
       streamCalls[0]!.onMessage(credentialFrame());
     });
     await act(async () => {
-      fireEvent.click(
-        screen.getByRole("button", { name: "Connect credential" }),
-      );
+      fireEvent.click(screen.getByRole("button", { name: "Add credential" }));
     });
     await screen.findByTestId("mock-create-credential");
     expect(modalDefaultTestUrl.current).toBe(
@@ -3267,9 +3245,7 @@ describe("EmberChat — credential card wiring", () => {
       streamCalls[0]!.resolve();
     });
     await act(async () => {
-      fireEvent.click(
-        screen.getByRole("button", { name: "Connect credential" }),
-      );
+      fireEvent.click(screen.getByRole("button", { name: "Add credential" }));
     });
     await screen.findByTestId("mock-create-credential");
     expect(modalDefaultTestUrl.current).toBeUndefined();
@@ -3348,9 +3324,7 @@ describe("EmberChat — credential card wiring", () => {
     // The credential ask owns this turn's credential UI and its credentialResolutions entry; the
     // auto-bind receipt defers so it can't adopt the ask's resolution.
     expect(screen.queryByText(/Using credential/)).toBeNull();
-    expect(
-      screen.getByRole("button", { name: "Connect credential" }),
-    ).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Add credential" })).toBeTruthy();
   });
 });
 

@@ -70,7 +70,7 @@ Other things you can do in the Ember pane:
 
 - **Attach files** with the **+** button in the message box, or attach a PDF or Word (.docx) procedure (an SOP) for Ember to turn into blocks.
 - **Answer questions.** When Ember asks one, pick an answer or type your own.
-- **Give it a login.** When a site needs an account, the **Ember needs to sign in** card lets you pick from **Saved logins**. See [Credentials and 2FA](/credentials).
+- **Give it a login.** When a site needs an account, the **Ember needs to sign in** card lets you pick from **Select saved credential** or add one with **Add credential**. See [Credentials and 2FA](/credentials).
 - **Start over or go back.** **New chat** starts a fresh conversation. **History** reopens earlier chats on this agent.
 
 If a run fails, the Run pane offers **Fix with Ember**, which sends the failure to Ember to diagnose and propose a fix.
@@ -79,7 +79,7 @@ If a run fails, the Run pane offers **Fix with Ember**, which sends the failure 
 
 ### Demonstrate a task
 
-When a site is easier to show than to describe, do the steps yourself and let Ember build the blocks from them. Start with **Demonstrate task** in the **+** menu of the message box or in the Editor's add menu. The browser has to be ready first. When you tell Ember you would rather show it, its reply carries a **Show Ember how in the browser** card with **Start demonstration**.
+When a site is easier to show than to describe, do the steps yourself and let Ember build the blocks from them. Start with **Demonstrate task** in the **+** menu of the message box or in the Editor's add menu. The browser has to be ready first. When you tell Ember you would rather show it, its reply carries a **Show Ember how in the browser** card with **Start demonstration**. If the browser starts on a blank page, a **Start with a URL** note points to the address bar; type the site's URL there and press Enter, or close the note.
 
 While you drive the browser, the message box reads **Demonstrating** with the number of actions recorded so far, and each action becomes a step: clicks, typing, dropdown choices, key presses, navigation, dragging one element onto another, and a hover that reveals the control your next step uses, such as one that opens a hover menu. A nested menu records a hover for each level on the way down. A hover that reveals nothing your next step uses is not recorded. A freehand stroke on a canvas or on a slider the page builds itself, and a drag inside an embedded page, read **Drag not recorded** instead. A browser's built-in slider or color picker reads **Step not recorded**. When a step acts on a control that an earlier moment in the recording saw hidden and no recorded hover explains it, the step before it reads **Reveal not attributed**. On a page too large to check for reveals, a step reads **Reveal check skipped**.
 
@@ -88,7 +88,7 @@ Two requests come to the chat instead of the browser:
 - **A sign-in.** When you focus a password or one-time-code field, Skyvern asks you to fill it from a saved login or type it yourself. The step records the field and not the value, as **Fill password (value not recorded)** or **Fill one-time code (value not recorded)**. Skip the field without typing and no step is recorded for it.
 - **A file.** When the page opens a file picker, the chat asks you to choose a file for that field, with **Choose file** and **Skip**. The file you choose is attached in the page, and Ember makes it the default for the agent's file input.
 
-While you record, the send button reads **Done, build the workflow**. Click it and Ember builds the agent from what you did. **Discard** throws the demonstration away.
+While you record, the send button reads **Finish and build**. Click it and Ember builds the agent from what you did. If no new step is recorded for 20 seconds, a **Done showing the task?** note in the browser reminds you of this button. **Discard** throws the demonstration away.
 
 ## Edit blocks by hand
 
