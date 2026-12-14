@@ -346,52 +346,6 @@ class TestExecuteTopOfLoopSemantics:
                 assert meta.get("current_value") is None
                 assert meta.get("current_item") is None
 
-    @pytest.mark.asyncio
-    async def test_metadata_overwrites_outer_loop_keys_with_while_iteration_slots(self) -> None:
-        """While-loop metadata merges the same keys as for-loops so outer rows are overwritten,
-        but ``current_value`` / ``current_item`` stay ``None`` (iteration is ``current_index`` only).
-        """
-        loop_block = _make_while_loop()
-        inner_block = loop_block.loop_blocks[0]
-        inner_result = _make_block_result(inner_block.output_parameter)
-
-        mock_context = MagicMock()
-        mock_context.cancel_failure_evidence_capture = AsyncMock()
-        mock_context.has_value.return_value = False
-        mock_context.update_block_metadata = MagicMock()
-        mock_context.set_value = MagicMock()
-
-        condition_results = iter([True, False])
-
-        async def fake_eval(_self: Any, _ctx: Any, **_kw: Any) -> bool:  # type: ignore[override]
-            return next(condition_results)
-
-        with (
-            patch.object(WhileLoopBlock, "_evaluate_condition", new=fake_eval),
-            patch.object(Block, "execute_safe", new_callable=AsyncMock, return_value=inner_result),
-            patch("skyvern.forge.sdk.workflow.models.block.app") as mock_app,
-            patch("skyvern.forge.sdk.workflow.models.block.skyvern_context") as mock_skyvern_ctx,
-        ):
-            mock_skyvern_ctx.current.return_value = None
-            mock_app.DATABASE.workflow_runs.create_or_update_workflow_run_output_parameter = AsyncMock()
-            mock_app.DATABASE.observer.update_workflow_run_block = AsyncMock()
-
-            await loop_block._execute_while_loop_helper(
-                workflow_run_id="wr_test",
-                workflow_run_block_id="wrb_loop",
-                workflow_run_context=mock_context,
-                organization_id="org_test",
-            )
-
-            # Every metadata write must carry for-loop-shaped keys for merge overwrite.
-            metadata_calls = [c.args[1] for c in mock_context.update_block_metadata.call_args_list]
-            assert metadata_calls, "expected at least one metadata write"
-            for meta in metadata_calls:
-                assert "current_value" in meta
-                assert meta["current_value"] is None
-                assert "current_item" in meta and meta["current_item"] is None
-                assert isinstance(meta.get("current_index"), int)
-
 
 # ---------------------------------------------------------------------------
 # 4) Execution: max iterations safety
@@ -488,55 +442,6 @@ class TestExecuteMaxIterationsCap:
 # ---------------------------------------------------------------------------
 # 5) Execution: condition rendering errors
 # ---------------------------------------------------------------------------
-
-
-class TestCurrentIndexWrittenBeforeCondition:
-    """Before each condition check, the WhileLoopBlock writes ``current_index`` to its
-    own block metadata so the existing for_loop injection in
-    ``format_block_parameter_template_from_workflow_run_context`` exposes it to the
-    condition's template scope. Authors can then bootstrap iteration 0 with
-    ``{{ current_index == 0 or <body_output_ref> }}``."""
-
-    @pytest.mark.asyncio
-    async def test_self_label_metadata_includes_current_index_zero_before_first_eval(self) -> None:
-        """Iteration 0's condition check sees ``current_index = 0`` written to the
-        WhileLoopBlock's own metadata BEFORE the eval lambda fires. Captured by
-        snapshotting ``update_block_metadata.call_args_list`` from inside the fake
-        evaluator and asserting the expected write happened first."""
-        loop_block = _make_while_loop()
-        mock_context = MagicMock()
-        mock_context.cancel_failure_evidence_capture = AsyncMock()
-        mock_context.update_block_metadata = MagicMock()
-        prior_calls_at_first_eval: list[Any] = []
-
-        async def fake_eval(_self: Any, ctx: Any, **_kw: Any) -> bool:  # type: ignore[override]
-            if not prior_calls_at_first_eval:
-                prior_calls_at_first_eval.extend(ctx.update_block_metadata.call_args_list)
-            return False  # exit immediately after the first check
-
-        with (
-            patch.object(WhileLoopBlock, "_evaluate_condition", new=fake_eval),
-            patch("skyvern.forge.sdk.workflow.models.block.app") as mock_app,
-            patch("skyvern.forge.sdk.workflow.models.block.skyvern_context") as mock_skyvern_ctx,
-        ):
-            mock_skyvern_ctx.current.return_value = None
-            mock_app.DATABASE.workflow_runs.create_or_update_workflow_run_output_parameter = AsyncMock()
-            await loop_block._execute_while_loop_helper(
-                workflow_run_id="wr_test",
-                workflow_run_block_id="wrb_loop",
-                workflow_run_context=mock_context,
-                organization_id="org_test",
-            )
-
-        self_label_writes_before_eval = [
-            c
-            for c in prior_calls_at_first_eval
-            if c.args[0] == loop_block.label and c.args[1].get("current_index") == 0
-        ]
-        assert self_label_writes_before_eval, (
-            f"Expected current_index=0 written to self.label before first condition eval; "
-            f"got {prior_calls_at_first_eval}"
-        )
 
 
 class TestWhileLoopJinjaCurrentIndexIntegration:

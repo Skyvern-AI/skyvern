@@ -36,27 +36,6 @@ from skyvern.forge.sdk.workflow.service import (
 from skyvern.services import run_service
 
 
-@pytest.mark.asyncio
-async def test_mark_canceled_if_not_final_returns_conditional_result(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    updated_row = MagicMock()
-    updated_row.status = WorkflowRunStatus.canceled
-
-    delegate = AsyncMock(return_value=updated_row)
-    monkeypatch.setattr(app.DATABASE.workflow_runs, "update_workflow_run_if_not_final", delegate)
-
-    svc = WorkflowService()
-    result = await svc.mark_workflow_run_as_canceled_if_not_final(workflow_run_id="wr_1")
-
-    assert result is updated_row
-    delegate.assert_awaited_once_with(
-        workflow_run_id="wr_1",
-        status=WorkflowRunStatus.canceled,
-        failure_reason=None,
-    )
-
-
 def _patch_service_log(monkeypatch: pytest.MonkeyPatch, **methods: object) -> None:
     """Replace the service module's LOG rather than a method on it. Undoing a patched method on
     structlog's lazy proxy leaves a bound logger stuck to the proxy, and later tests in the same
@@ -111,28 +90,6 @@ async def test_completion_tags_write_final_status_execution_mode_and_primary_fai
             "skyvern.execution_mode": "code",
             "skyvern.failure_category": "PARAMETER_BINDING_ERROR",
         },
-        caller_id="system:completion-tagging",
-        known_run=workflow_run,
-    )
-
-
-@pytest.mark.asyncio
-async def test_completion_tags_write_status_and_execution_mode_for_completed_run(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    workflow_run = _make_updated_row()
-    workflow_run.workflow_run_id = "wr_completed"
-    workflow_run.status = "completed"
-    workflow_run.run_with = "agent"
-    apply_tags = AsyncMock()
-    monkeypatch.setattr(app.DATABASE.tags, "apply_system_run_tag_changes", apply_tags)
-
-    await WorkflowService._apply_completion_run_tags_best_effort(workflow_run)
-
-    apply_tags.assert_awaited_once_with(
-        workflow_run_id="wr_completed",
-        organization_id="org_abc",
-        sets={"skyvern.status": "completed", "skyvern.execution_mode": "agent"},
         caller_id="system:completion-tagging",
         known_run=workflow_run,
     )

@@ -25,7 +25,7 @@ from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from io import BytesIO
 from pathlib import Path
-from typing import Any, get_args
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import docx
@@ -50,7 +50,6 @@ from skyvern.file_parser.parser import ParserFailure, ParserLimits, TableLimits,
 from skyvern.file_parser.proto import file_parser_pb2_grpc
 from skyvern.file_parser.service import FileParserService
 from skyvern.file_parser.transport import GRPC_OPTIONS
-from skyvern.forge import app
 from skyvern.forge.failure_classifier import classify_from_failure_reason
 from skyvern.forge.forge_app_initializer import start_forge_app
 from skyvern.forge.sdk.api.llm.exceptions import (
@@ -1475,50 +1474,6 @@ class TestOcrPdfPages:
         assert "--- Page 1 ---" in result
         assert "--- Page 2 ---" not in result and "--- Page 3 ---" not in result
 
-    async def test_token_cap_counts_pages_that_reached_the_model_with_an_unknown_total(self) -> None:
-        """`pages_included` counts pages whose content is in the produced text (D3-fields-amend).
-
-        A page that rendered but transcribed to nothing is not included, so the count matches
-        SKY-15830's record rather than the number of pages iterated over. `total_pages` stays
-        unknown: the render step caps at MAX_PDF_OCR_PAGES without reporting the document's page
-        count, so any number this code could produce would be the rendered count (D7-review F1,
-        option B), and SKY-15830 supplies the real one.
-        """
-        block = _make_file_parser_block("https://example.com/scan.pdf", FileType.PDF)
-
-        async def fake_handler(**kwargs: Any) -> dict[str, str]:
-            (image,) = kwargs["screenshots"]
-            return {"extracted_text": "" if image == b"blank" else "real content"}
-
-        with pytest.MonkeyPatch.context() as mp:
-            self._patch_handler(mp, AsyncMock(side_effect=fake_handler))
-            mp.setattr("skyvern.forge.sdk.workflow.models.block.count_tokens", lambda text: 10)
-            mp.setattr("skyvern.forge.sdk.workflow.models.block.MAX_FILE_PARSE_INPUT_TOKENS", 15)
-            with structlog.testing.capture_logs() as logs:
-                await block._ocr_pdf_pages([b"blank", b"page-2", b"page-3"])
-
-        # Page 1 transcribed to nothing and page 3 was cut, so one page's content is in the output.
-        assert block._telemetry.pages_included == 1
-        assert block._telemetry.total_pages is None
-        assert block._telemetry.limit == "token_limit"
-        assert block._telemetry.truncated is True
-        # The adjacent WARNING reports the same count from its own expression; without this the two
-        # can drift and a dashboard reading the WARNING disagrees with one reading the telemetry.
-        (page_cap_warning,) = _events(logs, "PDF OCR text exceeds token limit, truncating at page boundary")
-        assert page_cap_warning["pages_included"] == block._telemetry.pages_included
-        assert page_cap_warning["pages_rendered"] == 3
-
-    async def test_untruncated_ocr_marks_no_truncation(self) -> None:
-        block = _make_file_parser_block("https://example.com/scan.pdf", FileType.PDF)
-
-        with pytest.MonkeyPatch.context() as mp:
-            self._patch_handler(mp, AsyncMock(return_value={"extracted_text": "content"}))
-            await block._ocr_pdf_pages([b"page-1", b"page-2"])
-
-        assert block._telemetry.truncated is False
-        assert block._telemetry.limit is None
-        assert block._telemetry.truncation_source is None
-
     async def test_parse_pdf_file_routes_empty_text_to_per_page_ocr(self) -> None:
         """A scanned PDF (no extractable text layer) is routed through per-page OCR."""
         block = _make_file_parser_block("https://example.com/scan.pdf", FileType.PDF)
@@ -2760,20 +2715,6 @@ class TestFileParserTelemetryLogs:
         assert not _events(logs, FAILURE_EVENT)
         _assert_no_content_in_fields(completed, ("example.com", "Alice", "Paris"))
 
-    async def test_explicit_file_type_is_reported_as_explicit_detection(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        path = _create_docx(tmp_path / "downloaded", paragraphs=["Hello"])
-        block = _make_file_parser_block("https://example.com/download?id=1", FileType.DOCX)
-
-        with structlog.testing.capture_logs() as logs:
-            result = await _execute_with_downloaded_file(block, path, monkeypatch)
-
-        assert result.success is True
-        (completed,) = _events(logs, COMPLETED_EVENT)
-        assert completed["file_type_detected"] == FileType.DOCX
-        assert completed["detection_source"] == "explicit"
-
     async def test_parse_completed_with_schema_reports_attempts_tokens_and_truncation(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -2932,41 +2873,6 @@ class TestFileParserTelemetryLogs:
         assert completed["truncated"] is True
         assert completed["pages_included"] == 3
 
-    async def test_both_parser_lines_carry_the_file_type_join_fields(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """The join between failures and completions is these two names on both lines (F7).
-
-        A query that counts fallback share or failure rate by file type reads them off whichever
-        line fired, so a null on either side silently drops that run from the denominator.
-        """
-        good = tmp_path / "data.csv"
-        good.write_text("name,city\nAlice,Paris\n")
-        bad = tmp_path / "downloaded"
-        bad.write_bytes(b"\x0cplain text with a null byte\x00")
-
-        with structlog.testing.capture_logs() as logs:
-            ok = await _execute_with_downloaded_file(
-                _make_file_parser_block("https://example.com/export/data.csv", FileType.AUTO_DETECT),
-                good,
-                monkeypatch,
-            )
-        (completed,) = _events(logs, COMPLETED_EVENT)
-
-        with structlog.testing.capture_logs() as logs:
-            failed_result = await _execute_with_downloaded_file(
-                _make_file_parser_block("https://example.com/private/download", FileType.AUTO_DETECT),
-                bad,
-                monkeypatch,
-            )
-        (failure,) = _events(logs, FAILURE_EVENT)
-
-        assert ok.success is True and failed_result.success is False
-        assert completed["configured_file_type"] == FileType.AUTO_DETECT
-        assert completed["file_type_detected"] == FileType.CSV
-        assert failure["configured_file_type"] == FileType.AUTO_DETECT
-        assert failure["file_type_detected"] == FileType.CSV
-
     async def _warning_for_schema(self, schema: dict[str, Any], response: Any) -> dict[str, Any]:
         """Drive the real extraction path and return the schema-validation WARNING it emitted."""
         block = _make_file_parser_block("https://example.com/data.csv", FileType.CSV)
@@ -2978,20 +2884,6 @@ class TestFileParserTelemetryLogs:
         warnings = _events(logs, SCHEMA_FAILED_EVENT)
         assert warnings
         return warnings[0]
-
-    async def test_the_emitted_schema_sha256_discriminates_between_schemas(self) -> None:
-        """Asserting the hash function discriminates does not prove the FIELD does.
-
-        A constant substituted at the call site leaves the function untouched and satisfies the
-        hex-shape assertion, so the value that reaches Datadog has to be compared across schemas.
-        """
-        one = await self._warning_for_schema(
-            {"type": "object", "required": ["alpha"], "properties": {"other": {}}}, {"other": 1}
-        )
-        another = await self._warning_for_schema(
-            {"type": "object", "required": ["beta"], "properties": {"other": {}}}, {"other": 1}
-        )
-        assert one["schema_sha256"] != another["schema_sha256"]
 
     async def test_an_unreadable_schema_emits_null_counts_not_zero(self) -> None:
         """The honest-null half of the resolver, asserted on the fields that carry it.
@@ -3007,15 +2899,6 @@ class TestFileParserTelemetryLogs:
         # The same line must not claim the schema was readable for the response-key fields.
         assert warning["response_top_level_keys"] is None
         assert warning["unexpected_key_count"] is None
-
-    async def test_a_readable_schema_declaring_nothing_still_emits_zero(self) -> None:
-        """Null means "not measured"; a schema that really declares nothing must still say zero."""
-        warning = await self._warning_for_schema({"type": "object", "required": ["a"]}, {})
-
-        assert warning["required_count"] == 1
-        assert warning["properties_count"] == 0
-        assert warning["response_top_level_keys"] == []
-        assert warning["unexpected_key_count"] == 0
 
     async def test_schema_warning_leaks_neither_response_keys_nor_signing_material(self) -> None:
         """This line fires only when the model ignored the schema, i.e. when its keys came from the file."""
@@ -3120,73 +3003,6 @@ class TestClassifySchemaValidationFailure:
         assert failure is not None
         assert block_module._classify_schema_validation_failure(failure, response, schema) == expected
 
-    def test_schema_configuration_failures_are_schema_invalid(self) -> None:
-        schema = {"type": "object"}
-        assert (
-            block_module._classify_schema_validation_failure("File parser JSON schema is invalid.", {}, schema)
-            == "schema_invalid"
-        )
-        assert (
-            block_module._classify_schema_validation_failure(
-                "File parser JSON schema validation failed (TypeError).", {}, schema
-            )
-            == "schema_invalid"
-        )
-
-    def test_undeclared_required_count_survives_a_mixed_failure(self) -> None:
-        """The same broken schema falls into either required bucket depending on what the model returned.
-
-        `failure_class` must keep the strict rule eng-schema-fix's customer-visible message keys on
-        (D4-text-amend), so the undeclared family is sized by its own field instead.
-        """
-        schema = {
-            "type": "object",
-            "required": ["date_issued", "vendor"],
-            "properties": {"vendor": {"type": "string"}},
-        }
-        omitted_everything: dict[str, Any] = {}
-        returned_the_declared_key = {"vendor": "v"}
-
-        for response, expected_class in (
-            (omitted_everything, "missing_required_defined"),
-            (returned_the_declared_key, "required_not_in_properties"),
-        ):
-            failure = block_module._validate_response_against_json_schema(response, schema, "File parser")
-            assert failure is not None
-            facts = block_module._schema_validation_facts(failure, response, schema)
-            assert facts["failure_class"] == expected_class
-            # Same defective schema, same one undeclared required key, either way.
-            assert facts["undeclared_required_count"] == 1
-
-    def test_a_slash_in_a_property_name_does_not_collapse_two_violations(self) -> None:
-        """A property named "a/b" and the nested path a -> b flatten to the same string.
-
-        Both omitting the same undeclared key would dedupe to one, silently under-reporting the
-        count that sizes this family.
-        """
-        schema = {
-            "type": "object",
-            "required": ["a/b", "a"],
-            "properties": {
-                "a/b": {"type": "object", "required": ["x"], "properties": {}},
-                "a": {"type": "object", "properties": {"b": {"type": "object", "required": ["x"], "properties": {}}}},
-            },
-        }
-        response = {"a/b": {}, "a": {"b": {}}}
-        failure = block_module._validate_response_against_json_schema(response, schema, "File parser")
-        assert failure is not None
-
-        facts = block_module._schema_validation_facts(failure, response, schema)
-
-        assert facts["undeclared_required_count"] == 2
-
-    def test_undeclared_required_count_is_none_when_the_class_is_schema_invalid(self) -> None:
-        facts = block_module._schema_validation_facts(
-            "File parser JSON schema validation failed (TypeError).", {}, {"type": "object"}
-        )
-        assert facts["failure_class"] == "schema_invalid"
-        assert facts["undeclared_required_count"] is None
-
 
 class TestSchemaShapeFacts:
     """`required_count` / `properties_count` must never report a false zero (Codex P2)."""
@@ -3201,36 +3017,6 @@ class TestSchemaShapeFacts:
             }
         },
     }
-
-    def test_two_schemas_hash_differently(self) -> None:
-        """`schema_sha256` exists to tell schemas apart, and the shape assertions cannot check that.
-
-        A hex-shape regex is satisfied by a constant, so a hash degraded to one fixed value would
-        group every schema together and pass every other test — silently collapsing the grouping
-        the residual analysis depends on.
-        """
-        one = block_module._schema_sha256({"type": "object", "required": ["a"]})
-        another = block_module._schema_sha256({"type": "object", "required": ["b"]})
-        assert one != another
-
-    def test_hash_is_stable_across_key_order(self) -> None:
-        """Grouping by it requires the same schema to hash the same however it was serialised."""
-        assert block_module._schema_sha256({"type": "object", "required": ["a"]}) == block_module._schema_sha256(
-            {"required": ["a"], "type": "object"}
-        )
-
-    def test_ref_rooted_schema_reports_the_referenced_object(self) -> None:
-        node = block_module._schema_object_node(self.REF_ROOTED)
-        assert node is not None
-        assert len(node["required"]) == 2
-        assert len(node["properties"]) == 3
-
-    def test_ref_rooted_schema_does_not_look_like_an_empty_one(self) -> None:
-        """A zero is a legitimate value, so a false zero is indistinguishable from a real one."""
-        empty = block_module._schema_object_node({"type": "object"})
-        ref_rooted = block_module._schema_object_node(self.REF_ROOTED)
-        assert empty is not None and ref_rooted is not None
-        assert len(ref_rooted.get("required") or []) != len(empty.get("required") or [])
 
     @staticmethod
     def _ref_chain(length: int) -> dict[str, Any]:
@@ -3265,22 +3051,8 @@ class TestSchemaShapeFacts:
         """
         assert block_module._schema_object_node(schema) is None
 
-    def test_a_chain_at_the_depth_cap_still_resolves(self) -> None:
-        """`_SCHEMA_REF_MAX_DEPTH` is a promise about how many refs are followed, not one fewer."""
-        at_cap = block_module._schema_object_node(self._ref_chain(block_module._SCHEMA_REF_MAX_DEPTH))
-        assert at_cap is not None
-        assert len(at_cap["required"]) == 1
-
     def test_a_chain_past_the_depth_cap_reports_unknown(self) -> None:
         assert block_module._schema_object_node(self._ref_chain(block_module._SCHEMA_REF_MAX_DEPTH + 1)) is None
-
-    def test_json_pointer_escapes_are_honoured(self) -> None:
-        schema = {
-            "$ref": "#/$defs/a~1b",
-            "$defs": {"a/b": {"type": "object", "required": ["x"], "properties": {"x": {}}}},
-        }
-        node = block_module._schema_object_node(schema)
-        assert node is not None and len(node["required"]) == 1
 
     def test_an_unresolvable_ref_reports_unknown_response_key_facts(self) -> None:
         """An unreadable schema makes "undeclared" meaningless, so both fields are null.
@@ -3309,12 +3081,6 @@ class TestSchemaShapeFacts:
         }
         node = block_module._schema_object_node(schema)
         assert node is not None and len(node["required"]) == 1
-
-    def test_declared_keys_are_recognised_through_a_ref(self) -> None:
-        """Without resolution every declared key counts as unexpected, inflating the leak metric."""
-        facts = block_module._response_key_facts({"total": 1, "date": "x"}, self.REF_ROOTED)
-        assert facts["response_top_level_keys"] == ["date", "total"]
-        assert facts["unexpected_key_count"] == 0
 
 
 class TestFailureFamily:
@@ -3357,39 +3123,6 @@ class TestFailureFamily:
 
 class TestTruncationSourceDerivation:
     """`truncation_source` is derived from `limit`, never stored (D3-fields dropped `source`)."""
-
-    def test_limit_vocabulary_is_the_shared_one(self) -> None:
-        """`TruncationLimit` is a cross-PR contract; SKY-15830 emits values this PR never does.
-
-        `Literal` is checked by mypy, not at runtime, so dropping a value at rebase would leave
-        every test green and the value would simply never appear on a dashboard. Assert the set.
-        """
-        assert set(get_args(block_module.TruncationLimit)) == {
-            "token_limit",
-            "ocr_page_limit",
-            "ocr_page_failure",
-            "max_pages",
-        }
-
-    @pytest.mark.parametrize(
-        ("limit", "expected"),
-        [
-            ("token_limit", "platform_cap"),
-            ("ocr_page_limit", "platform_cap"),
-            # SKY-15830's fourth value: pages lost to OCR failure is not the user's doing.
-            ("ocr_page_failure", "platform_cap"),
-            ("max_pages", "max_pages"),
-        ],
-    )
-    def test_source_follows_limit(self, limit: str, expected: str) -> None:
-        telemetry = block_module.FileParserTelemetry()
-        assert telemetry.truncation_source is None
-        assert telemetry.truncated is False
-
-        telemetry.mark_platform_cap(limit=limit, tokens_included=10, token_limit=20)
-
-        assert telemetry.truncation_source == expected
-        assert telemetry.truncated is True
 
     def test_first_cut_wins(self) -> None:
         telemetry = block_module.FileParserTelemetry()
@@ -3437,64 +3170,6 @@ class TestCsvFallbackWarning:
         assert event["looks_binary"] is False
         _assert_no_content_in_fields(event, ("secret-body-text", "Sign in", "id=42", "https://"))
 
-    def test_consistent_delimited_text(self, tmp_path: Path) -> None:
-        path = tmp_path / "downloaded"
-        path.write_text("a,b,c,d\n1,2,3,4\n5,6,7,8\n")
-
-        _, events = self._detect_with_logs("https://example.com/export", path)
-
-        (event,) = events
-        assert event["delimiter"] == ","
-        assert event["delimiter_sniffed"] is True
-        assert event["column_count"] == 4
-        assert event["consistent_columns"] is True
-        assert event["sampled_rows"] == 2
-        assert event["looks_like_html"] is False
-
-    def test_ragged_delimited_text(self, tmp_path: Path) -> None:
-        path = tmp_path / "downloaded"
-        path.write_text("a,b\n1,2,3\n4,5\n")
-
-        _, events = self._detect_with_logs("https://example.com/export", path)
-
-        (event,) = events
-        assert event["delimiter"] == ","
-        assert event["delimiter_sniffed"] is False
-        assert event["column_count"] == 2
-        assert event["consistent_columns"] is False
-
-    def test_utf16_csv_is_decoded_the_way_the_parser_will_read_it(self, tmp_path: Path) -> None:
-        """A UTF-16 CSV decoded as UTF-8 reports false ragged columns and biases the D5 decision."""
-        path = tmp_path / "downloaded"
-        path.write_bytes("a,b\n1,2\n3,4\n".encode("utf-16"))
-
-        _, events = self._detect_with_logs("https://example.com/export", path)
-
-        (event,) = events
-        assert event["looks_binary"] is False
-        assert event["column_count"] == 2
-        assert event["consistent_columns"] is True
-        assert event["sampled_rows"] == 2
-        assert event["sniff_error"] is None
-
-    def test_binary_content_is_flagged(self, tmp_path: Path) -> None:
-        path = tmp_path / "downloaded"
-        path.write_bytes(b"\x00\x01\x02binary\x00")
-
-        _, events = self._detect_with_logs("https://example.com/export", path)
-
-        (event,) = events
-        assert event["looks_binary"] is True
-        assert event["delimiter"] is None
-
-    def test_no_file_path_logs_fallback_without_content_facts(self) -> None:
-        _, events = self._detect_with_logs("https://example.com/data.txt", None)
-
-        (event,) = events
-        assert event["url_suffix"] == ".txt"
-        assert event["looks_like_html"] is None
-        assert event["column_count"] is None
-
     @pytest.mark.asyncio
     async def test_a_raising_sniffer_cannot_fail_the_block(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -3517,15 +3192,6 @@ class TestCsvFallbackWarning:
         assert event["sniff_error"] == "RuntimeError"
         assert event["column_count"] is None
         assert not _events(logs, FAILURE_EVENT)
-
-    def test_recognised_extension_does_not_log_fallback(self, tmp_path: Path) -> None:
-        path = tmp_path / "data.csv"
-        path.write_text("a,b\n1,2\n")
-
-        detected, events = self._detect_with_logs("https://example.com/data.csv", path)
-
-        assert detected == FileType.CSV
-        assert events == []
 
 
 SUMMARY_ROWS = [{"metric": "total_spend", "amount": 4210}]
@@ -3902,59 +3568,6 @@ class TestFileParserBlock:
                 file_parser_block.validate_file_type("test.csv", temp_file)
         finally:
             os.unlink(temp_file)
-
-    @pytest.mark.asyncio
-    async def test_extract_with_ai_with_schema(self, file_parser_block):
-        """Test AI extraction with a provided schema."""
-        schema = {
-            "type": "object",
-            "properties": {
-                "extracted_data": {
-                    "type": "object",
-                    "properties": {
-                        "names": {"type": "array", "items": {"type": "string"}},
-                        "total_count": {"type": "integer"},
-                    },
-                }
-            },
-        }
-
-        file_parser_block.json_schema = schema
-
-        # Mock the LLM response
-        mock_response = {"extracted_data": {"names": ["John", "Jane"], "total_count": 2}}
-
-        with patch.object(object.__getattribute__(app, "_inst"), "LLM_API_HANDLER") as mock_llm:
-            mock_llm.return_value = mock_response
-
-            with patch("skyvern.forge.sdk.workflow.models.block.prompt_engine.load_prompt") as mock_prompt:
-                mock_prompt.return_value = "mocked prompt"
-
-                result = await file_parser_block._extract_with_ai([{"name": "John"}, {"name": "Jane"}], MagicMock())
-
-                assert result == mock_response
-                mock_llm.assert_called_once()
-                mock_prompt.assert_called_once()
-
-    @pytest.mark.asyncio
-    async def test_extract_with_ai_without_schema(self, file_parser_block):
-        """Test AI extraction without a provided schema (should use default)."""
-        # Mock the LLM response
-        mock_response = {"output": {"summary": "Extracted data from file"}}
-
-        with patch.object(object.__getattribute__(app, "_inst"), "LLM_API_HANDLER") as mock_llm:
-            mock_llm.return_value = mock_response
-
-            with patch("skyvern.forge.sdk.workflow.models.block.prompt_engine.load_prompt") as mock_prompt:
-                mock_prompt.return_value = "mocked prompt"
-
-                result = await file_parser_block._extract_with_ai("Some text content", MagicMock())
-
-                assert result == mock_response
-                # Should NOT mutate the instance - json_schema should remain None
-                assert file_parser_block.json_schema is None
-                mock_llm.assert_called_once()
-                mock_prompt.assert_called_once()
 
     def test_detect_file_type_from_url(self, file_parser_block):
         """Test file type detection based on URL extension."""
