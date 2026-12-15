@@ -24,7 +24,11 @@ from websockets.exceptions import ConnectionClosedError, ConnectionClosedOK
 from skyvern.config import settings
 from skyvern.forge import app
 from skyvern.forge.sdk.routes.routers import base_router, legacy_base_router
-from skyvern.forge.sdk.routes.streaming.auth import credentials_from_websocket, folder_access_denied
+from skyvern.forge.sdk.routes.streaming.auth import (
+    credentials_from_websocket,
+    folder_access_denied,
+    organization_from_embed_token,
+)
 from skyvern.forge.sdk.routes.streaming.cdp_input import (
     _reauthorize_stream_periodically,
     _stream_reauthorization_applies,
@@ -41,6 +45,7 @@ from skyvern.forge.sdk.schemas.persistent_browser_sessions import PersistentBrow
 from skyvern.forge.sdk.schemas.tasks import TaskStatus
 from skyvern.forge.sdk.services.org_auth_service import get_current_org
 from skyvern.forge.sdk.services.request_principal import get_request_principal
+from skyvern.forge.sdk.services.stream_embed_token import EmbedPermission
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRunStatus
 from skyvern.webeye.cdp_frame_publisher import stream_key_for_task, stream_key_for_workflow_run
 
@@ -477,7 +482,7 @@ async def browser_session_streaming(
     credentials = credentials_from_websocket(websocket)
     try:
         await websocket.accept(subprotocol=credentials.subprotocol)
-        if not credentials.authorization and not credentials.apikey:
+        if not credentials.authorization and not credentials.apikey and not credentials.embed_token:
             await websocket.send_text("No valid credential provided")
             await websocket.close()
             return
@@ -485,16 +490,29 @@ async def browser_session_streaming(
         LOG.info("BrowserSession Streaming: ConnectionClosedOK error. Streaming won't start")
         return
 
-    try:
-        organization = await get_current_org(x_api_key=credentials.apikey, authorization=credentials.authorization)
-        organization_id = organization.organization_id
-    except Exception:
-        LOG.exception("Error while getting organization", browser_session_id=browser_session_id)
+    if credentials.embed_token:
+        embed_organization_id = None
+        if not credentials.authorization and not credentials.apikey:
+            embed_organization_id = await organization_from_embed_token(
+                credentials.embed_token,
+                browser_session_id=browser_session_id,
+                required_permission=EmbedPermission.view,
+            )
+        if embed_organization_id is None:
+            await websocket.close(code=1002)
+            return
+        organization_id = embed_organization_id
+    else:
         try:
-            await websocket.send_text("Invalid credential provided")
-        except ConnectionClosedOK:
-            LOG.info("BrowserSession Streaming: ConnectionClosedOK error while sending invalid credential message")
-        return
+            organization = await get_current_org(x_api_key=credentials.apikey, authorization=credentials.authorization)
+            organization_id = organization.organization_id
+        except Exception:
+            LOG.exception("Error while getting organization", browser_session_id=browser_session_id)
+            try:
+                await websocket.send_text("Invalid credential provided")
+            except ConnectionClosedOK:
+                LOG.info("BrowserSession Streaming: ConnectionClosedOK error while sending invalid credential message")
+            return
 
     if await folder_access_denied(websocket, "workflow_run.read", {"browser_session_id": browser_session_id}):
         return

@@ -4,6 +4,13 @@ from typing import Any
 from pydantic import BaseModel, Field, field_validator
 
 from skyvern.forge.sdk.schemas.persistent_browser_sessions import Extensions, PersistentBrowserType
+from skyvern.forge.sdk.services.stream_embed_token import (
+    DEFAULT_EMBED_TOKEN_TTL,
+    MAX_EMBED_TOKEN_TTL,
+    MIN_EMBED_TOKEN_TTL,
+    EmbedPermission,
+    normalize_parent_origin,
+)
 from skyvern.schemas.bot_protection import BotProtection
 from skyvern.schemas.browser_session_timeouts import DEFAULT_TIMEOUT, MAX_EXTENDED_TIMEOUT, MAX_TIMEOUT, MIN_TIMEOUT
 from skyvern.schemas.browser_settings import BrowserSettings, require_known_timezone
@@ -174,3 +181,33 @@ class BrowserRecording(BaseModel):
     metadata: dict[str, Any]
     created_at: datetime
     modified_at: datetime
+
+
+class CreateBrowserSessionEmbedTokenRequest(BaseModel):
+    parent_origin: str = Field(
+        description="Origin of the page that frames the embed, such as https://app.example.com. The embed only "
+        "accepts this token from a parent window with this exact origin."
+    )
+    permission: EmbedPermission = Field(
+        default=EmbedPermission.view,
+        description="view streams the browser; control also lets the viewer click, type and paste.",
+    )
+    ttl_seconds: int = Field(
+        default=int(DEFAULT_EMBED_TOKEN_TTL.total_seconds()),
+        ge=int(MIN_EMBED_TOKEN_TTL.total_seconds()),
+        le=int(MAX_EMBED_TOKEN_TTL.total_seconds()),
+        description="How long the token can open new stream connections.",
+    )
+
+    @field_validator("parent_origin")
+    @classmethod
+    def validate_parent_origin(cls, value: str) -> str:
+        return normalize_parent_origin(value)
+
+
+class BrowserSessionEmbedTokenResponse(BaseModel):
+    token: str
+    expires_at: datetime
+    permission: EmbedPermission
+    parent_origin: str
+    embed_url: str
