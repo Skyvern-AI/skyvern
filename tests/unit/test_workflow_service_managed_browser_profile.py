@@ -1386,6 +1386,7 @@ async def _assert_policy_definition_uses_legacy_cleanup_for_ineligible_run(
     workflow_run: SimpleNamespace,
     *,
     block_scoped: bool,
+    has_attempt_row: bool = True,
 ) -> None:
     svc = WorkflowService()
     workflow = _execute_workflow(retry_policy=WorkflowRetryPolicy(max_retries=1, retry_on=[{"status": "failed"}]))
@@ -1397,7 +1398,9 @@ async def _assert_policy_definition_uses_legacy_cleanup_for_ineligible_run(
         service_module.app,
         "DATABASE",
         SimpleNamespace(
-            workflow_run_attempts=SimpleNamespace(get_attempts=AsyncMock(return_value=[attempt])),
+            workflow_run_attempts=SimpleNamespace(
+                get_attempts=AsyncMock(return_value=[attempt] if has_attempt_row else [])
+            ),
         ),
     )
     monkeypatch.setattr(
@@ -1463,6 +1466,7 @@ async def test_child_policy_run_uses_legacy_cleanup(monkeypatch: pytest.MonkeyPa
         monkeypatch,
         workflow_run,
         block_scoped=False,
+        has_attempt_row=False,
     )
 
 
@@ -2080,7 +2084,15 @@ async def test_owned_session_closes_when_child_runs_are_all_terminal(
     monkeypatch.setattr(
         service_module.app.DATABASE.workflow_runs,
         "get_workflow_runs_by_parent_workflow_run_id",
-        AsyncMock(return_value=[_execute_workflow_run(WorkflowRunStatus.completed)]),
+        AsyncMock(return_value=[_execute_workflow_run(WorkflowRunStatus.failed)]),
+    )
+    retry_pending_in_own_session = SimpleNamespace(
+        retry_decision="retry", next_attempt_prepared_at=None, pinned_browser_session_id="pbs_child_own"
+    )
+    monkeypatch.setattr(
+        service_module.app.DATABASE.workflow_run_attempts,
+        "get_latest_attempts_for_runs",
+        AsyncMock(return_value={"wr_test": retry_pending_in_own_session}),
     )
     _patch_finalize(monkeypatch, svc, order, completed_run)
 
