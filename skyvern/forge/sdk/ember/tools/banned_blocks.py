@@ -418,7 +418,7 @@ def _code_only_browser_schema_guidance(*, agent_blocks: bool = False, image_ocr:
         "For an extraction-intent `code` block, derive a typed `extraction_schema` from the goal and the scouted page, carry it as `code_artifact_metadata.extraction_schema`, and conform the block's `return` to it.",
         availability,
         "Use concrete selectors and text anchors found during exploration.",
-        "A saved run executes this block against a page it loads itself, without the interactions performed while scouting. Whatever the page requires before the target is reachable is part of what the block does, not a condition it inherits.",
+        "A saved run starts in a new browser and does not repeat the interactions performed while scouting, so whatever the page requires before the target is reachable has to be done by this block or by an earlier block of the workflow. The blocks of one run share that browser: each block starts on the page the previous block left.",
         _code_only_browser_validation_guidance(agent_blocks=agent_blocks),
         "Keep block outputs JSON-safe and include visible evidence text when extracting records, products, totals, confirmations, or identifiers.",
         "Wait for the value the block returns, not for a URL or a navigation. A page reaches its final URL while it is still rendering, so a URL check passes before the value exists and a navigation wait fails on a page that has already arrived. In a saved run each statement starts as soon as the previous one returns.",
