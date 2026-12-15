@@ -646,6 +646,7 @@ async def test_cancel_cascades_to_a_running_childs_nested_runs_and_keeps_final_s
     running_nested = await _start_nested_run(env, run_ids[1])
     completed_nested = await _start_nested_run(env, run_ids[1])
     await _set_child_status(env, completed_nested, WorkflowRunStatus.completed)
+    await env.database.workflow_run_attempts.create_attempt(completed_nested, ORG, 1, "completed")
 
     await group_service.cancel_workflow_run_group(group_id, ORG)
 
@@ -654,6 +655,8 @@ async def test_cancel_cascades_to_a_running_childs_nested_runs_and_keeps_final_s
     assert await _status(env, run_ids[1]) == WorkflowRunStatus.canceled
     assert await _status(env, running_nested) == WorkflowRunStatus.canceled
     assert await _status(env, completed_nested) == WorkflowRunStatus.completed
+    [completed_attempt] = await env.database.workflow_run_attempts.get_attempts(completed_nested)
+    assert completed_attempt.retry_decision == "revoked"
 
 
 @pytest.mark.asyncio
