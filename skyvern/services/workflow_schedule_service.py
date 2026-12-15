@@ -13,6 +13,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import Literal
 
 import structlog
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
@@ -118,8 +119,11 @@ EMPTY_WORKFLOW_SCHEDULED_RUN_FAILURE_REASON = (
 )
 
 
+RefusedFire = Literal["empty_workflow", "machine_unavailable", "workflow_unfit"]
+
+
 async def pause_schedule_after_refused_fire(
-    schedule: WorkflowSchedule, reason: str, *, empty_workflow: bool = True
+    schedule: WorkflowSchedule, reason: str, *, refusal: RefusedFire = "empty_workflow"
 ) -> bool:
     """Pause a recurring schedule whose fire was refused for a state only the customer can fix.
 
@@ -137,7 +141,7 @@ async def pause_schedule_after_refused_fire(
     )
     if current is None:
         return False
-    if current.enabled and not empty_workflow and current.desktop_machine_id != schedule.desktop_machine_id:
+    if current.enabled and refusal != "empty_workflow" and current.desktop_machine_id != schedule.desktop_machine_id:
         LOG.info(
             "Skipped pausing a schedule after a refused fire; its desktop machine changed",
             workflow_schedule_id=current.workflow_schedule_id,
@@ -145,13 +149,18 @@ async def pause_schedule_after_refused_fire(
             reason=reason,
         )
         return False
-    if current.enabled and empty_workflow:
+    if current.enabled and refusal != "machine_unavailable":
         workflow = await app.DATABASE.workflows.get_workflow_by_permanent_id(
             current.workflow_permanent_id, organization_id=current.organization_id
         )
-        if workflow is not None and workflow.workflow_definition.blocks:
+        # The workflow may have been fixed since the fire was refused; pausing it then would need a manual resume.
+        if (
+            workflow is not None
+            and workflow.workflow_definition.blocks
+            and (refusal == "empty_workflow" or app.AGENT_FUNCTION.desktop_machine_workflow_refusal(workflow) is None)
+        ):
             LOG.info(
-                "Skipped pausing a schedule after a refused fire; its workflow now has blocks",
+                "Skipped pausing a schedule after a refused fire; its workflow can run now",
                 workflow_schedule_id=current.workflow_schedule_id,
                 organization_id=current.organization_id,
                 workflow_permanent_id=current.workflow_permanent_id,
@@ -163,7 +172,7 @@ async def pause_schedule_after_refused_fire(
             workflow_schedule_id=schedule.workflow_schedule_id,
             organization_id=schedule.organization_id,
             enabled=False,
-            expected_desktop_machine_id=_UNSET if empty_workflow else schedule.desktop_machine_id,
+            expected_desktop_machine_id=_UNSET if refusal == "empty_workflow" else schedule.desktop_machine_id,
         )
     except ScheduleDesktopTargetChanged:
         LOG.info(
@@ -405,7 +414,7 @@ class LocalWorkflowScheduleScheduler:
                         return
                     raise
         except ScheduledDesktopTargetUnavailable as exc:
-            paused = await pause_schedule_after_refused_fire(claimed, exc.pause_reason, empty_workflow=False)
+            paused = await pause_schedule_after_refused_fire(claimed, exc.pause_reason, refusal=exc.refusal)
             LOG.warning(
                 "Refused a scheduled fire on a desktop machine",
                 workflow_schedule_id=schedule.workflow_schedule_id,
