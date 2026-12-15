@@ -74,6 +74,14 @@ export type FirstRunWaitCardProps = Readonly<{
   phase: "run_provisioning" | "debug_browser_warming";
 }>;
 
+export type CredentialConsistentIpSlotProps = Readonly<{
+  credentialId: string;
+  proxySessionId: string;
+  rotationPending: boolean;
+  disabled: boolean;
+  onRotate: () => void;
+}>;
+
 type BrokerCredentialSelectorBase = Readonly<{
   credentialSource: "native" | "nango";
   connectionId: string;
@@ -150,6 +158,7 @@ export type PermissionsState =
   | Readonly<{ status: "ready"; data: PermissionsResponse }>;
 
 export type PageSlots = {
+  credentialConsistentIp?: React.ComponentType<CredentialConsistentIpSlotProps>;
   powerBIDatasetPicker?: React.ComponentType<
     Readonly<{
       credentialSource?: "native" | "nango";

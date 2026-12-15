@@ -325,7 +325,8 @@ function CredentialsModal({
   const { isConfigured: hasCustomCredentialService } =
     useCustomCredentialServiceConfig();
   const canDeleteCredentials = useHasCapability("credential.delete");
-  const { permissions } = usePageSlots();
+  const { permissions, credentialConsistentIp: CredentialConsistentIp } =
+    usePageSlots();
   const useTemporaryCredentialCleanup =
     permissions?.status === "ready" && !canDeleteCredentials;
   const retryTemporaryCleanupAfterForbidden =
@@ -1921,6 +1922,18 @@ function CredentialsModal({
         )
       : null;
 
+  const showProxyIdentity = pinResidentialIspProxy && existingProxyIdentity;
+  const renderConsistentIp = (disabled = false) =>
+    CredentialConsistentIp && editingCredential?.proxy_session_id ? (
+      <CredentialConsistentIp
+        credentialId={editingCredential.credential_id}
+        proxySessionId={editingCredential.proxy_session_id}
+        rotationPending={rotateProxyPin}
+        disabled={disabled || rotateProxyPin}
+        onRotate={() => setRotateProxyPin(true)}
+      />
+    ) : null;
+
   const proxyPinContent = (
     <div className="space-y-3 border-t border-slate-700 pt-4">
       <div className="flex items-start gap-3">
@@ -1935,7 +1948,13 @@ function CredentialsModal({
           disabled={isTestInProgress}
           className="mt-0.5"
         />
-        <div className="space-y-1">
+        <div
+          className={
+            CredentialConsistentIp && showProxyIdentity
+              ? "min-w-0 flex-1 space-y-3"
+              : "space-y-1"
+          }
+        >
           <div className="flex items-center gap-2">
             <Label
               htmlFor="pin-residential-isp-proxy"
@@ -1945,33 +1964,30 @@ function CredentialsModal({
             </Label>
             <HelpTooltip content="Routes this credential through the same residential IP each time to reduce account security prompts caused by changing IPs." />
           </div>
-          <p className="text-xs leading-5 text-muted-foreground">
-            Helps avoid extra 2FA, captchas, or temporary locks caused by
-            signing in from a new location.
-          </p>
-          {pinResidentialIspProxy && existingProxyIdentity && (
-            <div className="space-y-2">
-              <p className="text-xs text-slate-300">
-                Consistent IP active: identity {existingProxyIdentity}
-              </p>
-              <div className="flex flex-wrap items-center gap-2">
-                <Button
-                  type="button"
-                  variant="secondary"
-                  size="sm"
-                  onClick={() => setRotateProxyPin(true)}
-                  disabled={isTestInProgress || rotateProxyPin}
-                >
-                  Rotate IP identity
-                </Button>
-                {rotateProxyPin && (
-                  <span className="text-xs text-slate-300">
-                    A new IP identity will be created when you save.
-                  </span>
-                )}
+          {showProxyIdentity &&
+            (renderConsistentIp(isTestInProgress) ?? (
+              <div className="space-y-2">
+                <p className="text-xs text-slate-300">
+                  Consistent IP active: identity {existingProxyIdentity}
+                </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => setRotateProxyPin(true)}
+                    disabled={isTestInProgress || rotateProxyPin}
+                  >
+                    Rotate IP identity
+                  </Button>
+                  {rotateProxyPin && (
+                    <span className="text-xs text-slate-300">
+                      A new IP identity will be created when you save.
+                    </span>
+                  )}
+                </div>
               </div>
-            </div>
-          )}
+            ))}
           {pinResidentialIspProxy && !existingProxyIdentity && (
             <p className="text-xs text-slate-300">
               Skyvern will create an IP identity for this credential when you
@@ -2068,37 +2084,37 @@ function CredentialsModal({
                 </Tooltip>
               </TooltipProvider>
             </label>
-            <p className="ml-6 text-xs text-muted-foreground">
-              Helps avoid extra 2FA, captchas, and temporary locks on sites that
-              check for network changes.
-            </p>
             {pinIp && existingSessionPrefix && (
               <div className="ml-6 space-y-2">
-                <div className="flex items-center gap-2">
-                  <p className="text-xs text-muted-foreground">
-                    IP session:{" "}
-                    <span className="font-mono text-foreground">
-                      {existingSessionPrefix}
-                    </span>
-                  </p>
-                  <HelpTooltip content="This credential reuses one saved network identity so logins stay valid. Rotate to force a fresh one on the next sign-in." />
-                </div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    size="sm"
-                    onClick={() => setRotateProxyPin(true)}
-                    disabled={rotateProxyPin}
-                  >
-                    Rotate
-                  </Button>
-                  {rotateProxyPin && (
-                    <span className="text-xs text-muted-foreground">
-                      A new IP session is created when you save.
-                    </span>
-                  )}
-                </div>
+                {renderConsistentIp() ?? (
+                  <>
+                    <div className="flex items-center gap-2">
+                      <p className="text-xs text-muted-foreground">
+                        IP session:{" "}
+                        <span className="font-mono text-foreground">
+                          {existingSessionPrefix}
+                        </span>
+                      </p>
+                      <HelpTooltip content="This credential reuses one saved network identity so logins stay valid. Rotate to force a fresh one on the next sign-in." />
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => setRotateProxyPin(true)}
+                        disabled={rotateProxyPin}
+                      >
+                        Rotate
+                      </Button>
+                      {rotateProxyPin && (
+                        <span className="text-xs text-muted-foreground">
+                          A new IP session is created when you save.
+                        </span>
+                      )}
+                    </div>
+                  </>
+                )}
               </div>
             )}
             <label className="flex cursor-pointer items-center gap-2 text-sm">
