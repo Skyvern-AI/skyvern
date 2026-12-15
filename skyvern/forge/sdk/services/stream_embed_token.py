@@ -14,10 +14,13 @@ from jwt.exceptions import PyJWTError
 from skyvern.config import settings
 
 EMBED_TOKEN_TYPE = "skyvern.stream_embed.v1"
+EMBED_BOOTSTRAP_TOKEN_TYPE = "skyvern.stream_embed_bootstrap.v1"
 EMBED_TOKEN_AUDIENCE = "skyvern-stream-embed"
 DEFAULT_EMBED_TOKEN_TTL = timedelta(minutes=5)
 MIN_EMBED_TOKEN_TTL = timedelta(seconds=30)
 MAX_EMBED_TOKEN_TTL = timedelta(minutes=15)
+EMBED_BOOTSTRAP_TOKEN_TTL = timedelta(seconds=60)
+MAX_EMBED_ALLOWED_ORIGINS = 20
 _SIGNING_KEY_CONTEXT = b"skyvern-stream-embed-token-v1\0"
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "[::1]"})
 _DEFAULT_PORTS = {"http": 80, "https": 443}
@@ -40,6 +43,8 @@ class EmbedTokenClaims:
     api_key_token_id: str
     parent_origin: str
     expires_at: datetime
+    token_id: str
+    viewer_ttl: timedelta
 
 
 def _signing_key() -> bytes:
@@ -70,58 +75,101 @@ def normalize_parent_origin(origin: str) -> str:
     return f"{parts.scheme}://{netloc_host}:{port}"
 
 
-def mint_embed_token(
+def normalize_allowed_parent_origins(origins: list[str]) -> list[str]:
+    if len(origins) > MAX_EMBED_ALLOWED_ORIGINS:
+        raise ValueError(f"at most {MAX_EMBED_ALLOWED_ORIGINS} embed origins are allowed")
+    return sorted({normalize_parent_origin(origin) for origin in origins})
+
+
+def _encode(token_type: str, claims: dict[str, str | int], ttl: timedelta) -> tuple[str, datetime, str]:
+    issued_at = datetime.now(UTC)
+    expires_at = issued_at + ttl
+    token_id = uuid.uuid4().hex
+    token = jwt.encode(
+        {
+            **claims,
+            "typ": token_type,
+            "aud": EMBED_TOKEN_AUDIENCE,
+            "iat": issued_at,
+            "exp": expires_at,
+            "jti": token_id,
+        },
+        _signing_key(),
+        algorithm="HS256",
+    )
+    return token, expires_at, token_id
+
+
+def mint_embed_bootstrap_token(
     *,
     organization_id: str,
     browser_session_id: str,
     permission: EmbedPermission,
     api_key_token_id: str,
     parent_origin: str,
-    ttl: timedelta = DEFAULT_EMBED_TOKEN_TTL,
+    viewer_ttl: timedelta = DEFAULT_EMBED_TOKEN_TTL,
 ) -> tuple[str, datetime]:
-    if not MIN_EMBED_TOKEN_TTL <= ttl <= MAX_EMBED_TOKEN_TTL:
+    """A one-minute, single-use token the embedded page trades for a viewer token."""
+    if not MIN_EMBED_TOKEN_TTL <= viewer_ttl <= MAX_EMBED_TOKEN_TTL:
         raise ValueError("embed token lifetime is out of range")
-    issued_at = datetime.now(UTC)
-    expires_at = issued_at + ttl
-    token = jwt.encode(
+    token, expires_at, _ = _encode(
+        EMBED_BOOTSTRAP_TOKEN_TYPE,
         {
-            "typ": EMBED_TOKEN_TYPE,
-            "aud": EMBED_TOKEN_AUDIENCE,
             "org": organization_id,
             "sid": browser_session_id,
             "perm": permission.value,
             "kid": api_key_token_id,
             "origin": normalize_parent_origin(parent_origin),
-            "iat": issued_at,
-            "exp": expires_at,
-            "jti": uuid.uuid4().hex,
+            "vttl": int(viewer_ttl.total_seconds()),
         },
-        _signing_key(),
-        algorithm="HS256",
+        EMBED_BOOTSTRAP_TOKEN_TTL,
     )
     return token, expires_at
 
 
-def verify_embed_token(token: str) -> EmbedTokenClaims:
+def mint_embed_viewer_token(bootstrap: EmbedTokenClaims) -> tuple[str, datetime]:
+    token, expires_at, _ = _encode(
+        EMBED_TOKEN_TYPE,
+        {
+            "org": bootstrap.organization_id,
+            "sid": bootstrap.browser_session_id,
+            "perm": bootstrap.permission.value,
+            "kid": bootstrap.api_key_token_id,
+            "origin": bootstrap.parent_origin,
+        },
+        bootstrap.viewer_ttl,
+    )
+    return token, expires_at
+
+
+def _verify(token: str, token_type: str) -> EmbedTokenClaims:
     try:
         payload = jwt.decode(
             token,
             _signing_key(),
             algorithms=["HS256"],
             audience=EMBED_TOKEN_AUDIENCE,
-            options={"require": ["exp", "iat", "aud", "typ", "org", "sid", "perm", "kid", "origin"]},
+            options={"require": ["exp", "iat", "aud", "typ", "jti", "org", "sid", "perm", "kid", "origin"]},
         )
     except PyJWTError as e:
         raise InvalidEmbedToken(type(e).__name__) from e
-    if payload.get("typ") != EMBED_TOKEN_TYPE:
+    if payload.get("typ") != token_type:
         raise InvalidEmbedToken("wrong token type")
-    fields = (payload["org"], payload["sid"], payload["kid"], payload["origin"])
+    fields = (payload["org"], payload["sid"], payload["kid"], payload["origin"], payload["jti"])
     if not all(isinstance(value, str) and value for value in fields):
         raise InvalidEmbedToken("malformed claims")
     try:
         permission = EmbedPermission(payload["perm"])
     except ValueError as e:
         raise InvalidEmbedToken("unknown permission") from e
+    viewer_ttl = DEFAULT_EMBED_TOKEN_TTL
+    if token_type == EMBED_BOOTSTRAP_TOKEN_TYPE:
+        vttl = payload.get("vttl")
+        if not isinstance(vttl, int) or isinstance(vttl, bool):
+            raise InvalidEmbedToken("malformed claims")
+        viewer_ttl = timedelta(seconds=vttl)
+        if not MIN_EMBED_TOKEN_TTL <= viewer_ttl <= MAX_EMBED_TOKEN_TTL:
+            raise InvalidEmbedToken("malformed claims")
     return EmbedTokenClaims(
         organization_id=payload["org"],
         browser_session_id=payload["sid"],
@@ -129,4 +177,14 @@ def verify_embed_token(token: str) -> EmbedTokenClaims:
         api_key_token_id=payload["kid"],
         parent_origin=payload["origin"],
         expires_at=datetime.fromtimestamp(payload["exp"], UTC),
+        token_id=payload["jti"],
+        viewer_ttl=viewer_ttl,
     )
+
+
+def verify_embed_token(token: str) -> EmbedTokenClaims:
+    return _verify(token, EMBED_TOKEN_TYPE)
+
+
+def verify_embed_bootstrap_token(token: str) -> EmbedTokenClaims:
+    return _verify(token, EMBED_BOOTSTRAP_TOKEN_TYPE)

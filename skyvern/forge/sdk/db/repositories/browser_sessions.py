@@ -8,6 +8,8 @@ from typing import cast
 
 import structlog
 from sqlalchemy import Select, Update, and_, case, delete, desc, exists, func, or_, select, union, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError, StatementError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
@@ -31,6 +33,8 @@ from skyvern.forge.sdk.db.models import (
     BrowserRecordingModel,
     CredentialModel,
     DebugSessionModel,
+    EmbedTokenRedemptionModel,
+    OrganizationEmbedSettingsModel,
     PersistentBrowserSessionModel,
     TaskModel,
     TaskV2Model,
@@ -305,6 +309,59 @@ class BrowserSessionsRepository(BaseRepository):
     def _session_from_row(self, row: PersistentBrowserSessionModel) -> PersistentBrowserSession:
         # Every session read goes through here so a subclass can derive fields the row stores in reduced form.
         return PersistentBrowserSession.model_validate(row)
+
+    @db_operation("get_embed_allowed_parent_origins")
+    async def get_embed_allowed_parent_origins(self, organization_id: str) -> list[str]:
+        async with self.Session() as session:
+            origins = await session.scalar(
+                select(OrganizationEmbedSettingsModel.allowed_parent_origins).filter_by(organization_id=organization_id)
+            )
+            return list(origins or [])
+
+    @db_operation("set_embed_allowed_parent_origins")
+    async def set_embed_allowed_parent_origins(self, organization_id: str, origins: list[str]) -> list[str]:
+        now = naive_utc_now()
+        async with self.Session() as session:
+            insert = sqlite_insert if session.bind.dialect.name == "sqlite" else pg_insert
+            stmt = insert(OrganizationEmbedSettingsModel).values(
+                organization_id=organization_id,
+                allowed_parent_origins=origins,
+                created_at=now,
+                modified_at=now,
+            )
+            await session.execute(
+                stmt.on_conflict_do_update(
+                    index_elements=[OrganizationEmbedSettingsModel.organization_id],
+                    set_={"allowed_parent_origins": stmt.excluded.allowed_parent_origins, "modified_at": now},
+                )
+            )
+            await session.commit()
+            return origins
+
+    @db_operation("redeem_embed_token")
+    async def redeem_embed_token(self, *, token_id: str, organization_id: str, expires_at: datetime) -> bool:
+        """Record a single-use token as spent; False when it was already spent."""
+        now = naive_utc_now()
+        async with self.Session() as session:
+            # The margin keeps a row past the token's own expiry check, so a replay at the expiry instant still collides.
+            swept_before = now - timedelta(minutes=1)
+            await session.execute(
+                delete(EmbedTokenRedemptionModel).where(EmbedTokenRedemptionModel.expires_at < swept_before)
+            )
+            session.add(
+                EmbedTokenRedemptionModel(
+                    token_id=token_id,
+                    organization_id=organization_id,
+                    expires_at=to_naive_utc(expires_at),
+                    created_at=now,
+                )
+            )
+            try:
+                await session.commit()
+            except IntegrityError:
+                await session.rollback()
+                return False
+            return True
 
     @db_operation("create_browser_profile")
     async def create_browser_profile(

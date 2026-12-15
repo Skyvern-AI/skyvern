@@ -2975,3 +2975,26 @@ class AgentFeedbackModel(Base):
     tool_name = Column(String, nullable=True)
     context = Column(JSON, nullable=True)
     created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
+
+
+class OrganizationEmbedSettingsModel(Base):
+    __tablename__ = "organization_embed_settings"
+
+    organization_id = Column(String, ForeignKey("organizations.organization_id"), primary_key=True)
+    allowed_parent_origins = Column(JSON, nullable=False, default=list)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
+    modified_at = Column(
+        DateTime,
+        default=datetime.datetime.utcnow,
+        onupdate=datetime.datetime.utcnow,
+        nullable=False,
+    )
+
+
+class EmbedTokenRedemptionModel(Base):
+    __tablename__ = "embed_token_redemptions"
+
+    token_id = Column(String, primary_key=True)
+    organization_id = Column(String, nullable=False)
+    expires_at = Column(DateTime, nullable=False, index=True)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
