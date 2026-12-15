@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from pydantic import BaseModel, ConfigDict, ValidationError
+from structlog.testing import capture_logs
 
 import skyvern.forge.sdk.workflow.models.block as block_module
 import skyvern.webeye.cdp_download_interceptor as cdp_module
@@ -475,14 +476,14 @@ async def _persisted_engine_from_execute_workflow_blocks(
     billing_tier: BillingTier = BillingTier.UNKNOWN,
     first_version_created_at: datetime | None = None,
     trigger_type: WorkflowRunTriggerType | None = WorkflowRunTriggerType.api,
-    block: BaseTaskBlock | None = None,
+    blocks: list[BaseTaskBlock] | None = None,
     script: Any = None,
     code_gen: bool | None = None,
     created_by: str | None = None,
-) -> RunEngine:
+) -> list[RunEngine]:
     """Drives the real WorkflowService._execute_workflow_blocks -> _execute_single_block ->
-    Block.execute_safe chain for a single eligible TaskBlock and returns the engine it persisted,
-    forcing only the experimentation provider, the billing tier and the workflow's birth timestamp.
+    Block.execute_safe chain (by default for a single eligible TaskBlock) and returns the engine each block
+    persisted, forcing only the experimentation provider, the billing tier and the workflow's birth timestamp.
     Everything the arm decision depends on is therefore supplied by the real caller, not by the
     resolver's own test seam.
     """
@@ -494,9 +495,12 @@ async def _persisted_engine_from_execute_workflow_blocks(
         AsyncMock(return_value=first_version_created_at),
     )
 
-    block = block or _make_block(TaskBlock, label="e2e_block")
+    blocks = blocks or [_make_block(TaskBlock, label="e2e_block")]
+    # A failed block that continues on failure lets the run reach the next block's row without executing it.
+    for earlier in blocks[:-1]:
+        earlier.continue_on_failure = True
     workflow = MagicMock()
-    workflow.workflow_definition = WorkflowDefinition(parameters=[], blocks=[block])
+    workflow.workflow_definition = WorkflowDefinition(parameters=[], blocks=blocks)
     workflow.status = workflow_status
     workflow.created_by = created_by
 
@@ -524,10 +528,12 @@ async def _persisted_engine_from_execute_workflow_blocks(
     monkeypatch.setattr(app.WORKFLOW_CONTEXT_MANAGER, "get_workflow_run_context", MagicMock(return_value=MagicMock()))
     monkeypatch.setattr(app.WORKFLOW_CONTEXT_MANAGER, "register_block_parameters_for_workflow_run", AsyncMock())
 
-    captured: dict[str, Any] = {}
+    engines: list[RunEngine] = []
 
     async def _capture_engine_and_abort(**kwargs: Any) -> Any:
-        captured["engine"] = kwargs.get("engine")
+        engines.append(kwargs["engine"])
+        if len(engines) < len(blocks):
+            raise RuntimeError("row not created")
         raise _EngineCaptured()
 
     monkeypatch.setattr(
@@ -545,7 +551,7 @@ async def _persisted_engine_from_execute_workflow_blocks(
             script=script,
         )
 
-    return captured["engine"]
+    return engines
 
 
 @pytest.mark.parametrize(
@@ -570,7 +576,7 @@ async def test_execute_workflow_blocks_hands_the_resolver_the_running_versions_s
     # workflows onto v3 with it.
     provider = FakeExperimentationProvider({WORKFLOW_TASK_V3_AB_FLAG: False})
 
-    engine = await _persisted_engine_from_execute_workflow_blocks(
+    [engine] = await _persisted_engine_from_execute_workflow_blocks(
         monkeypatch,
         provider,
         workflow_status=workflow_status,
@@ -604,7 +610,7 @@ async def test_execute_workflow_blocks_hands_the_resolver_the_runs_trigger_type(
     # stopped passing it would force-route every recipe call to v3, unrandomized.
     provider = FakeExperimentationProvider({WORKFLOW_TASK_V3_AB_FLAG: False})
 
-    engine = await _persisted_engine_from_execute_workflow_blocks(
+    [engine] = await _persisted_engine_from_execute_workflow_blocks(
         monkeypatch,
         provider,
         workflow_status=WorkflowStatus.published,
@@ -640,6 +646,13 @@ def _explicit_v3_with_pinned_v1_blocks() -> list[BaseTaskBlock]:
     pinned_v1 = _make_block(TaskBlock, label="pinned_v1", engine=RunEngine.skyvern_v1)
     pinned_v1.engine_pinned = True
     return [_make_block(TaskBlock, label="chosen_v3", engine=RunEngine.skyvern_v3), pinned_v1]
+
+
+def _pinned_v1_before_v2_blocks() -> list[BaseTaskBlock]:
+    return [
+        _make_block(TaskBlock, label="pinned_v1", engine=RunEngine.skyvern_v1, engine_pinned=True),
+        _make_block(TaskBlock, label="v2", engine=RunEngine.skyvern_v2),
+    ]
 
 
 def _explicit_v3_with_cua_blocks() -> list[BaseTaskBlock]:
@@ -737,7 +750,8 @@ def _jinja_condition_while_loop_blocks() -> list[Block]:
         (_pinned_engine_blocks, V3AbIneligibleReason.pinned_engine),
         (_mixed_v3_and_stored_v1_blocks, None),
         (_explicit_v3_only_blocks, V3AbIneligibleReason.no_reroutable_blocks),
-        (_explicit_v3_with_pinned_v1_blocks, V3AbIneligibleReason.pinned_engine),
+        (_explicit_v3_with_pinned_v1_blocks, V3AbIneligibleReason.no_reroutable_blocks),
+        (_pinned_v1_before_v2_blocks, V3AbIneligibleReason.pinned_engine),
         (_explicit_v3_with_cua_blocks, V3AbIneligibleReason.pinned_engine),
         (_explicit_v3_on_a_block_v3_cannot_run_blocks, V3AbIneligibleReason.pinned_engine),
         (_agent_step_blocks, V3AbIneligibleReason.pinned_engine),
@@ -755,7 +769,8 @@ def _jinja_condition_while_loop_blocks() -> list[Block]:
         "pinned_engine",
         "explicit_v3_with_unpinned_v1_is_eligible",
         "explicit_v3_only_has_nothing_to_reroute",
-        "explicit_v3_with_pinned_v1",
+        "explicit_v3_with_pinned_v1_has_nothing_to_reroute",
+        "pinned_v1_before_v2",
         "explicit_v3_with_cua",
         "explicit_v3_on_a_block_v3_cannot_run",
         "agent_step_runs_v3_browser_work_in_both_arms",
@@ -1384,42 +1399,78 @@ async def test_default_engine_follows_the_chosen_engine_cutoff_with_or_without_a
     assert block.resolve_engine("wr_no_provider") == (expected or RunEngine.skyvern_v1)
 
 
+_PINNED_V1 = (RunEngine.skyvern_v1, True)
+_DEFAULT = (None, False)
+
+
 @pytest.mark.parametrize(
-    ("engine", "pinned", "born_at", "expected_engine", "expected_reason", "expected_pins"),
+    ("engines", "in_treatment", "born_at", "expected_engines", "expected_reason", "expected_pins"),
     [
         # An older workflow's unmarked skyvern-1.0 is usually the old editor's Default and stays in the A/B.
-        (RunEngine.skyvern_v1, False, _BEFORE, RunEngine.skyvern_v3, _R.flag_bucket_treatment, 0),
-        (RunEngine.skyvern_v1, True, _BEFORE, RunEngine.skyvern_v1, _R.pinned_v1_engine, 1),
-        (None, False, _BEFORE, RunEngine.skyvern_v3, _R.flag_bucket_treatment, 0),
-        (RunEngine.skyvern_v3, False, _BEFORE, RunEngine.skyvern_v3, _R.ineligible, 0),
-        (RunEngine.skyvern_v1, True, _AFTER, RunEngine.skyvern_v1, _R.chosen_engine, 1),
+        ([(RunEngine.skyvern_v1, False)], True, _BEFORE, [RunEngine.skyvern_v3], _R.flag_bucket_treatment, 0),
+        ([_PINNED_V1], True, _BEFORE, [RunEngine.skyvern_v1], _R.ineligible, 1),
+        ([_DEFAULT], True, _BEFORE, [RunEngine.skyvern_v3], _R.flag_bucket_treatment, 0),
+        ([(RunEngine.skyvern_v3, False)], True, _BEFORE, [RunEngine.skyvern_v3], _R.ineligible, 0),
+        ([_PINNED_V1], True, _AFTER, [RunEngine.skyvern_v1], _R.chosen_engine, 1),
+        (
+            [_PINNED_V1, _DEFAULT],
+            True,
+            _BEFORE,
+            [RunEngine.skyvern_v1, RunEngine.skyvern_v3],
+            _R.flag_bucket_treatment,
+            1,
+        ),
+        (
+            [_PINNED_V1, _DEFAULT],
+            False,
+            _BEFORE,
+            [RunEngine.skyvern_v1, RunEngine.skyvern_v1],
+            _R.flag_bucket_control,
+            1,
+        ),
     ],
 )
 @pytest.mark.asyncio
-async def test_only_a_pinned_skyvern_v1_leaves_the_ab_on_an_older_workflow(
+async def test_a_pinned_skyvern_v1_keeps_only_its_own_block_on_v1(
     scoped_context: SkyvernContext,
     monkeypatch: pytest.MonkeyPatch,
-    engine: RunEngine | None,
-    pinned: bool,
+    engines: list[tuple[RunEngine | None, bool]],
+    in_treatment: bool,
     born_at: datetime,
-    expected_engine: RunEngine,
+    expected_engines: list[RunEngine],
     expected_reason: WorkflowBlockEngineRouteReason,
     expected_pins: int,
 ) -> None:
     monkeypatch.setattr(settings, "TASK_V3_CHOSEN_ENGINE_CUTOFF", CHOSEN_ENGINE_CUTOFF)
-    block = _make_block(TaskBlock, label="e2e_block", engine=engine, engine_pinned=pinned)
-    with patch("skyvern.forge.sdk.experimentation.workflow_block_engine.LOG") as mock_log:
+    blocks = [
+        _make_block(TaskBlock, label=f"block_{i}", engine=engine, engine_pinned=pinned)
+        for i, (engine, pinned) in enumerate(engines)
+    ]
+    with capture_logs() as logs:
         persisted = await _persisted_engine_from_execute_workflow_blocks(
             monkeypatch,
-            FakeExperimentationProvider({WORKFLOW_TASK_V3_AB_FLAG: True}),
+            FakeExperimentationProvider({WORKFLOW_TASK_V3_AB_FLAG: in_treatment}),
             first_version_created_at=born_at,
-            block=block,
+            blocks=blocks,
+        )
+        scoped_context.workflow_run_id = "wr_e2e"
+        monkeypatch.setattr(app.DATABASE.workflow_run_attempts, "get_attempts", AsyncMock(return_value=[]))
+        monkeypatch.setattr(WorkflowService, "_apply_completion_run_tags_best_effort", AsyncMock())
+        monkeypatch.setattr(WorkflowService, "_schedule_workflow_run_terminal_hooks", MagicMock())
+        monkeypatch.setattr(WorkflowService, "_sync_task_run_from_workflow_run", AsyncMock())
+        now = datetime.now(UTC)
+        run_row = MagicMock(
+            workflow_run_id="wr_e2e", started_at=now, created_at=now, queued_at=None, reuse_bound_key=None
+        )
+        await WorkflowService()._after_workflow_run_status_write(
+            run_row, WorkflowRunStatus.completed, emit_run_minutes=False
         )
 
-    assert persisted == expected_engine
-    log = mock_log.info.call_args.kwargs
-    assert log["route_reason"] == expected_reason
-    assert log.get("pinned_v1_blocks", 0) == expected_pins
+    assert persisted == expected_engines
+    [routing] = [log for log in logs if log["event"] == "Resolved workflow-block engine arm"]
+    [run_end] = [log for log in logs if log["event"] == "Workflow run duration metrics"]
+    assert routing["route_reason"] == run_end["route_reason"] == expected_reason
+    assert routing["pinned_v1_blocks"] == run_end["pinned_v1_blocks"] == expected_pins
 
 
 @pytest.mark.parametrize(
@@ -1766,7 +1817,7 @@ async def test_a_treatment_code_mode_run_executes_on_v3_without_loading_or_minti
     monkeypatch.setattr(app.DATABASE.scripts, "get_script_blocks_by_script_revision_id", load_blocks)
     scoped_context.generate_script = True  # what a code_gen run carries into execution
 
-    engine = await _persisted_engine_from_execute_workflow_blocks(
+    [engine] = await _persisted_engine_from_execute_workflow_blocks(
         monkeypatch, FakeExperimentationProvider({WORKFLOW_TASK_V3_AB_FLAG: True}), script=script
     )
 
@@ -1787,7 +1838,7 @@ async def test_an_explicit_code_generation_request_stays_on_v1(
     if born_after_chosen_engine_cutoff:
         monkeypatch.setattr(settings, "TASK_V3_CHOSEN_ENGINE_CUTOFF", CHOSEN_ENGINE_CUTOFF)
         born_at = CHOSEN_ENGINE_CUTOFF.replace(tzinfo=None) + timedelta(days=1)
-    engine = await _persisted_engine_from_execute_workflow_blocks(
+    [engine] = await _persisted_engine_from_execute_workflow_blocks(
         monkeypatch,
         FakeExperimentationProvider({WORKFLOW_TASK_V3_AB_FLAG: True}),
         code_gen=True,

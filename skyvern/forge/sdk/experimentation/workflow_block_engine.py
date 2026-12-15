@@ -61,9 +61,6 @@ class WorkflowBlockEngineRouteReason(StrEnum):
     new_workflow_ab_treatment = "new_workflow_ab_treatment"
     new_workflow_ab_control = "new_workflow_ab_control"
     chosen_engine = "chosen_engine"
-    # Before that cutoff, a block a person pinned to skyvern-1.0 keeps the run out of the A/B; labelled
-    # apart from ``ineligible`` so reads can count and drop these runs by this value alone.
-    pinned_v1_engine = "pinned_v1_engine"
     ineligible = "ineligible"
     disabled = "disabled"
     flag_undefined = "flag_undefined"
@@ -104,6 +101,7 @@ class WorkflowBlockEngineArmDecision:
     # The run intended code mode when the arm was resolved; control keeps that path. None when no arm was
     # resolved, so a run whose attribution was lost never reads as an agent-mode run.
     would_be_code: bool | None = None
+    pinned_v1_blocks: int | None = None
 
 
 NO_ARM_DECISION = WorkflowBlockEngineArmDecision()
@@ -315,8 +313,8 @@ async def resolve_workflow_block_engine_arm(
     workflow) separate a workflow a customer keeps from the per-call throwaways several endpoints run while still
     auto_generated or under a job-recipe trigger; Copilot's copy counts as kept even though it is auto_generated.
 
-    ``pinned_v1_blocks`` counts blocks a person pinned to skyvern-1.0 (see ``pinned_v1_block_count``);
-    eligibility already keeps such a run out of the A/B, and this labels it ``pinned_v1_engine``.
+    ``pinned_v1_blocks`` counts blocks a person pinned to skyvern-1.0 (see ``pinned_v1_block_count``). Those
+    blocks run v1 in both arms, so a treatment run with pins is mixed; reads split on this count.
 
     ``would_be_code`` says the run intended code mode (a cached script, the no-script-yet code_generation
     mode, or a code-rollout upgrade), whether or not a script ends up executing. An explicit ``code_gen``
@@ -342,11 +340,7 @@ async def resolve_workflow_block_engine_arm(
         # Without a flag provider there is no A/B to be eligible for: only the chosen-engine cutoff can move a run.
         run_is_eligible = ineligibility_reason is None and not no_flag_provider
         billing_tier: BillingTier | None = None
-        route_reason = (
-            WorkflowBlockEngineRouteReason.pinned_v1_engine
-            if pinned_v1_blocks
-            else WorkflowBlockEngineRouteReason.ineligible
-        )
+        route_reason = WorkflowBlockEngineRouteReason.ineligible
         chosen_engine_candidate = (
             settings.TASK_V3_CHOSEN_ENGINE_CUTOFF is not None
             and takes_default_engine is not None
@@ -455,6 +449,7 @@ async def resolve_workflow_block_engine_arm(
             billing_tier=billing_tier,
             honors_chosen_engine=honors_chosen_engine,
             would_be_code=would_be_code,
+            pinned_v1_blocks=pinned_v1_blocks,
         )
         context.workflow_block_engine_override = override
         context.workflow_block_engine_arm_decision = decision
