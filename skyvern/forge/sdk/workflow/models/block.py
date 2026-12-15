@@ -23407,6 +23407,7 @@ class WorkflowTriggerBlock(Block):
             # NOTE: This path requires Temporal (cloud). On self-hosted
             # (BackgroundTaskExecutor), the workflow run record is created but
             # execution is silently skipped because background_tasks=None.
+            from skyvern.forge.sdk.workflow.retry_policy import is_block_scoped_run  # noqa: PLC0415
             from skyvern.services.workflow_service import run_workflow  # noqa: PLC0415
 
             workflow_request = WorkflowRequestBody(
@@ -23414,6 +23415,15 @@ class WorkflowTriggerBlock(Block):
                 browser_session_id=resolved_browser_session_id,
             )
             try:
+                # A run started from the editor (debug session or block run) must not leave retried real runs behind.
+                root_workflow_run = await app.DATABASE.workflow_runs.get_workflow_run(
+                    root_workflow_run_id, organization_id=organization_id
+                )
+                enroll_child_in_retries = (
+                    root_workflow_run is not None
+                    and root_workflow_run.debug_session_id is None
+                    and not await is_block_scoped_run(root_workflow_run, organization_id)
+                )
                 # ``run_workflow`` persists this flag to the child's
                 # workflow_run row via its internal setup_workflow_run call,
                 # then dispatches to Temporal without passing the flag
@@ -23447,6 +23457,7 @@ class WorkflowTriggerBlock(Block):
                         parent_workflow_run_id=workflow_run_id,
                         ignore_inherited_workflow_system_prompt=self.ignore_workflow_system_prompt,
                         trigger_type=async_inherited_trigger_type,
+                        enroll_child_in_retries=enroll_child_in_retries,
                     )
             except Exception as e:
                 error_msg = get_user_facing_exception_message(e)

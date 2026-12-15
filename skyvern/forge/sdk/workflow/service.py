@@ -5479,6 +5479,7 @@ class WorkflowService:
         resolved_workflow_id: str | None = None,
         tag_write_context: TagWriteContext | None = None,
         block_scoped: bool = False,
+        enroll_child_in_retries: bool = False,
         shares_parent_browser: bool = False,
         server_owned_browser_type: str | None = None,
         created_by: str | None = None,
@@ -5729,6 +5730,7 @@ class WorkflowService:
                 workflow=workflow,
                 block_scoped=block_scoped,
                 created_by=created_by,
+                enroll_child_in_retries=enroll_child_in_retries,
             )
             if workflow_run.otp_request_id is not None:
                 strict_run.workflow_run_id = workflow_run.workflow_run_id
@@ -15277,6 +15279,7 @@ class WorkflowService:
         workflow: Workflow | None = None,
         block_scoped: bool = False,
         created_by: str | None = None,
+        enroll_child_in_retries: bool = False,
     ) -> WorkflowRun:
         requested_browser_session_id = workflow_request.browser_session_id
         # validate the browser session or profile id
@@ -15425,6 +15428,7 @@ class WorkflowService:
                         requested_browser_session_id=requested_browser_session_id,
                         organization_id=organization_id,
                         workflow=workflow,
+                        enroll_child_in_retries=enroll_child_in_retries,
                     )
                 # The session is created when the run starts. Created here, it would block this request until the
                 # browser started and idle out (60 min) while the run waited in a queue.
@@ -15495,6 +15499,7 @@ class WorkflowService:
                 requested_browser_session_id=requested_browser_session_id,
                 organization_id=organization_id,
                 workflow=workflow,
+                enroll_child_in_retries=enroll_child_in_retries,
             )
         return workflow_run
 
@@ -19872,7 +19877,18 @@ class WorkflowService:
                     parent_workflow_run_id=workflow_run.workflow_run_id,
                     organization_id=workflow_run.organization_id,
                 )
-                if any(not child.status.is_final() for child in child_runs):
+                latest_child_attempts = await app.DATABASE.workflow_run_attempts.get_latest_attempts_for_runs(
+                    [child.workflow_run_id for child in child_runs if child.status.is_final()]
+                )
+                if any(
+                    not child.status.is_final()
+                    or (
+                        (latest_attempt := latest_child_attempts.get(child.workflow_run_id)) is not None
+                        and latest_attempt.pinned_browser_session_id == browser_session_id
+                        and is_retry_pending(child.status, child.finished_at, latest_attempt)
+                    )
+                    for child in child_runs
+                ):
                     # A fire-and-forget child may have inherited this session; leave it to the session timeout.
                     LOG.info(
                         "Skipping owned browser session close while child workflow runs are active",

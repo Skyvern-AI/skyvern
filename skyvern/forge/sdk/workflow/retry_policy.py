@@ -294,12 +294,24 @@ def compute_attempt_view(
     )
 
 
-def is_top_level_run(workflow_run: WorkflowRun) -> bool:
-    # Mirrors the top-level exclusions in credential_fallback.py.
-    return not (
-        getattr(workflow_run, "parent_workflow_run_id", None)
-        or getattr(workflow_run, "debug_session_id", None)
-        or getattr(workflow_run, "copilot_session_id", None)
+async def _passes_retry_policy_checks(
+    workflow_run: WorkflowRun,
+    organization_id: str,
+    workflow: Workflow | None,
+) -> bool:
+    if workflow_run.debug_session_id or workflow_run.copilot_session_id:
+        return False
+    if await _get_retry_policy(workflow_run, workflow) is None:
+        return False
+    return not await is_block_scoped_run(workflow_run, organization_id)
+
+
+async def is_block_scoped_run(workflow_run: WorkflowRun, organization_id: str) -> bool:
+    if await app.AGENT_FUNCTION.is_block_scoped_workflow_run(workflow_run):
+        return True
+    return await app.DATABASE.debug.has_block_run_for_workflow_run(
+        organization_id=organization_id,
+        workflow_run_id=workflow_run.workflow_run_id,
     )
 
 
@@ -308,18 +320,12 @@ async def is_retry_eligible_run(
     organization_id: str,
     workflow: Workflow | None = None,
 ) -> bool:
-    if not is_top_level_run(workflow_run):
+    if not await _passes_retry_policy_checks(workflow_run, organization_id, workflow):
         return False
-    if await _get_retry_policy(workflow_run, workflow) is None:
-        return False
-
-    is_block_scoped_run = await app.AGENT_FUNCTION.is_block_scoped_workflow_run(workflow_run)
-    if not is_block_scoped_run:
-        is_block_scoped_run = await app.DATABASE.debug.has_block_run_for_workflow_run(
-            organization_id=organization_id,
-            workflow_run_id=workflow_run.workflow_run_id,
-        )
-    return not is_block_scoped_run
+    # A child run is enrolled once at setup, so its attempt row is the only record of that decision.
+    if workflow_run.parent_workflow_run_id:
+        return bool(await app.DATABASE.workflow_run_attempts.get_attempts(workflow_run.workflow_run_id))
+    return True
 
 
 async def ensure_attempt_row(
@@ -327,8 +333,11 @@ async def ensure_attempt_row(
     organization_id: str,
     requested_browser_session_id: str | None,
     workflow: Workflow | None = None,
+    enroll_child_in_retries: bool = False,
 ) -> bool:
-    if not await is_retry_eligible_run(workflow_run, organization_id, workflow):
+    if workflow_run.parent_workflow_run_id and not enroll_child_in_retries:
+        return False
+    if not await _passes_retry_policy_checks(workflow_run, organization_id, workflow):
         return False
 
     attempts = await app.DATABASE.workflow_run_attempts.get_attempts(workflow_run.workflow_run_id)
