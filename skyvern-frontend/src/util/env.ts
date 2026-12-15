@@ -1,3 +1,5 @@
+import { getEmbedStreamToken } from "@/util/embedStreamToken";
+
 const apiBaseUrl = import.meta.env.VITE_API_BASE_URL as string;
 
 if (!apiBaseUrl) {
@@ -149,6 +151,13 @@ const SUBPROTOCOL_TOKEN = /^[A-Za-z0-9!#$%&'*+\-.^_`|~]+$/;
 async function getWebSocketProtocols(
   credentialGetter: (() => Promise<string | null>) | null,
 ): Promise<string[]> {
+  // An embedded viewer streams with its embed token alone, even if the same browser is signed in to Skyvern.
+  const embedToken = getEmbedStreamToken();
+  if (embedToken) {
+    return SUBPROTOCOL_TOKEN.test(embedToken)
+      ? [STREAM_SUBPROTOCOL, `embed.${embedToken}`]
+      : [STREAM_SUBPROTOCOL];
+  }
   if (!credentialGetter) {
     await whenRuntimeCredentialReady();
   }
