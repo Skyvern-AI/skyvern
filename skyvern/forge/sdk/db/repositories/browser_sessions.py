@@ -66,6 +66,7 @@ from skyvern.forge.sdk.schemas.persistent_browser_sessions import (
     is_final_status,
     resolve_terminal_status,
 )
+from skyvern.forge.sdk.services.stream_embed_token import EmbedPolicy
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRunStatus
 from skyvern.schemas.browser_session_close import BrowserSessionCloseReason
 from skyvern.schemas.browser_session_kind import EMBER_PRESTART_RUNNABLE_TYPE
@@ -310,33 +311,42 @@ class BrowserSessionsRepository(BaseRepository):
         # Every session read goes through here so a subclass can derive fields the row stores in reduced form.
         return PersistentBrowserSession.model_validate(row)
 
-    @db_operation("get_embed_allowed_parent_origins")
-    async def get_embed_allowed_parent_origins(self, organization_id: str) -> list[str]:
+    @db_operation("get_embed_policy")
+    async def get_embed_policy(self, organization_id: str) -> EmbedPolicy:
         async with self.Session() as session:
-            origins = await session.scalar(
-                select(OrganizationEmbedSettingsModel.allowed_parent_origins).filter_by(organization_id=organization_id)
+            row = await session.get(OrganizationEmbedSettingsModel, organization_id)
+            if row is None:
+                return EmbedPolicy()
+            return EmbedPolicy(
+                allowed_parent_origins=list(row.allowed_parent_origins or []),
+                allowed_browsing_hosts=list(row.allowed_browsing_hosts or []),
+                allow_file_uploads=bool(row.allow_file_uploads),
             )
-            return list(origins or [])
 
-    @db_operation("set_embed_allowed_parent_origins")
-    async def set_embed_allowed_parent_origins(self, organization_id: str, origins: list[str]) -> list[str]:
+    async def get_embed_allowed_parent_origins(self, organization_id: str) -> list[str]:
+        return (await self.get_embed_policy(organization_id)).allowed_parent_origins
+
+    @db_operation("set_embed_policy")
+    async def set_embed_policy(self, organization_id: str, policy: EmbedPolicy) -> EmbedPolicy:
         now = naive_utc_now()
+        values = {
+            "allowed_parent_origins": policy.allowed_parent_origins,
+            "allowed_browsing_hosts": policy.allowed_browsing_hosts,
+            "allow_file_uploads": policy.allow_file_uploads,
+        }
         async with self.Session() as session:
             insert = sqlite_insert if session.bind.dialect.name == "sqlite" else pg_insert
             stmt = insert(OrganizationEmbedSettingsModel).values(
-                organization_id=organization_id,
-                allowed_parent_origins=origins,
-                created_at=now,
-                modified_at=now,
+                organization_id=organization_id, created_at=now, modified_at=now, **values
             )
             await session.execute(
                 stmt.on_conflict_do_update(
                     index_elements=[OrganizationEmbedSettingsModel.organization_id],
-                    set_={"allowed_parent_origins": stmt.excluded.allowed_parent_origins, "modified_at": now},
+                    set_={**values, "modified_at": now},
                 )
             )
             await session.commit()
-            return origins
+            return policy
 
     @db_operation("redeem_embed_token")
     async def redeem_embed_token(self, *, token_id: str, organization_id: str, expires_at: datetime) -> bool:

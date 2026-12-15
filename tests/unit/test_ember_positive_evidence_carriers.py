@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import FrozenInstanceError
 from datetime import datetime, timezone
 from functools import partial
@@ -48,7 +48,11 @@ from skyvern.forge.sdk.ember.request_policy import (
     _classifier_fallback_policy,
     build_classifier_fallback_floor,
 )
-from skyvern.forge.sdk.ember.runtime import RunSecretsNotRegistered, browser_session_turn
+from skyvern.forge.sdk.ember.runtime import (
+    RunSecretsNotRegistered,
+    browser_session_turn,
+    current_call_browser_session_override,
+)
 from skyvern.forge.sdk.ember.secret_scrub import scrub_secrets_from_structure
 from skyvern.forge.sdk.ember.tools import completion as completion_module
 from skyvern.forge.sdk.ember.tools import composition_capture as composition_capture_module
@@ -69,6 +73,7 @@ from skyvern.forge.sdk.workflow.models.block import _register_code_block_secret
 from skyvern.forge.sdk.workflow.reached_download_target import GENERATED_FILE_ARTIFACT_IDS_KEY
 from skyvern.utils.secret_redaction import REDACTED_SECRET_PLACEHOLDER
 from skyvern.utils.strings import boundary_delimited_present
+from tests.unit._mcp_browser_fakes import VALID_PNG_B64
 from tests.unit.ember_test_helpers import (
     harness_run,
     historical_code_version,
@@ -1996,6 +2001,112 @@ async def test_a_page_authored_frame_host_is_recorded_as_the_allowlist_suffix(
 
     assert evidence is not None
     assert evidence["challenge_frames"]["hosts"] == ["challenges.cloudflare.com"]
+
+
+class _TerminalPageServer:
+    def __init__(self, screenshot_release: asyncio.Event | None) -> None:
+        self.screenshot_release = screenshot_release
+        self.screenshot_session_ids: list[str | None] = []
+        self.evaluate_session_ids: list[str | None] = []
+
+    async def call_internal_tool(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        if tool_name == "skyvern_evaluate":
+            self.evaluate_session_ids.append(current_call_browser_session_override())
+            return {
+                "ok": True,
+                "data": {
+                    "result": {
+                        "page_title": "Results",
+                        "body_has_markup": True,
+                        "visible_text_excerpt": "Request received. Reference 4417.",
+                        "forms": [
+                            {
+                                "selector": "form",
+                                "fields": [{"name": "q", "type": "text", "selector": "input[name=q]"}],
+                                "submit_controls": [{"text": "Search", "type": "submit", "selector": "button"}],
+                            }
+                        ],
+                        "visual_obstruction_candidates": [
+                            {
+                                "source": "computed_style",
+                                "position": "fixed",
+                                "coverage": "viewport",
+                                "has_visible_controls": True,
+                            }
+                        ],
+                    }
+                },
+            }
+        assert tool_name == "skyvern_screenshot"
+        self.screenshot_session_ids.append(arguments.get("session_id"))
+        if self.screenshot_release is not None:
+            await self.screenshot_release.wait()
+        return {"ok": True, "data": {"data": VALID_PNG_B64, "inline": True, "mime": "image/png"}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("screenshot_held", [True, False], ids=["held", "healthy"])
+async def test_dispatched_terminal_capture_hands_back_without_waiting_on_a_held_screenshot(
+    monkeypatch: pytest.MonkeyPatch, screenshot_held: bool
+) -> None:
+    release = asyncio.Event() if screenshot_held else None
+    server = _TerminalPageServer(release)
+    ctx = _producer_ctx(pre_run_prose=None)
+    ctx.browser_session_id = "pbs_scout"
+    ctx.last_run_blocks_workflow_run_id = "wr_disp"
+    ctx.discovery_mcp_server = server
+
+    async def browser_state(inner_ctx: EmberContext, *, session_id: str | None = None) -> SimpleNamespace:
+        assert session_id == "pbs_run_disp"
+        page = _FakeFramePage("https://challenges.cloudflare.com/cdn-cgi/challenge-platform/x")
+        return SimpleNamespace(get_working_page=AsyncMock(return_value=page))
+
+    async def vision_handler(**_kwargs: object) -> dict[str, Any]:
+        return {"summary": "A panel covers the form.", "page_obstruction_detected": True, "omissions": []}
+
+    async def visual_handler(inner_ctx: EmberContext) -> Callable[..., Awaitable[dict[str, Any]]]:
+        return vision_handler
+
+    monkeypatch.setattr(composition_capture_module, "resolve_browser_state_for_context", browser_state)
+    monkeypatch.setattr(composition_capture_module, "_composition_visual_handler", visual_handler)
+    monkeypatch.setattr(composition_capture_module, "_POST_RUN_SCREENSHOT_TIMEOUT_SECONDS", 0.2, raising=False)
+
+    try:
+        await asyncio.wait_for(
+            run_execution_module._capture_dispatched_terminal_page_evidence(
+                ctx,
+                run_id="wr_disp",
+                run_session_id="pbs_run_disp",
+                organization_id="o_1",
+                current_url="https://forms.example.com/apply",
+            ),
+            timeout=3,
+        )
+    finally:
+        if release is not None:
+            release.set()
+
+    stored = ctx.composition_page_evidence
+    assert stored is not None
+    assert stored["workflow_run_id"] == "wr_disp"
+    assert stored["source_browser_session_id"] == "pbs_run_disp"
+    assert stored["observed_after_workflow_run"] is True
+    assert "Reference 4417" in stored["visible_text_excerpt"]
+    assert stored["challenge_frames"] == {"read": "ok", "hosts": ["challenges.cloudflare.com"], "omitted": 0}
+    assert server.screenshot_session_ids == ["pbs_run_disp"]
+    assert server.evaluate_session_ids
+    assert set(server.evaluate_session_ids) == {"pbs_run_disp"}
+    assert ctx.browser_session_id == "pbs_scout"
+    if screenshot_held:
+        assert stored["visual_capture_omissions"] == ["screenshot_capture_failed"]
+        assert not stored.get("visual_evidence_summary")
+        assert ctx.pending_screenshots == []
+        return
+    assert stored["visual_evidence_summary"] == "A panel covers the form."
+    [frame] = ctx.pending_screenshots
+    assert frame.provenance.workflow_run_id == "wr_disp"
+    assert frame.provenance.dispatch_browser_session_id == "pbs_run_disp"
+    assert frame.provenance.session_binding.value == "unavailable"
 
 
 @pytest.mark.asyncio

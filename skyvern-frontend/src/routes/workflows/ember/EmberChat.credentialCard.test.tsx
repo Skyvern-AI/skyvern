@@ -3552,6 +3552,8 @@ describe("EmberChat — reload during a running turn", () => {
   it("locks the editor, applies each newer draft, and unlocks at the outcome row", async () => {
     const { apply, restore } = await reloadMidTurn();
     expect(isEditorMutationLocked()).toBe(true);
+    expect(screen.queryByRole("button", { name: "Reject" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Stop" })).toBeTruthy();
 
     await advance(2_000);
     expect(apply).toHaveBeenCalledTimes(1);
@@ -3835,37 +3837,84 @@ describe("EmberChat — reload during a running turn", () => {
     expect(isEditorMutationLocked()).toBe(false);
   });
 
-  it("cancels the turn with its own token from the recovery Reject control", async () => {
-    await reloadMidTurn({
-      in_flight_turn: {
-        turn_id: "turn-1",
-        cancel_token: "cancel-1",
-        latest_draft: null,
-        latest_draft_at: null,
-      },
+  it("shows the running turn's steps after navigating away and back and stops it with its own token", async () => {
+    editorHasChanges.current = false;
+    apiGet.mockImplementation((path: string) =>
+      Promise.resolve(
+        path === "/workflows/wpid_1"
+          ? { data: saveData.workflow }
+          : historyResponse,
+      ),
+    );
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const view = await renderChat({ captureEditorState: () => preTurnCanvas });
+    await submit("Build it");
+    await waitFor(() => expect(postStreaming).toHaveBeenCalledTimes(1));
+    const stream = streamCalls[0]!;
+    await act(async () => {
+      stream.onMessage(turnStart());
     });
-    await advance(2_000);
-    expect(
-      screen.getByText(/Ember is still working on this turn/),
-    ).toBeTruthy();
+    view.unmount();
     historyResponse.data = {
       ...historyResponse.data,
-      in_flight_turn: inFlight("First draft", "2026-11-02T00:00:10Z"),
+      workflow_copilot_chat_id: "chat-1",
+      chat_history: [userRow],
+      in_flight_turn: {
+        turn_id: "turn-1",
+        cancel_token: stream.body.cancel_token!,
+        latest_draft: null,
+        latest_draft_at: null,
+        narrative: {
+          turnId: "turn-1",
+          turnIndex: 0,
+          designStarted: true,
+          designEnded: false,
+          draft: null,
+          blocks: [],
+          terminal: "running",
+          startedAt: "2026-11-02T00:00:00Z",
+          endedAt: null,
+          designActivity: [
+            {
+              kind: "tool_result",
+              id: "tr-1",
+              text: "Opened the sign-in page",
+              toolName: "navigate_browser",
+              success: true,
+            },
+          ],
+        },
+      },
     };
-    await advance(5_000);
-    expect(
-      screen.getByText(/canvas shows Ember's latest draft and is read-only/),
-    ).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Reject" }));
+    await renderChat({ captureEditorState: () => preTurnCanvas });
     await advance(0);
+    expect(screen.getByText("Opened the sign-in page")).toBeTruthy();
+    expect(
+      screen.queryByText(/Ember is checking for saved changes/),
+    ).toBeNull();
+    expect(screen.queryByRole("button", { name: "Reject" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Starting…" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Stop" }));
+    await advance(0);
+    expect(screen.getByRole("button", { name: "Stopping…" })).toBeTruthy();
     expect(sansApiPost).toHaveBeenCalledWith(
       "/ember/cancel",
       expect.objectContaining({
-        cancel_token: "cancel-1",
-        ember_chat_id: "chat-1",
+        cancel_token: stream.body.cancel_token,
+        source: "stop_button",
       }),
       expect.anything(),
     );
+    await advance(15_000);
+    const notice = screen.getByText(
+      /I sent the stop, but couldn't confirm what this turn recorded/,
+    );
+    expect(
+      screen
+        .getByText("Opened the sign-in page")
+        .compareDocumentPosition(notice) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Stop" })).toBeTruthy();
   });
 
   it("waits out a save lock without a toast and attaches when it clears", async () => {
@@ -3877,6 +3926,9 @@ describe("EmberChat — reload during a running turn", () => {
     expect(useWorkflowYamlEditorStore.getState().emberAcceptance).toBeNull();
 
     finishYamlCommit(owner);
+    await advance(0);
+    expect(screen.queryByRole("button", { name: "Reject" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Stop" })).toBeTruthy();
     await advance(2_000);
     expect(
       useWorkflowYamlEditorStore.getState().emberAcceptance,
@@ -3940,7 +3992,6 @@ describe("EmberChat — reload during a running turn", () => {
       cancelToken: stream.body.cancel_token!,
     };
   };
-  const followingCopy = /canvas shows Ember's latest draft and is read-only/;
 
   it.each([
     { staged: "no proposal", proposal: {} },
@@ -3976,7 +4027,7 @@ describe("EmberChat — reload during a running turn", () => {
         apply.mock.calls.some(([workflow]) => workflow.title === "First draft"),
       ).toBe(true);
       expect(isEditorMutationLocked()).toBe(true);
-      expect(screen.getByText(followingCopy)).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Stop" })).toBeTruthy();
       expect(screen.queryByRole("button", { name: "Send" })).toBeNull();
       expect(screen.queryByRole("button", { name: "Accept" })).toBeNull();
 
@@ -4002,7 +4053,7 @@ describe("EmberChat — reload during a running turn", () => {
     expect(
       apply.mock.calls.some(([workflow]) => workflow.title === "Foreign draft"),
     ).toBe(false);
-    expect(screen.queryByText(followingCopy)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
   });
 
   it("follows the turn when its history loads before the aborted stream settles", async () => {
@@ -4019,7 +4070,7 @@ describe("EmberChat — reload during a running turn", () => {
       apply.mock.calls.some(([workflow]) => workflow.title === "First draft"),
     ).toBe(true);
     expect(isEditorMutationLocked()).toBe(true);
-    expect(screen.getByText(followingCopy)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Stop" })).toBeTruthy();
 
     answer("completed");
     await advance(5_000);

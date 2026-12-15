@@ -2427,7 +2427,7 @@ async def test_bounded_seam_capture_is_stored_stamped_without_touching_budget(
     captured.pop("workflow_run_id", None)
 
     async def fake_capture(
-        _ctx: EmberContext, *, inspected_url: str, current_url: str
+        _ctx: EmberContext, *, inspected_url: str, current_url: str, **_kwargs: object
     ) -> tuple[dict[str, object], None]:
         return dict(captured), None
 
@@ -2567,7 +2567,9 @@ async def test_failed_seam_capture_neutralizes_non_matching_evidence(
     ctx.block_authoring_policy = BlockAuthoringPolicy.CODE_ONLY_BROWSER
     ctx.composition_page_evidence = stale
 
-    async def fake_capture(_ctx: EmberContext, *, inspected_url: str, current_url: str) -> tuple[None, None]:
+    async def fake_capture(
+        _ctx: EmberContext, *, inspected_url: str, current_url: str, **_kwargs: object
+    ) -> tuple[None, None]:
         return None, None
 
     monkeypatch.setattr(composition_capture_module, "_capture_composition_evidence", fake_capture)
@@ -2589,7 +2591,9 @@ async def test_failed_seam_capture_preserves_clean_matching_evidence(
     clean["workflow_run_id"] = "wr_failed"
     ctx.composition_page_evidence = clean
 
-    async def fake_capture(_ctx: EmberContext, *, inspected_url: str, current_url: str) -> tuple[None, None]:
+    async def fake_capture(
+        _ctx: EmberContext, *, inspected_url: str, current_url: str, **_kwargs: object
+    ) -> tuple[None, None]:
         return None, None
 
     monkeypatch.setattr(composition_capture_module, "_capture_composition_evidence", fake_capture)
@@ -2713,33 +2717,6 @@ async def test_sensitive_current_page_inspect_redacts_registry_values_and_keeps_
 
 
 @pytest.mark.asyncio
-async def test_automatic_post_run_capture_uses_a_call_local_run_binding(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    ctx = _post_run_inspect_ctx()
-    observed: list[str | None] = []
-
-    async def fake_capture(
-        inner_ctx: EmberContext, *, inspected_url: str, current_url: str
-    ) -> tuple[dict[str, object], None]:
-        observed.append(effective_browser_session_id(inner_ctx))
-        return _bounded_failure_page_evidence(), None
-
-    monkeypatch.setattr(composition_capture_module, "_capture_composition_evidence", fake_capture)
-    evidence, source_session_id, error, _ = await composition_capture_module._read_run_session_page_evidence(
-        ctx,
-        run_session_id="run_session",
-        current_url="https://example.test/app/results",
-    )
-
-    assert evidence is not None
-    assert source_session_id == "run_session"
-    assert error is None
-    assert observed == ["run_session"]
-    assert ctx.browser_session_id == "scout_session"
-
-
-@pytest.mark.asyncio
 async def test_failed_automatic_post_run_capture_is_inert(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2747,7 +2724,9 @@ async def test_failed_automatic_post_run_capture_is_inert(
     clean = _clean_same_run_page_evidence()
     ctx.composition_page_evidence = clean
 
-    async def failed_capture(inner_ctx: EmberContext, *, inspected_url: str, current_url: str) -> tuple[None, None]:
+    async def failed_capture(
+        inner_ctx: EmberContext, *, inspected_url: str, current_url: str, **_kwargs: object
+    ) -> tuple[None, None]:
         assert effective_browser_session_id(inner_ctx) == "run_session"
         raise TimeoutError("capture timed out")
 
@@ -2779,7 +2758,7 @@ async def test_automatic_post_run_capture_does_not_close_its_target_session(
     monkeypatch.setattr("skyvern.forge.app.PERSISTENT_SESSIONS_MANAGER", _Sessions(), raising=False)
 
     async def fake_capture(
-        inner_ctx: EmberContext, *, inspected_url: str, current_url: str
+        inner_ctx: EmberContext, *, inspected_url: str, current_url: str, **_kwargs: object
     ) -> tuple[dict[str, object], None]:
         assert effective_browser_session_id(inner_ctx) == "run_session"
         return _bounded_failure_page_evidence(), None

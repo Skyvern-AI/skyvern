@@ -2982,6 +2982,8 @@ class OrganizationEmbedSettingsModel(Base):
 
     organization_id = Column(String, ForeignKey("organizations.organization_id"), primary_key=True)
     allowed_parent_origins = Column(JSON, nullable=False, default=list)
+    allowed_browsing_hosts = Column(JSON, nullable=False, default=list, server_default=text("'[]'"))
+    allow_file_uploads = Column(Boolean, nullable=False, default=True, server_default=sqlalchemy.true())
     created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
     modified_at = Column(
         DateTime,

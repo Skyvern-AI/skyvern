@@ -81,21 +81,25 @@ afterEach(() => {
 });
 
 describe("useWorkspaceMountInitialization", () => {
-  test("keeps the global sidebar expanded when the workflow builder opens", () => {
-    const workflowChangesStore = { setHasChanges: vi.fn() };
+  test("clears the dirty flag on remount while an Ember turn still holds the editor lock", () => {
     const closeWorkflowPanel = vi.fn();
     useSidebarStore.setState({ collapsed: false });
+    useWorkflowHasChangesStore.setState({ hasChanges: true });
+    useWorkflowYamlEditorStore.setState({
+      emberAcceptance: Symbol("parked ember turn"),
+      lockKind: "ember",
+    });
 
     renderHook(() =>
       useWorkspaceMountInitialization({
         closeWorkflowPanel,
-        workflowChangesStore,
+        workflowChangesStore: useWorkflowHasChangesStore.getState(),
         workflowPermanentId: "wpid_abc",
       }),
     );
 
     expect(useSidebarStore.getState().collapsed).toBe(false);
-    expect(workflowChangesStore.setHasChanges).toHaveBeenCalledWith(false);
+    expect(useWorkflowHasChangesStore.getState().hasChanges).toBe(false);
     expect(closeWorkflowPanel).toHaveBeenCalledOnce();
   });
 });
@@ -358,7 +362,12 @@ test.each(["label", "field"])(
 test.each(["title", "field", "label"])(
   "a replay for workflow A does not mark workflow B dirty during mount (%s)",
   (kind) => {
-    const workflowBChanges = { setHasChanges: vi.fn() };
+    let workflowBDirty: boolean | null = null;
+    const workflowBChanges = {
+      setHasChanges: (value: boolean) => {
+        workflowBDirty = value;
+      },
+    };
     function WorkflowB() {
       useWorkspaceMountInitialization({
         closeWorkflowPanel: () => {},
@@ -397,7 +406,7 @@ test.each(["title", "field", "label"])(
       },
     );
     render(<WorkflowB />);
-    expect(workflowBChanges.setHasChanges).toHaveBeenLastCalledWith(false);
+    expect(workflowBDirty).toBe(false);
     if (kind === "field")
       expect((screen.getByRole("textbox") as HTMLInputElement).value).toBe(
         "Buffered",

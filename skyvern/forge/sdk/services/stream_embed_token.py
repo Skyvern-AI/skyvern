@@ -2,12 +2,14 @@
 
 import hashlib
 import hmac
+import re
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from urllib.parse import urlsplit
 
+import idna
 import jwt
 from jwt.exceptions import PyJWTError
 
@@ -21,6 +23,8 @@ MIN_EMBED_TOKEN_TTL = timedelta(seconds=30)
 MAX_EMBED_TOKEN_TTL = timedelta(minutes=15)
 EMBED_BOOTSTRAP_TOKEN_TTL = timedelta(seconds=60)
 MAX_EMBED_ALLOWED_ORIGINS = 20
+MAX_EMBED_BROWSING_HOSTS = 50
+_HOST_LABEL = re.compile(r"^(?!-)[a-z0-9-]{1,63}(?<!-)$")
 _SIGNING_KEY_CONTEXT = b"skyvern-stream-embed-token-v1\0"
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "[::1]"})
 _DEFAULT_PORTS = {"http": 80, "https": 443}
@@ -45,6 +49,14 @@ class EmbedTokenClaims:
     expires_at: datetime
     token_id: str
     viewer_ttl: timedelta
+
+
+@dataclass(frozen=True)
+class EmbedPolicy:
+    allowed_parent_origins: list[str] = field(default_factory=list)
+    # Empty means an embedded viewer may browse anywhere the session itself can reach.
+    allowed_browsing_hosts: list[str] = field(default_factory=list)
+    allow_file_uploads: bool = True
 
 
 def _signing_key() -> bytes:
@@ -79,6 +91,52 @@ def normalize_allowed_parent_origins(origins: list[str]) -> list[str]:
     if len(origins) > MAX_EMBED_ALLOWED_ORIGINS:
         raise ValueError(f"at most {MAX_EMBED_ALLOWED_ORIGINS} embed origins are allowed")
     return sorted({normalize_parent_origin(origin) for origin in origins})
+
+
+def _ascii_host(host: str) -> str:
+    # Non-transitional UTS #46, as browsers use; Python's "idna" codec would map faß.de to fass.de.
+    return idna.encode(host, uts46=True, transitional=False).decode("ascii")
+
+
+def normalize_browsing_host(pattern: str) -> str:
+    """Return `example.com` or `*.example.com`; a bare host also matches its subdomains."""
+    value = pattern.strip().lower().rstrip(".")
+    wildcard = value.startswith("*.")
+    host = value[2:] if wildcard else value
+    try:
+        host = _ascii_host(host)
+    except UnicodeError as e:
+        raise ValueError(f"{pattern!r} is not a valid host") from e
+    labels = host.split(".")
+    if len(labels) < 2 or not all(_HOST_LABEL.match(label) for label in labels):
+        raise ValueError(f"{pattern!r} is not a valid host such as example.com or *.example.com")
+    return f"*.{host}" if wildcard else host
+
+
+def normalize_browsing_hosts(patterns: list[str]) -> list[str]:
+    if len(patterns) > MAX_EMBED_BROWSING_HOSTS:
+        raise ValueError(f"at most {MAX_EMBED_BROWSING_HOSTS} browsing hosts are allowed")
+    return sorted({normalize_browsing_host(pattern) for pattern in patterns})
+
+
+def is_browsing_host_allowed(host: str | None, allowed_hosts: list[str]) -> bool:
+    if not allowed_hosts:
+        return True
+    if not host:
+        return False
+    host = host.lower().rstrip(".")
+    try:
+        # Patterns are stored in IDNA form, so a Unicode hostname must be compared the same way.
+        host = _ascii_host(host)
+    except UnicodeError:
+        return False
+    for pattern in allowed_hosts:
+        base = pattern.removeprefix("*.")
+        if host == base and not pattern.startswith("*."):
+            return True
+        if host.endswith("." + base):
+            return True
+    return False
 
 
 def _encode(token_type: str, claims: dict[str, str | int], ttl: timedelta) -> tuple[str, datetime, str]:

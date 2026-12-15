@@ -85,7 +85,7 @@ type WorkflowHasChangesStore = {
   setGetSaveData: (getSaveData: () => SaveData) => void;
   setHasChanges: (
     hasChanges: boolean,
-    options?: { fromYamlCommit?: boolean },
+    options?: { fromYamlCommit?: boolean; fromEditorMount?: boolean },
   ) => void;
   setSaveIsPending: (isPending: boolean) => void;
   setSaveBlockedReason: (reason: string | null) => void;
@@ -202,7 +202,11 @@ const useWorkflowHasChangesStore = create<WorkflowHasChangesStore>(
           );
           return;
         }
-        if (!options?.fromYamlCommit && refuseMutationDuringYamlCommit())
+        if (
+          !options?.fromYamlCommit &&
+          !options?.fromEditorMount &&
+          refuseMutationDuringYamlCommit()
+        )
           return;
         cancelInitializationRetry?.();
         cancelInitializationRetry = undefined;

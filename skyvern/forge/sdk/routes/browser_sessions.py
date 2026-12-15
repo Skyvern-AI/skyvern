@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import binascii
+import dataclasses
 import json
 from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
@@ -59,6 +60,7 @@ from skyvern.forge.sdk.services.request_reads import note_artifact_reads
 from skyvern.forge.sdk.services.route_authorization import require_request_actions
 from skyvern.forge.sdk.services.stream_embed_token import (
     EmbedPermission,
+    EmbedPolicy,
     InvalidEmbedToken,
     mint_embed_bootstrap_token,
     mint_embed_viewer_token,
@@ -724,8 +726,8 @@ _EMBED_TOKEN_MINTER_AUTH_KINDS = frozenset({AuthKind.api_key, AuthKind.scoped_ap
 async def get_embed_settings(
     current_org: Organization = Depends(org_auth_service.get_current_org),
 ) -> EmbedSettings:
-    origins = await app.DATABASE.browser_sessions.get_embed_allowed_parent_origins(current_org.organization_id)
-    return EmbedSettings(allowed_parent_origins=origins)
+    policy = await app.DATABASE.browser_sessions.get_embed_policy(current_org.organization_id)
+    return EmbedSettings(**dataclasses.asdict(policy))
 
 
 @base_router.put("/embed_settings", response_model=EmbedSettings, include_in_schema=False)
@@ -734,15 +736,17 @@ async def update_embed_settings(
     current_org: Organization = Depends(org_auth_service.get_current_org),
     _request_authorization: None = Depends(require_request_actions(frozenset({"organization.settings.update"}))),
 ) -> EmbedSettings:
-    origins = await app.DATABASE.browser_sessions.set_embed_allowed_parent_origins(
-        current_org.organization_id, settings_update.allowed_parent_origins
+    policy = await app.DATABASE.browser_sessions.set_embed_policy(
+        current_org.organization_id, EmbedPolicy(**settings_update.model_dump())
     )
     LOG.info(
-        "Updated embed allowed origins",
+        "Updated embed settings",
         organization_id=current_org.organization_id,
-        allowed_parent_origins=origins,
+        allowed_parent_origins=policy.allowed_parent_origins,
+        allowed_browsing_hosts=policy.allowed_browsing_hosts,
+        allow_file_uploads=policy.allow_file_uploads,
     )
-    return EmbedSettings(allowed_parent_origins=origins)
+    return EmbedSettings(**dataclasses.asdict(policy))
 
 
 async def _authorize_embed_stream(

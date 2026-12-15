@@ -12,7 +12,10 @@ import { canonicalRecoveriesByWorkflow } from "../../ember/EmberChat";
 import { useMountEffect } from "@/hooks/useMountEffect";
 
 type WorkflowChangesStore = {
-  setHasChanges: (hasChanges: boolean) => void;
+  setHasChanges: (
+    hasChanges: boolean,
+    options?: { fromEditorMount?: boolean },
+  ) => void;
 };
 
 type WorkspaceMountInitializationOptions = {
@@ -53,9 +56,12 @@ function useWorkspaceMountInitialization({
   useMountEffect(() => {
     // Child layout and passive effects can restore buffered edits before this
     // parent effect runs. Those edits are not part of the saved workflow.
+    // An Ember turn parked across navigation can still hold the editor lock;
+    // this baseline is not an edit, so the lock must not refuse it.
     workflowChangesStore.setHasChanges(
       getDeferredEditReplayRevision(workflowPermanentId) !==
         replayRevisionAtMount.current,
+      { fromEditorMount: true },
     );
     closeWorkflowPanel();
   });
