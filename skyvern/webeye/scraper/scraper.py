@@ -747,15 +747,10 @@ async def _prepare_scrape_frame(
 
 
 async def _wait_for_scrape_ready(skyvern_frame: SkyvernFrame) -> None:
-    if _should_use_page_ready_wait():
-        await skyvern_frame.wait_for_page_ready(
-            network_idle_timeout_ms=settings.PAGE_READY_NETWORK_IDLE_TIMEOUT_MS,
-            loading_indicator_timeout_ms=settings.PAGE_READY_LOADING_INDICATOR_TIMEOUT_MS,
-            dom_stable_ms=settings.PAGE_READY_DOM_STABLE_MS,
-            dom_stability_timeout_ms=settings.PAGE_READY_DOM_STABILITY_TIMEOUT_MS,
-        )
-    else:
-        await skyvern_frame.safe_wait_for_animation_end(caller="scraper.scrape_ready")
+    await skyvern_frame.wait_for_agent_readiness(
+        enhanced=_should_use_page_ready_wait(),
+        animation_caller="scraper.scrape_ready",
+    )
 
 
 def _record_scrape_span_attrs(

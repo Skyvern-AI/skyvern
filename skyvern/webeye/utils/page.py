@@ -27,6 +27,7 @@ from PIL import Image
 from playwright._impl._errors import Error as PlaywrightError
 from playwright.async_api import ElementHandle, Frame, Locator, Page
 
+from skyvern.config import settings as readiness_settings
 from skyvern.constants import PAGE_CONTENT_TIMEOUT, SKYVERN_DIR
 from skyvern.exceptions import (
     ActionDeadlineExceeded,
@@ -3649,6 +3650,20 @@ class SkyvernFrame:
                     return
                 await asyncio.sleep(0.1)
 
+    async def wait_for_agent_readiness(
+        self, *, enhanced: bool, animation_caller: str, deadline: float | None = None
+    ) -> None:
+        if not enhanced:
+            await self.safe_wait_for_animation_end(caller=animation_caller)
+            return
+        await self.wait_for_page_ready(
+            network_idle_timeout_ms=readiness_settings.PAGE_READY_NETWORK_IDLE_TIMEOUT_MS,
+            loading_indicator_timeout_ms=readiness_settings.PAGE_READY_LOADING_INDICATOR_TIMEOUT_MS,
+            dom_stable_ms=readiness_settings.PAGE_READY_DOM_STABLE_MS,
+            dom_stability_timeout_ms=readiness_settings.PAGE_READY_DOM_STABILITY_TIMEOUT_MS,
+            deadline=deadline,
+        )
+
     @traced(name="skyvern.browser.page_ready", role="wrapper")
     async def wait_for_page_ready(
         self,
@@ -3656,6 +3671,8 @@ class SkyvernFrame:
         loading_indicator_timeout_ms: float = 5000,
         dom_stable_ms: float = 300,
         dom_stability_timeout_ms: float = 3000,
+        *,
+        deadline: float | None = None,
     ) -> None:
         """
         Wait for page to be ready for interaction by checking multiple signals:
@@ -3722,7 +3739,12 @@ class SkyvernFrame:
             _ds_span.set_attribute("timeout_ms", dom_stability_timeout_ms)
             _ds_span.set_attribute("stable_ms", dom_stable_ms)
             try:
-                await self._wait_for_dom_stable(stable_ms=dom_stable_ms, timeout_ms=dom_stability_timeout_ms)
+                budget_ms = dom_stability_timeout_ms
+                if deadline is not None:
+                    budget_ms = min(budget_ms, (deadline - asyncio.get_running_loop().time()) * 1000)
+                if budget_ms <= 0:
+                    raise TimeoutError
+                await self._wait_for_dom_stable(stable_ms=dom_stable_ms, timeout_ms=budget_ms)
             except Exception as exc:
                 if _is_readiness_timeout(exc, self.engine_selection):
                     dom_stability_result = "timeout"
@@ -3769,7 +3791,15 @@ class SkyvernFrame:
         dom_stability_js = f"""
         () => new Promise((resolve) => {{
             let lastMutationTime = Date.now();
-            let resolved = false;
+            let checkTimer;
+            let expiryTimer;
+
+            const finish = (stable) => {{
+                observer.disconnect();
+                clearTimeout(checkTimer);
+                clearTimeout(expiryTimer);
+                resolve(stable);
+            }};
 
             const observer = new MutationObserver((mutations) => {{
                 // Filter out insignificant mutations (attribute changes on non-visible elements)
@@ -3799,25 +3829,25 @@ class SkyvernFrame:
             }});
 
             const checkStability = () => {{
-                if (resolved) return;
                 const timeSinceLastMutation = Date.now() - lastMutationTime;
                 if (timeSinceLastMutation >= {stable_ms}) {{
-                    resolved = true;
-                    observer.disconnect();
-                    resolve(true);
+                    finish(true);
                 }} else {{
-                    setTimeout(checkStability, 50);
+                    checkTimer = setTimeout(checkStability, 50);
                 }}
             }};
 
+            expiryTimer = setTimeout(() => finish(false), {timeout_ms});
             // Start checking after a brief delay to catch initial mutations
-            setTimeout(checkStability, 50);
+            checkTimer = setTimeout(checkStability, 50);
         }})
         """
 
-        await self.evaluate(
+        stable = await self.evaluate(
             frame=self.frame,
             engine_selection=self.engine_selection,
             expression=dom_stability_js,
             timeout_ms=timeout_ms,
         )
+        if stable is False:
+            raise TimeoutError

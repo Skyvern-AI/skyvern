@@ -53,13 +53,17 @@ def _span_attrs(span_exporter: InMemorySpanExporter, name: str) -> dict:
 
 
 @pytest.mark.asyncio
-async def test_wait_for_page_ready_classifies_dom_stability_skyvern_analysis_timeout(
-    span_exporter: InMemorySpanExporter,
+@pytest.mark.parametrize("browser_expired", [False, True], ids=["analysis-timeout", "browser-expiry"])
+async def test_wait_for_page_ready_classifies_dom_stability_timeout(
+    span_exporter: InMemorySpanExporter, browser_expired: bool
 ) -> None:
-    skyvern_frame = _isolated_frame(Exception())
-    skyvern_frame.frame.wait_for_load_state = AsyncMock()
-    skyvern_frame._wait_for_dom_stable = AsyncMock(
-        side_effect=SkyvernPageAnalysisTimeout("Skyvern timed out trying to analyze the page")
+    skyvern_frame = SkyvernFrame(frame=AsyncMock())
+    skyvern_frame._wait_for_loading_indicators_gone = AsyncMock()
+    skyvern_frame.evaluate = AsyncMock(
+        return_value=False,
+        side_effect=None
+        if browser_expired
+        else SkyvernPageAnalysisTimeout("Skyvern timed out trying to analyze the page"),
     )
 
     await skyvern_frame.wait_for_page_ready()
