@@ -117,21 +117,89 @@ function renderCard(
 }
 
 describe("RunBlockCard", () => {
-  it("shows the block name and type with Summary and Prompt collapsed", () => {
-    renderCard();
+  it("shows the block name and type with Summary open and Prompt collapsed", () => {
+    const { rerender } = renderCard();
     expect(screen.getByText("open_site")).toBeTruthy();
     expect(screen.getByText("Browser Task")).toBeTruthy();
-    expect(
-      screen
-        .getByRole("button", { name: "Summary" })
-        .getAttribute("aria-pressed"),
-    ).toBe("false");
-    expect(screen.getByRole("button", { name: "Prompt" })).toBeTruthy();
-    expect(screen.queryByText("Open the portal and sign in.")).toBeNull();
+    const pressed = (name: string) =>
+      screen.getByRole("button", { name }).getAttribute("aria-pressed");
+    expect(pressed("Summary")).toBe("true");
+    expect(pressed("Prompt")).toBe("false");
+    expect(screen.getByText("Open the portal and sign in.")).toBeTruthy();
     expect(screen.queryByRole("tab")).toBeNull();
     expect(screen.queryByText("wrb_1")).toBeNull();
     expect(screen.queryByText(/extracted/i)).toBeNull();
     expect(screen.queryByText("Sign in")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Summary" }));
+    expect(pressed("Summary")).toBe("false");
+    expect(screen.queryByText("Open the portal and sign in.")).toBeNull();
+    const show = (block: WorkflowRunBlock) =>
+      rerender(
+        <MemoryRouter>
+          <RunBlockCard
+            activeItem={block}
+            timeline={timelineFor(block)}
+            runFinalized
+          />
+        </MemoryRouter>,
+      );
+    show(buildBlock({ status: Status.Running }));
+    expect(pressed("Summary")).toBe("false");
+    show(
+      buildBlock({
+        workflow_run_block_id: "wrb_2",
+        label: "verify_field_required",
+        description: "Confirms the field is saved as Required.",
+      }),
+    );
+    expect(pressed("Summary")).toBe("true");
+    expect(
+      screen.getByText("Confirms the field is saved as Required."),
+    ).toBeTruthy();
+    show(
+      buildBlock({
+        workflow_run_block_id: "wrb_3",
+        label: "search_records",
+        description: null,
+      }),
+    );
+    expect(screen.queryByRole("button", { name: "Summary" })).toBeNull();
+    expect(pressed("Prompt")).toBe("false");
+    expect(screen.queryByText("Sign in")).toBeNull();
+    // Opening and closing Prompt before the summary arrives does not close it.
+    fireEvent.click(screen.getByRole("button", { name: "Prompt" }));
+    fireEvent.click(screen.getByRole("button", { name: "Prompt" }));
+    show(
+      buildBlock({
+        workflow_run_block_id: "wrb_3",
+        label: "search_records",
+        description: "Finds the record by its ID.",
+      }),
+    );
+    expect(pressed("Summary")).toBe("true");
+
+    // The pane unmounts the card while it shows Inputs or Outputs; a Summary
+    // the user closed stays closed when the card comes back on that block.
+    const block = buildBlock({
+      workflow_run_block_id: "wrb_2",
+      description: "Confirms the field is saved as Required.",
+    });
+    const remount = (key: string, closedOn: string) =>
+      rerender(
+        <MemoryRouter>
+          <RunBlockCard
+            key={key}
+            activeItem={block}
+            timeline={timelineFor(block)}
+            runFinalized
+            summaryClosedBlockId={closedOn}
+          />
+        </MemoryRouter>,
+      );
+    remount("back", "wrb_2");
+    expect(pressed("Summary")).toBe("false");
+    remount("other", "wrb_1");
+    expect(pressed("Summary")).toBe("true");
   });
 
   it("links Diagnostics as an icon-only control opening a new tab", () => {
@@ -258,6 +326,15 @@ describe("RunBlockCard", () => {
       current_index: 1,
       current_value: "{'id': 'inv-2'}",
     });
+    const wrapped = (label: string, value: string) =>
+      timelineFor(
+        buildBlock({
+          workflow_run_block_id: `wrb_${label}`,
+          block_type: "text_prompt",
+          label,
+          output: { value },
+        }),
+      );
     const scope: RunValueScope = {
       workflowRunId: "wr_1",
       workflowId: "w_1",
@@ -321,7 +398,15 @@ describe("RunBlockCard", () => {
           ...timelineFor(loop)[0]!,
           children: [...timelineFor(earlier), ...timelineFor(selected)],
         },
+        ...wrapped("get_status", "approved"),
+        ...wrapped("get_hold_reason", "missing receipt"),
+        ...wrapped("get_code", "key-1234-abcd"),
       ],
+      runOutputs: {
+        get_status_output: "approved",
+        get_hold_reason_output: { value: "missing receipt" },
+        get_code_output: "key-1234-abcd",
+      },
       inputs: [
         input("vendor", "Acme Supply"),
         input(
@@ -340,7 +425,7 @@ describe("RunBlockCard", () => {
         input("legacy", "old-value", null),
       ],
       selectedBlock: selected,
-      outputSections: new Set(["each_invoice"]),
+      outputSections: new Set(["each_invoice", "get_status"]),
     };
     const target = (reference: string) => resolvePillTarget(reference, scope);
     for (const key of ["vendor", "login"]) {
@@ -382,6 +467,11 @@ describe("RunBlockCard", () => {
         ],
       });
     }
+    expect(target("get_status_output")).toEqual({
+      view: "outputs",
+      blockId: "wrb_get_status",
+      path: ["get_status"],
+    });
     expect(target("current_item.id")).toEqual({
       view: "outputs",
       blockId: null,
@@ -426,6 +516,13 @@ describe("RunBlockCard", () => {
       kind: "value",
       note: expect.any(String),
     });
+    expect(shown("get_status_output")).toBe("approved");
+    expect(shown("get_status")).toBe("approved");
+    expect(shown("get_status_output.value")).toBe("approved");
+    expect(resolve("get_hold_reason_output")).toMatchObject({
+      text: JSON.stringify({ value: "missing receipt" }, null, 2),
+      mono: true,
+    });
     expect(shown("current_item.id")).toBe("inv-2");
     expect(shown("current_index")).toBe("1");
     expect(shown("workflow_run_id")).toBe("wr_1");
@@ -458,6 +555,7 @@ describe("RunBlockCard", () => {
       "extract_invoice_output.child",
       "extract_invoice_output.note",
       "extract_invoice_output",
+      "get_code_output",
       "p_aws_secret | trim",
       ...scope.definitionParameters
         .filter(
