@@ -54,6 +54,7 @@ import {
 import { PANE_HEADER_ICON_BUTTON_CLASS } from "../constants";
 import { ControlTooltip } from "../ControlTooltip";
 import { getDiagnosticsPath } from "./blockDiagnosticsPath";
+import { definitionCardPrompt, type BlockCardPrompt } from "./blockCardPrompt";
 import { collectBlockPrompts, type BlockPromptField } from "./blockPrompts";
 
 type CardSelection = {
@@ -95,20 +96,18 @@ const CARD_CHIP_CLASS =
 
 // Fixed px sizing so the pill is identical in the URL line and in the prompt text.
 const VARIABLE_PILL_CLASS =
-  "inline-flex max-w-[14rem] items-baseline gap-1.5 rounded-sm bg-slate-elevation4 px-1.5 py-0.5 align-baseline text-[13px] font-normal leading-[18px] text-foreground/90 outline-none focus-visible:ring-1 focus-visible:ring-ring";
+  "rounded-sm bg-slate-elevation4 px-1.5 py-0.5 align-baseline text-[13px] font-normal leading-[18px] text-foreground/90 outline-none focus-visible:ring-1 focus-visible:ring-ring";
 
 // True while the enclosing ClampedText hides overflow, so pills there leave the tab order.
 const ClampedContext = createContext(false);
 
 function ClampedText({
   resetKey,
-  lines = 3,
   pills = false,
   children,
 }: {
   resetKey: string;
   pills?: boolean;
-  lines?: 3 | 4;
   children: ReactNode;
 }) {
   const ref = useRef<HTMLParagraphElement | null>(null);
@@ -139,11 +138,7 @@ function ClampedText({
             "whitespace-pre-wrap break-words text-sm text-tertiary-foreground",
             pills && "leading-[1.7]",
           ),
-          expanded
-            ? "max-h-40 overflow-y-auto"
-            : lines === 4
-              ? "line-clamp-4"
-              : "line-clamp-3",
+          expanded ? "max-h-40 overflow-y-auto" : "line-clamp-3",
         )}
       >
         <ClampedContext.Provider value={overflows && !expanded}>
@@ -215,23 +210,58 @@ function formatRunValue(entry: RunParameterEntry): string {
   return typeof value === "string" ? value : JSON.stringify(value, null, 2);
 }
 
+// Characters kept on the glyph's line, so the glyph never sits alone when the pill wraps.
+const WIDE_PILL_HEAD = 6;
+
 function VariablePill({
   reference,
   runParameters,
+  wide,
+  inFlow,
 }: {
   reference: string;
   runParameters: Array<RunParameterEntry>;
+  wide: boolean;
+  inFlow: boolean;
 }) {
   const clamped = useContext(ClampedContext);
   // `{{ x | default('') }}`, `{{ x.y }}`, `{{ x[0] }}` and `{{ x+1 }}` all read run input `x`.
   const key = reference.trim().match(/^[A-Za-z_]\w*/)?.[0] ?? "";
   const entry = runParameters.find(([name]) => name === key);
-  return (
+  const pill = (
     <Tooltip>
       <TooltipTrigger asChild>
-        <span tabIndex={clamped ? -1 : 0} className={VARIABLE_PILL_CLASS}>
-          <VariableTypeGlyph parameter={entry?.[2]} />
-          <span className="min-w-0 truncate">{reference}</span>
+        <span
+          tabIndex={clamped ? -1 : 0}
+          className={cn(
+            VARIABLE_PILL_CLASS,
+            wide
+              ? "box-decoration-clone [overflow-wrap:anywhere] focus-visible:ring-inset"
+              : "inline-flex max-w-[min(14rem,100%)] items-baseline gap-1.5",
+          )}
+        >
+          {wide ? (
+            <>
+              <span className="whitespace-nowrap [&>:first-child]:mr-1.5 [&>svg]:inline">
+                <VariableTypeGlyph parameter={entry?.[2]} />
+                {reference.slice(0, WIDE_PILL_HEAD)}
+              </span>
+              {reference
+                .slice(WIDE_PILL_HEAD)
+                .split(/(?<=[._])/)
+                .map((piece, index) => (
+                  <Fragment key={index}>
+                    {index > 0 ? <wbr /> : null}
+                    {piece}
+                  </Fragment>
+                ))}
+            </>
+          ) : (
+            <>
+              <VariableTypeGlyph parameter={entry?.[2]} />
+              <span className="min-w-0 truncate">{reference}</span>
+            </>
+          )}
         </span>
       </TooltipTrigger>
       <TooltipContent
@@ -260,25 +290,43 @@ function VariablePill({
       </TooltipContent>
     </Tooltip>
   );
+  // Line breaking ignores the padding each wrapped fragment clones, so the wrapper reserves it.
+  return wide && !inFlow ? <span className="block pr-1.5">{pill}</span> : pill;
+}
+
+function isSoleReference(value: string): boolean {
+  const parts = splitJinjaReferences(value);
+  return (
+    parts.filter((part) => typeof part !== "string").length === 1 &&
+    parts.every((part) => typeof part !== "string" || !part.trim())
+  );
 }
 
 function TemplateText({
   value,
   runParameters,
+  inFlow = false,
 }: {
   value: string;
   runParameters: Array<RunParameterEntry>;
+  inFlow?: boolean;
 }) {
+  const parts = splitJinjaReferences(value);
+  const sole = isSoleReference(value);
   return (
     <>
-      {splitJinjaReferences(value).map((part, i) =>
+      {parts.map((part, i) =>
         typeof part === "string" ? (
-          <Fragment key={i}>{part}</Fragment>
+          sole ? null : (
+            <Fragment key={i}>{part}</Fragment>
+          )
         ) : (
           <VariablePill
             key={i}
             reference={part.ref}
             runParameters={runParameters}
+            wide={sole}
+            inFlow={inFlow}
           />
         ),
       )}
@@ -308,10 +356,12 @@ function stringField(source: object, key: string): string | null {
 function resolvePrompt(
   block: WorkflowRunBlock,
   definitionBlocks: Array<WorkflowBlock>,
-): { fields: Array<BlockPromptField>; url: string | null } {
+): BlockCardPrompt {
   if (block.block_type === "code") return { fields: [], url: null };
   const definition = findDefinitionBlock(definitionBlocks, block.label);
   if (definition) {
+    const typed = definitionCardPrompt(definition);
+    if (typed) return typed;
     const fields =
       collectBlockPrompts([definition]).find(
         (prompt) => prompt.blockLabel === definition.label,
@@ -536,25 +586,40 @@ function RunBlockCard({
             ) : null}
             {prompt.fields.length > 0 ? (
               <ClampedText
-                lines={4}
                 pills
                 resetKey={prompt.fields.map((field) => field.prompt).join("\n")}
               >
-                {prompt.fields.map((field, index) => (
-                  <Fragment key={field.fieldLabel}>
-                    {index > 0 ? "\n\n" : null}
-                    {prompt.fields.length > 1 ? (
-                      <span className="text-xs font-medium text-muted-foreground">
-                        {field.fieldLabel}
-                        {"\n"}
-                      </span>
-                    ) : null}
-                    <TemplateText
-                      value={field.prompt}
-                      runParameters={runParameters}
-                    />
-                  </Fragment>
-                ))}
+                {prompt.fields.map((field, index) => {
+                  const beside =
+                    prompt.inlineLabels === true &&
+                    isSoleReference(field.prompt);
+                  return (
+                    <span
+                      key={index}
+                      className={cn(
+                        "block",
+                        beside && "pr-1.5",
+                        index > 0 && "mt-1.5",
+                      )}
+                    >
+                      {prompt.inlineLabels || prompt.fields.length > 1 ? (
+                        <span
+                          className={cn(
+                            "text-xs font-medium text-muted-foreground",
+                            prompt.inlineLabels ? "mr-2" : "block",
+                          )}
+                        >
+                          {field.fieldLabel}
+                        </span>
+                      ) : null}
+                      <TemplateText
+                        value={field.prompt}
+                        runParameters={runParameters}
+                        inFlow={beside}
+                      />
+                    </span>
+                  );
+                })}
               </ClampedText>
             ) : null}
           </div>
