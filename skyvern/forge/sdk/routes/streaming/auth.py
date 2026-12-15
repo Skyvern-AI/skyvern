@@ -13,7 +13,12 @@ from skyvern.forge.sdk.db.datetime_utils import naive_utc_now
 from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType
 from skyvern.forge.sdk.services.org_auth_service import apply_request_org_context, get_current_org
 from skyvern.forge.sdk.services.request_principal import get_request_principal, resolve_request_principal
-from skyvern.forge.sdk.services.stream_embed_token import EmbedPermission, InvalidEmbedToken, verify_embed_token
+from skyvern.forge.sdk.services.stream_embed_token import (
+    EmbedPermission,
+    EmbedTokenClaims,
+    InvalidEmbedToken,
+    verify_embed_token,
+)
 
 LOG = structlog.get_logger()
 
@@ -141,13 +146,47 @@ async def folder_access_denied(websocket: WebSocket, action: str, resource: t.Ma
     return False
 
 
+async def bind_embed_token_principal(claims: EmbedTokenClaims) -> bool:
+    """Bind the minting API key as the principal, re-resolved each time so revoking the key ends its embeds."""
+    try:
+        organization = await app.DATABASE.organizations.get_organization(claims.organization_id)
+        if organization is None:
+            return False
+        allowed_origins = await app.DATABASE.browser_sessions.get_embed_allowed_parent_origins(claims.organization_id)
+        if claims.parent_origin not in allowed_origins:
+            LOG.info("Rejecting embed token whose parent origin is no longer allowed.")
+            return False
+        minting_key = await app.DATABASE.organizations.get_org_api_auth_token_by_id(
+            claims.organization_id, claims.api_key_token_id
+        )
+        if (
+            minting_key is None
+            or not minting_key.valid
+            or (minting_key.expires_at is not None and minting_key.expires_at <= naive_utc_now())
+        ):
+            LOG.info("Rejecting embed token whose minting key was revoked or expired.")
+            return False
+        apply_request_org_context(organization)
+        await resolve_request_principal(
+            claims.organization_id,
+            api_key_type=OrganizationAuthTokenType.api,
+            api_key_token_id=claims.api_key_token_id,
+        )
+    except HTTPException as exc:
+        LOG.info("Rejecting embed token whose minting key is no longer valid.", status_code=exc.status_code)
+        return False
+    except Exception:
+        LOG.warning("Embed token principal lookup failed; denying", exc_info=True)
+        return False
+    return True
+
+
 async def organization_from_embed_token(
     embed_token: str,
     *,
     browser_session_id: str | None,
     required_permission: EmbedPermission,
 ) -> str | None:
-    """Bind the minting API key as the principal, re-resolved on each connect so revoking the key ends its embeds."""
     try:
         claims = verify_embed_token(embed_token)
     except InvalidEmbedToken as exc:
@@ -159,31 +198,7 @@ async def organization_from_embed_token(
     if required_permission == EmbedPermission.control and claims.permission != EmbedPermission.control:
         LOG.info("Rejecting view-only embed token on an input channel.", browser_session_id=browser_session_id)
         return None
-    try:
-        organization = await app.DATABASE.organizations.get_organization(claims.organization_id)
-        if organization is None:
-            return None
-        minting_key = await app.DATABASE.organizations.get_org_api_auth_token_by_id(
-            claims.organization_id, claims.api_key_token_id
-        )
-        if (
-            minting_key is None
-            or not minting_key.valid
-            or (minting_key.expires_at is not None and minting_key.expires_at <= naive_utc_now())
-        ):
-            LOG.info("Rejecting embed token whose minting key was revoked or expired.")
-            return None
-        apply_request_org_context(organization)
-        await resolve_request_principal(
-            claims.organization_id,
-            api_key_type=OrganizationAuthTokenType.api,
-            api_key_token_id=claims.api_key_token_id,
-        )
-    except HTTPException as exc:
-        LOG.info("Rejecting embed token whose minting key is no longer valid.", status_code=exc.status_code)
-        return None
-    except Exception:
-        LOG.warning("Embed token principal lookup failed; denying", exc_info=True)
+    if not await bind_embed_token_principal(claims):
         return None
     return claims.organization_id
 

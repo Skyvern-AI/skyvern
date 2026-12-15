@@ -9,6 +9,7 @@ from skyvern.forge.sdk.services.stream_embed_token import (
     MAX_EMBED_TOKEN_TTL,
     MIN_EMBED_TOKEN_TTL,
     EmbedPermission,
+    normalize_allowed_parent_origins,
     normalize_parent_origin,
 )
 from skyvern.schemas.bot_protection import BotProtection
@@ -185,8 +186,8 @@ class BrowserRecording(BaseModel):
 
 class CreateBrowserSessionEmbedTokenRequest(BaseModel):
     parent_origin: str = Field(
-        description="Origin of the page that frames the embed, such as https://app.example.com. The embed only "
-        "accepts this token from a parent window with this exact origin."
+        description="Origin of the page that frames the embed, such as https://app.example.com. It must be on the "
+        "organization's embed allowlist, and the embed only accepts this token from a parent window with this origin."
     )
     permission: EmbedPermission = Field(
         default=EmbedPermission.view,
@@ -196,7 +197,7 @@ class CreateBrowserSessionEmbedTokenRequest(BaseModel):
         default=int(DEFAULT_EMBED_TOKEN_TTL.total_seconds()),
         ge=int(MIN_EMBED_TOKEN_TTL.total_seconds()),
         le=int(MAX_EMBED_TOKEN_TTL.total_seconds()),
-        description="How long the token can open new stream connections.",
+        description="How long the viewer token the embed receives can open new stream connections.",
     )
 
     @field_validator("parent_origin")
@@ -206,8 +207,29 @@ class CreateBrowserSessionEmbedTokenRequest(BaseModel):
 
 
 class BrowserSessionEmbedTokenResponse(BaseModel):
-    token: str
+    token: str = Field(description="Single-use token that expires in one minute. Post it to the embed's iframe.")
     expires_at: datetime
     permission: EmbedPermission
     parent_origin: str
     embed_url: str
+
+
+class EmbedSettings(BaseModel):
+    allowed_parent_origins: list[str] = Field(
+        description="Origins allowed to frame browser session embeds, such as https://app.example.com.",
+    )
+
+    @field_validator("allowed_parent_origins")
+    @classmethod
+    def validate_allowed_parent_origins(cls, value: list[str]) -> list[str]:
+        return normalize_allowed_parent_origins(value)
+
+
+class ExchangeBrowserSessionEmbedTokenRequest(BaseModel):
+    token: str = Field(max_length=4096)
+
+
+class ExchangeBrowserSessionEmbedTokenResponse(BaseModel):
+    token: str
+    expires_at: datetime
+    permission: EmbedPermission
