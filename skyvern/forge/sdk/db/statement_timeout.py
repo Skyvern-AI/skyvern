@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from typing import TYPE_CHECKING
 
 from sqlalchemy import text
@@ -10,6 +11,8 @@ if TYPE_CHECKING:
 
 # SQLSTATE 57014 is query_canceled, which a statement_timeout expiry raises.
 _STATEMENT_TIMEOUT_SQLSTATE = "57014"
+# A budget this far gone cannot answer anything; spend it provoking the cancellation that ends the read.
+EXHAUSTED_STATEMENT_BUDGET_SECONDS = 0.25
 
 
 def is_statement_timeout(exc: BaseException) -> bool:
@@ -36,3 +39,18 @@ async def apply_statement_timeout(session: AsyncSession, statement_timeout_secon
         text("SELECT set_config('statement_timeout', :statement_timeout, true)"),
         {"statement_timeout": timeout},
     )
+
+
+async def start_statement_budget(session: AsyncSession, budget_seconds: float) -> float:
+    """Apply ``budget_seconds`` as the statement timeout and return the monotonic time the budget runs out."""
+    # Start after checkout so pool wait does not consume the connection-hold budget.
+    await session.connection()
+    budget_expires_at = time.monotonic() + budget_seconds
+    await apply_statement_timeout(session, budget_seconds)
+    return budget_expires_at
+
+
+async def reapply_statement_budget(session: AsyncSession, budget_expires_at: float) -> None:
+    # Each statement gets only what is left of the one budget, so several cannot each take the whole of it.
+    remaining_budget_seconds = budget_expires_at - time.monotonic()
+    await apply_statement_timeout(session, max(remaining_budget_seconds, EXHAUSTED_STATEMENT_BUDGET_SECONDS))
