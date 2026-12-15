@@ -96,6 +96,7 @@ import {
 } from "./RunOutputsSection";
 import { failedBlockRuns, failingBlock } from "./failingBlock";
 import { RunBlockCard } from "./RunBlockCard";
+import { RunValueSourcesContext } from "./variableRunValue";
 import { RunPlaceholder } from "./RunPlaceholder";
 import { RunFeedback } from "@/components/feedback/RunFeedback";
 import { RunHeaderFiles } from "./RunHeaderFiles";
@@ -218,6 +219,10 @@ export function RunView({
     [timeline, workflowRun],
   );
   const pinnedFrameId = useRunViewStore((s) => s.pinnedFrameId);
+  const cardTimeline =
+    (pinnedFrameId && pinnedFrameId !== "stream"
+      ? timeline
+      : currentTimeline) ?? [];
   const pinnedAutomatically = useRunViewStore((s) => s.pinnedAutomatically);
   const activeIteration = useRunViewStore((s) => s.activeIteration);
   const pinFrame = useRunViewStore((s) => s.pinFrame);
@@ -1060,17 +1065,28 @@ export function RunView({
               }}
             />
           </div>
-          <RunBlockCard
-            activeItem={activeItem}
-            timeline={
-              (pinnedFrameId && pinnedFrameId !== "stream"
-                ? timeline
-                : currentTimeline) ?? []
-            }
-            runFinalized={finalized}
-            definitionBlocks={workflow?.workflow_definition?.blocks}
-            runParameters={runInputs.parameters}
-          />
+          <RunValueSourcesContext.Provider
+            value={{
+              workflowRunId: workflowRun.workflow_run_id,
+              workflowId: workflow?.workflow_id ?? null,
+              workflowPermanentId: workflow?.workflow_permanent_id ?? null,
+              workflowTitle: workflow?.title ?? null,
+              browserSessionId: workflowRun.browser_session_id ?? null,
+              definitionParameters:
+                workflow?.workflow_definition?.parameters ?? [],
+              definitionBlocks: workflow?.workflow_definition?.blocks ?? [],
+              timeline: cardTimeline,
+              activeItem,
+            }}
+          >
+            <RunBlockCard
+              activeItem={activeItem}
+              timeline={cardTimeline}
+              runFinalized={finalized}
+              definitionBlocks={workflow?.workflow_definition?.blocks}
+              runParameters={runInputs.parameters}
+            />
+          </RunValueSourcesContext.Provider>
         </div>
       ) : view === "inputs" ? (
         <div className="min-h-0 flex-1 overflow-y-auto">
