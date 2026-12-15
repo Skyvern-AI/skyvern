@@ -641,7 +641,7 @@ def _requested_tile_ctx() -> EmberContext:
 def _install_tile_vision(
     monkeypatch: pytest.MonkeyPatch, calls: dict[str, int], label: str = "Sessions Started"
 ) -> None:
-    async def screenshot(ctx: object, *, dispatch_session_id: object) -> dict:
+    async def screenshot(ctx: object, *, dispatch_session_id: object, **_kwargs: object) -> dict:
         calls["screenshot"] += 1
         return {"ok": True, "data": {"screenshot_base64": base64.b64encode(b"frame").decode()}}
 
