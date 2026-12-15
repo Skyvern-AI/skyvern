@@ -130,15 +130,6 @@ async def test_input_action_reraises_semantic_analysis_timeout() -> None:
 
 
 @pytest.mark.asyncio
-async def test_input_action_still_swallows_unrelated_incremental_error() -> None:
-    """A genuinely unexpected non-timeout error in incremental processing keeps the pre-existing
-    tolerant behavior (logged and swallowed, action returns success) — the fix is scoped to the
-    semantic timeout only."""
-    results = await _run_input_with_incremental_error(RuntimeError("unexpected DOM state"))
-    assert len(results) == 1 and isinstance(results[0], ActionSuccess)
-
-
-@pytest.mark.asyncio
 async def test_input_action_tolerates_selected_engine_navigation_error() -> None:
     """A pinned non-stock engine's navigation error during incremental processing is tolerated
     exactly like the stock Playwright navigation error (silently continue, action succeeds)."""

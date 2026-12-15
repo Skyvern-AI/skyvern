@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import shutil
-from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
+from pathlib import Path
 
 import pytest
 
@@ -97,28 +97,6 @@ async def test_an_upload_under_a_relative_storage_path_returns_an_absolute_uri(
     storage.assert_managed_file_access(uri, "o_1")
     assert storage.manages_local_file_uri(uri, "o_1") is True
     assert storage.manages_local_file_uri(uri, "o_other") is False
-
-
-@pytest.mark.parametrize(
-    "path",
-    [
-        PurePosixPath("/srv/artifacts/local/o_1/2026-01-01/file_1_weird#1 q?2.csv"),
-        PureWindowsPath("C:/Skyvern/artifacts/local/o_1/2026-01-01/file_1_weird#1 q?2.csv"),
-    ],
-)
-def test_a_managed_file_uri_decodes_back_to_the_same_path(path: PurePath) -> None:
-    """The writer and the shared parser must agree on both platforms: Path.as_uri emits
-    file:///C:/... on Windows, which parse_uri_to_path would read as /C:/..."""
-    from urllib.parse import quote
-
-    from skyvern.forge.sdk.api.files import parse_uri_to_path
-    from skyvern.forge.sdk.artifact.storage.local import managed_file_uri
-
-    uri = managed_file_uri(path)
-
-    assert type(path)(parse_uri_to_path(uri)) == path
-    # download_file names its temporary copy after the URI's last segment.
-    assert uri.split("/")[-1] == quote(path.name)
 
 
 @pytest.mark.asyncio

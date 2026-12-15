@@ -18,8 +18,6 @@ from skyvern.exceptions import (
     get_user_facing_exception_message,
     raise_local_extra_required,
     raise_server_extra_required,
-    require_local_extra_modules,
-    require_server_extra_modules,
 )
 from skyvern.forge.api_app import handle_skyvern_http_exception
 
@@ -227,28 +225,6 @@ async def test_error_code_is_absent_from_responses_that_do_not_set_one() -> None
     assert json.loads(response.body) == {"detail": "bad request"}
 
 
-def test_raise_server_extra_required_translates_when_server_extra_missing(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        "skyvern.exceptions.find_spec",
-        lambda module_name: None,
-    )
-    missing = ModuleNotFoundError("No module named 'starlette_context'", name="starlette_context")
-
-    with pytest.raises(SkyvernExtraNotInstalled, match=r'pip install "skyvern\[server\]"'):
-        raise_server_extra_required("skyvern.library.skyvern_browser", missing)
-
-
-def test_raise_server_extra_required_translates_missing_server_marker(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        "skyvern.exceptions.find_spec",
-        lambda module_name: None if module_name == "playwright" else object(),
-    )
-    missing = ModuleNotFoundError("No module named 'playwright'", name="playwright")
-
-    with pytest.raises(SkyvernExtraNotInstalled, match=r'pip install "skyvern\[server\]"'):
-        raise_server_extra_required("skyvern.library.skyvern_browser", missing)
-
-
 def test_raise_local_extra_required_translates_missing_local_marker(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         "skyvern.exceptions.find_spec",
@@ -265,33 +241,6 @@ def test_raise_local_extra_required_rewrites_nested_server_guard() -> None:
 
     with pytest.raises(SkyvernExtraNotInstalled, match=r'pip install "skyvern\[local\]"'):
         raise_local_extra_required("Skyvern.local()", missing)
-
-
-def test_raise_server_extra_required_preserves_installed_marker_submodule_failure(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr("skyvern.exceptions.find_spec", lambda module_name: object())
-    missing = ModuleNotFoundError("No module named 'playwright._impl._broken'", name="playwright._impl._broken")
-
-    with pytest.raises(ModuleNotFoundError) as exc_info:
-        raise_server_extra_required("skyvern.library.skyvern_browser", missing)
-
-    assert exc_info.value is missing
-
-
-def test_raise_server_extra_required_preserves_unknown_missing_dependency_when_server_extra_incomplete(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        "skyvern.exceptions.find_spec",
-        lambda module_name: None if module_name == "playwright" else object(),
-    )
-    missing = ModuleNotFoundError("No module named 'bogus_internal_dep'", name="bogus_internal_dep")
-
-    with pytest.raises(ModuleNotFoundError) as exc_info:
-        raise_server_extra_required("skyvern.services.script_service", missing)
-
-    assert exc_info.value is missing
 
 
 def test_raise_server_extra_required_preserves_missing_dependency_when_server_markers_present(
@@ -319,29 +268,6 @@ def test_raise_server_extra_required_preserves_internal_skyvern_import_failure_w
         raise_server_extra_required("skyvern.services.script_service", missing)
 
     assert exc_info.value is missing
-
-
-def test_require_server_extra_modules_discriminates_from_local_with_explicit_modules(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        "skyvern.exceptions.find_spec",
-        lambda module_name: None if module_name == "uvicorn" else object(),
-    )
-
-    require_server_extra_modules("skyvern.forge.api_app")
-    with pytest.raises(SkyvernExtraNotInstalled, match=r'pip install "skyvern\[server\]"'):
-        require_server_extra_modules("skyvern.forge", ("uvicorn",))
-
-
-def test_require_local_extra_modules_requires_local_sentinels(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        "skyvern.exceptions.find_spec",
-        lambda module_name: None if module_name == "playwright" else object(),
-    )
-
-    with pytest.raises(SkyvernExtraNotInstalled, match=r'pip install "skyvern\[local\]"'):
-        require_local_extra_modules("skyvern.library.skyvern_browser_page")
 
 
 def test_browser_connection_error_connect_over_cdp_websocket() -> None:

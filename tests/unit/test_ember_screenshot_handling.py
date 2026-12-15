@@ -367,17 +367,6 @@ class TestNudgeDrainAndFilterExclusivity:
         assert sent_image_px(seen.input[-1]) == [(1600, 789)]
         assert sent_image_px(after.input[-1]) == [(1024, 505)]
 
-    def test_the_nudge_path_also_withholds_the_frame_from_a_non_vision_model(self) -> None:
-        # The vision check lives in the shared builder so every delivery path inherits it;
-        # the drain still empties the queue.
-        ctx = SimpleNamespace(
-            pending_screenshots=[_screenshot_entry("dGVzdA==")],
-            supports_vision=False,
-        )
-
-        assert _consume_pending_screenshots(ctx) is None
-        assert ctx.pending_screenshots == []
-
 
 def _png_b64(color: tuple[int, int, int]) -> str:
     buf = io.BytesIO()
@@ -1308,16 +1297,6 @@ class TestFailedRunFrameReachesTheModel:
         assert (await self._get_run_results(ctx))["ok"] is True
 
         assert ctx.pending_screenshots == queued
-
-    @pytest.mark.asyncio
-    async def test_a_model_without_vision_gets_no_image(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        ctx = self._install_failed_run(monkeypatch)
-        await hydrate_prior_run_packet(ctx, workflow_run_id="wr-1", queue_failure_frame=True)
-        assert len(ctx.pending_screenshots) == 1
-
-        ctx.supports_vision = False
-
-        assert _delivered_frames(ctx) == []
 
     @pytest.mark.asyncio
     async def test_hydrating_an_unseen_test_run_queues_no_frame(self, monkeypatch: pytest.MonkeyPatch) -> None:

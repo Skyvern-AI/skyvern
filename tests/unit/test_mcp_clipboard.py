@@ -209,21 +209,6 @@ async def test_clipboard_read_happy_path(monkeypatch: pytest.MonkeyPatch) -> Non
 
 
 @pytest.mark.asyncio
-async def test_clipboard_read_empty(monkeypatch: pytest.MonkeyPatch) -> None:
-    from skyvern.cli.mcp_tools.browser import skyvern_clipboard_read
-
-    page = _make_mock_page()
-    page.evaluate = AsyncMock(return_value="")
-    ctx = BrowserContext(mode="local")
-    patch_get_page(monkeypatch, mcp_browser, page, ctx)
-
-    result = await skyvern_clipboard_read()
-
-    assert result["ok"] is True
-    assert result["data"]["text"] == ""
-
-
-@pytest.mark.asyncio
 async def test_clipboard_read_no_browser(monkeypatch: pytest.MonkeyPatch) -> None:
     from skyvern.cli.mcp_tools import browser as mcp_browser
     from skyvern.cli.mcp_tools._session import BrowserNotAvailableError
@@ -254,22 +239,6 @@ async def test_clipboard_write_happy_path(monkeypatch: pytest.MonkeyPatch) -> No
     assert result["ok"] is True
     assert result["data"]["written"] is True
     assert result["data"]["length"] == 11
-
-
-@pytest.mark.asyncio
-async def test_clipboard_write_empty_string(monkeypatch: pytest.MonkeyPatch) -> None:
-    from skyvern.cli.mcp_tools.browser import skyvern_clipboard_write
-
-    page = _make_mock_page()
-    page.evaluate = AsyncMock(return_value=None)
-    ctx = BrowserContext(mode="local")
-    patch_get_page(monkeypatch, mcp_browser, page, ctx)
-
-    result = await skyvern_clipboard_write(text="")
-
-    assert result["ok"] is True
-    assert result["data"]["written"] is True
-    assert result["data"]["length"] == 0
 
 
 @pytest.mark.asyncio

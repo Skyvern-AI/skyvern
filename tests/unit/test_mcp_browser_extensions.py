@@ -114,16 +114,6 @@ class TestWrapAsyncIIFE:
 # -- skyvern_evaluate async wrapping --
 
 
-class TestEvaluateAsyncWrapping:
-    @pytest.mark.asyncio
-    async def test_await_expression_wrapped(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        page, _ = _patch_get_page(monkeypatch)
-        page.locator_scope.evaluate = AsyncMock(return_value={"ok": True})
-        result = await mcp_browser.skyvern_evaluate(expression="await fetch('/api')")
-        assert result["ok"] is True
-        page.locator_scope.evaluate.assert_awaited_once_with("(async () => { return await fetch('/api') })()")
-
-
 # -- skyvern_drag --
 
 

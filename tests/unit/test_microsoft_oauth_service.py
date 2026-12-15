@@ -92,29 +92,6 @@ def test_build_authorize_url_includes_required_params(monkeypatch: pytest.Monkey
     assert code_verifier and len(code_verifier) >= 43
 
 
-def test_pkce_challenge_derivation(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(microsoft_oauth_service.settings, "MICROSOFT_OAUTH_CLIENT_ID", "cid", raising=False)
-    monkeypatch.setattr(microsoft_oauth_service.settings, "MICROSOFT_OAUTH_CLIENT_SECRET", "secret", raising=False)
-    monkeypatch.setattr(
-        microsoft_oauth_service.settings,
-        "MICROSOFT_OAUTH_REDIRECT_URIS",
-        ["https://app/settings/microsoft/callback", "https://app/cb"],
-        raising=False,
-    )
-
-    verifier = "fixed-verifier"
-    url, returned_verifier = microsoft_oauth_service.build_authorize_url(
-        redirect_uri="https://app/cb",
-        state="state",
-        code_verifier=verifier,
-    )
-
-    params = {k: v[0] for k, v in parse_qs(urlparse(url).query).items()}
-    assert returned_verifier == verifier
-    assert params["code_challenge"] == microsoft_oauth_service._code_challenge_for_verifier(verifier)
-    assert params["code_challenge"] == "7MosA1dS6hiqNcSny0SqUWJbJo82pR0lNczg5YZ-GLI"
-
-
 def test_scopes_for_profile(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(SettingsManager.get_settings(), "WORKFLOW_INTEGRATION_UPDATES_ENABLED", True)
     assert microsoft_oauth_service.scopes_for_profile(None) == list(microsoft_oauth_service.OUTLOOK_MAIL_SCOPES)

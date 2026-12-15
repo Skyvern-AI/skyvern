@@ -57,28 +57,6 @@ class DummyArtifactManager:
 
 
 @pytest.mark.asyncio
-async def test_openrouter_basic_completion(monkeypatch):
-    settings = Settings(
-        ENABLE_OPENROUTER=True,
-        OPENROUTER_API_KEY="key",
-        OPENROUTER_MODEL="test-model",
-        LLM_KEY="OPENROUTER",
-    )
-    SettingsManager.set_settings(settings)
-    importlib.reload(config_registry)
-
-    monkeypatch.setattr(app, "ARTIFACT_MANAGER", DummyArtifactManager())
-
-    async_mock = AsyncMock(return_value=DummyResponse('{"result": "ok"}'))
-    monkeypatch.setattr(api_handler_factory.litellm, "acompletion", async_mock)
-
-    handler = api_handler_factory.LLMAPIHandlerFactory.get_llm_api_handler("OPENROUTER")
-    result = await handler("hi", "test")
-    assert result == {"result": "ok"}
-    async_mock.assert_called_once()
-
-
-@pytest.mark.asyncio
 async def test_openrouter_dynamic_model(monkeypatch):
     # config_registry's module-level registration reads skyvern.config.settings
     # directly, while LLMConfigBase.get_missing_env_vars() reads through

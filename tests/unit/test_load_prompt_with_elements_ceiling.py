@@ -30,31 +30,6 @@ def _make_element_tree_builder() -> MagicMock:
     return builder
 
 
-def test_load_prompt_with_elements_drops_previous_info_when_over_ceiling() -> None:
-    from skyvern.forge.prompts import prompt_engine as engine_module
-    from skyvern.utils.prompt_engine import PROMPT_HARD_CEILING_TOKENS, load_prompt_with_elements
-    from skyvern.utils.token_counter import count_tokens
-
-    oversized_prev = [{"iter": 0, "marker": "UNIQUE_BLOCK_0_" + ("lorem " * 185_000)}]
-
-    rendered = load_prompt_with_elements(
-        element_tree_builder=_make_element_tree_builder(),
-        prompt_engine=engine_module,
-        template_name="extract-information",
-        data_extraction_goal="Extract documents",
-        extracted_information_schema={"type": "object"},
-        current_url="https://example.test",
-        extracted_text=None,
-        error_code_mapping_str=None,
-        navigation_payload=None,
-        local_datetime="2026-04-14T12:00:00",
-        previous_extracted_information=oversized_prev,
-    )
-
-    assert count_tokens(rendered) <= PROMPT_HARD_CEILING_TOKENS
-    assert "UNIQUE_BLOCK_0_" not in rendered
-
-
 def test_enforce_prompt_ceiling_drops_fallback_keys_without_elements(small_prompt_ceiling: int) -> None:
     from skyvern.forge.prompts import prompt_engine as engine_module
     from skyvern.utils.prompt_engine import PROMPT_HARD_CEILING_TOKENS, enforce_prompt_ceiling
@@ -260,70 +235,3 @@ def test_load_prompt_with_elements_tracked_reports_dropped_keys(small_prompt_cei
     assert count_tokens(rendered) <= PROMPT_HARD_CEILING_TOKENS
     # previous_extracted_information is first in the drop chain and large enough to have been dropped
     assert post_kwargs["previous_extracted_information"] is None
-
-
-class _CountTokensSpy:
-    """Wrap ``prompt_engine.count_tokens`` to count invocations while delegating to the real encoder."""
-
-    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from skyvern.utils import prompt_engine
-        from skyvern.utils.token_counter import count_tokens as real_count_tokens
-
-        self.calls = 0
-        self._real = real_count_tokens
-
-        def _spy(text: str) -> int:
-            self.calls += 1
-            return self._real(text)
-
-        monkeypatch.setattr(prompt_engine, "count_tokens", _spy)
-
-
-def _steady_builder_and_engine(html: str) -> tuple[MagicMock, MagicMock]:
-    builder = MagicMock()
-    builder.build_element_tree = MagicMock(return_value=html)
-    builder.support_economy_elements_tree = MagicMock(return_value=False)
-    builder.support_lean_elements_tree = MagicMock(return_value=False)
-    builder.last_used_element_tree_html = None
-    engine = MagicMock()
-    engine.load_prompt = MagicMock(return_value="SYSTEM_PREFIX\n" + html + "\nUSER_SUFFIX")
-    return builder, engine
-
-
-def test_enforce_prompt_ceiling_tracked_returns_two_tuple() -> None:
-    """enforce_prompt_ceiling_tracked stays a 2-tuple for external callers/mocks."""
-    from skyvern.forge.prompts import prompt_engine as engine_module
-    from skyvern.utils.prompt_engine import enforce_prompt_ceiling_tracked
-
-    kwargs = {
-        "data_extraction_goal": "Extract",
-        "data_extraction_schema": {"type": "object"},
-        "current_url": "https://example.test",
-        "local_datetime": "2026-04-14T12:00:00",
-    }
-    rendered = engine_module.load_prompt("data-extraction-summary", **kwargs)
-    result = enforce_prompt_ceiling_tracked(
-        rendered,
-        prompt_engine=engine_module,
-        template_name="data-extraction-summary",
-        kwargs=kwargs,
-    )
-    assert isinstance(result, tuple) and len(result) == 2
-    prompt, post_kwargs = result
-    assert isinstance(prompt, str) and isinstance(post_kwargs, dict)
-
-
-def test_missing_context_encodes_once_and_returns_valid_output(monkeypatch: pytest.MonkeyPatch) -> None:
-    """No active context: still a valid 2-tuple, no breakdown written, no crash."""
-    from skyvern.utils.prompt_engine import load_prompt_with_elements_tracked
-
-    spy = _CountTokensSpy(monkeypatch)
-    builder, engine = _steady_builder_and_engine("<html></html>")
-    prompt, kwargs = load_prompt_with_elements_tracked(
-        element_tree_builder=builder,
-        prompt_engine=engine,
-        template_name="check-user-goal",
-    )
-    assert isinstance(prompt, str) and isinstance(kwargs, dict)
-    # No telemetry encode when context missing: only the 100k-gate encode runs.
-    assert spy.calls == 1

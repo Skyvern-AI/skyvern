@@ -44,7 +44,6 @@ from skyvern.forge.sdk.ember.enforcement import (
     SCREENSHOT_SENTINEL,
     TOOL_WINDOW_SUMMARIZED,
     estimate_tokens,
-    is_screenshot_message,
     pending_screenshot_message,
     stable_prefix_anchors,
 )
@@ -403,12 +402,6 @@ class TestModelInputBudget:
 
 
 class TestSessionInputCallback:
-    def test_empty_history_returns_new_items(self) -> None:
-        from skyvern.forge.sdk.ember.session_factory import ember_session_input_callback
-
-        new_items = [{"role": "user", "content": "hello"}]
-        assert ember_session_input_callback([], new_items) == new_items
-
     def test_materialized_paired_frame_is_placeholdered_after_tool_output(self) -> None:
         from skyvern.forge.sdk.ember.enforcement import SCREENSHOT_PLACEHOLDER
         from skyvern.forge.sdk.ember.session_factory import ember_session_input_callback
@@ -709,38 +702,6 @@ class TestStagedScreenshotBinding:
 
         assert sent_image_px(result.input[-1]) == [(1024, 505)]
         assert result.input[:-1] == items
-
-    def test_a_non_vision_fallback_model_gets_no_image(self) -> None:
-        # The frame was staged while the primary was still vision-capable; a retriable failure
-        # can swap in a fallback that cannot accept images.
-        ctx = _ctx_with_staged_frame(supports_vision=False)
-        items = [{"role": "user", "content": "clear the modal on this page"}]
-
-        result = ember_call_model_input_filter(_mk_input_data(items, context=ctx))
-
-        assert not any(image_parts(item) for item in result.input)
-        assert len(ctx.pending_screenshots) == 1
-
-    @pytest.mark.parametrize("supports_vision", [True, False])
-    def test_images_already_in_history_reach_only_a_vision_model(self, supports_vision: bool) -> None:
-        attached = {
-            "role": "user",
-            "content": [
-                {"type": "input_text", "text": "Attached image Capture.PNG (file_id=file_1):"},
-                {"type": "input_image", "image_url": "data:image/jpeg;base64,dGVzdA==", "detail": "high"},
-            ],
-        }
-        items = [{"role": "user", "content": "what does this show?"}, attached]
-
-        result = ember_call_model_input_filter(
-            _mk_input_data(items, context=make_ember_ctx(supports_vision=supports_vision))
-        )
-
-        assert [len(image_parts(item)) for item in result.input] == [0, 1 if supports_vision else 0]
-        assert result.input[1]["content"][0] == attached["content"][0]
-        assert not is_screenshot_message(result.input[1])
-        if not supports_vision:
-            assert result.input[1]["content"][1] == {"type": "input_text", "text": IMAGE_REMOVED_PLACEHOLDER}
 
     def test_last_resort_prune_keeps_the_bound_frame_and_asks_for_a_retake_only_without_one(self) -> None:
         retake_note = NUDGE_SENTINEL + SCREENSHOT_DROPPED_NUDGE

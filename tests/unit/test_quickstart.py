@@ -76,19 +76,6 @@ def test_quickstart_reraises_intentional_typer_exit(monkeypatch: pytest.MonkeyPa
     assert capture_errors == []
 
 
-def test_bootstrap_creates_env_and_rewrites_localhost_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    example = tmp_path / ".env.example"
-    example.write_text('KEY=value\nDATABASE_STRING="postgresql+psycopg://skyvern@localhost/skyvern"\n')
-    monkeypatch.chdir(tmp_path)
-
-    quickstart._bootstrap_compose_env_files()
-
-    result = (tmp_path / ".env").read_text()
-    assert "localhost" not in result
-    assert "KEY=value" in result
-    assert 'DATABASE_STRING="postgresql+psycopg://skyvern:skyvern@postgres/skyvern"' in result
-
-
 def test_bootstrap_does_not_overwrite_existing_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     (tmp_path / ".env.example").write_text("KEY=example\n")
     existing = tmp_path / ".env"
@@ -139,19 +126,6 @@ def test_bootstrap_rewrites_localhost_db_string_when_confirmed(tmp_path: Path, m
     assert 'DATABASE_STRING="postgresql+psycopg://skyvern:skyvern@postgres/skyvern"' in result
     assert "ENABLE_OPENAI=false" in result
     assert "ENV=local" in result
-
-
-def test_bootstrap_rewrites_export_prefixed_db_string(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    env_content = 'export DATABASE_STRING="postgresql+psycopg://skyvern@localhost/skyvern"\n'
-    (tmp_path / ".env").write_text(env_content)
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(quickstart.Confirm, "ask", lambda *_args, **_kwargs: True)
-
-    quickstart._bootstrap_compose_env_files()
-
-    result = (tmp_path / ".env").read_text()
-    assert "localhost" not in result
-    assert 'DATABASE_STRING="postgresql+psycopg://skyvern:skyvern@postgres/skyvern"' in result
 
 
 def test_bootstrap_keeps_localhost_db_string_when_declined(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

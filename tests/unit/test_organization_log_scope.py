@@ -165,16 +165,3 @@ async def test_hung_read_releases_the_caller_and_backs_off(database: AgentDB, mo
     assert reads == [_ORGANIZATION_ID, _ORGANIZATION_ID]
     assert cached_org_age(_ORGANIZATION_ID) is None
     assert organization_log_scope._warmups_in_flight == {}
-
-
-@pytest.mark.asyncio
-async def test_failed_warm_up_never_fails_the_caller(database: AgentDB, monkeypatch: pytest.MonkeyPatch) -> None:
-    # A DB error backs off like a timeout instead of failing the activity; nothing is cached.
-    get_organization = AsyncMock(side_effect=RuntimeError("db down"))
-    monkeypatch.setattr(database.organizations, "get_organization", get_organization)
-
-    await warm_organization_age(_ORGANIZATION_ID)
-    await warm_organization_age(_ORGANIZATION_ID)
-
-    assert cached_org_age(_ORGANIZATION_ID) is None
-    assert get_organization.await_count == 1

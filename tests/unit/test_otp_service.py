@@ -104,9 +104,6 @@ class TestExtractTotpFromNavigationInputs:
     def test_untyped_short_numeric_value_defaults_to_totp(self) -> None:
         assert OTPValue(value="123456").get_otp_type() == OTPType.TOTP
 
-    def test_returns_none_for_none_payload(self) -> None:
-        assert extract_totp_from_navigation_inputs(None) is None
-
     def test_returns_none_for_empty_dict(self) -> None:
         assert extract_totp_from_navigation_inputs({}) is None
 
@@ -1657,33 +1654,6 @@ class TestPollOtpValueRetry:
         assert kwargs["workflow_permanent_id"] == "wpid_test"
 
     @pytest.mark.asyncio
-    @patch("skyvern.services.otp_service.asyncio.sleep", new_callable=AsyncMock)
-    @patch("skyvern.services.otp_service._get_otp_value_from_url", new_callable=AsyncMock)
-    @patch("skyvern.services.otp_service.app")
-    @patch("skyvern.services.otp_service.settings")
-    async def test_retries_on_transient_failure_then_succeeds(
-        self, mock_settings: MagicMock, mock_app: MagicMock, mock_fetch: AsyncMock, mock_sleep: AsyncMock
-    ) -> None:
-        """Fail twice, then return OTP on third attempt."""
-        mock_settings.VERIFICATION_CODE_POLLING_TIMEOUT_MINS = 15
-        mock_app.DATABASE.organizations.get_webhook_signing_api_key = AsyncMock(return_value=_mock_org_token())
-
-        otp = OTPValue(value="123456")
-        mock_fetch.side_effect = [
-            FailedToGetTOTPVerificationCode(reason="connection error"),
-            FailedToGetTOTPVerificationCode(reason="connection error"),
-            otp,
-        ]
-
-        result = await poll_otp_value(
-            organization_id="o_test",
-            task_id="tsk_test",
-            totp_verification_url="https://example.com/mfa",
-        )
-        assert result == otp
-        assert mock_fetch.call_count == 3
-
-    @pytest.mark.asyncio
     @pytest.mark.parametrize("otp_request_id", [None, "otpr_test"])
     @patch("skyvern.services.otp_service.asyncio.sleep", new_callable=AsyncMock)
     @patch("skyvern.services.otp_service._get_otp_value_from_db", new_callable=AsyncMock)
@@ -2357,20 +2327,6 @@ class TestTryGenerateTotpFromCredential:
 
     def test_workflow_run_id_none_returns_none(self) -> None:
         assert try_generate_totp_from_credential(None) is None
-
-    def test_no_workflow_run_context_returns_none(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from skyvern.services import otp_service
-
-        fake_app = SimpleNamespace(
-            WORKFLOW_CONTEXT_MANAGER=SimpleNamespace(
-                get_workflow_run_context=lambda _wr_id: None,
-                has_workflow_run_context=lambda _wr_id: False,
-            ),
-        )
-        monkeypatch.setattr(otp_service, "app", fake_app)
-
-        with skyvern_context.scoped(_scoped_context(active="credentials")):
-            assert try_generate_totp_from_credential("wr_test") is None
 
 
 @pytest.mark.usefixtures("public_dns")

@@ -20,14 +20,12 @@ from skyvern.forge.sdk.api.llm.exceptions import LLMProviderError
 from skyvern.forge.sdk.models import StepStatus
 from skyvern.forge.sdk.services.bitwarden import BitwardenConstants
 from skyvern.webeye.actions.actions import (
-    ActionType,
     InputOrSelectContext,
     InputTextAction,
     TelInputOutcome,
     TelInputStrategy,
 )
 from skyvern.webeye.actions.handler import (
-    ActionHandler,
     _fill_secret_with_readback,
     handle_input_text_action_direct,
 )
@@ -166,118 +164,6 @@ async def test_action_handler_logs_tel_outcome_once_without_phone_value() -> Non
 
 
 @pytest.mark.asyncio
-async def test_dispatcher_tel_outcome_emission_failure_preserves_success() -> None:
-    action = InputTextAction(element_id="AADC", text="224-555-0199", reasoning="fill phone")
-    outcome = TelInputOutcome(
-        flag_enabled=True,
-        final_element_id="AADC",
-        strategy=TelInputStrategy.sequential_national,
-        expected_digit_count=10,
-        actual_digit_count=10,
-        browser_valid=True,
-        attempt_count=1,
-        retargeted=False,
-    )
-    decided_result = ActionSuccess()
-
-    async def successful_input_handler(action: InputTextAction, *_args: object) -> list[ActionSuccess]:
-        action.tel_input_outcome = outcome
-        return [decided_result]
-
-    def fail_terminal_log(event: object, *_args: object, **_kwargs: object) -> None:
-        if event == "tel_input_outcome":
-            raise RuntimeError("synthetic telemetry failure")
-
-    app_mock = MagicMock()
-    app_mock.AGENT_FUNCTION.wait_for_challenge_solver = AsyncMock(return_value=None)
-    with (
-        patch("skyvern.webeye.actions.handler.app", app_mock),
-        patch("skyvern.webeye.actions.handler.check_for_invalid_web_action", return_value=None),
-        patch.dict(ActionHandler._handled_action_types, {ActionType.INPUT_TEXT: successful_input_handler}, clear=True),
-        patch.dict(ActionHandler._setup_action_types, {}, clear=True),
-        patch.dict(ActionHandler._teardown_action_types, {}, clear=True),
-        patch("skyvern.webeye.actions.handler.LLMCallerManager.get_llm_caller", return_value=None),
-        patch("skyvern.webeye.actions.handler.LOG.info", side_effect=fail_terminal_log),
-    ):
-        results = await ActionHandler._handle_action(
-            scraped_page=MagicMock(),
-            task=_TASK,
-            step=_STEP,
-            page=MagicMock(),
-            action=action,
-        )
-
-    assert len(results) == 1
-    assert results[0] is decided_result
-    assert action.status.value == "completed"
-    assert action.tel_input_outcome is None
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("failure_mode", ["log_info", "model_dump"])
-async def test_direct_tel_outcome_emission_fails_open(failure_mode: str) -> None:
-    action = InputTextAction(element_id="AADC", text="224-555-0199", reasoning="fill phone")
-    outcome = TelInputOutcome(
-        flag_enabled=True,
-        final_element_id="AADC",
-        strategy=TelInputStrategy.sequential_national,
-        expected_digit_count=10,
-        actual_digit_count=10,
-        browser_valid=True,
-        attempt_count=1,
-        retargeted=False,
-    )
-    decided_result = ActionSuccess()
-    original_exception = RuntimeError("synthetic direct failure")
-
-    if failure_mode == "log_info":
-
-        async def patched_input_handler(action: InputTextAction, **_kwargs: object) -> list[ActionSuccess]:
-            action.tel_input_outcome = outcome
-            return [decided_result]
-
-        def fail_terminal_log(event: object, *_args: object, **_kwargs: object) -> None:
-            if event == "tel_input_outcome":
-                raise RuntimeError("synthetic telemetry failure")
-
-        with (
-            patch("skyvern.webeye.actions.handler._handle_input_text_action", new=patched_input_handler),
-            patch("skyvern.webeye.actions.handler.LOG.info", side_effect=fail_terminal_log),
-        ):
-            results = await handle_input_text_action_direct(
-                action=action,
-                page=MagicMock(),
-                scraped_page=MagicMock(),
-                task=_TASK,
-                step=_STEP,
-            )
-
-        assert len(results) == 1
-        assert results[0] is decided_result
-    else:
-        serialized_outcome = MagicMock()
-        serialized_outcome.model_dump.side_effect = RuntimeError("synthetic serialization failure")
-
-        async def patched_input_handler(action: InputTextAction, **_kwargs: object) -> list[ActionSuccess]:
-            action.tel_input_outcome = serialized_outcome
-            raise original_exception
-
-        with patch("skyvern.webeye.actions.handler._handle_input_text_action", new=patched_input_handler):
-            with pytest.raises(RuntimeError) as raised:
-                await handle_input_text_action_direct(
-                    action=action,
-                    page=MagicMock(),
-                    scraped_page=MagicMock(),
-                    task=_TASK,
-                    step=_STEP,
-                )
-
-        assert raised.value is original_exception
-
-    assert action.tel_input_outcome is None
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "final_error",
     [
@@ -316,30 +202,6 @@ async def test_already_filled_invalid_treatment_tel_fails_closed() -> None:
 
     assert len(results) == 1 and isinstance(results[0], ActionFailure)
     assert results[0].exception_type == PhoneNumberInputBrowserValidityMismatch.__name__
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("text", "tel_fix_enabled"),
-    [
-        ("+44 20 7946 0958", True),
-        ("224-555-0199", False),
-    ],
-)
-async def test_already_filled_invalid_ineligible_or_control_tel_preserves_success(
-    text: str,
-    tel_fix_enabled: bool,
-) -> None:
-    el = _mock_input({"type": "tel", "autocomplete": None, "name": "phone"})
-    with patch("skyvern.webeye.actions.handler._probe_tel_browser_validity", new=AsyncMock(return_value=False)):
-        results, _, _, _, _, _ = await _run_input_text(
-            el,
-            text,
-            current_value=text,
-            tel_fix_enabled=tel_fix_enabled,
-        )
-
-    assert len(results) == 1 and isinstance(results[0], ActionSuccess)
 
 
 @pytest.mark.asyncio

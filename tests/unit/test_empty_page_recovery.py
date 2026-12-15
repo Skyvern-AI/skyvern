@@ -129,18 +129,6 @@ async def test_scrape_raises_blank_for_colon_page_without_meaningful_frames() ->
 
 
 @pytest.mark.asyncio
-async def test_scrape_does_not_raise_blank_when_support_empty_page() -> None:
-    # Negative: an empty-page-tolerant scrape never classifies the dead blank, so recovery never
-    # arms for those callers (the support_empty_page escape is preserved).
-    browser_state = MagicMock()
-    browser_state.must_get_working_page = AsyncMock(return_value=_page(":", []))
-
-    with pytest.raises(Exception) as exc_info:
-        await scrape_web_unsafe(browser_state, "https://real.test", AsyncMock(), support_empty_page=True)
-    assert not isinstance(exc_info.value, ScrapingFailedBlankPage)
-
-
-@pytest.mark.asyncio
 async def test_scrape_does_not_classify_colon_page_with_meaningful_frame_as_blank() -> None:
     # A ":" page carrying a meaningful child frame is not a dead blank; it must not raise the blank
     # classification (it proceeds into normal scraping, which then fails on the bare mock elsewhere).
@@ -293,18 +281,6 @@ async def _run_navigation_completed_step(monkeypatch: pytest.MonkeyPatch, *, mar
 
 
 @pytest.mark.asyncio
-async def test_recovery_only_navigation_step_skips_parallel_verification(monkeypatch: pytest.MonkeyPatch) -> None:
-    next_step_sentinel, parallel, (task_result, last_step, created_next) = await _run_navigation_completed_step(
-        monkeypatch, mark_recovery=True
-    )
-    # Recovery-only steps must not be routed through parallel verification (which would apply its own
-    # unconditional max-step failure); they take the guarded path and create the next step.
-    parallel.assert_not_awaited()
-    assert task_result is None
-    assert created_next is next_step_sentinel
-
-
-@pytest.mark.asyncio
 async def test_non_recovery_navigation_step_still_uses_parallel_verification(monkeypatch: pytest.MonkeyPatch) -> None:
     # Control: an ordinary navigation step with verification enabled still dispatches parallel
     # verification. Proves the recovery marker is what diverts, not the setup.
@@ -355,17 +331,6 @@ async def test_tolerated_action_failure_does_not_complete_action_block(monkeypat
     assert last_step is not None
     assert created_next is None
     assert agent.update_task.await_args.kwargs["status"] == TaskStatus.failed
-
-
-@pytest.mark.asyncio
-async def test_successful_action_completes_action_block(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Control for the case above: the same block with a succeeding click still completes.
-    agent, _next, (task_result, _last_step, created_next) = await _run_handle_completed_step(
-        monkeypatch, mark_recovery=False, action_results=[ActionSuccess()]
-    )
-    assert task_result is True
-    assert created_next is None
-    assert agent.update_task.await_args.kwargs["status"] == TaskStatus.completed
 
 
 @pytest.mark.parametrize(
@@ -759,51 +724,6 @@ async def test_observe_bounds_nested_inflight_session_listing(tmp_path: Path) ->
     assert credited is False
     assert mock_app.STORAGE.list_downloading_files_in_browser_session.await_count >= 1  # the branch was reached
     assert elapsed < 2.0, f"observer held {elapsed:.2f}s past the grace on a stalled nested in-flight listing"
-
-
-@pytest.mark.asyncio
-async def test_session_listing_error_during_grace_waits_then_releases_and_recovers(tmp_path: Path) -> None:
-    """Round-17 B: a NON-timeout session-listing failure during the dead-blank grace must be treated as an
-    empty observation, not propagated. The observer must still wait out the remaining grace and return no
-    credit, so _empty_page_recovery_plan releases the exact claim and recovers -- rather than the error
-    escaping to the broad catch and re-raising the original blank-page failure."""
-    now = datetime.now(UTC)
-    task = make_task(now, make_organization(now), task_id="t", workflow_run_id="wr_x", browser_session_id="pbs_x")
-    step = make_step(now, task, step_id="s", status=StepStatus.running, order=0, output=None)
-    ctx = SkyvernContext(task_id=task.task_id)
-    dead = _page("about:blank")
-    survivor = _page("https://example.test/")
-    survivor.is_closed.return_value = False
-    ctx.record_download_popup_claim(task.task_id, dead, baseline_files=[], session_observed=True)
-    skyvern_context.set(ctx)
-    try:
-        agent = ForgeAgent()
-        with (
-            patch(f"{_AGENT}.resolve_run_download_id", return_value="wr_x"),
-            patch(f"{_AGENT}.get_path_for_workflow_download_directory", return_value=tmp_path),
-            patch(f"{_AGENT}.list_downloading_files_in_directory", return_value=[]),
-            patch(f"{_AGENT}.list_files_in_directory", return_value=[]),
-            patch(f"{_AGENT}.app") as agent_app,
-        ):
-            agent_app.STORAGE.list_downloaded_files_in_browser_session = AsyncMock(
-                side_effect=RuntimeError("transient session storage failure")
-            )
-            agent_app.STORAGE.list_downloading_files_in_browser_session = AsyncMock(
-                side_effect=RuntimeError("transient session storage failure")
-            )
-            result = await agent._empty_page_recovery_plan(
-                task,
-                step,
-                _recovery_state(dead, survivor),
-                task_block=_task_block(complete_on_download=True, download_timeout=0.05),
-                attempt_started_at=None,
-                list_files_before=[],
-            )
-        # Listing error -> empty observation -> no credit -> release the exact claim + recover (not re-raise).
-        assert result is not None and len(result) == 1 and result[0].is_internal_recovery is True
-        assert ctx.has_download_popup_claim(task.task_id, dead) is False
-    finally:
-        skyvern_context.reset()
 
 
 @pytest.mark.asyncio

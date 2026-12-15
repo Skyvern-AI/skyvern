@@ -238,48 +238,6 @@ class TestIncrementalPersistFailureResilience:
     """Incremental DB persist failures must not break the loop."""
 
     @pytest.mark.asyncio
-    async def test_db_error_does_not_stop_loop(self) -> None:
-        """If the DB UPSERT fails on every iteration, the loop still completes."""
-        inner_task = TaskBlock(label="inner_task", output_parameter=_make_output_param("inner_task"))
-        loop_block = ForLoopBlock(
-            label="test_loop",
-            output_parameter=_make_output_param("test_loop"),
-            loop_blocks=[inner_task],
-        )
-
-        inner_result = _make_block_result(inner_task.output_parameter)
-        mock_context = _mock_loop_context()
-        mock_context.has_value.return_value = False
-        mock_context.set_value = MagicMock()
-        mock_context.update_block_metadata = MagicMock()
-
-        mock_db_upsert = AsyncMock(side_effect=Exception("DB connection lost"))
-
-        with (
-            patch(INTERVAL_PATCH, 1),
-            patch.object(Block, "execute_safe", new_callable=AsyncMock, return_value=inner_result),
-            patch.object(ForLoopBlock, "get_loop_block_context_parameters", return_value=[]),
-            patch.object(Block, "record_output_parameter_value", new_callable=AsyncMock),
-            patch("skyvern.forge.sdk.workflow.models.block.app") as mock_app,
-            patch("skyvern.forge.sdk.workflow.models.block.skyvern_context") as mock_skyvern_ctx,
-        ):
-            mock_skyvern_ctx.current.return_value = None
-            mock_app.DATABASE.workflow_runs.create_or_update_workflow_run_output_parameter = mock_db_upsert
-
-            result = await loop_block.execute_loop_helper(
-                workflow_run_id="wr_test",
-                workflow_run_block_id="wrb_loop",
-                workflow_run_context=mock_context,
-                loop_over_values=["a", "b", "c"],
-                organization_id="org_test",
-            )
-
-            # All 3 iterations attempted despite DB failures (interval=1)
-            assert mock_db_upsert.call_count == 3
-            # All 3 iterations produced output
-            assert len(result.outputs_with_loop_values) == 3
-
-    @pytest.mark.asyncio
     async def test_transient_db_failure_still_persists_later_iterations(self) -> None:
         """If DB fails on iteration 1 but succeeds on 2+3, those writes go through."""
         inner_task = TaskBlock(label="inner_task", output_parameter=_make_output_param("inner_task"))

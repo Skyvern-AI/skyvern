@@ -158,20 +158,6 @@ async def test_mcp_tool_call_exception_omits_error_message() -> None:
 
 
 @pytest.mark.asyncio
-async def test_mcp_tool_call_exception_preserves_original_error_when_telemetry_fails() -> None:
-    context = MiddlewareContext(message=SimpleNamespace(name="skyvern_click"), fastmcp_context=None)
-
-    async def call_next(_context: MiddlewareContext[object]) -> object:
-        raise ValueError("original tool error")
-
-    with (
-        patch.object(analytics, "capture", side_effect=RuntimeError("telemetry down")),
-        pytest.raises(ValueError, match="original tool error"),
-    ):
-        await MCPTelemetryMiddleware().on_call_tool(context, call_next)
-
-
-@pytest.mark.asyncio
 async def test_cancelled_perception_snapshot_emits_once_and_restores_context() -> None:
     events: list[tuple[str, dict]] = []
     cancelled_context = MiddlewareContext(

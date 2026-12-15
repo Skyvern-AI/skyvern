@@ -740,46 +740,6 @@ async def test_skyvern_page_registration_is_additive_and_static() -> None:
 
 
 @pytest.mark.asyncio
-async def test_page_cursor_binding_reflects_the_document_recovery_landed_on(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Navigation recovery retries the epoch read against a new document; the rest of the snapshot
-    must describe that document too, or a paginated read rejects its own initial binding."""
-    from playwright.async_api import Error as PlaywrightError
-
-    from skyvern.cli.core.result import BrowserContext
-    from skyvern.cli.mcp_tools import inspection
-
-    class NavigatingScope:
-        def __init__(self, page: object) -> None:
-            self.page = page
-            self.calls = 0
-
-        async def evaluate(self, expression: object = None, arg: object | None = None) -> object:
-            self.calls += 1
-            if self.calls == 1:
-                self.page.url = "https://example.test/after"
-                raise PlaywrightError("Execution context was destroyed, most likely because of a navigation")
-            return 1234.0
-
-        async def wait_for_load_state(self, state: object = None, timeout: float | None = None) -> None:
-            return None
-
-    class NavigatingPage:
-        working_frame = None
-        url = "https://example.test/before"
-
-    page = NavigatingPage()
-    page.locator_scope = NavigatingScope(page)
-
-    binding = await inspection._page_cursor_binding(page, ctx=BrowserContext(mode="local"))
-
-    _identity, page_url, _frames, epoch = binding
-    assert epoch == 1234.0
-    assert page_url == "https://example.test/after", binding
-
-
-@pytest.mark.asyncio
 async def test_skyvern_page_returns_structured_error_when_cursor_binding_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

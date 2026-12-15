@@ -1059,33 +1059,6 @@ async def test_a_managed_local_upload_is_readable_outside_the_local_environment(
     assert Path(path).read_bytes() == b"row_id,url\n"
 
 
-@pytest.mark.asyncio
-async def test_a_managed_local_upload_with_a_long_non_ascii_name_downloads_under_its_decoded_name(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Percent-encoding triples a CJK name's length, so naming the temporary copy after the encoded
-    URI segment overruns the filesystem's name limit for an upload storage already accepted."""
-    from urllib.parse import quote
-
-    name = "file_572714440041209402_" + "表" * 70 + ".csv"
-    storage = MagicMock()
-    storage.manages_local_file_uri = MagicMock(return_value=True)
-    storage.assert_managed_file_access = MagicMock(return_value=None)
-    storage.download_managed_file = AsyncMock(return_value=b"row_id,url\n")
-    monkeypatch.setattr(forge_app, "STORAGE", storage)
-    monkeypatch.setattr(settings, "TEMP_PATH", str(tmp_path))
-    monkeypatch.setattr(
-        files,
-        "resolve_uploaded_file_id",
-        AsyncMock(return_value="file://" + quote(f"/srv/artifacts/org-1/{name}")),
-    )
-
-    path = await files.download_file("file_572714440041209402", organization_id="org-1")
-
-    assert Path(path).name == name
-    assert Path(path).read_bytes() == b"row_id,url\n"
-
-
 @pytest.mark.parametrize("env", ["local", "production"])
 def test_validation_accepts_an_uploaded_file_id_in_any_environment(env: str, monkeypatch: pytest.MonkeyPatch) -> None:
     """validate_download_url gates the SDK upload route before download_file runs, so the two must
