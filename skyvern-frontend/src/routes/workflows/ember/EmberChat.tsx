@@ -307,6 +307,7 @@ import {
   activityMayBeTrimmed,
   applyNarrativeEvent,
   hydrateHistoryNarrative,
+  hydrateNarrativeFromPayload,
   notConfirmedOutcome,
   parseCredentialPause,
   parseUtcIsoMs,
@@ -1168,6 +1169,13 @@ type PendingSteer = {
   sentAt: string;
 };
 
+// A running turn this page shows from chat history rather than from its own stream.
+type FollowedTurn = {
+  turnId: string;
+  chatId: string | null;
+  cancelToken: string | null;
+};
+
 type SendOptions = {
   selectedConnectedAccountId?: string;
   selectedSkillName?: string;
@@ -1639,6 +1647,8 @@ type RecoveryPoll = {
   isReserved?: () => boolean;
   canAdopt?: (chatId: string | null) => boolean;
   retire?: (successor: RecoveryPoll) => RecoveryPollOwnership | undefined;
+  // History showed this turn running, so the poll follows it now rather than on its next read.
+  follow?: (turn: EmberInFlightTurn) => void;
   adopt?: (
     chatId: string | null,
     turnId: string | null,
@@ -2131,6 +2141,11 @@ export function EmberChat({
   // A stop is a round trip to the backend; without this the control stays
   // live-looking and users press it repeatedly.
   const [isStopping, setIsStopping] = useState(false);
+  // Rendered under the followed turn's steps: a message would land above steps that keep arriving.
+  const [followedStopNotice, setFollowedStopNotice] = useState<{
+    turnId: string;
+    content: string;
+  } | null>(null);
   const [stopArmed, setStopArmed] = useState(false);
   useTurnActivityChange(isLoading, onTurnActivityChange);
   const setEmberTurnActive = useStudioBrowserStore((s) => s.setEmberTurnActive);
@@ -2291,6 +2306,41 @@ export function EmberChat({
   // The running turn's chat, which a brand-new chat learns from turn_start rather than at the end.
   const turnChatIdRef = useRef<string | null>(null);
   const [pendingSteers, setPendingSteers] = useState<PendingSteer[]>([]);
+  // Removes and returns the matching steers, so whichever of delivery, refusal or the turn's end
+  // reaches a steer first is the only one that acts on it.
+  const takePendingSteers = useCallback(
+    (match: (steer: PendingSteer) => boolean) => {
+      const taken = pendingSteersRef.current.filter(match);
+      if (taken.length > 0) {
+        pendingSteersRef.current = pendingSteersRef.current.filter(
+          (steer) => !match(steer),
+        );
+        setPendingSteers(pendingSteersRef.current);
+      }
+      return taken;
+    },
+    [],
+  );
+
+  const requeueSteersRef = useRef<(steers: PendingSteer[]) => void>(() => {});
+  const followedTurnRef = useRef<FollowedTurn | null>(null);
+  const [followedTurn, setFollowedTurnState] = useState<FollowedTurn | null>(
+    null,
+  );
+  const setFollowedTurn = useCallback((next: FollowedTurn | null) => {
+    const current = followedTurnRef.current;
+    if (
+      current === next ||
+      (current &&
+        next &&
+        current.turnId === next.turnId &&
+        current.chatId === next.chatId &&
+        current.cancelToken === next.cancelToken)
+    )
+      return;
+    followedTurnRef.current = next;
+    setFollowedTurnState(next);
+  }, []);
   // Read by cancelSend, which must not re-create on every render of the arming signal.
   const turnObservablyRunningRef = useRef(false);
   const stopArmTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -2416,8 +2466,6 @@ export function EmberChat({
     reject: () => void;
     reload?: () => void;
     cancelling?: boolean;
-    followingDraft?: boolean;
-    draftApplied?: boolean;
     conflict?: { keep: () => void; discard: () => void };
   } | null>(null);
   // A turn resumed from saved human input has no live SSE controller, but it
@@ -4098,7 +4146,8 @@ export function EmberChat({
     recoverySnapshotStamps.current.clear();
     recoveryCancelTokens.current.clear();
     recoveredTurnOwnerRef.current = null;
-  }, []);
+    setFollowedTurn(null);
+  }, [setFollowedTurn]);
 
   useEffect(() => {
     const pending = pendingCanonicalRecovery.current;
@@ -4122,7 +4171,8 @@ export function EmberChat({
     }
     deferredInFlightTurn.current = null;
     recoveredTurnOwnerRef.current = null;
-  }, []);
+    setFollowedTurn(null);
+  }, [setFollowedTurn]);
 
   const createCanonicalRecovery = useCallback(
     (
@@ -4248,6 +4298,8 @@ export function EmberChat({
       let rejecting = false;
       let deadlineReached = false;
       let followingDraft = false;
+      let followedOnce = false;
+      let followedCancelToken: string | null = null;
       let awaitingUser = false;
       let appliedDraftAt = Number.NEGATIVE_INFINITY;
 
@@ -4279,9 +4331,36 @@ export function EmberChat({
         if (emberReservation.current === reservation)
           emberReservation.current = null;
       }
+      // A followed turn's live bubble would otherwise sit beside the row that ends it.
+      // A steer can be delivered after the last poll, so only the turn's own row says which ones it read.
+      function endFollow(row?: EmberChatHistoryMessage) {
+        if (turnId === null) return;
+        if (followedTurnRef.current?.turnId === turnId) setFollowedTurn(null);
+        if (!followedOnce || !isCurrent() || inFlightRef.current) return;
+        if (narrativeRef.current.turnId === turnId) {
+          narrativeRef.current = EMPTY_NARRATIVE;
+          setNarrative(EMPTY_NARRATIVE);
+        }
+        const delivered = new Set(
+          (
+            hydrateHistoryNarrative(row?.narrative_payload, row?.turn_outcome)
+              ?.steerMessages ?? []
+          ).map((steer) => steer.steer_id),
+        );
+        const undelivered = takePendingSteers(
+          (steer) => steer.cancelToken === followedCancelToken,
+        ).filter((steer) => !delivered.has(steer.steerId));
+        // Queued, a steer would go out as the next turn of whichever chat is now shown.
+        if (isPresented()) requeueSteersRef.current(undelivered);
+        else if (undelivered.length > 0)
+          restoreTextToComposer(
+            undelivered.map((steer) => steer.text).join("\n"),
+          );
+      }
       function finish() {
         if (stopped) return;
         const current = isCurrent();
+        if (!successor) endFollow();
         stopped = true;
         releaseReservation();
         clearTimer();
@@ -4302,6 +4381,66 @@ export function EmberChat({
         if (turnId !== null && recoveredTurnOwnerRef.current === turnId) {
           recoveredTurnOwnerRef.current = null;
           setIsLoading(false);
+        }
+      }
+
+      function followRunningTurn(
+        inFlightTurn: EmberInFlightTurn | null | undefined,
+      ) {
+        const wasFollowingDraft = followingDraft;
+        const turnRunning = turnId !== null && inFlightTurn?.turn_id === turnId;
+        // A severed stream's poll starts without owning its turn, and history showing the turn running hands it over.
+        if (turnRunning && !ownsTurn && claimRecovery()) ownsTurn = true;
+        followingDraft = turnRunning && holdingReservation;
+        if (followingDraft && !wasFollowingDraft) {
+          followedOnce = true;
+          setMessages((messages) =>
+            messages.filter(
+              (message) =>
+                message.content !== RECOVERY_IN_PROGRESS_MESSAGE ||
+                (message.recoveryTurnId !== turnId &&
+                  message.recoveryTurnId !== requestId),
+            ),
+          );
+        }
+        // An attach right after a chat switch can run before the chat id is presented.
+        if (
+          followingDraft &&
+          isPresented() &&
+          recoveredTurnOwnerRef.current !== turnId
+        ) {
+          recoveredTurnOwnerRef.current = turnId;
+          setIsLoading(true);
+        }
+        if (followingDraft && turnId !== null && inFlightTurn) {
+          // Past the deadline nothing polls, so the turn's controls would never update again.
+          if (isPresented() && !deadlineReached) {
+            followedCancelToken = inFlightTurn.cancel_token ?? null;
+            setFollowedTurn({
+              turnId,
+              chatId,
+              cancelToken: inFlightTurn.cancel_token ?? null,
+            });
+            if (!inFlightRef.current) {
+              const delivered = (inFlightTurn.steer_messages ?? []).filter(
+                (steer) => steer.delivered_at !== null,
+              );
+              const hydrated = hydrateNarrativeFromPayload(
+                inFlightTurn.narrative,
+              );
+              if (hydrated?.turnId === turnId) {
+                const next = { ...hydrated, steerMessages: delivered };
+                narrativeRef.current = next;
+                setNarrative(next);
+              }
+              const deliveredIds = new Set(
+                delivered.map((steer) => steer.steer_id),
+              );
+              takePendingSteers((steer) => deliveredIds.has(steer.steerId));
+            }
+          } else if (followedTurnRef.current?.turnId === turnId) {
+            setFollowedTurn(null);
+          }
         }
       }
 
@@ -4391,8 +4530,6 @@ export function EmberChat({
         setRecoveryControls({
           retry,
           cancelling: canonicalRecovery.cancellationRequested,
-          followingDraft,
-          draftApplied: appliedDraftAt > Number.NEGATIVE_INFINITY,
           ...(deadlineReached ? { reload: retry } : {}),
           ...(canonicalRecovery.localDraftConflict
             ? {
@@ -4483,6 +4620,8 @@ export function EmberChat({
           return;
         }
         deadlineReached = true;
+        if (turnId !== null && followedTurnRef.current?.turnId === turnId)
+          setFollowedTurn(null);
         clearTimer();
         void tick(true);
       }
@@ -4586,6 +4725,7 @@ export function EmberChat({
                   ...(holdingReservation && turnId === null
                     ? { request_cancel_token: requestId }
                     : {}),
+                  ...(turnId !== null ? { include_live_narrative: true } : {}),
                 },
                 signal: controller.signal,
               },
@@ -4669,22 +4809,7 @@ export function EmberChat({
             }
           }
           const inFlightTurn = response.data.in_flight_turn;
-          const wasFollowingDraft = followingDraft;
-          followingDraft =
-            ownsTurn &&
-            holdingReservation &&
-            turnId !== null &&
-            inFlightTurn?.turn_id === turnId;
-          if (followingDraft !== wasFollowingDraft) installRecoveryControls();
-          // An attach right after a chat switch can run before the chat id is presented.
-          if (
-            followingDraft &&
-            isPresented() &&
-            recoveredTurnOwnerRef.current !== turnId
-          ) {
-            recoveredTurnOwnerRef.current = turnId;
-            setIsLoading(true);
-          }
+          followRunningTurn(inFlightTurn);
           const draftAt = parseServerStamp(inFlightTurn?.latest_draft_at ?? "");
           if (
             followingDraft &&
@@ -4701,9 +4826,7 @@ export function EmberChat({
               canonicalRecovery,
             )
           ) {
-            const firstDraft = appliedDraftAt === Number.NEGATIVE_INFINITY;
             appliedDraftAt = draftAt;
-            if (firstDraft) installRecoveryControls();
           }
           const pendingQuestion = response.data.question_interactions?.find(
             (item) => item.turn_id === turnId && item.status === "pending",
@@ -4790,6 +4913,7 @@ export function EmberChat({
               }
               recoverySnapshotStamps.current.set(recoveryChatId, snapshotStamp);
             }
+            endFollow(row);
             if (isPresented() && row.content !== appliedContent) {
               appliedContent = row.content;
               applyHistoryResponse(
@@ -4824,16 +4948,22 @@ export function EmberChat({
                   canonicalRecovery.terminalConfirmed = true;
                   canonicalRecovery.endedInterrupted =
                     reason === INTERRUPTED_TERMINAL_REASON;
+                  // A followed turn ends as a live turn does, so a proposal the server kept for it stays on the canvas.
                   canonicalRecovery.restoreRollback ||=
-                    isCancelledTurn(reason, narrative) ||
-                    narrative?.terminal === "error" ||
-                    (!!reason &&
-                      [
-                        "cancelled",
-                        "error",
-                        "copilot_recoverable_failure",
-                        INTERRUPTED_TERMINAL_REASON,
-                      ].includes(reason));
+                    !(
+                      followedOnce &&
+                      response.data.proposed_workflow_metadata
+                        ?.owner_turn_id === turnId
+                    ) &&
+                    (isCancelledTurn(reason, narrative) ||
+                      narrative?.terminal === "error" ||
+                      (!!reason &&
+                        [
+                          "cancelled",
+                          "error",
+                          "copilot_recoverable_failure",
+                          INTERRUPTED_TERMINAL_REASON,
+                        ].includes(reason)));
                   canonicalReadAttempted = true;
                   await reconcileCanonicalWorkflowRef.current?.(
                     reservation,
@@ -5029,10 +5159,13 @@ export function EmberChat({
           deferredInFlightTurn.current = null;
           queueMicrotask(() => {
             if (inFlightRef.current) return;
-            adopt(deferred.chatId, deferred.turn.turn_id, {
-              requestId: deferred.turn.cancel_token ?? deferred.turn.turn_id,
-              ownsTurn: true,
-            });
+            if (
+              adopt(deferred.chatId, deferred.turn.turn_id, {
+                requestId: deferred.turn.cancel_token ?? deferred.turn.turn_id,
+                ownsTurn: true,
+              })
+            )
+              operation.follow?.(deferred.turn);
           });
         }
         return true;
@@ -5041,6 +5174,14 @@ export function EmberChat({
         stop: finish,
         retry,
         adopt,
+        follow: (turn) => {
+          if (successor) {
+            successor.follow?.(turn);
+            return;
+          }
+          if (stopped || !isCurrent()) return;
+          followRunningTurn(turn);
+        },
         isReserved: () => holdingReservation,
         canAdopt: (recoveredChatId) =>
           isCurrent() &&
@@ -5082,6 +5223,9 @@ export function EmberChat({
       isEmberTurnCurrent,
       logEmberRequestFailure,
       reserveEmberTurn,
+      restoreTextToComposer,
+      setFollowedTurn,
+      takePendingSteers,
     ],
   );
 
@@ -5192,13 +5336,16 @@ export function EmberChat({
         deferredInFlightTurn.current = { chatId, turn };
         return;
       }
-      startRecoveryPoll(
-        chatId,
-        turn.turn_id,
-        turn.cancel_token ?? undefined,
-        undefined,
-        true,
-      );
+      if (
+        startRecoveryPoll(
+          chatId,
+          turn.turn_id,
+          turn.cancel_token ?? undefined,
+          undefined,
+          true,
+        )
+      )
+        recoveryPolls.current.get(turn.turn_id)?.follow?.(turn);
     },
     [startRecoveryPoll],
   );
@@ -5265,6 +5412,10 @@ export function EmberChat({
           true,
           chatPresentationGeneration.current,
         );
+        if (adopted && data.in_flight_turn?.turn_id === pending.turn_id)
+          recoveryPolls.current
+            .get(pending.turn_id)
+            ?.follow?.(data.in_flight_turn);
         if (
           adopted &&
           data.question_interactions?.some(
@@ -5329,6 +5480,7 @@ export function EmberChat({
               params: {
                 workflow_permanent_id: workflowPermanentId,
                 ember_chat_id: chatId,
+                include_live_narrative: true,
               },
             },
           );
@@ -7355,6 +7507,7 @@ export function EmberChat({
               params: {
                 workflow_permanent_id: workflowPermanentId,
                 ...(chatId ? { ember_chat_id: chatId } : {}),
+                include_live_narrative: true,
               },
             },
             { retryTransientFailure: true },
@@ -7591,22 +7744,6 @@ export function EmberChat({
     ],
   );
 
-  // Removes and returns the matching steers, so whichever of delivery, refusal or the turn's end
-  // reaches a steer first is the only one that acts on it.
-  const takePendingSteers = useCallback(
-    (match: (steer: PendingSteer) => boolean) => {
-      const taken = pendingSteersRef.current.filter(match);
-      if (taken.length > 0) {
-        pendingSteersRef.current = pendingSteersRef.current.filter(
-          (steer) => !match(steer),
-        );
-        setPendingSteers(pendingSteersRef.current);
-      }
-      return taken;
-    },
-    [],
-  );
-
   const restoreSteersToComposer = useCallback(
     (steers: PendingSteer[]) => {
       if (steers.length === 0) return;
@@ -7639,11 +7776,17 @@ export function EmberChat({
     },
     [restoreSteersToComposer, updateQueuedPrompt],
   );
+  requeueSteersRef.current = requeueSteers;
 
   const sendQueuedPromptNow = useCallback(async () => {
     const prompt = queuedPromptRef.current;
-    const cancelToken = pendingCancelToken.current;
-    const chatId = turnChatIdRef.current;
+    const followed = followedTurnRef.current;
+    // The live pair can be left from another chat, and a token is only valid with its own chat id.
+    const streaming = inFlightRef.current;
+    const cancelToken = streaming
+      ? pendingCancelToken.current
+      : followed?.cancelToken;
+    const chatId = streaming ? turnChatIdRef.current : followed?.chatId;
     if (!prompt || !canSendQueuedPromptNow(prompt) || !cancelToken || !chatId)
       return;
     const steer: PendingSteer = {
@@ -7709,6 +7852,49 @@ export function EmberChat({
 
       // Capture upfront so the 15s timer below can't latch onto a next turn's controller.
       const controllerAtCancel = streamingAbortController.current;
+      const followed = followedTurnRef.current;
+      if (!controllerAtCancel && followed?.cancelToken) {
+        setIsStopping(true);
+        setFollowedStopNotice(null);
+        // The followed turn keeps running on the server either way, so the
+        // poll stays attached and still lands the turn's own outcome row.
+        let safetyTimer: ReturnType<typeof setTimeout> | null = null;
+        const settleUnconfirmed = (content: string) => {
+          if (safetyTimer !== null) clearTimeout(safetyTimer);
+          if (cancelSafetyTimer.current === safetyTimer)
+            cancelSafetyTimer.current = null;
+          if (followedTurnRef.current?.turnId !== followed.turnId) return;
+          setIsStopping(false);
+          setFollowedStopNotice({ turnId: followed.turnId, content });
+        };
+        if (cancelSafetyTimer.current !== null) {
+          clearTimeout(cancelSafetyTimer.current);
+        }
+        safetyTimer = setTimeout(
+          () => settleUnconfirmed(STOP_UNCONFIRMED_NOTICE),
+          15_000,
+        );
+        cancelSafetyTimer.current = safetyTimer;
+        try {
+          const client = await getClient(credentialGetter, "sans-api-v1");
+          await client.post<void>(
+            `${EMBER_API_PREFIX}/cancel`,
+            {
+              cancel_token: followed.cancelToken,
+              source,
+            } satisfies EmberCancelRequest,
+            { timeout: 15_000 },
+          );
+          captureEmberEvent(EMBER_EVENTS.turnCancelled, {
+            chat_id: followed.chatId,
+          });
+        } catch (error) {
+          console.warn("Ember cancel POST failed", error);
+          logEmberRequestFailure("cancel", error, followed.chatId);
+          settleUnconfirmed(STOP_NOT_SENT_NOTICE);
+        }
+        return;
+      }
       const reservation = emberReservation.current;
       if (
         !controllerAtCancel ||
@@ -11193,14 +11379,22 @@ export function EmberChat({
         streamingAbortController.current !== null) ||
         (stopArmed &&
           narrative.terminal === null &&
-          pendingCancelToken.current !== null)));
+          pendingCancelToken.current !== null) ||
+        (Boolean(followedTurn?.cancelToken) && narrative.terminal === null)));
   // A render-phase write would let a discarded pass latch, and a passive effect
   // would leave Stop painted armed while cancelSend still reads false.
   useLayoutEffect(() => {
     turnObservablyRunningRef.current = turnObservablyRunning;
   }, [turnObservablyRunning]);
 
-  const recoveryBanner = recoveryControls ? (
+  // A turn followed from history shows as a live one, so only the states that need a choice keep the banner.
+  const showRecoveryBanner =
+    recoveryControls &&
+    (!followedTurn ||
+      recoveryControls.conflict ||
+      recoveryControls.cancelling ||
+      recoveryControls.reload);
+  const recoveryBanner = showRecoveryBanner ? (
     <div
       role={outstandingAccept ? "status" : "alert"}
       className="space-y-2 rounded-md border p-3 text-sm"
@@ -11212,11 +11406,7 @@ export function EmberChat({
             ? "Cancelling the Ember turn. Checking for saved changes before restoring your draft."
             : recoveryControls.reload
               ? "Could not confirm whether Ember saved changes. Save is blocked. Retry or reload the saved workflow to check again."
-              : recoveryControls.followingDraft
-                ? recoveryControls.draftApplied
-                  ? "The canvas shows Ember's latest draft and is read-only while the turn runs. Reject cancels the turn and restores your workflow."
-                  : "Ember is still working on this turn. The canvas is read-only and updates when Ember saves a draft. Reject cancels the turn and restores your workflow."
-                : "Ember is checking for saved changes. Your draft is retained. Reject requests cancellation; changes already saved will be kept."}
+              : "Ember is checking for saved changes. Your draft is retained. Reject requests cancellation; changes already saved will be kept."}
       </p>
       <div className="flex gap-2">
         {recoveryControls.conflict ? (
@@ -11463,7 +11653,7 @@ export function EmberChat({
     !hasPendingQuestion &&
     livePauseFrame === null &&
     !isDemonstrating &&
-    turnChatIdRef.current,
+    (inFlightRef.current ? turnChatIdRef.current : followedTurn?.chatId),
   );
   // A question pause ends isLoading, so the deletion shows its own disabled Stop rather than Send.
   const stopBlockedByDeletion = deletingCredentials && !hasComposerText;
@@ -11474,7 +11664,10 @@ export function EmberChat({
   // Sent, no frame yet: the control reports the wait rather than an action, and
   // cancelSend's own guard is what makes a press in this window issue no cancel.
   const turnPendingFirstFrame =
-    isLoading && !turnObservablyRunning && narrative.terminal === null;
+    isLoading &&
+    !turnObservablyRunning &&
+    narrative.terminal === null &&
+    followedTurn === null;
   const morphButtonPending = turnPendingFirstFrame && !hasComposerText;
   const morphButtonStarting =
     morphButtonPending && !isStopping && !waitingOnQueueOnly;
@@ -12782,6 +12975,16 @@ export function EmberChat({
                   liveCredentialOutcomes,
                   livePendingCredentials,
                 )}
+                {followedStopNotice?.turnId === narrative.turnId ? (
+                  <MessageItem
+                    message={{
+                      id: `${followedStopNotice.turnId}-stop-notice`,
+                      sender: "ai",
+                      content: followedStopNotice.content,
+                      kind: "status_notice",
+                    }}
+                  />
+                ) : null}
               </div>
             )}
             {questionInteractions

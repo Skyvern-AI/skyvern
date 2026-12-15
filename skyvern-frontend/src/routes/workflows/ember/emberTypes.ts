@@ -405,6 +405,9 @@ export interface EmberInFlightTurn {
   cancel_token?: string | null;
   latest_draft?: WorkflowApiResponse | null;
   latest_draft_at?: string | null;
+  steer_messages?: EmberSteerMessage[];
+  // Served only when the read passes include_live_narrative; same shape as narrative_payload.
+  narrative?: Record<string, unknown> | null;
 }
 
 export interface EmberChatHistoryResponse {

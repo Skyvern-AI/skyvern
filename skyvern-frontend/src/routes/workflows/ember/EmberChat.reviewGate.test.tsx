@@ -11708,7 +11708,7 @@ describe("EmberChat — g2 review gate", () => {
         expect(historyGet).toHaveBeenCalledWith(
           "/ember/chat-history",
           expect.objectContaining({
-            params: { ember_chat_id: "chat-1" },
+            params: { ember_chat_id: "chat-1", include_live_narrative: true },
           }),
         );
         expect(apply).not.toHaveBeenCalled();
