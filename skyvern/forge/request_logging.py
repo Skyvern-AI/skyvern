@@ -99,7 +99,8 @@ _SENSITIVE_ENDPOINTS = {
     "POST /api/v1/internal/drive/list",
     "POST /api/v1/internal/drive/download",
 }
-_SIGNED_TRIGGER_RECEIVER_ENDPOINT = re.compile(r"^POST /(?:api/)?v1/triggers/[^/]+/events$")
+# Covers /events and every sender-specific receiver, such as /standard-webhook-events.
+_SIGNED_TRIGGER_RECEIVER_ENDPOINT = re.compile(r"^POST /(?:api/)?v1/triggers/[^/]+/(?:[a-z]+-)*events$")
 _AD_ATTRIBUTION_WITHDRAWAL_ENDPOINT = re.compile(r"^POST /(?:api/)?v1/ad-attribution/withdraw$")
 _SENSITIVE_ENDPOINT_PATTERNS = (
     re.compile(r"^POST /(?:api/)?v1/ad-attribution(?:/withdraw)?$"),
