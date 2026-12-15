@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
@@ -22,6 +23,7 @@ from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.db.agent_db import AgentDB
 from skyvern.forge.sdk.db.enums import WorkflowRunTriggerType
 from skyvern.forge.sdk.db.exceptions import OTPRequestAlreadyBoundError, RunsListSearchCanceled
+from skyvern.forge.sdk.db.list_totals import ListTotal
 from skyvern.forge.sdk.db.models import WorkflowModel
 from skyvern.forge.sdk.db.repositories.workflow_run_attempts import WorkflowRunAttemptSummary
 from skyvern.forge.sdk.executor.factory import AsyncExecutorFactory
@@ -209,7 +211,8 @@ async def test_get_runs_v2_serializes_mapping_rows_from_database(
         for run_type in run_types
     ]
     mock_workflow_runs = SimpleNamespace(
-        get_all_runs_v2=AsyncMock(return_value=[dict(row, searchable_text="Run") for row in rows])
+        get_all_runs_v2=AsyncMock(return_value=[dict(row, searchable_text="Run") for row in rows]),
+        count_all_runs_v2=AsyncMock(return_value=ListTotal(MAX_SEARCH_FETCH_LIMIT, capped=True)),
     )
     mock_database = SimpleNamespace(
         workflow_runs=mock_workflow_runs,
@@ -249,6 +252,45 @@ async def test_get_runs_v2_serializes_mapping_rows_from_database(
         }
         for row in rows
     ]
+    assert "X-Total-Count" not in response.headers
+
+    counted = await agent_protocol.get_runs_v2(
+        current_org=SimpleNamespace(organization_id="org_123"),
+        page=2,
+        page_size=5,
+        search_key="abc",
+        run_type=list(run_types),
+        failure_category=None,
+        include_total=True,
+    )
+
+    assert counted.body == response.body
+    assert counted.headers["X-Total-Count"] == str(MAX_SEARCH_FETCH_LIMIT)
+    assert counted.headers["X-Total-Count-Capped"] == "true"
+
+    # The list's search-scope role lookups succeed; the count's fail, which must drop only the headers.
+    role_lookups: list[str] = []
+
+    async def _role_allows(_principal: Any, action: str) -> bool:
+        role_lookups.append(action)
+        if len(role_lookups) > 2:
+            raise RuntimeError("role lookup unavailable")
+        return True
+
+    monkeypatch.setattr(agent_protocol.app.AGENT_FUNCTION, "role_allows", _role_allows)
+    degraded = await agent_protocol.get_runs_v2(
+        current_org=SimpleNamespace(organization_id="org_123"),
+        page=2,
+        page_size=5,
+        search_key="abc",
+        run_type=list(run_types),
+        failure_category=None,
+        include_total=True,
+    )
+
+    assert degraded.body == response.body
+    assert "X-Total-Count" not in degraded.headers
+    assert "X-Total-Count-Capped" not in degraded.headers
 
 
 @pytest.mark.asyncio
@@ -434,7 +476,9 @@ async def test_get_workflow_runs_by_id_child_filter_depends_on_route(
     monkeypatch.setattr(agent_protocol.app, "WORKFLOW_SERVICE", mock_service)
     monkeypatch.setattr(agent_protocol.analytics, "capture", lambda *args, **kwargs: None)
 
+    http_response = Response()
     response = await handler(
+        http_response,
         workflow_id="wpid_123",
         page=2,
         page_size=5,
@@ -462,6 +506,39 @@ async def test_get_workflow_runs_by_id_child_filter_depends_on_route(
         include_ember_runs=False,
         workflow_run_ids=None,
     )
+    assert "X-Total-Count" not in http_response.headers
+
+    async def _never_returns(**_kwargs: Any) -> ListTotal:
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    # The total is opt-in, and a count that fails, times out or outlives its deadline drops the header, not the list.
+    monkeypatch.setattr(agent_protocol, "LIST_TOTAL_DEADLINE_SECONDS", 0.01)
+    for count, expected_header in (
+        (AsyncMock(return_value=ListTotal(7, capped=False)), "7"),
+        (AsyncMock(side_effect=statement_timeout_error()), None),
+        (AsyncMock(side_effect=_never_returns), None),
+    ):
+        monkeypatch.setattr(
+            agent_protocol.app,
+            "DATABASE",
+            SimpleNamespace(workflow_runs=SimpleNamespace(count_workflow_runs_for_workflow_permanent_id=count)),
+        )
+        http_response = Response()
+        response = await handler(
+            http_response,
+            workflow_id="wpid_123",
+            page=2,
+            page_size=5,
+            search_key="login",
+            error_code="LOGIN_FAILED",
+            current_org=SimpleNamespace(organization_id="org_123"),
+            include_total=True,
+            **extra_kwargs,
+        )
+        assert response == []
+        assert http_response.headers.get("X-Total-Count") == expected_header
+        assert "X-Total-Count-Capped" not in http_response.headers
 
 
 @pytest.mark.asyncio
@@ -476,6 +553,7 @@ async def test_get_workflow_runs_by_id_rejects_unindexed_search_beyond_result_wi
 
     with pytest.raises(HTTPException) as exc_info:
         await agent_protocol.get_workflow_runs_by_id(
+            Response(),
             workflow_id="wpid_123",
             page=11,
             page_size=100,
@@ -513,6 +591,7 @@ async def test_get_workflow_runs_by_id_reports_a_cancelled_search_as_a_typed_err
 
     with pytest.raises(HTTPException) as exc_info:
         await agent_protocol.get_workflow_runs_by_id(
+            Response(),
             workflow_id="wpid_123",
             page=1,
             page_size=10,
