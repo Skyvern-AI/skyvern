@@ -14,6 +14,7 @@ import {
   createContext,
   Fragment,
   useContext,
+  useEffect,
   useId,
   useLayoutEffect,
   useRef,
@@ -23,7 +24,6 @@ import {
 } from "react";
 import { Link } from "react-router-dom";
 
-import type { ActionsApiResponse } from "@/api/types";
 import {
   Tooltip,
   TooltipContent,
@@ -39,9 +39,6 @@ import type {
   WorkflowParameter,
 } from "../../types/workflowTypes";
 import {
-  isAction,
-  isObserverThought,
-  isWorkflowRunBlock,
   readSendEmailOutput,
   sendEmailOutcomeSummary,
   type SendEmailOutput,
@@ -51,14 +48,11 @@ import {
 import { StatusDot } from "../../workflowRun/StatusDot";
 import type { WorkflowRunOverviewActiveElement } from "../../workflowRun/WorkflowRunOverview";
 import { visitWorkflowBlocks } from "../../workflowBlockUtils";
-import {
-  findBlockSurroundingAction,
-  findBlockSurroundingThought,
-} from "../../workflowRun/workflowTimelineUtils";
 import { PANE_HEADER_ICON_BUTTON_CLASS } from "../constants";
 import { ControlTooltip } from "../ControlTooltip";
 import { getDiagnosticsPath } from "./blockDiagnosticsPath";
 import { OverviewCodeBlock } from "./OverviewCodeBlock";
+import { resolveCardSelection } from "./cardSelection";
 import {
   definitionCardPrompt,
   type BlockCardPrompt,
@@ -78,36 +72,12 @@ import {
   type RunParameterEntry,
 } from "./variableRunValue";
 
-type CardSelection = {
-  block: WorkflowRunBlock;
-  action: ActionsApiResponse | null;
-};
-
 // The negative margins keep the 44px hover zone out of the header's layout, so the row and title size as before.
 const CORNER_ZONE_CLASS =
   "group/corner -mb-2 -ml-2 -mr-3 -mt-3 flex shrink-0 p-2";
 // Shown only on corner hover or keyboard focus; always shown where there is no hover (touch).
 const CORNER_LINK_CLASS =
   "opacity-0 transition-opacity focus-visible:opacity-100 group-hover/corner:opacity-100 [@media(hover:none)]:opacity-100";
-
-function resolveCardSelection(
-  activeItem: WorkflowRunOverviewActiveElement,
-  timeline: Array<WorkflowRunTimelineItem>,
-): CardSelection | null {
-  if (activeItem === null || activeItem === "stream") return null;
-  if (isAction(activeItem)) {
-    const block = findBlockSurroundingAction(timeline, activeItem.action_id);
-    return block ? { block, action: activeItem } : null;
-  }
-  if (isObserverThought(activeItem)) {
-    const block = findBlockSurroundingThought(timeline, activeItem.thought_id);
-    return block ? { block, action: null } : null;
-  }
-  if (isWorkflowRunBlock(activeItem)) {
-    return { block: activeItem, action: null };
-  }
-  return null;
-}
 
 // One step above the card's elevation 3, so the filled chip shape reads on it.
 const CARD_CHIP_CLASS =
@@ -380,6 +350,7 @@ function VariablePill({
     definitionBlocks: sources?.definitionBlocks ?? [],
     timeline: sources?.timeline ?? [],
     outputSections: sources?.outputSections,
+    runOutputs: sources?.runOutputs,
     inputs: runParameters,
     selectedBlock: sources
       ? (resolveCardSelection(sources.activeItem, sources.timeline)?.block ??
@@ -624,24 +595,44 @@ function RunBlockCard({
   runFinalized,
   definitionBlocks = [],
   runParameters = [],
+  summaryClosedBlockId = null,
+  onSummaryClosedBlockIdChange,
 }: {
   activeItem: WorkflowRunOverviewActiveElement;
   timeline: Array<WorkflowRunTimelineItem>;
   runFinalized: boolean;
   definitionBlocks?: Array<WorkflowBlock>;
   runParameters?: Array<RunParameterEntry>;
+  // Held by the caller so a closed Summary outlives the card unmounting while
+  // the pane shows another tab; the caller clears it when another block is
+  // selected.
+  summaryClosedBlockId?: string | null;
+  onSummaryClosedBlockIdChange?: (blockId: string | null) => void;
 }) {
-  const [openPanel, setOpenPanel] = useState<CardPanel | null>(null);
+  const selection = resolveCardSelection(activeItem, timeline);
+  const blockId = selection?.block.workflow_run_block_id ?? null;
+  const initialPanel = (id: string | null): CardPanel | null =>
+    id !== null && id === summaryClosedBlockId ? null : "summary";
+  const [openPanel, setOpenPanel] = useState<CardPanel | null>(() =>
+    initialPanel(blockId),
+  );
   const panelId = useId();
   const [viewerActionsSlot, setViewerActionsSlot] =
     useState<HTMLDivElement | null>(null);
-  const selection = resolveCardSelection(activeItem, timeline);
-  const blockId = selection?.block.workflow_run_block_id ?? null;
   const [panelBlockId, setPanelBlockId] = useState(blockId);
   if (panelBlockId !== blockId) {
     setPanelBlockId(blockId);
-    setOpenPanel(null);
+    setOpenPanel(initialPanel(blockId));
   }
+  // Only opening Summary again undoes a close; picking another chip does not.
+  useEffect(() => {
+    if (panelBlockId === null) return;
+    if (openPanel === null) {
+      onSummaryClosedBlockIdChange?.(panelBlockId);
+    } else if (openPanel === "summary") {
+      onSummaryClosedBlockIdChange?.(null);
+    }
+  }, [panelBlockId, openPanel, onSummaryClosedBlockIdChange]);
   if (!selection) return null;
   const { block, action } = selection;
   const blockTypeTitle = workflowBlockTitle[block.block_type];
@@ -696,6 +687,13 @@ function RunBlockCard({
       icon: <CodeIcon className="size-3.5" />,
     });
   }
+  // Until the summary arrives, closing a chip falls back to Summary, so the
+  // summary opens when it lands instead of reading as closed by the user.
+  const closedPanel: CardPanel | null = panels.some(
+    (panel) => panel.id === "summary",
+  )
+    ? null
+    : "summary";
   const shownPanel = panels.some((panel) => panel.id === openPanel)
     ? openPanel
     : null;
@@ -774,7 +772,9 @@ function RunBlockCard({
                 aria-pressed={shownPanel === panel.id}
                 aria-controls={shownPanel === panel.id ? panelId : undefined}
                 onClick={() =>
-                  setOpenPanel((open) => (open === panel.id ? null : panel.id))
+                  setOpenPanel((open) =>
+                    open === panel.id ? closedPanel : panel.id,
+                  )
                 }
                 className={CARD_CHIP_CLASS}
               >

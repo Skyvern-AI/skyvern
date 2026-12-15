@@ -46,6 +46,7 @@ type RunValueSources = {
   activeItem: WorkflowRunOverviewActiveElement;
   // Labels of the block sections the Outputs tab renders.
   outputSections?: ReadonlySet<string>;
+  runOutputs?: Record<string, unknown> | null;
   showValue?: (target: PillTarget) => void;
 };
 
@@ -373,6 +374,18 @@ function resolveBlockOutput(
     return row.status && statusIsFinalized({ status: row.status })
       ? shownValue(valueAtPath(null, path), scope, { files: true })
       : NONE;
+  }
+  // build_block_result stores a string output as {"value": ...}; the run's outputs keep the string itself.
+  const registered = scope.runOutputs?.[`${label}_output`];
+  if (
+    path.length === 0 &&
+    typeof registered === "string" &&
+    !isMaskedValue(registered) &&
+    isRecord(output) &&
+    Object.keys(output).length === 1 &&
+    typeof output.value === "string"
+  ) {
+    output = output.value;
   }
   // `{{ label.output }}` reads the extracted information, as register_block_reference_variable aliases it.
   if (asReference && isRecord(output) && "extracted_information" in output) {

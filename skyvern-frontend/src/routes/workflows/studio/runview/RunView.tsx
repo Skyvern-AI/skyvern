@@ -97,6 +97,7 @@ import {
 } from "./RunOutputsSection";
 import { failedBlockRuns, failingBlock } from "./failingBlock";
 import { RunBlockCard } from "./RunBlockCard";
+import { resolveCardSelection } from "./cardSelection";
 import { pruneOutputsBag } from "./pruneBlockOutput";
 import { RunValueSourcesContext, type PillTarget } from "./variableRunValue";
 import { RunPlaceholder } from "./RunPlaceholder";
@@ -198,6 +199,7 @@ export function RunView({
     isLoading,
     isPlaceholderData: runIsPlaceholder,
     isError: statusUnavailable,
+    isFetchedAfterMount: runStatusFetched,
     refetch: refetchRun,
   } = useWorkflowRunWithWorkflowQuery(queryOptions);
   useRefreshOnboardingOnRunCompletion(
@@ -255,6 +257,9 @@ export function RunView({
   );
   const [focusedFileUrl, setFocusedFileUrl] = useState<string | null>(null);
   const [focusedValue, setFocusedValue] = useState<PillTarget | null>(null);
+  const [summaryClosedBlockId, setSummaryClosedBlockId] = useState<
+    string | null
+  >(null);
   const activeOrgId = useActiveOrgId();
   const [retryDownload, setRetryDownload] = useState<{
     scope: string;
@@ -264,6 +269,47 @@ export function RunView({
     !statusUnavailable && workflowRun
       ? runIsLogicallyFinal(workflowRun)
       : false;
+  const userPinned = pinnedFrameId !== null && pinnedFrameId !== "stream";
+  // Cached data can still say "running" for a run that has since ended, so a
+  // follow starts only from a status fetched while this run is in view.
+  const followingLive =
+    Boolean(workflowRun) &&
+    runStatusFetched &&
+    !runIsPlaceholder &&
+    !statusUnavailable &&
+    !finalized &&
+    !userPinned;
+  // The run this view followed live, kept after it ends so the rows it opened
+  // close. A pin ends it; a status outage does not.
+  const [followedRunId, setFollowedRunId] = useState<string | undefined>();
+  if (followingLive && followedRunId !== workflowRunId) {
+    setFollowedRunId(workflowRunId);
+  } else if (
+    followedRunId !== undefined &&
+    (followedRunId !== workflowRunId ||
+      (userPinned &&
+        !pinnedAutomatically &&
+        workflowRun !== undefined &&
+        !runIsPlaceholder &&
+        !runIsLogicallyFinal(workflowRun)))
+  ) {
+    setFollowedRunId(undefined);
+  }
+  // A run seen running in this view, followed or not; only a failed run opened
+  // already finished keeps the stopped-block reveal.
+  const [watchedRunId, setWatchedRunId] = useState<string | undefined>();
+  if (
+    workflowRun !== undefined &&
+    runStatusFetched &&
+    !runIsPlaceholder &&
+    !statusUnavailable &&
+    !runIsLogicallyFinal(workflowRun) &&
+    watchedRunId !== workflowRunId
+  ) {
+    setWatchedRunId(workflowRunId);
+  }
+  const followRunningBlock =
+    followedRunId !== undefined && followedRunId === workflowRunId;
   const workflow = workflowRun?.workflow;
   const workflowPermanentId = workflow?.workflow_permanent_id;
   const onboarding = useOnboardingStateOptional();
@@ -634,6 +680,16 @@ export function RunView({
       ),
     [timeline, currentTimeline, selectedId, finalized, finallyBlockLabel],
   );
+  const cardBlockId =
+    resolveCardSelection(activeItem, cardTimeline)?.block
+      .workflow_run_block_id ?? null;
+  if (
+    summaryClosedBlockId !== null &&
+    cardBlockId !== null &&
+    cardBlockId !== summaryClosedBlockId
+  ) {
+    setSummaryClosedBlockId(null);
+  }
 
   // Selecting a block on the editor canvas moves the run selection onto it, so
   // this pane's detail and the Browser pane's screenshot (which follows the
@@ -1081,6 +1137,8 @@ export function RunView({
               hideHeader
               revealActiveItem={!selectionIsAutomatic}
               stoppedBlockId={failureBlockId}
+              followRunningBlock={followRunningBlock}
+              revealStoppedBlock={watchedRunId !== workflowRunId}
               activeItem={activeItem}
               activeIteration={activeIteration}
               onActionItemSelected={(item) => {
@@ -1115,6 +1173,7 @@ export function RunView({
               timeline: cardTimeline,
               activeItem,
               outputSections,
+              runOutputs: workflowRun.outputs,
               showValue: showVariableValue,
             }}
           >
@@ -1124,6 +1183,8 @@ export function RunView({
               runFinalized={finalized}
               definitionBlocks={workflow?.workflow_definition?.blocks}
               runParameters={runInputs.parameters}
+              summaryClosedBlockId={summaryClosedBlockId}
+              onSummaryClosedBlockIdChange={setSummaryClosedBlockId}
             />
           </RunValueSourcesContext.Provider>
         </div>
